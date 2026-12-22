@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
 
 use abi::Receipt;
 use abi::{
@@ -3118,7 +3117,6 @@ fn a_joiner_adopts_synced_commitments_and_installs_the_blobs_it_lacks() {
                     .commitment(name)
                     .unwrap()
                     .target()
-                    .unwrap()
                     .unwrap();
                 (name.clone(), target)
             })
@@ -3128,7 +3126,7 @@ fn a_joiner_adopts_synced_commitments_and_installs_the_blobs_it_lacks() {
         let mut synced = BTreeMap::new();
         for (name, commitment) in commitments {
             let target = targets[&name].clone();
-            let source = Arc::new(commitment.into_db().unwrap());
+            let source = commitment.serving();
             let commitment = Commitment::sync_from(
                 context
                     .child("sync")

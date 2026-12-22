@@ -251,7 +251,7 @@ impl History {
             return Ok(());
         };
         let certificate = marshal.get_finalization(Height::new(opening)).await;
-        self.finish(waiting, &block, certificate.as_ref()).await
+        self.finish(waiting, block.inner(), certificate.as_ref()).await
     }
 
     pub(crate) async fn protocol_opening(

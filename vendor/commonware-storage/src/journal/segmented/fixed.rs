@@ -23,15 +23,15 @@
 use super::manager::{
     AppendFactory, Config as ManagerConfig, Manager, section_from_name, stored_names,
 };
-use crate::journal::Error;
-use commonware_codec::{CodecFixed, CodecFixedShared, DecodeExt as _, ReadExt as _};
+use crate::journal::{Error, decode_sync};
+use commonware_codec::{CodecFixed, CodecFixedShared, Copying, DecodeExt as _, ReadExt as _};
 use commonware_runtime::{
     Blob, Error as RError, Handle, Metrics, ReadOptions, Storage,
     buffer::paged::{CacheRef, Replay as BlobReplay, Writer},
 };
 use commonware_utils::NZUsize;
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     marker::PhantomData,
     num::{NonZeroU16, NonZeroUsize},
 };
@@ -55,71 +55,25 @@ pub struct Config {
 
     /// The size of the write buffer to use for each blob.
     pub write_buffer: NonZeroUsize,
+
+    /// The size of the buffer used to replay each blob when the journal opens, through the
+    /// [Recovery] that [Journal::preflight_floors] returns or inside [Journal::init_at_most].
+    pub replay_buffer: NonZeroUsize,
 }
 
 /// The journal's state, boxed so the public [Journal] handle stays pointer-sized.
 struct Inner<E: Storage + Metrics, A: CodecFixed> {
     manager: Manager<E, AppendFactory>,
-
-    /// Nonempty sections opened at initialization that have not been replayed from position zero.
-    unrecovered: BTreeSet<u64>,
-
-    /// Logical byte prefixes protected by durable validation markers.
-    floors: BTreeMap<u64, u64>,
-
     _array: PhantomData<A>,
 }
 
-/// Recovery mutations authorized by a completed non-mutating preflight.
-enum PreflightMode {
-    /// Preserve each durable validation floor while replay repairs its suffix.
-    Floors(BTreeMap<u64, u64>),
-    /// Restore one checkpoint section and discard every later section.
-    Restore {
-        /// The checkpoint section remains explicit because an empty checkpoint has no floor.
-        section: u64,
-        floors: BTreeMap<u64, u64>,
-    },
-}
-
-/// Non-mutating recovery evidence and authorized work bound to the storage that produced it.
-pub(crate) struct RecoveryPreflight<E: Storage + Metrics, A: CodecFixed> {
-    context: E,
-    cfg: Config,
-
-    /// Terminal entry at each validated logical boundary.
-    boundaries: BTreeMap<u64, Option<A>>,
-
-    /// Mutations permitted after sibling storage validates these boundaries.
-    mode: PreflightMode,
-}
-
-impl<E: Storage + Metrics, A: CodecFixedShared> RecoveryPreflight<E, A> {
-    /// Terminal entries captured at each validated boundary.
-    pub(crate) const fn boundaries(&self) -> &BTreeMap<u64, Option<A>> {
-        &self.boundaries
-    }
-
-    /// Apply the preflighted recovery work and open the journal writer.
-    pub(crate) async fn finish(self) -> Result<Journal<E, A>, Error> {
-        Ok(Journal(Box::new(
-            Inner::init(self.context, self.cfg, Some(self.mode)).await?,
-        )))
-    }
-}
-
-impl<E: Storage + Metrics, A: CodecFixed> Inner<E, A> {
-    /// The section's writer. A replayed section cannot be removed while the replay owns the journal.
-    fn writer(&mut self, section: u64) -> &mut Writer<E::Blob> {
-        self.manager
-            .get_mut(section)
-            .expect("replayed section is present")
-    }
-}
-
 impl<E: Storage + Metrics, A: CodecFixedShared> Inner<E, A> {
-    /// Size of each entry.
-    const CHUNK_SIZE: usize = A::SIZE;
+    /// Size of each entry in bytes. Evaluating this rejects zero-size item types at compile
+    /// time, which would otherwise divide by zero in the chunk math.
+    const CHUNK_SIZE: usize = {
+        assert!(A::SIZE > 0, "journal item size must be nonzero");
+        A::SIZE
+    };
     const CHUNK_SIZE_U64: u64 = Self::CHUNK_SIZE as u64;
 
     /// Return canonical section names in numeric order without opening writers.
@@ -138,10 +92,11 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Inner<E, A> {
         context: E,
         cfg: Config,
         minimum_items: &BTreeMap<u64, u64>,
-    ) -> Result<RecoveryPreflight<E, A>, Error> {
+        read_options: ReadOptions,
+    ) -> Result<Recovery<E, A>, Error> {
         let stored = Self::stored(&context, &cfg).await?;
         let page_size = cfg.page_cache.page_size();
-        let mut floor_sizes = BTreeMap::new();
+        let mut floors = BTreeMap::new();
         let mut boundaries = BTreeMap::new();
 
         for (&section, &items) in minimum_items {
@@ -161,19 +116,22 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Inner<E, A> {
                 continue;
             }
 
-            // A published marker follows a completed index/value sync, so its earlier pages are
-            // already durable. Validate the terminal index page that binds the two journals.
+            // A published marker covers only pages that a completed index/value sync or the
+            // runtime's startup durability guarantee made durable. Validate the terminal index
+            // page that binds the two journals.
             let (blob, _) = context.open(&cfg.partition, name).await?;
             let entry = Self::boundary(&blob, page_size, section, required).await?;
-            floor_sizes.insert(section, required);
+            floors.insert(section, required);
             boundaries.insert(section, Some(entry));
         }
 
-        Ok(RecoveryPreflight {
-            context,
-            cfg,
+        let buffer = cfg.replay_buffer;
+        Ok(Recovery {
             boundaries,
-            mode: PreflightMode::Floors(floor_sizes),
+            floors,
+            finished: stored.is_empty(),
+            unopened: Some((context, cfg)),
+            ..Recovery::new(buffer, read_options)
         })
     }
 
@@ -183,7 +141,7 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Inner<E, A> {
         cfg: Config,
         section: u64,
         size: u64,
-    ) -> Result<RecoveryPreflight<E, A>, Error> {
+    ) -> Result<Recovery<E, A>, Error> {
         // The checkpoint can only identify a boundary between fixed-size items.
         if !size.is_multiple_of(Self::CHUNK_SIZE_U64) {
             return Err(Error::Corruption(format!(
@@ -201,7 +159,6 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Inner<E, A> {
 
         let page_size = cfg.page_cache.page_size();
         let mut boundaries = BTreeMap::new();
-        let mut floors = BTreeMap::new();
 
         for (&candidate, name) in stored.range(..=section) {
             // Earlier sections end at their retained terminal page. The checkpoint supplies the
@@ -211,9 +168,7 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Inner<E, A> {
                 if size == 0 {
                     None
                 } else {
-                    let entry = Self::boundary(&blob, page_size, section, size).await?;
-                    floors.insert(section, size);
-                    Some(entry)
+                    Some(Self::boundary(&blob, page_size, section, size).await?)
                 }
             } else if physical_size == 0 {
                 None
@@ -232,17 +187,17 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Inner<E, A> {
                         "section {candidate} is not a complete checkpoint-covered index"
                     )));
                 }
-                floors.insert(candidate, logical_size);
                 Some(A::decode(entry.coalesce()).map_err(Error::Codec)?)
             };
             boundaries.insert(candidate, entry);
         }
         boundaries.entry(section).or_insert(None);
-        Ok(RecoveryPreflight {
-            context,
-            cfg,
+        let buffer = cfg.replay_buffer;
+        Ok(Recovery {
             boundaries,
-            mode: PreflightMode::Restore { section, floors },
+            restore: Some((section, size)),
+            unopened: Some((context, cfg)),
+            ..Recovery::new(buffer, ReadOptions::default())
         })
     }
 
@@ -278,17 +233,9 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Inner<E, A> {
         }
     }
 
-    /// See [Journal::init].
-    async fn init(context: E, cfg: Config, mode: Option<PreflightMode>) -> Result<Self, Error> {
-        let (floors, restore) = match mode {
-            None => (BTreeMap::new(), None),
-            Some(PreflightMode::Floors(floors)) => (floors, None),
-            Some(PreflightMode::Restore { section, floors }) => {
-                let size = floors.get(&section).copied().unwrap_or(0);
-                (floors, Some((section, size)))
-            }
-        };
-
+    /// Open the writer of every stored section through `ceiling`. Opening a writer discards a
+    /// torn tail page. Later sections stay closed until a truncation removes them.
+    async fn init(context: E, cfg: Config, ceiling: u64) -> Result<Self, Error> {
         let manager_cfg = ManagerConfig {
             partition: cfg.partition,
             factory: AppendFactory {
@@ -296,53 +243,26 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Inner<E, A> {
                 page_cache_ref: cfg.page_cache,
             },
         };
-        let mut manager = Manager::init(context, manager_cfg).await?;
-        if let Some((section, size)) = restore {
-            // The checkpoint preflight authorized this exact truncation. Make it durable before
-            // the paired value journal can release any corresponding bytes.
-            manager.rewind(section, size).await?;
-            manager.sync(section).await?;
-            return Ok(Self {
-                manager,
-                unrecovered: BTreeSet::new(),
-                floors,
-                _array: PhantomData,
-            });
-        }
-
-        let mut unrecovered = BTreeSet::new();
-        for section in manager.sections() {
-            let size = manager.size(section)?;
-            let floor = floors.get(&section).copied().unwrap_or(0);
-            if size < floor {
-                return Err(Error::Corruption(format!(
-                    "section {section} retains {size} of its {floor}-byte validation floor"
-                )));
-            }
-            if size > floor {
-                unrecovered.insert(section);
-            }
-        }
-
         Ok(Self {
-            manager,
-            unrecovered,
-            floors,
+            manager: Manager::init_bounded(context, manager_cfg, ceiling).await?,
             _array: PhantomData,
         })
     }
 
     /// See [Journal::append].
     async fn append(&mut self, section: u64, item: &A) -> Result<u64, Error> {
-        assert!(
-            !self.unrecovered.contains(&section),
-            "section {section} must be replayed before append"
-        );
+        // Buffer the item in place when it fits. Otherwise own the writer across the flush.
         let blob = self.manager.get_or_create(section).await?;
-
-        // Encode the item
-        let buf = item.encode_mut();
-        let offset = blob.append(&buf).await?;
+        let offset = match blob.try_append_value(item) {
+            Some(offset) => offset,
+            None => {
+                // Return the writer to the manager only after the owned append succeeds.
+                let blob = self.manager.take(section).await?;
+                let (blob, offset) = blob.append_owned(item.encode_mut().into()).await?;
+                self.manager.put(section, blob);
+                offset
+            }
+        };
         if !offset.is_multiple_of(Self::CHUNK_SIZE_U64) {
             return Err(Error::InvalidBlobSize(section, offset));
         }
@@ -399,13 +319,12 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Inner<E, A> {
             .get(section)?
             .ok_or(Error::SectionOutOfRange(section))?;
 
-        let offsets: Vec<u64> = positions
-            .iter()
-            .map(|&p| {
-                p.checked_mul(Self::CHUNK_SIZE_U64)
-                    .ok_or(Error::ItemOutOfRange(p))
-            })
-            .collect::<Result<_, _>>()?;
+        let mut offsets = positions.to_vec();
+        for offset in &mut offsets {
+            *offset = offset
+                .checked_mul(Self::CHUNK_SIZE_U64)
+                .ok_or(Error::ItemOutOfRange(*offset))?;
+        }
 
         let hits = blob
             .read_many_into(buf, &offsets, NZUsize!(Self::CHUNK_SIZE))
@@ -414,7 +333,7 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Inner<E, A> {
         let mut items = Vec::with_capacity(positions.len());
         for i in 0..positions.len() {
             let slice = &buf[i * Self::CHUNK_SIZE..(i + 1) * Self::CHUNK_SIZE];
-            items.push(A::decode(slice).map_err(Error::Codec)?);
+            items.push(A::decode(Copying(slice)).map_err(Error::Codec)?);
         }
         Ok((items, hits))
     }
@@ -427,11 +346,7 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Inner<E, A> {
         if remaining < Self::CHUNK_SIZE_U64 {
             return None;
         }
-        let mut buf = vec![0u8; Self::CHUNK_SIZE];
-        if !blob.try_read_sync_into(&mut buf, offset) {
-            return None;
-        }
-        A::decode(&buf[..]).ok()
+        decode_sync::<A>(|buf| blob.try_read_sync_into(buf, offset))
     }
 
     /// See [Journal::last].
@@ -453,28 +368,32 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Inner<E, A> {
     }
 
     /// See [Journal::sync].
-    async fn sync(&mut self, sections: impl crate::Sections) -> Result<(), Error> {
-        self.manager.sync(sections).await
+    async fn sync(mut self: Box<Self>, sections: impl crate::Sections) -> Result<Box<Self>, Error> {
+        self.manager = self.manager.sync(sections).await?;
+        Ok(self)
     }
 
     /// See [Journal::start_sync].
-    async fn start_sync(&mut self, sections: impl crate::Sections) -> Result<Handle<()>, Error> {
-        self.manager.start_sync(sections).await
+    async fn start_sync(
+        mut self: Box<Self>,
+        sections: impl crate::Sections,
+    ) -> Result<(Box<Self>, Handle<()>), Error> {
+        let (manager, handle) = self.manager.start_sync(sections).await?;
+        self.manager = manager;
+        Ok((self, handle))
     }
 
     /// See [Journal::sync_all].
-    async fn sync_all(&mut self) -> Result<(), Error> {
-        self.manager.sync_all().await
+    async fn sync_all(mut self: Box<Self>) -> Result<Box<Self>, Error> {
+        self.manager = self.manager.sync_all().await?;
+        Ok(self)
     }
 
     /// See [Journal::prune].
-    async fn prune(&mut self, min: u64) -> Result<bool, Error> {
-        let pruned = self.manager.prune(min).await?;
-        if pruned {
-            self.unrecovered.retain(|section| *section >= min);
-            self.floors.retain(|section, _| *section >= min);
-        }
-        Ok(pruned)
+    async fn prune(mut self: Box<Self>, min: u64) -> Result<(Box<Self>, bool), Error> {
+        let (manager, pruned) = self.manager.prune(min).await?;
+        self.manager = manager;
+        Ok((self, pruned))
     }
 
     /// See [Journal::pruned].
@@ -508,30 +427,14 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Inner<E, A> {
         self.manager.size(section)
     }
 
-    /// See [Journal::rewind].
-    async fn rewind(&mut self, section: u64, offset: u64) -> Result<(), Error> {
-        self.manager.rewind(section, offset).await?;
-        self.unrecovered.retain(|candidate| *candidate <= section);
-        self.floors.retain(|candidate, _| *candidate <= section);
-        if offset == 0 {
-            self.unrecovered.remove(&section);
-        }
-        if let Some(floor) = self.floors.get_mut(&section) {
-            *floor = (*floor).min(offset);
-        }
-        Ok(())
-    }
-
-    /// See [Journal::rewind_section].
-    async fn rewind_section(&mut self, section: u64, size: u64) -> Result<(), Error> {
-        self.manager.rewind_section(section, size).await?;
-        if size == 0 {
-            self.unrecovered.remove(&section);
-        }
-        if let Some(floor) = self.floors.get_mut(&section) {
-            *floor = (*floor).min(size);
-        }
-        Ok(())
+    /// Truncate one unpublished section without affecting other sections.
+    async fn truncate_pending_section(
+        mut self: Box<Self>,
+        section: u64,
+        size: u64,
+    ) -> Result<Box<Self>, Error> {
+        self.manager = self.manager.truncate_pending_section(section, size).await?;
+        Ok(self)
     }
 
     /// See [Journal::destroy].
@@ -540,11 +443,9 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Inner<E, A> {
     }
 
     /// See [Journal::clear].
-    async fn clear(&mut self) -> Result<(), Error> {
-        self.manager.clear().await?;
-        self.unrecovered.clear();
-        self.floors.clear();
-        Ok(())
+    async fn clear(mut self: Box<Self>) -> Result<Box<Self>, Error> {
+        self.manager = self.manager.clear().await?;
+        Ok(self)
     }
 }
 
@@ -554,20 +455,26 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Inner<E, A> {
 ///
 /// # Repair
 ///
-/// Like
-/// [sqlite](https://github.com/sqlite/sqlite/blob/8658a8df59f00ec8fcfea336a2a6a4b5ef79d2ee/src/wal.c#L1504-L1505)
-/// and
-/// [rocksdb](https://github.com/facebook/rocksdb/blob/0c533e61bc6d89fdf1295e8e0bcee4edb3aef401/include/rocksdb/options.h#L441-L445),
-/// the first invalid data read will be considered the new end of the journal (and the
-/// underlying [Blob] will be truncated to the last valid item). Repair occurs during
-/// replay so clean initialization reads only each blob's terminal page. A nonempty section opened
-/// during initialization must be replayed from position zero before it accepts new appends.
+/// Opening a section reads its blob's last page to determine its length. If that page is
+/// incomplete or fails its checksum check, opening searches backward for a valid page and
+/// discards the damaged suffix. It does not scan the earlier pages.
+///
+/// Replay checks items in order. Torn pages or incomplete trailing items cause the section to be
+/// truncated to the last complete, validated item.
+///
+/// Each section has a validation floor marking the prefix already known to be durable. Recovery
+/// must preserve that prefix. Damage requiring truncation below the floor is an error.
+///
+/// A journal is available only once its contents are replayed or proven by a checkpoint.
+/// [Journal::preflight_floors] returns a [Recovery] that replays and repairs every section from
+/// position zero, and [Recovery::finish] returns the journal only after that replay completes.
+/// [Journal::preflight_restore] returns a [Recovery] with nothing to replay: its checkpoint
+/// proves the retained prefix, and [Recovery::finish] truncates the journal to it.
 ///
 /// Mutating functions consume the journal and return it only on success: an error (or a dropped
-/// future) destroys the handle. [Journal::replay] consumes the journal into an owned [Replay]
-/// reader, which returns it via [Replay::finish] once exhausted. Mutations on pruned sections
-/// fail with [Error::AlreadyPrunedToSection] without mutating. Check [Journal::pruned] first to
-/// keep the handle.
+/// future) destroys the handle. Mutations on pruned sections fail with
+/// [Error::AlreadyPrunedToSection] without mutating. Check [Journal::pruned] first to keep the
+/// handle.
 pub struct Journal<E: Storage + Metrics, A: CodecFixed>(Box<Inner<E, A>>);
 
 impl<E: Storage + Metrics, A: CodecFixedShared> std::fmt::Debug for Journal<E, A> {
@@ -580,44 +487,125 @@ impl<E: Storage + Metrics, A: CodecFixedShared> std::fmt::Debug for Journal<E, A
 }
 
 impl<E: Storage + Metrics, A: CodecFixedShared> Journal<E, A> {
-    /// Size of each entry.
+    /// Size of each entry in bytes.
     pub const CHUNK_SIZE: usize = Inner::<E, A>::CHUNK_SIZE;
 
-    /// Initialize a new `Journal` instance.
+    /// Open through `(section, logical byte end)` and remove later sections.
     ///
-    /// Backing blobs are opened without scanning their full page prefixes. Use `replay` to validate
-    /// and iterate over all items before appending to a retained section.
-    pub async fn init(context: E, cfg: Config) -> Result<Self, Error> {
-        Ok(Self(Box::new(Inner::init(context, cfg, None).await?)))
+    /// An end inside an item rounds down. All retained data is validated before returning.
+    /// Nothing above the page containing the bound is read, and later sections are removed
+    /// without being opened. Every blob name in the partition must still decode as a section
+    /// number, including those above the bound.
+    pub async fn init_at_most(
+        context: E,
+        cfg: Config,
+        section: u64,
+        end: u64,
+    ) -> Result<Self, Error> {
+        let replay_buffer = cfg.replay_buffer;
+        let mut end = end - end % Self::CHUNK_SIZE as u64;
+        super::manager::truncate_paged_tail(
+            &context,
+            &cfg.partition,
+            cfg.page_cache.page_size(),
+            section,
+            end,
+        )
+        .await?;
+        let mut journal = Self(Box::new(Inner::init(context, cfg, u64::MAX).await?));
+
+        // Resolve a torn page before truncation tries to rewrite its partial checksum.
+        if end > 0
+            && journal
+                .0
+                .manager
+                .get(section)?
+                .is_some_and(|blob| end < blob.size())
+        {
+            end = journal
+                .recoverable_prefix_len_at_most(section, end, replay_buffer)
+                .await?;
+        }
+        journal.0.manager = journal
+            .0
+            .manager
+            .truncate_pending(section, end - end % Self::CHUNK_SIZE as u64)
+            .await?;
+        let mut recovery = journal.recover(replay_buffer).await?;
+        while let Some(item) = recovery.next().await {
+            item?;
+        }
+        recovery.finish().await
     }
 
-    /// Prove validation floors without opening a writer or mutating their blobs.
-    pub(crate) async fn preflight_floors(
+    /// Consumes the opened journal into a [Recovery] that replays every section with no floor.
+    async fn recover(self, buffer: NonZeroUsize) -> Result<Recovery<E, A>, Error> {
+        let mut recovery = Recovery::new(buffer, ReadOptions::default());
+        recovery.begin(self).await?;
+        Ok(recovery)
+    }
+
+    /// Prove validation floors without opening a writer or mutating their blobs, and return the
+    /// [Recovery] that replays every section.
+    ///
+    /// `minimum_items` maps a section to the number of items its durable marker protects. An
+    /// empty map opens every section with no floor. Every section it names must exist, even with
+    /// a count of zero: a floor for a missing section fails with [Error::Corruption].
+    ///
+    /// The caller must drain the recovery and call [Recovery::finish] to obtain the journal. Each
+    /// section is replayed from position zero with a buffer of [Config::replay_buffer] bytes,
+    /// allocated lazily as the recovery advances. Every backing blob read performed by the replay
+    /// uses `read_options`, including reads after advancing to another section. Opening the
+    /// writers on the first [Recovery::next] reads each section's last page with the default
+    /// options.
+    pub async fn preflight_floors(
         context: E,
         cfg: Config,
         minimum_items: &BTreeMap<u64, u64>,
-    ) -> Result<RecoveryPreflight<E, A>, Error> {
-        Inner::preflight_floors(context, cfg, minimum_items).await
+        read_options: ReadOptions,
+    ) -> Result<Recovery<E, A>, Error> {
+        Inner::preflight_floors(context, cfg, minimum_items, read_options).await
     }
 
-    /// Prove every checkpoint-covered index byte without mutating damage.
-    pub(crate) async fn preflight_restore(
+    /// Return the longest item-aligned prefix of `section` within `end` that lies within validated
+    /// page prefixes, or `end` itself when the section does not exist. Reads only pages that
+    /// intersect the prefix below `end`.
+    async fn recoverable_prefix_len_at_most(
+        &self,
+        section: u64,
+        end: u64,
+        buffer: NonZeroUsize,
+    ) -> Result<u64, Error> {
+        let Some(blob) = self.0.manager.get(section)? else {
+            return Ok(end);
+        };
+        let recoverable = blob
+            .recoverable_prefix_len_at_most(0, end, buffer, ReadOptions::default())
+            .await?;
+        Ok(recoverable - recoverable % Self::CHUNK_SIZE as u64)
+    }
+
+    /// Validate the terminal boundary of every checkpoint-covered section without mutating
+    /// storage, and return the [Recovery] that restores the checkpoint. Interior pages are not
+    /// read.
+    ///
+    /// `size` is the logical byte size of `section` and must be a multiple of
+    /// [Self::CHUNK_SIZE]. The checkpoint proves the retained items, so the recovery replays
+    /// nothing: [Recovery::finish] durably truncates `section` to `size` bytes and removes every
+    /// later section without opening it. Every blob name in the partition must still decode as a
+    /// section number, including those of later sections.
+    pub async fn preflight_restore(
         context: E,
         cfg: Config,
         section: u64,
         size: u64,
-    ) -> Result<RecoveryPreflight<E, A>, Error> {
+    ) -> Result<Recovery<E, A>, Error> {
         Inner::preflight_restore(context, cfg, section, size).await
     }
 
     /// Append a new item to the journal in the given section.
     ///
     /// Returns the position of the item within the section (0-indexed).
-    ///
-    /// # Panics
-    ///
-    /// Panics when `section` contained an unvalidated suffix at initialization and has not
-    /// completed a replay from position zero.
     pub async fn append(mut self, section: u64, item: &A) -> Result<(Self, u64), Error> {
         let position = self.0.append(section, item).await?;
         Ok((self, position))
@@ -667,67 +655,9 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Journal<E, A> {
         self.0.last(section).await
     }
 
-    /// Consumes the journal and returns an owned [Replay] reader over all items starting
-    /// from `start_position` in `start_section`.
-    ///
-    /// Setup flushes buffered pages so the reader observes every accepted write. It
-    /// validates replay setup but does not allocate `buffer` bytes per blob. Page buffers
-    /// are allocated lazily as the reader advances. Every backing blob read performed by
-    /// the returned replay uses `read_options`, including reads after advancing to
-    /// another section.
-    ///
-    /// A nonzero start must be a boundary already validated by a prior replay or a durable
-    /// marker: torn-page repair treats everything below it as proven.
-    pub async fn replay(
-        mut self,
-        start_section: u64,
-        start_position: u64,
-        buffer: NonZeroUsize,
-        read_options: ReadOptions,
-    ) -> Result<Replay<E, A>, Error> {
-        let mut sections = VecDeque::new();
-        for (&section, blob) in self.0.manager.sections_from(start_section) {
-            let blob_size = blob.size();
-            let mut reader = blob.replay(buffer, read_options).await?;
-            // For the first section, seek to the start position
-            let position = if section == start_section {
-                let start = start_position
-                    .checked_mul(Inner::<E, A>::CHUNK_SIZE_U64)
-                    .ok_or(Error::ItemOutOfRange(start_position))?;
-                if start > blob_size {
-                    return Err(Error::ItemOutOfRange(start_position));
-                }
-                reader.seek_to(start)?;
-                start_position
-            } else {
-                0
-            };
-            sections.push_back(SectionReplay {
-                section,
-                reader,
-                position,
-            });
-        }
-        let finished = sections.is_empty();
-        Ok(Replay {
-            journal: self,
-            sections,
-            recovered_from: if start_position == 0 {
-                Some(start_section)
-            } else {
-                start_section.checked_add(1)
-            },
-            buffer,
-            read_options,
-            finished,
-            errored: false,
-            repairing: false,
-        })
-    }
-
     /// Sync the given `sections` to storage.
     pub async fn sync(mut self, sections: impl crate::Sections) -> Result<Self, Error> {
-        self.0.sync(sections).await?;
+        self.0 = self.0.sync(sections).await?;
         Ok(self)
     }
 
@@ -739,19 +669,21 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Journal<E, A> {
         mut self,
         sections: impl crate::Sections,
     ) -> Result<(Self, Handle<()>), Error> {
-        let handle = self.0.start_sync(sections).await?;
+        let (inner, handle) = self.0.start_sync(sections).await?;
+        self.0 = inner;
         Ok((self, handle))
     }
 
     /// Sync all sections to storage.
     pub async fn sync_all(mut self) -> Result<Self, Error> {
-        self.0.sync_all().await?;
+        self.0 = self.0.sync_all().await?;
         Ok(self)
     }
 
     /// Prune all sections less than `min`. Returns true if any were pruned.
     pub async fn prune(mut self, min: u64) -> Result<(Self, bool), Error> {
-        let pruned = self.0.prune(min).await?;
+        let (inner, pruned) = self.0.prune(min).await?;
+        self.0 = inner;
         Ok((self, pruned))
     }
 
@@ -788,20 +720,15 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Journal<E, A> {
         self.0.size(section)
     }
 
-    /// Rewind the journal to a specific section and byte size.
+    /// Truncate only the given section to a specific byte offset.
     ///
-    /// This truncates the section to the given size. All sections
-    /// after `section` are removed.
-    pub async fn rewind(mut self, section: u64, size: u64) -> Result<Self, Error> {
-        self.0.rewind(section, size).await?;
-        Ok(self)
-    }
-
-    /// Rewind only the given section to a specific byte offset.
-    ///
-    /// Unlike `rewind`, this does not affect other sections.
-    pub async fn rewind_section(mut self, section: u64, size: u64) -> Result<Self, Error> {
-        self.0.rewind_section(section, size).await?;
+    /// Other sections are unaffected.
+    pub(crate) async fn truncate_pending_section(
+        mut self,
+        section: u64,
+        size: u64,
+    ) -> Result<Self, Error> {
+        self.0 = self.0.truncate_pending_section(section, size).await?;
         Ok(self)
     }
 
@@ -814,30 +741,121 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Journal<E, A> {
     ///
     /// Unlike `destroy`, this keeps the journal alive so it can be reused.
     pub async fn clear(mut self) -> Result<Self, Error> {
-        self.0.clear().await?;
+        self.0 = self.0.clear().await?;
         Ok(self)
     }
 }
 
-/// Owned replay reader over a [Journal]'s items.
+/// Startup recovery returned by [Journal::preflight_floors] and [Journal::preflight_restore].
 ///
-/// Yields `(section, position, item)` in order. Dropping the reader before it is exhausted
-/// destroys the journal: recovery is re-initialization. Call [Replay::finish] on an
-/// exhausted reader to get the journal back.
-pub struct Replay<E: Storage + Metrics, A: CodecFixed> {
-    journal: Journal<E, A>,
+/// The recovery holds the evidence its preflight read and modifies nothing until it is asked to.
+///
+/// A recovery from [Journal::preflight_floors] yields `(section, position, item)` in order from
+/// position zero of every section and repairs invalid trailing data as it is encountered, never
+/// below a section's validation floor. Its first [Recovery::next] opens the writers, and
+/// [Recovery::finish] returns the journal once the replay is drained.
+///
+/// A recovery from [Journal::preflight_restore] has nothing to replay. [Recovery::finish]
+/// restores its checkpoint.
+///
+/// Dropping the recovery before [Recovery::finish] destroys the handle, and the owner must
+/// initialize again.
+pub struct Recovery<E: Storage + Metrics, A: CodecFixed> {
+    /// Terminal entry at each validated logical boundary.
+    boundaries: BTreeMap<u64, Option<A>>,
+
+    /// Logical byte prefix of each section protected by a durable validation marker. Repair
+    /// never truncates below it.
+    floors: BTreeMap<u64, u64>,
+
+    /// Checkpoint `(section, size)` that [Recovery::finish] restores in place of a replay.
+    restore: Option<(u64, u64)>,
+
+    /// Preflighted storage, held until its writers are opened.
+    unopened: Option<(E, Config)>,
+
+    /// The journal under replay, present once its writers are open.
+    journal: Option<Journal<E, A>>,
     sections: VecDeque<SectionReplay<E::Blob>>,
-    /// The first section this replay fully covers: [Replay::finish] marks it and every
-    /// later section recovered.
-    recovered_from: Option<u64>,
     buffer: NonZeroUsize,
     read_options: ReadOptions,
     finished: bool,
     errored: bool,
     repairing: bool,
+    in_progress: bool,
 }
 
-impl<E: Storage + Metrics, A: CodecFixedShared> Replay<E, A> {
+impl<E: Storage + Metrics, A: CodecFixedShared> Recovery<E, A> {
+    /// A recovery with no evidence, no storage to open, and no section to replay.
+    const fn new(buffer: NonZeroUsize, read_options: ReadOptions) -> Self {
+        Self {
+            boundaries: BTreeMap::new(),
+            floors: BTreeMap::new(),
+            restore: None,
+            unopened: None,
+            journal: None,
+            sections: VecDeque::new(),
+            buffer,
+            read_options,
+            finished: false,
+            errored: false,
+            repairing: false,
+            in_progress: false,
+        }
+    }
+
+    /// Terminal entries captured at each validated boundary.
+    pub(crate) const fn boundaries(&self) -> &BTreeMap<u64, Option<A>> {
+        &self.boundaries
+    }
+
+    /// Open the preflighted writers and start replaying them.
+    async fn open(&mut self, context: E, cfg: Config) -> Result<(), Error> {
+        let journal = Journal(Box::new(Inner::init(context, cfg, u64::MAX).await?));
+
+        // Opening a writer may discard a torn tail, which must not reach into a proven prefix.
+        for (&section, &floor) in &self.floors {
+            let size = journal.size(section)?;
+            if size < floor {
+                return Err(Error::Corruption(format!(
+                    "section {section} retains {size} of its {floor}-byte validation floor"
+                )));
+            }
+        }
+        self.begin(journal).await
+    }
+
+    /// Take the opened `journal` and capture a replay view of every section from position zero.
+    async fn begin(&mut self, mut journal: Journal<E, A>) -> Result<(), Error> {
+        // Capture independent replay views while returning each writer to the manager.
+        let mut sections = VecDeque::new();
+        let replayed: Vec<_> = journal.sections().collect();
+        for section in replayed {
+            let blob = journal.0.manager.take(section).await?;
+            let (blob, reader) = blob.replay(self.buffer, self.read_options).await?;
+            journal.0.manager.put(section, blob);
+            sections.push_back(SectionReplay {
+                section,
+                reader,
+                position: 0,
+            });
+        }
+        self.sections = sections;
+        self.journal = Some(journal);
+        Ok(())
+    }
+
+    /// The manager of the journal under replay. A section is replayed only while its journal is
+    /// open.
+    fn manager(&mut self) -> &mut Manager<E, AppendFactory> {
+        &mut self
+            .journal
+            .as_mut()
+            .expect("replayed section has an open journal")
+            .0
+            .manager
+    }
+
     /// Validate that the front section's checksum failure is a repairable torn page, returning
     /// the item-aligned truncation target and the validated replay prefix.
     async fn plan_repair(&mut self, source: RError) -> Result<(u64, u64), Error> {
@@ -850,18 +868,21 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Replay<E, A> {
         // The bytes already replayed are validated: they bound the truncation from below.
         let current = self.sections.front().expect("replayed section is present");
         let section = current.section;
-        let position = current.position;
         let size = current.reader.blob_size();
+        let position = current.position;
         let valid_size = position
             .checked_mul(Inner::<E, A>::CHUNK_SIZE_U64)
             .ok_or(Error::OffsetOverflow)?;
 
-        // Forward-validate from the replayed prefix to find where well-formed pages end.
+        // Forward-validate from the replayed prefix to find where well-formed pages end. Only a
+        // failed or cancelled repair removes a replayed section's writer, and either ends the
+        // replay.
+        let (buffer, read_options) = (self.buffer, self.read_options);
         let recoverable = self
-            .journal
-            .0
-            .writer(section)
-            .recoverable_prefix_len(valid_size, self.buffer, self.read_options)
+            .manager()
+            .get(section)?
+            .expect("replayed section is present")
+            .recoverable_prefix_len(valid_size, buffer, read_options)
             .await?;
 
         // A whole-blob recoverable prefix means the checksum failure did not come from a torn
@@ -901,20 +922,17 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Replay<E, A> {
             "torn page detected: truncating"
         );
 
-        // Keep the interruption guard set until a new reader has replaced the stale view.
+        // Mark the repair incomplete until a new reader has replaced the stale view.
         self.repairing = true;
         let current = self
             .sections
             .pop_front()
             .expect("repaired section is present");
         drop(current.reader);
-        repair_blob(&mut self.journal, section, target).await?;
-        let mut reader = self
-            .journal
-            .0
-            .writer(section)
-            .replay(self.buffer, self.read_options)
-            .await?;
+        let writer = self.manager().take(section).await?;
+        let writer = writer.truncate(target).await?;
+        let (writer, mut reader) = writer.replay(self.buffer, self.read_options).await?;
+        self.manager().put(section, writer);
         reader.seek_to(valid_size)?;
         self.sections.push_front(SectionReplay {
             section,
@@ -925,9 +943,20 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Replay<E, A> {
         Ok(())
     }
 
+    /// Durably truncate the front section to its last complete item.
+    async fn repair_tail(&mut self, section: u64, size: u64) -> Result<(), Error> {
+        // Mark the repair incomplete until it is durable.
+        self.repairing = true;
+        let writer = self.manager().take(section).await?;
+        let writer = writer.truncate(size).await?;
+        self.manager().put(section, writer);
+        self.repairing = false;
+        Ok(())
+    }
+
     /// Reject a repair that would remove any marker-protected item.
     fn ensure_above_floor(&self, section: u64, target: u64) -> Result<(), Error> {
-        let floor = self.journal.0.floors.get(&section).copied().unwrap_or(0);
+        let floor = self.floors.get(&section).copied().unwrap_or(0);
         if target < floor {
             return Err(Error::Corruption(format!(
                 "section {section} recovery target {target} is below its {floor}-byte validation floor"
@@ -937,19 +966,48 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Replay<E, A> {
     }
 
     /// Returns the next `(section, position, item)`, or `None` once every section is
-    /// exhausted.
+    /// exhausted. A recovery from [Journal::preflight_restore] has no item to return: this
+    /// returns `None` without opening a writer.
     ///
-    /// An error ends the section that produced it, and iteration continues with the
-    /// next section. Errors while mutating storage to repair a section, and
-    /// [Error::ReplayInterrupted], end the replay.
+    /// For a recovery from [Journal::preflight_floors], the first call opens the writers and may
+    /// discard a torn tail page. Nothing is modified before it, and an error opening them ends
+    /// the replay.
+    ///
+    /// An error ends the section that produced it, and iteration continues with the next section.
+    /// Errors while mutating storage to repair a section end the replay. Dropping a pending call
+    /// also ends it. The next call returns [Error::ReplayInterrupted] and [Self::finish] fails.
     pub async fn next(&mut self) -> Option<Result<(u64, u64, A), Error>> {
-        // A cancelled repair leaves the section's writer unusable.
+        if self.in_progress {
+            self.in_progress = false;
+            self.repairing = false;
+            self.sections.clear();
+            return self.fail(Error::ReplayInterrupted);
+        }
+
+        // Leave this set if the future is dropped at any await in the replay.
+        self.in_progress = true;
+        let result = self.next_inner().await;
+        self.in_progress = false;
+        result
+    }
+
+    async fn next_inner(&mut self) -> Option<Result<(u64, u64, A), Error>> {
+        // A checkpoint proves its retained items, and only [Self::finish] applies it.
+        if self.restore.is_some() {
+            return None;
+        }
+
+        // The first call applies the preflighted floors by opening the writers.
+        if let Some((context, cfg)) = self.unopened.take()
+            && let Err(err) = self.open(context, cfg).await
+        {
+            return self.fail(err);
+        }
+
+        // A failed storage repair may have dropped its writer. Stop after its error.
         if self.repairing {
             self.repairing = false;
             self.sections.clear();
-            if !self.errored {
-                return self.fail(Error::ReplayInterrupted);
-            }
         }
         while let Some(current) = self.sections.front_mut() {
             // Ensure we have enough data for one item
@@ -974,13 +1032,10 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Replay<E, A> {
                             new_size = valid_size,
                             "incomplete item detected: truncating"
                         );
-                        self.repairing = true;
-                        if let Err(err) = repair_blob(&mut self.journal, section, valid_size).await
-                        {
+                        if let Err(err) = self.repair_tail(section, valid_size).await {
                             self.sections.pop_front();
                             return self.fail(err);
                         }
-                        self.repairing = false;
                     }
                     self.sections.pop_front();
                     continue;
@@ -1018,58 +1073,189 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Replay<E, A> {
 
     /// Returns the journal.
     ///
-    /// Fails when the reader was not fully drained or yielded an error: the journal is
-    /// destroyed and recovery is re-initialization.
-    pub fn finish(mut self) -> Result<Journal<E, A>, Error> {
-        if self.errored || !self.finished {
+    /// A recovery from [Journal::preflight_floors] fails with [Error::ReplayFailed] when it was
+    /// not fully drained, yielded an error, or was interrupted. Storage without any section has
+    /// nothing to drain.
+    ///
+    /// A recovery from [Journal::preflight_restore] opens the sections through its checkpoint,
+    /// truncates the checkpoint section, and removes every later section unread. The truncation
+    /// is durable when this returns.
+    pub async fn finish(mut self) -> Result<Journal<E, A>, Error> {
+        if let Some((section, size)) = self.restore {
+            let (context, cfg) = self
+                .unopened
+                .take()
+                .expect("only finish opens a restored journal");
+            let mut inner = Inner::init(context, cfg, section).await?;
+
+            // The checkpoint preflight authorized this exact truncation. Make it durable before
+            // the paired value journal can release any corresponding bytes.
+            inner.manager = inner
+                .manager
+                .truncate_pending(section, size)
+                .await?
+                .sync(section)
+                .await?;
+            return Ok(Journal(Box::new(inner)));
+        }
+        if self.in_progress || self.errored || !self.finished {
             return Err(Error::ReplayFailed);
         }
-        if let Some(start) = self.recovered_from {
-            self.journal
-                .0
-                .unrecovered
-                .retain(|section| *section < start);
-        }
-        Ok(self.journal)
-    }
-}
 
-/// Truncate a replayed section and make the repair durable before allowing new appends.
-async fn repair_blob<E: Storage + Metrics, A: CodecFixed>(
-    journal: &mut Journal<E, A>,
-    section: u64,
-    size: u64,
-) -> Result<(), Error> {
-    let blob = journal.0.writer(section);
-    blob.resize(size).await?;
-    blob.sync().await?;
-    Ok(())
+        // Storage without any section is drained before a call to [Self::next] opens it.
+        if let Some((context, cfg)) = self.unopened.take() {
+            self.open(context, cfg).await?;
+        }
+        self.journal.ok_or(Error::ReplayFailed)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        journal::{
+            SYNC_READ_STACK_SIZE,
+            segmented::manager::tests::{
+                BoundedOpen, FaultedContext, check_interrupted_bounded_open,
+            },
+        },
+        utils::codec::View,
+    };
     use commonware_codec::FixedSize;
     use commonware_cryptography::{Hasher as _, Sha256, sha256::Digest};
     use commonware_macros::test_traced;
     use commonware_runtime::{
-        BufferPooler, Error as RError, Runner, Spawner as _, Supervisor as _,
-        buffer::paged::{CacheRef, Writer, corrupt_page},
+        Error as RError, Runner, Spawner as _, Supervisor as _,
+        buffer::paged::{CacheRef, corrupt_page},
         deterministic,
         mocks::{
-            DelayedSyncContext, PendingSyncs, RecordingContext, fail_pending_syncs,
-            release_pending_syncs,
+            DelayedSyncContext, PendingSyncs, ReadGateContext, RecordingContext,
+            fail_pending_syncs, release_pending_syncs,
         },
     };
-    use commonware_utils::{NZU16, NZUsize};
+    use commonware_utils::{NZU16, NZUsize, Widen};
     use core::num::NonZeroU16;
     use std::{
-        ops::RangeInclusive,
+        ops::{Range, RangeInclusive},
         sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
         },
     };
+
+    /// Drain a recovery, returning its journal with every replayed item.
+    async fn drain<E: Storage + Metrics, A: CodecFixedShared>(
+        mut recovery: Recovery<E, A>,
+    ) -> Result<(Journal<E, A>, Vec<(u64, u64, A)>), Error> {
+        let mut items = Vec::new();
+        while let Some(item) = recovery.next().await {
+            items.push(item?);
+        }
+        Ok((recovery.finish().await?, items))
+    }
+
+    /// Start the recovery of a journal with no validation floors.
+    async fn recover<E: Storage + Metrics, A: CodecFixedShared>(
+        context: E,
+        cfg: Config,
+        read_options: ReadOptions,
+    ) -> Result<Recovery<E, A>, Error> {
+        Journal::preflight_floors(context, cfg, &BTreeMap::new(), read_options).await
+    }
+
+    /// Open a journal with no validation floors, returning it with every replayed item.
+    async fn replay_journal<E: Storage + Metrics, A: CodecFixedShared>(
+        context: E,
+        cfg: Config,
+    ) -> Result<(Journal<E, A>, Vec<(u64, u64, A)>), Error> {
+        drain(recover(context, cfg, ReadOptions::default()).await?).await
+    }
+
+    /// Open a journal with no validation floors.
+    async fn init_journal<E: Storage + Metrics, A: CodecFixedShared>(
+        context: E,
+        cfg: Config,
+    ) -> Result<Journal<E, A>, Error> {
+        Ok(replay_journal(context, cfg).await?.0)
+    }
+
+    impl<E: Storage + Metrics, A: CodecFixedShared> Journal<E, A> {
+        pub(in super::super) async fn test_reopen_at_most(
+            self,
+            section: u64,
+            end: u64,
+        ) -> Result<Self, Error> {
+            let (context, partition, factory) = self.0.manager.test_configuration();
+            let cfg = Config {
+                partition,
+                write_buffer: factory.write_buffer,
+                replay_buffer: factory.write_buffer,
+                page_cache: factory.page_cache_ref,
+            };
+            _ = self.sync_all().await?;
+            Self::init_at_most(context, cfg, section, end).await
+        }
+
+        async fn test_reopen_section(self, section: u64, end: u64) -> Result<Self, Error> {
+            let (context, partition, factory) = self.0.manager.test_configuration();
+            let replay_buffer = factory.write_buffer;
+            let cfg = Config {
+                partition,
+                write_buffer: replay_buffer,
+                replay_buffer,
+                page_cache: factory.page_cache_ref,
+            };
+            _ = self.sync_all().await?;
+            let mut journal = Self(Box::new(Inner::init(context, cfg, u64::MAX).await?));
+            journal.0.manager = journal
+                .0
+                .manager
+                .truncate_pending_section(section, end)
+                .await?;
+            Ok(drain(journal.recover(replay_buffer).await?).await?.0)
+        }
+    }
+
+    impl BoundedOpen for Journal<FaultedContext, u64> {
+        const ITEM_SIZE: u64 = Self::CHUNK_SIZE as u64;
+
+        async fn open(
+            context: FaultedContext,
+            page_cache: CacheRef,
+            bound: Option<(u64, u64)>,
+        ) -> Result<Self, Error> {
+            let cfg = Config {
+                partition: "bounded-open".into(),
+                page_cache,
+                write_buffer: NZUsize!(64),
+                replay_buffer: NZUsize!(64),
+            };
+            match bound {
+                Some((section, end)) => Self::init_at_most(context, cfg, section, end).await,
+                None => init_journal(context, cfg).await,
+            }
+        }
+
+        async fn extend(mut self, section: u64, items: Range<u64>) -> Self {
+            for item in items {
+                (self, _) = self.append(section, &item).await.unwrap();
+            }
+            self.sync_all().await.unwrap()
+        }
+
+        async fn items(&self, section: u64) -> Vec<u64> {
+            let mut items = Vec::new();
+            for position in 0..self.section_len(section).unwrap() {
+                items.push(self.get(section, position).await.unwrap());
+            }
+            items
+        }
+
+        fn last_section(&self) -> Option<u64> {
+            self.newest_section()
+        }
+    }
 
     const PAGE_SIZE: NonZeroU16 = NZU16!(44);
     const PAGE_CACHE_SIZE: NonZeroUsize = NZUsize!(3);
@@ -1078,48 +1264,67 @@ mod tests {
         Sha256::hash(&[&value.to_be_bytes()])
     }
 
-    fn test_cfg(pooler: &impl BufferPooler) -> Config {
+    fn test_cfg() -> Config {
         Config {
             partition: "test-partition".into(),
-            page_cache: CacheRef::from_pooler(pooler, PAGE_SIZE, PAGE_CACHE_SIZE),
+            page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
             write_buffer: NZUsize!(2048),
+            replay_buffer: NZUsize!(1024),
         }
     }
 
-    fn aligned_cfg(pooler: &impl BufferPooler) -> Config {
+    fn aligned_cfg() -> Config {
         Config {
             partition: "segmented-fixed-aligned".into(),
-            page_cache: CacheRef::from_pooler(pooler, NZU16!(16), NZUsize!(4)),
+            page_cache: CacheRef::new(NZU16!(16), NZUsize!(4)),
             write_buffer: NZUsize!(128),
+            replay_buffer: NZUsize!(1024),
         }
     }
 
-    fn lazy_recovery_cfg(pooler: &impl BufferPooler, partition: &str) -> Config {
+    #[test_traced]
+    fn test_fixed_cached_get_preserves_owned_byte_fields() {
+        deterministic::Runner::default().start(|context| async move {
+            let cfg = test_cfg();
+            let mut journal = init_journal(context, cfg).await.unwrap();
+            (journal, _) = journal.append(1, &View::new(7)).await.unwrap();
+            let decoded = journal.try_get_sync(1, 0).unwrap();
+            journal.destroy().await.unwrap();
+            assert_eq!(decoded.bytes.as_ref(), &7u64.to_be_bytes());
+        });
+    }
+
+    /// Append two `SIZE`-byte items and read both back through the synchronous path.
+    async fn check_cached_get<const SIZE: usize>(context: deterministic::Context) {
+        let cfg = test_cfg();
+        let mut journal = init_journal::<_, [u8; SIZE]>(context, cfg).await.unwrap();
+        (journal, _) = journal.append(1, &[7u8; SIZE]).await.unwrap();
+        (journal, _) = journal.append(1, &[8u8; SIZE]).await.unwrap();
+        assert_eq!(journal.try_get_sync(1, 0), Some([7u8; SIZE]));
+        assert_eq!(journal.try_get_sync(1, 1), Some([8u8; SIZE]));
+        journal.destroy().await.unwrap();
+    }
+
+    #[test_traced]
+    fn test_fixed_cached_get_at_stack_buffer_boundary() {
+        deterministic::Runner::default().start(|context| async move {
+            check_cached_get::<SYNC_READ_STACK_SIZE>(context.child("stack")).await;
+            check_cached_get::<{ SYNC_READ_STACK_SIZE + 1 }>(context.child("scratch")).await;
+        });
+    }
+
+    fn lazy_recovery_cfg(partition: &str) -> Config {
         Config {
             partition: partition.into(),
-            page_cache: CacheRef::from_pooler(pooler, NZU16!(16), NZUsize!(4)),
+            page_cache: CacheRef::new(NZU16!(16), NZUsize!(4)),
             write_buffer: NZUsize!(1),
+            replay_buffer: NZUsize!(1024),
         }
-    }
-
-    async fn replay_all<E, A>(journal: Journal<E, A>) -> Journal<E, A>
-    where
-        E: Storage + Metrics,
-        A: CodecFixedShared,
-    {
-        let mut replay = journal
-            .replay(0, 0, NZUsize!(1024), ReadOptions::default())
-            .await
-            .expect("failed to start recovery replay");
-        while let Some(item) = replay.next().await {
-            item.expect("failed to recover journal");
-        }
-        replay.finish().expect("failed to finish recovery replay")
     }
 
     /// Seed each section with sixteen durable u64 items.
     async fn seed<E: Storage + Metrics>(context: &E, cfg: &Config, sections: RangeInclusive<u64>) {
-        let mut journal = Journal::init(context.child("seed"), cfg.clone())
+        let mut journal = init_journal(context.child("seed"), cfg.clone())
             .await
             .expect("failed to init");
         for section in sections {
@@ -1133,12 +1338,195 @@ mod tests {
         journal.sync_all().await.expect("failed to sync");
     }
 
+    #[test]
+    fn test_segmented_capped_init_bounds_torn_suffix_reads() {
+        deterministic::Runner::default().start(|context| async move {
+            for source_section in [0, 1] {
+                for cap in [0, 8] {
+                    // Compare a short and long discarded suffix behind the same retained cap.
+                    let mut counts = Vec::new();
+                    for pages in [16, 4096] {
+                        let partition = format!("torn-cap-{source_section}-{cap}-{pages}");
+                        let page: Vec<u8> = (0..9u64).flat_map(u64::to_be_bytes).collect();
+                        assert_eq!(page.len(), 72);
+                        super::super::manager::tests::seed_torn_suffix(
+                            &context,
+                            &partition,
+                            source_section,
+                            &page,
+                            pages,
+                        )
+                        .await;
+
+                        // Bounded initialization must read independently of the discarded suffix.
+                        let cfg = Config {
+                            partition,
+                            page_cache: CacheRef::new(NZU16!(72), NZUsize!(4)),
+                            write_buffer: NZUsize!(144),
+                            replay_buffer: NZUsize!(144),
+                        };
+                        let (recorded, recordings) = RecordingContext::new(context.child("cap"));
+                        let mut journal =
+                            Journal::<_, u64>::init_at_most(recorded, cfg.clone(), 0, cap)
+                                .await
+                                .unwrap();
+                        let retained = if source_section == 0 { cap } else { 0 };
+                        assert_eq!(journal.size(0).unwrap(), retained);
+                        counts.push(recordings.snapshot().reads.len());
+
+                        // Appending after the cap must not reconnect any discarded items.
+                        (journal, _) = journal.append(0, &999).await.unwrap();
+                        drop(journal.sync_all().await.unwrap());
+                        let (_, items) = replay_journal::<_, u64>(context.child("reopen"), cfg)
+                            .await
+                            .unwrap();
+                        let actual: Vec<_> = items.into_iter().map(|item| item.2).collect();
+                        let expected = if retained == 0 {
+                            vec![999]
+                        } else {
+                            vec![0, 999]
+                        };
+                        assert_eq!(actual, expected);
+                    }
+
+                    // Suffix length must not change the number of reads needed for the same cap.
+                    assert_eq!(
+                        counts[0], counts[1],
+                        "discarded suffix reads grew: {counts:?}"
+                    );
+                }
+            }
+        });
+    }
+
+    #[test_traced]
+    fn test_bounded_initialization_bounds_scan() {
+        deterministic::Runner::default().start(|context| async move {
+            // Seed different journal lengths under the same page and buffer configuration.
+            let mut counts = Vec::new();
+            for count in [128, 65536] {
+                let cfg = Config {
+                    partition: format!("fixed-cap-scan-{count}"),
+                    page_cache: CacheRef::new(NZU16!(64), NZUsize!(4)),
+                    write_buffer: NZUsize!(65536),
+                    replay_buffer: NZUsize!(65536),
+                };
+                let mut journal = init_journal::<_, u64>(
+                    context.child(if count == 128 {
+                        "seed_small"
+                    } else {
+                        "seed_large"
+                    }),
+                    cfg.clone(),
+                )
+                .await
+                .unwrap();
+                for value in 0..count {
+                    (journal, _) = journal.append(0, &value).await.unwrap();
+                }
+                _ = journal.sync_all().await.unwrap();
+
+                // Record the reads required to reopen at the same one-item boundary.
+                let (recorded, recordings) =
+                    RecordingContext::new(context.child(if count == 128 {
+                        "cap_small"
+                    } else {
+                        "cap_large"
+                    }));
+                let journal = Journal::<_, u64>::init_at_most(recorded, cfg, 0, 8)
+                    .await
+                    .unwrap();
+                assert_eq!(journal.section_len(0).unwrap(), 1);
+                counts.push(recordings.snapshot().reads.len());
+            }
+
+            // Work below the cap must be independent of the discarded journal length.
+            assert_eq!(
+                counts[0], counts[1],
+                "same one-item cap: small/large suffix read counts {counts:?}"
+            );
+        });
+    }
+
+    #[rstest::rstest]
+    #[case(30)]
+    #[case(31)]
+    #[case(32)]
+    fn test_bounded_initialization_recovers_torn_page(#[case] tail: u64) {
+        deterministic::Runner::default().start(|context| async move {
+            for cap in [0, 8, 16, 20, 24, 28, 29, 30, 31, 32, u64::MAX] {
+                // Seed two sections so the bound must repair one and remove the later section.
+                let cfg = Config {
+                    partition: format!("capped-torn-{cap}"),
+                    page_cache: CacheRef::new(NZU16!(5), NZUsize!(4)),
+                    write_buffer: NZUsize!(256),
+                    replay_buffer: NZUsize!(256),
+                };
+                let mut journal = init_journal::<_, u64>(context.child("first"), cfg.clone())
+                    .await
+                    .unwrap();
+                for value in 0..4 {
+                    (journal, _) = journal.append(0, &value).await.unwrap();
+                }
+                (journal, _) = journal.append(1, &100).await.unwrap();
+                _ = journal.sync_all().await.unwrap();
+
+                // A valid page prefix may end inside the last item after an interrupted append.
+                let (blob, size) = context
+                    .open(&cfg.partition, &0u64.to_be_bytes())
+                    .await
+                    .unwrap();
+                let partial = commonware_runtime::buffer::paged::Recovery::open(
+                    blob,
+                    size,
+                    cfg.write_buffer.get(),
+                    cfg.page_cache.clone(),
+                )
+                .await
+                .unwrap();
+                partial.truncate(tail).await.unwrap();
+
+                // A valid later page survives after the torn page in section zero.
+                corrupt_page(&context, &cfg.partition, &0u64.to_be_bytes(), 4, 5).await;
+                let journal =
+                    Journal::<_, u64>::init_at_most(context.child("cap"), cfg.clone(), 0, cap)
+                        .await
+                        .unwrap();
+                let expected_bytes = cap.min(16) / 8 * 8;
+                assert_eq!(journal.size(0).unwrap(), expected_bytes, "cap {cap}");
+                assert_eq!(journal.newest_section(), Some(0));
+                drop(journal);
+
+                // A normal restart must retain the repaired prefix and append at its exact end.
+                let (mut journal, items) = replay_journal::<_, u64>(context.child("reopen"), cfg)
+                    .await
+                    .unwrap();
+                let mut count = 0;
+                for item in items {
+                    assert_eq!(item.0, 0);
+                    assert_eq!(item.2, count);
+                    count += 1;
+                }
+                assert_eq!(count, expected_bytes / 8);
+                let position;
+                (journal, position) = journal.append(0, &99).await.unwrap();
+                assert_eq!(position, expected_bytes / 8);
+                journal.destroy().await.unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn test_bounded_initialization_retries_after_storage_faults() {
+        check_interrupted_bounded_open::<Journal<FaultedContext, u64>>();
+    }
+
     #[test_traced]
     fn test_segmented_fixed_append_and_get() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
-            let mut journal = Journal::init(context.child("storage"), cfg.clone())
+            let cfg = test_cfg();
+            let mut journal = init_journal(context.child("storage"), cfg.clone())
                 .await
                 .expect("failed to init");
 
@@ -1182,21 +1570,107 @@ mod tests {
         });
     }
 
+    /// Eight-byte items form a sub-page section, 64 KiB plus one item, or two 128 KiB buffers
+    /// plus one item. Every case leaves a partial page after sync.
+    #[rstest::rstest]
+    #[case(100)]
+    #[case(8193)]
+    #[case(32769)]
+    fn test_segmented_fixed_synced_sections_partial_pages(#[case] items: u64) {
+        const PAGE_SIZE: usize = 4096;
+        const WRITE_BUFFER: usize = 131072;
+        const SECTIONS: u64 = 8;
+        const CACHE_PAGES: usize = 4;
+
+        deterministic::Runner::default().start(move |context| async move {
+            let cfg = Config {
+                partition: "segmented-fixed-buffers".into(),
+                page_cache: CacheRef::new(NZU16!(PAGE_SIZE as u16), NZUsize!(CACHE_PAGES)),
+                write_buffer: NZUsize!(WRITE_BUFFER),
+                replay_buffer: NZUsize!(WRITE_BUFFER),
+            };
+            let mut journal = init_journal::<_, u64>(context.child("journal"), cfg)
+                .await
+                .unwrap();
+            for section in 0..SECTIONS {
+                for value in 0..items {
+                    (journal, _) = journal.append(section, &value).await.unwrap();
+                }
+                journal = journal.sync_all().await.unwrap();
+            }
+
+            for section in 0..SECTIONS {
+                assert_eq!(journal.get(section, 0).await.unwrap(), 0);
+                assert_eq!(journal.get(section, items - 1).await.unwrap(), items - 1);
+                (journal, _) = journal.append(section, &items).await.unwrap();
+            }
+            journal = journal.sync_all().await.unwrap();
+            for section in 0..SECTIONS {
+                assert_eq!(journal.get(section, items).await.unwrap(), items);
+            }
+        });
+    }
+
+    #[test_traced]
+    fn test_segmented_fixed_append_buffer_boundaries() {
+        // A digest exceeds the two-page buffer, fills it exactly, or crosses it after
+        // buffered appends.
+        for page_size in [NZU16!(8), NZU16!(16), PAGE_SIZE] {
+            deterministic::Runner::default().start(|context| async move {
+                let cfg = Config {
+                    partition: "buffer-boundaries".into(),
+                    page_cache: CacheRef::new(page_size, PAGE_CACHE_SIZE),
+                    write_buffer: NZUsize!(1),
+                    replay_buffer: NZUsize!(128),
+                };
+                let mut journal = init_journal(context.child("initial"), cfg.clone())
+                    .await
+                    .unwrap();
+                for section in [1, 3] {
+                    for position in 0..10 {
+                        let item = test_digest(section * 100 + position);
+                        let appended;
+                        (journal, appended) = journal.append(section, &item).await.unwrap();
+                        assert_eq!(appended, position);
+                        assert_eq!(journal.section_len(section).unwrap(), position + 1);
+                        assert_eq!(journal.get(section, position).await.unwrap(), item);
+                    }
+                }
+                journal = journal.sync_all().await.unwrap();
+                drop(journal);
+
+                let (mut journal, items) = replay_journal::<_, Digest>(context, cfg).await.unwrap();
+                let mut items = items.into_iter();
+                for section in [1, 3] {
+                    for position in 0..10 {
+                        assert_eq!(
+                            items.next().unwrap(),
+                            (section, position, test_digest(section * 100 + position))
+                        );
+                    }
+                }
+                assert!(items.next().is_none());
+                let position;
+                (journal, position) = journal.append(3, &test_digest(310)).await.unwrap();
+                assert_eq!(position, 10);
+                assert_eq!(journal.get(3, 10).await.unwrap(), test_digest(310));
+                journal.destroy().await.unwrap();
+            });
+        }
+    }
+
     #[test_traced]
     fn test_segmented_fixed_replay_empty_finishes_immediately() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
-            let journal = Journal::<_, Digest>::init(context.child("storage"), cfg)
-                .await
-                .expect("failed to init");
+            let cfg = test_cfg();
 
-            // An empty journal's reader is exhausted from the start
-            let replay = journal
-                .replay(0, 0, NZUsize!(1024), ReadOptions::default())
-                .await
-                .expect("failed to replay");
-            let journal = replay.finish().expect("failed to finish replay");
+            // Storage without any section is drained from the start
+            let replay =
+                recover::<_, Digest>(context.child("storage"), cfg, ReadOptions::default())
+                    .await
+                    .expect("failed to replay");
+            let journal = replay.finish().await.expect("failed to finish replay");
             journal.destroy().await.expect("failed to destroy");
         });
     }
@@ -1206,8 +1680,11 @@ mod tests {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let (context, recordings) = RecordingContext::new(context);
-            let cfg = test_cfg(&context);
-            let mut journal = Journal::init(context.child("storage"), cfg)
+            let cfg = Config {
+                replay_buffer: NZUsize!(56),
+                ..aligned_cfg()
+            };
+            let mut journal = init_journal(context.child("storage"), cfg.clone())
                 .await
                 .expect("failed to init");
 
@@ -1217,14 +1694,15 @@ mod tests {
                     .await
                     .expect("failed to append");
             }
+            drop(journal.sync_all().await.expect("failed to sync"));
 
-            let mut replay = journal
-                .replay(1, 0, NZUsize!(56), ReadOptions::DONT_CACHE)
+            let mut replay = recover(context.child("replay"), cfg, ReadOptions::DONT_CACHE)
                 .await
                 .expect("failed to replay");
             recordings.clear();
 
-            // The first lazy refill must carry the caller's policy.
+            // The first call opens both writers, each reading its tail page once. The first lazy
+            // refill follows and must carry the caller's policy.
             let (section, position, item) = replay
                 .next()
                 .await
@@ -1232,9 +1710,11 @@ mod tests {
                 .expect("failed to read first replay item");
             assert_eq!((section, position, item), (1, 0, test_digest(1)));
             let reads = recordings.snapshot().reads;
-            assert!(!reads.is_empty());
+            let (opened, replayed) = reads.split_at(2);
+            assert_eq!(opened, [ReadOptions::default(); 2]);
+            assert!(!replayed.is_empty());
             assert!(
-                reads
+                replayed
                     .iter()
                     .all(|options| *options == ReadOptions::DONT_CACHE)
             );
@@ -1256,8 +1736,46 @@ mod tests {
             );
             assert!(replay.next().await.is_none());
 
-            let journal = replay.finish().expect("failed to finish replay");
+            let journal = replay.finish().await.expect("failed to finish replay");
             journal.destroy().await.expect("failed to destroy");
+        });
+    }
+
+    #[test_traced]
+    fn test_segmented_fixed_replay_leaves_page_cache_cold() {
+        deterministic::Runner::default().start(|context| async move {
+            let (context, recordings) = RecordingContext::new(context);
+            let cfg = aligned_cfg();
+            let page_cache = cfg.page_cache.clone();
+            let mut journal = init_journal::<_, [u8; 16]>(context.child("storage"), cfg.clone())
+                .await
+                .unwrap();
+
+            // Each item fills one logical page, so a synchronous probe checks each page.
+            for value in 0..2 {
+                (journal, _) = journal.append(1, &[value; 16]).await.unwrap();
+            }
+            drop(journal.sync(1).await.unwrap());
+            page_cache.clear();
+
+            let replay =
+                recover::<_, [u8; 16]>(context.child("replay"), cfg, ReadOptions::DONT_CACHE)
+                    .await
+                    .unwrap();
+            let (journal, items) = drain(replay).await.unwrap();
+            assert_eq!(items, vec![(1, 0, [0; 16]), (1, 1, [1; 16])]);
+            for position in 0..2 {
+                assert!(journal.try_get_sync(1, position).is_none());
+            }
+
+            recordings.clear();
+            assert_eq!(journal.get(1, 0).await.unwrap(), [0; 16]);
+            assert!(!recordings.snapshot().reads.is_empty());
+            assert_eq!(journal.try_get_sync(1, 0), Some([0; 16]));
+            recordings.clear();
+            assert_eq!(journal.get(1, 0).await.unwrap(), [0; 16]);
+            assert!(recordings.snapshot().reads.is_empty());
+            journal.destroy().await.unwrap();
         });
     }
 
@@ -1266,76 +1784,28 @@ mod tests {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let (context, recordings) = RecordingContext::new(context);
-            let cfg = lazy_recovery_cfg(&context, "segmented-fixed-lazy-recovery");
+            let cfg = lazy_recovery_cfg("segmented-fixed-lazy-recovery");
 
             // Sixteen u64s occupy eight physical pages. Persist a clean journal whose tiny write
             // buffer would force an eager recovery scan to issue one read per page.
             seed(&context, &cfg, 1..=1).await;
 
-            // Initialization needs only the terminal page used to open Writer. Recovery belongs to
-            // replay, whose 112-byte budget batches four 28-byte physical pages per read.
+            // A preflight without floors reads nothing. Opening needs only the terminal page used
+            // to open Writer. Recovery belongs to replay, whose 448-byte budget holds sixteen
+            // 28-byte physical pages and reads them four pages at a time.
             recordings.clear();
-            let journal = Journal::<_, u64>::init(context.child("reopen"), cfg)
+            let cfg = Config {
+                replay_buffer: NZUsize!(448),
+                ..cfg
+            };
+            let replay = recover::<_, u64>(context.child("reopen"), cfg, ReadOptions::default())
                 .await
                 .expect("failed to reopen");
-            assert_eq!(recordings.snapshot().reads.len(), 1);
+            assert!(recordings.snapshot().reads.is_empty());
 
-            let mut replay = journal
-                .replay(0, 0, NZUsize!(112), ReadOptions::default())
-                .await
-                .expect("failed to replay");
-            while let Some(item) = replay.next().await {
-                item.expect("failed to read replay item");
-            }
+            let (journal, _) = drain(replay).await.expect("failed to replay");
             assert_eq!(recordings.snapshot().reads.len(), 3);
-            replay
-                .finish()
-                .expect("failed to finish replay")
-                .destroy()
-                .await
-                .expect("failed to destroy");
-        });
-    }
-
-    #[test_traced]
-    #[should_panic(expected = "must be replayed before append")]
-    fn test_segmented_fixed_append_requires_replay_after_reopen() {
-        let executor = deterministic::Runner::default();
-        executor.start(|context| async move {
-            let cfg = test_cfg(&context);
-            let mut journal = Journal::init(context.child("seed"), cfg.clone())
-                .await
-                .expect("failed to init");
-            (journal, _) = journal
-                .append(1, &test_digest(0))
-                .await
-                .expect("failed to append");
-            journal = journal.sync_all().await.expect("failed to sync");
-            drop(journal);
-
-            // A tail page can hide an earlier torn page. Reopened sections remain append-locked
-            // until ordered replay has validated their full retained prefix.
-            let journal = Journal::init(context.child("reopen"), cfg)
-                .await
-                .expect("failed to reopen");
-            journal.append(1, &test_digest(1)).await.unwrap();
-        });
-    }
-
-    #[test_traced]
-    #[should_panic(expected = "must be replayed before append")]
-    fn test_segmented_fixed_gates_older_section_after_reopen() {
-        let executor = deterministic::Runner::default();
-        executor.start(|context| async move {
-            let cfg = test_cfg(&context);
-            seed(&context, &cfg, 1..=3).await;
-
-            // Every nonempty retained section is append-locked, not only the oldest or the
-            // newest.
-            let journal = Journal::<_, u64>::init(context.child("reopen"), cfg)
-                .await
-                .expect("failed to reopen");
-            journal.append(2, &2).await.unwrap();
+            journal.destroy().await.expect("failed to destroy");
         });
     }
 
@@ -1344,25 +1814,77 @@ mod tests {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let (context, recordings) = RecordingContext::new(context);
-            let cfg = lazy_recovery_cfg(&context, "segmented-fixed-floor-boundary");
+            let cfg = lazy_recovery_cfg("segmented-fixed-floor-boundary");
             seed(&context, &cfg, 1..=1).await;
 
             // A durable floor proves its prefix. Preflight reads only the page containing the
-            // terminal entry and leaves the ordinary replay pass to inspect the suffix.
+            // terminal entry and leaves the rest of the section to the replay.
             recordings.clear();
             let floors = BTreeMap::from([(1, 16)]);
-            let preflight =
-                Journal::<_, u64>::preflight_floors(context.child("preflight"), cfg, &floors)
-                    .await
-                    .expect("failed to preflight");
+            let preflight = Journal::<_, u64>::preflight_floors(
+                context.child("preflight"),
+                cfg,
+                &floors,
+                ReadOptions::default(),
+            )
+            .await
+            .expect("failed to preflight");
             assert_eq!(recordings.snapshot().reads.len(), 1);
-            preflight
-                .finish()
+            let (journal, items) = drain(preflight).await.expect("failed to replay");
+            assert_eq!(items.len(), 16);
+            journal.destroy().await.expect("failed to destroy");
+        });
+    }
+
+    /// A recovery leaves a torn tail in place until its first call opens the writers.
+    #[test_traced]
+    fn test_segmented_fixed_recovery_modifies_nothing_before_next() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let cfg = lazy_recovery_cfg("segmented-fixed-untouched-preflight");
+            seed(&context, &cfg, 1..=1).await;
+
+            // Tear the terminal page, which opening the writer discards.
+            let name = 1u64.to_be_bytes();
+            let (blob, size) = context
+                .open(&cfg.partition, &name)
                 .await
-                .expect("failed to finish preflight")
-                .destroy()
+                .expect("failed to open");
+            blob.resize(size - 1).await.expect("failed to truncate");
+            blob.sync().await.expect("failed to sync");
+            drop(blob);
+
+            // A floor below the tear is proven by reading it, and a dropped recovery leaves the
+            // torn page in place.
+            let floors = BTreeMap::from([(1, 14)]);
+            let preflight = Journal::<_, u64>::preflight_floors(
+                context.child("preflight"),
+                cfg.clone(),
+                &floors,
+                ReadOptions::default(),
+            )
+            .await
+            .expect("failed to preflight");
+            assert_eq!(preflight.boundaries()[&1], Some(13));
+            drop(preflight);
+            let (_, untouched) = context
+                .open(&cfg.partition, &name)
                 .await
-                .expect("failed to destroy");
+                .expect("failed to open");
+            assert_eq!(untouched, size - 1);
+
+            // The first call opens the writer and discards the torn page: seven 28-byte physical
+            // pages remain, holding the fourteen items the replay returns.
+            let (journal, items) = replay_journal::<_, u64>(context.child("replay"), cfg.clone())
+                .await
+                .expect("failed to replay");
+            assert_eq!(items.len(), 14);
+            drop(journal);
+            let (_, repaired) = context
+                .open(&cfg.partition, &name)
+                .await
+                .expect("failed to open");
+            assert_eq!(repaired, 7 * 28);
         });
     }
 
@@ -1371,13 +1893,13 @@ mod tests {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let (context, recordings) = RecordingContext::new(context);
-            let cfg = lazy_recovery_cfg(&context, "segmented-fixed-restore-boundaries");
+            let cfg = lazy_recovery_cfg("segmented-fixed-restore-boundaries");
             seed(&context, &cfg, 0..=1).await;
 
             // The checkpoint makes both retained sections durable. Restore needs one terminal
             // boundary read per section, independent of the eight pages stored in each.
             recordings.clear();
-            let preflight = Journal::<_, u64>::preflight_restore(
+            let mut preflight = Journal::<_, u64>::preflight_restore(
                 context.child("preflight"),
                 cfg,
                 1,
@@ -1385,6 +1907,10 @@ mod tests {
             )
             .await
             .expect("failed to preflight");
+            assert_eq!(recordings.snapshot().reads.len(), 2);
+
+            // The checkpoint leaves nothing to replay, and asking opens no writer.
+            assert!(preflight.next().await.is_none());
             assert_eq!(recordings.snapshot().reads.len(), 2);
             preflight
                 .finish()
@@ -1400,8 +1926,8 @@ mod tests {
     fn test_segmented_fixed_restore_retains_empty_checkpoint_section() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = lazy_recovery_cfg(&context, "segmented-fixed-empty-restore");
-            let mut journal = Journal::init(context.child("seed"), cfg.clone())
+            let cfg = lazy_recovery_cfg("segmented-fixed-empty-restore");
+            let mut journal = init_journal(context.child("seed"), cfg.clone())
                 .await
                 .expect("failed to init");
             for section in 0..=2 {
@@ -1412,7 +1938,7 @@ mod tests {
             }
             journal = journal.sync_all().await.expect("failed to sync");
             journal = journal
-                .rewind_section(1, 0)
+                .test_reopen_section(1, 0)
                 .await
                 .expect("failed to empty checkpoint section");
             journal = journal.sync(1).await.expect("failed to sync empty section");
@@ -1431,35 +1957,31 @@ mod tests {
         });
     }
 
-    #[test_traced]
-    fn test_segmented_fixed_restore_floors_block_below_checkpoint_repair() {
+    /// Replay never repairs below a floor. A torn page under it is committed damage, reported
+    /// as corruption whether the section ends at its floor or keeps a suffix above it.
+    #[rstest::rstest]
+    #[case::section_ends_at_floor(16)]
+    #[case::suffix_above_floor(8)]
+    fn test_segmented_fixed_floor_rejects_below_floor_repair(#[case] floor: u64) {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = lazy_recovery_cfg(&context, "segmented-fixed-restore-floors");
+            let cfg = lazy_recovery_cfg("segmented-fixed-floor-repair");
             seed(&context, &cfg, 0..=1).await;
 
-            // Tear an interior page below the checkpoint boundary. The preflight reads only the
-            // terminal boundary page, so restore succeeds and must arm the proven floor.
+            // Tear the page holding items four and five, below either floor. The preflight reads
+            // only the terminal boundary page, so it succeeds without validating the interior.
             corrupt_page(&context, &cfg.partition, &1u64.to_be_bytes(), 2, 16).await;
-            let size = 16 * u64::SIZE as u64;
-            let journal = Journal::<_, u64>::preflight_restore(
-                context.child("restore"),
+            let floors = BTreeMap::from([(1, floor)]);
+            let mut replay = Journal::<_, u64>::preflight_floors(
+                context.child("floors"),
                 cfg.clone(),
-                1,
-                size,
+                &floors,
+                ReadOptions::default(),
             )
             .await
-            .expect("failed to preflight")
-            .finish()
-            .await
-            .expect("failed to finish preflight");
+            .expect("failed to preflight");
 
-            // Replay repair may not truncate checkpoint-proven bytes: the torn page sits below
-            // the restore floor, so recovery fails loud instead of mutating.
-            let mut replay = journal
-                .replay(0, 0, NZUsize!(1024), ReadOptions::default())
-                .await
-                .expect("failed to start replay");
+            // The floor covers the torn page, so replay cannot repair it.
             let mut outcome = None;
             while let Some(item) = replay.next().await {
                 if let Err(err) = item {
@@ -1467,14 +1989,10 @@ mod tests {
                     break;
                 }
             }
-            assert!(matches!(
-                outcome,
-                Some(Error::Corruption(ref message))
-                    if message.contains("below its 128-byte validation floor")
-            ));
-            drop(replay);
+            assert!(matches!(outcome, Some(Error::Corruption(_))));
+            assert!(matches!(replay.finish().await, Err(Error::ReplayFailed)));
 
-            // The checkpoint-proven bytes stay untouched: eight 28-byte physical pages.
+            // The floor-proven bytes stay untouched: eight 28-byte physical pages.
             let (_, blob_size) = context
                 .open(&cfg.partition, &1u64.to_be_bytes())
                 .await
@@ -1484,12 +2002,46 @@ mod tests {
     }
 
     #[test_traced]
+    fn test_segmented_fixed_restore_rejects_damaged_earlier_boundary() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let cfg = lazy_recovery_cfg("segmented-fixed-restore-earlier-boundary");
+            seed(&context, &cfg, 0..=1).await;
+
+            // Tear the terminal page of the section below the checkpoint section.
+            let (blob, size) = context
+                .open(&cfg.partition, &0u64.to_be_bytes())
+                .await
+                .expect("failed to open");
+            blob.resize(size - 1).await.expect("failed to truncate");
+            blob.sync().await.expect("failed to sync");
+            drop(blob);
+
+            // The checkpoint covers every earlier section whole, so one without a valid terminal
+            // boundary is committed damage that restore reports and leaves untouched.
+            let result = Journal::<_, u64>::preflight_restore(
+                context.child("restore"),
+                cfg.clone(),
+                1,
+                16 * Widen::<u64>::widen(u64::SIZE),
+            )
+            .await;
+            assert!(matches!(result, Err(Error::Corruption(_))));
+            let (_, blob_size) = context
+                .open(&cfg.partition, &0u64.to_be_bytes())
+                .await
+                .expect("failed to open");
+            assert_eq!(blob_size, size - 1);
+        });
+    }
+
+    #[test_traced]
     fn test_segmented_fixed_floor_preflight_reads_terminal_entry_only() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let (context, recordings) = RecordingContext::new(context);
-            let cfg = aligned_cfg(&context);
-            let mut journal = Journal::init(context.child("seed"), cfg.clone())
+            let cfg = aligned_cfg();
+            let mut journal = init_journal(context.child("seed"), cfg.clone())
                 .await
                 .expect("failed to init");
             for value in 0..2 {
@@ -1503,17 +2055,20 @@ mod tests {
 
             recordings.clear();
             let floors = BTreeMap::from([(1, 2)]);
-            let journal =
-                Journal::<_, Digest>::preflight_floors(context.child("reopen"), cfg, &floors)
-                    .await
-                    .expect("failed to preflight")
-                    .finish()
-                    .await
-                    .expect("failed to reopen");
+            let preflight = Journal::<_, Digest>::preflight_floors(
+                context.child("reopen"),
+                cfg,
+                &floors,
+                ReadOptions::default(),
+            )
+            .await
+            .expect("failed to preflight");
 
             // Two 32-byte items occupy four 16-byte pages. The terminal entry spans two pages, and
-            // Writer reads the tail once when opening. No earlier entry page is scanned.
-            assert_eq!(recordings.snapshot().reads.len(), 3);
+            // no earlier entry page is read before the replay.
+            assert_eq!(recordings.snapshot().reads.len(), 2);
+            let (journal, items) = drain(preflight).await.expect("failed to reopen");
+            assert_eq!(items.len(), 2);
             journal.destroy().await.expect("failed to destroy");
         });
     }
@@ -1522,21 +2077,20 @@ mod tests {
     fn test_segmented_fixed_replay_finish_before_drain_fails() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
-            let mut journal = Journal::<_, Digest>::init(context.child("storage"), cfg)
+            let cfg = test_cfg();
+            let mut journal = init_journal::<_, Digest>(context.child("storage"), cfg.clone())
                 .await
                 .expect("failed to init");
             (journal, _) = journal
                 .append(1, &test_digest(0))
                 .await
                 .expect("failed to append");
-            journal = journal.sync_all().await.expect("failed to sync");
+            drop(journal.sync_all().await.expect("failed to sync"));
 
-            let replay = journal
-                .replay(0, 0, NZUsize!(1024), ReadOptions::default())
+            let replay = recover::<_, Digest>(context.child("replay"), cfg, ReadOptions::default())
                 .await
                 .expect("failed to replay");
-            assert!(matches!(replay.finish(), Err(Error::ReplayFailed)));
+            assert!(matches!(replay.finish().await, Err(Error::ReplayFailed)));
         });
     }
 
@@ -1544,8 +2098,8 @@ mod tests {
     fn test_segmented_fixed_replay() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
-            let mut journal = Journal::init(context.child("first"), cfg.clone())
+            let cfg = test_cfg();
+            let mut journal = init_journal(context.child("first"), cfg.clone())
                 .await
                 .expect("failed to init");
 
@@ -1565,26 +2119,10 @@ mod tests {
             journal = journal.sync_all().await.expect("failed to sync");
             drop(journal);
 
-            let mut journal = Journal::<_, Digest>::init(context.child("second"), cfg.clone())
-                .await
-                .expect("failed to re-init");
-
-            let items = {
-                let mut replay = journal
-                    .replay(0, 0, NZUsize!(1024), ReadOptions::default())
+            let (journal, items) =
+                replay_journal::<_, Digest>(context.child("second"), cfg.clone())
                     .await
                     .expect("failed to replay");
-
-                let mut items = Vec::new();
-                while let Some(result) = replay.next().await {
-                    match result {
-                        Ok((section, pos, item)) => items.push((section, pos, item)),
-                        Err(err) => panic!("replay error: {err}"),
-                    }
-                }
-                journal = replay.finish().expect("failed to finish replay");
-                items
-            };
 
             assert_eq!(items.len(), 20);
             for (i, item) in items.iter().enumerate().take(10) {
@@ -1603,145 +2141,11 @@ mod tests {
     }
 
     #[test_traced]
-    fn test_segmented_fixed_replay_with_start_offset() {
-        // Test that replay with a non-zero start_position correctly skips items.
-        let executor = deterministic::Runner::default();
-        executor.start(|context| async move {
-            let cfg = test_cfg(&context);
-            let mut journal = Journal::init(context.child("first"), cfg.clone())
-                .await
-                .expect("failed to init");
-
-            // Append 10 items to section 1
-            for i in 0u64..10 {
-                (journal, _) = journal
-                    .append(1, &test_digest(i))
-                    .await
-                    .expect("failed to append");
-            }
-            // Append 5 items to section 2
-            for i in 10u64..15 {
-                (journal, _) = journal
-                    .append(2, &test_digest(i))
-                    .await
-                    .expect("failed to append");
-            }
-            journal = journal.sync_all().await.expect("failed to sync");
-            drop(journal);
-
-            let mut journal = Journal::<_, Digest>::init(context.child("second"), cfg.clone())
-                .await
-                .expect("failed to re-init");
-
-            // Replay from section 1, position 5 - should get items 5-9 from section 1 and all of section 2
-            {
-                let mut replay = journal
-                    .replay(1, 5, NZUsize!(1024), ReadOptions::default())
-                    .await
-                    .expect("failed to replay");
-
-                let mut items = Vec::new();
-                while let Some(result) = replay.next().await {
-                    let (section, pos, item) = result.expect("replay error");
-                    items.push((section, pos, item));
-                }
-                journal = replay.finish().expect("failed to finish replay");
-
-                assert_eq!(
-                    items.len(),
-                    10,
-                    "Should have 5 items from section 1 + 5 from section 2"
-                );
-
-                // Check section 1 items (positions 5-9)
-                for (i, (section, pos, item)) in items.iter().enumerate().take(5) {
-                    assert_eq!(*section, 1);
-                    assert_eq!(*pos, (i + 5) as u64);
-                    assert_eq!(*item, test_digest((i + 5) as u64));
-                }
-
-                // Check section 2 items (positions 0-4)
-                for (i, (section, pos, item)) in items.iter().enumerate().skip(5) {
-                    assert_eq!(*section, 2);
-                    assert_eq!(*pos, (i - 5) as u64);
-                    assert_eq!(*item, test_digest((i + 5) as u64));
-                }
-            }
-
-            // Replay from section 1, position 9 - should get only item 9 from section 1 and all of section 2
-            {
-                let mut replay = journal
-                    .replay(1, 9, NZUsize!(1024), ReadOptions::default())
-                    .await
-                    .expect("failed to replay");
-
-                let mut items = Vec::new();
-                while let Some(result) = replay.next().await {
-                    let (section, pos, item) = result.expect("replay error");
-                    items.push((section, pos, item));
-                }
-                journal = replay.finish().expect("failed to finish replay");
-
-                assert_eq!(
-                    items.len(),
-                    6,
-                    "Should have 1 item from section 1 + 5 from section 2"
-                );
-                assert_eq!(items[0], (1, 9, test_digest(9)));
-                for (i, (section, pos, item)) in items.iter().enumerate().skip(1) {
-                    assert_eq!(*section, 2);
-                    assert_eq!(*pos, (i - 1) as u64);
-                    assert_eq!(*item, test_digest((i + 9) as u64));
-                }
-            }
-
-            // Replay from section 2, position 3 - should get only items 3-4 from section 2
-            {
-                let mut replay = journal
-                    .replay(2, 3, NZUsize!(1024), ReadOptions::default())
-                    .await
-                    .expect("failed to replay");
-
-                let mut items = Vec::new();
-                while let Some(result) = replay.next().await {
-                    let (section, pos, item) = result.expect("replay error");
-                    items.push((section, pos, item));
-                }
-                journal = replay.finish().expect("failed to finish replay");
-
-                assert_eq!(items.len(), 2, "Should have 2 items from section 2");
-                assert_eq!(items[0], (2, 3, test_digest(13)));
-                assert_eq!(items[1], (2, 4, test_digest(14)));
-            }
-
-            // Replay from position past the end should return ItemOutOfRange error.
-            // A failed replay consumes the journal, so re-initialize between attempts.
-            let result = journal
-                .replay(1, 100, NZUsize!(1024), ReadOptions::default())
-                .await;
-            assert!(matches!(result, Err(Error::ItemOutOfRange(100))));
-
-            let journal = Journal::<_, Digest>::init(context.child("third"), cfg.clone())
-                .await
-                .expect("failed to re-init");
-            let result = journal
-                .replay(1, u64::MAX, NZUsize!(1024), ReadOptions::default())
-                .await;
-            assert!(matches!(result, Err(Error::ItemOutOfRange(u64::MAX))));
-
-            let journal = Journal::<_, Digest>::init(context.child("fourth"), cfg.clone())
-                .await
-                .expect("failed to re-init");
-            journal.destroy().await.expect("failed to destroy");
-        });
-    }
-
-    #[test_traced]
     fn test_segmented_fixed_prune() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
-            let mut journal = Journal::init(context.child("storage"), cfg.clone())
+            let cfg = test_cfg();
+            let mut journal = init_journal(context.child("storage"), cfg.clone())
                 .await
                 .expect("failed to init");
 
@@ -1774,8 +2178,8 @@ mod tests {
         // `oldest_section` returns None (indistinguishable from a fresh journal).
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
-            let mut journal = Journal::init(context.child("storage"), cfg.clone())
+            let cfg = test_cfg();
+            let mut journal = init_journal(context.child("storage"), cfg.clone())
                 .await
                 .expect("failed to init");
 
@@ -1798,11 +2202,11 @@ mod tests {
     }
 
     #[test_traced]
-    fn test_segmented_fixed_rewind() {
+    fn test_segmented_fixed_truncate() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
-            let mut journal = Journal::init(context.child("storage"), cfg.clone())
+            let cfg = test_cfg();
+            let mut journal = init_journal(context.child("storage"), cfg.clone())
                 .await
                 .expect("failed to init");
 
@@ -1821,9 +2225,12 @@ mod tests {
                 assert!(size > 0, "section {section} should have data");
             }
 
-            // Rewind to section 1 (should remove sections 2, 3)
+            // Truncate to section 1 (should remove sections 2, 3)
             let size = journal.size(1).expect("failed to get size");
-            journal = journal.rewind(1, size).await.expect("failed to rewind");
+            journal = journal
+                .test_reopen_at_most(1, size)
+                .await
+                .expect("failed to truncate");
 
             // Verify section 1 still has data
             let size = journal.size(1).expect("failed to get size");
@@ -1844,11 +2251,11 @@ mod tests {
     }
 
     #[test_traced]
-    fn test_segmented_fixed_rewind_max_section() {
+    fn test_segmented_fixed_truncate_max_section() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
-            let mut journal = Journal::init(context.child("storage"), cfg.clone())
+            let cfg = test_cfg();
+            let mut journal = init_journal(context.child("storage"), cfg.clone())
                 .await
                 .expect("failed to init");
 
@@ -1859,12 +2266,12 @@ mod tests {
                 .expect("failed to append");
             journal = journal.sync_all().await.expect("failed to sync");
 
-            // Rewinding the maximal section removes no sections above it and must not panic.
+            // Truncating the maximal section removes no sections above it and must not panic.
             let size = journal.size(u64::MAX).expect("failed to get size");
             journal = journal
-                .rewind(u64::MAX, size)
+                .test_reopen_at_most(u64::MAX, size)
                 .await
-                .expect("failed to rewind");
+                .expect("failed to truncate");
 
             // The section is intact and readable.
             assert_eq!(journal.size(u64::MAX).expect("failed to get size"), size);
@@ -1875,11 +2282,11 @@ mod tests {
     }
 
     #[test_traced]
-    fn test_segmented_fixed_rewind_many_sections() {
+    fn test_segmented_fixed_truncate_many_sections() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
-            let mut journal = Journal::init(context.child("storage"), cfg.clone())
+            let cfg = test_cfg();
+            let mut journal = init_journal(context.child("storage"), cfg.clone())
                 .await
                 .expect("failed to init");
 
@@ -1892,9 +2299,12 @@ mod tests {
             }
             journal = journal.sync_all().await.expect("failed to sync");
 
-            // Rewind to section 5 (should remove sections 6-10)
+            // Truncate to section 5 (should remove sections 6-10)
             let size = journal.size(5).expect("failed to get size");
-            journal = journal.rewind(5, size).await.expect("failed to rewind");
+            journal = journal
+                .test_reopen_at_most(5, size)
+                .await
+                .expect("failed to truncate");
 
             // Verify sections 1-5 still have data
             for section in 1u64..=5 {
@@ -1909,22 +2319,14 @@ mod tests {
             }
 
             // Verify data integrity via replay
-            {
-                let mut replay = journal
-                    .replay(0, 0, NZUsize!(1024), ReadOptions::default())
-                    .await
-                    .expect("failed to replay");
-                let mut items = Vec::new();
-                while let Some(result) = replay.next().await {
-                    let (section, _, item) = result.expect("failed to read");
-                    items.push((section, item));
-                }
-                journal = replay.finish().expect("failed to finish replay");
-                assert_eq!(items.len(), 5);
-                for (i, (section, item)) in items.iter().enumerate() {
-                    assert_eq!(*section, (i + 1) as u64);
-                    assert_eq!(*item, test_digest((i + 1) as u64));
-                }
+            drop(journal);
+            let (journal, items) = replay_journal::<_, Digest>(context.child("replay"), cfg)
+                .await
+                .expect("failed to replay");
+            assert_eq!(items.len(), 5);
+            for (i, (section, _, item)) in items.iter().enumerate() {
+                assert_eq!(*section, (i + 1) as u64);
+                assert_eq!(*item, test_digest((i + 1) as u64));
             }
 
             journal.destroy().await.expect("failed to destroy");
@@ -1932,13 +2334,13 @@ mod tests {
     }
 
     #[test_traced]
-    fn test_segmented_fixed_rewind_persistence() {
+    fn test_segmented_fixed_truncate_persistence() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
+            let cfg = test_cfg();
 
             // Create sections 1-5
-            let mut journal = Journal::init(context.child("first"), cfg.clone())
+            let mut journal = init_journal(context.child("first"), cfg.clone())
                 .await
                 .expect("failed to init");
             for section in 1u64..=5 {
@@ -1949,14 +2351,17 @@ mod tests {
             }
             journal = journal.sync_all().await.expect("failed to sync");
 
-            // Rewind to section 2
+            // Truncate to section 2
             let size = journal.size(2).expect("failed to get size");
-            journal = journal.rewind(2, size).await.expect("failed to rewind");
+            journal = journal
+                .test_reopen_at_most(2, size)
+                .await
+                .expect("failed to truncate");
             journal = journal.sync_all().await.expect("failed to sync");
             drop(journal);
 
             // Re-init and verify only sections 1-2 exist
-            let journal = Journal::<_, Digest>::init(context.child("second"), cfg.clone())
+            let journal = init_journal::<_, Digest>(context.child("second"), cfg.clone())
                 .await
                 .expect("failed to re-init");
 
@@ -1986,8 +2391,8 @@ mod tests {
     fn test_segmented_fixed_corruption_recovery() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
-            let mut journal = Journal::init(context.child("first"), cfg.clone())
+            let cfg = test_cfg();
+            let mut journal = init_journal(context.child("first"), cfg.clone())
                 .await
                 .expect("failed to init");
 
@@ -2007,25 +2412,12 @@ mod tests {
             blob.resize(size - 1).await.expect("failed to truncate");
             blob.sync().await.expect("failed to sync");
 
-            let mut journal = Journal::<_, Digest>::init(context.child("second"), cfg.clone())
-                .await
-                .expect("failed to re-init");
-
-            let count = {
-                let mut replay = journal
-                    .replay(0, 0, NZUsize!(1024), ReadOptions::default())
+            drop(blob);
+            let (journal, items) =
+                replay_journal::<_, Digest>(context.child("second"), cfg.clone())
                     .await
                     .expect("failed to replay");
-
-                let mut count = 0;
-                while let Some(result) = replay.next().await {
-                    result.expect("should be ok");
-                    count += 1;
-                }
-                journal = replay.finish().expect("failed to finish replay");
-                count
-            };
-            assert_eq!(count, 4);
+            assert_eq!(items.len(), 4);
 
             journal.destroy().await.expect("failed to destroy");
         });
@@ -2035,10 +2427,10 @@ mod tests {
     fn test_segmented_fixed_persistence() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
+            let cfg = test_cfg();
 
             // Create and populate journal
-            let mut journal = Journal::init(context.child("first"), cfg.clone())
+            let mut journal = init_journal(context.child("first"), cfg.clone())
                 .await
                 .expect("failed to init");
 
@@ -2052,7 +2444,7 @@ mod tests {
             drop(journal);
 
             // Reopen and verify data persisted
-            let journal = Journal::<_, Digest>::init(context.child("second"), cfg)
+            let journal = init_journal::<_, Digest>(context.child("second"), cfg)
                 .await
                 .expect("failed to re-init");
 
@@ -2069,8 +2461,8 @@ mod tests {
     fn test_segmented_fixed_sync() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
-            let mut journal = Journal::init(context.child("first"), cfg.clone())
+            let cfg = test_cfg();
+            let mut journal = init_journal(context.child("first"), cfg.clone())
                 .await
                 .expect("failed to init");
 
@@ -2089,7 +2481,7 @@ mod tests {
                 .expect("failed to sync sections");
 
             // Only the synced sections survive the unclean drop.
-            let journal = Journal::<_, Digest>::init(context.child("second"), cfg)
+            let journal = init_journal::<_, Digest>(context.child("second"), cfg)
                 .await
                 .expect("failed to re-init");
             assert_eq!(
@@ -2113,8 +2505,8 @@ mod tests {
     fn test_segmented_fixed_section_len() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
-            let mut journal = Journal::init(context.child("storage"), cfg.clone())
+            let cfg = test_cfg();
+            let mut journal = init_journal(context.child("storage"), cfg.clone())
                 .await
                 .expect("failed to init");
 
@@ -2140,8 +2532,8 @@ mod tests {
         // Sections 1, 5, 10 should all be independent and accessible.
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
-            let mut journal = Journal::init(context.child("first"), cfg.clone())
+            let cfg = test_cfg();
+            let mut journal = init_journal(context.child("first"), cfg.clone())
                 .await
                 .expect("failed to init");
 
@@ -2178,48 +2570,16 @@ mod tests {
 
             // Drop and reopen to test replay
             drop(journal);
-            let mut journal = Journal::<_, Digest>::init(context.child("second"), cfg.clone())
-                .await
-                .expect("failed to re-init");
-
-            // Replay and verify all items in order
-            {
-                let mut replay = journal
-                    .replay(0, 0, NZUsize!(1024), ReadOptions::default())
+            let (journal, items) =
+                replay_journal::<_, Digest>(context.child("second"), cfg.clone())
                     .await
                     .expect("failed to replay");
 
-                let mut items = Vec::new();
-                while let Some(result) = replay.next().await {
-                    let (section, _, item) = result.expect("replay error");
-                    items.push((section, item));
-                }
-                journal = replay.finish().expect("failed to finish replay");
-
-                assert_eq!(items.len(), 3, "Should have 3 items");
-                assert_eq!(items[0], (1, test_digest(100)));
-                assert_eq!(items[1], (5, test_digest(500)));
-                assert_eq!(items[2], (10, test_digest(1000)));
-            }
-
-            // Test replay starting from middle section (5)
-            {
-                let mut replay = journal
-                    .replay(5, 0, NZUsize!(1024), ReadOptions::default())
-                    .await
-                    .expect("failed to replay from section 5");
-
-                let mut items = Vec::new();
-                while let Some(result) = replay.next().await {
-                    let (section, _, item) = result.expect("replay error");
-                    items.push((section, item));
-                }
-                journal = replay.finish().expect("failed to finish replay");
-
-                assert_eq!(items.len(), 2, "Should have 2 items from section 5 onwards");
-                assert_eq!(items[0], (5, test_digest(500)));
-                assert_eq!(items[1], (10, test_digest(1000)));
-            }
+            // Verify all items replayed in order
+            assert_eq!(items.len(), 3, "Should have 3 items");
+            assert_eq!(items[0], (1, 0, test_digest(100)));
+            assert_eq!(items[1], (5, 0, test_digest(500)));
+            assert_eq!(items[2], (10, 0, test_digest(1000)));
 
             journal.destroy().await.expect("failed to destroy");
         });
@@ -2231,8 +2591,8 @@ mod tests {
         // Section 1 has data, section 2 is empty, section 3 has data.
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
-            let mut journal = Journal::init(context.child("first"), cfg.clone())
+            let cfg = test_cfg();
+            let mut journal = init_journal(context.child("first"), cfg.clone())
                 .await
                 .expect("failed to init");
 
@@ -2242,16 +2602,16 @@ mod tests {
                 .await
                 .expect("failed to append");
 
-            // Create section 2 but make it empty via rewind
+            // Create section 2 but make it empty via truncate
             (journal, _) = journal
                 .append(2, &test_digest(200))
                 .await
                 .expect("failed to append");
             journal = journal.sync(2).await.expect("failed to sync");
             journal = journal
-                .rewind_section(2, 0)
+                .test_reopen_section(2, 0)
                 .await
-                .expect("failed to rewind");
+                .expect("failed to truncate");
 
             // Append to section 3
             (journal, _) = journal
@@ -2268,50 +2628,19 @@ mod tests {
 
             // Drop and reopen to test replay
             drop(journal);
-            let mut journal = Journal::<_, Digest>::init(context.child("second"), cfg.clone())
-                .await
-                .expect("failed to re-init");
-
-            // Replay all - should get items from sections 1 and 3, skipping empty section 2
-            {
-                let mut replay = journal
-                    .replay(0, 0, NZUsize!(1024), ReadOptions::default())
+            let (journal, items) =
+                replay_journal::<_, Digest>(context.child("second"), cfg.clone())
                     .await
                     .expect("failed to replay");
 
-                let mut items = Vec::new();
-                while let Some(result) = replay.next().await {
-                    let (section, _, item) = result.expect("replay error");
-                    items.push((section, item));
-                }
-                journal = replay.finish().expect("failed to finish replay");
-
-                assert_eq!(
-                    items.len(),
-                    2,
-                    "Should have 2 items (skipping empty section)"
-                );
-                assert_eq!(items[0], (1, test_digest(100)));
-                assert_eq!(items[1], (3, test_digest(300)));
-            }
-
-            // Replay starting from empty section 2 - should get only section 3
-            {
-                let mut replay = journal
-                    .replay(2, 0, NZUsize!(1024), ReadOptions::default())
-                    .await
-                    .expect("failed to replay from section 2");
-
-                let mut items = Vec::new();
-                while let Some(result) = replay.next().await {
-                    let (section, _, item) = result.expect("replay error");
-                    items.push((section, item));
-                }
-                journal = replay.finish().expect("failed to finish replay");
-
-                assert_eq!(items.len(), 1, "Should have 1 item from section 3");
-                assert_eq!(items[0], (3, test_digest(300)));
-            }
+            // Replay all - should get items from sections 1 and 3, skipping empty section 2
+            assert_eq!(
+                items.len(),
+                2,
+                "Should have 2 items (skipping empty section)"
+            );
+            assert_eq!(items[0], (1, 0, test_digest(100)));
+            assert_eq!(items[1], (3, 0, test_digest(300)));
 
             journal.destroy().await.expect("failed to destroy");
         });
@@ -2326,14 +2655,11 @@ mod tests {
 
             let cfg = Config {
                 partition: "segmented-fixed-validate-before-tail-trim".into(),
-                page_cache: CacheRef::from_pooler(
-                    &context,
-                    NZU16!(LOGICAL_PAGE_SIZE as u16),
-                    NZUsize!(4),
-                ),
+                page_cache: CacheRef::new(NZU16!(LOGICAL_PAGE_SIZE as u16), NZUsize!(4)),
                 write_buffer: NZUsize!(128),
+                replay_buffer: NZUsize!(1024),
             };
-            let mut journal = Journal::<_, u64>::init(context.child("first"), cfg.clone())
+            let mut journal = init_journal::<_, u64>(context.child("first"), cfg.clone())
                 .await
                 .unwrap();
             for value in [11u64, 22, 33, 44] {
@@ -2346,12 +2672,16 @@ mod tests {
                 .open(&cfg.partition, &SECTION.to_be_bytes())
                 .await
                 .unwrap();
-            let mut writer = Writer::new(blob, size, 128, cfg.page_cache.clone())
-                .await
-                .unwrap();
-            writer.resize(30).await.unwrap();
+            let writer = commonware_runtime::buffer::paged::Recovery::open(
+                blob,
+                size,
+                128,
+                cfg.page_cache.clone(),
+            )
+            .await
+            .unwrap();
+            let writer = writer.truncate(30).await.unwrap();
             writer.sync().await.unwrap();
-            drop(writer);
 
             // Five-byte integrity pages crossed by eight-byte journal items:
             //
@@ -2360,7 +2690,7 @@ mod tests {
             // items: [0......8) [8.......16) [16......24) [24..30 tail)
             //
             // Backward sizing stops at valid page 5 and reports 30 logical bytes. Item alignment
-            // alone selects 24, inside torn page 4, which `Writer::resize` cannot preserve.
+            // alone selects 24, inside torn page 4, which `Recovery::truncate` cannot preserve.
             // Forward page validation finds 20 contiguous bytes and selects safe item boundary 16.
             corrupt_page(
                 &context,
@@ -2371,10 +2701,9 @@ mod tests {
             )
             .await;
 
-            let journal = Journal::<_, u64>::init(context.child("recover"), cfg)
+            let journal = init_journal::<_, u64>(context.child("recover"), cfg)
                 .await
                 .unwrap();
-            let journal = replay_all(journal).await;
             assert_eq!(journal.section_len(SECTION).unwrap(), 2);
             assert_eq!(journal.get(SECTION, 0).await.unwrap(), 11);
             assert_eq!(journal.get(SECTION, 1).await.unwrap(), 22);
@@ -2388,8 +2717,8 @@ mod tests {
 
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = aligned_cfg(&context);
-            let mut journal = Journal::<_, u64>::init(context.child("first"), cfg.clone())
+            let cfg = aligned_cfg();
+            let mut journal = init_journal::<_, u64>(context.child("first"), cfg.clone())
                 .await
                 .unwrap();
             for value in 0..6 {
@@ -2409,10 +2738,9 @@ mod tests {
             // must still scan forward, truncate to page 0's 16-byte prefix, and discard items 2-5.
             corrupt_page(&context, &cfg.partition, &SECTION.to_be_bytes(), 1, 16).await;
 
-            let mut journal = Journal::<_, u64>::init(context.child("recover"), cfg.clone())
+            let mut journal = init_journal::<_, u64>(context.child("recover"), cfg.clone())
                 .await
                 .unwrap();
-            journal = replay_all(journal).await;
             assert_eq!(journal.section_len(SECTION).unwrap(), 2);
             assert_eq!(journal.get(SECTION, 0).await.unwrap(), 0);
             assert_eq!(journal.get(SECTION, 1).await.unwrap(), 1);
@@ -2428,13 +2756,100 @@ mod tests {
             assert_eq!(position, 2);
             journal.sync_all().await.unwrap();
 
-            let journal = Journal::<_, u64>::init(context.child("reopen"), cfg)
+            let journal = init_journal::<_, u64>(context.child("reopen"), cfg)
                 .await
                 .unwrap();
             assert_eq!(journal.section_len(SECTION).unwrap(), 3);
             assert_eq!(journal.get(SECTION, 0).await.unwrap(), 0);
             assert_eq!(journal.get(SECTION, 1).await.unwrap(), 1);
             assert_eq!(journal.get(SECTION, 2).await.unwrap(), 99);
+            journal.destroy().await.unwrap();
+        });
+    }
+
+    /// Dropping [Recovery::next] while a tail or torn-page repair awaits durability fails the
+    /// replay, and re-initialization repairs from durable state.
+    #[rstest::rstest]
+    #[case::tail(false)]
+    #[case::torn(true)]
+    fn test_segmented_fixed_replay_dropped_during_repair_fails_replay(#[case] torn: bool) {
+        const SECTION: u64 = 0;
+
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            // Six u64 items fill three 16-byte pages.
+            let cfg = aligned_cfg();
+            let mut journal = init_journal::<_, u64>(context.child("first"), cfg.clone())
+                .await
+                .unwrap();
+            for value in 0..6 {
+                (journal, _) = journal.append(SECTION, &value).await.unwrap();
+            }
+            journal = journal.sync_all().await.unwrap();
+            drop(journal);
+
+            // Tearing interior page 1 leaves items 0-1, and replay repairs it on the first read.
+            // Cutting the tail inside item 5 leaves items 0-4, and replay repairs it after them.
+            let (drained, retained) = if torn {
+                corrupt_page(&context, &cfg.partition, &SECTION.to_be_bytes(), 1, 16).await;
+                (0, 2)
+            } else {
+                let (blob, size) = context
+                    .open(&cfg.partition, &SECTION.to_be_bytes())
+                    .await
+                    .unwrap();
+                let writer = commonware_runtime::buffer::paged::Recovery::open(
+                    blob,
+                    size,
+                    cfg.write_buffer.get(),
+                    cfg.page_cache.clone(),
+                )
+                .await
+                .unwrap();
+                writer.truncate(44).await.unwrap();
+                (5, 5)
+            };
+
+            // Replay up to the damage, gate syncs so the repair suspends, and drop the in-flight
+            // next().
+            let pending = PendingSyncs::default();
+            let gated = DelayedSyncContext {
+                inner: context.child("second"),
+                pending: pending.clone(),
+            };
+            let mut replay = recover::<_, u64>(gated, cfg.clone(), ReadOptions::default())
+                .await
+                .unwrap();
+            for value in 0..drained {
+                assert_eq!(
+                    replay.next().await.unwrap().unwrap(),
+                    (SECTION, value, value)
+                );
+            }
+            pending.arm();
+            {
+                let next = replay.next();
+                futures::pin_mut!(next);
+                assert!(futures::poll!(next.as_mut()).is_pending());
+            }
+            release_pending_syncs(&pending);
+
+            // The interrupted repair fails the replay.
+            assert!(matches!(
+                replay.next().await,
+                Some(Err(Error::ReplayInterrupted))
+            ));
+            assert!(replay.next().await.is_none());
+            assert!(matches!(replay.finish().await, Err(Error::ReplayFailed)));
+
+            // Re-initialization repairs from durable state.
+            let journal = init_journal::<_, u64>(context.child("third"), cfg)
+                .await
+                .unwrap();
+            assert_eq!(journal.section_len(SECTION).unwrap(), retained);
+            for value in 0..retained {
+                assert_eq!(journal.get(SECTION, value).await.unwrap(), value);
+            }
             journal.destroy().await.unwrap();
         });
     }
@@ -2454,8 +2869,8 @@ mod tests {
         // items).
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
-            let mut journal = Journal::init(context.child("first"), cfg.clone())
+            let cfg = test_cfg();
+            let mut journal = init_journal(context.child("first"), cfg.clone())
                 .await
                 .expect("failed to init");
 
@@ -2486,10 +2901,9 @@ mod tests {
 
             // Reopen and drain recovery. Writer removes the torn physical tail while replay rounds
             // the remaining logical prefix down to complete items.
-            let journal = Journal::<_, Digest>::init(context.child("second"), cfg.clone())
+            let journal = init_journal::<_, Digest>(context.child("second"), cfg.clone())
                 .await
                 .expect("failed to re-init");
-            let journal = replay_all(journal).await;
 
             // Verify section now has only 2 items
             assert_eq!(journal.section_len(1).unwrap(), 2);
@@ -2522,12 +2936,13 @@ mod tests {
         executor.start(|context| async move {
             let cfg = Config {
                 partition: "clear-test".into(),
-                page_cache: CacheRef::from_pooler(&context, PAGE_SIZE, PAGE_CACHE_SIZE),
+                page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
                 write_buffer: NZUsize!(1024),
+                replay_buffer: NZUsize!(1024),
             };
 
             let mut journal: Journal<_, Digest> =
-                Journal::init(context.child("journal"), cfg.clone())
+                init_journal(context.child("journal"), cfg.clone())
                     .await
                     .expect("Failed to initialize journal");
 
@@ -2583,8 +2998,8 @@ mod tests {
     fn test_last_missing_section_returns_error() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
-            let journal = Journal::<_, Digest>::init(context.child("storage"), cfg.clone())
+            let cfg = test_cfg();
+            let journal = init_journal::<_, Digest>(context.child("storage"), cfg.clone())
                 .await
                 .expect("failed to init");
 
@@ -2602,11 +3017,11 @@ mod tests {
     }
 
     #[test_traced]
-    fn test_last_after_rewind_to_zero() {
+    fn test_last_after_truncate_to_zero() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
-            let mut journal = Journal::init(context.child("storage"), cfg.clone())
+            let cfg = test_cfg();
+            let mut journal = init_journal(context.child("storage"), cfg.clone())
                 .await
                 .expect("failed to init");
 
@@ -2616,7 +3031,7 @@ mod tests {
 
             assert!(journal.last(0).await.unwrap().is_some());
 
-            journal = journal.rewind(0, 0).await.unwrap();
+            journal = journal.test_reopen_at_most(0, 0).await.unwrap();
             assert_eq!(journal.last(0).await.unwrap(), None);
 
             journal.destroy().await.unwrap();
@@ -2627,8 +3042,8 @@ mod tests {
     fn test_last_pruned_section_returns_error() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
-            let mut journal = Journal::<_, Digest>::init(context.child("storage"), cfg.clone())
+            let cfg = test_cfg();
+            let mut journal = init_journal::<_, Digest>(context.child("storage"), cfg.clone())
                 .await
                 .expect("failed to init");
 
@@ -2652,8 +3067,8 @@ mod tests {
     fn test_get_many_empty() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
-            let mut journal = Journal::init(context.child("storage"), cfg).await.unwrap();
+            let cfg = test_cfg();
+            let mut journal = init_journal(context.child("storage"), cfg).await.unwrap();
             (journal, _) = journal.append(0, &test_digest(0)).await.unwrap();
             assert_eq!(journal.section_len(0).unwrap(), 1);
 
@@ -2670,8 +3085,8 @@ mod tests {
     fn test_get_many_single_section() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
-            let mut journal = Journal::init(context.child("storage"), cfg).await.unwrap();
+            let cfg = test_cfg();
+            let mut journal = init_journal(context.child("storage"), cfg).await.unwrap();
 
             for i in 0..5 {
                 (journal, _) = journal.append(0, &test_digest(i)).await.unwrap();
@@ -2700,8 +3115,8 @@ mod tests {
         // Read a sparse subset of positions.
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
-            let mut journal = Journal::init(context.child("storage"), cfg).await.unwrap();
+            let cfg = test_cfg();
+            let mut journal = init_journal(context.child("storage"), cfg).await.unwrap();
 
             for i in 0..10 {
                 (journal, _) = journal.append(0, &test_digest(i)).await.unwrap();
@@ -2725,8 +3140,8 @@ mod tests {
     fn test_get_many_bad_section() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
-            let journal = Journal::<_, Digest>::init(context.child("storage"), cfg)
+            let cfg = test_cfg();
+            let journal = init_journal::<_, Digest>(context.child("storage"), cfg)
                 .await
                 .unwrap();
 
@@ -2743,8 +3158,8 @@ mod tests {
         // Verify batch read matches individual reads.
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
-            let mut journal = Journal::init(context.child("storage"), cfg).await.unwrap();
+            let cfg = test_cfg();
+            let mut journal = init_journal(context.child("storage"), cfg).await.unwrap();
 
             for i in 0..8 {
                 (journal, _) = journal.append(0, &test_digest(i)).await.unwrap();
@@ -2775,8 +3190,8 @@ mod tests {
                 inner: context,
                 pending: pending.clone(),
             };
-            let cfg = test_cfg(&context);
-            let mut journal = Journal::init(context.child("storage"), cfg)
+            let cfg = test_cfg();
+            let mut journal = init_journal(context.child("storage"), cfg)
                 .await
                 .expect("failed to init");
 
@@ -2831,8 +3246,8 @@ mod tests {
                 inner: context,
                 pending: pending.clone(),
             };
-            let cfg = test_cfg(&context);
-            let mut journal = Journal::init(context.child("storage"), cfg)
+            let cfg = test_cfg();
+            let mut journal = init_journal(context.child("storage"), cfg)
                 .await
                 .expect("failed to init");
 
@@ -2884,8 +3299,8 @@ mod tests {
                 inner: context,
                 pending: pending.clone(),
             };
-            let cfg = test_cfg(&context);
-            let mut journal = Journal::init(context.child("storage"), cfg)
+            let cfg = test_cfg();
+            let mut journal = init_journal(context.child("storage"), cfg)
                 .await
                 .expect("failed to init");
 
@@ -2940,67 +3355,6 @@ mod tests {
     }
 
     #[test_traced]
-    fn test_segmented_fixed_rewind_waits_for_in_flight_start_sync() {
-        let executor = deterministic::Runner::default();
-        executor.start(|context| async move {
-            let pending = PendingSyncs::default();
-            let context = DelayedSyncContext {
-                inner: context,
-                pending: pending.clone(),
-            };
-            let cfg = test_cfg(&context);
-            let mut journal = Journal::init(context.child("storage"), cfg)
-                .await
-                .expect("failed to init");
-
-            (journal, _) = journal
-                .append(1, &test_digest(0))
-                .await
-                .expect("failed to append");
-            (journal, _) = journal
-                .append(2, &test_digest(1))
-                .await
-                .expect("failed to append");
-            let handle;
-            (journal, handle) = journal.start_sync(2).await.expect("failed to start sync");
-            assert!(!pending.lock().is_empty());
-
-            let size = journal.size(1).expect("failed to get size");
-            let started = Arc::new(AtomicUsize::new(0));
-            let completed = Arc::new(AtomicUsize::new(0));
-            let started_clone = started.clone();
-            let completed_clone = completed.clone();
-            let waiter = context.inner.child("rewind").spawn(move |_| async move {
-                started_clone.fetch_add(1, Ordering::Relaxed);
-                journal = journal.rewind(1, size).await.expect("failed to rewind");
-                completed_clone.fetch_add(1, Ordering::Relaxed);
-                journal
-            });
-
-            while started.load(Ordering::Relaxed) == 0 {
-                commonware_runtime::reschedule().await;
-            }
-            commonware_runtime::reschedule().await;
-            assert_eq!(
-                completed.load(Ordering::Relaxed),
-                0,
-                "rewind must wait for in-flight syncs on removed sections"
-            );
-
-            release_pending_syncs(&pending);
-            handle
-                .await
-                .expect("sync handle should complete despite rewind");
-            while completed.load(Ordering::Relaxed) == 0 {
-                commonware_runtime::reschedule().await;
-            }
-            let journal = waiter.await.expect("rewind task failed");
-            assert_eq!(journal.size(2).expect("failed to get size"), 0);
-            journal.destroy().await.expect("failed to destroy");
-        });
-    }
-
-    #[test_traced]
     fn test_segmented_fixed_prune_surfaces_failed_in_flight_start_sync() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
@@ -3009,8 +3363,8 @@ mod tests {
                 inner: context,
                 pending: pending.clone(),
             };
-            let cfg = test_cfg(&context);
-            let mut journal = Journal::init(context.child("storage"), cfg)
+            let cfg = test_cfg();
+            let mut journal = init_journal(context.child("storage"), cfg)
                 .await
                 .expect("failed to init");
 
@@ -3030,6 +3384,77 @@ mod tests {
 
             let err = handle.await.expect_err("sync handle should fail");
             assert!(matches!(err, RError::Io(_)));
+        });
+    }
+
+    /// Cancelling the read that opens the writers or an ordinary replay read invalidates the
+    /// replay without changing its durable data.
+    #[rstest::rstest]
+    #[case::finish(false)]
+    #[case::next(true)]
+    fn test_segmented_fixed_replay_dropped_during_read_fails_replay(
+        #[case] resume: bool,
+        #[values(0, 2)] drained: u64,
+    ) {
+        deterministic::Runner::default().start(|context| async move {
+            const SECTION: u64 = 0;
+
+            // Twelve u64 items fill six 16-byte pages. The replay reads one page at a time and
+            // keeps three more in flight, so the call after the first page's two items starts
+            // another read.
+            let cfg = Config {
+                replay_buffer: NZUsize!(16),
+                ..aligned_cfg()
+            };
+            let mut journal = init_journal::<_, u64>(context.child("seed"), cfg.clone())
+                .await
+                .unwrap();
+            for value in 0..12 {
+                (journal, _) = journal.append(SECTION, &value).await.unwrap();
+            }
+            drop(journal.sync_all().await.unwrap());
+
+            let (gated, gate) =
+                ReadGateContext::new(context.child("cancel"), cfg.partition.clone());
+            let mut replay = recover::<_, u64>(gated, cfg.clone(), ReadOptions::default())
+                .await
+                .unwrap();
+
+            // Dropping a call before it is polled starts no read and leaves the replay usable.
+            // The first polled call opens the writer, so with nothing drained the gate parks its
+            // tail read.
+            drop(replay.next());
+            for value in 0..drained {
+                assert_eq!(
+                    replay.next().await.unwrap().unwrap(),
+                    (SECTION, value, value)
+                );
+            }
+            gate.arm();
+            {
+                let next = replay.next();
+                futures::pin_mut!(next);
+                assert!(futures::poll!(next.as_mut()).is_pending());
+                assert!(gate.blocked() > 0);
+            }
+            gate.disarm();
+
+            if resume {
+                assert!(matches!(
+                    replay.next().await,
+                    Some(Err(Error::ReplayInterrupted))
+                ));
+                assert!(replay.next().await.is_none());
+                assert!(replay.next().await.is_none());
+            }
+            assert!(matches!(replay.finish().await, Err(Error::ReplayFailed)));
+
+            let (journal, items) = replay_journal::<_, u64>(context.child("reopen"), cfg)
+                .await
+                .unwrap();
+            let expected: Vec<_> = (0..12).map(|value| (SECTION, value, value)).collect();
+            assert_eq!(items, expected);
+            journal.destroy().await.unwrap();
         });
     }
 }

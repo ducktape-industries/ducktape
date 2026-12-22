@@ -1,10 +1,11 @@
 use std::io;
 
 use borsh::{BorshDeserialize, BorshSerialize};
-use commonware_codec::{Decode, Encode, Read};
+use commonware_codec::{Copying, Decode, Encode, Read};
 use commonware_consensus::marshal::Start;
 use commonware_consensus::simplex::scheme::ed25519::Scheme;
 use commonware_cryptography::certificate::Verifier as _;
+use commonware_cryptography::{Digested, Digestible as _};
 use host::Tip;
 use node::{Block, Digest};
 
@@ -24,9 +25,11 @@ impl Anchor {
         }
     }
 
-    pub fn start(&self) -> Start<Scheme, Digest, Block> {
+    pub fn start(&self) -> Start<Scheme, Digest, Digested<Block>> {
         match self {
-            Anchor::Genesis(block) => Start::Genesis(block.clone()),
+            Anchor::Genesis(block) => {
+                Start::Genesis(Digested::precomputed(block.clone(), block.digest()))
+            }
             Anchor::Finalized(certificate) => Start::Floor(certificate.clone()),
         }
     }
@@ -67,7 +70,7 @@ fn codec<T: Encode>(value: &T) -> Vec<u8> {
 }
 
 fn decoded<T: Read>(bytes: &[u8], cfg: &T::Cfg) -> io::Result<T> {
-    T::decode_cfg(bytes, cfg).map_err(invalid)
+    T::decode_cfg(Copying(bytes), cfg).map_err(invalid)
 }
 
 fn invalid(error: impl ToString) -> io::Error {

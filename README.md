@@ -2161,7 +2161,9 @@ pass has asked the members (whether or not each answered), and the source
 answers that it does not serve it, the blob was released after the block that reads it: the
 node waits until the source's head has applied that block, re-adopts the
 state at that head through the join's own sync (each program's op log
-resumes from what the node holds, so only what changed is fetched), logs
+resumes from what the node holds, so only what changed is fetched, and in the
+files it already has open, since a reader of an earlier view may still hold
+them and no file opens twice), logs
 `state_readopted` with the height, the block and the blob, and goes on: the
 blocks up to that head are replayed, not applied. So that a follower behind
 its source replays such blocks instead, a joined node with a source holds
@@ -2667,7 +2669,7 @@ once.
 
 | Layer | Where | What |
 | --- | --- | --- |
-| Kernel | `crates/kernel/` | `abi` (the bytes ABI), `program` (the small program SDK the fixtures compile against), `runtime` (the wasmtime embedding), `state` (the authenticated store and its commitments), `host` (the sandbox: submit, query, and the messages a frame emits, run in that frame), `node` (frames, blocks, the mempool), `consensus` (Simplex BFT over marshal, per-epoch engines, catch-up), `statesync` (a joiner adopts a network's state); `fixtures/` is its own workspace of wasm32 test programs, which `fixture-wasm` compiles from source whenever the test suites build, packing the interface a fixture declares as its `ducktape.schema` section |
+| Kernel | `crates/kernel/` | `abi` (the bytes ABI), `program` (the small program SDK the fixtures compile against), `runtime` (the wasmtime embedding), `state-proof` (the bytes state is committed in, and the checks of a proof against them), `state` (the authenticated store and its commitments), `host` (the sandbox: submit, query, and the messages a frame emits, run in that frame), `node` (frames, blocks, the mempool), `consensus` (Simplex BFT over marshal, per-epoch engines, catch-up), `statesync` (a joiner adopts a network's state); `fixtures/` is its own workspace of wasm32 test programs, which `fixture-wasm` compiles from source whenever the test suites build, packing the interface a fixture declares as its `ducktape.schema` section |
 | Programs | forge `programs` (`duck://duckpond-725bcad1/forge/programs`) | The contracts a program compiles against (`crates/kernel/abi` here, which it takes by git at the core rev it pins, and the full program SDK, programs `crates/sdk/program`), the system programs (programs `crates/system/`: the boot set, `programs`, `valset`, `identity`, `blobs`, `awaits` and `halo`, whose suite founds this host over their bytes, and `scheduler`, `access`, `ownership` and `crosspond`) and the app programs |
 | Blobs | `crates/blob/` | `blob`: the framing a blob's id hashes and the blobs program's contract (wasm32, no features); the content-addressed store (feature `store`); and the service a node gathers, serves and receipts blobs with over halo (feature `node`) |
 | Network | `crates/networking/halo/`, `crates/networking/live-wire/` | `halo`, the network between members off consensus: QUIC on UDP at each member's registered halo address, admission of current members by node key, lanes bound by name over the halo role's table, the egress pacer and its priority classes; `live-wire`, the messages a desktop client and a node speak to publish and subscribe to live tracks, which a client links on its own |

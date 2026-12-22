@@ -13,12 +13,11 @@ use abi::{BlobId, ProgramId, Refusal, reason};
 use commonware_consensus::simplex::scheme::ed25519::Scheme;
 use commonware_cryptography::{Hasher as _, Sha256};
 use commonware_parallel::Sequential;
-use commonware_storage::qmdb::sync;
 use consensus::{Certificate, validators_of};
-use futures::{Stream, StreamExt as _};
+use futures::{FutureExt as _, Stream, StreamExt as _};
 use host::protocol::Recovery;
-use node::{Digest, Node, Synced};
-use state::{Adoption, Commitment, SyncFailure, SyncTarget, commitment_name};
+use node::{Node, Synced};
+use state::{Adoption, Commitment, Files, SyncFailure, SyncTarget, commitment_name};
 
 pub use bulk::{Bulk, HeldClosing, bulk_join, bulk_readopt};
 pub use consensus::Anchor;
@@ -28,9 +27,6 @@ pub use serve::{
     Anchors, AnswerBounds, Hold, Holds, Published, Served, anchored, held, manifest, serve,
 };
 pub use wire::{Head, Manifest, Request, Response};
-
-pub type SyncRequest = sync::Request<state::Family>;
-pub type SyncResponse = sync::Response<state::Family, state::Op, Digest>;
 
 pub const ATTEMPTS_PER_LINE: u64 = 10;
 
@@ -79,6 +75,8 @@ pub enum Error {
     Install(BlobId, Box<dyn std::error::Error + Send + Sync>),
     #[error("the source's protocol record does not read whole")]
     Rules,
+    #[error("the sync stopped short of the head it was to reach")]
+    Stopped,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -86,6 +84,10 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub type Holding = Box<dyn std::any::Any + Send>;
 
 pub type Ending = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
+
+type Stopped = futures::future::Shared<Ending>;
+
+type Open<E> = BTreeMap<ProgramId, Files<E>>;
 
 /// A source's head and the number of the hold it keeps on it while `ending` is pending.
 pub struct Held {
@@ -236,7 +238,7 @@ pub async fn readopt<E: Context, X: Exchange>(
     context: E,
     name: &str,
     parts: host::Parts,
-    adoption: Adoption,
+    adoption: Adoption<E>,
     network: Vec<u8>,
     pause: Duration,
     exchange: X,
@@ -332,7 +334,7 @@ async fn adopting<E: Context, X: Exchange>(
     mut context: E,
     name: &str,
     mut over: Over<'_>,
-    mut adoption: Adoption,
+    mut adoption: Adoption<E>,
     network: Vec<u8>,
     asking: &Asking<E, X>,
     past: Option<u64>,
@@ -349,7 +351,7 @@ async fn adopting<E: Context, X: Exchange>(
     loop {
         let (head, commitments) = match placed.take() {
             Some(placed) => placed,
-            None => adopted_head(&context, name, asking, past).await?,
+            None => adopted_head(&context, name, asking, past, &mut adoption.files).await?,
         };
         let synced = Synced {
             height: head.tip.height,
@@ -398,7 +400,8 @@ async fn adopting<E: Context, X: Exchange>(
         if !source_moved {
             return Err(Error::Blob(blob));
         }
-        drop(node);
+        let rewritten = adoption.replaced().len();
+        (_, adoption) = node.release().await?;
         retargets += 1;
         tracing::info!(
             target: "ducktape::sync",
@@ -406,7 +409,7 @@ async fn adopting<E: Context, X: Exchange>(
             reason = "blob_released",
             height = head.tip.height,
             unserved = unserved.len(),
-            rewritten = adoption.replaced().len(),
+            rewritten,
             retargets,
             "the source no longer serves code the adopted state runs; it reads the head again"
         );
@@ -517,7 +520,7 @@ async fn opened<E: Context>(
         .await
         .map_err(unopened)?;
         let opened_at = commitment.target().map_err(unopened)?;
-        let at_the_heads_target = opened_at.as_ref() == Some(target);
+        let at_the_heads_target = opened_at == *target;
         if !at_the_heads_target {
             return Err(Unmatched {
                 reason: "snapshot_target",
@@ -536,6 +539,7 @@ async fn adopted_head<E: Context, X: Exchange>(
     name: &str,
     asking: &Asking<E, X>,
     past: Option<u64>,
+    open: &mut Open<E>,
 ) -> Result<(Head, BTreeMap<ProgramId, Commitment<E>>)> {
     let mut retargets: u64 = 0;
     let mut ended: u64 = 0;
@@ -550,8 +554,12 @@ async fn adopted_head<E: Context, X: Exchange>(
             asking.context.sleep(asking.pause).await;
             continue;
         }
-        let syncing = synced_to(context, name, asking, &head.targets, number);
-        let Some(synced) = while_held(syncing, hold).await else {
+        let synced = synced_to(context, name, asking, &head.targets, number, hold, open).await;
+        let error = match synced {
+            Ok(commitments) => return Ok((head, commitments)),
+            Err(error) => error,
+        };
+        if matches!(error, Error::Stopped) {
             retargets += 1;
             ended += 1;
             if ended.is_power_of_two() {
@@ -567,11 +575,7 @@ async fn adopted_head<E: Context, X: Exchange>(
             }
             asking.context.sleep(asking.pause).await;
             continue;
-        };
-        let error = match synced {
-            Ok(commitments) => return Ok((head, commitments)),
-            Err(error) => error,
-        };
+        }
         if !pruned_past(&error) {
             return Err(error);
         }
@@ -587,60 +591,81 @@ async fn adopted_head<E: Context, X: Exchange>(
     }
 }
 
-async fn while_held<T>(work: impl Future<Output = T>, hold: Ending) -> Option<T> {
-    let work = std::pin::pin!(work);
-    match futures::future::select(work, hold).await {
-        futures::future::Either::Left((done, _)) => Some(done),
-        futures::future::Either::Right(_) => None,
-    }
-}
-
 async fn synced_to<E: Context, X: Exchange>(
     context: &E,
     name: &str,
     asking: &Asking<E, X>,
     targets: &BTreeMap<ProgramId, SyncTarget>,
     hold: Option<u64>,
+    ending: Ending,
+    open: &mut Open<E>,
 ) -> Result<BTreeMap<ProgramId, Commitment<E>>> {
+    let (stop, stopping) = futures::channel::oneshot::channel::<()>();
+    let stopped: Ending = Box::pin(async move {
+        futures::future::select(ending, stopping).await;
+    });
+    let stopped = stopped.shared();
+    let mut stop = Some(stop);
     let mut syncing: futures::stream::FuturesUnordered<_> = targets
         .iter()
-        .map(|(program, target)| async move {
+        .map(|(program, target)| {
             let source = Remote {
                 asking: asking.clone(),
                 program: program.clone(),
+                stopped: stopped.clone(),
             };
-            let partition = commitment_name(name, program);
-            let commitment = Commitment::sync_from(
-                context
-                    .child("sync")
-                    .with_attribute("program", program.as_str()),
-                &partition,
-                target.clone(),
-                source,
-            )
-            .await
-            .map_err(|failure| match failure {
-                SyncFailure::Source(error) => error,
-                SyncFailure::State(error) => Error::State(error),
-            })?;
-            Ok::<_, Error>((program, commitment))
+            let mut files = open.remove(program);
+            async move {
+                let synced = Commitment::sync_over(
+                    context
+                        .child("sync")
+                        .with_attribute("program", program.as_str()),
+                    &commitment_name(name, program),
+                    &mut files,
+                    target.clone(),
+                    source,
+                )
+                .await;
+                (program, synced, files)
+            }
         })
         .collect();
     let mut commitments = BTreeMap::new();
-    while let Some(synced) = syncing.next().await {
-        let (program, commitment) = synced?;
-        commitments.insert(program.clone(), commitment);
-        tracing::debug!(
-            target: "ducktape::sync",
-            event = "join_synced",
-            program = program.as_str(),
-            synced = commitments.len(),
-            programs = targets.len(),
-            "the join synced a program's commitment"
-        );
-        release(asking, hold, program);
+    let mut unsynced = None;
+    while let Some((program, synced, files)) = syncing.next().await {
+        let error = match synced {
+            Ok(commitment) => {
+                commitments.insert(program.clone(), commitment);
+                tracing::debug!(
+                    target: "ducktape::sync",
+                    event = "join_synced",
+                    program = program.as_str(),
+                    synced = commitments.len(),
+                    programs = targets.len(),
+                    "the join synced a program's commitment"
+                );
+                release(asking, hold, program);
+                continue;
+            }
+            Err(SyncFailure::Source(error)) => error,
+            Err(SyncFailure::State(error)) => return Err(error.into()),
+        };
+        let goes_on = pruned_past(&error) || matches!(error, Error::Stopped);
+        if !goes_on {
+            return Err(error);
+        }
+        open.extend(files.map(|files| (program.clone(), files)));
+        unsynced.get_or_insert(error);
+        stop = None;
     }
-    Ok(commitments)
+    drop(stop);
+    let Some(error) = unsynced else {
+        return Ok(commitments);
+    };
+    for (program, commitment) in commitments {
+        open.insert(program, commitment.into_files()?);
+    }
+    Err(error)
 }
 
 fn release<E: Context, X: Exchange>(asking: &Asking<E, X>, hold: Option<u64>, program: &ProgramId) {

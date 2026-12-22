@@ -207,7 +207,7 @@ impl<E: Context> Ctx<E> {
         self.daemon.sync(request).await
     }
 
-    pub(crate) async fn held_head(&self) -> Result<(statesync::Response, Option<crate::HeldHead>)> {
+    pub(crate) async fn held_head(&self) -> Result<(statesync::Response, crate::HeldHead)> {
         self.daemon.held_head().await
     }
 

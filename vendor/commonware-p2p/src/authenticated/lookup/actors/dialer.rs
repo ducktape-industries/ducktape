@@ -11,29 +11,35 @@ use crate::{
             },
             metrics,
         },
+        stream::Config as StreamConfig,
     },
 };
-use commonware_cryptography::Signer;
+use commonware_cryptography::PublicKey;
 use commonware_macros::{select, select_loop};
 use commonware_runtime::{
-    BufferPooler, Clock, ContextCell, Handle, Metrics, Network, Resolver, SinkOf, Spawner,
-    StreamOf, spawn_cell,
+    Clock, ContextCell, Handle, Metrics, Network, Resolver, SinkOf, Spawner, StreamOf, spawn_cell,
     telemetry::metrics::{CounterFamily, MetricsExt as _},
 };
-use commonware_stream::encrypted::{Config as StreamConfig, dial};
+use commonware_stream::Upgrader;
+use commonware_utils::SystemTimeExt;
 use rand::seq::{IndexedRandom, SliceRandom};
 use rand_core::CryptoRng;
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 use tracing::debug;
 
 // Mailbox for the spawner actor.
-type SupervisorMailbox<E, C> =
-    Mailbox<spawner::Message<SinkOf<E>, StreamOf<E>, <C as Signer>::PublicKey>>;
+type SupervisorMailbox<E, U> = Mailbox<
+    spawner::Message<
+        <U as Upgrader>::Sender<StreamOf<E>, SinkOf<E>>,
+        <U as Upgrader>::Receiver<StreamOf<E>, SinkOf<E>>,
+        <U as Upgrader>::PublicKey,
+    >,
+>;
 
 /// Configuration for the dialer actor.
-pub struct Config<C: Signer> {
-    /// Configuration for the stream.
-    pub stream_cfg: StreamConfig<C>,
+pub struct Config<U: Upgrader> {
+    /// Settings for authenticating and wrapping connections.
+    pub stream: Arc<StreamConfig<U>>,
 
     /// Maximum duration of an outbound dial attempt.
     pub dial_timeout: Duration,
@@ -52,34 +58,35 @@ pub struct Config<C: Signer> {
 }
 
 /// Actor responsible for dialing peers and establishing outgoing connections.
-pub struct Actor<E: Spawner + BufferPooler + Clock + Network + Resolver + Metrics, C: Signer> {
+pub struct Actor<E: Spawner + Clock + Network + Resolver + Metrics, U: Upgrader>
+where
+    U::PublicKey: PublicKey,
+{
     context: ContextCell<E>,
 
-    // ---------- State ----------
     /// The list of peers to dial.
-    queue: Vec<C::PublicKey>,
+    queue: Vec<U::PublicKey>,
 
-    // ---------- Configuration ----------
-    stream_cfg: StreamConfig<C>,
+    stream: Arc<StreamConfig<U>>,
     dial_timeout: Duration,
     dial_frequency: Duration,
     peer_connection_cooldown: Duration,
     allow_private_ips: bool,
 
-    // ---------- Metrics ----------
     /// The number of dial attempts made to each peer.
-    attempts: CounterFamily<metrics::Peer<C::PublicKey>>,
+    attempts: CounterFamily<metrics::Peer<U::PublicKey>>,
 }
 
-impl<E: Spawner + BufferPooler + Clock + Network + Resolver + CryptoRng + Metrics, C: Signer>
-    Actor<E, C>
+impl<E: Spawner + Clock + Network + Resolver + CryptoRng + Metrics, U: Upgrader> Actor<E, U>
+where
+    U::PublicKey: PublicKey,
 {
-    pub fn new(context: E, cfg: Config<C>) -> Self {
+    pub fn new(context: E, cfg: Config<U>) -> Self {
         let attempts = context.family("attempts", "The number of dial attempts made to each peer");
         Self {
             context: ContextCell::new(context),
             queue: Vec::new(),
-            stream_cfg: cfg.stream_cfg,
+            stream: cfg.stream,
             dial_timeout: cfg.dial_timeout,
             dial_frequency: cfg.dial_frequency,
             peer_connection_cooldown: cfg.peer_connection_cooldown,
@@ -91,9 +98,9 @@ impl<E: Spawner + BufferPooler + Clock + Network + Resolver + CryptoRng + Metric
     /// Dial a peer for which we have a reservation.
     fn dial_peer(
         &mut self,
-        reservation: Reservation<C::PublicKey>,
+        reservation: Reservation<U::PublicKey>,
         ingress: Ingress,
-        supervisor: &mut SupervisorMailbox<E, C>,
+        supervisor: &mut SupervisorMailbox<E, U>,
     ) {
         // Extract metadata from the reservation
         let Metadata::Dialer(peer) = reservation.metadata().clone() else {
@@ -105,7 +112,7 @@ impl<E: Spawner + BufferPooler + Clock + Network + Resolver + CryptoRng + Metric
 
         // Spawn dialer to connect to peer
         self.context.child("dialer").spawn({
-            let config = self.stream_cfg.clone();
+            let stream = self.stream.clone();
             let mut supervisor = supervisor.clone();
             let allow_private_ips = self.allow_private_ips;
             let dial_timeout = self.dial_timeout;
@@ -124,8 +131,8 @@ impl<E: Spawner + BufferPooler + Clock + Network + Resolver + CryptoRng + Metric
                     };
 
                     // Attempt to dial peer
-                    let (sink, stream) = match context.dial(address).await {
-                        Ok(stream) => stream,
+                    let (sink, raw_stream) = match context.dial(address).await {
+                        Ok(connection) => connection,
                         Err(err) => {
                             debug!(?err, "failed to dial peer");
                             return;
@@ -134,7 +141,8 @@ impl<E: Spawner + BufferPooler + Clock + Network + Resolver + CryptoRng + Metric
                     debug!(?peer, ?address, "dialed peer");
 
                     // Upgrade connection
-                    let connection = match dial(context, config, peer.clone(), stream, sink).await {
+                    let connection = stream.dial(context, peer.clone(), raw_stream, sink).await;
+                    let connection = match connection {
                         Ok(instance) => instance,
                         Err(err) => {
                             debug!(?err, "failed to upgrade connection");
@@ -160,16 +168,16 @@ impl<E: Spawner + BufferPooler + Clock + Network + Resolver + CryptoRng + Metric
     /// Start the dialer actor.
     pub fn start(
         mut self,
-        tracker: tracker::Mailbox<C::PublicKey>,
-        supervisor: SupervisorMailbox<E, C>,
+        tracker: tracker::Mailbox<U::PublicKey>,
+        supervisor: SupervisorMailbox<E, U>,
     ) -> Handle<()> {
         spawn_cell!(self.context, self.run(tracker, supervisor))
     }
 
     async fn run(
         mut self,
-        tracker: tracker::Mailbox<C::PublicKey>,
-        mut supervisor: SupervisorMailbox<E, C>,
+        tracker: tracker::Mailbox<U::PublicKey>,
+        mut supervisor: SupervisorMailbox<E, U>,
     ) {
         let mut dial_deadline = self.context.current();
         select_loop! {
@@ -191,7 +199,9 @@ impl<E: Spawner + BufferPooler + Clock + Network + Resolver + CryptoRng + Metric
                 // Set next deadline.
                 dial_deadline = if self.queue.is_empty() {
                     let min = now + self.dial_frequency;
-                    let max = (now + self.peer_connection_cooldown).max(min);
+                    let max = now
+                        .saturating_add_ext(self.peer_connection_cooldown)
+                        .max(min);
                     next_query_at.unwrap_or(max).clamp(min, max)
                 } else {
                     now + self.dial_frequency
@@ -217,26 +227,22 @@ mod tests {
         lookup::actors::tracker::{Metadata, ingress::Releaser},
     };
     use commonware_actor::mailbox;
-    use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
+    use commonware_cryptography::{
+        ChaCha20Poly1305, Signer as _,
+        ed25519::{PrivateKey, PublicKey},
+    };
     use commonware_macros::select;
     use commonware_runtime::{Clock, Runner, Supervisor as _, deterministic};
-    use commonware_stream::encrypted::Config as StreamConfig;
+    use commonware_stream::{
+        cups::{self, Cups},
+        sake::{self, Sake},
+        utils::Timeout,
+    };
     use commonware_utils::NZUsize;
     use std::{
         net::{Ipv4Addr, SocketAddr},
         time::Duration,
     };
-
-    fn test_stream_config(signing_key: PrivateKey) -> StreamConfig<PrivateKey> {
-        StreamConfig {
-            signing_key,
-            namespace: b"test".to_vec(),
-            max_message_size: 1024,
-            handshake_timeout: Duration::from_secs(5),
-            synchrony_bound: Duration::from_secs(5),
-            max_handshake_age: Duration::from_secs(10),
-        }
-    }
 
     #[test]
     fn test_dial_timeout_releases_reservation() {
@@ -248,7 +254,7 @@ mod tests {
             let dial_timeout = Duration::from_millis(100);
 
             // The deterministic network completes the transport dial immediately, but retaining
-            // the listener without accepting leaves the encrypted handshake pending.
+            // the listener without accepting leaves the handshake pending.
             let _listener = context
                 .bind(address)
                 .await
@@ -256,7 +262,22 @@ mod tests {
             let mut dialer = Actor::new(
                 context.child("dialer"),
                 Config {
-                    stream_cfg: test_stream_config(signer),
+                    stream: Arc::new(StreamConfig::new(
+                        Timeout::new(
+                            Cups::<_, ChaCha20Poly1305>::new(
+                                Sake {
+                                    signer,
+                                    synchrony_bound: Duration::from_secs(5),
+                                    max_handshake_age: Duration::from_secs(10),
+                                    version: sake::Version::V1,
+                                },
+                                cups::Version::V1,
+                            ),
+                            Duration::from_secs(5),
+                        ),
+                        b"test",
+                        1024,
+                    )),
                     dial_timeout,
                     dial_frequency: Duration::from_secs(1),
                     peer_connection_cooldown: Duration::from_secs(60),
@@ -305,7 +326,22 @@ mod tests {
             let dial_frequency = Duration::from_millis(100);
 
             let dialer_cfg = Config {
-                stream_cfg: test_stream_config(signer),
+                stream: Arc::new(StreamConfig::new(
+                    Timeout::new(
+                        Cups::<_, ChaCha20Poly1305>::new(
+                            Sake {
+                                signer,
+                                synchrony_bound: Duration::from_secs(5),
+                                max_handshake_age: Duration::from_secs(10),
+                                version: sake::Version::V1,
+                            },
+                            cups::Version::V1,
+                        ),
+                        Duration::from_secs(5),
+                    ),
+                    b"test",
+                    1024,
+                )),
                 dial_timeout: Duration::from_secs(15),
                 dial_frequency,
                 peer_connection_cooldown: Duration::from_secs(60),
@@ -392,7 +428,22 @@ mod tests {
             let dialer = Actor::new(
                 context.child("dialer"),
                 Config {
-                    stream_cfg: test_stream_config(signer),
+                    stream: Arc::new(StreamConfig::new(
+                        Timeout::new(
+                            Cups::<_, ChaCha20Poly1305>::new(
+                                Sake {
+                                    signer,
+                                    synchrony_bound: Duration::from_secs(5),
+                                    max_handshake_age: Duration::from_secs(10),
+                                    version: sake::Version::V1,
+                                },
+                                cups::Version::V1,
+                            ),
+                            Duration::from_secs(5),
+                        ),
+                        b"test",
+                        1024,
+                    )),
                     dial_timeout: Duration::from_secs(15),
                     dial_frequency,
                     peer_connection_cooldown: dial_frequency,
@@ -452,7 +503,22 @@ mod tests {
             let dialer = Actor::new(
                 context.child("dialer"),
                 Config {
-                    stream_cfg: test_stream_config(signer),
+                    stream: Arc::new(StreamConfig::new(
+                        Timeout::new(
+                            Cups::<_, ChaCha20Poly1305>::new(
+                                Sake {
+                                    signer,
+                                    synchrony_bound: Duration::from_secs(5),
+                                    max_handshake_age: Duration::from_secs(10),
+                                    version: sake::Version::V1,
+                                },
+                                cups::Version::V1,
+                            ),
+                            Duration::from_secs(5),
+                        ),
+                        b"test",
+                        1024,
+                    )),
                     dial_timeout: Duration::from_secs(15),
                     dial_frequency,
                     peer_connection_cooldown: Duration::from_secs(60),
@@ -531,7 +597,22 @@ mod tests {
             let dialer = Actor::new(
                 context.child("dialer"),
                 Config {
-                    stream_cfg: test_stream_config(signer),
+                    stream: Arc::new(StreamConfig::new(
+                        Timeout::new(
+                            Cups::<_, ChaCha20Poly1305>::new(
+                                Sake {
+                                    signer,
+                                    synchrony_bound: Duration::from_secs(5),
+                                    max_handshake_age: Duration::from_secs(10),
+                                    version: sake::Version::V1,
+                                },
+                                cups::Version::V1,
+                            ),
+                            Duration::from_secs(5),
+                        ),
+                        b"test",
+                        1024,
+                    )),
                     dial_timeout: Duration::from_secs(15),
                     dial_frequency,
                     peer_connection_cooldown: Duration::from_millis(50),
@@ -575,6 +656,77 @@ mod tests {
                 "expected 2 refreshes at dial_frequency without panicking, got {}",
                 refresh_count
             );
+        });
+    }
+
+    #[test]
+    fn test_dialer_does_not_panic_with_unbounded_peer_connection_cooldown() {
+        let executor = deterministic::Runner::timed(Duration::from_secs(10));
+        executor.start(|context| async move {
+            let signer = PrivateKey::from_seed(0);
+            let dial_frequency = Duration::from_millis(50);
+            let query_interval = Duration::from_millis(100);
+
+            let dialer = Actor::new(
+                context.child("dialer"),
+                Config {
+                    stream: Arc::new(StreamConfig::new(
+                        Timeout::new(
+                            Cups::<_, ChaCha20Poly1305>::new(
+                                Sake {
+                                    signer,
+                                    synchrony_bound: Duration::from_secs(5),
+                                    max_handshake_age: Duration::from_secs(10),
+                                    version: sake::Version::V1,
+                                },
+                                cups::Version::V1,
+                            ),
+                            Duration::from_secs(5),
+                        ),
+                        b"test",
+                        1024,
+                    )),
+                    dial_timeout: Duration::from_secs(15),
+                    dial_frequency,
+                    peer_connection_cooldown: Duration::MAX,
+                    allow_private_ips: true,
+                },
+            );
+
+            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey>>(
+                context.child("tracker_mailbox"),
+                NZUsize!(1024),
+            );
+            let (supervisor, mut supervisor_rx) = Mailbox::<spawner::Message<_, _, PublicKey>>::new(
+                context.child("supervisor_mailbox"),
+                NZUsize!(100),
+            );
+            context
+                .child("supervisor")
+                .spawn(|_| async move { while supervisor_rx.recv().await.is_some() {} });
+
+            let _handle = dialer.start(tracker::Mailbox::new(tracker_mailbox), supervisor);
+
+            // An effectively unbounded cooldown only caps the idle query interval, so the
+            // tracker's next query deadline must still drive refreshes.
+            let mut refresh_count = 0;
+            let deadline = context.current() + Duration::from_millis(350);
+            loop {
+                select! {
+                    msg = tracker_rx.recv() => {
+                        if let Some(tracker::Message::Dialable { responder }) = msg {
+                            refresh_count += 1;
+                            let _ = responder.send(Dialable {
+                                peers: Vec::new(),
+                                next_query_at: Some(context.current() + query_interval),
+                            });
+                        }
+                    },
+                    _ = context.sleep_until(deadline) => break,
+                }
+            }
+
+            assert_eq!(refresh_count, 4);
         });
     }
 }

@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
 use bytes::Bytes;
-use commonware_codec::DecodeExt as _;
+use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_runtime::telemetry::metrics::Counter;
 use halo::{Carried, Class, Halo, Inbound, Links, Paced};
@@ -142,7 +142,7 @@ impl Plane {
     pub async fn carry(&self, validators: &[Vec<u8>], meta: &LaneMeta) -> Option<Stream> {
         let meta = abi::encode(meta);
         for key in validators {
-            let Ok(key) = PublicKey::decode(key.as_slice()) else {
+            let Ok(key) = PublicKey::decode(Copying(key.as_slice())) else {
                 continue;
             };
             if let Ok(stream) = self.streams.open(&key, Class::Client, &meta).await {

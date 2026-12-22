@@ -1,26 +1,23 @@
 use std::collections::BTreeMap;
+use std::ops::Range;
+use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use abi::{ProgramId, Refusal, reason};
 use arc_swap::ArcSwap;
-use commonware_codec::{DecodeExt as _, Encode as _, EncodeSize as _};
-use commonware_cryptography::{Hasher as _, Sha256};
+use commonware_codec::{Copying, DecodeExt as _, Encode as _, EncodeSize as _};
 use commonware_consensus::types::Height;
-use commonware_runtime::ReadOptions;
-use commonware_storage::journal::contiguous::Contiguous as _;
-use commonware_storage::merkle;
-use commonware_storage::qmdb::{self, sync::Source as _};
+use commonware_cryptography::{Hasher as _, Sha256};
 use consensus::MarshalMailbox;
-use futures::StreamExt as _;
+use futures::TryStreamExt as _;
 use host::Tip;
 use node::Node;
-use state::Serving;
+use state::{Serving, Source as _, SyncRequest, SyncResponse, SyncTarget};
 
-use crate::Anchor;
 use crate::wire::{Head, Manifest, Request, Response};
-use crate::{Context, SyncRequest, SyncResponse, SyncTarget};
+use crate::{Anchor, Context};
 
 pub trait Anchors: Send + Sync {
     fn anchor(&self, tip: Tip) -> impl Future<Output = Option<Anchor>> + Send;
@@ -29,7 +26,8 @@ pub trait Anchors: Send + Sync {
 impl Anchors for MarshalMailbox {
     async fn anchor(&self, tip: Tip) -> Option<Anchor> {
         if tip.height == 0 {
-            return self.get_block(Height::zero()).await.map(Anchor::Genesis);
+            let genesis = self.get_block(Height::zero()).await?;
+            return Some(Anchor::Genesis(genesis.inner().clone()));
         }
         self.get_finalization(Height::new(tip.height))
             .await
@@ -165,7 +163,7 @@ impl<E: Context> Holds<E> {
             .find_map(|pinned| {
                 let programs = pinned.programs();
                 let serving = programs.get(program)?;
-                let bounds = serving.reader.bounds();
+                let bounds = serving.bounds();
                 let covers = bounds.start <= *request.start() && *request.size() <= bounds.end;
                 covers.then(|| serving.clone())
             })
@@ -215,7 +213,7 @@ pub enum Served {
     Answered(Response),
     Unanchored {
         tip: Tip,
-        targets: Result<BTreeMap<ProgramId, SyncTarget>, Refusal>,
+        targets: BTreeMap<ProgramId, SyncTarget>,
     },
 }
 
@@ -260,24 +258,15 @@ pub async fn anchored<A: Anchors>(served: Served, anchors: &A) -> Response {
     let Some(anchor) = anchors.anchor(tip).await else {
         return refused(reason::NOT_FOUND, "the tip has no anchor to start from");
     };
-    match targets {
-        Ok(targets) => Response::Head(Head {
-            tip,
-            anchor,
-            targets,
-        }),
-        Err(refusal) => Response::Refused(refusal),
-    }
+    Response::Head(Head {
+        tip,
+        anchor,
+        targets,
+    })
 }
 
-pub fn held<E: Context>(
-    published: Arc<Published<E>>,
-    holds: &Holds<E>,
-) -> (Served, Option<Hold<E>>) {
-    let served = head(&published);
-    let headed = matches!(&served, Served::Unanchored { targets: Ok(_), .. });
-    let hold = headed.then(|| holds.hold(&published));
-    (served, hold)
+pub fn held<E: Context>(published: Arc<Published<E>>, holds: &Holds<E>) -> (Served, Hold<E>) {
+    (head(&published), holds.hold(&published))
 }
 
 fn head<E: Context>(published: &Published<E>) -> Served {
@@ -290,25 +279,18 @@ fn head<E: Context>(published: &Published<E>) -> Served {
 pub fn manifest<E: Context>(node: &Node<E>) -> Result<Manifest, Refusal> {
     let published = Published::of(node, None)
         .map_err(|error| Refusal::new(reason::NOT_FOUND, error.to_string()))?;
-    let targets = targets(&published)?;
     Ok(Manifest {
         tip: published.tip,
-        targets,
+        targets: targets(&published),
     })
 }
 
-fn targets<E: Context>(
-    published: &Published<E>,
-) -> Result<BTreeMap<ProgramId, SyncTarget>, Refusal> {
-    let mut targets = BTreeMap::new();
-    for (program, serving) in &published.programs {
-        let Some(target) = &serving.target else {
-            let sentence = format!("{program} has nothing to sync");
-            return Err(Refusal::new(reason::NOT_FOUND, sentence));
-        };
-        targets.insert(program.clone(), target.clone());
-    }
-    Ok(targets)
+fn targets<E: Context>(published: &Published<E>) -> BTreeMap<ProgramId, SyncTarget> {
+    published
+        .programs
+        .iter()
+        .map(|(program, serving)| (program.clone(), serving.target.clone()))
+        .collect()
 }
 
 async fn sync<E: Context>(
@@ -324,11 +306,11 @@ async fn sync<E: Context>(
             "the program is not on this network",
         );
     };
-    let request = match SyncRequest::decode(request) {
+    let request = match SyncRequest::decode(Copying(request)) {
         Ok(request) => request,
         Err(error) => return refused(reason::PROTOCOL, error),
     };
-    let retained = newest.reader.bounds().start;
+    let retained = newest.bounds().start;
     let serving = if *request.start() < retained {
         holds.covering(program, &request)
     } else {
@@ -358,59 +340,41 @@ async fn answer<E: Context>(
     serving: &Serving<E>,
     request: SyncRequest,
     bounds: AnswerBounds,
-) -> Result<SyncResponse, qmdb::Error<state::Family>> {
+) -> state::Result<SyncResponse> {
     let SyncRequest::Operations {
         size,
         start,
         max_ops,
     } = request
     else {
-        let (response, _) = serving.reader.serve(request).await?;
-        return Ok(response);
+        return serving.serve(request).await;
     };
-    let past_the_log = size > serving.reader.size();
-    if past_the_log {
-        return Err(merkle::Error::RangeOutOfBounds(size).into());
-    }
-    let past_the_size = start >= size;
-    if past_the_size {
-        return Err(merkle::Error::RangeOutOfBounds(start).into());
-    }
-    let inactive_peaks = qmdb::inactive_peaks_at(&serving.reader, size).await?;
-    let wanted = max_ops.get().min(*size - *start);
-    let operations = read_within(&serving.reader, *start, wanted, bounds).await?;
-    let end = start.saturating_add(operations.len() as u64);
-    let proof = serving
-        .reader
-        .historical_range_proof(size, start..end, inactive_peaks)
-        .await?;
+    let end = size.min(start.saturating_add(max_ops.get()));
+    let operations = read_within(serving, *start..*end, bounds).await?;
+    let read = start.saturating_add(operations.len() as u64);
+    let proof = serving.prove(size, start..read).await?;
     Ok(SyncResponse::Operations { proof, operations })
 }
 
 async fn read_within<E: Context>(
-    reader: &state::Reader<E>,
-    start: u64,
-    wanted: u64,
+    serving: &Serving<E>,
+    wanted: Range<u64>,
     bounds: AnswerBounds,
-) -> Result<Vec<state::Op>, qmdb::Error<state::Family>> {
+) -> state::Result<Vec<state::Op>> {
     let begun = Instant::now();
-    let replay_buffer = state::Tuning::default().replay_buffer;
-    let replayed = reader
-        .replay(start, replay_buffer, ReadOptions::default())
-        .await?;
-    let mut replayed = std::pin::pin!(replayed);
+    let mut replayed = pin!(serving.replay(wanted).await?);
     let mut operations = Vec::new();
     let mut bytes = 0usize;
-    while let Some(read) = replayed.next().await {
-        let (_, operation) = read?;
-        bytes = bytes.saturating_add(operation.encode_size());
-        operations.push(operation);
-        let holds_all_wanted = operations.len() as u64 == wanted;
-        let fills_the_bytes = bytes >= bounds.bytes;
-        let out_of_time = begun.elapsed() >= bounds.time;
-        let answered = holds_all_wanted || fills_the_bytes || out_of_time;
-        if answered {
-            break;
+    while let Some(read) = replayed.try_next().await? {
+        for operation in read {
+            bytes = bytes.saturating_add(operation.encode_size());
+            operations.push(operation);
+            let fills_the_bytes = bytes >= bounds.bytes;
+            let out_of_time = begun.elapsed() >= bounds.time;
+            let answered = fills_the_bytes || out_of_time;
+            if answered {
+                return Ok(operations);
+            }
         }
     }
     Ok(operations)

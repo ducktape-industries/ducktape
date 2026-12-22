@@ -2,7 +2,7 @@
 //! chain its halo links under and its network's coordinators with their sequence, maybe with an
 //! invite's secret; and the proof a device key carries so that node's halo admits it.
 use borsh::{BorshDeserialize, BorshSerialize};
-use commonware_codec::DecodeExt as _;
+use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey, Signature};
 use commonware_cryptography::{Signer as _, Verifier as _};
 
@@ -80,10 +80,10 @@ impl Access {
 
 impl Signed {
     pub fn holds(&self) -> bool {
-        let Ok(node) = PublicKey::decode(self.access.node.as_slice()) else {
+        let Ok(node) = PublicKey::decode(Copying(self.access.node.as_slice())) else {
             return false;
         };
-        let Ok(signature) = Signature::decode(self.signature.as_slice()) else {
+        let Ok(signature) = Signature::decode(Copying(self.signature.as_slice())) else {
             return false;
         };
         let signed = borsh::to_vec(&self.access).expect("borsh writes to memory");
@@ -115,17 +115,17 @@ impl Pass {
     }
 
     pub fn invite_key(&self) -> Option<[u8; 32]> {
-        let secret = PrivateKey::decode(self.invite?.as_slice()).ok()?;
+        let secret = PrivateKey::decode(Copying(self.invite?.as_slice())).ok()?;
         secret.public_key().as_ref().try_into().ok()
     }
 
     pub fn invite_signs(&self, namespace: &[u8], message: &[u8]) -> Option<Vec<u8>> {
-        let secret = PrivateKey::decode(self.invite?.as_slice()).ok()?;
+        let secret = PrivateKey::decode(Copying(self.invite?.as_slice())).ok()?;
         Some(secret.sign(namespace, message).as_ref().to_vec())
     }
 
     pub fn invited(&self, device: &[u8]) -> Option<Proof> {
-        let secret = PrivateKey::decode(self.invite?.as_slice()).ok()?;
+        let secret = PrivateKey::decode(Copying(self.invite?.as_slice())).ok()?;
         Some(Proof::invited(&secret, &self.signed.access.node, device))
     }
 }
@@ -144,8 +144,8 @@ impl Proof {
         let Proof::Invite { key, signature } = self else {
             return None;
         };
-        let invite = PublicKey::decode(key.as_slice()).ok()?;
-        let signature = Signature::decode(signature.as_slice()).ok()?;
+        let invite = PublicKey::decode(Copying(key.as_slice())).ok()?;
+        let signature = Signature::decode(Copying(signature.as_slice())).ok()?;
         invite
             .verify(INVITED, &[node, device].concat(), &signature)
             .then_some(*key)

@@ -35,7 +35,7 @@ use argon2::{Algorithm, Argon2, Params, Version};
 use base64::Engine as _;
 use chacha20poly1305::aead::{Aead as _, Payload};
 use chacha20poly1305::{KeyInit as _, XChaCha20Poly1305, XNonce};
-use commonware_codec::DecodeExt as _;
+use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::{Signer as _, ed25519};
 use rand::RngCore as _;
 use zeroize::Zeroizing;
@@ -246,7 +246,7 @@ fn seal_with(
     // file that can never be opened (a future DEFAULT_* bump beyond the
     // ranges fails loudly here, in tests, instead of in the field).
     check_params(m_kib, t_cost, p_cost)?;
-    let signer = ed25519::PrivateKey::decode(seed.as_slice())
+    let signer = ed25519::PrivateKey::decode(Copying(seed.as_slice()))
         .map_err(|e| format!("seed is not a valid ed25519 secret: {e}"))?;
     let pubkey = signer.public_key().as_ref().to_vec();
 
@@ -305,7 +305,7 @@ pub fn seal_user_key(seed: &[u8; 32], password: &str) -> Result<String, String> 
 pub fn open_user_key(line: &str, password: &str) -> Result<ed25519::PrivateKey, String> {
     let enc = parse_encrypted(line)?;
     let seed = decrypt_seed(&enc, password, USER_KEY_ENCRYPTED_PREFIX.as_bytes())?;
-    let key = ed25519::PrivateKey::decode(seed.as_slice())
+    let key = ed25519::PrivateKey::decode(Copying(seed.as_slice()))
         .map_err(|e| format!("decrypted seed is not a valid ed25519 secret: {e}"))?;
     if key.public_key().as_ref() != enc.pubkey.as_slice() {
         return Err(WRONG_PASSWORD_ERR.to_string());
@@ -468,7 +468,7 @@ pub fn mint_user_key(path: &Path, password: &str) -> Result<(String, ed25519::Pr
     let line = seal_user_key(&seed, password)?;
     write_user_key_new(path, &line)?;
 
-    let key = ed25519::PrivateKey::decode(seed.as_slice()).expect("32 random bytes decode");
+    let key = ed25519::PrivateKey::decode(Copying(seed.as_slice())).expect("32 random bytes decode");
     verify_the_key_reopens(path, password, &key)?;
     Ok((words, key))
 }
@@ -485,7 +485,7 @@ pub fn restore_user_key_at(
     let line = seal_user_key(&seed, password)?;
     write_user_key_new(path, &line)?;
 
-    let key = ed25519::PrivateKey::decode(seed.as_slice())
+    let key = ed25519::PrivateKey::decode(Copying(seed.as_slice()))
         .map_err(|e| format!("restored seed is not a valid ed25519 secret: {e}"))?;
     verify_the_key_reopens(path, password, &key)?;
     Ok(key)
@@ -626,7 +626,7 @@ mod tests {
         let line = seal_user_key(&seed, "correct horse battery staple").unwrap();
         assert!(line.starts_with(USER_KEY_ENCRYPTED_PREFIX));
         let key = open_user_key(&line, "correct horse battery staple").unwrap();
-        let expected = ed25519::PrivateKey::decode(seed.as_slice()).unwrap();
+        let expected = ed25519::PrivateKey::decode(Copying(seed.as_slice())).unwrap();
         assert_eq!(key.public_key(), expected.public_key());
     }
 
@@ -671,7 +671,7 @@ mod tests {
         let line = seal_user_key(&seed, "pw").unwrap();
         write_user_key_new(&path, &line).unwrap();
 
-        let expected = ed25519::PrivateKey::decode(seed.as_slice())
+        let expected = ed25519::PrivateKey::decode(Copying(seed.as_slice()))
             .unwrap()
             .public_key();
         let enc = read_user_key_file(&path).unwrap();
@@ -736,8 +736,8 @@ mod tests {
         // identity-preserving: the pubkey from the restored bytes, decoded
         // the same way `config::load_or_generate_identity` decodes a raw
         // seed file, matches the original.
-        let original_key = ed25519::PrivateKey::decode(seed.as_slice()).unwrap();
-        let restored_key = ed25519::PrivateKey::decode(restored.as_slice()).unwrap();
+        let original_key = ed25519::PrivateKey::decode(Copying(seed.as_slice())).unwrap();
+        let restored_key = ed25519::PrivateKey::decode(Copying(restored.as_slice())).unwrap();
         assert_eq!(original_key.public_key(), restored_key.public_key());
     }
 
@@ -813,7 +813,7 @@ mod tests {
         // cross-check against the decrypted seed's derived pubkey.
         let seed = [10u8; 32];
         let line = seal_user_key(&seed, "pw").unwrap();
-        let other = ed25519::PrivateKey::decode([11u8; 32].as_slice())
+        let other = ed25519::PrivateKey::decode(Copying([11u8; 32].as_slice()))
             .unwrap()
             .public_key();
         let body = line.strip_prefix(USER_KEY_ENCRYPTED_PREFIX).unwrap();
@@ -844,7 +844,7 @@ mod tests {
         );
         // and the pinned line opens with the right password.
         let key = open_user_key(&line, "correct horse").unwrap();
-        let expected = ed25519::PrivateKey::decode(seed.as_slice()).unwrap();
+        let expected = ed25519::PrivateKey::decode(Copying(seed.as_slice())).unwrap();
         assert_eq!(key.public_key(), expected.public_key());
     }
 
@@ -867,7 +867,7 @@ mod tests {
         assert_eq!(u32::from_le_bytes(blob[20..24].try_into().unwrap()), 3);
         assert_eq!(u32::from_le_bytes(blob[24..28].try_into().unwrap()), 1);
         assert_eq!(&blob[28..52], &nonce);
-        let expected_pub = ed25519::PrivateKey::decode(seed.as_slice())
+        let expected_pub = ed25519::PrivateKey::decode(Copying(seed.as_slice()))
             .unwrap()
             .public_key();
         assert_eq!(&blob[52..84], expected_pub.as_ref());
@@ -893,7 +893,7 @@ mod tests {
         let nonce = [0xF6u8; NONCE_LEN];
         let line = seal_with(&seed, "pw", &salt, &nonce, 8_192, 1, 1).unwrap();
         let key = open_user_key(&line, "pw").unwrap();
-        let expected = ed25519::PrivateKey::decode(seed.as_slice()).unwrap();
+        let expected = ed25519::PrivateKey::decode(Copying(seed.as_slice())).unwrap();
         assert_eq!(key.public_key(), expected.public_key());
         // and the exact-error contract holds on this path too.
         assert_eq!(

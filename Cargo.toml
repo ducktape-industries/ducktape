@@ -46,6 +46,7 @@ members = [
     "crates/kernel/program",
     "crates/kernel/runtime",
     "crates/kernel/state",
+    "crates/kernel/state-proof",
     "crates/kernel/host",
     "crates/kernel/node",
     "crates/kernel/consensus",
@@ -111,17 +112,18 @@ rustix = { version = "1", features = ["fs", "param", "process", "thread"] }
 arc-swap = "1"
 
 # commonware — one ecosystem, version-aligned (see auto-memory reference_qmdb_commonware).
-commonware-storage = "2026.9.0"
-commonware-runtime = "2026.9.0"
-commonware-cryptography = "2026.9.0"
-commonware-codec = "2026.9.0"
+commonware-storage = "2026.11.0"
+commonware-runtime = "2026.11.0"
+commonware-cryptography = "2026.11.0"
+commonware-codec = "2026.11.0"
 # the simplex BFT stack — used by the `consensus` crate (the real orderer);
 # pinned here so every commonware crate stays on the one version.
-commonware-consensus = "2026.9.0"
-commonware-p2p = "2026.9.0"
-commonware-parallel = "2026.9.0"
-commonware-utils = "2026.9.0"
-commonware-actor = "2026.9.0"
+commonware-consensus = "2026.11.0"
+commonware-p2p = "2026.11.0"
+commonware-stream = "2026.11.0"
+commonware-parallel = "2026.11.0"
+commonware-utils = "2026.11.0"
+commonware-actor = "2026.11.0"
 governor = "0.10.4"
 base64 = "0.22"
 # tests only: isolated on-disk data dirs.
@@ -175,6 +177,7 @@ program = { path = "crates/kernel/program" }
 runtime = { path = "crates/kernel/runtime" }
 session = { path = "crates/kernel/session" }
 state = { path = "crates/kernel/state" }
+state-proof = { path = "crates/kernel/state-proof" }
 host = { path = "crates/kernel/host" }
 node = { path = "crates/kernel/node" }
 consensus = { path = "crates/kernel/consensus" }
@@ -212,7 +215,7 @@ model-wire = { git = "duck://duckpond-725bcad1/forge/programs", rev = "e2f1f7474
 files-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "e2f1f7474b70a3bab27603f10a9d6a66e2a0556e" }
 forge-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "e2f1f7474b70a3bab27603f10a9d6a66e2a0556e" }
 
-# the rng bounds commonware-runtime 2026.9.0 depends on (a different
+# the rng bounds commonware-runtime 2026.11.0 depends on (a different
 # semver-major would be a different trait).
 rand_core = "0.10.1"
 

@@ -5,10 +5,12 @@ use commonware_actor::{Feedback, Unreliable};
 use commonware_cryptography::PublicKey;
 use commonware_runtime::{
     IoBuf, IoBufs, Metrics as RuntimeMetrics, Name, Supervisor,
-    telemetry::metrics::{Metric, Registered, Registration},
+    telemetry::metrics::{Metric, Registered},
 };
 use core::future;
-use std::{convert::Infallible, marker::PhantomData, sync::Arc, time::SystemTime};
+use std::{
+    convert::Infallible, marker::PhantomData, num::NonZeroUsize, sync::Arc, time::SystemTime,
+};
 
 /// Metrics implementation that registers nothing.
 #[derive(Clone, Copy, Debug, Default)]
@@ -35,7 +37,7 @@ impl RuntimeMetrics for Metrics {
         _help: H,
         metric: M,
     ) -> Registered<M> {
-        Registered::with_registration(metric, Registration::from(()))
+        Registered::detached(metric)
     }
 
     fn encode(&self) -> String {
@@ -120,6 +122,10 @@ impl<P: PublicKey> Receiver for InertReceiver<P> {
 
     async fn recv_stated(&mut self) -> Result<Heard<P>, Self::Error> {
         future::pending().await
+    }
+
+    fn capacity(&self) -> NonZeroUsize {
+        NonZeroUsize::MIN
     }
 }
 

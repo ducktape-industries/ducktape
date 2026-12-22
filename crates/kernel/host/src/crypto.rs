@@ -1,5 +1,5 @@
 use abi::{CryptoOp, CryptoReply, HostReply, Scheme};
-use commonware_codec::DecodeExt as _;
+use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::bls12381::primitives::group::{G1, G2};
 use commonware_cryptography::bls12381::primitives::ops;
 use commonware_cryptography::bls12381::primitives::variant::MinPk;
@@ -34,10 +34,10 @@ fn verify(scheme: Scheme, key: &[u8], namespace: &[u8], message: &[u8], signatur
 }
 
 fn bls12381(key: &[u8], namespace: &[u8], message: &[u8], signature: &[u8]) -> bool {
-    let Ok(key) = G1::decode(key) else {
+    let Ok(key) = G1::decode(Copying(key)) else {
         return false;
     };
-    let Ok(signature) = G2::decode(signature) else {
+    let Ok(signature) = G2::decode(Copying(signature)) else {
         return false;
     };
     ops::verify_message::<MinPk>(&key, namespace, message, &signature).is_ok()

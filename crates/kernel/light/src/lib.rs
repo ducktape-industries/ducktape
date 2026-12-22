@@ -1,23 +1,19 @@
 //! A light client of a ducktape network: it trusts one epoch's validators, takes a later block that
 //! settles an earlier height, with its finalization and validator set, and checks the rows a node
 //! proves under the roots that block settles, so a reader need not believe the node it asks.
+use abi::ProgramRoot;
 pub use abi::prove::{CertificateKind, Header, StateProof};
-use abi::{Entry, ProgramRoot};
 use borsh::{BorshDeserialize, BorshSerialize};
-use commonware_codec::{Decode as _, Encode as _, ReadExt as _, varint::UInt};
-use commonware_cryptography::sha256::Digest;
+use commonware_codec::{Copying, ReadExt as _, varint::UInt};
 use commonware_cryptography::{Hasher as _, Sha256};
-use commonware_storage::merkle::hasher::Standard;
-use commonware_storage::merkle::{Bagging, Location, MAX_PROOF_DIGESTS_PER_ELEMENT, Proof, mmr};
 use keyscheme::KeyScheme;
 
-pub mod roots;
+pub use state_proof::roots;
 
 pub const ROUTE: &str = "/v1/prove";
 pub const NETWORK: &str = "$network";
 const SETTLED: &[u8] = b"\xffducktape:settled";
 const FINALIZE: &[u8] = b"_FINALIZE";
-const UPDATE: u8 = 0xD2;
 const SIGNATURE: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -144,9 +140,10 @@ impl Trust {
             .collect();
         let network = root_of(&opened, NETWORK)?;
         let key = format!("validators/{epoch}");
-        let seated_here = holds(
+        let seated_here = state_proof::holds(
             &network,
-            &header.validators_proof,
+            header.validators_proof.location,
+            &header.validators_proof.proof,
             key.as_bytes(),
             &abi::encode(&header.validators),
         );
@@ -211,7 +208,7 @@ impl Accepted {
             let Found::Written { value, proof } = found else {
                 continue;
             };
-            if !holds(&root, proof, key, value) {
+            if !state_proof::holds(&root, proof.location, &proof.proof, key, value) {
                 return Err(forged(format!(
                     "the proof does not hold the row {} of {program} at epoch {}",
                     hex(key),
@@ -221,42 +218,6 @@ impl Accepted {
         }
         Ok(())
     }
-}
-
-pub fn update(key: &[u8], value: &[u8]) -> Option<Vec<u8>> {
-    let leaf = abi::encode(&Entry {
-        key: key.to_vec(),
-        value: value.to_vec(),
-    });
-    let length = UInt(u32::try_from(leaf.len()).ok()?).encode();
-    Some(
-        [
-            [UPDATE].as_slice(),
-            Sha256::hash(&[key]).as_ref(),
-            length.as_ref(),
-            leaf.as_slice(),
-        ]
-        .concat(),
-    )
-}
-
-pub fn holds(root: &[u8; 32], proven: &StateProof, key: &[u8], value: &[u8]) -> bool {
-    let Some(operation) = update(key, value) else {
-        return false;
-    };
-    let Ok(proof) = Proof::<mmr::Family, Digest>::decode_cfg(
-        proven.proof.as_slice(),
-        &MAX_PROOF_DIGESTS_PER_ELEMENT,
-    ) else {
-        return false;
-    };
-    let hasher = Standard::<Sha256>::new(Bagging::BackwardFold);
-    proof.verify_range_inclusion(
-        &hasher,
-        &[operation],
-        Location::new(proven.location),
-        &Digest(*root),
-    )
 }
 
 fn sha256(bytes: &[u8]) -> [u8; 32] {
@@ -389,9 +350,12 @@ impl<'a> Block<'a> {
 }
 
 fn uint(rest: &mut &[u8]) -> Result<u64, Refused> {
-    UInt::<u64>::read(rest)
-        .map(u64::from)
-        .map_err(|error| forged(format!("the header does not decode: {error}")))
+    let whole = *rest;
+    let mut left = Copying(whole);
+    let value = UInt::<u64>::read(&mut left)
+        .map_err(|error| forged(format!("the header does not decode: {error}")))?;
+    *rest = left.0;
+    Ok(value.into())
 }
 
 fn take<'a>(rest: &mut &'a [u8], length: usize) -> Result<&'a [u8], Refused> {

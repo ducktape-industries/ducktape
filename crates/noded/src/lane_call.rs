@@ -5,7 +5,7 @@ mod tests;
 
 use ::halo::{Class, Halo};
 use abi::{Refusal, reason};
-use commonware_codec::DecodeExt as _;
+use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::ed25519::PublicKey;
 use node::BLOCK_BYTES;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -21,7 +21,7 @@ pub(crate) async fn called(halo: &Halo, call: LaneCall) -> Result<Vec<u8>, Refus
         meta,
         body,
     } = call;
-    let to = PublicKey::decode(node.as_slice()).map_err(|error| {
+    let to = PublicKey::decode(Copying(node.as_slice())).map_err(|error| {
         Refusal::new(
             reason::INVALID_INPUT,
             format!("{} is no node key: {error}", hex::encode(&node)),

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use commonware_codec::DecodeExt as _;
+use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::ed25519::PublicKey;
 use halo::{Lane, Seat};
 use serde::{Deserialize, Serialize};
@@ -54,7 +54,7 @@ fn read_kept(path: &Path) -> Kept {
 
 fn key_of(peer: &Peer) -> Option<PublicKey> {
     let bytes = hex::decode(&peer.key).ok()?;
-    PublicKey::decode(bytes.as_slice()).ok()
+    PublicKey::decode(Copying(bytes.as_slice())).ok()
 }
 
 fn now_ms() -> u64 {

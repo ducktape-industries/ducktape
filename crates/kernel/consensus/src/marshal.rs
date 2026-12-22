@@ -1,9 +1,5 @@
 use std::num::{NonZeroU16, NonZeroU64, NonZeroUsize};
-use std::sync::{Arc, Mutex, Weak};
-
-use commonware_actor::Feedback;
-use commonware_consensus::Reporter;
-use commonware_consensus::marshal::Update;
+use std::sync::Arc;
 
 use commonware_broadcast::buffered;
 use commonware_consensus::marshal::Config;
@@ -50,54 +46,8 @@ const VALUE_LEVEL: u8 = zstd::DEFAULT_COMPRESSION_LEVEL as u8;
 pub type Certificate = Finalization<Scheme, Digest>;
 pub type MarshalMailbox = Mailbox<Scheme, Standard<Block>>;
 
-type Report = Box<dyn FnMut(Update<Block>) -> Feedback + Send>;
-
-#[derive(Clone, Default)]
-pub(crate) struct Reports(Arc<Mutex<Weak<Mutex<Report>>>>);
-
-impl Reports {
-    pub(crate) fn attach<R>(&self, mut reporter: R) -> Arc<Mutex<Report>>
-    where
-        R: Reporter<Activity = Update<Block>>,
-    {
-        let report: Report = Box::new(move |update| reporter.report(update));
-        let report = Arc::new(Mutex::new(report));
-        *self.0.lock().expect("report route lock") = Arc::downgrade(&report);
-        report
-    }
-
-    fn wrap<R>(&self, fallback: R) -> Reporting<R> {
-        Reporting {
-            reports: self.clone(),
-            fallback,
-        }
-    }
-}
-
-#[derive(Clone)]
-struct Reporting<R> {
-    reports: Reports,
-    fallback: R,
-}
-
-impl<R> Reporter for Reporting<R>
-where
-    R: Reporter<Activity = Update<Block>>,
-{
-    type Activity = Update<Block>;
-
-    fn report(&mut self, update: Self::Activity) -> Feedback {
-        let report = self.reports.0.lock().expect("report route lock").upgrade();
-        let Some(report) = report else {
-            return self.fallback.report(update);
-        };
-        report.lock().expect("epoch report lock")(update)
-    }
-}
-
 pub struct Marshal {
     mailbox: MarshalMailbox,
-    reports: Reports,
     anchor: Anchor,
     actor: Handle<()>,
     broadcast: Handle<()>,
@@ -147,7 +97,7 @@ impl Marshal {
         let cadence = network.cadence;
         let prefix = format!("{partition}-marshal");
         seed_epoch_cache_floor(context.child("cache_floor"), &prefix, &anchor).await;
-        let page_cache = page_cache_of(&context);
+        let page_cache = page_cache();
         let certificates = immutable::Archive::init(
             context.child("certificates"),
             archive_config(
@@ -159,7 +109,7 @@ impl Marshal {
         )
         .await
         .expect("the certificate archive opens");
-        let blocks = immutable::Archive::init(
+        let blocks = immutable::Archive::<_, _, Arc<Block>>::init(
             context.child("blocks"),
             archive_config(
                 &format!("{partition}-blocks-z"),
@@ -186,6 +136,8 @@ impl Marshal {
                 priority: false,
                 codec_config: (),
                 peer_provider: transport.provider.clone(),
+                blocker: transport.blocker.clone(),
+                strategy: Sequential,
             },
         );
         let broadcast = broadcast_engine.start(transport.lanes.broadcast);
@@ -195,8 +147,8 @@ impl Marshal {
             peer_provider: transport.provider,
             blocker: transport.blocker,
             mailbox_size: MAILBOX,
-            timeout: cadence.fetch_timeout(),
-            fetch_retry_timeout: cadence.fetch_timeout(),
+            fetch_timeout: cadence.fetch_timeout(),
+            fetch_retry_delay: cadence.fetch_timeout().get(),
             priority_requests: false,
             priority_responses: false,
         };
@@ -237,12 +189,10 @@ impl Marshal {
         )
         .await;
         let fed = Some((buffer.clone(), resolver.1.clone()));
-        let reports = Reports::default();
-        let reporter = reports.wrap(App::<E, C>::new(chain, cadence, None));
-        let actor = actor.start(reporter, buffer, resolver);
+        let app = App::<E, C>::new(chain, cadence, None);
+        let actor = actor.start(app, buffer, resolver);
         Ok(Marshal {
             mailbox,
-            reports,
             anchor,
             actor,
             broadcast,
@@ -250,10 +200,6 @@ impl Marshal {
             fed,
             closing: Some([certificates_closing, blocks_closing]),
         })
-    }
-
-    pub(crate) fn reports(&self) -> Reports {
-        self.reports.clone()
     }
 
     pub fn mailbox(&self) -> &MarshalMailbox {
@@ -282,11 +228,13 @@ impl Marshal {
     }
 
     pub async fn processed(&self) -> Option<u64> {
-        self.mailbox.get_processed_height().await.map(Height::get)
+        let processed = self.mailbox.get_processed().await?;
+        Some(processed.height().get())
     }
 
-    pub async fn block(&self, height: u64) -> Option<Block> {
-        self.mailbox.get_block(Height::new(height)).await
+    pub async fn block(&self, height: u64) -> Option<Arc<Block>> {
+        let block = self.mailbox.get_block(Height::new(height)).await?;
+        Some(block.inner_shared())
     }
 
     pub async fn certificate(&self, height: u64) -> Option<Certificate> {
@@ -316,9 +264,8 @@ fn closed(archive: &str, result: Result<(), commonware_storage::archive::Error>)
     }
 }
 
-fn page_cache_of<E: Context>(context: &E) -> CacheRef {
-    CacheRef::from_pooler(
-        context,
+fn page_cache() -> CacheRef {
+    CacheRef::new(
         NonZeroU16::new(PAGE_SIZE).expect("nonzero"),
         NonZeroUsize::new(PAGE_CACHE_PAGES).expect("nonzero"),
     )

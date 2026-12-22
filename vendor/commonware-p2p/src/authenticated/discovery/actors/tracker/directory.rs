@@ -51,7 +51,6 @@ pub struct Config {
 pub struct Directory<E: Rng + Clock + RuntimeMetrics, C: PublicKey> {
     context: E,
 
-    // ---------- Configuration ----------
     /// Whether private IPs are connectable.
     allow_private_ips: bool,
 
@@ -71,7 +70,6 @@ pub struct Directory<E: Rng + Clock + RuntimeMetrics, C: PublicKey> {
     /// Minimum duration between reservations for a given peer.
     peer_connection_cooldown: Duration,
 
-    // ---------- State ----------
     /// The records of all peers.
     peers: HashMap<C, Record<C>>,
 
@@ -85,11 +83,9 @@ pub struct Directory<E: Rng + Clock + RuntimeMetrics, C: PublicKey> {
     /// whether a peer is blocked, persisting even if the peer record is deleted.
     blocked: PrioritySet<C, SystemTime>,
 
-    // ---------- Message-Passing ----------
     /// The releaser for the tracker actor.
     releaser: Releaser<C>,
 
-    // ---------- Metrics ----------
     /// The metrics for the records.
     metrics: Metrics<C>,
 }
@@ -132,8 +128,6 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
             metrics,
         }
     }
-
-    // ---------- Setters ----------
 
     /// Releases a peer.
     pub fn release(&mut self, metadata: Metadata<C>) {
@@ -289,8 +283,8 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
     }
 
     /// Gets the peer set (primary and secondary) at the given index.
-    pub fn get_peer_set(&self, index: &u64) -> Option<TrackedPeers<C>> {
-        let entry = self.peer_sets.get(index)?;
+    pub fn get_peer_set(&self, index: u64) -> Option<TrackedPeers<C>> {
+        let entry = self.peer_sets.get(&index)?;
         Some(TrackedPeers::new(
             entry.primary.deref().clone(),
             entry.secondary.clone(),
@@ -307,16 +301,24 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
         let index = self.latest_set_index()?;
         Some(PeerSetUpdate {
             index,
-            latest: self.get_peer_set(&index).unwrap(),
+            latest: self.get_peer_set(index).unwrap(),
             all: self.all(),
         })
     }
 
     /// Attempt to reserve a peer for the dialer.
     ///
-    /// Returns `Some` on success, `None` otherwise.
+    /// Returns `None` if the peer is no longer dialable or cannot be reserved. The dialer works
+    /// from a [Self::dialable] snapshot that may predate changes to the peer's record.
     pub fn dial(&mut self, peer: &C) -> Option<Reservation<C>> {
-        let ingress = self.peers.get(peer)?.ingress()?.clone();
+        let record = self.peers.get(peer)?;
+
+        // Only an unavailable peer is refused here because the reservation enforces the cooldown.
+        let now = self.context.current();
+        if record.dialable(now, self.allow_private_ips, self.allow_dns) == DialStatus::Unavailable {
+            return None;
+        }
+        let ingress = record.ingress()?.clone();
         self.reserve(Metadata::Dialer(peer.clone(), ingress))
     }
 
@@ -362,7 +364,10 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
             return false;
         }
 
-        let blocked_until = self.context.current() + self.block_duration;
+        let blocked_until = self
+            .context
+            .current()
+            .saturating_add_ext(self.block_duration);
         self.blocked.put(peer.clone(), blocked_until);
         let _ = self
             .metrics
@@ -371,8 +376,6 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
             .try_set(blocked_until.epoch_millis());
         true
     }
-
-    // ---------- Getters ----------
 
     /// Returns all peers across all tracked peer sets.
     ///
@@ -403,7 +406,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
     /// Returns all available peer information for a given bit vector.
     ///
     /// Returns `None` if the bit vector is malformed.
-    pub fn infos(&self, bit_vec: types::BitVec) -> Option<Vec<types::Info<C>>> {
+    pub fn infos(&self, bit_vec: &types::BitVec) -> Option<Vec<types::Info<C>>> {
         let Some(entry) = self.peer_sets.get(&bit_vec.index) else {
             // Don't consider unknown indices as errors, just ignore them.
             debug!(index = bit_vec.index, "requested peer set not found");
@@ -489,7 +492,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
         )
     }
 
-    /// Unblock all peers whose block has expired and update primary peer set knowledge bitmaps.
+    /// Unblock all peers whose block has expired.
     ///
     /// Returns `true` if any peers were unblocked.
     pub fn unblock_expired(&mut self) -> bool {
@@ -503,14 +506,6 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
             debug!(?peer, "unblocked peer");
             self.metrics.blocked.remove_by(&peer);
             any_unblocked = true;
-
-            // Update primary-set knowledge (BitVec gossip); secondaries have no bitmap.
-            if let Some(record) = self.peers.get(&peer) {
-                let want = record.want(self.dial_fail_limit);
-                for entry in self.peer_sets.values_mut() {
-                    entry.primary.update(&peer, !want);
-                }
-            }
         }
 
         any_unblocked
@@ -531,8 +526,6 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
     pub fn blocked(&self) -> usize {
         self.blocked.len()
     }
-
-    // --------- Helpers ----------
 
     /// Attempt to reserve a peer.
     ///
@@ -601,7 +594,7 @@ mod tests {
     use commonware_cryptography::{Signer, secp256r1::standard::PrivateKey};
     use commonware_runtime::{Clock, Runner, Supervisor as _, deterministic};
     use commonware_utils::{
-        NZUsize, SystemTimeExt, TryCollect, bitmap::BitMap, ordered::Set as OrderedSet,
+        NZUsize, SystemTimeExt, TryCollect, bitmap::BitMap, hostname, ordered::Set as OrderedSet,
     };
     use std::net::SocketAddr;
 
@@ -611,15 +604,17 @@ mod tests {
         SocketAddr::from(([8, 8, 8, 8], 8080))
     }
 
-    fn create_myself_info<S>(
-        signer: &S,
-        socket: SocketAddr,
-        timestamp: u64,
-    ) -> types::Info<S::PublicKey>
+    fn create_info<S>(signer: &S, socket: SocketAddr, timestamp: u64) -> types::Info<S::PublicKey>
     where
         S: commonware_cryptography::Signer,
     {
-        types::Info::sign(signer, NAMESPACE, socket, timestamp)
+        types::Info::sign(
+            signer.public_key(),
+            NAMESPACE,
+            socket,
+            timestamp,
+            |namespace, message| signer.sign(namespace, message),
+        )
     }
 
     fn metric_value(metrics: &str, name: &str, peer: &str) -> Option<i64> {
@@ -641,7 +636,7 @@ mod tests {
     fn test_track_kills_connected_peer_removed_from_sets() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_myself_info(&signer, test_socket(), 100);
+        let my_info = create_info(&signer, test_socket(), 100);
         let config = Config {
             allow_private_ips: true,
             allow_dns: true,
@@ -687,7 +682,7 @@ mod tests {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
         let my_pk = signer.public_key();
-        let my_info = create_myself_info(&signer, test_socket(), 100);
+        let my_info = create_info(&signer, test_socket(), 100);
         let block_duration = Duration::from_secs(100);
         let config = Config {
             allow_private_ips: false,
@@ -732,7 +727,7 @@ mod tests {
     fn test_secondary_sets_remain_until_eviction() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_myself_info(&signer, test_socket(), 100);
+        let my_info = create_info(&signer, test_socket(), 100);
         let config = Config {
             allow_private_ips: false,
             allow_dns: true,
@@ -795,7 +790,7 @@ mod tests {
     fn test_track_primary_secondary_overlap_deduplicates() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_myself_info(&signer, test_socket(), 100);
+        let my_info = create_info(&signer, test_socket(), 100);
         let config = Config {
             allow_private_ips: false,
             allow_dns: true,
@@ -825,7 +820,7 @@ mod tests {
                     .is_some()
             );
 
-            let peer_set = directory.get_peer_set(&0).unwrap();
+            let peer_set = directory.get_peer_set(0).unwrap();
             assert_eq!(peer_set.secondary.len(), 1);
             assert!(peer_set.secondary.position(&pk_c).is_some());
             assert!(peer_set.secondary.position(&pk_b).is_none());
@@ -848,7 +843,7 @@ mod tests {
     fn test_demotion_from_primary_to_secondary() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_myself_info(&signer, test_socket(), 100);
+        let my_info = create_info(&signer, test_socket(), 100);
         let config = Config {
             allow_private_ips: false,
             allow_dns: true,
@@ -938,7 +933,7 @@ mod tests {
     fn test_all_cross_index_primary_wins_for_overlap_peer() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_myself_info(&signer, test_socket(), 100);
+        let my_info = create_info(&signer, test_socket(), 100);
         let config = Config {
             allow_private_ips: false,
             allow_dns: true,
@@ -999,7 +994,7 @@ mod tests {
     fn test_block_nonexistent_peer_then_add_to_set() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_myself_info(&signer, test_socket(), 100);
+        let my_info = create_info(&signer, test_socket(), 100);
         let unknown_pk = PrivateKey::from_seed(99).public_key();
         let block_duration = Duration::from_secs(100);
         let config = Config {
@@ -1083,7 +1078,7 @@ mod tests {
     fn test_connected_metric_tracks_active_peers() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_myself_info(&signer, test_socket(), 100);
+        let my_info = create_info(&signer, test_socket(), 100);
         let config = Config {
             allow_private_ips: false,
             allow_dns: true,
@@ -1133,7 +1128,7 @@ mod tests {
     fn test_block_peer_multiple_times() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_myself_info(&signer, test_socket(), 100);
+        let my_info = create_info(&signer, test_socket(), 100);
         let unknown_pk = PrivateKey::from_seed(99).public_key();
         let registered_pk = PrivateKey::from_seed(50).public_key();
         let block_duration = Duration::from_secs(100);
@@ -1209,7 +1204,7 @@ mod tests {
     fn test_blocked_peer_remains_blocked_on_update() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_myself_info(&signer, test_socket(), 100);
+        let my_info = create_info(&signer, test_socket(), 100);
         let peer_signer = PrivateKey::from_seed(1);
         let peer_pk = peer_signer.public_key();
         let block_duration = Duration::from_secs(100);
@@ -1244,7 +1239,7 @@ mod tests {
             );
 
             // Update with peer info while blocked
-            let peer_info = types::Info::sign(&peer_signer, NAMESPACE, test_socket(), 200);
+            let peer_info = create_info(&peer_signer, test_socket(), 200);
             directory.update_peers(vec![peer_info.clone()]);
 
             // Peer should still be blocked
@@ -1281,7 +1276,7 @@ mod tests {
     fn test_unblock_expired() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_myself_info(&signer, test_socket(), 100);
+        let my_info = create_info(&signer, test_socket(), 100);
         let peer_pk = PrivateKey::from_seed(1).public_key();
         let block_duration = Duration::from_secs(100);
         let config = Config {
@@ -1360,7 +1355,7 @@ mod tests {
     fn test_unblock_expired_peer_removed_and_readded() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_myself_info(&signer, test_socket(), 100);
+        let my_info = create_info(&signer, test_socket(), 100);
         let pk_1 = PrivateKey::from_seed(1).public_key();
         let pk_2 = PrivateKey::from_seed(2).public_key();
         let block_duration = Duration::from_secs(100);
@@ -1444,7 +1439,7 @@ mod tests {
     fn test_blocked_metric_multiple_peers() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_myself_info(&signer, test_socket(), 100);
+        let my_info = create_info(&signer, test_socket(), 100);
         let pk_1 = PrivateKey::from_seed(1).public_key();
         let pk_2 = PrivateKey::from_seed(2).public_key();
         let pk_3 = PrivateKey::from_seed(3).public_key();
@@ -1503,7 +1498,7 @@ mod tests {
     fn test_blocked_peer_not_dialable() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_myself_info(&signer, test_socket(), 100);
+        let my_info = create_info(&signer, test_socket(), 100);
         let peer_signer = PrivateKey::from_seed(1);
         let peer_pk = peer_signer.public_key();
         let block_duration = Duration::from_secs(100);
@@ -1531,7 +1526,7 @@ mod tests {
             directory.track(0, TrackedPeers::from(peer_set)).unwrap();
 
             // Update with peer info so it has a dialable address
-            let peer_info = types::Info::sign(&peer_signer, NAMESPACE, test_socket(), 200);
+            let peer_info = create_info(&peer_signer, test_socket(), 200);
             directory.update_peers(vec![peer_info]);
 
             // Peer should be dialable before blocking
@@ -1565,7 +1560,7 @@ mod tests {
     fn test_blocked_peer_not_acceptable() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_myself_info(&signer, test_socket(), 100);
+        let my_info = create_info(&signer, test_socket(), 100);
         let peer_signer = PrivateKey::from_seed(1);
         let peer_pk = peer_signer.public_key();
         let block_duration = Duration::from_secs(100);
@@ -1593,7 +1588,7 @@ mod tests {
             directory.track(0, TrackedPeers::from(peer_set)).unwrap();
 
             // Update with peer info
-            let peer_info = types::Info::sign(&peer_signer, NAMESPACE, test_socket(), 200);
+            let peer_info = create_info(&peer_signer, test_socket(), 200);
             directory.update_peers(vec![peer_info]);
 
             // Peer should be acceptable before blocking
@@ -1627,7 +1622,7 @@ mod tests {
     fn test_blocked_peer_not_eligible() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_myself_info(&signer, test_socket(), 100);
+        let my_info = create_info(&signer, test_socket(), 100);
         let peer_pk = PrivateKey::from_seed(1).public_key();
         let block_duration = Duration::from_secs(100);
         let config = Config {
@@ -1684,7 +1679,7 @@ mod tests {
     fn test_blocked_peer_info_not_sharable() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_myself_info(&signer, test_socket(), 100);
+        let my_info = create_info(&signer, test_socket(), 100);
         let peer_signer = PrivateKey::from_seed(1);
         let peer_pk = peer_signer.public_key();
         let block_duration = Duration::from_secs(100);
@@ -1712,7 +1707,7 @@ mod tests {
             directory.track(0, TrackedPeers::from(peer_set)).unwrap();
 
             // Update with peer info
-            let peer_info = types::Info::sign(&peer_signer, NAMESPACE, test_socket(), 200);
+            let peer_info = create_info(&peer_signer, test_socket(), 200);
             directory.update_peers(vec![peer_info]);
 
             // Reserve and connect to make peer Active (so info would be sharable)
@@ -1757,7 +1752,7 @@ mod tests {
     fn test_bootstrapper_remains_persistent_after_blocking() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_myself_info(&signer, test_socket(), 100);
+        let my_info = create_info(&signer, test_socket(), 100);
         let bootstrapper_pk = PrivateKey::from_seed(1).public_key();
         let bootstrapper_ingress = Ingress::Socket(SocketAddr::from(([1, 2, 3, 4], 8080)));
         let block_duration = Duration::from_secs(100);
@@ -1820,7 +1815,7 @@ mod tests {
     fn test_infos_excludes_blocked_peers() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_myself_info(&signer, test_socket(), 100);
+        let my_info = create_info(&signer, test_socket(), 100);
         let peer_signer_1 = PrivateKey::from_seed(1);
         let peer_pk_1 = peer_signer_1.public_key();
         let peer_signer_2 = PrivateKey::from_seed(2);
@@ -1853,13 +1848,9 @@ mod tests {
             directory.track(0, TrackedPeers::from(peer_set)).unwrap();
 
             // Update with peer info for both (use timestamp 0 to pass the epoch_millis filter)
-            let peer_info_1 = types::Info::sign(&peer_signer_1, NAMESPACE, test_socket(), 0);
-            let peer_info_2 = types::Info::sign(
-                &peer_signer_2,
-                NAMESPACE,
-                SocketAddr::from(([9, 9, 9, 9], 9090)),
-                0,
-            );
+            let peer_info_1 = create_info(&peer_signer_1, test_socket(), 0);
+            let peer_info_2 =
+                create_info(&peer_signer_2, SocketAddr::from(([9, 9, 9, 9], 9090)), 0);
             directory.update_peers(vec![peer_info_1, peer_info_2]);
 
             // Connect both peers to make them Active (sharable)
@@ -1878,7 +1869,7 @@ mod tests {
             };
 
             // Both peers' info should be returned
-            let infos = directory.infos(bit_vec.clone()).unwrap();
+            let infos = directory.infos(&bit_vec).unwrap();
             assert_eq!(infos.len(), 2, "Should have info for both peers");
 
             // Block peer 1 and release their connection
@@ -1889,7 +1880,7 @@ mod tests {
             ));
 
             // Now only peer 2's info should be returned (peer 1 is Inert after disconnect)
-            let infos = directory.infos(bit_vec).unwrap();
+            let infos = directory.infos(&bit_vec).unwrap();
             assert_eq!(
                 infos.len(),
                 1,
@@ -1906,7 +1897,7 @@ mod tests {
     fn test_reservation_rate_limits_redial() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_myself_info(&signer, test_socket(), 100);
+        let my_info = create_info(&signer, test_socket(), 100);
         let peer_signer = PrivateKey::from_seed(1);
         let peer_pk = peer_signer.public_key();
         let cooldown = Duration::from_secs(1);
@@ -1931,7 +1922,7 @@ mod tests {
 
             let peer_set: OrderedSet<_> = [peer_pk.clone()].into_iter().try_collect().unwrap();
             directory.track(0, TrackedPeers::from(peer_set)).unwrap();
-            let peer_info = types::Info::sign(&peer_signer, NAMESPACE, test_socket(), 200);
+            let peer_info = create_info(&peer_signer, test_socket(), 200);
             directory.update_peers(vec![peer_info]);
 
             let reservation = directory.dial(&peer_pk).expect("first dial should succeed");
@@ -1963,7 +1954,7 @@ mod tests {
     fn test_dialable_next_query_at_reflects_rate_limit() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_myself_info(&signer, test_socket(), 100);
+        let my_info = create_info(&signer, test_socket(), 100);
         let peer_signer = PrivateKey::from_seed(1);
         let peer_pk = peer_signer.public_key();
         let cooldown = Duration::from_secs(1);
@@ -1988,7 +1979,7 @@ mod tests {
 
             let peer_set: OrderedSet<_> = [peer_pk.clone()].into_iter().try_collect().unwrap();
             directory.track(0, TrackedPeers::from(peer_set)).unwrap();
-            let peer_info = types::Info::sign(&peer_signer, NAMESPACE, test_socket(), 200);
+            let peer_info = create_info(&peer_signer, test_socket(), 200);
             directory.update_peers(vec![peer_info]);
 
             let reservation = directory.dial(&peer_pk).expect("first dial should succeed");
@@ -2012,7 +2003,7 @@ mod tests {
     fn test_dialable_empty() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_myself_info(&signer, test_socket(), 100);
+        let my_info = create_info(&signer, test_socket(), 100);
         let config = Config {
             allow_private_ips: true,
             allow_dns: true,
@@ -2042,7 +2033,7 @@ mod tests {
     fn test_dialable_next_query_at_includes_blocked() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_myself_info(&signer, test_socket(), 100);
+        let my_info = create_info(&signer, test_socket(), 100);
         let peer_signer = PrivateKey::from_seed(1);
         let peer_pk = peer_signer.public_key();
         let block_duration = Duration::from_secs(3600);
@@ -2067,7 +2058,7 @@ mod tests {
 
             let peer_set: OrderedSet<_> = [peer_pk.clone()].into_iter().try_collect().unwrap();
             directory.track(0, TrackedPeers::from(peer_set)).unwrap();
-            let peer_info = types::Info::sign(&peer_signer, NAMESPACE, test_socket(), 200);
+            let peer_info = create_info(&peer_signer, test_socket(), 200);
             directory.update_peers(vec![peer_info]);
 
             directory.block(&peer_pk);
@@ -2084,7 +2075,7 @@ mod tests {
     fn test_dialable_expired_block_without_unblock() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_myself_info(&signer, test_socket(), 100);
+        let my_info = create_info(&signer, test_socket(), 100);
         let peer_signer = PrivateKey::from_seed(1);
         let peer_pk = peer_signer.public_key();
         let block_duration = Duration::from_secs(1);
@@ -2109,7 +2100,7 @@ mod tests {
 
             let peer_set: OrderedSet<_> = [peer_pk.clone()].into_iter().try_collect().unwrap();
             directory.track(0, TrackedPeers::from(peer_set)).unwrap();
-            let peer_info = types::Info::sign(&peer_signer, NAMESPACE, test_socket(), 200);
+            let peer_info = create_info(&peer_signer, test_socket(), 200);
             directory.update_peers(vec![peer_info]);
 
             directory.block(&peer_pk);
@@ -2140,7 +2131,7 @@ mod tests {
     fn test_reblock_after_expired_block_without_unblock() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_myself_info(&signer, test_socket(), 100);
+        let my_info = create_info(&signer, test_socket(), 100);
         let peer_signer = PrivateKey::from_seed(1);
         let peer_pk = peer_signer.public_key();
         let block_duration = Duration::from_secs(1);
@@ -2165,7 +2156,7 @@ mod tests {
 
             let peer_set: OrderedSet<_> = [peer_pk.clone()].into_iter().try_collect().unwrap();
             directory.track(0, TrackedPeers::from(peer_set)).unwrap();
-            let peer_info = types::Info::sign(&peer_signer, NAMESPACE, test_socket(), 200);
+            let peer_info = create_info(&peer_signer, test_socket(), 200);
             directory.update_peers(vec![peer_info]);
 
             directory.block(&peer_pk);
@@ -2184,6 +2175,145 @@ mod tests {
                 directory.dial(&peer_pk).is_none(),
                 "re-blocked peer should not be reservable"
             );
+        });
+    }
+
+    #[test]
+    fn test_dial_rejects_peer_demoted_to_secondary() {
+        let runtime = deterministic::Runner::default();
+        let signer = PrivateKey::from_seed(0);
+        let my_info = create_info(&signer, test_socket(), 100);
+        let peer_signer = PrivateKey::from_seed(1);
+        let peer_pk = peer_signer.public_key();
+        let other_pk = PrivateKey::from_seed(2).public_key();
+        let config = Config {
+            allow_private_ips: true,
+            allow_dns: true,
+            max_sets: NZUsize!(1),
+            dial_fail_limit: 1,
+            peer_connection_cooldown: Duration::from_millis(100),
+            block_duration: Duration::from_secs(100),
+        };
+
+        runtime.start(|context| async move {
+            let releaser = new_releaser(context.child("releaser"));
+            let mut directory = Directory::init(
+                context.child("directory"),
+                vec![],
+                my_info,
+                config,
+                releaser,
+            );
+
+            // The dialer snapshots dialable peers while the peer is primary.
+            let primary: OrderedSet<_> = [peer_pk.clone()].into_iter().try_collect().unwrap();
+            directory.track(0, TrackedPeers::from(primary)).unwrap();
+            directory.update_peers(vec![create_info(&peer_signer, test_socket(), 0)]);
+            assert_eq!(directory.dialable().peers, vec![peer_pk.clone()]);
+
+            // The next set keeps the peer only as secondary and evicts the old set.
+            directory
+                .track(
+                    1,
+                    TrackedPeers::new(
+                        [other_pk].try_into().unwrap(),
+                        [peer_pk.clone()].try_into().unwrap(),
+                    ),
+                )
+                .unwrap();
+            assert!(directory.eligible(&peer_pk));
+            assert!(!directory.dialable().peers.contains(&peer_pk));
+
+            // Outbound dialing is restricted to primary (or persistent) peers, so a dial request
+            // from the stale snapshot must not reserve the secondary peer.
+            assert!(
+                directory.dial(&peer_pk).is_none(),
+                "secondary-only peer must not be reserved for an outbound dial"
+            );
+        });
+    }
+
+    #[test]
+    fn test_dial_rejects_ingress_disallowed_after_update() {
+        let runtime = deterministic::Runner::default();
+        let signer = PrivateKey::from_seed(0);
+        let my_info = create_info(&signer, test_socket(), 100);
+        let peer_signer = PrivateKey::from_seed(1);
+        let peer_pk = peer_signer.public_key();
+        let config = Config {
+            allow_private_ips: false,
+            allow_dns: false,
+            max_sets: NZUsize!(1),
+            dial_fail_limit: 1,
+            peer_connection_cooldown: Duration::from_millis(100),
+            block_duration: Duration::from_secs(100),
+        };
+
+        runtime.start(|context| async move {
+            let releaser = new_releaser(context.child("releaser"));
+            let mut directory = Directory::init(
+                context.child("directory"),
+                vec![],
+                my_info,
+                config,
+                releaser,
+            );
+
+            // The dialer snapshots the peer while it advertises a dialable socket.
+            let primary: OrderedSet<_> = [peer_pk.clone()].into_iter().try_collect().unwrap();
+            directory.track(0, TrackedPeers::from(primary)).unwrap();
+            directory.update_peers(vec![create_info(&peer_signer, test_socket(), 0)]);
+            assert_eq!(directory.dialable().peers, vec![peer_pk.clone()]);
+
+            // The peer then advertises a DNS ingress, which this node does not allow.
+            let dns = types::Info::sign(
+                peer_pk.clone(),
+                NAMESPACE,
+                Ingress::Dns {
+                    host: hostname!("peer.example.com"),
+                    port: 8080,
+                },
+                1,
+                |namespace, message| peer_signer.sign(namespace, message),
+            );
+            directory.update_peers(vec![dns]);
+            assert!(directory.dialable().peers.is_empty());
+
+            // A dial request from the stale snapshot must not hand out the disallowed ingress.
+            assert!(directory.dial(&peer_pk).is_none());
+        });
+    }
+
+    #[test]
+    fn test_block_with_unbounded_duration_does_not_panic() {
+        let runtime = deterministic::Runner::default();
+        let signer = PrivateKey::from_seed(0);
+        let my_info = create_info(&signer, test_socket(), 100);
+        let peer_pk = PrivateKey::from_seed(1).public_key();
+        let config = Config {
+            allow_private_ips: true,
+            allow_dns: true,
+            max_sets: NZUsize!(1),
+            dial_fail_limit: 1,
+            peer_connection_cooldown: Duration::from_millis(100),
+            block_duration: Duration::MAX,
+        };
+
+        runtime.start(|context| async move {
+            let releaser = new_releaser(context.child("releaser"));
+            let mut directory = Directory::init(
+                context.child("directory"),
+                vec![],
+                my_info,
+                config,
+                releaser,
+            );
+            let primary: OrderedSet<_> = [peer_pk.clone()].into_iter().try_collect().unwrap();
+            directory.track(0, TrackedPeers::from(primary)).unwrap();
+
+            // A block that never expires must not overflow the expiry computation.
+            assert!(directory.block(&peer_pk));
+            assert!(!directory.eligible(&peer_pk));
         });
     }
 }

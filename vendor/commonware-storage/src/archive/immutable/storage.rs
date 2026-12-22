@@ -5,15 +5,15 @@ use crate::{
     metadata::{self, Metadata},
     ordinal::{self, Ordinal},
 };
-use commonware_codec::{CodecShared, EncodeSize, FixedSize, Read, ReadExt, Write};
+use commonware_codec::{Buf, CodecShared, EncodeSize, FixedSize, Read, ReadExt, Write};
 use commonware_runtime::{
-    Buf, BufMut,
+    BufMut,
     telemetry::metrics::{Counter, MetricsExt as _},
 };
 use commonware_utils::{Array, bitmap::BitMap, sequence::prefixed_u64::U64};
 use futures::{TryFutureExt as _, try_join};
 use std::collections::BTreeMap;
-use tracing::debug;
+use tracing::{debug, warn};
 
 /// Prefix for [Freezer] records.
 const FREEZER_PREFIX: u8 = 0;
@@ -69,7 +69,7 @@ impl Read for Record {
             0 => Ok(Self::Freezer(Checkpoint::read(buf)?)),
             1 => Ok(Self::Ordinal(Option::<BitMap>::read_cfg(
                 buf,
-                &(usize::MAX as u64),
+                &(..=usize::MAX as u64).into(),
             )?)),
             _ => Err(commonware_codec::Error::InvalidEnum(tag)),
         }
@@ -158,6 +158,21 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
             // Get record
             let bits = metadata.get(section).unwrap().ordinal();
 
+            // A partial section's bitmap spans the whole section, so its length must match the
+            // configured section size. Sections are addressed by that size, so a mismatch would
+            // serve records at the wrong indices.
+            if let Some(bits) = bits
+                && bits.len() != cfg.items_per_section.get()
+            {
+                warn!(
+                    section = section.value(),
+                    bitmap_len = bits.len(),
+                    items_per_section = cfg.items_per_section.get(),
+                    "committed section does not match items_per_section"
+                );
+                return Err(Error::RecordCorrupted);
+            }
+
             // Get section
             let section = section.value();
             section_bits.insert(section, bits);
@@ -230,11 +245,9 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
         self.metadata.put(key, Record::Ordinal(Some(bits)));
         debug!(section, "initialized section");
     }
-}
 
-impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
     /// See [crate::archive::Archive::put].
-    async fn put(mut self: Box<Self>, index: u64, key: K, data: V) -> Result<Box<Self>, Error> {
+    async fn put(mut self: Box<Self>, index: u64, key: K, data: &V) -> Result<Box<Self>, Error> {
         // Ignore duplicates
         if self.ordinal.has(index) {
             return Ok(self);
@@ -358,15 +371,13 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
 
     /// See [crate::archive::Archive::destroy].
     async fn destroy(self) -> Result<(), Error> {
-        // Destroy ordinal
-        self.ordinal.destroy().await?;
-
-        // Destroy freezer
-        self.freezer.destroy().await?;
-
-        // Destroy metadata
+        // Remove the commit record first: whatever an interrupted destroy leaves behind is then
+        // uncommitted relative to any surviving commit record, and the next init discards it.
         self.metadata.destroy().await?;
 
+        // The stores it named now hold only uncommitted data, so they can be removed in any order.
+        self.ordinal.destroy().await?;
+        self.freezer.destroy().await?;
         Ok(())
     }
 }
@@ -403,7 +414,7 @@ impl<E: Context, K: Array, V: CodecShared> crate::archive::Archive for Archive<E
     type Key = K;
     type Value = V;
 
-    async fn put(mut self, index: u64, key: K, data: V) -> Result<Self, Error> {
+    async fn put(mut self, index: u64, key: K, data: &V) -> Result<Self, Error> {
         self.0 = self.0.put(index, key, data).await?;
         Ok(self)
     }

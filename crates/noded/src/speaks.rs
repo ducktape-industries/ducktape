@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use abi::{Origin, Refusal, carrier, reason};
-use commonware_codec::DecodeExt as _;
+use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_p2p::authenticated::lookup::Declared;
 use host::Layer;
@@ -29,7 +29,7 @@ fn heard(speaking: &Speaking, me: &[u8]) -> Heard {
     let speakers = speaking
         .iter()
         .filter(|(_, speaks)| stated(speaks))
-        .filter_map(|(key, _)| PublicKey::decode(key.as_slice()).ok())
+        .filter_map(|(key, _)| PublicKey::decode(Copying(key.as_slice())).ok())
         .collect();
     let declared = speaking
         .iter()

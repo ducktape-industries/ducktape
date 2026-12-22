@@ -24,7 +24,6 @@ use commonware_utils::ordered::Set;
 use node::Digest;
 
 use crate::engine::VIEW_RETENTION;
-use crate::marshal::MarshalMailbox;
 
 /// The applied blocks a late vote can still name. The engine admits votes
 /// down to `VIEW_RETENTION` views below its finalized view, a view holds
@@ -119,10 +118,10 @@ impl Votes {
     }
 
     /// The reporter for an engine seated with `validators`: it hands every
-    /// activity to `marshal` unchanged and books each finalize vote first.
-    pub(crate) fn recorder(&self, marshal: MarshalMailbox, validators: Set<PublicKey>) -> Recorder {
+    /// activity to `next` unchanged and books each finalize vote first.
+    pub(crate) fn recorder<R>(&self, next: R, validators: Set<PublicKey>) -> Recorder<R> {
         Recorder {
-            marshal,
+            next,
             votes: self.clone(),
             validators: Arc::new(validators),
         }
@@ -182,20 +181,23 @@ fn raise(signed: &mut BTreeMap<Vec<u8>, u64>, key: Vec<u8>, height: u64) {
 /// not the vote's signer. That is enough for a status row: a validator can
 /// misstate only its own.
 #[derive(Clone)]
-pub(crate) struct Recorder {
-    marshal: MarshalMailbox,
+pub(crate) struct Recorder<R> {
+    next: R,
     votes: Votes,
     validators: Arc<Set<PublicKey>>,
 }
 
-impl Reporter for Recorder {
+impl<R> Reporter for Recorder<R>
+where
+    R: Reporter<Activity = Activity<Scheme, Digest>>,
+{
     type Activity = Activity<Scheme, Digest>;
 
     fn report(&mut self, activity: Self::Activity) -> Feedback {
         if let Activity::Finalize(finalize) = &activity {
             self.votes.heard(&self.validators, finalize);
         }
-        self.marshal.report(activity)
+        self.next.report(activity)
     }
 }
 

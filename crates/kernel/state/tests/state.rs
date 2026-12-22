@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use abi::{Entry, Scan};
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
@@ -153,10 +152,7 @@ fn a_committed_block_reaches_storage_and_commitment_and_survives_reopen() {
             .unwrap();
         let root_at_1 = store.root(APP).unwrap().unwrap();
         assert_ne!(root_at_1, root_at_0);
-        assert_eq!(
-            store.commitment(APP).unwrap().height().await.unwrap(),
-            Some(1)
-        );
+        assert_eq!(store.commitment(APP).unwrap().height().unwrap(), Some(1));
         let roots: Vec<_> = store
             .roots()
             .unwrap()
@@ -215,10 +211,7 @@ fn a_crash_after_storage_and_before_commitment_is_reconciled_at_open() {
         torn.storage()
             .commit(1, &writes(APP, &[(b"a", None), (b"b", Some(b"2"))]))
             .unwrap();
-        assert_eq!(
-            torn.commitment(APP).unwrap().height().await.unwrap(),
-            Some(0)
-        );
+        assert_eq!(torn.commitment(APP).unwrap().height().unwrap(), Some(0));
         drop(torn);
 
         let healed = Store::open(
@@ -230,10 +223,7 @@ fn a_crash_after_storage_and_before_commitment_is_reconciled_at_open() {
         .await
         .unwrap();
         assert_eq!(healed.height().unwrap(), Some(1));
-        assert_eq!(
-            healed.commitment(APP).unwrap().height().await.unwrap(),
-            Some(1)
-        );
+        assert_eq!(healed.commitment(APP).unwrap().height().unwrap(), Some(1));
         assert_eq!(healed.root(APP).unwrap().unwrap(), expected_root);
     });
 }
@@ -275,14 +265,9 @@ fn a_joiner_rebuilds_storage_from_a_synced_commitment() {
             .view(vec![])
             .scan("upstream", &Scan::prefix(b""))
             .unwrap();
-        let target = upstream
-            .commitment("upstream")
-            .unwrap()
-            .target()
-            .unwrap()
-            .unwrap();
+        let target = upstream.commitment("upstream").unwrap().target().unwrap();
         let (_, commitments) = upstream.into_parts();
-        let source = Arc::new(commitments.into_values().next().unwrap().into_db().unwrap());
+        let source = commitments.into_values().next().unwrap().serving();
 
         let synced = Commitment::sync_from(
             context.child("sync"),
@@ -293,7 +278,7 @@ fn a_joiner_rebuilds_storage_from_a_synced_commitment() {
         .await
         .unwrap();
         assert_eq!(synced.root().unwrap(), expected_root);
-        assert_eq!(synced.height().await.unwrap(), Some(1));
+        assert_eq!(synced.height().unwrap(), Some(1));
         let dir = tempfile::tempdir().unwrap();
         let joiner = Store::adopt(
             context.child("joiner"),
@@ -343,7 +328,7 @@ fn a_program_removed_after_reopen_starts_empty_when_admitted_again() {
         let fresh_dir = tempfile::tempdir().unwrap();
         let fresh = Store::open(
             context.child("c"),
-            "s",
+            "fresh",
             storage(&fresh_dir),
             [APP.to_owned()],
         )

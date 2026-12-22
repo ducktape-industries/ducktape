@@ -1,18 +1,17 @@
 //! A historical op proof for one key at a recorded size: it verifies against the root the
 //! commitment had at that size after more blocks apply, and after a prune it is found again at a
-//! later size, where the key's write is still active. The state crate holds such a proof under
+//! later size, where the key's write is still active. A client's check holds such a proof under
 //! exactly the root, key and value it verifies for. The longest such proof is the one a crosspond
 //! relay frame makes room for.
 use std::collections::BTreeMap;
 
 use abi::{Entry, Root};
-use commonware_codec::{Decode as _, Encode as _};
-use commonware_cryptography::Sha256;
+use commonware_codec::{Copying, Decode as _, Encode as _};
 use commonware_cryptography::sha256::Digest;
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 use commonware_storage::merkle::{Location, MAX_PROOF_DIGESTS_PER_ELEMENT, Proof};
-use commonware_storage::qmdb::any::unordered::Update;
 use state::{Commitment, Family, Op, OpProof, Slot, digest};
+use state_proof::tree::Tree;
 
 const KEY: &[u8] = b"out/packet";
 const VALUE: &[u8] = b"a packet";
@@ -35,20 +34,23 @@ fn held(root: Root, proven: &OpProof, key: &[u8], value: &[u8]) -> bool {
         key: key.to_vec(),
         value: value.to_vec(),
     });
-    let op: Op = Op::Update(Update(digest(key), leaf));
+    let op = Op::Update(digest(key), leaf);
     let Ok(proof) = Proof::<Family, Digest>::decode_cfg(
-        proven.proof.as_slice(),
+        Copying(proven.proof.as_slice()),
         &MAX_PROOF_DIGESTS_PER_ELEMENT,
     ) else {
         return false;
     };
-    let hasher = commonware_storage::qmdb::hasher::<Sha256>();
     proof.verify_range_inclusion(
-        &hasher,
-        &[op.encode()],
+        &Tree::new(),
         Location::new(proven.location),
+        [op.encode()],
         &Digest(root.0),
     )
+}
+
+fn held_by_clients(root: &Root, proven: &OpProof, key: &[u8], value: &[u8]) -> bool {
+    state_proof::holds(&root.0, proven.location, &proven.proof, key, value)
 }
 
 #[test]
@@ -85,7 +87,7 @@ fn a_proof_at_a_recorded_size_verifies_after_more_blocks_and_a_prune_finds_it_la
             commitment.apply(height, &churn(height)).await.unwrap();
         }
         let serving = commitment.serving();
-        let start = *commitment.db().unwrap().bounds().start;
+        let start = commitment.bounds().unwrap().start;
         assert!(
             start > first.location,
             "the commitment pruned past the write"
@@ -105,7 +107,7 @@ fn a_proof_at_a_recorded_size_verifies_after_more_blocks_and_a_prune_finds_it_la
 }
 
 #[test]
-fn the_state_crate_holds_a_proof_exactly_where_the_proof_verifies() {
+fn a_clients_check_holds_a_proof_exactly_where_the_proof_verifies() {
     deterministic::Runner::default().start(|context| async move {
         let mut commitment = Commitment::open(context.child("crosspond"), "holds")
             .await
@@ -125,10 +127,10 @@ fn the_state_crate_holds_a_proof_exactly_where_the_proof_verifies() {
             .unwrap()
             .expect("the write is below the recorded size");
         assert!(held(then, &proven, KEY, VALUE));
-        assert!(state::holds(&then, &proven, KEY, VALUE));
-        assert!(!state::holds(&then, &proven, KEY, b"another packet"));
-        assert!(!state::holds(&then, &proven, b"out/another", VALUE));
-        assert!(!state::holds(
+        assert!(held_by_clients(&then, &proven, KEY, VALUE));
+        assert!(!held_by_clients(&then, &proven, KEY, b"another packet"));
+        assert!(!held_by_clients(&then, &proven, b"out/another", VALUE));
+        assert!(!held_by_clients(
             &commitment.root().unwrap(),
             &proven,
             KEY,
@@ -138,12 +140,12 @@ fn the_state_crate_holds_a_proof_exactly_where_the_proof_verifies() {
             location: proven.location + 1,
             proof: proven.proof.clone(),
         };
-        assert!(!state::holds(&then, &moved, KEY, VALUE));
+        assert!(!held_by_clients(&then, &moved, KEY, VALUE));
         let cut = OpProof {
             location: proven.location,
             proof: proven.proof[1..].to_vec(),
         };
-        assert!(!state::holds(&then, &cut, KEY, VALUE));
+        assert!(!held_by_clients(&then, &cut, KEY, VALUE));
     });
 }
 

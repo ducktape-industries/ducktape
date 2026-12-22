@@ -1,9 +1,11 @@
 use crate::{Ingress, authenticated::data::Data};
 use commonware_codec::{
-    Encode, EncodeSize, Error as CodecError, Read, ReadExt, Write, config::RangeCfg, varint::UInt,
+    Buf, Encode, EncodeSize, Error as CodecError, FixedSize, MaxEncodeSize, Read, ReadExt, Write,
+    config::RangeCfg,
+    varint::{MAX_U32_VARINT_SIZE, MAX_U64_VARINT_SIZE, UInt},
 };
-use commonware_cryptography::{PublicKey, Signer};
-use commonware_runtime::{Buf, BufMut, Clock};
+use commonware_cryptography::PublicKey;
+use commonware_runtime::{BufMut, Clock};
 use commonware_utils::SystemTimeExt;
 use std::time::Duration;
 use thiserror::Error;
@@ -68,6 +70,18 @@ pub enum Payload<C: PublicKey> {
 
     /// A vector of verifiable peer information.
     Peers(Vec<Info<C>>),
+}
+
+/// Returns an upper bound on the encoded size of any [Payload::Greeting], [Payload::BitVec], or
+/// [Payload::Peers] that [Payload::read_cfg] admits under `max_bit_vec` and `max_peers`.
+///
+/// Gossip shares its stream with application data, so the stream's frame limit must admit this
+/// size.
+pub fn max_gossip_size<C: PublicKey>(max_bit_vec: u64, max_peers: usize) -> usize {
+    let info = Info::<C>::max_encode_size();
+    let bit_vec = MAX_U64_VARINT_SIZE + BitMap::max_encode_size(max_bit_vec);
+    let peers = max_peers * info + MAX_U32_VARINT_SIZE;
+    u8::SIZE + info.max(bit_vec).max(peers)
 }
 
 impl<C: PublicKey> EncodeSize for Payload<C> {
@@ -186,7 +200,7 @@ impl Read for BitVec {
 
     fn read_cfg(buf: &mut impl Buf, max_bits: &u64) -> Result<Self, CodecError> {
         let index = UInt::read(buf)?.into();
-        let bits = BitMap::read_cfg(buf, max_bits)?;
+        let bits = BitMap::read_cfg(buf, &(..=*max_bits).into())?;
         Ok(Self { index, bits })
     }
 }
@@ -211,6 +225,11 @@ pub struct Info<C: PublicKey> {
 }
 
 impl<C: PublicKey> Info<C> {
+    /// Returns an upper bound on the encoded size of any [Info].
+    pub const fn max_encode_size() -> usize {
+        Ingress::MAX_ENCODE_SIZE + MAX_U64_VARINT_SIZE + C::SIZE + C::Signature::SIZE
+    }
+
     /// Verify the signature of [Info].
     pub fn verify(&self, namespace: &[u8]) -> bool {
         self.public_key.verify(
@@ -230,19 +249,22 @@ impl<C: PublicKey> Info<C> {
         InfoVerifier::new(me, peer_gossip_max_count, synchrony_bound, ip_namespace)
     }
 
-    /// Sign the [Info] message.
-    pub fn sign<Sk: Signer<PublicKey = C, Signature = C::Signature>>(
-        signer: &Sk,
+    /// Sign the [Info] message with the supplied identity and signing function.
+    ///
+    /// The signing function must produce signatures verifiable by `public_key`.
+    pub fn sign(
+        public_key: C,
         namespace: &[u8],
         ingress: impl Into<Ingress>,
         timestamp: u64,
+        sign: impl FnOnce(&[u8], &[u8]) -> C::Signature,
     ) -> Self {
         let ingress = ingress.into();
-        let signature = signer.sign(namespace, &(ingress.clone(), timestamp).encode());
+        let signature = sign(namespace, &(ingress.clone(), timestamp).encode());
         Self {
             ingress,
             timestamp,
-            public_key: signer.public_key(),
+            public_key,
             signature,
         }
     }
@@ -337,7 +359,7 @@ impl<C: PublicKey> InfoVerifier<C> {
         }
     }
 
-    /// Handle an incoming list of peer information.
+    /// Validate a list of peer information from a gossip message.
     ///
     /// Returns an error if the list itself or any entries can be considered malformed.
     pub fn validate(&self, clock: &impl Clock, infos: &[Info<C>]) -> Result<(), Error> {
@@ -349,23 +371,30 @@ impl<C: PublicKey> InfoVerifier<C> {
         // We allow peers to be sent in any order when responding to a bit vector (allows
         // for selecting a random subset of peers when there are too many) and allow
         // for duplicates (no need to create an additional set to check this)
-        for info in infos {
-            // Check if peer is us
-            if info.public_key == self.me {
-                return Err(Error::ReceivedSelf);
-            }
+        infos
+            .iter()
+            .try_for_each(|info| self.validate_info(clock, info))
+    }
 
-            // Check if timestamp is too far into the future
-            if Duration::from_millis(info.timestamp)
-                > clock.current().epoch().saturating_add(self.synchrony_bound)
-            {
-                return Err(Error::SynchronyBound);
-            }
+    /// Validate one peer's self-signed information, such as a connection greeting.
+    ///
+    /// Returns an error if the information can be considered malformed.
+    pub fn validate_info(&self, clock: &impl Clock, info: &Info<C>) -> Result<(), Error> {
+        // Check if peer is us
+        if info.public_key == self.me {
+            return Err(Error::ReceivedSelf);
+        }
 
-            // Check if signature is valid
-            if !info.verify(self.ip_namespace.as_ref()) {
-                return Err(Error::InvalidSignature);
-            }
+        // Check if timestamp is too far into the future
+        if Duration::from_millis(info.timestamp)
+            > clock.current().epoch().saturating_add(self.synchrony_bound)
+        {
+            return Err(Error::SynchronyBound);
+        }
+
+        // Check if signature is valid
+        if !info.verify(self.ip_namespace.as_ref()) {
+            return Err(Error::InvalidSignature);
         }
 
         Ok(())
@@ -375,9 +404,15 @@ impl<C: PublicKey> InfoVerifier<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::authenticated::data::DATA_OVERHEAD;
+    use crate::authenticated::{
+        data::DATA_OVERHEAD,
+        data::allocations::{allocation_calls_during, frame},
+    };
     use commonware_codec::{Decode, DecodeExt};
-    use commonware_cryptography::secp256r1::standard::{PrivateKey, PublicKey};
+    use commonware_cryptography::{
+        Signer,
+        secp256r1::standard::{PrivateKey, PublicKey},
+    };
     use commonware_math::algebra::Random;
     use commonware_runtime::{Clock, IoBuf, Runner, deterministic};
     use commonware_utils::{hostname, test_rng};
@@ -386,12 +421,12 @@ mod tests {
     const NAMESPACE: &[u8] = b"test";
 
     fn signed_peer_info(rng: &mut impl rand_core::CryptoRng) -> Info<PublicKey> {
-        let c = PrivateKey::random(rng);
+        let signer = PrivateKey::random(rng);
         Info {
             ingress: Ingress::Socket(SocketAddr::from(([127, 0, 0, 1], 8080))),
             timestamp: 1234567890,
-            public_key: c.public_key(),
-            signature: c.sign(NAMESPACE, &[1, 2, 3, 4, 5]),
+            public_key: signer.public_key(),
+            signature: signer.sign(NAMESPACE, &[1, 2, 3, 4, 5]),
         }
     }
 
@@ -508,7 +543,8 @@ mod tests {
         };
         // Type byte 4 is invalid (Data=0, Greeting=1, BitVec=2, Peers=3)
         let invalid_payload = [4, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
-        let result = Payload::<PublicKey>::decode_cfg(&invalid_payload[..], &cfg);
+        let result =
+            Payload::<PublicKey>::decode_cfg(commonware_codec::Copying(&invalid_payload), &cfg);
         assert!(result.is_err());
     }
 
@@ -566,9 +602,67 @@ mod tests {
             channel: u64::MAX,
             message,
         });
+        assert_eq!(payload.encode_size(), message_len + DATA_OVERHEAD as usize);
+    }
+
+    #[test]
+    fn test_max_gossip_size_bounds_payloads() {
+        let mut rng = test_rng();
+        let signer = PrivateKey::random(&mut rng);
+
+        // A maximum-length hostname and timestamp give the largest possible info. Its bound also
+        // reserves the hostname length prefix at its type's maximum width.
+        let host = [
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(61),
+        ]
+        .join(".");
+        let info = Info::sign(
+            signer.public_key(),
+            NAMESPACE,
+            Ingress::Dns {
+                host: hostname!(host),
+                port: u16::MAX,
+            },
+            u64::MAX,
+            |namespace, message| signer.sign(namespace, message),
+        );
+        let ingress_slack = Ingress::MAX_ENCODE_SIZE - info.ingress.encode_size();
         assert_eq!(
-            payload.encode_size(),
-            message_len + DATA_OVERHEAD as usize
+            info.encode_size() + ingress_slack,
+            Info::<PublicKey>::max_encode_size()
+        );
+
+        let (max_bit_vec, max_peers) = (1_000, 32);
+        let bound = max_gossip_size::<PublicKey>(max_bit_vec, max_peers);
+        let greeting = Payload::Greeting(info.clone());
+        let bit_vec = Payload::<PublicKey>::BitVec(BitVec {
+            index: u64::MAX,
+            bits: BitMap::ones(max_bit_vec),
+        });
+        let peers = Payload::Peers(vec![info; max_peers]);
+        assert!(greeting.encode_size() <= bound);
+        assert!(bit_vec.encode_size() <= bound);
+        assert!(peers.encode_size() <= bound);
+
+        // The peer-list bound reserves each length prefix at its type's maximum width.
+        let count_slack = MAX_U32_VARINT_SIZE - max_peers.encode_size();
+        assert_eq!(
+            bound,
+            peers.encode_size() + count_slack + max_peers * ingress_slack
+        );
+
+        // Without peer gossip, the largest bit vector determines the bound exactly.
+        let max_bit_vec = 100_000;
+        let bit_vec = Payload::<PublicKey>::BitVec(BitVec {
+            index: u64::MAX,
+            bits: BitMap::ones(max_bit_vec),
+        });
+        assert_eq!(
+            max_gossip_size::<PublicKey>(max_bit_vec, 0),
+            bit_vec.encode_size()
         );
     }
 
@@ -576,20 +670,21 @@ mod tests {
     fn info_verifier_accepts_valid_peer() {
         let executor = deterministic::Runner::default();
         executor.start(|mut context| async move {
-            let validator_key = PrivateKey::random(&mut context);
-            let peer_key = PrivateKey::random(&mut context);
+            let validator_signer = PrivateKey::random(&mut context);
+            let signer = PrivateKey::random(&mut context);
             let validator = Info::verifier(
-                validator_key.public_key(),
+                validator_signer.public_key(),
                 4,
                 Duration::from_secs(30),
                 NAMESPACE.to_vec(),
             );
             let timestamp = context.current().epoch().as_millis() as u64;
             let peer = Info::sign(
-                &peer_key,
+                signer.public_key(),
                 NAMESPACE,
                 SocketAddr::from(([8, 8, 8, 8], 8080)),
                 timestamp,
+                |namespace, message| signer.sign(namespace, message),
             );
             assert!(validator.validate(&context, &[peer]).is_ok());
         });
@@ -599,32 +694,32 @@ mod tests {
     fn info_verifier_rejects_too_many_peers() {
         let executor = deterministic::Runner::default();
         executor.start(|mut context| async move {
-            let validator_key = PrivateKey::random(&mut context);
+            let signer = PrivateKey::random(&mut context);
             let synchrony_bound = Duration::from_secs(30);
             let timestamp = context.current().epoch().as_millis() as u64;
             let peers = {
                 let addr_a = SocketAddr::from(([8, 8, 8, 8], 9000));
                 let addr_b = SocketAddr::from(([8, 8, 4, 4], 9001));
+                let signer_a = PrivateKey::random(&mut context);
                 let peer_a = Info::sign(
-                    &PrivateKey::random(&mut context),
+                    signer_a.public_key(),
                     NAMESPACE,
                     addr_a,
                     timestamp,
+                    |namespace, message| signer_a.sign(namespace, message),
                 );
+                let signer_b = PrivateKey::random(&mut context);
                 let peer_b = Info::sign(
-                    &PrivateKey::random(&mut context),
+                    signer_b.public_key(),
                     NAMESPACE,
                     addr_b,
                     timestamp,
+                    |namespace, message| signer_b.sign(namespace, message),
                 );
                 vec![peer_a, peer_b]
             };
-            let validator = Info::verifier(
-                validator_key.public_key(),
-                1,
-                synchrony_bound,
-                NAMESPACE.to_vec(),
-            );
+            let validator =
+                Info::verifier(signer.public_key(), 1, synchrony_bound, NAMESPACE.to_vec());
             let err = validator.validate(&context, &peers).unwrap_err();
             assert!(matches!(err, Error::TooManyPeers(count) if count == 2));
         });
@@ -634,19 +729,20 @@ mod tests {
     fn info_verifier_rejects_self() {
         let executor = deterministic::Runner::default();
         executor.start(|mut context| async move {
-            let validator_key = PrivateKey::random(&mut context);
+            let signer = PrivateKey::random(&mut context);
             let validator = Info::verifier(
-                validator_key.public_key(),
+                signer.public_key(),
                 4,
                 Duration::from_secs(30),
                 NAMESPACE.to_vec(),
             );
             let timestamp = context.current().epoch().as_millis() as u64;
             let peer = Info::sign(
-                &validator_key,
+                signer.public_key(),
                 NAMESPACE,
                 SocketAddr::from(([203, 0, 113, 1], 8080)),
                 timestamp,
+                |namespace, message| signer.sign(namespace, message),
             );
             let err = validator.validate(&context, &[peer]).unwrap_err();
             assert!(matches!(err, Error::ReceivedSelf));
@@ -657,11 +753,11 @@ mod tests {
     fn info_verifier_rejects_future_timestamp() {
         let executor = deterministic::Runner::default();
         executor.start(|mut context| async move {
-            let validator_key = PrivateKey::random(&mut context);
-            let peer_key = PrivateKey::random(&mut context);
+            let validator_signer = PrivateKey::random(&mut context);
+            let signer = PrivateKey::random(&mut context);
             let synchrony_bound = Duration::from_secs(30);
             let validator = Info::verifier(
-                validator_key.public_key(),
+                validator_signer.public_key(),
                 4,
                 synchrony_bound,
                 NAMESPACE.to_vec(),
@@ -670,10 +766,11 @@ mod tests {
                 (context.current().epoch() + synchrony_bound + Duration::from_secs(1)).as_millis()
                     as u64;
             let peer = Info::sign(
-                &peer_key,
+                signer.public_key(),
                 NAMESPACE,
                 SocketAddr::from(([198, 51, 100, 1], 8080)),
                 future_timestamp,
+                |namespace, message| signer.sign(namespace, message),
             );
             let err = validator.validate(&context, &[peer]).unwrap_err();
             assert!(matches!(err, Error::SynchronyBound));
@@ -684,11 +781,11 @@ mod tests {
     fn info_verifier_allows_past_timestamp() {
         let executor = deterministic::Runner::default();
         executor.start(|mut context| async move {
-            let validator_key = PrivateKey::random(&mut context);
-            let peer_key = PrivateKey::random(&mut context);
+            let validator_signer = PrivateKey::random(&mut context);
+            let signer = PrivateKey::random(&mut context);
             let synchrony_bound = Duration::from_secs(30);
             let validator = Info::verifier(
-                validator_key.public_key(),
+                validator_signer.public_key(),
                 4,
                 synchrony_bound,
                 NAMESPACE.to_vec(),
@@ -697,15 +794,16 @@ mod tests {
             // Advance current time
             context.sleep(synchrony_bound * 2).await;
 
-            // Create peer with timestamp below current - synchrony bound
+            // Create a peer whose timestamp is older than the synchrony bound allows
             let past_timestamp =
                 (context.current().epoch() - synchrony_bound - Duration::from_secs(1)).as_millis()
                     as u64;
             let peer = Info::sign(
-                &peer_key,
+                signer.public_key(),
                 NAMESPACE,
                 SocketAddr::from(([198, 51, 100, 1], 8080)),
                 past_timestamp,
+                |namespace, message| signer.sign(namespace, message),
             );
             assert!(validator.validate(&context, &[peer]).is_ok());
         });
@@ -715,20 +813,21 @@ mod tests {
     fn info_verifier_rejects_invalid_signature() {
         let executor = deterministic::Runner::default();
         executor.start(|mut context| async move {
-            let validator_key = PrivateKey::random(&mut context);
-            let peer_key = PrivateKey::random(&mut context);
+            let validator_signer = PrivateKey::random(&mut context);
+            let signer = PrivateKey::random(&mut context);
             let validator = Info::verifier(
-                validator_key.public_key(),
+                validator_signer.public_key(),
                 4,
                 Duration::from_secs(30),
                 NAMESPACE.to_vec(),
             );
             let timestamp = context.current().epoch().as_millis() as u64;
             let peer = Info::sign(
-                &peer_key,
+                signer.public_key(),
                 b"wrong-namespace",
                 SocketAddr::from(([8, 8, 4, 4], 8080)),
                 timestamp,
+                |namespace, message| signer.sign(namespace, message),
             );
             let err = validator.validate(&context, &[peer]).unwrap_err();
             assert!(matches!(err, Error::InvalidSignature));
@@ -739,17 +838,23 @@ mod tests {
     fn info_with_dns_ingress_sign_and_verify() {
         let executor = deterministic::Runner::default();
         executor.start(|mut context| async move {
-            let peer_key = PrivateKey::random(&mut context);
+            let signer = PrivateKey::random(&mut context);
             let timestamp = context.current().epoch().as_millis() as u64;
             let dns_ingress = Ingress::Dns {
                 host: hostname!("node.example.com"),
                 port: 8080,
             };
-            let peer = Info::sign(&peer_key, NAMESPACE, dns_ingress.clone(), timestamp);
+            let peer = Info::sign(
+                signer.public_key(),
+                NAMESPACE,
+                dns_ingress.clone(),
+                timestamp,
+                |namespace, message| signer.sign(namespace, message),
+            );
 
             assert_eq!(peer.ingress, dns_ingress);
             assert_eq!(peer.timestamp, timestamp);
-            assert_eq!(peer.public_key, peer_key.public_key());
+            assert_eq!(peer.public_key, signer.public_key());
             assert!(peer.verify(NAMESPACE));
         });
     }
@@ -758,13 +863,19 @@ mod tests {
     fn info_with_dns_ingress_codec() {
         let executor = deterministic::Runner::default();
         executor.start(|mut context| async move {
-            let peer_key = PrivateKey::random(&mut context);
+            let signer = PrivateKey::random(&mut context);
             let timestamp = context.current().epoch().as_millis() as u64;
             let dns_ingress = Ingress::Dns {
                 host: hostname!("validator-1.network.io"),
                 port: 9090,
             };
-            let original = Info::sign(&peer_key, NAMESPACE, dns_ingress.clone(), timestamp);
+            let original = Info::sign(
+                signer.public_key(),
+                NAMESPACE,
+                dns_ingress.clone(),
+                timestamp,
+                |namespace, message| signer.sign(namespace, message),
+            );
             let encoded = original.encode();
             let decoded = Info::<PublicKey>::decode(encoded).unwrap();
 
@@ -780,10 +891,10 @@ mod tests {
     fn info_verifier_accepts_dns_ingress() {
         let executor = deterministic::Runner::default();
         executor.start(|mut context| async move {
-            let validator_key = PrivateKey::random(&mut context);
-            let peer_key = PrivateKey::random(&mut context);
+            let validator_signer = PrivateKey::random(&mut context);
+            let signer = PrivateKey::random(&mut context);
             let validator = Info::verifier(
-                validator_key.public_key(),
+                validator_signer.public_key(),
                 4,
                 Duration::from_secs(30),
                 NAMESPACE.to_vec(),
@@ -793,7 +904,13 @@ mod tests {
                 host: hostname!("peer.network.com"),
                 port: 8080,
             };
-            let peer = Info::sign(&peer_key, NAMESPACE, dns_ingress, timestamp);
+            let peer = Info::sign(
+                signer.public_key(),
+                NAMESPACE,
+                dns_ingress,
+                timestamp,
+                |namespace, message| signer.sign(namespace, message),
+            );
             assert!(validator.validate(&context, &[peer]).is_ok());
         });
     }
@@ -802,10 +919,10 @@ mod tests {
     fn info_verifier_accepts_dns_ingress_with_internal_hostname() {
         let executor = deterministic::Runner::default();
         executor.start(|mut context| async move {
-            let validator_key = PrivateKey::random(&mut context);
-            let peer_key = PrivateKey::random(&mut context);
+            let validator_signer = PrivateKey::random(&mut context);
+            let signer = PrivateKey::random(&mut context);
             let validator = Info::verifier(
-                validator_key.public_key(),
+                validator_signer.public_key(),
                 4,
                 Duration::from_secs(30),
                 NAMESPACE.to_vec(),
@@ -815,11 +932,47 @@ mod tests {
                 host: hostname!("internal.local"),
                 port: 8080,
             };
-            let peer = Info::sign(&peer_key, NAMESPACE, dns_ingress, timestamp);
+            let peer = Info::sign(
+                signer.public_key(),
+                NAMESPACE,
+                dns_ingress,
+                timestamp,
+                |namespace, message| signer.sign(namespace, message),
+            );
             assert!(
                 validator.validate(&context, &[peer]).is_ok(),
                 "DNS ingress should be accepted"
             );
+        });
+    }
+
+    #[test]
+    fn info_verifier_validates_greeting_without_gossip_limit() {
+        let executor = deterministic::Runner::default();
+        executor.start(|mut context| async move {
+            let validator_signer = PrivateKey::random(&mut context);
+            let signer = PrivateKey::random(&mut context);
+
+            // A gossip limit of zero disables peer gossip, but every connection still starts
+            // with one self-signed greeting.
+            let validator = Info::verifier(
+                validator_signer.public_key(),
+                0,
+                Duration::from_secs(30),
+                NAMESPACE.to_vec(),
+            );
+            let greeting = Info::sign(
+                signer.public_key(),
+                NAMESPACE,
+                SocketAddr::from(([8, 8, 8, 8], 8080)),
+                context.current().epoch_millis(),
+                |namespace, message| signer.sign(namespace, message),
+            );
+            assert!(validator.validate_info(&context, &greeting).is_ok());
+            assert!(matches!(
+                validator.validate(&context, &[greeting]),
+                Err(Error::TooManyPeers(1))
+            ));
         });
     }
 
@@ -833,5 +986,30 @@ mod tests {
             CodecConformance<BitVec>,
             CodecConformance<Info<PublicKey>> => 1024,
         }
+    }
+
+    /// Decoding a data frame through the payload type the peer actor uses neither copies the
+    /// message nor allocates owner records for it.
+    #[commonware_macros::test_group("miri")]
+    #[test]
+    fn test_decode_does_not_allocate() {
+        let original = Data {
+            channel: 12345,
+            message: IoBuf::from(b"Hello, world!"),
+        };
+        let (frame, bytes) = frame(&Payload::<PublicKey>::Data(original.clone()).encode());
+        let cfg = PayloadConfig {
+            max_bit_vec: 8,
+            max_peers: 8,
+            max_data_length: 1024,
+        };
+        let (decoded, calls) =
+            allocation_calls_during(|| Payload::<PublicKey>::decode_cfg(frame, &cfg).unwrap());
+        assert_eq!(calls, 0);
+        let Payload::Data(decoded) = decoded else {
+            panic!("expected a data frame");
+        };
+        assert_eq!(decoded, original);
+        assert!(bytes.contains(&decoded.message.as_ptr()));
     }
 }

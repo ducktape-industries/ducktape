@@ -11,8 +11,9 @@
 
 [package]
 edition = "2024"
+rust-version = "1.95.0"
 name = "commonware-resolver"
-version = "2026.9.0"
+version = "2026.11.0"
 build = false
 publish = true
 autolib = false
@@ -50,6 +51,14 @@ name = "commonware_resolver"
 path = "src/lib.rs"
 bench = false
 
+[dependencies.ahash]
+version = "0.8.12"
+features = [
+    "std",
+    "runtime-rng",
+]
+default-features = false
+
 [dependencies.arbitrary]
 version = "1.4.2"
 features = ["derive"]
@@ -60,37 +69,33 @@ version = "1.12.1"
 default-features = false
 
 [dependencies.commonware-actor]
-version = "2026.9.0"
+version = "2026.11.0"
 
 [dependencies.commonware-codec]
-version = "2026.9.0"
+version = "2026.11.0"
 default-features = false
 
 [dependencies.commonware-cryptography]
-version = "2026.9.0"
+version = "2026.11.0"
 default-features = false
 
 [dependencies.commonware-macros]
-version = "2026.9.0"
+version = "2026.11.0"
 features = ["std"]
 default-features = false
 
 [dependencies.commonware-p2p]
-version = "2026.9.0"
+version = "2026.11.0"
 
 [dependencies.commonware-runtime]
-version = "2026.9.0"
-features = ["test-utils"]
-
-[dependencies.commonware-stream]
-version = "2026.9.0"
+version = "2026.11.0"
 
 [dependencies.commonware-utils]
-version = "2026.9.0"
+version = "2026.11.0"
 default-features = false
 
 [dependencies.futures]
-version = "0.3.32"
+version = "0.3.34"
 
 [dependencies.rand]
 version = "0.10.2"
@@ -100,43 +105,52 @@ default-features = false
 version = "0.10.1"
 default-features = false
 
-[dependencies.thiserror]
-version = "2.0.18"
-default-features = false
-
 [dependencies.tracing]
 version = "0.1.44"
 
 [dev-dependencies.commonware-conformance]
-version = "2026.9.0"
+version = "2026.11.0"
+
+[dev-dependencies.commonware-runtime]
+version = "2026.11.0"
+features = ["test-utils"]
+
+[dev-dependencies.commonware-stream]
+version = "2026.11.0"
 
 [dev-dependencies.tracing-subscriber]
 version = "0.3.23"
+
+[lints.cargo]
+unused_dependencies = "allow"
+unused_workspace_dependencies = "allow"
 
 [lints.clippy]
 disallowed_macros = "deny"
 disallowed_methods = "deny"
 disallowed_types = "deny"
 large_futures = "warn"
-missing-const-for-fn = "warn"
-option-if-let-else = "warn"
-redundant-clone = "warn"
+missing_const_for_fn = "warn"
+multiple_inherent_impl = "deny"
+option_if_let_else = "warn"
+redundant_clone = "warn"
 suspicious_op_assign_impl = "allow"
 undocumented_unsafe_blocks = "deny"
-unused-async = "warn"
-use-self = "warn"
+unused_async = "warn"
+use_self = "warn"
 
 [lints.rust]
-rust-2018-idioms = "deny"
-unused-must-use = "deny"
+unused_must_use = "deny"
 warnings = "deny"
+
+[lints.rust.rust_2018_idioms]
+level = "deny"
+priority = -1
 
 [lints.rust.unexpected_cfgs]
 level = "warn"
 priority = 0
 check-cfg = [
-    "cfg(full_bench)",
-    "cfg(huge_bench)",
     "cfg(benchmark_tracking)",
     "cfg(generate_conformance_tests)",
     "cfg(commonware_stability_BETA)",

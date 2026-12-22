@@ -21,7 +21,7 @@ const NEW: &str = "new";
 
 type Ctx = deterministic::Context;
 type Roots = Vec<ProgramRoot>;
-type Targets = Vec<(String, Option<SyncTarget>)>;
+type Targets = Vec<(String, SyncTarget)>;
 
 fn programs() -> Vec<String> {
     let mut programs = PROGRAMS.map(str::to_owned).to_vec();
@@ -61,7 +61,7 @@ fn block(height: u64) -> Writes {
 }
 
 async fn behind(store: &Store<Ctx>, program: &str, height: u64) -> bool {
-    match store.commitment(program).unwrap().height().await {
+    match store.commitment(program).unwrap().height() {
         Ok(committed) => committed != Some(height),
         Err(state::Error::Lost(_)) => true,
         Err(error) => panic!("{program}: {error:?}"),

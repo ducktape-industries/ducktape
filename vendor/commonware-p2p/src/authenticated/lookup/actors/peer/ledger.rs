@@ -4,6 +4,12 @@
 use crate::{Channel, Fate, Link, Refusal, Token, authenticated::data::EncodedData};
 use commonware_cryptography::PublicKey;
 use std::collections::{BTreeMap, VecDeque};
+use thiserror::Error;
+
+/// The peer holds back credit for more than a burst of stated messages.
+#[derive(Debug, Error)]
+#[error("peer held back credit for more than a burst")]
+pub struct HeldBack;
 
 /// What happens to a link's stated delivery.
 pub(super) enum Event {
@@ -31,9 +37,15 @@ pub(super) enum Frame {
 /// What the link does about an event, in order.
 pub(super) enum Step<P: PublicKey> {
     Write(Frame),
-    Tell { channel: Channel, fate: Fate<P> },
+    Tell {
+        channel: Channel,
+        fate: Fate<P>,
+    },
     /// The peer granted credit on `channel`: `link` carries stated delivery there.
-    Open { channel: Channel, link: Link },
+    Open {
+        channel: Channel,
+        link: Link,
+    },
     /// The peer holds back more than a burst of credit on a channel: the link ends.
     End,
 }
@@ -55,7 +67,11 @@ pub(super) struct Ledger<P: PublicKey> {
 
 impl<P: PublicKey> Ledger<P> {
     /// A ledger for the stated channels, each with its quota burst.
-    pub(super) fn new(peer: P, link: Link, bursts: impl IntoIterator<Item = (Channel, u64)>) -> Self {
+    pub(super) fn new(
+        peer: P,
+        link: Link,
+        bursts: impl IntoIterator<Item = (Channel, u64)>,
+    ) -> Self {
         let lanes = bursts
             .into_iter()
             .map(|(channel, burst)| {
@@ -207,7 +223,7 @@ impl<P: PublicKey> Ledger<P> {
 mod tests {
     use super::*;
     use commonware_cryptography::{Signer as _, ed25519};
-    use commonware_runtime::{BufferPooler as _, IoBuf, IoBufs, Runner as _, deterministic};
+    use commonware_runtime::{IoBuf, IoBufs};
 
     type Peer = ed25519::PublicKey;
 
@@ -215,13 +231,8 @@ mod tests {
         ed25519::PrivateKey::from_seed(1).public_key()
     }
 
-    fn data(context: &deterministic::Context, channel: Channel, token: Token) -> EncodedData {
-        EncodedData::stated(
-            context.network_buffer_pool(),
-            channel,
-            token,
-            IoBufs::from(IoBuf::from(b"ask")),
-        )
+    fn data(channel: Channel, token: Token) -> EncodedData {
+        EncodedData::stated(channel, token, IoBufs::from(IoBuf::from(b"ask")))
     }
 
     fn fates(steps: &[Step<Peer>]) -> Vec<Fate<Peer>> {
@@ -243,106 +254,144 @@ mod tests {
 
     #[test]
     fn a_link_the_peer_never_credited_refuses_as_not_stated() {
-        deterministic::Runner::default().start(|context| async move {
-            let mut ledger = Ledger::new(peer(), 4, [(9, 2)]);
-            let mut steps = Vec::new();
-            ledger.on(
-                Event::Stated {
-                    token: 1,
-                    data: data(&context, 9, 1),
-                },
-                &mut steps,
-            );
-            assert_eq!(
-                fates(&steps),
-                vec![Fate::Refused {
-                    peer: peer(),
-                    token: 1,
-                    why: Refusal::NotStated
-                }]
-            );
-            assert_eq!(data_writes(&steps), 0);
-        });
+        let mut ledger = Ledger::new(peer(), 4, [(9, 2)]);
+        let mut steps = Vec::new();
+        ledger.on(
+            Event::Stated {
+                token: 1,
+                data: data(9, 1),
+            },
+            &mut steps,
+        );
+        assert_eq!(
+            fates(&steps),
+            vec![Fate::Refused {
+                peer: peer(),
+                token: 1,
+                why: Refusal::NotStated
+            }]
+        );
+        assert_eq!(data_writes(&steps), 0);
     }
 
     #[test]
     fn credit_opens_the_link_and_writes_only_within_it() {
-        deterministic::Runner::default().start(|context| async move {
-            let mut ledger = Ledger::new(peer(), 4, [(9, 2)]);
-            let mut steps = Vec::new();
-            ledger.on(Event::PeerCredit { channel: 9, amount: 1 }, &mut steps);
-            assert!(matches!(steps.as_slice(), [Step::Open { channel: 9, link: 4 }]));
+        let mut ledger = Ledger::new(peer(), 4, [(9, 2)]);
+        let mut steps = Vec::new();
+        ledger.on(
+            Event::PeerCredit {
+                channel: 9,
+                amount: 1,
+            },
+            &mut steps,
+        );
+        assert!(matches!(
+            steps.as_slice(),
+            [Step::Open {
+                channel: 9,
+                link: 4
+            }]
+        ));
 
-            steps.clear();
-            for token in [1, 2] {
-                ledger.on(
-                    Event::Stated {
-                        token,
-                        data: data(&context, 9, token),
-                    },
-                    &mut steps,
-                );
-            }
-            assert_eq!(
-                fates(&steps),
-                vec![
-                    Fate::Queued { peer: peer(), token: 1, link: 4 },
-                    Fate::Queued { peer: peer(), token: 2, link: 4 },
-                ]
+        steps.clear();
+        for token in [1, 2] {
+            ledger.on(
+                Event::Stated {
+                    token,
+                    data: data(9, token),
+                },
+                &mut steps,
             );
-            assert_eq!(data_writes(&steps), 1);
+        }
+        assert_eq!(
+            fates(&steps),
+            vec![
+                Fate::Queued {
+                    peer: peer(),
+                    token: 1,
+                    link: 4
+                },
+                Fate::Queued {
+                    peer: peer(),
+                    token: 2,
+                    link: 4
+                },
+            ]
+        );
+        assert_eq!(data_writes(&steps), 1);
 
-            steps.clear();
-            ledger.on(Event::PeerCredit { channel: 9, amount: 3 }, &mut steps);
-            assert!(fates(&steps).is_empty());
-            assert_eq!(data_writes(&steps), 1);
-        });
+        steps.clear();
+        ledger.on(
+            Event::PeerCredit {
+                channel: 9,
+                amount: 3,
+            },
+            &mut steps,
+        );
+        assert!(fates(&steps).is_empty());
+        assert_eq!(data_writes(&steps), 1);
     }
 
     #[test]
     fn a_peer_that_holds_back_more_than_a_burst_ends_the_link() {
-        deterministic::Runner::default().start(|context| async move {
-            let mut ledger = Ledger::new(peer(), 4, [(9, 2)]);
-            let mut steps = Vec::new();
-            ledger.on(Event::PeerCredit { channel: 9, amount: 1 }, &mut steps);
-            for token in [1, 2, 3] {
-                ledger.on(
-                    Event::Stated {
-                        token,
-                        data: data(&context, 9, token),
-                    },
-                    &mut steps,
-                );
-            }
-            assert!(!steps.iter().any(|step| matches!(step, Step::End)));
-
-            steps.clear();
+        let mut ledger = Ledger::new(peer(), 4, [(9, 2)]);
+        let mut steps = Vec::new();
+        ledger.on(
+            Event::PeerCredit {
+                channel: 9,
+                amount: 1,
+            },
+            &mut steps,
+        );
+        for token in [1, 2, 3] {
             ledger.on(
                 Event::Stated {
-                    token: 4,
-                    data: data(&context, 9, 4),
+                    token,
+                    data: data(9, token),
                 },
                 &mut steps,
             );
-            assert_eq!(
-                fates(&steps),
-                vec![Fate::Refused {
-                    peer: peer(),
-                    token: 4,
-                    why: Refusal::NoLink
-                }]
-            );
-            assert!(matches!(steps.last(), Some(Step::End)));
-            assert_eq!(data_writes(&steps), 0);
-        });
+        }
+        assert!(!steps.iter().any(|step| matches!(step, Step::End)));
+
+        steps.clear();
+        ledger.on(
+            Event::Stated {
+                token: 4,
+                data: data(9, 4),
+            },
+            &mut steps,
+        );
+        assert_eq!(
+            fates(&steps),
+            vec![Fate::Refused {
+                peer: peer(),
+                token: 4,
+                why: Refusal::NoLink
+            }]
+        );
+        assert!(matches!(steps.last(), Some(Step::End)));
+        assert_eq!(data_writes(&steps), 0);
     }
 
     #[test]
     fn a_peer_refusal_is_told_as_no_subchannel() {
         let mut ledger = Ledger::new(peer(), 4, [(9, 2)]);
         let mut steps = Vec::new();
-        ledger.on(Event::PeerRefused { channel: 9, token: 5 }, &mut steps);
-        ledger.on(Event::PeerRefused { channel: 8, token: 6 }, &mut steps);
+        ledger.on(
+            Event::PeerRefused {
+                channel: 9,
+                token: 5,
+            },
+            &mut steps,
+        );
+        ledger.on(
+            Event::PeerRefused {
+                channel: 8,
+                token: 6,
+            },
+            &mut steps,
+        );
         assert_eq!(
             fates(&steps),
             vec![Fate::Refused {
@@ -372,13 +421,25 @@ mod tests {
         steps.clear();
         ledger.on(Event::Returned(9), &mut steps);
         ledger.on(Event::Returned(9), &mut steps);
-        ledger.on(Event::Refuse { channel: 11, token: 7 }, &mut steps);
+        ledger.on(
+            Event::Refuse {
+                channel: 11,
+                token: 7,
+            },
+            &mut steps,
+        );
         ledger.settle(&mut steps);
         assert!(matches!(
             steps.as_slice(),
             [
-                Step::Write(Frame::Refused { channel: 11, token: 7 }),
-                Step::Write(Frame::Credit { channel: 9, amount: 2 }),
+                Step::Write(Frame::Refused {
+                    channel: 11,
+                    token: 7
+                }),
+                Step::Write(Frame::Credit {
+                    channel: 9,
+                    amount: 2
+                }),
             ]
         ));
         steps.clear();

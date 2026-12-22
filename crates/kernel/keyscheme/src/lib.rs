@@ -174,12 +174,12 @@ fn verify_ed25519(pubkey: &[u8], ns: &[u8], preimage: &[u8], proof: &[u8]) -> bo
         let message = sshsig::ssh_message(ns, preimage);
         return sshsig::verify_ed25519(pubkey, sshsig::DUCKTAPE_SSH_NS, &message, proof);
     }
-    use commonware_codec::DecodeExt as _;
+    use commonware_codec::{Copying, DecodeExt as _};
     use commonware_cryptography::{
         Verifier as _,
         ed25519::{PublicKey, Signature},
     };
-    let (Ok(pk), Ok(sig)) = (PublicKey::decode(pubkey), Signature::decode(proof)) else {
+    let (Ok(pk), Ok(sig)) = (PublicKey::decode(Copying(pubkey)), Signature::decode(Copying(proof))) else {
         return false;
     };
     pk.verify(ns, preimage, &sig)

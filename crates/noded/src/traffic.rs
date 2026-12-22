@@ -1,5 +1,5 @@
 //! Node traffic snapshots preserve producer lifetimes, bounded pages and distinct peer paths.
-use commonware_codec::DecodeExt as _;
+use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::ed25519::PublicKey;
 
 use abi::{Refusal, reason};
@@ -63,7 +63,7 @@ fn halo_key(value: halo::TrafficKey) -> HaloKey {
 fn cursor(value: Option<HaloKey>) -> std::result::Result<Option<halo::TrafficKey>, Refusal> {
     value
         .map(|value| {
-            let peer = PublicKey::decode(value.peer.as_slice()).map_err(|error| {
+            let peer = PublicKey::decode(Copying(value.peer.as_slice())).map_err(|error| {
                 Refusal::new(
                     reason::INVALID_INPUT,
                     format!("halo_after peer is not an ed25519 key: {error}"),
@@ -99,7 +99,7 @@ fn peers(
         .take(limit)
         .map(|status| {
             let local = status.key.as_slice() == halo.me().as_ref();
-            let paths = PublicKey::decode(status.key.as_slice()).ok().map(|key| {
+            let paths = PublicKey::decode(Copying(status.key.as_slice())).ok().map(|key| {
                 halo.paths(&key)
                     .into_iter()
                     .map(|path| match path {

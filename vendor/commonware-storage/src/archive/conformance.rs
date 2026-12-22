@@ -4,7 +4,6 @@ use crate::{
     archive::{Archive as _, Error, immutable, prunable},
     translator::TwoCap,
 };
-use commonware_codec::DecodeExt;
 use commonware_conformance::conformance_tests;
 use commonware_runtime::{
     Supervisor as _,
@@ -34,7 +33,7 @@ impl StorageWorkload for ArchivePrunableWorkload {
             translator: TwoCap,
             metadata_partition: format!("archive-prunable-metadata-{seed}"),
             key_partition: format!("archive-prunable-key-{seed}"),
-            key_page_cache: CacheRef::from_pooler(&context, PAGE_SIZE, PAGE_CACHE_SIZE),
+            key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
             value_partition: format!("archive-prunable-value-{seed}"),
             compression: None,
             codec_config: (),
@@ -51,9 +50,9 @@ impl StorageWorkload for ArchivePrunableWorkload {
         for i in 0..items_count {
             let mut key_bytes = [0u8; 64];
             context.fill(&mut key_bytes);
-            let key = FixedBytes::<64>::decode(key_bytes.as_ref()).expect("key should decode");
+            let key = FixedBytes::new(key_bytes);
             let value: i32 = context.random();
-            archive = archive.put(i as u64, key, value).await?;
+            archive = archive.put(i as u64, key, &value).await?;
         }
         archive.sync().await?;
         Ok(())
@@ -76,7 +75,7 @@ impl StorageWorkload for ArchiveImmutableWorkload {
             freezer_table_resize_frequency: 2,
             freezer_table_resize_chunk_size: 32,
             freezer_key_partition: format!("archive-immutable-freezer-key-{seed}"),
-            freezer_key_page_cache: CacheRef::from_pooler(&context, PAGE_SIZE, PAGE_CACHE_SIZE),
+            freezer_key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
             freezer_value_partition: format!("archive-immutable-freezer-value-{seed}"),
             freezer_value_target_size: 1024 * 1024,
             freezer_value_compression: None,
@@ -96,9 +95,9 @@ impl StorageWorkload for ArchiveImmutableWorkload {
         for i in 0..items_count {
             let mut key_bytes = [0u8; 64];
             context.fill(&mut key_bytes);
-            let key = FixedBytes::<64>::decode(key_bytes.as_ref()).expect("key should decode");
+            let key = FixedBytes::new(key_bytes);
             let value: i32 = context.random();
-            archive = archive.put(i as u64, key, value).await?;
+            archive = archive.put(i as u64, key, &value).await?;
         }
         archive.sync().await?;
         Ok(())

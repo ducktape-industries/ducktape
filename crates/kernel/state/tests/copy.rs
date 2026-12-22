@@ -92,7 +92,7 @@ fn a_commitment_copied_between_two_commits_opens_at_the_root_it_had_at_the_copy(
             let commitment = Commitment::open(context, &commitment_name("s", &program))
                 .await
                 .unwrap();
-            heights.insert(program.clone(), commitment.height().await.unwrap());
+            heights.insert(program.clone(), commitment.height().unwrap());
             commitments.insert(program, commitment);
         }
         let opened = commitments

@@ -3,7 +3,7 @@ use std::io;
 
 use abi::{ProgramId, Root};
 use borsh::{BorshDeserialize, BorshSerialize};
-use commonware_codec::{Decode as _, Encode as _};
+use commonware_codec::{Copying, Decode as _, Encode as _};
 use commonware_consensus::simplex::scheme::ed25519::Scheme;
 use commonware_cryptography::certificate::Verifier as _;
 use commonware_parallel::Sequential;
@@ -142,10 +142,10 @@ impl BorshDeserialize for Closing {
         let head = Head::deserialize_reader(reader)?;
         let hold = u64::deserialize_reader(reader)?;
         let bytes = Vec::<u8>::deserialize_reader(reader)?;
-        let opening = Block::decode_cfg(bytes.as_slice(), &()).map_err(invalid)?;
+        let opening = Block::decode_cfg(Copying(bytes.as_slice()), &()).map_err(invalid)?;
         let bytes = Vec::<u8>::deserialize_reader(reader)?;
         let certificate = Certificate::decode_cfg(
-            bytes.as_slice(),
+            Copying(bytes.as_slice()),
             &Scheme::certificate_codec_config_unbounded(),
         )
         .map_err(invalid)?;

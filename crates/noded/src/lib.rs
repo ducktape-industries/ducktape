@@ -13,10 +13,10 @@ use node_client::endpoint;
 mod exchange;
 pub use exchange::{Synced, streamed_blobs};
 pub use snapshot::fetch as fetch_snapshot;
+pub mod binaries;
 mod fill;
 mod fork;
 mod founder;
-mod node_halo;
 mod founding;
 mod halo;
 mod halo_self;
@@ -25,10 +25,10 @@ mod history;
 mod home;
 mod lane_call;
 mod link;
-pub mod binaries;
 pub mod live;
 mod mesh;
 mod network;
+mod node_halo;
 mod onboarding;
 mod pool;
 mod published;
@@ -78,6 +78,7 @@ pub use home::DescriptorChain;
 pub use mesh::Mesh;
 pub use node_client::{Client, Pooled, Upload};
 pub use node_client::{Seating, seating};
+pub use node_halo::OwnHalo;
 pub use node_home::Logs;
 use node_home::archive;
 pub use node_home::cors;
@@ -92,7 +93,6 @@ pub use run::{
     HaloConfig, Listen, Listeners, LoadConfig, Running, enroll, init, invite, join, run, run_on,
 };
 pub use server::HttpTraffic;
-pub use node_halo::OwnHalo;
 pub use setup::{Programs, SetUp, set_up};
 pub use view::{View, Views};
 pub use wire::{NODE_CONTRACT, Status};
@@ -179,7 +179,9 @@ pub enum Error {
     Setup(String),
     #[error("the node's halo ended: {0}")]
     HaloEnded(String),
-    #[error("the network runs protocol {version} on the core it adopted, which this workspace now holds")]
+    #[error(
+        "the network runs protocol {version} on the core it adopted, which this workspace now holds"
+    )]
     Outdated { version: u64 },
     #[error("the network's vote adopted no {platform} binaries for protocol {version}")]
     Unreleased { version: u64, platform: String },
@@ -372,15 +374,15 @@ impl<E: Context> Daemon<E> {
         self.writer.hold().await
     }
 
-    pub async fn held_head(&self) -> Result<(statesync::Response, Option<HeldHead>)> {
+    pub async fn held_head(&self) -> Result<(statesync::Response, HeldHead)> {
         let view = self.view()?;
         let height = view.sync().tip().height;
         let (served, hold) = statesync::held(view.sync().clone(), &self.holds);
-        let held = hold.map(|hold| HeldHead {
+        let held = HeldHead {
             height,
             number: hold.number(),
             hold: Box::new(hold),
-        });
+        };
         Ok((statesync::anchored(served, &**view.sync()).await, held))
     }
 

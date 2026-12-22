@@ -1,9 +1,9 @@
 //! A prunable key-value store for ordered data.
 //!
-//! Data is stored across two backends: [crate::journal::segmented::fixed] for fixed-size index entries and
-//! [crate::journal::segmented::glob::Glob] for values (managed by [crate::journal::segmented::oversized]).
-//! The location of written data is stored in-memory by both index and key (via [crate::index::unordered::Index])
-//! to enable efficient lookups (on average).
+//! Data is stored across two backends, [crate::journal::segmented::fixed] for fixed-size index
+//! entries and [crate::journal::segmented::glob::Glob] for values (managed by
+//! [crate::journal::segmented::oversized]). The location of written data is stored in-memory by
+//! both index and key (see [Indexing](#indexing)) to enable efficient lookups (on average).
 //!
 //! _Notably, [Archive] does not make use of compaction nor on-disk indexes (and thus has no read
 //! nor write amplification during normal operation).
@@ -38,34 +38,32 @@
 //! whose index has been pruned are never returned or reported as present, so a key matching
 //! both a pruned and a non-pruned entry resolves to the non-pruned entry.
 //!
+//! ## Indexing
+//!
+//! Each retained `section` (selected by `section = index / items_per_section * items_per_section`
+//! to minimize the number of open blobs) holds the translated key of every record it stores, by
+//! journal position, and the first journal position of every index it stores, in a vector by
+//! offset from the section's start. The vector spans every offset up to the highest one stored,
+//! so a section costs `8` bytes per index from its start to its highest stored index whether or
+//! not the indices between are stored. Contiguous records cost `8` bytes each, while records
+//! spread sparsely across a large `items_per_section` cost up to `8 * items_per_section` bytes
+//! per section.
+//!
+//! Lookups by key go through a [commonware_utils::handles::Table] from the hash of a translated
+//! key to a handle naming the record's section and position. The table stores no keys, so a lookup
+//! resolves each candidate handle to the translated key its section holds and reads the index
+//! journal only for records whose translated key matches.
+//!
 //! ## Conflicts
 //!
 //! Because a translated representation of a key is only ever stored in memory, it is possible (and
 //! expected) that two keys will eventually be represented by the same translated key. To handle
 //! this case, [Archive] must check the persisted form of all conflicting keys to ensure data from
-//! the correct key is returned. To support efficient checks, [Archive] (via
-//! [crate::index::unordered::Index]) keeps a linked list of all keys with the same translated
-//! prefix:
-//!
-//! ```rust
-//! struct Record {
-//!     index: u64,
-//!
-//!     next: Option<Box<Record>>,
-//! }
-//! ```
-//!
-//! _To avoid random memory reads in the common case, the in-memory index directly stores the first
-//! item in the linked list instead of a pointer to the first item._
-//!
-//! `index` is the key to the map used to serve lookups by `index` that stores the position in the
-//! index journal (selected by `section = index / items_per_section * items_per_section` to minimize
-//! the number of open blobs):
-//!
-//! ```text
-//! // Maps index -> position in index journal
-//! indices: BTreeMap<u64, u64>
-//! ```
+//! the correct key is returned. Every record whose translated key matches is a candidate, and its
+//! stored key is compared before a value is read. Records that share a translated key, whether
+//! through conflicts or one key stored at many indices, occupy one run of the key table, so
+//! storing, pruning, and looking up such records each cost time linear in their number, and storing
+//! or pruning `k` copies of one key costs `O(k^2)` in total.
 //!
 //! _If the [Translator] provided by the caller does not uniformly distribute keys across the key
 //! space or uses a translated representation that means keys on average have many conflicts,
@@ -73,21 +71,19 @@
 //!
 //! ## Memory Overhead
 //!
-//! [Archive] uses two maps to enable lookups by both index and key. The memory used to track each
-//! index item is `8 + 8` (where `8` is the index and `8` is the position in the index journal).
-//! The memory used to track each key item is `~translated(key).len() + 16` bytes (where `16` is the
-//! size of the `Record` struct). This means that an [Archive] employing a [Translator] that uses
-//! the first `8` bytes of a key will use `~40` bytes to index each key.
+//! Per retained record, [Archive] keeps `translated(key).len()` bytes and `8` bytes of position
+//! in its section (see [Indexing](#indexing) for sparse sections) and one key-table entry of
+//! `12` bytes per slot, where the table holds between three eighths and three quarters of a
+//! power-of-two number of slots. With a [Translator] that uses the first `8` bytes of a key,
+//! this is between `~32` and `~48` bytes per record depending on how full the key table is. The
+//! table never shrinks, so after a large prune its allocation reflects the most records retained
+//! at once rather than the current count.
 //!
 //! ### MultiArchive Overhead
 //!
-//! [Archive] stores index positions in a dual-map layout:
-//! - `indices: BTreeMap<u64, u64>` tracks the first position for each index.
-//! - `extra_indices: BTreeMap<u64, Vec<u64>>` tracks additional positions for indices written via
-//!   [crate::archive::MultiArchive::put_multi].
-//!
-//! This means the baseline overhead above remains unchanged for the first item at an index. For
-//! indices with duplicates, the additional in-memory payload is:
+//! Additional positions for indices written via [crate::archive::MultiArchive::put_multi] are
+//! tracked in `extra_indices: BTreeMap<u64, Vec<u64>>`, so the overhead above is unchanged for
+//! the first item at an index. For indices with duplicates, the additional in-memory payload is:
 //! - one `Vec<u64>` header (`24` bytes), and
 //! - `n * 8` bytes for `n` additional positions.
 //!
@@ -98,15 +94,17 @@
 //!
 //! [Archive] supports pruning up to a minimum `index` using the `prune` method. After `prune` is
 //! called on a `section`, entries below the pruned `section` are gone: `get` returns `None`,
-//! and a `put` below the floor is satisfied without storing.
+//! and a `put` below the floor is satisfied without storing. The floor is not persisted. After a
+//! restart, a `put` below a previously pruned `section` is stored and readable until a later
+//! `prune` covers it.
 //!
-//! ## Lazy Index Cleanup
+//! ## Index Cleanup
 //!
-//! Instead of performing a full iteration of the in-memory index, storing an additional in-memory
-//! index per `section`, or replaying a `section` of the value blob,
-//! [Archive] lazily cleans up the [crate::index::unordered::Index] after pruning. When a new key is
-//! stored that overlaps (same translated value) with a pruned key, the pruned key is removed from
-//! the in-memory index.
+//! Pruning a `section` drops its in-memory state and removes its records' handles from the key
+//! table by the translated keys the section holds, so the index journal is never read and the
+//! table is never scanned. Removal shifts the following entries back, leaving no tombstones, so
+//! pruning never forces a rebuild and the table's allocation reflects the most records retained
+//! at once.
 //!
 //! # Read Path
 //!
@@ -117,10 +115,9 @@
 //!
 //! # Compression
 //!
-//! [Archive] supports compressing data before storing it on disk. This can be enabled by setting
-//! the `compression` field in the `Config` struct to a valid `zstd` compression level. This setting
-//! can be changed between initializations of [Archive], however, it must remain populated if any
-//! data was written with compression enabled.
+//! [Archive] supports optional zstd compression through [Config::compression]. Keep the choice
+//! between `None` and `Some(_)` fixed while stored values are retained. Only the compression level
+//! may change between initializations when compression is enabled.
 //!
 //! # Querying for Gaps
 //!
@@ -148,7 +145,7 @@
 //!         translator: FourCap,
 //!         metadata_partition: "demo-metadata".into(),
 //!         key_partition: "demo-index".into(),
-//!         key_page_cache: CacheRef::from_pooler(&context, NZU16!(1024), NZUsize!(10)),
+//!         key_page_cache: CacheRef::new(NZU16!(1024), NZUsize!(10)),
 //!         value_partition: "demo-value".into(),
 //!         compression: Some(3),
 //!         codec_config: (),
@@ -160,7 +157,7 @@
 //!     let mut archive = Archive::init(context, cfg).await.unwrap();
 //!
 //!     // Put a key
-//!     archive = archive.put(1, Sha256::hash(&[b"data"]), 10).await.unwrap();
+//!     archive = archive.put(1, Sha256::hash(&[b"data"]), &10).await.unwrap();
 //!
 //!     // Sync the archive
 //!     archive.sync().await.unwrap();
@@ -203,6 +200,13 @@ pub struct Config<T: Translator, C> {
     pub codec_config: C,
 
     /// The number of items per section (the granularity of pruning).
+    ///
+    /// Fixed for the life of the archive's data. Records live in the section their index
+    /// selects, and [Archive::init] fails with [crate::archive::Error::RecordCorrupted] when a
+    /// stored record's section no longer matches. Each retained section tracks its indices in a
+    /// vector spanning every offset up to its highest stored index (`8` bytes each), so sparse
+    /// indices in a large section cost up to `8 * items_per_section` bytes (see
+    /// [Indexing](self#indexing)).
     pub items_per_section: NonZeroU64,
 
     /// The amount of bytes that can be buffered for the key journal before being written to a
@@ -223,21 +227,26 @@ mod tests {
     use crate::{
         archive::{Archive as _, Error, Identifier, MultiArchive as _},
         journal::{Error as JournalError, segmented::glob::corrupt_frame},
-        translator::{FourCap, TwoCap},
+        metadata::{self, Metadata},
+        translator::{EightCap, FourCap, TwoCap},
     };
-    use commonware_codec::{DecodeExt, Error as CodecError, FixedSize};
+    use commonware_codec::{Error as CodecError, FixedSize};
     use commonware_cryptography::Crc32;
     use commonware_macros::{test_group, test_traced};
     use commonware_runtime::{
-        Blob as _, BufferPooler, Error as RError, Metrics as _, ReadOptions, Runner, Spawner as _,
-        Storage as _, Supervisor as _, WriteOptions, deterministic,
+        Blob as _, Error as RError, Metrics as _, ReadOptions, Runner, Spawner as _, Storage as _,
+        Supervisor as _, WriteOptions, deterministic,
         mocks::{
-            DelayedSyncContext, PendingSyncs, drive_pending_syncs, fail_pending_syncs,
-            release_next_pending_syncs, release_pending_syncs,
+            DelayedSyncContext, MutationFaultContext, MutationFaults, PendingSyncs,
+            drive_pending_syncs, fail_pending_syncs, release_next_pending_syncs,
+            release_pending_syncs,
         },
         telemetry::metrics::has_metric_value,
     };
-    use commonware_utils::{NZU16, NZU64, NZUsize, sequence::FixedBytes};
+    use commonware_utils::{
+        NZU16, NZU64, NZUsize,
+        sequence::{FixedBytes, U64},
+    };
     use rand::RngExt as _;
     use std::{
         collections::BTreeMap,
@@ -253,7 +262,7 @@ mod tests {
         let key = key.as_bytes();
         assert!(key.len() <= buf.len());
         buf[..key.len()].copy_from_slice(key);
-        FixedBytes::decode(buf.as_ref()).unwrap()
+        FixedBytes::new(buf)
     }
 
     const DEFAULT_ITEMS_PER_SECTION: u64 = 65536;
@@ -262,16 +271,16 @@ mod tests {
     const PAGE_SIZE: NonZeroU16 = NZU16!(1024);
     const PAGE_CACHE_SIZE: NonZeroUsize = NZUsize!(10);
 
-    fn test_config<E: BufferPooler>(
-        context: &E,
+    fn test_config<T: Translator>(
         partition_prefix: &str,
         items_per_section: NonZeroU64,
-    ) -> Config<FourCap, ()> {
+        translator: T,
+    ) -> Config<T, ()> {
         Config {
-            translator: FourCap,
+            translator,
             metadata_partition: format!("{partition_prefix}-metadata"),
             key_partition: format!("{partition_prefix}-index"),
-            key_page_cache: CacheRef::from_pooler(context, PAGE_SIZE, PAGE_CACHE_SIZE),
+            key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
             value_partition: format!("{partition_prefix}-value"),
             codec_config: (),
             compression: None,
@@ -296,13 +305,13 @@ mod tests {
                 inner: context,
                 pending: pending.clone(),
             };
-            let cfg = test_config(&context, "test", NZU64!(DEFAULT_ITEMS_PER_SECTION));
+            let cfg = test_config("test", NZU64!(DEFAULT_ITEMS_PER_SECTION), FourCap);
             let archive = Archive::init(context.child("storage"), cfg)
                 .await
                 .expect("Failed to initialize archive");
 
             let (mut archive, handle) = archive
-                .put_start_sync(1, test_key("aaa"), 10)
+                .put_start_sync(1, test_key("aaa"), &10)
                 .await
                 .expect("Failed to start sync");
             let pending_after_start = pending.lock().len();
@@ -312,7 +321,7 @@ mod tests {
             );
 
             archive = archive
-                .put(2, test_key("bbb"), 20)
+                .put(2, test_key("bbb"), &20)
                 .await
                 .expect("archive should remain usable before sync completion");
             assert_eq!(
@@ -338,7 +347,7 @@ mod tests {
         });
 
         deterministic::Runner::from(checkpoint).start(|context| async move {
-            let cfg = test_config(&context, "test", NZU64!(DEFAULT_ITEMS_PER_SECTION));
+            let cfg = test_config("test", NZU64!(DEFAULT_ITEMS_PER_SECTION), FourCap);
             let archive = Archive::<_, _, FixedBytes<64>, i32>::init(context.child("reopen"), cfg)
                 .await
                 .expect("Failed to reopen archive");
@@ -357,19 +366,19 @@ mod tests {
                 inner: context,
                 pending: pending.clone(),
             };
-            let cfg = test_config(&context, "test", NZU64!(DEFAULT_ITEMS_PER_SECTION));
+            let cfg = test_config("test", NZU64!(DEFAULT_ITEMS_PER_SECTION), FourCap);
             let archive = Archive::init(context.child("storage"), cfg)
                 .await
                 .expect("Failed to initialize archive");
 
             let (archive, first) = archive
-                .put_start_sync(1, test_key("aaa"), 10)
+                .put_start_sync(1, test_key("aaa"), &10)
                 .await
                 .expect("Failed to start sync");
             assert_eq!(pending.lock().len(), 2);
 
             let (archive, second) = archive
-                .put_start_sync(1, test_key("duplicate"), 99)
+                .put_start_sync(1, test_key("duplicate"), &99)
                 .await
                 .expect("Failed to start duplicate sync");
             assert_eq!(
@@ -418,7 +427,7 @@ mod tests {
                 inner: context,
                 pending: pending.clone(),
             };
-            let cfg = test_config(&context, "test", NZU64!(1));
+            let cfg = test_config("test", NZU64!(1), FourCap);
             let archive = Archive::init(context.child("storage"), cfg)
                 .await
                 .expect("Failed to initialize archive");
@@ -427,7 +436,7 @@ mod tests {
             // section 2.
             let archive = archive.prune(1).await.expect("Failed to set prune floor");
             let archive = archive
-                .put(2, test_key("pending"), 20)
+                .put(2, test_key("pending"), &20)
                 .await
                 .expect("Failed to buffer retained write");
 
@@ -436,7 +445,7 @@ mod tests {
             // value syncs.
             assert!(pending.lock().is_empty());
             let (archive, handle) = archive
-                .put_start_sync(0, test_key("pruned"), 0)
+                .put_start_sync(0, test_key("pruned"), &0)
                 .await
                 .expect("Failed to request sync through below-floor put");
             assert_eq!(
@@ -463,7 +472,7 @@ mod tests {
                 inner: context,
                 pending: pending.clone(),
             };
-            let cfg = test_config(&context, "test", NZU64!(1));
+            let cfg = test_config("test", NZU64!(1), FourCap);
             let archive = Archive::init(context.child("storage"), cfg)
                 .await
                 .expect("Failed to initialize archive");
@@ -472,7 +481,7 @@ mod tests {
             // section 2.
             let archive = archive.prune(1).await.expect("Failed to set prune floor");
             let archive = archive
-                .put_multi(2, test_key("pending"), 20)
+                .put_multi(2, test_key("pending"), &20)
                 .await
                 .expect("Failed to buffer retained write");
 
@@ -482,7 +491,7 @@ mod tests {
             let completed = Arc::new(AtomicUsize::new(0));
             let completed_clone = completed.clone();
             let task = context.inner.child("put_multi_sync").spawn(|_| async move {
-                let result = archive.put_multi_sync(0, test_key("pruned"), 0).await;
+                let result = archive.put_multi_sync(0, test_key("pruned"), &0).await;
                 completed_clone.store(1, Ordering::Relaxed);
                 result
             });
@@ -519,13 +528,13 @@ mod tests {
                 inner: context,
                 pending: pending.clone(),
             };
-            let cfg = test_config(&context, "test", NZU64!(DEFAULT_ITEMS_PER_SECTION));
+            let cfg = test_config("test", NZU64!(DEFAULT_ITEMS_PER_SECTION), FourCap);
             let archive = Archive::init(context.child("storage"), cfg)
                 .await
                 .expect("Failed to initialize archive");
 
             let (archive, first) = archive
-                .put_start_sync(1, test_key("aaa"), 10)
+                .put_start_sync(1, test_key("aaa"), &10)
                 .await
                 .expect("Failed to start sync");
             let pending_after_first = pending.lock().len();
@@ -538,7 +547,7 @@ mod tests {
             let waiter = context.inner.child("second").spawn(|_| async move {
                 started_clone.fetch_add(1, Ordering::Relaxed);
                 let (archive, second) = archive
-                    .put_start_sync(2, test_key("bbb"), 20)
+                    .put_start_sync(2, test_key("bbb"), &20)
                     .await
                     .expect("Failed to start second sync");
                 completed_clone.fetch_add(1, Ordering::Relaxed);
@@ -580,13 +589,13 @@ mod tests {
                 inner: context,
                 pending: pending.clone(),
             };
-            let cfg = test_config(&context, "test", NZU64!(DEFAULT_ITEMS_PER_SECTION));
+            let cfg = test_config("test", NZU64!(DEFAULT_ITEMS_PER_SECTION), FourCap);
             let archive = Archive::init(context.child("storage"), cfg)
                 .await
                 .expect("Failed to initialize archive");
 
             let (archive, first) = archive
-                .put_start_sync(1, test_key("aaa"), 10)
+                .put_start_sync(1, test_key("aaa"), &10)
                 .await
                 .expect("Failed to start sync");
             assert!(!pending.lock().is_empty());
@@ -631,13 +640,13 @@ mod tests {
                 inner: context,
                 pending: pending.clone(),
             };
-            let cfg = test_config(&context, "test", NZU64!(DEFAULT_ITEMS_PER_SECTION));
+            let cfg = test_config("test", NZU64!(DEFAULT_ITEMS_PER_SECTION), FourCap);
             let archive = Archive::<_, _, FixedBytes<64>, i32>::init(context.child("storage"), cfg)
                 .await
                 .expect("Failed to initialize archive");
 
             let (archive, first) = archive
-                .put_start_sync(1, test_key("aaa"), 10)
+                .put_start_sync(1, test_key("aaa"), &10)
                 .await
                 .expect("Failed to start sync");
             assert!(!pending.lock().is_empty());
@@ -680,13 +689,13 @@ mod tests {
                 inner: context,
                 pending: pending.clone(),
             };
-            let cfg = test_config(&context, "test", NZU64!(1));
+            let cfg = test_config("test", NZU64!(1), FourCap);
             let archive = Archive::<_, _, FixedBytes<64>, i32>::init(context.child("storage"), cfg)
                 .await
                 .expect("Failed to initialize archive");
 
             let (archive, first) = archive
-                .put_start_sync(1, test_key("aaa"), 10)
+                .put_start_sync(1, test_key("aaa"), &10)
                 .await
                 .expect("Failed to start sync");
             assert!(!pending.lock().is_empty());
@@ -733,13 +742,13 @@ mod tests {
                 inner: context,
                 pending: pending.clone(),
             };
-            let cfg = test_config(&context, "test", NZU64!(1));
+            let cfg = test_config("test", NZU64!(1), FourCap);
             let archive = Archive::<_, _, FixedBytes<64>, i32>::init(context.child("storage"), cfg)
                 .await
                 .expect("Failed to initialize archive");
 
             let (archive, first) = archive
-                .put_start_sync(1, test_key("aaa"), 10)
+                .put_start_sync(1, test_key("aaa"), &10)
                 .await
                 .expect("Failed to start sync");
             fail_pending_syncs(&pending);
@@ -767,13 +776,13 @@ mod tests {
                 inner: context,
                 pending: pending.clone(),
             };
-            let cfg = test_config(&context, "test", NZU64!(1));
+            let cfg = test_config("test", NZU64!(1), FourCap);
             let archive = Archive::<_, _, FixedBytes<64>, i32>::init(context.child("storage"), cfg)
                 .await
                 .expect("Failed to initialize archive");
 
             let (archive, first) = archive
-                .put_start_sync(1, test_key("aaa"), 10)
+                .put_start_sync(1, test_key("aaa"), &10)
                 .await
                 .expect("Failed to start sync");
             release_pending_syncs(&pending);
@@ -784,7 +793,7 @@ mod tests {
             // If pruning left section 1 in the retained sync-request set, these calls would trip
             // the journal's prune guard.
             let (archive, second) = archive
-                .put_start_sync(2, test_key("bbb"), 20)
+                .put_start_sync(2, test_key("bbb"), &20)
                 .await
                 .expect("put_start_sync after prune should succeed");
             release_pending_syncs(&pending);
@@ -807,19 +816,19 @@ mod tests {
                 inner: context,
                 pending: pending.clone(),
             };
-            let cfg = test_config(&context, "test", NZU64!(1));
+            let cfg = test_config("test", NZU64!(1), FourCap);
             let archive = Archive::<_, _, FixedBytes<64>, i32>::init(context.child("storage"), cfg)
                 .await
                 .expect("Failed to initialize archive");
 
             let (archive, first) = archive
-                .put_start_sync(1, test_key("aaa"), 10)
+                .put_start_sync(1, test_key("aaa"), &10)
                 .await
                 .expect("Failed to start first sync");
             assert_eq!(pending.lock().len(), 2);
 
             let (_archive, second) = archive
-                .put_start_sync(2, test_key("bbb"), 20)
+                .put_start_sync(2, test_key("bbb"), &20)
                 .await
                 .expect("Failed to start second sync");
             assert_eq!(
@@ -834,7 +843,7 @@ mod tests {
         });
 
         deterministic::Runner::from(checkpoint).start(|context| async move {
-            let cfg = test_config(&context, "test", NZU64!(1));
+            let cfg = test_config("test", NZU64!(1), FourCap);
             let archive = Archive::<_, _, FixedBytes<64>, i32>::init(context.child("reopen"), cfg)
                 .await
                 .expect("Failed to reopen archive");
@@ -853,17 +862,17 @@ mod tests {
                 inner: context,
                 pending: pending.clone(),
             };
-            let cfg = test_config(&context, "test", NZU64!(1));
+            let cfg = test_config("test", NZU64!(1), FourCap);
             let archive = Archive::<_, _, FixedBytes<64>, i32>::init(context.child("storage"), cfg)
                 .await
                 .expect("Failed to initialize archive");
 
             let (archive, first) = archive
-                .put_start_sync(1, test_key("aaa"), 10)
+                .put_start_sync(1, test_key("aaa"), &10)
                 .await
                 .expect("Failed to start first sync");
             let (archive, second) = archive
-                .put_start_sync(2, test_key("bbb"), 20)
+                .put_start_sync(2, test_key("bbb"), &20)
                 .await
                 .expect("Failed to start second sync");
             assert_eq!(pending.lock().len(), 4);
@@ -876,7 +885,7 @@ mod tests {
         });
 
         deterministic::Runner::from(checkpoint).start(|context| async move {
-            let cfg = test_config(&context, "test", NZU64!(1));
+            let cfg = test_config("test", NZU64!(1), FourCap);
             let archive = Archive::<_, _, FixedBytes<64>, i32>::init(context.child("reopen"), cfg)
                 .await
                 .expect("Failed to reopen archive");
@@ -887,7 +896,7 @@ mod tests {
     }
 
     #[test_traced]
-    fn test_failed_start_sync_is_returned_by_next_start_sync_handle() {
+    fn test_failed_start_sync_is_returned_by_next_start_sync() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let pending = PendingSyncs::default();
@@ -895,31 +904,32 @@ mod tests {
                 inner: context,
                 pending: pending.clone(),
             };
-            let cfg = test_config(&context, "test", NZU64!(DEFAULT_ITEMS_PER_SECTION));
+            let cfg = test_config("test", NZU64!(DEFAULT_ITEMS_PER_SECTION), FourCap);
             let archive = Archive::<_, _, FixedBytes<64>, i32>::init(context.child("storage"), cfg)
                 .await
                 .expect("Failed to initialize archive");
 
             let (archive, first) = archive
-                .put_start_sync(1, test_key("aaa"), 10)
+                .put_start_sync(1, test_key("aaa"), &10)
                 .await
                 .expect("Failed to start sync");
             assert_eq!(pending.lock().len(), 2);
             fail_pending_syncs(&pending);
 
             let archive = archive
-                .put(2, test_key("bbb"), 20)
+                .put(2, test_key("bbb"), &20)
                 .await
                 .expect("write should be accepted before observing the failed sync");
 
-            let (_archive, second) = archive
-                .start_sync()
-                .await
-                .expect("start_sync should return a handle for the failed sync");
-            let err = second
-                .await
-                .expect_err("next start_sync handle should observe failed in-flight sync");
-            assert!(matches!(err, RError::Io(_)));
+            // The next start_sync flushes the buffered write, so it first observes the failed
+            // in-flight sync.
+            let Err(err) = archive.start_sync().await else {
+                panic!("next start_sync should return the failed in-flight sync");
+            };
+            assert!(matches!(
+                err,
+                Error::Journal(JournalError::Runtime(RError::Io(_)))
+            ));
 
             let err = first.await.expect_err("first sync handle should fail");
             assert!(matches!(err, RError::Io(_)));
@@ -930,7 +940,7 @@ mod tests {
     fn test_archive_truncates_at_first_invalid_value() {
         deterministic::Runner::default().start(|context| async move {
             for (name, bad_position, retained) in [("first", 0, 0), ("middle", 1, 1)] {
-                let cfg = test_config(&context, &format!("invalid-{name}"), NZU64!(4));
+                let cfg = test_config(&format!("invalid-{name}"), NZU64!(4), FourCap);
 
                 // Seed three values in one section. The sync leaves them durable with no marker
                 // (the active section's boundary stays debt), so reopen must CRC-validate every
@@ -940,7 +950,7 @@ mod tests {
                     .unwrap();
                 for (index, value) in [10, 20, 30].into_iter().enumerate() {
                     archive = archive
-                        .put(index as u64, test_key(&format!("key-{index}")), value)
+                        .put(index as u64, test_key(&format!("key-{index}")), &value)
                         .await
                         .unwrap();
                 }
@@ -996,14 +1006,14 @@ mod tests {
     #[test_traced]
     fn test_archive_completes_interrupted_rewind_to_empty_section() {
         deterministic::Runner::default().start(|context| async move {
-            let cfg = test_config(&context, "empty-rewind", NZU64!(4));
+            let cfg = test_config("empty-rewind", NZU64!(4), FourCap);
 
             // Seed one durable value, then drop the sidecar so startup cannot consult markers
             // and must reconcile the journals alone.
             let archive = Archive::init(context.child("seed"), cfg.clone())
                 .await
                 .unwrap();
-            let archive = archive.put(0, test_key("zero"), 10).await.unwrap();
+            let archive = archive.put(0, test_key("zero"), &10).await.unwrap();
             let archive = archive.sync().await.unwrap();
             drop(archive);
             context.remove(&cfg.metadata_partition, None).await.unwrap();
@@ -1074,7 +1084,7 @@ mod tests {
 
             // The repaired empty section accepts a fresh write at the reclaimed offsets, and
             // the write survives reopen.
-            let archive = archive.put(0, test_key("new"), 20).await.unwrap();
+            let archive = archive.put(0, test_key("new"), &20).await.unwrap();
             let archive = archive.sync().await.unwrap();
             drop(archive);
             let (_, value_size) = context
@@ -1095,14 +1105,14 @@ mod tests {
     fn test_validation_marker_skips_previously_validated_values() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_config(&context, "marker-skip", NZU64!(4));
+            let cfg = test_config("marker-skip", NZU64!(4), FourCap);
 
             // Seed two durable values with no published marker.
             let mut archive = Archive::init(context.child("seed"), cfg.clone())
                 .await
                 .unwrap();
-            archive = archive.put(0, test_key("zero"), 10).await.unwrap();
-            archive = archive.put(1, test_key("one"), 20).await.unwrap();
+            archive = archive.put(0, test_key("zero"), &10).await.unwrap();
+            archive = archive.put(1, test_key("one"), &20).await.unwrap();
             archive = archive.sync().await.unwrap();
             drop(archive);
 
@@ -1132,7 +1142,7 @@ mod tests {
 
             // Append a third value above the marker. Its boundary stays debt, so the third open
             // must validate the suffix and adopt the covered pair into one contiguous range.
-            let archive = archive.put(2, test_key("two"), 30).await.unwrap();
+            let archive = archive.put(2, test_key("two"), &30).await.unwrap();
             let archive = archive.sync().await.unwrap();
             drop(archive);
 
@@ -1150,15 +1160,15 @@ mod tests {
     #[test_traced]
     fn test_validation_marker_skips_covered_interior_values() {
         deterministic::Runner::default().start(|context| async move {
-            let cfg = test_config(&context, "marker-covered-interior", NZU64!(4));
+            let cfg = test_config("marker-covered-interior", NZU64!(4), FourCap);
 
             // Publish a boundary covering both values. The terminal value remains the floor's
             // cross-journal proof. The earlier value must not be revisited during startup.
             let archive = Archive::init(context.child("seed"), cfg.clone())
                 .await
                 .unwrap();
-            let archive = archive.put(0, test_key("zero"), 10).await.unwrap();
-            let archive = archive.put(1, test_key("one"), 20).await.unwrap();
+            let archive = archive.put(0, test_key("zero"), &10).await.unwrap();
+            let archive = archive.put(1, test_key("one"), &20).await.unwrap();
 
             // The first sync proves the data durable. The second publishes the resulting marker.
             let archive = archive.sync().await.unwrap();
@@ -1208,14 +1218,14 @@ mod tests {
                 ("corrupt_values", Damage::CorruptValues),
             ] {
                 let case = context.child(name);
-                let cfg = test_config(&case, name, NZU64!(4));
+                let cfg = test_config(name, NZU64!(4), FourCap);
 
                 // Seed one marked item: the blocking put proves it durable and the trailing
                 // sync publishes its marker.
                 let archive = Archive::init(case.child("seed"), cfg.clone())
                     .await
                     .unwrap();
-                let archive = archive.put_sync(0, test_key("zero"), 10).await.unwrap();
+                let archive = archive.put_sync(0, test_key("zero"), &10).await.unwrap();
                 let archive = archive.sync().await.unwrap();
                 drop(archive);
 
@@ -1343,7 +1353,7 @@ mod tests {
     #[test_traced]
     fn test_validation_floor_rejection_precedes_index_suffix_repair() {
         deterministic::Runner::default().start(|context| async move {
-            let cfg = test_config(&context, "floor-order", NZU64!(4));
+            let cfg = test_config("floor-order", NZU64!(4), FourCap);
 
             // Seed one marked item: the blocking put proves it durable and the trailing sync
             // publishes its marker.
@@ -1351,7 +1361,7 @@ mod tests {
                 Archive::<_, _, FixedBytes<64>, i32>::init(context.child("seed"), cfg.clone())
                     .await
                     .unwrap();
-            let archive = archive.put_sync(0, test_key("zero"), 10).await.unwrap();
+            let archive = archive.put_sync(0, test_key("zero"), &10).await.unwrap();
             let archive = archive.sync().await.unwrap();
             drop(archive);
 
@@ -1415,13 +1425,13 @@ mod tests {
     fn test_validation_marker_survives_torn_index_tail_rewrite() {
         let executor = deterministic::Runner::default();
         let (_, checkpoint) = executor.start_and_recover(|context| async move {
-            let cfg = test_config(&context, "marker-torn-tail", NZU64!(4));
+            let cfg = test_config("marker-torn-tail", NZU64!(4), FourCap);
             let archive = Archive::init(context.child("seed"), cfg.clone())
                 .await
                 .unwrap();
 
             // Publish a marker for one record while its index occupies only part of the first page.
-            let archive = archive.put_sync(0, test_key("zero"), 10).await.unwrap();
+            let archive = archive.put_sync(0, test_key("zero"), &10).await.unwrap();
             let archive = archive.sync().await.unwrap();
 
             // A physical page is the logical page plus a two-slot trailer, where each slot is a
@@ -1435,18 +1445,10 @@ mod tests {
             let physical_page_size = page_size + 12;
             let record_size = u64::SIZE + FixedBytes::<64>::SIZE + u64::SIZE + u32::SIZE;
             assert!(record_size < page_size);
-            let (index, size) = context
-                .open(&cfg.key_partition, &0u64.to_be_bytes())
-                .await
+            let old_page = context
+                .logical_blob(&cfg.key_partition, &0u64.to_be_bytes())
                 .unwrap();
-            assert_eq!(size, physical_page_size as u64);
-            let old_page = index
-                .read_at(0, physical_page_size, ReadOptions::default())
-                .await
-                .unwrap()
-                .coalesce();
-            let old_page = old_page.as_ref().to_vec();
-            drop(index);
+            assert_eq!(old_page.len(), physical_page_size);
             let old_len =
                 u16::from_be_bytes(old_page[page_size..page_size + 2].try_into().unwrap()) as usize;
             let old_crc =
@@ -1457,7 +1459,7 @@ mod tests {
             // Capture Archive's same-page extension, then persist only the prefix through the new
             // slot's length. This is the exact Prefix fault cut: the old slot remains valid while
             // the new slot's checksum retains its prior zero bytes.
-            let archive = archive.put_sync(1, test_key("one"), 20).await.unwrap();
+            let archive = archive.put_sync(1, test_key("one"), &20).await.unwrap();
             drop(archive);
             let (index, size) = context
                 .open(&cfg.key_partition, &0u64.to_be_bytes())
@@ -1533,17 +1535,17 @@ mod tests {
                 pending: pending.clone(),
             };
             pending.arm();
-            let cfg = test_config(&delayed, "marker-torn-tail", NZU64!(4));
+            let cfg = test_config("marker-torn-tail", NZU64!(4), FourCap);
 
-            // Recovery must trust the marker-covered record, select the older checksum slot, and
-            // durably remove only the orphaned value suffix.
+            // Recovery must trust the marker-covered record, select the older checksum slot,
+            // durably zero the torn one, and durably remove only the orphaned value suffix.
             let archive = drive_pending_syncs(
                 &pending,
                 Archive::<_, _, FixedBytes<64>, i32>::init(delayed.child("reopen"), cfg.clone()),
             )
             .await
             .unwrap();
-            assert_eq!(pending.calls(), 1);
+            assert_eq!(pending.calls(), 2);
             assert_eq!(archive.last_index(), Some(0));
             assert_eq!(archive.ranges().collect::<Vec<_>>(), vec![(0, 0)]);
             assert_eq!(archive.get(Identifier::Index(0)).await.unwrap(), Some(10));
@@ -1561,14 +1563,14 @@ mod tests {
     #[test_traced]
     fn test_startup_publishes_validated_marker_without_data_resync() {
         deterministic::Runner::default().start(|context| async move {
-            let cfg = test_config(&context, "startup-order", NZU64!(4));
+            let cfg = test_config("startup-order", NZU64!(4), FourCap);
 
             // Seed one durable value with no published marker, so the next startup must
             // validate it and derive the marker itself.
             let archive = Archive::init(context.child("seed"), cfg.clone())
                 .await
                 .unwrap();
-            let archive = archive.put(0, test_key("zero"), 10).await.unwrap();
+            let archive = archive.put(0, test_key("zero"), &10).await.unwrap();
             let archive = archive.sync().await.unwrap();
             drop(archive);
 
@@ -1627,13 +1629,13 @@ mod tests {
     #[test_traced]
     fn test_startup_marker_failure_fails_next_sync() {
         deterministic::Runner::default().start(|context| async move {
-            let cfg = test_config(&context, "startup-marker-failure", NZU64!(4));
+            let cfg = test_config("startup-marker-failure", NZU64!(4), FourCap);
 
             // Seed one durable value with no published marker, so reopen must derive one.
             let archive = Archive::init(context.child("seed"), cfg.clone())
                 .await
                 .unwrap();
-            let archive = archive.put(0, test_key("zero"), 10).await.unwrap();
+            let archive = archive.put(0, test_key("zero"), &10).await.unwrap();
             let archive = archive.sync().await.unwrap();
             drop(archive);
 
@@ -1661,7 +1663,7 @@ mod tests {
     fn test_start_sync_publishes_closed_section_boundary() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_config(&context, "marker-lag", NZU64!(4));
+            let cfg = test_config("marker-lag", NZU64!(4), FourCap);
 
             let pending = PendingSyncs::default();
             let delayed = DelayedSyncContext {
@@ -1679,14 +1681,14 @@ mod tests {
             // call 1: section 0 data durable, marker absent
             // call 2: section 4 data pending, section 0 marker pending
             let (archive, first) = archive
-                .put_start_sync(0, test_key("zero"), 10)
+                .put_start_sync(0, test_key("zero"), &10)
                 .await
                 .unwrap();
             assert_eq!(pending.lock().len(), 2);
             release_pending_syncs(&pending);
             first.await.unwrap();
 
-            let archive = archive.put(4, test_key("four"), 40).await.unwrap();
+            let archive = archive.put(4, test_key("four"), &40).await.unwrap();
             let (archive, second) = archive.start_sync().await.unwrap();
             assert_eq!(pending.lock().len(), 3);
             release_pending_syncs(&pending);
@@ -1717,7 +1719,7 @@ mod tests {
     fn test_sync_publishes_closed_section_boundary() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_config(&context, "blocking-marker-lag", NZU64!(4));
+            let cfg = test_config("blocking-marker-lag", NZU64!(4), FourCap);
 
             let pending = PendingSyncs::default();
             let delayed = DelayedSyncContext {
@@ -1730,7 +1732,7 @@ mod tests {
 
             // Prove section 0's single item durable so its boundary becomes publishable debt.
             let (archive, first) = archive
-                .put_start_sync(0, test_key("zero"), 10)
+                .put_start_sync(0, test_key("zero"), &10)
                 .await
                 .unwrap();
             assert_eq!(pending.lock().len(), 2);
@@ -1738,7 +1740,7 @@ mod tests {
             first.await.unwrap();
 
             // Buffer section 4 and park its blocking sync behind the armed gate.
-            let archive = archive.put(4, test_key("four"), 40).await.unwrap();
+            let archive = archive.put(4, test_key("four"), &40).await.unwrap();
             pending.arm();
             let completed = Arc::new(AtomicUsize::new(0));
             let completed_clone = completed.clone();
@@ -1819,13 +1821,13 @@ mod tests {
                 inner: context,
                 pending: pending.clone(),
             };
-            let cfg = test_config(&immediate, "ready-marker-lag", NZU64!(4));
+            let cfg = test_config("ready-marker-lag", NZU64!(4), FourCap);
 
             let archive = Archive::init(immediate.child("archive"), cfg)
                 .await
                 .unwrap();
             let initial_starts = pending.starts();
-            let archive = archive.put_sync(0, test_key("zero"), 10).await.unwrap();
+            let archive = archive.put_sync(0, test_key("zero"), &10).await.unwrap();
 
             // The unblocked wrapper returns immediately-ready data-sync handles while retaining
             // the number of durability operations. The current boundary must still become
@@ -1853,7 +1855,7 @@ mod tests {
                 inner: context,
                 pending: pending.clone(),
             };
-            let cfg = test_config(&immediate, "section-marker-batch", NZU64!(4));
+            let cfg = test_config("section-marker-batch", NZU64!(4), FourCap);
             let archive = Archive::init(immediate.child("archive"), cfg)
                 .await
                 .unwrap();
@@ -1861,14 +1863,14 @@ mod tests {
 
             // Repeated writes in one active section start only the index and value durability
             // operations. Its marker remains debt until writes move to another section.
-            let archive = archive.put_sync(0, test_key("zero"), 10).await.unwrap();
-            let archive = archive.put_sync(1, test_key("one"), 20).await.unwrap();
+            let archive = archive.put_sync(0, test_key("zero"), &10).await.unwrap();
+            let archive = archive.put_sync(1, test_key("one"), &20).await.unwrap();
             assert_eq!(pending.starts() - initial_starts, 4);
 
             // Moving to section 4 publishes section 0's completed boundary alongside the two data
             // operations for section 4. An explicit empty sync then flushes the final partial
             // section once. Another empty sync has no durability work.
-            let archive = archive.put_sync(4, test_key("four"), 40).await.unwrap();
+            let archive = archive.put_sync(4, test_key("four"), &40).await.unwrap();
             assert_eq!(pending.starts() - initial_starts, 7);
             let archive = archive.sync().await.unwrap();
             assert_eq!(pending.starts() - initial_starts, 8);
@@ -1882,7 +1884,7 @@ mod tests {
     fn test_start_sync_withholds_marker_for_unproven_boundary() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_config(&context, "marker-unproven-boundary", NZU64!(4));
+            let cfg = test_config("marker-unproven-boundary", NZU64!(4), FourCap);
 
             let pending = PendingSyncs::default();
             let delayed = DelayedSyncContext {
@@ -1895,14 +1897,14 @@ mod tests {
 
             // Prove section 0's single item so it owns publishable marker debt.
             let (archive, first) = archive
-                .put_start_sync(0, test_key("zero"), 10)
+                .put_start_sync(0, test_key("zero"), &10)
                 .await
                 .unwrap();
             release_pending_syncs(&pending);
             first.await.unwrap();
 
             // Moving to section 4 starts its data syncs and publishes section 0's boundary.
-            let archive = archive.put(4, test_key("four"), 40).await.unwrap();
+            let archive = archive.put(4, test_key("four"), &40).await.unwrap();
             let (archive, second) = archive.start_sync().await.unwrap();
             assert_eq!(pending.lock().len(), 3);
 
@@ -1920,7 +1922,7 @@ mod tests {
             // its unproven length as a marker would let a crash that keeps the marker but
             // loses the in-flight items make every reopen fail. The two operations started
             // here are section 8's index and value syncs.
-            let archive = archive.put(8, test_key("eight"), 80).await.unwrap();
+            let archive = archive.put(8, test_key("eight"), &80).await.unwrap();
             let before = pending.starts();
             let (archive, third) = archive.start_sync().await.unwrap();
             assert_eq!(pending.starts() - before, 2);
@@ -1948,7 +1950,7 @@ mod tests {
     fn test_sync_publishes_previous_durable_sections_across_section_changes() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_config(&context, "cross-section-marker-lag", NZU64!(1));
+            let cfg = test_config("cross-section-marker-lag", NZU64!(1), FourCap);
 
             let pending = PendingSyncs::default();
             let delayed = DelayedSyncContext {
@@ -1961,13 +1963,13 @@ mod tests {
 
             // Three items land in three single-item sections, each through its own blocking
             // sync.
-            let archive = drive_pending_syncs(&pending, archive.put_sync(0, test_key("zero"), 10))
+            let archive = drive_pending_syncs(&pending, archive.put_sync(0, test_key("zero"), &10))
                 .await
                 .unwrap();
-            let archive = drive_pending_syncs(&pending, archive.put_sync(1, test_key("one"), 20))
+            let archive = drive_pending_syncs(&pending, archive.put_sync(1, test_key("one"), &20))
                 .await
                 .unwrap();
-            let archive = drive_pending_syncs(&pending, archive.put_sync(2, test_key("two"), 30))
+            let archive = drive_pending_syncs(&pending, archive.put_sync(2, test_key("two"), &30))
                 .await
                 .unwrap();
             drop(archive);
@@ -2005,7 +2007,7 @@ mod tests {
     fn test_empty_sync_publishes_final_durable_boundary() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_config(&context, "empty-sync-marker", NZU64!(1));
+            let cfg = test_config("empty-sync-marker", NZU64!(1), FourCap);
 
             let pending = PendingSyncs::default();
             let delayed = DelayedSyncContext {
@@ -2017,7 +2019,7 @@ mod tests {
                 .unwrap();
 
             // Seed one durable item. The two starts are section 0's index and value syncs.
-            let archive = drive_pending_syncs(&pending, archive.put_sync(0, test_key("zero"), 10))
+            let archive = drive_pending_syncs(&pending, archive.put_sync(0, test_key("zero"), &10))
                 .await
                 .unwrap();
             assert_eq!(pending.starts(), 2);
@@ -2046,7 +2048,7 @@ mod tests {
     fn test_sync_recreates_settled_section_barrier() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_config(&context, "marker-recreate", NZU64!(2));
+            let cfg = test_config("marker-recreate", NZU64!(2), FourCap);
 
             let pending = PendingSyncs::default();
             let delayed = DelayedSyncContext {
@@ -2060,15 +2062,15 @@ mod tests {
             // Each successful call publishes the preceding section and retains the current one as
             // marker debt. Returning to section 0 must start its new barrier at the retained
             // one-item prefix rather than at zero.
-            let archive = drive_pending_syncs(&pending, archive.put_sync(0, test_key("zero"), 10))
+            let archive = drive_pending_syncs(&pending, archive.put_sync(0, test_key("zero"), &10))
                 .await
                 .unwrap();
             assert_eq!(pending.starts(), 2);
-            let archive = drive_pending_syncs(&pending, archive.put_sync(2, test_key("two"), 30))
+            let archive = drive_pending_syncs(&pending, archive.put_sync(2, test_key("two"), &30))
                 .await
                 .unwrap();
             assert_eq!(pending.starts(), 5);
-            let archive = drive_pending_syncs(&pending, archive.put_sync(1, test_key("one"), 20))
+            let archive = drive_pending_syncs(&pending, archive.put_sync(1, test_key("one"), &20))
                 .await
                 .unwrap();
             assert_eq!(pending.starts(), 8);
@@ -2095,7 +2097,7 @@ mod tests {
     fn test_prune_clears_validation_marker_before_section_reuse() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_config(&context, "marker-reuse", NZU64!(2));
+            let cfg = test_config("marker-reuse", NZU64!(2), FourCap);
 
             // Seed one marked item in section 0 (the trailing sync publishes its marker), then
             // prune the section away. Prune must remove the durable marker along with the data:
@@ -2104,7 +2106,7 @@ mod tests {
             let archive = Archive::init(context.child("seed"), cfg.clone())
                 .await
                 .unwrap();
-            let archive = archive.put_sync(0, test_key("old"), 10).await.unwrap();
+            let archive = archive.put_sync(0, test_key("old"), &10).await.unwrap();
             let archive = archive.sync().await.unwrap();
             let archive = archive.prune(2).await.unwrap();
             drop(archive);
@@ -2125,7 +2127,7 @@ mod tests {
             let archive = Archive::init(delayed.child("reuse"), cfg.clone())
                 .await
                 .unwrap();
-            let archive = archive.put(0, test_key("new"), 20).await.unwrap();
+            let archive = archive.put(0, test_key("new"), &20).await.unwrap();
             let (archive, handle) = archive.start_sync().await.unwrap();
             assert_eq!(pending.lock().len(), 2);
             release_pending_syncs(&pending);
@@ -2149,7 +2151,7 @@ mod tests {
                 translator: FourCap,
                 metadata_partition: "test-metadata".into(),
                 key_partition: "test-index".into(),
-                key_page_cache: CacheRef::from_pooler(&context, PAGE_SIZE, PAGE_CACHE_SIZE),
+                key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
                 value_partition: "test-value".into(),
                 codec_config: (),
                 compression: Some(3),
@@ -2167,7 +2169,7 @@ mod tests {
             let key = test_key("testkey");
             let data = 1;
             archive = archive
-                .put(index, key.clone(), data)
+                .put(index, key.clone(), &data)
                 .await
                 .expect("Failed to put data");
 
@@ -2181,7 +2183,7 @@ mod tests {
                 translator: FourCap,
                 metadata_partition: "test-metadata".into(),
                 key_partition: "test-index".into(),
-                key_page_cache: CacheRef::from_pooler(&context, PAGE_SIZE, PAGE_CACHE_SIZE),
+                key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
                 value_partition: "test-value".into(),
                 codec_config: (),
                 compression: None,
@@ -2218,7 +2220,7 @@ mod tests {
                 translator: FourCap,
                 metadata_partition: "test-metadata".into(),
                 key_partition: "test-index".into(),
-                key_page_cache: CacheRef::from_pooler(&context, PAGE_SIZE, PAGE_CACHE_SIZE),
+                key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
                 value_partition: "test-value".into(),
                 codec_config: (),
                 compression: None,
@@ -2240,13 +2242,13 @@ mod tests {
 
             // Put the key-data pair
             archive = archive
-                .put(index1, key1.clone(), data1)
+                .put(index1, key1.clone(), &data1)
                 .await
                 .expect("Failed to put data");
 
             // Put the key-data pair
             archive = archive
-                .put(index2, key2.clone(), data2)
+                .put(index2, key2.clone(), &data2)
                 .await
                 .expect("Failed to put data");
 
@@ -2284,7 +2286,7 @@ mod tests {
                 translator: FourCap,
                 metadata_partition: "test-metadata".into(),
                 key_partition: "test-index".into(),
-                key_page_cache: CacheRef::from_pooler(&context, PAGE_SIZE, PAGE_CACHE_SIZE),
+                key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
                 value_partition: "test-value".into(),
                 codec_config: (),
                 compression: None,
@@ -2306,13 +2308,13 @@ mod tests {
 
             // Put the key-data pair
             archive = archive
-                .put(index1, key1.clone(), data1)
+                .put(index1, key1.clone(), &data1)
                 .await
                 .expect("Failed to put data");
 
             // Put the key-data pair
             archive = archive
-                .put(index2, key2.clone(), data2)
+                .put(index2, key2.clone(), &data2)
                 .await
                 .expect("Failed to put data");
 
@@ -2344,7 +2346,7 @@ mod tests {
                 translator: FourCap,
                 metadata_partition: "test-metadata".into(),
                 key_partition: "test-index".into(),
-                key_page_cache: CacheRef::from_pooler(&context, PAGE_SIZE, PAGE_CACHE_SIZE),
+                key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
                 value_partition: "test-value".into(),
                 codec_config: (),
                 compression: None,
@@ -2368,7 +2370,7 @@ mod tests {
 
             for (index, key, data) in &keys {
                 archive = archive
-                    .put(*index, key.clone(), *data)
+                    .put(*index, key.clone(), data)
                     .await
                     .expect("Failed to put data");
             }
@@ -2397,7 +2399,7 @@ mod tests {
             let buffer = context.encode();
             assert!(has_metric_value(&buffer, "items_tracked", 3));
             assert!(has_metric_value(&buffer, "indices_pruned_total", 2));
-            assert!(has_metric_value(&buffer, "pruned_total", 0)); // no lazy cleanup yet
+            assert!(has_metric_value(&buffer, "keys_tracked", 3));
 
             // Try to prune older section
             archive = archive.prune(2).await.expect("Failed to prune");
@@ -2405,21 +2407,21 @@ mod tests {
             // Try to prune current section again
             archive = archive.prune(3).await.expect("Failed to prune");
 
-            // Trigger lazy removal of keys
+            // Storing a key that shares a pruned key's translated key adds one tracked key
             archive = archive
-                .put(6, test_key("key2-blfh"), 5)
+                .put(6, test_key("key2-blfh"), &5)
                 .await
                 .expect("Failed to put data");
 
             // Check metrics
             let buffer = context.encode();
-            assert!(has_metric_value(&buffer, "items_tracked", 4)); // lazily remove one, add one
+            assert!(has_metric_value(&buffer, "items_tracked", 4));
             assert!(has_metric_value(&buffer, "indices_pruned_total", 2));
-            assert!(has_metric_value(&buffer, "pruned_total", 1));
+            assert!(has_metric_value(&buffer, "keys_tracked", 4));
 
             // A put below the prune floor is satisfied without storing
             let archive = archive
-                .put(1, test_key("key1-blah"), 1)
+                .put(1, test_key("key1-blah"), &1)
                 .await
                 .expect("Failed to put below floor");
             assert_eq!(
@@ -2433,12 +2435,12 @@ mod tests {
             // With no earlier pending writes, the below-floor sync combinators complete without
             // storing the pruned item.
             let (archive, handle) = archive
-                .put_start_sync(1, test_key("key1-blah"), 1)
+                .put_start_sync(1, test_key("key1-blah"), &1)
                 .await
                 .expect("Failed to put_start_sync below floor");
             handle.await.expect("handle must resolve");
             let archive = archive
-                .put_sync(2, test_key("key2-blfh"), 2)
+                .put_sync(2, test_key("key2-blfh"), &2)
                 .await
                 .expect("Failed to put_sync below floor");
             assert_eq!(archive.get(Identifier::Index(1)).await.unwrap(), None);
@@ -2456,7 +2458,7 @@ mod tests {
                 translator: TwoCap,
                 metadata_partition: "test-metadata".into(),
                 key_partition: "test-index".into(),
-                key_page_cache: CacheRef::from_pooler(&context, PAGE_SIZE, PAGE_CACHE_SIZE),
+                key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
                 value_partition: "test-value".into(),
                 codec_config: (),
                 compression: None,
@@ -2478,13 +2480,13 @@ mod tests {
                 let index = keys.len() as u64;
                 let mut key = [0u8; 64];
                 context.fill(&mut key);
-                let key = FixedBytes::<64>::decode(key.as_ref()).unwrap();
+                let key = FixedBytes::new(key);
                 let mut data = [0u8; 1024];
                 context.fill(&mut data);
-                let data = FixedBytes::<1024>::decode(data.as_ref()).unwrap();
+                let data = FixedBytes::new(data);
 
                 archive = archive
-                    .put(index, key.clone(), data.clone())
+                    .put(index, key.clone(), &data)
                     .await
                     .expect("Failed to put data");
                 keys.insert(key, (index, data));
@@ -2509,7 +2511,7 @@ mod tests {
             // Check metrics
             let buffer = context.encode();
             assert!(has_metric_value(&buffer, "items_tracked", num_keys));
-            assert!(has_metric_value(&buffer, "pruned_total", 0));
+            assert!(has_metric_value(&buffer, "keys_tracked", num_keys));
 
             // Sync and drop the archive
             let archive = archive.sync().await.expect("Failed to sync archive");
@@ -2520,7 +2522,7 @@ mod tests {
                 translator: TwoCap,
                 metadata_partition: "test-metadata".into(),
                 key_partition: "test-index".into(),
-                key_page_cache: CacheRef::from_pooler(&context, PAGE_SIZE, PAGE_CACHE_SIZE),
+                key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
                 value_partition: "test-value".into(),
                 codec_config: (),
                 compression: None,
@@ -2595,7 +2597,11 @@ mod tests {
                 num_keys - removed
             ));
             assert!(has_metric_value(&buffer, "indices_pruned_total", removed));
-            assert!(has_metric_value(&buffer, "pruned_total", 0)); // have not lazily removed keys yet
+            assert!(has_metric_value(
+                &buffer,
+                "keys_tracked",
+                num_keys - removed
+            ));
 
             context.auditor().state()
         })
@@ -2629,7 +2635,7 @@ mod tests {
                 translator: FourCap,
                 metadata_partition: "test-metadata".into(),
                 key_partition: "test-index".into(),
-                key_page_cache: CacheRef::from_pooler(&context, PAGE_SIZE, PAGE_CACHE_SIZE),
+                key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
                 value_partition: "test-value".into(),
                 codec_config: (),
                 compression: None,
@@ -2646,8 +2652,8 @@ mod tests {
             // to make it observable which entry wins; a real caller would
             // store the same value (e.g. the same block) at both indices.
             let key = test_key("dupe-key");
-            archive = archive.put(2, key.clone(), 20).await.unwrap();
-            archive = archive.put(5, key.clone(), 50).await.unwrap();
+            archive = archive.put(2, key.clone(), &20).await.unwrap();
+            archive = archive.put(5, key.clone(), &50).await.unwrap();
 
             // Before pruning, either entry is a permitted answer per the
             // trait contract. The implementation happens to return the
@@ -2666,7 +2672,7 @@ mod tests {
             );
             assert!(archive.has(Identifier::Key(&key)).await.unwrap());
 
-            // Prune past the later index too — now nothing survives.
+            // Prune past the later index too, so nothing survives.
             let archive = archive.prune(6).await.unwrap();
             assert_eq!(archive.get(Identifier::Key(&key)).await.unwrap(), None);
             assert!(!archive.has(Identifier::Key(&key)).await.unwrap());
@@ -2681,7 +2687,7 @@ mod tests {
                 translator: FourCap,
                 metadata_partition: "test-metadata".into(),
                 key_partition: "test-index".into(),
-                key_page_cache: CacheRef::from_pooler(&context, PAGE_SIZE, PAGE_CACHE_SIZE),
+                key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
                 value_partition: "test-value".into(),
                 codec_config: (),
                 compression: None,
@@ -2694,9 +2700,9 @@ mod tests {
                 .await
                 .expect("Failed to initialize archive");
 
-            archive = archive.put_multi(1, test_key("aaa"), 10).await.unwrap();
-            archive = archive.put_multi(1, test_key("bbb"), 20).await.unwrap();
-            archive = archive.put_multi(3, test_key("ccc"), 30).await.unwrap();
+            archive = archive.put_multi(1, test_key("aaa"), &10).await.unwrap();
+            archive = archive.put_multi(1, test_key("bbb"), &20).await.unwrap();
+            archive = archive.put_multi(3, test_key("ccc"), &30).await.unwrap();
 
             // Prune below index 3
             let archive = archive.prune(3).await.unwrap();
@@ -2715,7 +2721,7 @@ mod tests {
     fn test_has_at() {
         let executor = deterministic::Runner::default();
         let (_, checkpoint) = executor.start_and_recover(|context| async move {
-            let cfg = test_config(&context, "test", NZU64!(2));
+            let cfg = test_config("test", NZU64!(2), FourCap);
             let mut archive = Archive::init(context.child("storage"), cfg)
                 .await
                 .expect("Failed to initialize archive");
@@ -2724,7 +2730,7 @@ mod tests {
             assert!(!archive.has_at(1, &test_key("aaaa1")).await.unwrap());
 
             // Exact key at the index
-            archive = archive.put_multi(1, test_key("aaaa1"), 10).await.unwrap();
+            archive = archive.put_multi(1, test_key("aaaa1"), &10).await.unwrap();
             assert!(archive.has_at(1, &test_key("aaaa1")).await.unwrap());
 
             // Same key is not reported at other indices
@@ -2735,19 +2741,19 @@ mod tests {
             assert!(!archive.has_at(1, &test_key("aaaa2")).await.unwrap());
 
             // A second entry at the same index is visible alongside the first
-            archive = archive.put_multi(1, test_key("aaaa2"), 20).await.unwrap();
+            archive = archive.put_multi(1, test_key("aaaa2"), &20).await.unwrap();
             assert!(archive.has_at(1, &test_key("aaaa1")).await.unwrap());
             assert!(archive.has_at(1, &test_key("aaaa2")).await.unwrap());
 
             // A different key at an occupied index is absent
             assert!(!archive.has_at(1, &test_key("bbbb")).await.unwrap());
 
-            archive = archive.put_multi(3, test_key("cccc"), 30).await.unwrap();
+            archive = archive.put_multi(3, test_key("cccc"), &30).await.unwrap();
             archive.sync().await.unwrap();
         });
 
         deterministic::Runner::from(checkpoint).start(|context| async move {
-            let cfg = test_config(&context, "test", NZU64!(2));
+            let cfg = test_config("test", NZU64!(2), FourCap);
             let archive = Archive::<_, _, FixedBytes<64>, i32>::init(context.child("reopen"), cfg)
                 .await
                 .expect("Failed to reopen archive");
@@ -2771,7 +2777,7 @@ mod tests {
     fn test_has_key() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_config(&context, "test", NZU64!(2));
+            let cfg = test_config("test", NZU64!(2), FourCap);
             let mut archive = Archive::init(context.child("storage"), cfg)
                 .await
                 .expect("Failed to initialize archive");
@@ -2781,20 +2787,20 @@ mod tests {
             assert!(!archive.has(Identifier::Key(&key)).await.unwrap());
 
             // Exact key
-            archive = archive.put(1, key.clone(), 10).await.unwrap();
+            archive = archive.put(1, key.clone(), &10).await.unwrap();
             assert!(archive.has(Identifier::Key(&key)).await.unwrap());
 
             // A translated-key collision (FourCap shares the "aaaa" prefix)
             // must not produce a false positive
             let collision = test_key("aaaa2");
             assert!(!archive.has(Identifier::Key(&collision)).await.unwrap());
-            archive = archive.put(2, collision.clone(), 20).await.unwrap();
+            archive = archive.put(2, collision.clone(), &20).await.unwrap();
             assert!(archive.has(Identifier::Key(&collision)).await.unwrap());
 
             // Pruned keys report absent. Pruning is section-granular
             // (items_per_section = 2), so prune at a section boundary that
             // drops indices 1 and 2 while retaining index 4.
-            archive = archive.put(4, test_key("cccc"), 30).await.unwrap();
+            archive = archive.put(4, test_key("cccc"), &30).await.unwrap();
             let archive = archive.prune(4).await.unwrap();
             assert!(!archive.has(Identifier::Key(&key)).await.unwrap());
             assert!(!archive.has(Identifier::Key(&collision)).await.unwrap());
@@ -2817,7 +2823,7 @@ mod tests {
                 translator: FourCap,
                 metadata_partition: "test-metadata".into(),
                 key_partition: "test-index".into(),
-                key_page_cache: CacheRef::from_pooler(&context, PAGE_SIZE, PAGE_CACHE_SIZE),
+                key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
                 value_partition: "test-value".into(),
                 codec_config: (),
                 compression: None,
@@ -2831,9 +2837,9 @@ mod tests {
                 .expect("Failed to initialize archive");
 
             // Two items at index 1, one at index 3
-            archive = archive.put_multi(1, test_key("aaa"), 10).await.unwrap();
-            archive = archive.put_multi(1, test_key("bbb"), 20).await.unwrap();
-            archive = archive.put_multi(3, test_key("ccc"), 30).await.unwrap();
+            archive = archive.put_multi(1, test_key("aaa"), &10).await.unwrap();
+            archive = archive.put_multi(1, test_key("bbb"), &20).await.unwrap();
+            archive = archive.put_multi(3, test_key("ccc"), &30).await.unwrap();
 
             let buffer = context.encode();
             assert!(has_metric_value(&buffer, "items_tracked", 2));
@@ -2872,7 +2878,7 @@ mod tests {
 
             // put_multi below the prune floor is satisfied without storing
             let archive = archive
-                .put_multi(2, test_key("ddd"), 40)
+                .put_multi(2, test_key("ddd"), &40)
                 .await
                 .expect("Failed to put below floor");
             assert_eq!(
@@ -2886,7 +2892,7 @@ mod tests {
             // With no earlier pending writes, put_multi_start_sync below the prune floor returns
             // a ready handle without storing the pruned item.
             let (archive, handle) = archive
-                .put_multi_start_sync(2, test_key("ddd"), 41)
+                .put_multi_start_sync(2, test_key("ddd"), &41)
                 .await
                 .expect("Failed to put_multi_start_sync below floor");
             handle.await.expect("handle must resolve");
@@ -2894,10 +2900,515 @@ mod tests {
 
             // put_multi_sync below the prune floor stores nothing.
             let archive = archive
-                .put_multi_sync(2, test_key("ddd"), 42)
+                .put_multi_sync(2, test_key("ddd"), &42)
                 .await
                 .expect("Failed to put_multi_sync below floor");
             assert_eq!(archive.get_all(2).await.expect("Failed to get data"), None);
         });
+    }
+
+    #[test_traced]
+    fn test_prune_retires_keys() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            // Each key has its own EightCap translation, so `keys_tracked` equals the retained
+            // records only if prune removed every pruned record's handle.
+            let cfg = test_config("test", NZU64!(4), EightCap);
+            let mut archive = Archive::init(context.child("storage"), cfg.clone())
+                .await
+                .expect("Failed to initialize archive");
+            let key = |index: u64| test_key(&format!("{index:04x}"));
+            for batch in 0..32u64 {
+                let first = batch * 16;
+                for index in first..first + 16 {
+                    archive = archive
+                        .put(index, key(index), &(index as i32))
+                        .await
+                        .expect("Failed to put data");
+                }
+                archive = archive.prune(first).await.expect("Failed to prune");
+
+                // The key index holds exactly the retained window.
+                let buffer = context.encode();
+                assert!(has_metric_value(&buffer, "items_tracked", 16));
+                assert!(has_metric_value(&buffer, "keys_tracked", 16));
+                assert_eq!(
+                    archive.get(Identifier::Key(&key(first))).await.unwrap(),
+                    Some(first as i32)
+                );
+                if first > 0 {
+                    assert_eq!(
+                        archive.get(Identifier::Key(&key(first - 1))).await.unwrap(),
+                        None
+                    );
+                }
+
+                // Pruning within the retained section changes nothing.
+                archive = archive.prune(first + 1).await.expect("Failed to prune");
+                assert!(has_metric_value(&context.encode(), "keys_tracked", 16));
+            }
+
+            // Restart rebuilds the retained window, and pruning everything empties it.
+            archive.sync().await.expect("Failed to sync archive");
+            let archive = Archive::init(context.child("reopened"), cfg)
+                .await
+                .expect("Failed to initialize archive");
+            let buffer = context.encode();
+            assert!(has_metric_value(&buffer, "reopened_keys_tracked", 16));
+            assert_eq!(
+                archive.get(Identifier::Key(&key(511))).await.unwrap(),
+                Some(511)
+            );
+            assert_eq!(archive.get(Identifier::Key(&key(495))).await.unwrap(), None);
+            let archive = archive.prune(512).await.expect("Failed to prune");
+            let buffer = context.encode();
+            assert!(has_metric_value(&buffer, "reopened_items_tracked", 0));
+            assert!(has_metric_value(&buffer, "reopened_keys_tracked", 0));
+            assert_eq!(archive.get(Identifier::Key(&key(511))).await.unwrap(), None);
+        });
+    }
+
+    #[test_traced]
+    fn test_prune_keeps_colliding_retained_keys() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            // Each pruned key shares its translated key with a retained record, whether another
+            // key, a put_multi value, or the same key stored on both sides of the floor.
+            let cfg = test_config("test", NZU64!(4), FourCap);
+            let mut archive = Archive::init(context.child("storage"), cfg.clone())
+                .await
+                .expect("Failed to initialize archive");
+            archive = archive.put(1, test_key("head-pruned"), &10).await.unwrap();
+            archive = archive.put(5, test_key("head-kept"), &50).await.unwrap();
+            archive = archive
+                .put_multi(5, test_key("tail-kept"), &51)
+                .await
+                .unwrap();
+            archive = archive.put(2, test_key("tail-pruned"), &20).await.unwrap();
+            archive = archive.put_multi(1, test_key("same"), &60).await.unwrap();
+            archive = archive.put_multi(5, test_key("same"), &61).await.unwrap();
+            archive = archive.prune(7).await.expect("Failed to prune");
+
+            let expected = [
+                ("head-kept", Some(50)),
+                ("tail-kept", Some(51)),
+                ("same", Some(61)),
+                ("head-pruned", None),
+                ("tail-pruned", None),
+            ];
+            assert_eq!(archive.get_all(5).await.unwrap(), Some(vec![50, 51, 61]));
+            for (key, value) in expected {
+                assert_eq!(
+                    archive.get(Identifier::Key(&test_key(key))).await.unwrap(),
+                    value,
+                    "{key}"
+                );
+            }
+            let buffer = context.encode();
+            assert!(has_metric_value(&buffer, "items_tracked", 1));
+            assert!(has_metric_value(&buffer, "keys_tracked", 3));
+            assert!(has_metric_value(&buffer, "indices_pruned_total", 2));
+
+            // The retained entries survive a restart.
+            archive.sync().await.expect("Failed to sync archive");
+            let archive = Archive::init(context.child("reopened"), cfg)
+                .await
+                .expect("Failed to initialize archive");
+            assert_eq!(archive.get_all(5).await.unwrap(), Some(vec![50, 51, 61]));
+            for (key, value) in expected {
+                assert_eq!(
+                    archive.get(Identifier::Key(&test_key(key))).await.unwrap(),
+                    value,
+                    "{key}"
+                );
+            }
+            assert!(has_metric_value(
+                &context.encode(),
+                "reopened_keys_tracked",
+                3
+            ));
+        });
+    }
+
+    #[test_traced]
+    fn test_positions_match_model() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            // Offsets arrive in order at first, then spread out, then fill in. Positions count
+            // every step, so repeats of an offset keep its first position.
+            let mut rng = context;
+            let mut positions = storage::Positions::new();
+            let mut model = BTreeMap::new();
+            for step in 0..4_000u64 {
+                let offset = match step {
+                    0..=99 => step,
+                    100..=199 => rng.random_range(0..100_000),
+                    _ => rng.random_range(0..2_000),
+                };
+                let inserted = positions.insert(offset, step);
+                assert_eq!(inserted, !model.contains_key(&offset));
+                if inserted {
+                    model.insert(offset, step);
+                }
+                assert_eq!(positions.len(), model.len() as u64);
+                for probe in [offset, offset + 1, rng.random_range(0..100_000)] {
+                    assert_eq!(positions.get(probe), model.get(&probe).copied(), "{probe}");
+                }
+            }
+        });
+    }
+
+    #[test_traced]
+    fn test_out_of_order_section() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            // One wide section whose puts arrive in order, then with gaps, out of order, far
+            // apart, and as duplicates.
+            let cfg = test_config("test", NZU64!(1 << 20), FourCap);
+            let mut archive = Archive::init(context.child("storage"), cfg.clone())
+                .await
+                .expect("Failed to initialize archive");
+            let indices = [0u64, 1, 2, 10, 5_000, 3, 7, 4];
+            for index in indices {
+                archive = archive
+                    .put(index, test_key(&format!("k{index}")), &(index as i32))
+                    .await
+                    .expect("Failed to put data");
+            }
+            archive = archive
+                .put_multi(7, test_key("k7-dup"), &70)
+                .await
+                .expect("Failed to put_multi");
+            archive = archive
+                .put(6, test_key("k6"), &6)
+                .await
+                .expect("Failed to put data");
+
+            let check = |archive: Archive<_, _, _, i32>| async move {
+                for index in indices.into_iter().chain([6]) {
+                    assert_eq!(
+                        archive.get(Identifier::Index(index)).await.unwrap(),
+                        Some(index as i32),
+                        "{index}"
+                    );
+                    assert_eq!(
+                        archive
+                            .get(Identifier::Key(&test_key(&format!("k{index}"))))
+                            .await
+                            .unwrap(),
+                        Some(index as i32),
+                        "{index}"
+                    );
+                }
+                for index in [5, 8, 9, 11, 4_999, 5_001] {
+                    assert_eq!(archive.get(Identifier::Index(index)).await.unwrap(), None);
+                    assert!(!archive.has(Identifier::Index(index)).await.unwrap());
+                }
+                assert_eq!(archive.get_all(7).await.unwrap(), Some(vec![7, 70]));
+                assert!(archive.has_at(7, &test_key("k7-dup")).await.unwrap());
+                assert!(!archive.has_at(7, &test_key("k6")).await.unwrap());
+                assert!(!archive.has_at(8, &test_key("k7")).await.unwrap());
+                assert_eq!(archive.next_gap(0), (Some(4), Some(6)));
+                assert_eq!(archive.next_gap(6), (Some(7), Some(10)));
+                archive
+            };
+            let archive = check(archive).await;
+            let buffer = context.encode();
+            assert!(has_metric_value(&buffer, "items_tracked", 9));
+            assert!(has_metric_value(&buffer, "keys_tracked", 10));
+
+            // The same view is rebuilt from the journal.
+            archive.sync().await.expect("Failed to sync archive");
+            let archive = Archive::init(context.child("reopened"), cfg)
+                .await
+                .expect("Failed to initialize archive");
+            let buffer = context.encode();
+            assert!(has_metric_value(&buffer, "reopened_items_tracked", 9));
+            assert!(has_metric_value(&buffer, "reopened_keys_tracked", 10));
+            check(archive).await;
+        });
+    }
+
+    #[test_traced]
+    fn test_init_rejects_changed_items_per_section() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            // Records written with one section size land in sections another size never selects.
+            let mut archive = Archive::init(
+                context.child("storage"),
+                test_config("test", NZU64!(16), FourCap),
+            )
+            .await
+            .expect("Failed to initialize archive");
+            for index in 0..40u64 {
+                archive = archive
+                    .put(index, test_key(&format!("k{index}")), &(index as i32))
+                    .await
+                    .expect("Failed to put data");
+            }
+            archive.sync().await.expect("Failed to sync archive");
+
+            let result = Archive::<_, _, FixedBytes<64>, i32>::init(
+                context.child("reopened"),
+                test_config("test", NZU64!(32), FourCap),
+            )
+            .await;
+            assert!(matches!(result, Err(Error::RecordCorrupted)));
+        });
+    }
+
+    const DESTROY_SECTIONS: u64 = 3;
+    const DESTROY_SECTION_ITEMS: u64 = 4;
+
+    type DestroyContext = MutationFaultContext<deterministic::Context>;
+    type DestroyArchive = Archive<FourCap, DestroyContext, FixedBytes<64>, i32>;
+
+    fn destroy_config() -> Config<FourCap, ()> {
+        test_config("destroy", NZU64!(DESTROY_SECTION_ITEMS), FourCap)
+    }
+
+    /// The indices [seed_for_destroy] stores: every index of each section but its last.
+    fn seeded_indices() -> impl Iterator<Item = u64> {
+        (0..DESTROY_SECTIONS * DESTROY_SECTION_ITEMS)
+            .filter(|index| index % DESTROY_SECTION_ITEMS != DESTROY_SECTION_ITEMS - 1)
+    }
+
+    /// Fill and sync [DESTROY_SECTIONS] sections, returning the open archive once a marker covers
+    /// every record.
+    async fn seed_for_destroy(context: &DestroyContext) -> DestroyArchive {
+        let cfg = destroy_config();
+        let mut archive = Archive::init(context.child("seed"), cfg.clone())
+            .await
+            .unwrap();
+        for index in seeded_indices() {
+            archive = archive
+                .put(index, test_key(&index.to_string()), &(index as i32))
+                .await
+                .unwrap();
+        }
+        archive = archive.sync().await.unwrap();
+
+        // A sync with no new data publishes the marker that trails the last section.
+        drop(archive.sync().await.unwrap());
+
+        // An open trusts the records below a marker, so markers left beside removed journals
+        // would fail it.
+        let markers = Metadata::<_, U64, u64>::init(
+            context.child("markers"),
+            metadata::Config {
+                partition: cfg.metadata_partition.clone(),
+                codec_config: (),
+            },
+        )
+        .await
+        .unwrap();
+        let floors: BTreeMap<u64, u64> = markers
+            .keys()
+            .map(|section| (u64::from(section), *markers.get(section).unwrap()))
+            .collect();
+        assert_eq!(
+            floors,
+            (0..DESTROY_SECTIONS)
+                .map(|section| (section * DESTROY_SECTION_ITEMS, DESTROY_SECTION_ITEMS - 1))
+                .collect()
+        );
+        drop(markers);
+
+        Archive::init(context.child("seeded"), cfg).await.unwrap()
+    }
+
+    /// Returns the seeded indices the archive holds, requiring index and key lookups to agree.
+    async fn retained_indices(archive: &DestroyArchive) -> Vec<u64> {
+        let mut retained = Vec::new();
+        for index in seeded_indices() {
+            let by_index = archive.get(Identifier::Index(index)).await.unwrap();
+            assert!(by_index.is_none_or(|value| value == index as i32));
+            assert_eq!(
+                archive
+                    .get(Identifier::Key(&test_key(&index.to_string())))
+                    .await
+                    .unwrap(),
+                by_index
+            );
+            if by_index.is_some() {
+                retained.push(index);
+            }
+        }
+        retained
+    }
+
+    /// Reopen the archive an interrupted destroy left behind and return the seeded indices it
+    /// retains.
+    ///
+    /// A second open must observe what the first did, writes to the oldest section and to a new
+    /// one must survive a reopen, and a retried destroy must remove every partition.
+    async fn reopen_and_retire(context: &DestroyContext, scenario: &str) -> Vec<u64> {
+        let cfg = destroy_config();
+        let archive = DestroyArchive::init(context.child("first"), cfg.clone())
+            .await
+            .unwrap_or_else(|err| panic!("{scenario}: {err}"));
+        let retained = retained_indices(&archive).await;
+        drop(archive);
+        let mut archive = DestroyArchive::init(context.child("second"), cfg.clone())
+            .await
+            .unwrap_or_else(|err| panic!("{scenario}: {err}"));
+        assert_eq!(retained_indices(&archive).await, retained, "{scenario}");
+
+        // Neither index was seeded, so both puts store a record.
+        let written = [
+            DESTROY_SECTION_ITEMS - 1,
+            DESTROY_SECTIONS * DESTROY_SECTION_ITEMS,
+        ];
+        for index in written {
+            archive = archive
+                .put(index, test_key(&index.to_string()), &(index as i32))
+                .await
+                .unwrap();
+        }
+        drop(archive.sync().await.unwrap());
+        let archive = DestroyArchive::init(context.child("third"), cfg.clone())
+            .await
+            .unwrap_or_else(|err| panic!("{scenario}: {err}"));
+        for index in written {
+            assert_eq!(
+                archive.get(Identifier::Index(index)).await.unwrap(),
+                Some(index as i32),
+                "{scenario}"
+            );
+        }
+        assert_eq!(retained_indices(&archive).await, retained, "{scenario}");
+
+        archive.destroy().await.unwrap();
+        for partition in [
+            &cfg.metadata_partition,
+            &cfg.key_partition,
+            &cfg.value_partition,
+        ] {
+            assert!(
+                matches!(
+                    context.scan(partition).await,
+                    Err(RError::PartitionMissing(_))
+                ),
+                "{scenario}"
+            );
+        }
+        retained
+    }
+
+    /// A destroy stopped before any one of its mutations leaves an archive that reopens and that
+    /// a retried destroy removes.
+    #[test_traced]
+    fn test_interrupted_destroy_reopens() {
+        // Stop the destroy before its first mutation, then its second, and so on until one
+        // destroy completes.
+        let mut interrupted = 0;
+        loop {
+            let faults = MutationFaults::default();
+            let (destroyed, checkpoint) = deterministic::Runner::default().start_and_recover({
+                let faults = faults.clone();
+                |context| async move {
+                    let context = MutationFaultContext {
+                        inner: context,
+                        faults: faults.clone(),
+                    };
+                    let archive = seed_for_destroy(&context).await;
+                    faults.allow(interrupted);
+                    archive.destroy().await.is_ok()
+                }
+            });
+            let stopped = faults.failed();
+            let scenario = format!("stopped after {interrupted} mutations");
+            assert_eq!(destroyed, !stopped, "{scenario}");
+
+            deterministic::Runner::from(checkpoint).start(|context| async move {
+                let context = MutationFaultContext {
+                    inner: context,
+                    faults: MutationFaults::default(),
+                };
+                let retained = reopen_and_retire(&context, &scenario).await;
+
+                // Nothing is removed before the first mutation, and nothing survives a completed
+                // destroy.
+                if interrupted == 0 {
+                    assert_eq!(retained, seeded_indices().collect::<Vec<_>>());
+                }
+                if destroyed {
+                    assert!(retained.is_empty(), "{scenario}: {retained:?}");
+                }
+            });
+            if !stopped {
+                break;
+            }
+            interrupted += 1;
+        }
+
+        // Destroy removes the markers and every section of both journals, so it can stop at
+        // least once per section of each.
+        assert!(interrupted > 2 * DESTROY_SECTIONS, "{interrupted}");
+    }
+
+    /// With its markers gone, an archive reopens holding exactly the sections whose key and
+    /// value blobs both survive. Destroy removes the markers and then the two journals
+    /// concurrently, so a crash can leave each journal without some of its sections, in any
+    /// pairing.
+    #[test_traced]
+    fn test_destroy_interrupted_inside_journals_reopens() {
+        // Bit k of a mask removes the k-th section of a journal. EVERYTHING also removes the
+        // journal's partition.
+        const EVERYTHING: u8 = 1 << DESTROY_SECTIONS;
+        let removed = |mask: u8| if mask == EVERYTHING { u8::MAX } else { mask };
+        for key_mask in 0..=EVERYTHING {
+            for value_mask in 0..=EVERYTHING {
+                deterministic::Runner::default().start(|context| async move {
+                    let context = MutationFaultContext {
+                        inner: context,
+                        faults: MutationFaults::default(),
+                    };
+                    let cfg = destroy_config();
+                    drop(seed_for_destroy(&context).await);
+
+                    // The markers and their partition are gone before either journal is touched.
+                    context.remove(&cfg.metadata_partition, None).await.unwrap();
+
+                    // Leave each journal with the sections its mask spares. Each section is one
+                    // blob, named for its first index.
+                    for (partition, mask) in [
+                        (&cfg.key_partition, key_mask),
+                        (&cfg.value_partition, value_mask),
+                    ] {
+                        let mut names = context.scan(partition).await.unwrap();
+                        names.sort();
+                        assert_eq!(
+                            names,
+                            (0..DESTROY_SECTIONS)
+                                .map(|section| {
+                                    (section * DESTROY_SECTION_ITEMS).to_be_bytes().to_vec()
+                                })
+                                .collect::<Vec<_>>()
+                        );
+                        for (position, name) in names.iter().enumerate() {
+                            if removed(mask) & (1 << position) != 0 {
+                                context.remove(partition, Some(name)).await.unwrap();
+                            }
+                        }
+                        if mask == EVERYTHING {
+                            context.remove(partition, None).await.unwrap();
+                        }
+                    }
+
+                    let gone = removed(key_mask) | removed(value_mask);
+                    let expected: Vec<u64> = seeded_indices()
+                        .filter(|index| gone & (1 << (index / DESTROY_SECTION_ITEMS)) == 0)
+                        .collect();
+                    let scenario =
+                        format!("key mask {key_mask:#06b}, value mask {value_mask:#06b}");
+                    assert_eq!(
+                        reopen_and_retire(&context, &scenario).await,
+                        expected,
+                        "{scenario}"
+                    );
+                });
+            }
+        }
     }
 }

@@ -9,7 +9,7 @@ use crate::{
         Cursor as CursorTrait, Ordered, Unordered,
         storage::{Cursor as CursorImpl, IndexEntry, Overflow, Values, push_displaced},
     },
-    translator::Translator,
+    translator::{OrderedTranslator, Translator},
 };
 use commonware_runtime::{
     Metrics,
@@ -27,7 +27,7 @@ use std::{
 };
 
 /// Implementation of [IndexEntry] for [BTreeOccupiedEntry].
-impl<K: Ord + Send + Sync, V: Copy + Send + Sync> IndexEntry<V> for BTreeOccupiedEntry<'_, K, V> {
+impl<K: Ord + Send + Sync, V: Send + Sync> IndexEntry<V> for BTreeOccupiedEntry<'_, K, V> {
     type Key = K;
 
     fn key(&self) -> &K {
@@ -52,7 +52,7 @@ pub type Cursor<'a, K, V, S> = CursorImpl<'a, K, V, BTreeOccupiedEntry<'a, K, V>
 /// Each translated key maps directly to its most recently inserted value. Conflicting values (from
 /// key collisions or repeated insertions) live in a separate overflow map, keeping the common
 /// (collision-free) case compact.
-pub struct Index<T: Translator, V: Copy + Send + Sync> {
+pub struct Index<T: Translator, V: Send + Sync> {
     translator: T,
     map: BTreeMap<T::Key, V>,
     overflow: Overflow<T::Key, V, T>,
@@ -62,7 +62,7 @@ pub struct Index<T: Translator, V: Copy + Send + Sync> {
     pruned: Counter,
 }
 
-impl<T: Translator, V: Copy + Send + Sync> Index<T, V> {
+impl<T: Translator, V: Send + Sync> Index<T, V> {
     /// Create a new entry in the index.
     fn create(keys: &Gauge, items: &Gauge, vacant: BTreeVacantEntry<'_, T::Key, V>, v: V) {
         keys.inc();
@@ -136,14 +136,11 @@ impl<T: Translator, V: Copy + Send + Sync> Index<T, V> {
     }
 }
 
-impl<T: Translator, V: Copy + Send + Sync> Ordered for Index<T, V> {
+impl<T: OrderedTranslator, V: Send + Sync> Ordered for Index<T, V> {
     fn prev_translated_key<'a>(
         &'a self,
         key: &[u8],
-    ) -> Option<(impl Iterator<Item = &'a V> + Send + 'a, bool)>
-    where
-        V: 'a,
-    {
+    ) -> Option<(impl Iterator<Item = &'a V> + Send + 'a, bool)> {
         if let Some(values) = self.prev_translated_values_no_cycle(key) {
             return Some((values, false));
         }
@@ -153,32 +150,23 @@ impl<T: Translator, V: Copy + Send + Sync> Ordered for Index<T, V> {
     fn next_translated_key<'a>(
         &'a self,
         key: &[u8],
-    ) -> Option<(impl Iterator<Item = &'a V> + Send + 'a, bool)>
-    where
-        V: 'a,
-    {
+    ) -> Option<(impl Iterator<Item = &'a V> + Send + 'a, bool)> {
         if let Some(values) = self.next_translated_values_no_cycle(key) {
             return Some((values, false));
         }
         self.first_translated_values().map(|values| (values, true))
     }
 
-    fn first_translated_key<'a>(&'a self) -> Option<impl Iterator<Item = &'a V> + Send + 'a>
-    where
-        V: 'a,
-    {
+    fn first_translated_key<'a>(&'a self) -> Option<impl Iterator<Item = &'a V> + Send + 'a> {
         self.first_translated_values()
     }
 
-    fn last_translated_key<'a>(&'a self) -> Option<impl Iterator<Item = &'a V> + Send + 'a>
-    where
-        V: 'a,
-    {
+    fn last_translated_key<'a>(&'a self) -> Option<impl Iterator<Item = &'a V> + Send + 'a> {
         self.last_translated_values()
     }
 }
 
-impl<T: Translator, V: Copy + Send + Sync> super::Factory for Index<T, V> {
+impl<T: Translator, V: Send + Sync> super::Factory for Index<T, V> {
     type Translator = T;
 
     fn new(ctx: impl commonware_runtime::Metrics, translator: T) -> Self {
@@ -186,24 +174,29 @@ impl<T: Translator, V: Copy + Send + Sync> super::Factory for Index<T, V> {
     }
 }
 
-impl<T: Translator, V: Copy + Send + Sync> Unordered for Index<T, V> {
+impl<T: Translator, V: Send + Sync> Unordered for Index<T, V> {
     type Value = V;
 
-    fn get_many<'a, K: AsRef<[u8]>>(&'a self, keys: &[K], mut visit: impl FnMut(usize, V))
-    where
-        V: 'a,
-    {
+    // A lookup warms the tree but repeats the full descent that the mutation of its key makes.
+    // Dependent node loads overlap few misses, so the extra descent costs more than warming saves.
+    const LOOKUP_WARMS_UPDATE: bool = false;
+
+    fn get_many<'a, K: AsRef<[u8]>>(
+        &'a self,
+        keys: impl IntoIterator<Item = K>,
+        mut visit: impl FnMut(usize, &'a V),
+    ) {
         // Probe in translated-key order: consecutive tree descents share upper node paths,
         // which stay cache-resident across the batch.
         let mut order: Vec<(T::Key, usize)> = keys
-            .iter()
+            .into_iter()
             .enumerate()
             .map(|(key_idx, key)| (self.translator.transform(key.as_ref()), key_idx))
             .collect();
         order.sort_unstable();
         for (translated, key_idx) in order {
             for value in self.get_translated(translated) {
-                visit(key_idx, *value);
+                visit(key_idx, value);
             }
         }
     }
@@ -212,11 +205,8 @@ impl<T: Translator, V: Copy + Send + Sync> Unordered for Index<T, V> {
     where
         Self: 'a;
 
-    fn get<'a>(&'a self, key: &[u8]) -> impl Iterator<Item = V> + 'a
-    where
-        V: 'a,
-    {
-        self.get_translated(self.translator.transform(key)).copied()
+    fn get<'a>(&'a self, key: &[u8]) -> impl Iterator<Item = &'a V> + 'a {
+        self.get_translated(self.translator.transform(key))
     }
 
     fn get_mut<'a>(&'a mut self, key: &[u8]) -> Option<Self::Cursor<'a>> {
@@ -266,7 +256,12 @@ impl<T: Translator, V: Copy + Send + Sync> Unordered for Index<T, V> {
         }
     }
 
-    fn insert_and_retain(&mut self, key: &[u8], value: V, should_retain: impl Fn(&V) -> bool) {
+    fn insert_and_retain(
+        &mut self,
+        key: &[u8],
+        value: V,
+        mut should_retain: impl FnMut(&V) -> bool,
+    ) {
         let k = self.translator.transform(key);
         match self.map.entry(k) {
             BTreeEntry::Occupied(mut entry) => {
@@ -307,7 +302,7 @@ impl<T: Translator, V: Copy + Send + Sync> Unordered for Index<T, V> {
                 );
 
                 // Drop anything that should not be retained.
-                cursor.retain(&should_retain);
+                cursor.retain(&mut should_retain);
 
                 // Add the new value only if it should be retained.
                 if should_retain(&value) {

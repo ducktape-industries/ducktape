@@ -1,27 +1,80 @@
 //! Generic test suite for [Contiguous] trait implementations.
 
-use super::{Contiguous, Many, fixed, variable};
+use super::{Batch, Contiguous, Many, fixed, variable};
 use crate::journal::{Error, contiguous::Mutable};
 use commonware_macros::boxed;
 use commonware_runtime::{
-    ReadOptions, Runner as _, Spawner as _, Supervisor as _,
+    Blob as _, ReadOptions, Runner as _, Spawner as _, Storage as _, Supervisor as _, WriteOptions,
     buffer::paged::CacheRef,
     deterministic,
-    mocks::{DelayedSyncContext, PendingSyncs},
+    mocks::{DelayedSyncContext, PendingSyncs, RecordingContext},
     reschedule,
 };
 use commonware_utils::{NZU16, NZU64, NZUsize};
-use futures::{FutureExt as _, StreamExt, future::BoxFuture};
+use futures::{FutureExt as _, Stream, StreamExt, future::BoxFuture, stream};
 use std::{
+    fmt::Debug,
     future::Future,
+    num::NonZeroUsize,
+    ops::Range,
     sync::atomic::{AtomicUsize, Ordering},
 };
 
+/// Replay `range` of `journal` and flatten the batches into one `(position, item)` entry per item,
+/// for tests that check items one at a time.
+pub(crate) async fn replay_items<J: Contiguous>(
+    journal: &J,
+    range: Range<u64>,
+    buffer: NonZeroUsize,
+    read_options: ReadOptions,
+) -> Result<impl Stream<Item = Result<(u64, J::Item), Error>> + Send, Error> {
+    let batches = journal.replay(range, buffer, read_options).await?;
+    Ok(batches.flat_map(|batch: Result<Batch<J::Item>, Error>| {
+        let entries: Vec<_> = match batch {
+            Ok(batch) => batch.into_iter().map(Ok).collect(),
+            Err(err) => vec![Err(err)],
+        };
+        stream::iter(entries)
+    }))
+}
+
+/// Zero one byte of the physical page `page` in the blob at `name`, `offset` bytes into its
+/// logical contents, which must lie beyond the page's last durable length. Models the crash image
+/// of a torn page rewrite, where an unsynced flush that extended a durable partial page lost one
+/// of its new bytes and left the zero padding the durable page carried there, so only the page's
+/// shorter durable checksum slot still validates while the pages written after it survive.
+pub(crate) async fn tear_page_rewrite(
+    context: &deterministic::Context,
+    partition: &str,
+    name: &[u8],
+    page: u64,
+    offset: u64,
+    logical_page_size: u64,
+) {
+    let physical_page_size = logical_page_size + commonware_runtime::buffer::paged::CHECKSUM_SIZE;
+    let position = page * physical_page_size + offset;
+    let (blob, _) = context.open(partition, name).await.unwrap();
+    let byte = blob
+        .read_at(position, 1, ReadOptions::default())
+        .await
+        .unwrap()
+        .coalesce();
+    assert_ne!(
+        byte.as_ref()[0],
+        0,
+        "the rewrite must have changed the byte"
+    );
+    blob.write_at(position, vec![0u8], WriteOptions::default())
+        .await
+        .unwrap();
+    blob.sync().await.unwrap();
+}
+
 /// Run the full suite of generic tests on a [Contiguous] implementation.
 ///
-/// The factory function receives a test identifier string and a unique index
-/// for each invocation. Use both to create unique contexts/partitions to avoid
-/// metric name collisions (the deterministic runtime panics on duplicate metrics).
+/// The factory receives a test identifier, a unique invocation index, and an optional cap.
+/// Use the identifier for partitions and the index for contexts to avoid duplicate metrics
+/// when reopening a journal.
 ///
 /// # Assumptions
 ///
@@ -30,14 +83,15 @@ use std::{
 #[boxed]
 pub(super) async fn run_contiguous_tests<F, J>(factory: F)
 where
-    F: Fn(String, usize) -> BoxFuture<'static, Result<J, Error>>,
+    F: Fn(String, usize, Option<u64>) -> BoxFuture<'static, Result<J, Error>>,
     J: Mutable<Item = u64>,
 {
     let counter = AtomicUsize::new(0);
-    let indexed_factory = |name: String| {
+    let bounded_factory = |name: String, cap: Option<u64>| {
         let idx = counter.fetch_add(1, Ordering::SeqCst);
-        factory(name, idx)
+        factory(name, idx, cap)
     };
+    let indexed_factory = |name: String| bounded_factory(name, None);
 
     test_empty_journal_bounds(&indexed_factory).await;
     test_bounds_with_items(&indexed_factory).await;
@@ -48,6 +102,7 @@ where
     test_replay_from_middle(&indexed_factory).await;
     test_replay_from_unsealed_tail(&indexed_factory).await;
     test_replay_with_small_buffer(&indexed_factory).await;
+    test_replay_batches(&indexed_factory).await;
     test_prune_retains_size(&indexed_factory).await;
     test_through_trait(&indexed_factory).await;
     test_replay_after_prune(&indexed_factory).await;
@@ -58,21 +113,22 @@ where
     test_replay_at_exact_size(&indexed_factory).await;
     test_multiple_prunes(&indexed_factory).await;
     test_prune_beyond_size(&indexed_factory).await;
+    test_prune_target_matches_prune(&indexed_factory).await;
     test_persistence_basic(&indexed_factory).await;
     test_persistence_after_prune(&indexed_factory).await;
     test_read_by_position(&indexed_factory).await;
     test_read_many(&indexed_factory).await;
     test_read_out_of_range(&indexed_factory).await;
     test_read_after_prune(&indexed_factory).await;
-    test_rewind_to_middle(&indexed_factory).await;
-    test_rewind_to_zero(&indexed_factory).await;
-    test_rewind_current_size(&indexed_factory).await;
-    test_rewind_invalid_forward(&indexed_factory).await;
-    test_rewind_invalid_pruned(&indexed_factory).await;
-    test_rewind_then_append(&indexed_factory).await;
-    test_rewind_zero_then_append(&indexed_factory).await;
-    test_rewind_after_prune(&indexed_factory).await;
-    test_section_boundary_behavior(&indexed_factory).await;
+    test_bounded_initialization_to_middle(&bounded_factory).await;
+    test_bounded_initialization_to_zero(&bounded_factory).await;
+    test_bounded_initialization_at_current_size(&bounded_factory).await;
+    test_initialization_cap_above_end(&bounded_factory).await;
+    test_bounded_initialization_below_retained_start(&bounded_factory).await;
+    test_bounded_initialization_then_append(&bounded_factory).await;
+    test_bounded_initialization_zero_then_append(&bounded_factory).await;
+    test_bounded_initialization_after_prune(&bounded_factory).await;
+    test_section_boundary_behavior(&bounded_factory).await;
     test_destroy_and_reinit(&indexed_factory).await;
     test_append_many_empty(&indexed_factory).await;
     test_append_many_basic(&indexed_factory).await;
@@ -230,10 +286,14 @@ where
     }
 
     {
-        let stream = journal
-            .replay(0, NZUsize!(1024), ReadOptions::default())
-            .await
-            .unwrap();
+        let stream = replay_items(
+            &journal,
+            0..journal.bounds().end,
+            NZUsize!(1024),
+            ReadOptions::default(),
+        )
+        .await
+        .unwrap();
         futures::pin_mut!(stream);
 
         let mut items = Vec::new();
@@ -264,10 +324,14 @@ where
     }
 
     {
-        let stream = journal
-            .replay(7, NZUsize!(1024), ReadOptions::default())
-            .await
-            .unwrap();
+        let stream = replay_items(
+            &journal,
+            7..journal.bounds().end,
+            NZUsize!(1024),
+            ReadOptions::default(),
+        )
+        .await
+        .unwrap();
         futures::pin_mut!(stream);
 
         let mut items = Vec::new();
@@ -298,10 +362,14 @@ where
     }
 
     {
-        let stream = journal
-            .replay(13, NZUsize!(1024), ReadOptions::default())
-            .await
-            .unwrap();
+        let stream = replay_items(
+            &journal,
+            13..journal.bounds().end,
+            NZUsize!(1024),
+            ReadOptions::default(),
+        )
+        .await
+        .unwrap();
         futures::pin_mut!(stream);
 
         let mut items = Vec::new();
@@ -333,10 +401,14 @@ where
     }
 
     {
-        let stream = journal
-            .replay(0, NZUsize!(9), ReadOptions::default())
-            .await
-            .unwrap();
+        let stream = replay_items(
+            &journal,
+            0..journal.bounds().end,
+            NZUsize!(9),
+            ReadOptions::default(),
+        )
+        .await
+        .unwrap();
         futures::pin_mut!(stream);
 
         let mut items = Vec::new();
@@ -351,6 +423,141 @@ where
         }
     }
 
+    journal.destroy().await.unwrap();
+}
+
+/// Drain `journal.replay(range)` with `buffer`, checking that the batches tile `range` in
+/// position order, hold `expected(position)`, never cross a boundary between blobs of
+/// `items_per_blob` items, and exceed `buffer` by less than one item of `item_len` stored bytes.
+pub(super) async fn check_replay_batches<J>(
+    journal: &J,
+    range: Range<u64>,
+    buffer: usize,
+    items_per_blob: u64,
+    item_len: usize,
+    expected: impl Fn(u64) -> J::Item,
+) where
+    J: Contiguous<Item: PartialEq + Debug>,
+{
+    let stream = journal
+        .replay(range.clone(), NZUsize!(buffer), ReadOptions::default())
+        .await
+        .unwrap();
+    futures::pin_mut!(stream);
+
+    let mut next = range.start;
+    while let Some(batch) = stream.next().await {
+        let Batch { start, items } = batch.unwrap();
+        assert_eq!(start, next, "range {range:?} buffer {buffer}");
+        assert!(!items.is_empty(), "range {range:?} buffer {buffer}");
+        assert!(
+            (items.len() - 1) * item_len < buffer,
+            "batch of {} items exceeds buffer {buffer} by an item or more",
+            items.len()
+        );
+        let end = start + items.len() as u64;
+        assert!(end <= range.end, "range {range:?} buffer {buffer}");
+        assert_eq!(
+            start / items_per_blob,
+            (end - 1) / items_per_blob,
+            "batch {start}..{end} crossed a blob boundary"
+        );
+        for (i, item) in items.into_iter().enumerate() {
+            assert_eq!(item, expected(start + i as u64));
+        }
+        next = end;
+    }
+    assert_eq!(next, range.end, "range {range:?} buffer {buffer}");
+}
+
+/// Test that replay tiles a range contiguously, stops at blob boundaries, and rejects ranges
+/// outside the bounds.
+async fn test_replay_batches<F, J>(factory: &F)
+where
+    F: Fn(String) -> BoxFuture<'static, Result<J, Error>>,
+    J: Mutable<Item = u64>,
+{
+    let mut journal = factory("replay-batches".into()).await.unwrap();
+
+    // Three sealed blobs and a partial tail.
+    for i in 0..37u64 {
+        (journal, _) = journal.append(&(i * 10)).await.unwrap();
+    }
+
+    // Each u64 is stored as a nine-byte frame, so the budgets are one item, less than one blob,
+    // and more than the whole journal.
+    for buffer in [9usize, 40, 4096] {
+        for range in [0..37u64, 7..25, 13..14, 20..20, 30..37] {
+            check_replay_batches(&journal, range, buffer, 10, 9, |pos| pos * 10).await;
+        }
+    }
+
+    // Ranges outside the bounds are rejected.
+    let res = journal
+        .replay(0..38, NZUsize!(40), ReadOptions::default())
+        .await
+        .map(|_| ());
+    assert!(matches!(res, Err(Error::ItemOutOfRange(38))));
+    #[allow(clippy::reversed_empty_ranges)]
+    let res = journal
+        .replay(10..5, NZUsize!(40), ReadOptions::default())
+        .await
+        .map(|_| ());
+    assert!(matches!(res, Err(Error::ItemOutOfRange(10))));
+
+    // After pruning, batches start at the retained boundary and a pruned start is rejected.
+    let (journal, _) = journal.prune(10).await.unwrap();
+    check_replay_batches(&journal, 10..37, 40, 10, 9, |pos| pos * 10).await;
+    let res = journal
+        .replay(5..20, NZUsize!(40), ReadOptions::default())
+        .await
+        .map(|_| ());
+    assert!(matches!(res, Err(Error::ItemPruned(5))));
+
+    journal.destroy().await.unwrap();
+}
+
+/// Check the predicted and actual retained start for each prune request.
+pub(super) async fn assert_prune_target<J: Mutable>(mut journal: J, cases: &[(u64, u64)]) -> J {
+    for &(request, expected) in cases {
+        let start = journal.bounds().start;
+        assert_eq!(
+            journal.prune_target(request),
+            expected,
+            "prune_target({request})"
+        );
+        let advanced;
+        (journal, advanced) = journal.prune(request).await.unwrap();
+        assert_eq!(journal.bounds().start, expected, "prune({request})");
+        assert_eq!(advanced, expected > start);
+    }
+    journal
+}
+
+/// Test that [Mutable::prune_target] predicts the retained start [Mutable::prune] leaves.
+async fn test_prune_target_matches_prune<F, J>(factory: &F)
+where
+    F: Fn(String) -> BoxFuture<'static, Result<J, Error>>,
+    J: Mutable<Item = u64>,
+{
+    let mut journal = factory("prune-target".into()).await.unwrap();
+    for i in 0..45u64 {
+        (journal, _) = journal.append(&i).await.unwrap();
+    }
+    let journal = assert_prune_target(
+        journal,
+        &[
+            (0, 0),
+            (5, 0),
+            (10, 10),
+            (19, 10),
+            (20, 20),
+            (33, 30),
+            (u64::MAX, 40),
+            (45, 40),
+        ],
+    )
+    .await;
     journal.destroy().await.unwrap();
 }
 
@@ -423,10 +630,14 @@ where
     {
         // Replay from a position that may or may not be pruned (section-aligned)
         // We replay from position 10 which should be safe
-        let stream = journal
-            .replay(10, NZUsize!(1024), ReadOptions::default())
-            .await
-            .unwrap();
+        let stream = replay_items(
+            &journal,
+            10..journal.bounds().end,
+            NZUsize!(1024),
+            ReadOptions::default(),
+        )
+        .await
+        .unwrap();
         futures::pin_mut!(stream);
 
         let mut items = Vec::new();
@@ -505,10 +716,14 @@ where
 
     {
         // Replay from position 10 and verify positions
-        let stream = journal
-            .replay(10, NZUsize!(1024), ReadOptions::default())
-            .await
-            .unwrap();
+        let stream = replay_items(
+            &journal,
+            10..journal.bounds().end,
+            NZUsize!(1024),
+            ReadOptions::default(),
+        )
+        .await
+        .unwrap();
         futures::pin_mut!(stream);
 
         let mut items = Vec::new();
@@ -562,10 +777,14 @@ where
     let journal = factory("replay-on-empty".into()).await.unwrap();
 
     {
-        let stream = journal
-            .replay(0, NZUsize!(1024), ReadOptions::default())
-            .await
-            .unwrap();
+        let stream = replay_items(
+            &journal,
+            0..journal.bounds().end,
+            NZUsize!(1024),
+            ReadOptions::default(),
+        )
+        .await
+        .unwrap();
         futures::pin_mut!(stream);
 
         let mut items = Vec::new();
@@ -594,10 +813,14 @@ where
     let bounds = journal.bounds();
 
     {
-        let stream = journal
-            .replay(bounds.end, NZUsize!(1024), ReadOptions::default())
-            .await
-            .unwrap();
+        let stream = replay_items(
+            &journal,
+            bounds.end..journal.bounds().end,
+            NZUsize!(1024),
+            ReadOptions::default(),
+        )
+        .await
+        .unwrap();
         futures::pin_mut!(stream);
 
         let mut items = Vec::new();
@@ -700,10 +923,14 @@ where
 
         // Replay and verify all items
         {
-            let stream = journal
-                .replay(0, NZUsize!(1024), ReadOptions::default())
-                .await
-                .unwrap();
+            let stream = replay_items(
+                &journal,
+                0..journal.bounds().end,
+                NZUsize!(1024),
+                ReadOptions::default(),
+            )
+            .await
+            .unwrap();
             futures::pin_mut!(stream);
 
             let mut items = Vec::new();
@@ -767,10 +994,14 @@ where
 
         // Replay from position 10 (first non-pruned position)
         {
-            let stream = journal
-                .replay(10, NZUsize!(1024), ReadOptions::default())
-                .await
-                .unwrap();
+            let stream = replay_items(
+                &journal,
+                10..journal.bounds().end,
+                NZUsize!(1024),
+                ReadOptions::default(),
+            )
+            .await
+            .unwrap();
             futures::pin_mut!(stream);
 
             let mut items = Vec::new();
@@ -875,21 +1106,22 @@ where
     journal.destroy().await.unwrap();
 }
 
-/// Test rewinding to the middle of the journal
-async fn test_rewind_to_middle<F, J>(factory: &F)
+/// Bounded initialization selects a prefix within the journal.
+async fn test_bounded_initialization_to_middle<F, J>(factory: &F)
 where
-    F: Fn(String) -> BoxFuture<'static, Result<J, Error>>,
+    F: Fn(String, Option<u64>) -> BoxFuture<'static, Result<J, Error>>,
     J: Mutable<Item = u64>,
 {
-    let mut journal = factory("rewind-to-middle".into()).await.unwrap();
+    let mut journal = factory("rewind-to-middle".into(), None).await.unwrap();
 
     // Append 20 items
     for i in 0..20u64 {
         (journal, _) = journal.append(&(i * 100)).await.unwrap();
     }
 
-    // Rewind to 12 items
-    journal = journal.rewind(12).await.unwrap();
+    // Reopen with a bound of 12 items.
+    _ = journal.sync().await.unwrap();
+    journal = factory("rewind-to-middle".into(), Some(12)).await.unwrap();
 
     assert_eq!(journal.bounds().end, 12);
 
@@ -915,19 +1147,20 @@ where
     journal.destroy().await.unwrap();
 }
 
-/// Test rewinding to empty journal
-async fn test_rewind_to_zero<F, J>(factory: &F)
+/// A zero initialization bound selects an empty journal.
+async fn test_bounded_initialization_to_zero<F, J>(factory: &F)
 where
-    F: Fn(String) -> BoxFuture<'static, Result<J, Error>>,
+    F: Fn(String, Option<u64>) -> BoxFuture<'static, Result<J, Error>>,
     J: Mutable<Item = u64>,
 {
-    let mut journal = factory("rewind-to-zero".into()).await.unwrap();
+    let mut journal = factory("rewind-to-zero".into(), None).await.unwrap();
 
     for i in 0..10u64 {
         (journal, _) = journal.append(&i).await.unwrap();
     }
 
-    journal = journal.rewind(0).await.unwrap();
+    _ = journal.sync().await.unwrap();
+    journal = factory("rewind-to-zero".into(), Some(0)).await.unwrap();
 
     let bounds = journal.bounds();
     assert_eq!(bounds.end, 0);
@@ -941,52 +1174,62 @@ where
     journal.destroy().await.unwrap();
 }
 
-/// Test rewind to current size is no-op
-async fn test_rewind_current_size<F, J>(factory: &F)
+/// An initialization bound at the current size preserves all items.
+async fn test_bounded_initialization_at_current_size<F, J>(factory: &F)
 where
-    F: Fn(String) -> BoxFuture<'static, Result<J, Error>>,
+    F: Fn(String, Option<u64>) -> BoxFuture<'static, Result<J, Error>>,
     J: Mutable<Item = u64>,
 {
-    let mut journal = factory("rewind-current-size".into()).await.unwrap();
+    let mut journal = factory("rewind-current-size".into(), None).await.unwrap();
 
     for i in 0..10u64 {
         (journal, _) = journal.append(&i).await.unwrap();
     }
 
-    // Rewind to current size should be no-op
-    let journal = journal.rewind(10).await.unwrap();
+    // Reopen with a bound equal to the stored end.
+    _ = journal.sync().await.unwrap();
+    let journal = factory("rewind-current-size".into(), Some(10))
+        .await
+        .unwrap();
     assert_eq!(journal.bounds().end, 10);
 
     journal.destroy().await.unwrap();
 }
 
-/// Test rewind with invalid forward size
-async fn test_rewind_invalid_forward<F, J>(factory: &F)
+/// An initialization bound above the stored end does not grow the journal.
+async fn test_initialization_cap_above_end<F, J>(factory: &F)
 where
-    F: Fn(String) -> BoxFuture<'static, Result<J, Error>>,
+    F: Fn(String, Option<u64>) -> BoxFuture<'static, Result<J, Error>>,
     J: Mutable<Item = u64>,
 {
-    let mut journal = factory("rewind-invalid-forward".into()).await.unwrap();
+    let mut journal = factory("rewind-invalid-forward".into(), None)
+        .await
+        .unwrap();
 
     for i in 0..10u64 {
         (journal, _) = journal.append(&i).await.unwrap();
     }
 
-    // Try to rewind forward (invalid)
-    let result = journal.rewind(20).await;
-    assert!(matches!(result, Err(Error::InvalidRewind(20))));
+    // An above-end initialization bound preserves the stored end.
+    _ = journal.sync().await.unwrap();
+    let result = factory("rewind-invalid-forward".into(), Some(20)).await;
+    let journal = result.unwrap();
+    assert_eq!(journal.bounds().end, 10);
+    drop(journal);
 
-    let journal = factory("rewind-invalid-forward".into()).await.unwrap();
+    let journal = factory("rewind-invalid-forward".into(), None)
+        .await
+        .unwrap();
     journal.destroy().await.unwrap();
 }
 
-/// Test rewind to pruned position
-async fn test_rewind_invalid_pruned<F, J>(factory: &F)
+/// Initialization rejects a bound below the retained start.
+async fn test_bounded_initialization_below_retained_start<F, J>(factory: &F)
 where
-    F: Fn(String) -> BoxFuture<'static, Result<J, Error>>,
+    F: Fn(String, Option<u64>) -> BoxFuture<'static, Result<J, Error>>,
     J: Mutable<Item = u64>,
 {
-    let mut journal = factory("rewind-invalid-pruned".into()).await.unwrap();
+    let mut journal = factory("rewind-invalid-pruned".into(), None).await.unwrap();
 
     for i in 0..20u64 {
         (journal, _) = journal.append(&i).await.unwrap();
@@ -995,30 +1238,32 @@ where
     // Prune first 10 items
     let (journal, _) = journal.prune(10).await.unwrap();
 
-    // Try to rewind to pruned position (invalid)
-    let result = journal.rewind(5).await;
+    // Reopen with a bound below the retained start.
+    _ = journal.sync().await.unwrap();
+    let result = factory("rewind-invalid-pruned".into(), Some(5)).await;
     assert!(matches!(result, Err(Error::ItemPruned(5))));
 
-    let journal = factory("rewind-invalid-pruned".into()).await.unwrap();
+    let journal = factory("rewind-invalid-pruned".into(), None).await.unwrap();
     journal.destroy().await.unwrap();
 }
 
-/// Test rewind then append maintains position continuity.
+/// Appends continue from the end selected during initialization.
 /// Assumes items_per_blob = 10.
-async fn test_rewind_then_append<F, J>(factory: &F)
+async fn test_bounded_initialization_then_append<F, J>(factory: &F)
 where
-    F: Fn(String) -> BoxFuture<'static, Result<J, Error>>,
+    F: Fn(String, Option<u64>) -> BoxFuture<'static, Result<J, Error>>,
     J: Mutable<Item = u64>,
 {
-    let mut journal = factory("rewind-then-append".into()).await.unwrap();
+    let mut journal = factory("rewind-then-append".into(), None).await.unwrap();
 
     // Append across a blob boundary (15 items = 1.5 blobs).
     for i in 0..15u64 {
         (journal, _) = journal.append(&i).await.unwrap();
     }
 
-    // Rewind to position 8 (within first section, not at boundary)
-    journal = journal.rewind(8).await.unwrap();
+    // Reopen with a bound inside the first section.
+    _ = journal.sync().await.unwrap();
+    journal = factory("rewind-then-append".into(), Some(8)).await.unwrap();
 
     // Append should continue from position 8
     let pos1;
@@ -1034,21 +1279,26 @@ where
     journal.destroy().await.unwrap();
 }
 
-/// Test that rewinding to zero and then appending works
-async fn test_rewind_zero_then_append<F, J>(factory: &F)
+/// Appends start at zero after initialization selects an empty prefix.
+async fn test_bounded_initialization_zero_then_append<F, J>(factory: &F)
 where
-    F: Fn(String) -> BoxFuture<'static, Result<J, Error>>,
+    F: Fn(String, Option<u64>) -> BoxFuture<'static, Result<J, Error>>,
     J: Mutable<Item = u64>,
 {
-    let mut journal = factory("rewind-zero-then-append".into()).await.unwrap();
+    let mut journal = factory("rewind-zero-then-append".into(), None)
+        .await
+        .unwrap();
 
     // Append some items
     for i in 0..10u64 {
         (journal, _) = journal.append(&(i * 100)).await.unwrap();
     }
 
-    // Rewind to 0 (empty journal)
-    journal = journal.rewind(0).await.unwrap();
+    // Reopen with a zero bound.
+    _ = journal.sync().await.unwrap();
+    journal = factory("rewind-zero-then-append".into(), Some(0))
+        .await
+        .unwrap();
 
     // Verify journal is empty
     let bounds = journal.bounds();
@@ -1065,14 +1315,14 @@ where
     journal.destroy().await.unwrap();
 }
 
-/// Test rewinding after pruning to verify correct interaction between operations.
+/// Bounded initialization preserves the pruning boundary.
 /// Assumes items_per_blob = 10.
-async fn test_rewind_after_prune<F, J>(factory: &F)
+async fn test_bounded_initialization_after_prune<F, J>(factory: &F)
 where
-    F: Fn(String) -> BoxFuture<'static, Result<J, Error>>,
+    F: Fn(String, Option<u64>) -> BoxFuture<'static, Result<J, Error>>,
     J: Mutable<Item = u64>,
 {
-    let mut journal = factory("rewind-after-prune".into()).await.unwrap();
+    let mut journal = factory("rewind-after-prune".into(), None).await.unwrap();
 
     // Append items across 3 blobs (30 items, assuming items_per_blob = 10).
     for i in 0..30u64 {
@@ -1084,8 +1334,11 @@ where
     let bounds = journal.bounds();
     assert_eq!(bounds.start, 10);
 
-    // Rewind to position 20 (still in retained range)
-    journal = journal.rewind(20).await.unwrap();
+    // Reopen with a bound of 20, within the retained range.
+    _ = journal.sync().await.unwrap();
+    journal = factory("rewind-after-prune".into(), Some(20))
+        .await
+        .unwrap();
     let bounds = journal.bounds();
     assert_eq!(bounds.end, 20);
     assert_eq!(bounds.start, 10);
@@ -1102,11 +1355,12 @@ where
     assert_eq!(journal.read(20).await.unwrap(), 999);
     assert_eq!(journal.bounds().start, 10);
 
-    // Attempt to rewind to a pruned position should fail
-    let result = journal.rewind(5).await;
+    // A bound below the retained start must fail.
+    _ = journal.sync().await.unwrap();
+    let result = factory("rewind-after-prune".into(), Some(5)).await;
     assert!(matches!(result, Err(Error::ItemPruned(5))));
 
-    let journal = factory("rewind-after-prune".into()).await.unwrap();
+    let journal = factory("rewind-after-prune".into(), None).await.unwrap();
     journal.destroy().await.unwrap();
 }
 
@@ -1114,10 +1368,10 @@ where
 /// Assumes items_per_blob = 10.
 async fn test_section_boundary_behavior<F, J>(factory: &F)
 where
-    F: Fn(String) -> BoxFuture<'static, Result<J, Error>>,
+    F: Fn(String, Option<u64>) -> BoxFuture<'static, Result<J, Error>>,
     J: Mutable<Item = u64>,
 {
-    let mut journal = factory("section-boundary".into()).await.unwrap();
+    let mut journal = factory("section-boundary".into(), None).await.unwrap();
 
     // Append exactly one section worth of items (10 items)
     for i in 0..10u64 {
@@ -1149,14 +1403,15 @@ where
     assert_eq!(pos, 11);
     assert_eq!(journal.bounds().end, 12);
 
-    // Rewind to exactly the blob boundary (position 10).
+    // Truncate to exactly the blob boundary (position 10).
     // This leaves bounds.end=10, bounds.start=10, making the journal fully pruned
-    journal = journal.rewind(10).await.unwrap();
+    _ = journal.sync().await.unwrap();
+    journal = factory("section-boundary".into(), Some(10)).await.unwrap();
     let bounds = journal.bounds();
     assert_eq!(bounds.end, 10);
     assert!(bounds.is_empty());
 
-    // Append after rewinding to boundary should continue from position 10
+    // Append after truncating to boundary should continue from position 10
     let pos;
     (journal, pos) = journal.append(&777).await.unwrap();
     assert_eq!(pos, 10);
@@ -1205,10 +1460,14 @@ where
 
         // Replay should yield no items
         {
-            let stream = journal
-                .replay(0, NZUsize!(1024), ReadOptions::default())
-                .await
-                .unwrap();
+            let stream = replay_items(
+                &journal,
+                0..journal.bounds().end,
+                NZUsize!(1024),
+                ReadOptions::default(),
+            )
+            .await
+            .unwrap();
             futures::pin_mut!(stream);
 
             let mut items = Vec::new();
@@ -1363,7 +1622,7 @@ fn test_fixed_start_sync_durability() {
         let cfg = fixed::Config {
             partition: "fixed-start-sync".into(),
             items_per_blob: NZU64!(3),
-            page_cache: CacheRef::from_pooler(&context, NZU16!(44), NZUsize!(8)),
+            page_cache: CacheRef::new(NZU16!(44), NZUsize!(8)),
             write_buffer: NZUsize!(2048),
             replay_buffer: NZUsize!(2048),
         };
@@ -1384,7 +1643,7 @@ fn test_variable_start_sync_durability() {
             items_per_section: NZU64!(3),
             compression: None,
             codec_config: (),
-            page_cache: CacheRef::from_pooler(&context, NZU16!(44), NZUsize!(8)),
+            page_cache: CacheRef::new(NZU16!(44), NZUsize!(8)),
             write_buffer: NZUsize!(2048),
             replay_buffer: NZUsize!(2048),
         };
@@ -1609,23 +1868,23 @@ async fn test_start_sync_failure_propagates<F, Fut, J>(
     );
 }
 
-fn fixed_overlap_cfg(context: &deterministic::Context, partition: &str) -> fixed::Config {
+fn fixed_overlap_cfg(partition: &str) -> fixed::Config {
     fixed::Config {
         partition: partition.into(),
         items_per_blob: NZU64!(10),
-        page_cache: CacheRef::from_pooler(context, NZU16!(44), NZUsize!(8)),
+        page_cache: CacheRef::new(NZU16!(44), NZUsize!(8)),
         write_buffer: NZUsize!(2048),
         replay_buffer: NZUsize!(2048),
     }
 }
 
-fn variable_overlap_cfg(context: &deterministic::Context, partition: &str) -> variable::Config<()> {
+fn variable_overlap_cfg(partition: &str) -> variable::Config<()> {
     variable::Config {
         partition: partition.into(),
         items_per_section: NZU64!(10),
         compression: None,
         codec_config: (),
-        page_cache: CacheRef::from_pooler(context, NZU16!(44), NZUsize!(8)),
+        page_cache: CacheRef::new(NZU16!(44), NZUsize!(8)),
         write_buffer: NZUsize!(2048),
         replay_buffer: NZUsize!(2048),
     }
@@ -1639,7 +1898,7 @@ fn test_fixed_start_sync_overlaps_predecessor_and_tail() {
         let cfg = fixed::Config {
             partition: "fixed-start-sync-predecessor".into(),
             items_per_blob: NZU64!(3),
-            page_cache: CacheRef::from_pooler(&context, NZU16!(44), NZUsize!(8)),
+            page_cache: CacheRef::new(NZU16!(44), NZUsize!(8)),
             write_buffer: NZUsize!(2048),
             replay_buffer: NZUsize!(2048),
         };
@@ -1660,7 +1919,7 @@ fn test_variable_start_sync_overlaps_predecessor_and_tail() {
             items_per_section: NZU64!(3),
             compression: None,
             codec_config: (),
-            page_cache: CacheRef::from_pooler(&context, NZU16!(44), NZUsize!(8)),
+            page_cache: CacheRef::new(NZU16!(44), NZUsize!(8)),
             write_buffer: NZUsize!(2048),
             replay_buffer: NZUsize!(2048),
         };
@@ -1676,7 +1935,7 @@ fn test_fixed_start_sync_overlaps_work() {
     let executor = deterministic::Runner::default();
     executor.start(|context| async move {
         let pending = PendingSyncs::default();
-        let cfg = fixed_overlap_cfg(&context, "fixed-start-sync-overlap");
+        let cfg = fixed_overlap_cfg("fixed-start-sync-overlap");
         test_start_sync_overlaps_work(context, pending, move |ctx| {
             let cfg = cfg.clone();
             fixed::Journal::<_, u64>::init(ctx, cfg)
@@ -1690,7 +1949,7 @@ fn test_variable_start_sync_overlaps_work() {
     let executor = deterministic::Runner::default();
     executor.start(|context| async move {
         let pending = PendingSyncs::default();
-        let cfg = variable_overlap_cfg(&context, "variable-start-sync-overlap");
+        let cfg = variable_overlap_cfg("variable-start-sync-overlap");
         test_start_sync_overlaps_work(context, pending, move |ctx| {
             let cfg = cfg.clone();
             variable::Journal::<_, u64>::init(ctx, cfg)
@@ -1704,7 +1963,7 @@ fn test_fixed_start_sync_waits_for_prior() {
     let executor = deterministic::Runner::default();
     executor.start(|context| async move {
         let pending = PendingSyncs::default();
-        let cfg = fixed_overlap_cfg(&context, "fixed-start-sync-waits");
+        let cfg = fixed_overlap_cfg("fixed-start-sync-waits");
         test_start_sync_waits_for_prior(context, pending, move |ctx| {
             let cfg = cfg.clone();
             fixed::Journal::<_, u64>::init(ctx, cfg)
@@ -1718,7 +1977,7 @@ fn test_variable_start_sync_waits_for_prior() {
     let executor = deterministic::Runner::default();
     executor.start(|context| async move {
         let pending = PendingSyncs::default();
-        let cfg = variable_overlap_cfg(&context, "variable-start-sync-waits");
+        let cfg = variable_overlap_cfg("variable-start-sync-waits");
         test_start_sync_waits_for_prior(context, pending, move |ctx| {
             let cfg = cfg.clone();
             variable::Journal::<_, u64>::init(ctx, cfg)
@@ -1732,7 +1991,7 @@ fn test_fixed_start_sync_failure_propagates() {
     let executor = deterministic::Runner::default();
     executor.start(|context| async move {
         let pending = PendingSyncs::default();
-        let cfg = fixed_overlap_cfg(&context, "fixed-start-sync-fail");
+        let cfg = fixed_overlap_cfg("fixed-start-sync-fail");
         test_start_sync_failure_propagates(context, pending, move |ctx| {
             fixed::Journal::<_, u64>::init(ctx, cfg)
         })
@@ -1745,7 +2004,7 @@ fn test_variable_start_sync_failure_propagates() {
     let executor = deterministic::Runner::default();
     executor.start(|context| async move {
         let pending = PendingSyncs::default();
-        let cfg = variable_overlap_cfg(&context, "variable-start-sync-fail");
+        let cfg = variable_overlap_cfg("variable-start-sync-fail");
         test_start_sync_failure_propagates(context, pending, move |ctx| {
             variable::Journal::<_, u64>::init(ctx, cfg)
         })
@@ -1789,7 +2048,7 @@ async fn test_prune_waits_for_pending_sync<F, Fut, J>(
 
 /// Destructive operations surface a failed in-flight sync instead of proceeding.
 #[boxed]
-async fn test_rewind_surfaces_failed_sync<F, Fut, J>(
+async fn test_prune_surfaces_failed_sync<F, Fut, J>(
     context: deterministic::Context,
     pending: PendingSyncs,
     make: F,
@@ -1809,13 +2068,13 @@ async fn test_rewind_surfaces_failed_sync<F, Fut, J>(
     }
     assert!(pending.starts() > 0);
 
-    // Fail the parked rollover sync; the drain in rewind must surface it. A failed mutable
-    // method consumes the journal per the failures-are-fatal contract.
+    // Fail the parked rollover sync. The drain in prune must surface it. A failed mutable method
+    // consumes the journal per the failures-are-fatal contract.
     pending.arm_fail();
     pending.unblock();
     assert!(
-        matches!(journal.rewind(3).await, Err(Error::Runtime(_))),
-        "rewind must surface the failed rollover sync"
+        matches!(journal.prune(3).await, Err(Error::Runtime(_))),
+        "prune must surface the failed rollover sync"
     );
 }
 
@@ -1827,7 +2086,7 @@ fn test_fixed_prune_waits_for_pending_sync() {
         let cfg = fixed::Config {
             partition: "fixed-prune-pending".into(),
             items_per_blob: NZU64!(3),
-            page_cache: CacheRef::from_pooler(&context, NZU16!(44), NZUsize!(8)),
+            page_cache: CacheRef::new(NZU16!(44), NZUsize!(8)),
             write_buffer: NZUsize!(2048),
             replay_buffer: NZUsize!(2048),
         };
@@ -1848,7 +2107,7 @@ fn test_variable_prune_waits_for_pending_sync() {
             items_per_section: NZU64!(3),
             compression: None,
             codec_config: (),
-            page_cache: CacheRef::from_pooler(&context, NZU16!(44), NZUsize!(8)),
+            page_cache: CacheRef::new(NZU16!(44), NZUsize!(8)),
             write_buffer: NZUsize!(2048),
             replay_buffer: NZUsize!(2048),
         };
@@ -1860,18 +2119,18 @@ fn test_variable_prune_waits_for_pending_sync() {
 }
 
 #[test]
-fn test_fixed_rewind_surfaces_failed_sync() {
+fn test_fixed_prune_surfaces_failed_sync() {
     let executor = deterministic::Runner::default();
     executor.start(|context| async move {
         let pending = PendingSyncs::default();
         let cfg = fixed::Config {
-            partition: "fixed-rewind-fail".into(),
+            partition: "fixed-prune-fail".into(),
             items_per_blob: NZU64!(3),
-            page_cache: CacheRef::from_pooler(&context, NZU16!(44), NZUsize!(8)),
+            page_cache: CacheRef::new(NZU16!(44), NZUsize!(8)),
             write_buffer: NZUsize!(2048),
             replay_buffer: NZUsize!(2048),
         };
-        test_rewind_surfaces_failed_sync(context, pending, move |ctx| {
+        test_prune_surfaces_failed_sync(context, pending, move |ctx| {
             fixed::Journal::<_, u64>::init(ctx, cfg)
         })
         .await;
@@ -1879,22 +2138,83 @@ fn test_fixed_rewind_surfaces_failed_sync() {
 }
 
 #[test]
-fn test_variable_rewind_surfaces_failed_sync() {
+fn test_variable_prune_surfaces_failed_sync() {
     let executor = deterministic::Runner::default();
     executor.start(|context| async move {
         let pending = PendingSyncs::default();
         let cfg = variable::Config {
-            partition: "variable-rewind-fail".into(),
+            partition: "variable-prune-fail".into(),
             items_per_section: NZU64!(3),
             compression: None,
             codec_config: (),
-            page_cache: CacheRef::from_pooler(&context, NZU16!(44), NZUsize!(8)),
+            page_cache: CacheRef::new(NZU16!(44), NZUsize!(8)),
             write_buffer: NZUsize!(2048),
             replay_buffer: NZUsize!(2048),
         };
-        test_rewind_surfaces_failed_sync(context, pending, move |ctx| {
+        test_prune_surfaces_failed_sync(context, pending, move |ctx| {
             variable::Journal::<_, u64>::init(ctx, cfg)
         })
         .await;
+    });
+}
+
+#[test]
+fn test_fresh_sync_avoids_reset_writes() {
+    deterministic::Runner::default().start(|context| async move {
+        let cache = CacheRef::new(NZU16!(64), NZUsize!(4));
+        let fixed_cfg = |partition: &str| fixed::Config {
+            partition: partition.into(),
+            items_per_blob: NZU64!(5),
+            write_buffer: NZUsize!(1024),
+            replay_buffer: NZUsize!(1024),
+            page_cache: cache.clone(),
+        };
+        let (ordinary, ordinary_io) = RecordingContext::new(context.child("fixed_ordinary"));
+        drop(
+            fixed::Journal::<_, u64>::init(ordinary, fixed_cfg("fixed-ordinary"))
+                .await
+                .unwrap(),
+        );
+        let (sync, sync_io) = RecordingContext::new(context.child("fixed_sync"));
+        let journal = crate::journal::authenticated::init_sync::<_, fixed::Journal<_, u64>>(
+            sync.child("journal"),
+            fixed_cfg("fixed-sync"),
+            0..10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(journal.bounds(), 0..0);
+        assert_eq!(
+            sync_io.snapshot().writes.len(),
+            ordinary_io.snapshot().writes.len()
+        );
+        let variable_cfg = |partition: &str| variable::Config {
+            partition: partition.into(),
+            items_per_section: NZU64!(5),
+            compression: None,
+            codec_config: (),
+            write_buffer: NZUsize!(1024),
+            replay_buffer: NZUsize!(1024),
+            page_cache: cache.clone(),
+        };
+        let (ordinary, ordinary_io) = RecordingContext::new(context.child("variable_ordinary"));
+        drop(
+            variable::Journal::<_, u64>::init(ordinary, variable_cfg("variable-ordinary"))
+                .await
+                .unwrap(),
+        );
+        let (sync, sync_io) = RecordingContext::new(context.child("variable_sync"));
+        let journal = crate::journal::authenticated::init_sync::<_, variable::Journal<_, u64>>(
+            sync.child("journal"),
+            variable_cfg("variable-sync"),
+            0..10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(journal.bounds(), 0..0);
+        assert_eq!(
+            sync_io.snapshot().writes.len(),
+            ordinary_io.snapshot().writes.len()
+        );
     });
 }

@@ -7,6 +7,7 @@ use commonware_runtime::{
     Blob as _, IoBuf, Quota, ReadOptions, Runner as _, Storage as _, Supervisor as _, WriteOptions,
     deterministic,
 };
+use commonware_utils::acknowledgement::Acknowledgement as _;
 use commonware_utils::{NZU32, NZUsize};
 use std::time::Duration;
 
@@ -60,7 +61,7 @@ async fn certificates(
         context.child(label),
         archive_config(
             "close-certificates",
-            page_cache_of(context),
+            page_cache(),
             Scheme::certificate_codec_config_unbounded(),
             None,
         ),
@@ -106,23 +107,21 @@ fn a_stopped_marshal_closes_its_archives_and_their_next_open_consumes_the_record
         )
         .await
         .unwrap();
-        let open = table_len(&context, CERTIFICATES).await;
-        let blocks_open = table_len(&context, BLOCKS).await;
         marshal.stop().await;
         let closed = table_len(&context, CERTIFICATES).await;
-        assert!(closed > open);
-        assert!(table_len(&context, BLOCKS).await > blocks_open);
         mark(&context).await;
 
-        let reopened = certificates(&context, "reopened").await;
-        assert_eq!(table_len(&context, CERTIFICATES).await, open);
+        drop(certificates(&context, "reopened").await);
+        let recordless = table_len(&context, CERTIFICATES).await;
+        assert!(recordless < closed);
         assert_eq!(head(&context).await, MARK);
-        drop(reopened);
+        assert_eq!(table_len(&context, BLOCKS).await, closed);
 
-        let recovered = certificates(&context, "recovered").await;
-        assert_eq!(table_len(&context, CERTIFICATES).await, open);
+        drop(certificates(&context, "recovered").await);
+        assert_eq!(table_len(&context, CERTIFICATES).await, recordless);
         assert_eq!(head(&context).await, [0; 8]);
-        recovered.close().await.unwrap();
+
+        certificates(&context, "again").await.close().await.unwrap();
         assert_eq!(table_len(&context, CERTIFICATES).await, closed);
     });
 }

@@ -341,13 +341,13 @@ async fn held_close<E: crate::Context, S: AsyncWrite + Unpin>(
 
 fn closed<E: crate::Context>(
     answer: Response,
-    hold: Option<Hold<E>>,
+    hold: Hold<E>,
     ready: &Ready<E>,
 ) -> std::result::Result<(Closing, Hold<E>), Refusal> {
-    let (head, hold) = match (answer, hold) {
-        (Response::Head(head), Some(hold)) => (head, hold),
-        (Response::Refused(refusal), _) => return Err(refusal),
-        (_, _) => {
+    let head = match answer {
+        Response::Head(head) => head,
+        Response::Refused(refusal) => return Err(refusal),
+        _ => {
             let unheld = "this node holds no epoch close it can serve";
             return Err(Refusal::new(reason::NOT_FOUND, unheld));
         }

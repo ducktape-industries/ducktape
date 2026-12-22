@@ -1,12 +1,15 @@
 use super::*;
 use crate::chain::Chain;
-use crate::{Ancestry, Cadence, SimMesh, Timeouts};
-use commonware_consensus::Automaton as _;
+use crate::{Ancestry, Cadence, SimMesh, Timeouts, Votes};
 use commonware_consensus::marshal::standard::Inline;
-use commonware_consensus::simplex::types::Context as Proposal;
+use commonware_consensus::simplex::types::{Activity, Context as Proposing, Finalize, Proposal};
+use commonware_consensus::{Automaton as _, Reporter as _};
 use commonware_cryptography::{Digestible as _, Signer as _, ed25519};
 use commonware_p2p::simulated;
 use commonware_runtime::{Metrics as _, Quota, Runner as _, Supervisor as _, deterministic};
+use commonware_utils::acknowledgement::Acknowledgement as _;
+use commonware_utils::iter::NonEmpty;
+use commonware_utils::ordered::Set;
 use commonware_utils::{NZU32, NZUsize};
 use futures::StreamExt as _;
 use futures::channel::mpsc;
@@ -41,7 +44,7 @@ impl Chain for Building {
 }
 
 #[test]
-fn finalized_reports_release_a_staged_proposal_without_a_broadcast() {
+fn a_finalization_the_engine_reports_releases_a_staged_proposal_without_a_broadcast() {
     deterministic::Runner::timed(Duration::from_secs(30)).start(|context| async move {
         let key = ed25519::PrivateKey::from_seed(1);
         let (network, oracle) = simulated::Network::new_with_peers(
@@ -86,11 +89,11 @@ fn finalized_reports_release_a_staged_proposal_without_a_broadcast() {
             marshal.mailbox().clone(),
             FixedEpocher::new(NonZeroU64::new(network.epoch_length).unwrap()),
         );
-        let reports = marshal.reports();
-        let registration = reports.attach(inline.clone());
+        let seats = Set::try_from(vec![key.public_key()]).unwrap();
+        let mut reporter = Votes::default().recorder(inline.clone(), seats.clone());
         let round = Round::new(Epoch::new(0), View::new(1));
         let digest = inline
-            .propose(Proposal {
+            .propose(Proposing {
                 round,
                 leader: key.public_key(),
                 parent: (View::new(0), genesis.digest()),
@@ -106,19 +109,16 @@ fn finalized_reports_release_a_staged_proposal_without_a_broadcast() {
             })
         };
         assert!(active());
-        let mut reporting = reports.wrap(App::<deterministic::Context, _>::new(
-            chain,
-            network.cadence,
-            None,
-        ));
-        assert_eq!(
-            reporting.report(Update::Tip(round, Height::new(1), digest)),
-            Feedback::Ok
-        );
+        let scheme = Scheme::signer(b"inline-report", seats, key.clone()).unwrap();
+        let proposal = Proposal::new(round, View::new(0), digest);
+        let vote = Finalize::sign(&scheme, proposal).unwrap();
+        let votes = NonEmpty::try_new([vote].into_iter()).unwrap();
+        let finalization = Finalization::from_owned_finalizes(&scheme, votes, &Sequential).unwrap();
+        let _ = reporter.report(Activity::Finalization(finalization));
         while active() {
             drops.next().await.unwrap();
         }
-        drop(registration);
+        drop(reporter);
         drop(inline);
         marshal.stop().await;
     });

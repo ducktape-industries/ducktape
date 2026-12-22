@@ -17,7 +17,7 @@ answers that same more-than-a-third rule from a certificate and its set alone,
 without the block or proofs, so a node can tell whether a change it keeps links
 to the set before.
 
-The proofs are QMDB op proofs: a proven row shows that write is in the log at
+The proofs are `state-proof`'s: a proven row shows that write is in the log at
 that close. They do not show it is the key's last write, nor prove a key
 absent. A node answers `/v1/prove` (`Prove` in, `Proved` out, borsh), from the
 newest close it holds with the block that settled it. `Accepted` names that

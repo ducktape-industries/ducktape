@@ -9,7 +9,7 @@ abi = { workspace = true }
 borsh = { workspace = true }
 node = { workspace = true }
 host = { workspace = true }
-commonware-broadcast = "2026.9.0"
+commonware-broadcast = "2026.11.0"
 commonware-consensus = { workspace = true }
 commonware-cryptography = { workspace = true }
 commonware-p2p = { workspace = true }

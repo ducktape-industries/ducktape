@@ -124,7 +124,7 @@ fn manifest_of(store: &Store<tokio::Context>, height: u64) -> Manifest {
         },
         targets: store
             .commitments()
-            .map(|(program, commitment)| (program.clone(), commitment.target().unwrap().unwrap()))
+            .map(|(program, commitment)| (program.clone(), commitment.target().unwrap()))
             .collect(),
     }
 }
@@ -175,7 +175,7 @@ fn a_snapshot_opens_at_the_targets_its_manifest_names_and_only_the_newest_is_kep
             let commitment = Commitment::open(context, &commitment_name("s", &program))
                 .await
                 .unwrap();
-            opened.insert(program, commitment.target().unwrap().unwrap());
+            opened.insert(program, commitment.target().unwrap());
         }
         opened
     });

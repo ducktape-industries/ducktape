@@ -1,19 +1,20 @@
 use super::{Config, Error};
 use crate::{Context, Opening, rmap::RMap};
-use commonware_codec::{CodecFixed, FixedSize, Read, ReadExt, Write as CodecWrite};
+use bytes::Bytes;
+use commonware_codec::{Buf, CodecFixed, FixedSize, Read, ReadExt, Write as CodecWrite};
 use commonware_cryptography::{Crc32, crc32};
 use commonware_formatting::hex;
 use commonware_runtime::{
-    Blob, Buf, BufMut, Error as RError, WriteOptions,
+    Blob, BufMut, Error as RError, IoBuf, WriteOptions,
     buffer::Write,
     telemetry::metrics::{Counter, MetricsExt as _},
 };
-use commonware_utils::bitmap::BitMap;
-use futures::{FutureExt as _, future::try_join_all};
+use commonware_utils::{Widen, bitmap::BitMap, futures::try_join_all};
+use futures::FutureExt as _;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     marker::PhantomData,
-    sync::{Arc, OnceLock},
+    sync::Arc,
 };
 use tracing::{debug, warn};
 
@@ -37,8 +38,8 @@ impl<V: CodecFixed<Cfg = ()>> Record<V> {
 
     /// Deserialize a record, returning the value only if the stored CRC matches the raw
     /// value bytes.
-    fn decode_valid(mut buf: &[u8]) -> Option<V> {
-        let crc = Crc32::checksum(buf.get(..V::SIZE)?);
+    fn decode_valid(mut buf: IoBuf) -> Option<V> {
+        let crc = Crc32::checksum(buf.as_ref().get(..V::SIZE)?);
         let record = Self::read(&mut buf).ok()?;
         (record.crc == crc).then_some(record.value)
     }
@@ -80,39 +81,20 @@ where
     }
 }
 
-/// A section's blob: open, or closed until a read or a write first opens it.
-struct Section<B: Blob> {
-    opening: Opening<(B, u64)>,
-    blob: OnceLock<Write<B>>,
-}
-
-impl<B: Blob> Section<B> {
-    fn opened(blob: Write<B>) -> Self {
-        Self {
-            opening: Opening::closed(),
-            blob: OnceLock::from(blob),
-        }
-    }
-
-    fn closed() -> Self {
-        Self {
-            opening: Opening::closed(),
-            blob: OnceLock::new(),
-        }
-    }
-}
-
 /// The store's state, boxed so the public [Ordinal] handle stays pointer-sized.
 struct Inner<E: Context, V: CodecFixed<Cfg = ()>> {
     // Configuration and context
     context: E,
     config: Config,
 
-    // Opens a closed section's blob, owned by the open it starts
+    // Opens a full section's blob, owned by the open it starts
     opener: Arc<E>,
 
     // Index blobs for storing key records
-    blobs: BTreeMap<u64, Section<E::Blob>>,
+    blobs: BTreeMap<u64, Write<E::Blob>>,
+
+    // Sections committed whole, which no put writes to again: each stays closed until read
+    full: BTreeMap<u64, Opening<Arc<Write<E::Blob>>>>,
 
     // RMap for interval tracking
     intervals: RMap,
@@ -141,6 +123,7 @@ impl<E: Context, V: CodecFixed<Cfg = ()>> Inner<E, V> {
         let record_size = Record::<V>::SIZE as u64;
         let items_per_blob = config.items_per_blob.get();
         let mut blobs = BTreeMap::new();
+        let mut full = BTreeMap::new();
         let stored_blobs = if bits.is_none() {
             match context.remove(&config.partition, None).await {
                 Ok(()) | Err(RError::PartitionMissing(_)) => Vec::new(),
@@ -154,26 +137,37 @@ impl<E: Context, V: CodecFixed<Cfg = ()>> Inner<E, V> {
             }
         };
 
-        // Open every blob its committed bits do not mark full and check it for partial records:
-        // a full section stays closed until a read or a write opens it
-        let mut closed = BTreeSet::new();
+        // Remove uncovered blobs and open the rest, checking for partial records
         for name in stored_blobs {
-            let index = match name.as_slice().try_into() {
+            let index = match name.try_into() {
                 Ok(index) => u64::from_be_bytes(index),
-                Err(_) => Err(Error::InvalidBlobName(hex(&name)))?,
+                Err(nm) => Err(Error::InvalidBlobName(hex(&nm)))?,
             };
-            let full = bits
-                .as_ref()
-                .and_then(|bits| bits.get(&index))
-                .is_some_and(|bits| bits.is_none());
-            if full {
-                closed.insert(index);
+
+            // Remove sections the bits omit or mark no record in without opening them, so a
+            // discarded section is never repaired
+            let keep = match bits.as_ref().and_then(|bits| bits.get(&index)) {
+                Some(Some(bits)) => bits.count_ones() != 0,
+                Some(None) => {
+                    full.insert(index, Opening::closed());
+                    continue;
+                }
+                None => false,
+            };
+            if !keep {
+                context
+                    .remove(&config.partition, Some(&index.to_be_bytes()))
+                    .await?;
                 continue;
             }
-            let (blob, mut len) = context.open(&config.partition, &name).await?;
+
+            // Open a section the bits keep in part
+            let (blob, mut len) = context
+                .open(&config.partition, &index.to_be_bytes())
+                .await?;
 
             // Check if blob size is aligned to record size
-            if bits.is_some() && len % record_size != 0 {
+            if len % record_size != 0 {
                 warn!(
                     blob = index,
                     invalid_size = len,
@@ -192,47 +186,45 @@ impl<E: Context, V: CodecFixed<Cfg = ()>> Inner<E, V> {
         // Initialize intervals by scanning committed records
         debug!(
             blobs = blobs.len(),
+            full = full.len(),
             "rebuilding intervals from existing index"
         );
         let start = context.current();
         let mut items = 0;
         let mut intervals = RMap::new();
         if let Some(bits) = &bits {
-            // Drop sections the committed bits do not cover
-            let sections = blobs.keys().copied().collect::<Vec<_>>();
-            for section in sections {
-                let keep = match bits.get(&section) {
-                    Some(Some(bits)) => bits.count_ones() != 0,
-                    Some(None) => true,
-                    None => false,
-                };
-                if !keep {
-                    context
-                        .remove(&config.partition, Some(&section.to_be_bytes()))
-                        .await?;
-                    blobs.remove(&section);
-                }
-            }
-
             // Replay ignores records outside the committed bits, but recovery clears them so
-            // stored blobs match the checkpointed view
-            let empty = vec![0u8; Record::<V>::SIZE];
+            // stored blobs match the checkpointed view. Each run of consecutive unmarked slots is
+            // cleared with writes of at most `write_buffer` bytes, or one record if that is larger.
+            let zeros = Bytes::from(vec![0u8; config.write_buffer.get().max(Record::<V>::SIZE)]);
             for (section, (blob, size)) in &blobs {
-                // A section with no bitmap requires every record, so nothing is cleared
                 let Some(Some(bits)) = bits.get(section) else {
                     continue;
                 };
+                let slots = *size / record_size;
                 let mut modified = false;
-                for bit_index in 0..(*size / record_size) {
-                    if bit_index >= bits.len() || !bits.get(bit_index) {
-                        blob.write_at(
-                            bit_index * record_size,
-                            empty.clone(),
-                            WriteOptions::default(),
-                        )
-                        .await?;
-                        modified = true;
+                let mut run = 0u64;
+                for bit_index in 0..=slots {
+                    // Extend the run through unmarked slots and clear it at the next marked slot
+                    // or the end of the blob
+                    if bit_index < slots && (bit_index >= bits.len() || !bits.get(bit_index)) {
+                        run += 1;
+                        continue;
                     }
+                    if run == 0 {
+                        continue;
+                    }
+                    let mut offset = (bit_index - run) * record_size;
+                    let end = bit_index * record_size;
+                    while offset < end {
+                        let len = usize::try_from(end - offset)
+                            .map_or(zeros.len(), |left| left.min(zeros.len()));
+                        blob.write_at(offset, zeros.slice(..len), WriteOptions::default())
+                            .await?;
+                        offset += Widen::widen(len);
+                    }
+                    modified = true;
+                    run = 0;
                 }
                 if modified {
                     blob.sync().await?;
@@ -241,16 +233,17 @@ impl<E: Context, V: CodecFixed<Cfg = ()>> Inner<E, V> {
 
             // Rebuild intervals from the committed records
             for (section, bits) in bits {
-                if let Some(bits) = bits
-                    && bits.count_ones() == 0
-                {
-                    continue;
-                }
-
-                if bits.is_none() && closed.contains(section) {
+                // An unmarked section is one whose every record was committed
+                let Some(bits) = bits else {
                     let first = section * items_per_blob;
+                    if !full.contains_key(section) {
+                        return Err(Error::MissingRecord(first));
+                    }
                     intervals.insert_range(first, first + items_per_blob - 1);
                     items += items_per_blob;
+                    continue;
+                };
+                if bits.count_ones() == 0 {
                     continue;
                 }
 
@@ -258,18 +251,9 @@ impl<E: Context, V: CodecFixed<Cfg = ()>> Inner<E, V> {
                     return Err(Error::MissingRecord(section * items_per_blob));
                 };
 
-                // A section replays every record unless a bitmap restricts replay
-                // to the records it marks
-                let mut set_indices = bits.as_ref().map(|bits| bits.ones_iter());
-                let mut all_indices = 0..items_per_blob;
-
-                // Committed bits are published only once the records they cover are durable,
-                // and an unmarked section is one whose every record was committed, so no record
-                // is re-read: membership comes from the bits and damage surfaces at get.
-                while let Some(bit_index) = set_indices
-                    .as_mut()
-                    .map_or_else(|| all_indices.next(), |indices| indices.next())
-                {
+                // Committed bits are published only once the records they cover are durable, so
+                // no marked record is re-read and damage surfaces at get.
+                for bit_index in bits.ones_iter() {
                     let index = section * items_per_blob + bit_index;
                     if bit_index >= items_per_blob {
                         return Err(Error::MissingRecord(index));
@@ -293,11 +277,7 @@ impl<E: Context, V: CodecFixed<Cfg = ()>> Inner<E, V> {
         // Wrap blobs in write buffers
         let blobs = blobs
             .into_iter()
-            .map(|(index, (blob, len))| {
-                let blob = Write::from_pooler(&context, blob, len, config.write_buffer);
-                (index, Section::opened(blob))
-            })
-            .chain(closed.into_iter().map(|index| (index, Section::closed())))
+            .map(|(index, (blob, len))| (index, Write::new(blob, len, config.write_buffer)))
             .collect();
 
         // Initialize metrics
@@ -312,6 +292,7 @@ impl<E: Context, V: CodecFixed<Cfg = ()>> Inner<E, V> {
             context,
             config,
             blobs,
+            full,
             intervals,
             pending: BTreeSet::new(),
             puts,
@@ -324,37 +305,49 @@ impl<E: Context, V: CodecFixed<Cfg = ()>> Inner<E, V> {
     }
 
     /// See [Ordinal::put].
-    async fn put(&mut self, index: u64, value: V) -> Result<(), Error> {
+    async fn put(mut self: Box<Self>, index: u64, value: V) -> Result<Box<Self>, Error> {
         self.puts.inc();
 
-        // Check if blob exists
-        let items_per_blob = self.config.items_per_blob.get();
-        let section = index / items_per_blob;
-        let slot = self.blobs.entry(section).or_insert_with(Section::closed);
-        if slot.blob.get().is_none() {
-            let (blob, len) = self
-                .context
-                .open(&self.config.partition, &section.to_be_bytes())
-                .await?;
-            let _ = slot.blob.set(Write::from_pooler(
-                &self.context,
-                blob,
-                len,
-                self.config.write_buffer,
-            ));
-            debug!(section, "opened blob");
+        // A stored record is never rewritten in place, so a torn write cannot damage it.
+        if self.intervals.get(index).is_some() {
+            return Ok(self);
         }
 
-        // Write the value to the blob
-        let blob = slot.blob.get_mut().expect("the section's blob is open");
+        // Merge the record into the section's buffer when it fits. Otherwise take the section's
+        // writer, or open one when the section has none.
+        let items_per_blob = self.config.items_per_blob.get();
+        let section = index / items_per_blob;
         let offset = (index % items_per_blob) * Record::<V>::SIZE as u64;
-        blob.write_at(offset, Record::encode(&value)).await?;
-        self.pending.insert(section);
+        let record = Record::encode(&value);
+        let blob = match self.blobs.entry(section) {
+            Entry::Occupied(mut entry) => {
+                if entry.get_mut().try_write_at(offset, &record) {
+                    None
+                } else {
+                    Some(entry.remove())
+                }
+            }
+            Entry::Vacant(_) => {
+                let (blob, len) = self
+                    .context
+                    .open(&self.config.partition, &section.to_be_bytes())
+                    .await?;
+                debug!(section, "created blob");
+                Some(Write::new(blob, len, self.config.write_buffer))
+            }
+        };
 
-        // Add to intervals
+        // Write through a writer that was just opened or whose buffer could not take the record.
+        if let Some(blob) = blob {
+            let blob = blob.write_at(offset, record).await?;
+            self.blobs.insert(section, blob);
+        }
+
+        // Track the accepted record for syncing and lookup.
+        self.pending.insert(section);
         self.intervals.insert(index);
 
-        Ok(())
+        Ok(self)
     }
 
     /// See [Ordinal::get].
@@ -362,50 +355,54 @@ impl<E: Context, V: CodecFixed<Cfg = ()>> Inner<E, V> {
         self.gets.inc();
 
         // If get isn't in an interval, it doesn't exist and we don't need to access disk
-        if self.intervals.get(&index).is_none() {
+        if self.intervals.get(index).is_none() {
             return Ok(None);
         }
 
         // Read from disk
         let items_per_blob = self.config.items_per_blob.get();
         let section = index / items_per_blob;
-        let blob = self.open(section).await?;
         let offset = (index % items_per_blob) * Record::<V>::SIZE as u64;
-        let read_buf = blob.read_at(offset, Record::<V>::SIZE).await?.coalesce();
+        let read_buf = match self.blobs.get(&section) {
+            Some(blob) => blob.read_at(offset, Record::<V>::SIZE).await?,
+            None => {
+                let blob = self.open(section).await?;
+                blob.read_at(offset, Record::<V>::SIZE).await?
+            }
+        }
+        .coalesce();
 
         // If record is valid, return it
-        let value =
-            Record::<V>::decode_valid(read_buf.as_ref()).ok_or(Error::InvalidRecord(index))?;
+        let value = Record::<V>::decode_valid(read_buf).ok_or(Error::InvalidRecord(index))?;
         Ok(Some(value))
     }
 
-    /// The section's blob, opened once by its first reader when it is closed.
-    async fn open(&self, section: u64) -> Result<&Write<E::Blob>, Error> {
-        let slot = self
-            .blobs
+    /// A full section's blob, opened once by its first reader.
+    async fn open(&self, section: u64) -> Result<Arc<Write<E::Blob>>, Error> {
+        let opening = self
+            .full
             .get(&section)
             .expect("an indexed record's section is held");
-        if let Some(blob) = slot.blob.get() {
-            return Ok(blob);
-        }
-        let (blob, len) = slot
-            .opening
+        let opened = opening
             .open(|| {
                 let opener = self.opener.clone();
                 let partition = self.config.partition.clone();
-                async move { opener.open(&partition, &section.to_be_bytes()).await }.boxed()
+                let write_buffer = self.config.write_buffer;
+                async move {
+                    let (blob, len) = opener.open(&partition, &section.to_be_bytes()).await?;
+                    Ok(Arc::new(Write::new(blob, len, write_buffer)))
+                }
+                .boxed()
             })
             .await?;
-        Ok(slot
-            .blob
-            .get_or_init(|| Write::from_pooler(&self.context, blob, len, self.config.write_buffer)))
+        Ok(opened)
     }
 
     /// See [Ordinal::has].
     fn has(&self, index: u64) -> bool {
         self.has.inc();
 
-        self.intervals.get(&index).is_some()
+        self.intervals.get(index).is_some()
     }
 
     /// See [Ordinal::next_gap].
@@ -439,31 +436,31 @@ impl<E: Context, V: CodecFixed<Cfg = ()>> Inner<E, V> {
     }
 
     /// See [Ordinal::prune].
-    async fn prune(&mut self, min: u64) -> Result<(), Error> {
+    async fn prune(mut self: Box<Self>, min: u64) -> Result<Box<Self>, Error> {
         // Collect sections to remove
         let items_per_blob = self.config.items_per_blob.get();
         let min_section = min / items_per_blob;
         let sections_to_remove: Vec<u64> = self
-            .blobs
+            .full
             .keys()
+            .chain(self.blobs.keys())
             .filter(|&&section| section < min_section)
             .copied()
             .collect();
 
         // Remove the collected sections
         for section in sections_to_remove {
-            if let Some(blob) = self.blobs.remove(&section) {
-                drop(blob);
-                self.context
-                    .remove(&self.config.partition, Some(&section.to_be_bytes()))
-                    .await?;
+            drop(self.blobs.remove(&section));
+            drop(self.full.remove(&section));
+            self.context
+                .remove(&self.config.partition, Some(&section.to_be_bytes()))
+                .await?;
 
-                // Remove the corresponding index range from intervals
-                let start_index = section * items_per_blob;
-                let end_index = (section + 1) * items_per_blob - 1;
-                self.intervals.remove(start_index, end_index);
-                debug!(section, start_index, end_index, "pruned blob");
-            }
+            // Remove the corresponding index range from intervals
+            let start_index = section * items_per_blob;
+            let end_index = (section + 1) * items_per_blob - 1;
+            self.intervals.remove(start_index, end_index);
+            debug!(section, start_index, end_index, "pruned blob");
 
             // Update metrics
             self.pruned.inc();
@@ -472,36 +469,38 @@ impl<E: Context, V: CodecFixed<Cfg = ()>> Inner<E, V> {
         // Clean pending entries that fall into pruned sections.
         self.pending.retain(|&section| section >= min_section);
 
-        Ok(())
+        Ok(self)
     }
 
     /// See [Ordinal::sync].
-    async fn sync(&mut self) -> Result<(), Error> {
+    async fn sync(mut self: Box<Self>) -> Result<Box<Self>, Error> {
         self.syncs.inc();
 
         if self.pending.is_empty() {
-            return Ok(());
+            return Ok(self);
         }
 
+        // Own pending writers across their syncs and restore them only after every sync succeeds.
         let futures: Vec<_> = self
             .blobs
-            .iter_mut()
-            .filter(|(section, _)| self.pending.contains(section))
-            .filter_map(|(_, slot)| slot.blob.get_mut())
-            .map(|blob| blob.sync())
+            .extract_if(.., |section, _| self.pending.contains(section))
+            .map(|(section, blob)| async move { blob.sync().await.map(|blob| (section, blob)) })
             .collect();
-        try_join_all(futures).await?;
+        let blobs = try_join_all(futures).await?;
+        self.blobs.extend(blobs);
 
         // Clear pending sections.
         self.pending.clear();
 
-        Ok(())
+        Ok(self)
     }
 
     /// See [Ordinal::destroy].
     async fn destroy(self) -> Result<(), Error> {
-        for (i, blob) in self.blobs.into_iter() {
-            drop(blob);
+        let sections: Vec<u64> = self.full.keys().chain(self.blobs.keys()).copied().collect();
+        drop(self.blobs);
+        drop(self.full);
+        for i in sections {
             self.context
                 .remove(&self.config.partition, Some(&i.to_be_bytes()))
                 .await?;
@@ -540,7 +539,8 @@ impl<E: Context, V: CodecFixed<Cfg = ()>> Ordinal<E, V> {
     /// If a section is not provided in the [BTreeMap], all records in that section are considered
     /// unavailable. If a [BitMap] is provided for a section, all records in that section are
     /// considered available if and only if the [BitMap] is set for the record. If a section is provided
-    /// but no [BitMap] is populated, all records in that section are considered available.
+    /// but no [BitMap] is populated, all records in that section are considered available, and the
+    /// section must hold exactly `items_per_blob` records.
     ///
     /// Passing `Some(BTreeMap::new())` or `None` removes all stored sections and starts empty.
     pub async fn init(
@@ -552,8 +552,10 @@ impl<E: Context, V: CodecFixed<Cfg = ()>> Ordinal<E, V> {
     }
 
     /// Add a value at the specified index (pending until sync).
+    ///
+    /// Indices are unique: if the index already holds a record, put does nothing and returns.
     pub async fn put(mut self, index: u64, value: V) -> Result<Self, Error> {
-        self.0.put(index, value).await?;
+        self.0 = self.0.put(index, value).await?;
         Ok(self)
     }
 
@@ -605,13 +607,13 @@ impl<E: Context, V: CodecFixed<Cfg = ()>> Ordinal<E, V> {
     /// Pruning is done at blob boundaries to avoid partial deletions. A blob is pruned only if
     /// all possible indices in that blob are less than `min`.
     pub async fn prune(mut self, min: u64) -> Result<Self, Error> {
-        self.0.prune(min).await?;
+        self.0 = self.0.prune(min).await?;
         Ok(self)
     }
 
     /// Write all pending entries and sync all modified [Blob]s.
     pub async fn sync(mut self) -> Result<Self, Error> {
-        self.0.sync().await?;
+        self.0 = self.0.sync().await?;
         Ok(self)
     }
 
@@ -634,7 +636,25 @@ mod conformance {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::codec::View;
     use commonware_runtime::deterministic::Context;
+
+    #[test]
+    fn test_record_preserves_owned_byte_fields() {
+        let value = View::new(7);
+        let encoded = Record::encode(&value);
+        let source = IoBuf::from(encoded.clone());
+        let decoded = Record::<View>::decode_valid(source).unwrap();
+        assert_eq!(decoded.bytes, value.bytes);
+        decoded.assert_shared();
+
+        let mut corrupt = encoded.clone();
+        corrupt[0] ^= 1;
+        assert!(Record::<View>::decode_valid(corrupt.into()).is_none());
+        let mut truncated = encoded;
+        truncated.pop();
+        assert!(Record::<View>::decode_valid(truncated.into()).is_none());
+    }
 
     type TestOrdinal = Ordinal<Context, u64>;
 

@@ -2,7 +2,7 @@
 //! resolution and its exact settlement cross the boundary into execution.
 use borsh::{BorshDeserialize, BorshSerialize};
 use chain_frame::block::Block;
-use commonware_codec::Decode as _;
+use commonware_codec::{Copying, Decode as _};
 use commonware_cryptography::{Digestible as _, Hasher as _, Sha256};
 use light::{Found, Header, Proved, Proven, Trust};
 
@@ -198,7 +198,7 @@ fn decision(rows: &[Proven]) -> Result<Start> {
 
 fn settlement(header: &Header, opening: u64) -> Result<Settlement> {
     let block =
-        Block::decode_cfg(header.block.as_slice(), &()).map_err(|_| Error::ProtocolHistory)?;
+        Block::decode_cfg(Copying(header.block.as_slice()), &()).map_err(|_| Error::ProtocolHistory)?;
     let (index, stamp) = block.records().next().ok_or(Error::ProtocolHistory)?;
     let exact =
         block.height == opening && stamp.height == opening - 1 && index + 1 == block.frames.len();

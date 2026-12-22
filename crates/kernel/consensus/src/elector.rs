@@ -1,10 +1,9 @@
 //! The leader rotation every engine runs and `engine::proposer` reads blocks back with:
 //! round-robin, started at a validator the previous epoch also seated.
 
-use commonware_consensus::simplex::elector::{Config, Elector, Terms};
+use commonware_consensus::simplex::elector::{Config, Elector, Scheduled, Terms};
 use commonware_consensus::simplex::scheme::ed25519::Scheme;
 use commonware_consensus::types::{Participant, Round, TermLength};
-use commonware_cryptography::certificate::Verifier;
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_utils::ordered::Set;
 
@@ -54,15 +53,13 @@ pub(crate) struct Rotation {
 }
 
 impl Elector<Scheme> for Rotation {
+    type Mode = Scheduled;
+
     fn terms(&self) -> Terms {
         Terms::rotating()
     }
 
-    fn elect(
-        &self,
-        round: Round,
-        _certificate: Option<&<Scheme as Verifier>::Certificate>,
-    ) -> Participant {
+    fn elect(&self, round: Round, (): ()) -> Participant {
         let term = round.view().term_index(TermLength::ONE);
         let since_first = term.saturating_sub(1) % self.seats;
         Participant::from_usize(((self.first + since_first) % self.seats) as usize)
@@ -89,9 +86,13 @@ mod tests {
         Round::new(Epoch::new(epoch), View::new(view))
     }
 
-    fn leaders(elector: &impl Elector<Scheme>, epoch: u64, views: u64) -> Vec<u32> {
+    fn leaders(
+        elector: &impl Elector<Scheme, Mode = Scheduled>,
+        epoch: u64,
+        views: u64,
+    ) -> Vec<u32> {
         (1..=views)
-            .map(|view| elector.elect(round(epoch, view), None).get())
+            .map(|view| elector.elect(round(epoch, view), ()).get())
             .collect()
     }
 
@@ -131,7 +132,7 @@ mod tests {
                     .collect();
                 let previous = Set::try_from(previous).unwrap();
                 let elector = Continuing::new(epoch, Some(previous.clone())).build(&seats);
-                let first = elector.elect(round(epoch, 1), None);
+                let first = elector.elect(round(epoch, 1), ());
                 let leader = seats.get(first.get() as usize).unwrap();
                 assert!(previous.position(leader).is_some(), "epoch {epoch}");
             }
@@ -180,7 +181,7 @@ mod tests {
             let elector = Continuing::new(epoch, Some(previous.clone())).build(&seats);
             for start in [1, 4, 17] {
                 let mut led: Vec<u32> = (start..start + 5)
-                    .map(|view| elector.elect(round(epoch, view), None).get())
+                    .map(|view| elector.elect(round(epoch, view), ()).get())
                     .collect();
                 led.sort_unstable();
                 assert_eq!(led, vec![0, 1, 2, 3, 4], "epoch {epoch} from view {start}");

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use abi::role::halo::SecretAsk;
 use abi::{ProgramId, Refusal, reason};
-use commonware_codec::{DecodeExt as _, Encode as _};
+use commonware_codec::{Copying, DecodeExt as _, Encode as _};
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 use rand::RngCore as _;
@@ -119,7 +119,7 @@ fn kept_key(keys: &Path, name: &str) -> Result<PrivateKey, Refusal> {
 }
 
 fn seeded(name: &str, seed: &[u8]) -> Result<PrivateKey, Refusal> {
-    PrivateKey::decode(seed).map_err(|_| {
+    PrivateKey::decode(Copying(seed)).map_err(|_| {
         Refusal::new(
             reason::WRONG_STATE,
             format!("the key {name} kept is no Ed25519 seed"),

@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use commonware_codec::{DecodeExt as _, Encode as _};
+use commonware_codec::{Copying, DecodeExt as _, Encode as _};
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use quinn::crypto::rustls::{NoInitialCipherSuite, QuicClientConfig, QuicServerConfig};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -109,7 +109,7 @@ pub fn key_of(cert: &CertificateDer<'_>) -> Option<PublicKey> {
     if !ed25519 {
         return None;
     }
-    PublicKey::decode(spki.subject_public_key.data.as_ref()).ok()
+    PublicKey::decode(Copying(spki.subject_public_key.data.as_ref())).ok()
 }
 
 pub fn peer_of(connection: &quinn::Connection) -> Option<PublicKey> {

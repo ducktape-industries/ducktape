@@ -19,7 +19,7 @@ use std::collections::{
 };
 
 /// Implementation of [IndexEntry] for [OccupiedEntry].
-impl<K: Send + Sync, V: Copy + Send + Sync> IndexEntry<V> for OccupiedEntry<'_, K, V> {
+impl<K: Send + Sync, V: Send + Sync> IndexEntry<V> for OccupiedEntry<'_, K, V> {
     type Key = K;
 
     fn key(&self) -> &K {
@@ -44,7 +44,7 @@ pub type Cursor<'a, K, V, S> = CursorImpl<'a, K, V, OccupiedEntry<'a, K, V>, S>;
 /// Each translated key maps directly to its most recently inserted value. Conflicting values (from
 /// key collisions or repeated insertions) live in a separate overflow map, keeping the common
 /// (collision-free) case compact.
-pub struct Index<T: Translator, V: Copy + Send + Sync> {
+pub struct Index<T: Translator, V: Send + Sync> {
     translator: T,
     map: HashMap<T::Key, V, T>,
     overflow: Overflow<T::Key, V, T>,
@@ -54,7 +54,7 @@ pub struct Index<T: Translator, V: Copy + Send + Sync> {
     pruned: Counter,
 }
 
-impl<T: Translator, V: Copy + Send + Sync> Index<T, V> {
+impl<T: Translator, V: Send + Sync> Index<T, V> {
     /// Create a new entry in the index.
     fn create(keys: &Gauge, items: &Gauge, vacant: VacantEntry<'_, T::Key, V>, v: V) {
         keys.inc();
@@ -75,28 +75,28 @@ impl<T: Translator, V: Copy + Send + Sync> Index<T, V> {
         }
     }
 
-    /// Create an empty index with this index's translator and metric handles. Parallel
-    /// snapshot-build workers use it for their partition slots.
-    #[commonware_macros::stability(ALPHA)]
+    /// Create an empty index that shares this index's translator and metrics. It updates the
+    /// metrics through detached handles and holds no registrations, so the metrics leave the
+    /// registry when this index is dropped. Parallel snapshot-build workers use it for their
+    /// partition slots.
     pub(crate) fn empty(&self) -> Self {
         Self {
             translator: self.translator.clone(),
             overflow: HashMap::with_hasher(self.translator.clone()),
             map: HashMap::with_hasher(self.translator.clone()),
-            keys: self.keys.clone(),
-            items: self.items.clone(),
-            pruned: self.pruned.clone(),
+            keys: Gauge::detached(self.keys.metric().clone()),
+            items: Gauge::detached(self.items.metric().clone()),
+            pruned: Counter::detached(self.pruned.metric().clone()),
         }
     }
 
-    /// Move `other`'s contents into self, which must be empty. Wholesale moves are what let
-    /// [`Self::empty`] build-worker slots install without re-inserting each entry.
-    /// Metrics need no adjustment, since `other` updated self's handles directly.
+    /// Move `other`'s contents into self, which must be empty. Moving the maps wholesale lets
+    /// [`Self::empty`] build-worker slots install without re-inserting each entry. Metrics need no
+    /// adjustment because `other` updated self's metrics directly.
     ///
     /// # Panics
     ///
     /// Panics if self is not empty.
-    #[commonware_macros::stability(ALPHA)]
     pub(crate) fn absorb(&mut self, other: Self) {
         assert!(
             self.map.is_empty() && self.overflow.is_empty(),
@@ -107,7 +107,6 @@ impl<T: Translator, V: Copy + Send + Sync> Index<T, V> {
     }
 
     /// Visit every value held by the index (inline and overflow), in unspecified order.
-    #[commonware_macros::stability(ALPHA)]
     pub(crate) fn for_each_value(&self, mut f: impl FnMut(&V)) {
         for v in self.map.values() {
             f(v);
@@ -118,21 +117,9 @@ impl<T: Translator, V: Copy + Send + Sync> Index<T, V> {
             }
         }
     }
-
-    /// The values held under the translated key `key`, newest first.
-    pub(crate) fn chain(&self, key: T::Key) -> impl Iterator<Item = V> + '_ {
-        Values::new(self.map.get(&key), &self.overflow, key).copied()
-    }
-
-    /// Every translated key with the values held under it, newest first, in unspecified order.
-    pub(crate) fn chains(&self) -> impl Iterator<Item = (T::Key, impl Iterator<Item = V> + '_)> {
-        self.map
-            .iter()
-            .map(|(key, head)| (*key, Values::new(Some(head), &self.overflow, *key).copied()))
-    }
 }
 
-impl<T: Translator, V: Copy + Send + Sync> super::Factory for Index<T, V> {
+impl<T: Translator, V: Send + Sync> super::Factory for Index<T, V> {
     type Translator = T;
 
     fn new(ctx: impl commonware_runtime::Metrics, translator: T) -> Self {
@@ -140,19 +127,16 @@ impl<T: Translator, V: Copy + Send + Sync> super::Factory for Index<T, V> {
     }
 }
 
-impl<T: Translator, V: Copy + Send + Sync> Unordered for Index<T, V> {
+impl<T: Translator, V: Send + Sync> Unordered for Index<T, V> {
     type Value = V;
     type Cursor<'a>
         = Cursor<'a, T::Key, V, T>
     where
         Self: 'a;
 
-    fn get<'a>(&'a self, key: &[u8]) -> impl Iterator<Item = V> + 'a
-    where
-        V: 'a,
-    {
+    fn get<'a>(&'a self, key: &[u8]) -> impl Iterator<Item = &'a V> + 'a {
         let k = self.translator.transform(key);
-        Values::new(self.map.get(&k), &self.overflow, k).copied()
+        Values::new(self.map.get(&k), &self.overflow, k)
     }
 
     fn get_mut<'a>(&'a mut self, key: &[u8]) -> Option<Self::Cursor<'a>> {
@@ -202,7 +186,12 @@ impl<T: Translator, V: Copy + Send + Sync> Unordered for Index<T, V> {
         }
     }
 
-    fn insert_and_retain(&mut self, key: &[u8], value: V, should_retain: impl Fn(&V) -> bool) {
+    fn insert_and_retain(
+        &mut self,
+        key: &[u8],
+        value: V,
+        mut should_retain: impl FnMut(&V) -> bool,
+    ) {
         let k = self.translator.transform(key);
         match self.map.entry(k) {
             Entry::Occupied(mut entry) => {
@@ -243,7 +232,7 @@ impl<T: Translator, V: Copy + Send + Sync> Unordered for Index<T, V> {
                 );
 
                 // Drop anything that should not be retained.
-                cursor.retain(&should_retain);
+                cursor.retain(&mut should_retain);
 
                 // Add the new value only if it should be retained.
                 if should_retain(&value) {

@@ -11,7 +11,7 @@ mod membership;
 mod roster;
 mod votes;
 
-use commonware_runtime::{BufferPooler, Clock, Metrics, Spawner, Storage};
+use commonware_runtime::{Clock, Metrics, Spawner, Storage};
 
 pub use anchor::Anchor;
 pub use cadence::{Cadence, CadenceError, Timeouts};
@@ -52,7 +52,7 @@ impl Network {
 }
 
 pub trait Context:
-    Spawner + Clock + Storage + Metrics + BufferPooler + rand_core::CryptoRng + Send + Sync + 'static
+    Spawner + Clock + Storage + Metrics + rand_core::CryptoRng + Send + Sync + 'static
 {
 }
 
@@ -61,7 +61,6 @@ impl<E> Context for E where
         + Clock
         + Storage
         + Metrics
-        + BufferPooler
         + rand_core::CryptoRng
         + Send
         + Sync

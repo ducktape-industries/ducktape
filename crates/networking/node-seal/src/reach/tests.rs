@@ -81,7 +81,7 @@ fn a_setup_proof_holds_for_its_own_code_node_and_device_alone() {
 
 #[test]
 fn an_invite_signs_what_its_key_verifies_and_a_pass_without_one_signs_nothing() {
-    use commonware_codec::DecodeExt as _;
+    use commonware_codec::{Copying, DecodeExt as _};
     use commonware_cryptography::Verifier as _;
     use commonware_cryptography::ed25519::{PublicKey, Signature};
 
@@ -89,8 +89,8 @@ fn an_invite_signs_what_its_key_verifies_and_a_pass_without_one_signs_nothing() 
     let signed = access(&node, 1).sign(&node);
     let pass = Pass::inviting(signed.clone());
     let signature = pass.invite_signs(b"use", b"this key").unwrap();
-    let key = PublicKey::decode(pass.invite_key().unwrap().as_slice()).unwrap();
-    let signature = Signature::decode(signature.as_slice()).unwrap();
+    let key = PublicKey::decode(Copying(pass.invite_key().unwrap().as_slice())).unwrap();
+    let signature = Signature::decode(Copying(signature.as_slice())).unwrap();
     assert!(key.verify(b"use", b"this key", &signature));
     assert!(!key.verify(b"use", b"that key", &signature));
     assert!(!key.verify(b"other", b"this key", &signature));

@@ -19,6 +19,7 @@ commonware-consensus = { workspace = true }
 commonware-cryptography = { workspace = true }
 commonware-p2p = { workspace = true }
 commonware-runtime = { workspace = true }
+commonware-stream = { workspace = true }
 commonware-utils = { workspace = true }
 consensus = { workspace = true }
 fluent31 = { workspace = true }

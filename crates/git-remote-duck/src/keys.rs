@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use commonware_codec::{DecodeExt as _, Encode as _};
+use commonware_codec::{Copying, DecodeExt as _, Encode as _};
 use commonware_cryptography::{Signer as _, ed25519};
 use ducklink::ChainId;
 use zeroize::Zeroizing;
@@ -89,7 +89,7 @@ fn refused(error: keyring::Error) -> String {
 }
 
 fn decode(seed: &[u8]) -> Result<ed25519::PrivateKey, String> {
-    ed25519::PrivateKey::decode(seed).map_err(|_| "this machine's git key is damaged".to_string())
+    ed25519::PrivateKey::decode(Copying(seed)).map_err(|_| "this machine's git key is damaged".to_string())
 }
 
 fn load_in(

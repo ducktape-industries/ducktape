@@ -1,7 +1,7 @@
 use std::os::unix::fs::PermissionsExt as _;
 
 use abi::role::halo::SecretAsk;
-use commonware_codec::{DecodeExt as _, Encode as _};
+use commonware_codec::{Copying, DecodeExt as _, Encode as _};
 use commonware_cryptography::ed25519::{PrivateKey, Signature};
 use commonware_cryptography::{Signer as _, Verifier as _};
 
@@ -187,7 +187,7 @@ fn a_signature_is_the_halo_key_over_the_placed_programs_own_view_statement() {
         message: vec![1, 2, 3],
     };
     let signature: Vec<u8> = abi::decode(&ask(folder.path(), sign).unwrap()).unwrap();
-    let signature = Signature::decode(&signature[..]).unwrap();
+    let signature = Signature::decode(Copying(&signature[..])).unwrap();
     let key = node().public_key();
     let signs_for = |program: &str| {
         let statement = abi::view_sign::statement(program, "device-entry/v1", &[1, 2, 3]);

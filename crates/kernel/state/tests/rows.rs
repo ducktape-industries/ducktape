@@ -7,7 +7,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 
 use abi::Root;
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
-use state::{Commitment, RowAt, Slot, holds};
+use state::{Commitment, OpProof, RowAt, Slot};
 
 const KEY: &[u8] = b"sender/1";
 const FIRST: &[u8] = b"first";
@@ -24,6 +24,10 @@ fn filler(height: u64) -> BTreeMap<Vec<u8>, Slot> {
             (name, Some(b"x".to_vec()))
         })
         .collect()
+}
+
+fn holds(root: &Root, proven: &OpProof, key: &[u8], value: &[u8]) -> bool {
+    state_proof::holds(&root.0, proven.location, &proven.proof, key, value)
 }
 
 fn written(read: RowAt, root: Root, value: &[u8]) {

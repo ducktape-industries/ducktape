@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use abi::carrier;
 use abi::{Origin, Refusal, reason};
-use commonware_codec::DecodeExt as _;
+use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::ed25519::PublicKey;
 use host::{ANCHOR_WINDOW, Layer};
 
@@ -32,7 +32,7 @@ impl<E: Context> Daemon<E> {
             .await
             .map_err(unchecked)?;
         view.source().fresh(&submission).map_err(unchecked)??;
-        let signer = PublicKey::decode(submission.signer.as_slice())
+        let signer = PublicKey::decode(Copying(submission.signer.as_slice()))
             .map_err(|_| Refusal::new(reason::INVALID_INPUT, "a hold is signed with a node key"))?;
         let member = self.halo.members().seated(&signer);
         let holder = member || self.placed_on(view, submission.signer.clone()).await?;

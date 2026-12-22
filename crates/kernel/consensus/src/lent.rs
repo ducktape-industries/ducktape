@@ -100,7 +100,7 @@ impl<A: Certificates> Certificates for Lent<A> {
         self,
         height: Height,
         digest: Self::BlockDigest,
-        finalization: Finalization<Self::Scheme, Self::Commitment>,
+        finalization: &Finalization<Self::Scheme, Self::Commitment>,
     ) -> Result<Self, Self::Error> {
         let (lent, ()) = self
             .mutate(|store| async move {
@@ -152,9 +152,13 @@ impl<A: Blocks> Blocks for Lent<A> {
     type Block = A::Block;
     type Error = A::Error;
 
-    async fn put(self, block: Self::Block) -> Result<Self, Self::Error> {
+    async fn put(
+        self,
+        digest: <Self::Block as Digestible>::Digest,
+        block: &Self::Block,
+    ) -> Result<Self, Self::Error> {
         let (lent, ()) = self
-            .mutate(|store| async move { Ok::<_, A::Error>((store.put(block).await?, ())) })
+            .mutate(|store| async move { Ok::<_, A::Error>((store.put(digest, block).await?, ())) })
             .await?;
         Ok(lent)
     }

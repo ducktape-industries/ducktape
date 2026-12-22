@@ -1922,9 +1922,6 @@ async fn sync_hold<E: Context>(ctx: Ctx<E>) -> Response {
         Err(error) => return failed::<()>(error).into_response(),
     };
     let head = Bytes::from(length_framed(&abi::encode(&head)));
-    let Some(held) = held else {
-        return (StatusCode::OK, head).into_response();
-    };
     let number = held.number.to_string();
     let open = Open {
         tips: ctx.tips(),
@@ -2285,7 +2282,7 @@ mod tests {
 
     #[test]
     fn a_consent_is_the_node_keys_signature_over_the_admission_it_names() {
-        use commonware_codec::DecodeExt as _;
+        use commonware_codec::{Copying, DecodeExt as _};
         use commonware_cryptography::{Signer as _, Verifier as _};
         let key = commonware_cryptography::ed25519::PrivateKey::from_seed(7);
         let asked = crate::wire::ConsentAsk {
@@ -2304,7 +2301,7 @@ mod tests {
             expires_at: u64::MAX,
         };
         let proof =
-            commonware_cryptography::ed25519::Signature::decode(&consented.proof[..]).unwrap();
+            commonware_cryptography::ed25519::Signature::decode(Copying(&consented.proof[..])).unwrap();
         assert!(key.public_key().verify(
             identity_contract::CONSENT_NAMESPACE,
             &admission.preimage(),

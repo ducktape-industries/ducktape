@@ -28,7 +28,7 @@ impl StorageWorkload for FreezerWorkload {
         let config = Config {
             key_partition: format!("freezer-key-conformance-{seed}"),
             key_write_buffer: WRITE_BUFFER,
-            key_page_cache: CacheRef::from_pooler(&context, PAGE_SIZE, PAGE_CACHE_SIZE),
+            key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
             value_partition: format!("freezer-value-conformance-{seed}"),
             value_compression: None,
             value_write_buffer: WRITE_BUFFER,
@@ -48,7 +48,7 @@ impl StorageWorkload for FreezerWorkload {
         for i in 0..64 {
             let mut key = [0u8; 64];
             context.fill(&mut key);
-            (freezer, _) = freezer.put(FixedBytes::new(key), i).await?;
+            (freezer, _) = freezer.put(FixedBytes::new(key), &i).await?;
 
             // Sync periodically to trigger resize chunks
             if i % 8 == 0 {

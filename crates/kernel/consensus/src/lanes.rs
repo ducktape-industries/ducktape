@@ -5,8 +5,6 @@ use commonware_utils::channel::mpsc;
 use futures::stream::{BoxStream, select_all, unfold};
 use futures::{Stream, StreamExt as _};
 
-const MAILBOX: usize = 1024;
-
 pub struct MarshalLanes<S, R> {
     pub broadcast: (S, R),
     pub backfill: (S, R),
@@ -30,7 +28,7 @@ pub struct EngineMux<S: Sender, R: Receiver, B> {
     pub(crate) heard: Heard<R::PublicKey>,
 }
 
-impl<S: Sender, R: Receiver, B: Clone> EngineMux<S, R, B> {
+impl<S: Sender, R: Receiver<PublicKey = S::PublicKey>, B: Clone> EngineMux<S, R, B> {
     pub fn start<E: Spawner>(
         context: E,
         channels: EngineChannels<S, R>,
@@ -57,9 +55,9 @@ impl<S: Sender, R: Receiver, B: Clone> EngineMux<S, R, B> {
 }
 
 pub(crate) struct Lanes<S: Sender, R: Receiver, B> {
-    vote: MuxHandle<S, R>,
-    certificate: MuxHandle<S, R>,
-    resolver: MuxHandle<S, R>,
+    vote: MuxHandle<S>,
+    certificate: MuxHandle<S>,
+    resolver: MuxHandle<S>,
     blocker: B,
     muxers: [Handle<Result<(), R::Error>>; 3],
 }
@@ -72,11 +70,11 @@ impl<S: Sender, R: Receiver, B> Drop for Lanes<S, R, B> {
     }
 }
 
-impl<S: Sender, R: Receiver, B: Clone> Lanes<S, R, B> {
+impl<S: Sender, R: Receiver<PublicKey = S::PublicKey>, B: Clone> Lanes<S, R, B> {
     pub(crate) async fn register(
         &mut self,
         epoch: u64,
-    ) -> EngineLanes<SubSender<S>, SubReceiver<R>, B> {
+    ) -> EngineLanes<SubSender<S>, SubReceiver<S::PublicKey>, B> {
         EngineLanes {
             vote: subchannel(&mut self.vote, epoch).await,
             certificate: subchannel(&mut self.certificate, epoch).await,
@@ -107,22 +105,25 @@ fn unrouted<P: Send + 'static>(lane: Unrouted<P>) -> BoxStream<'static, (Channel
 }
 
 type Demux<S, R> = (
-    MuxHandle<S, R>,
+    MuxHandle<S>,
     Handle<Result<(), <R as Receiver>::Error>>,
     Unrouted<<R as Receiver>::PublicKey>,
 );
 
-fn mux<E: Spawner, S: Sender, R: Receiver>(context: E, (sender, receiver): (S, R)) -> Demux<S, R> {
-    let (muxer, handle, heard) = Muxer::builder(context, sender, receiver, MAILBOX)
+fn mux<E: Spawner, S: Sender, R: Receiver<PublicKey = S::PublicKey>>(
+    context: E,
+    (sender, receiver): (S, R),
+) -> Demux<S, R> {
+    let (muxer, handle, heard) = Muxer::builder(context, sender, receiver)
         .with_backup()
         .build();
     (handle, muxer.start(), heard)
 }
 
-async fn subchannel<S: Sender, R: Receiver>(
-    mux: &mut MuxHandle<S, R>,
+async fn subchannel<S: Sender>(
+    mux: &mut MuxHandle<S>,
     epoch: u64,
-) -> (SubSender<S>, SubReceiver<R>) {
+) -> (SubSender<S>, SubReceiver<S::PublicKey>) {
     mux.register(epoch)
         .await
         .expect("an epoch's lanes register once")

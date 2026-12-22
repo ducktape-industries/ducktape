@@ -3,39 +3,88 @@ use commonware_cryptography::sha256::Digest;
 use commonware_runtime::Spawner;
 use commonware_storage::{
     Context,
-    journal::contiguous::{Contiguous as _, Many, variable},
-    qmdb::{self, sync::Database as _},
+    journal::{
+        self,
+        contiguous::{Contiguous as _, Many, variable},
+    },
 };
 
-use crate::{Commitment, Db, Error, Family, Op, Result, SyncTarget, Tuning};
+use crate::commitment::{Engine, Files, config};
+use crate::{Commitment, Error, Op, Result, SyncTarget};
 
 pub struct Receiving<E: Context + Spawner> {
     context: E,
     name: String,
     target: SyncTarget,
-    log: variable::Journal<E, Op>,
+    files: Files<E>,
 }
 
 impl<E: Context + Spawner> Receiving<E> {
-    pub(crate) async fn open(context: E, name: &str, target: SyncTarget) -> Result<Self> {
-        let config = crate::commitment::config(&context, name);
-        let log = <variable::Journal<E, Op> as qmdb::sync::Journal<Family>>::new(
-            context.child("log"),
-            config.journal_config,
-            target.range.clone(),
-        )
-        .await
-        .map_err(qmdb::Error::<Family>::from)?;
+    pub(crate) async fn open(
+        context: E,
+        name: &str,
+        files: Option<Files<E>>,
+        target: SyncTarget,
+    ) -> Result<Self> {
+        let (start, end) = (*target.range.start(), *target.range.end());
+        let config = config(name).log;
+        let left = match files {
+            Some(files) => Some(files),
+            None => {
+                let log = context.child("log");
+                match variable::Journal::init_at_most(log, config.clone(), end).await {
+                    Ok(log) => Some(Files { log, nodes: None }),
+                    Err(journal::Error::ItemPruned(_)) => None,
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        };
+        let covers = |files: &Files<E>| {
+            let bounds = files.log.bounds();
+            bounds.start <= start && start < bounds.end && bounds.end <= end
+        };
+        let files = match left {
+            Some(files) if covers(&files) => resumed(files, start).await?,
+            left => {
+                if let Some(left) = left {
+                    left.destroy().await?;
+                }
+                let fresh = context.child("fresh");
+                let log = variable::Journal::init_at_size(fresh, config, start).await?;
+                Files { log, nodes: None }
+            }
+        };
         Ok(Self {
             context,
             name: name.to_owned(),
             target,
-            log,
+            files,
         })
     }
 
     pub fn size(&self) -> u64 {
-        self.log.bounds().end
+        self.files.log.size()
+    }
+
+    pub fn into_files(self) -> Files<E> {
+        self.files
+    }
+
+    pub(crate) async fn kept_nodes(&self) -> Result<Option<Vec<Digest>>> {
+        if self.files.nodes.is_some() {
+            return Ok(Some(Vec::new()));
+        }
+        if self.size() != *self.target.range.end() {
+            return Ok(None);
+        }
+        let nodes = config(&self.name).nodes;
+        Engine::kept(
+            self.context.child("kept"),
+            nodes,
+            &self.files.log,
+            &self.target,
+        )
+        .await
     }
 
     pub async fn append(mut self, ops: &[Op]) -> Result<Self> {
@@ -52,42 +101,52 @@ impl<E: Context + Spawner> Receiving<E> {
                 end,
             });
         }
-        let (log, _) = self
-            .log
-            .append_many(Many::Flat(ops))
-            .await
-            .map_err(qmdb::Error::<Family>::from)?;
-        self.log = log;
+        (self.files.log, _) = self.files.log.append_many(Many::Flat(ops)).await?;
         Ok(self)
     }
 
     pub async fn sync(mut self) -> Result<Self> {
-        self.log = self.log.sync().await.map_err(qmdb::Error::<Family>::from)?;
+        self.files.log = self.files.log.sync().await?;
         Ok(self)
     }
 
     pub async fn finish(self, pinned: Vec<Digest>) -> Result<Commitment<E>> {
+        self.finish_or(pinned, &mut None).await
+    }
+
+    pub(crate) async fn finish_or(
+        mut self,
+        pinned: Vec<Digest>,
+        refused: &mut Option<Files<E>>,
+    ) -> Result<Commitment<E>> {
         let received = self.size();
         let end = *self.target.range.end();
         if received != end {
             return Err(Error::IncompleteSync { received, end });
         }
-        let config = crate::commitment::config(&self.context, &self.name);
-        let log = self.log.sync().await.map_err(qmdb::Error::<Family>::from)?;
-        let db = Db::<E>::from_sync_result(
+        self.files.log = self.files.log.sync().await?;
+        let nodes = config(&self.name).nodes;
+        let engine = Engine::received(
             self.context,
-            config,
-            log,
-            Some(pinned),
-            self.target.range,
-            Tuning::default().sync_apply_batch,
+            nodes,
+            self.files,
+            &self.target,
+            pinned,
+            refused,
         )
         .await?;
-        let actual = abi::Root(db.root().0);
-        let expected = abi::Root(self.target.root.0);
-        if actual != expected {
-            return Err(Error::RootMismatch { expected, actual });
-        }
-        Commitment::received(self.name, db).await
+        Commitment::over(self.name, engine).await
     }
+}
+
+async fn resumed<E: Context>(files: Files<E>, start: u64) -> Result<Files<E>> {
+    let (log, _) = files.log.prune(start).await?;
+    let nodes = match files.nodes {
+        Some(nodes) if *nodes.leaves() < log.bounds().start => {
+            nodes.destroy().await?;
+            None
+        }
+        nodes => nodes,
+    };
+    Ok(Files { log, nodes })
 }

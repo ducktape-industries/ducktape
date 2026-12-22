@@ -266,7 +266,7 @@ impl Exchange for Loopback {
         let published = Arc::new(statesync::Published::of(&node, None).unwrap());
         drop(node);
         let (served, hold) = statesync::held(published, &self.0.holds);
-        let number = hold.as_ref().map(statesync::Hold::number);
+        let number = Some(hold.number());
         let response = anchored(served, &*self.0).await;
         let ending: statesync::Ending = Box::pin(async move {
             let _hold = hold;
@@ -664,7 +664,7 @@ fn a_joiner_at_genesis_starts_from_the_genesis_block() {
         let Start::Genesis(block) = joined.anchor.start() else {
             panic!("a genesis tip starts from the genesis block");
         };
-        assert_eq!(block, network.source.genesis);
+        assert_eq!(block.inner(), &network.source.genesis);
         assert_eq!(block.digest(), network.source.genesis.digest());
     });
 }
@@ -1303,13 +1303,13 @@ impl Pruning {
     async fn probe_start(&self) -> u64 {
         let node = self.source.0.node.lock().await;
         let commitment = node.host().store().commitment("probe").unwrap();
-        *commitment.db().unwrap().bounds().start
+        commitment.bounds().unwrap().start
     }
 
     async fn probe_floor(&self) -> u64 {
         let node = self.source.0.node.lock().await;
         let commitment = node.host().store().commitment("probe").unwrap();
-        *commitment.db().unwrap().sync_boundary()
+        commitment.floor().unwrap()
     }
 
     async fn prune_past(&self, start: u64) {
@@ -1414,8 +1414,7 @@ fn sync_start(request: &Request) -> Option<u64> {
         return None;
     };
     let decoded =
-        <statesync::SyncRequest as commonware_codec::DecodeExt<_>>::decode(request.as_slice())
-            .unwrap();
+        <state::SyncRequest as commonware_codec::DecodeExt<_>>::decode(request.clone()).unwrap();
     Some(*decoded.start())
 }
 
@@ -2119,7 +2118,7 @@ impl Releasing {
     async fn probe_floor(&self) -> u64 {
         let node = self.source.0.node.lock().await;
         let commitment = node.host().store().commitment("probe").unwrap();
-        *commitment.db().unwrap().sync_boundary()
+        commitment.floor().unwrap()
     }
 
     async fn ask_probe_again_past_its_floor(&self) {
@@ -2430,8 +2429,8 @@ impl statesync::Place for Snapshot {
                 .child("discarded")
                 .with_attribute("program", program.as_str());
             let emptied = state::Commitment::open(context, &name).await.unwrap();
-            assert_eq!(emptied.height().await.unwrap(), None);
-            emptied.into_db().unwrap().destroy().await.unwrap();
+            assert_eq!(emptied.height().unwrap(), None);
+            emptied.destroy().await.unwrap();
         }
         Ok(())
     }
@@ -2560,7 +2559,7 @@ fn a_join_refuses_a_snapshot_short_of_its_newest_log_section_and_syncs_the_state
         )
         .await
         .map(|commitment| commitment.target().unwrap());
-        let opens_at_the_heads_target = matches!(&short, Ok(Some(target)) if *target == named);
+        let opens_at_the_heads_target = matches!(&short, Ok(target) if *target == named);
         assert!(
             !opens_at_the_heads_target,
             "the short copy opens at the snapshot's target"
@@ -2618,8 +2617,7 @@ fn a_join_refuses_a_snapshot_whose_copy_opens_cleanly_at_an_older_root_than_its_
         .target()
         .unwrap();
         assert_eq!(
-            opened,
-            Some(copied),
+            opened, copied,
             "the copy opens at the root it was copied at"
         );
         let discards = snapshot.discards.clone();
@@ -2657,12 +2655,12 @@ async fn answered(network: &Network, answers: statesync::AnswerBounds) -> (Vec<s
     let node = network.source.node.lock().await;
     let published = statesync::Published::of(&node, None).unwrap();
     drop(node);
-    let target = published.serving("probe").unwrap().target.clone().unwrap();
+    let target = published.serving("probe").unwrap().target.clone();
     let start = target.range.start();
     let size = target.range.end();
     let wanted = *size - *start;
     let max_ops = std::num::NonZeroU64::new(wanted).unwrap();
-    let request = statesync::SyncRequest::Operations {
+    let request = state::SyncRequest::Operations {
         size,
         start,
         max_ops,
@@ -2675,9 +2673,9 @@ async fn answered(network: &Network, answers: statesync::AnswerBounds) -> (Vec<s
     let statesync::Served::Answered(Response::Sync(bytes)) = served else {
         panic!("a sync of probe is answered");
     };
-    let config = (max_ops.get() as usize, state::codec_config());
-    let response = statesync::SyncResponse::decode_cfg(bytes.as_slice(), &config).unwrap();
-    let statesync::SyncResponse::Operations { operations, .. } = response else {
+    let max_ops = max_ops.get() as usize;
+    let response = state::SyncResponse::decode_cfg(bytes, &max_ops).unwrap();
+    let state::SyncResponse::Operations { operations, .. } = response else {
         panic!("a request for operations is answered with operations");
     };
     (operations, wanted)
@@ -2736,7 +2734,13 @@ async fn rules_page(network: &Network, at: u64, bound: usize) -> (Vec<u8>, Optio
         bytes: bound,
         ..Default::default()
     };
-    let served = serve(&published, &network.source.holds, Request::Rules { at }, bounds).await;
+    let served = serve(
+        &published,
+        &network.source.holds,
+        Request::Rules { at },
+        bounds,
+    )
+    .await;
     let statesync::Served::Answered(Response::Rules { bytes, next, .. }) = served else {
         panic!("a rules ask is answered with the protocol record");
     };
@@ -2750,7 +2754,10 @@ fn a_rules_answer_holds_one_byte_at_least_and_names_where_the_rest_begins() {
         let (whole, end) = rules_page(&network, 0, usize::MAX).await;
         assert!(whole.len() > 1, "the record has {} bytes", whole.len());
         assert_eq!(end, None);
-        assert_eq!(rules_page(&network, 0, 0).await, (whole[..1].to_vec(), Some(1)));
+        assert_eq!(
+            rules_page(&network, 0, 0).await,
+            (whole[..1].to_vec(), Some(1))
+        );
         let last = whole.len() as u64 - 1;
         assert_eq!(
             rules_page(&network, last, 0).await,
@@ -2876,5 +2883,118 @@ fn the_protocol_record_pages_by_cursor_to_the_bytes_its_hash_names() {
         }
         assert_eq!(read, abi::encode(node.recovery()));
         assert_eq!(hashes.len(), 1);
+    });
+}
+
+struct Read {
+    dir: tempfile::TempDir,
+    node: Node<Ctx>,
+    before: statesync::Published<Ctx>,
+}
+
+impl Read {
+    async fn joined(context: &Ctx, network: &mut Network) -> Read {
+        network
+            .advance(vec![frame(&key(11), vec![set(b"moving", b"0")])])
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let joining = join(
+            context.child("joiner"),
+            "joiner",
+            dir.path(),
+            NETWORK.to_vec(),
+            PAUSE,
+            network.exchange(),
+        );
+        let node = joining.await.unwrap().node;
+        let before = statesync::Published::of(&node, None).unwrap();
+        for value in 1..4u8 {
+            let step = set(b"moving", &[value]);
+            network.advance(vec![frame(&key(11), vec![step])]).await;
+        }
+        Read { dir, node, before }
+    }
+
+    async fn first_ops(&self) -> BTreeMap<String, Vec<state::Op>> {
+        let node = self.node.host().store();
+        let mut read = BTreeMap::new();
+        for program in node.programs() {
+            let serving = self.before.serving(program).unwrap();
+            let start = *serving.target.range.start();
+            let ops = serving.ops(start, std::num::NonZeroU64::MAX).await.unwrap();
+            read.insert(program.clone(), ops);
+        }
+        read
+    }
+
+    async fn readopts(mut self, context: &Ctx, network: &Network, exchange: impl Exchange) {
+        let read = self.first_ops().await;
+        let past = self.node.tip().unwrap().height;
+        let recovery = self.node.recovery().clone();
+        let (parts, adoption) = self.node.release().await.unwrap();
+        let readopting = statesync::readopt(
+            context.child("readopted"),
+            "joiner",
+            parts,
+            adoption,
+            NETWORK.to_vec(),
+            PAUSE,
+            exchange,
+            past,
+            recovery,
+        );
+        self.node = readopting.await.unwrap().node;
+        self.stands_where_the_source_does(context, network, read)
+            .await;
+    }
+
+    async fn stands_where_the_source_does(
+        self,
+        context: &Ctx,
+        network: &Network,
+        read: BTreeMap<String, Vec<state::Op>>,
+    ) {
+        let source = network.source.node.lock().await;
+        let root = source.host().root().unwrap();
+        assert_eq!(self.node.tip().unwrap(), source.tip().unwrap());
+        assert_eq!(self.node.host().root().unwrap(), root);
+        assert_eq!(self.first_ops().await, read);
+        let Read { dir, node, before } = self;
+        drop((node, before));
+        let reopened = Node::open(context.child("reopened"), "joiner", dir.path());
+        assert_eq!(reopened.await.unwrap().host().root().unwrap(), root);
+    }
+}
+
+#[test]
+fn a_node_readopts_the_state_while_a_reader_holds_what_it_published_before() {
+    deterministic::Runner::default().start(|context| async move {
+        let mut network = found(&context).await;
+        let read = Read::joined(&context, &mut network).await;
+        let exchange = network.exchange();
+        read.readopts(&context, &network, exchange).await;
+    });
+}
+
+#[test]
+fn a_read_node_readopts_the_state_again_when_the_sources_hold_ends() {
+    deterministic::Runner::default().start(|context| async move {
+        let mut network = found(&context).await;
+        let read = Read::joined(&context, &mut network).await;
+        let unholding = unholding(&network, 2);
+        let exchange = unholding.clone();
+        read.readopts(&context, &network, exchange).await;
+        assert_eq!(unholding.holds.load(Ordering::SeqCst), 3);
+    });
+}
+
+#[test]
+fn a_read_node_readopts_the_state_at_a_later_head_when_the_source_prunes_past_the_first() {
+    deterministic::Runner::default().start(|context| async move {
+        let mut network = found(&context).await;
+        let read = Read::joined(&context, &mut network).await;
+        let pruning = pruning_source(&network, Hold::Unheld, Vec::new());
+        read.readopts(&context, &network, pruning.clone()).await;
+        assert!(pruning.stale.load(Ordering::SeqCst) >= 1);
     });
 }

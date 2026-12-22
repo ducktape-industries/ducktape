@@ -3,7 +3,7 @@ use std::io;
 
 use abi::{ProgramId, Refusal};
 use borsh::{BorshDeserialize, BorshSerialize};
-use commonware_codec::{Decode, Encode, Read};
+use commonware_codec::{DecodeExt as _, Encode as _};
 use consensus::Anchor;
 use host::Tip;
 use state::SyncTarget;
@@ -114,7 +114,7 @@ fn write_targets<W: io::Write>(
 ) -> io::Result<()> {
     let targets: Vec<(&ProgramId, Vec<u8>)> = targets
         .iter()
-        .map(|(program, target)| (program, codec(target)))
+        .map(|(program, target)| (program, target.encode().to_vec()))
         .collect();
     targets.serialize(writer)
 }
@@ -122,16 +122,8 @@ fn write_targets<W: io::Write>(
 fn read_targets<R: io::Read>(reader: &mut R) -> io::Result<BTreeMap<ProgramId, SyncTarget>> {
     Vec::<(ProgramId, Vec<u8>)>::deserialize_reader(reader)?
         .into_iter()
-        .map(|(program, target)| Ok((program, decoded(&target, &())?)))
+        .map(|(program, target)| Ok((program, SyncTarget::decode(target).map_err(invalid)?)))
         .collect()
-}
-
-fn codec<T: Encode>(value: &T) -> Vec<u8> {
-    value.encode().to_vec()
-}
-
-fn decoded<T: Read>(bytes: &[u8], cfg: &T::Cfg) -> io::Result<T> {
-    T::decode_cfg(bytes, cfg).map_err(invalid)
 }
 
 fn invalid(error: impl ToString) -> io::Error {

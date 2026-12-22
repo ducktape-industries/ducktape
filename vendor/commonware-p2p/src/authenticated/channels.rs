@@ -3,17 +3,17 @@ use crate::{
     Channel, Delivery, Fate, Heard, Link, Message as NetworkMessage, Recipients, Refusal, Token,
     utils::limited::{CheckedSender, LimitedSender},
 };
-use commonware_utils::{
-    channel::{mpsc, oneshot},
-    sync::Mutex,
-};
-use futures::future::{FutureExt as _, Shared};
 use commonware_actor::{
     Feedback, Unreliable,
     mailbox::{self, UnreliablePolicy},
 };
 use commonware_cryptography::PublicKey;
 use commonware_runtime::{Clock, IoBufs, Metrics, Quota};
+use commonware_utils::{
+    channel::{mpsc, oneshot},
+    sync::Mutex,
+};
+use futures::future::{FutureExt as _, Shared};
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fmt::Debug,
@@ -149,6 +149,7 @@ impl<P: PublicKey> Debug for Declared<P> {
 #[derive(Clone, Debug)]
 pub(crate) struct Stated<P: PublicKey> {
     channel: Channel,
+    burst: u64,
     max_size: u32,
     messenger: Messenger<P>,
     tokens: Arc<AtomicU64>,
@@ -157,6 +158,11 @@ pub(crate) struct Stated<P: PublicKey> {
 }
 
 impl<P: PublicKey> Stated<P> {
+    /// The channel, and the most stated messages it holds for one link.
+    pub(crate) const fn burst(&self) -> (Channel, u64) {
+        (self.channel, self.burst)
+    }
+
     pub(crate) fn tell(&self, fate: Fate<P>) {
         let _ = self.fates.send(fate);
     }
@@ -255,7 +261,7 @@ impl<P: PublicKey, C: Clock> Sender<P, C> {
 impl<P, C> crate::LimitedSender for Sender<P, C>
 where
     P: PublicKey,
-    C: Clock + Send + 'static,
+    C: Clock,
 {
     type PublicKey = P;
     type Checked<'a>
@@ -294,7 +300,9 @@ where
     }
 
     fn states(&self, peer: &Self::PublicKey) -> bool {
-        self.stated.as_ref().is_some_and(|stated| stated.opens(peer))
+        self.stated
+            .as_ref()
+            .is_some_and(|stated| stated.opens(peer))
     }
 }
 
@@ -305,6 +313,7 @@ where
 /// Its capacity holds one quota burst from every peer allowed by the network configuration.
 pub struct Receiver<P: PublicKey> {
     receiver: mailbox::UnreliableReceiver<Inbound<P>>,
+    capacity: NonZeroUsize,
     fates: Option<mpsc::UnboundedReceiver<Fate<P>>>,
 }
 
@@ -317,11 +326,15 @@ impl<P: PublicKey> Debug for Receiver<P> {
 impl<P: PublicKey> Receiver<P> {
     pub(super) const fn new(
         receiver: mailbox::UnreliableReceiver<Inbound<P>>,
+        capacity: NonZeroUsize,
         fates: Option<mpsc::UnboundedReceiver<Fate<P>>>,
     ) -> Self {
-        Self { receiver, fates }
+        Self {
+            receiver,
+            capacity,
+            fates,
+        }
     }
-
 }
 
 async fn take<P: PublicKey>(
@@ -367,6 +380,10 @@ impl<P: PublicKey> crate::Receiver for Receiver<P> {
             taken = take(&mut self.receiver) => taken.map(heard),
         }
     }
+
+    fn capacity(&self) -> NonZeroUsize {
+        self.capacity
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -381,11 +398,7 @@ pub struct Channels<P: PublicKey> {
 }
 
 impl<P: PublicKey> Channels<P> {
-    pub fn new(
-        messenger: Arc<OwnedMessenger<P>>,
-        max_size: u32,
-        max_peers: NonZeroUsize,
-    ) -> Self {
+    pub fn new(messenger: Arc<OwnedMessenger<P>>, max_size: u32, max_peers: NonZeroUsize) -> Self {
         Self {
             messenger,
             max_size,
@@ -465,6 +478,7 @@ impl<P: PublicKey> Channels<P> {
             let (fates, fate_receiver) = mpsc::unbounded_channel();
             let stated = Stated {
                 channel,
+                burst: u64::from(rate.burst_size().get()),
                 max_size: self.max_size,
                 messenger: self.messenger.handle(),
                 tokens: Arc::new(AtomicU64::new(0)),
@@ -485,7 +499,7 @@ impl<P: PublicKey> Channels<P> {
                 rate,
                 stated,
             ),
-            Receiver::new(receiver, fates),
+            Receiver::new(receiver, capacity, fates),
         )
     }
 
@@ -502,27 +516,27 @@ impl<P: PublicKey> Channels<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Receiver as _;
     use commonware_cryptography::{
         Signer as _,
         ed25519::{PrivateKey, PublicKey},
     };
-    use commonware_runtime::{
-        BufferPooler as _, IoBuf, Runner as _, Supervisor as _, deterministic,
-    };
+    use commonware_runtime::{IoBuf, Runner as _, Supervisor as _, deterministic};
     use commonware_utils::{NZU32, NZUsize};
 
     #[test]
     fn registered_rate_sizes_inbound_mailbox_for_every_peer() {
         deterministic::Runner::default().start(|context| async move {
-            let messenger = Messenger::unbound(context.network_buffer_pool().clone());
+            let messenger = Messenger::unbound();
             let mut channels = Channels::new(messenger, 1024, NZUsize!(2));
             let quota = Quota::per_second(NZU32!(2));
             let (_, mut receiver) = channels.register(1, quota, context.child("channel"));
             let inbound = channels.receivers.get(&1).unwrap().1.clone();
             let peer = PrivateKey::from_seed(1).public_key();
 
-            // Two peers can each contribute a two-message quota burst. Overflow leaves the four
-            // accepted messages queued.
+            // Two peers can each contribute a two-message quota burst, so the receiver reports a
+            // capacity of four. Overflow leaves the four accepted messages queued.
+            assert_eq!(receiver.capacity(), NZUsize!(4));
             for _ in 0..4 {
                 assert!(
                     inbound
@@ -545,7 +559,7 @@ mod tests {
     fn a_full_inbound_keeps_a_stated_message_and_its_reader_returns_credit_or_refuses() {
         use crate::Receiver as _;
         deterministic::Runner::default().start(|context| async move {
-            let messenger = Messenger::unbound(context.network_buffer_pool().clone());
+            let messenger = Messenger::unbound();
             let mut channels = Channels::new(messenger, 1024, NZUsize!(1));
             let quota = Quota::per_second(NZU32!(1));
             let (_, mut receiver) = channels.register_stated(1, quota, context.child("channel"));
@@ -569,7 +583,10 @@ mod tests {
             );
             assert!(
                 inbound
-                    .enqueue(Inbound((peer.clone(), IoBuf::from(b"kept")), Some(ticket(7))))
+                    .enqueue(Inbound(
+                        (peer.clone(), IoBuf::from(b"kept")),
+                        Some(ticket(7))
+                    ))
                     .accepted()
             );
 
@@ -590,15 +607,18 @@ mod tests {
     #[test]
     fn a_link_grants_credit_only_once_its_peer_is_declared() {
         use futures::FutureExt as _;
-        deterministic::Runner::default().start(|context| async move {
-            let messenger = Messenger::<PublicKey>::unbound(context.network_buffer_pool().clone());
+        deterministic::Runner::default().start(|_context| async move {
+            let messenger = Messenger::<PublicKey>::unbound();
             let channels = Channels::new(messenger, 1024, NZUsize!(2));
             let early = PrivateKey::from_seed(1).public_key();
             let late = PrivateKey::from_seed(2).public_key();
             let declared = channels.declared();
 
             declared.declare([early.clone()]);
-            assert_eq!(channels.activation(&early).wait().now_or_never(), Some(true));
+            assert_eq!(
+                channels.activation(&early).wait().now_or_never(),
+                Some(true)
+            );
             let waiting = channels.activation(&late);
             assert_eq!(waiting.wait().now_or_never(), None);
 
@@ -614,7 +634,7 @@ mod tests {
     #[test]
     fn registered_rates_size_shared_outbound_mailbox() {
         deterministic::Runner::default().start(|context| async move {
-            let messenger = Messenger::<PublicKey>::unbound(context.network_buffer_pool().clone());
+            let messenger = Messenger::<PublicKey>::unbound();
             let mut channels = Channels::new(messenger, 1024, NZUsize!(2));
             let quota = Quota::per_second(NZU32!(2));
             let _ = channels.register(1, quota, context.child("first"));
@@ -628,13 +648,11 @@ mod tests {
     #[test]
     #[should_panic(expected = "router mailbox capacity overflow")]
     fn outbound_mailbox_size_panics_on_overflow() {
-        deterministic::Runner::default().start(|context| async move {
-            let messenger = Messenger::unbound(context.network_buffer_pool().clone());
-            let mut channels = Channels::<PublicKey>::new(messenger, 1024, NZUsize!(1));
-            channels.outbound_capacity = 1;
+        let messenger = Messenger::unbound();
+        let mut channels = Channels::<PublicKey>::new(messenger, 1024, NZUsize!(1));
+        channels.outbound_capacity = 1;
 
-            channels.outbound_mailbox_size(NonZeroUsize::new(usize::MAX).unwrap());
-        });
+        channels.outbound_mailbox_size(NonZeroUsize::new(usize::MAX).unwrap());
     }
 
     #[test]
@@ -642,7 +660,7 @@ mod tests {
     fn derived_capacity_panics_on_overflow() {
         let rate = Quota::per_second(NZU32!(2));
         deterministic::Runner::default().start(|context| async move {
-            let messenger = Messenger::unbound(context.network_buffer_pool().clone());
+            let messenger = Messenger::unbound();
             let mut channels =
                 Channels::<PublicKey>::new(messenger, 1024, NonZeroUsize::new(usize::MAX).unwrap());
             let _ = channels.register(0, rate, context);

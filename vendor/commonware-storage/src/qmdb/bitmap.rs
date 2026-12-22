@@ -1,13 +1,15 @@
-//! Activity-status bitmap. Owned by [`any::Db`](super::any::db::Db) and shared with live
+//! Activity-status bitmap. Owned by [`any::Db`](super::any::Db) and shared with
 //! [`MerkleizedBatch`](super::current::batch::MerkleizedBatch)es via `Arc<Shared<N>>`.
 //!
 //! `any::Db` mutates the inner [`bitmap::Prunable`] under a [`RwLock`] during `apply_batch` /
-//! `prune` / `rewind` while live batches read concurrently. Locking (not snapshotting) keeps
-//! memory at O(bitmap size); snapshots would couple memory to live-batch count and lifetime.
+//! `prune` while held batches read concurrently. Locking (not snapshotting) keeps memory at
+//! O(bitmap size). Snapshots would couple memory to the number of held batches and their lifetimes.
 //!
-//! Reads through an invalidated `MerkleizedBatch` (see its "Branch validity" docs) return
-//! inconsistent bytes; callers must drop invalid batches.
+//! Reads through a stale `MerkleizedBatch` (see its "Batch validity" docs) return `StaleRead`
+//! before they reach this bitmap, because database reads require a `Compatible` witness from
+//! [`crate::qmdb::chain`].
 
+use crate::merkle::{Family, Location};
 #[cfg(test)]
 use commonware_utils::bitmap::Readable as _;
 use commonware_utils::{
@@ -26,14 +28,14 @@ impl<const N: usize> Shared<N> {
         }
     }
 
-    /// Acquire a shared read guard over the committed bitmap. Kept private so external callers
+    /// Acquire a shared read guard over the DB's bitmap. Kept private so external callers
     /// go through [`bitmap::Readable`] (which doesn't expose a guard across `.await`).
     fn read(&self) -> RwLockReadGuard<'_, bitmap::Prunable<N>> {
         self.inner.read()
     }
 
     /// Acquire an exclusive write guard. By convention only the inner-`any` mutators
-    /// (`apply_batch`, `prune_bitmap`, `rewind`) hold the write lock.
+    /// (`apply_batch`, `prune_bitmap`) hold the write lock.
     pub(crate) fn write(&self) -> RwLockWriteGuard<'_, bitmap::Prunable<N>> {
         self.inner.write()
     }
@@ -44,41 +46,7 @@ impl<const N: usize> Shared<N> {
         self.read().ones_iter_from(from).next()
     }
 
-    /// Fill `out` with up to `limit` floor-raise candidates in `[scan_from, tip)`, holding a single
-    /// read guard for the whole batch. Returns the next `scan_from`.
-    ///
-    /// The candidate sequence is identical to repeatedly calling `any::batch::next_candidate`
-    /// (the test oracle): set bits in the committed prefix are returned in order via one
-    /// `ones_iter_from`, then locations at or beyond the committed boundary are returned
-    /// sequentially.
-    pub(crate) fn fill_candidates<T: From<u64>>(
-        &self,
-        scan_from: u64,
-        tip: u64,
-        limit: usize,
-        out: &mut Vec<T>,
-    ) -> u64 {
-        fill_from(&*self.read(), scan_from, tip, limit, out)
-    }
-
-    /// Packs the bits of chunk `chunk`, bit `i` at byte `i / 8` under mask `1 << (i % 8)`, with the
-    /// bits past the bitmap's length 0.
-    pub(crate) fn packed(&self, chunk: u64) -> [u8; N] {
-        let bitmap = self.read();
-        let bits = bitmap::Prunable::<N>::CHUNK_SIZE_BITS;
-        let len = bitmap.len();
-        let mut packed = [0u8; N];
-        for bit in 0..bits {
-            let at = chunk * bits + bit;
-            if at < len && bitmap.get_bit(at) {
-                packed[(bit / 8) as usize] |= 1 << (bit % 8);
-            }
-        }
-        packed
-    }
-
     /// Return the number of pruned bits. Acquires the read lock briefly.
-    #[cfg(any(test, feature = "test-traits"))]
     pub(crate) fn pruned_bits(&self) -> u64 {
         self.read().pruned_bits()
     }
@@ -90,43 +58,58 @@ impl<const N: usize> Shared<N> {
     }
 }
 
-/// The bitmap of `size` bits pruned to `pruned_chunks` that `chunks` hold in order, each by its
-/// index as [`Shared::packed`] packed it, which is the bitmap's own chunk layout: a whole chunk is
-/// pushed as it is. Chunks below `pruned_chunks`, kept before the log pruned past them, are passed
-/// over. None when `chunks` skips or lacks one.
-pub(crate) fn unpacked<const N: usize>(
-    pruned_chunks: u64,
-    size: u64,
-    chunks: impl Iterator<Item = (u64, [u8; N])>,
-) -> Option<bitmap::Prunable<N>> {
-    let mut chunks = chunks.skip_while(|(index, _)| *index < pruned_chunks);
-    let bits = bitmap::Prunable::<N>::CHUNK_SIZE_BITS;
-    let mut unpacked =
-        bitmap::Prunable::<N>::new_with_pruned_chunks(pruned_chunks as usize).ok()?;
-    let whole = size / bits;
-    for expected in pruned_chunks..whole {
-        let (index, chunk) = chunks.next()?;
-        if index != expected {
-            return None;
-        }
-        unpacked.push_chunk(&chunk);
-    }
-    let rest = size % bits;
-    if rest > 0 && whole >= pruned_chunks {
-        let (index, chunk) = chunks.next()?;
-        if index != whole {
-            return None;
-        }
-        for bit in 0..rest {
-            unpacked.push(bitmap::Prunable::<N>::get_bit_from_chunk(&chunk, bit));
-        }
-    }
-    Some(unpacked)
+/// Floor candidates in ascending location order, within and across successive fills. A source
+/// yields every location that may hold an active update in the batch chain. Below the database's
+/// size, it yields only locations whose activity bit is set.
+pub(crate) trait Candidates<F: Family> {
+    /// Append candidates in `[floor, tip)` in ascending order while `out.len() < limit`, returning
+    /// the next scan location. Successive calls resume there and preserve ascending order. Below
+    /// the database's size, candidates must have their activity bit set.
+    fn fill(
+        &mut self,
+        floor: Location<F>,
+        tip: u64,
+        limit: usize,
+        out: &mut Vec<Location<F>>,
+    ) -> Location<F>;
 }
 
-/// Core floor-raise scan over any [`bitmap::Readable`]: set bits in `[scan_from, min(len, tip))`
-/// ascending via one `ones_iter_from`, then locations in `[max(scan_from, len), tip)`
-/// sequentially. Fills `out` with up to `limit` candidates and returns the next `scan_from`.
+impl<F: Family, const N: usize> Candidates<F> for &Shared<N> {
+    fn fill(
+        &mut self,
+        floor: Location<F>,
+        tip: u64,
+        limit: usize,
+        out: &mut Vec<Location<F>>,
+    ) -> Location<F> {
+        Location::new(fill_from(&*self.read(), *floor, tip, limit, out))
+    }
+}
+
+/// A closure as a [`Candidates`] source, for tests with custom candidate sequences.
+#[cfg(test)]
+pub(crate) struct FnCandidates<T>(pub(crate) T);
+
+#[cfg(test)]
+impl<F: Family, T> Candidates<F> for FnCandidates<T>
+where
+    T: FnMut(Location<F>, u64, usize, &mut Vec<Location<F>>) -> Location<F>,
+{
+    fn fill(
+        &mut self,
+        floor: Location<F>,
+        tip: u64,
+        limit: usize,
+        out: &mut Vec<Location<F>>,
+    ) -> Location<F> {
+        (self.0)(floor, tip, limit, out)
+    }
+}
+
+/// Core floor candidate scan over any [`bitmap::Readable`]: set bits in
+/// `[scan_from, min(len, tip))` ascending via one `ones_iter_range`, then locations in
+/// `[max(scan_from, len), tip)` sequentially. Fills `out` with up to `limit` candidates and
+/// returns the next `scan_from`.
 ///
 /// The bitmap is read once per chunk (through the iterator), so a `B` whose reads go through
 /// interior mutability must not be mutated for the duration of the call.
@@ -142,15 +125,13 @@ pub(crate) fn fill_from<B: bitmap::Readable<N>, T: From<u64>, const N: usize>(
 
     let mut scan = scan_from;
     if scan < committed_end {
-        let mut ones = bitmap.ones_iter_from(scan);
+        let mut ones = bitmap.ones_iter_range(scan..committed_end);
         while out.len() < limit {
-            match ones.next() {
-                Some(idx) if idx < committed_end => {
-                    out.push(idx.into());
-                    scan = idx + 1;
-                }
-                _ => break,
-            }
+            let Some(idx) = ones.next() else {
+                break;
+            };
+            out.push(idx.into());
+            scan = idx + 1;
         }
     }
     while out.len() < limit {
@@ -177,7 +158,7 @@ impl<const N: usize> std::fmt::Debug for Shared<N> {
     }
 }
 
-/// [`bitmap::Readable`] over the DB's committed bitmap. Each call acquires the read lock briefly.
+/// [`bitmap::Readable`] over the DB's bitmap. Each call acquires the read lock briefly.
 impl<const N: usize> bitmap::Readable<N> for Shared<N> {
     fn complete_chunks(&self) -> usize {
         self.read().complete_chunks()

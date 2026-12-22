@@ -1,6 +1,6 @@
 use abi::chain::Tip;
-use bytes::{Buf, BufMut, Bytes};
-use commonware_codec::{EncodeSize, Error, RangeCfg, Read, ReadExt as _, Write, varint::UInt};
+use bytes::{BufMut, Bytes};
+use commonware_codec::{Buf, EncodeSize, Error, RangeCfg, Read, ReadExt as _, Write, varint::UInt};
 use commonware_consensus::Heightable;
 use commonware_consensus::types::Height;
 use commonware_cryptography::{Digestible, Hasher as _, Sha256, sha256};

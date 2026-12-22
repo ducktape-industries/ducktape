@@ -7,7 +7,7 @@ use abi::kernel::validators::Member;
 use abi::role::halo::Coordinators;
 use abi::{Refusal, reason};
 use chain_frame::frame::Frame;
-use commonware_codec::DecodeExt as _;
+use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use halo::{Lane, Seat};
 
@@ -96,7 +96,7 @@ pub fn coordinator_seats(listed: &Coordinators) -> Vec<Seat> {
         .iter()
         .filter_map(|coordinator| {
             Some(Seat {
-                key: PublicKey::decode(coordinator.key.as_slice()).ok()?,
+                key: PublicKey::decode(Copying(coordinator.key.as_slice())).ok()?,
                 halo: Some(coordinator.at.clone()),
                 https: None,
                 validator: false,
@@ -113,7 +113,7 @@ pub fn seats<'a>(
     members
         .into_iter()
         .filter_map(|member| {
-            let key = PublicKey::decode(member.key.as_slice()).ok()?;
+            let key = PublicKey::decode(Copying(member.key.as_slice())).ok()?;
             let validator = validators.contains(&member.key);
             let dialed_directly = !cleared.contains(&member.key);
             Some(Seat {

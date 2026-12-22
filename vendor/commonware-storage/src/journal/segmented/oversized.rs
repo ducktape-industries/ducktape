@@ -21,67 +21,58 @@
 //!
 //! # Crash Recovery
 //!
-//! On unclean shutdown, the index journal and glob may have different lengths:
-//! - Index entry pointing to non-existent glob data (dangerous)
-//! - Glob value without index entry (orphan - acceptable but cleaned up)
-//! - Glob sections without corresponding index sections (orphan sections - removed)
+//! Values are appended to the glob before their index entries, so an unclean shutdown can leave
+//! an index entry without durable value bytes, value bytes without an index entry, or a value
+//! section without an index section. The index is the authority. Recovery durably shortens it
+//! before releasing the value bytes it no longer references, so later appends cannot expose a
+//! dropped entry or its stale bytes. Each index section ends up paired with a value section that
+//! stops at its last retained entry, and value sections without an index section are removed.
 //!
-//! During initialization, crash recovery is performed:
-//! 1. Each section's last valid entry is found by scanning backwards: an entry is valid
-//!    only if its glob reference is in bounds (`value_offset + value_size <= glob_size`)
-//!    and its value's checksum verifies
-//! 2. Entries beyond the last valid one are skipped and the index journal is rewound
-//! 3. Orphan value sections (sections in glob but not in index) are removed
+//! The owner selects one of two recovery contracts at initialization.
 //!
-//! This allows async writes (glob first, then index) while ensuring consistency
-//! after recovery: a trailing run of entries that became durable ahead of their value
-//! bytes is rewound at the next init, whether the glob is short (range check) or covers
-//! the ranges with garbage (checksum check). Entries below the last valid one are kept
-//! without reading their values (monotonically increasing offsets make them range-valid),
-//! so their checksums are verified lazily at `get_value()`, which can fail for a kept
-//! entry if the underlying storage is corrupted. Rewinds (including the truncations
-//! recovery itself performs) make both journals' truncations durable before returning,
-//! so neither a dropped index entry nor the stale bytes it referenced can survive a
-//! crash once later appends may reuse the freed offsets.
+//! ## Checkpoint restore
 //!
-//! When a checkpoint is provided ([Oversized::init_with_checkpoint]), recovery restores the
-//! state instead of inferring one: each section below the checkpoint is adopted at its
-//! validated terminal boundary (without reading values), the checkpointed section is
-//! durably truncated to the committed size, and everything after it is removed. A
-//! missing or damaged durable boundary fails init rather than being repaired. Other
-//! committed damage the checkpoint covers surfaces lazily as read errors.
+//! [Oversized::init_with_checkpoint] restores a `(section, index size)` checkpoint that the owner
+//! published only after a completed [Oversized::sync] covered it. Each section below the
+//! checkpoint is adopted at its validated terminal boundary without reading values, the
+//! checkpoint section is durably truncated to the committed size, and everything after it is
+//! removed unread. A missing or damaged boundary the checkpoint covers fails init, and other
+//! committed damage surfaces lazily as read errors.
 //!
-//! Tracked recovery persists a per-section committed item count. Entries below the marker are
-//! adopted once their index/value boundary is proven, entries above it are value-verified in
-//! order, and the first invalid value truncates the section's remainder. Markers trail proven
-//! syncs, publishing once a section is durable and idle (or on an empty flush).
+//! Restoring the empty checkpoint `(0, 0)` on empty storage opens a fresh journal. A restored
+//! journal keeps no markers, so its owner is responsible for publishing each later checkpoint.
+//!
+//! ## Marker-tracked recovery
+//!
+//! [Oversized::init_with_markers] persists a per-section committed item count. Entries below the
+//! marker are adopted once their index/value boundary is proven, entries above it are
+//! value-verified in order, and the first invalid value truncates the section's remainder. Markers
+//! trail proven syncs, publishing once a section is durable and idle (or on an empty flush).
 
 use super::{
-    fixed::{
-        Config as FixedConfig, Journal as FixedJournal, RecoveryPreflight, Replay as FixedReplay,
-    },
-    glob::{Config as GlobConfig, Glob},
+    fixed::{Config as FixedConfig, Journal as FixedJournal, Recovery as FixedRecovery},
+    glob::{Config as GlobConfig, Glob, Recovery as GlobRecovery},
 };
 use crate::{
     Context, SyncCompletion,
     journal::{Error, durability::Barrier},
     metadata::{Config as MetadataConfig, Metadata},
 };
-use commonware_codec::{Codec, CodecFixed, CodecShared};
-use commonware_runtime::{Error as RError, Handle, ReadOptions};
+use commonware_codec::{Codec, CodecFixedShared, CodecShared};
+use commonware_runtime::{Handle, ReadOptions};
 use commonware_utils::sequence::U64 as SectionKey;
 use futures::{FutureExt as _, future::try_join};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     num::NonZeroUsize,
 };
-use tracing::{debug, warn};
+use tracing::warn;
 
 /// Trait for index entries that reference oversized values in glob storage.
 ///
 /// Implementations must provide access to the value location for crash recovery validation,
 /// and a way to set the location when appending.
-pub trait Record: CodecFixed<Cfg = ()> + Clone {
+pub trait Record: CodecFixedShared + Clone {
     /// Returns `(value_offset, value_size)` for crash recovery validation.
     fn value_location(&self) -> (u64, u32);
 
@@ -112,33 +103,26 @@ pub struct Config<C> {
     /// Buffer size for sequential index recovery.
     pub replay_buffer: NonZeroUsize,
 
-    /// Optional compression level for values (using zstd).
+    /// Optional zstd compression level for stored values.
+    ///
+    /// Keep the choice between `None` and `Some(_)` fixed while stored values are retained.
+    /// Only the compression level may change between initializations when compression is enabled.
     pub compression: Option<u8>,
 
     /// Codec configuration for values.
     pub codec_config: C,
 }
 
-/// Recovery contract applied while opening the index and value journals.
-///
-/// Exactly one mode establishes their shared boundary: `Restore` uses an explicit checkpoint,
-/// `Floors` preserves per-section validated prefixes while repairing any suffix, and `Infer`
-/// derives the boundary entirely from journal contents.
-enum Recovery<'a> {
-    Restore { section: u64, index_size: u64 },
-    Floors(&'a BTreeMap<u64, u64>),
-    Infer,
-}
-
 /// Durable recovery state for a journal that validates every uncommitted value during replay.
 struct Tracking<E: Context> {
-    /// Durable committed item count for each retained section.
+    /// Per-section committed item counts, including staged updates awaiting marker persistence.
     metadata: Metadata<E, SectionKey, u64>,
 
     /// Completion of the marker generation currently being persisted.
     marker_sync_pending: Option<SyncCompletion>,
 
-    /// Joint index/value durability proofs not yet fully published as markers.
+    /// Joint index/value durability proofs whose item counts are not yet fully published as
+    /// markers.
     barriers: BTreeMap<u64, Barrier>,
 }
 
@@ -161,14 +145,14 @@ impl<E: Context> Tracking<E> {
     /// A staged floor never exceeds durably synced data, so it is the newest boundary a
     /// replacement barrier may claim without observing a completed sync.
     fn barrier(&mut self, section: u64) -> &mut Barrier {
-        let floor = self
-            .metadata
-            .get(&SectionKey::new(section))
-            .copied()
-            .unwrap_or(0);
-        self.barriers
-            .entry(section)
-            .or_insert_with(|| Barrier::new(floor))
+        self.barriers.entry(section).or_insert_with(|| {
+            let floor = self
+                .metadata
+                .get(&SectionKey::new(section))
+                .copied()
+                .unwrap_or(0);
+            Barrier::new(floor)
+        })
     }
 
     /// Observe an in-flight marker without blocking and discard proofs it published.
@@ -200,13 +184,19 @@ impl<E: Context> Tracking<E> {
 
 /// State for the one marker-aware replay performed while opening a tracked journal.
 struct Validation {
-    /// Cursor state for the section currently being replayed.
+    /// Section whose cached `floor` and `truncated` state is active.
     current_section: Option<u64>,
+
+    /// Committed item count from the durable marker; replay checks value checksums only at or
+    /// above it.
     floor: u64,
+
+    /// Whether this section reached its first invalid value, so later index entries are skipped.
     truncated: bool,
 
-    /// First invalid position in each section, applied after replay releases the index journal.
-    rewinds: Vec<(u64, u64)>,
+    /// First invalid item position per section, converted to an index-byte truncation after
+    /// replay releases the index journal.
+    truncations: Vec<(u64, u64)>,
 
     /// Whether replay yielded an error that makes the journal unavailable.
     failed: bool,
@@ -218,7 +208,7 @@ impl Validation {
             current_section: None,
             floor: 0,
             truncated: false,
-            rewinds: Vec::new(),
+            truncations: Vec::new(),
             failed: false,
         }
     }
@@ -230,17 +220,25 @@ impl Validation {
 /// Provides coordinated operations and crash recovery.
 ///
 /// Mutating functions consume the journal and return it only on success: an error (or a dropped
-/// future) destroys the handle. [Oversized::replay] consumes the journal into an owned [Replay]
-/// reader, which returns it via [Replay::finish] once exhausted. Mutations on pruned sections
-/// fail with [Error::AlreadyPrunedToSection]. Check [Oversized::pruned] first to keep the
-/// handle.
+/// future) destroys the handle. Mutations on pruned sections fail with
+/// [Error::AlreadyPrunedToSection]. Check [Oversized::pruned] first to keep the handle.
 pub struct Oversized<E: Context, I: Record, V: Codec> {
     index: FixedJournal<E, I>,
     values: Glob<E, V>,
     tracking: Option<Tracking<E>>,
 }
 
-impl<E: Context, I: Record + Send + Sync, V: CodecShared> std::fmt::Debug for Oversized<E, I, V> {
+/// Owns both journals while initialization may still discard unreferenced data.
+struct Pending<E: Context, I: Record, V: Codec> {
+    /// Unpublished index whose per-section byte extents are reconciled with value storage.
+    index: FixedJournal<E, I>,
+
+    /// Unpublished values; bytes owned by a discarded index suffix are released only after its
+    /// truncation is durable.
+    values: GlobRecovery<E, V>,
+}
+
+impl<E: Context, I: Record, V: CodecShared> std::fmt::Debug for Oversized<E, I, V> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Oversized")
             .field("oldest_section", &self.oldest_section())
@@ -249,159 +247,77 @@ impl<E: Context, I: Record + Send + Sync, V: CodecShared> std::fmt::Debug for Ov
     }
 }
 
-impl<E: Context, I: Record + Send + Sync, V: CodecShared> Oversized<E, I, V> {
-    /// Initialize with inferred crash recovery.
-    ///
-    /// Recovery infers the durable state: it finds each section's last valid entry (in
-    /// bounds of the glob, checksum-verified) and rewinds the index journal to exclude
-    /// the entries beyond it.
-    pub async fn init(context: E, cfg: Config<V::Cfg>) -> Result<Self, Error> {
-        let replay_buffer = cfg.replay_buffer;
-        let journal = Self::init_inner(context, cfg, Recovery::Infer).await?;
-        journal.recover_inferred(replay_buffer).await
+impl<E: Context, I: Record, V: CodecShared> From<Pending<E, I, V>> for Oversized<E, I, V> {
+    /// Publish both journals after checkpoint restore. A restored journal keeps no markers.
+    fn from(recovery: Pending<E, I, V>) -> Self {
+        Self {
+            index: recovery.index,
+            values: recovery.values.finish(),
+            tracking: None,
+        }
     }
+}
 
-    /// Initialize with crash recovery restoring a durable checkpoint, as
-    /// `(section, index size)`.
-    ///
-    /// Recovery keeps exactly the checkpointed state: each section below `section` is
-    /// adopted at its validated terminal boundary, `section` is truncated to `index
-    /// size`, and everything after it is removed. A missing or damaged boundary the
-    /// checkpoint covers fails init with [Error::Corruption], while interior damage
-    /// below a boundary surfaces lazily as read errors. Callers must only provide a
-    /// checkpoint that was durably synced before it was published (see
-    /// [crate::freezer::Freezer]).
-    pub async fn init_with_checkpoint(
-        context: E,
-        cfg: Config<V::Cfg>,
-        checkpoint: (u64, u64),
-    ) -> Result<Self, Error> {
-        let (section, index_size) = checkpoint;
-        Self::init_inner(
-            context,
-            cfg,
-            Recovery::Restore {
-                section,
-                index_size,
-            },
-        )
-        .await
-    }
-
-    /// Initialize tracked recovery and return its required full replay.
-    ///
-    /// The caller must drain the replay and call [Replay::finish_tracked]. Entries below each
-    /// durable marker are retained after their cross-journal boundary is proven. Entries above it
-    /// are value-validated in order and the first invalid entry truncates its section.
-    pub async fn init_with_metadata(
-        context: &E,
-        cfg: Config<V::Cfg>,
-        metadata_partition: String,
-        read_options: ReadOptions,
-    ) -> Result<Replay<E, I, V>, Error> {
-        let replay_buffer = cfg.replay_buffer;
-
-        // Open the commit markers before the data they constrain.
-        let metadata = Metadata::init(
-            context.child("metadata"),
-            MetadataConfig {
-                partition: metadata_partition,
-                codec_config: (),
-            },
-        )
-        .await?;
-        let floors = metadata
-            .keys()
-            .map(|key| {
-                (
-                    u64::from(key),
-                    *metadata.get(key).expect("metadata key must have a value"),
-                )
-            })
-            .collect::<BTreeMap<_, _>>();
-
-        // Every advertised prefix is proven before ordinary suffix repair may mutate either
-        // journal. An empty sidecar retains the legacy inferred-recovery behavior.
-        let recovery = if floors.is_empty() {
-            Recovery::Infer
-        } else {
-            Recovery::Floors(&floors)
-        };
-        let mut journal = Self::init_inner(context.child("oversized"), cfg, recovery).await?;
-        journal.tracking = Some(Tracking {
-            metadata,
-            marker_sync_pending: None,
-            barriers: BTreeMap::new(),
-        });
-        let mut replay = journal.replay(0, 0, replay_buffer, read_options).await?;
-        replay.validation = Some(Validation::new());
-        Ok(replay)
-    }
-
-    /// Open the index and value journals, reconciling them per the selected [Recovery] mode.
-    async fn init_inner(
-        context: E,
-        cfg: Config<V::Cfg>,
-        recovery: Recovery<'_>,
-    ) -> Result<Self, Error> {
+impl<E: Context, I: Record, V: CodecShared> Pending<E, I, V> {
+    /// Split `cfg` into the configurations of the index and value journals.
+    fn configs(cfg: Config<V::Cfg>) -> (FixedConfig, GlobConfig<V::Cfg>) {
         let index_cfg = FixedConfig {
             partition: cfg.index_partition,
             page_cache: cfg.index_page_cache,
             write_buffer: cfg.index_write_buffer,
+            replay_buffer: cfg.replay_buffer,
         };
-        let index_context = context.child("index");
         let value_cfg = GlobConfig {
             partition: cfg.value_partition,
             compression: cfg.compression,
             codec_config: cfg.codec_config,
             write_buffer: cfg.value_write_buffer,
         };
-        let value_context = context.child("values");
-
-        let (index, values) = match recovery {
-            Recovery::Infer => {
-                let index = FixedJournal::init(index_context, index_cfg).await?;
-                (index, Glob::init(value_context, value_cfg).await?)
-            }
-            Recovery::Floors(minimum_items) => {
-                let preflight =
-                    FixedJournal::preflight_floors(index_context, index_cfg, minimum_items).await?;
-                let values = Glob::init(value_context, value_cfg).await?;
-                Self::validate_value_floors(&values, &preflight)?;
-                (preflight.finish().await?, values)
-            }
-            Recovery::Restore {
-                section,
-                index_size,
-            } => {
-                let preflight =
-                    FixedJournal::preflight_restore(index_context, index_cfg, section, index_size)
-                        .await?;
-                let values = Glob::init(value_context, value_cfg).await?;
-                let value_size = Self::validate_restore_values(&values, &preflight, section)?;
-                let index = preflight.finish().await?;
-
-                // The index truncation is already durable. Release its unreferenced values only
-                // after that proof, preserving the index-first crash-recovery order.
-                let values = values.rewind(section, value_size).await?;
-                (index, values.sync(section).await?)
-            }
-        };
-        Ok(Self {
-            index,
-            values,
-            tracking: None,
-        })
+        (index_cfg, value_cfg)
     }
 
-    /// Drain the fixed journal's ordered recovery pass, then reconcile the value tail of each
-    /// section. The replay buffer controls every forward index read.
-    async fn recover_inferred(self, buffer: NonZeroUsize) -> Result<Self, Error> {
-        let mut replay = self.replay(0, 0, buffer, ReadOptions::default()).await?;
-        while let Some(result) = replay.next().await {
-            result?;
-        }
-        replay.finish()?.repair().await
+    /// Prove each per-section validated prefix in both journals and return the recoveries that
+    /// repair the suffixes above them. The index recovery has modified nothing: its replay
+    /// starts only after every floor's value extent is verified.
+    async fn preflight_floors(
+        context: E,
+        cfg: Config<V::Cfg>,
+        floors: &BTreeMap<u64, u64>,
+        read_options: ReadOptions,
+    ) -> Result<(FixedRecovery<E, I>, GlobRecovery<E, V>), Error> {
+        let (index_cfg, value_cfg) = Self::configs(cfg);
+        let index =
+            FixedJournal::preflight_floors(context.child("index"), index_cfg, floors, read_options)
+                .await?;
+        let values = GlobRecovery::init(context.child("values"), value_cfg).await?;
+        Self::validate_value_floors(&values, &index)?;
+        Ok((index, values))
+    }
+
+    /// Open both journals at an explicit checkpoint, restoring `section` to `index_size` index
+    /// bytes and removing every later section unread.
+    async fn restore(
+        context: E,
+        cfg: Config<V::Cfg>,
+        section: u64,
+        index_size: u64,
+    ) -> Result<Self, Error> {
+        let (index_cfg, value_cfg) = Self::configs(cfg);
+        let preflight =
+            FixedJournal::preflight_restore(context.child("index"), index_cfg, section, index_size)
+                .await?;
+        let values =
+            GlobRecovery::init_bounded(context.child("values"), value_cfg, section).await?;
+        let value_size = Self::validate_restore_values(&values, &preflight, section)?;
+        let index = preflight.finish().await?;
+
+        // The index truncation is already durable. Release its unreferenced values only after
+        // that proof, preserving the index-first crash-recovery order.
+        let values = values.truncate(section, value_size).await?;
+        Ok(Self {
+            index,
+            values: values.sync(section).await?,
+        })
     }
 
     /// Return the value boundary owned by an optional terminal index entry.
@@ -417,99 +333,10 @@ impl<E: Context, I: Record + Send + Sync, V: CodecShared> Oversized<E, I, V> {
         })
     }
 
-    /// Perform crash recovery by validating index entries against glob contents.
-    ///
-    /// Only checks entries from the end of each section until one is valid. Since entries
-    /// are appended sequentially and value offsets are monotonically increasing within a
-    /// section, all earlier entries must be range-valid (their value checksums are
-    /// verified lazily at read).
-    async fn repair(mut self) -> Result<Self, Error> {
-        let chunk_size = FixedJournal::<E, I>::CHUNK_SIZE as u64;
-        let sections: Vec<u64> = self.index.sections().collect();
-
-        let mut rewound_index = Vec::new();
-        let mut rewound_values = Vec::new();
-        for section in sections {
-            let index_size = self.index.size(section)?;
-            let glob_size = match self.values.size(section) {
-                Ok(size) => size,
-                Err(Error::AlreadyPrunedToSection(oldest)) => {
-                    // This shouldn't happen in normal operation: prune() prunes the index
-                    // first, then the glob. A crash between these would leave the glob
-                    // NOT pruned (opposite of this case). We handle this defensively in
-                    // case of external manipulation or future changes.
-                    warn!(
-                        section,
-                        oldest, "index has section that glob already pruned"
-                    );
-                    0
-                }
-                Err(e) => return Err(e),
-            };
-
-            // Truncate any trailing partial entry
-            let entry_count = index_size / chunk_size;
-            let aligned_size = entry_count * chunk_size;
-            if aligned_size < index_size {
-                warn!(
-                    section,
-                    index_size, aligned_size, "trailing bytes detected: truncating"
-                );
-                self.index = self.index.rewind_section(section, aligned_size).await?;
-                rewound_index.push(section);
-            }
-
-            // Values are reachable only through index entries.
-            if entry_count == 0 {
-                if glob_size > 0 {
-                    debug!(section, glob_size, "truncating orphaned value bytes");
-                    self.values = self.values.rewind_section(section, 0).await?;
-                    rewound_values.push(section);
-                }
-                continue;
-            }
-
-            // Find last valid entry and target glob size
-            let (valid_count, glob_target) = self
-                .find_last_valid_entry(section, entry_count, glob_size)
-                .await?;
-
-            // Rewind index if any entries are invalid
-            if valid_count < entry_count {
-                let valid_size = valid_count * chunk_size;
-                debug!(section, entry_count, valid_count, "rewinding index");
-                self.index = self.index.rewind_section(section, valid_size).await?;
-                rewound_index.push(section);
-            }
-
-            // Truncate glob trailing garbage (can occur when value was written but
-            // index entry wasn't, or when index was truncated but glob wasn't)
-            if glob_size > glob_target {
-                debug!(
-                    section,
-                    glob_size, glob_target, "truncating glob trailing garbage"
-                );
-                self.values = self.values.rewind_section(section, glob_target).await?;
-                rewound_values.push(section);
-            }
-        }
-
-        // Make the truncations durable before appends can reuse the freed value ranges. A
-        // dropped index entry that stayed durable would be adopted by a later recovery
-        // referencing whatever bytes a subsequent append placed at its offsets, and stale
-        // glob bytes that stayed durable would satisfy a later entry's range with another
-        // record's frame.
-        self.values = self.values.sync(&rewound_values).await?;
-        self.index = self.index.sync(&rewound_index).await?;
-
-        // Clean up orphan value sections that don't exist in index
-        self.cleanup_orphan_value_sections().await
-    }
-
     /// Verify every floor's terminal value extent before repair can mutate either journal.
     fn validate_value_floors(
-        values: &Glob<E, V>,
-        preflight: &RecoveryPreflight<E, I>,
+        values: &GlobRecovery<E, V>,
+        preflight: &FixedRecovery<E, I>,
     ) -> Result<(), Error> {
         for (&section, entry) in preflight.boundaries() {
             let required = Self::boundary_value_end(section, entry)?;
@@ -530,8 +357,8 @@ impl<E: Context, I: Record + Send + Sync, V: CodecShared> Oversized<E, I, V> {
     /// Verify checkpoint-covered value extents against preflighted index boundaries, returning
     /// the checkpoint section's terminal value end.
     fn validate_restore_values(
-        values: &Glob<E, V>,
-        preflight: &RecoveryPreflight<E, I>,
+        values: &GlobRecovery<E, V>,
+        preflight: &FixedRecovery<E, I>,
         section: u64,
     ) -> Result<u64, Error> {
         // Every earlier section is immutable under the checkpoint, so its terminal index entry
@@ -546,9 +373,18 @@ impl<E: Context, I: Record + Send + Sync, V: CodecShared> Oversized<E, I, V> {
             }
         }
 
-        // A value-only section below the checkpoint proves that covered index data was lost.
+        // A value-only section between the oldest retained index section and the checkpoint
+        // proves that covered index data was lost. Value-only sections below the oldest index
+        // section are what a prune interrupted between its index and value removals leaves,
+        // and the restore removes them.
+        let oldest_index = *preflight
+            .boundaries()
+            .keys()
+            .next()
+            .expect("preflight records the checkpoint section");
         if let Some(orphan) = values.sections().find(|candidate| {
-            *candidate < section && !preflight.boundaries().contains_key(candidate)
+            (oldest_index..section).contains(candidate)
+                && !preflight.boundaries().contains_key(candidate)
         }) {
             return Err(Error::Corruption(format!(
                 "section {orphan} has values but no index"
@@ -589,16 +425,18 @@ impl<E: Context, I: Record + Send + Sync, V: CodecShared> Oversized<E, I, V> {
         // Remove each orphan section
         for section in orphan_sections {
             warn!(section, "removing orphan value section");
-            (self.values, _) = self.values.remove_section(section).await?;
+            self.values = self.values.remove_section(section).await?;
         }
 
         Ok(self)
     }
 
-    /// Truncate value suffixes that became unreachable while fixed replay repaired index pages.
+    /// Truncate each section's values to the end of its last index entry, then remove value
+    /// sections that have no index section. Values extend past the last entry when replay repairs
+    /// index pages or validation truncates a section at its first invalid value.
     async fn align_values_to_index(mut self) -> Result<Self, Error> {
         let sections = self.index.sections().collect::<Vec<_>>();
-        let mut rewound = Vec::new();
+        let mut value_truncations = BTreeMap::new();
         for section in sections {
             let target = Self::boundary_value_end(section, &self.index.last(section).await?)?;
             let retained = self.values.size(section)?;
@@ -608,59 +446,23 @@ impl<E: Context, I: Record + Send + Sync, V: CodecShared> Oversized<E, I, V> {
                 )));
             }
             if retained > target {
-                self.values = self.values.rewind_section(section, target).await?;
-                rewound.push(section);
+                value_truncations.insert(section, target);
             }
         }
-        self.values = self.values.sync(&rewound).await?;
+        self.values = self.values.truncate_sections(&value_truncations).await?;
         self.cleanup_orphan_value_sections().await
     }
 
-    /// Find the number of valid entries and the corresponding glob target size.
-    ///
-    /// Scans backwards from the last entry until a valid one is found: an entry is valid
-    /// only if its byte range fits within the glob and its value's checksum verifies.
-    /// Returns `(valid_count, glob_target)` where `glob_target` is the end offset
-    /// of the last valid entry's value.
-    async fn find_last_valid_entry(
-        &self,
-        section: u64,
-        entry_count: u64,
-        glob_size: u64,
-    ) -> Result<(u64, u64), Error> {
-        for pos in (0..entry_count).rev() {
-            match self.index.get(section, pos).await {
-                Ok(entry) => {
-                    let (offset, size) = entry.value_location();
-                    let entry_end = offset.saturating_add(u64::from(size));
-                    if entry_end <= glob_size && self.values.verify(section, offset, size).await? {
-                        return Ok((pos + 1, entry_end));
-                    }
-                    if pos == entry_count - 1 {
-                        warn!(
-                            section,
-                            pos, glob_size, entry_end, "invalid entry: glob truncated or corrupt"
-                        );
-                    }
-                }
-                Err(Error::ItemOutOfRange(_) | Error::Runtime(RError::InvalidChecksum)) => {
-                    if pos == entry_count - 1 {
-                        warn!(section, pos, "corrupted last entry, scanning backwards");
-                    }
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        Ok((0, 0))
-    }
-
     /// Reconcile durable markers with the retained state after tracked startup recovery.
-    async fn reconcile_markers(mut self) -> Result<Self, Error> {
-        let mut tracking = self
-            .tracking
-            .take()
-            .expect("tracked replay preserves its recovery state");
-
+    ///
+    /// Markers rise to each section's replayed length without syncing the data journals. The
+    /// retained entries were readable when the run began, which the [commonware_runtime::Storage]
+    /// durability contract makes crash-durable, and recovery truncations are durable before this
+    /// runs. Returns the published tracked journal.
+    async fn reconcile_markers(
+        self,
+        mut tracking: Tracking<E>,
+    ) -> Result<Oversized<E, I, V>, Error> {
         let mut dirty = false;
         for section in self.index.sections() {
             let items = self.index.section_len(section)?;
@@ -671,54 +473,88 @@ impl<E: Context, I: Record + Send + Sync, V: CodecShared> Oversized<E, I, V> {
             (tracking.metadata, marker) = tracking.metadata.start_sync().await?;
             tracking.marker_sync_pending = Some(marker.boxed().shared());
         }
-        self.tracking = Some(tracking);
-        Ok(self)
+        Ok(Oversized {
+            index: self.index,
+            values: self.values.finish(),
+            tracking: Some(tracking),
+        })
+    }
+}
+
+impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
+    /// Initialize with crash recovery restoring a durable `(section, index size)` checkpoint.
+    ///
+    /// Recovery keeps exactly the checkpointed state. Each section below `section` is adopted at
+    /// its validated terminal boundary, `section` is truncated to `index size`, and everything
+    /// after it is removed without being opened. A prune interrupted between its index and value
+    /// removals can leave value sections older than the oldest retained index section, and
+    /// recovery removes them too.
+    ///
+    /// A missing or damaged boundary the checkpoint covers fails init with [Error::Corruption],
+    /// and interior damage below a boundary surfaces lazily as read errors. Every blob name in
+    /// the index and value partitions must still decode as a section number, including those
+    /// after the checkpoint.
+    ///
+    /// Callers must only provide a checkpoint that was durably synced before it was published. The
+    /// empty checkpoint `(0, 0)` opens empty storage without creating or writing any blob.
+    pub async fn init_with_checkpoint(
+        context: E,
+        cfg: Config<V::Cfg>,
+        checkpoint: (u64, u64),
+    ) -> Result<Self, Error> {
+        let (section, index_size) = checkpoint;
+        let journal = Pending::restore(context, cfg, section, index_size).await?;
+        Ok(journal.cleanup_orphan_value_sections().await?.into())
     }
 
-    /// Lower tracked floors before an operation can free any bytes they authorize.
-    async fn prepare_rewind(
-        &mut self,
-        section: u64,
-        index_size: u64,
-        remove_later: bool,
-    ) -> Result<(), Error> {
-        let Some(mut tracking) = self.tracking.take() else {
-            return Ok(());
-        };
-        let items = index_size / FixedJournal::<E, I>::CHUNK_SIZE as u64;
-        let mut dirty = false;
+    /// Initialize using durable per-section validation markers and return the [Recovery] to drain.
+    ///
+    /// The caller must drain it and call [Recovery::finish]. Entries below each durable marker are
+    /// retained after their cross-journal boundary is proven. Entries above it are value-validated
+    /// in order and the first invalid entry truncates its section.
+    pub async fn init_with_markers(
+        context: E,
+        cfg: Config<V::Cfg>,
+        marker_partition: String,
+        read_options: ReadOptions,
+    ) -> Result<Recovery<E, I, V>, Error> {
+        // Open the commit markers before the data they constrain.
+        let metadata: Metadata<E, SectionKey, u64> = Metadata::init(
+            context.child("metadata"),
+            MetadataConfig {
+                partition: marker_partition,
+                codec_config: (),
+            },
+        )
+        .await?;
+        let floors = metadata
+            .keys()
+            .map(|key| {
+                (
+                    u64::from(key),
+                    *metadata.get(key).expect("metadata key must have a value"),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
 
-        if remove_later {
-            tracking.metadata.retain(|key, _| {
-                let keep = u64::from(key) <= section;
-                dirty |= !keep;
-                keep
-            });
-        }
-        let key = SectionKey::new(section);
-        if tracking
-            .metadata
-            .get(&key)
-            .is_some_and(|floor| *floor > items)
-        {
-            tracking.metadata.put(key, items);
-            dirty = true;
-        }
-        if dirty {
-            tracking.metadata = tracking.metadata.sync().await?;
-            tracking.marker_sync_pending = None;
-        }
+        // Every advertised prefix is proven before ordinary suffix repair may mutate either
+        // journal. An empty sidecar commits no prefix, so replay validates every value.
+        let (index, values) =
+            Pending::preflight_floors(context, cfg, &floors, read_options).await?;
 
-        if remove_later {
-            tracking
-                .barriers
-                .retain(|candidate, _| *candidate <= section);
-        }
-        if let Some(barrier) = tracking.barriers.get_mut(&section) {
-            barrier.truncate(items);
-        }
-        self.tracking = Some(tracking);
-        Ok(())
+        // Keep the durable floors attached while replay validates each uncommitted suffix.
+        Ok(Recovery {
+            index,
+            values,
+            validation: Validation::new(),
+            tracking: Tracking {
+                metadata,
+                marker_sync_pending: None,
+                barriers: BTreeMap::new(),
+            },
+            in_progress: false,
+            interrupted: false,
+        })
     }
 
     /// Append entry + value.
@@ -778,41 +614,11 @@ impl<E: Context, I: Record + Send + Sync, V: CodecShared> Oversized<E, I, V> {
         self.values.get(section, offset, size).await
     }
 
-    /// Consumes the journal and returns an owned [Replay] reader over index entries
-    /// starting from `start_position` in `start_section`.
-    ///
-    /// Setup flushes the index journal's buffered pages so the reader observes every
-    /// accepted write. Every backing index-journal read performed by the returned
-    /// replay uses `read_options`, including reads after advancing to another
-    /// section.
-    pub async fn replay(
-        self,
-        start_section: u64,
-        start_position: u64,
-        buffer: NonZeroUsize,
-        read_options: ReadOptions,
-    ) -> Result<Replay<E, I, V>, Error> {
-        let Self {
-            index,
-            values,
-            tracking,
-        } = self;
-        let index = index
-            .replay(start_section, start_position, buffer, read_options)
-            .await?;
-        Ok(Replay {
-            index,
-            values,
-            tracking,
-            validation: None,
-        })
-    }
-
     /// Start a joint data sync and publish only previously completed tracked boundaries.
     ///
-    /// The returned handle covers only the requested data syncs. Marker generations trail
-    /// data durability by design, and a marker failure surfaces as [Error::Metadata] when a
-    /// later request observes it.
+    /// The returned handle covers only the requested data syncs. Marker generations trail data
+    /// durability, and a marker failure surfaces as [Error::Metadata] when a later request
+    /// observes it.
     pub(crate) async fn start_sync_tracked(
         mut self,
         sections: &BTreeSet<u64>,
@@ -969,77 +775,6 @@ impl<E: Context, I: Record + Send + Sync, V: CodecShared> Oversized<E, I, V> {
         Ok((self, index_pruned || value_pruned))
     }
 
-    /// Derive the value boundary owned by `section`'s last entry after an index rewind.
-    ///
-    /// A rewind to zero may leave no section behind, which owns no value bytes.
-    async fn rewound_value_end(&self, section: u64, index_size: u64) -> Result<u64, Error> {
-        match self.index.last(section).await {
-            Ok(Some(entry)) => {
-                let (offset, size) = entry.value_location();
-                offset
-                    .checked_add(u64::from(size))
-                    .ok_or(Error::OffsetOverflow)
-            }
-            Ok(None) => Ok(0),
-            Err(Error::SectionOutOfRange(_)) if index_size == 0 => Ok(0),
-            Err(e) => Err(e),
-        }
-    }
-
-    /// Rewind both journals to a specific section and index size.
-    ///
-    /// This rewinds the section to the given index size and removes all sections
-    /// after the given section. The value size is derived from the last entry.
-    ///
-    /// Both of `section`'s truncations are durable before this returns: a crash recovers
-    /// `section` to either its pre-rewind or its post-rewind state. Each journal removes
-    /// its later sections (newest first) before truncating `section`, and those removals
-    /// carry the storage layer's removal durability.
-    pub async fn rewind(mut self, section: u64, index_size: u64) -> Result<Self, Error> {
-        self.prepare_rewind(section, index_size, true).await?;
-
-        // Rewind index first (this also removes sections after `section`)
-        self.index = self.index.rewind(section, index_size).await?;
-
-        // Derive value size from last entry (section may not exist if empty)
-        let value_size = self.rewound_value_end(section, index_size).await?;
-
-        // Make the index truncation durable before the values are rewound: rewinding the
-        // values frees their ranges for reuse by later appends, and a dropped index entry
-        // that stayed durable would be adopted referencing whatever bytes a later append
-        // placed at its offsets.
-        self.index = self.index.sync(section).await?;
-
-        // Rewind values (this also removes sections after `section`)
-        self.values = self.values.rewind(section, value_size).await?;
-        self.values = self.values.sync(section).await?;
-        Ok(self)
-    }
-
-    /// Rewind only the given section to a specific index size.
-    ///
-    /// Unlike `rewind`, this does not affect other sections.
-    /// The value size is derived from the last entry after rewinding the index.
-    ///
-    /// Both truncations are made durable before returning (see [Self::rewind]).
-    pub async fn rewind_section(mut self, section: u64, index_size: u64) -> Result<Self, Error> {
-        self.prepare_rewind(section, index_size, false).await?;
-
-        // Rewind index first
-        self.index = self.index.rewind_section(section, index_size).await?;
-
-        // Derive value size from last entry (section may not exist if empty)
-        let value_size = self.rewound_value_end(section, index_size).await?;
-
-        // Make the index truncation durable before the values are rewound (see Self::rewind).
-        self.index = self.index.sync(section).await?;
-
-        // Rewind values
-        self.values = self.values.rewind_section(section, value_size).await?;
-        self.values = self.values.sync(section).await?;
-        Ok(self)
-    }
-
     /// Get index size for checkpoint.
     ///
     /// The value size can be derived from the last entry's location when needed.
@@ -1092,46 +827,72 @@ impl<E: Context, I: Record + Send + Sync, V: CodecShared> Oversized<E, I, V> {
     }
 }
 
-/// Owned replay reader over an [Oversized]'s index entries.
+/// Validating startup recovery returned by [Oversized::init_with_markers].
 ///
-/// Yields `(section, position, entry)` in order. Dropping the reader before it is exhausted
-/// destroys the journal: recovery is re-initialization. Call [Replay::finish] on an exhausted
-/// reader to get the journal back.
-pub struct Replay<E: Context, I: Record, V: Codec> {
-    index: FixedReplay<E, I>,
-    values: Glob<E, V>,
-    tracking: Option<Tracking<E>>,
-    validation: Option<Validation>,
+/// Yields `(section, position, entry)` in order, verifying each value at or above its section's
+/// durable marker until the first invalid one. Dropping it before [Recovery::finish] destroys the
+/// handle, and the owner must initialize again.
+pub struct Recovery<E: Context, I: Record, V: Codec> {
+    /// Index recovery, which modifies nothing until its first entry is requested.
+    index: FixedRecovery<E, I>,
+
+    /// Value recovery owner that validates entries at or above each durable floor until the
+    /// first invalid value.
+    values: GlobRecovery<E, V>,
+
+    /// Cursor and deferred truncation state for the replay.
+    validation: Validation,
+
+    /// Durable markers whose floors bound value validation.
+    tracking: Tracking<E>,
+
+    in_progress: bool,
+    interrupted: bool,
 }
 
-impl<E: Context, I: Record + Send + Sync, V: CodecShared> Replay<E, I, V> {
-    /// Returns the next `(section, position, entry)`, or `None` once every section is
-    /// exhausted.
+impl<E: Context, I: Record, V: CodecShared> Recovery<E, I, V> {
+    /// Returns the next `(section, position, entry)`, or `None` once every section is exhausted.
     ///
-    /// An index error ends the section that produced it, and iteration continues with
-    /// the next section. A value-verification error is returned without ending its
-    /// section and dooms the tracked replay: finishing it fails with
-    /// [Error::ReplayFailed]. Errors while mutating storage to repair a section, and
-    /// [Error::ReplayInterrupted], end the replay.
+    /// The first call opens the index sections, which may discard a torn tail page. An error
+    /// opening them ends the replay.
+    ///
+    /// An index error ends the section that produced it, and iteration continues with the next
+    /// section. A value-verification error is returned without ending its section, and finishing
+    /// the recovery then fails with [Error::ReplayFailed]. Errors while mutating storage to repair
+    /// a section end the replay. Dropping a pending call also ends it. The next call returns
+    /// [Error::ReplayInterrupted] and [Recovery::finish] fails.
     pub async fn next(&mut self) -> Option<Result<(u64, u64, I), Error>> {
+        if self.interrupted {
+            return None;
+        }
+        if self.in_progress {
+            self.in_progress = false;
+            self.interrupted = true;
+            return Some(Err(Error::ReplayInterrupted));
+        }
+
+        // Leave this set if the future is dropped at any await in the replay.
+        self.in_progress = true;
+        let result = self.next_inner().await;
+        self.in_progress = false;
+        result
+    }
+
+    async fn next_inner(&mut self) -> Option<Result<(u64, u64, I), Error>> {
         loop {
             let result = self.index.next().await?;
             let (section, position, entry) = match result {
                 Ok(entry) => entry,
                 Err(err) => return Some(Err(err)),
             };
-            let (tracking, validation) = (&self.tracking, &mut self.validation);
-            let Some(validation) = validation else {
-                return Some(Ok((section, position, entry)));
-            };
+            let validation = &mut self.validation;
 
             // Each section validates forward from its durable floor. Once one value fails, later
             // entries in that section are outside the retained prefix and are not yielded.
             if validation.current_section != Some(section) {
                 validation.current_section = Some(section);
-                validation.floor = tracking
-                    .as_ref()
-                    .expect("tracked replay preserves its recovery state")
+                validation.floor = self
+                    .tracking
                     .metadata
                     .get(&SectionKey::new(section))
                     .copied()
@@ -1149,7 +910,8 @@ impl<E: Context, I: Record + Send + Sync, V: CodecShared> Replay<E, I, V> {
             match self.values.verify(section, offset, size).await {
                 Ok(true) => return Some(Ok((section, position, entry))),
                 Ok(false) => {
-                    validation.rewinds.push((section, position));
+                    warn!(section, position, "invalid value detected: truncating");
+                    validation.truncations.push((section, position));
                     validation.truncated = true;
                 }
                 Err(err) => {
@@ -1162,44 +924,34 @@ impl<E: Context, I: Record + Send + Sync, V: CodecShared> Replay<E, I, V> {
 
     /// Returns the journal.
     ///
-    /// Fails when the reader was not fully drained or yielded an error: the journal is
-    /// destroyed and recovery is re-initialization.
-    pub fn finish(self) -> Result<Oversized<E, I, V>, Error> {
-        if self.validation.is_some() {
+    /// Fails with [Error::ReplayFailed] when the recovery was not fully drained, yielded an
+    /// error, or was interrupted. Otherwise each section is durably truncated at its first
+    /// invalid entry, values no retained entry references are released, and the retained
+    /// lengths are staged as the next markers.
+    pub async fn finish(self) -> Result<Oversized<E, I, V>, Error> {
+        if self.in_progress || self.interrupted || self.validation.failed {
             return Err(Error::ReplayFailed);
         }
-        Ok(Oversized {
-            index: self.index.finish()?,
+        let mut journal = Pending {
+            index: self.index.finish().await?,
             values: self.values,
-            tracking: self.tracking,
-        })
-    }
-
-    /// Finish marker-aware startup recovery and return the tracked journal.
-    pub async fn finish_tracked(self) -> Result<Oversized<E, I, V>, Error> {
-        let Some(validation) = self.validation else {
-            return Err(Error::ReplayFailed);
-        };
-        if validation.failed {
-            return Err(Error::ReplayFailed);
-        }
-        let mut journal = Oversized {
-            index: self.index.finish()?,
-            values: self.values,
-            tracking: self.tracking,
         };
 
-        // Apply each section's first invalid position only after replay releases the index
-        // journal, then publish the exact retained lengths as the next marker generation.
+        // Apply each section's first invalid position to the index only after replay releases the
+        // index journal. Each truncation is durable before the alignment truncates the values past
+        // it, and the exact retained lengths are then published as the next marker generation.
         let chunk_size = FixedJournal::<E, I>::CHUNK_SIZE as u64;
-        for (section, items) in validation.rewinds {
+        for (section, items) in self.validation.truncations {
             let index_size = items.checked_mul(chunk_size).ok_or(Error::OffsetOverflow)?;
-            journal = journal.rewind_section(section, index_size).await?;
+            journal.index = journal
+                .index
+                .truncate_pending_section(section, index_size)
+                .await?;
         }
         journal
             .align_values_to_index()
             .await?
-            .reconcile_markers()
+            .reconcile_markers(self.tracking)
             .await
     }
 }
@@ -1207,20 +959,39 @@ impl<E: Context, I: Record + Send + Sync, V: CodecShared> Replay<E, I, V> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_codec::{FixedSize, Read, ReadExt, Write};
+    use commonware_codec::{Buf, FixedSize, Read, ReadExt, Write};
     use commonware_cryptography::Crc32;
     use commonware_macros::test_traced;
     use commonware_runtime::{
-        Blob as _, Buf, BufMut, BufferPooler, Runner, Storage as _, Supervisor as _, WriteOptions,
+        Blob as _, BufMut, Clock as _, Error as RError, Runner, Storage as _, Supervisor as _,
+        WriteOptions,
         buffer::paged::{CacheRef, corrupt_page},
         deterministic,
-        mocks::{DelayedSyncContext, PendingSyncs, SyncFaultContext, drive_pending_syncs},
+        mocks::{
+            DeferredSync, DelayedSyncContext, MutationFaultContext, MutationFaults, PendingSyncs,
+            ReadGateContext, SyncFaultContext, drive_pending_syncs, next_pending_sync,
+        },
     };
-    use commonware_utils::{NZU16, NZUsize};
+    use commonware_utils::{NZU16, NZUsize, Widen, probability};
+    use std::time::Duration;
 
     /// Convert offset + size to byte end position (for truncation tests).
     fn byte_end(offset: u64, size: u32) -> u64 {
         offset + u64::from(size)
+    }
+
+    /// Leave a partial terminal index page that paged recovery would repair on open.
+    async fn tear_index_tail(
+        context: &impl commonware_runtime::Storage,
+        cfg: &Config<()>,
+        section: u64,
+    ) {
+        let (blob, len) = context
+            .open(&cfg.index_partition, &section.to_be_bytes())
+            .await
+            .expect("failed to open index blob");
+        blob.resize(len - 1).await.expect("failed to tear tail");
+        blob.sync().await.expect("failed to sync torn tail");
     }
 
     /// Test index entry that stores a u64 id and references a value.
@@ -1268,6 +1039,9 @@ mod tests {
         const SIZE: usize = u64::SIZE + u64::SIZE + u32::SIZE;
     }
 
+    /// Encoded size of one index entry.
+    const ENTRY_SIZE: u64 = TestEntry::SIZE as u64;
+
     impl Record for TestEntry {
         fn value_location(&self) -> (u64, u32) {
             (self.value_offset, self.value_size)
@@ -1280,11 +1054,130 @@ mod tests {
         }
     }
 
-    fn test_cfg(pooler: &impl BufferPooler) -> Config<()> {
+    /// Aligning value tails to the index truncates independent sections concurrently, so each
+    /// section's durable value truncation reaches its sync before any of them completes.
+    #[test]
+    fn test_oversized_orphan_value_alignment_sync_concurrency() {
+        deterministic::Runner::default().start(|context| async move {
+            let cfg = entry_cfg();
+
+            // Seed one durable entry per section.
+            let mut journal: Oversized<_, TestEntry, TestValue> =
+                Oversized::init_with_checkpoint(context.child("seed"), cfg.clone(), (0, 0))
+                    .await
+                    .unwrap();
+            for section in 1..=2 {
+                (journal, _, _, _) = journal
+                    .append(section, TestEntry::new(section, 0, 0), &[section as u8; 16])
+                    .await
+                    .unwrap();
+            }
+            journal = journal.sync_all().await.unwrap();
+
+            // The value sync materializes a crash image with durable value tails and
+            // index additions still confined to the larger index write buffers.
+            for section in 1..=2 {
+                (journal, _, _, _) = journal
+                    .append(
+                        section,
+                        TestEntry::new(100 + section, 0, 0),
+                        &[(100 + section) as u8; 16],
+                    )
+                    .await
+                    .unwrap();
+            }
+            journal.values = journal.values.sync_all().await.unwrap();
+            drop(journal);
+
+            // Reopen and replay the index, leaving each section's value tail longer than its
+            // last retained entry.
+            let outer = PendingSyncs::default();
+            let inner = PendingSyncs::default();
+            let delayed = DelayedSyncContext {
+                inner: DelayedSyncContext {
+                    inner: context.child("open"),
+                    pending: inner.clone(),
+                },
+                pending: outer.clone(),
+            };
+            let (mut index, values) = Pending::<_, TestEntry, TestValue>::preflight_floors(
+                delayed,
+                cfg.clone(),
+                &BTreeMap::new(),
+                ReadOptions::default(),
+            )
+            .await
+            .unwrap();
+            while let Some(item) = index.next().await {
+                item.unwrap();
+            }
+            let recovery = Pending {
+                index: index.finish().await.unwrap(),
+                values,
+            };
+            for section in 1..=2 {
+                assert_eq!(recovery.index.size(section).unwrap(), ENTRY_SIZE);
+                let entry = recovery.index.get(section, 0).await.unwrap();
+                let (offset, size) = entry.value_location();
+                assert!(recovery.values.size(section).unwrap() > offset + u64::from(size));
+            }
+
+            // The outer gate holds the first value sync. A second value sync
+            // passes that consumed gate and waits at the inner gate.
+            outer.arm();
+            inner.arm();
+            let DeferredSync {
+                blocked: first_blocked,
+                release: first_release,
+            } = next_pending_sync(&outer);
+            let DeferredSync {
+                blocked: second_blocked,
+                release: second_release,
+            } = next_pending_sync(&inner);
+            let mut aligning = Box::pin(recovery.align_values_to_index());
+            commonware_macros::select! {
+                _ = aligning.as_mut() => {
+                    panic!("recovery completed before both value syncs were released");
+                },
+                _ = async {
+                    first_blocked.await.unwrap();
+                    second_blocked.await.unwrap();
+                } => {},
+                _ = context.sleep(Duration::from_secs(1)) => {
+                    panic!("independent value truncations did not reach both sync gates");
+                },
+            }
+            assert_eq!(outer.calls(), 2);
+            assert_eq!(inner.calls(), 1);
+            second_release.send(Ok(())).unwrap();
+            first_release.send(Ok(())).unwrap();
+            let journal: Oversized<_, TestEntry, TestValue> = aligning.await.unwrap().into();
+            assert_eq!(inner.calls(), 2);
+
+            // Each section keeps its entry, and its value tail ends at that entry.
+            for section in 1..=2 {
+                assert_eq!(journal.size(section).unwrap(), ENTRY_SIZE);
+                let entry = journal.get(section, 0).await.unwrap();
+                assert_eq!(entry.id, section);
+                let (offset, size) = entry.value_location();
+                assert_eq!(
+                    journal.get_value(section, offset, size).await.unwrap(),
+                    [section as u8; 16],
+                );
+                assert_eq!(
+                    journal.values.size(section).unwrap(),
+                    offset + u64::from(size),
+                );
+            }
+            journal.destroy().await.unwrap();
+        });
+    }
+
+    fn test_cfg() -> Config<()> {
         Config {
             index_partition: "test-index".into(),
             value_partition: "test-values".into(),
-            index_page_cache: CacheRef::from_pooler(pooler, NZU16!(64), NZUsize!(8)),
+            index_page_cache: CacheRef::new(NZU16!(64), NZUsize!(8)),
             index_write_buffer: NZUsize!(1024),
             value_write_buffer: NZUsize!(1024),
             replay_buffer: NZUsize!(4096),
@@ -1294,23 +1187,88 @@ mod tests {
     }
 
     /// Test configuration sized so each index page holds exactly one entry.
-    fn entry_cfg(pooler: &impl BufferPooler) -> Config<()> {
-        let mut cfg = test_cfg(pooler);
-        cfg.index_page_cache =
-            CacheRef::from_pooler(pooler, NZU16!(TestEntry::SIZE as u16), NZUsize!(8));
+    fn entry_cfg() -> Config<()> {
+        let mut cfg = test_cfg();
+        cfg.index_page_cache = CacheRef::new(NZU16!(TestEntry::SIZE as u16), NZUsize!(8));
         cfg
     }
 
     /// Simple test value type with unit config.
     type TestValue = [u8; 16];
 
+    /// Marker partition of the journals [open_tracked] opens.
+    const MARKERS: &str = "test-markers";
+
+    /// Open a marker-tracked journal and drain its validation replay.
+    async fn open_tracked<E: crate::Context>(
+        context: E,
+        cfg: Config<()>,
+    ) -> Result<Oversized<E, TestEntry, TestValue>, Error> {
+        let mut replay =
+            Oversized::init_with_markers(context, cfg, MARKERS.into(), ReadOptions::default())
+                .await?;
+        while let Some(item) = replay.next().await {
+            item?;
+        }
+        replay.finish().await
+    }
+
+    /// A tracked reopen whose markers already match every replayed section writes no marker
+    /// generation.
+    #[test]
+    fn test_tracked_reopen_preserves_matching_markers() {
+        deterministic::Runner::default().start(|context| async move {
+            // Seed a tracked journal and publish a marker covering both of its entries.
+            let cfg = test_cfg();
+            let mut journal = open_tracked(context.child("seed"), cfg.clone())
+                .await
+                .unwrap();
+            for id in 0..2 {
+                (journal, _, _, _) = journal
+                    .append(0, TestEntry::new(id, 0, 0), &[id as u8; 16])
+                    .await
+                    .unwrap();
+            }
+            journal = journal.sync(0).await.unwrap();
+            let mut tracking = journal.tracking.take().unwrap();
+            assert!(tracking.stage_marker(0, 2));
+            tracking.metadata = tracking.metadata.sync().await.unwrap();
+            drop(tracking);
+            drop(journal);
+
+            // Reopening replays both entries without rewriting the marker generation.
+            let (context, recordings) = commonware_runtime::mocks::RecordingContext::new(context);
+            let mut replay = Oversized::<_, TestEntry, TestValue>::init_with_markers(
+                context.child("reopen"),
+                cfg,
+                MARKERS.into(),
+                ReadOptions::default(),
+            )
+            .await
+            .unwrap();
+            let mut ids = Vec::new();
+            while let Some(item) = replay.next().await {
+                ids.push(item.unwrap().2.id);
+            }
+            assert_eq!(ids, vec![0, 1]);
+            drop(replay.finish().await.unwrap());
+            assert!(
+                recordings.snapshot().writes.is_empty(),
+                "unchanged markers must not be rewritten"
+            );
+        });
+    }
+
+    /// An appended entry and its value read back from a fresh journal.
     #[test_traced]
     fn test_oversized_append_and_get() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
+            let cfg = test_cfg();
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context, cfg).await.expect("Failed to init");
+                Oversized::init_with_checkpoint(context, cfg, (0, 0))
+                    .await
+                    .expect("Failed to init");
 
             // Append entry with value
             let value: TestValue = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
@@ -1338,15 +1296,17 @@ mod tests {
         });
     }
 
+    /// Tracked recovery truncates the index at the first entry whose value bytes were lost and
+    /// keeps the entries before it.
     #[test_traced]
-    fn test_oversized_crash_recovery() {
+    fn test_oversized_tracked_recovery_truncates_lost_value_tail() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
+            let cfg = test_cfg();
 
             // Create and populate oversized journal
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("first"), cfg.clone())
+                open_tracked(context.child("first"), cfg.clone())
                     .await
                     .expect("Failed to init");
 
@@ -1377,11 +1337,11 @@ mod tests {
             blob.sync().await.expect("Failed to sync");
             drop(blob);
 
-            // Reinitialize - should recover and rewind index
+            // Recovery truncates the invalid index suffix.
             let oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("second"), cfg.clone())
+                open_tracked(context.child("second"), cfg.clone())
                     .await
-                    .expect("Failed to reinit");
+                    .expect("reinitialization must succeed");
 
             // First 3 entries should still be valid
             for i in 0..3u8 {
@@ -1396,7 +1356,7 @@ mod tests {
                 assert_eq!(value, [i; 16]);
             }
 
-            // Entry at position 3 should fail (index was rewound)
+            // Entry at position 3 should fail (index was truncated)
             let result = oversized.get(1, 3).await;
             assert!(result.is_err());
 
@@ -1404,15 +1364,16 @@ mod tests {
         });
     }
 
+    /// A synced entry and its value survive a restore at the synced boundary.
     #[test_traced]
     fn test_oversized_persistence() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
+            let cfg = test_cfg();
 
             // Create and populate
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("first"), cfg.clone())
+                Oversized::init_with_checkpoint(context.child("first"), cfg.clone(), (0, 0))
                     .await
                     .expect("Failed to init");
 
@@ -1426,11 +1387,11 @@ mod tests {
             oversized = oversized.sync(1).await.expect("Failed to sync");
             drop(oversized);
 
-            // Reopen and verify
+            // Restore at the synced boundary and verify.
             let oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("second"), cfg)
+                Oversized::init_with_checkpoint(context.child("second"), cfg, (1, ENTRY_SIZE))
                     .await
-                    .expect("Failed to reinit");
+                    .expect("reinitialization must succeed");
 
             let retrieved_entry = oversized.get(1, position).await.expect("Failed to get");
             assert_eq!(retrieved_entry.id, 123);
@@ -1445,14 +1406,16 @@ mod tests {
         });
     }
 
+    /// Syncing selected sections makes both journals of exactly those sections durable and skips a
+    /// section that does not exist.
     #[test_traced]
     fn test_oversized_sync() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
+            let cfg = test_cfg();
 
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("first"), cfg.clone())
+                Oversized::init_with_checkpoint(context.child("first"), cfg.clone(), (0, 0))
                     .await
                     .expect("Failed to init");
 
@@ -1479,9 +1442,9 @@ mod tests {
 
             // Only the synced sections survive the unclean drop, with both index and value durable.
             let oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("second"), cfg)
+                Oversized::init_with_checkpoint(context.child("second"), cfg, (3, ENTRY_SIZE))
                     .await
-                    .expect("Failed to reinit");
+                    .expect("reinitialization must succeed");
             for &(section, position, offset, size, value) in &located {
                 let result = oversized.get(section, position).await;
                 if section == 2 {
@@ -1521,52 +1484,93 @@ mod tests {
         }
     }
 
-    #[test_traced]
-    fn test_oversized_rewind_truncation_durable_before_offset_reuse() {
-        let executor = deterministic::Runner::default();
-        let (_, checkpoint) = executor.start_and_recover(|context| async move {
-            // One fully durable entry/value pair.
-            let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("first"), test_cfg(&context))
+    /// A tracked open adopts a marker-covered entry without reading its damaged value. Only that
+    /// value's own read fails, and the index bytes stay untouched.
+    #[test]
+    fn test_tracked_open_adopts_corrupt_committed_value_lazily() {
+        deterministic::Runner::default().start(|context| async move {
+            // Seed two durable entries and publish a marker covering both.
+            let cfg = test_cfg();
+            let mut journal: Oversized<_, TestEntry, TestValue> =
+                Oversized::init_with_checkpoint(context.child("seed"), cfg.clone(), (0, 0))
                     .await
-                    .expect("Failed to init");
-            (oversized, _, _, _) = oversized
+                    .unwrap();
+            (journal, _, _, _) = journal
                 .append(1, TestEntry::new(1, 0, 0), &[1; 16])
                 .await
-                .expect("Failed to append");
-            oversized = oversized.sync(1).await.expect("Failed to sync");
-
-            // Rewind entry 1 away and append entry 2 at entry 1's glob offset, then crash
-            // between the value sync and the index sync: entry 2's bytes (same size, valid
-            // checksum) become durable at the exact range entry 1 referenced. Only the
-            // durable truncation in `rewind` prevents recovery from resurrecting entry 1
-            // pointing at entry 2's value. The range and checksum checks cannot reject it.
-            oversized = oversized.rewind(1, 0).await.expect("Failed to rewind");
-            (oversized, _, _, _) = oversized
+                .unwrap();
+            let offset;
+            (journal, _, offset, _) = journal
                 .append(1, TestEntry::new(2, 0, 0), &[2; 16])
                 .await
-                .expect("Failed to append");
-            oversized.values = oversized
-                .values
-                .sync(1)
-                .await
-                .expect("Failed to sync values");
-        });
+                .unwrap();
+            _ = journal.sync_all().await.unwrap();
+            let mut metadata = Metadata::<_, SectionKey, u64>::init(
+                context.child("markers"),
+                MetadataConfig {
+                    partition: MARKERS.into(),
+                    codec_config: (),
+                },
+            )
+            .await
+            .unwrap();
+            metadata.put(SectionKey::new(1), 2);
+            _ = metadata.sync().await.unwrap();
 
-        deterministic::Runner::from(checkpoint).start(|context| async move {
-            let oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("second"), test_cfg(&context))
+            // Damage the second committed value in place and record the index bytes.
+            let (value_blob, _) = context
+                .open(&cfg.value_partition, &1u64.to_be_bytes())
+                .await
+                .unwrap();
+            value_blob
+                .write_at(offset, vec![0xff], WriteOptions::SYNC)
+                .await
+                .unwrap();
+            drop(value_blob);
+            let (index_blob, size) = context
+                .open(&cfg.index_partition, &1u64.to_be_bytes())
+                .await
+                .unwrap();
+            let before = index_blob
+                .read_at(0, size as usize, ReadOptions::default())
+                .await
+                .unwrap()
+                .coalesce();
+            drop(index_blob);
+
+            // The open adopts both marker-covered entries, and only the damaged value fails.
+            let journal = open_tracked(context.child("reopen"), cfg.clone())
+                .await
+                .unwrap();
+            assert_eq!(journal.size(1).unwrap(), ENTRY_SIZE * 2);
+            let entry = journal.get(1, 1).await.unwrap();
+            let (value_offset, value_size) = entry.value_location();
+            assert!(
+                journal
+                    .get_value(1, value_offset, value_size)
                     .await
-                    .expect("Failed to reinit");
-            assert_eq!(
-                oversized.size(1).expect("size"),
-                0,
-                "rewound entry must not be revived over reused value bytes"
+                    .is_err(),
+                "a damaged committed value must fail its read"
             );
-            oversized.destroy().await.expect("Failed to destroy");
+            drop(journal);
+
+            // The index bytes are unchanged.
+            let (index_blob, retained_size) = context
+                .open(&cfg.index_partition, &1u64.to_be_bytes())
+                .await
+                .unwrap();
+            assert_eq!(retained_size, size);
+            let after = index_blob
+                .read_at(0, size as usize, ReadOptions::default())
+                .await
+                .unwrap()
+                .coalesce();
+            assert_eq!(before.as_ref(), after.as_ref());
         });
     }
 
+    /// Tracked recovery durably drops an entry whose value was lost, so a later append that reuses
+    /// its offset cannot revive it.
     #[test_traced]
     fn test_oversized_recovery_never_adopts_entries_for_lost_values() {
         // Crash 1: entry 1 becomes durable but its value does not (an index write surviving
@@ -1574,7 +1578,7 @@ mod tests {
         let executor = deterministic::Runner::default();
         let (_, checkpoint) = executor.start_and_recover(|context| async move {
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("first"), test_cfg(&context))
+                open_tracked(context.child("first"), test_cfg())
                     .await
                     .expect("Failed to init");
             (oversized, _, _, _) = oversized
@@ -1584,19 +1588,19 @@ mod tests {
             oversized.index = oversized.index.sync(1).await.expect("Failed to sync index");
         });
 
-        // Boot 2: recovery rewinds entry 1 (its range is out of bounds) and must make that
-        // truncation durable. A new append then reuses entry 1's offset. Crash 2 lands
-        // after the value sync and before the index sync.
+        // Boot 2: recovery truncates entry 1 (its range is out of bounds) and must make that
+        // truncation durable. A new append then reuses entry 1's offset. Crash 2 lands after the
+        // value sync and before the index sync.
         let (_, checkpoint) =
             deterministic::Runner::from(checkpoint).start_and_recover(|context| async move {
                 let mut oversized: Oversized<_, TestEntry, TestValue> =
-                    Oversized::init(context.child("second"), test_cfg(&context))
+                    open_tracked(context.child("second"), test_cfg())
                         .await
-                        .expect("Failed to reinit");
+                        .expect("reinitialization must succeed");
                 assert_eq!(
                     oversized.size(1).expect("size"),
                     0,
-                    "entry without durable value bytes must be rewound"
+                    "entry without durable value bytes must be truncated"
                 );
                 (oversized, _, _, _) = oversized
                     .append(1, TestEntry::new(2, 0, 0), &[2; 16])
@@ -1613,44 +1617,63 @@ mod tests {
         // entry 1, now range-valid over entry 2's bytes.
         deterministic::Runner::from(checkpoint).start(|context| async move {
             let oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("third"), test_cfg(&context))
+                open_tracked(context.child("third"), test_cfg())
                     .await
-                    .expect("Failed to reinit");
+                    .expect("reinitialization must succeed");
             assert_adopted_entries_consistent(&oversized).await;
             oversized.destroy().await.expect("Failed to destroy");
         });
     }
 
+    /// Tracked recovery fails when its value truncation cannot be made durable, after its index
+    /// truncation already is.
     #[test_traced]
-    fn test_oversized_rewind_fails_when_truncation_cannot_be_made_durable() {
+    fn test_oversized_tracked_recovery_fails_when_truncation_cannot_be_made_durable() {
         let executor = deterministic::Runner::default();
         let (_, checkpoint) = executor.start_and_recover(|context| async move {
-            // One fully durable entry/value pair.
+            // Two durable entry/value pairs with no marker covering them.
+            let cfg = test_cfg();
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("first"), test_cfg(&context))
+                open_tracked(context.child("first"), cfg.clone())
                     .await
                     .expect("Failed to init");
             (oversized, _, _, _) = oversized
                 .append(1, TestEntry::new(1, 0, 0), &[1; 16])
                 .await
                 .expect("Failed to append");
+            let (offset, size);
+            (oversized, _, offset, size) = oversized
+                .append(1, TestEntry::new(2, 0, 0), &[2; 16])
+                .await
+                .expect("Failed to append");
             oversized = oversized.sync(1).await.expect("Failed to sync");
             drop(oversized);
 
-            // Boot 2: the glob cannot be synced, so `rewind` must fail rather than return
-            // with a values truncation that is not durable (later appends could otherwise
-            // reuse entry 1's still-durable value range).
+            // Damage entry 2's value in place, so recovery drops entry 2 and must release the
+            // value bytes past entry 1.
+            let (blob, _) = context
+                .open(&cfg.value_partition, &1u64.to_be_bytes())
+                .await
+                .expect("Failed to open values blob");
+            blob.write_at(
+                offset,
+                vec![0xFF; Widen::<usize>::widen(size)],
+                WriteOptions::SYNC,
+            )
+            .await
+            .expect("Failed to corrupt value");
+            drop(blob);
+
+            // Boot 2: the glob cannot be synced, so initialization must fail rather than return
+            // with a values truncation that is not durable (later appends could otherwise reuse
+            // entry 2's still-durable value range).
             let faulty_values = SyncFaultContext {
                 inner: context.child("second"),
                 fail_partition: "test-values".into(),
             };
-            let oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(faulty_values, test_cfg(&context))
-                    .await
-                    .expect("Failed to reinit");
             assert!(
-                oversized.rewind(1, 0).await.is_err(),
-                "rewind must fail when its truncation cannot be made durable"
+                open_tracked(faulty_values, cfg).await.is_err(),
+                "recovery must fail if its value truncation is not durable"
             );
         });
 
@@ -1658,22 +1681,25 @@ mod tests {
         // must not be adopted at recovery.
         deterministic::Runner::from(checkpoint).start(|context| async move {
             let oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("third"), test_cfg(&context))
+                open_tracked(context.child("third"), test_cfg())
                     .await
-                    .expect("Failed to reinit");
-            assert_eq!(oversized.size(1).expect("size"), 0);
+                    .expect("reinitialization must succeed");
+            assert_eq!(oversized.size(1).expect("size"), ENTRY_SIZE);
+            assert_adopted_entries_consistent(&oversized).await;
             oversized.destroy().await.expect("Failed to destroy");
         });
     }
 
+    /// Tracked recovery makes its value truncation durable before a later append can reuse the
+    /// freed offset.
     #[test_traced]
     fn test_oversized_recovery_glob_truncation_durable_before_offset_reuse() {
-        // Crash 1: the index truncation is durable but the glob still holds entry 2's
-        // frame (the state a crash inside `rewind` leaves behind).
+        // Crash 1: the index truncation is durable but the glob still holds entry 2's frame (the
+        // state a crash between recovery's index and value truncations leaves behind).
         let executor = deterministic::Runner::default();
         let (_, checkpoint) = executor.start_and_recover(|context| async move {
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("first"), test_cfg(&context))
+                open_tracked(context.child("first"), test_cfg())
                     .await
                     .expect("Failed to init");
             (oversized, _, _, _) = oversized
@@ -1689,9 +1715,9 @@ mod tests {
             let chunk = FixedJournal::<deterministic::Context, TestEntry>::CHUNK_SIZE as u64;
             oversized.index = oversized
                 .index
-                .rewind(1, chunk)
+                .test_reopen_at_most(1, chunk)
                 .await
-                .expect("Failed to rewind index");
+                .expect("Failed to truncate index");
             oversized.index = oversized.index.sync(1).await.expect("Failed to sync index");
         });
 
@@ -1701,9 +1727,9 @@ mod tests {
         let (_, checkpoint) =
             deterministic::Runner::from(checkpoint).start_and_recover(|context| async move {
                 let mut oversized: Oversized<_, TestEntry, TestValue> =
-                    Oversized::init(context.child("second"), test_cfg(&context))
+                    open_tracked(context.child("second"), test_cfg())
                         .await
-                        .expect("Failed to reinit");
+                        .expect("reinitialization must succeed");
                 (oversized, _, _, _) = oversized
                     .append(1, TestEntry::new(3, 0, 0), &[3; 16])
                     .await
@@ -1715,21 +1741,22 @@ mod tests {
         // adopted referencing entry 2's still-durable frame.
         deterministic::Runner::from(checkpoint).start(|context| async move {
             let oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("third"), test_cfg(&context))
+                open_tracked(context.child("third"), test_cfg())
                     .await
-                    .expect("Failed to reinit");
+                    .expect("reinitialization must succeed");
             assert_adopted_entries_consistent(&oversized).await;
             oversized.destroy().await.expect("Failed to destroy");
         });
     }
 
+    /// Tracked recovery of an index shortened without its values releases the orphaned value bytes.
     #[test_traced]
-    fn test_oversized_rewind_crash_between_truncations_recovers_post_rewind() {
+    fn test_oversized_truncate_crash_between_truncations_recovers_post_truncate() {
         let executor = deterministic::Runner::default();
         let (_, checkpoint) = executor.start_and_recover(|context| async move {
             // Two fully durable entry/value pairs.
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("first"), test_cfg(&context))
+                open_tracked(context.child("first"), test_cfg())
                     .await
                     .expect("Failed to init");
             (oversized, _, _, _) = oversized
@@ -1742,24 +1769,24 @@ mod tests {
                 .expect("Failed to append");
             oversized = oversized.sync(1).await.expect("Failed to sync");
 
-            // Replay `rewind(1, chunk)`'s steps up to the worst crash point: the index
-            // truncation is durable but the freed value bytes are not yet rewound.
+            // Stop a recovery truncation after shortening the index but before the values. The
+            // index truncation is durable but the freed value bytes are not yet truncated.
             let chunk = FixedJournal::<deterministic::Context, TestEntry>::CHUNK_SIZE as u64;
             oversized.index = oversized
                 .index
-                .rewind(1, chunk)
+                .test_reopen_at_most(1, chunk)
                 .await
-                .expect("Failed to rewind index");
+                .expect("Failed to truncate index");
             oversized.index = oversized.index.sync(1).await.expect("Failed to sync index");
         });
 
-        // Recovery must truncate the orphaned value bytes and land on the post-rewind
+        // Recovery must truncate the orphaned value bytes and land on the post-truncate
         // state.
         deterministic::Runner::from(checkpoint).start(|context| async move {
             let oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("second"), test_cfg(&context))
+                open_tracked(context.child("second"), test_cfg())
                     .await
-                    .expect("Failed to reinit");
+                    .expect("reinitialization must succeed");
             let chunk = FixedJournal::<deterministic::Context, TestEntry>::CHUNK_SIZE as u64;
             assert_eq!(oversized.size(1).expect("size"), chunk);
             let entry = oversized.get(1, 0).await.expect("Failed to get");
@@ -1774,12 +1801,13 @@ mod tests {
         });
     }
 
+    /// A completed start_sync handle makes both journals of its section durable.
     #[test_traced]
     fn test_oversized_start_sync_completion_means_recoverable() {
         let executor = deterministic::Runner::default();
         let (_, checkpoint) = executor.start_and_recover(|context| async move {
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("first"), test_cfg(&context))
+                Oversized::init_with_checkpoint(context.child("first"), test_cfg(), (0, 0))
                     .await
                     .expect("Failed to init");
             (oversized, _, _, _) = oversized
@@ -1791,11 +1819,15 @@ mod tests {
             // Crash: everything covered by the completed handle must survive.
         });
 
+        // Restore at the boundary the completed sync covered.
         deterministic::Runner::from(checkpoint).start(|context| async move {
-            let oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("second"), test_cfg(&context))
-                    .await
-                    .expect("Failed to reinit");
+            let oversized: Oversized<_, TestEntry, TestValue> = Oversized::init_with_checkpoint(
+                context.child("second"),
+                test_cfg(),
+                (1, ENTRY_SIZE),
+            )
+            .await
+            .expect("reinitialization must succeed");
             let chunk = FixedJournal::<deterministic::Context, TestEntry>::CHUNK_SIZE as u64;
             assert_eq!(oversized.size(1).expect("size"), chunk);
             assert_adopted_entries_consistent(&oversized).await;
@@ -1803,16 +1835,19 @@ mod tests {
         });
     }
 
+    /// A failed value sync surfaces as an error, and tracked recovery of that storage drops the
+    /// entry whose value never became durable.
     #[test_traced]
     fn test_oversized_sync_values_failure_recovers_clean() {
         let executor = deterministic::Runner::default();
         let (_, checkpoint) = executor.start_and_recover(|context| async move {
+            // Open a fresh journal whose value syncs fail.
             let faulty_values = SyncFaultContext {
                 inner: context.child("first"),
                 fail_partition: "test-values".into(),
             };
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(faulty_values, test_cfg(&context))
+                Oversized::init_with_checkpoint(faulty_values, test_cfg(), (0, 0))
                     .await
                     .expect("Failed to init");
             (oversized, _, _, _) = oversized
@@ -1826,30 +1861,35 @@ mod tests {
             assert!(oversized.sync(1).await.is_err(), "value sync must fail");
         });
 
+        // No acknowledged sync covers the entry. A tracked open of storage written without
+        // markers validates every value.
         deterministic::Runner::from(checkpoint).start(|context| async move {
             let oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("second"), test_cfg(&context))
+                open_tracked(context.child("second"), test_cfg())
                     .await
-                    .expect("Failed to reinit");
+                    .expect("reinitialization must succeed");
             assert_eq!(
                 oversized.size(1).expect("size"),
                 0,
-                "entry without durable value bytes must be rewound"
+                "entry without durable value bytes must be truncated"
             );
             oversized.destroy().await.expect("Failed to destroy");
         });
     }
 
+    /// A failed value sync surfaces through the start_sync handle, and tracked recovery of that
+    /// storage drops the entry whose value never became durable.
     #[test_traced]
     fn test_oversized_start_sync_values_failure_recovers_clean() {
         let executor = deterministic::Runner::default();
         let (_, checkpoint) = executor.start_and_recover(|context| async move {
+            // Open a fresh journal whose value syncs fail.
             let faulty_values = SyncFaultContext {
                 inner: context.child("first"),
                 fail_partition: "test-values".into(),
             };
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(faulty_values, test_cfg(&context))
+                Oversized::init_with_checkpoint(faulty_values, test_cfg(), (0, 0))
                     .await
                     .expect("Failed to init");
             (oversized, _, _, _) = oversized
@@ -1863,26 +1903,29 @@ mod tests {
             assert!(handle.await.is_err(), "value sync must fail");
         });
 
+        // No acknowledged sync covers the entry. A tracked open of storage written without
+        // markers validates every value.
         deterministic::Runner::from(checkpoint).start(|context| async move {
             let oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("second"), test_cfg(&context))
+                open_tracked(context.child("second"), test_cfg())
                     .await
-                    .expect("Failed to reinit");
+                    .expect("reinitialization must succeed");
             assert_eq!(
                 oversized.size(1).expect("size"),
                 0,
-                "entry without durable value bytes must be rewound"
+                "entry without durable value bytes must be truncated"
             );
             oversized.destroy().await.expect("Failed to destroy");
         });
     }
 
+    /// Dropping a start_sync handle does not cancel its sync, and the next sync completes the work.
     #[test_traced]
     fn test_oversized_start_sync_dropped_handle_driven_by_next_sync() {
         let executor = deterministic::Runner::default();
         let (_, checkpoint) = executor.start_and_recover(|context| async move {
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("first"), test_cfg(&context))
+                Oversized::init_with_checkpoint(context.child("first"), test_cfg(), (0, 0))
                     .await
                     .expect("Failed to init");
             (oversized, _, _, _) = oversized
@@ -1897,11 +1940,15 @@ mod tests {
             oversized.sync(1).await.expect("Failed to sync");
         });
 
+        // Restore at the boundary the completed sync covered.
         deterministic::Runner::from(checkpoint).start(|context| async move {
-            let oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("second"), test_cfg(&context))
-                    .await
-                    .expect("Failed to reinit");
+            let oversized: Oversized<_, TestEntry, TestValue> = Oversized::init_with_checkpoint(
+                context.child("second"),
+                test_cfg(),
+                (1, ENTRY_SIZE),
+            )
+            .await
+            .expect("reinitialization must succeed");
             let chunk = FixedJournal::<deterministic::Context, TestEntry>::CHUNK_SIZE as u64;
             assert_eq!(oversized.size(1).expect("size"), chunk);
             assert_adopted_entries_consistent(&oversized).await;
@@ -1909,13 +1956,14 @@ mod tests {
         });
     }
 
+    /// Tracked recovery rejects an entry whose value range is in bounds but fails its checksum.
     #[test_traced]
     fn test_oversized_recovery_rejects_entry_with_torn_value_bytes() {
         let executor = deterministic::Runner::default();
         let (_, checkpoint) = executor.start_and_recover(|context| async move {
             // One fully durable entry/value pair.
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("first"), test_cfg(&context))
+                open_tracked(context.child("first"), test_cfg())
                     .await
                     .expect("Failed to init");
             (oversized, _, _, _) = oversized
@@ -1948,30 +1996,32 @@ mod tests {
         // Entry 2's range fits within the glob, so only the checksum check can reject it.
         deterministic::Runner::from(checkpoint).start(|context| async move {
             let oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("second"), test_cfg(&context))
+                open_tracked(context.child("second"), test_cfg())
                     .await
-                    .expect("Failed to reinit");
+                    .expect("reinitialization must succeed");
             let chunk = FixedJournal::<deterministic::Context, TestEntry>::CHUNK_SIZE as u64;
             assert_eq!(
                 oversized.size(1).expect("size"),
                 chunk,
-                "entry with torn value bytes must be rewound"
+                "entry with torn value bytes must be truncated"
             );
             assert_adopted_entries_consistent(&oversized).await;
             oversized.destroy().await.expect("Failed to destroy");
         });
     }
 
+    /// Tracked recovery truncates a section at a torn interior index page, even though a valid
+    /// final page hides it from tail discovery and every value after it is intact.
     #[test_traced]
-    fn test_recovery_scans_past_torn_interior_index_page() {
+    fn test_recovery_truncates_at_torn_interior_index_page() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             // Use page size = entry size so each entry is on its own page.
-            let cfg = entry_cfg(&context);
+            let cfg = entry_cfg();
 
             // Create five durable entry/value pairs.
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("first"), cfg.clone())
+                open_tracked(context.child("first"), cfg.clone())
                     .await
                     .expect("Failed to init");
             for i in 1..=5u8 {
@@ -1983,9 +2033,9 @@ mod tests {
             oversized = oversized.sync(1).await.expect("Failed to sync");
             drop(oversized);
 
-            // Corrupt the CRC record of the THIRD entry's index page: the backward open
-            // scan stops at the (valid) last page, so the torn page survives in bounds.
-            let physical_page = TestEntry::SIZE as u64 + 12;
+            // Corrupt the CRC record of the third entry's index page. Tail discovery stops at the
+            // valid last page, so the torn page survives in bounds.
+            let physical_page = ENTRY_SIZE + 12;
             let (index_blob, size) = context
                 .open(&cfg.index_partition, &1u64.to_be_bytes())
                 .await
@@ -1993,7 +2043,7 @@ mod tests {
             assert_eq!(size, 5 * physical_page);
             index_blob
                 .write_at(
-                    2 * physical_page + TestEntry::SIZE as u64,
+                    2 * physical_page + ENTRY_SIZE,
                     vec![0xFF; 12],
                     WriteOptions::SYNC,
                 )
@@ -2001,35 +2051,27 @@ mod tests {
                 .expect("Failed to corrupt index page");
             drop(index_blob);
 
-            // Corrupt the fourth and fifth values so the backward scan must walk past
-            // their entries and read the torn page.
-            let (values_blob, _) = context
-                .open(&cfg.value_partition, &1u64.to_be_bytes())
-                .await
-                .expect("Failed to open values blob");
-            values_blob
-                .write_at(60, vec![0xFF; 20], WriteOptions::SYNC)
-                .await
-                .expect("Failed to corrupt value");
-            values_blob
-                .write_at(80, vec![0xFF; 20], WriteOptions::SYNC)
-                .await
-                .expect("Failed to corrupt value");
-            drop(values_blob);
-
-            // Recovery scans past the invalid tail values and the torn page (surfaced
-            // as a checksum failure, not a generic read error) to the last valid pair.
+            // Recovery keeps only the entries before the torn page and releases the values of the
+            // entries it drops.
             let oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("second"), cfg)
+                open_tracked(context.child("second"), cfg)
                     .await
-                    .expect("Failed to reinit");
+                    .expect("reinitialization must succeed");
             let chunk = FixedJournal::<deterministic::Context, TestEntry>::CHUNK_SIZE as u64;
             assert_eq!(oversized.size(1).expect("size"), 2 * chunk);
             assert_adopted_entries_consistent(&oversized).await;
+            let last = oversized.get(1, 1).await.expect("Failed to get");
+            assert_eq!(
+                oversized.values.size(1).expect("glob size"),
+                byte_end(last.value_offset, last.value_size),
+                "values of dropped entries must be released"
+            );
             oversized.destroy().await.expect("Failed to destroy");
         });
     }
 
+    /// Restore truncates to the checkpoint and removes later sections without validating the state
+    /// it discards.
     #[test_traced]
     fn test_oversized_restore_discards_beyond_checkpoint() {
         let executor = deterministic::Runner::default();
@@ -2037,7 +2079,7 @@ mod tests {
             // One committed entry, then torn state beyond the checkpoint: entries in
             // section 1 and 2 whose index becomes durable ahead of their values.
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("first"), test_cfg(&context))
+                Oversized::init_with_checkpoint(context.child("first"), test_cfg(), (0, 0))
                     .await
                     .expect("Failed to init");
             (oversized, _, _, _) = oversized
@@ -2063,13 +2105,10 @@ mod tests {
         // Restore truncates to the checkpoint without validating the discarded state.
         deterministic::Runner::from(checkpoint).start(|context| async move {
             let chunk = FixedJournal::<deterministic::Context, TestEntry>::CHUNK_SIZE as u64;
-            let oversized: Oversized<_, TestEntry, TestValue> = Oversized::init_with_checkpoint(
-                context.child("second"),
-                test_cfg(&context),
-                (1, chunk),
-            )
-            .await
-            .expect("Failed to reinit");
+            let oversized: Oversized<_, TestEntry, TestValue> =
+                Oversized::init_with_checkpoint(context.child("second"), test_cfg(), (1, chunk))
+                    .await
+                    .expect("reinitialization must succeed");
             assert_eq!(oversized.size(1).expect("size"), chunk);
             assert_eq!(oversized.newest_section(), Some(1));
             assert_adopted_entries_consistent(&oversized).await;
@@ -2077,15 +2116,20 @@ mod tests {
         });
     }
 
+    /// Restore removes the sections past its checkpoint without opening or repairing them.
     #[test_traced]
     fn test_oversized_restore_does_not_repair_discarded_sections() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = entry_cfg(&context);
+            let cfg = entry_cfg();
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("seed"), cfg.clone())
+                Oversized::init_with_checkpoint(context.child("seed"), cfg.clone(), (0, 0))
                     .await
                     .expect("failed to init");
+
+            // Section 1 holds the only checkpointed entry. Sections 2 and 3 lie past the
+            // checkpoint. Each index page holds one entry, so section 2's three entries give
+            // corrupt_page an interior page 1 that a complete page follows.
             (oversized, _, _, _) = oversized
                 .append(1, TestEntry::new(0, 0, 0), &[0; 16])
                 .await
@@ -2096,48 +2140,241 @@ mod tests {
                     .await
                     .expect("failed to append discardable entry");
             }
+            (oversized, _, _, _) = oversized
+                .append(3, TestEntry::new(4, 0, 0), &[4; 16])
+                .await
+                .expect("failed to append discardable entry");
             oversized = oversized.sync_all().await.expect("failed to sync");
             drop(oversized);
 
-            // The valid final page hides this interior hole from Writer::new. Restore owns no
-            // bytes in section 2 and must remove it without first repairing and syncing it.
+            // Restore owns no bytes in sections 2 and 3. The valid final page hides section 2's
+            // interior hole from paged tail recovery, while section 3's torn tail would be
+            // repaired and synced if recovery opened it.
             corrupt_page(
                 &context,
                 &cfg.index_partition,
                 &2u64.to_be_bytes(),
                 1,
-                TestEntry::SIZE as u64,
+                ENTRY_SIZE,
             )
             .await;
+            tear_index_tail(&context, &cfg, 3).await;
 
+            // Live exclusive handles detect a discarded section that restore mistakenly opens.
+            // The value buffer does no I/O on open, so only a handle observes that section.
+            let (discarded_index, _) = context
+                .open(&cfg.index_partition, &2u64.to_be_bytes())
+                .await
+                .unwrap();
+            let (discarded_value, _) = context
+                .open(&cfg.value_partition, &2u64.to_be_bytes())
+                .await
+                .unwrap();
             let pending = PendingSyncs::default();
             pending.arm();
             let delayed = DelayedSyncContext {
                 inner: context,
                 pending: pending.clone(),
             };
-            let chunk = TestEntry::SIZE as u64;
+            let chunk = ENTRY_SIZE;
             let oversized: Oversized<_, TestEntry, TestValue> = drive_pending_syncs(
                 &pending,
-                Oversized::init_with_checkpoint(delayed.child("restore"), cfg, (1, chunk)),
+                Oversized::init_with_checkpoint(delayed.child("restore"), cfg.clone(), (1, chunk)),
             )
             .await
             .expect("checkpoint restore failed");
 
-            // Restoring an already exact checkpoint syncs its index and values once each. Any
-            // additional durability work came from repairing data that restore discards.
+            // Restore syncs both retained sections. Repairing the torn discarded index
+            // section would add another sync.
             assert_eq!(pending.calls(), 2);
+            drop(discarded_index);
+            drop(discarded_value);
+
+            // Restore removed sections 2 and 3 from both partitions without opening them.
+            let retained = vec![1u64.to_be_bytes().to_vec()];
+            assert_eq!(delayed.scan(&cfg.index_partition).await.unwrap(), retained);
+            assert_eq!(delayed.scan(&cfg.value_partition).await.unwrap(), retained);
             oversized.destroy().await.expect("failed to destroy");
         });
     }
 
+    /// A tracked open trims a torn index tail above the marker and durably releases the value the
+    /// trimmed entry referenced.
+    #[test_traced]
+    fn test_oversized_tracked_open_repairs_torn_index_tail() {
+        deterministic::Runner::default().start(|context| async move {
+            // Seed two durable one-page entries and publish a marker covering only the first.
+            let cfg = entry_cfg();
+            let mut journal = open_tracked(context.child("seed"), cfg.clone())
+                .await
+                .unwrap();
+            for id in 0..2 {
+                (journal, _, _, _) = journal
+                    .append(1, TestEntry::new(id, 0, 0), &[id as u8; 16])
+                    .await
+                    .unwrap();
+            }
+            journal = journal.sync_all().await.unwrap();
+            let mut tracking = journal.tracking.take().unwrap();
+            assert!(tracking.stage_marker(1, 1));
+            tracking.metadata = tracking.metadata.sync().await.unwrap();
+            drop(tracking);
+            drop(journal);
+
+            // Tearing the tail truncates entry 1's physical page above the marker, so paged
+            // recovery trims it when opening section 1.
+            tear_index_tail(&context, &cfg, 1).await;
+
+            // Reopen while counting the syncs the open performs.
+            let pending = PendingSyncs::default();
+            pending.arm();
+            let delayed = DelayedSyncContext {
+                inner: context,
+                pending: pending.clone(),
+            };
+            let chunk = ENTRY_SIZE;
+            let journal = drive_pending_syncs(&pending, open_tracked(delayed.child("reopen"), cfg))
+                .await
+                .unwrap();
+
+            // One sync makes the index trim durable. The other makes truncating entry 1's value
+            // durable, since no retained index entry references that value. The marker already
+            // matches the retained entry, so no marker generation is written.
+            assert_eq!(pending.calls(), 2);
+            assert_eq!(journal.size(1).unwrap(), chunk);
+            assert_eq!(journal.last(1).await.unwrap().unwrap().id, 0);
+            journal.destroy().await.unwrap();
+        });
+    }
+
+    /// Tracked recovery of an image whose newest index sections are gone while every value section
+    /// remains keeps each surviving entry with its value, removes the orphaned value sections, and
+    /// restarts the removed sections from zero. The cases lose only the newest index section and
+    /// every index section above section 1.
+    #[rstest::rstest]
+    #[case::newest(3)]
+    #[case::all(1)]
+    #[test_traced]
+    fn test_oversized_tracked_open_recovers_interrupted_section_removal(#[case] kept: u64) {
+        const SECTIONS: u64 = 4;
+        const ENTRIES: u64 = 3;
+        deterministic::Runner::default().start(|context| async move {
+            // Seed sections 1 through 4 with three entries each, every entry with a distinct
+            // value, and make both journals durable.
+            let cfg = entry_cfg();
+            let mut journal: Oversized<_, TestEntry, TestValue> =
+                open_tracked(context.child("seed"), cfg.clone())
+                    .await
+                    .unwrap();
+            for section in 1..=SECTIONS {
+                for position in 0..ENTRIES {
+                    let id = section * ENTRIES + position;
+                    (journal, _, _, _) = journal
+                        .append(section, TestEntry::new(id, 0, 0), &[id as u8; 16])
+                        .await
+                        .unwrap();
+                }
+            }
+            journal = journal.sync_all().await.unwrap();
+            drop(journal);
+
+            // Remove every index section above `kept` and leave every value section.
+            for section in (kept + 1..=SECTIONS).rev() {
+                context
+                    .remove(&cfg.index_partition, Some(&section.to_be_bytes()))
+                    .await
+                    .unwrap();
+            }
+
+            // A tracked open retains every surviving index entry with its value.
+            let mut journal: Oversized<_, TestEntry, TestValue> =
+                open_tracked(context.child("restart"), cfg.clone())
+                    .await
+                    .unwrap();
+            assert_eq!(journal.newest_section(), Some(kept));
+            for section in 1..=kept {
+                assert_eq!(journal.size(section).unwrap(), ENTRIES * ENTRY_SIZE);
+                for position in 0..ENTRIES {
+                    let id = section * ENTRIES + position;
+                    let entry = journal.get(section, position).await.unwrap();
+                    assert_eq!(entry.id, id);
+                    assert_eq!(
+                        journal
+                            .get_value(section, entry.value_offset, entry.value_size)
+                            .await
+                            .unwrap(),
+                        [id as u8; 16]
+                    );
+                }
+            }
+
+            // Removed sections stay out of range, and recovery removes the value sections that
+            // lost their index, so both partitions hold exactly the surviving sections.
+            for section in kept + 1..=SECTIONS {
+                assert!(matches!(
+                    journal.get(section, 0).await,
+                    Err(Error::SectionOutOfRange(missing)) if missing == section
+                ));
+            }
+            let retained: Vec<_> = (1..=kept)
+                .map(|section| section.to_be_bytes().to_vec())
+                .collect();
+            assert_eq!(context.scan(&cfg.index_partition).await.unwrap(), retained);
+            assert_eq!(context.scan(&cfg.value_partition).await.unwrap(), retained);
+
+            // Appending to the newest surviving section continues after its last entry and value.
+            let end = journal.value_size(kept).await.unwrap();
+            let (next, offset);
+            (journal, next, offset, _) = journal
+                .append(kept, TestEntry::new(100, 0, 0), &[100; 16])
+                .await
+                .unwrap();
+            assert_eq!(next, ENTRIES);
+            assert_eq!(offset, end);
+
+            // Appending to the first removed section starts both of its journals from zero.
+            let (first, start);
+            (journal, first, start, _) = journal
+                .append(kept + 1, TestEntry::new(101, 0, 0), &[101; 16])
+                .await
+                .unwrap();
+            assert_eq!(first, 0);
+            assert_eq!(start, 0);
+            journal = journal.sync_all().await.unwrap();
+            drop(journal);
+
+            // A clean reopen keeps the recovered prefix and both appended entries.
+            let journal: Oversized<_, TestEntry, TestValue> =
+                open_tracked(context.child("reopen"), cfg).await.unwrap();
+            assert_eq!(journal.newest_section(), Some(kept + 1));
+            for section in 1..kept {
+                assert_eq!(journal.size(section).unwrap(), ENTRIES * ENTRY_SIZE);
+            }
+            assert_eq!(journal.size(kept).unwrap(), (ENTRIES + 1) * ENTRY_SIZE);
+            for (section, position, id) in [(kept, ENTRIES, 100), (kept + 1, 0, 101)] {
+                let entry = journal.get(section, position).await.unwrap();
+                assert_eq!(entry.id, id);
+                assert_eq!(
+                    journal
+                        .get_value(section, entry.value_offset, entry.value_size)
+                        .await
+                        .unwrap(),
+                    [id as u8; 16]
+                );
+            }
+            journal.destroy().await.unwrap();
+        });
+    }
+
+    /// Restore fails without repairing anything when a section the checkpoint covers lost value
+    /// bytes.
     #[test_traced]
     fn test_oversized_restore_incomplete_section_errors() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             // Two committed sections
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("first"), test_cfg(&context))
+                Oversized::init_with_checkpoint(context.child("first"), test_cfg(), (0, 0))
                     .await
                     .expect("Failed to init");
             (oversized, _, _, _) = oversized
@@ -2168,7 +2405,7 @@ mod tests {
                 let result: Result<Oversized<_, TestEntry, TestValue>, Error> =
                     Oversized::init_with_checkpoint(
                         context.child(instance),
-                        test_cfg(&context),
+                        test_cfg(),
                         (2, chunk),
                     )
                     .await;
@@ -2177,6 +2414,8 @@ mod tests {
         });
     }
 
+    /// Restore adopts interior index damage below a checkpoint boundary. The damage surfaces as a
+    /// read error and stays byte-for-byte in place.
     #[test_traced]
     fn test_oversized_restore_adopts_interior_index_corruption() {
         let executor = deterministic::Runner::default();
@@ -2186,23 +2425,23 @@ mod tests {
                     "checkpoint_section",
                     "seed_checkpoint_section",
                     "restore_checkpoint_section",
-                    (1, 3 * TestEntry::SIZE as u64),
+                    (1, 3 * ENTRY_SIZE),
                 ),
                 (
                     "earlier_section",
                     "seed_earlier_section",
                     "restore_earlier_section",
-                    (2, TestEntry::SIZE as u64),
+                    (2, ENTRY_SIZE),
                 ),
             ] {
-                let mut cfg = entry_cfg(&context);
+                let mut cfg = entry_cfg();
                 cfg.index_partition = format!("test-index-{child}");
                 cfg.value_partition = format!("test-values-{child}");
 
                 // Persist three entries in section 1 and a later checkpoint candidate. One entry
                 // per integrity page makes the damaged page strictly interior.
                 let mut oversized: Oversized<_, TestEntry, TestValue> =
-                    Oversized::init(context.child(seed_child), cfg.clone())
+                    Oversized::init_with_checkpoint(context.child(seed_child), cfg.clone(), (0, 0))
                         .await
                         .expect("failed to init");
                 for id in 0..3 {
@@ -2225,7 +2464,7 @@ mod tests {
                     &cfg.index_partition,
                     &1u64.to_be_bytes(),
                     1,
-                    TestEntry::SIZE as u64,
+                    ENTRY_SIZE,
                 )
                 .await;
                 let (blob, expected_size) = context
@@ -2268,13 +2507,15 @@ mod tests {
         });
     }
 
+    /// Restore adopts a section without reading its values, so a rotted committed value fails only
+    /// its own read.
     #[test_traced]
     fn test_oversized_restore_adopts_rotted_committed_value() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             // Two committed sections
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("first"), test_cfg(&context))
+                Oversized::init_with_checkpoint(context.child("first"), test_cfg(), (0, 0))
                     .await
                     .expect("Failed to init");
             let (offset, size);
@@ -2300,13 +2541,10 @@ mod tests {
             // Restore adopts the section without probing its values: the corruption
             // surfaces at read on exactly the affected entry.
             let chunk = FixedJournal::<deterministic::Context, TestEntry>::CHUNK_SIZE as u64;
-            let oversized: Oversized<_, TestEntry, TestValue> = Oversized::init_with_checkpoint(
-                context.child("second"),
-                test_cfg(&context),
-                (2, chunk),
-            )
-            .await
-            .expect("Failed to reinit");
+            let oversized: Oversized<_, TestEntry, TestValue> =
+                Oversized::init_with_checkpoint(context.child("second"), test_cfg(), (2, chunk))
+                    .await
+                    .expect("reinitialization must succeed");
             assert!(matches!(
                 oversized.get_value(1, offset, size).await,
                 Err(Error::ChecksumMismatch(_, _))
@@ -2324,66 +2562,110 @@ mod tests {
         });
     }
 
+    /// Finishing a tracked startup replay before it is drained fails.
     #[test_traced]
-    fn test_oversized_replay_empty_finishes_immediately() {
-        let executor = deterministic::Runner::default();
-        executor.start(|context| async move {
-            let cfg = test_cfg(&context);
-            let oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context, cfg).await.expect("Failed to init");
-
-            // An empty journal's reader is exhausted from the start
-            let replay = oversized
-                .replay(0, 0, NZUsize!(1024), ReadOptions::default())
+    fn test_tracked_replay_finish_before_drain_fails() {
+        deterministic::Runner::default().start(|context| async move {
+            // Seed one durable entry.
+            let cfg = test_cfg();
+            let mut journal: Oversized<_, TestEntry, TestValue> =
+                Oversized::init_with_checkpoint(context.child("seed"), cfg.clone(), (0, 0))
+                    .await
+                    .unwrap();
+            (journal, _, _, _) = journal
+                .append(1, TestEntry::new(1, 0, 0), &[1; 16])
                 .await
-                .expect("Failed to replay");
-            let oversized = replay.finish().expect("failed to finish replay");
-            oversized.destroy().await.expect("Failed to destroy");
+                .unwrap();
+            _ = journal.sync_all().await.unwrap();
+
+            // A replay that has not yielded its entry must not finish.
+            let replay = Oversized::<_, TestEntry, TestValue>::init_with_markers(
+                context.child("oversized"),
+                cfg.clone(),
+                MARKERS.into(),
+                ReadOptions::default(),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(replay.finish().await, Err(Error::ReplayFailed)));
+
+            // The synced entry reopens through its checkpoint, so the store can be destroyed.
+            Oversized::<_, TestEntry, TestValue>::init_with_checkpoint(
+                context,
+                cfg,
+                (1, ENTRY_SIZE),
+            )
+            .await
+            .unwrap()
+            .destroy()
+            .await
+            .unwrap();
         });
     }
 
+    /// The tracked startup replay passes the caller's read options to every index read it makes
+    /// once the index writers are open.
     #[test_traced]
     fn test_oversized_replay_propagates_read_options() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let (context, recordings) = commonware_runtime::mocks::RecordingContext::new(context);
-            let cfg = test_cfg(&context);
+            // Seed one durable entry and publish a marker covering it, so the replay reads no
+            // value.
+            let cfg = entry_cfg();
             let page_cache = cfg.index_page_cache.clone();
-            let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context, cfg).await.expect("Failed to init");
+            let mut oversized = open_tracked(context.child("seed"), cfg.clone())
+                .await
+                .expect("Failed to init");
             (oversized, _, _, _) = oversized
                 .append(1, TestEntry::new(1, 0, 0), &[1; 16])
                 .await
                 .expect("Failed to append");
             oversized = oversized.sync(1).await.expect("Failed to sync");
+            let mut tracking = oversized.tracking.take().unwrap();
+            assert!(tracking.stage_marker(1, 1));
+            tracking.metadata = tracking.metadata.sync().await.unwrap();
+            drop(tracking);
+            drop(oversized);
 
-            // Evict the index page so replay must exercise the backing journal read.
+            // Reopen and evict the index page so replay must exercise the backing journal read.
+            let (context, recordings) = commonware_runtime::mocks::RecordingContext::new(context);
+            let mut replay = Oversized::<_, TestEntry, TestValue>::init_with_markers(
+                context.child("reopen"),
+                cfg,
+                MARKERS.into(),
+                ReadOptions::DONT_CACHE,
+            )
+            .await
+            .expect("Failed to replay");
             page_cache.clear();
-            let mut replay = oversized
-                .replay(1, 0, NZUsize!(1024), ReadOptions::DONT_CACHE)
-                .await
-                .expect("Failed to replay");
             recordings.clear();
 
-            // The adapter must preserve the caller's policy on the lazy refill.
+            // The first call opens the index writer, which reads its tail page once. The lazy
+            // refill follows and must preserve the caller's policy.
             let (section, position, entry) = replay
                 .next()
                 .await
                 .expect("missing replay item")
                 .expect("Failed to read replay item");
             assert_eq!((section, position, entry.id), (1, 0, 1));
-
             let reads = recordings.snapshot().reads;
-            assert!(!reads.is_empty());
+            let (opened, replayed) = reads.split_at(1);
+            assert_eq!(opened, [ReadOptions::default()]);
             assert!(
-                reads
+                !replayed.is_empty(),
+                "the replay must read the evicted page"
+            );
+            assert!(
+                replayed
                     .iter()
-                    .all(|options| *options == ReadOptions::DONT_CACHE)
+                    .all(|options| *options == ReadOptions::DONT_CACHE),
+                "every replay read must use the caller's options"
             );
 
             assert!(replay.next().await.is_none());
             replay
                 .finish()
+                .await
                 .expect("failed to finish replay")
                 .destroy()
                 .await
@@ -2391,34 +2673,16 @@ mod tests {
         });
     }
 
-    #[test_traced]
-    fn test_oversized_replay_finish_before_drain_fails() {
-        let executor = deterministic::Runner::default();
-        executor.start(|context| async move {
-            let cfg = test_cfg(&context);
-            let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context, cfg).await.expect("Failed to init");
-            (oversized, _, _, _) = oversized
-                .append(1, TestEntry::new(1, 0, 0), &[1; 16])
-                .await
-                .expect("Failed to append");
-            oversized = oversized.sync(1).await.expect("Failed to sync");
-
-            let replay = oversized
-                .replay(0, 0, NZUsize!(1024), ReadOptions::default())
-                .await
-                .expect("Failed to replay");
-            assert!(matches!(replay.finish(), Err(Error::ReplayFailed)));
-        });
-    }
-
+    /// Pruning removes every section below the floor and keeps the rest.
     #[test_traced]
     fn test_oversized_prune() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
+            let cfg = test_cfg();
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context, cfg).await.expect("Failed to init");
+                Oversized::init_with_checkpoint(context, cfg, (0, 0))
+                    .await
+                    .expect("Failed to init");
 
             // Append to multiple sections
             for section in 1u64..=5 {
@@ -2452,19 +2716,20 @@ mod tests {
         });
     }
 
+    /// A restore whose checkpoint names the only written section retains its entry.
     #[test_traced]
-    fn test_recovery_empty_section() {
+    fn test_checkpoint_restore_of_sole_section() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
+            let cfg = test_cfg();
 
             // Create oversized journal
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("first"), cfg.clone())
+                Oversized::init_with_checkpoint(context.child("first"), cfg.clone(), (0, 0))
                     .await
                     .expect("Failed to init");
 
-            // Append to section 2 only (section 1 remains empty after being opened)
+            // Write and sync section 2 only.
             let value: TestValue = [42; 16];
             let entry = TestEntry::new(1, 0, 0);
             (oversized, _, _, _) = oversized
@@ -2474,11 +2739,11 @@ mod tests {
             oversized = oversized.sync(2).await.expect("Failed to sync");
             drop(oversized);
 
-            // Reinitialize - recovery should handle the empty/non-existent section 1
+            // A restore at section 2's synced boundary needs no earlier section.
             let oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("second"), cfg)
+                Oversized::init_with_checkpoint(context.child("second"), cfg, (2, ENTRY_SIZE))
                     .await
-                    .expect("Failed to reinit");
+                    .expect("reinitialization must succeed");
 
             // Section 2 entry should be valid
             let entry = oversized.get(2, 0).await.expect("Failed to get");
@@ -2488,15 +2753,17 @@ mod tests {
         });
     }
 
+    /// Tracked recovery empties a section whose values were all lost, and appends restart at
+    /// position zero.
     #[test_traced]
     fn test_recovery_all_entries_invalid() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
+            let cfg = test_cfg();
 
             // Create and populate
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("first"), cfg.clone())
+                open_tracked(context.child("first"), cfg.clone())
                     .await
                     .expect("Failed to init");
 
@@ -2512,7 +2779,7 @@ mod tests {
             oversized = oversized.sync(1).await.expect("Failed to sync");
             drop(oversized);
 
-            // Truncate glob to 0 bytes - ALL entries become invalid
+            // Truncating glob to 0 bytes invalidates every entry
             let (blob, _) = context
                 .open(&cfg.value_partition, &1u64.to_be_bytes())
                 .await
@@ -2521,11 +2788,11 @@ mod tests {
             blob.sync().await.expect("Failed to sync");
             drop(blob);
 
-            // Reinitialize - should recover and rewind index to 0
+            // Recovery truncates the invalid index to zero entries.
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("second"), cfg)
+                open_tracked(context.child("second"), cfg)
                     .await
-                    .expect("Failed to reinit");
+                    .expect("reinitialization must succeed");
 
             // No entries should be accessible
             let result = oversized.get(1, 0).await;
@@ -2553,15 +2820,16 @@ mod tests {
         });
     }
 
+    /// Tracked recovery truncates each section independently at its first lost value.
     #[test_traced]
     fn test_recovery_multiple_sections_mixed_validity() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
+            let cfg = test_cfg();
 
             // Create and populate multiple sections
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("first"), cfg.clone())
+                open_tracked(context.child("first"), cfg.clone())
                     .await
                     .expect("Failed to init");
 
@@ -2577,7 +2845,6 @@ mod tests {
                     .expect("Failed to append");
                 section1_locations.push((position, offset, size));
             }
-            oversized = oversized.sync(1).await.expect("Failed to sync");
 
             // Section 2: 5 entries
             let mut section2_locations = Vec::new();
@@ -2591,7 +2858,6 @@ mod tests {
                     .expect("Failed to append");
                 section2_locations.push((position, offset, size));
             }
-            oversized = oversized.sync(2).await.expect("Failed to sync");
 
             // Section 3: 2 entries
             for i in 0..2u8 {
@@ -2602,7 +2868,10 @@ mod tests {
                     .await
                     .expect("Failed to append");
             }
-            oversized = oversized.sync(3).await.expect("Failed to sync");
+
+            // One sync of every section publishes no marker, so the damage below lies above every
+            // floor.
+            oversized = oversized.sync_all().await.expect("Failed to sync");
             drop(oversized);
 
             // Truncate section 1 glob to keep only first entry
@@ -2629,9 +2898,9 @@ mod tests {
 
             // Reinitialize
             let oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("second"), cfg)
+                open_tracked(context.child("second"), cfg)
                     .await
-                    .expect("Failed to reinit");
+                    .expect("reinitialization must succeed");
 
             // Section 1: only position 0 valid
             assert!(oversized.get(1, 0).await.is_ok());
@@ -2653,6 +2922,8 @@ mod tests {
         });
     }
 
+    /// Tracked recovery drops an entry whose index page fails its checksum, and appends follow the
+    /// remaining entries.
     #[test_traced]
     fn test_recovery_corrupted_last_index_entry() {
         let executor = deterministic::Runner::default();
@@ -2660,11 +2931,11 @@ mod tests {
             // Use page size = entry size so each entry is on its own page.
             // This allows corrupting just the last entry's page without affecting others.
             // Physical page size = TestEntry::SIZE (20) + 12 (CRC record) = 32 bytes.
-            let cfg = entry_cfg(&context);
+            let cfg = entry_cfg();
 
             // Create and populate
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("first"), cfg.clone())
+                open_tracked(context.child("first"), cfg.clone())
                     .await
                     .expect("Failed to init");
 
@@ -2696,11 +2967,11 @@ mod tests {
                 .expect("Failed to corrupt");
             drop(blob);
 
-            // Reinitialize - should detect page corruption and truncate
+            // Reinitializing should detect page corruption and truncate
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("second"), cfg)
+                open_tracked(context.child("second"), cfg)
                     .await
-                    .expect("Failed to reinit");
+                    .expect("reinitialization must succeed");
 
             // First 4 entries should be valid (on pages 0-3)
             for i in 0..4u8 {
@@ -2733,15 +3004,16 @@ mod tests {
         });
     }
 
+    /// A restore at the newest synced boundary keeps every entry of every section.
     #[test_traced]
-    fn test_recovery_all_entries_valid() {
+    fn test_checkpoint_restore_keeps_every_synced_entry() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
+            let cfg = test_cfg();
 
             // Create and populate
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("first"), cfg.clone())
+                Oversized::init_with_checkpoint(context.child("first"), cfg.clone(), (0, 0))
                     .await
                     .expect("Failed to init");
 
@@ -2759,11 +3031,11 @@ mod tests {
             }
             drop(oversized);
 
-            // Reinitialize with no corruption - should be fast
+            // Restore at the newest synced boundary.
             let oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("second"), cfg)
+                Oversized::init_with_checkpoint(context.child("second"), cfg, (3, 10 * ENTRY_SIZE))
                     .await
-                    .expect("Failed to reinit");
+                    .expect("reinitialization must succeed");
 
             // All entries should be valid
             for section in 1u64..=3 {
@@ -2780,15 +3052,16 @@ mod tests {
         });
     }
 
+    /// Tracked recovery drops the only entry of a section whose value was lost.
     #[test_traced]
     fn test_recovery_single_entry_invalid() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
+            let cfg = test_cfg();
 
             // Create and populate with single entry
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("first"), cfg.clone())
+                open_tracked(context.child("first"), cfg.clone())
                     .await
                     .expect("Failed to init");
 
@@ -2801,7 +3074,7 @@ mod tests {
             oversized = oversized.sync(1).await.expect("Failed to sync");
             drop(oversized);
 
-            // Truncate glob to 0 - single entry becomes invalid
+            // Truncating glob to 0 invalidates the single entry
             let (blob, _) = context
                 .open(&cfg.value_partition, &1u64.to_be_bytes())
                 .await
@@ -2812,9 +3085,9 @@ mod tests {
 
             // Reinitialize
             let oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("second"), cfg)
+                open_tracked(context.child("second"), cfg)
                     .await
-                    .expect("Failed to reinit");
+                    .expect("reinitialization must succeed");
 
             // Entry should be gone
             assert!(oversized.get(1, 0).await.is_err());
@@ -2823,15 +3096,16 @@ mod tests {
         });
     }
 
+    /// Tracked recovery drops an entry whose value is one byte short.
     #[test_traced]
     fn test_recovery_last_entry_off_by_one() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
+            let cfg = test_cfg();
 
             // Create and populate
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("first"), cfg.clone())
+                open_tracked(context.child("first"), cfg.clone())
                     .await
                     .expect("Failed to init");
 
@@ -2865,9 +3139,9 @@ mod tests {
 
             // Reinitialize
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("second"), cfg)
+                open_tracked(context.child("second"), cfg)
                     .await
-                    .expect("Failed to reinit");
+                    .expect("reinitialization must succeed");
 
             // First 2 entries should be valid
             assert!(oversized.get(1, 0).await.is_ok());
@@ -2898,15 +3172,16 @@ mod tests {
         });
     }
 
+    /// Tracked recovery drops every entry of a section whose value blob is missing.
     #[test_traced]
     fn test_recovery_glob_missing_entirely() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
+            let cfg = test_cfg();
 
             // Create and populate
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("first"), cfg.clone())
+                open_tracked(context.child("first"), cfg.clone())
                     .await
                     .expect("Failed to init");
 
@@ -2927,11 +3202,11 @@ mod tests {
                 .await
                 .expect("Failed to remove");
 
-            // Reinitialize - glob size will be 0, all entries invalid
+            // Reinitialize with an empty glob, so every entry is invalid
             let oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("second"), cfg)
+                open_tracked(context.child("second"), cfg)
                     .await
-                    .expect("Failed to reinit");
+                    .expect("reinitialization must succeed");
 
             // All entries should be gone
             assert!(oversized.get(1, 0).await.is_err());
@@ -2942,15 +3217,16 @@ mod tests {
         });
     }
 
+    /// Appends after tracked recovery continue at the truncated position.
     #[test_traced]
     fn test_recovery_can_append_after_recovery() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
+            let cfg = test_cfg();
 
             // Create and populate
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("first"), cfg.clone())
+                open_tracked(context.child("first"), cfg.clone())
                     .await
                     .expect("Failed to init");
 
@@ -2980,9 +3256,9 @@ mod tests {
 
             // Reinitialize
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("second"), cfg.clone())
+                open_tracked(context.child("second"), cfg.clone())
                     .await
-                    .expect("Failed to reinit");
+                    .expect("reinitialization must succeed");
 
             // Verify first 2 entries exist
             assert!(oversized.get(1, 0).await.is_ok());
@@ -3013,15 +3289,17 @@ mod tests {
         });
     }
 
+    /// Tracked recovery drops the entries of a section whose value section is gone while its index
+    /// remains.
     #[test_traced]
     fn test_recovery_glob_pruned_but_index_not() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
+            let cfg = test_cfg();
 
             // Create and populate multiple sections
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("first"), cfg.clone())
+                open_tracked(context.child("first"), cfg.clone())
                     .await
                     .expect("Failed to init");
 
@@ -3032,12 +3310,14 @@ mod tests {
                     .append(section, entry, &value)
                     .await
                     .expect("Failed to append");
-                oversized = oversized.sync(section).await.expect("Failed to sync");
             }
+
+            // One sync of every section publishes no marker, so the damage below lies above every
+            // floor.
+            oversized = oversized.sync_all().await.expect("Failed to sync");
             drop(oversized);
 
-            // Simulate crash during prune: prune ONLY the glob, not the index
-            // This creates the "glob pruned but index not" scenario
+            // Remove section 1's values while its index remains.
             use crate::journal::segmented::glob::{Config as GlobConfig, Glob};
             let glob_cfg = GlobConfig {
                 partition: cfg.value_partition.clone(),
@@ -3045,21 +3325,21 @@ mod tests {
                 codec_config: (),
                 write_buffer: cfg.value_write_buffer,
             };
-            let mut glob: Glob<_, TestValue> = Glob::init(context.child("glob"), glob_cfg)
+            let mut glob: Glob<_, TestValue> = GlobRecovery::init(context.child("glob"), glob_cfg)
                 .await
-                .expect("Failed to init glob");
+                .expect("Failed to init glob")
+                .finish();
             (glob, _) = glob.prune(2).await.expect("Failed to prune glob");
             glob = glob.sync_all().await.expect("Failed to sync glob");
             drop(glob);
 
-            // Reinitialize - should recover gracefully with warning
-            // Index section 1 will be rewound to 0 entries
+            // Recovery truncates index section 1 to zero entries.
             let oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("second"), cfg.clone())
+                open_tracked(context.child("second"), cfg.clone())
                     .await
-                    .expect("Failed to reinit");
+                    .expect("reinitialization must succeed");
 
-            // Section 1 entries should be gone (index rewound due to glob pruned)
+            // Losing the values removes the corresponding index entries.
             assert!(oversized.get(1, 0).await.is_err());
 
             // Sections 2 and 3 should still be valid
@@ -3070,15 +3350,17 @@ mod tests {
         });
     }
 
+    /// Tracked recovery removes the value section of a lost index section and keeps the other
+    /// sections.
     #[test_traced]
     fn test_recovery_index_partition_deleted() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
+            let cfg = test_cfg();
 
             // Create and populate multiple sections
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("first"), cfg.clone())
+                open_tracked(context.child("first"), cfg.clone())
                     .await
                     .expect("Failed to init");
 
@@ -3089,8 +3371,11 @@ mod tests {
                     .append(section, entry, &value)
                     .await
                     .expect("Failed to append");
-                oversized = oversized.sync(section).await.expect("Failed to sync");
             }
+
+            // One sync of every section publishes no marker, so the damage below lies above every
+            // floor.
+            oversized = oversized.sync_all().await.expect("Failed to sync");
             drop(oversized);
 
             // Delete index blob for section 2 (simulate corruption/loss)
@@ -3099,12 +3384,12 @@ mod tests {
                 .await
                 .expect("Failed to remove index");
 
-            // Reinitialize - should handle gracefully
+            // Reinitializing should handle the missing index section gracefully
             // Section 2 is gone from index, orphan data in glob is acceptable
             let oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("second"), cfg.clone())
+                open_tracked(context.child("second"), cfg.clone())
                     .await
-                    .expect("Failed to reinit");
+                    .expect("reinitialization must succeed");
 
             // Section 1 and 3 should still be valid
             assert!(oversized.get(1, 0).await.is_ok());
@@ -3117,15 +3402,16 @@ mod tests {
         });
     }
 
+    /// Tracked recovery truncates index entries that outlived their unsynced values.
     #[test_traced]
     fn test_recovery_index_synced_but_glob_not() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
+            let cfg = test_cfg();
 
             // Create and populate
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("first"), cfg.clone())
+                open_tracked(context.child("first"), cfg.clone())
                     .await
                     .expect("Failed to init");
 
@@ -3166,11 +3452,11 @@ mod tests {
             blob.sync().await.expect("Failed to sync");
             drop(blob);
 
-            // Reinitialize - should rewind index to match glob
+            // Recovery truncates the index to the glob boundary.
             let oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("second"), cfg)
+                open_tracked(context.child("second"), cfg)
                     .await
-                    .expect("Failed to reinit");
+                    .expect("reinitialization must succeed");
 
             // First 3 entries should be valid
             for i in 0..3u8 {
@@ -3178,13 +3464,15 @@ mod tests {
                 assert_eq!(entry.id, i as u64);
             }
 
-            // Entries 3-7 should be gone (unsynced, index rewound)
+            // Entries 3-7 should be gone (unsynced, index truncated)
             assert!(oversized.get(1, 3).await.is_err());
 
             oversized.destroy().await.expect("Failed to destroy");
         });
     }
 
+    /// Tracked recovery releases value bytes that outlived their index entries, and appends reuse
+    /// the freed range.
     #[test_traced]
     fn test_recovery_glob_synced_but_index_not() {
         let executor = deterministic::Runner::default();
@@ -3192,11 +3480,11 @@ mod tests {
             // Use page size = entry size so each entry is exactly one page.
             // This allows truncating by entry count to equal truncating by full pages,
             // maintaining page-level integrity.
-            let cfg = entry_cfg(&context);
+            let cfg = entry_cfg();
 
             // Create and populate
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("first"), cfg.clone())
+                open_tracked(context.child("first"), cfg.clone())
                     .await
                     .expect("Failed to init");
 
@@ -3231,11 +3519,11 @@ mod tests {
             blob.sync().await.expect("Failed to sync");
             drop(blob);
 
-            // Reinitialize - glob has orphan data from entry 3
+            // Reinitialize while glob holds orphan data from entry 3
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("second"), cfg.clone())
+                open_tracked(context.child("second"), cfg.clone())
                     .await
-                    .expect("Failed to reinit");
+                    .expect("reinitialization must succeed");
 
             // First 2 entries should be valid
             for i in 0..2u8 {
@@ -3253,7 +3541,7 @@ mod tests {
             // Entry at position 2 should fail (index was truncated)
             assert!(oversized.get(1, 2).await.is_err());
 
-            // Append new entries - should work despite orphan data in glob
+            // Appending after recovery continues after the two valid entries
             let mut new_locations = Vec::new();
             for i in 10..13u8 {
                 let value: TestValue = [i; 16];
@@ -3285,7 +3573,7 @@ mod tests {
 
             // Reinitialize after adding data on top of orphan glob data
             let oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("third"), cfg)
+                open_tracked(context.child("third"), cfg)
                     .await
                     .expect("Failed to reinit after append");
 
@@ -3326,15 +3614,16 @@ mod tests {
         });
     }
 
+    /// Tracked recovery drops a partial index entry, and appends follow the complete entries.
     #[test_traced]
     fn test_recovery_partial_index_entry() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
+            let cfg = test_cfg();
 
             // Create and populate
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("first"), cfg.clone())
+                open_tracked(context.child("first"), cfg.clone())
                     .await
                     .expect("Failed to init");
 
@@ -3362,11 +3651,11 @@ mod tests {
             blob.sync().await.expect("Failed to sync");
             drop(blob);
 
-            // Reinitialize - should handle partial entry gracefully
+            // Reinitializing should handle the partial entry gracefully
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("second"), cfg.clone())
+                open_tracked(context.child("second"), cfg.clone())
                     .await
-                    .expect("Failed to reinit");
+                    .expect("reinitialization must succeed");
 
             // First 3 entries should still be valid
             for i in 0..3u8 {
@@ -3400,15 +3689,16 @@ mod tests {
         });
     }
 
+    /// Tracked recovery empties a section that holds only a partial index entry.
     #[test_traced]
     fn test_recovery_only_partial_entry() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
+            let cfg = test_cfg();
 
             // Create and populate with single entry
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("first"), cfg.clone())
+                open_tracked(context.child("first"), cfg.clone())
                     .await
                     .expect("Failed to init");
 
@@ -3430,11 +3720,11 @@ mod tests {
             blob.sync().await.expect("Failed to sync");
             drop(blob);
 
-            // Reinitialize - should handle gracefully (rewind to 0)
+            // Recovery truncates the partial index to zero entries.
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("second"), cfg.clone())
+                open_tracked(context.child("second"), cfg.clone())
                     .await
-                    .expect("Failed to reinit");
+                    .expect("reinitialization must succeed");
 
             // No entries should exist
             assert!(oversized.get(1, 0).await.is_err());
@@ -3461,19 +3751,20 @@ mod tests {
         });
     }
 
+    /// Tracked recovery of an index truncated ahead of its values keeps the shorter index.
     #[test_traced]
-    fn test_recovery_crash_during_rewind_index_ahead() {
-        // Simulates crash where index was rewound but glob wasn't
+    fn test_recovery_crash_during_truncate_index_ahead() {
+        // Simulates crash where index was truncated but glob wasn't
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             // Use page size = entry size so each entry is exactly one page.
             // This allows truncating by entry count to equal truncating by full pages,
             // maintaining page-level integrity.
-            let cfg = entry_cfg(&context);
+            let cfg = entry_cfg();
 
             // Create and populate
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("first"), cfg.clone())
+                open_tracked(context.child("first"), cfg.clone())
                     .await
                     .expect("Failed to init");
 
@@ -3491,8 +3782,7 @@ mod tests {
             oversized = oversized.sync(1).await.expect("Failed to sync");
             drop(oversized);
 
-            // Simulate crash during rewind: truncate index to 2 entries but leave glob intact
-            // This simulates: rewind(index) succeeded, crash before rewind(glob)
+            // Keep two index entries and leave values intact to model a crash between truncations.
             let (blob, _) = context
                 .open(&cfg.index_partition, &1u64.to_be_bytes())
                 .await
@@ -3505,11 +3795,11 @@ mod tests {
             blob.sync().await.expect("Failed to sync");
             drop(blob);
 
-            // Reinitialize - recovery should succeed (glob has orphan data)
+            // Recovery on reinitialization should succeed (glob has orphan data)
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("second"), cfg.clone())
+                open_tracked(context.child("second"), cfg.clone())
                     .await
-                    .expect("Failed to reinit");
+                    .expect("reinitialization must succeed");
 
             // First 2 entries should be valid
             for i in 0..2u8 {
@@ -3532,16 +3822,17 @@ mod tests {
         });
     }
 
+    /// Tracked recovery of values truncated ahead of the index truncates the index to match.
     #[test_traced]
-    fn test_recovery_crash_during_rewind_glob_ahead() {
-        // Simulates crash where glob was rewound but index wasn't
+    fn test_recovery_crash_during_truncate_glob_ahead() {
+        // Simulates crash where glob was truncated but index wasn't
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
+            let cfg = test_cfg();
 
             // Create and populate
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("first"), cfg.clone())
+                open_tracked(context.child("first"), cfg.clone())
                     .await
                     .expect("Failed to init");
 
@@ -3559,8 +3850,7 @@ mod tests {
             oversized = oversized.sync(1).await.expect("Failed to sync");
             drop(oversized);
 
-            // Simulate crash during rewind: truncate glob to 2 entries but leave index intact
-            // This simulates: rewind(glob) succeeded, crash before rewind(index)
+            // Keep two values and leave the index intact to model interrupted recovery.
             let (blob, _) = context
                 .open(&cfg.value_partition, &1u64.to_be_bytes())
                 .await
@@ -3570,19 +3860,19 @@ mod tests {
             blob.sync().await.expect("Failed to sync");
             drop(blob);
 
-            // Reinitialize - recovery should detect index entries pointing beyond glob
+            // Recovery on reinitialization should detect index entries pointing beyond glob
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("second"), cfg.clone())
+                open_tracked(context.child("second"), cfg.clone())
                     .await
-                    .expect("Failed to reinit");
+                    .expect("reinitialization must succeed");
 
-            // First 2 entries should be valid (index rewound to match glob)
+            // First 2 entries should be valid (index truncated to match glob)
             for i in 0..2u8 {
                 let entry = oversized.get(1, i as u64).await.expect("Failed to get");
                 assert_eq!(entry.id, i as u64);
             }
 
-            // Entries 2-4 should be gone (index rewound during recovery)
+            // Entries 2-4 should be gone (index truncated during recovery)
             assert!(oversized.get(1, 2).await.is_err());
 
             // Should be able to append after recovery
@@ -3607,13 +3897,16 @@ mod tests {
         });
     }
 
+    /// Reading a value with a size smaller than its frame fails.
     #[test_traced]
     fn test_oversized_get_value_invalid_size() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
+            let cfg = test_cfg();
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context, cfg).await.expect("Failed to init");
+                Oversized::init_with_checkpoint(context, cfg, (0, 0))
+                    .await
+                    .expect("Failed to init");
 
             let value: TestValue = [42; 16];
             let entry = TestEntry::new(1, 0, 0);
@@ -3624,10 +3917,10 @@ mod tests {
                 .expect("Failed to append");
             oversized = oversized.sync(1).await.expect("Failed to sync");
 
-            // Size 0 - should fail
+            // Size 0 should fail
             assert!(oversized.get_value(1, offset, 0).await.is_err());
 
-            // Size < value size - should fail with codec error, checksum mismatch, or
+            // Size < value size should fail with codec error, checksum mismatch, or
             // insufficient length (if size < 4 bytes for checksum)
             for size in 1..4u32 {
                 let result = oversized.get_value(1, offset, size).await;
@@ -3647,13 +3940,16 @@ mod tests {
         });
     }
 
+    /// Reading a value one byte short fails to decode or verify.
     #[test_traced]
     fn test_oversized_get_value_wrong_size() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
+            let cfg = test_cfg();
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context, cfg).await.expect("Failed to init");
+                Oversized::init_with_checkpoint(context, cfg, (0, 0))
+                    .await
+                    .expect("Failed to init");
 
             let value: TestValue = [42; 16];
             let entry = TestEntry::new(1, 0, 0);
@@ -3664,7 +3960,7 @@ mod tests {
                 .expect("Failed to append");
             oversized = oversized.sync(1).await.expect("Failed to sync");
 
-            // Size too small - will fail to decode or checksum mismatch
+            // A size that is too small fails to decode or mismatches the checksum
             // (checksum mismatch can occur because we read wrong bytes as the checksum)
             let result = oversized.get_value(1, offset, correct_size - 1).await;
             assert!(
@@ -3680,15 +3976,16 @@ mod tests {
         });
     }
 
+    /// Tracked recovery removes a value section that has no index section.
     #[test_traced]
     fn test_recovery_values_has_orphan_section() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
+            let cfg = test_cfg();
 
             // Create and populate with sections 1 and 2
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("first"), cfg.clone())
+                open_tracked(context.child("first"), cfg.clone())
                     .await
                     .expect("Failed to init");
 
@@ -3710,9 +4007,10 @@ mod tests {
                 codec_config: (),
                 write_buffer: cfg.value_write_buffer,
             };
-            let mut glob: Glob<_, TestValue> = Glob::init(context.child("glob"), glob_cfg)
+            let mut glob: Glob<_, TestValue> = GlobRecovery::init(context.child("glob"), glob_cfg)
                 .await
-                .expect("Failed to init glob");
+                .expect("Failed to init glob")
+                .finish();
             let orphan_value: TestValue = [99; 16];
             (glob, _, _) = glob
                 .append(3, &orphan_value)
@@ -3721,11 +4019,11 @@ mod tests {
             glob = glob.sync(3).await.expect("Failed to sync glob");
             drop(glob);
 
-            // Reinitialize - should detect and remove the orphan section
+            // Reinitializing should detect and remove the orphan section
             let oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("second"), cfg.clone())
+                open_tracked(context.child("second"), cfg.clone())
                     .await
-                    .expect("Failed to reinit");
+                    .expect("reinitialization must succeed");
 
             // Sections 1 and 2 should still be valid
             assert!(oversized.get(1, 0).await.is_ok());
@@ -3738,15 +4036,16 @@ mod tests {
         });
     }
 
+    /// Tracked recovery removes every value section that has no index section.
     #[test_traced]
     fn test_recovery_values_has_multiple_orphan_sections() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
+            let cfg = test_cfg();
 
             // Create and populate with only section 1
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("first"), cfg.clone())
+                open_tracked(context.child("first"), cfg.clone())
                     .await
                     .expect("Failed to init");
 
@@ -3766,9 +4065,10 @@ mod tests {
                 codec_config: (),
                 write_buffer: cfg.value_write_buffer,
             };
-            let mut glob: Glob<_, TestValue> = Glob::init(context.child("glob"), glob_cfg)
+            let mut glob: Glob<_, TestValue> = GlobRecovery::init(context.child("glob"), glob_cfg)
                 .await
-                .expect("Failed to init glob");
+                .expect("Failed to init glob")
+                .finish();
 
             for section in 2u64..=4 {
                 let orphan_value: TestValue = [section as u8; 16];
@@ -3780,11 +4080,11 @@ mod tests {
             }
             drop(glob);
 
-            // Reinitialize - should detect and remove all orphan sections
+            // Reinitializing should detect and remove all orphan sections
             let oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("second"), cfg.clone())
+                open_tracked(context.child("second"), cfg.clone())
                     .await
-                    .expect("Failed to reinit");
+                    .expect("reinitialization must succeed");
 
             // Section 1 should still be valid
             assert!(oversized.get(1, 0).await.is_ok());
@@ -3796,11 +4096,12 @@ mod tests {
         });
     }
 
+    /// Tracked recovery of storage that holds only value sections removes them all.
     #[test_traced]
     fn test_recovery_index_empty_but_values_exist() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
+            let cfg = test_cfg();
 
             // Manually create value sections without any index entries
             let glob_cfg = GlobConfig {
@@ -3809,9 +4110,10 @@ mod tests {
                 codec_config: (),
                 write_buffer: cfg.value_write_buffer,
             };
-            let mut glob: Glob<_, TestValue> = Glob::init(context.child("glob"), glob_cfg)
+            let mut glob: Glob<_, TestValue> = GlobRecovery::init(context.child("glob"), glob_cfg)
                 .await
-                .expect("Failed to init glob");
+                .expect("Failed to init glob")
+                .finish();
 
             for section in 1u64..=3 {
                 let orphan_value: TestValue = [section as u8; 16];
@@ -3823,9 +4125,9 @@ mod tests {
             }
             drop(glob);
 
-            // Initialize oversized - should remove all orphan value sections
+            // Initializing oversized should remove all orphan value sections
             let oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("first"), cfg.clone())
+                open_tracked(context.child("first"), cfg.clone())
                     .await
                     .expect("Failed to init");
 
@@ -3837,15 +4139,16 @@ mod tests {
         });
     }
 
+    /// A section whose orphan value section tracked recovery removed accepts appends from zero.
     #[test_traced]
     fn test_recovery_orphan_section_append_after() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
+            let cfg = test_cfg();
 
             // Create and populate with section 1
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("first"), cfg.clone())
+                open_tracked(context.child("first"), cfg.clone())
                     .await
                     .expect("Failed to init");
 
@@ -3866,9 +4169,10 @@ mod tests {
                 codec_config: (),
                 write_buffer: cfg.value_write_buffer,
             };
-            let mut glob: Glob<_, TestValue> = Glob::init(context.child("glob"), glob_cfg)
+            let mut glob: Glob<_, TestValue> = GlobRecovery::init(context.child("glob"), glob_cfg)
                 .await
-                .expect("Failed to init glob");
+                .expect("Failed to init glob")
+                .finish();
 
             for section in 2u64..=3 {
                 let orphan_value: TestValue = [section as u8; 16];
@@ -3880,11 +4184,11 @@ mod tests {
             }
             drop(glob);
 
-            // Reinitialize - should remove orphan sections
+            // Reinitializing should remove orphan sections
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("second"), cfg.clone())
+                open_tracked(context.child("second"), cfg.clone())
                     .await
-                    .expect("Failed to reinit");
+                    .expect("reinitialization must succeed");
 
             // Section 1 should still be valid
             let entry = oversized.get(1, 0).await.expect("Failed to get");
@@ -3919,7 +4223,7 @@ mod tests {
             drop(oversized);
 
             let oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("third"), cfg)
+                open_tracked(context.child("third"), cfg)
                     .await
                     .expect("Failed to reinit after append");
 
@@ -3932,15 +4236,17 @@ mod tests {
         });
     }
 
+    /// A restore at the newest synced boundary keeps every section when no value section is
+    /// orphaned.
     #[test_traced]
-    fn test_recovery_no_orphan_sections() {
+    fn test_checkpoint_restore_keeps_every_synced_section() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
+            let cfg = test_cfg();
 
             // Create and populate with sections 1, 2, 3 (no orphans)
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("first"), cfg.clone())
+                Oversized::init_with_checkpoint(context.child("first"), cfg.clone(), (0, 0))
                     .await
                     .expect("Failed to init");
 
@@ -3955,11 +4261,11 @@ mod tests {
             }
             drop(oversized);
 
-            // Reinitialize - no orphan cleanup needed
+            // Restore at the newest synced boundary.
             let oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("second"), cfg)
+                Oversized::init_with_checkpoint(context.child("second"), cfg, (3, ENTRY_SIZE))
                     .await
-                    .expect("Failed to reinit");
+                    .expect("reinitialization must succeed");
 
             // All sections should be valid
             for section in 1u64..=3 {
@@ -3972,15 +4278,16 @@ mod tests {
         });
     }
 
+    /// Tracked recovery keeps an empty index section and removes an orphan value section.
     #[test_traced]
     fn test_recovery_orphan_with_empty_index_section() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
+            let cfg = test_cfg();
 
             // Create and populate section 1 with entries
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("first"), cfg.clone())
+                open_tracked(context.child("first"), cfg.clone())
                     .await
                     .expect("Failed to init");
 
@@ -4000,9 +4307,10 @@ mod tests {
                 codec_config: (),
                 write_buffer: cfg.value_write_buffer,
             };
-            let mut glob: Glob<_, TestValue> = Glob::init(context.child("glob"), glob_cfg)
+            let mut glob: Glob<_, TestValue> = GlobRecovery::init(context.child("glob"), glob_cfg)
                 .await
-                .expect("Failed to init glob");
+                .expect("Failed to init glob")
+                .finish();
             let orphan_value: TestValue = [2; 16];
             (glob, _, _) = glob
                 .append(2, &orphan_value)
@@ -4020,11 +4328,11 @@ mod tests {
             blob.sync().await.expect("Failed to sync");
             drop(blob);
 
-            // Reinitialize - should handle empty index section and remove orphan value section
+            // Reinitializing should handle empty index section and remove orphan value section
             let oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("second"), cfg)
+                open_tracked(context.child("second"), cfg)
                     .await
-                    .expect("Failed to reinit");
+                    .expect("reinitialization must succeed");
 
             // Section 1 should exist but have no entries (empty after truncation)
             assert!(oversized.get(1, 0).await.is_err());
@@ -4036,17 +4344,19 @@ mod tests {
         });
     }
 
+    /// Tracked recovery removes orphan value sections between and after non-contiguous index
+    /// sections.
     #[test_traced]
     fn test_recovery_orphan_sections_with_gaps() {
         // Test non-contiguous sections: index has [1, 3, 5], values has [1, 2, 3, 4, 5, 6]
         // Orphan sections 2, 4, 6 should be removed
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
+            let cfg = test_cfg();
 
             // Create index with sections 1, 3, 5 (gaps)
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("first"), cfg.clone())
+                open_tracked(context.child("first"), cfg.clone())
                     .await
                     .expect("Failed to init");
 
@@ -4068,9 +4378,10 @@ mod tests {
                 codec_config: (),
                 write_buffer: cfg.value_write_buffer,
             };
-            let mut glob: Glob<_, TestValue> = Glob::init(context.child("glob"), glob_cfg)
+            let mut glob: Glob<_, TestValue> = GlobRecovery::init(context.child("glob"), glob_cfg)
                 .await
-                .expect("Failed to init glob");
+                .expect("Failed to init glob")
+                .finish();
 
             for section in [2u64, 4, 6] {
                 let orphan_value: TestValue = [section as u8; 16];
@@ -4082,11 +4393,11 @@ mod tests {
             }
             drop(glob);
 
-            // Reinitialize - should remove orphan sections 2, 4, 6
+            // Reinitializing should remove orphan sections 2, 4, 6
             let oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("second"), cfg)
+                open_tracked(context.child("second"), cfg)
                     .await
-                    .expect("Failed to reinit");
+                    .expect("reinitialization must succeed");
 
             // Sections 1, 3, 5 should still be valid
             for section in [1u64, 3, 5] {
@@ -4109,9 +4420,9 @@ mod tests {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             // Seed two sections with one synced entry each, so both hold durable values.
-            let cfg = test_cfg(&context);
+            let cfg = test_cfg();
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("first"), cfg.clone())
+                open_tracked(context.child("first"), cfg.clone())
                     .await
                     .expect("Failed to init");
             for section in 1..=2 {
@@ -4119,8 +4430,11 @@ mod tests {
                     .append(section, TestEntry::new(section, 0, 0), &[section as u8; 16])
                     .await
                     .expect("Failed to append");
-                oversized = oversized.sync(section).await.expect("Failed to sync");
             }
+
+            // One sync of every section publishes no marker, so the damage below lies above every
+            // floor.
+            oversized = oversized.sync_all().await.expect("Failed to sync");
             drop(oversized);
 
             // Keep both value blobs, but erase one index by truncation and the other by removal.
@@ -4133,6 +4447,7 @@ mod tests {
                 if section == 1 {
                     blob.resize(0).await.expect("Failed to truncate index");
                     blob.sync().await.expect("Failed to sync index truncation");
+                    drop(blob);
                 } else {
                     drop(blob);
                     context
@@ -4157,7 +4472,7 @@ mod tests {
             // sections come back empty (the original entries are gone with their prefixes)
             // and the truncation is durable.
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("second"), cfg.clone())
+                open_tracked(context.child("second"), cfg.clone())
                     .await
                     .expect("Failed to recover extended index");
             for section in 1..=2u64 {
@@ -4165,10 +4480,10 @@ mod tests {
                     oversized.get(section, 0).await,
                     Err(Error::ItemOutOfRange(0))
                 ));
-                let (_, recovered_size) = context
-                    .open(&cfg.index_partition, &section.to_be_bytes())
-                    .await
-                    .expect("Failed to reopen index blob");
+                let recovered_size = context
+                    .logical_blob(&cfg.index_partition, &section.to_be_bytes())
+                    .unwrap()
+                    .len();
                 assert_eq!(recovered_size, 0);
 
                 // The recovered sections accept new entries from position zero.
@@ -4184,7 +4499,7 @@ mod tests {
 
             // The sentinel entries written after recovery survive a clean reopen.
             let oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("third"), cfg)
+                open_tracked(context.child("third"), cfg)
                     .await
                     .expect("Failed to reopen sentinel");
             for section in 1..=2u64 {
@@ -4206,6 +4521,8 @@ mod tests {
         });
     }
 
+    /// Tracked recovery truncates value bytes past the last entry, so the next append lands at that
+    /// entry's end.
     #[test_traced]
     fn test_recovery_glob_trailing_garbage_truncated() {
         // Tests the bug fix: when value is written to glob but index entry isn't
@@ -4213,11 +4530,11 @@ mod tests {
         // the glob trailing garbage so subsequent appends start at correct offset.
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
+            let cfg = test_cfg();
 
             // Create and populate
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("first"), cfg.clone())
+                open_tracked(context.child("first"), cfg.clone())
                     .await
                     .expect("Failed to init");
 
@@ -4261,11 +4578,11 @@ mod tests {
             assert_eq!(new_size, expected_next_offset + 100);
             drop(blob);
 
-            // Reinitialize - should truncate the trailing garbage
+            // Reinitializing should truncate the trailing garbage
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("second"), cfg.clone())
+                open_tracked(context.child("second"), cfg.clone())
                     .await
-                    .expect("Failed to reinit");
+                    .expect("reinitialization must succeed");
 
             // First 2 entries should still be valid
             for i in 0..2u8 {
@@ -4273,7 +4590,7 @@ mod tests {
                 assert_eq!(entry.id, i as u64);
             }
 
-            // Append new entry - should start at expected_next_offset, NOT at garbage end
+            // A new entry should be appended at expected_next_offset, NOT at garbage end
             let new_value: TestValue = [99; 16];
             let new_entry = TestEntry::new(99, 0, 0);
             let (pos, offset, _size);
@@ -4296,6 +4613,7 @@ mod tests {
         });
     }
 
+    /// Tracked recovery drops an entry whose value range overflows.
     #[test_traced]
     fn test_recovery_entry_with_overflow_offset() {
         // Tests that an entry with offset near u64::MAX that would overflow
@@ -4303,11 +4621,11 @@ mod tests {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             // Use page size = entry size so one entry per page
-            let cfg = entry_cfg(&context);
+            let cfg = entry_cfg();
 
             // Create and populate with valid entry
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("first"), cfg.clone())
+                open_tracked(context.child("first"), cfg.clone())
                     .await
                     .expect("Failed to init");
 
@@ -4354,14 +4672,14 @@ mod tests {
                 .expect("Failed to write corrupted page");
             drop(blob);
 
-            // Reinitialize - recovery should detect the invalid entry
+            // Recovery on reinitialization should detect the invalid entry
             // (offset + size would overflow, and even with saturating_add it exceeds glob_size)
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("second"), cfg.clone())
+                open_tracked(context.child("second"), cfg.clone())
                     .await
-                    .expect("Failed to reinit");
+                    .expect("reinitialization must succeed");
 
-            // The corrupted entry should have been rewound (invalid)
+            // The corrupted entry should have been truncated (invalid)
             assert!(oversized.get(1, 0).await.is_err());
 
             // Should be able to append after recovery
@@ -4382,17 +4700,19 @@ mod tests {
         });
     }
 
+    /// A section that tracked recovery empties stays open, reuses its value offsets from zero, and
+    /// survives a restart.
     #[test_traced]
     fn test_empty_section_persistence() {
-        // Tests that sections that become empty (all entries removed/rewound)
+        // Tests that sections that become empty (all entries removed/truncated)
         // are handled correctly across restart cycles.
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
+            let cfg = test_cfg();
 
             // Create and populate section 1 with entries
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("first"), cfg.clone())
+                open_tracked(context.child("first"), cfg.clone())
                     .await
                     .expect("Failed to init");
 
@@ -4404,7 +4724,6 @@ mod tests {
                     .await
                     .expect("Failed to append");
             }
-            oversized = oversized.sync(1).await.expect("Failed to sync");
 
             // Also create section 2 to ensure it survives
             let value2: TestValue = [10; 16];
@@ -4413,7 +4732,10 @@ mod tests {
                 .append(2, entry2, &value2)
                 .await
                 .expect("Failed to append to section 2");
-            oversized = oversized.sync(2).await.expect("Failed to sync section 2");
+
+            // One sync of every section publishes no marker, so the damage below lies above every
+            // floor.
+            oversized = oversized.sync_all().await.expect("Failed to sync");
             drop(oversized);
 
             // Truncate section 1's index to 0 (making it empty)
@@ -4425,11 +4747,11 @@ mod tests {
             blob.sync().await.expect("Failed to sync");
             drop(blob);
 
-            // First restart - recovery should handle empty section 1
+            // On the first restart, recovery should handle empty section 1
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("second"), cfg.clone())
+                open_tracked(context.child("second"), cfg.clone())
                     .await
-                    .expect("Failed to reinit");
+                    .expect("reinitialization must succeed");
 
             // Section 1 should exist but have no entries
             assert!(oversized.get(1, 0).await.is_err());
@@ -4465,9 +4787,9 @@ mod tests {
 
             drop(oversized);
 
-            // Second restart - verify persistence
+            // Verify persistence across a second restart
             let oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("third"), cfg.clone())
+                open_tracked(context.child("third"), cfg.clone())
                     .await
                     .expect("Failed to reinit again");
 
@@ -4483,15 +4805,18 @@ mod tests {
         });
     }
 
+    /// A value read whose size covers only the checksum fails.
     #[test_traced]
     fn test_get_value_size_equals_crc_size() {
         // Tests the boundary condition where size = 4 (just CRC, no data).
         // This should fail because there's no actual data to decode.
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
+            let cfg = test_cfg();
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context, cfg).await.expect("Failed to init");
+                Oversized::init_with_checkpoint(context, cfg, (0, 0))
+                    .await
+                    .expect("Failed to init");
 
             let value: TestValue = [42; 16];
             let entry = TestEntry::new(1, 0, 0);
@@ -4511,15 +4836,18 @@ mod tests {
         });
     }
 
+    /// A value read with one byte beyond the checksum fails.
     #[test_traced]
     fn test_get_value_size_just_over_crc() {
         // Tests size = 5 (CRC + 1 byte of data).
         // This should fail because the data is too short to decode.
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
+            let cfg = test_cfg();
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context, cfg).await.expect("Failed to init");
+                Oversized::init_with_checkpoint(context, cfg, (0, 0))
+                    .await
+                    .expect("Failed to init");
 
             let value: TestValue = [42; 16];
             let entry = TestEntry::new(1, 0, 0);
@@ -4539,20 +4867,21 @@ mod tests {
         });
     }
 
+    /// Tracked recovery handles section numbers near u64::MAX.
     #[test_traced]
     fn test_recovery_maximum_section_numbers() {
         // Test recovery with very large section numbers near u64::MAX to check
         // for overflow edge cases in section arithmetic.
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
+            let cfg = test_cfg();
 
             // Use section numbers near u64::MAX
             let large_sections = [u64::MAX - 3, u64::MAX - 2, u64::MAX - 1];
 
             // Create and populate with large section numbers
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("first"), cfg.clone())
+                open_tracked(context.child("first"), cfg.clone())
                     .await
                     .expect("Failed to init");
 
@@ -4566,8 +4895,11 @@ mod tests {
                     .await
                     .expect("Failed to append");
                 locations.push((section, (position, offset, size)));
-                oversized = oversized.sync(section).await.expect("Failed to sync");
             }
+
+            // One sync of every section publishes no marker, so the damage below lies above every
+            // floor.
+            oversized = oversized.sync_all().await.expect("Failed to sync");
             drop(oversized);
 
             // Simulate crash: truncate glob for middle section
@@ -4580,11 +4912,11 @@ mod tests {
             blob.sync().await.expect("Failed to sync");
             drop(blob);
 
-            // Reinitialize - should recover without overflow panics
+            // Reinitializing should recover without overflow panics
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("second"), cfg.clone())
+                open_tracked(context.child("second"), cfg.clone())
                     .await
-                    .expect("Failed to reinit");
+                    .expect("reinitialization must succeed");
 
             // First and last sections should still be valid
             let entry = oversized
@@ -4599,7 +4931,7 @@ mod tests {
                 .expect("Failed to get last section");
             assert_eq!(entry.id, large_sections[2]);
 
-            // Middle section should have been rewound (no entries)
+            // Middle section should have been truncated (no entries)
             assert!(oversized.get(middle_section, 0).await.is_err());
 
             // Verify we can still append to these large sections
@@ -4614,18 +4946,19 @@ mod tests {
         });
     }
 
+    /// Tracked recovery completes a truncation that an earlier recovery left partially applied.
     #[test_traced]
-    fn test_recovery_crash_during_recovery_rewind() {
-        // Tests a nested crash scenario: initial crash leaves inconsistent state,
-        // then a second crash occurs during recovery's rewind operation.
-        // This simulates the worst-case where recovery itself is interrupted.
+    fn test_recovery_crash_during_recovery_truncate() {
+        // Tests a nested crash scenario. Initial crash leaves inconsistent state, then a second
+        // crash occurs during recovery's truncate operation. This simulates the worst-case where
+        // recovery itself is interrupted.
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
+            let cfg = test_cfg();
 
             // Phase 1: Create valid data with 5 entries
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("first"), cfg.clone())
+                open_tracked(context.child("first"), cfg.clone())
                     .await
                     .expect("Failed to init");
 
@@ -4643,7 +4976,7 @@ mod tests {
             oversized = oversized.sync(1).await.expect("Failed to sync");
             drop(oversized);
 
-            // Phase 2: Simulate first crash - truncate glob to lose last 2 entries
+            // Phase 2: Simulate first crash by truncating glob to lose last 2 entries
             let (blob, _) = context
                 .open(&cfg.value_partition, &1u64.to_be_bytes())
                 .await
@@ -4653,18 +4986,16 @@ mod tests {
             blob.sync().await.expect("Failed to sync");
             drop(blob);
 
-            // Phase 3: Simulate crash during recovery's rewind
-            // Recovery would try to rewind index from 5 entries to 3 entries.
-            // Simulate partial rewind by manually truncating index to 4 entries
-            // (as if crash occurred mid-rewind).
+            // Interrupt recovery while truncating the index from five entries to three.
+            // Keep four entries to model the intermediate state.
             let chunk_size = FixedJournal::<deterministic::Context, TestEntry>::CHUNK_SIZE as u64;
             let (index_blob, _) = context
                 .open(&cfg.index_partition, &1u64.to_be_bytes())
                 .await
                 .expect("Failed to open index blob");
-            let partial_rewind_size = 4 * chunk_size; // 4 entries instead of 3
+            let partial_truncate_size = 4 * chunk_size; // 4 entries instead of 3
             index_blob
-                .resize(partial_rewind_size)
+                .resize(partial_truncate_size)
                 .await
                 .expect("Failed to resize");
             index_blob.sync().await.expect("Failed to sync");
@@ -4673,11 +5004,11 @@ mod tests {
             // Phase 4: Second recovery attempt should handle the inconsistent state
             // Index has 4 entries, but glob only supports 3.
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("second"), cfg.clone())
+                open_tracked(context.child("second"), cfg.clone())
                     .await
                     .expect("Failed to reinit after nested crash");
 
-            // Only first 3 entries should be valid (recovery should rewind again)
+            // Only first 3 entries should be valid (recovery should truncate again)
             for i in 0..3u8 {
                 let entry = oversized.get(1, i as u64).await.expect("Failed to get");
                 assert_eq!(entry.id, i as u64);
@@ -4690,7 +5021,7 @@ mod tests {
                 assert_eq!(value, [i; 16]);
             }
 
-            // Entry 3 should not exist (index was rewound to match glob)
+            // Entry 3 should not exist (index was truncated to match glob)
             assert!(oversized.get(1, 3).await.is_err());
 
             // Verify append works after nested crash recovery
@@ -4710,17 +5041,19 @@ mod tests {
         });
     }
 
+    /// Tracked recovery completes an orphan value cleanup that an earlier recovery left partially
+    /// applied.
     #[test_traced]
     fn test_recovery_crash_during_orphan_cleanup() {
         // Tests crash during orphan section cleanup: recovery starts removing
         // orphan value sections, but crashes mid-cleanup.
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
+            let cfg = test_cfg();
 
             // Phase 1: Create valid data in section 1
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("first"), cfg.clone())
+                open_tracked(context.child("first"), cfg.clone())
                     .await
                     .expect("Failed to init");
 
@@ -4741,9 +5074,10 @@ mod tests {
                 codec_config: (),
                 write_buffer: cfg.value_write_buffer,
             };
-            let mut glob: Glob<_, TestValue> = Glob::init(context.child("glob"), glob_cfg)
+            let mut glob: Glob<_, TestValue> = GlobRecovery::init(context.child("glob"), glob_cfg)
                 .await
-                .expect("Failed to init glob");
+                .expect("Failed to init glob")
+                .finish();
 
             for section in 2u64..=4 {
                 let orphan_value: TestValue = [section as u8; 16];
@@ -4764,9 +5098,9 @@ mod tests {
 
             // Phase 4: Recovery should complete the cleanup
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context.child("second"), cfg.clone())
+                open_tracked(context.child("second"), cfg.clone())
                     .await
-                    .expect("Failed to reinit");
+                    .expect("reinitialization must succeed");
 
             // Section 1 should still be valid
             let entry = oversized.get(1, 0).await.expect("Failed to get");
@@ -4795,97 +5129,16 @@ mod tests {
         });
     }
 
-    #[test_traced]
-    fn test_rewind_to_zero_index_size() {
-        let executor = deterministic::Runner::default();
-        executor.start(|context| async move {
-            let cfg = test_cfg(&context);
-            let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context, cfg).await.expect("Failed to init");
-
-            let value: TestValue = [1; 16];
-            let entry = TestEntry::new(1, 0, 0);
-            (oversized, _, _, _) = oversized
-                .append(0, entry, &value)
-                .await
-                .expect("Failed to append");
-            oversized = oversized.sync(0).await.expect("Failed to sync");
-
-            oversized = oversized
-                .rewind(0, 0)
-                .await
-                .expect("rewind to zero index_size must not fail");
-
-            assert_eq!(oversized.last(0).await.unwrap(), None);
-            assert_eq!(oversized.size(0).unwrap(), 0);
-            assert_eq!(oversized.value_size(0).await.unwrap(), 0);
-
-            oversized.destroy().await.expect("Failed to destroy");
-        });
-    }
-
-    #[test_traced]
-    fn test_rewind_to_zero_on_missing_section() {
-        let executor = deterministic::Runner::default();
-        executor.start(|context| async move {
-            let cfg = test_cfg(&context);
-            let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context, cfg).await.expect("Failed to init");
-
-            oversized = oversized
-                .rewind(0, 0)
-                .await
-                .expect("rewind on missing section must not fail");
-
-            assert!(matches!(
-                oversized.last(0).await,
-                Err(Error::SectionOutOfRange(0))
-            ));
-            assert_eq!(oversized.value_size(0).await.unwrap(), 0);
-
-            oversized.destroy().await.expect("Failed to destroy");
-        });
-    }
-
-    #[test_traced]
-    fn test_rewind_nonzero_on_missing_section_errors() {
-        let executor = deterministic::Runner::default();
-        executor.start(|context| async move {
-            let cfg = test_cfg(&context);
-            let oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context, cfg).await.expect("Failed to init");
-
-            let result = oversized.rewind(0, 1).await;
-            assert!(
-                matches!(result, Err(Error::SectionOutOfRange(0))),
-                "nonzero index_size on missing section must fail, got: {result:?}"
-            );
-        });
-    }
-
-    #[test_traced]
-    fn test_rewind_section_nonzero_on_missing_section_errors() {
-        let executor = deterministic::Runner::default();
-        executor.start(|context| async move {
-            let cfg = test_cfg(&context);
-            let oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context, cfg).await.expect("Failed to init");
-
-            let result = oversized.rewind_section(0, 1).await;
-            assert!(
-                matches!(result, Err(Error::SectionOutOfRange(0))),
-                "nonzero index_size on missing section must fail, got: {result:?}"
-            );
-        });
-    }
-
+    /// Reading the last entry of a pruned section reports the prune.
     #[test_traced]
     fn test_last_pruned_section_returns_error() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context);
+            let cfg = test_cfg();
             let mut oversized: Oversized<_, TestEntry, TestValue> =
-                Oversized::init(context, cfg).await.expect("Failed to init");
+                Oversized::init_with_checkpoint(context, cfg, (0, 0))
+                    .await
+                    .expect("Failed to init");
 
             let value: TestValue = [1; 16];
             (oversized, _, _, _) = oversized
@@ -4907,6 +5160,624 @@ mod tests {
             assert!(oversized.last(1).await.unwrap().is_some());
 
             oversized.destroy().await.expect("Failed to destroy");
+        });
+    }
+
+    /// Build the crash image of a torn index page rewrite in section 1. Four entries are synced
+    /// (index page 0 full, page 1 a 16-byte partial tail), then five more are appended whose
+    /// index flush rewrote page 1 as a full page and wrote a partial page 2, with one byte of
+    /// the page-1 rewrite lost. Page 1's 16-byte durable checksum slot still validates, so
+    /// backward tail discovery adopts page 2 while page 1 is a short interior page. The
+    /// unsynced values are lost.
+    async fn torn_rewrite_image(context: deterministic::Context) {
+        let mut journal = open_tracked(context.child("seed"), test_cfg())
+            .await
+            .unwrap();
+        for id in 0..4u64 {
+            (journal, _, _, _) = journal
+                .append(1, TestEntry::new(id, 0, 0), &[id as u8; 16])
+                .await
+                .unwrap();
+        }
+        journal = journal.sync(1).await.unwrap();
+
+        // An empty flush publishes the section's marker.
+        journal = journal.sync(Vec::<u64>::new()).await.unwrap();
+        for id in 4..9u64 {
+            (journal, _, _, _) = journal
+                .append(1, TestEntry::new(id, 0, 0), &[id as u8; 16])
+                .await
+                .unwrap();
+        }
+        journal.index = journal.index.sync(1).await.unwrap();
+        drop(journal);
+
+        // Lose one byte of the page-1 rewrite beyond its durable 16 bytes.
+        let physical_page = 64 + commonware_runtime::buffer::paged::CHECKSUM_SIZE;
+        let (blob, _) = context
+            .open("test-index", &1u64.to_be_bytes())
+            .await
+            .unwrap();
+        blob.write_at(physical_page + 16 + 7, vec![0u8], WriteOptions::SYNC)
+            .await
+            .unwrap();
+    }
+
+    /// A tracked open keeps every synced entry below a torn index page rewrite and drops the
+    /// entries the torn page hides.
+    #[test_traced]
+    fn test_oversized_tracked_open_keeps_synced_entries_below_torn_rewrite() {
+        let chunk = ENTRY_SIZE;
+        let (_, checkpoint) =
+            deterministic::Runner::default().start_and_recover(torn_rewrite_image);
+        deterministic::Runner::from(checkpoint).start(move |context| async move {
+            // Recovery keeps the four synced entries, and the last one reads back its value.
+            let journal = open_tracked(context.child("reopen"), test_cfg())
+                .await
+                .unwrap();
+            assert_eq!(journal.size(1).unwrap(), 4 * chunk);
+            let entry = journal.get(1, 3).await.unwrap();
+            assert_eq!(
+                journal
+                    .get_value(1, entry.value_offset, entry.value_size)
+                    .await
+                    .unwrap(),
+                [3; 16]
+            );
+        });
+    }
+
+    /// A tracked journal reopens after a destroy that stopped inside its marker store. The
+    /// marker generation written by a prune is the newest, and an interrupted destroy never
+    /// leaves an older generation that names the pruned section.
+    #[test_traced]
+    fn test_oversized_interrupted_destroy_after_prune_reopens() {
+        const MARKERS: &str = "destroy-markers";
+        let mut found = None;
+        for seed in 0..64u64 {
+            let (interrupted, checkpoint) =
+                deterministic::Runner::seeded(seed).start_and_recover(|context| async move {
+                    let mut replay = Oversized::<_, TestEntry, TestValue>::init_with_markers(
+                        context.child("first"),
+                        test_cfg(),
+                        MARKERS.into(),
+                        ReadOptions::default(),
+                    )
+                    .await
+                    .unwrap();
+                    while let Some(item) = replay.next().await {
+                        item.unwrap();
+                    }
+                    let mut journal = replay.finish().await.unwrap();
+                    for section in 0..2u64 {
+                        (journal, _, _, _) = journal
+                            .append(section, TestEntry::new(section, 0, 0), &[section as u8; 16])
+                            .await
+                            .unwrap();
+                    }
+
+                    // Publish both markers, then prune section 0, which durably removes its
+                    // marker as a newer generation before deleting its blobs.
+                    journal = journal.sync_all().await.unwrap();
+                    journal = journal.sync(Vec::<u64>::new()).await.unwrap();
+                    (journal, _) = journal.prune(1).await.unwrap();
+
+                    // Fail removals at random until one destroy stops with one marker copy left.
+                    *context.storage_fault_config().write() = deterministic::FaultConfig {
+                        remove_rate: Some(probability!(0.5)),
+                        ..Default::default()
+                    };
+                    let failed = journal.destroy().await.is_err();
+                    *context.storage_fault_config().write() = deterministic::FaultConfig::default();
+                    failed
+                        && context
+                            .scan(MARKERS)
+                            .await
+                            .is_ok_and(|names| names.len() == 1)
+                });
+            if interrupted {
+                found = Some(checkpoint);
+                break;
+            }
+        }
+        let checkpoint = found.expect("some seed interrupts destroy with one marker copy left");
+
+        deterministic::Runner::from(checkpoint).start(|context| async move {
+            let mut replay = Oversized::<_, TestEntry, TestValue>::init_with_markers(
+                context.child("second"),
+                test_cfg(),
+                MARKERS.into(),
+                ReadOptions::default(),
+            )
+            .await
+            .unwrap();
+            while let Some(item) = replay.next().await {
+                item.unwrap();
+            }
+            let journal = replay.finish().await.unwrap();
+            assert_eq!(journal.get(1, 0).await.unwrap().id, 1);
+        });
+    }
+
+    /// A tracked prune interrupted at any step reopens to every entry at or above the prune floor,
+    /// with each section below it retained whole or removed.
+    #[test_traced]
+    fn test_oversized_interrupted_prune_reopens_to_consistent_prefix() {
+        const MARKERS: &str = "prune-markers";
+        const SECTIONS: u64 = 3;
+        const ENTRIES: u64 = 2;
+        const FLOOR: u64 = 2;
+
+        // Stop the prune before its first mutation, then its second, and so on until one prune
+        // completes, and crash after each.
+        let mut interrupted = 0;
+        loop {
+            let faults = MutationFaults::default();
+            let (pruned, checkpoint) = deterministic::Runner::default().start_and_recover({
+                let faults = faults.clone();
+                |context| async move {
+                    let context = MutationFaultContext {
+                        inner: context,
+                        faults: faults.clone(),
+                    };
+
+                    // Open an empty tracked journal.
+                    let mut replay = Oversized::<_, TestEntry, TestValue>::init_with_markers(
+                        context.child("first"),
+                        test_cfg(),
+                        MARKERS.into(),
+                        ReadOptions::default(),
+                    )
+                    .await
+                    .unwrap();
+                    while let Some(item) = replay.next().await {
+                        item.unwrap();
+                    }
+                    let mut journal = replay.finish().await.unwrap();
+
+                    // Make every section durable and publish a marker for each.
+                    for section in 0..SECTIONS {
+                        for position in 0..ENTRIES {
+                            let id = section * ENTRIES + position;
+                            (journal, _, _, _) = journal
+                                .append(section, TestEntry::new(id, 0, 0), &[id as u8; 16])
+                                .await
+                                .unwrap();
+                        }
+                    }
+                    journal = journal.sync_all().await.unwrap();
+                    journal = journal.sync(Vec::<u64>::new()).await.unwrap();
+
+                    faults.allow(interrupted);
+                    journal.prune(FLOOR).await.is_ok()
+                }
+            });
+            let stopped = faults.failed();
+            let scenario = format!("stopped after {interrupted} mutations");
+            assert_eq!(pruned, !stopped, "{scenario}");
+
+            // Sections at or above the floor are whole, and each earlier section is whole or gone.
+            deterministic::Runner::from(checkpoint).start(|context| async move {
+                let mut replay = Oversized::<_, TestEntry, TestValue>::init_with_markers(
+                    context.child("second"),
+                    test_cfg(),
+                    MARKERS.into(),
+                    ReadOptions::default(),
+                )
+                .await
+                .unwrap_or_else(|err| panic!("{scenario}: must reopen: {err}"));
+                while let Some(item) = replay.next().await {
+                    item.unwrap();
+                }
+                let journal = replay.finish().await.unwrap();
+                for section in 0..SECTIONS {
+                    let retained = match journal.size(section) {
+                        Ok(size) => size / ENTRY_SIZE,
+                        Err(Error::SectionOutOfRange(_)) => 0,
+                        Err(err) => panic!("section {section} must report its size: {err:?}"),
+                    };
+                    assert!(
+                        retained == ENTRIES || (section < FLOOR && retained == 0),
+                        "{scenario}: section {section} must be whole or pruned, retained {retained}"
+                    );
+
+                    // Nothing is removed before the first mutation, and no section below the
+                    // floor survives a completed prune.
+                    if interrupted == 0 {
+                        assert_eq!(retained, ENTRIES, "{scenario}: section {section}");
+                    }
+                    if pruned && section < FLOOR {
+                        assert_eq!(retained, 0, "{scenario}: section {section}");
+                    }
+                    for position in 0..retained {
+                        let entry = journal.get(section, position).await.unwrap();
+                        assert_eq!(
+                            entry.id,
+                            section * ENTRIES + position,
+                            "{scenario}: a retained entry must keep its position"
+                        );
+                        let (offset, size) = entry.value_location();
+                        assert_eq!(
+                            journal.get_value(section, offset, size).await.unwrap(),
+                            [u8::try_from(entry.id).expect("id must fit in a byte"); 16],
+                            "{scenario}: a retained entry must read back its value"
+                        );
+                    }
+                }
+            });
+            if !stopped {
+                break;
+            }
+            interrupted += 1;
+        }
+
+        // Prune rewrites the markers, then removes the index section and the value section of
+        // every section below the floor, so it can stop at least once before each.
+        assert!(interrupted > 2 * FLOOR, "{interrupted}");
+    }
+
+    /// A checkpoint restore after a prune interrupted at any step keeps every entry at or above
+    /// the oldest retained index section. The index is pruned before the values, so an
+    /// interruption can leave value sections with no index section, which the restore removes,
+    /// and never an index section whose values are gone.
+    #[test_traced]
+    fn test_init_with_checkpoint_after_interrupted_prune() {
+        const SECTIONS: u64 = 4;
+        const FLOOR: u64 = 3;
+
+        // Stop the prune before its first mutation, then its second, and so on until one prune
+        // completes, and crash after each.
+        let mut orphaned = 0;
+        let mut interrupted = 0;
+        loop {
+            let faults = MutationFaults::default();
+            let (pruned, checkpoint) = deterministic::Runner::default().start_and_recover({
+                let faults = faults.clone();
+                |context| async move {
+                    let context = MutationFaultContext {
+                        inner: context,
+                        faults: faults.clone(),
+                    };
+
+                    // Make one entry per section durable.
+                    let mut journal: Oversized<_, TestEntry, TestValue> =
+                        Oversized::init_with_checkpoint(context.child("first"), test_cfg(), (0, 0))
+                            .await
+                            .unwrap();
+                    for section in 0..SECTIONS {
+                        (journal, _, _, _) = journal
+                            .append(section, TestEntry::new(section, 0, 0), &[section as u8; 16])
+                            .await
+                            .unwrap();
+                    }
+                    journal = journal.sync_all().await.unwrap();
+
+                    faults.allow(interrupted);
+                    journal.prune(FLOOR).await.is_ok()
+                }
+            });
+            let stopped = faults.failed();
+            let scenario = format!("stopped after {interrupted} mutations");
+            assert_eq!(pruned, !stopped, "{scenario}");
+
+            let orphans = deterministic::Runner::from(checkpoint).start(|context| async move {
+                // A prune that stopped after an index removal leaves value sections with no
+                // index section, and no stop leaves an index section without its values.
+                let index = context.scan("test-index").await.unwrap();
+                let values = context.scan("test-values").await.unwrap();
+                let orphans = values.iter().any(|section| !index.contains(section));
+                assert!(
+                    index.iter().all(|section| values.contains(section)),
+                    "{scenario}: every index section must keep its value section"
+                );
+
+                // The restore keeps the last section whole and every section the index retains.
+                let journal = Oversized::<_, TestEntry, TestValue>::init_with_checkpoint(
+                    context.child("restore"),
+                    test_cfg(),
+                    (SECTIONS - 1, ENTRY_SIZE),
+                )
+                .await
+                .unwrap_or_else(|err| panic!("{scenario}: must restore: {err}"));
+                let oldest = journal
+                    .oldest_section()
+                    .expect("the last section is retained");
+                assert!(
+                    oldest <= FLOOR,
+                    "{scenario}: the prune floor bounds what a prune removes"
+                );
+                for section in oldest..SECTIONS {
+                    let entry = journal.get(section, 0).await.unwrap();
+                    assert_eq!(
+                        entry.id, section,
+                        "{scenario}: a retained entry must keep its section"
+                    );
+                    assert_eq!(
+                        journal
+                            .get_value(section, entry.value_offset, entry.value_size)
+                            .await
+                            .unwrap(),
+                        [u8::try_from(section).expect("section must fit in a byte"); 16],
+                        "{scenario}: a retained entry must read back its value"
+                    );
+                }
+
+                // Nothing is removed before the first mutation, and no section below the
+                // floor survives a completed prune.
+                if interrupted == 0 {
+                    assert_eq!(oldest, 0, "{scenario}");
+                }
+                if pruned {
+                    assert_eq!(oldest, FLOOR, "{scenario}");
+                }
+
+                // The value sections that lost their index section are gone.
+                assert_eq!(
+                    context.scan("test-values").await.unwrap(),
+                    context.scan("test-index").await.unwrap(),
+                    "{scenario}: every value section must have an index section"
+                );
+                journal.destroy().await.unwrap();
+                orphans
+            });
+            if orphans {
+                orphaned += 1;
+            }
+            if !stopped {
+                break;
+            }
+            interrupted += 1;
+        }
+
+        // Prune removes the index section and then the value section of every section below the
+        // floor, so it can stop at least once before each. The value sections outlive the index
+        // removals, so every stop before a value removal leaves one with no index section.
+        assert!(interrupted >= 2 * FLOOR, "{interrupted}");
+        assert!(orphaned >= FLOOR, "{orphaned}");
+    }
+
+    /// A checkpoint restore still rejects a value-only section between the oldest retained index
+    /// section and the checkpoint, since only lost index data leaves that gap.
+    #[test_traced]
+    fn test_init_with_checkpoint_rejects_value_only_gap() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let cfg = test_cfg();
+            let mut journal: Oversized<_, TestEntry, TestValue> =
+                Oversized::init_with_checkpoint(context.child("first"), cfg.clone(), (0, 0))
+                    .await
+                    .unwrap();
+            for section in 0..3u64 {
+                (journal, _, _, _) = journal
+                    .append(section, TestEntry::new(section, 0, 0), &[section as u8; 16])
+                    .await
+                    .unwrap();
+            }
+            journal = journal.sync_all().await.unwrap();
+            let checkpoint = (2, journal.size(2).unwrap());
+            drop(journal);
+
+            // Lose index section 1 while its values survive. The gap lies above the oldest
+            // retained index section, which no interrupted prune can produce.
+            context
+                .remove(&cfg.index_partition, Some(&1u64.to_be_bytes()))
+                .await
+                .unwrap();
+            let result = Oversized::<_, TestEntry, TestValue>::init_with_checkpoint(
+                context.child("restore"),
+                cfg.clone(),
+                checkpoint,
+            )
+            .await;
+            assert!(matches!(result, Err(Error::Corruption(_))));
+            assert_eq!(context.scan(&cfg.value_partition).await.unwrap().len(), 3);
+        });
+    }
+
+    /// Restoring the empty checkpoint on empty storage opens a fresh journal without reading,
+    /// writing, syncing, or creating any blob, and that journal starts a history a later restore
+    /// reopens.
+    #[test_traced]
+    fn test_init_with_checkpoint_empty_opens_nothing() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            // Record every read, write, and durability operation of the restore.
+            let cfg = test_cfg();
+            let (recording, recordings) =
+                commonware_runtime::mocks::RecordingContext::new(context.child("restore"));
+            let pending = PendingSyncs::default();
+            pending.arm();
+            let delayed = DelayedSyncContext {
+                inner: recording,
+                pending: pending.clone(),
+            };
+            let journal = drive_pending_syncs(
+                &pending,
+                Oversized::<_, TestEntry, TestValue>::init_with_checkpoint(
+                    delayed,
+                    cfg.clone(),
+                    (0, 0),
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(journal.oldest_section(), None);
+            assert_eq!(pending.calls(), 0, "an empty restore must not sync");
+            let observed = recordings.snapshot();
+            assert!(observed.reads.is_empty(), "an empty restore must not read");
+            assert!(
+                observed.writes.is_empty(),
+                "an empty restore must not write"
+            );
+
+            // Neither partition exists, so the restore opened no blob.
+            for partition in [&cfg.index_partition, &cfg.value_partition] {
+                assert!(
+                    matches!(
+                        context.scan(partition).await,
+                        Err(RError::PartitionMissing(_))
+                    ),
+                    "an empty restore must not create {partition}"
+                );
+            }
+
+            // The fresh journal accepts an append that a restore at its synced boundary reopens.
+            pending.unblock();
+            let (journal, position, offset, size) = journal
+                .append(1, TestEntry::new(7, 0, 0), &[7; 16])
+                .await
+                .unwrap();
+            assert_eq!(position, 0);
+            drop(journal.sync(1).await.unwrap());
+            let journal = Oversized::<_, TestEntry, TestValue>::init_with_checkpoint(
+                context.child("reopen"),
+                cfg,
+                (1, ENTRY_SIZE),
+            )
+            .await
+            .unwrap();
+            assert_eq!(journal.get(1, 0).await.unwrap().id, 7);
+            assert_eq!(journal.get_value(1, offset, size).await.unwrap(), [7; 16]);
+            journal.destroy().await.unwrap();
+        });
+    }
+
+    /// Cancelling value validation cannot skip an entry or publish a marker beyond it.
+    #[rstest::rstest]
+    #[case::valid_finish(false, false)]
+    #[case::valid_next(false, true)]
+    #[case::corrupt_finish(true, false)]
+    #[case::corrupt_next(true, true)]
+    fn test_oversized_replay_dropped_during_value_read_fails_replay(
+        #[case] corrupt: bool,
+        #[case] resume: bool,
+    ) {
+        deterministic::Runner::default().start(|context| async move {
+            const SECTION: u64 = 1;
+            const MARKERS: &str = "cancel-value-markers";
+            let cfg = test_cfg();
+            let mut journal: Oversized<_, TestEntry, TestValue> =
+                Oversized::init_with_checkpoint(context.child("seed"), cfg.clone(), (0, 0))
+                    .await
+                    .unwrap();
+            let mut second_offset = 0;
+            for id in 0..3 {
+                let offset;
+                (journal, _, offset, _) = journal
+                    .append(SECTION, TestEntry::new(id, 0, 0), &[id as u8; 16])
+                    .await
+                    .unwrap();
+                if id == 1 {
+                    second_offset = offset;
+                }
+            }
+            drop(journal.sync_all().await.unwrap());
+
+            // Only the first entry is committed. The remaining values require verification.
+            let mut markers: Metadata<_, SectionKey, u64> = Metadata::init(
+                context.child("seed_markers"),
+                MetadataConfig {
+                    partition: MARKERS.into(),
+                    codec_config: (),
+                },
+            )
+            .await
+            .unwrap();
+            markers.put(SectionKey::new(SECTION), 1);
+            drop(markers.sync().await.unwrap());
+            if corrupt {
+                let (blob, _) = context
+                    .open(&cfg.value_partition, &SECTION.to_be_bytes())
+                    .await
+                    .unwrap();
+                blob.write_at(second_offset, vec![0xff], WriteOptions::SYNC)
+                    .await
+                    .unwrap();
+            }
+
+            let (gated, gate) =
+                ReadGateContext::new(context.child("cancel"), cfg.value_partition.clone());
+            let mut replay = Oversized::<_, TestEntry, TestValue>::init_with_markers(
+                gated,
+                cfg.clone(),
+                MARKERS.into(),
+                ReadOptions::default(),
+            )
+            .await
+            .unwrap();
+
+            // Dropping a call before it is polled starts no read and leaves the replay usable.
+            drop(replay.next());
+
+            // Warm the index while yielding the committed entry, then stop only a value read.
+            assert_eq!(replay.next().await.unwrap().unwrap().2.id, 0);
+            gate.arm();
+            {
+                let next = replay.next();
+                futures::pin_mut!(next);
+                assert!(futures::poll!(next.as_mut()).is_pending());
+                assert_eq!(gate.blocked(), 1);
+            }
+            gate.disarm();
+            if resume {
+                assert!(matches!(
+                    replay.next().await,
+                    Some(Err(Error::ReplayInterrupted))
+                ));
+                assert!(replay.next().await.is_none());
+                assert!(replay.next().await.is_none());
+            }
+            assert!(matches!(replay.finish().await, Err(Error::ReplayFailed)));
+
+            let markers: Metadata<_, SectionKey, u64> = Metadata::init(
+                context.child("check_markers"),
+                MetadataConfig {
+                    partition: MARKERS.into(),
+                    codec_config: (),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(markers.get(&SectionKey::new(SECTION)), Some(&1));
+            drop(markers);
+
+            // Recovery rechecks the interrupted entry and retains only the valid prefix.
+            let mut replay = Oversized::<_, TestEntry, TestValue>::init_with_markers(
+                context.child("reopen"),
+                cfg,
+                MARKERS.into(),
+                ReadOptions::default(),
+            )
+            .await
+            .unwrap();
+            let retained = if corrupt { 1 } else { 3 };
+            for id in 0..retained {
+                let (section, position, entry) = replay.next().await.unwrap().unwrap();
+                assert_eq!((section, position, entry.id), (SECTION, id, id));
+            }
+            assert!(replay.next().await.is_none());
+            let journal = replay.finish().await.unwrap();
+            assert_eq!(journal.size(SECTION).unwrap(), retained * ENTRY_SIZE);
+            assert_eq!(
+                journal
+                    .tracking
+                    .as_ref()
+                    .unwrap()
+                    .metadata
+                    .get(&SectionKey::new(SECTION)),
+                Some(&retained)
+            );
+            for id in 0..retained {
+                let entry = journal.get(SECTION, id).await.unwrap();
+                assert_eq!(
+                    journal
+                        .get_value(SECTION, entry.value_offset, entry.value_size)
+                        .await
+                        .unwrap(),
+                    [id as u8; 16]
+                );
+            }
+            journal.destroy().await.unwrap();
         });
     }
 }

@@ -1,28 +1,28 @@
 //! A commitment's snapshot index in its store's database: a row per translated key's chain, a row
 //! per activity chunk, and a header naming the log size they stand at, written as each commit lands.
 
-use commonware_storage::{
-    index::persisted::Backing,
-    qmdb::any::{
-        BITMAP_CHUNK_BYTES, Persisted,
-        db::{Persist, Taking, Written},
-    },
-};
-
-use crate::{Error, Result, Storage, storage::Chunks};
+use crate::{Error, Result, Storage};
 
 const LAYOUT: u8 = 1;
 const HEADER: u8 = b'h';
 const CHAIN: u8 = b'k';
 const CHUNK: u8 = b'c';
 
-pub type Chunk = [u8; BITMAP_CHUNK_BYTES];
+pub const CHUNK_BYTES: usize = 64;
+
+pub type Chunk = [u8; CHUNK_BYTES];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
     pub size: u64,
     pub active_keys: u64,
     pub pruned_chunks: u64,
+}
+
+#[derive(Default)]
+pub struct Taken {
+    pub chains: Vec<(u64, Vec<u64>)>,
+    pub chunks: Vec<(u64, Chunk)>,
 }
 
 #[derive(Clone)]
@@ -67,21 +67,18 @@ impl Rows {
         }))
     }
 
-    pub fn persisted(&self, header: Header) -> Result<Persisted<'static, BITMAP_CHUNK_BYTES>> {
-        let chunks = self.chunks(header.pruned_chunks)?;
-        Ok(Persisted {
-            size: header.size,
-            active_keys: header.active_keys,
-            chunks: Box::new(chunks.into_iter()),
-        })
+    pub fn chain(&self, key: u64) -> Result<Vec<u64>> {
+        let row = self.storage.row(&self.key(CHAIN, key))?;
+        let row = row.unwrap_or_default();
+        Ok((0..row.len() / 8).map(|at| u64_at(&row, at * 8)).collect())
     }
 
-    fn chunks(&self, from: u64) -> Result<Vec<(u64, Chunk)>> {
+    pub fn chunks(&self, header: Header) -> Result<Vec<(u64, Chunk)>> {
         let mut end = self.prefix.clone();
         end.push(CHUNK + 1);
         let at = self.prefix.len() + 1;
         self.storage
-            .rows(&self.key(CHUNK, from), &end)?
+            .rows(&self.key(CHUNK, header.pruned_chunks), &end)?
             .map(|row| {
                 let (key, value) = row?;
                 let index = key
@@ -98,38 +95,40 @@ impl Rows {
 
     /// Writes what a commit changed since `last` in one batch, so the header and the rows it
     /// names land together.
-    pub fn write(&self, taking: Taking<BITMAP_CHUNK_BYTES>, last: Header) -> Result<Header> {
+    pub fn write(&self, taken: Taken, header: Header, last: Header) -> Result<()> {
         let mut puts = Vec::new();
         let mut deletes = Vec::new();
-        self.stage(&taking, &mut puts, &mut deletes);
-        deletes.extend((last.pruned_chunks..taking.pruned_chunks).map(|n| self.key(CHUNK, n)));
-        let header = header_of(&taking);
+        for (key, chain) in taken.chains {
+            let row = self.key(CHAIN, key);
+            match chain.is_empty() {
+                true => deletes.push(row),
+                false => puts.push((row, encoded(&chain))),
+            }
+        }
+        for (n, chunk) in taken.chunks {
+            puts.push((self.key(CHUNK, n), chunk.to_vec()));
+        }
+        deletes.extend((last.pruned_chunks..header.pruned_chunks).map(|n| self.key(CHUNK, n)));
         puts.push((self.key(HEADER, 0), encode(header)));
-        self.storage.write_rows(puts, deletes)?;
-        Ok(header)
+        self.storage.write_rows(puts, deletes)
     }
 
-    /// Replaces every row with the whole index `persist` streams through a filling: the header
-    /// goes first and comes back last, so a write cut short leaves none and the next open builds
-    /// the index again.
     pub fn replace(
         &self,
-        persist: impl FnOnce(&mut Filling<'_>) -> Result<Written>,
-    ) -> Result<Header> {
+        header: Header,
+        chunks: Vec<(u64, Chunk)>,
+        chains: impl Iterator<Item = (u64, Vec<u64>)>,
+    ) -> Result<()> {
         self.forget()?;
-        let mut filling = Filling {
-            rows: self,
-            chunks: self.storage.rewrite_rows(&self.prefix, &self.end())?,
-        };
-        let written = persist(&mut filling)?;
-        let header = Header {
-            size: written.size,
-            active_keys: written.active_keys,
-            pruned_chunks: written.pruned_chunks,
-        };
-        filling.chunks.put(self.key(HEADER, 0), encode(header))?;
-        filling.chunks.write()?;
-        Ok(header)
+        let mut rows = self.storage.rewrite_rows(&self.prefix, &self.end())?;
+        for (n, chunk) in chunks {
+            rows.put(self.key(CHUNK, n), chunk.to_vec())?;
+        }
+        for (key, chain) in chains {
+            rows.put(self.key(CHAIN, key), encoded(&chain))?;
+        }
+        rows.put(self.key(HEADER, 0), encode(header))?;
+        rows.write()
     }
 
     pub(crate) fn forget(&self) -> Result<()> {
@@ -150,62 +149,10 @@ impl Rows {
         end[last] = 1;
         end
     }
-
-    fn stage(
-        &self,
-        taking: &Taking<BITMAP_CHUNK_BYTES>,
-        puts: &mut Vec<(Vec<u8>, Vec<u8>)>,
-        deletes: &mut Vec<Vec<u8>>,
-    ) {
-        for (key, chain) in &taking.chains {
-            let row = self.key(CHAIN, *key);
-            match chain.is_empty() {
-                true => deletes.push(row),
-                false => puts.push((row, chain.iter().flat_map(|at| at.to_le_bytes()).collect())),
-            }
-        }
-        for (n, chunk) in &taking.chunks {
-            puts.push((self.key(CHUNK, *n), chunk.to_vec()));
-        }
-    }
 }
 
-/// A whole index on its way into a commitment's rows, put in batches as it is read.
-pub struct Filling<'a> {
-    rows: &'a Rows,
-    chunks: Chunks<'a>,
-}
-
-impl Persist<BITMAP_CHUNK_BYTES> for Filling<'_> {
-    type Error = Error;
-
-    fn chunk(&mut self, n: u64, chunk: Chunk) -> Result<()> {
-        self.chunks.put(self.rows.key(CHUNK, n), chunk.to_vec())
-    }
-
-    fn chain(&mut self, key: u64, chain: &[u64]) -> Result<()> {
-        let row = chain.iter().flat_map(|at| at.to_le_bytes()).collect();
-        self.chunks.put(self.rows.key(CHAIN, key), row)
-    }
-}
-
-impl Backing for Rows {
-    fn chain(&self, key: u64) -> Vec<u64> {
-        let row = self
-            .storage
-            .row(&self.key(CHAIN, key))
-            .expect("the store reads a commitment's index chain");
-        row.map(|row| (0..row.len() / 8).map(|at| u64_at(&row, at * 8)).collect())
-            .unwrap_or_default()
-    }
-}
-
-fn header_of(taking: &Taking<BITMAP_CHUNK_BYTES>) -> Header {
-    Header {
-        size: taking.size,
-        active_keys: taking.active_keys,
-        pruned_chunks: taking.pruned_chunks,
-    }
+fn encoded(chain: &[u64]) -> Vec<u8> {
+    chain.iter().flat_map(|at| at.to_le_bytes()).collect()
 }
 
 fn encode(header: Header) -> Vec<u8> {

@@ -1,5 +1,7 @@
 use std::time::Duration;
 
+use commonware_utils::NonZeroDuration;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cadence {
     block_time: Duration,
@@ -93,8 +95,8 @@ impl Cadence {
         self.certification_timeout + self.block_time
     }
 
-    pub fn fetch_timeout(self) -> Duration {
-        self.block_time
+    pub fn fetch_timeout(self) -> NonZeroDuration {
+        NonZeroDuration::new(self.block_time).expect("a cadence's block time is validated")
     }
 }
 

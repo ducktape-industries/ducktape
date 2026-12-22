@@ -3,12 +3,13 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use abi::kernel::validators::Member;
-use commonware_codec::DecodeExt as _;
-use commonware_cryptography::Signer as _;
+use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
+use commonware_cryptography::{ChaCha20Poly1305, Signer as _};
 use commonware_p2p::authenticated::lookup::{Config, Declared, Network, Oracle, Receiver, Sender};
 use commonware_p2p::{Address, AddressableManager as _, AddressableTrackedPeers, Ingress};
 use commonware_runtime::{Handle, Quota};
+use commonware_stream::{SakeCups, cups, sake};
 use commonware_utils::ordered::Map;
 use commonware_utils::{NZU32, NZUsize, hostname};
 use consensus::channel::{BACKFILL, BROADCAST, CERTIFICATE, RELAY, RESOLVER, VOTE};
@@ -20,6 +21,21 @@ use crate::transport::{self, Bridges};
 use crate::{Context, Result};
 
 pub const QUOTA_PER_SECOND: u32 = 1024;
+const MAILBOX: usize = 1_000;
+const SYNCHRONY_BOUND: Duration = Duration::from_secs(5);
+const MAX_HANDSHAKE_AGE: Duration = Duration::from_secs(10);
+
+type Handshake = SakeCups<PrivateKey, ChaCha20Poly1305>;
+
+fn handshake(signer: PrivateKey) -> Handshake {
+    let sake = sake::Sake {
+        signer,
+        synchrony_bound: SYNCHRONY_BOUND,
+        max_handshake_age: MAX_HANDSHAKE_AGE,
+        version: sake::Version::V0,
+    };
+    Handshake::new(sake, cups::Version::V0)
+}
 
 pub fn ping_frequency(cadence: Cadence) -> Duration {
     Duration::from_millis(cadence.block_time_ms()) * 5
@@ -69,7 +85,14 @@ impl<E: Context> Mesh<E> {
         let peers = NZUsize!(member_cap as usize + 1);
         let me = identity.public_key();
         let listen = listener.local_addr()?;
-        let mut config = Config::local(identity, namespace, listen, peers, node::MESSAGE_BYTES);
+        let mut config = Config::local(
+            handshake(identity),
+            namespace,
+            listen,
+            peers,
+            node::MESSAGE_BYTES,
+            NZUsize!(MAILBOX),
+        );
         config.bypass_ip_check = true;
         config.allow_dns = false;
         config.ping_frequency = ping_frequency(cadence);
@@ -138,7 +161,7 @@ impl Tracker {
         let peers: Vec<(PublicKey, Address)> = members
             .iter()
             .filter_map(|member| {
-                let key = PublicKey::decode(member.key.as_slice()).ok()?;
+                let key = PublicKey::decode(Copying(member.key.as_slice())).ok()?;
                 let address = self
                     .dialed_at(epoch, &key, member, &mut kept)
                     .unwrap_or_else(undialed);

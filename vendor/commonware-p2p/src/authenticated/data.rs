@@ -1,7 +1,7 @@
 use crate::Channel;
-use commonware_codec::{EncodeSize, Error, RangeCfg, Read, ReadExt as _, Write, varint::UInt};
-use commonware_runtime::{Buf, BufMut, BufferPool, IoBuf, IoBufs};
-use std::collections::HashMap;
+use commonware_codec::{Buf, EncodeSize, Error, RangeCfg, Read, ReadExt as _, Write, varint::UInt};
+use commonware_runtime::{BufMut, IoBuf, IoBufMut, IoBufs};
+use commonware_stream::Upgrader;
 
 /// Data is an arbitrary message sent between peers.
 #[derive(Clone, Debug, PartialEq)]
@@ -56,8 +56,16 @@ pub(crate) const DATA_OVERHEAD: u32 = 1 + 10 + 5;
 /// frame adds its token varint (10) to a data frame's.
 pub const MAX_PAYLOAD_OVERHEAD: u32 = DATA_OVERHEAD + 10;
 
-/// Maximum supported application payload size.
-pub const MAX_SIZE: u32 = commonware_stream::encrypted::MAX_SIZE - MAX_PAYLOAD_OVERHEAD;
+/// Maximum application payload size supported by the upgrader's streams.
+///
+/// # Panics
+///
+/// Panics if the stream's limit cannot accommodate p2p framing overhead.
+pub const fn max_size<U: Upgrader>() -> u32 {
+    U::MAX_SIZE
+        .checked_sub(MAX_PAYLOAD_OVERHEAD)
+        .expect("stream message limit too small for p2p framing")
+}
 
 /// Pre-encoded data ready for transmission.
 ///
@@ -74,22 +82,13 @@ pub struct EncodedData {
 }
 
 impl EncodedData {
-    /// Assert the outbound message's `channel` is registered.
-    pub fn validate_channel<V>(self, rate_limits: &HashMap<u64, V>) -> Self {
-        assert!(
-            rate_limits.contains_key(&self.channel),
-            "outbound message on invalid channel"
-        );
-        self
-    }
-
     /// Encode data frame bytes in-place as:
     /// `DATA_PREFIX || channel || message_len || message`.
-    pub fn new(pool: &BufferPool, channel: Channel, mut message: IoBufs) -> Self {
+    pub fn new(channel: Channel, mut message: IoBufs) -> Self {
         let payload_len = message.len();
         let header_len =
             DATA_PREFIX.encode_size() + UInt(channel).encode_size() + payload_len.encode_size();
-        let mut header = pool.alloc(header_len);
+        let mut header = IoBufMut::with_capacity(header_len);
         DATA_PREFIX.write(&mut header);
         UInt(channel).write(&mut header);
         payload_len.write(&mut header);
@@ -104,13 +103,13 @@ impl EncodedData {
 
     /// Encode stated data frame bytes in-place as:
     /// `STATED_PREFIX || channel || token || message_len || message`.
-    pub fn stated(pool: &BufferPool, channel: Channel, token: u64, mut message: IoBufs) -> Self {
+    pub fn stated(channel: Channel, token: u64, mut message: IoBufs) -> Self {
         let payload_len = message.len();
         let header_len = STATED_PREFIX.encode_size()
             + UInt(channel).encode_size()
             + UInt(token).encode_size()
             + payload_len.encode_size();
-        let mut header = pool.alloc(header_len);
+        let mut header = IoBufMut::with_capacity(header_len);
         STATED_PREFIX.write(&mut header);
         UInt(channel).write(&mut header);
         UInt(token).write(&mut header);
@@ -138,17 +137,97 @@ impl arbitrary::Arbitrary<'_> for Data {
     }
 }
 
+/// Counts global allocations on demand, so tests can show that a decode path allocates nothing.
+#[cfg(test)]
+pub(crate) mod allocations {
+    use commonware_runtime::{BufMut as _, IoBufMut, IoBufs};
+    use std::{
+        alloc::{GlobalAlloc, Layout, System},
+        cell::Cell,
+    };
+
+    /// Counts global allocations while a test asks it to, delegating every call to the
+    /// system allocator.
+    struct TrackingAllocator;
+
+    std::thread_local! {
+        static ALLOCATION_CALLS: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: TrackingAllocator = TrackingAllocator;
+
+    /// Counts an allocation when tracking is enabled on this thread.
+    fn record_allocation() {
+        ALLOCATION_CALLS.with(|calls| {
+            if let Some(count) = calls.get() {
+                calls.set(Some(count + 1));
+            }
+        });
+    }
+
+    // SAFETY: Every operation delegates to the system allocator with unchanged
+    // arguments. Recording an allocation only updates a thread-local cell.
+    unsafe impl GlobalAlloc for TrackingAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            record_allocation();
+            // SAFETY: The caller supplies the layout required by GlobalAlloc.
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            record_allocation();
+            // SAFETY: The caller supplies the layout required by GlobalAlloc.
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            // SAFETY: The pointer was allocated through this wrapper, which
+            // delegates every allocation to System with the same layout.
+            unsafe { System.dealloc(ptr, layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            record_allocation();
+            // SAFETY: The pointer and layout came from System through this wrapper,
+            // and the caller supplies the new size required by GlobalAlloc.
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+    }
+
+    /// Runs `f` and returns its result with the number of allocations it made.
+    pub(crate) fn allocation_calls_during<T>(f: impl FnOnce() -> T) -> (T, usize) {
+        ALLOCATION_CALLS.with(|calls| assert!(calls.replace(Some(0)).is_none()));
+        let result = f();
+        let calls = ALLOCATION_CALLS.with(|calls| calls.replace(None).expect("tracking enabled"));
+        (result, calls)
+    }
+
+    /// Returns `encoded` in one native buffer, as a received record arrives, with the address
+    /// range of its bytes.
+    pub(crate) fn frame(encoded: &[u8]) -> (IoBufs, std::ops::Range<*const u8>) {
+        let mut buf = IoBufMut::with_capacity(encoded.len());
+        buf.put_slice(encoded);
+        let range = buf.as_ref().as_ptr_range();
+        (IoBufs::from(buf.freeze()), range)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        allocations::{allocation_calls_during, frame},
+        *,
+    };
     use commonware_codec::{Decode as _, Encode as _, Error};
-    use commonware_runtime::{BufferPooler as _, Runner as _, deterministic};
+    use commonware_cryptography::{ChaCha20Poly1305, ed25519};
+    use commonware_stream::SakeCups;
 
     #[test]
     fn test_max_size_bounds() {
         assert_eq!(
-            MAX_SIZE + MAX_PAYLOAD_OVERHEAD,
-            commonware_stream::encrypted::MAX_SIZE
+            max_size::<SakeCups<ed25519::PrivateKey, ChaCha20Poly1305>>() + MAX_PAYLOAD_OVERHEAD,
+            SakeCups::<ed25519::PrivateKey, ChaCha20Poly1305>::MAX_SIZE
         );
     }
 
@@ -172,30 +251,44 @@ mod tests {
     #[test]
     fn test_decode_invalid() {
         let invalid_payload = [3, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
-        let result = Data::decode_cfg(&invalid_payload[..], &(..).into());
+        let result = Data::decode_cfg(commonware_codec::Copying(&invalid_payload), &(..).into());
         assert!(result.is_err());
+    }
+
+    /// Decoding a single-chunk frame neither copies the message nor allocates owner records
+    /// for it: the reader hands the body out as a view of its own buffer.
+    #[commonware_macros::test_group("miri")]
+    #[test]
+    fn test_decode_does_not_allocate() {
+        let original = Data {
+            channel: 12345,
+            message: IoBuf::from(b"Hello, world!"),
+        };
+        let (frame, bytes) = frame(&original.encode());
+        let range = (..).into();
+        let (decoded, calls) = allocation_calls_during(|| Data::decode_cfg(frame, &range).unwrap());
+        assert_eq!(calls, 0);
+        assert_eq!(decoded, original);
+        assert!(bytes.contains(&decoded.message.as_ptr()));
     }
 
     #[test]
     fn test_encoded_data_new_matches_data_encode() {
-        let executor = deterministic::Runner::default();
-        executor.start(|context| async move {
-            let mut message = IoBufs::from(IoBuf::from(b"hello "));
-            message.append(IoBuf::from(b"world"));
-            message.append(IoBuf::from(b"!"));
+        let mut message = IoBufs::from(IoBuf::from(b"hello "));
+        message.append(IoBuf::from(b"world"));
+        message.append(IoBuf::from(b"!"));
 
-            let data = Data {
-                channel: 12345,
-                message: message.clone().coalesce(),
-            };
+        let data = Data {
+            channel: 12345,
+            message: message.clone().coalesce(),
+        };
 
-            let mut expected = IoBufs::from(data.encode());
-            expected.prepend(IoBuf::from(vec![DATA_PREFIX]));
+        let mut expected = IoBufs::from(data.encode());
+        expected.prepend(IoBuf::from(vec![DATA_PREFIX]));
 
-            let encoded = EncodedData::new(context.network_buffer_pool(), 12345, message);
-            assert_eq!(encoded.channel, 12345);
-            assert_eq!(encoded.payload.coalesce(), expected.coalesce());
-        });
+        let encoded = EncodedData::new(12345, message);
+        assert_eq!(encoded.channel, 12345);
+        assert_eq!(encoded.payload.coalesce(), expected.coalesce());
     }
 
     #[cfg(feature = "arbitrary")]

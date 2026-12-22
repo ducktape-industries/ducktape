@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use borsh::{BorshDeserialize, BorshSerialize};
-use commonware_codec::DecodeExt as _;
+use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::ed25519;
 use rand_core::CryptoRng;
 use serde::Deserialize;
@@ -287,7 +287,7 @@ impl Workspace {
             Err(error) => return Err(Error::io(path.display(), error)),
         };
         let seed = hex::decode(text.trim()).map_err(|error| Error::Corrupt(error.to_string()))?;
-        ed25519::PrivateKey::decode(seed.as_slice())
+        ed25519::PrivateKey::decode(Copying(seed.as_slice()))
             .map_err(|error| Error::Corrupt(error.to_string()))
     }
 

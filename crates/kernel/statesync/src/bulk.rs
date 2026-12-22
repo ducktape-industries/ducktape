@@ -4,17 +4,18 @@ use std::path::Path;
 use std::time::Duration;
 
 use abi::ProgramId;
-use commonware_codec::Decode as _;
+use commonware_codec::DecodeRangeExt as _;
 use consensus::Anchor;
 use futures::{FutureExt as _, Stream, StreamExt as _};
 use node::{Node, Synced};
-use state::{Adoption, Commitment, Op, SyncTarget, commitment_name};
+use state::{Adoption, Commitment, Files, Op, SyncTarget, commitment_name};
 
 use host::protocol::Recovery;
 
 use crate::lane::{Checked, Closing, Piece, Trusted};
 use crate::{
-    Asking, Context, Ending, Error, Exchange, Failure, Fault as _, Joined, Joining, Over, Result,
+    Asking, Context, Ending, Error, Exchange, Failure, Fault as _, Joined, Joining, Open, Over,
+    Result,
 };
 
 pub struct HeldClosing {
@@ -63,7 +64,7 @@ pub async fn bulk_readopt<E: Context, X: Bulk>(
     context: E,
     name: &str,
     parts: host::Parts,
-    adoption: Adoption,
+    adoption: Adoption<E>,
     trusted: Trusted,
     pause: Duration,
     source: X,
@@ -89,7 +90,7 @@ async fn adopting<E: Context, X: Bulk>(
     mut context: E,
     name: &str,
     mut over: Over<'_>,
-    mut adoption: Adoption,
+    mut adoption: Adoption<E>,
     trusted: Trusted,
     pause: Duration,
     source: X,
@@ -109,7 +110,16 @@ async fn adopting<E: Context, X: Bulk>(
     let mut fetched = BTreeSet::new();
     let mut complete = BTreeMap::new();
     loop {
-        let checked = received(&mut context, name, &asking, &trusted, past, &mut complete).await?;
+        let checked = received(
+            &mut context,
+            name,
+            &asking,
+            &trusted,
+            past,
+            &mut complete,
+            &mut adoption.files,
+        )
+        .await?;
         let head = &checked.closing().head;
         let synced = Synced {
             height: head.tip.height,
@@ -154,7 +164,7 @@ async fn adopting<E: Context, X: Bulk>(
             });
         }
         past = Some(head.tip.height);
-        drop(node);
+        (_, adoption) = node.release().await?;
     }
 }
 
@@ -165,6 +175,7 @@ async fn received<E: Context, X: Bulk>(
     trusted: &Trusted,
     past: Option<u64>,
     complete: &mut BTreeMap<ProgramId, Commitment<E>>,
+    open: &mut Open<E>,
 ) -> Result<Checked> {
     let mut attempts = 0;
     loop {
@@ -184,9 +195,11 @@ async fn received<E: Context, X: Bulk>(
         let mut retained = BTreeMap::new();
         for (program, commitment) in std::mem::take(complete) {
             let target = commitment.target()?;
-            let unchanged = closing.head.targets.get(&program) == target.as_ref();
+            let unchanged = closing.head.targets.get(&program) == Some(&target);
             if unchanged {
                 retained.insert(program, commitment);
+            } else {
+                open.insert(program, commitment.into_files()?);
             }
         }
         *complete = retained;
@@ -201,6 +214,7 @@ async fn received<E: Context, X: Bulk>(
                     .child("receive")
                     .with_attribute("program", program.as_str()),
                 commitment_name(name, program),
+                open.remove(program),
                 &asking.exchange,
                 closing.hold,
                 program.clone(),
@@ -213,7 +227,9 @@ async fn received<E: Context, X: Bulk>(
                 Received::Complete(commitment) => {
                     complete.insert(program, *commitment);
                 }
-                Received::Cut => {}
+                Received::Cut(files) => {
+                    open.insert(program, *files);
+                }
             }
         }
         let all_complete = complete.len() == closing.head.targets.len();
@@ -225,13 +241,14 @@ async fn received<E: Context, X: Bulk>(
 
 enum Received<E: Context> {
     Complete(Box<Commitment<E>>),
-    Cut,
+    Cut(Box<Files<E>>),
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn receive<E: Context, X: Bulk>(
     context: E,
     name: String,
+    files: Option<Files<E>>,
     source: &X,
     hold: u64,
     program: ProgramId,
@@ -241,6 +258,7 @@ async fn receive<E: Context, X: Bulk>(
     let received = receive_program(
         context,
         &name,
+        files,
         source,
         hold,
         program.clone(),
@@ -255,13 +273,14 @@ async fn receive<E: Context, X: Bulk>(
 async fn receive_program<E: Context, X: Bulk>(
     context: E,
     name: &str,
+    files: Option<Files<E>>,
     source: &X,
     hold: u64,
     program: ProgramId,
     target: SyncTarget,
     mut ending: impl Future<Output = ()> + Unpin,
 ) -> Result<Received<E>> {
-    let mut receiving = Commitment::receive(context, name, target).await?;
+    let mut receiving = Commitment::receive(context, name, files, target).await?;
     let mut pieces = std::pin::pin!(source.ops(hold, program, receiving.size()));
     let mut pinned = None;
     loop {
@@ -269,16 +288,16 @@ async fn receive_program<E: Context, X: Bulk>(
         let answer = match futures::future::select(next, &mut ending).await {
             futures::future::Either::Left((answer, _)) => answer,
             futures::future::Either::Right(_) => {
-                receiving.sync().await?;
-                return Ok(Received::Cut);
+                let receiving = receiving.sync().await?;
+                return Ok(Received::Cut(Box::new(receiving.into_files())));
             }
         };
         let piece = match answer {
             Some(Ok(piece)) => piece,
             Some(Err(error)) => {
-                receiving.sync().await?;
+                let receiving = receiving.sync().await?;
                 return match error.failure() {
-                    Failure::Transient(_) => Ok(Received::Cut),
+                    Failure::Transient(_) => Ok(Received::Cut(Box::new(receiving.into_files()))),
                     Failure::Definite => Err(Error::Exchange(Box::new(error))),
                 };
             }
@@ -300,10 +319,7 @@ async fn receive_program<E: Context, X: Bulk>(
                 if pinned.is_none() {
                     return Err(Error::Head);
                 }
-                let ops = Vec::<Op>::decode_cfg(
-                    bytes.as_slice(),
-                    &(commonware_codec::RangeCfg::from(..), state::codec_config()),
-                )?;
+                let ops = Vec::<Op>::decode_range(bytes, ..)?;
                 receiving = receiving.append(&ops).await?;
             }
             Piece::End => {

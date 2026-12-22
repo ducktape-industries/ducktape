@@ -1,5 +1,6 @@
 use abi::Root;
 use commonware_consensus::types::Height;
+use commonware_cryptography::Digested;
 use commonware_cryptography::certificate::Scheme as _;
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_p2p::{Blocker, Receiver, Sender};
@@ -15,7 +16,7 @@ use crate::catchup::{self, Signal};
 use crate::chain::{Chain, Opening, required_after};
 use crate::engine::{Engine, Epoch, Swept, floor, sweep, swept};
 use crate::lanes::{EngineMux, Lanes};
-use crate::marshal::{Marshal, MarshalMailbox, Reports};
+use crate::marshal::{Marshal, MarshalMailbox};
 use crate::roster::{Roster, validators_of};
 use crate::votes::Votes;
 use crate::{Context, Network};
@@ -45,7 +46,6 @@ pub struct Membership<E: Context, S: Sender, R: Receiver, B, C> {
     roster: Roster,
     lanes: Lanes<S, R, B>,
     marshal: MarshalMailbox,
-    reports: Reports,
     anchor: Anchor,
     chain: C,
     votes: Votes,
@@ -96,7 +96,6 @@ where
             roster,
             lanes,
             marshal: marshal.mailbox().clone(),
-            reports: marshal.reports(),
             anchor: marshal.anchor().clone(),
             chain,
             votes: Votes::default(),
@@ -183,7 +182,6 @@ where
                 floor,
                 votes: self.votes.clone(),
                 opening,
-                reports: self.reports.clone(),
             },
             lanes,
             &self.marshal,
@@ -231,7 +229,7 @@ async fn opened(marshal: &MarshalMailbox, network: &Network, epoch: Option<u64>)
     };
     let first = Height::new(network.first(epoch));
     let previous = marshal.get_block(first).await;
-    required_after(previous.as_ref())
+    required_after(previous.as_ref().map(Digested::inner))
 }
 
 #[cfg(test)]

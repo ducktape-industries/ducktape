@@ -1,6 +1,6 @@
 //! The raw-state adapter moves ops over real QUIC and ends holds on stream closure.
 use super::*;
-use commonware_codec::Decode as _;
+use commonware_codec::DecodeRangeExt as _;
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 use commonware_runtime::{Runner as _, Supervisor as _, tokio as runtime};
@@ -69,7 +69,7 @@ fn raw_ops_cross_quic_in_one_request_and_resume_at_the_next_operation() {
             .collect::<BTreeMap<_, _>>();
         commitment.apply(1, &writes).await.unwrap();
         let serving = commitment.serving();
-        let target = serving.target.clone().unwrap();
+        let target = serving.target.clone();
         let start = *target.range.start();
         let first = serving.ops(start, NonZeroU64::MIN).await.unwrap();
         let resumed = start + first.len() as u64;
@@ -128,13 +128,7 @@ fn raw_ops_cross_quic_in_one_request_and_resume_at_the_next_operation() {
         let Piece::Ops(ops) = first.next().await.unwrap().unwrap() else {
             panic!("missing first ops");
         };
-        received.extend(
-            Vec::<state::Op>::decode_cfg(
-                ops.as_slice(),
-                &(commonware_codec::RangeCfg::from(..), state::codec_config()),
-            )
-            .unwrap(),
-        );
+        received.extend(Vec::<state::Op>::decode_range(ops, ..).unwrap());
         let cut = first.next().await.unwrap().unwrap_err();
         assert!(matches!(cut.failure(), Failure::Transient(_)));
         assert!(first.next().await.is_none());
@@ -145,13 +139,9 @@ fn raw_ops_cross_quic_in_one_request_and_resume_at_the_next_operation() {
         ));
         loop {
             match next.next().await.unwrap().unwrap() {
-                Piece::Ops(ops) => received.extend(
-                    Vec::<state::Op>::decode_cfg(
-                        ops.as_slice(),
-                        &(commonware_codec::RangeCfg::from(..), state::codec_config()),
-                    )
-                    .unwrap(),
-                ),
+                Piece::Ops(ops) => {
+                    received.extend(Vec::<state::Op>::decode_range(ops, ..).unwrap())
+                }
                 Piece::End => break,
                 Piece::Pinned(_) => panic!("duplicate pinned nodes"),
             }
@@ -247,7 +237,7 @@ fn an_ask_outside_the_held_range_is_refused_on_the_stream_not_cut() {
             .collect::<BTreeMap<_, _>>();
         commitment.apply(1, &writes).await.unwrap();
         let serving = commitment.serving();
-        let past = *serving.target.clone().unwrap().range.end() + 1;
+        let past = *serving.target.clone().range.end() + 1;
         let task = tokio::spawn(async move {
             let mut asked = inbound.accept().await.unwrap();
             let served = serve_ops(&serving, past, NonZeroU64::MIN, &mut asked.stream).await;

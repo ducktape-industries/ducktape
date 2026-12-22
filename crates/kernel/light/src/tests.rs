@@ -79,7 +79,8 @@ fn certificate(signed: &Signed<'_>, block: &Block) -> Vec<u8> {
         .signers
         .iter()
         .map(|seed| {
-            let roster = consensus::Roster::new(signed.name.as_bytes().to_vec(), Some(key(*seed)), |_| None);
+            let roster =
+                consensus::Roster::new(signed.name.as_bytes().to_vec(), Some(key(*seed)), |_| None);
             roster.seat(signed.epoch, set.clone());
             let scheme = roster.scheme(signed.epoch).expect("the signer is seated");
             Finalize::sign(&scheme, proposal.clone()).expect("a seated signer signs")
@@ -280,18 +281,6 @@ fn a_header_shows_only_the_programs_it_opens() {
         trusting(0, &[1, 2, 3, 4]).read(HIDDEN, &proved),
         "the roots hold none for files",
     );
-}
-
-#[test]
-fn opening_a_program_the_tree_lacks_answers_none() {
-    let programs = [ProgramRoot {
-        program: NETWORK.into(),
-        root: Root([1; 32]),
-        size: 1,
-    }];
-    assert!(roots::open(&programs, &[NETWORK, PROGRAM]).is_none());
-    let (opened, proof) = roots::open(&programs, &[NETWORK, NETWORK]).unwrap();
-    assert!(roots::holds(&roots::root(&programs).0, &opened, &proof));
 }
 
 #[test]

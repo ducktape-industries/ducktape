@@ -9,7 +9,9 @@ use commonware_consensus::marshal::ancestry::Ancestry;
 use commonware_consensus::simplex::scheme::ed25519::Scheme;
 use commonware_consensus::simplex::types::Context;
 use commonware_consensus::{Application, Reporter};
+use commonware_cryptography::Digested;
 use commonware_cryptography::ed25519::PublicKey;
+use commonware_parallel::Sequential;
 use commonware_runtime::{Clock, Metrics, Spawner};
 use commonware_utils::acknowledgement::Exact;
 use futures::StreamExt as _;
@@ -54,7 +56,7 @@ pub async fn unapplied(
         let Some(older) = ancestors.next().await else {
             break;
         };
-        block = older;
+        block = older.inner_shared();
     }
     unapplied
 }
@@ -251,8 +253,8 @@ where
         (context, _): (E, Self::Context),
         mut ancestry: impl Ancestry<Block>,
         _: (),
-    ) -> Option<Block> {
-        let parent = ancestry.next().await?;
+    ) -> Option<Digested<Block>> {
+        let parent = ancestry.next().await?.inner_shared();
         let supported = self.chain.supports(parent.height.checked_add(1)?).await;
         if !supported {
             return None;
@@ -271,7 +273,7 @@ where
         if let Some(settled) = sealing {
             self.chain.seal(&mut block, settled);
         }
-        Some(block)
+        Some(Digested::compute(block, &Sequential).await)
     }
 
     async fn verify(&mut self, _: (E, Self::Context), mut ancestry: impl Ancestry<Block>) -> bool {
@@ -281,11 +283,11 @@ where
         let Some(parent) = ancestry.next().await else {
             return false;
         };
-        if !self.chain.supports(block.height).await {
+        if !self.chain.supports(block.inner().height).await {
             return false;
         }
-        let follows = block.follows(&parent);
-        let opened = self.opened(&block).await;
+        let follows = block.inner().follows(parent.inner());
+        let opened = self.opened(block.inner()).await;
         follows && opened
     }
 }
@@ -299,7 +301,7 @@ where
 
     fn report(&mut self, update: Update<Block>) -> Feedback {
         match update {
-            Update::Block(block, ack) => self.chain.deliver(block, ack),
+            Update::Block(block, ack) => self.chain.deliver(block.inner_shared(), ack),
             Update::Tip(_, height, _) => self.chain.finalized(height.get()),
         }
         Feedback::Ok

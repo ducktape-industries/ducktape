@@ -16,7 +16,7 @@ fn the_defaults_are_multiples_of_the_block_time() {
     );
     assert_eq!(cadence.timeout_retry(), Duration::from_millis(500));
     assert_eq!(cadence.skip_timeout(), Duration::from_millis(7_750));
-    assert_eq!(cadence.fetch_timeout(), BLOCK);
+    assert_eq!(cadence.fetch_timeout().get(), BLOCK);
 }
 
 #[test]
@@ -34,7 +34,7 @@ fn skip_and_fetch_follow_the_configured_timeouts() {
     );
     assert_eq!(cadence.timeout_retry(), Duration::from_millis(1_000));
     assert_eq!(cadence.skip_timeout(), Duration::from_millis(3_250));
-    assert_eq!(cadence.fetch_timeout(), BLOCK);
+    assert_eq!(cadence.fetch_timeout().get(), BLOCK);
 }
 
 #[test]

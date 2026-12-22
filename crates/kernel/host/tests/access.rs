@@ -369,6 +369,7 @@ fn with_no_access_role_bound_the_kernel_asks_no_target_what_an_op_touches() {
             "{refused:?}"
         );
         assert_eq!(written(&checked), None);
+        drop(checked);
 
         let dir = tempfile::tempdir().unwrap();
         let child = context.child("unchecked");

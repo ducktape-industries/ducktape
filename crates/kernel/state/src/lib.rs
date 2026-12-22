@@ -2,6 +2,7 @@ mod commitment;
 mod overlay;
 mod receiving;
 mod storage;
+mod sync;
 mod view;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -13,12 +14,14 @@ use commonware_runtime::{Clock, Spawner};
 use commonware_storage::Context;
 
 pub use commitment::{
-    Commitment, Db, Family, Op, OpProof, Reader, Reopened, RowAt, Rows, Serving, Steps, SyncTarget,
-    Tuning, codec_config, digest, holds, partition_prefix,
+    Commitment, Family, Files, Location, OpProof, Reopened, RowAt, Rows, Serving, Steps, Tuning,
+    digest, partition_prefix,
 };
 pub use overlay::{Checkpoint, Entry, Overlay, Slot};
 pub use receiving::Receiving;
+pub use state_proof::Op;
 pub use storage::{RESERVED_PREFIX, Reads, Storage, reserved, valid_program_id};
+pub use sync::{Proof, Source, SyncRequest, SyncResponse, SyncTarget};
 pub use view::View;
 
 #[derive(Debug, thiserror::Error)]
@@ -26,7 +29,7 @@ pub enum Error {
     #[error("state storage: {0}")]
     Storage(#[from] fluent31::Error),
     #[error("state commitment: {0}")]
-    Commitment(#[from] commonware_storage::qmdb::Error<Family>),
+    Commitment(#[from] commonware_storage::merkle::Error<Family>),
     #[error("state sync: {0}")]
     Sync(String),
     #[error("the commitment of {0} was lost to a failed apply")]
@@ -53,6 +56,12 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+impl From<commonware_storage::journal::Error> for Error {
+    fn from(error: commonware_storage::journal::Error) -> Error {
+        Error::Commitment(error.into())
+    }
+}
 
 pub fn corrupt(error: &(dyn std::error::Error + 'static)) -> bool {
     std::iter::successors(Some(error), |error| error.source()).any(failed_its_checks)
@@ -125,17 +134,29 @@ pub fn commitment_name(store: &str, program: &str) -> String {
     )
 }
 
-#[derive(Default)]
-pub struct Adoption {
+/// What a store that adopts again goes on from: how far each program's keys were adopted, and the
+/// files its commitments hold open.
+pub struct Adoption<E: Context> {
     adopted: BTreeMap<ProgramId, Adopted>,
     replaced: BTreeSet<ProgramId>,
+    pub files: BTreeMap<ProgramId, Files<E>>,
+}
+
+impl<E: Context> Default for Adoption<E> {
+    fn default() -> Adoption<E> {
+        Adoption {
+            adopted: BTreeMap::new(),
+            replaced: BTreeSet::new(),
+            files: BTreeMap::new(),
+        }
+    }
 }
 
 struct Adopted {
-    end: commonware_storage::merkle::Location<Family>,
+    end: u64,
 }
 
-impl Adoption {
+impl<E: Context> Adoption<E> {
     pub fn replaced(&self) -> &BTreeSet<ProgramId> {
         &self.replaced
     }
@@ -249,7 +270,7 @@ where
         storage: Storage,
         height: u64,
         commitments: BTreeMap<ProgramId, Commitment<E>>,
-        adoption: &mut Adoption,
+        adoption: &mut Adoption<E>,
     ) -> Result<Store<E>> {
         let first = adoption.adopted.is_empty();
         let mut earlier = std::mem::take(&mut adoption.adopted);
@@ -278,7 +299,7 @@ where
                         "the node read every key of a synced program's commitment"
                     );
                 }
-                Ok::<_, Error>((program, keys, whole, commitment.end()?))
+                Ok::<_, Error>((program, keys, whole, commitment.size()?))
             }
         });
         let reads = futures::future::try_join_all(reads).await?;
@@ -356,10 +377,10 @@ where
         self.storage.clear(program)?;
         Rows::of(&self.storage, &commitment_name(&self.name, program)).clear()?;
         match self.commitments.remove(program) {
-            Some(commitment) => commitment.into_db()?.destroy().await?,
+            Some(commitment) => commitment.destroy().await?,
             None => {
-                Commitment::destroy(self.context(program), &commitment_name(&self.name, program))
-                    .await?
+                let name = commitment_name(&self.name, program);
+                Commitment::destroy_named(self.context(program), &name).await?
             }
         }
         Ok(())
@@ -382,7 +403,7 @@ where
             let Some(commitment) = self.commitments.get_mut(program) else {
                 continue;
             };
-            let committed = commitment.height().await?;
+            let committed = commitment.height()?;
             let behind = committed.is_none_or(|committed| committed < height);
             if behind {
                 let writes = self.storage.written(program, keys)?;
@@ -420,11 +441,12 @@ where
         (self.storage, self.commitments)
     }
 
-    pub fn release(&mut self) -> Result<Adoption> {
+    pub fn release(&mut self) -> Result<Adoption<E>> {
         let mut adoption = Adoption::default();
         for (program, commitment) in std::mem::take(&mut self.commitments) {
-            let end = commitment.end()?;
-            adoption.adopted.insert(program, Adopted { end });
+            let end = commitment.size()?;
+            adoption.adopted.insert(program.clone(), Adopted { end });
+            adoption.files.insert(program, commitment.into_files()?);
         }
         Ok(adoption)
     }
@@ -546,7 +568,7 @@ where
 {
     let started = clock.current();
     if fresh {
-        Commitment::destroy(context.child("fresh"), name).await?;
+        Commitment::destroy_named(context.child("fresh"), name).await?;
         rows.clear()?;
     }
     let (commitment, reopened) = Box::pin(Commitment::reopen(context, name, rows)).await?;

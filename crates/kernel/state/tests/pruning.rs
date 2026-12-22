@@ -1,12 +1,11 @@
 //! A commit prunes its commitment's op log to the inactivity floor: the root and every live value
 //! stay, the log's start advances, and a reopen, a crash mid-prune and a joiner all still work.
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
-use abi::{Entry, Root, Scan};
+use abi::Scan;
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 use commonware_utils::probability;
-use state::{Commitment, Db, Storage, Store, Writes, commitment_name, digest};
+use state::{Commitment, Storage, Store, Writes, commitment_name};
 
 const APP: &str = "app";
 const KEYS: u32 = 64;
@@ -46,23 +45,10 @@ fn settle(live: &mut Live, height: u64) {
     }
 }
 
-async fn unpruned(db: Db<Ctx>, height: u64) -> Db<Ctx> {
-    let mut batch = db.new_batch();
-    for (key, slot) in churn(height) {
-        let leaf = slot.map(|value| {
-            abi::encode(&Entry {
-                key: key.clone(),
-                value,
-            })
-        });
-        batch = batch.write(digest(&key), leaf);
-    }
-    let batch = batch
-        .merkleize(&db, Some(abi::encode(&height)))
-        .await
-        .unwrap();
-    let (db, _) = db.apply_batch(batch).await.unwrap();
-    db.commit().await.unwrap()
+async fn unpruned(context: Ctx) -> Commitment<Ctx> {
+    let reference = Commitment::open(context, "reference").await.unwrap();
+    reference.keep_until_held();
+    reference
 }
 
 fn scanned(store: &Store<Ctx>) -> Live {
@@ -76,11 +62,11 @@ fn scanned(store: &Store<Ctx>) -> Live {
 }
 
 fn start(store: &Store<Ctx>) -> u64 {
-    *store.commitment(APP).unwrap().db().unwrap().bounds().start
+    store.commitment(APP).unwrap().bounds().unwrap().start
 }
 
 fn floor(store: &Store<Ctx>) -> u64 {
-    *store.commitment(APP).unwrap().db().unwrap().sync_boundary()
+    store.commitment(APP).unwrap().floor().unwrap()
 }
 
 #[test]
@@ -90,29 +76,25 @@ fn a_commit_prunes_the_log_to_its_floor_and_keeps_the_root_and_every_value() {
         let mut store = Store::open(context.child("store"), "s", storage(&dir), [APP.to_owned()])
             .await
             .unwrap();
-        let mut reference = Commitment::open(context.child("reference"), "reference")
-            .await
-            .unwrap()
-            .into_db()
-            .unwrap();
+        let mut reference = unpruned(context.child("reference")).await;
         let mut live = Live::new();
         let mut starts = Vec::new();
         for height in 0..BLOCKS {
             store.commit(height, block(height)).await.unwrap();
-            reference = unpruned(reference, height).await;
+            reference.apply(height, &churn(height)).await.unwrap();
             settle(&mut live, height);
-            assert_eq!(store.root(APP).unwrap().unwrap(), Root(reference.root().0));
+            assert_eq!(store.root(APP).unwrap().unwrap(), reference.root().unwrap());
             assert!(start(&store) <= floor(&store));
             starts.push(start(&store));
         }
-        assert_eq!(*reference.bounds().start, 0);
+        assert_eq!(reference.bounds().unwrap().start, 0);
         let advanced = starts.windows(2).filter(|pair| pair[1] > pair[0]).count();
         assert!(advanced >= 2, "the log's start advanced {advanced} times");
         assert!(starts.windows(2).all(|pair| pair[1] >= pair[0]));
         assert_eq!(scanned(&store), live);
         let commitment = store.commitment(APP).unwrap();
         assert_eq!(commitment.entries().await.unwrap(), live);
-        assert_eq!(commitment.height().await.unwrap(), Some(BLOCKS - 1));
+        assert_eq!(commitment.height().unwrap(), Some(BLOCKS - 1));
         let root = store.root(APP).unwrap().unwrap();
         let pruned_to = start(&store);
         drop(store);
@@ -133,11 +115,11 @@ fn a_commit_prunes_the_log_to_its_floor_and_keeps_the_root_and_every_value() {
         );
         assert_eq!(scanned(&reopened), live);
         reopened.commit(BLOCKS, block(BLOCKS)).await.unwrap();
-        reference = unpruned(reference, BLOCKS).await;
+        reference.apply(BLOCKS, &churn(BLOCKS)).await.unwrap();
         settle(&mut live, BLOCKS);
         assert_eq!(
             reopened.root(APP).unwrap().unwrap(),
-            Root(reference.root().0)
+            reference.root().unwrap()
         );
         assert_eq!(
             reopened.commitment(APP).unwrap().entries().await.unwrap(),
@@ -163,15 +145,11 @@ fn crash_inside_a_prune(seed: u64) {
                 Store::open(context.child("store"), "s", storage(dir), [APP.to_owned()])
                     .await
                     .unwrap();
-            let mut reference = Commitment::open(context.child("reference"), "reference")
-                .await
-                .unwrap()
-                .into_db()
-                .unwrap();
+            let mut reference = unpruned(context.child("reference")).await;
             let mut live = Live::new();
             for height in 0..BLOCKS {
                 store.commit(height, block(height)).await.unwrap();
-                reference = unpruned(reference, height).await;
+                reference.apply(height, &churn(height)).await.unwrap();
                 settle(&mut live, height);
             }
             assert!(start(&store) > 0);
@@ -181,7 +159,7 @@ fn crash_inside_a_prune(seed: u64) {
             for height in BLOCKS..4 * BLOCKS {
                 let before = start(&store);
                 let applied = store.commit(height, block(height)).await;
-                reference = unpruned(reference, height).await;
+                reference.apply(height, &churn(height)).await.unwrap();
                 settle(&mut live, height);
                 match applied {
                     Ok(_) => assert!(start(&store) >= before),
@@ -196,7 +174,7 @@ fn crash_inside_a_prune(seed: u64) {
             };
             assert!(matches!(error, state::Error::Commitment(_)), "{error:?}");
             assert!(matches!(store.root(APP), Err(state::Error::Lost(_))));
-            (Root(reference.root().0), live, height)
+            (reference.root().unwrap(), live, height)
         }
     });
     let (root, live, height) = expected;
@@ -241,9 +219,9 @@ fn a_joiner_syncs_from_a_pruned_commitment_to_its_root_and_values() {
         }
         assert!(start(&store) > 0);
         let root = store.root(APP).unwrap().unwrap();
-        let target = store.commitment(APP).unwrap().target().unwrap().unwrap();
+        let target = store.commitment(APP).unwrap().target().unwrap();
         let (_, commitments) = store.into_parts();
-        let source = Arc::new(commitments.into_values().next().unwrap().into_db().unwrap());
+        let source = commitments.into_values().next().unwrap().serving();
 
         let synced = Commitment::sync_from(
             context.child("sync"),
@@ -254,7 +232,7 @@ fn a_joiner_syncs_from_a_pruned_commitment_to_its_root_and_values() {
         .await
         .unwrap();
         assert_eq!(synced.root().unwrap(), root);
-        assert_eq!(synced.height().await.unwrap(), Some(BLOCKS - 1));
+        assert_eq!(synced.height().unwrap(), Some(BLOCKS - 1));
         assert_eq!(synced.entries().await.unwrap(), live);
     });
 }

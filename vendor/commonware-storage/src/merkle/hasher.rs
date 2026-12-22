@@ -1,8 +1,8 @@
 //! Shared hasher trait and standard implementation for Merkle-family data structures.
 
 use crate::merkle::{Bagging, Error, Family, Location, Position};
-use alloc::vec::Vec;
 use commonware_cryptography::{Digest, Hasher as CHasher};
+use commonware_parallel::Sequential;
 use core::marker::PhantomData;
 
 /// A trait for computing the various digests of a Merkle-family structure.
@@ -58,6 +58,11 @@ pub trait Hasher<F: Family>: Clone + Send + Sync {
 
     /// Computes a root using `inactive_peaks` and the bagging policy carried by `self`.
     ///
+    /// The root commits [`Family::DOMAIN`] and [`Bagging::domain`], so a verifier for another
+    /// family or bagging policy cannot reproduce it without a hash collision. This holds even for
+    /// proofs built from this structure's digests, such as an internal node of one family presented
+    /// as a leaf of the other.
+    ///
     /// # Errors
     ///
     /// Returns [`Error::InvalidInactivePeaks`] if `inactive_peaks` exceeds the number of
@@ -70,7 +75,7 @@ pub trait Hasher<F: Family>: Clone + Send + Sync {
     ) -> Result<Self::Digest, Error<F>>
     where
         I: IntoIterator<Item = &'a Self::Digest>,
-        I::IntoIter: ExactSizeIterator,
+        I::IntoIter: ExactSizeIterator + DoubleEndedIterator,
     {
         let iter = peak_digests.into_iter();
         let peaks = iter.len();
@@ -84,26 +89,37 @@ pub trait Hasher<F: Family>: Clone + Send + Sync {
     /// Computes a root from a peak list that may already contain a forward-folded prefix
     /// accumulator. The bagging policy is read from `self.root_bagging()`.
     ///
+    /// The root is `Hash(family || bagging || leaves [|| inactive] || folded_peaks)`, where
+    /// `family` is [`Family::DOMAIN`], `bagging` is [`Bagging::domain`], and `leaves` and
+    /// `inactive` are big-endian `u64`s. `inactive` is `committed_inactive_peaks` and appears only
+    /// when nonzero. An empty tree's root is `Hash(family || bagging || leaves)`.
+    ///
     /// `inactive_peaks_to_fold` is how many leading entries of `peak_digests` to fold before the
     /// root bagging step. `committed_inactive_peaks` is the boundary committed into the root. They
-    /// coincide when the caller passes raw peak digests, but diverge when the caller has already
-    /// pre-folded part of the inactive prefix: e.g. a proof commits 5 inactive peaks, an outer
-    /// transform collapses the first 3 into a leading accumulator, so the hasher gets `to_fold = 5
-    /// - 3 + 1 = 3` while `committed = 5`.
+    /// are equal when the caller passes raw peak digests. They differ when the caller has already
+    /// folded part of the inactive prefix into one leading accumulator. The accumulator counts as a
+    /// single entry, so a caller that commits 5 inactive peaks and pre-folds the first 3 passes
+    /// `inactive_peaks_to_fold = 5 - 3 + 1 = 3` and `committed_inactive_peaks = 5`.
     ///
     /// Returns `None` if `inactive_peaks_to_fold` exceeds the number of provided peak digests, or
     /// if a nonzero inactive boundary is requested for an empty tree.
-    fn root_with_folded_peaks<'a>(
+    fn root_with_folded_peaks<'a, I>(
         &self,
         leaves: Location<F>,
         inactive_peaks_to_fold: usize,
         committed_inactive_peaks: usize,
-        peak_digests: impl IntoIterator<Item = &'a Self::Digest>,
-    ) -> Option<Self::Digest> {
+        peak_digests: I,
+    ) -> Option<Self::Digest>
+    where
+        I: IntoIterator<Item = &'a Self::Digest>,
+        I::IntoIter: DoubleEndedIterator,
+    {
+        let bagging = self.root_bagging();
+        let domain = [F::DOMAIN, bagging.domain()];
         let mut peak_digests = peak_digests.into_iter();
         let Some(first) = peak_digests.next() else {
             return (inactive_peaks_to_fold == 0 && committed_inactive_peaks == 0)
-                .then(|| self.digest(&(*leaves).to_be_bytes()));
+                .then(|| self.hash(&[&domain, &(*leaves).to_be_bytes()]));
         };
 
         let mut acc = *first;
@@ -112,31 +128,25 @@ pub trait Hasher<F: Family>: Clone + Send + Sync {
             acc = self.fold(&acc, peak);
         }
 
-        let folded_peaks = match self.root_bagging() {
+        let folded_peaks = match bagging {
             Bagging::ForwardFold => {
                 for peak in peak_digests {
                     acc = self.fold(&acc, peak);
                 }
                 acc
             }
-            Bagging::BackwardFold => {
-                let (lower, upper) = peak_digests.size_hint();
-                let mut active_peaks = Vec::with_capacity(1 + upper.unwrap_or(lower));
-                active_peaks.push(acc);
-                active_peaks.extend(peak_digests.copied());
-
-                let mut acc = *active_peaks.last().unwrap();
-                for peak in active_peaks.iter().rev().skip(1) {
-                    acc = self.fold(peak, &acc);
-                }
-                acc
-            }
+            Bagging::BackwardFold => peak_digests
+                .rev()
+                .copied()
+                .reduce(|bag, peak| self.fold(&peak, &bag))
+                .map_or(acc, |bag| self.fold(&acc, &bag)),
         };
 
         if committed_inactive_peaks == 0 {
-            Some(self.hash(&[&(*leaves).to_be_bytes(), &folded_peaks]))
+            Some(self.hash(&[&domain, &(*leaves).to_be_bytes(), &folded_peaks]))
         } else {
             Some(self.hash(&[
+                &domain,
                 &(*leaves).to_be_bytes(),
                 &(committed_inactive_peaks as u64).to_be_bytes(),
                 &folded_peaks,
@@ -212,6 +222,7 @@ impl<F: Family, H: CHasher> Hasher<F> for Standard<H> {
         H::hash_pair(
             &[&(*left_pos).to_be_bytes(), left_left, left_right],
             &[&(*right_pos).to_be_bytes(), right_left, right_right],
+            &Sequential,
         )
     }
 }
@@ -256,18 +267,22 @@ impl<F: Family, T: Hasher<F>> Hasher<F> for &T {
     ) -> Result<Self::Digest, Error<F>>
     where
         I: IntoIterator<Item = &'a Self::Digest>,
-        I::IntoIter: ExactSizeIterator,
+        I::IntoIter: ExactSizeIterator + DoubleEndedIterator,
     {
         (**self).root(leaves, inactive_peaks, peak_digests)
     }
 
-    fn root_with_folded_peaks<'a>(
+    fn root_with_folded_peaks<'a, I>(
         &self,
         leaves: Location<F>,
         inactive_peaks_to_fold: usize,
         committed_inactive_peaks: usize,
-        peak_digests: impl IntoIterator<Item = &'a Self::Digest>,
-    ) -> Option<Self::Digest> {
+        peak_digests: I,
+    ) -> Option<Self::Digest>
+    where
+        I: IntoIterator<Item = &'a Self::Digest>,
+        I::IntoIter: DoubleEndedIterator,
+    {
         (**self).root_with_folded_peaks(
             leaves,
             inactive_peaks_to_fold,

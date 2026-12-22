@@ -21,7 +21,7 @@ use crate::anchor::Anchor;
 use crate::chain::{App, Chain, Opening};
 use crate::elector::Continuing;
 use crate::lanes::EngineLanes;
-use crate::marshal::{Certificate, MarshalMailbox, Reports};
+use crate::marshal::{Certificate, MarshalMailbox};
 use crate::votes::Votes;
 use crate::{Context, Network};
 
@@ -41,7 +41,6 @@ pub(crate) struct Epoch {
     /// The book the engine counts each finalize vote it hears into.
     pub votes: Votes,
     pub opening: Opening,
-    pub reports: Reports,
 }
 
 pub(crate) struct Engine {
@@ -89,15 +88,13 @@ impl Engine {
                     NonZeroU64::new(network.epoch_length).expect("an epoch spans blocks"),
                 ),
             );
-            let page_cache = CacheRef::from_pooler(
-                &context,
+            let page_cache = CacheRef::new(
                 NonZeroU16::new(PAGE_SIZE).expect("nonzero"),
                 NonZeroUsize::new(PAGE_CACHE_PAGES).expect("nonzero"),
             );
-            let _report = epoch.reports.attach(inline.clone());
             let reporter = epoch
                 .votes
-                .recorder(marshal.clone(), epoch.scheme.participants().clone());
+                .recorder(inline.clone(), epoch.scheme.participants().clone());
             let engine = commonware_consensus::simplex::Engine::new(
                 context.child("simplex"),
                 Config {
@@ -116,6 +113,7 @@ impl Engine {
                     certification_timeout: cadence.certification_timeout(),
                     timeout_retry: cadence.timeout_retry(),
                     fetch_timeout: cadence.fetch_timeout(),
+                    fetch_retry_delay: cadence.fetch_timeout().get(),
                     view_retention: ViewDelta::new(VIEW_RETENTION),
                     skip: SkipPolicy::Enabled {
                         timeout: cadence.skip_timeout(),
@@ -149,7 +147,7 @@ pub fn proposer(
     }
     let round = certificate.proposal.round;
     let elector = Continuing::new(round.epoch().get(), previous.cloned());
-    let elected = ElectorConfig::<Scheme>::build(elector, validators).elect(round, None);
+    let elected = ElectorConfig::<Scheme>::build(elector, validators).elect(round, ());
     validators.get(elected.get() as usize).cloned()
 }
 
@@ -173,7 +171,7 @@ pub(crate) async fn floor<C: Chain>(
     }
     let opening = network.anchor(epoch);
     if let Some(opened_on) = marshal.get_block(Height::new(opening)).await {
-        return Some(Floor::Genesis(sha256::Digest(opened_on.tip().id)));
+        return Some(Floor::Genesis(sha256::Digest(opened_on.inner().tip().id)));
     }
     let applied = chain.applied_id(opening)?;
     Some(Floor::Genesis(sha256::Digest(applied)))

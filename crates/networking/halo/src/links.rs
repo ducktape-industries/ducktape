@@ -15,7 +15,7 @@ use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use commonware_codec::DecodeExt as _;
+use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use commonware_runtime::Metrics;
@@ -1154,7 +1154,7 @@ impl Links {
         reply: bool,
         proof: Option<Vec<u8>>,
     ) {
-        let Ok(to) = PublicKey::decode(to) else {
+        let Ok(to) = PublicKey::decode(Copying(to)) else {
             return;
         };
         let peers = self.peers.lock().expect("the peers lock is never poisoned");
@@ -1194,7 +1194,7 @@ impl Links {
     }
 
     fn told_unlinked(&self, from: &PublicKey, to: &[u8]) {
-        let Ok(to) = PublicKey::decode(to) else {
+        let Ok(to) = PublicKey::decode(Copying(to)) else {
             return;
         };
         let asked = self.members.coordinating(from);
@@ -1211,7 +1211,7 @@ impl Links {
         reply: bool,
         proof: Option<Vec<u8>>,
     ) {
-        let Ok(who) = PublicKey::decode(who) else {
+        let Ok(who) = PublicKey::decode(Copying(who)) else {
             return;
         };
         if who == self.me {

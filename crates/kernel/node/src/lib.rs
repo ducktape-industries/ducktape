@@ -146,7 +146,7 @@ where
         name: &str,
         parts: host::Parts,
         synced: Synced<E>,
-        adoption: &mut state::Adoption,
+        adoption: &mut state::Adoption<E>,
         recovery: host::protocol::Recovery,
     ) -> Result<Node<E>> {
         let proof = recovery.verify()?;
@@ -163,7 +163,7 @@ where
         Node::over(context, host, recovery)
     }
 
-    pub async fn release(&mut self) -> Result<(host::Parts, state::Adoption)> {
+    pub async fn release(&mut self) -> Result<(host::Parts, state::Adoption<E>)> {
         Ok(self.host.release().await?)
     }
 

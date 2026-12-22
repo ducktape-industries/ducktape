@@ -4,26 +4,16 @@
 //! proofs (proving a key is currently inactive). Use [crate::qmdb::current::unordered::variable] if
 //! exclusion proofs are not needed.
 //!
-//! See [Db] for the main database type and [super::ExclusionProof] for proving key inactivity.
+//! See [Db] for the main database type and
+//! [ExclusionProof](super::proof::constant::ExclusionProof) for proving key inactivity.
 
-pub use super::db::KeyValueProof;
+pub use crate::qmdb::any::ordered::variable::{Operation, Update};
 use crate::{
-    Context,
     index::ordered::Index,
-    journal::contiguous::variable::Journal,
-    merkle::{Graftable, Location},
-    qmdb::{
-        Error,
-        any::{VariableValue, ordered::variable::Operation, value::VariableEncoding},
-        current::VariableConfig as Config,
-        operation::Key,
-    },
-    translator::Translator,
+    journal::contiguous::variable::{Config as JournalConfig, Journal},
+    merkle::Location,
+    qmdb::{current, value::VariableEncoding},
 };
-use commonware_codec::Read;
-use commonware_cryptography::Hasher;
-use commonware_parallel::Strategy;
-use commonware_runtime::Spawner;
 
 pub type Db<F, E, K, V, H, T, const N: usize, S> = super::db::Db<
     F,
@@ -37,33 +27,25 @@ pub type Db<F, E, K, V, H, T, const N: usize, S> = super::db::Db<
     S,
 >;
 
-impl<
-    F: Graftable,
-    E: Context + Spawner,
-    K: Key,
-    V: VariableValue,
-    H: Hasher,
-    T: Translator,
-    const N: usize,
-    S: Strategy,
-> Db<F, E, K, V, H, T, N, S>
-where
-    Operation<F, K, V>: Read,
-{
-    /// Initializes a [Db] from the given `config`.
-    /// The configured [`Strategy`] is used to parallelize merkleization.
-    pub async fn init(
-        context: E,
-        config: Config<T, <Operation<F, K, V> as Read>::Cfg, S>,
-    ) -> Result<Self, Error<F>> {
-        crate::qmdb::current::init(context, config).await
-    }
-}
+/// Configuration for a [Db].
+pub type Config<T, C, S> = current::Config<T, JournalConfig<C>, S>;
 
 pub mod partitioned {
-    //! A variant of [super] that uses a partitioned index for the snapshot.
+    //! A variant of [super] that uses a partitioned index for the snapshot, dividing the key space
+    //! into `2^(P*8)` partitions. See [Any's counterpart] for when to use one.
+    //!
+    //! See [Db] for the generic type, or use the convenience aliases:
+    //! - [p256::Db] for 256 partitions (P=1)
+    //! - [p64k::Db] for 65,536 partitions (P=2)
+    //!
+    //! `p256` suits smaller datasets, but its partitions spill to a `BTreeMap` once the index holds
+    //! more than 130,816 entries (see [`crate::index::partitioned::ordered`]). Prefer `p64k` to
+    //! keep ordered access mostly inline at larger scale.
+    //!
+    //! [Any's counterpart]: crate::qmdb::any::ordered::variable::partitioned
 
     use super::*;
+    pub use super::{Config, Operation, Update};
     use crate::index::partitioned::ordered::Index;
 
     /// A partitioned variant of [super::Db].
@@ -85,34 +67,26 @@ pub mod partitioned {
             S,
         >;
 
-    impl<
-        F: Graftable,
-        E: Context + Spawner,
-        K: Key,
-        V: VariableValue,
-        H: Hasher,
-        T: Translator,
-        const P: usize,
-        const N: usize,
-        S: Strategy,
-    > Db<F, E, K, V, H, T, P, N, S>
-    where
-        Operation<F, K, V>: Read,
-    {
-        /// Initializes a [Db] from the given `config`.
-        pub async fn init(
-            context: E,
-            config: Config<T, <Operation<F, K, V> as Read>::Cfg, S, core::num::NonZeroUsize>,
-        ) -> Result<Self, Error<F>> {
-            crate::qmdb::current::init(context, config).await
-        }
+    /// Convenience type aliases for 256 partitions (P=1).
+    pub mod p256 {
+        /// Variable-value DB with 256 partitions.
+        pub type Db<F, E, K, V, H, T, const N: usize, S> = super::Db<F, E, K, V, H, T, 1, N, S>;
+        pub use super::Config;
+    }
+
+    /// Convenience type aliases for 65,536 partitions (P=2).
+    pub mod p64k {
+        /// Variable-value DB with 65,536 partitions.
+        pub type Db<F, E, K, V, H, T, const N: usize, S> = super::Db<F, E, K, V, H, T, 2, N, S>;
+        pub use super::Config;
     }
 }
 
 #[cfg(test)]
 mod test {
     use crate::{
-        mmr,
+        merkle::Graftable,
+        mmb, mmr,
         qmdb::current::{ordered::tests as shared, tests::variable_config},
         translator::OneCap,
     };
@@ -121,8 +95,8 @@ mod test {
     use commonware_runtime::deterministic;
 
     /// A type alias for the concrete [Db] type used in these unit tests.
-    type CurrentTest = super::Db<
-        mmr::Family,
+    type CurrentTest<F = mmr::Family> = super::Db<
+        F,
         deterministic::Context,
         Digest,
         Digest,
@@ -132,44 +106,52 @@ mod test {
         commonware_parallel::Sequential,
     >;
 
-    #[allow(dead_code)]
-    fn _assert_stream_range_is_send(db: &CurrentTest, start: Digest) {
-        fn require_send<F: core::future::Future + Send>(_: F) {}
-        require_send(async move {
-            let stream = db.stream_range(start).await.unwrap();
-            futures::pin_mut!(stream);
-            let _ = futures::StreamExt::next(&mut stream).await;
-        });
-    }
-
     /// Return a [Db] database initialized with a variable config.
-    async fn open_db(context: deterministic::Context, partition_prefix: String) -> CurrentTest {
-        let cfg = variable_config::<OneCap>(&partition_prefix, &context);
-        CurrentTest::init(context, cfg).await.unwrap()
+    async fn open_db<F: Graftable>(
+        context: deterministic::Context,
+        partition_prefix: String,
+    ) -> CurrentTest<F> {
+        let cfg = variable_config::<OneCap>(&partition_prefix);
+        CurrentTest::<F>::init(context, cfg, None).await.unwrap()
     }
 
     #[test_traced("DEBUG")]
     pub fn test_current_db_verify_proof_over_bits_in_uncommitted_chunk() {
-        shared::test_verify_proof_over_bits_in_uncommitted_chunk(open_db);
+        shared::test_verify_proof_over_bits_in_uncommitted_chunk(open_db::<mmr::Family>);
     }
 
     #[test_traced("DEBUG")]
     pub fn test_current_db_range_proofs() {
-        shared::test_range_proofs(open_db);
+        shared::test_range_proofs(open_db::<mmr::Family>);
     }
 
     #[test_traced("DEBUG")]
     pub fn test_current_db_key_value_proof() {
-        shared::test_key_value_proof(open_db);
+        shared::test_key_value_proof(open_db::<mmr::Family>);
+    }
+
+    #[test_traced("DEBUG")]
+    fn test_current_db_dynamic_key_value_proof_mmb() {
+        shared::test_key_value_proof(open_db::<mmb::Family>);
+    }
+
+    #[test_traced("DEBUG")]
+    fn test_current_db_dynamic_exclusion_proofs_mmb() {
+        shared::test_exclusion_proofs(open_db::<mmb::Family>);
+    }
+
+    #[test_traced("DEBUG")]
+    fn test_current_db_dynamic_inactive_proof_mmb() {
+        shared::test_verify_proof_over_bits_in_uncommitted_chunk(open_db::<mmb::Family>);
     }
 
     #[test_traced("WARN")]
     pub fn test_current_db_proving_repeated_updates() {
-        shared::test_proving_repeated_updates(open_db);
+        shared::test_proving_repeated_updates(open_db::<mmr::Family>);
     }
 
     #[test_traced("DEBUG")]
     pub fn test_current_db_exclusion_proofs() {
-        shared::test_exclusion_proofs(open_db);
+        shared::test_exclusion_proofs(open_db::<mmr::Family>);
     }
 }

@@ -16,7 +16,7 @@ use abi::role::halo::{
     Arrived, Batch, Coordinator, Event, HttpAsked, KeptPeer, LaneAsk, StreamId,
 };
 use abi::{Refusal, reason};
-use commonware_codec::DecodeExt as _;
+use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::ed25519::PublicKey;
 use futures::future::Either;
 use halo::{Class, Datagrams, Ends, Paced, Plane, Seat, Streams, Transport};
@@ -784,7 +784,7 @@ fn peers(keys: &[Vec<u8>]) -> Result<Vec<PublicKey>, Refusal> {
 }
 
 fn peer(key: &[u8]) -> Result<PublicKey, Refusal> {
-    PublicKey::decode(key).map_err(|error| {
+    PublicKey::decode(Copying(key)).map_err(|error| {
         Refusal::new(
             reason::INVALID_INPUT,
             format!("{} is no node key: {error}", hex::encode(key)),

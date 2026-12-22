@@ -2,7 +2,6 @@
 //! call parks it until the called program resolves the ticket or a code change ends it.
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
 
 use abi::Receipt;
 use abi::kernel::awaits::{self, Answer, Ticket, TicketRow};
@@ -712,13 +711,13 @@ fn a_joiner_that_syncs_while_a_frame_waits_resumes_it_as_the_network_does() {
             .programs()
             .map(|name| {
                 let commitment = upstream.store().commitment(name).unwrap();
-                (name.clone(), commitment.target().unwrap().unwrap())
+                (name.clone(), commitment.target().unwrap())
             })
             .collect();
         let (_, commitments) = upstream.into_store().into_parts();
         let mut synced = BTreeMap::new();
         for (name, commitment) in commitments {
-            let source = Arc::new(commitment.into_db().unwrap());
+            let source = commitment.serving();
             let sync = context
                 .child("sync")
                 .with_attribute("program", name.as_str());

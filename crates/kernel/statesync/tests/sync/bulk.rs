@@ -28,7 +28,10 @@ impl Exchange for BulkSource {
 
     async fn exchange(&self, request: Request) -> Result<Response, Outage> {
         let rules = matches!(request, Request::Rules { .. });
-        assert!(rules, "a raw join asks the proof protocol only for the protocol record");
+        assert!(
+            rules,
+            "a raw join asks the proof protocol only for the protocol record"
+        );
         Ok(self.inner.exchange(request).await.unwrap())
     }
 
@@ -128,7 +131,7 @@ impl statesync::Bulk for BulkSource {
                             if cut {
                                 return Some((Err(Outage(Failure::Transient("cut"))), None));
                             }
-                            let end = *serving.target.as_ref().unwrap().range.end();
+                            let end = *serving.target.range.end();
                             if from == end {
                                 return Some((Ok(Piece::End), None));
                             }
@@ -522,5 +525,37 @@ fn a_raw_join_keeps_unchanged_programs_and_fetches_only_a_changed_programs_delta
         assert!(unchanged > 0, "no program kept its target");
         assert!(changed > 0, "no completed program changed its target");
         assert!(reused > 0, "no changed program kept any op it already held");
+    });
+}
+
+#[test]
+fn a_read_node_readopts_raw_state_across_a_cut() {
+    deterministic::Runner::default().start(|context| async move {
+        let (mut network, mut source, trusted) = bulk_source(&context).await;
+        let mut read = Read::joined(&context, &mut network).await;
+        source.opening = opening_of(&network.source).await;
+        *source.fault.lock().unwrap() = FaultPlan::Cut {
+            program: "probe".into(),
+            from: None,
+        };
+        let ops = read.first_ops().await;
+        let past = read.node.tip().unwrap().height;
+        let recovery = read.node.recovery().clone();
+        let (parts, adoption) = read.node.release().await.unwrap();
+        let readopting = statesync::bulk_readopt(
+            context.child("readopted"),
+            "joiner",
+            parts,
+            adoption,
+            trusted,
+            Duration::from_secs(1),
+            source.clone(),
+            past,
+            recovery,
+        );
+        read.node = readopting.await.unwrap().node;
+        read.stands_where_the_source_does(&context, &network, ops)
+            .await;
+        assert!(matches!(*source.fault.lock().unwrap(), FaultPlan::None));
     });
 }

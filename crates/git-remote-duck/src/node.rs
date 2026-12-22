@@ -405,9 +405,9 @@ pub fn git_key(chain: &ducklink::ChainId) -> Result<ed25519::PrivateKey, String>
 }
 
 pub fn reader_key() -> ed25519::PrivateKey {
-    use commonware_codec::DecodeExt as _;
+    use commonware_codec::{Copying, DecodeExt as _};
     let seed: [u8; 32] = rand::random();
-    ed25519::PrivateKey::decode(seed.as_slice()).expect("any 32 bytes are an ed25519 seed")
+    ed25519::PrivateKey::decode(Copying(seed.as_slice())).expect("any 32 bytes are an ed25519 seed")
 }
 
 #[cfg(test)]

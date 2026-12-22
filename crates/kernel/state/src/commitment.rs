@@ -1,57 +1,50 @@
+//! A program's authenticated state: its log of operations, the tree whose root the chain agrees
+//! on, and the proofs and copies other nodes and clients take of it.
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::num::{NonZeroU16, NonZeroU64, NonZeroUsize};
+use std::ops::Range;
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use abi::{Entry, Root};
-use commonware_codec::{Decode as _, Encode as _, RangeCfg};
-use commonware_cryptography::{Sha256, sha256::Digest};
+use commonware_codec::Encode as _;
+use commonware_cryptography::sha256::Digest;
 use commonware_parallel::Sequential;
-use commonware_runtime::{Spawner, buffer::paged::CacheRef};
+use commonware_runtime::{ReadOptions, Spawner, buffer::paged::CacheRef};
 use commonware_storage::{
     Context,
-    journal::{self, contiguous::Contiguous as _},
-    merkle::{self, Location},
-    qmdb::{
+    journal::{
         self,
-        any::{
-            VariableConfig,
-            unordered::{
-                Update,
-                variable::{Operation, PersistedDb as Qmdb},
-            },
-        },
-        sync::{self, EngineError, Source as _, SourceFor, Target, engine::Config as SyncConfig},
+        contiguous::{Contiguous as _, variable},
     },
-    translator::EightCap,
+    merkle::{self, Family as _, full, storage::Storage as _, verification},
 };
 use commonware_utils::range::NonEmptyRange;
+use futures::{Stream, TryStreamExt as _};
 use sha2::Digest as _;
+use state_proof::tree::Tree;
 
-use crate::{Error, Result, Slot, SyncFailure};
+use crate::sync::{Proof, Source, SyncRequest, SyncResponse, SyncTarget};
+use crate::{Error, Op, Receiving, Result, Slot, SyncFailure};
 
+mod active;
+mod engine;
 mod rows;
 
-use commonware_storage::index::persisted::Backing;
+pub(crate) use engine::Engine;
+pub use engine::Files;
+use engine::Reader;
 use rows::Header;
 pub use rows::Rows;
 
 pub type Family = merkle::mmr::Family;
-pub type Db<E> = Qmdb<Family, E, Digest, Vec<u8>, Sha256, EightCap, Sequential>;
-pub type Op = Operation<Family, Digest, Vec<u8>>;
-pub type SyncTarget = Target<Family, Digest>;
-pub type Config = VariableConfig<EightCap, ((), (RangeCfg<usize>, ())), Sequential>;
-pub type Reader<E> = journal::authenticated::Reader<
-    Family,
-    E,
-    journal::contiguous::variable::Reader<'static, E, Op>,
-    Sha256,
->;
+pub type Location = merkle::Location<Family>;
 
 pub struct Serving<E: Context> {
-    pub target: Option<SyncTarget>,
-    pub reader: Reader<E>,
+    pub target: SyncTarget,
+    reader: Reader<E>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,26 +76,27 @@ enum Scanned {
 
 impl<E: Context> Serving<E> {
     pub fn size(&self) -> u64 {
-        *self.reader.size()
+        self.bounds().end
+    }
+
+    pub fn bounds(&self) -> Range<u64> {
+        self.reader.ops.bounds()
     }
 
     pub async fn pinned(&self) -> Result<Vec<Digest>> {
-        let Some(target) = &self.target else {
-            return Ok(Vec::new());
-        };
-        self.reader
-            .pinned_nodes_at(target.range.start())
-            .await
-            .map_err(qmdb::Error::<Family>::from)
-            .map_err(Error::from)
+        self.pinned_at(self.target.range.start()).await
+    }
+
+    async fn pinned_at(&self, location: Location) -> Result<Vec<Digest>> {
+        let nodes = Family::nodes_to_pin(location).map(async |position| {
+            let node = self.reader.tree.get_node(position).await?;
+            node.ok_or(merkle::Error::ElementPruned(position))
+        });
+        Ok(futures::future::try_join_all(nodes).await?)
     }
 
     pub async fn ops(&self, from: u64, max: NonZeroU64) -> Result<Vec<Op>> {
-        let (start, end) = self
-            .target
-            .as_ref()
-            .map(|target| (*target.range.start(), *target.range.end()))
-            .unwrap_or((0, 0));
+        let (start, end) = (*self.target.range.start(), *self.target.range.end());
         let outside = from < start || from > end;
         if outside {
             return Err(Error::SyncRange {
@@ -113,12 +107,39 @@ impl<E: Context> Serving<E> {
             });
         }
         let until = from.saturating_add(max.get()).min(end);
-        let positions: Vec<_> = (from..until).collect();
-        self.reader
-            .read_many(&positions)
-            .await
-            .map_err(qmdb::Error::<Family>::from)
-            .map_err(Error::from)
+        self.read(from..until).await
+    }
+
+    async fn read(&self, range: Range<u64>) -> Result<Vec<Op>> {
+        let positions: Vec<_> = range.collect();
+        Ok(self.reader.ops.read_many(&positions).await?)
+    }
+
+    pub async fn replay(
+        &self,
+        range: Range<u64>,
+    ) -> Result<impl Stream<Item = Result<Vec<Op>>> + Send> {
+        let buffer = Tuning::default().replay_buffer;
+        let batches = self
+            .reader
+            .ops
+            .replay(range, buffer, ReadOptions::default())
+            .await?;
+        Ok(batches.map_ok(|batch| batch.items).map_err(Error::from))
+    }
+
+    pub async fn prove(&self, size: Location, range: Range<Location>) -> Result<Proof> {
+        let bounds = self.bounds();
+        let held = bounds.start < *size && *size <= bounds.end;
+        if !held {
+            return Err(merkle::Error::RangeOutOfBounds(size).into());
+        }
+        let Op::Commit(_, floor) = self.reader.ops.read(*size - 1).await? else {
+            return Err(Error::Sync(format!("no commit ends at size {size}")));
+        };
+        let inactive = Family::inactive_peaks(size, floor);
+        let (tree, hasher) = (&self.reader.tree, Tree::new());
+        Ok(verification::historical_range_proof(&hasher, tree, size, range, inactive).await?)
     }
 
     pub async fn op_proof(&self, size: u64, key: &[u8], value: &[u8]) -> Result<Option<OpProof>> {
@@ -160,7 +181,7 @@ impl<E: Context> Serving<E> {
         before: Option<u64>,
         pages: Option<NonZeroU64>,
     ) -> Result<RowAt> {
-        let bounds = self.reader.bounds();
+        let bounds = self.bounds();
         let held = bounds.start < size && size <= bounds.end;
         if !held {
             return Ok(RowAt::Unheld);
@@ -196,17 +217,11 @@ impl<E: Context> Serving<E> {
                 return Ok(Scanned::Before(end));
             }
             let start = end.saturating_sub(page).max(from);
-            let positions: Vec<u64> = (start..end).collect();
-            let ops = self
-                .reader
-                .read_many(&positions)
-                .await
-                .map_err(qmdb::Error::<Family>::from)?;
-            let found = positions
-                .iter()
-                .zip(&ops)
+            let ops = self.read(start..end).await?;
+            let found = (start..end)
                 .rev()
-                .find_map(|(location, op)| Some((*location, touched(op)?)));
+                .zip(ops.iter().rev())
+                .find_map(|(location, op)| Some((location, touched(op)?)));
             if let Some((location, row)) = found {
                 return Ok(Scanned::Found(location, row));
             }
@@ -217,43 +232,41 @@ impl<E: Context> Serving<E> {
     }
 
     async fn proven(&self, size: u64, location: u64) -> Result<OpProof> {
-        let request = sync::Request::Operations {
-            size: Location::new(size),
-            start: Location::new(location),
-            max_ops: NonZeroU64::MIN,
-        };
-        let (response, _) = self.reader.serve(request).await?;
-        match response {
-            sync::Response::Operations { proof, .. } => Ok(OpProof {
-                location,
-                proof: proof.encode().to_vec(),
+        let start = Location::new(location);
+        let proof = self.prove(Location::new(size), start..start + 1).await?;
+        Ok(OpProof {
+            location,
+            proof: proof.encode().to_vec(),
+        })
+    }
+}
+
+impl<E: Context> Source for Serving<E> {
+    type Error = Error;
+
+    async fn serve(&self, request: SyncRequest) -> Result<SyncResponse> {
+        let (size, start) = (request.size(), request.start());
+        let count = request
+            .max_ops()
+            .get()
+            .min(size.saturating_sub(*start).as_u64());
+        let end = start.saturating_add(count);
+        let proof = self.prove(size, start..end).await?;
+        let mut operations = self.read(*start..*end).await?;
+        match request {
+            SyncRequest::Operations { .. } => Ok(SyncResponse::Operations { proof, operations }),
+            SyncRequest::Boundary { .. } => Ok(SyncResponse::Boundary {
+                proof,
+                op: operations.swap_remove(0),
+                pinned_nodes: self.pinned_at(start).await?,
             }),
-            sync::Response::Boundary { .. } => Err(Error::Corrupt(
-                "the op log answered an operations request with a boundary".into(),
-            )),
         }
     }
 }
 
-pub fn holds(root: &Root, proven: &OpProof, key: &[u8], value: &[u8]) -> bool {
-    let Ok(proof) = merkle::Proof::<Family, Digest>::decode_cfg(
-        proven.proof.as_slice(),
-        &merkle::MAX_PROOF_DIGESTS_PER_ELEMENT,
-    ) else {
-        return false;
-    };
-    let hasher = qmdb::hasher::<Sha256>();
-    proof.verify_range_inclusion(
-        &hasher,
-        &[update_of(key, value).encode()],
-        Location::new(proven.location),
-        &Digest(root.0),
-    )
-}
-
 fn touched(op: &Op, hashed: &Digest, key: &[u8], wanted: Wanted<'_>) -> Option<Option<Vec<u8>>> {
     let leaf = match op {
-        Op::Update(Update(digest, leaf)) if digest == hashed => leaf,
+        Op::Update(digest, leaf) if digest == hashed => leaf,
         Op::Delete(digest) if digest == hashed => {
             return matches!(wanted, Wanted::Latest).then_some(None);
         }
@@ -270,14 +283,6 @@ fn touched(op: &Op, hashed: &Digest, key: &[u8], wanted: Wanted<'_>) -> Option<O
     asked.then_some(Some(entry.value))
 }
 
-fn update_of(key: &[u8], value: &[u8]) -> Op {
-    let leaf = abi::encode(&Entry {
-        key: key.to_vec(),
-        value: value.to_vec(),
-    });
-    Op::Update(Update(digest(key), leaf))
-}
-
 pub struct Tuning {
     pub items_per_blob: NonZeroU64,
     pub items_per_section: NonZeroU64,
@@ -286,7 +291,6 @@ pub struct Tuning {
     pub page_size: NonZeroU16,
     pub page_cache_pages: NonZeroUsize,
     pub sync_apply_batch: NonZeroU64,
-    pub sync_retained_roots: usize,
 }
 
 impl Default for Tuning {
@@ -300,26 +304,21 @@ impl Default for Tuning {
                 page_size: NonZeroU16::new(128).unwrap(),
                 page_cache_pages: NonZeroUsize::new(64).unwrap(),
                 sync_apply_batch: NonZeroU64::new(1024).unwrap(),
-                sync_retained_roots: 8,
             }
         }
     }
-}
-
-pub fn codec_config() -> ((), (RangeCfg<usize>, ())) {
-    ((), (RangeCfg::from(..), ()))
 }
 
 pub fn partition_prefix(name: &str) -> String {
     format!("commitment-{name}-")
 }
 
-pub fn config<E: Context>(context: &E, name: &str) -> Config {
+pub(crate) fn config(name: &str) -> engine::Config {
     let tuning = Tuning::default();
     let prefix = partition_prefix(name);
-    let page_cache = CacheRef::from_pooler(context, tuning.page_size, tuning.page_cache_pages);
-    VariableConfig {
-        merkle_config: merkle::full::Config {
+    let page_cache = CacheRef::new(tuning.page_size, tuning.page_cache_pages);
+    engine::Config {
+        nodes: full::Config {
             journal_partition: format!("{prefix}merkle-journal"),
             metadata_partition: format!("{prefix}merkle-meta"),
             items_per_blob: tuning.items_per_blob,
@@ -328,19 +327,15 @@ pub fn config<E: Context>(context: &E, name: &str) -> Config {
             strategy: Sequential,
             page_cache: page_cache.clone(),
         },
-        journal_config: journal::contiguous::variable::Config {
+        log: variable::Config {
             partition: format!("{prefix}log"),
             items_per_section: tuning.items_per_section,
             write_buffer: tuning.write_buffer,
             replay_buffer: tuning.replay_buffer,
             compression: None,
-            codec_config: codec_config(),
+            codec_config: (),
             page_cache,
         },
-        translator: EightCap,
-        init_cache_size: Some(NonZeroUsize::MAX),
-        init_buffer: tuning.replay_buffer,
-        init_concurrency: (),
     }
 }
 
@@ -386,9 +381,9 @@ impl Steps {
     }
 }
 
-/// A program's authenticated state: a qmdb in the runtime's storage, named
-/// for its store and program. A sync cut short leaves a log that starts past
-/// 0 with no merkle over it. The next sync of the same chain resumes it, one
+/// A program's commitment in the runtime's storage, named for its store and
+/// program. A sync cut short leaves a log that starts past 0 with no merkle
+/// over it. The next sync of the same chain resumes it, one
 /// of another chain destroys it and starts over, and `open` cannot open it:
 /// a store that owns the name destroys it, then opens it empty.
 pub struct Commitment<E>
@@ -396,7 +391,7 @@ where
     E: Context + Spawner,
 {
     name: String,
-    db: Option<Db<E>>,
+    engine: Option<Engine<E>>,
     serving: Arc<Serving<E>>,
     closes: Mutex<VecDeque<u64>>,
     held: AtomicU64,
@@ -411,10 +406,8 @@ where
     /// Opens the commitment `name` as it was left, its index built from the log and held in
     /// memory alone until [Self::attach] writes it into rows.
     pub async fn open(context: E, name: &str) -> Result<Commitment<E>> {
-        let config = config(&context, name);
-        let (db, _) = qmdb::any::init_persisted(context, config, None).await?;
-        let (db, serving) = served(db).await?;
-        Ok(Self::made(name.to_owned(), db, serving))
+        let engine = Engine::open(context, config(name), None).await?;
+        Self::over(name.to_owned(), engine).await
     }
 
     /// Reopens the commitment `name`: over the index `rows` hold, replaying only the log past
@@ -426,24 +419,16 @@ where
             .await
         {
             Ok(()) | Err(commonware_runtime::Error::PartitionMissing(_)) => {}
-            Err(error) => return Err(qmdb::Error::<Family>::from(error).into()),
+            Err(error) => return Err(runtime(error)),
         }
-        let config = config(&context, name);
-        let (db, header, reopened) = match rows.header()? {
-            Some(header) => {
-                let backing: Box<dyn Backing> = Box::new(rows.clone());
-                let kept = Some((backing, rows.persisted(header)?));
-                let (db, _) = qmdb::any::init_persisted(context, config, kept).await?;
-                (db, header, Reopened::Persisted)
-            }
-            None => {
-                let (mut db, _) = qmdb::any::init_persisted(context, config, None).await?;
-                let header = rows.replace(|filling| db.persist(Box::new(rows.clone()), filling))?;
-                (db, header, Reopened::Built)
-            }
+        let header = rows.header()?;
+        let kept = header.map(|header| (rows.clone(), header));
+        let mut engine = Engine::open(context, config(name), kept).await?;
+        let (header, reopened) = match header.filter(|_| engine.indexed()) {
+            Some(header) => (header, Reopened::Persisted),
+            None => (engine.keep(&rows)?, Reopened::Built),
         };
-        let (db, serving) = served(db).await?;
-        let mut commitment = Self::made(name.to_owned(), db, serving);
+        let mut commitment = Self::over(name.to_owned(), engine).await?;
         commitment.rows = Some((rows, header));
         Ok((commitment, reopened))
     }
@@ -454,29 +439,30 @@ where
         if self.rows.is_some() {
             return Ok(());
         }
-        let db = self
-            .db
+        let engine = self
+            .engine
             .as_mut()
             .ok_or_else(|| Error::Lost(self.name.clone()))?;
-        let header = rows.replace(|filling| db.persist(Box::new(rows.clone()), filling))?;
+        let header = engine.keep(&rows)?;
         self.rows = Some((rows, header));
         Ok(())
     }
 
-    fn made(name: String, db: Db<E>, serving: Arc<Serving<E>>) -> Self {
-        Commitment {
+    pub(crate) async fn over(name: String, engine: Engine<E>) -> Result<Self> {
+        let (engine, serving) = served(engine).await?;
+        Ok(Commitment {
             name,
-            db: Some(db),
+            engine: Some(engine),
             serving,
             closes: Mutex::new(VecDeque::new()),
             kept_whole: AtomicBool::new(false),
             held: AtomicU64::new(u64::MAX),
             rows: None,
-        }
+        })
     }
 
     pub fn hold(&self, proven_closes: NonZeroUsize) -> Result<()> {
-        let floor = *self.db()?.sync_boundary();
+        let floor = self.floor()?;
         let mut closes = self.closes.lock().unwrap_or_else(PoisonError::into_inner);
         closes.push_back(floor);
         let kept = proven_closes.get().saturating_add(1);
@@ -498,110 +484,125 @@ where
         self.held.store(0, Ordering::Release);
     }
 
-    /// Destroys what the commitment `name` holds, whatever it was left
-    /// holding: its op log and merkle open apart, because a log a sync left
-    /// short of its target does not replay into a database.
-    pub(crate) async fn destroy(context: E, name: &str) -> Result<()> {
-        let config = config(&context, name);
+    /// Destroys what the commitment `name` holds, whatever it was left holding: its op log and
+    /// merkle open apart, because a log a sync left short of its target opens into no commitment.
+    pub(crate) async fn destroy_named(context: E, name: &str) -> Result<()> {
+        let config = config(name);
         let log = async {
-            journal::contiguous::variable::Journal::<E, Op>::init(
-                context.child("log"),
-                config.journal_config,
-            )
-            .await?
-            .destroy()
-            .await
+            engine::Log::<E>::init(context.child("log"), config.log)
+                .await?
+                .destroy()
+                .await
         };
-        let merkle = async {
-            merkle::full::Merkle::<Family, E, Digest, Sequential>::init(
-                context.child("merkle"),
-                &qmdb::hasher::<Sha256>(),
-                config.merkle_config,
-            )
-            .await?
-            .destroy()
-            .await
+        let nodes = async {
+            engine::Nodes::<E>::init(context.child("merkle"), &Tree::new(), config.nodes)
+                .await?
+                .destroy()
+                .await
         };
         // both are tried: a log that will not go leaves no merkle behind
         let log = log.await;
-        let merkle = merkle.await;
-        log.map_err(qmdb::Error::<Family>::from)?;
-        merkle.map_err(qmdb::Error::<Family>::from)?;
+        let nodes = nodes.await;
+        log?;
+        nodes?;
         Ok(())
     }
 
-    /// Syncs the commitment `name` to `target` from `source`, resuming what
-    /// an earlier sync left. A journal another chain left under `name` is
-    /// reused and ends in a root mismatch: it is destroyed and the sync runs
-    /// once more from nothing. Any other failure destroys nothing, so a
-    /// retry resumes.
-    pub async fn sync_from<S>(
+    pub async fn destroy(self) -> Result<()> {
+        self.into_files()?.destroy().await
+    }
+
+    /// The commitment's open files, for a sync that goes on in them. The readers this commitment
+    /// gave out keep the same files open, and the runtime opens no file twice.
+    pub fn into_files(self) -> Result<Files<E>> {
+        match self.engine {
+            Some(engine) => Ok(engine.into_files()),
+            None => Err(Error::Lost(self.name)),
+        }
+    }
+
+    /// Syncs the commitment `name` to `target` from `source`, resuming what an earlier sync left.
+    /// A log another chain left under `name` is reused and ends in another root or in no commit: it
+    /// is destroyed and the sync runs once more from nothing. Any other failure destroys nothing,
+    /// so a retry resumes.
+    pub async fn sync_from<S: Source>(
         context: E,
         name: &str,
         target: SyncTarget,
         source: S,
-    ) -> std::result::Result<Commitment<E>, SyncFailure<S::Error>>
-    where
-        S: SourceFor<Db<E>>,
-    {
-        let source = Arc::new(source);
-        let heal = context.child("heal");
-        let resync = context.child("resync");
-        let first = sync_to(context, name, target.clone(), source.clone()).await;
-        let outcome = match first {
-            Err(sync::Error::Engine(EngineError::RootMismatch { .. })) => {
-                Self::destroy(heal, name).await?;
-                sync_to(resync, name, target, source).await
-            }
-            first => first,
-        };
-        let db = outcome.map_err(failure)?;
-        let (db, serving) = served(db).await?;
-        Ok(Self::made(name.to_owned(), db, serving))
+    ) -> std::result::Result<Commitment<E>, SyncFailure<S::Error>> {
+        Self::sync_over(context, name, &mut None, target, source).await
+    }
+
+    /// Syncs as [Self::sync_from] does, going on in `files` where they are given, and leaves in
+    /// `files` what a source that failed cut short.
+    pub async fn sync_over<S: Source>(
+        context: E,
+        name: &str,
+        files: &mut Option<Files<E>>,
+        target: SyncTarget,
+        source: S,
+    ) -> std::result::Result<Commitment<E>, SyncFailure<S::Error>> {
+        let first = synced(context.child("sync"), name, files, &target, &source).await;
+        let foreign = matches!(
+            first,
+            Err(SyncFailure::State(
+                Error::RootMismatch { .. } | Error::Corrupt(_)
+            ))
+        );
+        if !foreign {
+            return first;
+        }
+        match files.take() {
+            Some(files) => files.destroy().await?,
+            None => Self::destroy_named(context.child("heal"), name).await?,
+        }
+        synced(context.child("resync"), name, files, &target, &source).await
     }
 
     pub async fn receive(
         context: E,
         name: &str,
+        files: Option<Files<E>>,
         target: SyncTarget,
-    ) -> Result<crate::Receiving<E>> {
-        crate::Receiving::open(context, name, target).await
+    ) -> Result<Receiving<E>> {
+        Receiving::open(context, name, files, target).await
     }
 
-    pub(crate) async fn received(name: String, db: Db<E>) -> Result<Self> {
-        let (db, serving) = served(db).await?;
-        Ok(Self::made(name, db, serving))
-    }
-
-    pub fn db(&self) -> Result<&Db<E>> {
-        self.db
+    fn engine(&self) -> Result<&Engine<E>> {
+        self.engine
             .as_ref()
             .ok_or_else(|| Error::Lost(self.name.clone()))
     }
 
-    pub fn into_db(self) -> Result<Db<E>> {
-        self.db.ok_or(Error::Lost(self.name))
-    }
-
     pub fn root(&self) -> Result<Root> {
-        Ok(Root(self.db()?.root().0))
+        Ok(Root(self.engine()?.root().0))
     }
 
     pub fn size(&self) -> Result<u64> {
-        Ok(*self.db()?.bounds().end)
+        Ok(self.bounds()?.end)
     }
 
-    pub async fn height(&self) -> Result<Option<u64>> {
-        let Some(metadata) = self.db()?.get_metadata().await? else {
+    pub fn bounds(&self) -> Result<Range<u64>> {
+        Ok(self.engine()?.bounds())
+    }
+
+    pub fn floor(&self) -> Result<u64> {
+        Ok(*self.engine()?.floor())
+    }
+
+    pub fn height(&self) -> Result<Option<u64>> {
+        let Some(metadata) = self.engine()?.metadata() else {
             return Ok(None);
         };
-        abi::decode(&metadata)
+        abi::decode(metadata)
             .map(Some)
             .map_err(|refusal| Error::Corrupt(refusal.sentence))
     }
 
-    pub fn target(&self) -> Result<Option<SyncTarget>> {
-        Ok(target_of(self.db()?))
+    pub fn target(&self) -> Result<SyncTarget> {
+        self.engine()?;
+        Ok(self.serving.target.clone())
     }
 
     pub fn serving(&self) -> Arc<Serving<E>> {
@@ -610,42 +611,33 @@ where
 
     pub async fn apply(&mut self, height: u64, writes: &BTreeMap<Vec<u8>, Slot>) -> Result<Steps> {
         let began = Instant::now();
-        let db = self
-            .db
-            .take()
-            .ok_or_else(|| Error::Lost(self.name.clone()))?;
-        let mut batch = db.new_batch();
-        for (key, slot) in writes {
+        let writes = writes.iter().map(|(key, slot)| {
             let leaf = slot.as_ref().map(|value| {
                 abi::encode(&Entry {
                     key: key.clone(),
                     value: value.clone(),
                 })
             });
-            batch = batch.write(digest(key), leaf);
-        }
-        let batch = match batch.merkleize(&db, Some(abi::encode(&height))).await {
-            Ok(batch) => batch,
-            Err(error) => {
-                self.db = Some(db);
-                return Err(error.into());
-            }
-        };
+            (digest(key), leaf)
+        });
+        let writes = writes.collect();
+        let planned = self.engine()?.plan(writes, abi::encode(&height)).await?;
         let merkleized = Instant::now();
-        let (db, _) = db.apply_batch(batch).await?;
+        let engine = self.taken()?.land(planned).await?;
         let applied = Instant::now();
-        let (mut db, durable) = db.start_sync().await?;
-        durable.await.map_err(qmdb::Error::<Family>::from)?;
+        let mut engine = engine.settled().await?;
         let committed = Instant::now();
         if let Some((rows, last)) = &mut self.rows {
-            *last = rows.write(db.take_persisted(last.size), *last)?;
+            let header = engine.header();
+            rows.write(engine.take(last.size), header, *last)?;
+            *last = header;
         }
         let persisted = Instant::now();
-        let db = self.pruned(db).await?;
+        let engine = self.pruned(engine).await?;
         let pruned = Instant::now();
-        let (db, serving) = served(db).await?;
+        let (engine, serving) = served(engine).await?;
         self.serving = serving;
-        self.db = Some(db);
+        self.engine = Some(engine);
         Ok(Steps {
             merkleizing: merkleized.duration_since(began),
             applying: applied.duration_since(merkleized),
@@ -657,33 +649,35 @@ where
     }
 
     pub async fn sync(&mut self) -> Result<()> {
-        let db = self
-            .db
-            .take()
-            .ok_or_else(|| Error::Lost(self.name.clone()))?;
-        self.db = Some(db.sync().await?);
+        self.engine = Some(self.taken()?.sync().await?);
         Ok(())
     }
 
-    async fn pruned(&self, db: Db<E>) -> Result<Db<E>> {
+    fn taken(&mut self) -> Result<Engine<E>> {
+        self.engine
+            .take()
+            .ok_or_else(|| Error::Lost(self.name.clone()))
+    }
+
+    async fn pruned(&self, engine: Engine<E>) -> Result<Engine<E>> {
         let held = self.held.load(Ordering::Acquire);
-        let floor = Location::new((*db.sync_boundary()).min(held));
-        let from = db.bounds().start;
+        let floor = engine.floor().as_u64().min(held);
+        let from = engine.bounds().start;
         let section = Tuning::default().items_per_section.get();
-        let drops_a_section = *floor / section > *from / section;
+        let drops_a_section = floor / section > from / section;
         if !drops_a_section {
-            return Ok(db);
+            return Ok(engine);
         }
-        let db = db.prune(floor).await?;
+        let engine = engine.prune(floor).await?;
         tracing::debug!(
             target: "ducktape::state",
             event = "commitment_pruned",
             commitment = %self.name,
-            floor = *floor,
-            from = *from,
-            to = *db.bounds().start,
+            floor,
+            from,
+            to = engine.bounds().start,
         );
-        Ok(db)
+        Ok(engine)
     }
 
     pub async fn entries(&self) -> Result<BTreeMap<Vec<u8>, Vec<u8>>> {
@@ -696,7 +690,7 @@ where
     }
 
     pub(crate) async fn indexed(&self) -> Result<BTreeMap<Vec<u8>, Slot>> {
-        let from = self.db()?.sync_boundary();
+        let from = self.floor()?;
         let (keys, _) = self.replay(from).await?;
         Ok(keys
             .into_iter()
@@ -706,9 +700,9 @@ where
 
     pub(crate) async fn changes(
         &self,
-        from: Location<Family>,
+        from: u64,
     ) -> Result<Option<(BTreeMap<Vec<u8>, Slot>, HashSet<Digest>)>> {
-        let bounds = self.db()?.bounds();
+        let bounds = self.bounds()?;
         let held = bounds.start <= from && from <= bounds.end;
         if !held {
             return Ok(None);
@@ -716,40 +710,16 @@ where
         self.replay(from).await.map(Some)
     }
 
-    pub(crate) fn end(&self) -> Result<Location<Family>> {
-        Ok(self.db()?.bounds().end)
-    }
-
-    async fn replay(
-        &self,
-        from: Location<Family>,
-    ) -> Result<(BTreeMap<Vec<u8>, Slot>, HashSet<Digest>)> {
-        let db = self.db()?;
-        let bounds = db.bounds();
-        let page = Tuning::default().sync_apply_batch.get();
+    async fn replay(&self, from: u64) -> Result<(BTreeMap<Vec<u8>, Slot>, HashSet<Digest>)> {
+        let end = self.size()?;
         let mut names: HashMap<Digest, Vec<u8>> = HashMap::new();
         let mut unnamed = HashSet::new();
         let mut keys = BTreeMap::new();
-        let mut at = from;
-        while at < bounds.end {
-            let end = at.checked_add(page).unwrap_or(bounds.end).min(bounds.end);
-            let positions: Vec<_> = (*at..*end).collect();
-            let ops = self
-                .serving
-                .reader
-                .read_many(&positions)
-                .await
-                .map_err(qmdb::Error::<Family>::from)?;
-            if ops.is_empty() {
-                return Err(Error::Corrupt(format!(
-                    "the op log of {} is empty at {at} inside its bounds",
-                    self.name
-                )));
-            }
-            at = Location::new(*at + ops.len() as u64);
+        let mut read = pin!(self.serving.replay(from..end).await?);
+        while let Some(ops) = read.try_next().await? {
             for op in ops {
                 match op {
-                    Op::Update(Update(name, leaf)) => {
+                    Op::Update(name, leaf) => {
                         let entry: Entry = abi::decode(&leaf)
                             .map_err(|refusal| Error::Corrupt(refusal.sentence))?;
                         names.insert(name, entry.key.clone());
@@ -763,7 +733,7 @@ where
                             unnamed.insert(name);
                         }
                     },
-                    Op::CommitFloor(_, _) => {}
+                    Op::Commit(..) => {}
                 }
             }
         }
@@ -771,58 +741,93 @@ where
     }
 }
 
-fn target_of<E: Context>(db: &Db<E>) -> Option<SyncTarget> {
-    let bounds = db.bounds();
-    let range = NonEmptyRange::new(db.sync_boundary()..bounds.end).ok()?;
-    Some(Target {
-        root: db.root(),
+async fn served<E: Context>(engine: Engine<E>) -> Result<(Engine<E>, Arc<Serving<E>>)> {
+    let (floor, end) = (engine.floor(), Location::new(engine.bounds().end));
+    let range = NonEmptyRange::new(floor..end)
+        .map_err(|_| Error::Corrupt("a commitment's floor is past its commit".into()))?;
+    let target = SyncTarget {
+        root: engine.root(),
         range,
-    })
+    };
+    let (engine, reader) = engine.reader().await?;
+    Ok((engine, Arc::new(Serving { target, reader })))
 }
 
-async fn served<E: Context + Spawner>(db: Db<E>) -> Result<(Db<E>, Arc<Serving<E>>)> {
-    let target = target_of(&db);
-    let (db, reader) = db.reader().await?;
-    Ok((db, Arc::new(Serving { target, reader })))
-}
-
-fn failure<X>(error: sync::Error<Family, X, Digest>) -> SyncFailure<X>
-where
-    X: std::error::Error + Send + 'static,
-{
-    match error {
-        sync::Error::Source(source) => SyncFailure::Source(source),
-        sync::Error::Database(database) => SyncFailure::State(Error::Commitment(database)),
-        sync::Error::Engine(engine) => SyncFailure::State(Error::Sync(format!("{engine:?}"))),
-    }
-}
-
-async fn sync_to<E, S>(
+async fn synced<E, S>(
     context: E,
     name: &str,
-    target: SyncTarget,
-    source: Arc<S>,
-) -> std::result::Result<Db<E>, sync::Error<Family, S::Error, Digest>>
+    files: &mut Option<Files<E>>,
+    target: &SyncTarget,
+    source: &S,
+) -> std::result::Result<Commitment<E>, SyncFailure<S::Error>>
 where
     E: Context + Spawner,
-    S: SourceFor<Db<E>>,
+    S: Source,
 {
-    let tuning = Tuning::default();
-    let db_config = config(&context, name);
-    sync::sync(SyncConfig {
-        context,
-        source,
-        target,
-        max_outstanding_requests: 1,
-        fetch_batch_size: NonZeroU64::MAX,
-        apply_batch_size: tuning.sync_apply_batch,
-        db_config,
-        update_rx: None,
-        finish_rx: None,
-        reached_target_tx: None,
-        max_retained_roots: tuning.sync_retained_roots,
-    })
-    .await
+    let mut receiving = Receiving::open(context, name, files.take(), target.clone()).await?;
+    let (start, size) = (target.range.start(), target.range.end());
+    let pinned = match receiving.kept_nodes().await? {
+        Some(pinned) => pinned,
+        None if *start == 0 => Vec::new(),
+        None => {
+            let request = SyncRequest::Boundary { size, start };
+            let answer = match source.serve(request).await {
+                Ok(answer) => answer,
+                Err(error) => {
+                    *files = Some(receiving.into_files());
+                    return Err(SyncFailure::Source(error));
+                }
+            };
+            match answer {
+                SyncResponse::Boundary {
+                    proof,
+                    op,
+                    pinned_nodes,
+                } if target.pins(&proof, &op, &pinned_nodes) => {
+                    if receiving.size() == *start {
+                        receiving = receiving.append(&[op]).await?.sync().await?;
+                    }
+                    pinned_nodes
+                }
+                _ => return Err(unproven(start).into()),
+            }
+        }
+    };
+    while let Some(max_ops) = NonZeroU64::new(*size - receiving.size()) {
+        let start = Location::new(receiving.size());
+        let request = SyncRequest::Operations {
+            size,
+            start,
+            max_ops,
+        };
+        let answer = match source.serve(request).await {
+            Ok(answer) => answer,
+            Err(error) => {
+                *files = Some(receiving.into_files());
+                return Err(SyncFailure::Source(error));
+            }
+        };
+        let operations = match answer {
+            SyncResponse::Operations { proof, operations }
+                if target.proves(start, &proof, &operations) =>
+            {
+                operations
+            }
+            _ => return Err(unproven(start).into()),
+        };
+        receiving = receiving.append(&operations).await?.sync().await?;
+    }
+    Ok(receiving.finish_or(pinned, files).await?)
+}
+
+fn unproven(start: Location) -> Error {
+    Error::Sync(format!(
+        "the answer at {start} is not proven under the target's root"
+    ))
+}
+
+fn runtime(error: commonware_runtime::Error) -> Error {
+    journal::Error::from(error).into()
 }
 
 pub fn digest(key: &[u8]) -> Digest {

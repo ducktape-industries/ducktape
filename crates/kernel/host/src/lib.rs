@@ -940,7 +940,7 @@ where
         dir: &Path,
         height: u64,
         commitments: BTreeMap<ProgramId, Commitment<E>>,
-        adoption: &mut state::Adoption,
+        adoption: &mut state::Adoption<E>,
     ) -> Result<Host<E>> {
         let parts = Parts::open(dir)?;
         Host::adopt_over(context, name, parts, height, commitments, adoption, None).await
@@ -952,7 +952,7 @@ where
         parts: Parts,
         height: u64,
         commitments: BTreeMap<ProgramId, Commitment<E>>,
-        adoption: &mut state::Adoption,
+        adoption: &mut state::Adoption<E>,
         proof: Option<&protocol::Verified>,
     ) -> Result<Host<E>> {
         let store =
@@ -964,7 +964,7 @@ where
         Host::assemble(store, parts.blobs, loaded, protocol)
     }
 
-    pub async fn release(&mut self) -> Result<(Parts, state::Adoption)> {
+    pub async fn release(&mut self) -> Result<(Parts, state::Adoption<E>)> {
         self.close().await?;
         let adoption = self.store.release()?;
         let storage = self.store.storage().clone();

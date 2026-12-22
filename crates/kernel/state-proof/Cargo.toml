@@ -1,0 +1,14 @@
+[package]
+name = "state-proof"
+edition.workspace = true
+version.workspace = true
+
+# the forms a network's state is committed and proven in: an op's bytes, a
+# commitment's root and the settled root over every program. no runtime and no
+# std, so a program and a browser build link it.
+[dependencies]
+abi = { workspace = true }
+bytes = { version = "1", default-features = false }
+commonware-codec = { version = "2026.11.0", default-features = false }
+commonware-cryptography = { version = "2026.11.0", default-features = false }
+commonware-storage = { version = "2026.11.0", default-features = false }

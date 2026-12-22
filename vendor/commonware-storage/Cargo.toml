@@ -11,8 +11,9 @@
 
 [package]
 edition = "2024"
+rust-version = "1.95.0"
 name = "commonware-storage"
-version = "2026.9.0"
+version = "2026.11.0"
 build = false
 publish = true
 autolib = false
@@ -48,7 +49,6 @@ fuzzing = ["test-utils"]
 std = [
     "ahash/runtime-rng",
     "ahash/std",
-    "anyhow/std",
     "bytes/std",
     "commonware-codec/std",
     "commonware-cryptography/std",
@@ -80,6 +80,11 @@ harness = false
 [[bench]]
 name = "bmt"
 path = "src/bmt/benches/bench.rs"
+harness = false
+
+[[bench]]
+name = "cold_read"
+path = "src/qmdb/benches/cold_read.rs"
 harness = false
 
 [[bench]]
@@ -150,10 +155,6 @@ version = "0.8.12"
 features = ["no-rng"]
 default-features = false
 
-[dependencies.anyhow]
-version = "1.0.103"
-default-features = false
-
 [dependencies.arbitrary]
 version = "1.4.2"
 features = ["derive"]
@@ -167,39 +168,39 @@ default-features = false
 version = "1.0.4"
 
 [dependencies.commonware-codec]
-version = "2026.9.0"
+version = "2026.11.0"
 default-features = false
 
 [dependencies.commonware-cryptography]
-version = "2026.9.0"
+version = "2026.11.0"
 default-features = false
 
 [dependencies.commonware-formatting]
-version = "2026.9.0"
+version = "2026.11.0"
 default-features = false
 
 [dependencies.commonware-macros]
-version = "2026.9.0"
+version = "2026.11.0"
 default-features = false
 
 [dependencies.commonware-parallel]
-version = "2026.9.0"
+version = "2026.11.0"
 default-features = false
 
 [dependencies.commonware-runtime]
-version = "2026.9.0"
+version = "2026.11.0"
 optional = true
 
 [dependencies.commonware-utils]
-version = "2026.9.0"
+version = "2026.11.0"
 default-features = false
 
 [dependencies.futures]
-version = "0.3.32"
+version = "0.3.34"
 optional = true
 
 [dependencies.futures-util]
-version = "0.3.32"
+version = "0.3.34"
 features = ["std"]
 optional = true
 default-features = false
@@ -221,18 +222,28 @@ optional = true
 version = "0.13.3"
 optional = true
 
+[dev-dependencies.commonware-allocator]
+version = "2026.11.0"
+features = ["mimalloc"]
+default-features = false
+
 [dev-dependencies.commonware-bench]
-version = "2026.9.0"
+version = "2026.11.0"
 
 [dev-dependencies.commonware-conformance]
-version = "2026.9.0"
+version = "2026.11.0"
 
 [dev-dependencies.commonware-math]
-version = "2026.9.0"
+version = "2026.11.0"
+default-features = false
+
+[dev-dependencies.commonware-parallel]
+version = "2026.11.0"
+features = ["test-utils"]
 default-features = false
 
 [dev-dependencies.commonware-runtime]
-version = "2026.9.0"
+version = "2026.11.0"
 features = ["test-utils"]
 
 [dev-dependencies.criterion]
@@ -252,41 +263,50 @@ version = "0.6.0"
 [dev-dependencies.rstest]
 version = "0.26.1"
 
+[dev-dependencies.tracing]
+version = "0.1.44"
+
 [dev-dependencies.tracing-subscriber]
 version = "0.3.23"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies.commonware-bench]
-version = "2026.9.0"
+version = "2026.11.0"
 features = ["gungraun"]
 
 [target.'cfg(target_os = "linux")'.dev-dependencies.gungraun]
 version = "0.19.4"
 features = ["client_requests"]
 
+[lints.cargo]
+unused_dependencies = "allow"
+unused_workspace_dependencies = "allow"
+
 [lints.clippy]
 disallowed_macros = "deny"
 disallowed_methods = "deny"
 disallowed_types = "deny"
 large_futures = "warn"
-missing-const-for-fn = "warn"
-option-if-let-else = "warn"
-redundant-clone = "warn"
+missing_const_for_fn = "warn"
+multiple_inherent_impl = "deny"
+option_if_let_else = "warn"
+redundant_clone = "warn"
 suspicious_op_assign_impl = "allow"
 undocumented_unsafe_blocks = "deny"
-unused-async = "warn"
-use-self = "warn"
+unused_async = "warn"
+use_self = "warn"
 
 [lints.rust]
-rust-2018-idioms = "deny"
-unused-must-use = "deny"
+unused_must_use = "deny"
 warnings = "deny"
+
+[lints.rust.rust_2018_idioms]
+level = "deny"
+priority = -1
 
 [lints.rust.unexpected_cfgs]
 level = "warn"
 priority = 0
 check-cfg = [
-    "cfg(full_bench)",
-    "cfg(huge_bench)",
     "cfg(benchmark_tracking)",
     "cfg(generate_conformance_tests)",
     "cfg(commonware_stability_BETA)",

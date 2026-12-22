@@ -1,4 +1,4 @@
-//! Communicate with a fixed set of authenticated peers without known addresses over encrypted connections.
+//! Communicate with a fixed set of authenticated peers without known addresses.
 //!
 //! `discovery` provides multiplexed communication between fully-connected peers
 //! identified by a developer-specified cryptographic identity (i.e. BLS, ed25519, etc.).
@@ -12,6 +12,12 @@
 //! - Multiplexing With Configurable Rate Limiting Per Channel and Send Prioritization
 //!
 //! # Design
+//!
+//! ## Authentication
+//!
+//! [`Config`] and [`Network`] are generic over [`commonware_stream::Upgrader`], which
+//! authenticates peers and supplies their message streams. [`Network`] also requires this
+//! module's [`Upgrader`], which signs discovery gossip under the same identity.
 //!
 //! ## Discovery
 //!
@@ -71,13 +77,13 @@
 //! record, it will be corrected promptly by the peer being dialed.
 //!
 //! To initiate the discovery process, a peer needs a list of `bootstrappers` (defined in
-//! [Config]) - known peer public keys and their corresponding socket addresses. The peer
-//! attempts to dial these bootstrappers, performs the handshake, sends its own `Info`, and
-//! then sends a `BitVec` for the relevant peer set(s) (initially only knowing its own address,
-//! marked as '1'). It then waits for responses, learning about other peers through the
-//! `Payload::Peers` messages received. Bootstrapper information is persisted, and connections to
-//! them are maintained even if they aren't part of any tracked peer sets. Different
-//! peers can have different bootstrapper lists.
+//! [Config]): known peer public keys and their corresponding socket addresses. The peer attempts
+//! to dial these bootstrappers, performs the handshake, sends its own `Info`, and then sends a
+//! `BitVec` for the relevant peer set(s) (initially only knowing its own address, marked as '1').
+//! It then waits for responses, learning about other peers through the `Payload::Peers` messages
+//! received. Bootstrapper information is persisted, and connections to them are maintained even if
+//! they aren't part of any tracked peer sets. Different peers can have different bootstrapper
+//! lists.
 //!
 //! _Note: If a peer (listener) receives a connection request from another peer (dialer) that
 //! belongs to a tracked peer set, the listener will accept the connection, even if the
@@ -104,20 +110,18 @@
 //!
 //! ## Compression
 //!
-//! Stream compression is not provided at the transport layer to avoid inadvertently
-//! enabling known attacks such as BREACH and CRIME. These attacks exploit the interaction
-//! between compression and encryption by analyzing patterns in the resulting data.
-//! By compressing secrets alongside attacker-controlled content, these attacks can infer
-//! sensitive information through compression ratio analysis. Applications that choose
-//! to compress data should do so with full awareness of these risks and implement
-//! appropriate mitigations (such as ensuring no attacker-controlled data is compressed
-//! alongside sensitive information).
+//! Compression is not provided to avoid unintended information leakage
+//! when the underlying stream is encrypted. Compressing secrets alongside attacker-controlled
+//! data can reveal sensitive information through variations in encrypted message sizes
+//! (as in BREACH and CRIME). Applications that choose to compress their payloads should
+//! account for these risks, for example by keeping secrets and attacker-controlled data
+//! in separate compression contexts.
 //!
 //! ## Batching
 //!
 //! Applications seeking higher performance should prefer batching messages
 //! above `p2p`. Larger application-level batches amortize per-message
-//! encryption overhead and, if the application also compresses its payloads,
+//! framing overhead and, if the application also compresses its payloads,
 //! can improve compression ratio.
 //!
 //! ## Rate Limiting
@@ -164,10 +168,11 @@
 //!
 //! ```rust
 //! use commonware_p2p::{authenticated::discovery::{self, Network}, Ingress, Manager, Sender, Recipients};
-//! use commonware_cryptography::{ed25519, Signer, PrivateKey as _, PublicKey as _, };
+//! use commonware_cryptography::{ed25519, ChaCha20Poly1305, Signer, PrivateKey as _, PublicKey as _, };
 //! use commonware_runtime::{deterministic, IoBuf, Metrics, Quota, Runner, Spawner, Supervisor};
+//! use commonware_stream::{cups::{self, Cups}, sake::{self, Sake}};
 //! use commonware_utils::{ordered::Set, NZU32, NZUsize};
-//! use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+//! use std::{net::{IpAddr, Ipv4Addr, SocketAddr}, time::Duration};
 //!
 //! // Configure context
 //! let runtime_cfg = deterministic::Config::default();
@@ -200,16 +205,28 @@
 //! // Configure network
 //! //
 //! // In production, use a more conservative configuration like `Config::recommended`.
-//! const MAX_MESSAGE_SIZE: u32 = 1_024; // 1KB
+//! //
+//! // This limit covers application payloads alone. The network also sizes its frames for the
+//! // peer discovery message bound.
+//! const MAX_MESSAGE_SIZE: u32 = 16 * 1_024; // 16KB
 //! let max_peers_per_set = NZUsize!(4); // Local identity and three peers
 //! let p2p_cfg = discovery::Config::local(
-//!     signer.clone(),
+//!     Cups::<_, ChaCha20Poly1305>::new(
+//!         Sake {
+//!             signer: signer.clone(),
+//!             synchrony_bound: Duration::from_secs(5),
+//!             max_handshake_age: Duration::from_secs(10),
+//!             version: sake::Version::V1,
+//!         },
+//!         cups::Version::V1,
+//!     ),
 //!     application_namespace,
 //!     SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 3000),
 //!     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3000), // Use a specific dialable addr
 //!     bootstrappers,
 //!     max_peers_per_set,
 //!     MAX_MESSAGE_SIZE,
+//!     NZUsize!(1_000), // Internal actor mailbox capacity
 //! );
 //!
 //! // Start context
@@ -240,6 +257,9 @@
 //! });
 //! ```
 
+use commonware_cryptography::{Cipher, PublicKey, Signer, Verifier};
+use commonware_stream::{cups::Cups, sake::Sake};
+
 mod actors;
 mod config;
 mod metrics;
@@ -247,12 +267,38 @@ mod network;
 mod types;
 
 pub use crate::authenticated::{
-    MAX_SIZE,
     channels::{Error, Receiver, Sender},
+    max_size,
 };
 pub use actors::tracker::Oracle;
 pub use config::{Bootstrapper, Config};
 pub use network::Network;
+
+/// Authenticates connections under an identity that can also sign.
+pub trait Handshake: commonware_stream::Handshake<PublicKey: PublicKey> {
+    /// Signs a namespaced message with the identity returned by
+    /// [`public_key`](commonware_stream::Handshake::public_key).
+    fn sign(&self, namespace: &[u8], message: &[u8]) -> <Self::PublicKey as Verifier>::Signature;
+}
+
+impl<S: Signer> Handshake for Sake<S> {
+    fn sign(&self, namespace: &[u8], message: &[u8]) -> S::Signature {
+        self.signer.sign(namespace, message)
+    }
+}
+
+/// Authenticates connections and signs discovery gossip under the same local identity.
+pub trait Upgrader: commonware_stream::Upgrader<PublicKey: PublicKey> {
+    /// Signs a namespaced message with the identity returned by
+    /// [`public_key`](commonware_stream::Upgrader::public_key).
+    fn sign(&self, namespace: &[u8], message: &[u8]) -> <Self::PublicKey as Verifier>::Signature;
+}
+
+impl<H: Handshake, C: Cipher> Upgrader for Cups<H, C> {
+    fn sign(&self, namespace: &[u8], message: &[u8]) -> <H::PublicKey as Verifier>::Signature {
+        self.handshake.sign(namespace, message)
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -261,19 +307,25 @@ mod tests {
         CheckedSender as _, Ingress, LimitedSender as _, Manager, Provider, Receiver, Recipients,
         Sender,
         authenticated::{
-            channels,
+            MAX_PAYLOAD_OVERHEAD, channels,
             relay::Relay,
             router::{Actor as RouterActor, Config as RouterConfig, Messenger as RouterMessenger},
         },
     };
     use commonware_actor::{Feedback, Unreliable};
-    use commonware_cryptography::{Signer as _, ed25519};
+    use commonware_codec::FixedSize as _;
+    use commonware_cryptography::{ChaCha20Poly1305, ed25519};
     use commonware_macros::{select, select_loop, test_group, test_traced};
     use commonware_runtime::{
-        BufferPooler, Clock, Handle, IoBuf, Metrics, Network as RNetwork, Quota, Resolver, Runner,
-        Spawner, Supervisor as _, deterministic, telemetry::metrics::count_running_tasks, tokio,
+        Clock, Handle, IoBuf, Metrics, Network as RNetwork, Quota, Resolver, Runner, Spawner,
+        Supervisor as _, deterministic,
+        telemetry::metrics::{count_running_tasks, metric_samples},
+        tokio,
     };
-    use commonware_utils::{NZU32, NZUsize, TryCollect, channel::mpsc, hostname, ordered::Set};
+    use commonware_stream::SakeCups;
+    use commonware_utils::{
+        NZU32, NZUsize, TryCollect, Widen, channel::mpsc, hostname, ordered::Set,
+    };
     use rand_core::{CryptoRng, Rng};
     use std::{
         collections::HashSet,
@@ -293,15 +345,21 @@ mod tests {
 
     /// Ensure no message rate limiting occurred.
     ///
-    /// If a message is rate limited, it would be formatted as:
+    /// Each connection registers its rate-limited counters at zero. A rate-limited
+    /// message would be formatted as:
     ///
     /// ```text
-    /// peer-9_network_spawner_messages_rate_limited_total{peer="e2e8aa145e1ec5cb01ebfaa40e10e12f0230c832fd8135470c001cb86d77de00",message="data_0"} 1
-    /// peer-9_network_spawner_messages_rate_limited_total{peer="e2e8aa145e1ec5cb01ebfaa40e10e12f0230c832fd8135470c001cb86d77de00",message="ping"} 1
+    /// peer_network_spawner_messages_rate_limited_total{index="9",peer="e2e8aa145e1ec5cb01ebfaa40e10e12f0230c832fd8135470c001cb86d77de00",message="data_0"} 1
+    /// peer_network_spawner_messages_rate_limited_total{index="9",peer="e2e8aa145e1ec5cb01ebfaa40e10e12f0230c832fd8135470c001cb86d77de00",message="bit_vec"} 1
     /// ```
     fn assert_no_rate_limiting(metrics: &str) {
+        let mut samples = metric_samples(metrics, "messages_rate_limited_total").peekable();
         assert!(
-            !metrics.contains("messages_rate_limited_total{"),
+            samples.peek().is_some(),
+            "rate-limited counters should be registered: {metrics}"
+        );
+        assert!(
+            samples.all(|(_, value)| value == "0"),
             "no messages should be rate limited: {metrics}"
         );
     }
@@ -370,22 +428,25 @@ mod tests {
     /// We set a unique `base_port` for each test to avoid "address already in use"
     /// errors when tests are run immediately after each other.
     async fn run_network(
-        context: impl Spawner + BufferPooler + Clock + CryptoRng + RNetwork + Resolver + Metrics,
+        context: impl Spawner + Clock + CryptoRng + RNetwork + Resolver + Metrics,
         max_message_size: u32,
         base_port: u16,
         n: usize,
         mode: Mode,
     ) {
         // Create peers
-        let mut peers = Vec::new();
+        let mut signers = Vec::new();
         for i in 0..n {
-            peers.push(ed25519::PrivateKey::from_seed(i as u64));
+            signers.push(ed25519::PrivateKey::from_seed(i as u64));
         }
-        let addresses = peers.iter().map(|p| p.public_key()).collect::<Vec<_>>();
+        let addresses = signers
+            .iter()
+            .map(|signer| signer.public_key())
+            .collect::<Vec<_>>();
 
         // Create networks
-        let (complete_sender, mut complete_receiver) = mpsc::channel(peers.len());
-        for (i, peer) in peers.iter().enumerate() {
+        let (complete_sender, mut complete_receiver) = mpsc::channel(signers.len());
+        for (i, signer) in signers.iter().enumerate() {
             // Create peer context
             let context = context.child("peer").with_attribute("index", i);
 
@@ -402,7 +463,7 @@ mod tests {
             }
 
             // Create network
-            let signer = peer.clone();
+            let signer = signer.clone();
             let config = Config::test(
                 signer.clone(),
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
@@ -439,10 +500,8 @@ mod tests {
                         }
                         complete_sender.send(()).await.unwrap();
 
-                        // Process messages until all finished (or else sender loops could get stuck as a peer may drop)
-                        loop {
-                            receiver.recv().await.unwrap();
-                        }
+                        // Drain messages until the network closes (or else sender loops could get stuck as a peer may drop)
+                        while receiver.recv().await.is_ok() {}
                     });
 
                     // Send identity to all peers
@@ -600,15 +659,18 @@ mod tests {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             // Create peers
-            let mut peers = Vec::new();
+            let mut signers = Vec::new();
             for i in 0..n {
-                peers.push(ed25519::PrivateKey::from_seed(i as u64));
+                signers.push(ed25519::PrivateKey::from_seed(i as u64));
             }
-            let addresses = peers.iter().map(|p| p.public_key()).collect::<Vec<_>>();
+            let addresses = signers
+                .iter()
+                .map(|signer| signer.public_key())
+                .collect::<Vec<_>>();
 
             // Create networks
             let mut waiters = Vec::new();
-            for (i, peer) in peers.iter().enumerate() {
+            for (i, signer) in signers.iter().enumerate() {
                 // Create peer context
                 let context = context.child("peer").with_attribute("index", i);
 
@@ -625,7 +687,7 @@ mod tests {
                 }
 
                 // Create network
-                let signer = peer.clone();
+                let signer = signer.clone();
                 let mut config = Config::test(
                     signer.clone(),
                     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
@@ -696,8 +758,8 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "maximum frame size overflow")]
-    fn test_max_message_size_overflow_panics() {
+    #[should_panic(expected = "maximum message size exceeds stream limit")]
+    fn test_max_message_size_exceeds_stream_limit() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let config = Config::test(
@@ -710,31 +772,157 @@ mod tests {
         });
     }
 
+    #[test]
+    fn test_max_message_size_stream_boundary() {
+        let limit = max_size::<SakeCups<ed25519::PrivateKey, ChaCha20Poly1305>>();
+        let make_config = |size| {
+            Config::test(
+                ed25519::PrivateKey::from_seed(0),
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                Vec::new(),
+                size,
+            )
+        };
+        for size in [0, limit] {
+            deterministic::Runner::default().start(|context| async move {
+                let _ = Network::new(context.child("network"), make_config(size));
+            });
+        }
+    }
+
+    #[test_traced]
+    fn test_discovery_below_max_gossip_size() {
+        let executor = deterministic::Runner::timed(Duration::from_secs(120));
+        executor.start(|context| async move {
+            // The payload limit fits only the public keys the peers send each other and sits below
+            // the gossip message bound, so discovery converges only because frames are sized for
+            // gossip.
+            let max_message_size = u32::try_from(ed25519::PublicKey::SIZE).unwrap();
+            run_network(
+                context.child("network"),
+                max_message_size,
+                3000,
+                25,
+                Mode::One,
+            )
+            .await;
+        });
+    }
+
+    /// A peer never delivers a payload above its own `max_message_size`, even when its frame,
+    /// sized for peer gossip, carries it.
+    #[test_traced]
+    fn test_message_too_large_not_delivered() {
+        const LIMIT: u32 = 64;
+        let base_port = 3000;
+        let executor = deterministic::Runner::timed(Duration::from_secs(60));
+        executor.start(|context| async move {
+            // Two peers on loopback track a peer set holding both identities.
+            let signer0 = ed25519::PrivateKey::from_seed(0);
+            let signer1 = ed25519::PrivateKey::from_seed(1);
+            let pk0 = signer0.public_key();
+            let pk1 = signer1.public_key();
+            let addresses = Set::try_from(vec![pk0.clone(), pk1.clone()]).unwrap();
+            let socket0 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base_port);
+            let socket1 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base_port + 1);
+
+            // Peer 1 admits payloads up to a limit whose data frame is smaller than its gossip
+            // message bound, and peer 0 admits larger ones.
+            let config0 = Config::test(signer0, socket0, Vec::new(), MAX_MESSAGE_SIZE);
+            let config1 =
+                Config::test(signer1, socket1, vec![(pk0.clone(), socket0.into())], LIMIT);
+            let data_frame: usize = Widen::widen(LIMIT + MAX_PAYLOAD_OVERHEAD);
+            assert!(data_frame < config1.max_gossip_size());
+            let (mut network0, mut oracle0) =
+                Network::new(context.child("peer").with_attribute("index", 0), config0);
+            let (mut network1, mut oracle1) =
+                Network::new(context.child("peer").with_attribute("index", 1), config1);
+            oracle0.track(0, addresses.clone());
+            oracle1.track(0, addresses);
+            let (mut sender0, mut receiver0) = network0.register(0, Quota::per_second(NZU32!(100)));
+            let (mut sender1, mut receiver1) = network1.register(0, Quota::per_second(NZU32!(100)));
+            network0.start();
+            network1.start();
+
+            // Wait until peer 0 receives a payload at peer 1's limit.
+            let payload = vec![1u8; Widen::<usize>::widen(LIMIT)];
+            loop {
+                sender1.send(Recipients::One(pk0.clone()), payload.clone(), true);
+                select! {
+                    message = receiver0.recv() => {
+                        let (from, bytes) = message.unwrap();
+                        assert_eq!(from, pk1);
+                        assert_eq!(bytes, payload.as_slice());
+                        break;
+                    },
+                    _ = context.sleep(Duration::from_millis(100)) => {},
+                }
+            }
+
+            // A payload one byte above peer 1's limit still fits peer 1's frame, but peer 1 never
+            // delivers it.
+            let payload = vec![2u8; Widen::<usize>::widen(LIMIT) + 1];
+            let deadline = context.current() + Duration::from_secs(5);
+            while context.current() < deadline {
+                sender0.send(Recipients::One(pk1.clone()), payload.clone(), true);
+                select! {
+                    message = receiver1.recv() => {
+                        let size = message.map(|(_, bytes)| bytes.len());
+                        panic!("peer 1 must not deliver a payload above its limit: {size:?}");
+                    },
+                    _ = context.sleep(Duration::from_millis(100)) => {},
+                }
+            }
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "maximum message size exceeds stream limit")]
+    fn test_max_message_size_above_stream_boundary() {
+        deterministic::Runner::default().start(|context| async move {
+            let limit = max_size::<SakeCups<ed25519::PrivateKey, ChaCha20Poly1305>>();
+            let config = Config::test(
+                ed25519::PrivateKey::from_seed(0),
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                Vec::new(),
+                limit + 1,
+            );
+            let _ = Network::new(context.child("network"), config);
+        });
+    }
+
     #[test_traced]
     #[should_panic(expected = "message too large")]
     fn test_message_too_large() {
         // Configure test
         let base_port = 3000;
         let n: usize = 2;
+        let max_message_size: u32 = 64;
 
         // Initialize context
         let executor = deterministic::Runner::seeded(0);
         executor.start(|mut context| async move {
             // Create peers
-            let mut peers = Vec::new();
+            let mut signers = Vec::new();
             for i in 0..n {
-                peers.push(ed25519::PrivateKey::from_seed(i as u64));
+                signers.push(ed25519::PrivateKey::from_seed(i as u64));
             }
-            let addresses: Set<_> = peers.iter().map(|p| p.public_key()).try_collect().unwrap();
+            let addresses: Set<_> = signers
+                .iter()
+                .map(|signer| signer.public_key())
+                .try_collect()
+                .unwrap();
 
             // Create network
-            let signer = peers[0].clone();
+            let signer = signers[0].clone();
             let config = Config::test(
                 signer,
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base_port),
                 Vec::new(),
-                1_024 * 1_024, // 1MB
+                max_message_size,
             );
+            let data_frame: usize = Widen::widen(max_message_size + MAX_PAYLOAD_OVERHEAD);
+            assert!(data_frame < config.max_gossip_size());
             let (mut network, mut oracle) = Network::new(context.child("network"), config);
 
             // Register peers
@@ -746,8 +934,8 @@ mod tests {
             // Wait to connect to all peers, and then send messages to everyone
             network.start();
 
-            // Crate random message
-            let mut msg = vec![0u8; 10 * 1024 * 1024]; // 10MB (greater than frame capacity)
+            // Create a random message above the limit that fits the frame sized for peer gossip
+            let mut msg = vec![0u8; Widen::<usize>::widen(max_message_size) + 1];
             context.fill_bytes(&mut msg[..]);
 
             // Send message
@@ -766,20 +954,23 @@ mod tests {
         let executor = deterministic::Runner::seeded(0);
         executor.start(|context| async move {
             // Create peers
-            let mut peers = Vec::new();
+            let mut signers = Vec::new();
             for i in 0..n {
-                peers.push(ed25519::PrivateKey::from_seed(i as u64));
+                signers.push(ed25519::PrivateKey::from_seed(i as u64));
             }
-            let addresses = peers.iter().map(|p| p.public_key()).collect::<Vec<_>>();
+            let addresses = signers
+                .iter()
+                .map(|signer| signer.public_key())
+                .collect::<Vec<_>>();
             let socket0 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base_port);
             let socket1 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base_port + 1);
 
             // Create network for peer 0
-            let signer0 = peers[0].clone();
+            let signer0 = signers[0].clone();
             let config0 = Config::test(
                 signer0.clone(),
                 socket0,
-                vec![(peers[1].public_key(), socket1.into())],
+                vec![(signers[1].public_key(), socket1.into())],
                 1_024 * 1_024, // 1MB
             );
             let (mut network0, mut oracle0) =
@@ -789,11 +980,11 @@ mod tests {
             network0.start();
 
             // Create network for peer 1
-            let signer1 = peers[1].clone();
+            let signer1 = signers[1].clone();
             let config1 = Config::test(
                 signer1.clone(),
                 socket1,
-                vec![(peers[0].public_key(), socket0.into())],
+                vec![(signers[0].public_key(), socket0.into())],
                 1_024 * 1_024, // 1MB
             );
             let (mut network1, mut oracle1) =
@@ -835,14 +1026,14 @@ mod tests {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             // Create peers
-            let mut peers_and_sks = Vec::new();
+            let mut nodes = Vec::new();
             for i in 0..n {
-                let sk = ed25519::PrivateKey::from_seed(i as u64);
-                let pk = sk.public_key();
+                let signer = ed25519::PrivateKey::from_seed(i as u64);
+                let pk = signer.public_key();
                 let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base_port + i as u16);
-                peers_and_sks.push((sk, pk, addr));
+                nodes.push((signer, pk, addr));
             }
-            let peer0 = peers_and_sks[0].clone();
+            let peer0 = nodes[0].clone();
             let config = Config::test(
                 peer0.0,
                 peer0.2,
@@ -856,7 +1047,7 @@ mod tests {
             let mut subscription = oracle.subscribe().await;
 
             // Register initial peer set
-            let set10: Set<_> = peers_and_sks
+            let set10: Set<_> = nodes
                 .iter()
                 .take(2)
                 .map(|(_, pk, _)| pk.clone())
@@ -871,7 +1062,7 @@ mod tests {
             assert!(update.all.secondary.is_empty());
 
             // Register old peer sets (ignored)
-            let set9: Set<_> = peers_and_sks
+            let set9: Set<_> = nodes
                 .iter()
                 .skip(2)
                 .map(|(_, pk, _)| pk.clone())
@@ -880,7 +1071,7 @@ mod tests {
             oracle.track(9, set9.clone());
 
             // Add new peer set
-            let set11: Set<_> = peers_and_sks
+            let set11: Set<_> = nodes
                 .iter()
                 .skip(4)
                 .map(|(_, pk, _)| pk.clone())
@@ -909,15 +1100,18 @@ mod tests {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             // Create peers
-            let mut peers = Vec::new();
+            let mut signers = Vec::new();
             for i in 0..n {
-                peers.push(ed25519::PrivateKey::from_seed(i as u64));
+                signers.push(ed25519::PrivateKey::from_seed(i as u64));
             }
-            let addresses = peers.iter().map(|p| p.public_key()).collect::<Vec<_>>();
+            let addresses = signers
+                .iter()
+                .map(|signer| signer.public_key())
+                .collect::<Vec<_>>();
 
             // Create networks for all peers
             let (complete_sender, mut complete_receiver) = mpsc::channel(n);
-            for (i, peer) in peers.iter().enumerate() {
+            for (i, signer) in signers.iter().enumerate() {
                 let peer_context = context.child("peer").with_attribute("index", i);
                 let port = base_port + i as u16;
 
@@ -930,7 +1124,7 @@ mod tests {
                     ));
                 }
 
-                let signer = peer.clone();
+                let signer = signer.clone();
                 let config = Config::test(
                     signer.clone(),
                     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
@@ -1006,8 +1200,7 @@ mod tests {
                 );
             }
 
-            // All peers are connected - now trigger graceful shutdown
-            // by stopping the context
+            // All peers are connected, so trigger graceful shutdown by stopping the context
             context.child("shutdown").spawn(move |context| async move {
                 // Trigger graceful shutdown
                 let result = context.stop(0, Some(Duration::from_secs(5))).await;
@@ -1044,15 +1237,15 @@ mod tests {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             // Create self (peer0) and other peers
-            let self_sk = ed25519::PrivateKey::from_seed(0);
-            let self_pk = self_sk.public_key();
+            let signer = ed25519::PrivateKey::from_seed(0);
+            let self_pk = signer.public_key();
             let self_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base_port);
 
             let other_pk = ed25519::PrivateKey::from_seed(1).public_key();
 
             // Create network for peer0 (self)
             let config = Config::test(
-                self_sk,
+                signer,
                 self_addr,
                 vec![], // No bootstrappers
                 1_024 * 1_024,
@@ -1137,11 +1330,14 @@ mod tests {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             // Create peers
-            let mut peers = Vec::new();
+            let mut signers = Vec::new();
             for i in 0..n {
-                peers.push(ed25519::PrivateKey::from_seed(i as u64));
+                signers.push(ed25519::PrivateKey::from_seed(i as u64));
             }
-            let addresses = peers.iter().map(|p| p.public_key()).collect::<Vec<_>>();
+            let addresses = signers
+                .iter()
+                .map(|signer| signer.public_key())
+                .collect::<Vec<_>>();
 
             // Register DNS mapping for the bootstrapper (peer 0)
             let bootstrapper_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -1149,11 +1345,11 @@ mod tests {
 
             // Create networks
             let (complete_sender, mut complete_receiver) = mpsc::channel(n);
-            for (i, peer) in peers.iter().enumerate() {
+            for (i, signer) in signers.iter().enumerate() {
                 let context = context.child("peer").with_attribute("index", i);
                 let port = base_port + i as u16;
 
-                // Create bootstrappers - use DNS for non-zero peers
+                // Create bootstrappers, using DNS for non-zero peers
                 let bootstrappers = if i > 0 {
                     vec![(
                         addresses[0].clone(),
@@ -1167,7 +1363,7 @@ mod tests {
                 };
 
                 // Create network
-                let signer = peer.clone();
+                let signer = signer.clone();
                 let config = Config::test(
                     signer.clone(),
                     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
@@ -1200,9 +1396,7 @@ mod tests {
                             }
                             complete_sender.send(()).await.unwrap();
 
-                            loop {
-                                receiver.recv().await.unwrap();
-                            }
+                            while receiver.recv().await.is_ok() {}
                         });
 
                         // Send identity to all peers
@@ -1257,17 +1451,17 @@ mod tests {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             // Create 2 peers
-            let peer0 = ed25519::PrivateKey::from_seed(0);
-            let peer1 = ed25519::PrivateKey::from_seed(1);
-            let addresses = vec![peer0.public_key(), peer1.public_key()];
+            let signer0 = ed25519::PrivateKey::from_seed(0);
+            let signer1 = ed25519::PrivateKey::from_seed(1);
+            let addresses = vec![signer0.public_key(), signer1.public_key()];
 
             let socket0 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base_port);
             let socket1 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base_port + 1);
 
-            // Do NOT register DNS mapping initially - peer 1 will fail to resolve
+            // Do not register the DNS mapping yet, so peer 1 fails to resolve
 
             // Create network for peer 0 (bootstrapper, no DNS)
-            let config0 = Config::test(peer0.clone(), socket0, vec![], 1_024 * 1_024);
+            let config0 = Config::test(signer0.clone(), socket0, vec![], 1_024 * 1_024);
             let (mut network0, mut oracle0) =
                 Network::new(context.child("peer").with_attribute("index", 0), config0);
             oracle0.track(0, Set::try_from(addresses.clone()).unwrap());
@@ -1276,10 +1470,10 @@ mod tests {
 
             // Create network for peer 1 with DNS bootstrapper
             let config1 = Config::test(
-                peer1.clone(),
+                signer1.clone(),
                 socket1,
                 vec![(
-                    peer0.public_key(),
+                    signer0.public_key(),
                     Ingress::Dns {
                         host: hostname!("boot.local"),
                         port: base_port,
@@ -1293,7 +1487,7 @@ mod tests {
             let (mut sender1, mut receiver1) = network1.register(0, Quota::per_second(NZU32!(100)));
             network1.start();
 
-            // Wait a bit - peer 1 should fail to connect (DNS not registered)
+            // Wait a bit. Peer 1 should fail to connect because DNS is not registered.
             context.sleep(Duration::from_secs(2)).await;
 
             // Verify peer 0 cannot send to peer 1 yet
@@ -1307,8 +1501,8 @@ mod tests {
             context.resolver_register("boot.local", Some(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]));
 
             // Wait for peer 1 to connect via DNS resolution
-            let pk0 = peer0.public_key();
-            let pk1 = peer1.public_key();
+            let pk0 = signer0.public_key();
+            let pk1 = signer1.public_key();
             let msg0 = pk0.to_vec();
             let msg1 = pk1.to_vec();
 
@@ -1363,11 +1557,14 @@ mod tests {
         let executor = deterministic::Runner::seeded(seed);
         executor.start(|context| async move {
             // Create peers
-            let mut peers = Vec::new();
+            let mut signers = Vec::new();
             for i in 0..n {
-                peers.push(ed25519::PrivateKey::from_seed(i as u64));
+                signers.push(ed25519::PrivateKey::from_seed(i as u64));
             }
-            let addresses = peers.iter().map(|p| p.public_key()).collect::<Vec<_>>();
+            let addresses = signers
+                .iter()
+                .map(|signer| signer.public_key())
+                .collect::<Vec<_>>();
 
             // Register DNS mappings
             let bootstrapper_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -1375,7 +1572,7 @@ mod tests {
 
             // Create networks
             let (complete_sender, mut complete_receiver) = mpsc::channel(n);
-            for (i, peer) in peers.iter().enumerate() {
+            for (i, signer) in signers.iter().enumerate() {
                 let context = context.child("peer").with_attribute("index", i);
                 let port = base_port + i as u16;
 
@@ -1392,7 +1589,7 @@ mod tests {
                     vec![]
                 };
 
-                let signer = peer.clone();
+                let signer = signer.clone();
                 let config = Config::test(
                     signer.clone(),
                     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
@@ -1417,9 +1614,7 @@ mod tests {
                                 received.insert(sender);
                             }
                             complete_sender.send(()).await.unwrap();
-                            loop {
-                                receiver.recv().await.unwrap();
-                            }
+                            while receiver.recv().await.is_ok() {}
                         });
 
                         let msg = signer.public_key();
@@ -1480,8 +1675,8 @@ mod tests {
         let base_port = 3300;
         let executor = deterministic::Runner::timed(Duration::from_secs(10));
         executor.start(|context| async move {
-            let peer0 = ed25519::PrivateKey::from_seed(0);
-            let peer1 = ed25519::PrivateKey::from_seed(1);
+            let signer0 = ed25519::PrivateKey::from_seed(0);
+            let signer1 = ed25519::PrivateKey::from_seed(1);
 
             let socket0 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base_port);
             let socket1 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base_port + 1);
@@ -1489,10 +1684,10 @@ mod tests {
             // Register DNS mapping that resolves to localhost (private IP)
             context.resolver_register("boot.local".to_string(), Some(vec![socket0.ip()]));
 
-            let addresses: Vec<_> = vec![peer0.public_key(), peer1.public_key()];
+            let addresses: Vec<_> = vec![signer0.public_key(), signer1.public_key()];
 
             // Create peer 0 (bootstrapper) with allow_private_ips=true
-            let mut config0 = Config::test(peer0.clone(), socket0, vec![], 1_024 * 1_024);
+            let mut config0 = Config::test(signer0.clone(), socket0, vec![], 1_024 * 1_024);
             config0.allow_private_ips = true;
             let (mut network0, mut oracle0) =
                 Network::new(context.child("peer").with_attribute("index", 0), config0);
@@ -1502,13 +1697,13 @@ mod tests {
 
             // Create peer 1 with allow_private_ips=false using DNS bootstrapper
             let bootstrappers = vec![(
-                peer0.public_key(),
+                signer0.public_key(),
                 Ingress::Dns {
                     host: hostname!("boot.local"),
                     port: base_port,
                 },
             )];
-            let mut config1 = Config::test(peer1.clone(), socket1, bootstrappers, 1_024 * 1_024);
+            let mut config1 = Config::test(signer1.clone(), socket1, bootstrappers, 1_024 * 1_024);
             config1.allow_private_ips = false; // This should prevent dialing the private IP
             let (mut network1, mut oracle1) =
                 Network::new(context.child("peer").with_attribute("index", 1), config1);
@@ -1519,7 +1714,7 @@ mod tests {
             // Wait for a period during which peer 1 would normally connect
             context.sleep(Duration::from_secs(5)).await;
 
-            // Try to send from peer 1 - should not reach anyone since private IPs are blocked
+            // Sending from peer 1 should reach no one, since private IPs are blocked
             let checked = sender1.check(Recipients::All).unwrap();
             assert!(
                 checked.recipients().is_empty(),
@@ -1553,8 +1748,8 @@ mod tests {
                 .with_timeout(Some(Duration::from_secs(120)));
             let executor = deterministic::Runner::new(cfg);
             executor.start(|context| async move {
-                let peer0 = ed25519::PrivateKey::from_seed(0);
-                let peer1 = ed25519::PrivateKey::from_seed(1);
+                let signer0 = ed25519::PrivateKey::from_seed(0);
+                let signer1 = ed25519::PrivateKey::from_seed(1);
 
                 let good_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
                 let socket0 = SocketAddr::new(good_ip, base_port);
@@ -1573,17 +1768,17 @@ mod tests {
                 all_ips1.push(good_ip);
                 context.resolver_register("peer-1.local", Some(all_ips1));
 
-                let addresses: Vec<_> = vec![peer0.public_key(), peer1.public_key()];
+                let addresses: Vec<_> = vec![signer0.public_key(), signer1.public_key()];
 
                 // Create peer 0 with peer 1 as DNS bootstrapper
                 let bootstrappers0 = vec![(
-                    peer1.public_key(),
+                    signer1.public_key(),
                     Ingress::Dns {
                         host: hostname!("peer-1.local"),
                         port: base_port + 1,
                     },
                 )];
-                let config0 = Config::test(peer0.clone(), socket0, bootstrappers0, 1_024 * 1_024);
+                let config0 = Config::test(signer0.clone(), socket0, bootstrappers0, 1_024 * 1_024);
                 let (mut network0, mut oracle0) =
                     Network::new(context.child("peer").with_attribute("index", 0), config0);
                 oracle0.track(0, Set::try_from(addresses.clone()).unwrap());
@@ -1593,13 +1788,13 @@ mod tests {
 
                 // Create peer 1 with peer 0 as DNS bootstrapper
                 let bootstrappers1 = vec![(
-                    peer0.public_key(),
+                    signer0.public_key(),
                     Ingress::Dns {
                         host: hostname!("peer-0.local"),
                         port: base_port,
                     },
                 )];
-                let config1 = Config::test(peer1.clone(), socket1, bootstrappers1, 1_024 * 1_024);
+                let config1 = Config::test(signer1.clone(), socket1, bootstrappers1, 1_024 * 1_024);
                 let (mut network1, mut oracle1) =
                     Network::new(context.child("peer").with_attribute("index", 1), config1);
                 oracle1.track(0, Set::try_from(addresses.clone()).unwrap());
@@ -1611,14 +1806,14 @@ mod tests {
                 loop {
                     let checked = sender1.check(Recipients::All).unwrap();
                     if !checked.recipients().is_empty() {
-                        checked.send(peer1.public_key().as_ref().to_vec(), true);
+                        checked.send(signer1.public_key().as_ref().to_vec(), true);
                     }
 
                     select! {
                         result = receiver0.recv() => {
                             let (sender, msg) = result.unwrap();
-                            assert_eq!(sender, peer1.public_key());
-                            assert_eq!(msg, peer1.public_key().as_ref());
+                            assert_eq!(sender, signer1.public_key());
+                            assert_eq!(msg, signer1.public_key().as_ref());
                             break;
                         },
                         _ = context.sleep(Duration::from_millis(100)) => {},
@@ -1636,10 +1831,10 @@ mod tests {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             // Create peers
-            let peers: Vec<_> = (0..n)
+            let signers: Vec<_> = (0..n)
                 .map(|i| ed25519::PrivateKey::from_seed(i as u64))
                 .collect();
-            let addresses: Vec<_> = peers.iter().map(|p| p.public_key()).collect();
+            let addresses: Vec<_> = signers.iter().map(|signer| signer.public_key()).collect();
 
             // Track senders/receivers/handles across restarts
             let mut senders: Vec<Option<channels::Sender<_, _>>> = (0..n).map(|_| None).collect();
@@ -1650,7 +1845,7 @@ mod tests {
             let mut ports: Vec<u16> = (0..n).map(|i| base_port + i as u16).collect();
 
             // Create networks for all peers (peer 0 is bootstrapper)
-            for (i, peer) in peers.iter().enumerate() {
+            for (i, signer) in signers.iter().enumerate() {
                 let peer_context = context.child("peer").with_attribute("index", i);
 
                 // Non-bootstrapper peers point to peer 0
@@ -1663,7 +1858,7 @@ mod tests {
                 }
 
                 let config = Config::test(
-                    peer.clone(),
+                    signer.clone(),
                     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), ports[i]),
                     bootstrappers,
                     MAX_MESSAGE_SIZE,
@@ -1687,7 +1882,7 @@ mod tests {
                 loop {
                     let sent = sender.send(
                         Recipients::All,
-                        peers[i].public_key().as_ref().to_vec(),
+                        signers[i].public_key().as_ref().to_vec(),
                         true,
                     );
                     if sent.len() == n - 1 {
@@ -1734,7 +1929,7 @@ mod tests {
                         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), ports[0]).into(),
                     )];
                     let config = Config::test(
-                        peers[restart_peer_idx].clone(),
+                        signers[restart_peer_idx].clone(),
                         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), new_port),
                         bootstrappers,
                         MAX_MESSAGE_SIZE,
@@ -1757,7 +1952,7 @@ mod tests {
                     loop {
                         let sent = restarted_sender.send(
                             Recipients::All,
-                            peers[restart_peer_idx].public_key().as_ref().to_vec(),
+                            signers[restart_peer_idx].public_key().as_ref().to_vec(),
                             true,
                         );
                         if sent.len() == n - 1 {
@@ -1775,7 +1970,7 @@ mod tests {
                         loop {
                             let sent = sender.send(
                                 Recipients::One(addresses[restart_peer_idx].clone()),
-                                peers[i].public_key().as_ref().to_vec(),
+                                signers[i].public_key().as_ref().to_vec(),
                                 true,
                             );
                             if sent.len() == 1 {
@@ -1809,10 +2004,10 @@ mod tests {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             // Create peers
-            let peers: Vec<_> = (0..n)
+            let signers: Vec<_> = (0..n)
                 .map(|i| ed25519::PrivateKey::from_seed(i as u64))
                 .collect();
-            let addresses: Vec<_> = peers.iter().map(|p| p.public_key()).collect();
+            let addresses: Vec<_> = signers.iter().map(|signer| signer.public_key()).collect();
 
             // Track port allocations (updated on restart)
             let mut ports: Vec<u16> = (0..n).map(|i| base_port + i as u16).collect();
@@ -1823,7 +2018,7 @@ mod tests {
             let mut handles: Vec<Option<Handle<()>>> = (0..n).map(|_| None).collect();
 
             // Create networks for all peers (peer 0 is bootstrapper)
-            for (i, peer) in peers.iter().enumerate() {
+            for (i, signer) in signers.iter().enumerate() {
                 let peer_context = context.child("peer").with_attribute("index", i);
 
                 // Non-bootstrapper peers point to peer 0
@@ -1836,7 +2031,7 @@ mod tests {
                 }
 
                 let config = Config::test(
-                    peer.clone(),
+                    signer.clone(),
                     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), ports[i]),
                     bootstrappers,
                     MAX_MESSAGE_SIZE,
@@ -1860,7 +2055,7 @@ mod tests {
                 loop {
                     let sent = sender.send(
                         Recipients::All,
-                        peers[i].public_key().as_ref().to_vec(),
+                        signers[i].public_key().as_ref().to_vec(),
                         true,
                     );
                     if sent.len() == n - 1 {
@@ -1907,7 +2102,7 @@ mod tests {
                     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), ports[0]).into(),
                 )];
                 let config = Config::test(
-                    peers[idx].clone(),
+                    signers[idx].clone(),
                     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), ports[idx]),
                     bootstrappers,
                     MAX_MESSAGE_SIZE,
@@ -1931,7 +2126,7 @@ mod tests {
                 loop {
                     let sent = sender.send(
                         Recipients::All,
-                        peers[i].public_key().as_ref().to_vec(),
+                        signers[i].public_key().as_ref().to_vec(),
                         true,
                     );
                     if sent.len() == n - 1 {
@@ -1963,10 +2158,10 @@ mod tests {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             // Create peers
-            let peers: Vec<_> = (0..n)
+            let signers: Vec<_> = (0..n)
                 .map(|i| ed25519::PrivateKey::from_seed(i as u64))
                 .collect();
-            let addresses: Vec<_> = peers.iter().map(|p| p.public_key()).collect();
+            let addresses: Vec<_> = signers.iter().map(|signer| signer.public_key()).collect();
 
             // Track all senders/receivers/handles across restarts
             let mut senders: Vec<Option<channels::Sender<_, _>>> = (0..n).map(|_| None).collect();
@@ -1983,7 +2178,7 @@ mod tests {
             let wrong_ip = IpAddr::V4(Ipv4Addr::new(10, 255, 255, 1)); // Unreachable IP
             let wrong_address_peer_idx = 2;
 
-            for (i, peer) in peers.iter().enumerate() {
+            for (i, signer) in signers.iter().enumerate() {
                 let peer_context = context.child("peer").with_attribute("index", i);
                 let listen_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), ports[i]);
 
@@ -2004,7 +2199,7 @@ mod tests {
                 }
 
                 let mut config =
-                    Config::test(peer.clone(), listen_addr, bootstrappers, 1_024 * 1_024);
+                    Config::test(signer.clone(), listen_addr, bootstrappers, 1_024 * 1_024);
                 config.dialable = dialable_addr;
 
                 let (mut network, mut oracle) = Network::new(peer_context.child("network"), config);
@@ -2025,7 +2220,7 @@ mod tests {
                 loop {
                     let sent = sender.send(
                         Recipients::All,
-                        peers[i].public_key().as_ref().to_vec(),
+                        signers[i].public_key().as_ref().to_vec(),
                         true,
                     );
                     if sent.len() == n - 1 {
@@ -2073,7 +2268,7 @@ mod tests {
             )];
 
             let config = Config::test(
-                peers[restart_peer_idx].clone(),
+                signers[restart_peer_idx].clone(),
                 listen_addr,
                 bootstrappers,
                 1_024 * 1_024,
@@ -2099,7 +2294,7 @@ mod tests {
             loop {
                 let sent = restarted_sender.send(
                     Recipients::All,
-                    peers[restart_peer_idx].public_key().as_ref().to_vec(),
+                    signers[restart_peer_idx].public_key().as_ref().to_vec(),
                     true,
                 );
                 if sent.len() == n - 1 {
@@ -2117,7 +2312,7 @@ mod tests {
                 loop {
                     let sent = sender.send(
                         Recipients::One(addresses[restart_peer_idx].clone()),
-                        peers[i].public_key().as_ref().to_vec(),
+                        signers[i].public_key().as_ref().to_vec(),
                         true,
                     );
                     if sent.len() == 1 {
@@ -2144,23 +2339,26 @@ mod tests {
         let base_port = 6000;
         let executor = deterministic::Runner::seeded(seed);
         executor.start(|context| async move {
-            let peer0 = ed25519::PrivateKey::from_seed(0);
+            let signer0 = ed25519::PrivateKey::from_seed(0);
             let socket0 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base_port);
             let wrong_socket0 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base_port + 100);
-            let peer1 = ed25519::PrivateKey::from_seed(1);
+            let signer1 = ed25519::PrivateKey::from_seed(1);
             let socket1 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base_port + 1);
-            let peer2 = ed25519::PrivateKey::from_seed(2);
-            let addresses: Vec<_> =
-                vec![peer0.public_key(), peer1.public_key(), peer2.public_key()];
+            let signer2 = ed25519::PrivateKey::from_seed(2);
+            let addresses: Vec<_> = vec![
+                signer0.public_key(),
+                signer1.public_key(),
+                signer2.public_key(),
+            ];
 
             // Start peer 0 with duplicate bootstrapper addresses.
             // Both peer 1 (honest) and peer 2 (spoofed) advertise socket1.
             let config0 = Config::test(
-                peer0.clone(),
+                signer0.clone(),
                 socket0,
                 vec![
-                    (peer1.public_key(), socket1.into()),
-                    (peer2.public_key(), socket1.into()),
+                    (signer1.public_key(), socket1.into()),
+                    (signer2.public_key(), socket1.into()),
                 ],
                 MAX_MESSAGE_SIZE,
             );
@@ -2180,9 +2378,9 @@ mod tests {
 
             // Start peer 1 with a wrong bootstrapper address for peer 0 so peer 0 must dial peer 1.
             let config1 = Config::test(
-                peer1.clone(),
+                signer1.clone(),
                 socket1,
-                vec![(peer0.public_key(), wrong_socket0.into())],
+                vec![(signer0.public_key(), wrong_socket0.into())],
                 MAX_MESSAGE_SIZE,
             );
             let (mut network1, mut oracle1) =
@@ -2197,16 +2395,19 @@ mod tests {
 
             // Peer 0 should eventually connect to the honest peer 1 at socket1.
             loop {
-                let sent =
-                    sender0.send(Recipients::All, peer0.public_key().as_ref().to_vec(), true);
+                let sent = sender0.send(
+                    Recipients::All,
+                    signer0.public_key().as_ref().to_vec(),
+                    true,
+                );
                 if sent.len() == 1 {
-                    assert_eq!(sent[0], peer1.public_key());
+                    assert_eq!(sent[0], signer1.public_key());
                     break;
                 }
                 context.sleep(Duration::from_millis(100)).await;
             }
             let (sender, _) = receiver1.recv().await.unwrap();
-            assert_eq!(sender, peer0.public_key());
+            assert_eq!(sender, signer0.public_key());
         });
     }
 
@@ -2223,24 +2424,27 @@ mod tests {
         let base_port = 6000;
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let peer0 = ed25519::PrivateKey::from_seed(0);
+            let signer0 = ed25519::PrivateKey::from_seed(0);
             let socket0 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base_port);
             let wrong_socket0 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base_port + 100);
-            let peer1 = ed25519::PrivateKey::from_seed(1);
+            let signer1 = ed25519::PrivateKey::from_seed(1);
             let socket1 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base_port + 1);
-            let peer2 = ed25519::PrivateKey::from_seed(2);
+            let signer2 = ed25519::PrivateKey::from_seed(2);
             let socket2 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base_port + 2);
-            let addresses: Vec<_> =
-                vec![peer0.public_key(), peer1.public_key(), peer2.public_key()];
+            let addresses: Vec<_> = vec![
+                signer0.public_key(),
+                signer1.public_key(),
+                signer2.public_key(),
+            ];
 
             // Start peer 0 with duplicate bootstrapper addresses.
             // Both peer 1 (honest) and peer 2 (spoofed) advertise socket1.
             let config0 = Config::test(
-                peer0.clone(),
+                signer0.clone(),
                 socket0,
                 vec![
-                    (peer1.public_key(), socket1.into()),
-                    (peer2.public_key(), socket1.into()),
+                    (signer1.public_key(), socket1.into()),
+                    (signer2.public_key(), socket1.into()),
                 ],
                 MAX_MESSAGE_SIZE,
             );
@@ -2252,9 +2456,9 @@ mod tests {
             // Start peer 2 with a spoofed advertised address (socket1) but listening on socket2.
             // This keeps peer 0 and peer 2 connected while preserving the duplicate-address condition.
             let mut config2 = Config::test(
-                peer2.clone(),
+                signer2.clone(),
                 socket2,
-                vec![(peer0.public_key(), socket0.into())],
+                vec![(signer0.public_key(), socket0.into())],
                 MAX_MESSAGE_SIZE,
             );
             config2.dialable = socket1.into();
@@ -2271,23 +2475,26 @@ mod tests {
 
             // Peer 0 can send to peer 2.
             loop {
-                let sent =
-                    sender0.send(Recipients::All, peer2.public_key().as_ref().to_vec(), true);
+                let sent = sender0.send(
+                    Recipients::All,
+                    signer2.public_key().as_ref().to_vec(),
+                    true,
+                );
                 if sent.len() == 1 {
-                    assert_eq!(sent[0], peer2.public_key());
+                    assert_eq!(sent[0], signer2.public_key());
                     break;
                 }
                 context.sleep(Duration::from_millis(100)).await;
             }
             let (sender, _) = receiver2.recv().await.unwrap();
-            assert_eq!(sender, peer0.public_key());
+            assert_eq!(sender, signer0.public_key());
 
             // Start peer 1 (honest peer on the duplicated address).
             // Use a wrong bootstrapper for peer 0 so peer 1 doesn't connect first.
             let config1 = Config::test(
-                peer1.clone(),
+                signer1.clone(),
                 socket1,
-                vec![(peer0.public_key(), wrong_socket0.into())],
+                vec![(signer0.public_key(), wrong_socket0.into())],
                 MAX_MESSAGE_SIZE,
             );
             let (mut network1, mut oracle1) =
@@ -2302,11 +2509,14 @@ mod tests {
 
             // Peer 1 should eventually connect to both peer 0 and peer 2.
             loop {
-                let sent =
-                    sender1.send(Recipients::All, peer1.public_key().as_ref().to_vec(), true);
+                let sent = sender1.send(
+                    Recipients::All,
+                    signer1.public_key().as_ref().to_vec(),
+                    true,
+                );
                 if sent.len() == 2 {
-                    assert!(sent.contains(&peer0.public_key()));
-                    assert!(sent.contains(&peer2.public_key()));
+                    assert!(sent.contains(&signer0.public_key()));
+                    assert!(sent.contains(&signer2.public_key()));
                     break;
                 }
                 context.sleep(Duration::from_millis(100)).await;
@@ -2315,14 +2525,14 @@ mod tests {
             let mut received0 = false;
             while let Ok((sender, _)) = receiver0.recv().await {
                 // May have buffered messages from the initial connectivity check.
-                if sender == peer1.public_key() {
+                if sender == signer1.public_key() {
                     received0 = true;
                     break;
                 }
             }
             assert!(received0);
             let (sender, _) = receiver2.recv().await.unwrap();
-            assert_eq!(sender, peer1.public_key());
+            assert_eq!(sender, signer1.public_key());
         });
     }
 
@@ -2330,12 +2540,12 @@ mod tests {
     fn test_operations_after_shutdown_do_not_panic() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let peer = ed25519::PrivateKey::from_seed(0);
-            let address = peer.public_key();
+            let signer = ed25519::PrivateKey::from_seed(0);
+            let address = signer.public_key();
 
             let peer_context = context.child("peer");
             let config = Config::test(
-                peer.clone(),
+                signer.clone(),
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5000),
                 vec![],
                 MAX_MESSAGE_SIZE,
@@ -2371,11 +2581,11 @@ mod tests {
             .with_timeout(Some(Duration::from_secs(30)));
         let executor = deterministic::Runner::new(cfg);
         executor.start(|context| async move {
-            let peer = ed25519::PrivateKey::from_seed(0);
+            let signer = ed25519::PrivateKey::from_seed(0);
 
             let peer_context = context.child("peer");
             let config = Config::test(
-                peer.clone(),
+                signer.clone(),
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5000),
                 vec![],
                 MAX_MESSAGE_SIZE,
@@ -2384,7 +2594,7 @@ mod tests {
 
             // Register channel and peer set
             let (_, _) = network.register(0, Quota::per_second(NZU32!(100)));
-            let peers: Set<ed25519::PublicKey> = vec![peer.public_key()].try_into().unwrap();
+            let peers: Set<ed25519::PublicKey> = vec![signer.public_key()].try_into().unwrap();
             oracle.track(0, peers);
 
             // Start the network
@@ -2433,7 +2643,7 @@ mod tests {
             };
             let (router, mailbox) =
                 RouterActor::<_, ed25519::PublicKey>::new(context.child("router"), cfg);
-            let messenger = RouterMessenger::unbound(context.network_buffer_pool().clone());
+            let messenger = RouterMessenger::unbound();
             messenger.bind(mailbox.clone());
 
             // Create channels for the router
@@ -2444,7 +2654,7 @@ mod tests {
             // Register peer 1 with a small relay buffer and keep the receivers
             // alive without draining them.
             let slow_peer = ed25519::PrivateKey::from_seed(0).public_key();
-            let (slow_relay, _slow_receivers) =
+            let (slow_relay, _slow_receivers, _) =
                 Relay::new(context.child("slow_relay"), NZUsize!(10));
             assert!(
                 mailbox.ready(slow_peer.clone(), slow_relay).await.is_some(),
@@ -2453,7 +2663,7 @@ mod tests {
 
             // Register peer 2 with large buffer
             let fast_peer = ed25519::PrivateKey::from_seed(1).public_key();
-            let (fast_relay, mut fast_receivers) =
+            let (fast_relay, mut fast_receivers, _) =
                 Relay::new(context.child("fast_relay"), NZUsize!(100));
             assert!(
                 mailbox.ready(fast_peer.clone(), fast_relay).await.is_some(),

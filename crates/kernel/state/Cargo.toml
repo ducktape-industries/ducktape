@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 abi = { workspace = true }
 borsh = { workspace = true }
+bytes = "1"
 commonware-codec = { workspace = true }
 commonware-cryptography = { workspace = true }
 commonware-parallel = { workspace = true }
@@ -16,6 +17,7 @@ fluent31 = { workspace = true }
 futures = { workspace = true }
 imbl = { workspace = true }
 sha2 = { workspace = true }
+state-proof = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 

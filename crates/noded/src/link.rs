@@ -12,8 +12,8 @@ use std::time::{Duration, SystemTime};
 use commonware_runtime::signal::Signal;
 use commonware_runtime::telemetry::metrics::{Metric, Registered};
 use commonware_runtime::{
-    BufferPool, BufferPooler, Clock, Error, Handle, IoBufs, Metrics, Name, Network, Resolver,
-    SinkOf, Spawner, StreamOf, Supervisor,
+    Clock, Error, Handle, IoBufs, Metrics, Name, Network, Resolver, SinkOf, Spawner, StreamOf,
+    Supervisor,
 };
 use futures::future::{Either, select};
 use governor::clock::{Clock as GovernorClock, ReasonablyRealtime};
@@ -358,11 +358,11 @@ impl<E: Clock> Clock for Linked<E> {
         self.context.current()
     }
 
-    fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send + 'static {
+    fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send + 'static + use<E> {
         self.context.sleep(duration)
     }
 
-    fn sleep_until(&self, deadline: SystemTime) -> impl Future<Output = ()> + Send + 'static {
+    fn sleep_until(&self, deadline: SystemTime) -> impl Future<Output = ()> + Send + 'static + use<E> {
         self.context.sleep_until(deadline)
     }
 }
@@ -380,16 +380,6 @@ impl<E: Clock> ReasonablyRealtime for Linked<E> {}
 impl<E: Resolver> Resolver for Linked<E> {
     fn resolve(&self, host: &str) -> impl Future<Output = Result<Vec<IpAddr>, Error>> + Send {
         self.context.resolve(host)
-    }
-}
-
-impl<E: BufferPooler> BufferPooler for Linked<E> {
-    fn network_buffer_pool(&self) -> &BufferPool {
-        self.context.network_buffer_pool()
-    }
-
-    fn storage_buffer_pool(&self) -> &BufferPool {
-        self.context.storage_buffer_pool()
     }
 }
 
