@@ -384,7 +384,7 @@ fn a_host_reopened_while_a_rename_is_refused_finds_the_rows_and_keeps_a_claimed_
             .unwrap();
         assert_eq!(host.role(role::BLOBS).unwrap(), BLOBS_RENAMED);
         assert!(bundle_by(&host, BLOBS_RENAMED).is_some());
-        assert_eq!(host.reap(), Reaped::One);
+        assert_eq!(host.reap(), Reaped::Page);
         assert!(host.blobs().has(&upload().id).unwrap());
     });
 }

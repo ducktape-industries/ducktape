@@ -26,7 +26,7 @@ use fixture_wasm::{
 use halo_contract as halo;
 use host::{
     ANCHOR_WINDOW, BLOBS, Block, BlockId, Error, Flush, Founding, FoundingView, Genesis, Host,
-    Layer, Limits, MAX_DEPTH, NETWORK, Predicted, Queried, RECENT, Reaped, Roles, SPENT,
+    Layer, Limits, MAX_DEPTH, NETWORK, Predicted, Queried, REAP_PAGE, RECENT, Reaped, Roles, SPENT,
     Snapshot, Submission, Tip,
 };
 use keyscheme::testkit;
@@ -4104,7 +4104,7 @@ fn a_blob_is_released_once_no_program_that_put_it_holds_it() {
 }
 
 #[test]
-fn what_an_ended_hold_kept_is_reaped_between_blocks_one_blob_at_a_time() {
+fn what_an_ended_hold_kept_is_reaped_between_blocks() {
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();
         let founded = genesis(vec![founding("probe", PROBE, script(Vec::new()))]);
@@ -4147,14 +4147,59 @@ fn what_an_ended_hold_kept_is_reaped_between_blocks_one_blob_at_a_time() {
             host.blobs().has(&let_go).unwrap(),
             "a block leaves what came due to the reap"
         );
-        assert_eq!(host.reap(), Reaped::One);
-        assert_eq!(host.reap(), Reaped::One);
+        assert_eq!(host.reap(), Reaped::Page);
         assert_eq!(host.reap(), Reaped::Clear);
         assert!(!host.blobs().has(&let_go).unwrap());
         assert!(
             host.blobs().has(&named_again).unwrap(),
             "a blob a later block named again keeps its bytes"
         );
+    });
+}
+
+#[test]
+fn a_reap_lets_go_of_the_oldest_releases_a_page_at_a_time() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let founded = genesis(vec![founding("probe", PROBE, script(Vec::new()))]);
+        let mut host = found(context, "net", dir.path(), founded).await;
+        let run = |steps: Vec<Step>, salt: u64| Submission {
+            salt: Some(salt),
+            ..submit("probe", script(steps))
+        };
+        let puts = |bodies: &[Vec<u8>]| bodies.iter().map(|body| put_blob("part", body)).collect();
+        let releases = |bodies: &[Vec<u8>]| {
+            let ids = bodies.iter().map(|body| blob_id("part", body));
+            ids.map(|id| op(HostOp::BlobRelease(id))).collect()
+        };
+        let held = |host: &Host<Ctx>, bodies: &[Vec<u8>]| {
+            let ids = bodies.iter().map(|body| blob_id("part", body));
+            ids.filter(|id| host.blobs().has(id).unwrap()).count()
+        };
+        let bodies: Vec<Vec<u8>> = (0..=REAP_PAGE)
+            .map(|n| format!("body {n}").into_bytes())
+            .collect();
+        let (last, first) = bodies.split_last().unwrap();
+        let last = std::slice::from_ref(last);
+
+        host.apply(block(1, vec![run(puts(&bodies), 1)]))
+            .await
+            .unwrap();
+        let snapshot = host.snapshot().unwrap();
+        host.apply(block(2, vec![run(releases(first), 2)]))
+            .await
+            .unwrap();
+        host.apply(block(3, vec![run(releases(last), 3)]))
+            .await
+            .unwrap();
+        assert_eq!(held(&host, &bodies), bodies.len());
+        drop(snapshot);
+
+        assert_eq!(host.reap(), Reaped::Page);
+        assert_eq!((held(&host, first), held(&host, last)), (0, 1));
+        assert_eq!(host.reap(), Reaped::Page);
+        assert_eq!(held(&host, last), 0);
+        assert_eq!(host.reap(), Reaped::Clear);
     });
 }
 
@@ -4794,7 +4839,7 @@ fn a_blob_a_snapshot_names_keeps_its_bytes_until_the_snapshot_drops() {
         );
         drop(reading);
         host.apply(block(3, Vec::new())).await.unwrap();
-        assert_eq!(host.reap(), Reaped::One);
+        assert_eq!(host.reap(), Reaped::Page);
         assert_eq!(host.reap(), Reaped::Clear);
         assert!(
             !host.blobs().has(&id).unwrap(),

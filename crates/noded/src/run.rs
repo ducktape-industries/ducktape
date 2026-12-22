@@ -981,7 +981,7 @@ async fn start<E: Context>(
             streams: Arc::default(),
             workspace: workspace.clone(),
             closed: None,
-            idle: Idle::Reaping,
+            housekeeping: Housekeeping::Owed,
         };
         move |_| write(writing, deliveries, filling)
     });
@@ -1575,7 +1575,7 @@ struct Writing<E: Context> {
     streams: Arc<crate::fill::Streams>,
     workspace: Workspace,
     closed: Option<Arc<statesync::Published<E>>>,
-    idle: Idle,
+    housekeeping: Housekeeping,
 }
 
 enum Ended {
@@ -1879,7 +1879,7 @@ enum Event<D = Delivery, C = Command> {
     Delivered(D),
     Unfed,
     Asked(Option<C>),
-    Idle,
+    Housekeeping,
 }
 
 type Closer = futures::channel::oneshot::Sender<Result<u64>>;
@@ -1904,12 +1904,11 @@ async fn write<E: Context>(
     let mut filling = Some(filling);
     let mut deliveries = Some(deliveries);
     loop {
-        let idle_due = matches!(writing.idle, Idle::Reaping | Idle::Looking);
         let event = next(
             &mut filling,
             &mut deliveries,
             &mut writing.commands,
-            idle_due,
+            writing.housekeeping,
         )
         .await;
         let flow = match event {
@@ -1917,7 +1916,7 @@ async fn write<E: Context>(
             Event::Delivered(delivery) => delivered(&mut writing, &mut deliveries, delivery).await,
             Event::Unfed => unfed(&mut deliveries),
             Event::Asked(command) => commanded(&mut writing, command).await,
-            Event::Idle => idled(&mut writing),
+            Event::Housekeeping => housekept(&mut writing),
         };
         match flow {
             Flow::Writing => {}
@@ -1931,7 +1930,7 @@ async fn next<D, C, S: futures::Stream<Item = C> + Unpin>(
     filling: &mut Option<futures::channel::oneshot::Receiver<()>>,
     deliveries: &mut Option<mpsc::UnboundedReceiver<D>>,
     commands: &mut S,
-    idle_due: bool,
+    housekeeping: Housekeeping,
 ) -> Event<D, C> {
     if let Some(waiting) = filling {
         return tokio::select! {
@@ -1942,11 +1941,14 @@ async fn next<D, C, S: futures::Stream<Item = C> + Unpin>(
     let Some(fed) = deliveries else {
         return Event::Asked(commands.next().await);
     };
+    if housekeeping == Housekeeping::Owed {
+        return Event::Housekeeping;
+    }
     tokio::select! {
         biased;
         delivery = fed.next() => delivery.map_or(Event::Unfed, Event::Delivered),
         command = commands.next() => Event::Asked(command),
-        () = tokio::task::yield_now(), if idle_due => Event::Idle,
+        () = tokio::task::yield_now(), if housekeeping == Housekeeping::Spare => Event::Housekeeping,
     }
 }
 
@@ -1960,37 +1962,32 @@ fn unfed(deliveries: &mut Option<mpsc::UnboundedReceiver<Delivery>>) -> Flow {
     Flow::Writing
 }
 
+/// Whose turn it is to let go of the releases the store has due, a page a turn, and to look at
+/// the bundles the blobs program put past the ones this node looked at, one a turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Idle {
-    /// The releases the store has due, reaped one a turn.
-    Reaping,
-    /// The bundles the blobs program put past the ones this node looked at, one a turn.
-    Looking,
-    /// Nothing waits for an idle turn until the next block.
+enum Housekeeping {
+    /// A block was applied: one turn goes before the next block or command, whatever waits.
+    Owed,
+    /// More is left: a turn goes whenever no block or command waits.
+    Spare,
+    /// Nothing is left until the next block.
     Done,
 }
 
-fn idled<E: Context>(writing: &mut Writing<E>) -> Flow {
-    writing.idle = match writing.idle {
-        Idle::Reaping => reaped(writing),
-        Idle::Looking => looked(writing),
-        Idle::Done => Idle::Done,
+fn housekept<E: Context>(writing: &mut Writing<E>) -> Flow {
+    let reaped = writing.node.reap();
+    writing.housekeeping = match (reaped, looked(writing)) {
+        (host::Reaped::Page, Some(_)) | (host::Reaped::Clear, Some(Looked::One)) => {
+            Housekeeping::Spare
+        }
+        (host::Reaped::Clear, Some(Looked::Caught)) | (_, None) => Housekeeping::Done,
     };
     Flow::Writing
 }
 
-fn reaped<E: Context>(writing: &Writing<E>) -> Idle {
-    let reaped_one = writing.node.reap() == host::Reaped::One;
-    match reaped_one {
-        true => Idle::Reaping,
-        false => Idle::Looking,
-    }
-}
-
-fn looked<E: Context>(writing: &mut Writing<E>) -> Idle {
+fn looked<E: Context>(writing: &mut Writing<E>) -> Option<Looked> {
     match look_at_next_bundle(&writing.node, &writing.daemon.blobs) {
-        Ok(Looked::One) => Idle::Looking,
-        Ok(Looked::Caught) => Idle::Done,
+        Ok(looked) => Some(looked),
         Err(error) => {
             let corrupt = state::corrupt(&error);
             tracing::error!(
@@ -2001,7 +1998,7 @@ fn looked<E: Context>(writing: &mut Writing<E>) -> Idle {
                 "the node cannot read the next bundle it gathers and stops"
             );
             writing.ends(Ended::Broke { corrupt, error });
-            Idle::Done
+            None
         }
     }
 }
@@ -2035,7 +2032,7 @@ async fn delivered<E: Context>(
             }
             writing.tally.commands = 0;
             writing.tally.commanding = Duration::ZERO;
-            writing.idle = Idle::Reaping;
+            writing.housekeeping = Housekeeping::Owed;
             Flow::Writing
         }
         Ok(Flow::Closing(closer)) => Flow::Closing(closer),
@@ -2975,8 +2972,8 @@ mod tests {
     use host::Applied;
 
     use super::{
-        Event, Phases, Slowest, bundles_put, commit_parts, execute_parts, listing, ms, next,
-        recorded_bundles, rewrites, slow_of, slowest_of,
+        Event, Housekeeping, Phases, Slowest, bundles_put, commit_parts, execute_parts, listing,
+        ms, next, recorded_bundles, rewrites, slow_of, slowest_of,
     };
     use crate::view::tests::hosted;
 
@@ -3125,26 +3122,30 @@ mod tests {
         }
         let mut deliveries = Some(fed);
         for turn in 0..turns {
-            let event = next(&mut None, &mut deliveries, &mut asked, false).await;
+            let event = next(&mut None, &mut deliveries, &mut asked, Housekeeping::Done).await;
             assert!(matches!(event, Event::Delivered(block) if block == turn));
         }
-        let event = next(&mut None, &mut deliveries, &mut asked, false).await;
+        let event = next(&mut None, &mut deliveries, &mut asked, Housekeeping::Done).await;
         assert!(matches!(event, Event::Asked(Some(0))));
     }
 
     #[tokio::test]
-    async fn a_due_release_is_reaped_only_once_no_block_or_command_waits() {
+    async fn an_applied_block_owes_housekeeping_one_turn_before_whatever_waits() {
         let (blocks, fed) = mpsc::unbounded();
         let (commands, mut asked) = mpsc::unbounded();
         blocks.unbounded_send(7).unwrap();
         commands.unbounded_send(0).unwrap();
         let mut deliveries = Some(fed);
-        let event = next(&mut None, &mut deliveries, &mut asked, true).await;
+        let owed = Housekeeping::Owed;
+        let event = next(&mut None, &mut deliveries, &mut asked, owed).await;
+        assert!(matches!(event, Event::Housekeeping));
+        let spare = Housekeeping::Spare;
+        let event = next(&mut None, &mut deliveries, &mut asked, spare).await;
         assert!(matches!(event, Event::Delivered(7)));
-        let event = next(&mut None, &mut deliveries, &mut asked, true).await;
+        let event = next(&mut None, &mut deliveries, &mut asked, spare).await;
         assert!(matches!(event, Event::Asked(Some(0))));
-        let event = next(&mut None, &mut deliveries, &mut asked, true).await;
-        assert!(matches!(event, Event::Idle));
+        let event = next(&mut None, &mut deliveries, &mut asked, spare).await;
+        assert!(matches!(event, Event::Housekeeping));
     }
 
     #[tokio::test]
@@ -3156,13 +3157,25 @@ mod tests {
         commands.unbounded_send(0).unwrap();
         let mut deliveries = Some(fed);
         let mut filling = Some(waiting);
-        let event = next(&mut filling, &mut deliveries, &mut asked, false).await;
+        let event = next(
+            &mut filling,
+            &mut deliveries,
+            &mut asked,
+            Housekeeping::Done,
+        )
+        .await;
         assert!(matches!(event, Event::Asked(Some(0))));
         following.send(()).unwrap();
-        let event = next(&mut filling, &mut deliveries, &mut asked, false).await;
+        let event = next(
+            &mut filling,
+            &mut deliveries,
+            &mut asked,
+            Housekeeping::Done,
+        )
+        .await;
         assert!(matches!(event, Event::Filled));
         let mut filled = None;
-        let event = next(&mut filled, &mut deliveries, &mut asked, false).await;
+        let event = next(&mut filled, &mut deliveries, &mut asked, Housekeeping::Done).await;
         assert!(matches!(event, Event::Delivered(7)));
     }
 

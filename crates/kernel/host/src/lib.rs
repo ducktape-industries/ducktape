@@ -399,11 +399,13 @@ pub struct Predicted {
     pub flushed: Flushed,
 }
 
+pub const REAP_PAGE: usize = 256;
+
 /// What one reap of the blobs no hold keeps any more did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reaped {
-    /// It let go of one due blob, or kept one a block named again; more may be due.
-    One,
+    /// It let go of a page of due blobs, or kept one a block named again; more may be due.
+    Page,
     /// No blob is due, or the store could not be read or written; the next block asks again.
     Clear,
 }
@@ -3439,32 +3441,58 @@ where
             }
         };
         let retention = self.blobs.retention();
-        let first_due = retention
-            .due(height)
-            .and_then(|mut due| due.next().transpose());
-        let id = match first_due {
-            Ok(Some(id)) => id,
-            Ok(None) => return Reaped::Clear,
+        let page = retention.due(height).and_then(|due| {
+            due.take(REAP_PAGE)
+                .collect::<std::result::Result<Vec<_>, _>>()
+        });
+        let due = match page {
+            Ok(due) => due,
             Err(error) => {
                 kept_on_disk("retention_unread", None, &error.to_string());
                 return Reaped::Clear;
             }
         };
+        if due.is_empty() {
+            return Reaped::Clear;
+        }
         let running: BTreeSet<BlobId> = match self.programs() {
             Ok(programs) => programs.into_values().collect(),
             Err(error) => {
-                kept_on_disk("running_unread", Some(id), &error.to_string());
+                kept_on_disk("running_unread", None, &error.to_string());
                 return Reaped::Clear;
             }
         };
-        if let Err(error) = self.unheld(&id, &running) {
-            kept_on_disk("named_unread", Some(id), &error.to_string());
+        let mut settled = Vec::new();
+        let mut unheld = Vec::new();
+        for id in due {
+            match self.held(&id, &running) {
+                Ok(held) => {
+                    settled.push(id);
+                    if !held {
+                        unheld.push(id);
+                    }
+                }
+                Err(error) => kept_on_disk("named_unread", Some(id), &error.to_string()),
+            }
+        }
+        if settled.is_empty() {
             return Reaped::Clear;
         }
-        match retention.forget(&[id]) {
-            Ok(()) => Reaped::One,
+        match self.blobs.remove_page(&unheld) {
+            Ok(failed) => {
+                for (id, error) in failed {
+                    kept_on_disk("remove_failed", Some(id), &error.to_string());
+                }
+            }
             Err(error) => {
-                kept_on_disk("retention_unwritten", Some(id), &error.to_string());
+                kept_on_disk("remove_failed", None, &error.to_string());
+                return Reaped::Clear;
+            }
+        }
+        match retention.forget(&settled) {
+            Ok(()) => Reaped::Page,
+            Err(error) => {
+                kept_on_disk("retention_unwritten", None, &error.to_string());
                 Reaped::Clear
             }
         }
@@ -3483,15 +3511,8 @@ where
             .collect()
     }
 
-    fn unheld(&self, id: &BlobId, running: &BTreeSet<BlobId>) -> Result<()> {
-        let held = running.contains(id) || self.named(id)?;
-        if held {
-            return Ok(());
-        }
-        if let Err(error) = self.blobs.remove(id) {
-            kept_on_disk("remove_failed", Some(*id), &error.to_string());
-        }
-        Ok(())
+    fn held(&self, id: &BlobId, running: &BTreeSet<BlobId>) -> Result<bool> {
+        Ok(running.contains(id) || self.named(id)?)
     }
 
     fn named(&self, id: &BlobId) -> Result<bool> {

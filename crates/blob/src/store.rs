@@ -495,6 +495,20 @@ impl Blobs {
     }
 
     pub fn remove(&self, id: &BlobId) -> Result<()> {
+        self.take_out(id)?;
+        self.sync()
+    }
+
+    pub fn remove_page(&self, ids: &[BlobId]) -> Result<Vec<(BlobId, Error)>> {
+        let failed = ids
+            .iter()
+            .filter_map(|id| self.take_out(id).err().map(|error| (*id, error)))
+            .collect();
+        self.sync()?;
+        Ok(failed)
+    }
+
+    fn take_out(&self, id: &BlobId) -> Result<()> {
         let mut log = self.log();
         let framed = log.unframe(id)?;
         let legacy = self.legacy(id);
@@ -507,8 +521,7 @@ impl Blobs {
         if framed {
             gone(fs::remove_file(self.framed_path(id)))?;
         }
-        gone(fs::remove_file(legacy))?;
-        self.sync()
+        gone(fs::remove_file(legacy))
     }
 
     pub fn promote(&self, stage: Stage) -> Result<Promoted> {

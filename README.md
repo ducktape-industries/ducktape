@@ -2319,10 +2319,10 @@ receipted a bundle, the blobs program marks it held, and stops listing who
 receipted. Each node keeps, as rows of its blob store (`blobs/bundles`), the
 bundles it has not settled (it lacks one of their blobs, or owes or awaits
 their receipt) and how far it has looked through the bundles the blobs program
-numbered, so a start reads those bundles alone. Whenever no block or command
-waits, the node's writer looks at the next bundle past that point, one a turn,
-until it reaches the blobs program's next number: from the first bundle on a
-first start, and again after each block. `--wait` follows the blobs program's confirmed writes until then.
+numbered, so a start reads those bundles alone. In the turn each block owes, and
+whenever no block or command waits, the node's writer looks at the next bundle
+past that point, one a turn, until it reaches the blobs program's next number:
+from the first bundle on a first start, and again after each block. `--wait` follows the blobs program's confirmed writes until then.
 Consensus never waits on a blob: a program reads a blob that a program put
 or a held bundle names (`ctx.blob_get`), and a node that lacks one when a
 block reads it fetches it over halo before it applies the block. When a round
@@ -2355,8 +2355,11 @@ the hold at its tip once half that window has passed and logs
 a hold is open, the source keeps the bytes of each blob a block above the
 hold's height releases and still answers them on `/v1/blobs`, though no
 program holds them; once no hold is below a blob's release, the writer drops
-them between blocks, one blob each time no block or command waits
-(`Host::reap`), so however much a long hold kept, its end lengthens no block. Nothing on chain changes: the roster, what a program reads and
+them between blocks (`Host::reap`), at most `host::REAP_PAGE` of them a turn, so
+however much a long hold kept, its end lengthens no block. Each block it applies
+owes one such turn before the next block or command, whatever waits, so a node
+that is always behind still catches up while its blocks release fewer than a page
+each on average; the rest go whenever no block or command waits. Nothing on chain changes: the roster, what a program reads and
 the roots are as they were. The source keeps the holds it admitted and the
 blobs they keep as rows of one store (`blobs/retention`), so both survive a
 restart alike: a restart drops nothing a hold still keeps, and the writer
