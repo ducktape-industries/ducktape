@@ -206,12 +206,12 @@ under `ops/`.
   forge change at once. Do not wait for a review round, do not open a
   follow-up "verify" pass. core's CI, `.forge/workflows/gates.toml` (the live-node grep, the locked
   lock and the workspace's tests) and `lint.toml` (the macOS clippy of what the macOS release
-  builds), runs once in the merge line on the squash a change lands (the merge
+  builds, and a check that every target compiles, tests included), runs once in the merge line on the squash a change lands (the merge
   lands only when every job core's required statuses name passes); that squash is the
   commit `main` then holds, so a push to `main` runs only the development
   release (`release-ducktape-development.toml`). `lint.toml` also runs on each
-  change opened or given a new head, so a macOS-only break shows before the
-  change asks to merge. A break found after the
+  change opened or given a new head, so a macOS-only break or a test that does not
+  compile shows before the change asks to merge. A break found after the
   merge is a new issue, not a reason to have waited.
 - **Gate what you touched, not the tree.** Run the per-crate clippy gate and
   the tests of the crates the diff changes. A whole-workspace run is for a

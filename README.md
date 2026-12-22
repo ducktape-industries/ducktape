@@ -2913,7 +2913,10 @@ merge when core's required statuses (forge `status_required`) name it. `live` fa
 that names the live node, `locked` checks that `Cargo.lock` resolves under `--locked`, and
 `tests` runs every test of the workspace on a compute slot labelled `udp`, whose sandbox gives a
 run UDP and Unix sockets of its own; it builds through `target-used cargo` and ends with
-`target-used sweep`, so the job's cache line keeps only the units that build used. `macos` runs
+`target-used sweep`, so the job's cache line keeps only the units that build used.
+`.forge/workflows/lint.toml` runs there too, and on each change opened or given a new head, so its
+author sees a red before asking to merge. Its `compile` checks that every target of every workspace
+crate compiles, tests included, and its `macos` runs
 clippy with `-D warnings` over what the macOS release builds (`node-bin` and `halo-bin`, with
 every workspace crate under them) on the compute slot labelled `mac-check`, the one place their
 macOS-only code compiles: a cross build from Linux has no macOS SDK for their dependencies' C.

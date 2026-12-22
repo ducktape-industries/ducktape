@@ -1,9 +1,12 @@
-# The macOS clippy of what the macOS release builds (node-bin and halo-bin, with every workspace crate
-# under them), on the Mac check slot, the one place its macOS-only code compiles: a Linux cross build
-# has no macOS SDK for its dependencies' C. It fails a change more often than any other gate and in
-# about a minute, so forge runs it on each change opened or given a new head, where its author sees it
-# before asking to merge, and again in the merge line on the change's squash, a required status. A
-# newer head ends the older head's run.
+# What a change most often fails to compile, so forge runs both on each change opened or given a new
+# head, where its author sees a red before asking to merge, and again in the merge line on the change's
+# squash, each a required status. A newer head ends the older head's run. macos is the clippy of what
+# the macOS release builds (node-bin and halo-bin, with every workspace crate under them), on the Mac
+# check slot, the one place its macOS-only code compiles: a Linux cross build has no macOS SDK for its
+# dependencies' C. compile checks every target of every workspace crate, their tests too, which macos
+# builds only for its two binaries: a test that does not compile fails its change's head, never first
+# in the merge line, where it costs every change behind it a slot. compile runs through the rust
+# toolchain's target-used and ends with its sweep, so its cache line keeps only the units it used.
 name = "lint"
 
 [on]
@@ -14,3 +17,9 @@ id = "macos"
 runs-on = ["mac-check"]
 image = "rust-1.96.1"
 steps = ["cargo clippy --locked -p node-bin -p halo-bin --all-targets -- -D warnings"]
+
+[[jobs]]
+id = "compile"
+runs-on = ["pods"]
+image = "rust-1.96.1"
+steps = ["target-used cargo check --locked --workspace --all-targets --keep-going", "target-used sweep"]
