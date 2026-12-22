@@ -1,6 +1,6 @@
-// The `/v1/watch` socket: one program's changes and the client's standing queries. It pulls what
-// moved since its last message, merged, only once it can send, and runs again at that view each
-// standing query whose read set those writes touched, sending what moved with the block or frame.
+// A follow: one program's changes and its client's standing queries, on a `/v1/watch` socket or one of
+// many on a session. It pulls what moved since its last message, merged, only once its line takes more,
+// and runs again at that view each standing query whose read set those writes touched.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -10,14 +10,15 @@ use abi::{Entry, Origin, ProgramId, Refusal, Scan, reason};
 use axum::body::Bytes;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, close_code};
 use commonware_cryptography::{Hasher as _, Sha256, sha256};
+use futures::channel::mpsc;
 use futures::stream::{SplitSink, SplitStream};
-use futures::{SinkExt as _, StreamExt as _, pin_mut};
+use futures::{SinkExt as _, Stream, StreamExt as _, pin_mut};
 use host::{Layer, ReadSet, Submission, Written};
 
-use crate::changes::{Merged, Pull, Told, Watched};
+use crate::changes::{Merged, Pull, Told, Watched, Writing};
 use crate::readers::Read;
 use crate::view::{Reading, View};
-use crate::wire::{MOST_LISTED, Outcome, Pushed, Watch};
+use crate::wire::{self, MOST_LISTED, Outcome, Pushed, Watch, Writes};
 use crate::{Context, Daemon, offload};
 
 pub(crate) struct Watching<E: Context> {
@@ -29,7 +30,7 @@ pub(crate) struct Watching<E: Context> {
 #[derive(Clone)]
 pub(crate) struct Follow {
     pub(crate) program: ProgramId,
-    pub(crate) prefixes: Vec<Vec<u8>>,
+    pub(crate) writes: Writes,
     pub(crate) seeds: bool,
     pub(crate) reader: Vec<u8>,
 }
@@ -62,6 +63,35 @@ fn owes<R>(seed: Seed, reading: Option<R>) -> Owes<R> {
 }
 
 impl Follow {
+    pub(crate) fn of(asked: wire::Follow, reader: Vec<u8>) -> Result<Follow, Refusal> {
+        let wire::Follow {
+            program,
+            writes,
+            seed,
+            ..
+        } = asked;
+        let most = abi::role::halo::MAX_PAGE;
+        let prefixes = match &writes {
+            Writes::Every => 0,
+            Writes::Under(prefixes) => prefixes.len(),
+        };
+        if prefixes > usize::try_from(most).unwrap_or(usize::MAX) {
+            let why = format!("a follow names at most {most} prefixes");
+            return Err(Refusal::new(reason::WRONG_STATE, why));
+        }
+        let unbounded_seed = seed && prefixes == 0;
+        if unbounded_seed {
+            let why = "a seed is read under prefixes only";
+            return Err(Refusal::new(reason::WRONG_STATE, why));
+        }
+        Ok(Follow {
+            program,
+            writes,
+            seeds: seed,
+            reader,
+        })
+    }
+
     fn owed(&self) -> Seed {
         match self.seeds {
             true => Seed::Owed,
@@ -70,12 +100,14 @@ impl Follow {
     }
 
     fn narrows(&self) -> bool {
-        !self.prefixes.is_empty()
+        matches!(self.writes, Writes::Under(_))
     }
 
     fn covers(&self, key: &[u8]) -> bool {
-        let under = |prefix: &Vec<u8>| key.starts_with(prefix);
-        !self.narrows() || self.prefixes.iter().any(under)
+        match &self.writes {
+            Writes::Every => true,
+            Writes::Under(prefixes) => prefixes.iter().any(|prefix| key.starts_with(prefix)),
+        }
     }
 
     fn narrowed(
@@ -133,13 +165,68 @@ enum Next<E: Context> {
 enum Flow {
     Watching,
     Pulled,
-    Stopped,
-    Ended,
-    Refused,
+    Over(Over),
 }
 
-struct Socket<E: Context> {
+pub(crate) enum Over {
+    Stopped,
+    Ended,
+    Refused(Refusal),
+    Malformed,
+}
+
+pub(crate) enum Said {
+    Pushed(Pushed),
+    /// A block that moved nothing of the follow, by its height.
+    Quiet(u64),
+}
+
+pub(crate) struct Gone;
+
+/// Where a follow says what it has: a socket of its own, or its place on a session.
+pub(crate) trait Line: Send {
+    fn say(&mut self, said: Said) -> impl Future<Output = Result<(), Gone>> + Send;
+}
+
+struct Alone {
     client: SplitSink<WebSocket, Message>,
+    writing: Arc<Writing>,
+}
+
+impl Alone {
+    async fn send(&mut self, message: Message) -> Result<(), Gone> {
+        self.writing.begin();
+        let sent = self.client.send(message).await;
+        self.writing.end();
+        sent.map_err(|_| Gone)
+    }
+}
+
+impl Line for Alone {
+    async fn say(&mut self, said: Said) -> Result<(), Gone> {
+        let message = match said {
+            Said::Pushed(pushed) => Message::Binary(abi::encode(&pushed).into()),
+            Said::Quiet(height) => ping(height),
+        };
+        self.send(message).await
+    }
+}
+
+/// A follow's place on a session, whose heads say the node is alive while the follow has nothing to say.
+pub(crate) struct Shared(pub(crate) mpsc::Sender<Vec<u8>>);
+
+impl Line for Shared {
+    async fn say(&mut self, said: Said) -> Result<(), Gone> {
+        let Said::Pushed(pushed) = said else {
+            return Ok(());
+        };
+        let pushed = abi::encode(&pushed);
+        self.0.send(pushed).await.map_err(|_| Gone)
+    }
+}
+
+struct Following<E: Context, L: Line> {
+    line: L,
     pull: Pull<E>,
     daemon: Arc<Daemon<E>>,
     standing: BTreeMap<u32, Standing>,
@@ -149,52 +236,114 @@ struct Socket<E: Context> {
 }
 
 pub(crate) async fn serve<E: Context>(socket: WebSocket, watching: Watching<E>) {
-    let Watching {
-        pull,
-        daemon,
-        follow,
-    } = watching;
     let (client, mut frames) = socket.split();
-    let mut pulling = pull.next();
-    let mut socket = Socket {
-        client,
-        pull,
-        daemon,
-        standing: BTreeMap::new(),
-        stopping: false,
-        seed: follow.owed(),
-        follow,
+    let writing = watching.pull.writing.clone();
+    let mut following = Following::of(Alone { client, writing }, watching);
+    let asks = frames.by_ref().map(|frame| heard(Some(frame)));
+    let closing = match following.run(asks).await {
+        Over::Ended => return,
+        Over::Stopped => return crate::server::goodbye(following.line.client).await,
+        Over::Refused(refusal) => CloseFrame {
+            code: close_code::POLICY,
+            reason: refusal.sentence.into(),
+        },
+        Over::Malformed => CloseFrame {
+            code: close_code::PROTOCOL,
+            reason: "a frame that is not a Watch".into(),
+        },
     };
-    loop {
-        let next = tokio::select! {
-            dropped = &mut socket.pull.cut, if !socket.stopping => match dropped {
-                Ok(()) => Next::Stopping,
-                Err(_) => Next::Ended,
-            },
-            merged = &mut pulling => merged.map_or(Next::Stopped, Next::Pulled),
-            frame = frames.next() => heard(frame),
-        };
-        let flow = match next {
-            Next::Pulled(merged) => socket.pulled(merged).await,
-            Next::Ask { id, frame } => socket.ask(id, frame).await,
-            Next::Drop(id) => socket.dropped(id),
-            Next::Pinged => Flow::Watching,
-            Next::Malformed => socket.malformed().await,
-            Next::Stopping => socket.stop(),
-            Next::Stopped => Flow::Stopped,
-            Next::Ended => Flow::Ended,
-        };
-        match flow {
-            Flow::Watching => {}
-            Flow::Pulled => pulling = socket.pull.next(),
-            Flow::Stopped => return crate::server::goodbye(socket.client).await,
-            Flow::Ended => return,
-            Flow::Refused => return socket.hear_close(frames).await,
+    following.close(closing, frames).await
+}
+
+/// Serves a follow on a session until it is over, and answers why.
+pub(crate) async fn shared<E: Context>(
+    line: Shared,
+    asks: mpsc::UnboundedReceiver<Watch>,
+    watching: Watching<E>,
+) -> Over {
+    Following::of(line, watching)
+        .run(asks.map(Next::from))
+        .await
+}
+
+impl<E: Context> From<Watch> for Next<E> {
+    fn from(watch: Watch) -> Next<E> {
+        match watch {
+            Watch::Ask { id, frame } => Next::Ask { id, frame },
+            Watch::Drop { id } => Next::Drop(id),
         }
     }
 }
 
-impl<E: Context> Socket<E> {
+impl<E: Context> Following<E, Alone> {
+    async fn close(mut self, closing: CloseFrame, frames: SplitStream<WebSocket>) {
+        let stopping = self.stopping;
+        let close = self.line.send(Message::Close(Some(closing)));
+        let closed = async {
+            if close.await.is_err() || stopping {
+                return;
+            }
+            let open = |frame: &Result<Message, _>| matches!(frame, Ok(message) if !matches!(message, Message::Close(_)));
+            frames
+                .take_while(|frame| std::future::ready(open(frame)))
+                .for_each(|_| std::future::ready(()))
+                .await;
+        };
+        tokio::select! {
+            () = closed => {}
+            _ = &mut self.pull.cut, if !stopping => {}
+        }
+    }
+}
+
+impl<E: Context, L: Line> Following<E, L> {
+    fn of(line: L, watching: Watching<E>) -> Following<E, L> {
+        let Watching {
+            pull,
+            daemon,
+            follow,
+        } = watching;
+        Following {
+            line,
+            pull,
+            daemon,
+            standing: BTreeMap::new(),
+            stopping: false,
+            seed: follow.owed(),
+            follow,
+        }
+    }
+
+    async fn run(&mut self, asks: impl Stream<Item = Next<E>>) -> Over {
+        pin_mut!(asks);
+        let mut pulling = self.pull.next();
+        loop {
+            let next = tokio::select! {
+                dropped = &mut self.pull.cut, if !self.stopping => match dropped {
+                    Ok(()) => Next::Stopping,
+                    Err(_) => Next::Ended,
+                },
+                merged = &mut pulling => merged.map_or(Next::Stopped, Next::Pulled),
+                ask = asks.next() => ask.unwrap_or(Next::Ended),
+            };
+            let flow = match next {
+                Next::Pulled(merged) => self.pulled(merged).await,
+                Next::Ask { id, frame } => self.ask(id, frame).await,
+                Next::Drop(id) => self.dropped(id),
+                Next::Pinged => Flow::Watching,
+                Next::Malformed => Flow::Over(Over::Malformed),
+                Next::Stopping => self.stop(),
+                Next::Stopped => Flow::Over(Over::Stopped),
+                Next::Ended => Flow::Over(Over::Ended),
+            };
+            match flow {
+                Flow::Watching => {}
+                Flow::Pulled => pulling = self.pull.next(),
+                Flow::Over(over) => return over,
+            }
+        }
+    }
+
     async fn pulled(&mut self, merged: Merged<E>) -> Flow {
         let Merged {
             height,
@@ -221,7 +370,7 @@ impl<E: Context> Socket<E> {
             .collect();
         let time = self.daemon.now();
         let Ok(newest) = self.daemon.view() else {
-            return Flow::Stopped;
+            return Flow::Over(Over::Stopped);
         };
         let ran = rerun(step, newest, reading, self.layer(), due, time).await;
         let answers: Vec<(u32, Outcome)> = ran
@@ -230,7 +379,7 @@ impl<E: Context> Socket<E> {
             .collect();
         let quiet = writes.is_empty() && answers.is_empty();
         if quiet {
-            return pulled_on(self.send(height, ping(height)).await);
+            return pulled_on(self.send(Said::Quiet(height)).await);
         }
         let block = match told {
             Told::Block { root } => Pushed::Block {
@@ -245,12 +394,12 @@ impl<E: Context> Socket<E> {
                 answers,
             },
         };
-        let sent = self.send(height, binary(&block)).await;
+        let sent = self.send(Said::Pushed(block)).await;
         let pings_too = closes && matches!(sent, Flow::Watching);
         if !pings_too {
             return pulled_on(sent);
         }
-        pulled_on(self.send(height, ping(height)).await)
+        pulled_on(self.send(Said::Quiet(height)).await)
     }
 
     async fn still_reads(&mut self) -> Result<(), Flow> {
@@ -258,9 +407,8 @@ impl<E: Context> Socket<E> {
             return Ok(());
         }
         let Ok(newest) = self.daemon.view() else {
-            return Err(Flow::Stopped);
+            return Err(Flow::Over(Over::Stopped));
         };
-        let height = newest.tip().height;
         let time = self.daemon.now();
         let reader = self.follow.reader.clone();
         let program = self.follow.program.clone();
@@ -273,18 +421,10 @@ impl<E: Context> Socket<E> {
             }
         })
         .await;
-        let refusal = match judged {
-            Ok(Ok(Ok(()))) => return Ok(()),
-            Ok(Ok(Err(refusal))) => refusal,
-            Ok(Err(_)) | Err(_) => return Err(Flow::Stopped),
-        };
-        let closing = CloseFrame {
-            code: close_code::POLICY,
-            reason: refusal.sentence.into(),
-        };
-        match self.send(height, Message::Close(Some(closing))).await {
-            Flow::Watching => Err(Flow::Refused),
-            other => Err(other),
+        match judged {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(refusal))) => Err(Flow::Over(Over::Refused(refusal))),
+            Ok(Err(_)) | Err(_) => Err(Flow::Over(Over::Stopped)),
         }
     }
 
@@ -294,7 +434,11 @@ impl<E: Context> Socket<E> {
             Owes::Nothing => return Seeded::Unread,
             Owes::Seed(reading) => reading,
         };
-        for prefix in self.follow.prefixes.clone() {
+        let prefixes = match &self.follow.writes {
+            Writes::Every => Vec::new(),
+            Writes::Under(prefixes) => prefixes.clone(),
+        };
+        for prefix in prefixes {
             let mut from = Some(prefix.clone());
             while let Some(lo) = from {
                 let layer = self.layer();
@@ -303,22 +447,22 @@ impl<E: Context> Socket<E> {
                 let hi = past(&prefix);
                 let read = offload(move || seed_page(&at, layer, &program, lo, hi)).await;
                 let Ok(Ok(entries)) = read else {
-                    return Seeded::Cut(Flow::Stopped);
+                    return Seeded::Cut(Flow::Over(Over::Stopped));
                 };
                 from = after_page(&entries);
                 let entries = entries
                     .into_iter()
                     .map(|Entry { key, value }| (key, value))
                     .collect();
-                let sent = self
-                    .send(height, binary(&Pushed::Seed { height, entries }))
-                    .await;
+                let page = Said::Pushed(Pushed::Seed { height, entries });
+                let sent = self.send(page).await;
                 if !matches!(sent, Flow::Watching) {
                     return Seeded::Cut(sent);
                 }
             }
         }
-        let sent = self.send(height, binary(&Pushed::Seeded { height })).await;
+        let seeded = Said::Pushed(Pushed::Seeded { height });
+        let sent = self.send(seeded).await;
         if !matches!(sent, Flow::Watching) {
             return Seeded::Cut(sent);
         }
@@ -343,10 +487,10 @@ impl<E: Context> Socket<E> {
         self.standing.remove(&id);
         let layer = self.layer();
         let Ok(reading) = self.daemon.current.reading(layer) else {
-            return Flow::Stopped;
+            return Flow::Over(Over::Stopped);
         };
         let Ok(newest) = self.daemon.view() else {
-            return Flow::Stopped;
+            return Flow::Over(Over::Stopped);
         };
         let height = reading.height();
         let step = reading.step();
@@ -364,7 +508,7 @@ impl<E: Context> Socket<E> {
             height,
             outcome,
         };
-        self.send(height, binary(&answer)).await
+        self.send(Said::Pushed(answer)).await
     }
 
     fn stand(&mut self, id: u32, step: u64, asked: Asked, ran: Ran) -> Outcome {
@@ -392,53 +536,17 @@ impl<E: Context> Socket<E> {
         Flow::Watching
     }
 
-    async fn malformed(&mut self) -> Flow {
-        let refused = CloseFrame {
-            code: close_code::PROTOCOL,
-            reason: "a frame that is not a Watch".into(),
-        };
-        let height = self.daemon.view().map_or(0, |view| view.tip().height);
-        match self.send(height, Message::Close(Some(refused))).await {
-            Flow::Watching => Flow::Refused,
-            other => other,
-        }
-    }
-
-    async fn hear_close(self, frames: SplitStream<WebSocket>) {
-        let Socket {
-            client: _client,
-            pull,
-            stopping,
-            ..
-        } = self;
-        if stopping {
-            return;
-        }
-        let until_close = frames
-            .take_while(|frame| {
-                let open = matches!(frame, Ok(message) if !matches!(message, Message::Close(_)));
-                std::future::ready(open)
-            })
-            .for_each(|_| std::future::ready(()));
-        tokio::select! {
-            () = until_close => {}
-            _ = pull.cut => {}
-        }
-    }
-
-    async fn send(&mut self, height: u64, message: Message) -> Flow {
-        self.pull.writing.begin(height);
-        let send = self.client.send(message);
-        pin_mut!(send);
+    async fn send(&mut self, said: Said) -> Flow {
+        let saying = self.line.say(said);
+        pin_mut!(saying);
         loop {
             tokio::select! {
-                sent = &mut send => {
-                    self.pull.writing.end();
-                    return sent.map_or(Flow::Ended, |()| Flow::Watching);
+                said = &mut saying => {
+                    return said.map_or(Flow::Over(Over::Ended), |()| Flow::Watching);
                 }
                 dropped = &mut self.pull.cut, if !self.stopping => match dropped {
                     Ok(()) => self.stopping = true,
-                    Err(_) => return Flow::Ended,
+                    Err(_) => return Flow::Over(Over::Ended),
                 },
             }
         }
@@ -529,8 +637,7 @@ fn heard<E: Context>(frame: Option<Result<Message, axum::Error>>) -> Next<E> {
 
 fn decoded<E: Context>(bytes: &[u8]) -> Next<E> {
     match abi::decode::<Watch>(bytes) {
-        Ok(Watch::Ask { id, frame }) => Next::Ask { id, frame },
-        Ok(Watch::Drop { id }) => Next::Drop(id),
+        Ok(watch) => Next::from(watch),
         Err(_) => Next::Malformed,
     }
 }
@@ -617,9 +724,7 @@ fn unserved() -> Refusal {
 fn pulled_on(flow: Flow) -> Flow {
     match flow {
         Flow::Watching | Flow::Pulled => Flow::Pulled,
-        Flow::Stopped => Flow::Stopped,
-        Flow::Ended => Flow::Ended,
-        Flow::Refused => Flow::Refused,
+        over => over,
     }
 }
 
@@ -656,10 +761,6 @@ fn past(prefix: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-fn binary(pushed: &Pushed) -> Message {
-    Message::Binary(abi::encode(pushed).into())
-}
-
 fn ping(height: u64) -> Message {
     Message::Ping(Bytes::copy_from_slice(&height.to_le_bytes()))
 }
@@ -673,12 +774,13 @@ mod tests {
 
     use abi::Entry;
     use axum::extract::ws::Message;
+    use futures::StreamExt as _;
 
     use super::{
-        Asked, MOST_LISTED, Next, Owes, Ran, Seed, Standing, after_page, heard, owes, past,
-        ran_refused,
+        Asked, Follow, Line as _, MOST_LISTED, Next, Owes, Ran, Said, Seed, Shared, Standing,
+        after_page, heard, owes, past, ran_refused,
     };
-    use crate::wire::{Outcome, Watch};
+    use crate::wire::{self, Outcome, Pushed, Watch, Writes};
 
     type E = commonware_runtime::tokio::Context;
 
@@ -688,6 +790,36 @@ mod tests {
         assert!(matches!(owes(Seed::Owed, Some(7)), Owes::Seed(7)));
         assert!(matches!(owes(Seed::Given, Some(8)), Owes::Writes));
         assert!(matches!(owes::<u64>(Seed::Given, None), Owes::Writes));
+    }
+
+    #[test]
+    fn a_follow_is_told_the_writes_it_names_and_none_where_it_names_no_prefix() {
+        let written = |writes: Writes| {
+            let asked = wire::Follow {
+                writes,
+                ..wire::Follow::keys("chat")
+            };
+            let follow = Follow::of(asked, Vec::new()).unwrap();
+            let keys = [b"room/1".to_vec(), b"seat/1".to_vec()];
+            let block = keys.into_iter().map(|key| (key, None)).collect();
+            let told = follow.narrowed(block).into_iter();
+            told.map(|(key, _)| key).collect::<Vec<_>>()
+        };
+        assert_eq!(written(Writes::Every).len(), 2);
+        assert_eq!(written(Writes::Under(vec![b"seat/".to_vec()])), [b"seat/1"]);
+        assert!(written(Writes::Under(Vec::new())).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_follow_on_a_session_says_what_moved_and_nothing_at_a_quiet_block() {
+        let (line, mut told) = futures::channel::mpsc::channel(1);
+        let mut line = Shared(line);
+        assert!(line.say(Said::Quiet(1)).await.is_ok());
+        let seeded = Pushed::Seeded { height: 2 };
+        assert!(line.say(Said::Pushed(seeded.clone())).await.is_ok());
+        assert_eq!(told.next().await, Some(abi::encode(&seeded)));
+        drop(line);
+        assert_eq!(told.next().await, None);
     }
 
     #[test]

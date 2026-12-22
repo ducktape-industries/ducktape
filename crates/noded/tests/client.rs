@@ -1,3 +1,5 @@
+#[path = "client/follows.rs"]
+mod follows;
 #[path = "client/held.rs"]
 mod held;
 

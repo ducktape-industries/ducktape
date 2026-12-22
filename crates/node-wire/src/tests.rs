@@ -434,6 +434,32 @@ fn a_setup_ask_and_its_answer_keep_the_bytes_an_installed_app_speaks() {
 }
 
 #[test]
+fn a_sessions_asks_for_the_heads_and_a_follow_come_after_the_two_it_always_had() {
+    let ask = |asked: SessionAsked| {
+        let ask = SessionAsk {
+            id: 1,
+            pass: None,
+            asked,
+        };
+        abi::encode(&ask).split_off(9)
+    };
+    assert_eq!(ask(SessionAsked::Release(2)), [1, 2, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(ask(SessionAsked::Heads), [2]);
+    let follow = Follow {
+        program: "p".into(),
+        keys: true,
+        flushed: false,
+        writes: Writes::Under(vec![vec![7]]),
+        seed: true,
+    };
+    let bytes = [3, 1, 0, 0, 0, b'p', 1, 0, 1, 1, 0, 0, 0, 1, 0, 0, 0, 7, 1];
+    assert_eq!(ask(SessionAsked::Follow(follow)), bytes);
+    let watch = Watch::Drop { id: 5 };
+    let watched = [4, 9, 0, 0, 0, 0, 0, 0, 0, 1, 5, 0, 0, 0];
+    assert_eq!(ask(SessionAsked::Watch { follow: 9, watch }), watched);
+}
+
+#[test]
 fn a_step_and_each_question_and_answer_keep_the_bytes_an_installed_app_speaks() {
     let text = |text: &str| [&(text.len() as u32).to_le_bytes()[..], text.as_bytes()].concat();
     let shown = Setup {

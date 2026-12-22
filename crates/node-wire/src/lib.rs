@@ -1,6 +1,7 @@
 //! What a node and its clients say to each other over `/v1`, every message and route once: the node,
 //! its own clients and the app link this crate, and a browser build does too.
 pub mod capabilities;
+pub mod follows;
 pub mod health;
 pub mod setup;
 pub mod storage;
@@ -314,6 +315,70 @@ pub struct SessionAsk {
 pub enum SessionAsked {
     Route { route: SessionRoute, body: Vec<u8> },
     Release(u64),
+    Heads,
+    Follow(Follow),
+    Watch { follow: u64, watch: Watch },
+}
+
+/// What a follow of one program carries, as `/v1/watch/<program>` reads it from its query.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct Follow {
+    pub program: ProgramId,
+    pub keys: bool,
+    pub flushed: bool,
+    pub writes: Writes,
+    pub seed: bool,
+}
+
+/// Which of its program's writes a follow is told; the answers it stands for come whatever these are.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub enum Writes {
+    Every,
+    /// Those of keys under one of these prefixes; none, where it names none.
+    Under(Vec<Vec<u8>>),
+}
+
+impl Follow {
+    pub fn keys(program: impl Into<ProgramId>) -> Follow {
+        Follow {
+            program: program.into(),
+            keys: true,
+            flushed: false,
+            writes: Writes::Every,
+            seed: false,
+        }
+    }
+
+    pub fn seeded(program: impl Into<ProgramId>, prefixes: &[Vec<u8>]) -> Follow {
+        Follow {
+            program: program.into(),
+            keys: false,
+            flushed: false,
+            writes: Writes::Under(prefixes.to_vec()),
+            seed: true,
+        }
+    }
+
+    /// The socket that carries this follow alone, for a node that serves none on a session.
+    pub fn socket(&self) -> String {
+        let named = [
+            (self.keys, "keys"),
+            (self.flushed, "flushed"),
+            (self.seed, "seed"),
+        ];
+        let named = named.into_iter().filter(|(asked, _)| *asked);
+        let mut words: Vec<String> = named.map(|(_, word)| word.to_owned()).collect();
+        let prefixes = match &self.writes {
+            Writes::Every => [].iter(),
+            Writes::Under(prefixes) => prefixes.iter(),
+        };
+        words.extend(prefixes.map(|prefix| format!("prefix={}", abi::hex(prefix))));
+        let query = match words.is_empty() {
+            true => String::new(),
+            false => format!("?{}", words.join("&")),
+        };
+        format!("{}/{}{query}", route::WATCH, self.program)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]

@@ -1,6 +1,6 @@
-// The `/v1/changes`, `/v1/heads` and `/v1/watch` fan-out: one task owns every socket's subscriber.
-// A changes or heads socket gets each block's word in its own queue. A confirmed watch opens on
-// the newest confirmed view and pulls the blocks since, merged; a flushed one, frames and rebuilds.
+// The `/v1/changes`, `/v1/heads`, `/v1/watch` and `/v1/session` fan-out: one task owns every socket's
+// subscribers. Changes and heads sockets come queued; a session is owed the newest head alone; a watch
+// pulls the blocks since its last, merged. All on one socket share its `Writing`, which this task judges.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -10,7 +10,7 @@ use abi::ProgramId;
 use consensus::Network;
 use futures::channel::{mpsc as queue, oneshot as cut};
 use state::Writes;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::Context;
 use crate::showing::{Heard, Rebuilt, Reconciled, Showing};
@@ -29,21 +29,41 @@ pub(crate) struct Subscriber<E: Context> {
     cut: cut::Sender<()>,
 }
 
+/// The message a socket is still being written, by the first block that came while it was.
 #[derive(Default)]
 pub(crate) struct Writing(AtomicU64);
 
+const IDLE: u64 = 0;
+const BEGUN: u64 = 1;
+const CAME: u64 = 2;
+
 impl Writing {
-    pub(crate) fn begin(&self, height: u64) {
-        self.0.store(height.saturating_add(1), Ordering::Relaxed);
+    pub(crate) fn begin(&self) {
+        self.0.store(BEGUN, Ordering::Relaxed);
+    }
+
+    /// Writes a queue's word of the block at `height`, as far behind as that queue is.
+    pub(crate) fn begin_queued(&self, height: u64) {
+        self.0
+            .store(came(height.saturating_add(1)), Ordering::Relaxed);
     }
 
     pub(crate) fn end(&self) {
-        self.0.store(0, Ordering::Relaxed);
+        self.0.store(IDLE, Ordering::Relaxed);
     }
 
-    fn since(&self) -> Option<u64> {
-        self.0.load(Ordering::Relaxed).checked_sub(1)
+    /// The first block that came while the message still written at `height` was.
+    fn since(&self, height: u64) -> Option<u64> {
+        let first = came(height);
+        let seen = self
+            .0
+            .compare_exchange(BEGUN, first, Ordering::Relaxed, Ordering::Relaxed);
+        seen.map_or_else(|earlier| earlier.checked_sub(CAME), |_| Some(height))
     }
+}
+
+fn came(height: u64) -> u64 {
+    height.saturating_add(CAME)
 }
 
 enum Delivery<E: Context> {
@@ -51,6 +71,7 @@ enum Delivery<E: Context> {
         follows: Follows,
         sender: queue::UnboundedSender<Published>,
     },
+    Newest(watch::Sender<Option<Head>>),
     Pulled(Pulled<E>),
 }
 
@@ -72,6 +93,12 @@ struct Pulled<E: Context> {
 pub(crate) struct Subscription {
     pub(crate) changes: queue::UnboundedReceiver<Published>,
     pub(crate) writing: Arc<Writing>,
+    pub(crate) cut: cut::Receiver<()>,
+}
+
+/// The newest head of the node, whatever its reader missed.
+pub(crate) struct Newest {
+    pub(crate) head: watch::Receiver<Option<Head>>,
     pub(crate) cut: cut::Receiver<()>,
 }
 
@@ -203,7 +230,7 @@ impl<E: Context> Changes<E> {
 
     pub(crate) fn subscribe(&self, follows: Follows) -> Subscription {
         let (sender, changes) = queue::unbounded();
-        let seated = self.seat(Delivery::Queued { follows, sender });
+        let seated = self.seat(Arc::default(), Delivery::Queued { follows, sender });
         Subscription {
             changes,
             writing: seated.writing,
@@ -211,7 +238,22 @@ impl<E: Context> Changes<E> {
         }
     }
 
-    pub(crate) fn pull(&self, program: ProgramId, keys: bool, watched: Watched) -> Pull<E> {
+    pub(crate) fn newest_on(&self, writing: Arc<Writing>) -> Newest {
+        let (sender, head) = watch::channel(None);
+        let seated = self.seat(writing, Delivery::Newest(sender));
+        Newest {
+            head,
+            cut: seated.cut,
+        }
+    }
+
+    pub(crate) fn pull_on(
+        &self,
+        writing: Arc<Writing>,
+        program: ProgramId,
+        keys: bool,
+        watched: Watched,
+    ) -> Pull<E> {
         let pulled = Pulled {
             program,
             keys,
@@ -219,7 +261,7 @@ impl<E: Context> Changes<E> {
             merged: None,
             asked: None,
         };
-        let seated = self.seat(Delivery::Pulled(pulled));
+        let seated = self.seat(writing, Delivery::Pulled(pulled));
         Pull {
             socket: seated.socket,
             changes: self.clone(),
@@ -242,10 +284,9 @@ impl<E: Context> Changes<E> {
         }
     }
 
-    fn seat(&self, delivery: Delivery<E>) -> Seated {
+    fn seat(&self, writing: Arc<Writing>, delivery: Delivery<E>) -> Seated {
         let socket = self.sockets.fetch_add(1, Ordering::Relaxed);
         let (cut, dropped) = cut::channel();
-        let writing = Arc::new(Writing::default());
         let subscriber = Subscriber {
             socket,
             delivery,
@@ -331,6 +372,9 @@ fn subscribed<E: Context>(fanout: &mut Fanout<E>, mut subscriber: Subscriber<E>)
             follows: Follows::Program { .. },
             ..
         } => true,
+        Delivery::Newest(newest) => fanout
+            .head
+            .is_none_or(|head| newest.send(Some(head)).is_ok()),
         Delivery::Pulled(pulled) => pulled.seat(fanout.confirmed.as_ref()),
     };
     if kept {
@@ -380,14 +424,15 @@ fn written<E: Context>(fanout: &mut Fanout<E>, wrote: Wrote<E>) -> Flow {
         .checked_sub(fanout.network.epoch_length)
         .filter(|_| closes);
     fanout.subscribers.retain(|_, subscriber| {
-        let stalled =
-            last.is_some_and(|last| subscriber.writing.since().is_some_and(|since| since < last));
+        let since = subscriber.writing.since(height);
+        let stalled = last.is_some_and(|last| since.is_some_and(|since| since <= last));
         let gone = subscriber.cut.is_canceled();
         if stalled || gone {
             return false;
         }
         match &mut subscriber.delivery {
             Delivery::Queued { follows, sender } => queued(sender, follows, &wrote, closes),
+            Delivery::Newest(newest) => newest.send(Some(wrote.head)).is_ok(),
             Delivery::Pulled(pulled) => pulled.add(&wrote, closes),
         }
     });
@@ -431,7 +476,7 @@ fn tell<E: Context>(fanout: &mut Fanout<E>, reconciled: &Reconciled<Arc<Speculat
             return false;
         }
         match &mut subscriber.delivery {
-            Delivery::Queued { .. } => true,
+            Delivery::Queued { .. } | Delivery::Newest(_) => true,
             Delivery::Pulled(pulled) => pulled.tell(reconciled, &places),
         }
     });

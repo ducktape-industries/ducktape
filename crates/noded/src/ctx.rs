@@ -356,13 +356,15 @@ impl<E: Context> Ctx<E> {
 
     pub(crate) fn watch(
         self,
-        program: ProgramId,
+        writing: Arc<crate::changes::Writing>,
         keys: bool,
         watched: Watched,
         follow: crate::standing::Follow,
     ) -> crate::standing::Watching<E> {
+        let program = follow.program.clone();
+        let changes = &self.daemon.changes;
         crate::standing::Watching {
-            pull: self.daemon.changes.pull(program, keys, watched),
+            pull: changes.pull_on(writing, program, keys, watched),
             daemon: self.daemon,
             follow,
         }

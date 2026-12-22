@@ -2108,7 +2108,37 @@ where the answer broke. Asks are answered as each is ready, in no order between
 them. A head an ask pins stays pinned until the session sends `Release` with
 that ask's id or its socket ends, as a pin over HTTP lives while its answer is
 held open. A node that serves this names `session` in `/v1/capabilities`, and a
-halo runs nothing against a node that does not. `Ask::Signed(frame)` runs as
+halo runs nothing against a node that does not.
+
+A session also carries every follow a client keeps, so a client that follows many
+programs holds one connection and hears one message at a quiet block. `Heads`
+is what `/v1/heads` says and `Follow(Follow { program, keys, flushed, writes,
+seed })` what `/v1/watch/<program>` with those parameters says (`writes` is `Every`, or `Under(prefixes)`,
+which names no prefix where only the standing queries' answers are wanted), each answered
+`Status(200)` and then one `Body` for each message, the borsh `Head` or `Pushed` of that
+socket; a refusal is the route's status and body, then `Ended`. `Watch { follow,
+watch }` hands a `Watch` to the follow asked under the id `follow`, and
+`Release(id)` ends a follow as it ends a pin. A follow says nothing at a block
+that moves nothing of its own: the heads are how the session says its node is
+alive, so a follow asked before `Heads` is refused `wrong_state`. `Heads` is
+asked once and lasts as long as the session: a second is refused `wrong_state`
+under its own id, and no `Release` ends the first. Nothing queues for a session:
+the node chooses what it says next only once its client has taken the last
+message, each follow is owed at most one, with newer blocks and answers joined
+into it as a watch socket's are, and the heads only their newest. So a slow
+client misses heads and never hears an old one, and a slow follow holds back none
+of the others. A follow that ends, its reader no longer admitted say, is told
+`Cut(why)` alone. The epoch cut judges the session by the one message being
+written: at an epoch's last block a session still being written a message begun
+before the previous epoch's last block ends, with every follow on it, so one that
+goes on taking messages, however slowly, is never cut. A node that stops ends it
+with a going-away close frame. A node that serves this
+names `session_follows`; for a node that does not, a client opens each follow and
+the heads as sockets of their own. `crates/node-wire/src/follows.rs` is a client's half,
+which `node-client` and the app both link: one session for each node, open while
+anything reads it.
+
+`Ask::Signed(frame)` runs as
 `Origin::External` of its signer, while its anchor is one of the last
 `host::ANCHOR_WINDOW` blocks, as an op's must be, so a captured query is not
 read again later. `Ask::Unsigned { target, payload }` is
@@ -2307,9 +2337,11 @@ that reader is gone. A halo holds at its node through the same hold client
 (`node_client::Holder`), since it asks for rows and then for the blobs they
 name in separate requests: from the lowest height a placed run or query still
 reads at, taken again as soon as the node ends it. It ends every
-`/v1/changes`, `/v1/heads` and `/v1/watch` socket then, since the blocks it
-skipped are told to none of them, so a follower subscribes again and reads at
-the new head (a heads socket opens on it, as the source names it), and the live relay re-reads every grant and key it admitted. A
+`/v1/changes`, `/v1/heads` and `/v1/watch` socket then, and every `/v1/session`
+that hears the heads, with all its pins and follows, since the blocks it
+skipped are told to none of them. So a follower asks again and reads at the new
+head (a heads socket, and a session's heads, open on it, as the source names it),
+and the live relay re-reads every grant and key it admitted. A
 stop asked while it waits or re-adopts is answered at once. A stop while it re-adopts
 leaves a state with no height: when the node starts again, it joins again
 from its source by itself, writes the anchor it joined at, and logs
@@ -2544,8 +2576,8 @@ cross it: each frame the node predicts whose op flushes is sent at once as
 predicted over; each block is sent once the pool has rebuilt the layer over
 it, holding only the keys whose value differs from what the socket was told,
 the keys of a dropped frame among them; asks and reruns read that layer.
-Pings and the epoch cut are as on `/v1/changes`, and a frame that is not a
-`Watch` ends the socket.
+Pings are as on `/v1/changes`, the epoch cut is judged as a session's, by the one
+message being written, and a frame that is not a `Watch` ends the socket.
 
 `&prefix=<hex>` (any number of them) narrows a watch's `writes` to the keys
 under those prefixes, and the socket's reader is judged by the read lists again
@@ -2565,7 +2597,8 @@ serves beyond its contract, all kept in `crates/node-wire/src/capabilities.rs`.
 A client uses a capability only when its node names it and passes over a name
 it does not know, so a newer client never sends an older node a value it
 cannot decode. `flushed` is the flushed layer: `Layer::Flushed` in a query and
-`&flushed` on `/v1/watch`; `lane_call` is `/v1/lane/call`. A node from before the route
+`&flushed` on `/v1/watch`; `lane_call` is `/v1/lane/call`; `session_follows` is
+`Heads`, `Follow` and `Watch` on `/v1/session`. A node from before the route
 answers 404, which a client reads as no capabilities.
 
 `POST /v1/lane/call` takes a borsh `noded::wire::LaneCall` (`node`, `lane`, `meta`,
@@ -2767,7 +2800,7 @@ client that reads is never cut however late its pongs come.
 
 `ducktape shutdown`, SIGTERM and SIGINT stop `ducktape run` the same way.
 The node stops taking blocks and lets the block it is applying finish. It
-closes every `/v1/changes`, `/v1/watch` and `/v1/heads` socket with a going-away close frame, flushes its
+closes every `/v1/changes`, `/v1/watch` and `/v1/heads` socket, and every `/v1/session` that hears the heads, with a going-away close frame, flushes its
 state to disk and exits 0, so the next start replays no write log. A signal
 that arrives while the node is still opening its state ends the start at
 once.

@@ -25,13 +25,14 @@ use http_body_util::{BodyExt as _, LengthLimitError, Limited};
 use node::{BLOCK_BYTES, Preconfirm, Taken};
 use statesync::Request as SyncRequest;
 
-use crate::changes::{self, Fanout, Published, Subscription, Watched};
+use crate::changes::{self, Fanout, Newest, Published, Subscription, Watched, Writing};
 use crate::ctx::Ctx;
 use crate::readers::{Pass, Read as Reading};
+use crate::standing::{Watching, shared};
 use crate::wire::{
     Admin, BlockAsk, Blocks, CatalogAsk, CatalogPage, ConsentAsk, Consented, FactsAsk, FactsPage,
-    Finalized, Located, Network, Page, PartPut, Play, Query, Submit, Submitted, TxAsk, TxPage,
-    TxRange, route,
+    Finalized, Follow, Located, Network, Page, PartPut, Play, Query, Submit, Submitted, TxAsk,
+    TxPage, TxRange, Writes, route,
 };
 use crate::{Context, Daemon, cores, offload};
 
@@ -186,6 +187,7 @@ enum Heard {
 fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
     let http = daemon.http.clone();
     let web = daemon.web.clone();
+    let following = Following(daemon.clone());
     let routes = api(&daemon)
         .route(halo::RELAY_ROUTE, get(halo_relay::<E>))
         .route(halo::SEEN_ROUTE, get(seen))
@@ -199,7 +201,7 @@ fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
     let routes = routes
         .layer(node_home::cors())
         .layer(axum::middleware::from_fn_with_state(http, traffic::counted));
-    session::sessioned(routes)
+    session::sessioned(routes, following)
 }
 
 fn api<E: Context>(daemon: &Arc<Daemon<E>>) -> Router<Arc<Daemon<E>>> {
@@ -320,6 +322,7 @@ fn judged_chain<E: Context>(
 
 pub(crate) fn halo_lane_router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
     let http = daemon.http.clone();
+    let following = Following(daemon.clone());
     let routes = api(&daemon)
         .fallback(unrouted)
         .layer(axum::middleware::from_fn_with_state(
@@ -328,7 +331,41 @@ pub(crate) fn halo_lane_router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
         ))
         .with_state(daemon)
         .layer(axum::middleware::from_fn_with_state(http, traffic::counted));
-    session::sessioned(routes)
+    session::sessioned(routes, following)
+}
+
+struct Following<E: Context>(Arc<Daemon<E>>);
+
+impl<E: Context> Clone for Following<E> {
+    fn clone(&self) -> Self {
+        Following(self.0.clone())
+    }
+}
+
+impl<E: Context> session::Followed for Following<E> {
+    fn heads(&self, writing: Arc<Writing>) -> Newest {
+        self.0.changes.newest_on(writing)
+    }
+
+    fn follow(&self, writing: Arc<Writing>, asked: session::Asked) -> session::Telling {
+        let session::Asked { pass, follow, asks } = asked;
+        let daemon = self.0.clone();
+        let telling = async move {
+            let reader = match Pass::checked(&daemon, pass).await {
+                Ok(Pass(reader)) => reader,
+                Err(refused) => return session::refused(refused).await,
+            };
+            let ctx = match Ctx::of(&daemon) {
+                Ok(ctx) => ctx,
+                Err(error) => return session::refused(failed::<()>(error).into_response()).await,
+            };
+            match watched(ctx, writing, follow, reader).await {
+                Ok(watching) => session::followed(|line| shared(line, asks, watching)),
+                Err(refused) => session::refused(refused).await,
+            }
+        };
+        futures::stream::once(telling).flatten().boxed()
+    }
 }
 
 async fn unrouted(method: axum::http::Method, uri: axum::http::Uri) -> Response {
@@ -1401,55 +1438,50 @@ async fn watching<E: Context>(
     Pass(reader): Pass,
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    let follow = match followed(query.as_deref(), &program, &reader) {
+    let follow = match followed(query.as_deref(), program) {
         Ok(follow) => follow,
         Err(refusal) => return Reply::<()>::Refused(refusal).into_response(),
     };
-    if let Err(refused) = admitted(&ctx, reader, &Reading::Program(&program)).await {
-        return refused;
+    match watched(ctx, Arc::default(), follow, reader).await {
+        Ok(watching) => upgrade.on_upgrade(move |socket| crate::standing::serve(socket, watching)),
+        Err(refused) => refused,
     }
-    let keys = asked(query.as_deref(), "keys");
-    let watched = match asked(query.as_deref(), "flushed") {
+}
+
+async fn watched<E: Context>(
+    ctx: Ctx<E>,
+    writing: Arc<Writing>,
+    asked: Follow,
+    reader: Vec<u8>,
+) -> Result<Watching<E>, Response> {
+    let keys = asked.keys;
+    let watched = match asked.flushed {
         true => Watched::Flushed,
         false => Watched::Confirmed,
     };
-    let watching = ctx.watch(program, keys, watched, follow);
-    upgrade.on_upgrade(move |socket| crate::standing::serve(socket, watching))
+    let follow = crate::standing::Follow::of(asked, reader.clone())
+        .map_err(|refusal| Reply::<()>::Refused(refusal).into_response())?;
+    admitted(&ctx, reader, &Reading::Program(&follow.program)).await?;
+    Ok(ctx.watch(writing, keys, watched, follow))
 }
 
-fn followed(
-    query: Option<&str>,
-    program: &ProgramId,
-    reader: &[u8],
-) -> Result<crate::standing::Follow, abi::Refusal> {
-    let words = query.map_or(Vec::new(), |query| query.split('&').collect());
-    let mut prefixes = Vec::new();
-    for word in &words {
-        let Some(prefix) = word.strip_prefix("prefix=") else {
-            continue;
-        };
-        let decoded = hex::decode(prefix)
-            .map_err(|_| abi::Refusal::new(abi::reason::WRONG_STATE, "a prefix is not hex"))?;
-        prefixes.push(decoded);
-    }
-    let most = abi::role::halo::MAX_PAGE;
-    if prefixes.len() > usize::try_from(most).unwrap_or(usize::MAX) {
-        let why = format!("a follow names at most {most} prefixes");
-        return Err(abi::Refusal::new(abi::reason::WRONG_STATE, why));
-    }
-    let seeds = words.contains(&"seed");
-    let unbounded_seed = seeds && prefixes.is_empty();
-    if unbounded_seed {
-        return Err(abi::Refusal::new(
-            abi::reason::WRONG_STATE,
-            "a seed is read under prefixes only",
-        ));
-    }
-    Ok(crate::standing::Follow {
-        program: program.clone(),
-        prefixes,
-        seeds,
-        reader: reader.to_vec(),
+fn followed(query: Option<&str>, program: ProgramId) -> Result<Follow, abi::Refusal> {
+    let words = query.unwrap_or_default().split('&');
+    let prefixes = words
+        .filter_map(|word| word.strip_prefix("prefix="))
+        .map(hex::decode)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| abi::Refusal::new(abi::reason::WRONG_STATE, "a prefix is not hex"))?;
+    let writes = match prefixes.is_empty() {
+        true => Writes::Every,
+        false => Writes::Under(prefixes),
+    };
+    Ok(Follow {
+        program,
+        keys: asked(query, "keys"),
+        flushed: asked(query, "flushed"),
+        writes,
+        seed: asked(query, "seed"),
     })
 }
 
@@ -1523,7 +1555,7 @@ where
             Next::Ended => return,
         };
         // a client that stopped reading holds the send: its cut ends it
-        writing.begin(height);
+        writing.begin_queued(height);
         let send = client.send(message);
         pin_mut!(send);
         loop {
@@ -1543,11 +1575,15 @@ where
 }
 
 pub(crate) async fn goodbye(mut client: impl futures::Sink<Message> + Unpin) {
+    let _ = client.send(closing()).await;
+}
+
+fn closing() -> Message {
     let stopped = CloseFrame {
         code: close_code::AWAY,
         reason: "the node stopped".into(),
     };
-    let _ = client.send(Message::Close(Some(stopped))).await;
+    Message::Close(Some(stopped))
 }
 
 async fn blocks<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<Page> {
@@ -2324,6 +2360,7 @@ mod tests {
             crate::wire::capabilities::LANE_CALL,
             crate::wire::capabilities::FOLLOW,
             crate::wire::capabilities::SESSION,
+            crate::wire::capabilities::SESSION_FOLLOWS,
         ];
         assert_eq!(names, served.map(str::to_owned));
     }

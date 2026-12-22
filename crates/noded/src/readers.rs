@@ -190,7 +190,16 @@ impl<E: Context> FromRequestParts<Arc<Daemon<E>>> for Pass {
         parts: &mut Parts,
         daemon: &Arc<Daemon<E>>,
     ) -> Result<Pass, Response> {
-        let Some(carried) = carried(parts) else {
+        Pass::checked(daemon, carried(parts)).await
+    }
+}
+
+impl Pass {
+    pub(crate) async fn checked<E: Context>(
+        daemon: &Arc<Daemon<E>>,
+        carried: Option<String>,
+    ) -> Result<Pass, Response> {
+        let Some(carried) = carried else {
             return Ok(Pass(Vec::new()));
         };
         let network = daemon.descriptor.id();

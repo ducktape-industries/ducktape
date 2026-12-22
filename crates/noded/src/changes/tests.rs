@@ -177,8 +177,8 @@ fn a_socket_still_writing_a_block_from_before_the_last_close_is_cut_and_one_writ
         changes.wrote(wrote(height, None));
     }
     step(&mut fanout);
-    stalled.writing.begin(2);
-    slow.writing.begin(3);
+    stalled.writing.begin_queued(2);
+    slow.writing.begin_queued(3);
     for height in 4..=7 {
         changes.wrote(wrote(height, None));
     }
@@ -196,6 +196,58 @@ fn a_socket_still_writing_a_block_from_before_the_last_close_is_cut_and_one_writ
         matches!(stalled.changes.next().now_or_never(), Some(None)),
         "the stalled socket was cut"
     );
+}
+
+#[test]
+fn a_session_is_owed_the_newest_head_alone_and_opens_on_the_nodes() {
+    let (changes, mut fanout) = Changes::<E>::new(network());
+    changes.opened(head(1), None);
+    let mut newest = changes.newest_on(Arc::default());
+    step(&mut fanout);
+    let mut owed = || {
+        let moved = newest.head.has_changed().unwrap();
+        moved.then(|| newest.head.borrow_and_update().unwrap().height)
+    };
+    assert_eq!(owed(), Some(1));
+    for height in 2..=9 {
+        changes.wrote(wrote(height, None));
+    }
+    step(&mut fanout);
+    assert_eq!((owed(), owed()), (Some(9), None));
+}
+
+#[test]
+fn a_session_is_cut_for_one_message_begun_before_the_last_close_and_never_for_many() {
+    let (changes, mut fanout) = Changes::<E>::new(network());
+    let session = || {
+        let writing = Arc::<Writing>::default();
+        (writing.clone(), changes.newest_on(writing))
+    };
+    let (stalled, mut stalled_seat) = session();
+    let (slow, mut slow_seat) = session();
+    let (steady, mut steady_seat) = session();
+    for height in 1..=7 {
+        steady.end();
+        steady.begin();
+        if height == 3 {
+            stalled.begin();
+        }
+        if height == 4 {
+            slow.begin();
+        }
+        changes.wrote(wrote(height, None));
+        step(&mut fanout);
+    }
+    assert!((&mut stalled_seat.cut).now_or_never().is_some());
+    assert!((&mut slow_seat.cut).now_or_never().is_none());
+    for height in 8..=40 {
+        steady.end();
+        steady.begin();
+        changes.wrote(wrote(height, None));
+        step(&mut fanout);
+    }
+    assert!((&mut slow_seat.cut).now_or_never().is_some());
+    assert!((&mut steady_seat.cut).now_or_never().is_none());
 }
 
 fn wrote_keys(height: u64, writes: &[(&str, &str)]) -> Wrote<E> {
@@ -235,7 +287,7 @@ fn a_watch_socket_that_pulls_late_gets_every_block_since_merged_into_one_then_wa
     let (changes, fanout) = Changes::<E>::new(network);
     runtime.spawn(fan(fanout));
     runtime.block_on(async {
-        let pull = changes.pull("probe".into(), false, Watched::Confirmed);
+        let pull = changes.pull_on(Arc::default(), "probe".into(), false, Watched::Confirmed);
         changes.wrote(wrote_keys(1, &[("probe", "a"), ("other", "x")]));
         changes.wrote(wrote_keys(2, &[("probe", "a"), ("probe", "b")]));
         let first = pull.next();
@@ -315,8 +367,8 @@ fn a_confirmed_watch_opens_at_once_on_the_view_the_node_started_on_and_merges_ea
         let (changes, mut fanout) = Changes::<E>::new(network());
         let started = founded.first.tip().height;
         changes.opened(head(started), Some(founded.first.clone()));
-        let confirmed = changes.pull("probe".into(), false, Watched::Confirmed);
-        let flushed = changes.pull("probe".into(), false, Watched::Flushed);
+        let confirmed = changes.pull_on(Arc::default(), "probe".into(), false, Watched::Confirmed);
+        let flushed = changes.pull_on(Arc::default(), "probe".into(), false, Watched::Flushed);
         let opening = confirmed.next();
         let mut unflushed = flushed.next();
         step(&mut fanout);
@@ -355,7 +407,7 @@ fn a_watch_waits_where_no_view_is_pinned_at_the_head_and_opens_at_once_after_a_c
     crate::view::tests::founded(|founded| async move {
         let (changes, mut fanout) = Changes::<E>::new(network());
         changes.wrote(wrote(founded.first.tip().height, None));
-        let unpinned = changes.pull("probe".into(), false, Watched::Confirmed);
+        let unpinned = changes.pull_on(Arc::default(), "probe".into(), false, Watched::Confirmed);
         let mut waiting = unpinned.next();
         step(&mut fanout);
         let unanswered = (&mut waiting).now_or_never().is_none();
@@ -369,7 +421,7 @@ fn a_watch_waits_where_no_view_is_pinned_at_the_head_and_opens_at_once_after_a_c
         assert!(cutting.as_mut().now_or_never().is_none());
         step(&mut fanout);
         assert_eq!(cutting.now_or_never(), Some(()));
-        let reseated = changes.pull("probe".into(), false, Watched::Confirmed);
+        let reseated = changes.pull_on(Arc::default(), "probe".into(), false, Watched::Confirmed);
         let opening = reseated.next();
         step(&mut fanout);
         let merged = opening

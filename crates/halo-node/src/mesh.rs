@@ -16,7 +16,7 @@ use abi::Roles;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use futures::{Stream, StreamExt};
 use halo::{Class, Halo, Seat};
-use node_client::wire::{Change, Head};
+use node_client::wire::{Head, Pushed};
 use node_client::{Client, roles_the_seating_reads, seating};
 use tokio::sync::watch;
 
@@ -507,7 +507,7 @@ async fn ways_linked(
     }
 }
 
-type Writes = Pin<Box<dyn Stream<Item = node_client::Result<Change>> + Send>>;
+type Writes = Pin<Box<dyn Stream<Item = node_client::Result<Pushed>> + Send>>;
 
 type Written = Vec<Writes>;
 
@@ -531,7 +531,7 @@ async fn writes(client: &Client, roles: &Roles, role: &str) -> Result<Writes> {
             "the network binds no program to the {role} role the seating reads"
         )));
     };
-    let writes: Writes = Box::pin(client.changes(program).await?);
+    let writes: Writes = Box::pin(client.written(program).await?);
     Ok(writes)
 }
 

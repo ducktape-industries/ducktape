@@ -24,6 +24,8 @@ pub enum Error {
     Failed { status: u16, sentence: String },
     #[error("the node closed its change stream")]
     Closed,
+    #[error("the follow ended: {0}")]
+    Unfollowed(String),
     #[error("the node's answer ended before every blob it counted")]
     Short,
     #[error("no block carried the frame before its anchor aged out")]

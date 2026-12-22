@@ -174,7 +174,9 @@ fn node_back(asking: &str, away: u64) {
 fn failed(error: &node_client::Error) -> Failed {
     use node_client::Error;
     match error {
-        Error::Io(_) | Error::Closed | Error::Short | Error::Cut => Failed::NodeAway,
+        Error::Io(_) | Error::Closed | Error::Unfollowed(_) | Error::Short | Error::Cut => {
+            Failed::NodeAway
+        }
         Error::Failed { status, .. } => failed_with(*status),
         Error::Http(error) => http_failed(error),
         Error::Ws(error) => ws_failed(error),

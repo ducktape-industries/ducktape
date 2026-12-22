@@ -249,10 +249,11 @@ async fn a_settled_round_is_woken_by_a_block_that_writes(program_written: &'stat
                 upgrade.on_upgrade(move |mut socket| async move {
                     if let Some(wrote) = wrote {
                         let _ = wrote.await;
-                        let change = Change {
+                        let change = Pushed::Block {
                             height: 7,
                             root: abi::Root([0; 32]),
                             writes: vec![(b"m/".to_vec(), None)],
+                            answers: Vec::new(),
                         };
                         let _ = socket
                             .send(Message::Binary(abi::encode(&change).into()))
@@ -262,7 +263,7 @@ async fn a_settled_round_is_woken_by_a_block_that_writes(program_written: &'stat
                 })
             }
         });
-        app = app.route(&format!("/v1/changes/{program}"), follow);
+        app = app.route(&format!("/v1/watch/{program}"), follow);
     }
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;

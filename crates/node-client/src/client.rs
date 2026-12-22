@@ -16,9 +16,10 @@ use tokio_tungstenite::tungstenite::handshake::client::Request;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::wire::{
-    Ask, BlockAsk, BlockRef, Blocks, Change, FactsAsk, FactsPage, Finalized, HaloSelf, Head,
-    Located, Network, Page, PartPut, Pinned, PinnedScan, Play, Pushed, Query, READ_HEADER,
-    READ_PARAM, SessionRoute, Status, Submit, Submitted, TxAsk, TxPage, TxRange, activity, route,
+    self, Ask, BlockAsk, BlockRef, Blocks, Change, FactsAsk, FactsPage, Finalized, Follow,
+    HaloSelf, Head, Located, Network, Page, PartPut, Pinned, PinnedScan, Play, Pushed, Query,
+    READ_HEADER, READ_PARAM, SessionRoute, Status, Submit, Submitted, TxAsk, TxPage, TxRange,
+    activity, route,
 };
 use crate::{Error, Result};
 
@@ -37,6 +38,7 @@ pub struct Client {
     anchor: Arc<Mutex<Option<Anchor>>>,
     keepalive: Option<Keepalive>,
     session: Option<Arc<Session>>,
+    follows: Arc<follows::Shared>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +72,7 @@ impl Client {
             anchor: Arc::default(),
             keepalive: None,
             session: None,
+            follows: Arc::default(),
         }
     }
 
@@ -91,6 +94,7 @@ impl Client {
             anchor: Arc::default(),
             keepalive: Some(keepalive),
             session: None,
+            follows: Arc::default(),
         })
     }
 
@@ -108,6 +112,7 @@ impl Client {
             anchor: Arc::default(),
             keepalive: None,
             session: None,
+            follows: Arc::default(),
         })
     }
 
@@ -868,31 +873,64 @@ impl Client {
         self.socket(format!("{}/{program}", route::CHANGES)).await
     }
 
+    /// The entries under `prefixes` of `program`, then each block's writes under them.
     pub async fn follow(
         &self,
         program: &str,
         prefixes: &[Vec<u8>],
     ) -> Result<impl Stream<Item = Result<Pushed>> + Unpin + use<>> {
-        let words: Vec<String> = prefixes
-            .iter()
-            .map(|prefix| format!("prefix={}", hex::encode(prefix)))
-            .collect();
-        let path = format!("{}/{program}?{}&seed", route::WATCH, words.join("&"));
-        self.socket::<Pushed>(path).await
+        self.following(Follow::seeded(program, prefixes)).await
+    }
+
+    /// The keys `program` writes, block by block, the blocks a slow reader missed in one.
+    pub async fn written(
+        &self,
+        program: &str,
+    ) -> Result<impl Stream<Item = Result<Pushed>> + Unpin + use<>> {
+        self.following(Follow::keys(program)).await
     }
 
     pub async fn capabilities(&self) -> Result<Vec<String>> {
         self.fetch(route::CAPABILITIES).await
     }
 
-    pub async fn heads(&self) -> Result<impl Stream<Item = Result<Head>> + Unpin> {
+    /// Every head the node applies, from its newest; a slow reader takes the newest alone.
+    pub async fn heads(&self) -> Result<impl Stream<Item = Result<Head>> + Unpin + use<>> {
         let anchor = self.anchor.clone();
-        let heads = self.socket::<Head>(route::HEADS.to_owned()).await?;
+        let heads = match self.follows.on(self, wire::follows::Follows::heads).await? {
+            Some(heads) => follows::heads(heads).left_stream(),
+            None => {
+                let heads = self.socket::<Head>(route::HEADS.to_owned()).await?;
+                heads.right_stream()
+            }
+        };
         Ok(heads.inspect(move |head| {
             if let Ok(head) = head {
                 heard_head(&anchor, head);
             }
         }))
+    }
+
+    async fn following(
+        &self,
+        follow: Follow,
+    ) -> Result<impl Stream<Item = Result<Pushed>> + Unpin + use<>> {
+        let asking = &follow;
+        let shared = self
+            .answering(move |used| async move {
+                let pass = self.passed(&used).await?;
+                let asked = |on: &wire::follows::Follows| on.follow(pass.clone(), asking.clone());
+                let Some(following) = self.follows.on(self, asked).await? else {
+                    return Ok(None);
+                };
+                following.opened().await.map_err(follows::ended)?;
+                Ok(Some(following))
+            })
+            .await?;
+        Ok(match shared {
+            Some(following) => follows::pushes(following).left_stream(),
+            None => self.socket::<Pushed>(follow.socket()).await?.right_stream(),
+        })
     }
 
     async fn socket<T: BorshDeserialize + Send + 'static>(
@@ -1436,6 +1474,7 @@ impl Error {
             | Error::Decode(_)
             | Error::Refused(_)
             | Error::Closed
+            | Error::Unfollowed(_)
             | Error::Unlanded
             | Error::Unheld { .. }
             | Error::Cut
@@ -1498,6 +1537,7 @@ fn built(body: &[u8]) -> Option<String> {
 mod read;
 pub use read::Leaf;
 
+mod follows;
 mod session;
 use session::Session;
 
