@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# The signer: a forge CI runner of its own account whose labels are signing capabilities (sign:<identity>). It claims a check forge queues for it, checks from the network alone that its commit is on an allowed branch and its inputs are what a trusted builder's passed check put, runs its own pinned tool for the operation the check names, and reports the signed outputs with a signature record. Once forge or files holds what it put, Taken ends its bundles' custody.
+# The signer: a forge CI runner of its own account whose labels are signing capabilities (sign:<identity>). It claims a check forge queues for it, checks from the network alone that its commit is on an allowed branch, that its run's steps are that commit's own and its inputs are what a trusted builder's passed check put, runs its own pinned tool for the operation the check names, and reports the signed outputs with a signature record. Once forge or files holds what it put, Taken ends its bundles' custody.
 # The keys stay with the tools on the machine it runs on (a keychain); it never runs a check's commands or its commit's code. signer-test.py tests it; README.md says how to install it.
 import base64
 import hashlib
@@ -34,6 +34,7 @@ FOLLOW_PAUSE = 5
 STOPPED = "the signer stopped while it held this check; no outputs were recorded for it"
 BROKE = "the signer failed while it held this check; its own log says why, and no outputs were recorded for it"
 CHECK_STATES = ("queued", "running", "passed", "failed", "errored", "superseded", "waiting", "skipped")
+READ_AT_THEIR_COMMIT = ("push", "dispatch", "manual")
 HASHES = {"sha256": (0, 32), "sha1": (1, 20)}
 ENV_NAME = re.compile(r"[A-Z][A-Z0-9_]*")
 NODE_DOWN = re.compile(r"the node failed \(5\d\d\)|the node is not reachable")
@@ -646,6 +647,19 @@ class Signer:
         refusals = [f"forge could not count {branch}: {tally['refused']}" for branch, tally in tallies if "refused" in tally]
         raise Refused("; ".join([f"commit {check['commit']} is on none of {check['repo']}'s {', '.join(branches)}", *refusals]))
 
+    def steps_of_the_commit(self, check):
+        asked = {"run": {"id": check["run"]}}
+        ran = self.steadily(f"{FORGE} Run", lambda: self.network.read(FORGE, asked))
+        if ran.code != 0:
+            raise Refused(f"{FORGE} did not answer Run {check['run']}: {failed(ran)}")
+        try:
+            event = json.loads(ran.out)["run"]["run"]["event"]
+            started_by = event if isinstance(event, str) else next(iter(event))
+        except (ValueError, KeyError, TypeError, StopIteration) as error:
+            raise Refused(f"{FORGE} did not say what started run {check['run']}: {error!r}") from None
+        if started_by not in READ_AT_THEIR_COMMIT:
+            raise Refused(f"run {check['run']} was started by `{started_by}`: only the steps of a run started by {', '.join(READ_AT_THEIR_COMMIT)} are known to be those of its commit")
+
     def inputs(self, check, root):
         reader = self.asked(FORGE, forge_needs(check["id"]), "Needs", 43)
         reader.u64()
@@ -694,6 +708,7 @@ class Signer:
         try:
             operation, branches = self.operation(check)
             branch = self.reachable(check, branches)
+            self.steps_of_the_commit(check)
             inputs = self.inputs(check, work / "inputs")
         except Refused as refusal:
             say("signer_refused_check", check=check["id"], detail=json.dumps(refusal.sentence))

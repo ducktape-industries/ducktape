@@ -529,7 +529,11 @@ up; `BOOT_BOUND` (seconds) bounds a boot that hangs. On a compute machine:
   proves nothing and leaves the others to prove it, and an errored check
   names each such refusal; `release-manifest` takes the branches of the channel the job's
   `CHANNEL` names: stable and development from `main`, chief's
-  ruling), that every job it needs (`Query::Needs`) was met by a passed
+  ruling), that the steps its run ran are that commit's own (`Query::Run`'s `event` is `push`,
+  `dispatch` or `manual`, whose workflow files forge reads at the commit; a change's run,
+  `opened` or `updated`, reads them as merging the change would leave them, so its commit does
+  not vouch for its steps; any other event, one forge adds later included, and a run forge does
+  not describe are refused by name), that every job it needs (`Query::Needs`) was met by a passed
   check of the same run and commit reported by a builder the config
   trusts (`mac`, account 44, and forge, which reports the checks it ran
   on compute as its own account: 9 on duckpond, identity

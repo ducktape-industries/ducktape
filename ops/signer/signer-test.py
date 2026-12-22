@@ -80,6 +80,7 @@ class Fake:
         self.rows = {}
         self.needs = {}
         self.outputs = {}
+        self.runs = {1: {"event": {"push": {"reference": b"refs/heads/main".hex()}}}}
         self.blobs = {}
         self.on = {"main": {COMMIT}}
         self.submits = []
@@ -210,6 +211,8 @@ class Fake:
     def read(self, program, query):
         if self.down:
             return ran(code=1, err="ducktape: IO error: the node is not reachable")
+        if program == signer.FORGE:
+            return ran(json.dumps({"run": {"height": 1, "run": self.runs.get(query["run"]["id"])}}).encode())
         assert program == signer.CONVERSATIONS
         held = self.messages.get(query["message_by_id"]["message_id"])
         return ran(json.dumps({"message": None if held is None else {"seq": held["seq"]}}).encode())
@@ -323,6 +326,41 @@ class Signing(unittest.TestCase):
                 self.assertEqual(state, "errored")
                 self.assertIn(sentence, summary)
                 self.assertEqual((self.fake.puts, self.sent(7)), ([], []), "nothing was signed")
+
+    def test_a_run_whose_steps_forge_need_not_read_at_its_commit_is_never_signed(self):
+        for event in ({"opened": {"n": 3}}, {"updated": {"n": 3}}, {"merge": {"n": 3}}, {"imagined": {}}, "imagined"):
+            with self.subTest(event=event):
+                self.tearDown()
+                self.setUp()
+                self.fake.runs[1] = {"event": event}
+                self.asks(5)
+                self.signer.pull()
+                named = event if isinstance(event, str) else next(iter(event))
+                self.assertEqual(self.ended(5), ("errored", f"run 1 was started by `{named}`: only the steps of a run started by push, dispatch, manual are known to be those of its commit"))
+                self.assertEqual((self.fake.puts, self.sent(7)), ([], []), "nothing was signed")
+
+    def test_a_run_forge_does_not_describe_is_never_signed(self):
+        for run in (None, {}, {"event": None}, {"event": {}}, {"event": 7}):
+            with self.subTest(run=run):
+                self.tearDown()
+                self.setUp()
+                self.fake.runs[1] = run
+                self.asks(5)
+                self.signer.pull()
+                state, summary = self.ended(5)
+                self.assertEqual(state, "errored")
+                self.assertIn("did not say what started run 1", summary)
+                self.assertEqual((self.fake.puts, self.sent(7)), ([], []), "nothing was signed")
+
+    def test_a_dispatched_or_triggered_run_is_signed_as_a_pushed_one_is(self):
+        for event in ({"dispatch": {"event_type": "stable"}}, "manual"):
+            with self.subTest(event=event):
+                self.tearDown()
+                self.setUp()
+                self.fake.runs[1] = {"event": event}
+                self.asks(5)
+                self.signer.pull()
+                self.assertEqual(self.ended(5)[0], "passed")
 
     def test_a_check_this_signer_signed_itself_is_an_input_it_trusts(self):
         self.built(9, b"signed bundle", by=60, reporter=60)
