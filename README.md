@@ -1102,7 +1102,19 @@ the placement, answered once no other run of it holds it and held until the run
 ends, while the halo hands the placement no head (the next head's `since`
 covers the heights between). The halo hands each head to the placements it runs
 beside its own reads of its listing and its slots, so a read its node has not
-answered keeps a head from no placement. A run's proofs are all made at one close: its
+answered keeps a head from no placement. Whether a placement is handed heads is
+its code's to say: a custom section `ducktape.halo.heads` holding one borsh
+`halo::Heads`, read once as the code loads. `None` is handed no head, so quiet
+blocks start no run of it and pin nothing at its node, and `Each` is handed each
+one. What a refused run left open is handed once more, at the next head, to
+either; a run handed `Unfinished`, `Unanswered` or `Cut` that is refused too
+leaves nothing. `Each` code still has its next head to recover on, and `None`
+code has none: it runs again only when a row it follows changes, a lane reaches
+it or it is loaded again. Code
+without the section, or whose section says what this halo does not know, is
+handed each, as every placement was before code could say. Code whose work is
+rows of the chain follows those rows (`follow`) and says `None`; `Each` is for
+work no row's change announces, such as a clock or another network's peers. A run's proofs are all made at one close: its
 first `prove` pins the newest close a block stamped (`/v1/pin/close`, below),
 every one is proven at exactly that close (`/v1/prove/pinned`) and checked by
 the halo's light node under the trust it held when the close was pinned (a trust
@@ -1161,8 +1173,8 @@ own queue of work and the halo side, the placed code, finds its work there.
 Egress's placed code (programs `crates/halo-extension-egress`) serves the
 services whose endpoint is its code (egress `Endpoint { service, endpoint }`
 names a service's endpoint: a blob of kind program and the capabilities it
-needs). On each head it sends the requests elected to its node since the last
-one, answering whole or as the reply's events; a load fails what an earlier run
+needs). It follows the requests elected to its node and sends each as it lands,
+answering whole or as the reply's events; a load fails what an earlier run
 on the node left half done.
 
 With the crosspond role bound, every node records a close at each block that

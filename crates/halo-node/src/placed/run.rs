@@ -20,9 +20,9 @@ use abi::chain::{ANCHOR_WINDOW, Preconfirm, SubmissionId, Tip};
 use abi::kernel::awaits::Ticket;
 use abi::role::halo::{
     Arrived, BLOBS, BLOBS_PUT, BLOBS_READ, BlobsAsk, BlobsPut, BlobsRead, CATALOG, Capability,
-    Event, FOLLOW, FollowAsk, HOLD, HTTP, HTTP_NEXT, HTTP_OPEN, INPUT, LAND, LANE, LOCK, MAX_PAGE,
-    PLACEMENT, PROCESS, PROCESS_TAKES, PROVE, PROVE_CHANGES, Placement, ProcessAsk, QUERY,
-    QUERY_AS, QUERY_AT, Row, Rows, SCREEN, SECRETS, SUBMIT, Seeding, WORKDIR, WorkdirAsk,
+    Event, FOLLOW, FollowAsk, HOLD, HTTP, HTTP_NEXT, HTTP_OPEN, Heads, INPUT, LAND, LANE, LOCK,
+    MAX_PAGE, PLACEMENT, PROCESS, PROCESS_TAKES, PROVE, PROVE_CHANGES, Placement, ProcessAsk,
+    QUERY, QUERY_AS, QUERY_AT, Row, Rows, SCREEN, SECRETS, SUBMIT, Seeding, WORKDIR, WorkdirAsk,
 };
 use abi::{
     Blob, BlobId, Cause, Entry, Env, HostOp, HostReply, Invocation, Origin, Outcome, ProgramCall,
@@ -71,6 +71,7 @@ pub(crate) struct Placed {
     pub(crate) targets: Vec<String>,
     pub(crate) earlier: Vec<String>,
     code: Code,
+    heads: Heads,
     folder: PathBuf,
     pub(crate) handing: Arc<Handing>,
     lanes: Option<Lanes<Arc<Links>>>,
@@ -81,11 +82,13 @@ pub(crate) struct Placed {
 }
 
 impl Placed {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         placement: Placement,
         targets: Vec<String>,
         earlier: Vec<String>,
         code: Code,
+        heads: Heads,
         folder: PathBuf,
         handing: Arc<Handing>,
         lanes: Option<Lanes<Arc<Links>>>,
@@ -95,6 +98,7 @@ impl Placed {
             targets,
             earlier,
             code,
+            heads,
             folder,
             handing,
             lanes,
@@ -148,7 +152,7 @@ impl Placed {
         let Some(_open) = self.handing.open() else {
             return;
         };
-        if let Some(event) = self.handing.hand(head.height) {
+        if let Some(event) = self.handing.hand(head.height, self.heads) {
             spawn(served, self, event, head);
         }
     }
@@ -313,7 +317,7 @@ impl Handing {
         }
     }
 
-    pub(crate) fn hand(&self, height: u64) -> Option<Event> {
+    pub(crate) fn hand(&self, height: u64, heads: Heads) -> Option<Event> {
         if self.hold.try_lock().is_err() {
             return None;
         }
@@ -324,6 +328,9 @@ impl Handing {
             .pop_front();
         if left.is_some() {
             return left;
+        }
+        if heads == Heads::None {
+            return None;
         }
         let since = self.handed.fetch_max(height, Ordering::AcqRel);
         (since < height).then_some(Event::Head { height, since })

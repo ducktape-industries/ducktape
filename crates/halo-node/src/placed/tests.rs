@@ -1,6 +1,8 @@
 // How a halo reads its own listing on each head (owned, it is held; asked of its owner, it waits
 // for the owner's claim; otherwise it asks again), keeps the newest head it heard to sign at, and
 // that a replaced placement starts as a fresh one does and one that did not load is read again.
+use abi::role::halo::Heads;
+
 use super::*;
 
 fn node(owner: Option<AccountNumber>, asks: Option<AccountNumber>) -> Listed {
@@ -51,10 +53,10 @@ fn a_replacement_is_placed_afresh_from_its_load_and_the_running_one_is_left_alon
     assert!(taking_over(Some(&old), &old, 45).is_none());
     let (swapped, first) = taking_over(Some(&old), &new, 45).unwrap();
     assert_eq!(first, Event::Placed { id: 4 });
-    assert_eq!(swapped.hand(46), heads(46, 45));
+    assert_eq!(swapped.hand(46, Heads::Each), heads(46, 45));
     let (fresh, first) = taking_over(None, &new, 47).unwrap();
     assert_eq!(first, Event::Placed { id: 4 });
-    assert_eq!(fresh.hand(48), heads(48, 47));
+    assert_eq!(fresh.hand(48, Heads::Each), heads(48, 47));
 }
 
 #[test]

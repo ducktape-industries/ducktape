@@ -1062,6 +1062,17 @@ pub mod role {
         pub const BLOBS_PUT: &str = "blobs.put";
         pub const BLOBS_READ: &str = "blobs.read";
         pub const FOLLOW: &str = "follow";
+        pub const HEADS: &str = "ducktape.halo.heads";
+
+        #[derive(
+            Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema,
+        )]
+        #[borsh(use_discriminant = true)]
+        #[repr(u8)]
+        pub enum Heads {
+            None = 0,
+            Each = 1,
+        }
         pub const SCREEN: &str = "screen";
         pub const INPUT: &str = "input";
 

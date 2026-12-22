@@ -4,6 +4,7 @@ mod aside;
 mod asks;
 mod compute;
 mod follow;
+mod heads;
 mod state;
 
 pub(crate) use asks::ducktape;
@@ -665,6 +666,7 @@ impl Host {
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|refusal| later(refusal.to_string()))?;
         let module = joined(&[placement.code], framed).map_err(later)?;
+        let heads = heads::declared(&module);
         let runtime = self.served.runtime.clone();
         let compiling = move || runtime.load_as(&module, Side::Placed);
         let code = tokio::task::spawn_blocking(compiling)
@@ -696,7 +698,9 @@ impl Host {
             false => (None, None),
         };
         Ok((
-            Placed::new(placement, targets, earlier, code, folder, handing, lanes),
+            Placed::new(
+                placement, targets, earlier, code, heads, folder, handing, lanes,
+            ),
             arrivals,
         ))
     }

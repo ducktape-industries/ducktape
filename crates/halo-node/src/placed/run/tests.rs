@@ -175,20 +175,20 @@ fn head(height: u64, since: u64) -> Option<Event> {
 #[tokio::test]
 async fn a_held_placement_is_handed_no_head_and_the_next_covers_the_heights_between() {
     let handing = Handing::new(3);
-    assert_eq!(handing.hand(5), head(5, 3));
+    assert_eq!(handing.hand(5, Heads::Each), head(5, 3));
     let holding = Holding::default();
     handing.held(&holding).await;
     handing.held(&holding).await;
-    assert_eq!(handing.hand(6), None);
-    assert_eq!(handing.hand(7), None);
+    assert_eq!(handing.hand(6, Heads::Each), None);
+    assert_eq!(handing.hand(7, Heads::Each), None);
     drop(holding);
-    assert_eq!(handing.hand(8), head(8, 5));
+    assert_eq!(handing.hand(8, Heads::Each), head(8, 5));
 }
 
 #[tokio::test]
 async fn a_refused_runs_window_is_handed_once_while_unheld_and_the_next_head_covers_the_rest() {
     let handing = Handing::new(3);
-    assert_eq!(handing.hand(5), head(5, 3));
+    assert_eq!(handing.hand(5, Heads::Each), head(5, 3));
     handing.leave(Event::Unfinished {
         since: 3,
         height: 5,
@@ -196,16 +196,36 @@ async fn a_refused_runs_window_is_handed_once_while_unheld_and_the_next_head_cov
     });
     let holding = Holding::default();
     handing.held(&holding).await;
-    assert_eq!(handing.hand(6), None);
+    assert_eq!(handing.hand(6, Heads::Each), None);
     drop(holding);
     let unfinished = Event::Unfinished {
         since: 3,
         height: 5,
         why: "the node stopped".to_owned(),
     };
-    assert_eq!(handing.hand(7), Some(unfinished));
-    assert_eq!(handing.hand(8), head(8, 5));
-    assert_eq!(handing.hand(8), None);
+    assert_eq!(handing.hand(7, Heads::Each), Some(unfinished));
+    assert_eq!(handing.hand(8, Heads::Each), head(8, 5));
+    assert_eq!(handing.hand(8, Heads::Each), None);
+}
+
+#[test]
+fn quiet_blocks_start_no_run_of_code_that_takes_no_heads_and_one_each_of_code_that_does() {
+    let runs = |heads| {
+        let handing = Handing::new(3);
+        (4..=103)
+            .filter_map(|height| handing.hand(height, heads))
+            .count()
+    };
+    assert_eq!(runs(Heads::None), 0);
+    assert_eq!(runs(Heads::Each), 100);
+}
+
+#[test]
+fn a_window_a_refused_run_left_is_handed_to_code_that_takes_no_heads() {
+    let handing = Handing::new(3);
+    handing.leave(unfinished(3, 5));
+    assert_eq!(handing.hand(6, Heads::None), Some(unfinished(3, 5)));
+    assert_eq!(handing.hand(7, Heads::None), None);
 }
 
 fn left_by(event: &Event, height: u64) -> Option<Event> {
@@ -917,8 +937,8 @@ async fn what_a_retired_placements_runs_leave_open_is_handed_to_its_successor() 
     retired.leave(unfinished.clone());
     let successor = Handing::new(5);
     drained(&mut JoinSet::new(), &retired, &successor).await;
-    assert_eq!(successor.hand(6), Some(unfinished));
-    assert_eq!(successor.hand(7), head(7, 5));
+    assert_eq!(successor.hand(6, Heads::Each), Some(unfinished));
+    assert_eq!(successor.hand(7, Heads::Each), head(7, 5));
 }
 
 #[test]
