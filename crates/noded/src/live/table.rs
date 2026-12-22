@@ -8,34 +8,46 @@ use abi::live::Grant;
 use bytes::Bytes;
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_runtime::telemetry::metrics::Counter;
-use live_wire::{Account, Alias, DatagramHeader, Forward, GroupHeader, RequestId, Track};
+use live_wire::{Account, Alias, DatagramHeader, Forward, GroupHeader, RequestId, Speaker};
 use tokio::sync::{Notify, mpsc, oneshot};
 
 use super::lane::Lanes;
+use super::said::{Said, Topic};
 use super::session::{Out, Outlet, Sent};
-use super::tracks::{Ask, Effect, GoingAway, Held, SessionId, State};
+use super::tracks::{Ask, Effect, GoingAway, Held, Recheck, SessionId, State};
 
-#[derive(Default)]
+/// What blocks moved that a decision here was read from: the programs whose grants did, and
+/// whether the identity, crosspond and sessions roles' states did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Dirty {
     pub programs: BTreeSet<ProgramId>,
     pub identity: bool,
+    pub links: bool,
+    pub sessions: bool,
 }
 
 impl Dirty {
     pub fn is_empty(&self) -> bool {
-        self.programs.is_empty() && !self.identity
+        *self == Dirty::default()
+    }
+
+    fn join(&mut self, more: Dirty) {
+        self.programs.extend(more.programs);
+        self.identity |= more.identity;
+        self.links |= more.links;
+        self.sessions |= more.sessions;
     }
 }
 
 pub(super) type Requests = Vec<(SessionId, RequestId, Held, Account)>;
 pub(super) type Waiting = Vec<(SessionId, RequestId, Ask, Account)>;
+/// The sessions a client's key opened, which end once it acts as another account or none.
 pub(super) type Sessions = Vec<(SessionId, Vec<u8>, Account)>;
-pub(super) type Strangers = Vec<(PublicKey, Vec<(Track, Account)>)>;
 
 pub(super) enum Event {
     Welcome {
         account: Account,
-        key: Vec<u8>,
+        speaker: Speaker,
         outlet: Outlet,
         datagrams: bool,
         reply: oneshot::Sender<Result<SessionId, GoingAway>>,
@@ -152,6 +164,12 @@ pub(super) enum Event {
         forward: Forward,
         member: bool,
     },
+    Said {
+        from: PublicKey,
+        said: Said,
+        by: Option<Account>,
+        member: bool,
+    },
     Resync {
         peer: PublicKey,
         reply: oneshot::Sender<Vec<Forward>>,
@@ -159,12 +177,13 @@ pub(super) enum Event {
     PeerGone {
         from: PublicKey,
     },
-    Strangers {
-        reply: oneshot::Sender<Strangers>,
+    Standing {
+        dirty: Dirty,
+        reply: oneshot::Sender<Vec<Recheck>>,
     },
-    Disowned {
-        from: PublicKey,
-        tracks: Vec<Track>,
+    RecheckedWord {
+        recheck: Recheck,
+        by: Option<Account>,
     },
     #[cfg(test)]
     Writers {
@@ -222,11 +241,11 @@ impl<E: crate::Context> Table<E> {
         match event {
             Event::Welcome {
                 account,
-                key,
+                speaker,
                 outlet,
                 datagrams,
                 reply,
-            } => self.welcome(account, key, outlet, datagrams, reply),
+            } => self.welcome(account, speaker, outlet, datagrams, reply),
             Event::Idle { id, reply } => self.idle(id, reply),
             Event::Asked {
                 id,
@@ -292,10 +311,16 @@ impl<E: crate::Context> Table<E> {
                 forward,
                 member,
             } => self.heard(from, forward, member),
+            Event::Said {
+                from,
+                said,
+                by,
+                member,
+            } => self.said(from, said, by, member),
             Event::Resync { peer, reply } => self.resync(peer, reply),
             Event::PeerGone { from } => self.peer_gone(from),
-            Event::Strangers { reply } => self.strangers(reply),
-            Event::Disowned { from, tracks } => self.disowned(from, tracks),
+            Event::Standing { dirty, reply } => self.standing(dirty, reply),
+            Event::RecheckedWord { recheck, by } => self.rechecked_word(recheck, by),
             #[cfg(test)]
             Event::Writers { reply } => self.writers(reply),
             #[cfg(test)]
@@ -308,12 +333,12 @@ impl<E: crate::Context> Table<E> {
     fn welcome(
         &mut self,
         account: Account,
-        key: Vec<u8>,
+        speaker: Speaker,
         outlet: Outlet,
         datagrams: bool,
         reply: oneshot::Sender<Result<SessionId, GoingAway>>,
     ) {
-        let welcomed = self.step_to(|state| state.welcome(account, key, outlet, datagrams));
+        let welcomed = self.step_to(|state| state.welcome(account, speaker, outlet, datagrams));
         let _ = reply.send(welcomed);
     }
 
@@ -397,10 +422,9 @@ impl<E: crate::Context> Table<E> {
     }
 
     fn moved(&mut self, dirty: Dirty) {
-        let was = (self.dirty.identity, self.dirty.programs.len());
-        self.dirty.identity |= dirty.identity;
-        self.dirty.programs.extend(dirty.programs);
-        let grew = (self.dirty.identity, self.dirty.programs.len()) != was;
+        let was = self.dirty.clone();
+        self.dirty.join(dirty);
+        let grew = self.dirty != was;
         if grew {
             self.rechecks.notify_one();
         }
@@ -411,6 +435,8 @@ impl<E: crate::Context> Table<E> {
         self.moved(Dirty {
             programs,
             identity: true,
+            links: true,
+            sessions: true,
         });
     }
 
@@ -448,7 +474,10 @@ impl<E: crate::Context> Table<E> {
         let sessions = self
             .state
             .sessions()
-            .map(|(id, session)| (id, session.key.clone(), session.account))
+            .filter_map(|(id, session)| match &session.speaker {
+                Speaker::Client { key, .. } => Some((id, key.clone(), session.account)),
+                Speaker::Guest { .. } | Speaker::Leader => None,
+            })
             .collect();
         let _ = reply.send(sessions);
     }
@@ -485,29 +514,44 @@ impl<E: crate::Context> Table<E> {
         self.step(|state| state.peer_fresh(from));
     }
 
-    fn heard(&mut self, from: PublicKey, forward: Forward, member: bool) {
-        if !self.met(&from) {
-            if member {
-                return;
-            }
+    /// Whether what `from` sent is still to be taken: a member unseated since is not one.
+    fn present(&mut self, from: &PublicKey, member: bool) -> bool {
+        if self.met(from) {
+            return true;
+        }
+        if !member {
             self.lanes.watch_unlinked(from.clone());
         }
+        !member
+    }
+
+    fn said(&mut self, from: PublicKey, said: Said, by: Option<Account>, member: bool) {
+        if self.present(&from, member) {
+            self.step(|state| state.said(from, said, by, member));
+        }
+    }
+
+    fn standing(&mut self, dirty: Dirty, reply: oneshot::Sender<Vec<Recheck>>) {
+        let _ = reply.send(self.state.standing(&dirty));
+    }
+
+    fn rechecked_word(&mut self, recheck: Recheck, by: Option<Account>) {
+        self.step(|state| state.rechecked_word(recheck, by));
+    }
+
+    fn heard(&mut self, from: PublicKey, forward: Forward, member: bool) {
+        if !self.present(&from, member) {
+            return;
+        }
         match forward {
-            Forward::Announce {
-                track,
-                by,
-                mode,
-                priority,
-                up,
-            } => self
-                .step(|state| state.remote_announced(from, track, by, mode, priority, up, member)),
-            Forward::Subscribe { request, track } => {
-                if member {
-                    self.step(|state| state.node_subscribed(from, request, &track));
-                }
+            Forward::Announce { track, .. } => {
+                self.step(|state| state.unsaid(&from, &Topic::announce(track)))
             }
             Forward::Unsubscribe { request } => {
                 self.step(|state| state.node_unsubscribed(&from, request))
+            }
+            Forward::UnsubscribeFor { track, listener } => {
+                self.step(|state| state.unsaid(&from, &Topic::ask(track, Some(listener))))
             }
             Forward::Forwarded { request, latest } => {
                 self.step(|state| state.node_forwarded(&from, request, latest))
@@ -518,10 +562,11 @@ impl<E: crate::Context> Table<E> {
             Forward::Refused { request, code } => {
                 self.step(|state| state.node_refused(&from, request, code))
             }
-            Forward::Count { request, count } => {
-                self.step(|state| state.node_counted(&from, request, count))
-            }
             Forward::Resynced => self.step(|state| state.peer_resynced(&from)),
+            Forward::Count { .. }
+            | Forward::AnnounceFor { .. }
+            | Forward::Subscribe { .. }
+            | Forward::SubscribeFor { .. } => {}
         }
     }
 
@@ -543,18 +588,6 @@ impl<E: crate::Context> Table<E> {
             return;
         }
         self.step(|state| state.peers_gone(|peer| *peer != from));
-    }
-
-    fn strangers(&mut self, reply: oneshot::Sender<Strangers>) {
-        let halo = self.lanes.halo();
-        let strangers = self
-            .state
-            .remote_published(|peer| !halo.members().seated(peer));
-        let _ = reply.send(strangers);
-    }
-
-    fn disowned(&mut self, from: PublicKey, tracks: Vec<Track>) {
-        self.step(|state| state.remote_disowned(&from, &tracks));
     }
 
     #[cfg(test)]

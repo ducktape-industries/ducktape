@@ -87,16 +87,9 @@ where
             );
             return Ok(Run::finished(refused(refusal)));
         }
-        let view = self.committed.view(vec![&*overlay]);
-        if responder(
-            &view,
-            self.preparation_responder.as_ref(),
-            id,
-            height,
-            height,
-        )?
-        .is_none()
-        {
+        let responders = self.seated_over(&self.committed.view(vec![&*overlay]), height)?;
+        let unserved = responders.is_none_or(|seated| seated.preparers(id, height).is_empty());
+        if unserved {
             return Ok(Run::finished(refused(reads::unserved())));
         }
         let row = PreparationRow {
@@ -125,20 +118,9 @@ where
         overlay: &mut Overlay,
         stage: &mut Stage,
     ) -> Result<Receipt> {
-        let (open, member) = {
+        let (open, responders) = {
             let view = self.committed.view(vec![&*overlay]);
-            let open = preparation(&view, id)?;
-            let member = match &open {
-                Some(open) => responder(
-                    &view,
-                    self.preparation_responder.as_ref(),
-                    id,
-                    open.made,
-                    height,
-                )?,
-                None => None,
-            };
-            (open, member)
+            (preparation(&view, id)?, self.seated_over(&view, height)?)
         };
         let Some(mut open) = open else {
             return Ok(refused(not_open(id)));
@@ -149,10 +131,12 @@ where
                 "preparation is answered already",
             )));
         }
-        if member.as_deref() != Some(signer) {
+        let theirs_to_answer =
+            responders.is_some_and(|seated| seated.preparers(id, open.made).contains(&signer));
+        if !theirs_to_answer {
             return Ok(refused(Refusal::new(
                 reason::UNAUTHORIZED,
-                "preparation belongs to another member",
+                "preparation is not this key's to answer",
             )));
         }
         let in_bounds = open.made <= at && at <= height;

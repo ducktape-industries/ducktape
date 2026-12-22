@@ -47,7 +47,7 @@ pub(super) fn prepared(
 }
 
 #[test]
-fn preparation_is_its_own_record_and_only_its_assigned_member_can_complete_it() {
+fn preparation_is_its_own_record_and_only_a_validator_can_complete_it() {
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();
         let mut host = found(context, dir.path(), &[V1, V2]).await;
@@ -57,10 +57,6 @@ fn preparation_is_its_own_record_and_only_its_assigned_member_can_complete_it() 
         assert_eq!(row.preparation.body, b"captured bytes");
         assert_eq!(row.state, PreparationState::Asked);
         assert_eq!(frames(&host), 1);
-        let assigned = reads::assigned(id, &[V1.to_vec(), V2.to_vec()])
-            .unwrap()
-            .to_vec();
-        let other = if assigned == V1 { V2 } else { V1 };
         let product = Product {
             reply: entry(8, 30),
             produced: vec![entry(9, 20)],
@@ -69,9 +65,9 @@ fn preparation_is_its_own_record_and_only_its_assigned_member_can_complete_it() 
             &mut host,
             2,
             vec![
-                answer(&assigned, id, Ok(entry(7, 10))),
-                prepared(other, id, 1, Ok(product.clone())),
-                prepared(&assigned, id, 0, Ok(product)),
+                answer(V1, id, Ok(entry(7, 10))),
+                prepared(b"stranger", id, 1, Ok(product.clone())),
+                prepared(V2, id, 0, Ok(product)),
             ],
         )
         .await;
@@ -88,7 +84,7 @@ fn preparation_is_its_own_record_and_only_its_assigned_member_can_complete_it() 
         let refused = apply(
             &mut host,
             3,
-            vec![prepared(&assigned, id, 2, Err(failure.clone()))],
+            vec![prepared(V2, id, 2, Err(failure.clone()))],
         )
         .await;
         applied(&refused.submissions[0]);

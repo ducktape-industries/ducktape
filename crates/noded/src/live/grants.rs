@@ -11,12 +11,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::sync::Notify;
 
-use abi::carrier;
+use abi::carrier::{self, sessions};
 use abi::live::{self, Grant};
-use abi::{FOREIGN, Origin};
+use abi::session::Session;
+use abi::{FOREIGN, Origin, ProgramId};
 use host::Layer;
-use live_wire::Account;
+use live_wire::{Account, Speaker};
 
+use super::said::Voice;
+use super::table::Dirty;
 use crate::Views;
 
 pub type Answered<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -30,6 +33,15 @@ pub trait Chain: Send + Sync + 'static {
     /// chain the `*` row, read together so no block falls between them. A row that does not
     /// decode is a deny.
     fn grant(&self, program: &str, room: &str, account: Account) -> Answered<'_, Option<Grant>>;
+    /// Whether a client of `account` speaks and hears in `room` through `node`: one `program`
+    /// names for it, or any with no row. A row that does not read names none.
+    fn through(
+        &self,
+        program: &str,
+        room: &str,
+        account: Account,
+        node: &[u8],
+    ) -> Answered<'_, bool>;
     fn runs(&self, program: &str) -> Answered<'_, bool>;
     /// Every crosspond link to `network`, with its row: empty with no program bound to the role,
     /// and `None` when any of them does not read, so no link hides from the one-link rule.
@@ -44,6 +56,9 @@ pub trait Chain: Send + Sync + 'static {
         link: carrier::crosspond::LinkId,
         account: Account,
     ) -> Answered<'_, Option<Account>>;
+    /// The key of the node the sessions role names to lead `room`'s session, and the account of
+    /// `program`, which that node speaks as in the room.
+    fn leads(&self, program: &str, room: &str) -> Answered<'_, Option<(Vec<u8>, Account)>>;
 }
 
 /// Whether `account` is one of this chain's, which a room's `*` row covers, and not the account
@@ -52,9 +67,9 @@ pub fn of_this_chain(account: Account) -> bool {
     account < FOREIGN
 }
 
-/// A grant row as the relay reads it: absent, or decoded with a row that is not a grant read
-/// as the empty one.
-fn decoded(row: Option<Vec<u8>>) -> Option<Grant> {
+/// A row as the relay reads it: absent, or decoded with one that does not read as the empty one,
+/// which lets no one do anything.
+fn decoded<T: borsh::BorshDeserialize + Default>(row: Option<Vec<u8>>) -> Option<T> {
     let row = row?;
     Some(abi::decode(&row).unwrap_or_default())
 }
@@ -95,6 +110,28 @@ impl<E: crate::Context> Chain for Views<E> {
                 Some(grant) => Some(grant),
                 None => decoded(view.get(&program, &everyone?).ok().flatten()),
             }
+        })
+    }
+
+    fn through(
+        &self,
+        program: &str,
+        room: &str,
+        account: Account,
+        node: &[u8],
+    ) -> Answered<'_, bool> {
+        let program = program.to_owned();
+        let key = live::nodes_key(room, account);
+        let node = node.to_vec();
+        Box::pin(async move {
+            let Some(now) = self.now() else {
+                return false;
+            };
+            let source = now.source();
+            let Ok(row) = source.view(Layer::Confirmed).get(&program, &key) else {
+                return false;
+            };
+            decoded::<Vec<Vec<u8>>>(row).is_none_or(|nodes| nodes.contains(&node))
         })
     }
 
@@ -151,6 +188,27 @@ impl<E: crate::Context> Chain for Views<E> {
             identity_account(&source, self.time(), asked).await
         })
     }
+
+    fn leads(&self, program: &str, room: &str) -> Answered<'_, Option<(Vec<u8>, Account)>> {
+        let session = Session {
+            program: program.to_owned(),
+            room: room.to_owned(),
+        };
+        let owner = carrier::identity::Read::OfProgram(program.to_owned());
+        Box::pin(async move {
+            let view = self.now()?;
+            let source = view.source();
+            let asked = carrier::Read::Sessions(sessions::Read::Session(session));
+            let carrier::Answer::Sessions(sessions::Answer::Session(Some(row))) =
+                carried(&source, self.time(), asked).await?
+            else {
+                return None;
+            };
+            let owner = carrier::Read::Identity(owner);
+            let account = identity_account(&source, self.time(), owner).await?;
+            Some((row.leader?, account))
+        })
+    }
 }
 
 async fn identity_account<E: crate::Context>(
@@ -197,7 +255,7 @@ async fn carried<E: crate::Context>(
     abi::decode(&bytes).ok()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Act {
     Publish,
     Subscribe,
@@ -214,11 +272,13 @@ pub struct Place<'a> {
     pub room: &'a str,
 }
 
-/// Whether a key a block wrote is a grant row, so the relay re-reads the program's grants:
-/// `live/<room>/<who>`, under `abi::live::TABLE`.
+/// Whether a key a block wrote says who may do what in a room, or through which nodes, so the
+/// relay re-reads the program's grants.
 pub fn is_grant_row(key: &[u8]) -> bool {
-    let table = live::TABLE.as_bytes();
-    key.starts_with(table) && key.get(table.len()) == Some(&b'/')
+    [live::TABLE, live::NODES].iter().any(|table| {
+        let table = table.as_bytes();
+        key.starts_with(table) && key.get(table.len()) == Some(&b'/')
+    })
 }
 
 pub fn places(namespace: &str) -> Vec<Place<'_>> {
@@ -245,12 +305,14 @@ pub fn watch_patterns(grant: Option<&Grant>, account: Account) -> Option<Vec<Str
     grant?.watch_patterns(account)
 }
 
-/// The chain's grants, read per request, and a count of the blocks that moved them so a
-/// request decided across one is re-read.
+/// The chain's grants, read per request, and a count of the blocks that moved them and each
+/// role they are read beside, so a request decided across one is re-read.
 pub struct Grants {
     chain: Arc<dyn Chain>,
-    generation: AtomicU64,
+    grants: AtomicU64,
     identity: AtomicU64,
+    links: AtomicU64,
+    sessions: AtomicU64,
     /// Woken on every move of the identity table or the crosspond links, and when the node goes
     /// away: a handshake held for a key with no account yet reads it again, a carried session
     /// reads its account and link again, or each hears the node is going. Its own
@@ -258,12 +320,23 @@ pub struct Grants {
     held: Arc<Notify>,
 }
 
+/// Where the counts stood before a decision was read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stamp {
+    grants: u64,
+    identity: u64,
+    links: u64,
+    sessions: u64,
+}
+
 impl Grants {
     pub fn new(chain: Arc<dyn Chain>) -> Grants {
         Grants {
             chain,
-            generation: AtomicU64::new(0),
+            grants: AtomicU64::new(0),
             identity: AtomicU64::new(0),
+            links: AtomicU64::new(0),
+            sessions: AtomicU64::new(0),
             held: Arc::new(Notify::new()),
         }
     }
@@ -320,19 +393,80 @@ impl Grants {
         self.chain.foreign(link, account).await
     }
 
-    /// Moves when a block wrote grants: a decision read before and acted on after is re-read.
-    pub fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
+    /// The account `from` speaks as in `track`'s room through `voice`, as the chain has it now.
+    pub async fn speaks_as(&self, from: &[u8], voice: &Voice, namespace: &str) -> Option<Account> {
+        let speaker = match voice {
+            Voice::Own(named) => {
+                let own = self.account(from).await?;
+                return named.is_none_or(|named| named == own).then_some(own);
+            }
+            Voice::For(speaker) => speaker,
+        };
+        match speaker {
+            Speaker::Client { key, .. } => self.account(key).await,
+            Speaker::Guest {
+                network,
+                account,
+                carrier,
+                ..
+            } => {
+                let link = self.carried_over(*network, carrier).await?;
+                self.foreign(link, *account).await
+            }
+            Speaker::Leader => {
+                let place = self.place(namespace).await?;
+                let (leader, account) = self.chain.leads(place.program, place.room).await?;
+                (leader == from).then_some(account)
+            }
+        }
+    }
+
+    /// Whether `from` may speak and hear for `account` in the room of `namespace`: for a client
+    /// as the room's program names its nodes, by any other voice wherever the chain bears it out.
+    pub async fn through(
+        &self,
+        from: &[u8],
+        voice: &Voice,
+        namespace: &str,
+        account: Account,
+    ) -> bool {
+        let client = matches!(voice, Voice::For(Speaker::Client { .. }));
+        if !client {
+            return true;
+        }
+        let Some(place) = self.place(namespace).await else {
+            return false;
+        };
+        self.chain
+            .through(place.program, place.room, account, from)
+            .await
+    }
+
+    /// Taken before a decision is read, so what a block moves during or after the read is seen
+    /// by [`Self::moved_since`] once the decision stands.
+    pub fn stamp(&self) -> Stamp {
+        Stamp {
+            grants: self.grants.load(Ordering::Acquire),
+            identity: self.identity.load(Ordering::Acquire),
+            links: self.links.load(Ordering::Acquire),
+            sessions: self.sessions.load(Ordering::Acquire),
+        }
+    }
+
+    /// What blocks moved since `read`, of `program`'s grants when the decision read them.
+    pub fn moved_since(&self, read: Stamp, program: Option<ProgramId>) -> Dirty {
+        let now = self.stamp();
+        let regranted = now.grants != read.grants;
+        Dirty {
+            programs: program.filter(|_| regranted).into_iter().collect(),
+            identity: now.identity != read.identity,
+            links: now.links != read.links,
+            sessions: now.sessions != read.sessions,
+        }
     }
 
     pub fn moved(&self) {
-        self.generation.fetch_add(1, Ordering::AcqRel);
-    }
-
-    /// Moves when a block wrote the identity table: an account read for a session before and
-    /// registered after is re-checked, the mirror of `generation` for the handshake's account.
-    pub fn identity_generation(&self) -> u64 {
-        self.identity.load(Ordering::Acquire)
+        self.grants.fetch_add(1, Ordering::AcqRel);
     }
 
     pub fn identity_moved(&self) {
@@ -342,7 +476,13 @@ impl Grants {
 
     /// A block wrote the crosspond program's state: every carried session reads its link again.
     pub fn links_moved(&self) {
+        self.links.fetch_add(1, Ordering::AcqRel);
         self.held.notify_waiters();
+    }
+
+    /// A block wrote the sessions program's state: a room may have another leader.
+    pub fn sessions_moved(&self) {
+        self.sessions.fetch_add(1, Ordering::AcqRel);
     }
 
     /// What a held handshake waits on: a `notified` armed (`enable`) before a read sees a move
@@ -404,6 +544,10 @@ mod tests {
             Box::pin(async { None })
         }
 
+        fn through(&self, _: &str, _: &str, _: Account, _: &[u8]) -> Answered<'_, bool> {
+            Box::pin(async { true })
+        }
+
         fn runs(&self, program: &str) -> Answered<'_, bool> {
             let runs = self.0.contains(&program);
             Box::pin(async move { runs })
@@ -422,6 +566,10 @@ mod tests {
             _: carrier::crosspond::LinkId,
             _: Account,
         ) -> Answered<'_, Option<Account>> {
+            Box::pin(async { None })
+        }
+
+        fn leads(&self, _: &str, _: &str) -> Answered<'_, Option<(Vec<u8>, Account)>> {
             Box::pin(async { None })
         }
     }
@@ -460,6 +608,10 @@ mod tests {
             Box::pin(async { None })
         }
 
+        fn through(&self, _: &str, _: &str, _: Account, _: &[u8]) -> Answered<'_, bool> {
+            Box::pin(async { true })
+        }
+
         fn runs(&self, _: &str) -> Answered<'_, bool> {
             Box::pin(async { false })
         }
@@ -478,6 +630,10 @@ mod tests {
             _: carrier::crosspond::LinkId,
             _: Account,
         ) -> Answered<'_, Option<Account>> {
+            Box::pin(async { None })
+        }
+
+        fn leads(&self, _: &str, _: &str) -> Answered<'_, Option<(Vec<u8>, Account)>> {
             Box::pin(async { None })
         }
     }
@@ -556,12 +712,17 @@ mod tests {
 
     #[test]
     fn a_row_that_is_not_a_grant_denies_rather_than_falls_through() {
-        assert_eq!(decoded(None), None);
+        assert_eq!(decoded::<Grant>(None), None);
         assert_eq!(
             decoded(Some(vec![0xff, 0xff, 0xff])),
             Some(Grant::default())
         );
         let open = abi::encode(&Grant::all());
         assert_eq!(decoded(Some(open)), Some(Grant::all()));
+        assert_eq!(
+            decoded::<Vec<Vec<u8>>>(Some(vec![0xff, 0xff, 0xff])),
+            Some(Vec::new()),
+            "nor a row that names no nodes lets any through"
+        );
     }
 }

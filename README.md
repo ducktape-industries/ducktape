@@ -273,7 +273,7 @@ restoring it each cost `PAGE_FUEL` per stored page.
 
 A program can call the kernel's `$reads` target when its network's
 `READS_FROM` activation height is reached. `Read { target, query }` parks the
-caller while the assigned member runs the query outside block application:
+caller while a validator runs the query outside block application:
 its reads worker hears each read from the writes of the block that opened it
 and runs the query on the RPC runtime, off the block threads' CPUs.
 `Prepare { body, hash, kind, chunk_bytes }` uses the same ticket lifecycle for
@@ -285,16 +285,26 @@ products in one blobs-role bundle as the requesting program. Preparation
 `Ready` waits for that recorded bundle's custody, even if its reply was
 already held elsewhere, then holds the reply for the caller and resolves
 the ticket with `Read { entry, at }`. Ordinary `Read`, `Answer`, `Ready` and
-its parked rows retain their wire shapes. Preparation and ordinary `Read`
-each use a responder policy for admission, native dispatch and the accepted
-signer. Rows made before a pin activates retain historical epoch election;
-new rows use only the pinned member while it belongs to the epoch, with no
-fallback to other members. A network's pins come from its imported protocol
+its parked rows retain their wire shapes. An answer is one validator's word: no
+block replays it and no other node checks it, so it is worth less than what a
+block itself reads, which more than two thirds of the validators sign, and one
+changed validator can make an answer up. A member that joined by invite answers
+nothing. Every validator
+of the epoch may answer (`Responders::readers`, `Responders::preparers`), and
+the first answer a block takes ends the read. A node runs one only when its
+turn comes: the turns start at the ticket's own place among the validators and
+pass on when a block shows that every validator before it has stopped signing,
+so one validator runs each read while all sign, and a stopped one holds none
+up. Below protocol version 4 the epoch's assigned member (`reads::assigned`
+over all members, invited ones included) alone answers, as those blocks ran.
+Preparation and ordinary `Read` each keep a pin of their own over admission,
+native dispatch and the accepted signer: rows made from its block on are the
+pinned member's alone while it belongs to the epoch, with no fallback, and
+rows made before it are answered as if there were none. A network's pins come from its imported protocol
 history (the validators' vote `Import`, its `preparation_responder` and
 `read_responder`, each a block and a member key). A pin is the vote's standing
 choice of who answers, not a rule version, so it holds from its block on, past
-the import's first activation; the current protocol honours it. A network with no imported pin sends each read to the
-epoch's assigned member (`reads::assigned` over the epoch's members).
+the import's first activation; the current protocol honours it.
 Replay retains these heights and the earlier reads activation; a binary
 without the pin semantics cannot safely replay blocks at or after them. Answer-height checks remain unchanged; the responder
 does not receive target mutation authority. The reads lifecycle uses `reads::WAIT` for an unanswered
@@ -828,6 +838,8 @@ payload. A step that is refused, names a kernel name, or would wait on another
 program's answer refuses the whole bulk and leaves nothing of it. The receipt
 holds every step's output, and `nested` each step that ran. Below version 3,
 `$bulk` is no program and its frame is refused as one.
+Version 4 takes the answers to `$reads` from the epoch's validators alone, any
+of them, where an epoch's one assigned member, invited or not, was believed.
 `ducktape vote programs schedule-over --program <name> --code <id> --expected
 <id>|none --at <height> --params <hex>` builds the programs op from its flags: a
 Set of the program to the code and params at that height, refused unless the
@@ -1446,13 +1458,29 @@ A
 membership move closes the node's links to each member it unseats before it
 returns, so whatever reconciles on the move reads them gone, and a link the
 node dialed to a key unseated meanwhile is closed as it arrives. On
-the live lane an unseated key's announce is taken only for the account the
-identity role names for that key, and only for a track name the room's grant
-lets that account publish; each block that writes identity or a grant checks
-its tracks again and ends those it no longer owns, and they end with its last
-connection. A member that leaves the membership ends every track it held as a
-member at once, linked or not, and what it announces after is taken as an
-unseated key's. The live lane opens streams to seated members alone, so an
+the live lane a node's own word, `Announce` and `Subscribe`, is taken only for
+the account the identity role names for the node's key, member or not, and
+only for what the room's grant lets that account publish or hear. For anyone
+else a member says `AnnounceFor` or `SubscribeFor` with what proves it: the
+client's own session proof, made for that member and this chain; a linked
+network's validator's signature over the guest it carries; or, for a session's
+room, nothing more, as the `sessions` role names the member its leader. It asks
+for a track for each of its subscribers and says when one is gone: the
+publisher's node sends it the track once, for as long as one of them may hear
+it, and counts those that may. Every
+node checks that proof and the room's grant itself, and what a member says
+that nothing bears out yet stands unheard until a block does. Each block that
+writes identity, a grant, the links or the sessions checks every track and ask
+again and ends those no longer borne out, and an unseated key's tracks end
+with its last connection. A member that leaves the membership ends every track
+it held for others at once, linked or not, and speaks after as an unseated
+key, for its own account alone. A session proof binds the client, the member
+and the chain, not a room, so on its own it lets every member a client signed in
+at speak and hear for that key while it is seated and the key stands. A room's
+program closes that by naming, beside an account's grant, the nodes the
+account's clients speak and hear through there (`live-nodes/<room>/<account>`,
+`abi::live::NODES`): the proof is then taken in that room from those nodes
+alone. The live lane opens streams to seated members alone, so an
 unseated key's tracks are heard of but not fetched over halo, and it is
 pushed none: apps reach live over `/v1`.
 
@@ -1564,8 +1592,8 @@ key's certificate) or the WebSocket `/v1/live`; nodes carry a track between
 their clients over halo's lane `ducktape/live`. A client of a network that one open crosspond link
 here goes to proves its key here with the hello naming that network's chain, and this node carries
 its whole session over the lane to a validator the link trusts, which takes it only from a key
-its own link to this network trusts and runs it as the account its identity issued that user for
-the link (`identity::Query::OfForeign`): a room lets that account in by its own grant row, never
+its own link to this network trusts, with that key's signature over the user it carries, and runs
+it as the account its identity issued that user for the link (`identity::Query::OfForeign`): a room lets that account in by its own grant row, never
 by the `*` row. Both ends read again on every block that
 moves identities or crosspond links: the session ends once the link closes or stops trusting the
 carrier, or the client's key no longer acts as its account at home. `GET /v1/live/port` names the QUIC port, or

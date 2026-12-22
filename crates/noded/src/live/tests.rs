@@ -19,9 +19,9 @@ use commonware_runtime::{Metrics as _, Runner as _, Supervisor as _, tokio as ru
 use futures::{SinkExt as _, StreamExt as _};
 use halo::{Class, Halo, Lane, Seat};
 use live_wire::{
-    ALPN, Account, Challenge, Code, Control, DatagramHeader, End, Ending, Forward, GroupHeader,
-    Hello, LANE, LaneMeta, MAX_STREAM_OBJECT, Mode, NAMESPACE, Proof, ROUTE, Scheme, Start, Track,
-    WS_MESSAGE, Welcome, WsFrame, proof_preimage,
+    ALPN, Account, CARRIED_NAMESPACE, Challenge, Code, Control, DatagramHeader, End, Ending,
+    Forward, GroupHeader, Hello, LANE, LaneMeta, MAX_STREAM_OBJECT, Mode, NAMESPACE, Proof, ROUTE,
+    Scheme, Start, Track, WS_MESSAGE, Welcome, WsFrame, carried_preimage, proof_preimage,
 };
 use tokio::io::AsyncReadExt as _;
 use tokio::sync::{oneshot, watch};
@@ -30,6 +30,7 @@ use tokio_tungstenite::tungstenite::Message;
 use super::grants::{Answered, Chain};
 use super::{Config, GOAWAY_MS, Network, Relay, ws_upgrade};
 
+mod proven;
 mod recovery;
 
 type Context = runtime::Context;
@@ -49,6 +50,8 @@ struct Ledger {
     parked: Mutex<Option<Parked>>,
     parked_account: Mutex<Option<Parked>>,
     links: Mutex<std::collections::BTreeMap<LinkId, abi::carrier::crosspond::Link>>,
+    leaders: Mutex<HashMap<String, (Vec<u8>, Account)>>,
+    nodes: Mutex<HashMap<(String, Account), Vec<PublicKey>>>,
 }
 
 /// The account the test's identity issues the user `account` of the network over `link`.
@@ -91,6 +94,14 @@ impl Ledger {
             .lock()
             .unwrap()
             .insert((PROGRAM.into(), room.into(), who), grant);
+    }
+
+    /// The program names the nodes `account` speaks and hears through in `room`.
+    fn names(&self, room: &str, account: Account, nodes: &[&PublicKey]) {
+        self.nodes.lock().unwrap().insert(
+            (room.into(), account),
+            nodes.iter().map(|node| (*node).clone()).collect(),
+        );
     }
 
     fn revoke(&self, room: &str, who: Option<Account>) {
@@ -179,6 +190,14 @@ impl Chain for Ledger {
         })
     }
 
+    fn through(&self, _: &str, room: &str, account: Account, node: &[u8]) -> Answered<'_, bool> {
+        let nodes = self.nodes.lock().unwrap();
+        let through = nodes
+            .get(&(room.to_owned(), account))
+            .is_none_or(|nodes| nodes.iter().any(|named| named.as_ref() == node));
+        Box::pin(async move { through })
+    }
+
     fn runs(&self, program: &str) -> Answered<'_, bool> {
         let runs = program == PROGRAM
             || self
@@ -229,6 +248,11 @@ impl Chain for Ledger {
     fn foreign(&self, link: LinkId, account: Account) -> Answered<'_, Option<Account>> {
         Box::pin(async move { Some(alias(link, account)) })
     }
+
+    fn leads(&self, _: &str, room: &str) -> Answered<'_, Option<(Vec<u8>, Account)>> {
+        let leader = self.leaders.lock().unwrap().get(room).cloned();
+        Box::pin(async move { leader })
+    }
 }
 
 /// The block that wrote `key` under `program`, as the daemon tells the relay of it.
@@ -276,6 +300,10 @@ impl Node {
 }
 
 fn node(context: Context, seed: u64, ledger: Arc<Ledger>) -> Node {
+    node_of(GENESIS, context, seed, ledger)
+}
+
+fn node_of(genesis: [u8; 32], context: Context, seed: u64, ledger: Arc<Ledger>) -> Node {
     let identity = PrivateKey::from_seed(seed);
     let key = identity.public_key();
     let config = halo::Config {
@@ -298,11 +326,13 @@ fn node(context: Context, seed: u64, ledger: Arc<Ledger>) -> Node {
     let (shutdown, down) = watch::channel(false);
     let relay = Relay::start(
         context.child("live"),
+        identity.clone(),
         Network {
             id: Network::chain_id(NETWORK, &GENESIS),
-            genesis: GENESIS,
+            genesis,
             identity: "identity".into(),
-            crosspond: None,
+            crosspond: Some("crosspond".into()),
+            sessions: Some("sessions".into()),
         },
         ledger,
         halo.clone(),
@@ -488,8 +518,12 @@ impl Client {
     }
 
     async fn open(node: &Node, key: &PrivateKey) -> (Client, Welcome) {
+        Client::open_on(GENESIS, node, key).await
+    }
+
+    async fn open_on(chain: [u8; 32], node: &Node, key: &PrivateKey) -> (Client, Welcome) {
         let mut client = Client::dial(node).await;
-        let Control::Welcome(welcome) = client.handshake(key, GENESIS, &node.key, key).await else {
+        let Control::Welcome(welcome) = client.handshake(key, chain, &node.key, key).await else {
             panic!("a seated key is welcomed");
         };
         (client, welcome)
@@ -2096,50 +2130,6 @@ fn a_member_both_nodes_unseat_takes_its_tracks_down_for_the_watchers_of_the_othe
 }
 
 #[test]
-fn a_member_that_left_ends_its_member_tracks_before_what_it_announces_after_as_its_own_account() {
-    runtime::Runner::default().start(|context| async move {
-        let ledger = Arc::new(Ledger::default());
-        let alice = seated(&ledger, 11, 42);
-        let bob = seated(&ledger, 12, 43);
-        ledger.holds(&PrivateKey::from_seed(1), 42);
-        ledger.grant("room", None, Grant::all());
-        let first = node(context.child("first"), 1, ledger.clone());
-        let second = node(context.child("second"), 2, ledger);
-        for node in [&first, &second] {
-            node.halo.seat([first.seat(), second.seat()]);
-        }
-        let (doc, later) = (track("room", "doc"), track("room", "later"));
-        let (mut bob, _) = Client::open(&second, &bob).await;
-        bob.watch(1, namespace("room")).await;
-        let (mut alice, _) = Client::open(&first, &alice).await;
-        alice.publish(1, doc.clone(), Mode::Stream).await;
-        match bob.recv().await {
-            Control::Announce {
-                track, up: true, ..
-            } => assert_eq!(track, doc),
-            other => panic!("an announce: {other:?}"),
-        }
-
-        second.halo.members().seat([second.seat()]);
-        alice.publish(2, later.clone(), Mode::Stream).await;
-        match bob.recv().await {
-            Control::Announce {
-                track, up: false, ..
-            } => assert_eq!(track, doc),
-            other => panic!("the member's track down first: {other:?}"),
-        }
-        match bob.recv().await {
-            Control::Announce {
-                track, up: true, ..
-            } => assert_eq!(track, later),
-            other => panic!("its own account's track up after: {other:?}"),
-        }
-        first.shutdown.send_replace(true);
-        second.shutdown.send_replace(true);
-    });
-}
-
-#[test]
 fn a_member_that_cannot_be_reached_slows_no_other() {
     runtime::Runner::default().start(|context| async move {
         let ledger = Arc::new(Ledger::default());
@@ -2493,14 +2483,13 @@ fn a_key_that_is_no_member_announces_under_its_own_account_alone_and_keeps_it_ac
         let alice = seated(&ledger, 11, 42);
         let bob = seated(&ledger, 12, 43);
         let carol = seated(&ledger, 13, 44);
-        ledger.holds(&PrivateKey::from_seed(1), 42);
         ledger.holds(&PrivateKey::from_seed(5), 50);
         ledger.grant("room", None, Grant::all());
         ledger.grant("elsewhere", None, Grant::all());
         let first = node(context.child("first"), 1, ledger.clone());
         let second = node(context.child("second"), 2, ledger);
         first.halo.seat([first.seat()]);
-        second.halo.seat([second.seat()]);
+        second.halo.seat([first.seat(), second.seat()]);
         let (mut carol, _) = Client::open(&second, &carol).await;
         carol.watch(1, namespace("elsewhere")).await;
         let (mut alice, _) = Client::open(&first, &alice).await;
@@ -2783,7 +2772,7 @@ const HOSTED: [u8; 32] = [8; 32];
 /// A host whose link trusts the carrier, and a carrier linked to the host's network, each
 /// peering the other as their `[crosspond.*]` entries do.
 fn linked(context: &Context, ledger: &Arc<Ledger>) -> (Node, Node) {
-    let host = node(context.child("host"), 1, ledger.clone());
+    let host = node_of(HOSTED, context.child("host"), 1, ledger.clone());
     let carrier = node(context.child("carrier"), 2, ledger.clone());
     host.halo.seat([host.seat()]);
     carrier.halo.seat([carrier.seat()]);
@@ -2824,7 +2813,7 @@ fn a_client_proved_for_a_linked_chain_is_carried_to_a_validator_its_link_trusts_
             panic!("a key with an account here is welcomed for a linked chain");
         };
         assert_eq!(welcome.account, as_alias);
-        let (mut bob, _) = Client::open(&host, &bob).await;
+        let (mut bob, _) = Client::open_on(HOSTED, &host, &bob).await;
 
         let moves = track("room", "moves");
         let alias = guest.publish(1, moves.clone(), Mode::Stream).await;
@@ -2891,9 +2880,14 @@ fn a_carried_session_from_a_key_the_link_does_not_trust_is_dropped_unread() {
         let carrier = stranger(&context, 5, &host);
         ledger.links_to(GENESIS, &PrivateKey::from_seed(6).public_key());
         let lane = carrier.plane().streams(LANE, 1).unwrap();
-        let meta = LaneMeta::Guest {
+        let signature = PrivateKey::from_seed(5).sign(
+            CARRIED_NAMESPACE,
+            &carried_preimage(&GENESIS, host.key.as_ref(), &GENESIS, 42),
+        );
+        let meta = LaneMeta::Carried {
             network: GENESIS,
             account: 42,
+            signature: signature.as_ref().to_vec(),
         };
         let mut stream = lane
             .open(&host.key, Class::Client, &abi::encode(&meta))

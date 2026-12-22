@@ -125,9 +125,30 @@ async fn apply(host: &mut Host<Ctx>, height: u64, submissions: Vec<Submission>) 
 }
 
 fn follow(reading: &mut Reading, host: &Host<Ctx>, identity: &[u8], applied: &Applied) {
+    follow_signed(reading, host, identity, applied, &[]);
+}
+
+fn follow_signed(
+    reading: &mut Reading,
+    host: &Host<Ctx>,
+    identity: &[u8],
+    applied: &Applied,
+    signed: &[(&[u8], u64)],
+) {
     let height = applied.height;
+    let signed = signed
+        .iter()
+        .map(|(key, height)| (key.to_vec(), *height))
+        .collect();
     reading
-        .follow(&host.source(), identity, height, height, &applied.writes)
+        .follow(
+            &host.source(),
+            identity,
+            &signed,
+            height,
+            height,
+            &applied.writes,
+        )
         .unwrap();
 }
 
@@ -239,5 +260,45 @@ fn the_worker_keeps_its_reads_across_an_epoch_and_reads_who_answers_once_for_it(
             "the block that ends an epoch seats the next one's members"
         );
         assert_eq!(mine(&reading), taken);
+    });
+}
+
+#[test]
+fn a_read_passes_to_the_next_validator_once_a_block_shows_the_one_before_it_stopped_signing() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), dir.path(), &[V1, V2]).await;
+        let asked = apply(&mut host, 1, vec![read(b"whose turn")]).await;
+        let mut readings = [(V1, Reading::default()), (V2, Reading::default())];
+        for (key, reading) in &mut readings {
+            follow_signed(reading, &host, key, &asked, &[(V1, 1), (V2, 1)]);
+        }
+        let [(_, first), (_, second)] = &readings;
+        assert_eq!(open(first), open(second));
+        readings.sort_by_key(|(_, reading)| mine(reading).is_empty());
+        let [(first, first_reading), (second, second_reading)] = &mut readings;
+        assert_eq!(mine(first_reading).len(), 1, "one validator runs the read");
+        assert!(mine(second_reading).is_empty());
+        let next = apply(&mut host, 2, Vec::new()).await;
+        follow_signed(
+            second_reading,
+            &host,
+            second,
+            &next,
+            &[(first, 1), (second, 2)],
+        );
+        assert!(
+            mine(second_reading).is_empty(),
+            "a vote for the newest block may still be on its way"
+        );
+        let later = apply(&mut host, 3, Vec::new()).await;
+        follow_signed(
+            second_reading,
+            &host,
+            second,
+            &later,
+            &[(first, 1), (second, 3)],
+        );
+        assert_eq!(mine(second_reading), open(second_reading));
     });
 }

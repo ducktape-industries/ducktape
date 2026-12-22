@@ -13,14 +13,15 @@ use commonware_cryptography::ed25519::PublicKey;
 use commonware_runtime::telemetry::metrics::Counter;
 use halo::{Carried, Class, Halo, Inbound, Links, Paced};
 use live_wire::{
-    Account, Alias, CONTROL_BYTES, DatagramHeader, Forward, GROUP_COMPLETE, GroupHeader, LANE,
-    LaneMeta, MAX_STREAM_OBJECT,
+    Alias, DatagramHeader, FORWARD_BYTES, Forward, GROUP_COMPLETE, GroupHeader, LANE, LaneMeta,
+    MAX_STREAM_OBJECT, Speaker,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinSet};
 
 use super::groups::{self, GroupOut, Groups, Handed};
+use super::said::Told;
 use super::session::{Latest, framed};
 use super::table::Event;
 use super::{Config, Relay};
@@ -119,7 +120,10 @@ impl Writer {
             | Forward::Forwarded { .. }
             | Forward::Refused { .. }
             | Forward::Count { .. }
-            | Forward::Resynced => {}
+            | Forward::Resynced
+            | Forward::AnnounceFor { .. }
+            | Forward::SubscribeFor { .. }
+            | Forward::UnsubscribeFor { .. } => {}
         }
     }
 }
@@ -138,13 +142,18 @@ impl Plane {
         Ok(Plane { streams, datagrams })
     }
 
-    /// A stream carrying a guest session to the first of `validators` that takes it.
-    pub async fn carry(&self, validators: &[Vec<u8>], meta: &LaneMeta) -> Option<Stream> {
-        let meta = abi::encode(meta);
+    /// A stream carrying a guest session to the first of `validators` that takes it, under the
+    /// `meta` written for that one.
+    pub async fn carry(
+        &self,
+        validators: &[Vec<u8>],
+        meta: impl Fn(&PublicKey) -> LaneMeta,
+    ) -> Option<Stream> {
         for key in validators {
             let Ok(key) = PublicKey::decode(Copying(key.as_slice())) else {
                 continue;
             };
+            let meta = abi::encode(&meta(&key));
             if let Ok(stream) = self.streams.open(&key, Class::Client, &meta).await {
                 return Some(stream);
             }
@@ -705,8 +714,28 @@ async fn accepting<E: crate::Context>(relay: Weak<Relay<E>>, streams: Arc<Stream
         match meta {
             LaneMeta::Control => readers.spawn(control_reading(relay.clone(), inbound)),
             LaneMeta::Group => readers.spawn(group_reading(relay.clone(), inbound)),
-            LaneMeta::Guest { network, account } => {
-                readers.spawn(super::guest(relay.clone(), inbound, network, account))
+            LaneMeta::Carried {
+                network,
+                account,
+                signature,
+            } => {
+                let speaker = Speaker::Guest {
+                    network,
+                    account,
+                    carrier: inbound.from.as_ref().to_vec(),
+                    signature,
+                };
+                readers.spawn(super::guest(
+                    relay.clone(),
+                    inbound,
+                    network,
+                    account,
+                    speaker,
+                ))
+            }
+            LaneMeta::Guest { .. } => {
+                tracing::debug!(target: "ducktape::live", from = %inbound.from, reason = "unsigned", "the live lane dropped a carried session its carrier signed nothing for");
+                continue;
             }
         };
     }
@@ -714,7 +743,7 @@ async fn accepting<E: crate::Context>(relay: Weak<Relay<E>>, streams: Arc<Stream
 
 async fn read_forward(stream: &mut Stream) -> Option<Forward> {
     let len = stream.read_u32_le().await.ok()?;
-    let fits = len <= CONTROL_BYTES;
+    let fits = len <= FORWARD_BYTES;
     if !fits {
         return None;
     }
@@ -734,68 +763,26 @@ async fn control_reading<E: crate::Context>(relay: Weak<Relay<E>>, inbound: Inbo
     strong.send(Event::PeerFresh { from: from.clone() });
     let halo = strong.halo.clone();
     drop(strong);
-    let mut owner: Option<(u64, Option<Account>)> = None;
     while let Some(forward) = read_forward(&mut stream).await {
         let Some(relay) = relay.upgrade() else {
             return;
         };
-        let claimed = match &forward {
-            Forward::Announce {
-                by,
-                track,
-                up: true,
-                ..
-            } => Some((*by, track.clone())),
-            Forward::Announce { up: false, .. }
-            | Forward::Subscribe { .. }
-            | Forward::Unsubscribe { .. }
-            | Forward::Forwarded { .. }
-            | Forward::Ended { .. }
-            | Forward::Refused { .. }
-            | Forward::Count { .. }
-            | Forward::Resynced => None,
-        };
-        let unseated = !halo.members().seated(&from);
-        let mut read = None;
-        if let Some((by, track)) = claimed.filter(|_| unseated) {
-            let generation = relay.grants.identity_generation();
-            let fresh = owner.is_some_and(|(at, _)| at == generation);
-            if !fresh {
-                owner = Some((generation, relay.grants.account(from.as_ref()).await));
-            }
-            let owns = owner.is_some_and(|(_, account)| account == Some(by));
-            if !owns {
-                tracing::debug!(target: "ducktape::live", %from, by, reason = "not_its_account", "the live lane dropped an announce a key that is no member made under another account");
-                continue;
-            }
-            let decided = relay.decided(by, &track.namespace).await;
-            let granted = decided
-                .grant
-                .as_ref()
-                .is_some_and(|grant| grant.publishes(&track.name, by));
-            if !granted {
-                tracing::debug!(target: "ducktape::live", %from, by, reason = "not_granted", "the live lane dropped an announce of a track its room does not let a key that is no member publish");
-                continue;
-            }
-            read = Some((generation, decided));
-        }
-        relay.send(Event::Heard {
-            from: from.clone(),
-            forward,
-            member: !unseated,
-        });
-        if let Some((generation, decided)) = read {
-            relay.settled(decided);
-            relay.settled_identity(generation);
+        let member = halo.members().seated(&from);
+        match Told::of(forward) {
+            Told::Word(said) => relay.hears(&from, said, member).await,
+            Told::Other(forward) => relay.send(Event::Heard {
+                from: from.clone(),
+                forward,
+                member,
+            }),
         }
     }
 }
 
 /// One group a peer forwards to us: its objects fan out here as a local publisher's would. The
 /// group is complete when `GROUP_COMPLETE` ends it; an end without it is a group cut short. The
-/// objects are numbered here in the order read: a second stream for a group that ended is read
-/// as that group again from 0, which no egress of ours opens, and a peer that does is trusted
-/// as far as its membership goes.
+/// objects are numbered here in the order read: a second stream for a group that ended, as a
+/// replay opens for an ask heard anew, is read as that group again from 0.
 async fn group_reading<E: crate::Context>(relay: Weak<Relay<E>>, inbound: Inbound<Carried>) {
     let from = inbound.from;
     let mut stream = inbound.stream;

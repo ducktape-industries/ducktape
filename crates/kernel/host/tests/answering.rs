@@ -363,31 +363,68 @@ fn with_no_member_seated_a_read_is_refused_at_once() {
 }
 
 #[test]
-fn only_the_member_the_epoch_assigns_answers_a_read() {
+fn any_validator_answers_a_read_and_the_first_answer_ends_it() {
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();
         let mut host = found(context.child("found"), dir.path(), &[V1, V2]).await;
         apply(&mut host, 1, vec![read(b"grep /shared")]).await;
         let (id, _) = one_read(&host);
-        let mine = assigned(&host, id);
+        let first = assigned(&host, id);
         let other = [V1, V2]
             .into_iter()
-            .find(|key| *key != mine.as_slice())
+            .find(|key| *key != first.as_slice())
             .unwrap();
         let answers = vec![
-            answer(other, id, Ok(entry(1, 1))),
             answer(b"stranger", id, Ok(entry(1, 1))),
-            answer(&mine, id, Ok(entry(1, 1))),
-            answer(&mine, id, Ok(entry(2, 1))),
+            answer(other, id, Ok(entry(1, 1))),
+            answer(&first, id, Ok(entry(2, 1))),
         ];
         let block = apply(&mut host, 2, answers).await;
         let refused = |index: usize| refusal(&block.submissions[index]).reason.clone();
         assert_eq!(refused(0), reason::UNAUTHORIZED);
-        assert_eq!(refused(1), reason::UNAUTHORIZED);
-        applied(&block.submissions[2]);
-        assert_eq!(refused(3), reason::WRONG_STATE);
-        let late = apply(&mut host, 3, vec![answer(&mine, id + 1, Ok(entry(1, 1)))]).await;
+        applied(&block.submissions[1]);
+        assert_eq!(refused(2), reason::WRONG_STATE);
+        let late = apply(&mut host, 3, vec![answer(other, id + 1, Ok(entry(1, 1)))]).await;
         assert_eq!(refusal(&late.submissions[0]).reason, reason::NOT_FOUND);
+    });
+}
+
+#[test]
+fn a_member_that_joined_by_invite_answers_no_read() {
+    const RESIDENT: &[u8] = b"resident";
+    const EPOCH: u64 = 4;
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut founding = genesis(&[V1]);
+        founding.epoch_length = EPOCH;
+        let founded = Host::found(context, "net", dir.path(), block_id(0), founding);
+        let mut host = founded.await.unwrap().0;
+        let enroll = fixture_valset::Op::Enroll {
+            address: None,
+            halo: "resident:1".to_owned(),
+            invite: None,
+        };
+        let joined = signed(RESIDENT, "valset", abi::encode(&enroll));
+        let block = apply(&mut host, 1, vec![joined]).await;
+        applied(&block.submissions[0]);
+        for height in 2..EPOCH {
+            apply(&mut host, height, Vec::new()).await;
+        }
+        let members = host.epoch_members(1).unwrap().unwrap();
+        assert!(members.iter().any(|member| member.key == RESIDENT));
+        for asked in [EPOCH, EPOCH + 2] {
+            let query = format!("asked at {asked}");
+            apply(&mut host, asked, vec![read(query.as_bytes())]).await;
+            let (id, _) = one_read(&host);
+            let made_up = Refusal::new(reason::INVALID_INPUT, "made up");
+            let answers = vec![
+                answer_at(RESIDENT, id, asked, Err(made_up.clone())),
+                answer_at(V1, id, asked, Err(made_up)),
+            ];
+            let block = apply(&mut host, asked + 1, answers).await;
+            assert_eq!(refusal(&block.submissions[0]).reason, reason::UNAUTHORIZED);
+            applied(&block.submissions[1]);
+        }
     });
 }
 

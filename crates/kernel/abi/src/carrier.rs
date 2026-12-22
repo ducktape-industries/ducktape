@@ -349,12 +349,14 @@ pub mod sessions {
             after: Option<Session>,
             limit: u32,
         },
+        Session(Session),
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
     pub enum Answer {
         Commits(Vec<(u64, Committed)>),
         Sessions(Vec<(Session, Row)>),
+        Session(Option<Row>),
     }
 }
 

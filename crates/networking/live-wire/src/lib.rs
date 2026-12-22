@@ -17,6 +17,8 @@ pub const ROUTE: &str = "/v1/live";
 pub const PORT_ROUTE: &str = "/v1/live/port";
 /// The signing domain of a session's proof.
 pub const NAMESPACE: &[u8] = b"ducktape:live";
+/// The signing domain of a linked network's validator's word that it carries a user of its.
+pub const CARRIED_NAMESPACE: &[u8] = b"ducktape:live:carried";
 
 /// One object on a group stream.
 pub const MAX_STREAM_OBJECT: usize = 64 << 10;
@@ -25,6 +27,9 @@ pub const CONTROL_BYTES: u32 = 1 << 10;
 /// One websocket message's cap: a slice of a group (one or more objects) or a control message,
 /// with its framing.
 pub const WS_MESSAGE: usize = MAX_STREAM_OBJECT + CONTROL_BYTES as usize;
+/// A [`Forward`]'s cap: one that shows a [`Speaker`] carries a key and a signature of any
+/// scheme, as the handshake's `Hello` and `Proof` do.
+pub const FORWARD_BYTES: u32 = WS_MESSAGE as u32;
 /// The most a group may be, the sum of its objects: a wire invariant, the group a publisher
 /// encodes and every node refuses alike. The cache keeps one group per track, so it is also the
 /// most the cache holds per track, as node memory; a cache budget of its own would be a second
@@ -77,6 +82,9 @@ pub type Priority = u8;
 pub type RequestId = u64;
 /// A node-chosen short id for a track in data headers.
 pub type Alias = u32;
+
+/// A subscriber of the asking node's, as that node tells its own apart.
+pub type ListenerId = u64;
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct Hello {
@@ -341,16 +349,63 @@ pub const LANE: &str = "ducktape/live";
 /// `Subscribe` picked it, then [`GROUP_COMPLETE`] when the group completes; an end without it
 /// is a group abandoned, which a path that cannot reset says this way).
 ///
-/// `Guest` is one client's whole session carried from a linked network: the client proved its
+/// `Carried` is one client's whole session carried from a linked network: the client proved its
 /// key to a node of `network`, a validator this network's crosspond link trusts, whose identity
-/// role names it `account` there. The stream carries the session as a websocket does, each
-/// [`WsFrame`] after a `u32` little-endian length, past the handshake: the session acts here as
-/// that foreign account's alias.
+/// role names it `account` there, and which signs so ([`carried_preimage`]) for the node it
+/// carries to, so that node can show the rest of its network whom it speaks for. The stream
+/// carries the session as a websocket does, each [`WsFrame`] after a `u32` little-endian length,
+/// past the handshake: the session acts here as that foreign account's alias. `Guest` is the
+/// same without the signature, and no node takes it.
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub enum LaneMeta {
     Control,
     Group,
-    Guest { network: [u8; 32], account: Account },
+    Guest {
+        network: [u8; 32],
+        account: Account,
+    },
+    Carried {
+        network: [u8; 32],
+        account: Account,
+        signature: Vec<u8>,
+    },
+}
+
+/// What a linked network's validator signs under [`CARRIED_NAMESPACE`], back to back: the chain
+/// carried to, the node there that takes the session, and the user as its own network names it.
+pub fn carried_preimage(
+    chain: &[u8; 32],
+    node: &[u8],
+    network: &[u8; 32],
+    account: Account,
+) -> Vec<u8> {
+    let account = account.to_le_bytes();
+    [chain.as_slice(), node, network.as_slice(), &account].concat()
+}
+
+/// Whom a node speaks for when it is not itself: each node checks it on its own, and takes
+/// neither an account nor a grant from the node that says it.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub enum Speaker {
+    /// A client's key, by the [`Proof`] of the session it opened at the node that speaks: that
+    /// node carries what the client says and hears until the key is revoked.
+    Client {
+        scheme: Scheme,
+        key: Vec<u8>,
+        nonce: [u8; 32],
+        signature: Vec<u8>,
+    },
+    /// A linked network's user, by the word of the validator that carried it to the node that
+    /// speaks ([`carried_preimage`]).
+    Guest {
+        network: [u8; 32],
+        account: Account,
+        carrier: Vec<u8>,
+        signature: Vec<u8>,
+    },
+    /// The room's program: the sessions role names the node that speaks as the leader of the
+    /// room's session.
+    Leader,
 }
 
 /// The length prefix that ends a complete lane group: no object is this long.
@@ -358,8 +413,9 @@ pub const GROUP_COMPLETE: u32 = u32::MAX;
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub enum Forward {
-    /// Gossip to every member when a client publishes or unpublishes: who holds which track,
-    /// and at what priority its groups are served.
+    /// Who holds which track, and at what priority its groups are served, told to every member.
+    /// `up` it is the sending node's own track, under the account its own key acts as; a track
+    /// of anyone else goes up in an `AnnounceFor`. Either comes down with `up: false`.
     Announce {
         track: Track,
         by: Account,
@@ -367,9 +423,9 @@ pub enum Forward {
         priority: Priority,
         up: bool,
     },
-    /// A node with a local subscriber asks the publisher's node for the track, once per
-    /// (node, track). The publisher's node replays its cached group, so the asking node's
-    /// cache holds what the publisher's does and serves its own `Latest` subscribers.
+    /// A node asks the publisher's node for a track for itself, as the account its own key acts
+    /// as, and takes it back in an `Unsubscribe`; for a subscriber of its it asks in a
+    /// `SubscribeFor`.
     Subscribe {
         request: RequestId,
         track: Track,
@@ -393,7 +449,8 @@ pub enum Forward {
         request: RequestId,
         code: Code,
     },
-    /// The asking node's subscriber count for the track moved.
+    /// How many subscribers the asking node has of the track, by its own word: not taken, as the
+    /// publisher's node counts the listeners it is shown.
     Count {
         request: RequestId,
         count: u32,
@@ -402,6 +459,29 @@ pub enum Forward {
     /// the sender still holds came before it, so the reader ends whatever this sender told it
     /// before the stream reopened and did not repeat.
     Resynced,
+    /// A track is up at the sending node, published by `speaker`.
+    AnnounceFor {
+        track: Track,
+        mode: Mode,
+        priority: Priority,
+        speaker: Speaker,
+    },
+    /// A node asks the publisher's node for a track for `listener`, a subscriber of its own,
+    /// which is `speaker`. `request` is the same for every listener of the track: the track is
+    /// sent under it once, for as long as the publisher's node lets one of them hear it. The
+    /// first one is replayed the cached group, so the asking node's cache holds what the
+    /// publisher's does and serves its own `Latest` subscribers.
+    SubscribeFor {
+        request: RequestId,
+        track: Track,
+        listener: ListenerId,
+        speaker: Speaker,
+    },
+    /// That listener is gone.
+    UnsubscribeFor {
+        track: Track,
+        listener: ListenerId,
+    },
 }
 
 /// Whether a track name is one the node takes: within its cap, `/`-separated with no empty

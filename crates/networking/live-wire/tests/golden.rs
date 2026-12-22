@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use live_wire::{
     Challenge, Code, Control, DatagramHeader, End, Ending, Forward, GroupHeader, Hello, LaneMeta,
-    Mode, Proof, Scheme, Start, Track, Welcome, WsFrame, proof_preimage,
+    Mode, Proof, Scheme, Speaker, Start, Track, Welcome, WsFrame, carried_preimage, proof_preimage,
 };
 
 const MESSAGE: &str = "the live wire changed: if intended, regenerate with LIVE_GOLDEN_WRITE=1";
@@ -171,7 +171,10 @@ fn forwards() -> Vec<Forward> {
             priority: 7,
             up: false,
         },
-        Forward::Subscribe { request: 5, track },
+        Forward::Subscribe {
+            request: 5,
+            track: track.clone(),
+        },
         Forward::Unsubscribe { request: 5 },
         Forward::Forwarded {
             request: 5,
@@ -190,6 +193,38 @@ fn forwards() -> Vec<Forward> {
             count: 2,
         },
         Forward::Resynced,
+        Forward::AnnounceFor {
+            track: track.clone(),
+            mode: Mode::Stream,
+            priority: 7,
+            speaker: Speaker::Client {
+                scheme: Scheme::Ed25519,
+                key: vec![2; 32],
+                nonce: [3; 32],
+                signature: vec![4; 64],
+            },
+        },
+        Forward::SubscribeFor {
+            request: 5,
+            track: track.clone(),
+            listener: 12,
+            speaker: Speaker::Guest {
+                network: [1; 32],
+                account: 42,
+                carrier: vec![2; 32],
+                signature: vec![4; 64],
+            },
+        },
+        Forward::SubscribeFor {
+            request: 6,
+            track: track.clone(),
+            listener: 13,
+            speaker: Speaker::Leader,
+        },
+        Forward::UnsubscribeFor {
+            track,
+            listener: 12,
+        },
     ]
 }
 
@@ -205,7 +240,19 @@ fn every_message_keeps_its_bytes() {
     check("forward", &abi::encode(&forwards()));
     check(
         "lane_meta",
-        &abi::encode(&[LaneMeta::Control, LaneMeta::Group]),
+        &abi::encode(&vec![
+            LaneMeta::Control,
+            LaneMeta::Group,
+            LaneMeta::Guest {
+                network: [1; 32],
+                account: 42,
+            },
+            LaneMeta::Carried {
+                network: [1; 32],
+                account: 42,
+                signature: vec![4; 64],
+            },
+        ]),
     );
     check("group_header", &abi::encode(&header));
     check("datagram_header", &abi::encode(&datagram));
@@ -238,6 +285,10 @@ fn every_message_keeps_its_bytes() {
         "proof_preimage",
         &proof_preimage(&[1; 32], &[4; 32], &[3; 32], &[2; 32]),
     );
+    check(
+        "carried_preimage",
+        &carried_preimage(&[1; 32], &[4; 32], &[3; 32], 42),
+    );
 }
 
 #[test]
@@ -246,7 +297,7 @@ fn every_wire_variant_has_a_golden_sample() {
     // `Forward` variant fails to compile here until it is numbered, and the count fails until
     // its number is seen among the samples, so no variant goes without a golden sample.
     const CONTROLS: usize = 19;
-    const FORWARDS: usize = 8;
+    const FORWARDS: usize = 11;
     let control_index = |control: &Control| -> usize {
         match control {
             Control::Hello(_) => 0,
@@ -280,6 +331,9 @@ fn every_wire_variant_has_a_golden_sample() {
             Forward::Refused { .. } => 5,
             Forward::Count { .. } => 6,
             Forward::Resynced => 7,
+            Forward::AnnounceFor { .. } => 8,
+            Forward::SubscribeFor { .. } => 9,
+            Forward::UnsubscribeFor { .. } => 10,
         }
     };
     let seen: BTreeSet<usize> = controls()

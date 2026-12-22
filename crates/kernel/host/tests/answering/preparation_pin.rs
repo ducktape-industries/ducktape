@@ -18,12 +18,18 @@ trait Answering {
 impl Answering for host::Source<'_, Ctx> {
     fn reader(&self, id: u64, made: u64, height: u64) -> Result<Option<Vec<u8>>, host::Error> {
         let responders = self.responders(height)?;
-        Ok(responders.and_then(|responders| responders.reader(id, made).map(<[u8]>::to_vec)))
+        Ok(responders
+            .and_then(|responders| responders.readers(id, made).first().map(|key| key.to_vec())))
     }
 
     fn preparer(&self, id: u64, made: u64, height: u64) -> Result<Option<Vec<u8>>, host::Error> {
         let responders = self.responders(height)?;
-        Ok(responders.and_then(|responders| responders.preparer(id, made).map(<[u8]>::to_vec)))
+        Ok(responders.and_then(|responders| {
+            responders
+                .preparers(id, made)
+                .first()
+                .map(|key| key.to_vec())
+        }))
     }
 }
 

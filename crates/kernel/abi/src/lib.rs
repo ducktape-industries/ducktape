@@ -2158,6 +2158,13 @@ pub mod live {
     /// [`crate::FOREIGN`]), is let in by its own row alone.
     pub const TABLE: &str = "live";
 
+    /// The reserved table a program names the nodes of an account in: key
+    /// `live-nodes/<room>/<account>`, value a borsh `Vec` of node keys. With a
+    /// row the account's clients speak and hear in the room through the nodes
+    /// it names alone; without one, through every node they proved themselves
+    /// to.
+    pub const NODES: &str = "live-nodes";
+
     /// A track name, in bytes: UTF-8, `/`-separated segments, none empty.
     /// Here beside the grant grammar so a program names the bound it
     /// publishes under instead of copying the number.
@@ -2172,6 +2179,11 @@ pub mod live {
             None => "*".to_owned(),
         };
         format!("{TABLE}/{room}/{who}").into_bytes()
+    }
+
+    /// `live-nodes/<room>/<account>`: the key of an account's row of nodes.
+    pub fn nodes_key(room: &str, account: AccountNumber) -> Vec<u8> {
+        format!("{NODES}/{room}/{account}").into_bytes()
     }
 
     /// What one account, or every account, may do in one room. A pattern is
@@ -2525,6 +2537,10 @@ mod tests {
     fn a_grant_row_is_keyed_by_room_and_account_or_star() {
         assert_eq!(live::key("lobby", Some(42)), b"live/lobby/42".to_vec());
         assert_eq!(live::key("lobby", None), b"live/lobby/*".to_vec());
+        assert_eq!(
+            live::nodes_key("lobby", 42),
+            b"live-nodes/lobby/42".to_vec()
+        );
         let all = live::Grant::all();
         assert_eq!(decode::<live::Grant>(&encode(&all)).unwrap(), all);
         assert_eq!(

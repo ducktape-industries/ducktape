@@ -1,7 +1,9 @@
-//! Reads a program asks the kernel for (`$reads`): the call parks its frame, the member the epoch
-//! assigns runs the query off the block path and answers with the reply's blob entry, and once the
-//! blobs role holds that blob the kernel holds it for the caller and resumes the frame.
+//! Reads a program asks the kernel for (`$reads`): the call parks its frame, a validator runs the
+//! query off the block path and answers with the reply's blob entry, and once the blobs role holds
+//! that blob the kernel holds it for the caller and resumes the frame.
 mod preparation;
+#[cfg(test)]
+mod tests;
 
 use std::collections::BTreeMap;
 use std::ops::Bound;
@@ -18,8 +20,11 @@ use state::{Overlay, View, Writes};
 
 use crate::parked::Waiter;
 use crate::parking::{Run, Status};
+use crate::protocol::Schedule;
 use crate::unit::{self, Frame};
 use crate::{BLOBS, Error, NETWORK, PARKED, Result, Source, corrupt, namespace, rejected};
+
+pub const VALIDATORS_VERSION: u64 = 4;
 
 fn row_key(id: Ticket) -> Vec<u8> {
     [namespace::READ_ROWS, &id.to_be_bytes()].concat()
@@ -44,15 +49,19 @@ fn row(view: &View<'_>, id: Ticket) -> Result<Option<Row>> {
 
 type Slots = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
 
-/// The members an epoch seats: they answer the reads asked while it lasts.
+/// The members an epoch seats and the validators among them, and whether the validators alone
+/// answer the reads open while it lasts.
 struct Seated {
     epoch: u64,
     epoch_length: u64,
-    keys: Vec<Vec<u8>>,
+    members: Vec<Vec<u8>>,
+    validators: Vec<Vec<u8>>,
+    validators_answer: bool,
 }
 
-/// Who answers the reads and preparations of one epoch: its members, or the member a pin names.
+/// Who answers the reads and preparations of one epoch: its validators, or the member a pin names.
 pub struct Responders {
+    schedule: Schedule,
     seated: Seated,
     read_pin: Option<namespace::Responder>,
     preparation_pin: Option<namespace::Responder>,
@@ -65,7 +74,7 @@ pub struct ReadsMoved {
     pub reseated: bool,
 }
 
-fn seated(view: &View<'_>, height: u64) -> Result<Option<Seated>> {
+fn seated(view: &View<'_>, schedule: Schedule, height: u64) -> Result<Option<Seated>> {
     let Some(length) = view.get(NETWORK, namespace::EPOCH_LENGTH)? else {
         return Ok(None);
     };
@@ -75,23 +84,24 @@ fn seated(view: &View<'_>, height: u64) -> Result<Option<Seated>> {
         return Ok(None);
     };
     let members: Vec<validators::Member> = abi::decode(&members).map_err(corrupt)?;
-    let keys = members.into_iter().map(|member| member.key).collect();
+    let validators = match view.get(NETWORK, &namespace::epoch_validators(epoch))? {
+        Some(validators) => abi::decode(&validators).map_err(corrupt)?,
+        None => Vec::new(),
+    };
     Ok(Some(Seated {
         epoch,
         epoch_length,
-        keys,
+        members: members.into_iter().map(|member| member.key).collect(),
+        validators,
+        validators_answer: schedule.runs(height, VALIDATORS_VERSION),
     }))
 }
 
-fn responder(
-    view: &View<'_>,
-    pin: Option<&namespace::Responder>,
-    id: Ticket,
-    made: u64,
-    height: u64,
-) -> Result<Option<Vec<u8>>> {
-    let seated = seated(view, height)?;
-    Ok(seated.and_then(|seated| seated.assigned(pin, id, made).map(<[u8]>::to_vec)))
+fn turns(id: Ticket, keys: &[Vec<u8>]) -> Vec<&[u8]> {
+    let first = reads::assigned(id, keys);
+    let start = keys.iter().position(|key| Some(key.as_slice()) == first);
+    let (after, from) = keys.split_at(start.unwrap_or_default());
+    from.iter().chain(after).map(Vec::as_slice).collect()
 }
 
 fn ticket(key: &[u8], prefix: &[u8]) -> Option<Ticket> {
@@ -133,14 +143,14 @@ fn reseats(slots: &Slots) -> bool {
 }
 
 impl Seated {
-    fn assigned(&self, pin: Option<&namespace::Responder>, id: Ticket, made: u64) -> Option<&[u8]> {
-        match pin.filter(|pin| pin.applies(made)) {
-            Some(pin) => self
-                .keys
-                .iter()
-                .map(Vec::as_slice)
-                .find(|key| *key == pin.key),
-            None => reads::assigned(id, &self.keys),
+    fn answerers(&self, pin: Option<&namespace::Responder>, id: Ticket, made: u64) -> Vec<&[u8]> {
+        if let Some(pin) = pin.filter(|pin| pin.applies(made)) {
+            let members = self.members.iter().map(Vec::as_slice);
+            return members.filter(|key| *key == pin.key).collect();
+        }
+        match self.validators_answer {
+            true => turns(id, &self.validators),
+            false => reads::assigned(id, &self.members).into_iter().collect(),
         }
     }
 }
@@ -148,16 +158,18 @@ impl Seated {
 impl Responders {
     pub fn answer_at(&self, height: u64) -> bool {
         let epoch = height.checked_div(self.seated.epoch_length);
-        epoch.unwrap_or_default() == self.seated.epoch
+        let same_epoch = epoch.unwrap_or_default() == self.seated.epoch;
+        let validators_answer = self.schedule.runs(height, VALIDATORS_VERSION);
+        same_epoch && validators_answer == self.seated.validators_answer
     }
 
-    pub fn reader(&self, id: Ticket, made: u64) -> Option<&[u8]> {
-        self.seated.assigned(self.read_pin.as_ref(), id, made)
+    pub fn readers(&self, id: Ticket, made: u64) -> Vec<&[u8]> {
+        self.seated.answerers(self.read_pin.as_ref(), id, made)
     }
 
-    pub fn preparer(&self, id: Ticket, made: u64) -> Option<&[u8]> {
+    pub fn preparers(&self, id: Ticket, made: u64) -> Vec<&[u8]> {
         self.seated
-            .assigned(self.preparation_pin.as_ref(), id, made)
+            .answerers(self.preparation_pin.as_ref(), id, made)
     }
 }
 
@@ -231,9 +243,13 @@ where
     }
 
     pub fn responders(&self, height: u64) -> Result<Option<Responders>> {
-        let view = self.committed.view(Vec::new());
-        let seated = seated(&view, height)?;
+        self.seated_over(&self.committed.view(Vec::new()), height)
+    }
+
+    fn seated_over(&self, view: &View<'_>, height: u64) -> Result<Option<Responders>> {
+        let seated = seated(view, self.schedule, height)?;
         Ok(seated.map(|seated| Responders {
+            schedule: self.schedule,
             seated,
             read_pin: self.read_responder.clone(),
             preparation_pin: self.preparation_responder.clone(),
@@ -285,16 +301,14 @@ where
             Ok(Op::Answer { .. } | Op::Ready { .. } | Op::PreparedAnswer { .. }) => {
                 let refusal = Refusal::new(
                     reason::UNSUPPORTED,
-                    "a program asks $reads to read; only a member answers a read",
+                    "a program asks $reads to read; only a node answers a read",
                 );
                 return Ok(Run::finished(refused(refusal)));
             }
             Err(refusal) => return Ok(Run::finished(refused(refusal))),
         };
-        let unserved = {
-            let view = self.committed.view(vec![&*overlay]);
-            responder(&view, self.read_responder.as_ref(), ticket, height, height)?.is_none()
-        };
+        let responders = self.seated_over(&self.committed.view(vec![&*overlay]), height)?;
+        let unserved = responders.is_none_or(|seated| seated.readers(ticket, height).is_empty());
         if unserved {
             return Ok(Run::finished(refused(reads::unserved())));
         }
@@ -351,16 +365,9 @@ where
         stage: &mut Stage,
     ) -> Result<Receipt> {
         let Answer { id, at, outcome } = answer;
-        let (open, member) = {
+        let (open, responders) = {
             let view = self.committed.view(vec![&*overlay]);
-            let open = row(&view, id)?;
-            let member = match &open {
-                Some(open) => {
-                    responder(&view, self.read_responder.as_ref(), id, open.made, height)?
-                }
-                None => None,
-            };
-            (open, member)
+            (row(&view, id)?, self.seated_over(&view, height)?)
         };
         let Some(mut open) = open else {
             return Ok(refused(not_open(id)));
@@ -369,8 +376,10 @@ where
             let answered = format!("read {id} is answered already");
             return Ok(refused(Refusal::new(reason::WRONG_STATE, answered)));
         }
-        if member.as_deref() != Some(signer) {
-            let theirs = format!("read {id} is another member's to answer");
+        let theirs_to_answer =
+            responders.is_some_and(|seated| seated.readers(id, open.made).contains(&signer));
+        if !theirs_to_answer {
+            let theirs = format!("read {id} is not this key's to answer");
             return Ok(refused(Refusal::new(reason::UNAUTHORIZED, theirs)));
         }
         let read_since_asked = open.made <= at;

@@ -1,6 +1,7 @@
 //! The node's reads worker: it keeps the open `$reads` rows from what each applied block wrote and
-//! answers the ones the epoch assigns to this node's key on the rpc runtime, each reply put as a
-//! blob, with `Answer`, then `Ready` once the blobs role holds that blob. Spawned by `run.rs`.
+//! answers the ones that are this node's turn on the rpc runtime, each reply put as a blob, with
+//! `Answer`, then `Ready` once the blobs role holds that blob. A read's turn passes to the next
+//! validator when a block shows the one before it no longer signs. Spawned by `run.rs`.
 mod preparation;
 
 use std::collections::BTreeMap;
@@ -130,7 +131,9 @@ async fn pass<E: Context>(
 ) -> Result<()> {
     let view = daemon.view()?;
     let source = view.source();
-    reading.follow(&source, &daemon.identity, view.tip().height, height, writes)?;
+    let signed = daemon.votes.heights();
+    let viewed = view.tip().height;
+    reading.follow(&source, &daemon.identity, &signed, viewed, height, writes)?;
     let now = daemon.now();
     for (id, slot) in &mut reading.slots {
         let Some(open) = reading.open.get(id) else {
@@ -204,6 +207,7 @@ impl Reading {
         &mut self,
         source: &host::Source<'_, E>,
         identity: &[u8],
+        signed: &BTreeMap<Vec<u8>, u64>,
         viewed: u64,
         height: u64,
         writes: &Writes,
@@ -232,15 +236,13 @@ impl Reading {
             true => Some(source.responders(answering)?),
             false => None,
         };
-        let mut touched = match moved {
-            Some(moved) => self.note(moved, height),
-            None => Vec::new(),
-        };
+        if let Some(moved) = moved {
+            self.note(moved, height);
+        }
         if let Some(responders) = responders {
             self.responders = responders;
-            touched = self.open.keys().chain(self.slots.keys()).copied().collect();
         }
-        self.assign(identity, &touched);
+        self.assign(identity, signed, at);
         Ok(())
     }
 
@@ -257,7 +259,7 @@ impl Reading {
         Ok(())
     }
 
-    fn note(&mut self, moved: ReadsMoved, height: u64) -> Vec<u64> {
+    fn note(&mut self, moved: ReadsMoved, height: u64) {
         let reads = moved
             .reads
             .into_iter()
@@ -267,8 +269,7 @@ impl Reading {
             .into_iter()
             .map(|(id, row)| (id, row.map(Open::Preparation)));
         let rows: Vec<(u64, Option<Open>)> = reads.chain(preparations).collect();
-        let touched: Vec<u64> = rows.iter().map(|(id, _)| *id).collect();
-        for id in &touched {
+        for (id, _) in &rows {
             self.open.remove(id);
         }
         for (id, row) in rows {
@@ -277,27 +278,38 @@ impl Reading {
             }
         }
         self.at = Some(height);
-        touched
     }
 
-    fn assign(&mut self, identity: &[u8], touched: &[u64]) {
-        for id in touched {
-            let answerer = self.open.get(id).and_then(|open| self.answerer(*id, open));
-            let mine = answerer == Some(identity);
-            match mine {
-                true => {
-                    self.slots.entry(*id).or_default();
-                }
-                false => self.release(*id),
+    fn assign(&mut self, identity: &[u8], signed: &BTreeMap<Vec<u8>, u64>, at: u64) {
+        let mut let_go: Vec<u64> = self.slots.keys().copied().collect();
+        let_go.retain(|id| !self.open.contains_key(id));
+        let mut taken = Vec::new();
+        for (id, open) in &self.open {
+            let answerers = self.answerers(*id, open);
+            let Some(turn) = answerers.iter().position(|key| *key == identity) else {
+                let_go.push(*id);
+                continue;
+            };
+            let mut before = answerers.iter().take(turn);
+            if before.all(|key| fell_silent(signed.get(*key), at)) {
+                taken.push(*id);
             }
+        }
+        for id in let_go {
+            self.release(id);
+        }
+        for id in taken {
+            self.slots.entry(id).or_default();
         }
     }
 
-    fn answerer(&self, id: u64, open: &Open) -> Option<&[u8]> {
-        let responders = self.responders.as_ref()?;
+    fn answerers(&self, id: u64, open: &Open) -> Vec<&[u8]> {
+        let Some(responders) = &self.responders else {
+            return Vec::new();
+        };
         match open {
-            Open::Read(_) => responders.reader(id, open.made()),
-            Open::Preparation(_) => responders.preparer(id, open.made()),
+            Open::Read(_) => responders.readers(id, open.made()),
+            Open::Preparation(_) => responders.preparers(id, open.made()),
         }
     }
 
@@ -309,6 +321,10 @@ impl Reading {
             asking.abort();
         }
     }
+}
+
+fn fell_silent(signed: Option<&u64>, at: u64) -> bool {
+    signed.is_none_or(|signed| signed.saturating_add(1) < at)
 }
 
 fn ask<E: Context>(daemon: &Arc<Daemon<E>>, id: u64, row: Row) -> JoinHandle<()> {

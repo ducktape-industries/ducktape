@@ -17,7 +17,7 @@ pub use recovery::{Authority, Recovery};
 
 pub const OLDEST: u64 = 2;
 
-pub const CURRENT: u64 = 3;
+pub const CURRENT: u64 = 4;
 
 pub fn governing(height: u64, epoch_length: u64) -> Option<u64> {
     height

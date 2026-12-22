@@ -690,11 +690,13 @@ async fn start<E: Context>(
         .transpose()?;
     let live = live::Relay::start(
         context.child("live"),
+        identity.clone(),
         live::Network {
             id: live::Network::chain_id(&descriptor.network, &node.host().genesis()),
             genesis: node.host().genesis(),
             identity: identity_role,
             crosspond: node.host().role(role::CROSSPOND).ok().cloned(),
+            sessions: node.host().role(role::SESSIONS).ok().cloned(),
         },
         Arc::new(Views::new(current.clone(), context.child("views"))),
         halo.clone(),
