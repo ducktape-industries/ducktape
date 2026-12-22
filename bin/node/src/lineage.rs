@@ -81,7 +81,7 @@ pub async fn checked(
             stamped.repo, live_source.repo
         )));
     }
-    let forge = spoken::followed(workspace, client, &key, FORGE).await?;
+    let forge = spoken::followed(workspace, client, || Ok(key.clone()), FORGE).await?;
     let repository = forge
         .encode_query(&json!({"repo": {"repo": live_source.repo}}))
         .sentence()?;

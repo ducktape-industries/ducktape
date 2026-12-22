@@ -1,4 +1,4 @@
-//! A light node's trust: one epoch's validator set, moved by each epoch close a source proves and
+//! A light node's trust: one epoch's validator set, moved by each epoch close its node proves and
 //! kept in the workspace, and the rows it reads through its node: taken as told unless `[light]
 //! verify` is set, and then each checked under that trust, so it believes no node it asks.
 use std::collections::BTreeMap;
@@ -21,7 +21,7 @@ const KEPT: &str = "light.trust";
 pub struct LightNode {
     trust: Mutex<Trust>,
     kept: PathBuf,
-    sources: Vec<Client>,
+    node: Client,
     tip: AtomicU64,
     stamps: AtomicBool,
     behind: AtomicU64,
@@ -71,7 +71,7 @@ impl std::fmt::Display for Early {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "no source proves a close from the trusted epoch {} on: the newest they prove is of \
+            "the node proves no close from the trusted epoch {} on: the newest it proves is of \
              epoch {}, and the trusted epoch ends at height {}",
             self.trusted, self.proven, self.ends
         )
@@ -182,7 +182,7 @@ impl LightNode {
     pub fn open(
         workspace: &Workspace,
         settings: &LightSettings,
-        first: &Client,
+        node: &Client,
     ) -> Result<LightNode, String> {
         let validators = settings
             .validators
@@ -210,7 +210,7 @@ impl LightNode {
         Ok(LightNode {
             trust: Mutex::new(kept_trust(configured, read)),
             kept,
-            sources: vec![first.clone()],
+            node: node.clone(),
             tip: AtomicU64::new(0),
             stamps: AtomicBool::new(false),
             behind: AtomicU64::new(0),
@@ -236,10 +236,6 @@ impl LightNode {
             .lock()
             .map(|trust| trust.clone())
             .map_err(|_| "the light node's trust is poisoned".to_owned())
-    }
-
-    pub fn sources(&self) -> &[Client] {
-        &self.sources
     }
 }
 

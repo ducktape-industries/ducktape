@@ -47,9 +47,10 @@ struct Enter {
 }
 
 const CONFINE: &str = "confine";
-#[cfg(target_os = "linux")]
 const ENTER: &str = "enter";
 pub(crate) const LEAD: &str = "lead";
+
+pub const CHILD_VERBS: [&str; 5] = [crate::KEEP, CONFINE, ENTER, LEAD, crate::FILE_CHILD];
 
 pub fn child_verb() -> Option<ExitCode> {
     if let Some(code) = git_remote_duck::helped() {

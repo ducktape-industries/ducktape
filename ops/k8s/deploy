@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Puts the released ducktape of a core commit in the node image, pushes it to the cluster node's registry, and applies a network's node and tunnel.
-# Usage: [CONTEXT=NAME] [CHANNEL=URL] [HOST=IP [HTTP_PORT=8844] [HALO_PORT=9100]] [EGRESS=FILE] ops/k8s/deploy NETWORK COMMIT [--found]
+# Usage: [CONTEXT=NAME] [CHANNEL=URL] [HOST=IP [HTTP_PORT=8844] [HALO_PORT=9100]] ops/k8s/deploy NETWORK COMMIT [--found]
 set -euo pipefail
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-usage="usage: [CONTEXT=NAME] [CHANNEL=URL] [HOST=IP [HTTP_PORT=8844] [HALO_PORT=9100]] [EGRESS=FILE] ops/k8s/deploy NETWORK COMMIT [--found]"
+usage="usage: [CONTEXT=NAME] [CHANNEL=URL] [HOST=IP [HTTP_PORT=8844] [HALO_PORT=9100]] ops/k8s/deploy NETWORK COMMIT [--found]"
 network=${1:?$usage}
 commit=${2:?$usage}
 mode=${3:-}
@@ -19,15 +19,6 @@ context=${CONTEXT:-$(kubectl config current-context)}
 host=${HOST:-}
 http_port=${HTTP_PORT:-8844}
 halo_port=${HALO_PORT:-9100}
-egress=${EGRESS:-}
-if [ -n "$egress" ] && [ "$mode" != --found ]; then
-  echo "deploy: EGRESS is written into the claim with --found" >&2
-  exit 1
-fi
-if [ -n "$egress" ] && [ ! -r "$egress" ]; then
-  echo "deploy: EGRESS $egress does not read" >&2
-  exit 1
-fi
 echo "deploy: $network on context $context" >&2
 
 stage=$(mktemp -d)
@@ -79,12 +70,11 @@ case $mode in
   --found)
     render found.yaml | k apply -f -
     k -n "$network" wait pod/found --for=condition=Ready --timeout=5m
-    if [ -n "$egress" ]; then k -n "$network" exec -i found -- sh -c 'cat > /data/egress.toml' < "$egress"; fi
     ;;
   "")
     keys=$(k -n "$network" get secret node-keys --ignore-not-found -o name)
     if [ -z "$keys" ]; then
-      echo "deploy: $network holds no Secret node-keys, the node's identity.key kept outside its home (docs/found-a-network.md, step 6)" >&2
+      echo "deploy: $network holds no Secret node-keys, the node's identity.key kept outside its home (docs/found-a-network.md, step 4)" >&2
       exit 1
     fi
     tunnel=$(k -n "$network" get secret tunnel --ignore-not-found -o name)

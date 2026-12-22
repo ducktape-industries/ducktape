@@ -271,7 +271,15 @@ fn said(error: impl std::fmt::Display) -> String {
 }
 
 #[cfg(test)]
+#[path = "../../node/src/written/commands.rs"]
+#[allow(dead_code)]
+mod commands;
+
+#[cfg(test)]
 mod tests {
+    use clap::error::ErrorKind;
+
+    use super::commands::{self, Place, stands_in};
     use super::*;
 
     #[test]
@@ -279,5 +287,33 @@ mod tests {
         assert_eq!(exit_of(&Ok(())), 0);
         assert_eq!(exit_of(&Err(Ended::EndpointLost)), ENDPOINT_LOST);
         assert_eq!(exit_of(&Err(Ended::Failed("no owner".to_owned()))), 1);
+    }
+
+    #[test]
+    fn every_halo_command_in_the_documents_is_one_this_binary_takes() {
+        let written = commands::of("halo");
+        assert!(!written.is_empty());
+        let refused: Vec<String> = written
+            .iter()
+            .filter(|one| {
+                let verb = one.words.first().map(String::as_str);
+                !verb.is_some_and(|verb| halo_node::CHILD_VERBS.contains(&verb))
+            })
+            .filter_map(|one| {
+                let line = std::iter::once("halo").chain(one.words.iter().map(String::as_str));
+                let error = Cli::try_parse_from(line).err()?;
+                let sample = one.place == Place::Sample;
+                let left_to_the_reader = one.words.iter().any(|word| stands_in(word));
+                let stands = match error.kind() {
+                    ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => true,
+                    ErrorKind::ValueValidation => left_to_the_reader,
+                    ErrorKind::InvalidValue
+                    | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => !sample,
+                    _ => false,
+                };
+                (!stands).then(|| format!("{} halo {}: {error}", one.at, one.words.join(" ")))
+            })
+            .collect();
+        assert!(refused.is_empty(), "{}", refused.join("\n"));
     }
 }

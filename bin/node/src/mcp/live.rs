@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use super::{Landed, Network};
 use crate::json::{self, Code};
+use crate::told::{Codes, Node};
 use crate::{Sentence as _, salt};
 
 pub struct Live<'a> {
@@ -45,11 +46,16 @@ impl Live<'_> {
     }
 
     pub async fn interface(&self, program: &str) -> Result<Interface, String> {
-        json::followed(self.workspace, self.client, &self.key, program).await
+        let signer = || Ok(self.key.clone());
+        json::followed(self.workspace, self.client, signer, program).await
     }
 
-    async fn code(&self, program: &str) -> Result<BlobId, String> {
-        json::running(self.workspace, self.client, &self.key, program).await
+    fn node(&self) -> Node<'_, impl Fn() -> Result<ed25519::PrivateKey, String>> {
+        Node {
+            workspace: self.workspace,
+            client: self.client,
+            signer: || Ok(self.key.clone()),
+        }
     }
 
     fn public(&self) -> String {
@@ -148,31 +154,22 @@ impl Live<'_> {
     }
 }
 
-impl Network for Live<'_> {
-    async fn whom(&self) -> String {
-        self.whom.clone()
-    }
-
+impl Codes for Live<'_> {
     async fn running(
         &self,
         only: Option<&str>,
     ) -> Result<Vec<(String, Result<Code, String>)>, String> {
-        let chosen: Vec<(String, BlobId)> = match only {
-            None => self
-                .client
-                .programs()
-                .await
-                .sentence()?
-                .into_iter()
-                .collect(),
-            Some(program) => vec![(program.to_owned(), self.code(program).await?)],
-        };
-        json::codes(self.workspace, self.client, chosen).await
+        self.node().running(only).await
     }
 
     async fn guide(&self, program: &str) -> Result<Option<Vec<u8>>, String> {
-        let code = self.code(program).await?;
-        json::guide(self.client, program, &code).await
+        self.node().guide(program).await
+    }
+}
+
+impl Network for Live<'_> {
+    async fn whom(&self) -> String {
+        self.whom.clone()
     }
 
     async fn query(&self, program: &str, request: Vec<u8>) -> Result<Vec<u8>, String> {

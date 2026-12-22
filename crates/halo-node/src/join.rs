@@ -82,7 +82,6 @@ async fn join(
         epoch_length: status.epoch_length,
         epoch: status.epoch,
         validators,
-        sources: Vec::new(),
         verify: false,
     };
     let halo_node = HaloNode {

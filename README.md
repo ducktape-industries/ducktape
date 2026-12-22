@@ -15,25 +15,32 @@ runs it.
 
 ## Install
 
-Build as an ordinary user with [`rustup`](https://rustup.rs), the pinned
-toolchain and its wasm32 target, and a C compiler. On macOS the build needs
-Xcode command line tools. On Linux it needs pkg-config and the development
-files for libclang, ALSA, X11-XCB, xkbcommon, xkbcommon-x11, fontconfig and
-FreeType. `make` reports missing prerequisites before building. Use a build
-environment that already provides them.
+You don't need to build anything to run a node.
+[`docs/start-a-network.md`](docs/start-a-network.md) § 1 downloads the stable
+release's `ducktape` for this computer, checks it, and goes on from there to a
+running network and a first op.
+
+To build it yourself, do that § 1 first: this repository and some of its
+dependencies are read through `duck://` links, and git reads those through the
+release's `git-remote-duck`. You also need [`rustup`](https://rustup.rs), which
+installs the pinned toolchain and its wasm32 target, and a C compiler (on macOS,
+the Xcode command line tools). `make` names what is missing before it builds.
 
 ```sh
-git clone duck://duckpond-725bcad1/forge/core ducktape
+git config --global duck.duckpond-725bcad1.node https://duckpond.ducktape.industries
+git clone duck://duckpond-725bcad1/@ducktape-industries/forge/core ducktape
 cd ducktape
 make install-node
 ```
 
-This puts the `ducktape` binary in `~/.cargo/bin`, with `git-remote-duck` and
-`git-duck` linked to it: `ducktape` and `halo` run as git's remote helper for
-`duck://` links (crates/git-remote-duck) when they are called by either name.
-`make install` also installs the desktop app at the commit forge's `app`
-`main` names when it runs, the app commit a release's web check builds. The clone and that checkout need git-remote-duck on `PATH`;
-any link of that name to a released `ducktape` does.
+The first line tells git where the network that holds the code answers; reading
+it takes no account. `make install-node` puts the `ducktape` binary in
+`~/.cargo/bin`, with `git-remote-duck` and `git-duck` linked to it: `ducktape`
+and `halo` run as git's remote helper for `duck://` links
+(`crates/git-remote-duck`) when they are called by either name. `make install`
+also installs the desktop app, at the commit forge's `app` `main` names when it
+runs, the app commit a release's web check builds; what the app's own build
+needs is the app repository's to say.
 
 On Linux GNU targets, the node binary links jemalloc for Rust and native
 allocations instead of glibc malloc, which can retain freed buffers in
@@ -49,10 +56,11 @@ every program it builds, packed with its view, a `founding.toml` with
 only its network, time, key, address and halo address left to fill, and a
 `catalog.toml` naming each program and view a founder may pick (setup's
 `Catalog` below). A local
-network and a hosted one both found from it. A hosted network runs it at a
-commit on forge `programs` `main` (`AGENTS.md` § Branching and Delivery), and
-[`docs/found-a-network.md`](docs/found-a-network.md) walks it through every
-step, from the founding to agents that answer. The fields:
+network and a hosted one both found from it. Most foundings never touch the
+file: a node started on an empty workspace writes its own from the release's
+programs pack ([`docs/start-a-network.md`](docs/start-a-network.md), and
+[`docs/found-a-network.md`](docs/found-a-network.md) for a server others reach).
+`ducktape init` founds from one you wrote. The fields:
 
 ```toml
 network = "mynet"
@@ -439,7 +447,7 @@ otherwise), and removes the rest. A snapshot left by a build that wrote no
 anchor is not served. A node with no snapshot refuses `not_found`.
 
 ```sh
-make -C programs wasm-founding                      # a programs checkout; a hosted network's is at a forge dev commit
+make -C programs wasm-founding                      # a programs checkout; a hosted network's is at a commit on forge `main`
 tar xzf programs/target/wasm32-unknown-unknown/release/founding.tar.gz
 ducktape identity --create                          # mint this workspace's node key
 $EDITOR founding/founding.toml                      # network, time (`date +%s000`), that key, this node's address
@@ -929,9 +937,10 @@ what it is told against the chain, serves its computer's programs the node API
 (below), and runs the program code placed on it within the grants its owner
 allows (halo's `Allow`, the node's own `w/<node>` row, read through its light
 node; with none, all it accepts). It exits 75 (EX_TEMPFAIL) when it loses every
-endpoint to its network, the one end its runner starts it again on, and 1 on
-any other. On stdout it says `key <hex>` (its node key) and then `http <url>`
-(the address it serves), a line each, for whatever runs it. A program may run
+endpoint to its network, which starting it again mends, and 1 on any other
+failure. The service `halo service install` writes starts it again after either.
+On stdout it says `key <hex>` (its node key) and then `http <url>` (the address
+it serves), a line each, for whatever runs it. A program may run
 a halo in its own process instead, through the same `halo_node::process::run`
 with `RunBy::Host`: it stops the halo by the host's `stop`, a first join through
 `Bootstrap::join` included, hears its key and
@@ -964,11 +973,14 @@ at the halo addresses they registered, so a member the validators removed or one
 that cleared its address (`clear_halo`) is no longer dialed there. It serves the
 lane table the first member it dials and holds a link to tells it, and the table
 it kept in `halo-peers.json` only until a linked member tells one.
-A halo that is a light node (`[light]`, under `POST /v1/prove` below) checks
-each row it reads against the validators it trusts; `halo --join` writes
-`[light]` into `halo-node.toml` with the validators its source names at join, so
-a joined halo is one. A `[light]` in `node.toml` stands in its place, and one
-naming another network than the halo joins is refused.
+`halo --join` writes `[light]` into `halo-node.toml` with the validators its
+source names at join, so a joined halo is a light node: it takes each row as its
+member tells it, and checks each against those validators only with
+`verify = true` (`[light]`, under `POST /v1/prove` below). A `[light]` in
+`node.toml` stands in its place, and one naming another network than the halo
+joins is refused. A halo skips a key of `halo-node.toml` it does not know, since
+another build may have written the file; `node.toml` is yours, and a key it does
+not know there stops it.
 
 The halo program (`abi::role::halo`) holds these things. Lanes: each halo lane's
 name, id, class and whether it is served, opened by the validators' vote.
@@ -1271,8 +1283,7 @@ live_peer_queue = 1024        # --live-peer-queue
 live_lane_backlog = 64        # --live-lane-backlog
 live_lane_per_sender = 256    # --live-lane-per-sender
 live_linger_ms = 5000         # --live-linger-ms
-egress_lane_backlog = 64      # --egress-lane-backlog
-forward_lane_backlog = 64     # --forward-lane-backlog
+halo_lane_backlog = 64        # --halo-lane-backlog
 state_lane_backlog = 64       # --state-lane-backlog
 query_fuel = 1000000000       # --query-fuel; default no cap: every query is metered and counted
 proven_closes = 4             # --proven-closes; default 4: how many closes back a deleted row still proves at the newest close
@@ -1281,6 +1292,10 @@ proven_closes = 4             # --proven-closes; default 4: how many closes back
 leader_timeout_ms = 1000          # --leader-timeout-ms; default one block time
 certification_timeout_ms = 30000  # --certification-timeout-ms; default 30 block times
 timeout_retry_ms = 2000           # --timeout-retry-ms; default 2 block times
+
+[artifact]
+origin = "https://artifact.example.org"  # --artifact-origin; default none
+pages = ["https://example.org"]          # --artifact-page; once for each page
 ```
 
 The top level says where the node is reached, what it logs and which CPUs
@@ -1449,7 +1464,7 @@ list different coordinators meet at the one a link names, and a peer kept with n
 address is reached by the punch alone.
 A node whose halo program does not answer `Coordinators` keeps the coordinators
 it has.
-A halo node (`halo run`) admits every key a coordinator introduces, the way it
+A halo node (`halo`) admits every key a coordinator introduces, the way it
 takes any key's direct link, so a linked network's relay that knows only its key
 meets it at a coordinator the first time; a founded node keeps its own admission
 above.
@@ -1536,8 +1551,9 @@ it the group is dropped short), `--live-peer-queue`, `--live-lane-backlog` and
 peers' streams waiting to be taken and the datagrams waiting per peer.
 `--live-linger-ms` is how long a
 closed session's last message gets to reach the client before the connection
-is closed under it. `--egress-lane-backlog` is how many streams egress halo nodes
-opened wait for the node to take them. A member answers every stream's hello with one byte,
+is closed under it. `--halo-lane-backlog` is how many halo lane streams halo nodes
+opened wait for the node to take them, and `--state-lane-backlog` how many streams joiners
+opened to copy the state. A member answers every stream's hello with one byte,
 taken or why not (`no_lane`, `critical_unseated`, `unbound`, `backlog_full`), so a stream past
 a lane's backlog fails at its open and a halo's tunnel goes on to the next member. A node's
 halo holds the streams that arrive while the node starts and answers none of them until the node
@@ -1723,8 +1739,8 @@ group.
 
 On Linux the halo and its runs live in sibling cgroups of one delegated to it.
 Installed as a service, that is its service's (`Delegate=yes`, which
-`halo install` writes), and the service starts the halo in the `halo` leaf of
-that cgroup (`DelegateSubgroup=halo`, which `halo install` writes too), so its
+`halo service install` writes), and the service starts the halo in the `halo` leaf of
+that cgroup (`DelegateSubgroup=halo`, which `halo service install` writes too), so its
 cgroup never holds a process of its own and a new halo always has its leaf to
 start in, even while the keepers of an earlier one still run in `runs` after a
 restart or a crash. Started any other way (`ducktape start`, the app, a shell),
@@ -1744,7 +1760,7 @@ that starts outside a `halo` leaf runs no confined work, and says so. A cgroup's
 every ancestor's `memory.min`, so `halo/memory.min` holds only where the host
 protects the unit too: a system unit with `MemoryMin=infinity` in a slice that
 also carries `MemoryMin=infinity` (every slice up to the root). There the
-kernel never reclaims what the halo uses. A `--user` unit, as `halo install`
+kernel never reclaims what the halo uses. A `--user` unit, as `halo service install`
 writes, or a scope of the user's systemd, sits under `user.slice` and `user@<uid>.service`, which only root
 protects: the halo still splits from its runs and the kernel still kills a run
 first, but reclaim under memory pressure reaches the halo as it reaches its
@@ -1957,9 +1973,9 @@ A shell command started to take asks (`StartAsking`) is kept the same way and
 is given an asks folder, `asks` in its kept folder (a confined command may write
 in it, never replace it or anything above it), named to it in `DUCKTAPE_WORKSPACE`, with
 `ducktape` (the halo's own program, which a confined command reads and runs but
-never writes) first on its `PATH`. There `ducktape call <program> <op>`,
-`ducktape query <program> <query>` and `ducktape blob put <kind> <path>` write
-an ask (a put first copies its file in, read as the command itself reads it),
+never writes) first on its `PATH`. That `ducktape` is not the command line of
+this repository but three verbs, `call <program> <op>`, `query <program> <query>`
+and `blob put <kind> <path>`, each of which writes an ask (a put first copies its file in, read as the command itself reads it),
 wake the halo through the folder's `asks` FIFO and wait on a FIFO of their own,
 so no unix socket is needed where a confined shell may open none. `Next` answers
 each whole ask as `Asked { ask, body }`, reading no link, until the program
@@ -2008,11 +2024,15 @@ program's Bundle query with the uploader's signer and re-asks on change events.
 ```sh
 ducktape status                         # height, tip, root, epoch, identity, role bindings
 ducktape wallet new alice               # a user key; DUCKTAPE_PASSWORD or a prompt
-ducktape op identity '{"create_agent": {"name": "chief"}}' --land  # an op as the JSON its program's schema reads; prints the block and what it returned
+ducktape schema                         # every program the network runs, and what each is for
+ducktape schema identity                # a program's ops and queries, a line each
+ducktape schema identity --op create_agent  # one op: its shape, what it returns and an example to edit
+ducktape op identity '{"create_agent": {"name": "chief"}}' --land  # send it as JSON; prints the block and what it returned
+ducktape encode identity '{"create_agent": {"name": "chief"}}'  # the bytes that op is sent as, in hex; --raw writes them as they are, for `vote role` and `submit`
 ducktape submit ping request.bin        # sign a frame with the active wallet and pool it; --preconfirm prints its predicted receipt; --land waits for its block's receipt; both do each for the one frame
 ducktape decode identity 0a0b...        # an op's bytes, as hex, printed as the JSON `op` takes, read by the program's live schema
-ducktape changes ping                   # follow a program's confirmed writes
-ducktape query files '"head"'           # a signed read-only call, written and answered as JSON
+ducktape changes ducktape-industries/files  # follow a program's confirmed writes
+ducktape query ducktape-industries/files '"head"'  # a signed read-only call, written and answered as JSON
 ducktape query ping --raw request.bin   # the same with borsh bytes, from a file or stdin
 ducktape wallet consent --account 18    # the active key's consent to a key joining account 18, as AddKey's JSON
 ducktape wallet consent --node-key --account 75  # identity.key's consent to joining account 75, as AddKey's JSON
@@ -2023,6 +2043,13 @@ ducktape blob put code.wasm --kind program --wait  # put a bundle, print its ids
 ducktape blob read sha256:… out.tar     # a files file object (files stat's node.file) into a local file, its chunks over --streams streams [default: CPU count], each checked against its id
 ducktape blob unpack                    # with the node stopped, every blob back as one file, for an older build
 ```
+
+A program is named as `ducktape schema` lists it: the ones a network can't do
+without go by a bare name (`identity`, `valset`), every other by its owner's too
+(`ducktape-industries/files`). What `schema` prints comes from the program's own
+code, read from the node, so it is right for the version that runs there; `op`,
+`query` and `encode` read the same description. A program updated under you
+shows its new shape on the next call.
 
 A query is a call to a program's `query`, which changes nothing. A signed
 query is a frame signed under the namespace `ducktape:query`
@@ -2694,28 +2721,16 @@ believed in nothing; one that cannot link still needs a new trust anchor.
 A node keeps only the changes it saw open: one started from a snapshot holds
 none before it. An older node answers the route 404.
 
-A light node is a workspace whose `halo-node.toml` or `node.toml` holds `[light]`: its trust anchor
+A light node is a workspace whose `halo-node.toml` or `node.toml` holds `[light]`: a trust anchor
 (the network's `network` name, its `epoch_length`, an `epoch` and that epoch's
-`validators` as hex keys) and `sources`, more nodes to ask beside the one it was
-given (`--node`, or a halo node's `source`). It believes none of them. It keeps
-its trust in the workspace's `light.trust`, moves it at each epoch close a source
-proves (the block that settles it, finalized by more than a third of the set it trusts),
-checks every row it reads under that close's roots, and asks the next source when
-one fails or answers what does not check. A light halo node opens the egress lane only to relays in the
-validator set it proved, whatever `--node` lists; calls each request with the body
-its sources give for the request's blob ids, each part checked against its id,
-never the relay's. At the first close at or after the tip its own sources' heads
-had reached, it finds the write of `request/<id>` by the id's bytes, which start
-the row, under the program the proven `roles` row of `$network` binds to egress.
-Once a proof it took came with a block that stamps a height inside its epoch (a
-network whose blocks each settle an earlier one), it proves each request so
-before calling it, a few blocks on; until then it calls at once and proves the
-calls after, all its calls of one close in one proof. A relay naming another role
-program, or a proven write naming another request, refuses the call or stops it
-(`egress_request_forged`), and the halo node never uses that relay again; no
-write found is logged `egress_request_unproven`: before the call it refuses the
-request, after it it cuts no one, since a proof shows a write, never an absence. When `--node` stops answering, it reads the next
-source.
+`validators` as hex keys) and `verify`, false unless set. It reads the network
+through the one node it was given (`--node`, or a halo's member), and by default
+it takes each row as that node tells it. With `verify = true` it believes that
+node about nothing: it checks every row against the close roots the validators
+finalized, and refuses one that does not check. That read waits for the next
+epoch close, so it is slower. Either way it keeps its trust in the workspace's
+`light.trust` and moves it on at each epoch close the node proves: a block that
+more than a third of the set it trusts finalized.
 
 `/v1/heads` is a WebSocket of the chain's finalized heads, for a client that
 needs the chain's height and time without its blocks: one borsh `Head { height,

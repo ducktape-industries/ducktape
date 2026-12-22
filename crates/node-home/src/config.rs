@@ -83,8 +83,6 @@ pub struct LightSettings {
     pub epoch: u64,
     pub validators: Vec<String>,
     #[serde(default)]
-    pub sources: Vec<String>,
-    #[serde(default)]
     pub verify: bool,
 }
 
@@ -94,12 +92,11 @@ impl LightSettings {
         let listed =
             |texts: &[String]| toml::Value::Array(texts.iter().map(|t| quoted(t)).collect());
         format!(
-            "\n[light]\nnetwork = {}\nepoch_length = {}\nepoch = {}\nvalidators = {}\nsources = {}\nverify = {}\n",
+            "\n[light]\nnetwork = {}\nepoch_length = {}\nepoch = {}\nvalidators = {}\nverify = {}\n",
             quoted(&self.network),
             self.epoch_length,
             self.epoch,
             listed(&self.validators),
-            listed(&self.sources),
             self.verify,
         )
     }

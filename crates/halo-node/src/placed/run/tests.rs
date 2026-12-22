@@ -354,7 +354,6 @@ async fn an_unverified_placement_reads_its_rows_as_its_node_lists_them_without_w
         epoch_length: 64,
         epoch: 5,
         validators: vec![hex::encode([7; 32])],
-        sources: Vec::new(),
         verify: false,
     };
     let unreachable = Client::new("http://127.0.0.1:9");
@@ -778,7 +777,6 @@ async fn an_unverified_placement_reads_a_pinned_row_through_the_scan_it_is_given
         epoch_length: 64,
         epoch: 5,
         validators: vec![hex::encode([7; 32])],
-        sources: Vec::new(),
         verify: false,
     };
     let unreachable = Client::new("http://127.0.0.1:9");

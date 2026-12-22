@@ -43,13 +43,11 @@ spec:
             - {name: http, containerPort: 8844}
             - {name: halo, containerPort: 9100, protocol: UDP}
           envFrom:
-            - secretRef: {name: egress, optional: true}
             - secretRef: {name: node-env, optional: true}
           resources:
             requests: {cpu: "8", memory: 2Gi}
           volumeMounts:
             - {name: home, mountPath: /data}
-            - {name: egress, mountPath: /secrets/egress, readOnly: true}
             - {name: node-keys, mountPath: /secrets/node, readOnly: true}
           securityContext:
             allowPrivilegeEscalation: false
@@ -59,7 +57,5 @@ spec:
         - name: home
           persistentVolumeClaim:
             claimName: home
-        - name: egress
-          secret: {secretName: egress, optional: true}
         - name: node-keys
           secret: {secretName: node-keys}

@@ -8,7 +8,7 @@ mod tests;
 use std::collections::BTreeMap;
 
 use abi::{AccountNumber, BlobId, Outcome};
-use borsh_json::discover::{self, Ask, Refusal, Side};
+use borsh_json::discover::{self, Ask};
 use borsh_json::spoken;
 use futures::StreamExt as _;
 use futures::stream::FuturesUnordered;
@@ -19,7 +19,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWrite, AsyncWriteExt as
 
 pub use live::Live;
 
-use crate::json::Code;
+use crate::told::{self, Codes, one};
 
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
@@ -87,13 +87,8 @@ pub(crate) fn agent(key: &str, profile: Option<Value>) -> Result<(Profile, Accou
     )
 }
 
-pub(crate) trait Network {
+pub(crate) trait Network: Codes {
     async fn whom(&self) -> String;
-    async fn running(
-        &self,
-        only: Option<&str>,
-    ) -> Result<Vec<(String, Result<Code, String>)>, String>;
-    async fn guide(&self, program: &str) -> Result<Option<Vec<u8>>, String>;
     async fn query(&self, program: &str, request: Vec<u8>) -> Result<Vec<u8>, String>;
     async fn send(&self, program: &str, payload: Vec<u8>) -> Result<Landed, String>;
     async fn egress(&self) -> Result<Option<String>, String>;
@@ -298,22 +293,6 @@ fn args<T: DeserializeOwned>(tool: &str, arguments: Value) -> Result<T, String> 
         .map_err(|fault| format!("{tool}'s arguments do not read: {fault}"))
 }
 
-fn declined(refusal: Refusal) -> String {
-    match refusal {
-        Refusal::Asked(why) | Refusal::Corrupt(why) => why,
-    }
-}
-
-async fn one<N: Network>(network: &N, program: &str) -> Result<Code, String> {
-    network
-        .running(Some(program))
-        .await?
-        .into_iter()
-        .find(|(running, _)| running == program)
-        .map(|(_, code)| code)
-        .ok_or_else(|| format!("no program named {program} runs on this network"))?
-}
-
 #[derive(Deserialize)]
 struct SchemaArgs {
     program: Option<String>,
@@ -326,58 +305,15 @@ struct SchemaArgs {
 
 async fn schema<N: Network>(network: &N, arguments: Value) -> Result<Value, String> {
     let asked: SchemaArgs = args(discover::SCHEMA, arguments)?;
-    match Ask::of(
+    let ask = Ask::of(
         asked.program,
         asked.op,
         asked.query,
         asked.whole,
         asked.guide,
         asked.heading,
-    )? {
-        Ask::Roster => roster(network).await,
-        Ask::Index(program) => index(network, &program).await,
-        Ask::Whole(program) => whole(network, &program).await,
-        Ask::Op(program, op) => unfolded(network, &program, Side::Op, &op).await,
-        Ask::Query(program, query) => unfolded(network, &program, Side::Query, &query).await,
-        Ask::Guide(program) => {
-            let guide = network.guide(&program).await?;
-            discover::guide_headings(&program, guide.as_deref()).map_err(declined)
-        }
-        Ask::Heading(program, heading) => {
-            let guide = network.guide(&program).await?;
-            discover::guide_section(&program, guide.as_deref(), &heading).map_err(declined)
-        }
-    }
-}
-
-async fn roster<N: Network>(network: &N) -> Result<Value, String> {
-    let told = network
-        .running(None)
-        .await?
-        .into_iter()
-        .map(|(program, code)| (program, code.and_then(|code| code.told)))
-        .collect();
-    Ok(discover::roster(told))
-}
-
-async fn index<N: Network>(network: &N, program: &str) -> Result<Value, String> {
-    let code = one(network, program).await?;
-    Ok(discover::index(program, &code.interface?, &code.told?))
-}
-
-async fn whole<N: Network>(network: &N, program: &str) -> Result<Value, String> {
-    let interface = one(network, program).await?.interface?;
-    discover::whole(program, &interface).map_err(declined)
-}
-
-async fn unfolded<N: Network>(
-    network: &N,
-    program: &str,
-    side: Side,
-    name: &str,
-) -> Result<Value, String> {
-    let code = one(network, program).await?;
-    discover::unfold(program, &code.interface?, &code.told?, side, name).map_err(declined)
+    )?;
+    told::answer(network, ask).await
 }
 
 #[derive(Deserialize)]

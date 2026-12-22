@@ -143,11 +143,9 @@ impl LightNode {
     }
 
     async fn unverified(&self, program: &str, rows: &[Seek]) -> Result<Vec<Sought>, String> {
-        let Some(node) = self.sources.first() else {
-            return Err("the light node has no node to read through".to_owned());
-        };
         let scan = |scan: Scan| async move {
-            (node.scan(Layer::Confirmed, program, &scan).await).map_err(|error| error.to_string())
+            (self.node.scan(Layer::Confirmed, program, &scan).await)
+                .map_err(|error| error.to_string())
         };
         told(rows, scan).await
     }
@@ -256,7 +254,7 @@ impl LightNode {
             let first = read_as.get_or_insert_with(|| log.to_owned());
             if first.as_str() != log {
                 return Err(format!(
-                    "sources proved {program}'s rows in the logs of both {first} and {log}"
+                    "the node proved {program}'s rows in the logs of both {first} and {log}"
                 ));
             }
             close = close.max(accepted.height);
@@ -395,7 +393,7 @@ impl LightNode {
         match binds(&placed, log) {
             true => Ok((accepted.height, proven)),
             false => Err(format!(
-                "a source proved {}'s rows in the log of {log}, where the close at {} does not \
+                "the node proved {}'s rows in the log of {log}, where the close at {} does not \
                  place it",
                 asked.program, accepted.height
             )),
@@ -404,35 +402,16 @@ impl LightNode {
 
     async fn proved(&self, asked: &Prove) -> Result<Proof, String> {
         let trust = self.trusted()?;
-        let mut refused = Vec::new();
-        let mut proven = None;
-        for source in &self.sources {
-            let proved = match source.prove(asked).await {
-                Ok(proved) => proved,
-                Err(error) => {
-                    refused.push(format!("{}: {error}", source.base()));
-                    continue;
-                }
-            };
-            match self.accepted(&trust, asked, &proved)? {
-                Ok(accepted) => return Ok(Proof::At(Box::new((accepted, proved)))),
-                Err(Refused::Earlier { header, .. }) => proven = proven.max(Some(header)),
-                Err(refusal) => {
-                    tracing::warn!(
-                        target: TARGET,
-                        event = "light_proof_refused",
-                        source = source.base(),
-                        %refusal,
-                        "a source's proof is refused; the light node asks the next"
-                    );
-                    refused.push(format!("{}: {refusal}", source.base()));
-                }
-            }
+        let told = (self.node.prove(asked).await)
+            .map_err(|error| format!("{}: {error}", self.node.base()))?;
+        let proof = self.trusted_proof(&trust, asked, told)?;
+        if let Proof::Early(early) = &proof {
+            self.proved_early(early);
         }
-        let Some(proven) = proven else {
-            return Err(refused.join("; "));
-        };
-        let early = behind(&trust, proven, self.tip());
+        Ok(proof)
+    }
+
+    fn proved_early(&self, early: &Early) {
         let attempts = self.behind.fetch_add(1, Ordering::Relaxed) + 1;
         if attempts.is_power_of_two() {
             tracing::warn!(
@@ -443,11 +422,10 @@ impl LightNode {
                 proven = early.proven,
                 waits = early.waits,
                 ends = early.ends,
-                "no source proves a close from the trusted epoch on; a read asks again at its \
-                 sources' next head and fails if they pass the trusted epoch's end still behind it"
+                "the node proves no close from the trusted epoch on; a read asks again at its \
+                 next head and fails if that passes the trusted epoch's end still behind it"
             );
         }
-        Ok(Proof::Early(early))
     }
 
     fn trusted_proof(&self, trust: &Trust, asked: &Prove, told: Proved) -> Result<Proof, String> {
@@ -456,7 +434,17 @@ impl LightNode {
             Err(Refused::Earlier { header, .. }) => {
                 Ok(Proof::Early(behind(trust, header, self.tip())))
             }
-            Err(refusal) => Err(refusal.to_string()),
+            Err(refusal) => {
+                let node = self.node.base();
+                tracing::warn!(
+                    target: TARGET,
+                    event = "light_proof_refused",
+                    source = node,
+                    %refusal,
+                    "the node's proof is refused"
+                );
+                Err(format!("{node}: {refusal}"))
+            }
         }
     }
 
@@ -485,18 +473,16 @@ impl LightNode {
     }
 
     async fn past(&self, height: u64) -> Result<u64, String> {
-        let mut unheard = Vec::new();
-        for source in self.sources.iter().cycle() {
-            match heard_past(source, height, &self.tip).await {
+        loop {
+            match heard_past(&self.node, height, &self.tip).await {
                 Ok(Some(head)) => return Ok(head),
-                Ok(None) => unheard.clear(),
-                Err(error) => unheard.push(format!("{}: {error}", source.base())),
-            }
-            if unheard.len() == self.sources.len() {
-                return Err(format!("no source told its heads: {}", unheard.join("; ")));
+                Ok(None) => continue,
+                Err(error) => {
+                    let node = self.node.base();
+                    return Err(format!("{node} told no heads: {error}"));
+                }
             }
         }
-        Err("the light node has no source".to_owned())
     }
 
     pub(super) fn moved(&self, moved: Trust) -> Result<(), String> {
@@ -522,8 +508,8 @@ impl LightNode {
     }
 }
 
-async fn heard_past(source: &Client, height: u64, tip: &AtomicU64) -> crate::Result<Option<u64>> {
-    let mut heads = source.heads().await?;
+async fn heard_past(node: &Client, height: u64, tip: &AtomicU64) -> crate::Result<Option<u64>> {
+    let mut heads = node.heads().await?;
     let mut heard = false;
     while let Some(head) = heads.next().await {
         match head {

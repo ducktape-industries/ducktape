@@ -7,6 +7,9 @@ mod lineage;
 mod mcp;
 #[cfg(unix)]
 mod service;
+mod told;
+#[cfg(test)]
+mod written;
 
 use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
@@ -15,6 +18,7 @@ use std::path::PathBuf;
 
 use abi::carrier::valset::{Grant, Invite};
 use abi::{BlobId, HashKind, Outcome, Receipt, role};
+use borsh_json::discover::Ask;
 use clap::{Args, Parser, Subcommand};
 use commonware_cryptography::{Signer as _, ed25519};
 use commonware_runtime::Runner as _;
@@ -49,11 +53,17 @@ const CLIENT: &str = concat!("ducktape-cli/", env!("CARGO_PKG_VERSION"));
     ),
     after_help = concat!(
         "To start:\n",
-        "  ducktape init <founding> --halo-address <host:port>   found a new network here\n",
-        "  ducktape run --join <url>                            join a running network and run its node\n",
-        "  ducktape service install                             keep this workspace's node running\n",
-        "  ducktape status                                      see the node's height and identity\n",
-        "  ducktape query <program> <query>                     ask one of the network's programs"
+        "  ducktape run                          a new node, waiting to be set up: it prints the address\n",
+        "                                        and code the app or ducktape-found founds a network with\n",
+        "  ducktape run --join <url>             join a running network and run its node\n",
+        "  ducktape service install              keep this workspace's node running\n",
+        "  ducktape status                       see the node's height and identity\n",
+        "  ducktape wallet new <name>            make the key that signs your queries and ops\n",
+        "  ducktape schema                       every program the network runs and what it is for\n",
+        "  ducktape schema <program>             what it can be asked and sent\n",
+        "  ducktape schema <program> --op <name>  one op's shape, with an example to edit\n",
+        "  ducktape query <program> <query>      ask a program, in JSON\n",
+        "  ducktape op <program> <op> --land     send a program an op, in JSON, and see what it returned"
     ),
     version = node_home::build_version()
 )]
@@ -98,8 +108,15 @@ enum Verb {
                  confined"
     )]
     Session,
-    #[command(about = "found a network in this workspace from a founding file")]
+    #[command(
+        about = "found a network in this workspace from a founding file you wrote; `run` on an \
+                 empty workspace founds one without it"
+    )]
     Init {
+        #[arg(
+            help = "the founding file, beside the programs it names: programs' `make \
+                    wasm-founding` packs one with only the network, time and validator to fill"
+        )]
         founding: PathBuf,
         #[arg(
             long = "halo-address",
@@ -153,7 +170,8 @@ enum Verb {
     #[command(about = "print the node's height, tip, root, epoch and identity")]
     Status,
     #[command(
-        about = "submit a signed frame to the pool; the payload is a file or stdin. With \
+        about = "submit a signed frame to the pool; the payload is borsh bytes, from a file or \
+                 stdin, as `encode --raw` writes them. With \
                  --preconfirm the node also runs it now and prints its predicted receipt; with \
                  --land it waits for the block that carries the frame and prints that block's \
                  height and receipt, or `unlanded` when no block carried it before its anchor \
@@ -163,14 +181,26 @@ enum Verb {
     Submit {
         program: String,
         payload: Option<PathBuf>,
-        #[arg(long)]
+        #[arg(long, help = PRECONFIRM)]
         preconfirm: bool,
-        #[arg(long)]
+        #[arg(long, help = LAND)]
         land: bool,
     },
     #[command(
-        about = "send a program an op written as the JSON its schema reads (harness's network_schema \
-                 shape), signed by the active wallet key. Prints JSON: the pooled frame; with \
+        about = "print what the network's programs accept, as their own code tells it: with no \
+                 program, every program that runs and what it is for; with one, its ops and \
+                 queries; with --op or --query, that one's shape, what it returns and an example \
+                 to edit and give `op` or `query`"
+    )]
+    Schema {
+        #[arg(help = "a program, by the name `ducktape schema` lists it under")]
+        program: Option<String>,
+        #[command(flatten)]
+        part: Part,
+    },
+    #[command(
+        about = "send a program an op written as JSON, in the shape `schema <program> --op <name>` \
+                 shows, signed by the active wallet key. Prints JSON: the pooled frame; with \
                  --preconfirm the predicted outcome and what the op returned; with --land the block \
                  that carried it and what the op returned; with both, that landed answer from \
                  the one frame pooled, its prediction under `preconfirmed`. A rejected or \
@@ -179,10 +209,21 @@ enum Verb {
     Op {
         program: String,
         op: String,
-        #[arg(long)]
+        #[arg(long, help = PRECONFIRM)]
         preconfirm: bool,
-        #[arg(long)]
+        #[arg(long, help = LAND)]
         land: bool,
+    },
+    #[command(
+        about = "print the bytes an op written as JSON is sent as, and send nothing: hex, which \
+                 `decode` reads back, or with --raw the bytes themselves, for `vote role` and \
+                 `submit`"
+    )]
+    Encode {
+        program: String,
+        op: String,
+        #[arg(long, help = "write the bytes themselves to stdout in place of hex")]
+        raw: bool,
     },
     #[command(
         about = "print an op's bytes, given as hex, as the JSON its program's schema reads: the \
@@ -191,17 +232,27 @@ enum Verb {
     )]
     Decode { program: String, hex: String },
     #[command(
-        about = "ask a program a query written as the JSON its schema reads, and print its reply as \
-                 JSON; with --raw the query is borsh bytes from a file or stdin and the answer is its \
+        about = "ask a program a query written as JSON, in the shape `schema <program> --query \
+                 <name>` shows, and print its reply as JSON; with --raw the query is borsh bytes from a file or stdin and the answer is its \
                  raw bytes on stdout"
     )]
     Query {
         program: String,
         #[arg(required_unless_present = "raw", conflicts_with = "raw")]
         query: Option<String>,
-        #[arg(long, value_name = "FILE", num_args = 0..=1)]
+        #[arg(
+            long,
+            value_name = "FILE",
+            num_args = 0..=1,
+            help = "send borsh bytes from FILE, or stdin with none, and write the reply's bytes \
+                    to stdout"
+        )]
         raw: Option<Option<PathBuf>>,
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "answer from the last confirmed block alone, leaving out what the node has run \
+                    ahead of it"
+        )]
         confirmed: bool,
     },
     #[command(
@@ -313,13 +364,42 @@ enum ForkVerb {
         signer: String,
         program: String,
         op: String,
-        #[arg(long, conflicts_with = "land")]
+        #[arg(long, conflicts_with = "land", help = PRECONFIRM)]
         preconfirm: bool,
-        #[arg(long)]
+        #[arg(long, help = LAND)]
         land: bool,
     },
     #[command(about = "on a fork, make blocks back to back until its tip reaches the height")]
     Advance { height: u64 },
+}
+
+const PRECONFIRM: &str = "have the node run it now, ahead of its block, and print what it predicts";
+const LAND: &str = "wait for the block that carries it and print what it did there";
+
+#[derive(Args, Default)]
+#[group(multiple = false, requires = "program")]
+struct Part {
+    #[arg(
+        long,
+        value_name = "NAME",
+        help = "one op: its shape, what it returns and an example"
+    )]
+    op: Option<String>,
+    #[arg(
+        long,
+        value_name = "NAME",
+        help = "one query: its shape, its reply's and an example"
+    )]
+    query: Option<String>,
+    #[arg(long, help = "every shape of the program at once")]
+    whole: bool,
+    #[arg(long, help = "the headings of the guide the program's code carries")]
+    guide: bool,
+    #[arg(
+        long,
+        help = "the section of its guide under this heading, as --guide lists it"
+    )]
+    heading: Option<String>,
 }
 
 #[derive(Args, Default)]
@@ -1453,7 +1533,7 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
             land,
         } => {
             let key = signer(workspace)?;
-            let interface = json::followed(workspace, client, &key, &program).await?;
+            let interface = json::followed(workspace, client, || Ok(key.clone()), &program).await?;
             let payload = interface.encode_op(&json::parse(&op, "op")?).sentence()?;
             let status = client.status().await.sentence()?;
             let frame = Frame::sign_as(
@@ -1479,10 +1559,38 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
             json::print(&told);
             Ok(())
         }
+        Verb::Schema { program, part } => {
+            let ask = Ask::of(
+                program,
+                part.op,
+                part.query,
+                Some(part.whole),
+                Some(part.guide),
+                part.heading,
+            )?;
+            let node = told::Node {
+                workspace,
+                client,
+                signer: || reader(workspace),
+            };
+            let told = told::answer(&node, ask).await?;
+            println!("{}", serde_json::to_string_pretty(&told).sentence()?);
+            Ok(())
+        }
+        Verb::Encode { program, op, raw } => {
+            let signer = || reader(workspace);
+            let interface = json::followed(workspace, client, signer, &program).await?;
+            let bytes = interface.encode_op(&json::parse(&op, "op")?).sentence()?;
+            if raw {
+                return emit(&bytes);
+            }
+            println!("{}", hex::encode(bytes));
+            Ok(())
+        }
         Verb::Decode { program, hex } => {
             let bytes = op_bytes(&hex)?;
-            let key = signer(workspace)?;
-            let interface = json::followed(workspace, client, &key, &program).await?;
+            let signer = || reader(workspace);
+            let interface = json::followed(workspace, client, signer, &program).await?;
             json::print(&interface.decode_op(&bytes).sentence()?);
             Ok(())
         }
@@ -1501,7 +1609,7 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
                 return emit(&answer);
             };
             let key = signer(workspace)?;
-            let interface = json::followed(workspace, client, &key, &program).await?;
+            let interface = json::followed(workspace, client, || Ok(key.clone()), &program).await?;
             let request = interface
                 .encode_query(&json::parse(&query, "query")?)
                 .sentence()?;
@@ -1518,8 +1626,8 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
             preconfirm,
             land,
         }) => {
-            let asker = workspace.identity().sentence()?;
-            let interface = json::followed(workspace, client, &asker, &program).await?;
+            let asker = || workspace.identity().sentence();
+            let interface = json::followed(workspace, client, asker, &program).await?;
             let payload = interface.encode_op(&json::parse(&op, "op")?).sentence()?;
             let status = client.status().await.sentence()?;
             let anchor = status.anchor();
@@ -2330,6 +2438,10 @@ fn signer(workspace: &Workspace) -> Result<ed25519::PrivateKey, String> {
     keystore::userkey::open_user_key_at(&path, &password()?)
 }
 
+fn reader(workspace: &Workspace) -> Result<ed25519::PrivateKey, String> {
+    workspace.identity().or_else(|_| signer(workspace))
+}
+
 fn password() -> Result<String, String> {
     if let Ok(password) = std::env::var("DUCKTAPE_PASSWORD") {
         return Ok(password);
@@ -2641,6 +2753,21 @@ mod tests {
         assert_eq!((program.as_str(), op_bytes(&hex)), ("identity", Ok(vec![10, 11])));
         assert!(op_bytes("not hex").is_err());
         assert!(Cli::try_parse_from(["ducktape", "decode", "identity"]).is_err());
+    }
+
+    #[test]
+    fn schema_is_asked_of_every_program_or_of_one_part_of_one() {
+        let schema = |args: &[&str]| {
+            let all = ["ducktape", "schema"].into_iter();
+            Cli::try_parse_from(all.chain(args.iter().copied())).map(|_| ())
+        };
+        assert!(schema(&[]).is_ok());
+        assert!(schema(&["identity"]).is_ok());
+        assert!(schema(&["identity", "--op", "create"]).is_ok());
+        assert!(schema(&["identity", "--heading", "## Keys"]).is_ok());
+        assert!(schema(&["--op", "create"]).is_err());
+        assert!(schema(&["identity", "--op", "create", "--query", "get"]).is_err());
+        assert!(schema(&["identity", "--whole", "--guide"]).is_err());
     }
 
     #[test]

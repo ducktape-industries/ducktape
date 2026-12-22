@@ -14,27 +14,16 @@ UNAME_S := $(shell uname -s)
 
 .PHONY: all node install install-node test clean audit
 
-## the system packages a build needs and cargo cannot install: rustup (the
-## pinned toolchain and its wasm32 target install themselves through it), a C
-## compiler, and on Linux pkg-config, libclang (bindgen, for the app's camera
-## bindings) and ALSA's headers (the app's audio). macOS builds with the
-## command line tools alone. Report missing prerequisites before building.
+## what a build needs and cargo cannot install: rustup (the pinned toolchain and
+## its wasm32 target install themselves through it) and a C compiler. The desktop
+## app's own build checks for the libraries the app links.
 .PHONY: prereqs
 prereqs:
 	@missing=""; \
 	command -v rustup >/dev/null || missing="$$missing rustup"; \
 	command -v cc >/dev/null || missing="$$missing cc"; \
-	if [ "$(UNAME_S)" = Linux ]; then \
-	  command -v pkg-config >/dev/null || missing="$$missing pkg-config"; \
-	  { [ -n "$$LIBCLANG_PATH" ] || $$(command -v ldconfig || echo /sbin/ldconfig) -p 2>/dev/null | grep -q libclang; } || missing="$$missing libclang"; \
-	  pkg-config --exists alsa 2>/dev/null || missing="$$missing alsa"; \
-	  for library in x11-xcb xkbcommon xkbcommon-x11 fontconfig freetype2; do \
-	    pkg-config --exists "$$library" 2>/dev/null || missing="$$missing $$library"; \
-	  done; \
-	fi; \
 	[ -z "$$missing" ] || { \
 	  echo "missing build prerequisites:$$missing" >&2; \
-	  echo "Use a build environment that provides these tools and development files." >&2; \
 	  exit 1; }
 
 ## build every workspace crate (the default target)
@@ -88,7 +77,6 @@ test:
 	  PYTHONDONTWRITEBYTECODE=1 python3 ops/bridge/bridge-test.py && \
 	  PYTHONDONTWRITEBYTECODE=1 python3 ops/host/watch/watch-test.py && \
 	  PYTHONDONTWRITEBYTECODE=1 python3 ops/k8s/registry-gc/gc-test.py && \
-	  PYTHONDONTWRITEBYTECODE=1 python3 ops/host/reconcile/reconcile-test.py && \
 	  PYTHONDONTWRITEBYTECODE=1 python3 ops/signer/signer-test.py; \
 	else echo "[test] skipped the ops/ script tests — they need python 3.11 (tomllib)" >&2; fi
 # the unified install contract: `make install` delegates to the App at the

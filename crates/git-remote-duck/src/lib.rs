@@ -91,4 +91,9 @@ pub fn with_causes(error: &dyn std::error::Error) -> String {
 }
 
 #[cfg(test)]
+#[path = "../../../bin/node/src/written/commands.rs"]
+#[allow(dead_code)]
+mod commands;
+
+#[cfg(test)]
 mod tests;

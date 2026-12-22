@@ -101,13 +101,12 @@ fn a_later_kept_trust_of_the_same_network_outlives_the_configured_one() {
     }
 }
 
-fn settings(sources: Vec<String>) -> LightSettings {
+fn settings() -> LightSettings {
     LightSettings {
         network: "duckpond".to_owned(),
         epoch_length: 64,
         epoch: 5,
         validators: vec![hex::encode([7; 32])],
-        sources,
         verify: true,
     }
 }
@@ -117,27 +116,23 @@ fn a_moved_trust_is_kept_in_the_workspace_for_the_next_start() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = Workspace::at(dir.path());
     let first = Client::new("http://127.0.0.1:9");
-    let light = LightNode::open(&workspace, &settings(Vec::new()), &first).unwrap();
+    let light = LightNode::open(&workspace, &settings(), &first).unwrap();
     assert_eq!(light.trusted().unwrap(), trust("duckpond", 64, 5));
     light.moved(trust("duckpond", 64, 9)).unwrap();
     light.moved(trust("duckpond", 64, 7)).unwrap();
-    let restarted = LightNode::open(&workspace, &settings(Vec::new()), &first).unwrap();
+    let restarted = LightNode::open(&workspace, &settings(), &first).unwrap();
     assert_eq!(restarted.trusted().unwrap(), trust("duckpond", 64, 9));
     assert!(dir.path().join("light.trust").is_file());
 }
 
 #[test]
-fn a_light_node_reads_only_through_the_node_it_was_opened_with() {
+fn a_light_node_opens_only_on_validators_that_are_hex_keys() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = Workspace::at(dir.path());
     let first = Client::new("http://127.0.0.1:9");
-    let more = vec!["http://127.0.0.1:10".to_owned()];
-    let light = LightNode::open(&workspace, &settings(more), &first).unwrap();
-    let bases: Vec<&str> = light.sources().iter().map(Client::base).collect();
-    assert_eq!(bases, ["http://127.0.0.1:9"]);
     let unhexed = LightSettings {
         validators: vec!["75bg".to_owned()],
-        ..settings(Vec::new())
+        ..settings()
     };
     assert!(LightNode::open(&workspace, &unhexed, &first).is_err());
 }
@@ -167,7 +162,7 @@ async fn heads_no_source_told_are_asked_again_once_the_way_moves_and_following_g
     let dir = tempfile::tempdir().unwrap();
     let workspace = Workspace::at(dir.path());
     let first = Client::new("http://127.0.0.1:9");
-    let light = LightNode::open(&workspace, &settings(Vec::new()), &first).unwrap();
+    let light = LightNode::open(&workspace, &settings(), &first).unwrap();
     let asked = std::cell::Cell::new(0);
     let past = |_: u64| {
         asked.set(asked.get() + 1);
@@ -249,7 +244,7 @@ async fn sought_through(answers: Vec<Proof>) -> (Result<Vec<Sought>, String>, Ve
     let dir = tempfile::tempdir().unwrap();
     let workspace = Workspace::at(dir.path());
     let first = Client::new("http://127.0.0.1:9");
-    let light = LightNode::open(&workspace, &settings(Vec::new()), &first).unwrap();
+    let light = LightNode::open(&workspace, &settings(), &first).unwrap();
     let answers = Mutex::new(answers.into_iter());
     let asked = Mutex::new(0);
     let waited = Mutex::new(Vec::new());
@@ -314,7 +309,7 @@ async fn reads_through(reads: Vec<Vec<Proof>>) -> Vec<(Result<Vec<Sought>, Strin
     let dir = tempfile::tempdir().unwrap();
     let workspace = Workspace::at(dir.path());
     let first = Client::new("http://127.0.0.1:9");
-    let light = LightNode::open(&workspace, &settings(Vec::new()), &first).unwrap();
+    let light = LightNode::open(&workspace, &settings(), &first).unwrap();
     let rows = [Seek {
         key: b"row".to_vec(),
         value: None,
@@ -435,7 +430,7 @@ async fn a_row_proven_in_another_programs_log_reads_as_that_log_at_its_close() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = Workspace::at(dir.path());
     let first = Client::new("http://127.0.0.1:9");
-    let light = LightNode::open(&workspace, &settings(Vec::new()), &first).unwrap();
+    let light = LightNode::open(&workspace, &settings(), &first).unwrap();
     let place = abi::ProgramRoot {
         program: "voice".to_owned(),
         root: abi::Root([0; 32]),
@@ -494,7 +489,7 @@ async fn bound_through(
     let dir = tempfile::tempdir().unwrap();
     let workspace = Workspace::at(dir.path());
     let first = Client::new("http://127.0.0.1:9");
-    let light = LightNode::open(&workspace, &settings(Vec::new()), &first).unwrap();
+    let light = LightNode::open(&workspace, &settings(), &first).unwrap();
     let answers = Mutex::new(answers.into_iter());
     let asked = Mutex::new(Vec::new());
     let proved = |prove: Prove| {
@@ -551,7 +546,7 @@ async fn proof_through(
     let dir = tempfile::tempdir().unwrap();
     let workspace = Workspace::at(dir.path());
     let first = Client::new("http://127.0.0.1:9");
-    let light = LightNode::open(&workspace, &settings(Vec::new()), &first).unwrap();
+    let light = LightNode::open(&workspace, &settings(), &first).unwrap();
     let mut answers = answers.into_iter();
     let given = answers.next().unwrap();
     let answers = Mutex::new(answers);
@@ -610,11 +605,11 @@ fn a_light_node_verifies_only_when_its_settings_say_so() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = Workspace::at(dir.path());
     let first = Client::new("http://127.0.0.1:9");
-    let verifying = LightNode::open(&workspace, &settings(Vec::new()), &first).unwrap();
+    let verifying = LightNode::open(&workspace, &settings(), &first).unwrap();
     assert!(verifying.verifies());
     let told = LightSettings {
         verify: false,
-        ..settings(Vec::new())
+        ..settings()
     };
     let trusting = LightNode::open(&workspace, &told, &first).unwrap();
     assert!(!trusting.verifies());
@@ -735,7 +730,7 @@ fn told_by(dir: &std::path::Path, first: &Client) -> LightNode {
     let workspace = Workspace::at(dir);
     let as_told = LightSettings {
         verify: false,
-        ..settings(Vec::new())
+        ..settings()
     };
     LightNode::open(&workspace, &as_told, first).unwrap()
 }
@@ -766,7 +761,7 @@ async fn pinned_through(at: u64, answer: Proof) -> Result<Vec<Sought>, String> {
     let dir = tempfile::tempdir().unwrap();
     let workspace = Workspace::at(dir.path());
     let first = Client::new("http://127.0.0.1:9");
-    let light = LightNode::open(&workspace, &settings(Vec::new()), &first).unwrap();
+    let light = LightNode::open(&workspace, &settings(), &first).unwrap();
     let answer = Mutex::new(Some(answer));
     let proved = |_: Prove| {
         let answer = answer.lock().unwrap().take();
@@ -835,7 +830,7 @@ async fn a_pinned_read_is_checked_under_the_trust_taken_with_its_pin_not_one_mov
     let dir = tempfile::tempdir().unwrap();
     let workspace = Workspace::at(dir.path());
     let first = Client::new("http://127.0.0.1:9");
-    let light = LightNode::open(&workspace, &settings(Vec::new()), &first).unwrap();
+    let light = LightNode::open(&workspace, &settings(), &first).unwrap();
     let pinned_under = light.trusted().unwrap();
     light.moved(trust("duckpond", 64, 6)).unwrap();
     let prove = |_: Prove| async { Ok::<Proved, String>(certified(5)) };
@@ -862,7 +857,7 @@ async fn a_runs_proof_is_checked_under_the_trust_taken_with_its_close_pin_not_on
     let dir = tempfile::tempdir().unwrap();
     let workspace = Workspace::at(dir.path());
     let first = Client::new("http://127.0.0.1:9");
-    let light = LightNode::open(&workspace, &settings(Vec::new()), &first).unwrap();
+    let light = LightNode::open(&workspace, &settings(), &first).unwrap();
     let pinned_under = light.trusted().unwrap();
     light.moved(trust("duckpond", 64, 6)).unwrap();
     let prove = |_: Prove| async { Ok::<Proved, String>(certified(5)) };
@@ -874,7 +869,7 @@ async fn a_runs_proof_is_checked_under_the_trust_taken_with_its_close_pin_not_on
         .proof(&pinned_under, &asked, certified(5), prove)
         .await
         .unwrap_err();
-    assert!(!why.contains("no source proves a close"), "{why}");
+    assert!(!why.contains("the node proves no close"), "{why}");
     assert!(why.contains("finalizes another block"), "{why}");
     let moved = light.trusted().unwrap();
     let why = light
@@ -882,7 +877,7 @@ async fn a_runs_proof_is_checked_under_the_trust_taken_with_its_close_pin_not_on
         .await
         .unwrap_err();
     assert!(
-        why.contains("no source proves a close from the trusted epoch 6 on"),
+        why.contains("the node proves no close from the trusted epoch 6 on"),
         "{why}"
     );
 }

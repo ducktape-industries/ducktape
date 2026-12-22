@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use super::{Landed, Network, serve};
 use crate::json::Code;
+use crate::told::Codes;
 
 #[derive(borsh::BorshSchema)]
 #[allow(dead_code)]
@@ -98,11 +99,7 @@ impl Fake {
     }
 }
 
-impl Network for Fake {
-    async fn whom(&self) -> String {
-        WHOM.into()
-    }
-
+impl Codes for Fake {
     async fn running(
         &self,
         only: Option<&str>,
@@ -126,6 +123,12 @@ impl Network for Fake {
             "broken" => Ok(None),
             other => Err(format!("no program named {other} runs on this network")),
         }
+    }
+}
+
+impl Network for Fake {
+    async fn whom(&self) -> String {
+        WHOM.into()
     }
 
     async fn query(&self, program: &str, request: Vec<u8>) -> Result<Vec<u8>, String> {

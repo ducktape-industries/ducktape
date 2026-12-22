@@ -17,6 +17,7 @@ use super::WAKE;
 use crate::Sentence as _;
 use crate::json::Code;
 use crate::mcp::{self, Landed, Network};
+use crate::told::Codes;
 
 pub(crate) fn socket(state: &Path) -> Result<PathBuf, String> {
     let mut folder = state.as_os_str().to_owned();
@@ -83,11 +84,7 @@ struct Relayed<'a, N> {
     armed: UnboundedSender<(u64, String)>,
 }
 
-impl<N: Network> Network for Relayed<'_, N> {
-    async fn whom(&self) -> String {
-        self.network.whom().await
-    }
-
+impl<N: Network> Codes for Relayed<'_, N> {
     async fn running(
         &self,
         only: Option<&str>,
@@ -97,6 +94,12 @@ impl<N: Network> Network for Relayed<'_, N> {
 
     async fn guide(&self, program: &str) -> Result<Option<Vec<u8>>, String> {
         self.network.guide(program).await
+    }
+}
+
+impl<N: Network> Network for Relayed<'_, N> {
+    async fn whom(&self) -> String {
+        self.network.whom().await
     }
 
     async fn query(&self, program: &str, request: Vec<u8>) -> Result<Vec<u8>, String> {

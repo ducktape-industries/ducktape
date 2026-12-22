@@ -5,7 +5,7 @@ use borsh::{BorshDeserialize, BorshSerialize};
 use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::ed25519;
 use rand_core::CryptoRng;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 use crate::config::{LightSettings, Settings};
 use crate::{Error, On as _, Result, whole};
@@ -85,8 +85,30 @@ pub struct HaloNode {
     pub accepts: Option<Vec<String>>,
     #[serde(default)]
     pub opens: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "light_of_any_build")]
     pub light: Option<LightSettings>,
+}
+
+fn light_of_any_build<'de, D: Deserializer<'de>>(
+    kept: D,
+) -> std::result::Result<Option<LightSettings>, D::Error> {
+    #[derive(Deserialize)]
+    struct Kept {
+        network: String,
+        epoch_length: u64,
+        epoch: u64,
+        validators: Vec<String>,
+        #[serde(default)]
+        verify: bool,
+    }
+    let kept = Kept::deserialize(kept)?;
+    Ok(Some(LightSettings {
+        network: kept.network,
+        epoch_length: kept.epoch_length,
+        epoch: kept.epoch,
+        validators: kept.validators,
+        verify: kept.verify,
+    }))
 }
 
 impl HaloNode {
@@ -533,7 +555,6 @@ mod tests {
             epoch_length: 600,
             epoch: 7,
             validators: vec!["aa".repeat(32), "bb".repeat(32)],
-            sources: vec!["https://duck.example".to_owned()],
             verify: true,
         }
     }
@@ -561,6 +582,19 @@ mod tests {
         workspace.join_as_halo_node(&written).unwrap();
         assert!(dir.path().join(HALO_NODE).exists());
         assert_eq!(workspace.halo_node().unwrap(), Some(written));
+    }
+
+    #[test]
+    fn a_halo_node_file_another_build_wrote_reads_without_the_keys_this_one_lacks() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::at(dir.path());
+        let text = "chain_id = \"duckpond\"\npeers = []\nowner = 15\nelsewhere = 1\n\n[light]\n\
+                    network = \"duckpond\"\nepoch_length = 600\nepoch = 7\n\
+                    validators = [\"aa\"]\nsources = []\nverify = false\n";
+        std::fs::write(dir.path().join(HALO_NODE), text).unwrap();
+        let light = workspace.halo_node().unwrap().unwrap().light.unwrap();
+        assert_eq!((light.network.as_str(), light.epoch), ("duckpond", 7));
+        assert_eq!(light.validators, ["aa"]);
     }
 
     #[test]

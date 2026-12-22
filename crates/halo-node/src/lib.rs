@@ -25,7 +25,7 @@ pub use placed::{
     Captured, Desktop, FILE_CHILD, KEEP, answer_confined, confine, delegated, enter, keep, lead,
 };
 pub use tunnel::Tunnel;
-pub use verb::child_verb;
+pub use verb::{CHILD_VERBS, child_verb};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

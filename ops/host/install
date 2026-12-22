@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# Installs one host daemon of ops/host as the systemd unit NAME: KIND (watch or reconcile), KIND.py and the ducktape CLI in LIB, ENV (a filled-in copy of one of KIND's *.env) at CONFIG/env, the account's key and password in CONFIG/keys/{key,password} beforehand, a Kubernetes API's token and ca.crt in CONFIG/kube when ENV names one, and its state in STATE.
+# Installs one host daemon of ops/host as the systemd unit NAME: KIND (watch), KIND.py and the ducktape CLI in LIB, ENV (a filled-in copy of one of KIND's *.env) at CONFIG/env, the account's key and password in CONFIG/keys/{key,password} beforehand, a Kubernetes API's token and ca.crt in CONFIG/kube when ENV names one, and its state in STATE.
 # As root it is a system unit of system user NAME: LIB /usr/local/lib/NAME, CONFIG /etc/NAME, STATE /var/lib/NAME. As any other user it is that user's own unit, kept after logout by the user's linger: LIB ~/.local/lib/NAME, CONFIG ~/.config/NAME, STATE ~/.local/state/NAME.
 # Usage: ops/host/install KIND NAME DUCKTAPE ENV. Run it again with a new KIND.py, CLI or ENV to restart the unit on them.
 set -euo pipefail
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-usage="usage: ops/host/install watch|reconcile NAME DUCKTAPE ENV"
+usage="usage: ops/host/install watch NAME DUCKTAPE ENV"
 kind=${1:?$usage}
 name=${2:?$usage}
 ducktape=${3:?$usage}
 env=${4:?$usage}
 
 fail() { echo "install: $*" >&2; exit 1; }
-case $kind in watch | reconcile) ;; *) fail "KIND is watch or reconcile, not $kind" ;; esac
+[ "$kind" = watch ] || fail "KIND is watch, not $kind"
 [[ $name =~ ^[a-z][a-z0-9-]{0,30}$ ]] || fail "NAME $name is not a lowercase user name"
 if [ "$(id -u)" = 0 ]; then
   system=1

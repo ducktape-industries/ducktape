@@ -100,6 +100,11 @@ under `ops/`.
   "what remains" lists. An open item is an issue on the tracker, not a paragraph.
   Every path, symbol, flag and constant a document names must exist in the
   tree; a claim that cannot be checked against the code is deleted.
+  Every `ducktape`, `halo` and `git duck` command, every `duck://` link given to
+  git, and the founding file and `node.toml` samples are held to the binaries by
+  `bin/node/src/written`, which reads every document. A document shows how to ask a program for its shapes
+  (`ducktape schema`), and copies a shape only for a command it has the reader
+  run.
 - A change that alters what a document in this repository says (a path,
   crate, symbol, op, query, field, flag, route, thread, flow or rule) fixes
   that document in the same change (orthory eng 14702/14704). The statement

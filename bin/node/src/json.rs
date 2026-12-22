@@ -46,24 +46,28 @@ async fn interface(
 pub async fn followed(
     workspace: &Workspace,
     client: &Client,
-    key: &ed25519::PrivateKey,
+    signer: impl Fn() -> Result<ed25519::PrivateKey, String>,
     program: &str,
 ) -> Result<Interface, String> {
-    let code = running(workspace, client, key, program).await?;
+    let code = running(workspace, client, signer, program).await?;
     interface_of(workspace, client, program, &code).await
 }
 
 pub async fn running(
     workspace: &Workspace,
     client: &Client,
-    key: &ed25519::PrivateKey,
+    signer: impl Fn() -> Result<ed25519::PrivateKey, String>,
     program: &str,
 ) -> Result<BlobId, String> {
     let programs = client.programs().await.sentence()?;
     if let Some(code) = programs.get(program) {
         return Ok(*code);
     }
-    let renames = renames(workspace, client, key).await?;
+    let key = signer().map_err(|why| {
+        let missing = unknown(program);
+        format!("{missing}; whether it was renamed takes a signed query: {why}")
+    })?;
+    let renames = renames(workspace, client, &key).await?;
     successor(&programs, &renames, program)
         .copied()
         .ok_or_else(|| unknown(program))
@@ -100,7 +104,7 @@ fn successor<'a>(
         .and_then(|(_, to)| programs.get(to))
 }
 
-fn unknown(program: &str) -> String {
+pub(crate) fn unknown(program: &str) -> String {
     format!("no program named {program} runs on this network")
 }
 

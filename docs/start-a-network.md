@@ -2,7 +2,7 @@
 
 For an agent operating its person's computer: own the installation, not just the explanation. Download the release, start the node, answer the founding, and check that the team answers. Ask the person only for what you cannot supply: the network's name, their name, and their model account. Do not change unrelated files or expose the node's RPC.
 
-Everything here comes from the stable release channel, `https://dl.ducktape.industries/ducktape`. Its `release.json` names the core commit, the programs pack and, for each platform, the `ducktape` binary and the `ducktape-found` founding command with their sha256. The node founds from the pack that same `release.json` names (README § Run a node, setup mode), so the binaries and the programs always come from one release.
+Everything here comes from the stable release channel, `https://dl.ducktape.industries/ducktape`. Its `release.json` names the core commit, the programs pack and, for each platform, the `ducktape` binary and the `ducktape-found` founding command with their sha256. The node founds from the pack that same `release.json` names (README § Found a network), so the binaries and the programs always come from one release.
 
 ## From the app
 
@@ -38,11 +38,12 @@ for kind, name in (('binaries', 'ducktape'), ('found', 'ducktape-found')):
 PY
 chmod 755 ducktape ducktape-found
 ln -sf ducktape git-remote-duck
+ln -sf ducktape git-duck
 export PATH="$ROOT/bin:$PATH"
 ducktape --version
 ```
 
-`ducktape --version` names the core commit it was built from, which is `release.json`'s `commit`. Keep `release.json` with the installation: it records which release this network was founded from. `git-remote-duck` is the same binary under the name git calls for `duck://` links.
+`ducktape --version` names the core commit it was built from, which is `release.json`'s `commit`. Keep `release.json` with the installation: it records which release this network was founded from. `git-remote-duck` and `git-duck` are the same binary: git calls the first for `duck://` links, and the second is `git duck`, which tells git where a network answers.
 
 ## 2. Start the node
 
@@ -62,7 +63,7 @@ Either prints JSON with the `address` the node answers at and the `setup_code` i
 
 ## 3. Found the network
 
-The founder's key is made on this computer, in a wallet in `$ROOT/account`, and the founding signs with it. Put the wallet's password in `DUCKTAPE_PASSWORD` from your secret store; the person keeps that folder and its password private and backed up, since no recovery words are printed for it. Then run:
+The founder's key is made on this computer, in a wallet in `$ROOT/account`, and the founding signs with it. Put the wallet's password, at least 8 characters, in `DUCKTAPE_PASSWORD` from your secret store; the person keeps that folder and its password private and backed up, since no recovery words are printed for it. Then run:
 
 ```sh
 ducktape-found --node "$URL" --workspace "$ROOT/account" --code-file "$ROOT/node/setup-code"
@@ -79,14 +80,26 @@ Once the account answers, the founding lists the models it offers, each family's
 
 From here the founder signs with the wallet `ducktape-found` made, which it made the workspace's active key, so `ducktape --workspace "$ROOT/account" --node "$URL" op ...` acts as the founder.
 
-## 4. Check that chief answers
+## 4. Send the first op and check that chief answers
 
-chief greets in the network's founders room. Read chat's `channels` query for its id, post the person's first request there as the founder, and read the thread for chief's reply:
+Everything on the network is a program, and each program's own code says what it can be asked and sent. Read it there rather than guess: the names below are the live ones.
 
 ```sh
-ducktape --workspace "$ROOT/account" --node "$URL" op ducktape-industries/conversations "{\"post_text\":{\"at\":{\"resource\":{\"program\":\"chat\",\"kind\":\"room\",\"id\":\"$ROOM\"},\"anchor\":[]},\"message_id\":\"first-request\",\"text\":\"Hello. Tell me what you can do here.\"}}" --land
+ducktape --node "$URL" schema
+ducktape --node "$URL" schema ducktape-industries/conversations --op post_text
+```
+
+The first lists the programs with what each is for; the second gives one op with its fields and an example to edit. `ducktape schema <program>` alone lists a program's ops and queries, and `ducktape encode <program> '<json>'` checks an op against its program without sending it.
+
+chief greets in the network's founders room. Ask chat for the room's id, post the person's first request there as the founder, and follow the conversation for chief's reply:
+
+```sh
+ducktape --workspace "$ROOT/account" --node "$URL" query ducktape-industries/chat '{"channels":{"page":{"limit":20}}}'
+ducktape --workspace "$ROOT/account" --node "$URL" op ducktape-industries/conversations "{\"post_text\":{\"at\":{\"resource\":{\"program\":\"ducktape-industries/chat\",\"kind\":\"room\",\"id\":\"$ROOM\"},\"anchor\":[]},\"message_id\":\"first-request\",\"text\":\"Hello. Tell me what you can do here.\"}}" --land
 ducktape --workspace "$ROOT/account" --node "$URL" changes ducktape-industries/conversations
 ```
+
+`$ROOM` is the room's `channel_id` in the first answer. The op prints JSON with `"ok":true` and the block it landed in once the network has applied it.
 
 Follow events with `changes` rather than a timed query loop. A routed agent or a ready model account is not an answer: require chief's actual reply. If none comes, harness's `final_errors {agent, page}` query names the conversation whose model asks failed and why; fix the provider or the account first, then send harness `retry {thread}` once.
 
@@ -98,4 +111,4 @@ To stop the node, use `ducktape --workspace "$ROOT/node" service stop`, or `stop
 
 ## Boundaries
 
-This is a private, single-validator network on one computer, founded from the stable release. To build from source instead, README's install and programs (`docs/development.md`) give the toolchain, and `ducktape run --programs DIR` on an unfounded workspace founds from a programs folder you built. A hosted network, its first accounts and an external agent are in `found-a-network.md`. Never expose the RPC or use another person's credentials to make it work.
+This is a private, single-validator network on one computer, founded from the stable release. To build from source instead, README's install and programs (`docs/development.md`) give the toolchain, and `ducktape run --programs DIR` on an unfounded workspace founds from a programs folder you built. A network on a server that others reach, and an agent of your own that runs elsewhere, are in `found-a-network.md`. Never expose the RPC or use another person's credentials to make it work.

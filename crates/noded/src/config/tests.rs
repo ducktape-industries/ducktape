@@ -438,7 +438,7 @@ fn load_reads_the_file_under_the_flags() {
 #[test]
 fn a_light_table_parses_and_a_machine_table_is_refused() {
     let light = "[light]\nnetwork = \"duckpond\"\nepoch_length = 64\nepoch = 7\n\
-                 validators = [\"75bf\"]\nsources = [\"http://127.0.0.1:8845\"]\n";
+                 validators = [\"75bf\"]\n";
     assert_eq!(
         Settings::parse(light).unwrap().light,
         Some(LightSettings {
@@ -446,7 +446,6 @@ fn a_light_table_parses_and_a_machine_table_is_refused() {
             epoch_length: 64,
             epoch: 7,
             validators: vec!["75bf".into()],
-            sources: vec!["http://127.0.0.1:8845".into()],
             verify: false,
         })
     );

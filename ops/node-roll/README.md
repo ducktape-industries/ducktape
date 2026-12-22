@@ -13,7 +13,7 @@ Nobody is cut off by a roll. The app reads a node on any contract whose status i
   - the node: the operator (22); every resident: its own operator (each runs `ducktape roll R` at R);
   - the mac runner, chief-relay: the operator (22);
   - pushd: eddy-zk-1 (39);
-  - the reconcile and watch images: the operator (22);
+  - the watch image: the operator (22);
   - each compute host's `halo` binary (lat1, zk2, orthorymain), which runs its compute placement: grace (66);
   - every repo's CI toolchain pin under `.forge/workflows` (tools check.toml, app gates and release tomls, programs gates.toml): tech (21);
   - the operator's own CLI scripts (post, readback, alerts), in their N+1 form: the operator (22);

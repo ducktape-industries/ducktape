@@ -19,7 +19,7 @@ scripts back a `make` target; see the repository `Makefile`.
 `stable` at a core `main` commit, and a cut release is stable: nothing
 promotes it and nothing builds it again. A setup-mode founding takes the pack
 its release channel's `release.json` names at that time, by its sha256 (README
-§ Run a node). Forge pins the `main` commits of programs and app when the stable dispatch arrives. It reuses a going or passed run only for the same inputs. The `programs` check packs the pinned programs checkout:
+§ Found a network). Forge pins the `main` commits of programs and app when the stable dispatch arrives. It reuses a going or passed run only for the same inputs. The `programs` check packs the pinned programs checkout:
 it builds that checkout's founding (`make -j"$(nproc)" wasm-founding`) in the
 step's own target folder, and the checkout's `tools/release-pack.sh` packs that
 folder's contents as a zstd tar named by its sha256,
@@ -110,16 +110,10 @@ A roll to a new node contract follows `node-roll/README.md`: who is told, what i
   [`../docs/found-a-network.md`](../docs/found-a-network.md) walks a
   founding through these steps.
 - With `--found` it then applies `k8s/found.yaml`, a pod `found` that holds
-  `home` at `/data` and runs nothing, and with `EGRESS=FILE` copies FILE
-  into it as `/data/egress.toml`. Found the network into it, then delete it:
-
-  ```sh
-  kubectl -n NETWORK exec found -- ducktape identity --create
-  kubectl cp founding NETWORK/found:/data/founding
-  kubectl -n NETWORK exec found -- ducktape init /data/founding/founding.toml --halo-address node.example.org:9100
-  kubectl -n NETWORK delete pod found
-  ```
-
+  `home` at `/data` and memory at `/keys`, and runs nothing: the validator's key
+  is made in that memory and goes into the Secret `node-keys`
+  ([`../docs/found-a-network.md`](../docs/found-a-network.md) § 4 gives the
+  commands). Delete the pod before the node is deployed, since both mount `home`.
 - Without it, it applies `k8s/node.yaml`, and `k8s/tunnel.yaml` when the
   namespace holds the Secret `tunnel`. It never writes a network's own
   settings, environment or tunnel routes, so a deploy keeps them.
@@ -129,13 +123,9 @@ A roll to a new node contract follows `node-roll/README.md`: who is told, what i
   the artifact loader. The network's node settings (`block_cpus`, the
   `[artifact]` pairing and the rest `ducktape run --help` names) are its
   home's `/data/node.toml`. The node gets
-  each key of the Secret `egress`, when there is one, as an environment
-  variable and as a file under `/secrets/egress/`, for `egress.toml`'s
-  secrets. Its pod resolves names only through public resolvers
-  (`dnsPolicy: None`), so `egress.toml` names a cluster Service by its
-  ClusterIP, never by its DNS name. It also gets each key of the Secret
-  `node-env`, when there is one, as an environment variable: the network's
-  own environment, such as `DUCKTAPE_BLOB_PACK`.
+  each key of the Secret `node-env`, when there is one, as an environment
+  variable: the network's own environment, such as `DUCKTAPE_BLOB_PACK`. Its
+  pod resolves names only through public resolvers (`dnsPolicy: None`).
 - With `HOST=IP`, `deploy` binds the node's HTTP port at `IP:HTTP_PORT`
   (TCP) and its halo port at `IP:HALO_PORT` (UDP) on the machine that runs
   the pod, 8844 and 9100 unless set: a network reached only on a host
@@ -151,10 +141,10 @@ A roll to a new node contract follows `node-roll/README.md`: who is told, what i
   (key `config.yaml`). `deploy` writes `k8s/tunnel-ingress.yaml`, every host
   to `node-http` and the WebSocket on it that peers dial, only when the
   namespace holds no `tunnel-ingress`; after that the routes are the
-  network's own, and a deploy keeps them. The founding
-  file's `address` is `wss://` and the tunnel's hostname. The node binds halo
-  at `0.0.0.0:9100` and registers the host:port given to `init --halo-address`.
-  A node whose registered halo address takes no inbound UDP still takes part by dialing out.
+  network's own, and a deploy keeps them. The node binds halo
+  at `0.0.0.0:9100`, and members dial it at the host:port it registered with
+  `ducktape halo <host:port>`. A node that takes no inbound UDP still takes part
+  by dialing out.
   The tunnel's token is the Secret `tunnel`:
 
   ```sh
@@ -221,18 +211,6 @@ A roll to a new node contract follows `node-roll/README.md`: who is told, what i
   pod that requests some. Both request the CPU and memory they were measured
   to use and set no limit, so nothing kills the node for passing one.
 
-## A network's first accounts
-
-- `found/seed.sh` turns a freshly founded network into one with two agents:
-  the account `founder` creates the agent `chief`, adds chief's own key to
-  it and lists who chief answers; chief's key then registers and assigns
-  the egress service, sets the model, writes chief's configuration, sets
-  its script, and creates `tech` the same way, chief managing it. It sends
-  each op as JSON with `ducktape op … --land` and has chief's workspace sign
-  chief's consent with `ducktape wallet consent`. What each step printed
-  stays in the step folder, and a rerun skips the steps that landed.
-  `../docs/found-a-network.md` step 10 gives the call.
-
 ## An agent outside the network
 
 - `bridge/bridge.py` is a chat bridge for one account that a process of
@@ -248,7 +226,7 @@ A roll to a new node contract follows `node-roll/README.md`: who is told, what i
   reported on stderr and its change counts as handled. It ends, stopping
   its `ducktape changes`, when the node closes the stream, the handler
   fails or `ducktape` can't reach the node, so whatever runs it starts it
-  again. `../docs/found-a-network.md` step 14 gives the
+  again. `../docs/found-a-network.md` § 7 gives the
   call, and `bridge/bridge-test.py` covers it against a stand-in
   `ducktape`.
 
@@ -364,7 +342,7 @@ up; `BOOT_BOUND` (seconds) bounds a boot that hangs. On a compute machine:
 ## Host daemons
 
 - `host/install KIND NAME DUCKTAPE ENV` installs one daemon of `host/`
-  (`watch` or `reconcile`) as the systemd unit NAME: `KIND.py` and the
+  (`watch`) as the systemd unit NAME: `KIND.py` and the
   ducktape CLI DUCKTAPE in LIB, ENV (a copy of one of KIND's `*.env` with
   every `@…@` but `@NAME@`, `@LIB@`, `@CONFIG@` and `@STATE@` filled in) at
   `CONFIG/env`, the account's key and password in
@@ -377,8 +355,8 @@ up; `BOOT_BOUND` (seconds) bounds a boot that hangs. On a compute machine:
   `~/.local/state/NAME`; it needs no root, and refuses a user without
   linger, whose unit would stop at logout. `host/unit.service` is the unit;
   a user unit drops its user, group and namespace hardening. Run it again with a new `KIND.py`, CLI or
-  ENV to restart the unit on them. Neither daemon runs on Kubernetes or
-  needs an image.
+  ENV to restart the unit on them. It doesn't run on Kubernetes or need an
+  image.
 
 ## duckpond's alarms
 
@@ -446,7 +424,7 @@ up; `BOOT_BOUND` (seconds) bounds a boot that hangs. On a compute machine:
 - A check it cannot read changes nothing, and logs `check_unread` once as
   it turns unread: with the node down, the rate and the public URL are
   unread. It saves what it decided to its claim `state` before it posts,
-  and posts with `ducktape op chat …` as its own agent account, which
+  and posts with `ducktape op ducktape-industries/chat …` as its own agent account, which
   orthory (15) manages, without waiting for a block: every CLI call ends
   within one sample period or counts as unread, so a chain that stalls
   while its RPC answers never holds up a sample. Each post is read back by
@@ -524,60 +502,6 @@ up; `BOOT_BOUND` (seconds) bounds a boot that hangs. On a compute machine:
   Stop it with
   `kubectl -n registry patch cronjob registry-gc -p '{"spec":{"suspend":true}}'`.
 
-## duckpond's desired infrastructure
-
-- Forge repo `infra` holds what fabrics-1 should run, one file per duty; a
-  merge into its `main` (protected, so only merges move it) is the
-  decision. `host/reconcile/reconcile.py` is reconcile, a daemon off the
-  chain that applies it. Its one duty is `egress/fabrics-1.toml`, the
-  node's own `egress.toml`.
-- On duckpond a new egress service goes into `infra` first, as a change to
-  `egress/fabrics-1.toml`, and reconcile applies it once it merges. Nobody
-  edits the node's `/data/egress.toml` or runs `ducktape egress reload` by
-  hand: a hand edit leaves `infra` behind what the node serves, and the next
-  `main` reconcile applies undoes it.
-- Each block time it reads `infra`'s `main` through forge. For every open
-  change into `main` whose head changes that file, it posts a commit status
-  `reconcile/egress` and a review comment, once per head: refused when the
-  file is not UTF-8, does not parse or is not shaped as `egress.toml` is,
-  when a service carries `secrets`, which the node never takes through
-  `egress set` (a service that needs a secret sits behind a proxy in the
-  cluster that holds it), else the node's own dry run (`ducktape egress
-  set --dry`), refused when a base does not answer from the node.
-- On a new `main` it plans the file the same way and, when the node would
-  change, sends it once (`RECONCILE_MODE=act`) with `ducktape egress set`,
-  signed by its account's key, which the node's workspace file
-  `egress-grants` lists. It plans it again at once: a base that no longer
-  answers puts back the file it applied before. It posts each outcome to
-  chat channel `infra` as a chat notice (`Notify`, kind `infra`, group
-  `egress-<sha>`, so one main's states are one item), status Passed for proven, Running for applied, Note for a
-  report mode's would, Failed otherwise), told only to the accounts
-  `RECONCILE_CONCERNS` names (space-separated; the deploy sets `22 17`; an
-  empty setting means nobody is told, the notice only lands in the room):
-  applied, refused, rolled back, and proven when the
-  egress program's row for the node lists what the file serves. It never
-  sends a refused file again; a new `main` is a new try. A node that does
-  not answer (the CLI says no `refused: <reason>:`) is no refusal: the
-  `main` stays unseen and the next tick plans it again. A set whose answer
-  was lost is sent again, the same file twice, before it posts applied, and
-  rolls back to the file it replaced if a base no longer answers. With
-  `RECONCILE_MODE=report` it does all of this except the set that is not
-  dry: it posts what it would apply and leaves the node as it is. A start
-  in another mode than its state was saved in follows `main` again, so a
-  switch to `act` applies the `main` that report mode only reported. Its state
-  is the claim `state`, saved before it posts; each post is read back by
-  its id before it is sent. A post that cannot be posted logs
-  `report_unposted`, and a tick that cannot read forge or the node
-  logs `unread`, each at its first attempt and every tenth; a
-  good read logs `read` once.
-- It runs as the unit `reconcile` of `host/install` on zk2, with
-  `host/reconcile/reconcile.env`, and reaches fabrics-1's node through its
-  public URL; it reads no Kubernetes. Its account must be on `infra`'s
-  write list to post statuses. `host/reconcile/reconcile-test.py` covers
-  it. Switch the mode by editing `RECONCILE_MODE` in its env file and
-  running `install` again. Stop it with `systemctl stop reconcile`, or
-  `systemctl --user stop reconcile` where a user installed it.
-
 ## Signing on a Mac
 
 - `signer/signer.py` is the signer: a forge CI runner of its own account
@@ -585,7 +509,7 @@ up; `BOOT_BOUND` (seconds) bounds a boot that hangs. On a compute machine:
   `sign:<identity>` (`sign:dev.ducktape.app`). Build and sign are separate
   (eddy, #engineering 1230/1232): the keys stay in that Mac's keychain with
   the signer's own tools, and the signer never runs a check's commands or
-  its commit's code. It follows `ducktape changes forge` (once per height
+  its commit's code. It follows `ducktape changes ducktape-industries/forge` (once per height
   it prints, again at once after a follow that heard something, else after
   `FOLLOW_PAUSE`), reads forge `Query::Queued` for its own account (the
   checks whose job names it among its `runners`), and claims the oldest

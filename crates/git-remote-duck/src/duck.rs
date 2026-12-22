@@ -423,3 +423,51 @@ async fn created(node: &Node, remote: &Remote, hash: abi::HashKind) -> Result<bo
         Err(failure) => Err(failure.to_string()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use clap::error::ErrorKind;
+
+    use super::*;
+    use crate::commands::{self, Place, Written, stands_in};
+
+    fn unread_link(written: &Written) -> Option<String> {
+        written
+            .words
+            .iter()
+            .filter(|word| word.starts_with("duck://") && !stands_in(word))
+            .find_map(|link| Remote::parse(link).err())
+    }
+
+    fn unread_verb(written: &Written) -> Option<String> {
+        let (called, rest) = written.words.split_first()?;
+        if called != "duck" {
+            return None;
+        }
+        let line = std::iter::once("git duck").chain(rest.iter().map(String::as_str));
+        let error = Cli::try_parse_from(line).err()?;
+        let stands = match error.kind() {
+            ErrorKind::DisplayHelp => true,
+            ErrorKind::MissingRequiredArgument
+            | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
+                written.place == Place::Mention
+            }
+            _ => false,
+        };
+        (!stands).then(|| error.to_string())
+    }
+
+    #[test]
+    fn every_git_command_in_the_documents_names_links_and_verbs_this_helper_takes() {
+        let written = commands::of("git");
+        assert!(!written.is_empty());
+        let refused: Vec<String> = written
+            .iter()
+            .filter_map(|one| {
+                let why = unread_link(one).or_else(|| unread_verb(one))?;
+                Some(format!("{} git {}: {why}", one.at, one.words.join(" ")))
+            })
+            .collect();
+        assert!(refused.is_empty(), "{}", refused.join("\n"));
+    }
+}
