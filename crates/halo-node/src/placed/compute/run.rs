@@ -13,6 +13,7 @@ use super::cache::{Cache, Ended, Lease, Leasing, Released, Unadded, removed};
 use super::decide::{self, End, Ending, Outcome, Unsaid};
 use super::keep;
 use super::log::Log;
+use super::seats::{Place, Turn};
 use super::wrap;
 use super::{Machine, Talk, out};
 
@@ -93,10 +94,14 @@ async fn kept_on(
 ) -> Heard {
     let dir = folder(asked);
     let tree = tree_of(&leases, &dir);
+    let first = leases.first().zip(asked.cache.as_ref());
+    let turn = first.and_then(|(lease, cache)| cache.turn_of_a_found_run(lease));
     let waited = keep::waited(&dir, stop).await;
     let _ = heard.send(Heard::Phase(Phase::Running));
     let held = Held { leases, tree };
-    kept_end(asked, heard, waited, held, Ok(())).await
+    let kept = kept_end(asked, heard, waited, held, Ok(())).await;
+    drop(turn);
+    kept
 }
 
 async fn cleared_and_told(asked: &Asked, heard: &watch::Sender<Heard>, finished: Heard) {
@@ -230,6 +235,40 @@ fn written_by_a_step(steps: &Steps, line: usize) -> bool {
         .any(|used| used.writes)
 }
 
+fn leasings(steps: &Steps) -> Vec<Leasing> {
+    (steps.lines.iter().enumerate())
+        .map(|(index, line)| Leasing {
+            line: line.name.clone(),
+            writes: written_by_a_step(steps, index),
+        })
+        .collect()
+}
+
+async fn first_line_in_turn(
+    cache: Option<&Arc<Cache>>,
+    steps: &Steps,
+    log: &Log,
+    stop: &mut oneshot::Receiver<Ending>,
+) -> Result<Option<Turn>, Ending> {
+    let first = leasings(steps).into_iter().next();
+    let Some((leasing, cache)) = first.zip(cache) else {
+        return Ok(None);
+    };
+    let next = match cache.turn(&leasing) {
+        Place::Unshared => return Ok(None),
+        Place::Seated(turn) => return Ok(Some(turn)),
+        Place::Queued(next) => next,
+    };
+    let _ = log.line(&format!(
+        "waiting for the run that builds at line {}'s path to end",
+        leasing.line
+    ));
+    tokio::select! {
+        turn = next => Ok(turn.ok()),
+        ending = stop => Err(ending.unwrap_or(Ending::Dropped)),
+    }
+}
+
 async fn leased(cache: Option<&Arc<Cache>>, steps: &Steps) -> Result<Vec<Lease>, String> {
     if steps.lines.is_empty() {
         return Ok(Vec::new());
@@ -237,12 +276,7 @@ async fn leased(cache: Option<&Arc<Cache>>, steps: &Steps) -> Result<Vec<Lease>,
     let cache = cache
         .cloned()
         .ok_or("this halo keeps no cache for the run's lines")?;
-    let leasings: Vec<Leasing> = (steps.lines.iter().enumerate())
-        .map(|(index, line)| Leasing {
-            line: line.name.clone(),
-            writes: written_by_a_step(steps, index),
-        })
-        .collect();
+    let leasings = leasings(steps);
     backend::blocking(move || {
         let mut leases = Vec::new();
         for leasing in &leasings {
@@ -407,7 +441,7 @@ async fn started(
 async fn finished(
     asked: &Asked,
     heard: &watch::Sender<Heard>,
-    stop: oneshot::Receiver<Ending>,
+    mut stop: oneshot::Receiver<Ending>,
     placing: Option<super::super::retain::Reading>,
 ) -> Heard {
     let Asked {
@@ -428,6 +462,18 @@ async fn finished(
     let log = match backend::opened(&dir).await {
         Ok(log) => log,
         Err(why) => return errored(format!("the run's log was not opened: {why}")),
+    };
+    let turn = match first_line_in_turn(cache.as_ref(), steps, &log, &mut stop).await {
+        Ok(turn) => turn,
+        Err(ending) => {
+            let closed = log.closed().await;
+            let unstarted = End::Unwaited("the run was stopped before its turn".to_owned());
+            let held = Held {
+                leases: Vec::new(),
+                tree: tree_of(&[], &dir),
+            };
+            return kept_end(asked, heard, (unstarted, ending), held, closed).await;
+        }
     };
     let connect = machine.connect.clone().unwrap_or_default();
     let reached = match node(talk, &connect, &log).await {
@@ -479,13 +525,14 @@ async fn finished(
             keep::waited(&dir, stop).await
         }
         Err(error) => {
-            let mut stop = stop;
             let why = format!("the run did not start: {error}");
             (End::Unwaited(why), decide::unstarted(stop.try_recv()))
         }
     };
     let held = Held { leases, tree };
-    kept_end(asked, heard, waited, held, first_closed).await
+    let kept = kept_end(asked, heard, waited, held, first_closed).await;
+    drop(turn);
+    kept
 }
 
 struct Held {
@@ -611,6 +658,8 @@ mod tests {
     use commonware_cryptography::Signer as _;
     use commonware_cryptography::ed25519::PrivateKey;
 
+    use abi::role::halo::{Line, LineUse, Step};
+
     use super::*;
 
     #[tokio::test]
@@ -686,6 +735,45 @@ mod tests {
         assert_eq!(outcome, Some(RunOutcome::Errored));
         assert!(!folder.exists());
         assert!(root.path().join("runs").exists());
+    }
+
+    #[tokio::test]
+    async fn a_run_stopped_while_another_builds_at_its_lines_path_ends_cancelled_and_holds_no_turn()
+    {
+        let root = tempfile::tempdir().unwrap();
+        let cache = Arc::new(Cache::lending(&root.path().join("cache")).unwrap());
+        let mut asked = asked(root.path(), "run");
+        asked.cache = Some(cache.clone());
+        asked.steps.lines = vec![Line {
+            name: "core".into(),
+            at: "cache".into(),
+        }];
+        asked.steps.steps = vec![Step {
+            argv: vec!["true".into()],
+            env: Vec::new(),
+            workdir: None,
+            toolchain: None,
+            lines: vec![LineUse {
+                line: 0,
+                writes: false,
+            }],
+            lend: Vec::new(),
+        }];
+        let line = leasings(&asked.steps).remove(0);
+        let Place::Seated(another) = cache.turn(&line) else {
+            panic!("no run is at the line's path yet");
+        };
+        let (said, heard) = watch::channel(Heard::Phase(Phase::Placing));
+        let (stop, stopped) = oneshot::channel();
+        stop.send(Ending::Stopped).unwrap();
+        driven(asked, said, stopped).await;
+        let outcome = match &*heard.borrow() {
+            Heard::Kept(kept) => Some(kept.outcome),
+            Heard::Phase(_) | Heard::LetGo => None,
+        };
+        assert_eq!(outcome, Some(RunOutcome::Cancelled));
+        drop(another);
+        assert!(matches!(cache.turn(&line), Place::Seated(_)));
     }
 
     #[tokio::test]

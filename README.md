@@ -1752,9 +1752,10 @@ The host runs each run in a folder of its own under the placement's folder
 (`compute/runs`, which it clears before the first run it starts, so a folder a
 killed halo left is gone; a run's folder and tree go as its run ends, whether its
 log and out were kept or not). The host opens the run's log before the run asks
-its node anything, and the log's first line says the run asks its node which
-chain this is and where its members answer, so a run whose node has not answered
-shows what it waits for. The folder holds the run's log, its `steps` and, unless its
+its node anything, and the log says each thing the run waits for as it begins to
+wait: first, only where another run holds its first line's seat (below), that it
+waits for that run to end, then that it asks its node which chain this is and
+where its members answer. The folder holds the run's log, its `steps` and, unless its
 first line seats it (below), its tree. The host writes each of the ask's
 `places` into the tree at its path (one blob's bytes, chunk blobs' bytes
 joined in order, or bytes the ask carries, executable where `exec` says), then
@@ -1927,8 +1928,14 @@ each line it names linked at its `at`, while its log stays in its folder under
 as its run ends, after its out is kept, and opening the cache clears one a
 stopped halo left. A layer records whether it was laid in a seat, and opening a
 cache drops a layer laid under the other layout, so a macOS line laid before
-seats builds once from nothing. A run of the line that starts while another holds the seat
-clones the same last successful layer into its own folder, never the seat's work in
+seats builds once from nothing. A run whose first line's seat another run holds
+waits for that run to end, so each run of a line builds at the path its layer was
+built at. A run that writes the line goes before those that only read it, since
+every run starts from the layer a writer leaves, and a run stopped while it waits
+gives its turn to the next. Only the first line's seat holds a tree, so no run
+waits for another line's. A run that finds a seat held there, or at its first line
+by a run a restarted halo found again and has not yet taken up or a folder that
+could not be cleared, clones the same last successful layer into its own folder, never the seat's work in
 progress. It can reuse the layer's portable contents, but paths into the seat are
 not remapped or shared. Its changes never replace the layer: only the seat can
 leave absolute paths valid for the next writer. When a run passes and writes its line, its folder becomes the

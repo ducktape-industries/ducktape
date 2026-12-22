@@ -12,6 +12,8 @@ use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
+use super::seats::{Place, Seats, Turn};
+
 const RUNS: &str = "runs";
 const LINES: &str = "lines";
 const LAYERS: &str = "layers";
@@ -29,6 +31,7 @@ pub struct Cache {
     lending: Lending,
     cloner: Cloner,
     lines: Mutex<BTreeMap<LineKey, Arc<Mutex<Line>>>>,
+    seats: Arc<Seats>,
     runs_leased: AtomicU64,
 }
 
@@ -353,6 +356,11 @@ impl Cache {
         Cache::opened(root, Lending::THIS, tests::copied, held)
     }
 
+    #[cfg(test)]
+    pub(crate) fn lending(root: &Path) -> Result<Self, String> {
+        Cache::opened(root, Lending::Lent, tests::copied, &[])
+    }
+
     fn opened(
         root: &Path,
         lending: Lending,
@@ -412,6 +420,7 @@ impl Cache {
             lending,
             cloner,
             lines: Mutex::new(lines),
+            seats: Arc::default(),
             runs_leased: AtomicU64::new(leased_before),
         })
     }
@@ -429,6 +438,21 @@ impl Cache {
 
     fn run_dir(&self, number: u64) -> PathBuf {
         self.root.join(RUNS).join(named(number))
+    }
+
+    pub(crate) fn turn(&self, leasing: &Leasing) -> Place {
+        match self.lending {
+            Lending::Bound => Place::Unshared,
+            Lending::Lent => self.seats.asked(&leasing.line, leasing.writes),
+        }
+    }
+
+    pub(crate) fn turn_of_a_found_run(&self, lease: &Lease) -> Option<Turn> {
+        lease.seat.as_ref()?;
+        match self.seats.asked(&lease.line.line, lease.writes) {
+            Place::Seated(turn) => Some(turn),
+            Place::Unshared | Place::Queued(_) => None,
+        }
     }
 
     pub fn lease(&self, leasing: &Leasing) -> Result<Lease, String> {

@@ -349,6 +349,25 @@ fn a_line_lent_when_its_halo_stopped_is_lent_again_once_the_cache_opens() {
 }
 
 #[test]
+fn a_run_waits_for_its_line_only_where_runs_share_its_path_and_a_found_run_never_waits() {
+    let root = tempfile::tempdir().unwrap();
+    let bound = cache_of(&root.path().join("bound"), Lending::Bound);
+    for _ in 0..2 {
+        assert!(matches!(bound.turn(&writing("a")), Place::Unshared));
+    }
+    let lent = cache_of(&root.path().join("lent"), Lending::Lent);
+    let lease = lent.lease(&writing("a")).unwrap();
+    let found = lent.turn_of_a_found_run(&lease);
+    assert!(found.is_some(), "nothing was in the seat");
+    assert!(lent.turn_of_a_found_run(&lease).is_none());
+    let Place::Queued(mut next) = lent.turn(&reading("a")) else {
+        panic!("the found run holds the seat");
+    };
+    drop(found);
+    assert!(next.try_recv().is_ok());
+}
+
+#[test]
 fn a_line_emptied_while_a_run_held_it_keeps_nothing_of_that_run() {
     let root = tempfile::tempdir().unwrap();
     let cache = cache_of(root.path(), Lending::Bound);
