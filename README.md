@@ -2246,7 +2246,8 @@ what it serves, never refused a lane it is about to serve; a halo node's plane a
 stream as it arrives. `--query-fuel` is the fuel one query this node
 answers off the chain may burn (`/v1/query` and the node's own reads), the queries it makes
 included; past it the query is refused as a `trap`, "the run spent its fuel". Frames never
-take it: they run on the network's limits. Without it such a query gets what a frame gets, and burns
+take it, nor does a read a program asks through `$reads`, whose answer goes on the chain: both run
+on the network's limits. Without it such a query gets what a frame gets, and burns
 what it will on a network without limits. As each epoch ends the node logs one `query_fuel` line
 (`ducktape::query`): how
 many `/v1/query` asks it answered over the epoch, how many ran out, the most fuel one burned

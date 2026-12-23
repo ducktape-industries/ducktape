@@ -3021,7 +3021,7 @@ async fn queried(host: &Host<Ctx>, steps: Vec<Step>) -> Queried {
 }
 
 #[test]
-fn a_query_burns_the_node_s_query_fuel_and_a_frame_never_does() {
+fn a_client_s_query_burns_the_node_s_query_fuel_and_a_program_s_read_or_a_frame_never_does() {
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();
         let mut genesis = standard();
@@ -3040,10 +3040,28 @@ fn a_query_burns_the_node_s_query_fuel_and_a_frame_never_does() {
             grown.fuel
         );
         assert_eq!(queried(&host, vec![Step::Grow(16)]).await.fuel, grown.fuel);
-        host.meter_queries(Some(env.fuel + (grown.fuel - env.fuel) / 2));
+        let cap = env.fuel + (grown.fuel - env.fuel) / 2;
+        host.meter_queries(Some(cap));
         let starved = queried(&host, vec![Step::Grow(16)]).await;
         assert_eq!(starved.answer, Err(spent()));
         assert!(starved.ran_out);
+        let read = host
+            .source()
+            .read_for_program(
+                Layer::Confirmed,
+                TIME,
+                Origin::Program("other".into()),
+                "probe",
+                script(vec![Step::Grow(16)]),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !read.ran_out && read.fuel > cap,
+            "read {} cap {cap}",
+            read.fuel
+        );
+        assert!(answers(&read.answer.unwrap()).is_empty());
         let spin = HostOp::Query {
             program: "other".into(),
             request: script(vec![Step::Spin]),

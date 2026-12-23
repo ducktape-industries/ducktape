@@ -476,8 +476,40 @@ where
         program: &str,
         request: Vec<u8>,
     ) -> Result<Queried> {
-        self.queried_into(layer, time, origin, program, request, self.recorder)
-            .await
+        let budget = self.loaded.query_budget();
+        self.queried_into(
+            layer,
+            time,
+            origin,
+            program,
+            request,
+            budget,
+            self.recorder,
+        )
+        .await
+    }
+
+    /// A query a program asked through `$reads`. Its answer goes on the chain, so it runs on what
+    /// the network lets a frame spend and never on what this node lets a client's query burn.
+    pub async fn read_for_program(
+        &self,
+        layer: Layer,
+        time: u64,
+        origin: Origin,
+        program: &str,
+        request: Vec<u8>,
+    ) -> Result<Queried> {
+        let budget = self.loaded.frame_fuel();
+        self.queried_into(
+            layer,
+            time,
+            origin,
+            program,
+            request,
+            budget,
+            self.recorder,
+        )
+        .await
     }
 
     pub async fn recorded(
@@ -489,12 +521,22 @@ where
         request: Vec<u8>,
     ) -> Result<(Queried, ReadSet)> {
         let recorder = Recorder::default();
+        let budget = self.loaded.query_budget();
         let queried = self
-            .queried_into(layer, time, origin, program, request, Some(&recorder))
+            .queried_into(
+                layer,
+                time,
+                origin,
+                program,
+                request,
+                budget,
+                Some(&recorder),
+            )
             .await?;
         Ok((queried, recorder.into_reads()))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn queried_into(
         &self,
         layer: Layer,
@@ -502,6 +544,7 @@ where
         origin: Origin,
         program: &str,
         request: Vec<u8>,
+        budget: Option<u64>,
         recorder: Option<&Recorder>,
     ) -> Result<Queried> {
         if let Some(code) = self.loaded.awaiting(program) {
@@ -510,7 +553,7 @@ where
         let height = self.height_of(layer)?;
         let unstaged = Stage::default();
         let stage = self.staged(layer).unwrap_or(&unstaged);
-        let budget = self.loaded.query_budget().unwrap_or(u64::MAX);
+        let budget = budget.unwrap_or(u64::MAX);
         let mut fuel = Some(budget);
         let world = World {
             recorder,

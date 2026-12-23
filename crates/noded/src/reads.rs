@@ -518,24 +518,18 @@ async fn answer<E: Context>(daemon: &Daemon<E>, id: u64, row: Row) -> Result<Sai
         query,
         ..
     } = row;
-    let program = target.clone();
     let queried = offload(move || {
         let source = view.source();
         let origin = Origin::Program(source.runs_as(&requester, at).to_owned());
-        tokio::runtime::Handle::current().block_on(source.queried(
+        tokio::runtime::Handle::current().block_on(source.read_for_program(
             Layer::Confirmed,
             time,
             origin,
-            &program,
+            &target,
             query,
         ))
     })
     .await??;
-    let _ = daemon.queried.send(crate::census::Queried {
-        program: target,
-        fuel: queried.fuel,
-        ran_out: queried.ran_out,
-    });
     match queried.answer {
         Ok(reply) => given(id, at, reply, replies),
         Err(refusal) => Ok(refused(id, at, refusal)),
