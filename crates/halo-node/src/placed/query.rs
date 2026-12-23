@@ -1,6 +1,6 @@
-//! What `QUERY` answers a placed program: a program's query run on this halo as the kernel runs
-//! it, under the id it runs under now (an id renamed away follows the programs role's Renames),
-//! its code and every row it reads proven at the run's head, asked as the halo or as a key it keeps.
+//! What `QUERY` answers a placed program, asked as the halo or as a key it keeps: a program's query
+//! answered whole by the node, or, where this halo's light node verifies, run here as the kernel runs
+//! it, under the id it runs under now, its code and every row it reads proven at the head it pins.
 #[cfg(test)]
 mod tests;
 
@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use abi::chain::Layer;
 use abi::kernel::programs;
 use abi::role::halo::{QueryAs, QueryAsk, QueryAt, Row};
 use abi::{
@@ -44,27 +45,14 @@ pub(crate) async fn asked(
     let_go: &LetGo,
     payload: &[u8],
 ) -> Result<Vec<u8>, Refusal> {
-    let QueryAsk {
+    let QueryAsk { program, query } = abi::decode(payload)?;
+    let asking = Asking {
+        floor: at.height,
+        key: &reader.served.key,
         program,
-        query: request,
-    } = abi::decode(payload)?;
-    let pinned = reader.served.pinned(node, at.height).await?;
-    let call = ProgramCall::Query(request);
-    let read_at = AtPin {
-        pinned: pinned.pinned,
-        trust: &pinned.trust,
-        let_go,
-        node,
+        query,
     };
-    answered(
-        reader,
-        at,
-        read_at,
-        asker(&reader.served.key),
-        program,
-        call,
-    )
-    .await
+    answered(reader, node, at, let_go, asking).await
 }
 
 pub(crate) async fn asked_as(
@@ -81,15 +69,13 @@ pub(crate) async fn asked_as(
         query,
     } = abi::decode(payload)?;
     let key = super::secrets::key_of(folder, key).await?;
-    let pinned = reader.served.pinned(node, at.height).await?;
-    let read_at = AtPin {
-        pinned: pinned.pinned,
-        trust: &pinned.trust,
-        let_go,
-        node,
+    let asking = Asking {
+        floor: at.height,
+        key: &key,
+        program,
+        query,
     };
-    let call = ProgramCall::Query(query);
-    answered(reader, at, read_at, asker(&key), program, call).await
+    answered(reader, node, at, let_go, asking).await
 }
 
 pub(crate) async fn asked_at(
@@ -104,36 +90,73 @@ pub(crate) async fn asked_at(
         program,
         query,
     } = abi::decode(payload)?;
-    let pinned = reader.served.pinned(node, height).await?;
-    let call = ProgramCall::Query(query);
+    let asking = Asking {
+        floor: height,
+        key: &reader.served.key,
+        program,
+        query,
+    };
+    answered(reader, node, at, let_go, asking).await
+}
+
+struct Asking<'a> {
+    floor: u64,
+    key: &'a PrivateKey,
+    program: ProgramId,
+    query: Vec<u8>,
+}
+
+async fn answered(
+    reader: Reader<'_>,
+    node: &node_client::Client,
+    at: &Env,
+    let_go: &LetGo,
+    asking: Asking<'_>,
+) -> Result<Vec<u8>, Refusal> {
+    let served = reader.served;
+    let pinned = served.pinned(node, asking.floor).await?;
+    if !served.light.verifies() {
+        let whole = served.asked("query", || whole(node, &asking)).await;
+        return whole.map_err(unanswered);
+    }
+    let env = pinned_env(at, &pinned.pinned);
     let read_at = AtPin {
         pinned: pinned.pinned,
         trust: &pinned.trust,
         let_go,
         node,
     };
-    answered(
+    let origin = asker(asking.key);
+    let call = ProgramCall::Query(asking.query);
+    let asked = read(
         reader,
-        at,
+        &env,
         read_at,
-        asker(&reader.served.key),
-        program,
+        Vec::new(),
+        origin,
+        asking.program,
         call,
-    )
-    .await
+    );
+    served.reading(env.height, asked).await
 }
 
-async fn answered(
-    reader: Reader<'_>,
-    at: &Env,
-    pinned: AtPin<'_>,
-    origin: Origin,
-    program: ProgramId,
-    call: ProgramCall,
-) -> Result<Vec<u8>, Refusal> {
-    let env = pinned_env(at, &pinned.pinned);
-    let asked = read(reader, &env, pinned, Vec::new(), origin, program, call);
-    reader.served.reading(env.height, asked).await
+async fn whole(
+    node: &node_client::Client,
+    asking: &Asking<'_>,
+) -> node_client::Result<Vec<u8>> {
+    let query = asking.query.clone();
+    node.ask_as(asking.key, Layer::Confirmed, &asking.program, query)
+        .await
+}
+
+fn unanswered(error: node_client::Error) -> Refusal {
+    match error {
+        node_client::Error::Refused(refusal) => refusal,
+        away => Refusal::new(
+            reason::WRONG_STATE,
+            format!("the halo's node answered no query: {away}"),
+        ),
+    }
 }
 
 pub(super) async fn floored<T, F, G>(

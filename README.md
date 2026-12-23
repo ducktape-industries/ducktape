@@ -1741,9 +1741,8 @@ node's release offers (`catalog`, a borsh `halo::CatalogAsk` with a positive lim
 paged at `halo::MAX_PAGE`, answered by the linked member over the halo lane
 from `/v1/catalog` under the same blob read policy as its own API, as `halo::CatalogPage`:
 only ids, titles, summaries, dependencies and the next cursor, not a chain proof
-or an install operation), and ask any program a query (`query`), run on the halo
-as the kernel runs it, over the roster's code and rows read at a head it pins
-and asked as the halo's key, the signer of the frames it signs, or the
+or an install operation), and ask any program a query (`query`), asked as the
+halo's key, the signer of the frames it signs, or the
 same at a head no lower than a height it names (`query.at`, a borsh
 `halo::QueryAt`: a pin below it is let go and the halo pins again at each head
 its node tells until one reaches it, as a lane server answering a peer that read
@@ -1752,7 +1751,12 @@ borsh `halo::QueryAs`, served with `secrets`: a query a program answers for
 that key's account, a name no key is kept under refused `not_found`), and `hold`
 the placement, answered once no other run of it holds it and held until the run
 ends, while the halo hands the placement no head (the next head's `since`
-covers the heights between). The halo hands each head to the placements it runs
+covers the heights between). Each of the three queries is answered whole by the
+halo's node (`/v1/query`) in one ask, within the fuel that node gives a query
+(`--query-fuel`). A halo whose light node verifies believes no such answer: it
+runs the query itself as the kernel runs it, over the roster's code and rows
+proven at the head it pins, one ask of its node for each row.
+The halo hands each head to the placements it runs
 beside its own reads of its listing and its slots, so a read its node has not
 answered keeps a head from no placement. Whether a placement is handed heads is
 its code's to say: a custom section `ducktape.halo.heads` holding one borsh
@@ -1807,8 +1811,9 @@ it had only pooled, so each time the halo's head stream comes back a `land`
 still waiting posts the same frame again, as the carried frames of `submit` are;
 one submission id lands at most once. A node that already holds the frame
 refuses the second submit `duplicate`, which goes on to the same lookup.
-A `query` or `query.at` the step awaits pins a head of its own, which its
-query's env names. A node that serves no pins refuses the pin, and the run ends
+A `query` or `query.at` the step awaits pins a head of its own, at or past the one
+it must reach, and is answered at that head, or, as its node answers it whole, at
+the newest that node has then. A node that serves no pins refuses the pin, and the run ends
 with that refusal. A read at a pin its node no longer holds (the node restarted,
 withdrew its views or ran short of disk) is refused `stale`, and that is never the program's
 answer: the step or the answer that met it ends the run as a refused run ends. So does

@@ -1,4 +1,7 @@
+use std::sync::{Arc, Mutex};
+
 use abi::chain::Tip;
+use axum::http::StatusCode;
 use chain_frame::frame::{Frame, Signing as _};
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
@@ -121,4 +124,79 @@ fn an_id_renamed_away_is_asked_under_the_id_it_runs_under_now() {
     );
     assert_eq!(super::now_of(renames.clone(), "o/files"), None);
     assert_eq!(super::now_of(renames, "chat"), None);
+}
+
+type Heard = Arc<Mutex<Vec<Vec<u8>>>>;
+
+async fn node(status: StatusCode, answer: Vec<u8>) -> (node_client::Client, Heard) {
+    let at = abi::encode(&node_client::wire::Status {
+        network: "duckpond".into(),
+        time: 0,
+        block_time_ms: 1000,
+        epoch_length: 64,
+        height: 9,
+        tip: [9; 32],
+        root: abi::Root([0; 32]),
+        epoch: 0,
+        identity: Vec::new(),
+        contract: 0,
+        genesis: [0; 32],
+        roles: abi::Roles::default(),
+    });
+    let heard = Heard::default();
+    let kept = heard.clone();
+    let queried = move |body: axum::body::Bytes| {
+        kept.lock().unwrap().push(body.to_vec());
+        std::future::ready((status, answer.clone()))
+    };
+    let status = move || std::future::ready(at.clone());
+    let routes = axum::Router::new()
+        .route("/v1/status", axum::routing::get(status))
+        .route("/v1/query", axum::routing::post(queried));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    (node_client::Client::new(base), heard)
+}
+
+fn asking(key: &PrivateKey) -> super::Asking<'_> {
+    super::Asking {
+        floor: 9,
+        key,
+        program: "files".to_owned(),
+        query: b"head".to_vec(),
+    }
+}
+
+#[tokio::test]
+async fn a_query_asked_whole_is_one_ask_of_the_node_signed_by_the_key_it_is_asked_as() {
+    let (node, heard) = node(StatusCode::OK, abi::encode(&b"reply".to_vec())).await;
+    let node = node.asking_as(PrivateKey::from_seed(1));
+    let key = PrivateKey::from_seed(7);
+    let answer = super::whole(&node, &asking(&key)).await.unwrap();
+    assert_eq!(answer, b"reply");
+    let heard = heard.lock().unwrap();
+    let [asked] = heard.as_slice() else {
+        panic!("one ask, not {}", heard.len());
+    };
+    let asked: node_client::wire::Query = abi::decode(asked).unwrap();
+    let node_client::wire::Ask::Signed(frame) = asked.ask else {
+        panic!("a query is asked as a key");
+    };
+    let body = Frame::decode(&frame).unwrap().body;
+    assert_eq!(body.signer, key.public_key().as_ref());
+    let asked = body.into_submission();
+    assert_eq!(
+        (asked.target.as_str(), asked.payload.as_slice()),
+        ("files", &b"head"[..])
+    );
+}
+
+#[tokio::test]
+async fn a_query_its_node_refuses_is_refused_in_the_programs_own_words() {
+    let refusal = abi::Refusal::new(abi::reason::NOT_FOUND, "nothing is at /a");
+    let (node, _) = node(StatusCode::BAD_REQUEST, abi::encode(&refusal)).await;
+    let key = PrivateKey::from_seed(7);
+    let error = super::whole(&node, &asking(&key)).await.unwrap_err();
+    assert_eq!(super::unanswered(error), refusal);
 }

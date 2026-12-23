@@ -1214,15 +1214,15 @@ pub mod role {
             Meta,
         }
 
-        /// A `QUERY` ask, answered with `program`'s reply bytes over rows proven at the run's head.
+        /// A `QUERY` ask, answered with `program`'s reply bytes at the run's head or one past it: as the
+        /// halo's node answers, or over rows proven at that head where the halo's light node verifies.
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
         pub struct QueryAsk {
             pub program: crate::ProgramId,
             pub query: Vec<u8>,
         }
 
-        /// A `QUERY_AT` ask: a query read at the run's head, or at the first head this halo
-        /// verifies at or past `height` when the run's is below it.
+        /// A `QUERY_AT` ask: a `QUERY` read at the run's head or past it, and never below `height`.
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
         pub struct QueryAt {
             pub height: u64,
@@ -1230,7 +1230,7 @@ pub mod role {
             pub query: Vec<u8>,
         }
 
-        /// A `QUERY_AS` ask: a query read at the run's head as the caller's own key `key`.
+        /// A `QUERY_AS` ask: a `QUERY` read as the caller's own key `key`.
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
         pub struct QueryAs {
             pub key: String,

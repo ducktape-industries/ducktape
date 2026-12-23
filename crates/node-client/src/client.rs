@@ -420,12 +420,27 @@ impl Client {
 
     pub async fn ask(&self, layer: Layer, target: &str, payload: Vec<u8>) -> Result<Vec<u8>> {
         let query = |ask| abi::encode(&Query { layer, ask });
-        self.signed(route::QUERY, target, payload, query).await
+        let asker = self.asker.as_ref();
+        self.signed(asker, route::QUERY, target, payload, query)
+            .await
+    }
+
+    pub async fn ask_as(
+        &self,
+        key: &commonware_cryptography::ed25519::PrivateKey,
+        layer: Layer,
+        target: &str,
+        payload: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        let query = |ask| abi::encode(&Query { layer, ask });
+        self.signed(Some(key), route::QUERY, target, payload, query)
+            .await
     }
 
     pub async fn scan(&self, layer: Layer, target: &str, scan: &Scan) -> Result<Vec<Entry>> {
         let query = |ask| abi::encode(&Query { layer, ask });
-        self.signed(route::SCAN, target, abi::encode(scan), query)
+        let asker = self.asker.as_ref();
+        self.signed(asker, route::SCAN, target, abi::encode(scan), query)
             .await
     }
 
@@ -455,12 +470,20 @@ impl Client {
             };
             abi::encode(&PinnedScan { pin, query })
         };
-        self.signed(route::SCAN_PINNED, target, abi::encode(scan), pinned)
-            .await
+        let asker = self.asker.as_ref();
+        self.signed(
+            asker,
+            route::SCAN_PINNED,
+            target,
+            abi::encode(scan),
+            pinned,
+        )
+        .await
     }
 
     async fn signed<T: BorshDeserialize>(
         &self,
+        asker: Option<&commonware_cryptography::ed25519::PrivateKey>,
         route: &str,
         target: &str,
         payload: Vec<u8>,
@@ -470,7 +493,7 @@ impl Client {
         self.answering(move |used| {
             let payload = payload.clone();
             async move {
-                let ask = self.asking(target, payload, &used).await?;
+                let ask = self.asking(asker, target, payload, &used).await?;
                 if let Some((session, carried)) = self.session_for(route) {
                     let pass = self.passed(&used).await?;
                     let heard = session.asked(self, carried, pass, body(ask)).await?;
@@ -484,8 +507,14 @@ impl Client {
         .await
     }
 
-    async fn asking(&self, target: &str, payload: Vec<u8>, used: &Used) -> Result<Ask> {
-        let Some(key) = &self.asker else {
+    async fn asking(
+        &self,
+        asker: Option<&commonware_cryptography::ed25519::PrivateKey>,
+        target: &str,
+        payload: Vec<u8>,
+        used: &Used,
+    ) -> Result<Ask> {
+        let Some(key) = asker else {
             return Ok(Ask::Unsigned {
                 target: target.to_owned(),
                 payload,
