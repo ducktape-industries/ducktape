@@ -7,8 +7,8 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet};
 
 use abi::session::{
-    Floors, Input, Keyframe, Log, PRECONF_NAMESPACE, Preconf, Session, Signed, Tick, Tip, Update,
-    Write, in_turn, take_turn,
+    Event, Input, Keyframe, Log, PRECONF_NAMESPACE, Preconf, Session, Signed, Tick, Tip, Update,
+    Write,
 };
 use abi::{BlobId, Root};
 use bytes::Bytes;
@@ -33,7 +33,7 @@ pub(super) struct Room {
     session: Session,
     key: ed25519::PrivateKey,
     state: State,
-    floors: Floors,
+    present: BTreeSet<u64>,
     root: Root,
     tick: u64,
     base: State,
@@ -116,14 +116,14 @@ pub(super) fn applied(state: &mut State, writes: &[Write]) {
 
 impl Room {
     pub(super) fn new(session: Session, key: ed25519::PrivateKey, state: State, tip: &Tip) -> Room {
-        let numbered_since_the_tip = |account: &u64| (*account, tip.next);
+        let present: BTreeSet<u64> = tip.present.iter().copied().collect();
         Room {
             session,
             key,
             base: state.clone(),
-            base_present: tip.present.iter().copied().collect(),
+            base_present: present.clone(),
             state,
-            floors: tip.present.iter().map(numbered_since_the_tip).collect(),
+            present,
             root: tip.root,
             tick: tip.next,
             ran: Vec::new(),
@@ -137,23 +137,15 @@ impl Room {
     }
 
     pub(super) fn holds(&self, account: u64) -> bool {
-        self.floors.contains_key(&account)
+        self.present.contains(&account)
     }
 
     pub(super) fn empty(&self) -> bool {
-        self.floors.is_empty()
+        self.present.is_empty()
     }
 
     pub(super) fn gone(&self, up: &BTreeSet<u64>) -> Vec<u64> {
-        let present = self.floors.keys();
-        present
-            .filter(|account| !up.contains(account))
-            .copied()
-            .collect()
-    }
-
-    pub(super) fn in_turn(&self, tick: u64, account: u64, seq: u64) -> bool {
-        in_turn(&self.floors, tick, account, seq)
+        self.present.difference(up).copied().collect()
     }
 
     pub(super) fn tick(&self) -> u64 {
@@ -225,16 +217,24 @@ impl Room {
             }
             self.track.say(alias, preconf, &mut said);
         }
-        self.took(tick, &inputs, &writes, root);
+        self.took(&inputs, &writes, root);
         self.tick = tick;
         self.ran.push((Tick { tick, inputs, root }, writes));
         Ok(said)
     }
 
-    pub(super) fn took(&mut self, tick: u64, inputs: &[Input], writes: &[Write], root: Root) {
+    pub(super) fn took(&mut self, inputs: &[Input], writes: &[Write], root: Root) {
         applied(&mut self.state, writes);
         for input in inputs {
-            take_turn(&mut self.floors, tick, input);
+            match input.event {
+                Event::Joined => {
+                    self.present.insert(input.account);
+                }
+                Event::Left => {
+                    self.present.remove(&input.account);
+                }
+                Event::Sent(_) => {}
+            }
         }
         self.root = root;
     }
@@ -248,7 +248,7 @@ impl Room {
 
     pub(super) fn committed_again(&mut self, next: u64) {
         self.base = self.state.clone();
-        self.base_present = self.floors.keys().copied().collect();
+        self.base_present = self.present.clone();
         self.tick = next;
     }
 

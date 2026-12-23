@@ -280,7 +280,7 @@ impl<E: Context> Seat<E> {
             let mut ticks = Vec::with_capacity(log.ticks.len());
             for (tick, inputs) in again(&log, &committed.standing) {
                 let (writes, root) = self.run(tick, inputs.clone()).await?;
-                self.room.took(tick, &inputs, &writes, root);
+                self.room.took(&inputs, &writes, root);
                 ticks.push(Tick { tick, inputs, root });
             }
             let again = self.room.again(self.code, log.from, log.to, ticks);
@@ -645,15 +645,9 @@ impl<E: Context> Leader<E> {
         let Ok(sent) = abi::decode::<Sent>(body) else {
             return Ok(());
         };
-        let in_turn = self.seat.room.in_turn(self.next_tick(), account, sent.seq);
-        let dropped = match in_turn {
-            false => Some("out_of_turn"),
-            true if !self.signed_by(account, &sent).await => Some("unsigned"),
-            true => None,
-        };
-        if let Some(reason) = dropped {
+        if !self.signed_by(account, &sent).await {
             let session = &self.seat.session;
-            tracing::debug!(target: TARGET, event = "session_input_dropped", program = %session.program, room = %session.room, account, seq = sent.seq, reason);
+            tracing::debug!(target: TARGET, event = "session_input_dropped", program = %session.program, room = %session.room, account, seq = sent.seq, reason = "unsigned");
             return Ok(());
         }
         self.step(vec![Input {

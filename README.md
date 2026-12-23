@@ -2303,7 +2303,7 @@ place), and the one the role names leads it. The leader runs the code in its own
 `ducktape session`, confined by the sandbox to its folder under the workspace with no socket,
 spoken to over its stdin and stdout (`session::wire`), and only while someone is in the room. It opens a session of its own on the relay as the room program's account
 (`Relay::open_local`), takes each player's `session/input/<account>` track (each input signed by
-a key of that account over its view's statement and in its turn, or dropped), stamps it with the
+a key of that account over its view's statement, or dropped), stamps it with the
 tick its clock reads, runs it and publishes the signed `Preconf` on `session/state`, opening a group
 with a signed `Keyframe` on start, when a subscriber comes and when the next update would pass the
 relay's group bound (`MAX_GROUP_BYTES`); an update longer than an object (`MAX_STREAM_OBJECT`)
@@ -2315,13 +2315,15 @@ nothing: its leader keeps it with no claim, and once the lapse is over another m
 relay for a player, taking the room when one comes and the leader does not answer within a commit
 period.
 
-An input's number says which stay in the room it belongs to, so nothing about a player is kept once
-it left (`abi::session::in_turn`, read by the leader and the role alike). It is a tick: one more
-than the last the player heard, or than its last input's number, whichever is later. A player's
-first number is no lower than the tick it joined at, each next one is higher, and none is higher
-than the tick that runs it. So an input runs once, and one signed in an earlier stay never runs
-again. An input a player sends before it hears that it joined may carry too low a number and is
-dropped, so a view says a held intent again once it hears its `Joined`, and after a new state.
+An input's number is a tick: one more than the last the player heard, or than its last input's
+number, whichever is later. The room's own code judges it, and the leader, the role and the members
+that check look at no number, so a room goes on with the apps it is played from whichever build
+leads it (an app that counts its inputs from zero is still about). A room that takes a number only
+if it is no lower than the tick the player joined at, higher than its last and no higher than the
+tick that runs it, runs an input once and none signed in an earlier stay, and need keep nothing of a
+player who left. An input a player sends before it hears that it joined may carry too low a number
+and does nothing, so a view says a held intent again once it hears its `Joined`, and after a new
+state.
 
 A node stops leading in one of two ways. Interrupted (the relay closed, the code moved),
 it sends `Release` and any member may lead at once. Failed (the room's code

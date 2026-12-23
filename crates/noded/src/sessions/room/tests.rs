@@ -129,7 +129,7 @@ impl Player {
 }
 
 #[test]
-fn a_room_taken_over_takes_an_input_only_in_the_stay_it_was_numbered_in() {
+fn a_room_taken_over_goes_on_with_who_was_in_it_and_runs_any_number_a_player_signed() {
     let session = Session {
         program: "town".into(),
         room: "plaza".into(),
@@ -141,20 +141,27 @@ fn a_room_taken_over_takes_an_input_only_in_the_stay_it_was_numbered_in() {
     };
     let key = ed25519::PrivateKey::from_seed(7);
     let mut room = Room::new(session, key, State::new(), &tip);
-    assert!(!room.in_turn(101, 5, 99), "from before the tip");
     assert_eq!(room.gone(&BTreeSet::from([5])), [6]);
-    let runs = |room: &mut Room, tick, event| {
-        let inputs = vec![Input { account: 5, event }];
+    let mut runs = |tick, inputs| {
         room.ran(tick, inputs, Vec::new(), root(&State::new()))
             .expect("nobody watches yet");
     };
-    runs(&mut room, 104, Event::Joined);
-    assert_eq!(room.tick(), 104);
-    assert!(!room.in_turn(106, 5, 103), "from before it joined here");
-    assert!(room.in_turn(106, 5, 105));
-    runs(&mut room, 110, Event::Left);
+    let counted_from_zero = moved(0, 1);
+    let numbered_by_the_tick = moved(105, 1);
+    runs(104, counted_from_zero.clone());
+    runs(106, numbered_by_the_tick.clone());
+    let left = vec![Input {
+        account: 5,
+        event: Event::Left,
+    }];
+    runs(110, left);
     assert!(!room.holds(5));
-    assert!(!room.in_turn(111, 5, 111));
+    let log = room
+        .log(CODE, 100, 109, |_| true)
+        .expect("it fits")
+        .expect("two ticks ran");
+    let ran: Vec<_> = log.ticks.into_iter().map(|tick| tick.inputs).collect();
+    assert_eq!(ran, [counted_from_zero, numbered_by_the_tick]);
 }
 
 fn wide(bytes: usize) -> State {
