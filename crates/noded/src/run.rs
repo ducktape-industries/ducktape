@@ -866,6 +866,16 @@ async fn start<E: Context>(
     keys.seating(halo.members().clone());
     halo.seat(seats.clone());
     tabled(&halo, lanes.clone(), tip.height);
+    let identity_key = this.identity.public_key().as_ref().to_vec();
+    let (readers, _) = watch::channel(());
+    let facts = Facts {
+        descriptor: &this.descriptor,
+        network: &this.network,
+        identity: &identity_key,
+        readers: &readers,
+    };
+    let base = Arc::new(View::of(&this.node, &facts, None)?);
+    current.views.store(Some(base.clone()));
     let (coordinators, _) = watch::channel(abi::role::halo::Coordinators::default());
     coordinate_halo(&halo, workspace, &this.node, tip.height, &coordinators).await;
     let source = match this.solo {
@@ -908,16 +918,6 @@ async fn start<E: Context>(
         load.blobs(),
     )?;
     let identity_role = node.host().role(role::IDENTITY)?.clone();
-    let identity_key = identity.public_key().as_ref().to_vec();
-    let (readers, _) = watch::channel(());
-    let facts = Facts {
-        descriptor: &descriptor,
-        network: &network,
-        identity: &identity_key,
-        readers: &readers,
-    };
-    let base = Arc::new(View::of(&node, &facts, None)?);
-    current.views.store(Some(base.clone()));
     let seeding = base.clone();
     node.place_tidy(crate::cores::onto_the_rpc_cpus(rpc_cpus.clone()));
     let indexed = workspace.dir().join(crate::activity::DIR);

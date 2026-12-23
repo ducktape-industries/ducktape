@@ -282,6 +282,10 @@ fn unreached(coordinators: &[Seat], unmet: &[(PublicKey, Unmet)]) -> String {
             let why = match step {
                 Unmet::Unreached => "did not answer this computer",
                 Unmet::Unlinked => "holds no link to the node, which may be off or away",
+                Unmet::Declined => {
+                    "reached the node, which turned this computer away: an invite that already \
+                     made an account or was withdrawn opens nothing more, so print a new one"
+                }
                 Unmet::Undialed { inside: true } => {
                     "introduced the two inside one network, where the node did not answer this computer"
                 }

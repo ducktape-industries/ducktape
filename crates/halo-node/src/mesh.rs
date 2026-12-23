@@ -62,8 +62,12 @@ pub(crate) struct Mesh {
 pub(crate) struct Introduced;
 
 impl halo::Admission for Introduced {
-    fn admits(&self, _key: PublicKey, _proof: Option<Vec<u8>>) -> BoxFuture<'static, bool> {
-        Box::pin(futures::future::ready(true))
+    fn admits(
+        &self,
+        _key: PublicKey,
+        _proof: Option<Vec<u8>>,
+    ) -> BoxFuture<'static, halo::Verdict> {
+        Box::pin(futures::future::ready(halo::Verdict::Admitted))
     }
 
     fn strangers(&self) -> bool {

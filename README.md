@@ -1600,7 +1600,8 @@ its admission takes it: a key an account holds, a halo key an account key signed
 node (`node_seal::reach::Proof::Account`, since a device's account key may be ML-DSA or SLH-DSA and a halo
 key is Ed25519), or a device a standing identity invite vouches for (before founding, a key
 proven with the setup code). That gate decides whom an introduction reveals this node's address
-to. A key that already knows the address links in as any unseated key links to a network's node
+to. A key it turns down is told that much and no address. A key that already knows the address
+links in as any unseated key links to a network's node
 (`halo::Admission::strangers`: once founded the node takes such links, as halo nodes and joining
 residents need; before founding it takes none), and over the lane it gets what the node's own door
 serves anyone at that address, whose authority is signatures and read lists, not the link. Its
@@ -2175,7 +2176,13 @@ it has.
 A halo node (`halo`) admits every key a coordinator introduces, the way it
 takes any key's direct link, so a linked network's relay that knows only its key
 meets it at a coordinator the first time; a founded node keeps its own admission
-above.
+above. A node whose admission turns an introduced key down says so to the coordinator
+(`Decline`), which tells it on each link that key asked for the node over (`Declined`),
+so the asker's `sought` ends naming it. It says so only of a key its chain answered for: one
+it could not read its chain for, as while it stops or has no room for the ask, it leaves
+unanswered, and it publishes the state it opened with before it links to a coordinator. A
+coordinator or an asker of an older build skips both words, and the asker then waits as one
+not answered yet.
 
 A
 membership move closes the node's links to each member it unseats before it

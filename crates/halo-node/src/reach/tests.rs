@@ -24,10 +24,14 @@ impl halo::Admission for Vouching {
         &self,
         key: PublicKey,
         proof: Option<Vec<u8>>,
-    ) -> futures::future::BoxFuture<'static, bool> {
+    ) -> futures::future::BoxFuture<'static, halo::Verdict> {
         let proven = proof.as_deref().and_then(Proof::read);
         let invite = proven.and_then(|proof| proof.invite(self.node.as_ref(), key.as_ref()));
-        futures::future::ready(invite == Some(self.invite)).boxed()
+        let verdict = match invite == Some(self.invite) {
+            true => halo::Verdict::Admitted,
+            false => halo::Verdict::Refused,
+        };
+        futures::future::ready(verdict).boxed()
     }
 
     fn strangers(&self) -> bool {
@@ -323,6 +327,7 @@ fn an_unreached_node_is_told_by_what_each_coordinator_did() {
     let steps = [
         (Unmet::Unreached, "did not answer this computer"),
         (Unmet::Unlinked, "holds no link to the node"),
+        (Unmet::Declined, "turned this computer away"),
         (Unmet::Undialed { inside: true }, "inside one network"),
         (
             Unmet::Undialed { inside: false },

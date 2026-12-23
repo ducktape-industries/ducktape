@@ -442,8 +442,10 @@ async fn a_halo_node_admits_every_key_a_coordinator_introduces_as_it_takes_any_d
     let stranger = commonware_cryptography::ed25519::PrivateKey::from_seed(7).public_key();
     let admission = super::Introduced;
     assert!(admission.strangers());
-    assert!(admission.admits(stranger.clone(), None).await);
-    assert!(admission.admits(stranger, Some(b"any proof".to_vec())).await);
+    let admitted = halo::Verdict::Admitted;
+    assert_eq!(admission.admits(stranger.clone(), None).await, admitted);
+    let proof = Some(b"any proof".to_vec());
+    assert_eq!(admission.admits(stranger, proof).await, admitted);
 }
 
 #[test]

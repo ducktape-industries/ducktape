@@ -1,7 +1,7 @@
 //! The real medium: QUIC on UDP where a member's halo address, its own word or a coordinator says
 //! it is reached, else QUIC in a WebSocket on its HTTPS address; a dial stays in flight to each kept
 //! key with no direct link. A coordinator passes introductions on at the address it saw the asker at,
-//! or tells the asker it holds no link to the asked key.
+//! or tells the asker it holds no link to the asked key, or that the asked key turned it down.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
@@ -34,7 +34,7 @@ use crate::quic::{self, Quic, Udp};
 use crate::reach::Reach;
 use crate::relay::{self, Pipe, Session};
 use crate::transport::{Ends, Error, Transport};
-use crate::{Admission, LaneId, UNNUMBERED};
+use crate::{Admission, LaneId, UNNUMBERED, Verdict};
 
 const INBOUND: NonZeroUsize = NonZeroUsize::new(256).expect("nonzero");
 const DATAGRAMS: NonZeroUsize = NonZeroUsize::new(1024).expect("nonzero");
@@ -309,7 +309,7 @@ impl Carriers {
 struct Told {
     said: Vec<SocketAddr>,
     introduced: HashMap<PublicKey, Vec<SocketAddr>>,
-    unlinked: HashSet<PublicKey>,
+    unmet: HashMap<PublicKey, Unmet>,
 }
 
 fn replaced(held: &mut Vec<SocketAddr>, addrs: Vec<SocketAddr>) -> bool {
@@ -419,8 +419,14 @@ impl Peer {
     fn answer_askers(&self, said: &Said) {
         let askers = std::mem::take(&mut *self.askers());
         for answers in askers.into_values().flat_map(HashMap::into_values) {
-            let said = said.clone();
-            tokio::spawn(async move { answers.send(said).await });
+            answer(answers, said.clone());
+        }
+    }
+
+    fn answer_asker(&self, asker: &PublicKey, said: &Said) {
+        let askers = self.askers();
+        for answers in askers.get(asker).into_iter().flat_map(HashMap::values) {
+            answer(answers.clone(), said.clone());
         }
     }
 
@@ -518,7 +524,7 @@ impl Peer {
             if addrs.is_empty() {
                 return told.introduced.remove(by).is_some();
             }
-            let answered = told.unlinked.remove(by);
+            let answered = told.unmet.remove(by).is_some();
             let held = told.introduced.insert(by.clone(), addrs.clone());
             answered || held.as_ref() != Some(&addrs)
         })
@@ -528,8 +534,8 @@ impl Peer {
         self.ended.borrow().as_ref() == Some(told)
     }
 
-    fn unlinked(&self, by: &PublicKey) -> bool {
-        self.tell(|told| told.unlinked.insert(by.clone()))
+    fn unmet(&self, by: &PublicKey, step: Unmet) -> bool {
+        self.tell(|told| told.unmet.insert(by.clone(), step) != Some(step))
     }
 
     fn tell(&self, change: impl FnOnce(&mut Told) -> bool) -> bool {
@@ -571,7 +577,12 @@ impl Peer {
 pub enum Unmet {
     Unreached,
     Unlinked,
+    Declined,
     Undialed { inside: bool },
+}
+
+fn answer(answers: mpsc::Sender<Said>, said: Said) {
+    tokio::spawn(async move { answers.send(said).await });
 }
 
 fn changes<T: Send + Sync + 'static>(
@@ -913,10 +924,7 @@ impl Links {
                     (Some(_), Some(at)) => peer.undialed(&told).then(|| Unmet::Undialed {
                         inside: self.dials_inside(at),
                     }),
-                    (Some(_), None) if told.unlinked.contains(&coordinator) => {
-                        Some(Unmet::Unlinked)
-                    }
-                    (Some(_), None) => None,
+                    (Some(_), None) => told.unmet.get(&coordinator).copied(),
                 };
                 match step {
                     Some(step) => unmet.push((coordinator, step)),
@@ -1272,14 +1280,16 @@ impl Links {
                 from: who,
                 addrs,
                 reply,
-            } => self.met(from, &who, addrs, reply, None),
+            } => self.met(from, link, &who, addrs, reply, None),
             Said::IntroducedProven {
                 from: who,
                 addrs,
                 reply,
                 proof,
-            } => self.met(from, &who, addrs, reply, Some(proof)),
-            Said::Unlinked { to } => self.told_unlinked(from, &to),
+            } => self.met(from, link, &who, addrs, reply, Some(proof)),
+            Said::Unlinked { to } => self.told_unmet(from, &to, Unmet::Unlinked),
+            Said::Decline { to } => self.decline(from, &to),
+            Said::Declined { from: who } => self.told_unmet(from, &who, Unmet::Declined),
             Said::Seen { .. } => {}
             Said::Lanes { lanes } => {
                 if let Some(peer) = self.known(from) {
@@ -1342,19 +1352,32 @@ impl Links {
         answer
     }
 
-    fn told_unlinked(&self, from: &PublicKey, to: &[u8]) {
+    fn told_unmet(&self, from: &PublicKey, to: &[u8], step: Unmet) {
         let Ok(to) = PublicKey::decode(Copying(to)) else {
             return;
         };
         let asked = self.members.coordinating(from);
         if let Some(peer) = self.known(&to).filter(|_| asked) {
-            peer.unlinked(from);
+            peer.unmet(from, step);
+        }
+    }
+
+    fn decline(&self, from: &PublicKey, to: &[u8]) {
+        let Ok(to) = PublicKey::decode(Copying(to)) else {
+            return;
+        };
+        if let Some(asked) = self.known(from) {
+            let declined = Said::Declined {
+                from: from.as_ref().to_vec(),
+            };
+            asked.answer_asker(&to, &declined);
         }
     }
 
     fn met(
         self: &Arc<Self>,
         from: &PublicKey,
+        link: usize,
         who: &[u8],
         addrs: Vec<String>,
         reply: bool,
@@ -1383,9 +1406,14 @@ impl Links {
         let links = Arc::downgrade(self);
         let from = from.clone();
         tokio::spawn(async move {
-            let admitted = admission.admits(who.clone(), proof).await;
-            if let Some(links) = links.upgrade() {
-                links.admitted(&from, who, addrs, reply, admitted);
+            let verdict = admission.admits(who.clone(), proof).await;
+            let Some(links) = links.upgrade() else {
+                return;
+            };
+            match verdict {
+                Verdict::Admitted => links.admitted(&from, who, addrs, reply),
+                Verdict::Refused => links.declined(&from, link, &who),
+                Verdict::Unread => {}
             }
         });
     }
@@ -1396,14 +1424,18 @@ impl Links {
         who: PublicKey,
         addrs: Vec<SocketAddr>,
         reply: bool,
-        admitted: bool,
     ) {
-        if !admitted {
-            return;
-        }
         self.members.link(&who);
         self.tend(&who);
         self.take(from, who, addrs, reply);
+    }
+
+    fn declined(&self, from: &PublicKey, link: usize, who: &PublicKey) {
+        let over = self.known(from).and_then(|carrier| carrier.over(link));
+        if let Some((_, _, answers)) = over {
+            let to = who.as_ref().to_vec();
+            answer(answers, Said::Decline { to });
+        }
     }
 
     fn take(&self, from: &PublicKey, who: PublicKey, addrs: Vec<SocketAddr>, reply: bool) {
@@ -3094,7 +3126,8 @@ mod tests {
             assert_eq!(say(&coordinator, &asking, ask()), None);
             let mut told = asker.peer(&asked).told.subscribe();
             drop(later);
-            let answered = told.wait_for(|told| told.unlinked.contains(&key)).await;
+            let left = told.wait_for(|told| told.unmet.get(&key) == Some(&Unmet::Unlinked));
+            let answered = left.await;
             assert!(
                 answered.is_ok(),
                 "an asker hears that the key it was passed on to left"
@@ -3128,7 +3161,7 @@ mod tests {
             }
             for peer in told {
                 let mut told = peer.told.subscribe();
-                let answered = told.wait_for(|told| told.unlinked.contains(&key)).await;
+                let answered = told.wait_for(|told| told.unmet.contains_key(&key)).await;
                 assert!(answered.is_ok());
             }
             let kept = coordinator.peer(&asking).said();
@@ -3268,12 +3301,14 @@ mod tests {
     }
 
     #[test]
-    fn an_introduction_takes_back_its_coordinators_word_that_it_held_no_link() {
+    fn an_introduction_takes_back_its_coordinators_word_that_it_was_unmet() {
         let coordinator = PrivateKey::from_seed(9).public_key();
         let peer = Peer::default();
-        peer.unlinked(&coordinator);
-        peer.introduced(&coordinator, vec!["203.0.113.7:9100".parse().unwrap()]);
-        assert!(peer.told.borrow().unlinked.is_empty());
+        for step in [Unmet::Unlinked, Unmet::Declined] {
+            peer.unmet(&coordinator, step);
+            peer.introduced(&coordinator, vec!["203.0.113.7:9100".parse().unwrap()]);
+            assert!(peer.told.borrow().unmet.is_empty());
+        }
     }
 
     struct Asked(mpsc::UnboundedSender<(PublicKey, Option<Vec<u8>>)>, bool);
@@ -3283,9 +3318,9 @@ mod tests {
             &self,
             key: PublicKey,
             proof: Option<Vec<u8>>,
-        ) -> futures::future::BoxFuture<'static, bool> {
+        ) -> futures::future::BoxFuture<'static, Verdict> {
             let _ = self.0.send((key, proof));
-            futures::future::ready(false).boxed()
+            futures::future::ready(Verdict::Refused).boxed()
         }
 
         fn strangers(&self) -> bool {
@@ -3367,7 +3402,50 @@ mod tests {
     }
 
     #[test]
-    fn an_admitted_key_is_dialed_and_answered_and_a_refused_one_hears_nothing() {
+    fn a_key_the_admission_turns_down_hears_so_where_it_asked_and_no_address() {
+        runtime::Runner::default().start(|context| async move {
+            let (coordinator, key, meeting) = coordinated(&context);
+            let (asked, _heard) = mpsc::unbounded_channel();
+            let node = admitting(&context.child("node"), Asked(asked, true));
+            let node_key = PrivateKey::from_seed(1).public_key();
+            let device = PrivateKey::from_seed(2).public_key();
+            let bystander = PrivateKey::from_seed(4).public_key();
+            let asking = started(&context.child("asking"), 2, Vec::new());
+            let beside = started(&context.child("beside"), 4, Vec::new());
+            for (links, linking) in [
+                (&node, &node_key),
+                (&asking, &device),
+                (&beside, &bystander),
+            ] {
+                meeting(links);
+                links.linked(&key).await;
+                coordinator.linked(linking).await;
+            }
+            holding(&asking, &node_key, Vec::new());
+            holding(&beside, &node_key, Vec::new());
+            let ask = Said::IntroduceProven {
+                to: node_key.as_ref().to_vec(),
+                addrs: vec!["192.168.0.7:9100".to_owned()],
+                reply: true,
+                proof: b"used".to_vec(),
+            };
+            assert_eq!(say(&coordinator, &device, ask), None);
+            assert_eq!(
+                asking.sought(&node_key).await,
+                Err(vec![(key.clone(), Unmet::Declined)])
+            );
+            assert!(!node.members.dialable(&device));
+            assert!(
+                node.peer(&key).said().is_empty(),
+                "a key turned down is told no address"
+            );
+            let unasked = beside.peer(&node_key).told.borrow().clone();
+            assert_eq!(unasked, Told::default(), "a key that did not ask");
+        });
+    }
+
+    #[test]
+    fn an_admitted_key_is_dialed_and_answered_and_let_go_once_taken_back() {
         runtime::Runner::default().start(|context| async move {
             let (asked, _heard) = mpsc::unbounded_channel();
             let node = admitting(&context, Asked(asked, false));
@@ -3377,13 +3455,8 @@ mod tests {
             node.mine
                 .send_replace(vec!["198.51.100.9:9100".parse().unwrap()]);
             let at: Vec<SocketAddr> = vec!["203.0.113.7:9100".parse().unwrap()];
-            node.admitted(&coordinator, device.clone(), at.clone(), true, false);
             assert!(!node.members.dialable(&device) && !node.welcomes(&device));
-            assert!(
-                node.peer(&coordinator).said().is_empty(),
-                "a refused key is told no address"
-            );
-            node.admitted(&coordinator, device.clone(), at.clone(), true, true);
+            node.admitted(&coordinator, device.clone(), at.clone(), true);
             assert!(node.members.dialable(&device) && node.welcomes(&device));
             assert_eq!(node.targets(&device, &node.peer(&device)).await, at);
             assert_eq!(

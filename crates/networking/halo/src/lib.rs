@@ -60,9 +60,16 @@ pub trait Admission: Send + Sync {
         &self,
         key: PublicKey,
         proof: Option<Vec<u8>>,
-    ) -> futures::future::BoxFuture<'static, bool>;
+    ) -> futures::future::BoxFuture<'static, Verdict>;
 
     fn strangers(&self) -> bool;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Admitted,
+    Refused,
+    Unread,
 }
 
 /// Makes keys reachable as peers, for a binding that does not own the halo.
