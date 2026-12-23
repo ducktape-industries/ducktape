@@ -75,20 +75,38 @@ Either prints JSON with the `address` the node answers at, the `setup_code` it w
 
 ## 3. Found the network
 
-The founder's key is made on this computer, in a wallet in `$ROOT/account`, and the founding signs with it. Put the wallet's password, at least 8 characters, in `DUCKTAPE_PASSWORD` from your secret store; the person keeps that folder and its password private and backed up, since no recovery words are printed for it. Then run:
+The founder's key is made on this computer, in a wallet in `$ROOT/account`, and the founding signs with it. Put the wallet's password, at least 8 characters, in `DUCKTAPE_PASSWORD` from your secret store. Then run:
 
 ```sh
 ducktape-found --node "$URL" --workspace "$ROOT/account" --code-file "$ROOT/node/setup-code"
 ```
 
-In a terminal it asks each question in turn. Run with no terminal, as an agent runs it, each run does what it was given and ends: exit 0 when the founding is done, exit 3 when it waits on an answer, printing the question and the exact command that answers it with its `--at`, and exit 1 when it stopped, saying why. The first run downloads the programs pack the release names, checks its sha256, and asks only for names: the network's (`--found`), which is the founder's consent to make the key for that network, and the person's (`--user`).
+In a terminal it asks each question in turn. Run with no terminal, as an agent runs it, each run does what it was given and ends: exit 0 when the founding is done, exit 3 when it waits on an answer, printing the question and the exact command that answers it with its `--at`, and exit 1 when it stopped, saying why. The first run downloads the programs pack the release names, checks its sha256, and asks only for names: the network's (`--found`), which is the founder's consent to make the key for that network, and the person's (`--user`). A network's name is lowercase letters, digits and `-`; any other name is refused where it is given.
 
-The node then founds the network as its one validator and makes the founder's account. A new network holds no model account, so the founding asks for one before it makes the team, with the same questions any other step asks:
+When it makes the founder's key it prints that key's 24 recovery words on stderr, once. They are the only way back to the account if the folder or its password is lost, and whoever reads them holds the account, so the person reads them and you do not. As an agent, send every run's stderr to a file only the person's login can read:
 
-- It lists the ways the network's model program offers to sign in (`--choose`). An API key is a secret: answer it by naming the environment variable that holds it (`--answer-env ANTHROPIC_API_KEY`); have the person set that variable, and never read the key into your context or a chat. A plan way prints a page the person opens; in a terminal `ducktape-found` takes back the address the browser returns to by itself, and otherwise the code the page shows, or the address the browser ended on, comes back with `--answer`.
+```sh
+umask 077
+ducktape-found --node "$URL" --workspace "$ROOT/account" --code-file "$ROOT/node/setup-code" 2>>"$ROOT/recovery-words"
+```
+
+When a run exits 1, read why with `grep '^ducktape-found:' "$ROOT/recovery-words"` and nothing else of that file. Once the key is made, tell the person to open the file, write the words down and delete it.
+
+The node then founds the network as its one validator and makes the founder's account. A new network holds no model account, so the founding asks for one before it makes the team: first which AI to work with, then the way to sign in to it, each a list to answer with `--choose`. It says what the team does with the account: agents answer with it, and run commands only in empty folders of their own on the node's computer.
+
+- A person with no model account answers `later` (`--choose later`): the network opens with its rooms and no team, and they add a model account in the app's Models, then make agents in Agents, whenever they like. Then step 4 does not apply.
+- An API key is a secret: answer it by naming the environment variable that holds it (`--answer-env ANTHROPIC_API_KEY`); have the person set that variable, and never read the key into your context or a chat. A plan way prints a page the person opens; in a terminal `ducktape-found` takes back the address the browser returns to by itself, and otherwise the code the page shows, or the address the browser ended on, comes back with `--answer`.
+- A key or code the provider refuses is asked again, saying why. From a page or a key, `--choose` with another AI or way, or with `later`, goes there instead.
 - The network's node makes the account from what was given, seals it to itself and adds it to the network's model pool as the founder.
 
-Once the account answers, the founding lists the models it offers, each family's newest first, and asks for the team's model (`--choose`). It then makes the team: chief, the one the person talks to, with tech and reviewer. `ducktape-found` waits for chief's greeting and ends; `--at` with `--open-desk` leaves without waiting. A recoverable stop prints its choices: `--restart` or `--open-desk`.
+Once the account answers, nothing more is asked. The founding makes the team on the newest model the account offers: chief, the one the person talks to, with tech and reviewer. Each agent's model is changed later in Agents. `ducktape-found` waits for chief's greeting and ends; `--at` with `--open-desk` leaves without waiting. A recoverable stop prints its choices: `--restart` or `--open-desk`.
+
+### Two keys nothing can bring back
+
+The founding ends by naming two keys. Tell the person about both, in these terms, before you call the work done:
+
+- **Their account's key**, the wallet in `$ROOT/account`. Whoever holds it and its password is the founder. Lost with its 24 words, the account is gone: no release and no one else on the network can restore it.
+- **The node's key**, `$ROOT/node/identity.key` on the computer that runs the node (or in the folder `--node-keys` names). It is the network's only validator key: lost, the network never makes another block. While this is the network's only computer, a copy of that file does not replace the computer, because everything the network holds is on it too: lose the computer, and the network is gone. Once a second computer has joined (`found-a-network.md`, "5. Keep the keys"), copy the file somewhere private, so the computer that is left can go on. Whoever holds a copy can decide for the network.
 
 From here the founder signs with the wallet `ducktape-found` made, which it made the workspace's active key, so `ducktape --workspace "$ROOT/account" --node "$URL" op ...` acts as the founder.
 

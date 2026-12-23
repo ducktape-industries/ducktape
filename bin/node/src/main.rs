@@ -2238,7 +2238,8 @@ fn set_up_first(
                 if !founding_goes_on {
                     workspace.forget_setup_code().sentence()?;
                 }
-                print!("{}", set_up_here(&ink, &set_up));
+                let key = workspace.identity_path();
+                print!("{}", set_up_here(&ink, &set_up, &key));
                 Ok::<Option<noded::SetUp>, String>(Some(set_up))
             }
             None => {
@@ -2337,7 +2338,7 @@ fn page_of(web: Option<PathBuf>) -> Result<Option<noded::Page>, String> {
     }))
 }
 
-fn set_up_here(ink: &Ink, set_up: &noded::SetUp) -> String {
+fn set_up_here(ink: &Ink, set_up: &noded::SetUp, key: &std::path::Path) -> String {
     let (said, reached) = match set_up {
         noded::SetUp::Founded { network, halo } => (
             format!("{network} is founded. This computer is its node."),
@@ -2348,10 +2349,14 @@ fn set_up_here(ink: &Ink, set_up: &noded::SetUp) -> String {
         ),
     };
     format!(
-        "  {} {}\n    {}\n\n",
+        "  {} {}\n    {}\n\n  {}\n    {}\n    {}\n    {}\n\n",
         ink.done("✓"),
         ink.bold(&said),
         ink.dim(&reached),
+        ink.bold("Back up this node's key now:"),
+        key.display(),
+        "It is the network's only validator key. If it is lost, the network stops for good.",
+        "Whoever holds a copy can decide for the network, so keep it private.",
     )
 }
 
@@ -2423,15 +2428,18 @@ async fn admin(workspace: &Workspace, client: &Client, verb: Admin) -> Result<Ve
 fn wallet(workspace: &Workspace, verb: WalletVerb) -> Result<(), String> {
     match verb {
         WalletVerb::New { name, scheme } => {
-            let (words, pubkey, activated) =
+            let minted =
                 keystore::wallet::create(workspace.dir(), &name, scheme, &new_password()?)?;
-            println!("{pubkey}");
-            println!("{words}");
-            eprintln!(
-                "these words are the key: keep them with this command, which asks for them and \
-                 restores it: ducktape wallet import {name} --scheme {scheme}"
-            );
-            if !activated {
+            let wallet = minted.shown(|wallet, words| {
+                println!("{}", wallet.pubkey);
+                println!("{words}");
+                eprintln!(
+                    "these words are the key: keep them with this command, which asks for them and \
+                     restores it: ducktape wallet import {name} --scheme {scheme}"
+                );
+                Ok::<(), String>(())
+            })?;
+            if !wallet.activated {
                 println!("not active: run `ducktape wallet use {name}`");
             }
             Ok(())
@@ -2595,9 +2603,22 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::{
-        ArtifactSettings, Cli, ConsensusSettings, CpuList, LoadSettings, ProgramsVote, Settings,
-        Verb, VoteVerb, WalletVerb, halo_bound, op_bytes, withdrawal,
+        ArtifactSettings, Cli, ConsensusSettings, CpuList, Ink, LoadSettings, ProgramsVote,
+        Settings, Verb, VoteVerb, WalletVerb, halo_bound, op_bytes, set_up_here, withdrawal,
     };
+
+    #[test]
+    fn a_founded_node_names_its_key_and_what_losing_it_means() {
+        let set_up = noded::SetUp::Founded {
+            network: "pond".into(),
+            halo: None,
+        };
+        let key = noded::Workspace::at("/srv/pond").identity_path();
+        let said = set_up_here(&Ink { styled: false }, &set_up, &key);
+        assert!(said.contains("/srv/pond/identity.key"), "{said}");
+        assert!(said.contains("only validator key"), "{said}");
+        assert!(said.contains("stops for good"), "{said}");
+    }
 
     fn receipt(program: &str, outcome: abi::Outcome, nested: Vec<abi::Receipt>) -> abi::Receipt {
         abi::Receipt {

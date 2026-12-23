@@ -11,6 +11,9 @@
 
 use std::path::{Path, PathBuf};
 
+use keyscheme::Signer;
+use zeroize::Zeroizing;
+
 use crate::Kind;
 use crate::userkey;
 
@@ -199,29 +202,37 @@ pub fn active_user_key(workspace: &Path) -> Result<PathBuf, String> {
 // the wallet ceremonies — mint, import, activate
 // ============================================================================
 
-/// Mint a named wallet under `password`. Returns `(24 words, pubkey-hex,
-/// activated)` — `activated` is false only when the mint itself succeeded but
-/// the active-pointer write did not.
-///
-/// THE WORDS ARE THE ONLY BACKUP. Once this returns, a sealed key exists whose
-/// sole recovery path is the phrase in the first field — so the pointer write
-/// that follows is deliberately NOT allowed to fail the call.
-pub fn create(
-    workspace: &Path,
-    name: &str,
-    kind: Kind,
-    password: &str,
-) -> Result<(String, String, bool), String> {
+#[must_use = "the wallet's words are its only backup: show them"]
+pub struct Minted {
+    wallet: Wallet,
+    words: Zeroizing<String>,
+}
+
+pub struct Wallet {
+    pub pubkey: String,
+    pub activated: bool,
+}
+
+impl Minted {
+    pub fn shown<E>(self, show: impl FnOnce(&Wallet, &str) -> Result<(), E>) -> Result<Wallet, E> {
+        show(&self.wallet, &self.words)?;
+        Ok(self.wallet)
+    }
+}
+
+pub fn create(workspace: &Path, name: &str, kind: Kind, password: &str) -> Result<Minted, String> {
     let path = new_wallet_path(workspace, name)?;
     let (words, key) = userkey::mint_user_key(&path, kind, password)?;
-    // The doc comment above is the contract: once the key file is on disk, its
-    // only recovery path is `words`, so a pointer-write failure here must
-    // never swallow them by propagating an `Err` — the caller (and the
-    // operator) still needs the phrase for the file this call already wrote.
-    // `ducktape wallet use <name>` is always available afterward to retry the
-    // pointer alone; the mint is not. The failure is surfaced (not silently
-    // dropped) so an operator sees it rather than assuming activation
-    // happened.
+    Ok(minted(workspace, name, words, &*key))
+}
+
+pub fn reopen(workspace: &Path, name: &str, password: &str) -> Result<Minted, String> {
+    valid_name(name)?;
+    let (words, key) = userkey::words_of_user_key_at(&key_file(workspace, name), password)?;
+    Ok(minted(workspace, name, words, &*key))
+}
+
+fn minted(workspace: &Path, name: &str, words: String, key: &dyn Signer) -> Minted {
     let activated = match activate_first_wallet(workspace, name) {
         Ok(()) => true,
         Err(error) => {
@@ -235,7 +246,14 @@ pub fn create(
             false
         }
     };
-    Ok((words, hex(&key.public_key()), activated))
+    let wallet = Wallet {
+        pubkey: hex(&key.public_key()),
+        activated,
+    };
+    Minted {
+        wallet,
+        words: Zeroizing::new(words),
+    }
 }
 
 /// Restore a named wallet from its words, sealed under a fresh `password`.
@@ -303,6 +321,29 @@ mod tests {
         hex(&crate::userkey::read_user_key_file(&path).unwrap().pubkey)
     }
 
+    fn seen(minted: Minted) -> (String, Wallet) {
+        let mut seen = String::new();
+        let shown = minted.shown(|_, words| {
+            seen = words.to_owned();
+            Ok::<(), String>(())
+        });
+        (seen, shown.unwrap())
+    }
+
+    #[test]
+    fn a_wallets_words_are_seen_before_its_key_and_a_reopening_shows_them_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path();
+        let minted = create(workspace, "alice", Kind::MlDsa65, "password-123").unwrap();
+        let unseen = minted.shown(|_, _| Err("the terminal is gone"));
+        assert_eq!(unseen.err(), Some("the terminal is gone"));
+        assert!(reopen(workspace, "alice", "password-456").is_err());
+        assert!(reopen(workspace, "bob", "password-123").is_err());
+        let (words, wallet) = seen(reopen(workspace, "alice", "password-123").unwrap());
+        let restored = import(workspace, "again", Kind::MlDsa65, &words, "password-456").unwrap();
+        assert_eq!(restored, wallet.pubkey);
+    }
+
     #[test]
     fn name_charset_is_enforced() {
         assert!(valid_name("demo").is_ok());
@@ -344,14 +385,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let workspace = dir.path();
 
-        let (words, pubkey, activated) =
-            create(workspace, "alice", Kind::Ed25519, "password-123").unwrap();
+        let (words, Wallet { pubkey, activated }) =
+            seen(create(workspace, "alice", Kind::Ed25519, "password-123").unwrap());
         assert_eq!(words.split_whitespace().count(), 24);
         assert_eq!(pubkey.len(), 64);
         assert!(activated);
         assert_eq!(active_name(workspace).as_deref(), Some("alice"));
 
-        create(workspace, "bob", Kind::Ed25519, "password-123").unwrap();
+        seen(create(workspace, "bob", Kind::Ed25519, "password-123").unwrap());
         assert_eq!(active_name(workspace).as_deref(), Some("alice"));
 
         assert!(create(workspace, "alice", Kind::Ed25519, "password-123").is_err());
@@ -385,8 +426,8 @@ mod tests {
         std::fs::create_dir_all(&keys).unwrap();
         std::fs::create_dir_all(keys.join(ACTIVE_FILE)).unwrap();
 
-        let (words, pubkey, activated) =
-            create(workspace, "alice", Kind::Ed25519, "password-123").unwrap();
+        let (words, Wallet { pubkey, activated }) =
+            seen(create(workspace, "alice", Kind::Ed25519, "password-123").unwrap());
         assert_eq!(words.split_whitespace().count(), 24);
         assert_eq!(pubkey.len(), 64);
         assert!(
@@ -417,8 +458,8 @@ mod tests {
     fn keystores_are_per_workspace() {
         let home = tempfile::tempdir().unwrap();
         let (first, second) = (home.path().join("a"), home.path().join("b"));
-        create(&first, "alice", Kind::Ed25519, "password-123").unwrap();
-        create(&second, "bob", Kind::Ed25519, "password-123").unwrap();
+        seen(create(&first, "alice", Kind::Ed25519, "password-123").unwrap());
+        seen(create(&second, "bob", Kind::Ed25519, "password-123").unwrap());
         assert_eq!(active_name(&first).as_deref(), Some("alice"));
         assert_eq!(active_name(&second).as_deref(), Some("bob"));
         assert_eq!(list(&first).unwrap().len(), 1);

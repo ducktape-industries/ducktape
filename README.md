@@ -971,9 +971,10 @@ refused before its first request) and does what is its own: the founding time, t
 the params the procedure built, queries, blobs (a put answers once the blobs program says its
 bundle is held, so what names them next finds them on chain), the node key's consent, waits on a program's
 writes and reads of the founding folder. Every state a watch hears names a step. A step says what
-it makes (`about`), the line it says now (`caption`: its running operation, its result once done,
-or what stopped it) and each operation it has started (`parts`), done, running or failed, so a
-reader shows a step's whole course without keeping any of it. What the node does
+it makes (`about`), the line it says now (`caption`: what is under way, its result once done, or,
+once it has failed, what the person has yet to get) and each thing it makes (`parts`), waiting,
+running, done or failed, so a reader shows a step's whole course without keeping any of it. Why it
+stopped is in what the founding waits on (`Failed` or `Stopped`), never in the caption. What the node does
 before the procedure's first request is its first step: the programs pack fetched (setup, its
 caption following the fetch: the release channel asked, the megabytes downloaded of the pack's
 length, then unpacked), or the
@@ -981,7 +982,8 @@ network started again (a running node going on with an open founding), which rea
 and the genesis too. While the node works and no step of the procedure runs, the node names what
 it does as a running step (a query, an op it sends, blobs it holds, the genesis, a wait on a
 program's writes, the founder's answer taken), and a stopped founding with no failed step of its
-own shows that step failed. Start over runs the founding again from its first step.
+own shows that step failed, with no caption: the node knows what it was doing, not what the
+founder has yet to get. Start over runs the founding again from its first step.
 `Watch` answers `State` once the founding has moved
 past `seen`. What the founder says goes back in `Say { at, said }`, where `at` names the state it
 answers (`founding` and `seen`) and the node takes it while that state stands and at no other
@@ -1321,7 +1323,8 @@ votes for.
 The workspace (`--workspace`, default `$DUCKTAPE_HOME` else `~/.ducktape`)
 holds `identity.key` (unless `--node-keys <dir>` names the directory holding it,
 as a deployment does so that a copy of the workspace holds no
-key that signs), the network descriptor, the anchor the node started
+key that signs; on a network with one validator that file is its only vote, and losing it stops
+the network for good), the network descriptor, the anchor the node started
 from, the node a joined node read its state from (`source`), the address its
 HTTP surface bound, the runtime's storage and, when the
 operator writes it, `node.toml`. Under `schemas/` the
@@ -2840,7 +2843,7 @@ program's Bundle query with the uploader's signer and re-asks on change events.
 
 ```sh
 ducktape status                         # height, tip, root, epoch, identity, role bindings
-ducktape wallet new alice               # a user key, ML-DSA-65 unless --scheme ed25519; its password from DUCKTAPE_PASSWORD or a prompt that asks twice
+ducktape wallet new alice               # a user key, ML-DSA-65 unless --scheme ed25519; its password from DUCKTAPE_PASSWORD or a prompt that asks twice; prints its public key, then the 24 recovery words, once
 ducktape wallet import alice --scheme ml_dsa65  # the key its 12 or 24 words are, under the scheme `wallet new` said; the words from a prompt or stdin, never an argument
 ducktape schema                         # every program the network runs, and what each is for
 ducktape schema identity                # a program's ops and queries, a line each

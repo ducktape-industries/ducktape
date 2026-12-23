@@ -4581,6 +4581,7 @@ dependencies = [
  "consensus",
  "delivery",
  "disk",
+ "ducklink",
  "ed25519-dalek",
  "fixture-awaiter",
  "fixture-halo",

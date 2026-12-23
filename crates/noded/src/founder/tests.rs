@@ -619,6 +619,66 @@ fn names() -> setup::Named {
 }
 
 #[tokio::test]
+async fn a_name_the_genesis_would_refuse_is_refused_when_it_is_sent() {
+    let founder = Arc::new(Founder::new(FOUNDING, FIRST));
+    let naming = {
+        let founder = founder.clone();
+        tokio::spawn(async move { founder.named(vec![4]).await })
+    };
+    let asked = Waiting::Details {
+        level: setup::LEVEL,
+        node: vec![4],
+    };
+    let mut seen = 0;
+    assert_eq!(waiting(&founder, &mut seen).await, asked);
+    for network in ["", "Pond", "my pond", "\u{c5f0}\u{baa9}"] {
+        let sent = setup::Named {
+            network: network.into(),
+            ..names()
+        };
+        let refused = said(&founder, Said::Name(sent)).await;
+        assert!(matches!(refused, SetupAnswer::Refused(_)), "{network}");
+        assert_eq!(heard_now(&founder).await.waiting, asked);
+    }
+    said(&founder, Said::Name(names())).await;
+    assert_eq!(naming.await.unwrap(), Ok(both_names()));
+}
+
+#[tokio::test]
+async fn a_founding_that_stopped_asks_its_names_again() {
+    let founder = Arc::new(Founder::new(FOUNDING, FIRST));
+    let naming = {
+        let founder = founder.clone();
+        tokio::spawn(async move {
+            let first = founder.named(vec![4]).await?;
+            founder.restarted("genesis refused".into()).await;
+            let again = founder.named(vec![4]).await?;
+            Ok::<_, String>([first, again])
+        })
+    };
+    let mut seen = 0;
+    let asked = waiting(&founder, &mut seen).await;
+    assert!(matches!(asked, Waiting::Details { .. }));
+    said(&founder, Said::Name(names())).await;
+    let stopped = waiting(&founder, &mut seen).await;
+    assert_eq!(stopped, Waiting::Failed("genesis refused".into()));
+    said(&founder, Said::Restart).await;
+    let asked = waiting(&founder, &mut seen).await;
+    assert!(matches!(asked, Waiting::Details { .. }));
+    let sent = setup::Named {
+        network: "lake".into(),
+        ..names()
+    };
+    said(&founder, Said::Name(sent)).await;
+    let other = Named {
+        network: "lake".into(),
+        ..both_names()
+    };
+    let named = naming.await.unwrap();
+    assert_eq!(named, Ok([both_names(), other]));
+}
+
+#[tokio::test]
 async fn neither_done_nor_a_recovery_can_offer_a_desk_before_genesis() {
     for request in [Request::Done, Request::Recover("no model".into())] {
         let founder = Founder::new(FOUNDING, FIRST);
@@ -864,7 +924,12 @@ async fn a_first_step_that_fails_shows_failed_with_why_and_start_over_runs_it_ag
     let mut seen = 0;
     let failed = stopped(&founder, &mut seen).await;
     assert_eq!(failed.waiting, Waiting::Failed(why));
-    assert_eq!(named(&failed), first(Progress::Failed));
+    let unmade = (FIRST.0.to_owned(), String::new(), Progress::Failed);
+    assert_eq!(
+        named(&failed),
+        vec![unmade],
+        "what was being done is not what the founder lacks"
+    );
     let SetupAnswer::State(again) = said(&founder, Said::Restart).await else {
         panic!("a stopped founding takes a restart");
     };
@@ -920,7 +985,7 @@ async fn work_the_procedure_leaves_unnamed_is_named_by_the_node_and_fails_where_
     let failed = stopped(&founder, &mut seen).await;
     let stopping = (
         "The founding's procedure".to_owned(),
-        "It stopped the founding".to_owned(),
+        String::new(),
         Progress::Failed,
     );
     assert_eq!(named(&failed), vec![stopping]);
@@ -958,6 +1023,29 @@ async fn only_a_stopped_created_network_accepts_a_retry_or_opening_the_desk() {
         said(&founder, ask).await;
         assert_eq!(choice.await.unwrap().unwrap(), expected);
     }
+}
+
+#[test]
+fn the_choice_that_goes_on_without_an_answer_keeps_its_id_from_the_pack_to_the_app() {
+    let later = abi::founding::Choice {
+        id: abi::founding::LATER.to_owned(),
+        title: String::new(),
+        caption: String::new(),
+        chosen: false,
+    };
+    let kind = abi::founding::InputKind::Choose {
+        choices: vec![later],
+        many: false,
+    };
+    let asked = super::shown::input(abi::founding::Input {
+        title: String::new(),
+        caption: String::new(),
+        kind,
+    });
+    let setup::InputKind::Choose { choices, .. } = asked.kind else {
+        panic!("a choice is shown as one");
+    };
+    assert_eq!(choices[0].id, setup::LATER);
 }
 
 #[test]

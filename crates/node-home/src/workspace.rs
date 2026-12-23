@@ -264,8 +264,12 @@ impl Workspace {
         self.identity()
     }
 
+    pub fn identity_path(&self) -> PathBuf {
+        self.keys.join(IDENTITY)
+    }
+
     pub fn create_identity(&self, rng: impl CryptoRng) -> Result<ed25519::PrivateKey> {
-        let path = self.keys.join(IDENTITY);
+        let path = self.identity_path();
         if path.exists() {
             return Err(Error::KeyExists(path));
         }
@@ -713,6 +717,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let workspace = Workspace::at(dir.path());
         let path = dir.path().join("identity.key");
+        assert_eq!(Workspace::at(dir.path()).identity_path(), path);
         assert!(matches!(workspace.identity(), Err(Error::NoKey(missing)) if missing == path));
         assert!(!path.exists());
         commonware_runtime::deterministic::Runner::default().start(|mut context| async move {

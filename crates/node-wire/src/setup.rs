@@ -106,8 +106,9 @@ pub enum Waiting {
     Stopped { why: String, node: Vec<u8> },
 }
 
-/// One step of the founding as a person sees it: the line it says now, what it makes, and each part
-/// it has started.
+/// One step of the founding as a person sees it: the line it says now, or once it has failed, what
+/// the person has yet to get, empty where only why it failed is known; what comes of it; and each
+/// thing it makes.
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct Step {
     pub title: String,
@@ -162,6 +163,10 @@ pub enum InputKind {
     Secret,
 }
 
+/// The id of the one Choice that goes on without what is asked, which a client may set apart from the
+/// others.
+pub const LATER: &str = "later";
+
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct Choice {
     pub id: String,
@@ -173,7 +178,8 @@ pub struct Choice {
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub enum Reply {
     Text(String),
-    /// The ids chosen.
+    /// The ids chosen. It answers an Open or a Secret too, from a person who chooses again among
+    /// the choices they came to it from; with no id those choices are asked again.
     Chosen(Vec<String>),
     ModelAccount(ModelAccount),
 }

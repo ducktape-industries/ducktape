@@ -115,8 +115,8 @@ pub struct Next {
     pub request: Request,
 }
 
-/// One step of the founding as a person sees it: the line it says now, what it makes, and each part
-/// it has started.
+/// One step of the founding as a person sees it: the line it says now, or once it has failed, what
+/// the person has yet to get; what comes of it; and each thing it makes.
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
 pub struct Step {
     pub title: String,
@@ -126,7 +126,7 @@ pub struct Step {
     pub parts: Vec<Part>,
 }
 
-/// One operation a step has started, and where it stands.
+/// One thing a step makes, named as a person knows it, and where it stands.
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
 pub struct Part {
     pub title: String,
@@ -258,6 +258,10 @@ pub enum InputKind {
     Secret,
 }
 
+/// The id of the one Choice that goes on without what is asked, which a client may set apart from the
+/// others.
+pub const LATER: &str = "later";
+
 /// One choice an Input offers.
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
 pub struct Choice {
@@ -272,7 +276,8 @@ pub struct Choice {
 pub enum Reply {
     /// The text written.
     Text(String),
-    /// The ids chosen.
+    /// The ids chosen. It answers an Open or a Secret too, from a person who chooses again among
+    /// the choices they came to it from; with no id those choices are asked again.
     Chosen(Vec<String>),
     /// The model account made, sealed to the node key asked for.
     ModelAccount(ModelAccount),

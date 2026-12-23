@@ -361,6 +361,14 @@ pub fn user_key_seed_at(path: &Path, password: &str) -> Result<(Kind, Seed), Str
     seed_of(&read_key_line(path)?, password)
 }
 
+pub fn words_of_user_key_at(
+    path: &Path,
+    password: &str,
+) -> Result<(String, Arc<dyn Signer>), String> {
+    let (kind, seed) = user_key_seed_at(path, password)?;
+    Ok((mnemonic_of_seed(&seed), kind.signer(&seed)))
+}
+
 pub fn mint_user_key(
     path: &Path,
     kind: Kind,

@@ -346,7 +346,6 @@ async fn run_founding<E: Context>(
     key: PrivateKey,
     halo: Option<String>,
 ) -> std::result::Result<SetUp, String> {
-    let mut named = None;
     loop {
         let fetching = async {
             fetched(programs, online.newest())
@@ -380,23 +379,19 @@ async fn run_founding<E: Context>(
             }
         };
         crate::founder::starts(procedure.level())?;
-        if named.is_none() {
-            let recipient = model_node(context, workspace).map_err(|error| error.to_string())?;
-            named = Some(founder.named(recipient).await?);
-        }
+        let recipient = model_node(context, workspace).map_err(|error| error.to_string())?;
         let opening = Opening::Opened(Opened {
-            named: named.clone().ok_or("the founding has no names")?,
+            named: founder.named(recipient).await?,
             created: None,
         });
-        match crate::founder::run_with(&founder, &node, opening, procedure).await {
+        let why = match crate::founder::run_with(&founder, &node, opening, procedure).await {
             Ok(Ended::Found { network, halo }) => return Ok(SetUp::Founded { network, halo }),
             Ok(Ended::Done | Ended::Recover(_)) => {
-                founder
-                    .restarted("The procedure finished without creating a network.".into())
-                    .await
+                "The procedure finished without creating a network.".to_owned()
             }
-            Err(why) => founder.restarted(why).await,
-        }
+            Err(why) => why,
+        };
+        founder.restarted(why).await;
     }
 }
 

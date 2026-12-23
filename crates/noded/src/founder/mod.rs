@@ -139,9 +139,13 @@ impl Doing {
     }
 
     fn step(&self, progress: Progress) -> Step {
+        let caption = match progress {
+            Progress::Failed => String::new(),
+            Progress::Waiting | Progress::Running | Progress::Done => self.caption.clone(),
+        };
         Step {
             title: self.title.clone(),
-            caption: self.caption.clone(),
+            caption,
             progress,
             about: String::new(),
             parts: Vec::new(),
@@ -405,10 +409,10 @@ fn takes(waiting: &Waiting, said: &Said) -> Result<(), String> {
 }
 
 fn takes_names(waiting: &Waiting, said: &Said) -> Result<(), String> {
-    let Said::Name(_) = said else {
+    let Said::Name(named) = said else {
         return refused(waiting, said);
     };
-    Ok(())
+    ducklink::network_label(&named.network).map_err(|refused| refused.sentence)
 }
 
 fn takes_recovery(waiting: &Waiting, said: &Said) -> Result<(), String> {

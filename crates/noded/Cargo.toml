@@ -7,6 +7,8 @@ license.workspace = true
 [dependencies]
 halo-node = { workspace = true }
 abi = { workspace = true }
+# a network's name rule, asked when a founder sends the name
+ducklink = { workspace = true }
 node-client = { workspace = true }
 node-home = { workspace = true }
 halo-lane = { workspace = true }
