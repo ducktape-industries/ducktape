@@ -249,13 +249,13 @@ pub fn kept_launched(
 }
 
 pub fn entering(keeper: &mut Command, runs: &Runs) {
-    let Runs { procs, cpus } = runs;
-    if procs.is_none() && cpus.is_none() {
+    let Runs { keepers, cpus } = runs;
+    if keepers.is_none() && cpus.is_none() {
         return;
     }
     keeper.arg("enter");
-    if let Some(procs) = procs {
-        keeper.arg("--procs").arg(procs);
+    if let Some(keepers) = keepers {
+        keeper.arg("--keepers").arg(keepers);
         keeper.arg("--oom").arg(OOM_SCORE_ADJ);
     }
     if let Some(cpus) = cpus {
@@ -1082,10 +1082,10 @@ mod tests {
 
     #[test]
     fn a_runs_keeper_enters_what_is_set_apart_then_keeps_the_run_as_the_program_it_entered() {
-        let line = |procs: Option<&str>, cpus: Option<Vec<usize>>| {
+        let line = |keepers: Option<&str>, cpus: Option<Vec<usize>>| {
             let mut keeper = Command::new("/proc/7/exe");
             let runs = Runs {
-                procs: procs.map(PathBuf::from),
+                keepers: keepers.map(PathBuf::from),
                 cpus: cpus.map(node_home::CpuList::of),
             };
             entering(&mut keeper, &runs);
@@ -1099,13 +1099,13 @@ mod tests {
             let line = keeper.get_args().map(|arg| arg.to_string_lossy());
             line.collect::<Vec<_>>().join(" ")
         };
-        let procs = Some("/c/runs/cgroup.procs");
+        let keepers = Some("/c/keepers");
         let cpus = Some(vec![6, 7, 8]);
         let keeps = format!("{VERB} /w/runs/r {RUN} --");
-        let leaf = format!("--procs /c/runs/cgroup.procs --oom {OOM_SCORE_ADJ}");
+        let leaf = format!("--keepers /c/keepers --oom {OOM_SCORE_ADJ}");
         assert_eq!(line(None, None), keeps);
         assert_eq!(
-            line(procs, None),
+            line(keepers, None),
             format!("enter {leaf} -- {SELF_IMAGE} {keeps}")
         );
         assert_eq!(
@@ -1113,7 +1113,7 @@ mod tests {
             format!("enter --cpus 6,7,8 -- {SELF_IMAGE} {keeps}")
         );
         assert_eq!(
-            line(procs, cpus),
+            line(keepers, cpus),
             format!("enter {leaf} --cpus 6,7,8 -- {SELF_IMAGE} {keeps}")
         );
     }

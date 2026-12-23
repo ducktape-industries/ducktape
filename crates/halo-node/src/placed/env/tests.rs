@@ -188,7 +188,7 @@ fn a_full_env_on_linux_needs_bwrap_and_the_runs_cgroup_and_on_a_mac_seatbelt_alo
         opened: Vec::new(),
     };
     let bwrap = Some(PathBuf::from("/usr/bin/bwrap"));
-    let runs = Some(PathBuf::from("/sys/fs/cgroup/halo/runs"));
+    let runs = Some(PathBuf::from("/sys/fs/cgroup/halo/keepers"));
     match System::THIS {
         System::Linux => {
             assert!(wrapper(&ready(None), bwrap.clone(), None).is_err());

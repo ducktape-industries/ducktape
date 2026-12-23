@@ -1,7 +1,9 @@
-//! The halo and its runs in sibling cgroups of one delegated to it, by its service or by a scope
-//! of the user's systemd: the halo's leaf keeps all it uses out of reclaim, the runs' has no limit and
-//! what enters it goes first when memory runs out; and, with a cgroup or without, a run's `run_cpus`.
+//! The halo and its runs in sibling cgroups of one delegated to it, by its service or by a scope of
+//! the user's systemd: the halo's leaf keeps all it uses out of reclaim, each run's own leaf gives it
+//! an equal share of the CPU and goes first when memory runs out; and a run's `run_cpus`.
 use std::ffi::OsString;
+use std::fs::File;
+use std::io;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -16,8 +18,9 @@ const OWN: &str = "/proc/self/cgroup";
 pub(crate) const OOM_SCORE_ADJ: &str = "/proc/self/oom_score_adj";
 const OOM_SCORE_ADJ_MAX: &str = "1000";
 const HALO: &str = "halo";
-const RUNS: &str = "runs";
+const KEEPERS: &str = "keepers";
 const PROCS: &str = "cgroup.procs";
+const SUBTREE_CONTROL: &str = "cgroup.subtree_control";
 const DELEGATE: &str = "start it where systemd's user manager runs, or as its service with \
                         Delegate=yes and DelegateSubgroup=halo";
 const SYSTEMD_RUN: &str = "systemd-run";
@@ -32,7 +35,7 @@ const DELEGATED_SCOPE: [&str; 6] = [
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Runs {
-    pub procs: Option<PathBuf>,
+    pub keepers: Option<PathBuf>,
     pub cpus: Option<CpuList>,
 }
 
@@ -52,13 +55,17 @@ fn in_halo_leaf(own: &Path) -> bool {
     own.file_name().is_some_and(|name| name == HALO)
 }
 
-fn written(path: &Path, text: &str) -> Result<(), String> {
+fn taken(path: &Path, text: &str) -> Result<(), String> {
     std::fs::write(path, text).map_err(|error| {
         format!(
-            "the halo does not write {text} to {}: {error}; {DELEGATE}",
+            "the halo does not write {text} to {}: {error}",
             path.display()
         )
     })
+}
+
+fn written(path: &Path, text: &str) -> Result<(), String> {
+    taken(path, text).map_err(|why| format!("{why}; {DELEGATE}"))
 }
 
 fn made(cgroup: &Path) -> Result<(), String> {
@@ -68,6 +75,11 @@ fn made(cgroup: &Path) -> Result<(), String> {
             cgroup.display()
         )
     })
+}
+
+fn cpu_shared_by_run(delegated: &Path, keepers: &Path) -> Result<(), String> {
+    taken(&delegated.join(SUBTREE_CONTROL), "+cpu")?;
+    taken(&keepers.join(SUBTREE_CONTROL), "+cpu")
 }
 
 pub(crate) fn split(mount: &Path, own: &Path) -> Result<PathBuf, String> {
@@ -81,11 +93,19 @@ pub(crate) fn split(mount: &Path, own: &Path) -> Result<PathBuf, String> {
             ));
         }
     };
-    let runs = delegated.join(RUNS);
-    made(&runs)?;
-    written(&delegated.join("cgroup.subtree_control"), "+memory")?;
+    let keepers = delegated.join(KEEPERS);
+    made(&keepers)?;
+    if let Err(why) = cpu_shared_by_run(&delegated, &keepers) {
+        tracing::warn!(
+            target: super::TARGET,
+            event = "cpu_shared_by_thread",
+            %why,
+            "runs share this computer's CPU by thread, so a run of one thread gets little beside a run of many"
+        );
+    }
+    written(&delegated.join(SUBTREE_CONTROL), "+memory")?;
     written(&halo.join("memory.min"), "max")?;
-    Ok(runs.join(PROCS))
+    Ok(keepers)
 }
 
 pub(crate) fn split_here() -> Result<PathBuf, String> {
@@ -168,8 +188,33 @@ pub(crate) fn onto(cpus: Option<&CpuList>) -> std::io::Result<()> {
     }
 }
 
-fn in_the_runs_leaf(procs: &Path, oom: &Path) -> Result<(), String> {
-    written(procs, &std::process::id().to_string())?;
+fn held_alone(keepers: &Path) -> io::Result<File> {
+    let entrance = File::open(keepers)?;
+    entrance.lock()?;
+    Ok(entrance)
+}
+
+fn left_empty_removed(keepers: &Path) -> io::Result<()> {
+    for entry in std::fs::read_dir(keepers)? {
+        let _still_held = std::fs::remove_dir(entry?.path());
+    }
+    Ok(())
+}
+
+fn in_a_leaf_of_its_own(keepers: &Path, oom: &Path) -> Result<(), String> {
+    let unentered = |error: io::Error| {
+        format!(
+            "no run enters the cgroup {}: {error}; {DELEGATE}",
+            keepers.display()
+        )
+    };
+    let pid = std::process::id().to_string();
+    let own = keepers.join(&pid);
+    let entrance = held_alone(keepers).map_err(unentered)?;
+    left_empty_removed(keepers).map_err(unentered)?;
+    made(&own)?;
+    written(&own.join(PROCS), &pid)?;
+    drop(entrance);
     std::fs::write(oom, OOM_SCORE_ADJ_MAX).map_err(|error| {
         format!(
             "the run is not marked the first the kernel takes when memory runs out: {}: {error}",
@@ -179,8 +224,8 @@ fn in_the_runs_leaf(procs: &Path, oom: &Path) -> Result<(), String> {
 }
 
 fn entered(leaf: Option<(&Path, &Path)>, cpus: Option<&CpuList>) -> Result<(), String> {
-    if let Some((procs, oom)) = leaf {
-        in_the_runs_leaf(procs, oom)?;
+    if let Some((keepers, oom)) = leaf {
+        in_a_leaf_of_its_own(keepers, oom)?;
     }
     onto(cpus).map_err(|error| format!("the run does not move onto the run_cpus: {error}"))
 }
@@ -191,7 +236,7 @@ pub fn enter(
     command: Vec<OsString>,
 ) -> Result<(), String> {
     let (program, args) = command.split_first().ok_or("enter names no command")?;
-    let leaf = leaf.as_ref().map(|(procs, oom)| (&**procs, &**oom));
+    let leaf = leaf.as_ref().map(|(keepers, oom)| (&**keepers, &**oom));
     entered(leaf, cpus.as_ref())?;
     let error = Command::new(program).args(args).exec();
     Err(format!(
@@ -219,19 +264,30 @@ mod tests {
     }
 
     #[test]
-    fn a_halo_started_in_its_services_halo_leaf_protects_it_beside_an_unlimited_runs_leaf() {
+    fn a_halo_started_in_its_services_halo_leaf_protects_it_beside_runs_that_share_the_cpu_alike() {
         let mount = tempfile::tempdir().unwrap();
         let unit = mount.path().join("system.slice/halo-f2.service");
         std::fs::create_dir_all(unit.join(HALO)).unwrap();
         let own = Path::new("/system.slice/halo-f2.service/halo");
-        let runs = split(mount.path(), own).unwrap();
+        let keepers = split(mount.path(), own).unwrap();
         assert!(!unit.join("halo/cgroup.procs").exists());
         assert_eq!(read(&unit.join("halo/memory.min")), "max");
-        assert_eq!(read(&unit.join("cgroup.subtree_control")), "+memory");
-        let runs_leaf = unit.join("runs");
-        assert!(runs_leaf.is_dir());
-        assert_eq!(std::fs::read_dir(&runs_leaf).unwrap().count(), 0);
-        assert_eq!(runs, runs_leaf.join(PROCS));
+        assert_eq!(read(&unit.join(SUBTREE_CONTROL)), "+memory");
+        assert_eq!(read(&unit.join("keepers").join(SUBTREE_CONTROL)), "+cpu");
+        assert_eq!(keepers, unit.join("keepers"));
+    }
+
+    #[test]
+    fn a_computer_that_hands_the_halo_no_cpu_controller_still_runs_beside_a_protected_halo() {
+        let mount = tempfile::tempdir().unwrap();
+        let unit = mount.path().join("system.slice/halo-f2.service");
+        std::fs::create_dir_all(unit.join(HALO)).unwrap();
+        std::fs::create_dir_all(unit.join("keepers").join(SUBTREE_CONTROL)).unwrap();
+        assert!(cpu_shared_by_run(&unit, &unit.join("keepers")).is_err());
+        let own = Path::new("/system.slice/halo-f2.service/halo");
+        assert_eq!(split(mount.path(), own).unwrap(), unit.join("keepers"));
+        assert_eq!(read(&unit.join(SUBTREE_CONTROL)), "+memory");
+        assert_eq!(read(&unit.join("halo/memory.min")), "max");
     }
 
     #[test]
@@ -264,8 +320,8 @@ mod tests {
         assert_eq!(read(&procs), std::process::id().to_string());
         let leaf = scope.join(HALO);
         assert!(in_halo_leaf(&leaf));
-        let runs = split(mount.path(), &leaf).unwrap();
-        assert_eq!(runs, at(mount.path(), scope).join(RUNS).join(PROCS));
+        let keepers = split(mount.path(), &leaf).unwrap();
+        assert_eq!(keepers, at(mount.path(), scope).join(KEEPERS));
     }
 
     #[test]
@@ -303,15 +359,29 @@ mod tests {
         assert_eq!(words, expected);
     }
 
+    fn holding(keepers: &Path, pid: &str) -> PathBuf {
+        let cgroup = keepers.join(pid);
+        std::fs::create_dir_all(&cgroup).unwrap();
+        std::fs::write(cgroup.join(PROCS), pid).unwrap();
+        cgroup
+    }
+
     #[test]
-    fn a_run_enters_the_runs_leaf_marked_the_first_the_kernel_takes() {
+    fn a_run_enters_a_leaf_of_its_own_marked_the_first_the_kernel_takes_and_removes_those_left() {
         let dir = tempfile::tempdir().unwrap();
-        let procs = dir.path().join(PROCS);
-        let oom = dir.path().join("oom_score_adj");
-        entered(Some((&procs, &oom)), None).unwrap();
-        assert_eq!(read(&procs), std::process::id().to_string());
+        let (keepers, oom) = (dir.path().join(KEEPERS), dir.path().join("oom_score_adj"));
+        let going = holding(&keepers, "11");
+        let left = keepers.join("12");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::write(keepers.join(SUBTREE_CONTROL), "+cpu").unwrap();
+        entered(Some((&keepers, &oom)), None).unwrap();
+        let pid = std::process::id().to_string();
+        assert_eq!(read(&keepers.join(&pid).join(PROCS)), pid);
         assert_eq!(read(&oom), OOM_SCORE_ADJ_MAX);
-        let nowhere = dir.path().join("gone").join(PROCS);
+        assert!(going.is_dir());
+        assert!(!left.exists());
+        assert_eq!(read(&keepers.join(SUBTREE_CONTROL)), "+cpu");
+        let nowhere = dir.path().join("gone");
         let refused = entered(Some((&nowhere, &oom)), None).unwrap_err();
         assert!(refused.contains(DELEGATE), "{refused}");
     }
@@ -321,10 +391,11 @@ mod tests {
     fn a_run_enters_onto_its_cpus_with_a_leaf_or_none_though_its_halo_is_kept_off_them() {
         use node_home::cpus::usable;
         let dir = tempfile::tempdir().unwrap();
-        let (procs, oom) = (dir.path().join(PROCS), dir.path().join("oom_score_adj"));
+        let (keepers, oom) = (dir.path().join(KEEPERS), dir.path().join("oom_score_adj"));
+        std::fs::create_dir(&keepers).unwrap();
         let first = usable().unwrap()[0];
         let runs = CpuList::of(vec![first]);
-        for leaf in [None, Some((&*procs, &*oom))] {
+        for leaf in [None, Some((&*keepers, &*oom))] {
             let entering = || {
                 pin(&runs.others().unwrap()).unwrap();
                 entered(leaf, Some(&runs)).unwrap();
@@ -333,6 +404,7 @@ mod tests {
             let on = std::thread::scope(|scope| scope.spawn(entering).join().unwrap());
             assert_eq!(on, [first]);
         }
-        assert_eq!(read(&procs), std::process::id().to_string());
+        let pid = std::process::id().to_string();
+        assert_eq!(read(&keepers.join(&pid).join(PROCS)), pid);
     }
 }

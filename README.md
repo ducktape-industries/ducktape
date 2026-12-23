@@ -1654,7 +1654,7 @@ halo's own user; `Folder` has the sandbox keep them to writing the scope's folde
 and each path it opens writable, reading the computer's system folders and the
 paths it opens read-only, on the computer's own network (Seatbelt included);
 `Full` confines them as a compute run does, in that same folder: on Linux in
-bubblewrap with namespaces and `/proc` of their own and the runs' cgroup, a
+bubblewrap with namespaces, `/proc` and a cgroup of their own, a
 network of their own through pasta reaching their node (`DUCKTAPE_NODE`) and the
 TCP ports it names alone, and Landlock and seccomp inside; on macOS under
 Seatbelt with that network rule. A computer that cannot confine fully (a kernel
@@ -2458,7 +2458,7 @@ Installed as a service, that is its service's (`Delegate=yes`, which
 `halo service install` writes), and the service starts the halo in the `halo` leaf of
 that cgroup (`DelegateSubgroup=halo`, which `halo service install` writes too), so its
 cgroup never holds a process of its own and a new halo always has its leaf to
-start in, even while the keepers of an earlier one still run in `runs` after a
+start in, even while the keepers of an earlier one still run in `keepers` after a
 restart or a crash. Started any other way (`ducktape start`, the app, a shell),
 a node or halo that serves finds itself outside a `halo` leaf, and
 `halo_node::delegated` asks the user's systemd for a scope with its cgroup
@@ -2473,8 +2473,15 @@ lingering on for the account they run as, which systemd lets an account do for
 itself, and where that is refused they say so in what they print, as
 `stops_at_logout`. Where the user's systemd gives no such scope
 (none runs, or it may not take the process), the process runs where it started.
-As the halo starts it makes `runs` beside its leaf, turns the memory controller
-on for both and writes `max` to `halo/memory.min`; `runs` has no limit. A halo
+As the halo starts it makes `keepers` beside its leaf, turns the memory and cpu
+controllers on for both and writes `max` to `halo/memory.min`; `keepers` has no limit.
+The two weigh alike to the kernel, so the halo gets half of the CPU whenever it needs that much.
+It turns the cpu controller on for what lies in `keepers` too, where each run and each
+command with a keeper has a cgroup of its own, so the kernel shares the CPU between runs and not between
+their threads: a run on one thread, such as the last link of a release, gets what a
+run on thirty gets, for all it can use of it. Where systemd hands the halo no cpu
+controller, the halo says so as it starts (`cpu_shared_by_thread`) and its runs share the CPU by
+thread. A halo
 that starts outside a `halo` leaf runs no confined work, and says so. A cgroup's protection is bounded by
 every ancestor's `memory.min`, so `halo/memory.min` holds only where the host
 protects the unit too: a system unit with `MemoryMin=infinity` in a slice that
@@ -2485,12 +2492,16 @@ protects: the halo still splits from its runs and the kernel still kills a run
 first, but reclaim under memory pressure reaches the halo as it reaches its
 runs. A computer that delegates the halo no cgroup runs no confined work, and
 says so. Every keeper, of a run or of a command a program starts,
-starts under `halo enter`, which moves itself into `runs` and writes 1000, the
+starts under `halo enter`, which makes itself a cgroup in `keepers` named by its pid, moves
+into it and writes 1000, the
 kernel's highest, to its `oom_score_adj` before it execs the keeper, so the
 keeper and every process it starts (pasta or bubblewrap, or a shell's command)
-are in `runs` and are what the kernel takes first when memory runs out, never
-the halo, whose leaf holds the halo alone. Where the halo made no `runs`, a
-command's keeper stays in the halo's own cgroup.
+are in that cgroup and are what the kernel takes first when memory runs out, never
+the halo. The halo's leaf holds the halo and the commands without a keeper, which end with it
+(a `Run` in an unconfined or `Folder` env); those share the halo's part of the CPU. On its way in it removes each cgroup whose run has ended,
+which the kernel refuses for one that still holds a process, and a lock on `keepers`
+keeps it from one another `halo enter` has made and not entered yet. Where the halo made no
+`keepers`, a command's keeper stays in the halo's own cgroup.
 
 On Linux `run_cpus` in the halo's `halo-node.toml` keeps what the halo runs on CPUs of
 its own. It is a CPU list, such as `run_cpus = "6-55"`. Every run and every command a

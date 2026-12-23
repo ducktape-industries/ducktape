@@ -94,7 +94,7 @@ fn a_command_runs_on_the_run_cpus_though_its_halo_is_kept_off_them_and_confines_
     let unconfined = Readiness::Refused("bwrap is not on this computer's PATH".to_owned());
     let processes = Processes::new(unconfined, Some(runs.clone()));
     let kept = Runs {
-        procs: None,
+        keepers: None,
         cpus: Some(runs.clone()),
     };
     assert_eq!(processes.runs(), kept, "a kept command's keeper enters so");

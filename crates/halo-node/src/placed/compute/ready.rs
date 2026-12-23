@@ -169,13 +169,13 @@ mod tests {
         };
         assert_eq!((xcode, runs), (None, None));
         let split = Found {
-            confiner: Ok(Some(PathBuf::from("/c/runs/cgroup.procs"))),
+            confiner: Ok(Some(PathBuf::from("/c/keepers"))),
             ..ready()
         };
         let Readiness::Ready { runs, .. } = verdict(split) else {
             panic!("a computer whose halo split its cgroup is ready");
         };
-        assert_eq!(runs, Some(PathBuf::from("/c/runs/cgroup.procs")));
+        assert_eq!(runs, Some(PathBuf::from("/c/keepers")));
         let lacking = Found {
             confiner: Err("bwrap is not on this computer's PATH".to_owned()),
             ..ready()

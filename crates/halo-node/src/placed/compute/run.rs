@@ -419,7 +419,7 @@ fn wrapping<'a>(
             let bwrap = bwrap.ok_or(
                 "bwrap is not on this computer's PATH: a confined run starts only inside it",
             )?;
-            (runs.procs.as_ref()).ok_or("the halo made no cgroup for its runs to enter")?;
+            (runs.keepers.as_ref()).ok_or("the halo made no cgroup for its runs to enter")?;
             Ok(Wrapping::Bubblewrap { bwrap, net })
         }
         super::System::Mac | super::System::Other => Ok(Wrapping::Bare),

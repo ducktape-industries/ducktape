@@ -41,8 +41,8 @@ struct Lead {
 #[command(name = "halo enter")]
 struct Enter {
     #[arg(long, requires = "oom")]
-    procs: Option<PathBuf>,
-    #[arg(long, requires = "procs")]
+    keepers: Option<PathBuf>,
+    #[arg(long, requires = "keepers")]
     oom: Option<PathBuf>,
     #[arg(long, value_parser = CpuList::parse)]
     cpus: Option<CpuList>,
@@ -103,12 +103,12 @@ fn confined(asked: Confine) -> Result<(), String> {
 #[cfg(target_os = "linux")]
 fn entered(asked: Enter) -> Result<(), String> {
     let Enter {
-        procs,
+        keepers,
         oom,
         cpus,
         command,
     } = asked;
-    crate::enter(procs.zip(oom), cpus, command)
+    crate::enter(keepers.zip(oom), cpus, command)
 }
 
 #[cfg(test)]
@@ -120,8 +120,8 @@ mod tests {
     fn enter_hands_on_every_word_after_its_first_split_a_keepers_own_split_included() {
         let line = [
             "enter",
-            "--procs",
-            "/c/runs/cgroup.procs",
+            "--keepers",
+            "/c/keepers",
             "--cpus",
             "6,7,8",
             "--oom",
@@ -142,12 +142,12 @@ mod tests {
             .filter_map(|word| word.to_str())
             .collect();
         assert_eq!(words, line[8..]);
-        assert_eq!(asked.procs, Some(PathBuf::from("/c/runs/cgroup.procs")));
+        assert_eq!(asked.keepers, Some(PathBuf::from("/c/keepers")));
         assert_eq!(asked.cpus, Some(CpuList::of(vec![6, 7, 8])));
         let onto_cpus = ["enter", "--cpus", "6", "--", "/proc/self/exe", "keep"];
         let asked = Enter::parse_from(onto_cpus);
-        assert_eq!((asked.procs, asked.oom), (None, None));
-        let halved = ["enter", "--procs", "/c", "--", "/proc/self/exe", "keep"];
+        assert_eq!((asked.keepers, asked.oom), (None, None));
+        let halved = ["enter", "--keepers", "/c", "--", "/proc/self/exe", "keep"];
         assert!(Enter::try_parse_from(halved).is_err());
     }
 

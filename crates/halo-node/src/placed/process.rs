@@ -669,12 +669,12 @@ impl Processes {
     }
 
     fn runs(&self) -> Runs {
-        let procs = match &self.0.ready {
+        let keepers = match &self.0.ready {
             Readiness::Ready { runs, .. } => runs.clone(),
             Readiness::Refused(_) => None,
         };
         Runs {
-            procs,
+            keepers,
             cpus: self.0.run_cpus.clone(),
         }
     }
