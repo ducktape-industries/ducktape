@@ -2264,7 +2264,7 @@ cleared at the next start. A confined run is found by its name with
 `Held { name }`, answered with its `Started` (under a new id) or none, and waited
 on as before: on its first confined ask a halo marks every run folder it finds
 `unclaimed`, `Held` claims one, and one still unclaimed at the next start, or
-whose ask does not read, is stopped and cleared. The end of a named command or
+whose ask or end does not read, is stopped and cleared. The end of a named command or
 of a confined run is let go only once a run that was told it ended well, its
 frames landed: until then `Held` finds it and `Next` answers it again, across a
 change of code and a restart, a confined run's end being all its folder still
@@ -3035,6 +3035,32 @@ would take it past `BLOCK_BYTES`, one block at least; its reader goes on with th
 last height listed as `before`. A list reads its rows through these two, and `/v1/tx` opens one
 transaction whole.
 
+A borsh record a node or a halo keeps on its own disk outlives the release that
+wrote it, so each is `stored::Stored` (`crates/kernel/stored`): the state's
+pending row, history's block summaries, closes, openings, set changes and first
+protocol decision, the activity index's frames and refusals, the workspace's
+`network`, `anchor`, `contract`, `protocol` and `open-founding` files, the
+light node's trust, the lanes table in a halo's peer book and a confined run's
+`asked` and `ended`. A record of layout 1 is its bare borsh bytes; a later
+layout starts with a mark and its number. A change to a record's shape raises
+its `LAYOUT` and reads each earlier one in `older`. A record has a type of its
+own, never a reply's or another wire message's: history keeps a block as
+`Summary` and the routes make `Finalized` from it. What it takes from elsewhere
+is evidence, kept as it was checked: a block, a certificate, a root, a proof, a
+trust or a rules bundle, so a change to one of those is a change to the record.
+The bytes of layout 1 are committed with the tests that read them, most in a
+`layout_1` folder beside them. An older release that meets a layout it does not
+know refuses the record by its number.
+
+Four kinds of file and row are outside this. A JSON file is read by its field
+names, so it grows by a field (the peer book but for that table, a kept
+command's record, a run's leases, its keeper's steps, the cache's manifest). A
+bare height, count, position or blob id has no shape to change
+(`core/<version>/node.blob` is one). What can be made again is: a snapshot that
+does not read is left for a new one, and the blob index and each commitment's
+index are rebuilt when their `LAYOUT` is another. Commonware's own journals are
+its to read.
+
 A node keeps the block history of its tip and the 1024 blocks below it (each
 block's summary, where each transaction first landed and the payload of each
 transaction a block ran) in a store of its own under `history/` in the
@@ -3220,7 +3246,7 @@ once.
 
 | Layer | Where | What |
 | --- | --- | --- |
-| Kernel | `crates/kernel/` | `abi` (the bytes ABI, and the signed frame as a client writes it), `chain-frame` (signing and checking a frame, and a block's layout), `program` (the small program SDK the fixtures compile against), `runtime` (the wasmtime embedding), `state-proof` (the bytes state is committed in, and the checks of a proof against them), `state` (the authenticated store and its commitments), `host` (the sandbox: submit, query, and the messages a frame emits, run in that frame), `node` (frames, blocks, the mempool), `consensus` (Simplex BFT over marshal, per-epoch engines, catch-up), `statesync` (a joiner adopts a network's state); `fixtures/` is its own workspace of wasm32 test programs, which `fixture-wasm` compiles from source whenever the test suites build, packing the interface a fixture declares as its `ducktape.schema` section |
+| Kernel | `crates/kernel/` | `abi` (the bytes ABI, and the signed frame as a client writes it), `chain-frame` (signing and checking a frame, and a block's layout), `program` (the small program SDK the fixtures compile against), `runtime` (the wasmtime embedding), `state-proof` (the bytes state is committed in, and the checks of a proof against them), `state` (the authenticated store and its commitments), `stored` (how a node or a halo writes a record it keeps on its own disk, so every later release reads it), `host` (the sandbox: submit, query, and the messages a frame emits, run in that frame), `node` (frames, blocks, the mempool), `consensus` (Simplex BFT over marshal, per-epoch engines, catch-up), `statesync` (a joiner adopts a network's state); `fixtures/` is its own workspace of wasm32 test programs, which `fixture-wasm` compiles from source whenever the test suites build, packing the interface a fixture declares as its `ducktape.schema` section |
 | Programs | forge `programs` (`duck://duckpond-725bcad1/forge/programs`) | The contracts a program compiles against (`crates/kernel/abi` here, which it takes by git at the core rev it pins, and the full program SDK, programs `crates/sdk/program`), the system programs (programs `crates/system/`: the boot set, `programs`, `valset`, `identity`, `blobs`, `awaits` and `halo`, whose suite founds this host over their bytes, and `scheduler`, `access`, `ownership` and `crosspond`) and the app programs |
 | Blobs | `crates/blob/` | `blob`: the framing a blob's id hashes and the blobs program's contract (wasm32, no features); the content-addressed store (feature `store`), of which a process has one for each directory: an open answers the one still open there, a hold keeps it open, and one still closing on another thread is waited for; and the service a node gathers, serves and receipts blobs with over halo (feature `node`) |
 | Network | `crates/networking/halo/`, `crates/networking/live-wire/` | `halo`, the network between members off consensus: QUIC on UDP at each member's registered halo address, admission of current members by node key, lanes bound by name over the halo role's table, the egress pacer and its priority classes; `live-wire`, the messages a desktop client and a node speak to publish and subscribe to live tracks, which a client links on its own |

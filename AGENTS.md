@@ -56,6 +56,11 @@ under `ops/`.
   the older build (`live/tests/older.rs`).
 - `ducktape roll` stamps a new contract only once every client channel
   has published a build for it (eddy, duckpond #engineering 8475).
+- A borsh record a node or a halo keeps on its own disk is read by every later release:
+  it implements `stored::Stored` (`crates/kernel/stored`), has a type of its own rather
+  than a wire message's, and a change to its shape raises its `LAYOUT` and reads the
+  earlier ones in `older`. The committed bytes of an earlier layout are never written
+  again. README.md lists the records, and the files and rows outside this and why.
 - Every route and message of `/v1` is written once, in `crates/node-wire`, over
   `abi`, borsh and serde alone so a browser app links it. A client that reads a node
   depends on that crate; it never writes a layout of its own, which compiles

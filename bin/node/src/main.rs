@@ -2267,7 +2267,7 @@ fn set_up_first(
         match ended {
             Some(set_up) => {
                 let set_up = set_up.sentence()?;
-                let founding_goes_on = workspace.founding().sentence()?.is_some();
+                let founding_goes_on = workspace.founding_goes_on().sentence()?;
                 if !founding_goes_on {
                     workspace.forget_setup_code().sentence()?;
                 }

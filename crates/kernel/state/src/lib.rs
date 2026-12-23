@@ -113,6 +113,10 @@ pub struct Pending {
     pub programs: BTreeMap<ProgramId, BTreeSet<Vec<u8>>>,
 }
 
+impl stored::Stored for Pending {
+    const RECORD: &'static str = "the pending row";
+}
+
 impl Pending {
     pub fn of(height: u64, writes: &Writes) -> Pending {
         Pending {

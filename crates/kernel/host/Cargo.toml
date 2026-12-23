@@ -19,6 +19,7 @@ runtime = { workspace = true }
 session = { workspace = true }
 sha2 = { workspace = true }
 state = { workspace = true }
+stored = { workspace = true }
 valset-contract = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }

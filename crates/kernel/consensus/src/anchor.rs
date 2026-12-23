@@ -35,6 +35,10 @@ impl Anchor {
     }
 }
 
+impl stored::Stored for Anchor {
+    const RECORD: &'static str = "the workspace's anchor";
+}
+
 impl BorshSerialize for Anchor {
     fn serialize<W: io::Write>(&self, writer: &mut W) -> io::Result<()> {
         match self {

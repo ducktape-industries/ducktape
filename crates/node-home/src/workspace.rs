@@ -6,6 +6,7 @@ use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::ed25519;
 use rand_core::CryptoRng;
 use serde::{Deserialize, Deserializer};
+use stored::Stored;
 
 use crate::config::{LightSettings, Retired, Settings};
 use crate::{Error, On as _, Result, whole};
@@ -61,6 +62,14 @@ pub struct Descriptor {
     pub network: String,
     pub time: u64,
     pub block_time_ms: u64,
+}
+
+impl Stored for Stamp {
+    const RECORD: &'static str = "the workspace's stamp";
+}
+
+impl Stored for Descriptor {
+    const RECORD: &'static str = "the workspace's descriptor";
 }
 
 impl Descriptor {
@@ -269,14 +278,19 @@ impl Workspace {
         }
     }
 
-    pub fn write_founding(&self, record: &[u8]) -> Result<()> {
-        whole::replace_private(&self.dir.join(FOUNDING), record)
+    pub fn write_founding<T: Stored>(&self, record: &T) -> Result<()> {
+        whole::replace_private(&self.dir.join(FOUNDING), &stored::encode(record))
     }
 
-    pub fn founding(&self) -> Result<Option<Vec<u8>>> {
+    pub fn founding_goes_on(&self) -> Result<bool> {
+        let path = self.dir.join(FOUNDING);
+        path.try_exists().on(path.display())
+    }
+
+    pub fn founding<T: Stored>(&self) -> Result<Option<T>> {
         let path = self.dir.join(FOUNDING);
         match std::fs::read(&path) {
-            Ok(record) => Ok(Some(record)),
+            Ok(record) => read(&record).map(Some),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(Error::io(path.display(), error)),
         }
@@ -383,7 +397,7 @@ impl Workspace {
         self.read_record(DESCRIPTOR)
     }
 
-    pub fn mark_founded<T: BorshSerialize>(
+    pub fn mark_founded<T: Stored>(
         &self,
         descriptor: &Descriptor,
         stamp: &Stamp,
@@ -396,11 +410,11 @@ impl Workspace {
         self.write_record(DESCRIPTOR, descriptor)
     }
 
-    pub fn anchor<T: BorshDeserialize>(&self) -> Result<T> {
+    pub fn anchor<T: Stored>(&self) -> Result<T> {
         self.read_record(ANCHOR)
     }
 
-    pub fn write_anchor<T: BorshSerialize>(&self, anchor: &T) -> Result<()> {
+    pub fn write_anchor<T: Stored>(&self, anchor: &T) -> Result<()> {
         self.write_record(ANCHOR, anchor)
     }
 
@@ -412,9 +426,7 @@ impl Workspace {
     pub fn stamp(&self) -> Result<Option<Stamp>> {
         let path = self.dir.join(STAMP);
         match std::fs::read(&path) {
-            Ok(bytes) => abi::decode(&bytes)
-                .map(Some)
-                .map_err(|refusal| Error::Corrupt(refusal.sentence)),
+            Ok(bytes) => read(&bytes).map(Some),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(Error::io(path.display(), error)),
         }
@@ -530,16 +542,20 @@ impl Workspace {
         crate::config::coordinators(&text).map_err(|reason| Error::Settings { path, reason })
     }
 
-    fn read_record<T: BorshDeserialize>(&self, name: &str) -> Result<T> {
+    fn read_record<T: Stored>(&self, name: &str) -> Result<T> {
         let path = self.dir.join(name);
         let bytes = std::fs::read(&path).on(path.display())?;
-        abi::decode(&bytes).map_err(|refusal| Error::Corrupt(refusal.sentence))
+        read(&bytes)
     }
 
-    fn write_record<T: BorshSerialize>(&self, name: &str, record: &T) -> Result<()> {
+    fn write_record<T: Stored>(&self, name: &str, record: &T) -> Result<()> {
         std::fs::create_dir_all(&self.dir).on(self.dir.display())?;
-        whole::replace(&self.dir.join(name), &abi::encode(record))
+        whole::replace(&self.dir.join(name), &stored::encode(record))
     }
+}
+
+fn read<T: Stored>(bytes: &[u8]) -> Result<T> {
+    stored::decode(bytes).map_err(|unread| Error::Corrupt(unread.to_string()))
 }
 
 #[cfg(test)]
@@ -642,18 +658,18 @@ mod tests {
             let workspace = Workspace::at(dir.path());
             let in_the_way = dir.path().join(unwritable);
             std::fs::create_dir(&in_the_way).unwrap();
-            let marked = workspace.mark_founded(&descriptor, &stamp, Some(&7u64));
+            let marked = workspace.mark_founded(&descriptor, &stamp, Some(&stamp));
             assert!(marked.is_err() && !workspace.joined(), "{unwritable}");
             std::fs::remove_dir(&in_the_way).unwrap();
             workspace
-                .mark_founded(&descriptor, &stamp, Some(&7u64))
+                .mark_founded(&descriptor, &stamp, Some(&stamp))
                 .unwrap();
             assert_eq!(workspace.descriptor().unwrap(), descriptor);
             assert_eq!(workspace.stamped().unwrap(), stamp);
             std::fs::remove_file(dir.path().join("contract")).unwrap();
             assert_eq!(workspace.stamp().unwrap(), None);
             assert!(matches!(workspace.stamped(), Err(Error::Unfinished(at)) if at == dir.path()));
-            assert_eq!(workspace.anchor::<u64>().unwrap(), 7);
+            assert_eq!(workspace.anchor::<Stamp>().unwrap(), stamp);
         }
     }
 

@@ -46,6 +46,15 @@ fn the_deciding_epoch_selects_one_pair_independent_of_activation() {
     );
 }
 
+fn asked(at: &At) -> ProtocolAt {
+    ProtocolAt {
+        network: at.network.clone(),
+        genesis: at.genesis,
+        close: at.close,
+        opening: at.opening,
+    }
+}
+
 fn signed(key: ed25519::PrivateKey, block: &Block) -> Certificate {
     let seats = Set::try_from(vec![key.public_key()]).unwrap();
     let roster = consensus::Roster::new(NETWORK.as_bytes().to_vec(), Some(key), |_| None);
@@ -150,7 +159,7 @@ fn only_the_signed_child_releases_the_written_proof_and_pruning_cannot_replace_i
         drop(other);
         let other = History::open(&unstamped).unwrap();
         assert!(other.waiting().unwrap().is_none());
-        assert!(other.protocol_at(at.clone()).await.unwrap().is_none());
+        assert!(other.protocol_at(asked(&at)).await.unwrap().is_none());
         kept.prepare(waiting).await.unwrap();
         drop(kept);
         let kept = History::open(&file).unwrap();
@@ -165,7 +174,7 @@ fn only_the_signed_child_releases_the_written_proof_and_pruning_cannot_replace_i
         kept.protocol_opening(&later, Some(&certificate))
             .await
             .unwrap();
-        assert!(kept.protocol_at(at.clone()).await.unwrap().is_none());
+        assert!(kept.protocol_at(asked(&at)).await.unwrap().is_none());
         let mut wrong = block.clone();
         wrong.time += 1;
         assert!(
@@ -190,7 +199,7 @@ fn only_the_signed_child_releases_the_written_proof_and_pruning_cannot_replace_i
         kept.forget_closes(&[at.close]).unwrap();
         drop(kept);
         let kept = History::open(&file).unwrap();
-        let answer = kept.protocol_at(at.clone()).await.unwrap().unwrap();
+        let answer = kept.protocol_at(asked(&at)).await.unwrap().unwrap();
         assert_eq!(answer.place, PLACE);
         reader::check(&answer, &trust, &block);
         let (_, accepted) = trust.read(PLACE, &answer.proved).unwrap();
@@ -203,19 +212,19 @@ fn only_the_signed_child_releases_the_written_proof_and_pruning_cannot_replace_i
         for other in [
             ProtocolAt {
                 network: "other".into(),
-                ..at.clone()
+                ..asked(&at)
             },
             ProtocolAt {
                 genesis: [1; 32],
-                ..at.clone()
+                ..asked(&at)
             },
             ProtocolAt {
                 close: at.close + 1,
-                ..at.clone()
+                ..asked(&at)
             },
             ProtocolAt {
                 opening: at.opening + 1,
-                ..at.clone()
+                ..asked(&at)
             },
         ] {
             assert!(kept.protocol_at(other).await.unwrap().is_none());
@@ -247,4 +256,29 @@ fn only_the_signed_child_releases_the_written_proof_and_pruning_cannot_replace_i
         other.adopt_protocol(&descriptor, &unstamped_dir).unwrap();
         assert!(!Recovery::installed(&unstamped_dir));
     });
+}
+
+#[test]
+fn an_old_waiting_close_and_an_old_sealed_decision_read() {
+    use crate::history::layout_1::written_by_an_earlier_release;
+    let start = imported(2);
+    let at = target(&start, EPOCH).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let closed = dir.path().join("closed");
+    let history = written_by_an_earlier_release(&closed, include_str!("../layout_1/waiting.rows"));
+    let waiting = history.waiting().unwrap().unwrap();
+    assert_eq!((waiting.at, waiting.place), (at, PLACE.to_owned()));
+    let sealed = dir.path().join("sealed");
+    let history = written_by_an_earlier_release(&sealed, include_str!("../layout_1/sealed.rows"));
+    let descriptor = Descriptor {
+        network: NETWORK.into(),
+        time: 0,
+        block_time_ms: 1,
+    };
+    history.adopt_protocol(&descriptor, dir.path()).unwrap();
+    let adopted = Recovery::read(dir.path()).unwrap();
+    assert_eq!(adopted.verify().unwrap().start(), &start);
+    let record = hex::decode(include_str!("../layout_1/protocol.hex").trim()).unwrap();
+    std::fs::write(dir.path().join("protocol"), record).unwrap();
+    assert_eq!(Recovery::read(dir.path()).unwrap(), adopted);
 }

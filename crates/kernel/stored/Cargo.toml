@@ -1,0 +1,9 @@
+[package]
+name = "stored"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+abi = { workspace = true }
+borsh = { workspace = true }
+thiserror = { workspace = true }

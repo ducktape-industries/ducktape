@@ -32,6 +32,14 @@ pub struct Opened {
     pub certificate: Vec<u8>,
 }
 
+impl stored::Stored for Closed {
+    const RECORD: &'static str = "a kept epoch-close record";
+}
+
+impl stored::Stored for Opened {
+    const RECORD: &'static str = "a kept epoch-opening record";
+}
+
 impl Closed {
     fn programs(&self) -> std::result::Result<Vec<ProgramRoot>, Unbuilt> {
         self.roots
@@ -71,22 +79,12 @@ impl<V> Closes<V> {
     pub(crate) fn load(kept: History, proven_closes: std::num::NonZeroUsize) -> Result<Closes<V>> {
         let mut closed = BTreeMap::new();
         for record in kept.closes()? {
-            let record: Closed = abi::decode(&record).map_err(|refusal| {
-                Error::Corrupt(format!(
-                    "a kept epoch-close record does not decode: {}",
-                    refusal.sentence
-                ))
-            })?;
+            let record: Closed = stored::decode(&record)?;
             closed.insert(record.height, Arc::new(record));
         }
         let mut opened = BTreeMap::new();
         for record in kept.openings()? {
-            let record: Opened = abi::decode(&record).map_err(|refusal| {
-                Error::Corrupt(format!(
-                    "a kept epoch-opening record does not decode: {}",
-                    refusal.sentence
-                ))
-            })?;
+            let record: Opened = stored::decode(&record)?;
             opened.insert(record.height, Arc::new(record));
         }
         Ok(Closes {
@@ -202,7 +200,8 @@ impl<V> Closes<V> {
     }
 
     pub(crate) fn keep(&self, closed: Closed) -> Result<()> {
-        self.kept.keep_close(closed.height, abi::encode(&closed))?;
+        self.kept
+            .keep_close(closed.height, stored::encode(&closed))?;
         let between = between(&self.closed.load(), &closed);
         let closed = Arc::new(closed);
         self.closed.rcu(|closes| {
@@ -230,7 +229,7 @@ impl<V> Closes<V> {
             return Ok(false);
         }
         self.kept
-            .keep_opening(opened.height, abi::encode(&opened))?;
+            .keep_opening(opened.height, stored::encode(&opened))?;
         let opened = Arc::new(opened);
         self.opened.rcu(|openings| {
             let mut openings = BTreeMap::clone(openings);

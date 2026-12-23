@@ -129,6 +129,8 @@ pub enum Error {
     Tls(String),
     #[error("the workspace is corrupt: {0}")]
     Corrupt(String),
+    #[error("the workspace holds a record this release does not read: {0}")]
+    Unread(#[from] stored::Unread),
     #[error("{0}")]
     Role(Unanswered),
     #[error("the state's root {held} is not the root {carried} block {height} carries for it")]

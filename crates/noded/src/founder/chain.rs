@@ -19,7 +19,6 @@ use axum::body::Bytes;
 use axum::http::StatusCode;
 use axum::routing::post;
 use blob::contract::Entry;
-use borsh::{BorshDeserialize, BorshSerialize};
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 use futures::{Stream, StreamExt as _};
@@ -29,19 +28,22 @@ use node_seal::SetupCode;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+use self::kept::KeptFounding;
 use super::{Founder, Host, Landed, Wasm};
 use crate::catalog::Shelf;
 use crate::founding::Founding;
 use crate::wire::{Change, ConsentAsk, SetupAnswer, SetupAsk, route};
 use crate::{Context, Workspace};
 
-#[derive(Clone, Debug, BorshSerialize, BorshDeserialize)]
+mod kept;
+
+#[derive(Clone, Debug)]
 pub(crate) struct Record {
     folder: String,
     input: Recorded,
 }
 
-#[derive(Clone, Debug, BorshSerialize, BorshDeserialize)]
+#[derive(Clone, Debug)]
 pub(crate) enum Recorded {
     Found(Found),
     Build { details: Details, key: Key },
@@ -49,25 +51,6 @@ pub(crate) enum Recorded {
 }
 
 impl Record {
-    const NO_NETWORK_NAME: [u8; 4] = 0u32.to_le_bytes();
-
-    fn bytes(&self) -> Vec<u8> {
-        let mut bytes = Self::NO_NETWORK_NAME.to_vec();
-        bytes.extend(abi::encode(self));
-        bytes
-    }
-
-    fn read(bytes: &[u8]) -> Result<Self, Refusal> {
-        if let Some(current) = bytes.strip_prefix(&Self::NO_NETWORK_NAME) {
-            return abi::decode(current);
-        }
-        let (found, folder) = abi::decode::<(Found, String)>(bytes)?;
-        Ok(Self {
-            folder,
-            input: Recorded::Found(found),
-        })
-    }
-
     pub(crate) fn founder(&self) -> &[u8] {
         match &self.input {
             Recorded::Found(found) => &found.founder,
@@ -322,7 +305,7 @@ impl<E: Context> Host for Node<E> {
             folder: self.folder.display().to_string(),
         };
         self.workspace
-            .write_founding(&record.bytes())
+            .write_founding(&KeptFounding::from(record))
             .map_err(|error| error.to_string())?;
         let context = self.context.child("found");
         let made =
@@ -580,11 +563,8 @@ pub(crate) struct Open {
 
 impl Open {
     pub(crate) fn pack(workspace: &Workspace) -> crate::Result<Option<PathBuf>> {
-        let Some(bytes) = workspace.founding()? else {
-            return Ok(None);
-        };
-        let record = Record::read(&bytes).map_err(crate::Error::Refused)?;
-        Ok(Some(PathBuf::from(record.folder)))
+        let kept = workspace.founding::<KeptFounding>()?;
+        Ok(kept.map(|kept| PathBuf::from(Record::from(kept).folder)))
     }
 
     pub(crate) fn read<E: Context>(
@@ -592,10 +572,10 @@ impl Open {
         workspace: &Workspace,
         founding: u64,
     ) -> crate::Result<Option<(Arc<Open>, Record)>> {
-        let Some(bytes) = workspace.founding()? else {
+        let Some(kept) = workspace.founding::<KeptFounding>()? else {
             return Ok(None);
         };
-        let record = Record::read(&bytes).map_err(crate::Error::Refused)?;
+        let record = Record::from(kept);
         let stored_interview = matches!(record.input, Recorded::Found(_));
         if stored_interview {
             crate::setup::model_node(context, workspace)?;
@@ -725,6 +705,14 @@ mod records {
         }
     }
 
+    fn hexed(text: &str) -> Vec<u8> {
+        hex::decode(text.trim()).unwrap()
+    }
+
+    fn reopened(bytes: &[u8]) -> Record {
+        stored::decode::<KeptFounding>(bytes).unwrap().into()
+    }
+
     #[test]
     fn stored_found_reopens_with_its_original_start() {
         let found = Found {
@@ -735,8 +723,7 @@ mod records {
             picked: vec!["chat".into()],
             params: Vec::new(),
         };
-        let bytes = abi::encode(&(found.clone(), "pack".to_owned()));
-        let record = Record::read(&bytes).unwrap();
+        let record = reopened(&hexed(include_str!("chain/layout_1/found_unmarked.hex")));
         assert_eq!(record.folder, "pack");
         assert_eq!(record.founder(), &[4]);
         let Opening::Interview(start) = record.opening(genesis(), Action::Continue) else {
@@ -749,7 +736,7 @@ mod records {
     #[test]
     fn sealed_details_and_chosen_key_survive_but_a_retry_is_not_replayed() {
         let details = Details {
-            level: abi::founding::LEVEL,
+            level: 6,
             network: "pond".into(),
             name: "duck".into(),
             model: "m".into(),
@@ -773,10 +760,12 @@ mod records {
                 key: key.clone(),
             },
         };
-        let bytes = saved.bytes();
-        assert!(Record::read(&bytes[..bytes.len() - 1]).is_err());
-        for action in [Action::Retry, Action::Continue] {
-            let record = Record::read(&bytes).unwrap();
+        let written = stored::encode(&KeptFounding::from(saved));
+        let cut = stored::decode::<KeptFounding>(&written[..written.len() - 1]);
+        assert!(cut.is_err());
+        let earlier = hexed(include_str!("chain/layout_1/build.hex"));
+        for (action, bytes) in [(Action::Retry, written), (Action::Continue, earlier)] {
+            let record = reopened(&bytes);
             assert_eq!(record.founder(), &[4]);
             let Opening::Build(build) = record.opening(genesis(), action.clone()) else {
                 panic!("the sealed bundle reopens with Build");
@@ -792,7 +781,7 @@ mod records {
     #[test]
     fn a_named_founding_reopens_with_its_names_and_the_action_asked() {
         let named = Named {
-            level: abi::founding::LEVEL,
+            level: 6,
             network: "pond".into(),
             name: "duck".into(),
         };
@@ -807,14 +796,18 @@ mod records {
                 key: key.clone(),
             },
         };
-        let record = Record::read(&saved.bytes()).unwrap();
-        assert_eq!(record.founder(), &[4]);
-        let Opening::Opened(opened) = record.opening(genesis(), Action::Retry) else {
-            panic!("a named founding reopens as Opened");
-        };
-        assert_eq!(opened.named, named);
-        let created = opened.created.unwrap();
-        assert_eq!((created.key, created.action), (key, Action::Retry));
+        let written = stored::encode(&KeptFounding::from(saved));
+        let earlier = hexed(include_str!("chain/layout_1/opened.hex"));
+        for bytes in [written, earlier] {
+            let record = reopened(&bytes);
+            assert_eq!(record.founder(), &[4]);
+            let Opening::Opened(opened) = record.opening(genesis(), Action::Retry) else {
+                panic!("a named founding reopens as Opened");
+            };
+            assert_eq!(opened.named, named);
+            let created = opened.created.unwrap();
+            assert_eq!((created.key, created.action), (key.clone(), Action::Retry));
+        }
     }
 }
 

@@ -1542,9 +1542,7 @@ impl<E: Context> Chain for Participant<E> {
 
     fn applied_id(&self, height: u64) -> Option<[u8; 32]> {
         let summary = self.history.summary(height).ok()??;
-        crate::blocks::places_of(&summary)
-            .ok()
-            .map(|landed| landed.id)
+        Some(summary.id())
     }
 
     fn settled_tip(&self) -> Option<node::Settled> {

@@ -47,7 +47,7 @@ fn kept(epoch: u64, seeds: &[u8], linked: Linked) -> Kept {
 
 fn put(history: &History, kept: &Kept) {
     let key = change_key(kept.closed.epoch);
-    history.db.put(key, abi::encode(kept)).unwrap();
+    history.db.put(key, stored::encode(kept)).unwrap();
 }
 
 #[test]
@@ -117,5 +117,29 @@ fn changes_read_in_epoch_order_a_bounded_page_at_a_time_and_survive_a_reopen() {
     assert_eq!(
         reopened.changed.load_full().as_deref(),
         Some(&newest(9, &[4, 5], Linked::Unlinked, Some((5, &[2, 3]))))
+    );
+}
+
+#[test]
+fn an_old_set_change_reads_whole_when_the_node_opens() {
+    use crate::history::layout_1;
+    let dir = tempfile::tempdir().unwrap();
+    let history = layout_1::written_by_an_earlier_release(dir.path(), layout_1::HISTORY);
+    let change = Kept {
+        linked: Linked::Bridged,
+        closed: layout_1::closed(),
+        validators_proof: StateProof {
+            location: 6,
+            proof: vec![6; 4],
+        },
+        block: vec![7],
+        certificate: vec![1, 2],
+    };
+    let row = history.db.get(&change_key(2)).unwrap().unwrap();
+    assert_eq!(stored::decode(&row), Ok(change));
+    let read = history.changed.load_full();
+    assert_eq!(
+        read.as_deref(),
+        Some(&newest(2, &[8], Linked::Bridged, None))
     );
 }

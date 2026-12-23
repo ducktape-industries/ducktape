@@ -299,16 +299,12 @@ fn a_catalog_change_keeps_the_pack_named_by_an_open_founding() {
     let dir = home.path().join("apps");
     let (_, old_sum) = placed_in(&dir, "original");
     let folder = dir.join(old_sum).canonicalize().unwrap();
-    let found = abi::founding::Found {
-        network: "pond".into(),
-        founder: vec![1],
-        founded: 1,
-        halo: "node.example.org:9100".into(),
-        picked: Vec::new(),
-        params: Vec::new(),
-    };
-    let saved = abi::encode(&(found, folder.display().to_string()));
-    workspace.write_founding(&saved).unwrap();
+    let earlier = include_str!("../../founder/chain/layout_1/found_unmarked.hex");
+    let earlier = hex::decode(earlier.trim()).unwrap();
+    let pack = abi::encode(&"pack".to_owned());
+    let found = earlier.strip_suffix(pack.as_slice()).unwrap();
+    let saved = [found, &abi::encode(&folder.display().to_string())].concat();
+    std::fs::write(home.path().join("open-founding"), saved).unwrap();
     let (pack, sum) = placed_in(&dir, "next");
     *online.0.named.lock().unwrap() = Some(pack.clone());
     online.0.install(pack, sum).unwrap();

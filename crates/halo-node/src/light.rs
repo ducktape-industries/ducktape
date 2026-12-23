@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use abi::chain::Layer;
 use abi::{Entry, Scan};
+use borsh::{BorshDeserialize, BorshSerialize};
 use futures::StreamExt as _;
 use light::{Accepted, Asked, Found, Prove, Proved, Refused, Trust};
 
@@ -27,6 +28,13 @@ pub struct LightNode {
     behind: AtomicU64,
     remembered: Mutex<BTreeMap<(String, Vec<u8>), Remembered>>,
     verify: bool,
+}
+
+#[derive(BorshSerialize, BorshDeserialize)]
+struct KeptTrust(Trust);
+
+impl stored::Stored for KeptTrust {
+    const RECORD: &'static str = "the light node's trust";
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -200,7 +208,8 @@ impl LightNode {
         let kept = workspace.dir().join(KEPT);
         let read = std::fs::read(&kept)
             .ok()
-            .and_then(|bytes| abi::decode::<Trust>(&bytes).ok());
+            .and_then(|bytes| stored::decode::<KeptTrust>(&bytes).ok())
+            .map(|KeptTrust(trust)| trust);
         tracing::info!(
             target: TARGET,
             event = "light_opened",

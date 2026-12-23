@@ -93,7 +93,7 @@ fn landed(height: u64) -> Tx {
 fn summarized(height: u64) -> Row {
     let kept = kept(height, vec![landed(height)]);
     let payloads = vec![height.to_le_bytes().to_vec()];
-    row_of(&kept, abi::encode(&*kept), payloads)
+    row_of(&kept, payloads)
 }
 
 fn id_of(height: u64) -> [u8; 32] {
@@ -118,8 +118,11 @@ fn history_keeps_its_window_and_lets_go_of_each_block_that_falls_below_it() {
     );
     assert!(history.payload(bottom, 0).unwrap().is_some());
     for gone in 0..bottom {
-        assert_eq!(history.summary(gone).unwrap(), None, "{gone}");
-        assert_eq!(history.summary_by_id(id_of(gone)).unwrap(), None, "{gone}");
+        assert!(history.summary(gone).unwrap().is_none(), "{gone}");
+        assert!(
+            history.summary_by_id(id_of(gone)).unwrap().is_none(),
+            "{gone}"
+        );
         assert_eq!(history.place(landed(gone).hash).unwrap(), None, "{gone}");
         assert_eq!(history.payload(gone, 0).unwrap(), None, "{gone}");
     }

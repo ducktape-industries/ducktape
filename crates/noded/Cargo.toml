@@ -53,6 +53,7 @@ sha2 = { workspace = true }
 tar = "0.4"
 state = { workspace = true }
 statesync = { workspace = true }
+stored = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["fs", "net", "io-util", "process", "signal"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

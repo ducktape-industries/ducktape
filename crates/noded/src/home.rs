@@ -71,7 +71,7 @@ mod tests {
             from: 1,
         };
         workspace
-            .mark_founded(&descriptor, &stamp, None::<&u64>)
+            .mark_founded(&descriptor, &stamp, None::<&statesync::Anchor>)
             .unwrap();
         let journals = ["n-simplex-6", "n-simplex-7"];
         let others = ["n-blocks-z", "commitment-harness-log", "m-simplex-7"];

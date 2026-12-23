@@ -1,10 +1,12 @@
 //! A placed program's confined runs (`process` Steps): each in its own work tree under its
 //! placement's folder, on Linux wrapped in bubblewrap with Landlock and seccomp inside, on macOS
 //! under Seatbelt. All run as the user running the halo.
+mod ask;
 pub(crate) mod backend;
 pub(crate) mod cache;
 pub(crate) mod cgroup;
 pub(crate) mod decide;
+mod end;
 pub(crate) mod group;
 pub(crate) mod keep;
 pub(crate) mod log;

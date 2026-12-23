@@ -577,6 +577,62 @@ fn a_block_keeps_no_frame_network_wide_or_by_signing_key_and_both_listings_name_
 }
 
 #[test]
+fn rows_an_earlier_release_kept_are_listed_and_name_their_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = fed(dir.path(), vec![block(1, Vec::new())]);
+    runtime().block_on(index.close());
+    drop(index);
+    let acted = [
+        [1, 0, 0, 0, 0, 0, 0, 0].as_slice(),
+        &[3, 0, 0, 0],
+        &[232, 3, 0, 0, 0, 0, 0, 0],
+        &[2, 0, 0, 0, 5, 6],
+        &[4, 0, 0, 0],
+        b"chat",
+        &[0],
+    ];
+    let refused = [[5, 0, 0, 0].as_slice(), b"stale", &[3, 0, 0, 0], b"old"];
+    let at = newest(1, 3);
+    let options = Options {
+        wasm_enabled: false,
+        max_key_size: usize::MAX,
+        max_value_size: usize::MAX,
+        max_txn_write_bytes: usize::MAX,
+        ..Options::default()
+    };
+    let db = Db::open(dir.path(), options).unwrap();
+    db.put([ACTED, &7u64.to_be_bytes(), &at].concat(), acted.concat())
+        .unwrap();
+    db.put([REFUSED, &at].concat(), refused.concat()).unwrap();
+    db.flush().unwrap();
+    drop(db);
+    let index = opened(dir.path(), empty).unwrap();
+    indexed_to(&index, 1);
+    let page = PageRequest {
+        after: None,
+        limit: None,
+    };
+    let Ok(Reply::Frames(listed)) = asked(&index, Query::Acted { account: 7, page }) else {
+        panic!("the rows are listed");
+    };
+    let frame = Frame {
+        height: 1,
+        position: 3,
+        time: 1000,
+        signer: vec![5, 6],
+        target: "chat".into(),
+        applied: false,
+    };
+    assert_eq!(listed.items, [frame]);
+    let why = Query::Refusal {
+        height: 1,
+        position: 3,
+    };
+    let refusal = Refusal::new("stale", "old");
+    assert_eq!(asked(&index, why), Ok(Reply::Refusal(Some(refusal))));
+}
+
+#[test]
 fn an_index_opened_over_frames_kept_network_wide_and_by_signing_key_lets_them_go_and_answers_acted()
 {
     let dir = tempfile::tempdir().unwrap();

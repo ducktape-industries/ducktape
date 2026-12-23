@@ -7,23 +7,28 @@ use std::time::{Duration, SystemTime};
 
 use abi::Receipt;
 use arc_swap::ArcSwap;
-use borsh::{BorshDeserialize, BorshSerialize};
 use commonware_cryptography::sha256;
 use consensus::{Certificate, validators_of};
 use host::{ANCHOR_WINDOW, Submission, SubmissionId};
 use node::{BLOCK_BYTES, Block, Carried, Frame, Node};
 
-use crate::history::Row;
+use crate::history::{Row, Summary};
 use crate::wire::{
     BlockAsk, BlockRef, Blocks, Facts, FactsAsk, FactsPage, Finalized, Located, MOST_LISTED, Page,
     Tx, TxAsk, TxFind, TxFound, TxPage, TxPlace, TxRange, TxRef, TxSummary,
 };
 use crate::{Context, Daemon, Error, Result};
 
-#[derive(BorshSerialize, BorshDeserialize)]
 struct Kept {
     block: Finalized,
     frames: Vec<u32>,
+}
+
+impl From<Summary> for Kept {
+    fn from(summary: Summary) -> Kept {
+        let (block, frames) = summary.into_block();
+        Kept { block, frames }
+    }
 }
 
 type Ran = Vec<(u32, SubmissionId, Submission)>;
@@ -265,10 +270,7 @@ impl<E: Context> Daemon<E> {
         }
         let history = self.history.clone();
         let read = crate::offload(move || history.summary(height)).await??;
-        let Some(bytes) = read else {
-            return Ok(None);
-        };
-        Ok(Some(Arc::new(decoded(&bytes)?)))
+        Ok(read.map(|summary| Arc::new(Kept::from(summary))))
     }
 
     pub(crate) async fn head(&self, height: u64) -> Result<Option<crate::wire::Head>> {
@@ -286,10 +288,7 @@ impl<E: Context> Daemon<E> {
         }
         let history = self.history.clone();
         let read = crate::offload(move || history.summary_by_id(id)).await??;
-        let Some(bytes) = read else {
-            return Ok(None);
-        };
-        Ok(Some(Arc::new(decoded(&bytes)?)))
+        Ok(read.map(|summary| Arc::new(Kept::from(summary))))
     }
 
     async fn payloads(&self, height: u64, positions: Vec<u32>) -> Result<Vec<Vec<u8>>> {
@@ -350,8 +349,7 @@ impl<E: Context> Daemon<E> {
             ran,
             receipts,
         )?;
-        let summary = abi::encode(&kept);
-        self.history.keep(row_of(&kept, summary, payloads))?;
+        self.history.keep(row_of(&kept, payloads))?;
         let stored = self.context.current();
         self.recent.keep(Arc::new(kept));
         Ok(Recorded {
@@ -571,32 +569,9 @@ pub(crate) fn ran(block: &Block, carried: &[Carried]) -> Result<Ran> {
         .collect()
 }
 
-pub(crate) struct Landed {
-    pub(crate) id: [u8; 32],
-    pub(crate) places: Vec<([u8; 32], u32)>,
-}
-
-pub(crate) fn places_of(summary: &[u8]) -> Result<Landed> {
-    let kept = decoded(summary)?;
-    let places = kept
-        .block
-        .txs
-        .iter()
-        .enumerate()
-        .map(|(position, tx)| (tx.hash, position as u32))
-        .collect();
-    Ok(Landed {
-        id: kept.block.id,
-        places,
-    })
-}
-
-fn row_of(kept: &Kept, summary: Vec<u8>, payloads: Vec<Vec<u8>>) -> Row {
+fn row_of(kept: &Kept, payloads: Vec<Vec<u8>>) -> Row {
     Row {
-        height: kept.block.height,
-        id: kept.block.id,
-        summary,
-        txs: kept.block.txs.iter().map(|tx| tx.hash).collect(),
+        summary: Summary::of(&kept.block, &kept.frames),
         payloads,
     }
 }
@@ -656,15 +631,6 @@ fn tx_of(id: SubmissionId, submission: Submission, receipt: Option<Receipt>) -> 
         receipt,
     };
     (tx, submission.payload)
-}
-
-fn decoded(bytes: &[u8]) -> Result<Kept> {
-    abi::decode(bytes).map_err(|refusal| {
-        Error::Corrupt(format!(
-            "a kept block summary does not decode: {}",
-            refusal.sentence
-        ))
-    })
 }
 
 #[cfg(test)]

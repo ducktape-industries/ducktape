@@ -1767,6 +1767,7 @@ dependencies = [
  "host",
  "node",
  "rand_core 0.10.1",
+ "stored",
  "thiserror 2.0.18",
  "tracing",
  "tracing-subscriber",
@@ -3488,6 +3489,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "stored",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
@@ -3638,6 +3640,7 @@ dependencies = [
  "session",
  "sha2 0.10.9",
  "state",
+ "stored",
  "tempfile",
  "thiserror 2.0.18",
  "tracing",
@@ -4753,6 +4756,7 @@ dependencies = [
  "rustix",
  "serde",
  "sha2 0.10.9",
+ "stored",
  "tar",
  "tempfile",
  "thiserror 2.0.18",
@@ -4854,6 +4858,7 @@ dependencies = [
  "state",
  "statesync",
  "store 0.1.0 (git+duck://duckpond-725bcad1/forge/programs?rev=e2f1f7474b70a3bab27603f10a9d6a66e2a0556e)",
+ "stored",
  "tar",
  "tempfile",
  "thiserror 2.0.18",
@@ -7011,6 +7016,7 @@ dependencies = [
  "imbl",
  "sha2 0.10.9",
  "state-proof",
+ "stored",
  "tempfile",
  "thiserror 2.0.18",
  "tracing",
@@ -7085,6 +7091,15 @@ dependencies = [
  "borsh",
  "program 0.1.0 (git+duck://duckpond-725bcad1/forge/programs?rev=e2f1f7474b70a3bab27603f10a9d6a66e2a0556e)",
  "serde",
+]
+
+[[package]]
+name = "stored"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "borsh",
+ "thiserror 2.0.18",
 ]
 
 [[package]]

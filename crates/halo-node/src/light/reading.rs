@@ -494,7 +494,7 @@ impl LightNode {
             return Ok(());
         }
         let next = self.kept.with_extension("next");
-        std::fs::write(&next, abi::encode(&moved))
+        std::fs::write(&next, stored::encode(&KeptTrust(moved.clone())))
             .and_then(|()| std::fs::rename(&next, &self.kept))
             .map_err(|error| {
                 format!(

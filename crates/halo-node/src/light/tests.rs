@@ -127,6 +127,25 @@ fn a_moved_trust_is_kept_in_the_workspace_for_the_next_start() {
 }
 
 #[test]
+fn a_trust_an_earlier_release_kept_is_read_at_the_next_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let kept = [
+        [8, 0, 0, 0].as_slice(),
+        b"duckpond",
+        &[64, 0, 0, 0, 0, 0, 0, 0],
+        &[9, 0, 0, 0, 0, 0, 0, 0],
+        &[1, 0, 0, 0],
+        &[32, 0, 0, 0],
+        &[7; 32],
+    ];
+    std::fs::write(dir.path().join("light.trust"), kept.concat()).unwrap();
+    let first = Client::new("http://127.0.0.1:9");
+    let workspace = Workspace::at(dir.path());
+    let light = LightNode::open(&workspace, &settings(), &first).unwrap();
+    assert_eq!(light.trusted().unwrap(), trust("duckpond", 64, 9));
+}
+
+#[test]
 fn a_light_node_opens_only_on_validators_that_are_hex_keys() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = Workspace::at(dir.path());

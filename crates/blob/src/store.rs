@@ -2748,6 +2748,22 @@ mod tests {
     }
 
     #[test]
+    fn an_index_of_another_layout_is_laid_again_from_the_segments() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = Blobs::sized(dir.path(), SMALL).unwrap();
+        let (ids, _) = put_each(&blobs, dir.path(), 30);
+        drop(blobs);
+        let mut rows = rows::Rows::open(&dir.path().join(INDEX), b'z').unwrap();
+        rows.put(b"m".to_vec(), b"another".to_vec());
+        rows.put(b"n".to_vec(), b"of another shape".to_vec());
+        rows.write_now().unwrap();
+        drop(rows);
+        let blobs = Blobs::sized(dir.path(), SMALL).unwrap();
+        assert!(ids.iter().all(|id| blobs.has(id).unwrap()));
+        assert_eq!(blobs.get(&ids[29]).unwrap().unwrap().body, noise(300, 29));
+    }
+
+    #[test]
     fn a_reopen_reads_no_byte_of_a_sealed_segment_its_index_covers() {
         let dir = tempfile::tempdir().unwrap();
         let blobs = Blobs::sized(dir.path(), SMALL).unwrap();

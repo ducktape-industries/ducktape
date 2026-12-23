@@ -22,6 +22,7 @@ commonware-codec = { workspace = true }
 zstd = { workspace = true }
 futures = { workspace = true }
 rand_core = { workspace = true }
+stored = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 

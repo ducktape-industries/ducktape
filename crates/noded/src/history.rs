@@ -4,8 +4,10 @@
 
 mod changes;
 mod protocol;
+mod summary;
 
 pub(crate) use changes::Signing;
+pub(crate) use summary::Summary;
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -29,10 +31,7 @@ const OPENING: &[u8] = b"o/";
 pub(crate) const WINDOW: u64 = crate::wire::HISTORY_WINDOW;
 
 pub(crate) struct Row {
-    pub(crate) height: u64,
-    pub(crate) id: [u8; 32],
-    pub(crate) summary: Vec<u8>,
-    pub(crate) txs: Vec<[u8; 32]>,
+    pub(crate) summary: Summary,
     pub(crate) payloads: Vec<Vec<u8>>,
 }
 
@@ -85,27 +84,25 @@ impl History {
 
     pub(crate) fn keep_with(&self, row: Row, once_written: impl FnOnce()) -> Result<()> {
         let Row {
-            height,
-            id,
             summary,
-            txs,
             payloads,
         } = row;
+        let height = summary.height();
         let mut batch = WriteBatch::new();
         let mut placed = HashSet::new();
-        for (position, hash) in txs.iter().enumerate() {
+        for (hash, position) in summary.landed() {
             let key = [PLACE, hash.as_slice()].concat();
-            let landed_before = !placed.insert(*hash) || self.db.get(&key)?.is_some();
+            let landed_before = !placed.insert(hash) || self.db.get(&key)?.is_some();
             if landed_before {
                 continue;
             }
-            batch.put(key, abi::encode(&(height, position as u32)));
+            batch.put(key, abi::encode(&(height, position)));
         }
         for (position, payload) in payloads.into_iter().enumerate() {
             batch.put(payload_key(height, position as u32), payload);
         }
-        batch.put([ID, id.as_slice()].concat(), height.to_be_bytes());
-        batch.put(summary_key(height), summary);
+        batch.put([ID, summary.id().as_slice()].concat(), height.to_be_bytes());
+        batch.put(summary_key(height), stored::encode(&summary));
         let below = height.checked_sub(WINDOW + 1);
         let forgot = match below {
             Some(below) => self.forgetting(&mut batch, below)?.then_some(below),
@@ -132,30 +129,30 @@ impl History {
         let Some(summary) = self.db.get(&summary_key(height))? else {
             return Ok(false);
         };
-        let landed = crate::blocks::places_of(&summary)?;
-        for (hash, position) in landed.places {
+        let summary: Summary = stored::decode(&summary)?;
+        for (hash, position) in summary.landed() {
             let placed_here = self.place(hash)? == Some((height, position));
             if placed_here {
                 batch.delete([PLACE, hash.as_slice()].concat());
             }
             batch.delete(payload_key(height, position));
         }
-        batch.delete([ID, landed.id.as_slice()].concat());
+        batch.delete([ID, summary.id().as_slice()].concat());
         batch.delete(summary_key(height));
         Ok(true)
     }
 
-    pub(crate) fn summary(&self, height: u64) -> Result<Option<Vec<u8>>> {
-        Ok(self.db.get(&summary_key(height))?)
+    pub(crate) fn summary(&self, height: u64) -> Result<Option<Summary>> {
+        summarized(self.db.get(&summary_key(height))?)
     }
 
-    pub(crate) fn summary_by_id(&self, id: [u8; 32]) -> Result<Option<Vec<u8>>> {
+    pub(crate) fn summary_by_id(&self, id: [u8; 32]) -> Result<Option<Summary>> {
         let snapshot = self.db.snapshot();
         let Some(height) = self.db.get_at(&[ID, id.as_slice()].concat(), &snapshot)? else {
             return Ok(None);
         };
         let height = height_of(&height)?;
-        Ok(self.db.get_at(&summary_key(height), &snapshot)?)
+        summarized(self.db.get_at(&summary_key(height), &snapshot)?)
     }
 
     pub(crate) fn place(&self, hash: [u8; 32]) -> Result<Option<(u64, u32)>> {
@@ -230,6 +227,10 @@ impl History {
     }
 }
 
+fn summarized(row: Option<Vec<u8>>) -> Result<Option<Summary>> {
+    Ok(row.map(|row| stored::decode(&row)).transpose()?)
+}
+
 fn close_key(height: u64) -> Vec<u8> {
     [CLOSE, &height.to_be_bytes()].concat()
 }
@@ -273,18 +274,47 @@ fn spanned(db: &Db) -> Result<Option<(u64, u64)>> {
 }
 
 #[cfg(test)]
+mod layout_1;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wire::{Finalized, Tx};
 
     fn row(height: u64, txs: Vec<[u8; 32]>) -> Row {
         let payloads = txs.iter().map(|hash| hash.to_vec()).collect();
-        Row {
+        let block = Finalized {
             height,
             id: [height as u8; 32],
-            summary: vec![height as u8; 4],
-            txs,
+            parent: [0; 32],
+            time: 0,
+            epoch: 0,
+            proposer: None,
+            txs: txs.into_iter().map(tx).collect(),
+        };
+        Row {
+            summary: Summary::of(&block, &[]),
             payloads,
         }
+    }
+
+    fn tx(hash: [u8; 32]) -> Tx {
+        Tx {
+            hash,
+            signer: Vec::new(),
+            anchor: host::Tip {
+                height: 0,
+                id: [0; 32],
+            },
+            target: "probe".into(),
+            size: 0,
+            payload: None,
+            receipt: None,
+        }
+    }
+
+    fn id_of(summary: Option<Summary>) -> Option<[u8; 32]> {
+        summary.map(|summary| summary.id())
     }
 
     #[test]
@@ -295,9 +325,12 @@ mod tests {
         history.keep(row(4, vec![[1; 32], [2; 32]])).unwrap();
         history.keep(row(5, vec![[2; 32], [3; 32]])).unwrap();
         assert_eq!(history.span(), Some((4, 5)));
-        assert_eq!(history.summary(5).unwrap(), Some(vec![5; 4]));
-        assert_eq!(history.summary_by_id([4; 32]).unwrap(), Some(vec![4; 4]));
-        assert_eq!(history.summary_by_id([9; 32]).unwrap(), None);
+        assert_eq!(id_of(history.summary(5).unwrap()), Some([5; 32]));
+        assert_eq!(
+            id_of(history.summary_by_id([4; 32]).unwrap()),
+            Some([4; 32])
+        );
+        assert!(history.summary_by_id([9; 32]).unwrap().is_none());
         assert_eq!(history.place([2; 32]).unwrap(), Some((4, 1)));
         assert_eq!(history.place([3; 32]).unwrap(), Some((5, 1)));
         assert_eq!(history.payload(5, 0).unwrap(), Some(vec![2; 32]));
@@ -335,7 +368,7 @@ mod tests {
         let mut reading = reader.db.iter_at(None, None, false, &snapshot).unwrap();
         assert!(reading.next().is_some());
         history.keep(row(2, vec![[3; 32]])).unwrap();
-        assert_eq!(history.summary(2).unwrap(), Some(vec![2; 4]));
+        assert_eq!(id_of(history.summary(2).unwrap()), Some([2; 32]));
         let unseen = reader.db.get_at(&summary_key(2), &snapshot).unwrap();
         assert_eq!(unseen, None, "a reader's version stays what it read");
         drop(reading);

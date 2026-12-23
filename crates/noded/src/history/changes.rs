@@ -70,6 +70,10 @@ fn judged(newest: Option<&Newest>, validators: &[Vec<u8>]) -> Judged {
     }
 }
 
+impl stored::Stored for Kept {
+    const RECORD: &'static str = "a kept validator-set change";
+}
+
 impl Kept {
     fn header(self, program: &str) -> std::result::Result<Header, Unbuilt> {
         let (roots, roots_proof) = crosspond::opened_for(&self.closed, program)?;
@@ -203,7 +207,7 @@ impl History {
             if let Some(replaced) = replaced {
                 batch.delete(change_key(replaced));
             }
-            batch.put(change_key(epoch), abi::encode(&kept));
+            batch.put(change_key(epoch), stored::encode(&kept));
             history.db.write(batch)
         })
         .await??;
@@ -242,7 +246,7 @@ impl History {
         let mut bytes = 0;
         for entry in self.db.iter(Some(&start), end.as_deref(), false)? {
             let (_, record) = entry?;
-            let kept = decoded(&record)?;
+            let kept = stored::decode::<Kept>(&record)?;
             let epoch = kept.closed.epoch;
             let header = match kept.header(program) {
                 Ok(header) => header,
@@ -294,7 +298,7 @@ pub(super) fn newest(db: &Db) -> Result<Option<Newest>> {
     let mut kept = Vec::with_capacity(2);
     for entry in db.iter(Some(CHANGE), end.as_deref(), true)?.take(2) {
         let (_, record) = entry?;
-        kept.push(decoded(&record)?);
+        kept.push(stored::decode::<Kept>(&record)?);
     }
     let mut kept = kept.into_iter();
     let Some(newest) = kept.next() else {
@@ -309,15 +313,6 @@ pub(super) fn newest(db: &Db) -> Result<Option<Newest>> {
         linked: newest.linked,
         before,
     }))
-}
-
-fn decoded(record: &[u8]) -> Result<Kept> {
-    abi::decode(record).map_err(|refusal| {
-        Error::Corrupt(format!(
-            "a kept validator-set change does not decode: {}",
-            refusal.sentence
-        ))
-    })
 }
 
 fn change_key(epoch: u64) -> Vec<u8> {

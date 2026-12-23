@@ -27,9 +27,34 @@ mod tests;
 const WAITING: &[u8] = b"protocol/close";
 const SEALED: &[u8] = b"protocol/proof";
 
+#[derive(Clone, Debug, PartialEq, Eq, BorshDeserialize, BorshSerialize)]
+struct At {
+    network: String,
+    genesis: [u8; 32],
+    close: u64,
+    opening: u64,
+}
+
+impl From<ProtocolAt> for At {
+    fn from(asked: ProtocolAt) -> At {
+        let ProtocolAt {
+            network,
+            genesis,
+            close,
+            opening,
+        } = asked;
+        At {
+            network,
+            genesis,
+            close,
+            opening,
+        }
+    }
+}
+
 #[derive(BorshDeserialize, BorshSerialize)]
 struct Waiting {
-    at: ProtocolAt,
+    at: At,
     parent: [u8; 32],
     root: [u8; 32],
     epoch_length: u64,
@@ -38,9 +63,24 @@ struct Waiting {
     row: light::Proven,
 }
 
+impl stored::Stored for Waiting {
+    const RECORD: &'static str = "the close awaiting the first protocol's opening";
+}
+
+#[derive(BorshDeserialize, BorshSerialize)]
+struct Sealed {
+    at: At,
+    place: ProgramId,
+    proved: light::Proved,
+}
+
+impl stored::Stored for Sealed {
+    const RECORD: &'static str = "the sealed first protocol decision";
+}
+
 struct Capture<E: Context> {
     epoch_length: u64,
-    at: ProtocolAt,
+    at: At,
     parent: [u8; 32],
     root: [u8; 32],
     place: ProgramId,
@@ -50,7 +90,7 @@ struct Capture<E: Context> {
     validators: Arc<Serving<E>>,
 }
 
-fn target(start: &Start, epoch_length: u64) -> Option<ProtocolAt> {
+fn target(start: &Start, epoch_length: u64) -> Option<At> {
     let Start::Imported { at, proposal } = start else {
         return None;
     };
@@ -58,7 +98,7 @@ fn target(start: &Start, epoch_length: u64) -> Option<ProtocolAt> {
         return None;
     }
     let opening = after_opening(*at, epoch_length)?.checked_sub(1)?;
-    Some(ProtocolAt {
+    Some(At {
         network: String::from_utf8(proposal.network.clone()).ok()?,
         genesis: proposal.founding.genesis,
         close: opening.checked_sub(1)?,
@@ -158,7 +198,7 @@ fn unsealed() -> Error {
 }
 
 impl Waiting {
-    fn seal(self, block: &Block, certificate: &Certificate) -> Result<Option<ProtocolProof>> {
+    fn seal(self, block: &Block, certificate: &Certificate) -> Result<Option<Sealed>> {
         let follows = block.height == self.at.opening && block.parent.0 == self.parent;
         if !follows {
             return Err(Error::Corrupt(
@@ -185,7 +225,7 @@ impl Waiting {
             rows: vec![self.row],
         };
         let local = light::Trust {
-            network: self.at.network,
+            network: self.at.network.clone(),
             epoch_length: self.epoch_length,
             epoch: self.at.opening / self.epoch_length,
             validators: proved.header.validators.clone(),
@@ -193,7 +233,8 @@ impl Waiting {
         local
             .read(&self.place, &proved)
             .map_err(|error| Error::Corrupt(format!("invalid protocol proof: {error}")))?;
-        Ok(Some(ProtocolProof {
+        Ok(Some(Sealed {
+            at: self.at,
             place: self.place,
             proved,
         }))
@@ -219,14 +260,14 @@ impl History {
 
     async fn prepare(&self, waiting: Waiting) -> Result<()> {
         let kept = self.clone();
-        offload(move || kept.db.put(WAITING, abi::encode(&waiting))).await??;
+        offload(move || kept.db.put(WAITING, stored::encode(&waiting))).await??;
         Ok(())
     }
 
     fn waiting(&self) -> Result<Option<Waiting>> {
         self.db
             .get(WAITING)?
-            .map(|bytes| abi::decode(&bytes).map_err(Error::Decode))
+            .map(|bytes| Ok(stored::decode(&bytes)?))
             .transpose()
     }
 
@@ -273,26 +314,26 @@ impl History {
         block: &Block,
         certificate: Option<&Certificate>,
     ) -> Result<()> {
-        let at = waiting.at.clone();
-        if at.opening != block.height {
+        let opening = waiting.at.opening;
+        if opening != block.height {
             return Ok(());
         }
         let Some(certificate) = certificate else {
             tracing::error!(
-                height = at.opening,
+                height = opening,
                 "the first protocol opening lacks a finalization certificate"
             );
             return Ok(());
         };
-        let proof = waiting.seal(block, certificate)?;
+        let sealed = waiting.seal(block, certificate)?;
         let kept = self.clone();
         offload(move || {
             let mut batch = WriteBatch::new();
-            if let Some(proof) = proof {
-                batch.put(SEALED, abi::encode(&(at, proof)));
+            if let Some(sealed) = sealed {
+                batch.put(SEALED, stored::encode(&sealed));
             } else {
                 tracing::error!(
-                    height = at.opening,
+                    height = opening,
                     "the first protocol opening carried no settlement; no proof is available"
                 );
             }
@@ -310,14 +351,13 @@ impl History {
         let Some(bytes) = self.db.get(SEALED)? else {
             return Ok(());
         };
-        let (at, proof): (ProtocolAt, ProtocolProof) =
-            abi::decode(&bytes).map_err(Error::Decode)?;
+        let Sealed { at, place, proved } = stored::decode(&bytes)?;
         let [
             light::Proven {
                 found: light::Found::Written { value, .. },
                 ..
             },
-        ] = proof.proved.rows.as_slice()
+        ] = proved.rows.as_slice()
         else {
             return Err(unsealed());
         };
@@ -333,17 +373,17 @@ impl History {
                 network: at.network,
                 epoch_length,
                 epoch: at.opening / epoch_length,
-                validators: proof.proved.header.validators.clone(),
+                validators: proved.header.validators.clone(),
             },
             time: descriptor.time,
             genesis: at.genesis,
-            place: proof.place,
+            place,
         };
         let record = Recovery {
             authority: Authority::First(origin),
             bundle: RulesBundle::Imported {
                 links: Vec::new(),
-                proved: Box::new(proof.proved),
+                proved: Box::new(proved),
             },
             fork: None,
         };
@@ -357,9 +397,8 @@ impl History {
             let Some(bytes) = kept.db.get(SEALED)? else {
                 return Ok(None);
             };
-            let (at, proof): (ProtocolAt, ProtocolProof) =
-                abi::decode(&bytes).map_err(Error::Decode)?;
-            Ok((at == asked).then_some(proof))
+            let Sealed { at, place, proved } = stored::decode(&bytes)?;
+            Ok((at == At::from(asked)).then_some(ProtocolProof { place, proved }))
         })
         .await?
     }

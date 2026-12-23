@@ -5,7 +5,7 @@ use std::path::Path;
 use borsh::{BorshDeserialize, BorshSerialize};
 use light::Trust;
 
-use super::{CURRENT, Checkpoint, Error, Founding, Origin, Result, RulesBundle, Verified, corrupt};
+use super::{CURRENT, Checkpoint, Error, Founding, Origin, Result, RulesBundle, Verified};
 use crate::Genesis;
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -36,6 +36,10 @@ pub struct Recovery {
     pub authority: Authority,
     pub bundle: RulesBundle,
     pub fork: Option<super::Fork>,
+}
+
+impl stored::Stored for Recovery {
+    const RECORD: &'static str = "the workspace's protocol record";
 }
 
 impl Recovery {
@@ -82,14 +86,15 @@ impl Recovery {
 
     pub fn read(dir: &Path) -> Result<Self> {
         let bytes = std::fs::read(dir.join(Self::FILE)).map_err(Error::ProtocolFile)?;
-        abi::decode(&bytes).map_err(corrupt)
+        stored::decode(&bytes).map_err(|unread| Error::Corrupt(unread.to_string()))
     }
 
     pub fn install(&self, dir: &Path) -> Result<()> {
         self.verify()?;
         let pending = dir.join("protocol.new");
         let mut file = std::fs::File::create(&pending).map_err(Error::ProtocolFile)?;
-        file.write_all(&abi::encode(self)).map_err(Error::ProtocolFile)?;
+        file.write_all(&stored::encode(self))
+            .map_err(Error::ProtocolFile)?;
         file.sync_all().map_err(Error::ProtocolFile)?;
         std::fs::rename(pending, dir.join(Self::FILE)).map_err(Error::ProtocolFile)?;
         std::fs::File::open(dir)

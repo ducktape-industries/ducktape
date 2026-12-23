@@ -415,7 +415,7 @@ fn load_reads_the_file_under_the_flags() {
         from: 1,
     };
     workspace
-        .mark_founded(&descriptor(), &stamp, None::<&u64>)
+        .mark_founded(&descriptor(), &stamp, None::<&statesync::Anchor>)
         .unwrap();
     std::fs::write(workspace.settings_file(), EVERY_KEY).unwrap();
     let flags = Settings {

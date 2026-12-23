@@ -2,7 +2,8 @@
 #   crates/kernel/     — the platform: abi (the bytes ABI programs and hosts
 #                        share), program (what a program compiles against),
 #                        runtime (the wasmtime embedding), state (the
-#                        authenticated store and its commitments), host (the sandbox: submit,
+#                        authenticated store and its commitments), stored
+#                        (records a node keeps on its disk), host (the sandbox: submit,
 #                        query, deliver), chain-frame (frames and blocks, no
 #                        kernel), node (the mempool and applying blocks),
 #                        consensus (simplex BFT over marshal, per-epoch
@@ -50,6 +51,7 @@ members = [
     "crates/kernel/runtime",
     "crates/kernel/state",
     "crates/kernel/state-proof",
+    "crates/kernel/stored",
     "crates/kernel/host",
     "crates/kernel/node",
     "crates/kernel/consensus",
@@ -182,6 +184,7 @@ runtime = { path = "crates/kernel/runtime" }
 session = { path = "crates/kernel/session" }
 state = { path = "crates/kernel/state" }
 state-proof = { path = "crates/kernel/state-proof" }
+stored = { path = "crates/kernel/stored" }
 host = { path = "crates/kernel/host" }
 node = { path = "crates/kernel/node" }
 consensus = { path = "crates/kernel/consensus" }

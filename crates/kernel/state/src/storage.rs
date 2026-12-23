@@ -53,12 +53,8 @@ impl Reads {
         let Some(bytes) = self.raw(PENDING)? else {
             return Ok(None);
         };
-        let pending: Pending = abi::decode(&bytes).map_err(|refusal| {
-            Error::Corrupt(format!(
-                "the pending row is not the shape this release writes ({}): the release that wrote it reconciles it when it opens",
-                refusal.sentence
-            ))
-        })?;
+        let pending: Pending =
+            stored::decode(&bytes).map_err(|unread| Error::Corrupt(unread.to_string()))?;
         let height = self.height()?;
         if height != Some(pending.height) {
             return Err(Error::Corrupt(format!(
@@ -155,7 +151,7 @@ impl Storage {
         let mut batch = WriteBatch::new();
         stage(&mut batch, writes);
         batch.put(HEIGHT, abi::encode(&height));
-        batch.put(PENDING, abi::encode(&Pending::of(height, writes)));
+        batch.put(PENDING, stored::encode(&Pending::of(height, writes)));
         Ok(self.db().write(batch)?)
     }
 

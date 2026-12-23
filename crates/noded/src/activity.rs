@@ -2,6 +2,8 @@
 // account's frames per program and why a frame did not apply, in a store of the node's own that no
 // commitment covers. A thread of its own writes it, so it may lag the chain and never holds a block.
 
+mod kept;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -388,7 +390,7 @@ fn written(db: &Db, block: &Block, span: Indexed) -> Result<()> {
         let Some(account) = record.account else {
             continue;
         };
-        let frame = Frame {
+        let acted = kept::Acted {
             height: record.height,
             position: record.position,
             time: block.time,
@@ -396,12 +398,12 @@ fn written(db: &Db, block: &Block, span: Indexed) -> Result<()> {
             target: record.target.clone(),
             applied: record.applied,
         };
-        let at = newest(frame.height, frame.position);
+        let at = newest(acted.height, acted.position);
         batch.put(
             [ACTED, &account.to_be_bytes(), &at].concat(),
-            abi::encode(&frame),
+            stored::encode(&acted),
         );
-        let key = used_key(account, &frame.target);
+        let key = used_key(account, &acted.target);
         let frames = match used.remove(&key) {
             Some(frames) => frames,
             None => counted(db, &key)?,
@@ -413,7 +415,10 @@ fn written(db: &Db, block: &Block, span: Indexed) -> Result<()> {
     }
     for (position, refusal) in &block.refused {
         let at = newest(block.height, *position);
-        batch.put([REFUSED, &at].concat(), abi::encode(refusal));
+        batch.put(
+            [REFUSED, &at].concat(),
+            stored::encode(&kept::Refused::from(refusal)),
+        );
     }
     batch.put(HEIGHT, abi::encode(&span.height));
     batch.put(FROM, abi::encode(&span.from));
@@ -437,8 +442,8 @@ fn unframed(db: &Db) -> Result<u64> {
             heights += 1;
         }
         at = height;
-        let frame: Frame = decoded(&value)?;
-        batch.delete([SIGNED, &escaped(&frame.signer), &newest].concat());
+        let acted: kept::Acted = stored::decode(&value)?;
+        batch.delete([SIGNED, &escaped(&acted.signer), &newest].concat());
         batch.delete(key);
     }
     if at.is_some() {
@@ -561,8 +566,9 @@ impl Listing<'_> {
     fn refusal(&self, height: u64, position: u32) -> Answer<Reply> {
         let key = [REFUSED, &newest(height, position)].concat();
         let kept = self.db.get_at(&key, self.snapshot)?;
-        let refusal = kept.map(|bytes| decoded(&bytes)).transpose()?;
-        Ok(Ok(Reply::Refusal(refusal)))
+        let refused: Option<kept::Refused> =
+            kept.map(|bytes| stored::decode(&bytes)).transpose()?;
+        Ok(Ok(Reply::Refusal(refused.map(Refusal::from))))
     }
 
     fn frames(&self, scope: Vec<u8>, page: &PageRequest) -> Answer<Reply> {
@@ -573,7 +579,7 @@ impl Listing<'_> {
         let items = rows
             .items
             .iter()
-            .map(|(_, value)| decoded(value))
+            .map(|(_, value)| Ok(Frame::from(stored::decode::<kept::Acted>(value)?)))
             .collect::<Result<_>>()?;
         Ok(Ok(Reply::Frames(PageResponse {
             height: self.height,

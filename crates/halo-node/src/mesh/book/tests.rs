@@ -98,3 +98,25 @@ fn an_undecodable_book_starts_empty_and_is_rewritten() {
         Some("relay:4433")
     );
 }
+
+#[test]
+fn the_lanes_an_earlier_release_kept_are_read_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let kept = include_str!("layout_1/lanes.hex").trim();
+    let book = format!("{{\"peers\":[],\"lanes\":\"{kept}\"}}");
+    std::fs::write(dir.path().join(FILE), book).unwrap();
+    let lane = |name: &str, id, cap, enabled, pinned, since| Lane {
+        name: name.into(),
+        id,
+        cap,
+        enabled,
+        pinned,
+        since,
+    };
+    let lanes = vec![
+        lane("ducktape/a", 1, Class::Critical, true, true, 0),
+        lane("ducktape/b", 7, Class::Member, true, false, 40),
+        lane("ducktape/c", 200, Class::Client, false, false, 41),
+    ];
+    assert_eq!(Book::open(dir.path()).lanes(), Some(lanes));
+}

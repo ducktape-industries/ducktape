@@ -9,9 +9,11 @@ use abi::role::halo::{KeptFile, KeptFiles, Output, Phase, RunOutcome, Steps};
 use node_client::endpoint::{Endpoint, Scheme};
 use tokio::sync::watch;
 
+use super::ask::KeptAsk;
 use super::backend::{self, Wrapping};
 use super::cache::{Cache, Ended, Lease, Leasing, Released, Unadded, removed};
 use super::decide::{self, End, Ending, Outcome, Unsaid};
+use super::end::KeptEnd;
 use super::keep;
 use super::log::Log;
 use super::seats::{Place, Turn};
@@ -54,18 +56,19 @@ pub(crate) enum Found {
 
 pub(crate) fn found(dir: &Path) -> Result<Found, String> {
     if let Some(ended) = read_if_there(&dir.join(ENDED))? {
-        let kept = abi::decode(&ended)
-            .map_err(|_| "the run's end kept in its folder does not read".to_owned())?;
-        return Ok(Found::Ended(kept));
+        let kept = stored::decode::<KeptEnd>(&ended).map_err(|unread| unread.to_string())?;
+        return Ok(Found::Ended(kept.into()));
     }
     let asked = std::fs::read(dir.join(ASKED)).map_err(|error| error.to_string())?;
-    let steps = abi::decode::<Steps>(&asked)
-        .map_err(|_| "the run's ask kept in its folder does not read".to_owned())?;
+    let kept = stored::decode::<KeptAsk>(&asked).map_err(|unread| unread.to_string())?;
     let leases = match read_if_there(&dir.join(LEASES))? {
         Some(text) => serde_json::from_slice(&text).map_err(|error| error.to_string())?,
         None => Vec::new(),
     };
-    Ok(Found::Running { steps, leases })
+    Ok(Found::Running {
+        steps: kept.into(),
+        leases,
+    })
 }
 
 fn read_if_there(at: &Path) -> Result<Option<Vec<u8>>, String> {
@@ -79,7 +82,8 @@ fn read_if_there(at: &Path) -> Result<Option<Vec<u8>>, String> {
 pub(crate) fn end_recorded(dir: &Path, kept: &KeptFiles) -> Result<(), String> {
     let said = |error: std::io::Error| format!("the run's end was not kept: {error}");
     std::fs::create_dir_all(dir).map_err(said)?;
-    std::fs::write(dir.join(ENDED_WRITING), abi::encode(kept)).map_err(said)?;
+    let end = stored::encode(&KeptEnd::from(kept.clone()));
+    std::fs::write(dir.join(ENDED_WRITING), end).map_err(said)?;
     std::fs::rename(dir.join(ENDED_WRITING), dir.join(ENDED)).map_err(said)?;
     for entry in std::fs::read_dir(dir).map_err(said)? {
         let entry = entry.map_err(said)?;
@@ -96,7 +100,8 @@ pub(crate) fn recorded(dir: &Path, steps: &Steps, leases: &[Lease]) -> Result<()
         let text = serde_json::to_vec(leases).map_err(|error| error.to_string())?;
         std::fs::write(dir.join(LEASES), text).map_err(said)?;
     }
-    std::fs::write(dir.join(ASKED_WRITING), abi::encode(steps)).map_err(said)?;
+    let kept = stored::encode(&KeptAsk::from(steps.clone()));
+    std::fs::write(dir.join(ASKED_WRITING), kept).map_err(said)?;
     std::fs::rename(dir.join(ASKED_WRITING), dir.join(ASKED)).map_err(said)
 }
 

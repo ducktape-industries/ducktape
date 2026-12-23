@@ -13,6 +13,7 @@ const PROGRAMS: [&str; 4] = ["app", "chat", "files", "harness"];
 const QUIET: &str = "quiet";
 const BLOCKS: u64 = 24;
 const SEEDS: u64 = 8;
+const HEIGHT: &[u8] = b"\xffheight";
 const PENDING: &[u8] = b"\xffpending";
 const APP: &str = "app";
 const ROSTER: &str = "roster";
@@ -318,6 +319,32 @@ fn a_pending_row_of_another_shape_or_height_refuses_the_open_and_changes_nothing
     for row in rows {
         refused(row);
     }
+}
+
+#[test]
+fn a_pending_row_an_earlier_release_wrote_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(Storage::open(dir.path()).unwrap());
+    let height = [9, 0, 0, 0, 0, 0, 0, 0];
+    let row = [
+        height.as_slice(),
+        &[1, 0, 0, 0],
+        &[3, 0, 0, 0],
+        b"app",
+        &[1, 0, 0, 0],
+        &[3, 0, 0, 0],
+        b"key",
+    ];
+    let db = fluent31::Db::open(dir.path(), options()).unwrap();
+    db.put(HEIGHT, height).unwrap();
+    db.put(PENDING, row.concat()).unwrap();
+    drop(db);
+    let written = Pending {
+        height: 9,
+        programs: [("app".to_owned(), [b"key".to_vec()].into())].into(),
+    };
+    let read = Storage::open(dir.path()).unwrap().pending().unwrap();
+    assert_eq!(read, Some(written));
 }
 
 fn refused(row: Vec<u8>) {

@@ -11,6 +11,7 @@ use super::super::rows::{Bump, Rows, Token, Writer};
 use super::*;
 
 const ROW_LAID: &[u8] = b"m";
+const LAYOUT: &[u8] = b"";
 const ROW_NEXT: &[u8] = b"n";
 const ROW_TOTALS: &[u8] = b"u";
 const ROW_BLOB: u8 = b'b';
@@ -228,7 +229,8 @@ impl Log {
             worn: BTreeSet::new(),
             laying: false,
         };
-        let laid = log.rows.has(ROW_LAID)? && heads.join(INDEXED).is_file();
+        let of_this_layout = log.rows.get(ROW_LAID)?.as_deref() == Some(LAYOUT);
+        let laid = of_this_layout && heads.join(INDEXED).is_file();
         match laid {
             true => log.reopen()?,
             false => log.lay(heads)?,
@@ -478,7 +480,7 @@ impl Log {
             None => self.roll()?,
         }
         self.copying = copied;
-        self.rows().put(ROW_LAID.to_vec(), Vec::new());
+        self.rows().put(ROW_LAID.to_vec(), LAYOUT.to_vec());
         self.rows().write_now()?;
         fs::create_dir_all(heads)?;
         fs::write(heads.join(INDEXED), b"")?;

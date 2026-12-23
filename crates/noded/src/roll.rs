@@ -215,7 +215,7 @@ mod tests {
             from: 1,
         };
         workspace
-            .mark_founded(&descriptor, &stamp, None::<&u64>)
+            .mark_founded(&descriptor, &stamp, None::<&statesync::Anchor>)
             .unwrap();
         std::fs::remove_file(dir.path().join("contract")).unwrap();
         let rolled = |workspace: Workspace| {

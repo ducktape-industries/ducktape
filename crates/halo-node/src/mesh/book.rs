@@ -10,6 +10,9 @@ use halo::{Lane, Seat};
 use serde::{Deserialize, Serialize};
 
 use crate::mesh::TARGET;
+use lanes::KeptLanes;
+
+mod lanes;
 
 pub(crate) const FILE: &str = "halo-peers.json";
 
@@ -162,7 +165,7 @@ impl Book {
     }
 
     pub(crate) fn keep_lanes(&mut self, lanes: &[Lane]) {
-        let encoded = hex::encode(abi::encode(&lanes.to_vec()));
+        let encoded = hex::encode(stored::encode(&KeptLanes::from(lanes)));
         if self.kept.lanes.as_deref() == Some(encoded.as_str()) {
             return;
         }
@@ -172,7 +175,7 @@ impl Book {
 
     pub(crate) fn lanes(&self) -> Option<Vec<Lane>> {
         let bytes = hex::decode(self.kept.lanes.as_deref()?).ok()?;
-        abi::decode(&bytes).ok()
+        stored::decode::<KeptLanes>(&bytes).ok().map(Vec::from)
     }
 
     fn save(&self) {
