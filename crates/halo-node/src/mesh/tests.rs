@@ -2,6 +2,9 @@ use std::collections::HashMap;
 
 use abi::role::halo::Class;
 use commonware_cryptography::Signer as _;
+use commonware_runtime::{Runner as _, Supervisor as _, tokio as runtime};
+use node_home::{LightSettings, Workspace};
+use tokio_tungstenite::tungstenite::Message;
 
 use super::*;
 
@@ -472,32 +475,228 @@ fn a_halo_that_entered_by_an_access_text_finds_its_network_again_after_a_restart
 }
 
 #[tokio::test]
-async fn a_halo_says_it_is_away_when_its_last_link_goes_and_reached_when_one_opens() {
+async fn a_halo_says_why_it_is_away_when_it_has_no_way_in_and_reached_when_it_has_one() {
     let told = Arc::new(std::sync::Mutex::new(Vec::new()));
     let reach: crate::Reaching = {
         let told = told.clone();
         Arc::new(move |reach| told.lock().unwrap().push(reach))
     };
     let heard = || std::mem::take(&mut *told.lock().unwrap());
-    let way = |n| Way {
+    let through = |n| {
+        WayIn::Through(Way {
+            member: key(n),
+            since_ms: 1,
+        })
+    };
+    let reached = || vec![crate::Reach::Reached];
+    let away = |why: Why| vec![crate::Reach::Away(why.to_string())];
+    let (choosing, way_in) = watch::channel(WayIn::Asking);
+    let telling = reach_told(way_in, reach);
+    tokio::pin!(telling);
+    assert!(futures::poll!(&mut telling).is_pending());
+    let told_at_each = [
+        (WayIn::Away(Why::Unlinked), Vec::new()),
+        (through(1), reached()),
+        (through(2), Vec::new()),
+        (WayIn::Asking, Vec::new()),
+        (WayIn::Away(Why::Behind), away(Why::Behind)),
+        (WayIn::Asking, Vec::new()),
+        (WayIn::Away(Why::Behind), Vec::new()),
+        (through(1), reached()),
+        (WayIn::Away(Why::Unlinked), away(Why::Unlinked)),
+    ];
+    for (now, told) in told_at_each {
+        choosing.send_replace(now.clone());
+        assert!(futures::poll!(&mut telling).is_pending());
+        assert_eq!(heard(), told, "at {now:?}");
+    }
+}
+
+#[test]
+fn a_halo_dials_the_relay_that_answered_first_and_every_other_member_it_trusts_beside_it() {
+    assert_eq!(
+        relay_first(key(2), vec![key(1), key(2), key(3)]),
+        vec![key(2), key(1), key(3)]
+    );
+    assert_eq!(relay_first(key(4), vec![key(1)]), vec![key(4), key(1)]);
+}
+
+#[tokio::test]
+async fn a_round_comes_once_the_halo_goes_through_another_member_and_not_while_it_has_none() {
+    let through = |n| Way {
         member: key(n),
         since_ms: 1,
     };
-    let (linking, linked) = watch::channel(Vec::new());
-    let telling = reach_told(linked, reach);
-    tokio::pin!(telling);
-    assert!(futures::poll!(&mut telling).is_pending());
-    assert_eq!(heard(), []);
-    linking.send_replace(vec![way(1), way(2)]);
-    assert!(futures::poll!(&mut telling).is_pending());
-    assert_eq!(heard(), [crate::Reach::Reached]);
-    linking.send_replace(vec![way(2)]);
-    assert!(futures::poll!(&mut telling).is_pending());
-    assert_eq!(heard(), []);
-    linking.send_replace(Vec::new());
-    assert!(futures::poll!(&mut telling).is_pending());
-    assert_eq!(heard(), [crate::Reach::Away(UNLINKED.to_owned())]);
-    linking.send_replace(vec![way(1)]);
-    assert!(futures::poll!(&mut telling).is_pending());
-    assert_eq!(heard(), [crate::Reach::Reached]);
+    let from = through(1);
+    let (choosing, mut way_in) = watch::channel(WayIn::Through(from.clone()));
+    let mut moved = std::pin::pin!(way_moved(&mut way_in, Some(&from)));
+    for same in [
+        WayIn::Asking,
+        WayIn::Away(Why::Untold),
+        WayIn::Through(from.clone()),
+    ] {
+        choosing.send_replace(same);
+        assert!(futures::poll!(moved.as_mut()).is_pending());
+    }
+    choosing.send_replace(WayIn::Through(through(2)));
+    moved.await;
+}
+
+const CHAIN: &str = "home-1";
+const EPOCH_LENGTH: u64 = 64;
+const TRUSTED_EPOCH: u64 = 5;
+
+fn bound() -> std::net::UdpSocket {
+    std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap()
+}
+
+fn node(context: &runtime::Context, seed: u64, udp: std::net::UdpSocket) -> Halo {
+    let config = halo::Config {
+        chain: CHAIN.to_owned(),
+        egress_bytes_per_sec: None,
+        udp: udp.into(),
+        queues: halo::Queues::default(),
+        reach: halo::Https::shared(),
+        admission: Some(Arc::new(Introduced)),
+    };
+    Halo::start(context, PrivateKey::from_seed(seed), config).unwrap()
+}
+
+fn tells_its_lanes_and_head(node: &Halo, height: u64) -> mpsc::UnboundedReceiver<()> {
+    let served = lane(halo_lane::LANE, 2, Class::Member, true);
+    node.plane().lanes(vec![served]);
+    let Ok(streams) = node.plane().streams(halo_lane::LANE, 8) else {
+        panic!("the lane is bound once");
+    };
+    let head = Head {
+        height,
+        id: [0; 32],
+        time: 0,
+    };
+    let (asked, asks) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut hearing = Vec::new();
+        while let Some(inbound) = streams.accept().await {
+            let _ = asked.send(());
+            let stream = Box::pin(inbound.stream);
+            let Ok(mut heard) = tokio_tungstenite::accept_async(stream).await else {
+                continue;
+            };
+            let told = Message::Binary(abi::encode(&head));
+            let _ = futures::SinkExt::send(&mut heard, told).await;
+            hearing.push(heard);
+        }
+    });
+    asks
+}
+
+fn light(dir: &std::path::Path, client: &Client, validators: [u64; 2]) -> LightNode {
+    let settings = LightSettings {
+        network: CHAIN.to_owned(),
+        epoch_length: EPOCH_LENGTH,
+        epoch: TRUSTED_EPOCH,
+        validators: validators
+            .map(|seed| hex::encode(key(seed).as_ref()))
+            .to_vec(),
+        verify: false,
+    };
+    LightNode::open(&Workspace::at(dir), &settings, client).unwrap()
+}
+
+async fn goes_past_the_peer_that_answers_first(
+    context: runtime::Context,
+    first_is_at: Option<u64>,
+) {
+    let (first_at, late_at) = (bound(), bound());
+    let peers = [&first_at, &late_at].map(|udp| udp.local_addr().unwrap().to_string());
+    let first = node(&context.child("first"), 1, first_at);
+    if let Some(height) = first_is_at {
+        tells_its_lanes_and_head(&first, height);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let tunnels = tunnels(dir.path()).unwrap();
+    let client = tunnels[0].client().unwrap();
+    let halo = context.child("halo");
+    let reach: Reaching = Arc::new(|_| {});
+    let joined = Mesh::join(
+        &halo,
+        PrivateKey::from_seed(3),
+        Book::open(dir.path()),
+        bound(),
+        peers.to_vec(),
+        None,
+        CHAIN.to_owned(),
+        Some(Arc::new(light(dir.path(), &client, [1, 2]))),
+        tunnels,
+        watch::channel(0).0,
+        &reach,
+    );
+    let answers_late = async {
+        first.linked(&key(3)).await;
+        let late = node(&context.child("late"), 2, late_at);
+        tells_its_lanes_and_head(&late, TRUSTED_EPOCH * EPOCH_LENGTH);
+        late
+    };
+    let (mesh, _late) = futures::join!(joined, answers_late);
+    let mesh = mesh.unwrap();
+    let mut way_in = mesh.way_in();
+    let is_late = |now: &WayIn| now.through().is_some_and(|way| way.member == key(2));
+    tokio::select! {
+        _ = mesh.keep(client, None) => panic!("a mesh is kept for as long as its halo runs"),
+        through = way_in.wait_for(is_late) => assert!(through.is_ok()),
+    }
+}
+
+#[test]
+fn a_first_start_goes_past_a_first_peer_that_is_behind_to_one_that_answers_later() {
+    let behind = Some(TRUSTED_EPOCH * EPOCH_LENGTH - 1);
+    let runner = runtime::Runner::default();
+    runner.start(|context| goes_past_the_peer_that_answers_first(context, behind));
+}
+
+#[test]
+fn a_first_start_goes_past_a_first_peer_that_tells_no_lanes_to_one_that_answers_later() {
+    let runner = runtime::Runner::default();
+    runner.start(|context| goes_past_the_peer_that_answers_first(context, None));
+}
+
+#[test]
+fn a_halo_no_validator_answered_is_not_held_by_a_member_that_is_behind() {
+    let runner = runtime::Runner::default();
+    runner.start(|context| async move {
+        let (behind_at, halo_at) = (bound(), bound());
+        let peers = vec![behind_at.local_addr().unwrap().to_string()];
+        let halo_seat = seat(3, Some(&halo_at.local_addr().unwrap().to_string()), None);
+        let behind = node(&context.child("behind"), 4, behind_at);
+        let mut asks = tells_its_lanes_and_head(&behind, TRUSTED_EPOCH * EPOCH_LENGTH - 1);
+        let dir = tempfile::tempdir().unwrap();
+        let tunnels = tunnels(dir.path()).unwrap();
+        let client = tunnels[0].client().unwrap();
+        let mut book = Book::open(dir.path());
+        book.add([seat(1, None, None)]);
+        let halo = context.child("halo");
+        let reach: Reaching = Arc::new(|_| {});
+        let joined = Mesh::join(
+            &halo,
+            PrivateKey::from_seed(3),
+            book,
+            halo_at,
+            peers,
+            None,
+            CHAIN.to_owned(),
+            Some(Arc::new(light(dir.path(), &client, [1, 2]))),
+            tunnels,
+            watch::channel(0).0,
+            &reach,
+        );
+        let links_late = async {
+            asks.recv().await.unwrap();
+            let validator = node(&context.child("validator"), 1, bound());
+            tells_its_lanes_and_head(&validator, TRUSTED_EPOCH * EPOCH_LENGTH);
+            validator.seat(vec![halo_seat]);
+            validator
+        };
+        let (mesh, _validator) = futures::join!(joined, links_late);
+        assert_eq!(mesh.unwrap().dialing.borrow().first(), Some(&key(1)));
+    });
 }

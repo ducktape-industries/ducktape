@@ -456,3 +456,24 @@ async fn a_nodes_ping_is_answered_while_the_reader_of_its_pushes_awaits_somethin
     let answered = node.next().await.unwrap().unwrap();
     assert_eq!(answered, Message::Pong(height));
 }
+
+#[tokio::test]
+async fn a_nodes_heads_are_heard_over_a_stream_already_open_to_it() {
+    let (near, far) = tokio::io::duplex(1 << 10);
+    let head = Head {
+        height: 7,
+        id: [1; 32],
+        time: 3,
+    };
+    let node = async {
+        let mut node = tokio_tungstenite::accept_async(far).await.unwrap();
+        let told = Message::Binary(abi::encode(&head));
+        futures::SinkExt::send(&mut node, told).await.unwrap();
+    };
+    let hearing = async {
+        let mut heads = heads_over(near).await.unwrap();
+        assert_eq!(heads.next().await.unwrap().unwrap(), head);
+        assert!(!matches!(heads.next().await, Some(Ok(_))));
+    };
+    futures::join!(node, hearing);
+}

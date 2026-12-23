@@ -226,6 +226,8 @@ mod tests {
         assert!(unreached(&node_client::Error::Unlanded));
         let refusal = abi::Refusal::new(abi::reason::WRONG_STATE, "already reported");
         assert!(!unreached(&node_client::Error::Refused(refusal)));
+        let elsewhere = abi::Refusal::new(abi::reason::ANCHOR, "no such block here");
+        assert!(unreached(&node_client::Error::Refused(elsewhere)));
         assert!(matches!(Unsaid::of(failed(502)), Unsaid::Unreached(_)));
     }
 

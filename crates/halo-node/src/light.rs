@@ -166,9 +166,12 @@ where
     Ok(sought)
 }
 
+fn first_of(trust: &Trust) -> u64 {
+    trust.epoch.saturating_mul(trust.epoch_length)
+}
+
 fn behind(trust: &Trust, proven: u64, heard: u64) -> Early {
-    let first_of_the_trusted_epoch = trust.epoch.saturating_mul(trust.epoch_length);
-    let last_before_the_trusted_epoch = first_of_the_trusted_epoch.saturating_sub(1);
+    let last_before_the_trusted_epoch = first_of(trust).saturating_sub(1);
     Early {
         trusted: trust.epoch,
         proven,
@@ -232,6 +235,11 @@ impl LightNode {
 
     pub fn stamps(&self) -> bool {
         self.stamps.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn first_of_the_trusted_epoch(&self) -> u64 {
+        let trust = self.trust.lock();
+        first_of(&trust.unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 
     pub fn trusted(&self) -> Result<Trust, String> {

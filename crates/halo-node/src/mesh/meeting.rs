@@ -6,12 +6,13 @@ use std::collections::HashMap;
 use commonware_cryptography::ed25519::PublicKey;
 use futures::future::{BoxFuture, FutureExt as _, Shared};
 use futures::{Stream, StreamExt as _};
-use halo::{Peering, Seat};
+use halo::{Class, Peering, Seat};
 use light::Trust;
+use node_client::seating;
 use node_client::wire::Head;
-use node_client::{Client, seating};
 
 use super::{Mesh, TARGET, joined_lanes};
+use crate::tunnel::Tunnel;
 use crate::{Error, Result};
 
 /// Ends once asking the member again may tell more than it told.
@@ -38,7 +39,7 @@ pub(super) trait Members {
 
     fn relays(&self) -> Result<Relays>;
 
-    async fn linked(&self, awaited: Vec<Awaited>) -> Option<PublicKey>;
+    async fn linked(&mut self, awaited: Vec<Awaited>) -> Option<PublicKey>;
 
     async fn carried(&mut self, member: &PublicKey) -> Result<Carried>;
 }
@@ -214,7 +215,7 @@ impl Members for Mesh {
         })
     }
 
-    async fn linked(&self, awaited: Vec<Awaited>) -> Option<PublicKey> {
+    async fn linked(&mut self, awaited: Vec<Awaited>) -> Option<PublicKey> {
         self.halo.seat(self.seats());
         let halo = &self.halo;
         first_linked(awaited, |member| async move { halo.linked(&member).await }).await
@@ -227,14 +228,15 @@ impl Members for Mesh {
         let Some(light) = self.light.clone() else {
             return Ok(Carried::On(relinked));
         };
-        self.dialing.send_replace(vec![member.clone()]);
+        let tunnel = Tunnel::bind(&self.carrying, Class::Member)?;
+        let client = tunnel.client()?.asking_as(self.key.clone());
+        let _accepting = tunnel.serve_member(self.halo.clone(), member.clone())?;
         let halo = &self.halo;
         let told = halo.told_lanes(member);
         let kept = self.book.lanes();
         let carrying = async {
             let lanes = joined_lanes(told, kept).await?;
             halo.plane().lanes(lanes);
-            let client = Client::over_unix(self.member.clone())?.asking_as(self.key.clone());
             let status = client.status().await?;
             light.followed(&client).await?;
             let seats = seating(&client, &self.key, &status).await?.seats;
@@ -248,7 +250,6 @@ impl Members for Mesh {
                 Err(Error::Unrelayed("its link ended before it answered".to_owned()))
             }
         };
-        self.dialing.send_replace(Vec::new());
         match carried {
             Ok((seats, went_on)) => {
                 self.book.add(seats);
@@ -333,9 +334,10 @@ mod tests {
             })
         }
 
-        async fn linked(&self, awaited: Vec<Awaited>) -> Option<PublicKey> {
+        async fn linked(&mut self, awaited: Vec<Awaited>) -> Option<PublicKey> {
+            let linked = &self.linked;
             first_linked(awaited, |member| async move {
-                let open = self.linked.contains(&member);
+                let open = linked.contains(&member);
                 if !open {
                     std::future::pending::<()>().await;
                 }

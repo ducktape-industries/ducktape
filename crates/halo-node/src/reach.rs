@@ -11,10 +11,9 @@ use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use halo::{Class, Halo, Lane, Seat, Udp, Unmet};
 use node_client::{Client, coordinator_seats};
 use node_seal::reach::{Pass, Unread};
-use tokio::task::AbortHandle;
 
 use crate::mesh::{TARGET, joined_lanes};
-use crate::tunnel::Tunnel;
+use crate::tunnel::{Accepting, Tunnel};
 use crate::{Error, Result};
 
 const SOCKET: &str = "halo-source.sock";
@@ -53,7 +52,7 @@ pub struct Reached {
 
 struct Passage {
     node: PublicKey,
-    accepting: AbortHandle,
+    _accepting: Accepting,
     own: Option<Arc<Halo>>,
 }
 
@@ -128,7 +127,6 @@ impl Reached {
 
 impl Drop for Passage {
     fn drop(&mut self) {
-        self.accepting.abort();
         if let Some(halo) = &self.own {
             halo.unlink(&self.node);
         }
@@ -257,7 +255,7 @@ fn over(halo: Arc<Halo>, node: PublicKey, dir: &Path) -> Result<Reached> {
         client,
         passage: Some(Passage {
             node,
-            accepting,
+            _accepting: accepting,
             own: None,
         }),
     })

@@ -1,5 +1,5 @@
 use abi::role::HALO;
-use abi::{Roles, Root};
+use abi::{Refusal, Roles, Root, reason};
 use node_client::wire::Pushed;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -8,7 +8,7 @@ use tokio::sync::watch;
 
 use super::{
     Entries, Failed, Moved, ROLES, asked, codes_moved, failed, held, lacking, placements_moved,
-    roles_told,
+    posted, roles_told,
 };
 
 fn roles(halo: &str) -> Roles {
@@ -142,6 +142,41 @@ async fn a_halo_starting_while_its_node_is_away_waits_for_the_first_head() {
     assert_eq!(times.load(Ordering::SeqCst), 2);
 }
 
+fn refused(why: &str) -> node_client::Error {
+    node_client::Error::Refused(Refusal::new(why, "no"))
+}
+
+#[tokio::test]
+async fn a_node_that_does_not_know_the_block_a_follow_was_signed_at_is_away_until_its_next_head() {
+    let (newest, mut heads) = watch::channel(Some(1u64));
+    let times = AtomicUsize::new(0);
+    let ask = || {
+        let time = times.fetch_add(1, Ordering::SeqCst);
+        async move {
+            match time {
+                0 => Err(refused(reason::ANCHOR)),
+                _ => Ok("following"),
+            }
+        }
+    };
+    let mut asking = Box::pin(asked(ask, &mut heads, "roles"));
+    assert!(futures::poll!(&mut asking).is_pending());
+    assert_eq!(times.load(Ordering::SeqCst), 1);
+    newest.send_replace(Some(2));
+    assert!(matches!(asking.await, Ok("following")));
+}
+
+#[tokio::test]
+async fn a_post_refused_for_any_reason_its_own_anchor_included_is_answered_at_once() {
+    let (_newest, mut heads) = watch::channel(Some(1u64));
+    for why in [reason::ANCHOR, reason::UNAUTHORIZED] {
+        let answered = posted(|| async move { Err::<(), _>(refused(why)) }, &mut heads).await;
+        assert!(
+            matches!(answered, Err(node_client::Error::Refused(refusal)) if refusal.reason == why)
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_node_that_refuses_what_the_halo_asks_ends_it_at_once() {
     let (_newest, mut heads) = watch::channel(Some(1u64));
@@ -171,6 +206,10 @@ fn a_node_that_fails_is_busy_or_does_not_answer_is_away_and_one_that_refuses_is_
     assert!(matches!(failed(&the_node_failed(404)), Failed::Refused));
     let unread = node_client::Error::Setup("unread".to_owned());
     assert!(matches!(failed(&unread), Failed::Refused));
+    assert!(matches!(
+        failed(&refused(reason::UNAUTHORIZED)),
+        Failed::Refused
+    ));
 }
 
 #[test]

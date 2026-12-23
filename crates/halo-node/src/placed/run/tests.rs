@@ -379,7 +379,7 @@ async fn a_send_the_stopping_node_failed_waits_for_its_next_head_and_lands_witho
             }
         }
     };
-    let mut sending = Box::pin(state::asked(send, &mut heads, "submit"));
+    let mut sending = Box::pin(state::posted(send, &mut heads));
     assert!(futures::poll!(&mut sending).is_pending());
     assert_eq!(
         sends.load(Ordering::SeqCst),
@@ -389,6 +389,13 @@ async fn a_send_the_stopping_node_failed_waits_for_its_next_head_and_lands_witho
     newest.send_replace(Some(2));
     assert!(matches!(sent(sending.await), Sent::Landed));
     assert_eq!(sends.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_send_whose_own_anchor_aged_out_comes_back_to_be_signed_again_without_a_new_head() {
+    let (_newest, mut heads) = watch::channel(Some(1u64));
+    let sending = state::posted(|| async { refused(reason::ANCHOR) }, &mut heads);
+    assert!(matches!(sent(sending.await), Sent::AgedOut));
 }
 
 #[tokio::test]
@@ -404,7 +411,7 @@ async fn a_send_cut_off_once_its_node_took_it_is_held_when_sent_again_and_is_loo
             }
         }
     };
-    let mut sending = Box::pin(state::asked(send, &mut heads, "submit"));
+    let mut sending = Box::pin(state::posted(send, &mut heads));
     assert!(futures::poll!(&mut sending).is_pending());
     newest.send_replace(Some(2));
     assert_eq!(pooled(sending.await), Ok(()));

@@ -126,6 +126,19 @@ fn a_moved_trust_is_kept_in_the_workspace_for_the_next_start() {
 }
 
 #[test]
+fn the_first_height_of_the_trusted_epoch_moves_with_the_trust_and_outlives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = Workspace::at(dir.path());
+    let node = Client::new("http://127.0.0.1:9");
+    let light = LightNode::open(&workspace, &settings(), &node).unwrap();
+    assert_eq!(light.first_of_the_trusted_epoch(), 320);
+    light.moved(trust("duckpond", 64, 9)).unwrap();
+    assert_eq!(light.first_of_the_trusted_epoch(), 576);
+    let restarted = LightNode::open(&workspace, &settings(), &node).unwrap();
+    assert_eq!(restarted.first_of_the_trusted_epoch(), 576);
+}
+
+#[test]
 fn a_trust_an_earlier_release_kept_is_read_at_the_next_start() {
     let dir = tempfile::tempdir().unwrap();
     let kept = [

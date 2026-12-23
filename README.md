@@ -1438,13 +1438,13 @@ comes back whole.
 ### Halos
 
 A halo is a key with no node of its own: the `halo` binary, holding no
-consensus and no state, which reaches the network through any member, checks
-what it is told against the chain, serves its computer's programs the node API
-(below), and runs the program code placed on it within the grants its owner
-allows (halo's `Allow`, the node's own `w/<node>` row, read through its light
-node; with none, all it accepts). It exits 75 (EX_TEMPFAIL) when it loses every
-endpoint to its network, which starting it again mends, and 1 on any other
-failure. The service `halo service install` writes starts it again after either.
+consensus and no state, which reaches the network through a member whose node is
+at the chain's present, checks what it is told against the chain, serves its
+computer's programs the node API (below), and runs the program code placed on it
+within the grants its owner allows (halo's `Allow`, the node's own `w/<node>`
+row, read through its light node; with none, all it accepts). It exits 75
+(EX_TEMPFAIL) when it loses every endpoint to its network, which starting it
+again mends, and 1 on any other failure. The service `halo service install` writes starts it again after either.
 On stdout it says `key <hex>` (its node key) and then `http <url>` (the address
 it serves), a line each, for whatever runs it. A program may run
 a halo in its own process instead, through the same `halo_node::process::run`
@@ -1452,7 +1452,7 @@ with `RunBy::Host`: it stops the halo by the host's `stop`, a first join through
 `Bootstrap::join` included, hears its key and
 address there in place of stdout, hears by `reach` each time the halo reaches its
 network or is away from it and why (a halo that is away goes on waiting for a
-link), and its own log takes the halo's lines. Either
+member to go through), and its own log takes the halo's lines. Either
 way the run records how it ended in its workspace's hold. Whatever program hosts
 a halo answers first, through `halo_node::child_verb`, the verbs the halo starts
 its own program with (`keep`, `confine`, `enter`, `lead`, the confined file call, git's
@@ -1475,18 +1475,32 @@ the node API on `--http`. A peer is a halo `host:port`,
 reached over UDP, or a node's `wss://` (or `ws://`) address, reached as QUIC in
 a WebSocket, which is how a validator whose host name resolves only to a proxy
 that carries no UDP is reached. It keeps every relay it has known in
-`halo-peers.json` in its workspace and starts from the one that served last;
+`halo-peers.json` in its workspace. At its start it asks all of them and its
+peers for their nodes' keys at once. The first answer it trusts lets it go on, and
+each later one is dialed as it comes;
 once it reads the chain, it seats and dials only the members the chain names,
 at the halo addresses they registered, so a member the validators removed or one
-that cleared its address (`clear_halo`) is no longer dialed there. It serves the
-lane table the first member it dials and holds a link to tells it, and the table
-it kept in `halo-peers.json` only until a linked member tells one.
+that cleared its address (`clear_halo`) is no longer dialed there. A link to a
+member says who its node is and nothing of how far it has come: a new member
+holds links for as long as it still fetches the chain. So the halo asks each
+member it holds a link to for its heads, and goes through the first, in the order
+it dials them, that told one at or past the first height of the epoch its
+`[light]` trusts, which the network has passed. A node still before that height
+would answer every read from the past, so it counts as away until its heads come
+that far. While every linked member is behind, or none holds a link, the halo is
+away and its connections wait. When the member it goes through loses its link or
+ends its heads, the halo asks the others. A halo with no `[light]` trusts no
+height and goes through any linked member that tells a head. It serves the lane
+table the member it goes through tells it; before there is one, the table the
+first member it dials and holds a link to tells it, and the table it kept in
+`halo-peers.json` only until a linked member tells one.
 Of the lanes that share number 255 a member tells one, and the halo takes the
 others from the table it reads on chain. Meeting a member
 and trusting it are two steps: a halo that slept while the validators changed asks
 the first member that links for the proofs of each change since the set it trusts,
 whoever that member is, dials the validators those proofs name, and takes only one of
-them as its relay. A member that did not answer (`halo_trust_unanswered`) is asked again
+them as its relay. It asks over a connection to that member alone, so one whose node is
+behind keeps the halo from no other member. A member that did not answer (`halo_trust_unanswered`) is asked again
 over its next link, and one that was itself behind also once it tells a head in a later
 epoch. Only a member whose proofs do not lead on from the halo's trust
 (`halo_trust_unlinked`) is asked no more; where that is every member, the halo needs a
@@ -1822,10 +1836,11 @@ sockets, `/v1/session` among them, take a message of at most
 `wire::SESSION_MESSAGE_BYTES`, as a node's own session does. The halo
 reaches its relay through a tunnel it listens for on a Unix socket in its
 workspace (`halo-member.sock`, mode 0600, so no host firewall stands between
-them and no other local user rides it). A connection waits there while no
-linked member can be reached. Once a member it reaches has refused or failed
-the stream and no linked member took it, the tunnel closes the connection, so
-the call asking through it fails instead of waiting.
+them and no other local user rides it). A connection waits there while the halo
+has no member to go through (§ Halos). One that the member refuses or fails, or
+that finds no linked member telling its heads, has the halo ask its members
+again, once; if it is refused again the tunnel closes it, so the call asking
+through it fails instead of waiting.
 
 ## Configure a node
 
@@ -2223,7 +2238,8 @@ closed session's last message gets to reach the client before the connection
 is closed under it. `--halo-lane-backlog` is how many halo lane streams halo nodes
 opened wait for the node to take them. A member answers every stream's hello with one byte,
 taken or why not (`no_lane`, `critical_unseated`, `unbound`, `backlog_full`), so a stream past
-a lane's backlog fails at its open and a halo's tunnel goes on to the next member. A node's
+a lane's backlog fails at its open, and a halo refused so asks its linked members once more which
+to go through before it closes the connection (§ The node API on a halo's computer). A node's
 halo holds the streams that arrive while the node starts and answers none of them until the node
 has bound its lanes and runs their servers, so a halo linked to a starting member is answered by
 what it serves, never refused a lane it is about to serve; a halo node's plane answers each
@@ -2785,7 +2801,8 @@ blob read goes on past a cut answer, from the byte it holds, for as long as each
 answer brings more (`/v1/blobs/ranges`, below).
 
 A halo's placed runs ask their node again at its next head when it did not
-answer, so a run whose call a dropped link cut finishes once the link is back.
+answer or did not know the block the ask was signed at, so a run whose call a
+dropped link cut finishes once the link is back.
 A frame it sends again that the node already holds counts as sent; one refused
 because its anchor aged out counts as sent if the chain carried it, and is
 signed again at a newer head if not. A frame the node took is carried until a
@@ -2799,6 +2816,7 @@ that waited on it answers that. The halo's own housekeeping (listing its
 placements, its head stream, compute's talk) asks once and tries again on the
 next head. A mesh round asks once too, and the next round comes when the chain
 writes what the round read, a link to a member the halo dials opens or closes,
+an address it asked at its start answers, the halo goes through another member,
 or that member tells new lanes; after a failed round it also comes on the next
 head the halo hears.
 

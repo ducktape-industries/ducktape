@@ -11,7 +11,7 @@ use tokio::sync::watch;
 use tokio::task::AbortHandle;
 
 use crate::mesh::ways_linked;
-use crate::tunnel::{Tunnel, Way};
+use crate::tunnel::{Guide, Tunnel, Unopened, Way};
 
 pub const SOCKET: &str = "members.sock";
 
@@ -21,6 +21,42 @@ pub struct Members {
     linked: watch::Receiver<Vec<Way>>,
     moves: Arc<watch::Sender<u64>>,
     tasks: Vec<AbortHandle>,
+}
+
+/// Takes a connection to each linked member in turn until one opens it, and closes it once a member
+/// refused and no other opened it.
+#[derive(Clone)]
+struct EachLinked {
+    linked: watch::Receiver<Vec<Way>>,
+    untried: std::vec::IntoIter<Way>,
+    refused: bool,
+}
+
+impl EachLinked {
+    fn of(mut linked: watch::Receiver<Vec<Way>>) -> EachLinked {
+        linked.mark_changed();
+        EachLinked {
+            linked,
+            untried: Vec::new().into_iter(),
+            refused: false,
+        }
+    }
+}
+
+impl Guide for EachLinked {
+    async fn next(&mut self, before: Option<Unopened>) -> Option<PublicKey> {
+        self.refused |= before == Some(Unopened::Refused);
+        loop {
+            if let Some(way) = self.untried.next() {
+                return Some(way.member);
+            }
+            if self.refused {
+                return None;
+            }
+            self.linked.changed().await.ok()?;
+            self.untried = self.linked.borrow_and_update().clone().into_iter();
+        }
+    }
 }
 
 impl Drop for Members {
@@ -53,11 +89,20 @@ impl Members {
                 }
             }
         };
-        let linking = ways_linked(halo.peering(), dialing, linking, moves.clone());
-        let (_, accepting) = tunnel.serve(halo.plane().clone(), linked.clone())?;
+        let linking = ways_linked(halo.peering(), dialing, linking);
+        let moving = {
+            let (mut linked, moves) = (linked.clone(), moves.clone());
+            async move {
+                while linked.changed().await.is_ok() {
+                    moves.send_modify(|moves| *moves += 1);
+                }
+            }
+        };
+        let accepting = tunnel.serve(halo.plane().clone(), EachLinked::of(linked.clone()))?;
         let tasks = vec![
             tokio::spawn(ordering).abort_handle(),
             tokio::spawn(linking).abort_handle(),
+            tokio::spawn(moving).abort_handle(),
             accepting,
         ];
         Ok(Members {
@@ -210,6 +255,32 @@ mod tests {
             since_ms: 0,
         };
         members.iter().map(way).collect()
+    }
+
+    #[test]
+    fn a_connection_a_member_refuses_goes_on_to_the_next_and_closes_once_none_is_left() {
+        let [refuses, unlinked] = [0, 1].map(|n| keys()[n].clone());
+        let ways = ways_of(&[refuses.clone(), unlinked.clone()]);
+        let (_linking, linked) = watch::channel(ways);
+        let mut guide = EachLinked::of(linked);
+        let mut next = |before| guide.next(before).now_or_never();
+        assert_eq!(next(None), Some(Some(refuses)));
+        assert_eq!(next(Some(Unopened::Refused)), Some(Some(unlinked)));
+        assert_eq!(next(Some(Unopened::Unlinked)), Some(None));
+    }
+
+    #[test]
+    fn a_connection_waits_for_the_next_link_while_no_member_answered_it() {
+        let member = keys()[0].clone();
+        let (linking, linked) = watch::channel(Vec::new());
+        let mut guide = EachLinked::of(linked);
+        let mut next = |before| guide.next(before).now_or_never();
+        assert_eq!(next(None), None);
+        linking.send_replace(ways_of(std::slice::from_ref(&member)));
+        assert_eq!(next(None), Some(Some(member.clone())));
+        assert_eq!(next(Some(Unopened::Unlinked)), None);
+        linking.send_replace(ways_of(std::slice::from_ref(&member)));
+        assert_eq!(next(Some(Unopened::Unlinked)), Some(Some(member)));
     }
 
     #[test]

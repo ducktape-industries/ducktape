@@ -1,5 +1,5 @@
 //! A Unix socket in a workspace whose every connection goes over halo to a member on the
-//! `ducktape/halo` lane: a halo's way to its network waits until a member it dials holds a link, and
+//! `ducktape/halo` lane: who dials the members guides each connection to the one it opens to next, and
 //! one to a single member closes at once while halo holds no link to it.
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -11,13 +11,13 @@ use halo_lane::LANE as HALO_LANE;
 use node_client::Client;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::watch;
 use tokio::task::AbortHandle;
 
 use crate::mesh::TARGET;
 
 pub const MEMBER: &str = "halo-member.sock";
 pub const ATTACHED: &str = "halo-attached.sock";
+pub(crate) const CARRYING: &str = "halo-carrying.sock";
 
 pub struct Tunnel {
     listener: std::os::unix::net::UnixListener,
@@ -53,24 +53,19 @@ impl Tunnel {
     pub(crate) fn serve(
         self,
         plane: Plane<Arc<Links>>,
-        linked: watch::Receiver<Vec<Way>>,
-    ) -> std::io::Result<(watch::Receiver<Option<PublicKey>>, AbortHandle)> {
+        guide: impl Guide,
+    ) -> std::io::Result<AbortHandle> {
         let listener = UnixListener::from_std(self.listener)?;
-        let (passing, through) = watch::channel(None);
         let class = self.class;
-        let ways = Ways {
-            linked,
-            passing: Arc::new(passing),
-        };
         let accepting = tokio::spawn(accepting(listener, move |local| {
             let plane = plane.clone();
             let open = move |member: PublicKey| {
                 let plane = plane.clone();
                 async move { plane.open(HALO_LANE, &member, class, &[]).await }
             };
-            tokio::spawn(piped(local, open, ways.clone()));
+            tokio::spawn(piped(local, open, guide.clone()));
         }));
-        Ok((through, accepting.abort_handle()))
+        Ok(accepting.abort_handle())
     }
 
     /// Carries each connection to `member` alone and closes one it cannot carry, so its client fails
@@ -79,13 +74,22 @@ impl Tunnel {
         self,
         halo: Arc<Halo>,
         member: PublicKey,
-    ) -> std::io::Result<AbortHandle> {
+    ) -> std::io::Result<Accepting> {
         let listener = UnixListener::from_std(self.listener)?;
         let class = self.class;
         let accepting = tokio::spawn(accepting(listener, move |local| {
             tokio::spawn(carried(local, halo.clone(), member.clone(), class));
         }));
-        Ok(accepting.abort_handle())
+        Ok(Accepting(accepting.abort_handle()))
+    }
+}
+
+/// A tunnel to a single member, which takes connections for as long as this is held.
+pub(crate) struct Accepting(AbortHandle);
+
+impl Drop for Accepting {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -108,10 +112,28 @@ pub(crate) fn ways(dialing: &[PublicKey], connected: &[Linked]) -> Vec<Way> {
         .collect()
 }
 
-#[derive(Clone)]
-struct Ways {
-    linked: watch::Receiver<Vec<Way>>,
-    passing: Arc<watch::Sender<Option<PublicKey>>>,
+/// Names the members one connection is tried at, one after another; each connection has its own.
+pub(crate) trait Guide: Clone + Send + 'static {
+    /// The member to open it to now, once there is one, after what came of the last; `None` closes it.
+    fn next(&mut self, before: Option<Unopened>) -> impl Future<Output = Option<PublicKey>> + Send;
+}
+
+/// Why a member took no connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unopened {
+    /// No link carried the ask to it.
+    Unlinked,
+    /// It answered and did not take it.
+    Refused,
+}
+
+impl Unopened {
+    fn by(error: &halo::transport::Error) -> Unopened {
+        match error {
+            halo::transport::Error::Unreachable(_) => Unopened::Unlinked,
+            _ => Unopened::Refused,
+        }
+    }
 }
 
 async fn accepting(listener: UnixListener, each: impl Fn(UnixStream) + Send) {
@@ -150,75 +172,21 @@ async fn carried(mut local: UnixStream, halo: Arc<Halo>, member: PublicKey, clas
     }
 }
 
-fn unlinked(error: &halo::transport::Error) -> bool {
-    matches!(error, halo::transport::Error::Unreachable(_))
-}
-
-enum Passed {
-    Through,
-    Answered,
-    Unlinked,
-}
-
-fn passes_through(passing: &mut Option<PublicKey>, member: &PublicKey) -> bool {
-    let another_member = passing.as_ref() != Some(member);
-    if another_member {
-        *passing = Some(member.clone());
-    }
-    another_member
-}
-
-async fn piped<O, F, S>(mut local: UnixStream, open: O, mut ways: Ways)
+async fn piped<O, F, S>(mut local: UnixStream, open: O, mut guide: impl Guide)
 where
     O: Fn(PublicKey) -> F,
-    F: std::future::Future<Output = Result<S, halo::transport::Error>>,
+    F: Future<Output = Result<S, halo::transport::Error>>,
     S: AsyncRead + AsyncWrite,
 {
-    loop {
-        let linked = match ways.linked.wait_for(|linked| !linked.is_empty()).await {
-            Ok(linked) => linked.clone(),
-            Err(_) => return,
+    let mut before = None;
+    while let Some(member) = guide.next(before).await {
+        let error = match open(member.clone()).await {
+            Ok(stream) => return copied(&mut local, stream, &member).await,
+            Err(error) => error,
         };
-        match passed(&mut local, &open, &ways.passing, linked).await {
-            Passed::Through | Passed::Answered => return,
-            Passed::Unlinked => {}
-        }
-        if ways.linked.changed().await.is_err() {
-            return;
-        }
+        unopened(&member, &error);
+        before = Some(Unopened::by(&error));
     }
-}
-
-async fn passed<O, F, S>(
-    local: &mut UnixStream,
-    open: &O,
-    passing: &watch::Sender<Option<PublicKey>>,
-    linked: Vec<Way>,
-) -> Passed
-where
-    O: Fn(PublicKey) -> F,
-    F: std::future::Future<Output = Result<S, halo::transport::Error>>,
-    S: AsyncRead + AsyncWrite,
-{
-    let mut failures = Vec::new();
-    for Way { member, .. } in linked {
-        let stream = match open(member.clone()).await {
-            Ok(stream) => stream,
-            Err(error) => {
-                unopened(&member, &error);
-                failures.push(error);
-                continue;
-            }
-        };
-        passing.send_if_modified(|passing| passes_through(passing, &member));
-        copied(local, stream, &member).await;
-        return Passed::Through;
-    }
-    let a_member_answered = failures.iter().any(|error| !unlinked(error));
-    if a_member_answered {
-        return Passed::Answered;
-    }
-    Passed::Unlinked
 }
 
 fn unopened(member: &PublicKey, error: &halo::transport::Error) {

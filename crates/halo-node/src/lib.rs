@@ -1,6 +1,6 @@
-//! The halo: a key with no node of its own that reaches the network through any member, checks
-//! what it is told against the chain, serves its computer's programs the node API, and runs the
-//! approved code the network placed on it, within the grants its computer accepts and its owner allows.
+//! The halo: a key with no node of its own that reaches the network through a member at the chain's
+//! present, checks what it is told against the chain, serves its computer's programs the node API, and
+//! runs the approved code placed on it, within the grants its computer accepts and its owner allows.
 mod attached;
 mod cpus;
 mod join;
@@ -96,9 +96,9 @@ fn opened(named: &[String]) -> Result<Vec<std::path::PathBuf>> {
 /// Whether a serving halo reaches its network, told each time it changes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reach {
-    /// It holds a link to a member.
+    /// It goes through a member whose node is at the chain's present.
     Reached,
-    /// It holds none, and why; it goes on waiting for one.
+    /// It has none to go through, and why; it goes on waiting for one.
     Away(String),
 }
 
@@ -240,7 +240,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
     let heads = host.as_ref().map(placed::Host::heads);
     Box::pin(async move {
         let lost = mesh.halo.endpoint_lost();
-        let ways = mesh.ways();
+        let way_in = mesh.way_in();
         let relaying = mesh.halo.relaying();
         tokio::select! {
             () = lost => {
@@ -253,7 +253,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
             }
             served = serving => served.map_err(Error::from),
             relayed = relayed(relay, relaying) => relayed,
-            told = mesh::reach_told(ways, reach) => told,
+            told = mesh::reach_told(way_in, reach) => told,
             kept = mesh.keep(client, heads) => kept,
             hosted = placed::hosted(host) => hosted,
         }

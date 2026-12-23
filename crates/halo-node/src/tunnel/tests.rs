@@ -6,13 +6,15 @@ use axum::response::IntoResponse;
 use axum::routing::get;
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
-use futures::{FutureExt as _, StreamExt as _};
+use futures::StreamExt as _;
 use halo::Path as LinkPath;
 use std::sync::atomic::{AtomicU32, Ordering};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite;
 
 use super::*;
+use crate::mesh::way_in::{Passing, WayIn, Why};
 
 fn socket_path(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("halo-tunnel-{}-{name}.sock", std::process::id()))
@@ -35,6 +37,10 @@ fn way(member: &PublicKey, since_ms: u64) -> Way {
     }
 }
 
+fn through(member: &PublicKey, since_ms: u64) -> WayIn {
+    WayIn::Through(way(member, since_ms))
+}
+
 fn linked_since(key: &PublicKey, since_ms: u64) -> Linked {
     Linked {
         key: key.clone(),
@@ -44,13 +50,22 @@ fn linked_since(key: &PublicKey, since_ms: u64) -> Linked {
     }
 }
 
-fn through_ways(linked: watch::Receiver<Vec<Way>>) -> (Ways, watch::Receiver<Option<PublicKey>>) {
-    let (passing, through) = watch::channel(None);
-    let ways = Ways {
-        linked,
-        passing: Arc::new(passing),
-    };
-    (ways, through)
+fn passing(way_in: watch::Receiver<WayIn>) -> (Passing, mpsc::UnboundedReceiver<WayIn>) {
+    let (refused, refusals) = mpsc::unbounded_channel();
+    (Passing::to(way_in, refused), refusals)
+}
+
+async fn found_the_same_each_time(
+    mut refusals: mpsc::UnboundedReceiver<WayIn>,
+    choosing: watch::Sender<WayIn>,
+) -> Vec<WayIn> {
+    let mut refused_at = Vec::new();
+    while let Some(at) = refusals.recv().await {
+        choosing.send_replace(WayIn::Asking);
+        choosing.send_replace(at.clone());
+        refused_at.push(at);
+    }
+    refused_at
 }
 
 #[test]
@@ -106,45 +121,50 @@ fn the_ways_are_the_dialed_members_that_hold_a_link_in_dial_order() {
 }
 
 #[tokio::test]
-async fn a_held_connection_goes_through_the_member_that_links_and_never_dials_one_that_holds_none()
-{
+async fn a_held_connection_dials_no_member_before_there_is_one_to_go_through() {
     let (mut asker, local) = UnixStream::pair().unwrap();
-    let [unlinked, relinked] = [1, 2].map(member);
-    let (linking, linked) = watch::channel(Vec::new());
-    let (ways_through, through) = through_ways(linked);
+    let member = member(1);
+    let (choosing, way_in) = watch::channel(WayIn::Away(Why::Unlinked));
+    let (passing, mut refusals) = passing(way_in);
     let (mut near, far) = tokio::io::duplex(64);
     let far = Arc::new(std::sync::Mutex::new(Some(far)));
     let opened = Arc::new(std::sync::Mutex::new(Vec::new()));
     let open = {
-        let (far, opened, unlinked) = (far.clone(), opened.clone(), unlinked.clone());
+        let opened = opened.clone();
         move |to: PublicKey| {
-            let (far, opened, unlinked) = (far.clone(), opened.clone(), unlinked.clone());
+            let (far, opened) = (far.clone(), opened.clone());
             async move {
-                opened.lock().unwrap().push(to.clone());
-                if to == unlinked {
-                    std::future::pending::<()>().await;
-                }
+                opened.lock().unwrap().push(to);
                 Ok::<_, halo::transport::Error>(far.lock().unwrap().take().unwrap())
             }
         }
     };
-    tokio::spawn(piped(local, open, ways_through));
-    let dialing = [unlinked, relinked.clone()];
-    linking.send_replace(ways(&dialing, &[linked_since(&relinked, 1)]));
+    let mut held = Box::pin(piped(local, open, passing));
+    for no_way_in in [WayIn::Asking, WayIn::Away(Why::Behind)] {
+        assert!(futures::poll!(&mut held).is_pending());
+        choosing.send_replace(no_way_in);
+    }
+    assert!(futures::poll!(&mut held).is_pending());
+    assert!(opened.lock().unwrap().is_empty());
+    assert!(
+        refusals.try_recv().is_err(),
+        "a member behind refuses no connection"
+    );
+    choosing.send_replace(through(&member, 1));
+    tokio::spawn(held);
     asker.write_all(b"heads").await.unwrap();
     let mut heard = [0u8; 5];
     near.read_exact(&mut heard).await.unwrap();
     assert_eq!(&heard, b"heads");
-    assert_eq!(*opened.lock().unwrap(), vec![relinked.clone()]);
-    assert_eq!(*through.borrow(), Some(relinked));
+    assert_eq!(*opened.lock().unwrap(), vec![member]);
 }
 
 #[tokio::test]
 async fn a_way_that_fails_is_tried_again_once_its_member_links_anew() {
     let (mut asker, local) = UnixStream::pair().unwrap();
     let member = member(1);
-    let (linking, linked) = watch::channel(vec![way(&member, 1)]);
-    let (ways_through, through) = through_ways(linked);
+    let (choosing, way_in) = watch::channel(through(&member, 1));
+    let (passing, _refusals) = passing(way_in);
     let (mut near, far) = tokio::io::duplex(64);
     let far = Arc::new(std::sync::Mutex::new(Some(far)));
     let opens = Arc::new(AtomicU32::new(0));
@@ -163,87 +183,64 @@ async fn a_way_that_fails_is_tried_again_once_its_member_links_anew() {
             }
         }
     };
-    tokio::spawn(piped(local, open, ways_through));
+    tokio::spawn(piped(local, open, passing));
     first_tried.wait_for(|tried| *tried).await.unwrap();
-    assert_eq!(*through.borrow(), None);
-    linking.send_replace(vec![way(&member, 2)]);
+    choosing.send_replace(through(&member, 2));
     asker.write_all(b"ping").await.unwrap();
     let mut heard = [0u8; 4];
     near.read_exact(&mut heard).await.unwrap();
     assert_eq!(&heard, b"ping");
     assert_eq!(opens.load(Ordering::SeqCst), 2);
-    assert_eq!(*through.borrow(), Some(member));
 }
 
 #[tokio::test]
-async fn a_member_that_refuses_the_stream_answers_and_the_connection_closes() {
+async fn a_connection_refused_where_its_link_stays_has_the_members_asked_again_once_and_then_closes()
+{
+    let refused: [fn(PublicKey) -> halo::transport::Error; 2] = [
+        |member| halo::transport::Error::Refused {
+            member,
+            reason: halo::Refusal::Unbound,
+        },
+        |_| halo::transport::Error::Io(std::io::ErrorKind::UnexpectedEof.into()),
+    ];
+    for why in refused {
+        let (mut asker, local) = UnixStream::pair().unwrap();
+        let at = through(&member(1), 1);
+        let (choosing, way_in) = watch::channel(at.clone());
+        let (passing, refusals) = passing(way_in);
+        let opens = AtomicU32::new(0);
+        let open = |to: PublicKey| {
+            opens.fetch_add(1, Ordering::SeqCst);
+            async move { Err::<tokio::io::DuplexStream, _>(why(to)) }
+        };
+        let asked_again = found_the_same_each_time(refusals, choosing);
+        let ((), refused_at) = futures::join!(piped(local, open, passing), asked_again);
+        assert_eq!(refused_at, vec![at]);
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+        let mut heard = Vec::new();
+        assert_eq!(asker.read_to_end(&mut heard).await.unwrap(), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_connection_that_finds_no_member_telling_its_heads_goes_through_one_that_does_when_asked_again()
+ {
     let (mut asker, local) = UnixStream::pair().unwrap();
-    let member = member(1);
-    let (_linking, linked) = watch::channel(vec![way(&member, 1)]);
-    let (ways_through, through) = through_ways(linked);
-    let refused = member.clone();
+    let (choosing, way_in) = watch::channel(WayIn::Away(Why::Untold));
+    let (passing, mut refusals) = passing(way_in);
+    let (mut near, far) = tokio::io::duplex(64);
+    let far = Arc::new(std::sync::Mutex::new(Some(far)));
     let open = move |_: PublicKey| {
-        let member = refused.clone();
-        async move {
-            Err::<tokio::io::DuplexStream, _>(halo::transport::Error::Refused {
-                member,
-                reason: halo::Refusal::Unbound,
-            })
-        }
+        let far = far.clone();
+        async move { Ok::<_, halo::transport::Error>(far.lock().unwrap().take().unwrap()) }
     };
-    piped(local, open, ways_through).await;
-    let mut heard = Vec::new();
-    assert_eq!(asker.read_to_end(&mut heard).await.unwrap(), 0);
-    assert_eq!(*through.borrow(), None);
-}
-
-#[tokio::test]
-async fn a_second_connection_through_the_same_member_tells_no_new_way_through() {
-    let member = member(1);
-    let (_linking, linked) = watch::channel(vec![way(&member, 1)]);
-    let (ways_through, mut through) = through_ways(linked);
-    let (_first_near, first_far) = tokio::io::duplex(64);
-    let (mut second_near, second_far) = tokio::io::duplex(64);
-    let fars = Arc::new(std::sync::Mutex::new(vec![second_far, first_far]));
-    let open = move |_: PublicKey| {
-        let fars = fars.clone();
-        async move { Ok::<_, halo::transport::Error>(fars.lock().unwrap().pop().unwrap()) }
-    };
-    let (_first_asker, first_local) = UnixStream::pair().unwrap();
-    tokio::spawn(piped(first_local, open.clone(), ways_through.clone()));
-    through.changed().await.unwrap();
-    assert_eq!(*through.borrow_and_update(), Some(member.clone()));
-    let (mut second_asker, second_local) = UnixStream::pair().unwrap();
-    tokio::spawn(piped(second_local, open, ways_through));
-    second_asker.write_all(b"asked").await.unwrap();
+    tokio::spawn(piped(local, open, passing));
+    assert_eq!(refusals.recv().await, Some(WayIn::Away(Why::Untold)));
+    choosing.send_replace(through(&member(1), 1));
+    asker.write_all(b"asked").await.unwrap();
     let mut heard = [0u8; 5];
-    second_near.read_exact(&mut heard).await.unwrap();
+    near.read_exact(&mut heard).await.unwrap();
     assert_eq!(&heard, b"asked");
-    assert!(
-        !through.has_changed().unwrap(),
-        "the way through is the same member, so nothing waiting on it wakes"
-    );
-}
-
-#[tokio::test]
-async fn a_member_whose_stream_fails_answers_and_the_connection_closes_while_its_link_stays() {
-    let (mut asker, local) = UnixStream::pair().unwrap();
-    let member = member(1);
-    let (_linking, linked) = watch::channel(vec![way(&member, 1)]);
-    let (ways_through, through) = through_ways(linked);
-    let open = |_: PublicKey| async {
-        Err::<tokio::io::DuplexStream, _>(halo::transport::Error::Io(
-            std::io::ErrorKind::UnexpectedEof.into(),
-        ))
-    };
-    let ended = piped(local, open, ways_through).now_or_never();
-    assert!(
-        ended.is_some(),
-        "the member was reached and failed the stream, so the tunnel ends the connection rather than wait on a link that stays"
-    );
-    let mut heard = Vec::new();
-    assert_eq!(asker.read_to_end(&mut heard).await.unwrap(), 0);
-    assert_eq!(*through.borrow(), None);
 }
 
 #[tokio::test]
@@ -251,9 +248,9 @@ async fn a_node_client_call_through_a_member_that_fails_its_stream_ends_failed()
     let path = socket_path("failed");
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path).unwrap();
-    let member = member(1);
-    let (_linking, linked) = watch::channel(vec![way(&member, 1)]);
-    let (ways_through, _through) = through_ways(linked);
+    let (choosing, way_in) = watch::channel(through(&member(1), 1));
+    let (passing, refusals) = passing(way_in);
+    tokio::spawn(found_the_same_each_time(refusals, choosing));
     tokio::spawn(async move {
         while let Ok((local, _)) = listener.accept().await {
             let open = |_: PublicKey| async {
@@ -261,7 +258,7 @@ async fn a_node_client_call_through_a_member_that_fails_its_stream_ends_failed()
                     std::io::ErrorKind::ConnectionReset.into(),
                 ))
             };
-            tokio::spawn(piped(local, open, ways_through.clone()));
+            tokio::spawn(piped(local, open, passing.clone()));
         }
     });
     let client = Client::over_unix(path.clone()).unwrap();

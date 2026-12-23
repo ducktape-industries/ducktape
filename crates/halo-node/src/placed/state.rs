@@ -1,11 +1,11 @@
 //! What a halo follows of the chain for itself: the network's roles, held once proven when it
-//! verifies, and its own row and placements, whose every move it is told so it reads them then. A node
-//! that does not serve is away until its next head; one that refuses a follow ends the halo.
+//! verifies, and its own row and placements. A node that does not serve, or does not know the block a
+//! read was signed at, is away until its next head; one that refuses a follow ends the halo.
 use std::future::Future;
 use std::sync::Arc;
 
-use abi::Roles;
 use abi::role::halo::{GRANTS, NODES, OPTIONAL, OWNER_GRANTS, SLOTS};
+use abi::{Refusal, Roles, reason};
 use futures::StreamExt as _;
 use node_client::wire::{Pushed, capabilities};
 use tokio::sync::{mpsc, watch};
@@ -35,7 +35,7 @@ impl Drop for Following {
 
 /// How the node failed what the halo asked of it.
 enum Failed {
-    /// The node did not answer, or answered that it failed or is busy: it is away.
+    /// The node did not answer, failed, is busy, or stands elsewhere on the chain: it is away.
     NodeAway,
     /// The node answered and refused: the halo cannot go on with it.
     Refused,
@@ -135,6 +135,28 @@ pub(crate) async fn asked<T, F, H>(
 where
     F: Future<Output = node_client::Result<T>>,
 {
+    until_served(ask, heads, asking, failed).await
+}
+
+pub(crate) async fn posted<T, F, H>(
+    post: impl Fn() -> F,
+    heads: &mut watch::Receiver<H>,
+) -> node_client::Result<T>
+where
+    F: Future<Output = node_client::Result<T>>,
+{
+    until_served(post, heads, "submit", post_failed).await
+}
+
+async fn until_served<T, F, H>(
+    ask: impl Fn() -> F,
+    heads: &mut watch::Receiver<H>,
+    asking: &str,
+    judged: fn(&node_client::Error) -> Failed,
+) -> node_client::Result<T>
+where
+    F: Future<Output = node_client::Result<T>>,
+{
     let mut away: u64 = 0;
     loop {
         let error = match ask().await {
@@ -144,7 +166,7 @@ where
             }
             Err(error) => error,
         };
-        match failed(&error) {
+        match judged(&error) {
             Failed::NodeAway => away += 1,
             Failed::Refused => return Err(error),
         }
@@ -191,13 +213,27 @@ fn failed(error: &node_client::Error) -> Failed {
         Error::Failed { status, .. } => failed_with(*status),
         Error::Http(error) => http_failed(error),
         Error::Ws(error) => ws_failed(error),
+        Error::Refused(refusal) => read_refused(refusal),
         Error::Decode(_)
-        | Error::Refused(_)
         | Error::Unlanded
         | Error::Unheld { .. }
         | Error::Setup(_)
         | Error::Missing(_)
         | Error::Misnamed(_) => Failed::Refused,
+    }
+}
+
+fn read_refused(refusal: &Refusal) -> Failed {
+    match refusal.reason.as_str() {
+        reason::ANCHOR => Failed::NodeAway,
+        _ => Failed::Refused,
+    }
+}
+
+fn post_failed(error: &node_client::Error) -> Failed {
+    match error {
+        node_client::Error::Refused(_) => Failed::Refused,
+        unrefused => failed(unrefused),
     }
 }
 

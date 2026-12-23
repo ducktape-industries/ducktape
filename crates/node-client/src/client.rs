@@ -9,6 +9,7 @@ use borsh::{BorshDeserialize, BorshSerialize};
 use chain_frame::frame::{Frame, Signing as _};
 use futures::{Stream, StreamExt as _, TryStreamExt as _};
 use reqwest::StatusCode;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::error::UrlError;
@@ -1120,6 +1121,18 @@ impl<T> Wire for T where
 }
 
 pub type Socket = Box<dyn Wire>;
+
+pub async fn heads_over<S>(node: S) -> Result<impl Stream<Item = Result<Head>> + Unpin>
+where
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    let url = format!("{}{}", LOCAL.replacen("http", "ws", 1), route::HEADS);
+    let request = url.into_client_request()?;
+    let (socket, _) = tokio_tungstenite::client_async(request, node)
+        .await
+        .map_err(handshake_refused)?;
+    Ok(pushes::<Head>(Box::new(socket)))
+}
 
 fn pushes<T: BorshDeserialize + Send + 'static>(socket: Socket) -> Changes<T> {
     let (heard, received) = tokio::sync::mpsc::channel(1);

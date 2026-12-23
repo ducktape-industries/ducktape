@@ -1543,7 +1543,7 @@ impl Served {
             let head = signable(&mut newest)?;
             let frame = self.signed(head, program, op.clone());
             let send = || node.submit(frame.encode(), Preconfirm::Off);
-            match sent(self.asked("submit", send).await) {
+            match sent(self.posted(send).await) {
                 Sent::Landed => return Ok(self.carried_from(frame, program, op, submitted)),
                 Sent::Refused(refusal) => return Err(refusal),
                 Sent::AgedOut => {}
@@ -1567,7 +1567,7 @@ impl Served {
             let head = signable(&mut newest)?;
             let frame = self.signed(head, program, op.clone());
             let send = || node.submit(frame.encode(), Preconfirm::Off);
-            pooled(self.asked("submit", send).await)?;
+            pooled(self.posted(send).await)?;
             let located = self.located(node, &frame, &mut newest, &mut rejoins);
             if let Some(located) = located.await? {
                 return verdict(located);
@@ -1583,7 +1583,7 @@ impl Served {
         rejoins: &mut watch::Receiver<u64>,
     ) -> Result<Option<Located>, Refusal> {
         let locating = located_by(newest, |at| self.placed(node, frame, at));
-        let post = || self.asked("submit", || node.submit(frame.encode(), Preconfirm::Off));
+        let post = || self.posted(|| node.submit(frame.encode(), Preconfirm::Off));
         posted_until(locating, rejoins, post).await
     }
 
@@ -1688,6 +1688,14 @@ impl Served {
     {
         let mut heads = self.newest.subscribe();
         state::asked(ask, &mut heads, asking).await
+    }
+
+    async fn posted<T, F>(&self, post: impl Fn() -> F) -> node_client::Result<T>
+    where
+        F: std::future::Future<Output = node_client::Result<T>>,
+    {
+        let mut heads = self.newest.subscribe();
+        state::posted(post, &mut heads).await
     }
 
     fn carried_from(

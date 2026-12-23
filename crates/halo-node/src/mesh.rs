@@ -8,6 +8,7 @@ mod meeting;
 #[cfg(test)]
 mod tests;
 pub(crate) mod vouched;
+pub(crate) mod way_in;
 
 use std::collections::{BTreeSet, HashMap};
 use std::pin::Pin;
@@ -15,51 +16,53 @@ use std::sync::Arc;
 
 use abi::{ProgramId, Roles};
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
+use futures::future::{BoxFuture, select_ok};
+use futures::stream::FuturesUnordered;
 use futures::{FutureExt as _, Stream, StreamExt};
 use halo::{Class, Halo, Seat};
 use node_client::wire::{Head, Pushed, Status};
 use node_client::{Client, laned, roles_the_seating_reads, seated};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
-use crate::tunnel::{Tunnel, Way, ways};
+use crate::tunnel::{CARRYING, Tunnel, Way, ways};
 use crate::{Error, LightNode, Reach, Reaching, Result};
 use book::Book;
 use meeting::Members as _;
+use way_in::{Passing, WayIn, Why};
 
 pub(crate) const TARGET: &str = "ducktape::halo";
-const UNLINKED: &str = "the halo holds no link to any member of its network";
 
 pub(crate) struct LocalRoute {
     pub(crate) key: PublicKey,
     pub(crate) address: String,
 }
 
+/// An address asked for its node's key, and what answered there.
+type Introduction = (String, std::result::Result<PublicKey, String>);
+
 pub(crate) struct Mesh {
-    pub(crate) halo: Halo,
+    pub(crate) halo: Arc<Halo>,
     pub(crate) light: Option<Arc<LightNode>>,
     key: PrivateKey,
     book: Book,
     peers: Vec<String>,
     local: Option<LocalRoute>,
-    member: std::path::PathBuf,
+    carrying: std::path::PathBuf,
     dialing: watch::Sender<Vec<PublicKey>>,
-    through: watch::Receiver<Option<PublicKey>>,
+    way_in: watch::Receiver<WayIn>,
     linked: watch::Receiver<Vec<Way>>,
     chain: Option<Vec<halo::Lane>>,
     seated: Option<Vec<Seat>>,
     vouched: Vec<Vec<u8>>,
     moving: Arc<watch::Sender<u64>>,
+    introducing: FuturesUnordered<BoxFuture<'static, Introduction>>,
 }
 
 /// A halo node punches to every key a coordinator introduces, as it takes any key's direct link.
 pub(crate) struct Introduced;
 
 impl halo::Admission for Introduced {
-    fn admits(
-        &self,
-        _key: PublicKey,
-        _proof: Option<Vec<u8>>,
-    ) -> futures::future::BoxFuture<'static, bool> {
+    fn admits(&self, _key: PublicKey, _proof: Option<Vec<u8>>) -> BoxFuture<'static, bool> {
         Box::pin(futures::future::ready(true))
     }
 
@@ -93,19 +96,33 @@ impl Mesh {
         };
         let halo = Halo::start(context, key.clone(), config)
             .map_err(|error| node_home::Error::Address(format!("--halo: {error}")))?;
+        let halo = Arc::new(halo);
         let (dialing, dial_order) = watch::channel(Vec::new());
         let (linking, linked) = watch::channel(Vec::new());
+        let (choosing, way_in) = watch::channel(WayIn::Asking);
+        let (refused, refusals) = mpsc::unbounded_channel();
         let moving = Arc::new(moving);
-        tokio::spawn(ways_linked(
-            halo.peering(),
-            dial_order,
-            linking,
+        tokio::spawn(ways_linked(halo.peering(), dial_order, linking));
+        let plane = halo.plane().clone();
+        let heads = move |member| way_in::heads_of(plane.clone(), member);
+        let trusting = light.clone();
+        let trusted_height = move || {
+            let light = trusting.as_ref();
+            light.map_or(0, |light| light.first_of_the_trusted_epoch())
+        };
+        tokio::spawn(way_in::chosen(
+            linked.clone(),
+            refusals,
+            heads,
+            trusted_height,
+            choosing,
             moving.clone(),
         ));
+        let passing = Passing::to(way_in.clone(), refused);
         let [member, attached] = tunnels;
-        let member_socket = member.path().to_owned();
-        let (through, _) = member.serve(halo.plane().clone(), linked.clone())?;
-        attached.serve(halo.plane().clone(), linked.clone())?;
+        let carrying = member.path().with_file_name(CARRYING);
+        member.serve(halo.plane().clone(), passing.clone())?;
+        attached.serve(halo.plane().clone(), passing)?;
         let mut mesh = Mesh {
             halo,
             light,
@@ -113,14 +130,15 @@ impl Mesh {
             book,
             peers,
             local,
-            member: member_socket,
+            carrying,
             dialing,
-            through,
+            way_in,
             linked,
             chain: None,
             seated: None,
             vouched: Vec::new(),
             moving,
+            introducing: FuturesUnordered::new(),
         };
         mesh.halo.coordinate(mesh.book.coordinators());
         if let Some(entry) = mesh.book.entry() {
@@ -134,11 +152,26 @@ impl Mesh {
             }
         };
         mesh.halo.seat(mesh.seats());
-        let lanes = joined_lanes(mesh.halo.told_lanes(&relay), mesh.book.lanes()).await?;
+        let mut dialed = relay_first(relay, mesh.relays_known()?);
+        let lanes = mesh.first_lanes(&mut dialed).await?;
         mesh.book.keep_lanes(&lanes);
         mesh.halo.plane().lanes(lanes);
-        mesh.dialing.send_replace(vec![relay]);
+        mesh.dialing.send_replace(dialed);
         Ok(mesh)
+    }
+
+    async fn first_lanes(&mut self, dialed: &mut Vec<PublicKey>) -> Result<Vec<halo::Lane>> {
+        loop {
+            let kept = self.book.lanes();
+            let told = |relay| joined_lanes(self.halo.told_lanes(relay), kept.clone()).boxed();
+            let telling: Vec<_> = dialed.iter().map(told).collect();
+            tokio::select! {
+                first = select_ok(telling) => return first.map(|(lanes, _)| lanes),
+                Some(introduction) = self.introducing.next() => {
+                    also_dialed(dialed, self.introduced(introduction));
+                }
+            }
+        }
     }
 
     pub(crate) async fn keep(
@@ -148,36 +181,58 @@ impl Mesh {
     ) -> Result<()> {
         let mut failed_rounds: u64 = 0;
         let mut following = Following::nothing();
+        let mut introducing = std::mem::take(&mut self.introducing);
         loop {
-            let way = way_of(&self.linked.borrow_and_update());
-            let mut told = way.as_ref().map(|way| self.halo.told_lanes(way));
-            self.serve();
-            if let Some(heads) = heads.as_mut() {
-                heads.borrow_and_update();
+            tokio::select! {
+                () = self.round(&client, &mut heads, &mut following, &mut failed_rounds) => {}
+                Some(introduction) = introducing.next() => {
+                    let introduced = self.introduced(introduction);
+                    self.dialing.send_if_modified(|dialed| also_dialed(dialed, introduced));
+                }
             }
-            let next_head = match self.refresh(&client, &mut following).await {
-                Ok(()) => {
-                    if failed_rounds > 0 {
-                        self.moving.send_modify(|moves| *moves += 1);
-                    }
-                    failed_rounds = 0;
-                    None
+        }
+    }
+
+    async fn round(
+        &mut self,
+        client: &Client,
+        heads: &mut Option<watch::Receiver<Option<Head>>>,
+        following: &mut Following,
+        failed_rounds: &mut u64,
+    ) {
+        let way_in = self.way_in.borrow_and_update().through().cloned();
+        self.linked.borrow_and_update();
+        let telling = way_of(&self.telling_lanes());
+        let mut told = telling.as_ref().map(|way| self.halo.told_lanes(way));
+        self.serve();
+        if let Some(heads) = heads.as_mut() {
+            heads.borrow_and_update();
+        }
+        let next_head = match self.refresh(client, following).await {
+            Ok(()) => {
+                if *failed_rounds > 0 {
+                    self.moving.send_modify(|moves| *moves += 1);
                 }
-                Err(error) => {
-                    failed_rounds += 1;
-                    if failed_rounds.is_power_of_two() {
-                        tracing::info!(
-                            target: TARGET,
-                            event = "halo_round_failed",
-                            %error,
-                            failed_rounds,
-                            "the halo could not refresh its relays; it tries again on the next head it hears, once the chain writes what the round read, or once its way moves or tells new lanes"
-                        );
-                    }
-                    heads.as_mut()
+                *failed_rounds = 0;
+                None
+            }
+            Err(error) => {
+                *failed_rounds += 1;
+                if failed_rounds.is_power_of_two() {
+                    tracing::info!(
+                        target: TARGET,
+                        event = "halo_round_failed",
+                        %error,
+                        failed_rounds = *failed_rounds,
+                        "the halo could not refresh its relays; it tries again on the next head it hears, once the chain writes what the round read, or once its way moves or tells new lanes"
+                    );
                 }
-            };
-            next_round(&mut following, next_head, told.as_mut(), &mut self.linked).await;
+                heads.as_mut()
+            }
+        };
+        tokio::select! {
+            () = next_round(following, next_head, told.as_mut(), &mut self.linked) => {}
+            () = way_moved(&mut self.way_in, way_in.as_ref()) => {}
         }
     }
 
@@ -207,8 +262,9 @@ impl Mesh {
             return Err(Error::Unrelayed("the halo knows no relay it trusts".into()));
         }
         self.dialing.send_replace(order);
-        if let Some(relay) = self.through.borrow().clone() {
-            self.book.served(&relay);
+        let through = self.way_in.borrow().through().cloned();
+        if let Some(way) = through {
+            self.book.served(&way.member);
         }
         Ok(())
     }
@@ -253,19 +309,22 @@ impl Mesh {
 
     fn serve(&mut self) {
         let chain = self.chain.clone().or_else(|| self.book.lanes());
-        let lanes = {
-            let ways = self.linked.borrow();
-            lanes_to_serve(
-                &ways,
-                |way| self.halo.told_lanes(way).borrow().clone(),
-                chain,
-            )
-        };
+        let lanes = lanes_to_serve(
+            &self.telling_lanes(),
+            |way| self.halo.told_lanes(way).borrow().clone(),
+            chain,
+        );
         let Some(lanes) = lanes else {
             return;
         };
         self.book.keep_lanes(&lanes);
         self.halo.plane().lanes(lanes);
+    }
+
+    fn telling_lanes(&self) -> Vec<Way> {
+        let through = self.way_in.borrow().through().cloned();
+        let linked = self.linked.borrow().clone();
+        through.into_iter().chain(linked).collect()
     }
 
     fn seats(&self) -> Vec<Seat> {
@@ -294,11 +353,17 @@ impl Mesh {
         Ok(Some([trusted, self.vouched.clone()].concat()))
     }
 
-    pub(crate) fn ways(&self) -> watch::Receiver<Vec<Way>> {
-        self.linked.clone()
+    pub(crate) fn way_in(&self) -> watch::Receiver<WayIn> {
+        self.way_in.clone()
     }
 
-    async fn first_peer(&mut self) -> Result<PublicKey> {
+    fn relays_known(&self) -> Result<Vec<PublicKey>> {
+        let relays = self.relays()?;
+        let known = self.known().into_iter().map(|seat| seat.key);
+        Ok(known.filter(|key| relays.takes(key)).collect())
+    }
+
+    fn introductions(&self) -> FuturesUnordered<BoxFuture<'static, Introduction>> {
         let seats = self.seats();
         let kept = self.book.by_last_served().into_iter().filter_map(|key| {
             let seat = seats.iter().find(|seat| seat.key == key)?;
@@ -311,32 +376,61 @@ impl Mesh {
                 asked.push(at);
             }
         }
-        if asked.is_empty() {
+        let introducing = |peer: String| {
+            let halo = self.halo.clone();
+            async move {
+                let answered = halo.introduce(&peer).await;
+                (peer, answered.map_err(|why| why.to_string()))
+            }
+            .boxed()
+        };
+        asked.into_iter().map(introducing).collect()
+    }
+
+    fn relay_at(
+        &mut self,
+        (peer, answered): Introduction,
+    ) -> std::result::Result<PublicKey, String> {
+        let key = answered.map_err(|why| format!("{peer}: {why}"))?;
+        record_peer(&mut self.book, self.local.as_ref(), &key, &peer);
+        let relays = self.relays().map_err(|why| why.to_string())?;
+        match relays.takes(&key) {
+            true => Ok(key),
+            false => Err(format!(
+                "{peer}: its key {} is no validator its light node trusts",
+                hex::encode(key.as_ref())
+            )),
+        }
+    }
+
+    fn introduced(&mut self, introduction: Introduction) -> Option<PublicKey> {
+        let relay = self.relay_at(introduction);
+        self.halo.seat(self.seats());
+        relay
+            .inspect_err(|why| {
+                tracing::debug!(
+                    target: TARGET,
+                    event = "halo_peer_unmet",
+                    %why,
+                    "an address the halo asked at its start answered with no key it trusts, or did not answer"
+                );
+            })
+            .ok()
+    }
+
+    async fn first_peer(&mut self) -> Result<PublicKey> {
+        self.introducing = self.introductions();
+        if self.introducing.is_empty() {
             return Err(Error::Setup(
                 "no peer to reach the network through: give --peers or write peers in halo-node.toml"
                     .to_owned(),
             ));
         }
-        let halo = &self.halo;
-        let relays = self.relays()?;
-        let mut introductions: futures::stream::FuturesUnordered<_> = asked
-            .iter()
-            .map(|peer| async move { (peer, halo.introduce(peer).await) })
-            .collect();
         let mut unreached = Vec::new();
-        while let Some((peer, answered)) = introductions.next().await {
-            match answered {
-                Ok(key) => {
-                    record_peer(&mut self.book, self.local.as_ref(), &key, peer);
-                    if relays.takes(&key) {
-                        return Ok(key);
-                    }
-                    unreached.push(format!(
-                        "{peer}: its key {} is no validator its light node trusts",
-                        hex::encode(key.as_ref())
-                    ));
-                }
-                Err(why) => unreached.push(format!("{peer}: {why}")),
+        while let Some(introduction) = self.introducing.next().await {
+            match self.relay_at(introduction) {
+                Ok(relay) => return Ok(relay),
+                Err(why) => unreached.push(why),
             }
         }
         Err(Error::Setup(format!(
@@ -346,19 +440,25 @@ impl Mesh {
     }
 }
 
-pub(crate) async fn reach_told(
-    mut ways: watch::Receiver<Vec<Way>>,
-    reach: Reaching,
-) -> Result<()> {
+pub(crate) async fn reach_told(mut way_in: watch::Receiver<WayIn>, reach: Reaching) -> Result<()> {
+    let mut said = Reach::Away(Why::Unlinked.to_string());
     loop {
-        if ways.wait_for(|ways| !ways.is_empty()).await.is_err() {
+        let now = reach_of(&way_in.borrow_and_update());
+        if let Some(now) = now.filter(|now| *now != said) {
+            said = now.clone();
+            reach(now);
+        }
+        if way_in.changed().await.is_err() {
             return std::future::pending().await;
         }
-        reach(Reach::Reached);
-        if ways.wait_for(|ways| ways.is_empty()).await.is_err() {
-            return std::future::pending().await;
-        }
-        reach(Reach::Away(UNLINKED.to_owned()));
+    }
+}
+
+fn reach_of(way_in: &WayIn) -> Option<Reach> {
+    match way_in {
+        WayIn::Through(_) => Some(Reach::Reached),
+        WayIn::Asking => None,
+        WayIn::Away(why) => Some(Reach::Away(why.to_string())),
     }
 }
 
@@ -423,11 +523,25 @@ fn is_loopback(peer: &str) -> bool {
         .is_ok_and(|at| at.ip().is_loopback())
 }
 
+fn relay_first(relay: PublicKey, trusted: Vec<PublicKey>) -> Vec<PublicKey> {
+    let mut order = trusted;
+    order.retain(|key| *key != relay);
+    order.insert(0, relay);
+    order
+}
+
+fn also_dialed(dialed: &mut Vec<PublicKey>, relay: Option<PublicKey>) -> bool {
+    let Some(undialed) = relay.filter(|key| !dialed.contains(key)) else {
+        return false;
+    };
+    dialed.push(undialed);
+    true
+}
+
 pub(crate) async fn ways_linked(
     peering: halo::Peering,
     mut dialing: watch::Receiver<Vec<PublicKey>>,
     linking: watch::Sender<Vec<Way>>,
-    moving: Arc<watch::Sender<u64>>,
 ) {
     loop {
         let members = dialing.borrow_and_update().clone();
@@ -436,16 +550,13 @@ pub(crate) async fn ways_linked(
             .map(|member| peering.link_changes(member))
             .collect();
         let linked = ways(&members, &peering.connected());
-        let moved = linking.send_if_modified(|held| {
+        linking.send_if_modified(|held| {
             let moved = *held != linked;
             if moved {
                 *held = linked;
             }
             moved
         });
-        if moved {
-            moving.send_modify(|moves| *moves += 1);
-        }
         let relinked = async {
             match changes.is_empty() {
                 true => std::future::pending::<()>().await,
@@ -604,6 +715,15 @@ async fn next_round(
         () = changed(next_head) => {}
         () = changed(told) => {}
         () = changed(Some(ways)) => {}
+    }
+}
+
+async fn way_moved(way_in: &mut watch::Receiver<WayIn>, from: Option<&Way>) {
+    let goes_through_another =
+        |now: &WayIn| now.through().is_some_and(|through| Some(through) != from);
+    let unsent = way_in.wait_for(goes_through_another).await.is_err();
+    if unsent {
+        std::future::pending::<()>().await;
     }
 }
 

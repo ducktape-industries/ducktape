@@ -156,7 +156,7 @@ fn kept(sent: Sent) -> Kept {
 async fn resend(served: &Served) {
     for held in served.carrying.every() {
         let send = || served.client.submit(held.frame.encode(), Preconfirm::Off);
-        match kept(sent(served.asked("submit", send).await)) {
+        match kept(sent(served.posted(send).await)) {
             Kept::Carrying => resent(&held),
             Kept::Dropped(refusal) => dropped(&served.carrying, &held, &refusal),
         }
@@ -199,7 +199,7 @@ where
 async fn resign(served: &Served, held: Carried, head: Head) {
     let frame = served.signed(head, &held.program, held.op.clone());
     let send = || served.client.submit(frame.encode(), Preconfirm::Off);
-    match kept(sent(served.asked("submit", send).await)) {
+    match kept(sent(served.posted(send).await)) {
         Kept::Carrying => signed_again(&served.carrying, held, frame),
         Kept::Dropped(refusal) => dropped(&served.carrying, &held, &refusal),
     }
