@@ -221,7 +221,7 @@ fn file_only_settings_reach_the_config() {
     assert_eq!(config.cadence.leader_timeout(), Duration::from_millis(4250));
     assert_eq!(
         config.cadence.certification_timeout(),
-        Duration::from_millis(6000)
+        Duration::from_millis(6250)
     );
     assert_eq!(config.cadence.timeout_retry(), Duration::from_millis(2000));
 }
@@ -297,7 +297,7 @@ fn a_flag_beats_the_file_and_the_file_beats_the_default() {
     assert_eq!(config.cadence.leader_timeout(), Duration::from_millis(3250));
     assert_eq!(
         config.cadence.certification_timeout(),
-        Duration::from_millis(6000)
+        Duration::from_millis(6250)
     );
     assert_eq!(config.cadence.timeout_retry(), Duration::from_millis(500));
 }
@@ -367,7 +367,7 @@ fn invalid_timeouts_are_refused() {
         matches!(
             refusal,
             Error::Cadence(CadenceError::CertificationNotAboveLeader {
-                leader: 6250,
+                leader: 6000,
                 certification: 6000
             })
         ),

@@ -1,3 +1,6 @@
+//! How long a view waits for what. A leader may rest one block time before it proposes, so both the
+//! leader timeout and the certification timeout a node is given count from the end of that rest.
+
 use std::time::Duration;
 
 use commonware_utils::NonZeroDuration;
@@ -24,56 +27,54 @@ pub enum CadenceError {
     #[error("the leader timeout must be above zero")]
     LeaderZero,
     #[error(
-        "the certification timeout ({certification} ms) must exceed what a view gives its leader, \
-         one block time to rest plus the leader timeout ({leader} ms)"
+        "the certification timeout ({certification} ms) must exceed the leader timeout ({leader} ms)"
     )]
     CertificationNotAboveLeader { leader: u128, certification: u128 },
     #[error("the timeout retry must be above zero")]
     RetryZero,
     #[error(
         "the timeout retry ({retry} ms) must be below the skip timeout, the certification \
-         timeout plus one block time ({skip} ms)"
+         timeout plus two block times ({skip} ms)"
     )]
     RetryNotBelowSkip { retry: u128, skip: u128 },
 }
 
 impl Cadence {
     pub fn new(block_time: Duration, timeouts: Timeouts) -> Result<Cadence, CadenceError> {
-        let cadence = Cadence {
-            block_time,
-            leader_timeout: block_time + timeouts.leader.unwrap_or(block_time),
-            certification_timeout: timeouts.certification.unwrap_or(block_time * 30),
-            timeout_retry: timeouts.retry.unwrap_or(block_time * 2),
-        };
-        cadence.validated()
-    }
-
-    fn validated(self) -> Result<Cadence, CadenceError> {
         let zero = Duration::ZERO;
-        if self.block_time == zero {
+        let leader = timeouts.leader.unwrap_or(block_time);
+        let certification = timeouts.certification.unwrap_or(block_time * 30);
+        let retry = timeouts.retry.unwrap_or(block_time * 2);
+        if block_time == zero {
             return Err(CadenceError::BlockTimeZero);
         }
-        if self.leader_timeout == self.block_time {
+        if leader == zero {
             return Err(CadenceError::LeaderZero);
         }
-        let certification_above_leader = self.certification_timeout > self.leader_timeout;
+        let certification_above_leader = certification > leader;
         if !certification_above_leader {
             return Err(CadenceError::CertificationNotAboveLeader {
-                leader: self.leader_timeout.as_millis(),
-                certification: self.certification_timeout.as_millis(),
+                leader: leader.as_millis(),
+                certification: certification.as_millis(),
             });
         }
-        if self.timeout_retry == zero {
+        if retry == zero {
             return Err(CadenceError::RetryZero);
         }
-        let retry_below_skip = self.timeout_retry < self.skip_timeout();
+        let cadence = Cadence {
+            block_time,
+            leader_timeout: block_time + leader,
+            certification_timeout: block_time + certification,
+            timeout_retry: retry,
+        };
+        let retry_below_skip = retry < cadence.skip_timeout();
         if !retry_below_skip {
             return Err(CadenceError::RetryNotBelowSkip {
-                retry: self.timeout_retry.as_millis(),
-                skip: self.skip_timeout().as_millis(),
+                retry: retry.as_millis(),
+                skip: cadence.skip_timeout().as_millis(),
             });
         }
-        Ok(self)
+        Ok(cadence)
     }
 
     pub fn block_time_ms(self) -> u64 {

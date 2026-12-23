@@ -878,10 +878,10 @@ A block's time is its proposer's clock, never earlier than its parent's time.
 A validator votes for a block once its own clock has reached the block's time,
 where that comes within what a view gives its leader. A time further ahead
 means that two clocks disagree, and either may be the wrong one. Waiting for it
-would hold up every view, so the validator votes at once for a block dated up
-to the certification timeout ahead, the longest a view lasts, and refuses a
-later one (`block_time_refused` in its log, with how far ahead the block is).
-While a quorum's clocks are right, no block is dated further ahead of them than
+would hold up every view, so the validator votes at once for a block dated no
+further ahead than a view can last, one block time and then the certification
+timeout, and refuses a later one (`block_time_refused` in its log, with how far
+ahead the block is). While a quorum's clocks are right, no block is dated further ahead of them than
 that. A block dated exactly as its parent adds no time and is voted for
 whatever the clock says. So a chain that holds a time in the future, from a
 founding on a computer whose clock was fast, goes on at its pace, and its
@@ -889,15 +889,14 @@ blocks keep that time until the clocks pass it.
 
 Four or more validators do without the vote of one whose clock is wrong. Below
 four every vote counts, and a refusal holds a view until it times out. So
-there a validator whose clock the chain's time has outrun by more than the
-certification timeout judges no time: the chain already holds one that this
-clock denies. And in a network of any size, a proposer whose time was passed
-over, while another's blocks carry times that lie behind its clock by what a
+there a validator whose clock the chain's time has outrun by more than a view
+can last judges no time: the chain already holds one that this clock denies.
+And in a network of any size, a proposer whose time was passed over, while another's blocks carry times that lie behind its clock by what a
 view gives its leader or more, dates its next blocks as their parents and
 leaves the time to the others until they agree with its clock again. A network
 of two or three with one wrong clock thus loses one view for each validator
-that starts more than the certification timeout ahead of another, keeps its
-pace from then on, and keeps the time of the clocks that are behind. Such a
+that starts further ahead of another than a view can last, keeps its pace
+from then on, and keeps the time of the clocks that are behind. Such a
 validator loses one more view when it dates a block by its own clock again:
 after a restart, or where the validators that are behind dated no block since
 its last turn.
@@ -1539,14 +1538,16 @@ offer on chain ("Run compute work"), never `node.toml`.
 
 The block time is the network's, from the founding file, so the defaults
 follow it. A leader rests up to one block time before it proposes, so a view
-gives its leader one block time and then the leader timeout, in which the
-block is to arrive. It gives up on certifying a proposal after the
-certification timeout. Once a view has timed out, the node resends its timeout
-vote every retry interval. The node skips a view after the certification
-timeout plus one block time, and gives up on a fetch after one block time.
-`ducktape run` refuses to start unless the leader timeout is above zero, the
-certification timeout exceeds one block time plus the leader timeout, and the
-retry interval is above zero and below the skip timeout.
+gives it that block time first, and the leader timeout and the certification
+timeout both count from the end of it. The proposal is to arrive within the
+leader timeout, and the node gives up on certifying it after the certification
+timeout. Once a view has timed out, the node resends its timeout vote every
+retry interval. The node skips the view of a leader that has been silent for
+the skip timeout, which is the certification timeout plus two block times, and
+gives up on a fetch after one block time. `ducktape run` refuses to start
+unless the leader timeout is above zero, the certification timeout exceeds the
+leader timeout, and the retry interval is above zero and below the skip
+timeout.
 
 A peer link is dropped and dialed again after twenty block times in which
 no bytes move on it. A message that is still arriving keeps its link alive
@@ -1554,7 +1555,8 @@ however long it takes, so a large block on a slow link is never cut off. The
 node pings each peer every five block times, so a healthy idle link is never
 silent that long. Both follow the network's block time, not the consensus
 timeouts, so every node uses the same values. The node's `node_started` log
-event carries the effective timeouts, the link timeout and the ping interval.
+event carries the timeouts as they run, the leader's and the certification one
+each with that first block time, the link timeout and the ping interval.
 A start reads no epoch the chain lived through: consensus reads an epoch's
 validators from the state the first time it signs or verifies in that epoch
 and keeps them, and membership seats each epoch as the node crosses into it.

@@ -38,8 +38,8 @@ type Oracle = simulated::Oracle<ed25519::PublicKey, Ctx>;
 const NETWORK: &[u8] = b"clock";
 const BLOCK_TIME: u64 = 1_000;
 const DAY: u64 = 24 * 60 * 60 * 1_000;
-/// How long a view lasts, and so how far ahead of a clock a block may be dated.
-const VIEW: u64 = 30 * BLOCK_TIME;
+/// How long a view can last, and so how far ahead of a clock a block may be dated.
+const VIEW: u64 = 31 * BLOCK_TIME;
 /// Longer than every wait a view or a fetch has, and far short of a day.
 const ON_TIME: Duration = Duration::from_millis(120 * BLOCK_TIME);
 

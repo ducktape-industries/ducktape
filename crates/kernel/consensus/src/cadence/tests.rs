@@ -12,10 +12,10 @@ fn the_defaults_are_multiples_of_the_block_time() {
     assert_eq!(cadence.leader_timeout(), Duration::from_millis(500));
     assert_eq!(
         cadence.certification_timeout(),
-        Duration::from_millis(7_500)
+        Duration::from_millis(7_750)
     );
     assert_eq!(cadence.timeout_retry(), Duration::from_millis(500));
-    assert_eq!(cadence.skip_timeout(), Duration::from_millis(7_750));
+    assert_eq!(cadence.skip_timeout(), Duration::from_millis(8_000));
     assert_eq!(cadence.fetch_timeout().get(), BLOCK);
 }
 
@@ -30,10 +30,10 @@ fn skip_and_fetch_follow_the_configured_timeouts() {
     assert_eq!(cadence.leader_timeout(), Duration::from_millis(2_250));
     assert_eq!(
         cadence.certification_timeout(),
-        Duration::from_millis(3_000)
+        Duration::from_millis(3_250)
     );
     assert_eq!(cadence.timeout_retry(), Duration::from_millis(1_000));
-    assert_eq!(cadence.skip_timeout(), Duration::from_millis(3_250));
+    assert_eq!(cadence.skip_timeout(), Duration::from_millis(3_500));
     assert_eq!(cadence.fetch_timeout().get(), BLOCK);
 }
 
@@ -47,21 +47,62 @@ fn an_unset_timeout_keeps_its_default() {
     assert_eq!(cadence.leader_timeout(), Duration::from_millis(650));
     assert_eq!(
         cadence.certification_timeout(),
-        Duration::from_millis(7_500)
+        Duration::from_millis(7_750)
     );
     assert_eq!(cadence.timeout_retry(), Duration::from_millis(500));
 }
 
 #[test]
-fn a_view_gives_its_leader_the_block_time_it_may_rest_and_then_the_leader_timeout() {
-    for leader in [1, 250, 6_000] {
+fn both_timeouts_of_a_view_count_from_the_end_of_the_block_time_its_leader_may_rest() {
+    for (leader, certification) in [(1, 2), (250, 251), (6_000, 7_500)] {
         let timeouts = Timeouts {
             leader: ms(leader),
+            certification: ms(certification),
             ..Timeouts::default()
         };
         let cadence = Cadence::new(BLOCK, timeouts).unwrap();
-        let after_the_rest = cadence.leader_timeout() - BLOCK;
-        assert_eq!(Some(after_the_rest), ms(leader));
+        assert_eq!(Some(cadence.leader_timeout() - BLOCK), ms(leader));
+        assert_eq!(
+            Some(cadence.certification_timeout() - BLOCK),
+            ms(certification)
+        );
+    }
+}
+
+/// What core a7d171dd, a published stable, took.
+fn a_stable_took(timeouts: Timeouts) -> bool {
+    let leader = timeouts.leader.unwrap_or(BLOCK);
+    let certification = timeouts.certification.unwrap_or(BLOCK * 30);
+    let retry = timeouts.retry.unwrap_or(BLOCK * 2);
+    let above_zero = !leader.is_zero() && !retry.is_zero();
+    above_zero && certification > leader && retry < certification + BLOCK
+}
+
+#[test]
+fn timeouts_a_published_stable_took_are_taken_and_hold_what_the_engine_asks() {
+    let set = [
+        0, 1, 249, 250, 251, 499, 500, 501, 2_000, 7_250, 7_499, 7_500, 7_749, 7_750, 60_000,
+    ];
+    let mut values = vec![None];
+    values.extend(set.map(ms));
+    for &leader in &values {
+        for &certification in &values {
+            for &retry in &values {
+                let timeouts = Timeouts {
+                    leader,
+                    certification,
+                    retry,
+                };
+                if !a_stable_took(timeouts) {
+                    continue;
+                }
+                let cadence = Cadence::new(BLOCK, timeouts)
+                    .unwrap_or_else(|refusal| panic!("{timeouts:?}: {refusal}"));
+                assert!(cadence.certification_timeout() > cadence.leader_timeout());
+                assert!(cadence.skip_timeout() > cadence.certification_timeout());
+                assert!(cadence.skip_timeout() > cadence.timeout_retry());
+            }
+        }
     }
 }
 
@@ -91,7 +132,7 @@ fn invalid_timeouts_are_refused() {
             }
         ),
         Err(CadenceError::CertificationNotAboveLeader {
-            leader: 8_250,
+            leader: 8_000,
             certification: 7_500
         })
     );
@@ -105,7 +146,7 @@ fn invalid_timeouts_are_refused() {
             }
         ),
         Err(CadenceError::CertificationNotAboveLeader {
-            leader: 3_250,
+            leader: 3_000,
             certification: 3_000
         })
     );
@@ -123,13 +164,13 @@ fn invalid_timeouts_are_refused() {
         refused(
             BLOCK,
             Timeouts {
-                retry: ms(7_750),
+                retry: ms(8_000),
                 ..Timeouts::default()
             }
         ),
         Err(CadenceError::RetryNotBelowSkip {
-            retry: 7_750,
-            skip: 7_750
+            retry: 8_000,
+            skip: 8_000
         })
     );
 }

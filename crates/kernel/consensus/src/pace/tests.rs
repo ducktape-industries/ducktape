@@ -6,7 +6,7 @@ use super::{Dated, Pace};
 use crate::{Cadence, Timeouts};
 
 const BLOCK_TIME: u64 = 1_000;
-const REACH: u64 = 30 * BLOCK_TIME;
+const REACH: u64 = 31 * BLOCK_TIME;
 const NOW: u64 = 1_000_000;
 const DAY: u64 = 24 * 60 * 60 * 1_000;
 

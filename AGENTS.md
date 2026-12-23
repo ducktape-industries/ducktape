@@ -73,13 +73,15 @@ under `ops/`.
   (`noded`'s `founder/shown.rs`), so a field a pack gains does not compile until
   someone says what an app is shown. Installed apps cannot be moved, so nothing a
   pack needs may ask them to be.
-- A setting a published stable accepted is not refused by a later one. The app
-  and the service managers replace the binary under a `node.toml` and a command
-  line with nobody there to mend them. A key that is no longer read becomes
+- A setting a published stable accepted is not refused by a later one, neither
+  its key nor any value it took. The app and the service managers replace the
+  binary under a `node.toml` and a command line with nobody there to mend them. A key that is no longer read becomes
   `Retired` in `node-home`'s `config.rs`: taken whatever it holds, and named in
   no document. A run flag stays. `crates/node-home/src/config/taken.toml` holds
   every key and the flag beside it; a line is added there with its key and never
-  taken out, and the tests of `node-home` and `bin/node` read it.
+  taken out, and the tests of `node-home` and `bin/node` read it. The values are
+  held where they are judged: the tests of `consensus`'s `cadence.rs` hold every
+  timeout a stable took.
 - Other versioning, upgrade gating, or migration machinery still needs an
   explicit user decision, never a side effect of a task.
 

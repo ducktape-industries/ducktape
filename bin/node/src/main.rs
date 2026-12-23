@@ -704,7 +704,7 @@ struct RunArgs {
     #[arg(
         long,
         help = defaulted(
-            "how long a view waits to certify a proposal",
+            "how long a view waits to certify a proposal, past the block time a leader may rest",
             "consensus.certification_timeout_ms",
             "30 block times"
         )
