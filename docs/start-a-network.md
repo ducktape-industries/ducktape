@@ -10,7 +10,7 @@ A person with the desktop app needs none of the steps below. Put `ducktape` on t
 
 ## 1. Download the release
 
-Choose a new absolute folder for this installation as `ROOT`. The script below reads the channel's `release.json`, downloads this platform's `ducktape` and `ducktape-found`, and refuses either one whose sha256 differs from what `release.json` names. It needs curl and Python 3, and downloads with curl alone, because the download server refuses Python's own client. Linux x86_64, Linux arm64 and macOS on Apple silicon have builds.
+Choose a new absolute folder for this installation as `ROOT`. Keep its path to 70 characters: the node opens Unix sockets beneath it, and founding stops where a socket's path is longer than the system takes. The script below reads the channel's `release.json`, downloads this platform's `ducktape` and `ducktape-found`, and refuses either one whose sha256 differs from what `release.json` names. It needs curl and Python 3, and downloads with curl alone, because the download server refuses Python's own client. Linux x86_64, Linux arm64 and macOS on Apple silicon have builds.
 
 ```sh
 set -eu

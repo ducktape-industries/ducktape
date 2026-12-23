@@ -73,10 +73,17 @@ steps = ["ops/release-ducktape.sh aarch64-apple-darwin \"$OUT\""]
 DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape"
 
 [[jobs]]
+id = "founds"
+runs-on = ["udp"]
+needs = ["linux-x86_64"]
+image = "rust-1.96.1"
+steps = ["ops/release-ducktape.sh founds \"$OUT\""]
+
+[[jobs]]
 id = "mirror"
 runs-on = ["sign:dev.ducktape.app"]
 runners = [63]
-needs = ["programs", "web", "linux-x86_64", "linux-aarch64", "macos-aarch64"]
+needs = ["programs", "web", "linux-x86_64", "linux-aarch64", "macos-aarch64", "founds"]
 steps = ["ducktape-mirror"]
 
 [jobs.env]
