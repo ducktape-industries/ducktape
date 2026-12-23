@@ -305,6 +305,19 @@ under `ops/`.
   author can name the risk in one sentence. "Waiting for CI", "waiting for
   review", or "someone else should look" are not risks.
 
+## Tests Run Beside Each Other
+
+A crate's tests run at once in one process, on a machine other builds keep busy. One that asserts
+what it does not decide fails by chance, and takes whatever change is staged out of `main`'s line.
+
+- A port bound and let go is given to the next test that binds one. A test that needs a refused
+  connection keeps a bound socket that never listens until its last assert
+  (`refusing` in `crates/noded/tests/exchange.rs`).
+- A peer that decides on the first byte may let go before the rest arrives. Whether the rest of a
+  write was taken says nothing, so assert what the peer does next.
+- What a component's own task can also cause is not the test's to claim. Assert that it happened,
+  not that this call was the one that did it.
+
 ## Worktree Cleanup (a merged worktree is garbage — remove it)
 
 - **A worktree's life ends when its change merges.** Then remove the

@@ -12,6 +12,13 @@ fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Runtime::new().unwrap()
 }
 
+fn refusing() -> (tokio::net::TcpSocket, String) {
+    let unheard = tokio::net::TcpSocket::new_v4().unwrap();
+    unheard.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let base = format!("http://{}", unheard.local_addr().unwrap());
+    (unheard, base)
+}
+
 fn synced(base: String) -> noded::Synced {
     let workspace = noded::Workspace::at("no-workspace-yet");
     noded::Synced::at(Client::new(base), PrivateKey::from_seed(1), &workspace)
@@ -57,9 +64,7 @@ fn a_route_the_source_does_not_serve_is_definite() {
 #[test]
 fn a_refused_connection_is_asked_again() {
     runtime().block_on(async {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        drop(listener);
+        let (_unheard, base) = refusing();
         let failure = failure_of(base).await;
         assert_eq!(failure, Failure::Transient("source_unreachable"));
     });
@@ -179,9 +184,7 @@ fn a_hold_the_source_fails_is_asked_again() {
 #[test]
 fn a_hold_whose_connection_is_refused_is_asked_again() {
     runtime().block_on(async {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        drop(listener);
+        let (_unheard, base) = refusing();
         let failure = hold_failure_of(base).await;
         assert_eq!(failure, Failure::Transient("source_unreachable"));
     });
