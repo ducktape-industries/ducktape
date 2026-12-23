@@ -1,8 +1,11 @@
 //! The bytes each message has had since a client first read it, and what an app at each setup level is shown.
 use abi::Root;
 use abi::chain::Tip;
+use abi::open::Open;
 
-use super::setup::{Choice, Input, InputKind, ModelAccount, Named, Part, Progress, Reply, Step};
+use super::setup::{
+    Choice, Input, InputKind, ModelAccount, Named, Part, Progress, Reader, Reply, Step,
+};
 use super::*;
 
 #[test]
@@ -470,6 +473,47 @@ fn a_setup_ask_and_its_answer_keep_the_bytes_an_installed_app_speaks() {
     .concat();
     assert_eq!(say(name), bytes(16, &named));
     assert_eq!(abi::encode(&SetupAsk::Catalog), [3]);
+    let reader = Reader {
+        languages: vec!["ko".to_owned()],
+    };
+    let spoken = [&[1, 0, 0, 0, 2, 0, 0, 0][..], b"ko"].concat();
+    let framed = [&[10, 0, 0, 0][..], &spoken].concat();
+    let watch = SetupAsk::WatchFor {
+        level: 7,
+        watching: at,
+        reader: Open::of(&reader),
+    };
+    assert_eq!(
+        abi::encode(&watch),
+        [&[17, 7, 0, 0, 0][..], &standing, &framed].concat()
+    );
+    let restart = SetupAsk::SayFor {
+        at,
+        said: Said::Restart,
+        reader: Open::of(&reader),
+    };
+    assert_eq!(
+        abi::encode(&restart),
+        bytes(18, &[&[3][..], &framed].concat())
+    );
+    assert_eq!(watch.languages(), ["ko"]);
+    assert_eq!(restart.languages(), ["ko"]);
+    let grown = [&[11, 0, 0, 0][..], &spoken, &[1]].concat();
+    let newer = bytes(18, &[&[3][..], &grown].concat());
+    let newer = abi::decode::<SetupAsk>(&newer).unwrap();
+    assert_eq!(
+        newer.languages(),
+        ["ko"],
+        "a field this node does not know is passed over"
+    );
+    assert!(
+        SetupAsk::Say {
+            at,
+            said: Said::Restart
+        }
+        .languages()
+        .is_empty()
+    );
     assert_eq!(abi::encode(&SetupAnswer::Refused("a".into()))[0], 2);
     let answer = SetupAnswer::State(state(Waiting::Details {
         level: 7,

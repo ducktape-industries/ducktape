@@ -25,7 +25,8 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use self::kept::KeptFounding;
-use super::{Founder, Host, Landed, Wasm};
+use super::words::{Both, Phrase, fault, phrase, unread};
+use super::{Founder, Host, Landed, Naming, Wasm};
 use crate::catalog::Shelf;
 use crate::founding::Listed;
 use crate::wire::{Change, ConsentAsk, SetupAnswer};
@@ -42,8 +43,15 @@ pub(crate) struct Record {
 #[derive(Clone, Debug)]
 pub(crate) enum Recorded {
     Found(Found),
-    Build { details: Details, key: Key },
-    Opened { named: Named, key: Key },
+    Build {
+        details: Details,
+        key: Key,
+    },
+    Opened {
+        named: Named,
+        languages: Vec<String>,
+        key: Key,
+    },
 }
 
 impl Record {
@@ -71,14 +79,21 @@ impl Record {
                     action,
                 })),
             }),
-            Recorded::Opened { named, key } => super::Opening::Opened(Opened {
-                named: named.clone(),
-                created: Some(Box::new(Created {
-                    key: key.clone(),
-                    genesis,
-                    action,
-                })),
-            }),
+            Recorded::Opened {
+                named,
+                languages,
+                key,
+            } => super::Opening::Opened {
+                opened: Opened {
+                    named: named.clone(),
+                    created: Some(Box::new(Created {
+                        key: key.clone(),
+                        genesis,
+                        action,
+                    })),
+                },
+                languages: languages.clone(),
+            },
         }
     }
 }
@@ -177,17 +192,22 @@ fn blobs_of(folder: &Path) -> Result<String, String> {
 impl<E: Context> Host for Node<E> {
     type Procedure = Wasm;
 
-    fn procedure(&self) -> Result<Wasm, String> {
+    fn procedure(&self) -> Result<Wasm, Phrase> {
         let path = self.folder.join(abi::founding::FILE);
         let code = match std::fs::read(&path) {
             Ok(code) => code,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Err(format!(
-                    "this node's pack is too old to found a network: it holds no {}",
-                    abi::founding::FILE
+                let missing = abi::founding::FILE;
+                return Err(phrase(
+                    format!(
+                        "this node's pack is too old to found a network: it holds no {missing}"
+                    ),
+                    format!(
+                        "받은 프로그램이 너무 오래되어 네트워크를 만들 수 없습니다: {missing} 파일이 없습니다"
+                    ),
                 ));
             }
-            Err(error) => return Err(format!("{}: {error}", path.display())),
+            Err(error) => return Err(unread(format!("{}: {error}", path.display()))),
         };
         Wasm::load(&code)
     }
@@ -248,6 +268,7 @@ impl<E: Context> Host for Node<E> {
     async fn create(
         &self,
         named: Named,
+        languages: &[String],
         key: Key,
         picked: &[String],
         params: Vec<(String, Vec<u8>)>,
@@ -266,7 +287,11 @@ impl<E: Context> Host for Node<E> {
         founding.coordinators =
             crate::setup::meeting(&self.workspace, &self.folder).map_err(said)?;
         let record = Record {
-            input: Recorded::Opened { named, key },
+            input: Recorded::Opened {
+                named,
+                languages: languages.to_vec(),
+                key,
+            },
             folder: self.folder.display().to_string(),
         };
         self.workspace
@@ -513,9 +538,19 @@ impl Written {
     }
 }
 
-const NETWORK_STEP: (&str, &str) = (
-    "Your network",
-    "Starting it again on this node to go on with the founding",
+const NETWORK_STEP: Naming = (
+    Both::new("Your network", "내 네트워크"),
+    Both::new(
+        "Starting it again on this node to go on with the founding",
+        "이어서 만들려고 이 노드에서 다시 켜는 중",
+    ),
+);
+
+const REGISTERING: Both<&str> = Both::new("Registering this node", "이 노드를 등록하는 중");
+
+const FOUNDED_ONCE: Both<&str> = Both::new(
+    "This network already has its first block.",
+    "이 네트워크에는 이미 첫 블록이 있습니다.",
 );
 
 const FOUNDED: &str = "this node is founded";
@@ -582,7 +617,7 @@ impl Open {
         loop {
             let opening = async {
                 let key = workspace.identity().map_err(|error| error.to_string())?;
-                self.founder.told("Registering this node".into());
+                self.founder.told(REGISTERING.into());
                 let genesis = genesis_of(&workspace, &key, node_halo.subscribe())
                     .await
                     .map_err(|error| error.to_string())?;
@@ -600,6 +635,7 @@ impl Open {
             let (node, genesis) = match self.founder.first_step(opening).await {
                 Ok(opened) => opened,
                 Err(why) => {
+                    let why = fault("만든 네트워크를 이 노드에서 다시 켜지 못했습니다", why);
                     self.founder.restarted(why).await;
                     crate::node_halo::start_again(&node_halo);
                     continue;
@@ -610,17 +646,14 @@ impl Open {
             match super::run(&self.founder, &node, start).await {
                 Ok(super::Ended::Done) => break,
                 Ok(super::Ended::Found { .. }) => {
-                    self.founder
-                        .restarted("This network already has its first block.".into())
-                        .await;
+                    self.founder.restarted(FOUNDED_ONCE.into()).await;
                 }
                 Err(why) => self.founder.restarted(why).await,
                 Ok(super::Ended::Recover(why)) => match self.founder.recovery(why, recipient).await
                 {
                     Ok(Some(next)) => action = next,
                     Ok(None) => {
-                        let progress = self.founder.locked().setup.progress.clone();
-                        self.founder.show(progress, crate::wire::Waiting::Done);
+                        self.founder.done();
                         break;
                     }
                     Err(_) => return,
@@ -728,7 +761,7 @@ mod records {
     }
 
     #[test]
-    fn a_named_founding_reopens_with_its_names_and_the_action_asked() {
+    fn a_named_founding_reopens_with_its_names_its_languages_and_the_action_asked() {
         let named = Named {
             level: 6,
             network: "pond".into(),
@@ -739,20 +772,28 @@ mod records {
             folder: "pack".into(),
             input: Recorded::Opened {
                 named: named.clone(),
+                languages: vec!["ko".into()],
                 key: mldsa.clone(),
             },
         };
         let written = stored::encode(&KeptFounding::from(saved));
-        assert_eq!(written, hexed(include_str!("chain/layout_2/opened.hex")));
-        let earlier = hexed(include_str!("chain/layout_1/opened.hex"));
-        let kept = [(written, mldsa), (earlier, key(abi::Scheme::Ed25519))];
-        for (bytes, key) in kept {
+        assert_eq!(written, hexed(include_str!("chain/layout_3/opened.hex")));
+        let before_languages = hexed(include_str!("chain/layout_2/opened.hex"));
+        let before_schemes = hexed(include_str!("chain/layout_1/opened.hex"));
+        let kept = [
+            (written, vec!["ko".to_owned()], mldsa.clone()),
+            (before_languages, Vec::new(), mldsa),
+            (before_schemes, Vec::new(), key(abi::Scheme::Ed25519)),
+        ];
+        for (bytes, spoken, key) in kept {
             let record = reopened(&bytes);
             assert_eq!(record.founder(), &[4]);
-            let Opening::Opened(opened) = record.opening(genesis(), Action::Retry) else {
+            let Opening::Opened { opened, languages } = record.opening(genesis(), Action::Retry)
+            else {
                 panic!("a named founding reopens as Opened");
             };
             assert_eq!(opened.named, named);
+            assert_eq!(languages, spoken);
             let created = opened.created.unwrap();
             assert_eq!((created.key, created.action), (key, Action::Retry));
         }

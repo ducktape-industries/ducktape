@@ -30,7 +30,8 @@ use tokio::task::JoinHandle;
 use crate::Workspace;
 use crate::catalog::Shelf;
 use crate::catalog::online::{Fetch, Online};
-use crate::founder::{Ended, Founder, Host, Node, Opening, Procedure as _};
+use crate::founder::words::{Both, Phrase, fault, phrase, unread};
+use crate::founder::{Ended, Founder, Host, NO_NETWORK, Naming, Node, Opening, Procedure as _};
 use crate::founding::{Founding, Validator};
 use crate::wire::{SetupAnswer, SetupAsk, route};
 use crate::{Context, Error, LoadConfig, Result};
@@ -55,7 +56,7 @@ pub enum SetUp {
 
 type Asked = (SetupAsk, oneshot::Sender<SetupAnswer>);
 
-type Running<'a> = Pin<Box<dyn Future<Output = std::result::Result<SetUp, String>> + 'a>>;
+type Running<'a> = Pin<Box<dyn Future<Output = std::result::Result<SetUp, Phrase>> + 'a>>;
 
 const CHAIN: &str = "setup";
 const JOIN_REFUSED: &str = "a node runs its own halo; a computer that runs only a halo joins with `halo --join <member> --owner <account>`";
@@ -71,7 +72,7 @@ enum Heard {
     /// An ask an app sent.
     Asked(Asked),
     /// The founding made its genesis.
-    Founded(std::result::Result<SetUp, String>),
+    Founded(std::result::Result<SetUp, Phrase>),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -179,10 +180,12 @@ pub async fn set_up<E: Context>(
                 });
                 continue;
             }
-            SetupAsk::Watch { .. } | SetupAsk::Say { .. } => {
-                let starts = matches!(ask, SetupAsk::Watch { .. })
-                    && founding.is_none()
-                    && !founder.follows(&ask);
+            SetupAsk::Watch { .. }
+            | SetupAsk::Say { .. }
+            | SetupAsk::WatchFor { .. }
+            | SetupAsk::SayFor { .. } => {
+                let watches = matches!(ask, SetupAsk::Watch { .. } | SetupAsk::WatchFor { .. });
+                let starts = watches && founding.is_none() && !founder.follows(&ask);
                 if starts {
                     founder = Arc::new(Founder::new(ids.next_u64(), PROGRAMS_STEP));
                     founding = Some(Box::pin(run_founding(
@@ -305,26 +308,38 @@ async fn drained(
     }
 }
 
-async fn founded(founding: &mut Option<Running<'_>>) -> std::result::Result<SetUp, String> {
+async fn founded(founding: &mut Option<Running<'_>>) -> std::result::Result<SetUp, Phrase> {
     match founding.as_mut() {
         Some(founding) => founding.as_mut().await,
         None => std::future::pending().await,
     }
 }
 
-const PROGRAMS_STEP: (&str, &str) = (
-    "This release's programs",
-    "Asking the release channel which pack this release runs",
+const PROGRAMS_STEP: Naming = (
+    Both::new("This release's programs", "이 릴리스의 프로그램"),
+    Both::new(
+        "Asking the release channel which pack this release runs",
+        "어떤 프로그램을 쓰는지 릴리스 채널에 묻는 중",
+    ),
 );
 
-fn told(fetch: Fetch) -> String {
+const UNPACKING: Both<&str> = Both::new(
+    "Checked against its published sha256, unpacking it",
+    "공개된 sha256과 맞는 것을 확인하고 푸는 중",
+);
+
+fn told(fetch: Fetch) -> Phrase {
     match fetch {
-        Fetch::Reading => PROGRAMS_STEP.1.to_owned(),
-        Fetch::Downloading { got, of: Some(of) } => {
-            format!("Downloading the pack: {got} of {of} MB")
-        }
-        Fetch::Downloading { got, of: None } => format!("Downloading the pack: {got} MB"),
-        Fetch::Unpacking => "Checked against its published sha256, unpacking it".to_owned(),
+        Fetch::Reading => PROGRAMS_STEP.1.into(),
+        Fetch::Downloading { got, of: Some(of) } => phrase(
+            format!("Downloading the pack: {got} of {of} MB"),
+            format!("내려받는 중: {of}MB 중 {got}MB"),
+        ),
+        Fetch::Downloading { got, of: None } => phrase(
+            format!("Downloading the pack: {got} MB"),
+            format!("내려받는 중: {got}MB"),
+        ),
+        Fetch::Unpacking => UNPACKING.into(),
     }
 }
 
@@ -345,12 +360,12 @@ async fn run_founding<E: Context>(
     online: &Online,
     key: PrivateKey,
     halo: Option<String>,
-) -> std::result::Result<SetUp, String> {
+) -> std::result::Result<SetUp, Phrase> {
     loop {
         let fetching = async {
             fetched(programs, online.newest())
                 .await
-                .map_err(|error| error.to_string())
+                .map_err(|error| fault("이 릴리스의 프로그램을 받지 못했습니다", error))
         };
         let telling = telling(&founder, online.fetch());
         let fetching = async {
@@ -367,9 +382,10 @@ async fn run_founding<E: Context>(
                 &folder,
                 key.clone(),
                 halo.clone(),
-            )?;
+            )
+            .map_err(unread)?;
             let procedure = node.procedure()?;
-            Ok((node, procedure))
+            Ok::<_, Phrase>((node, procedure))
         };
         let (node, procedure) = match founder.first_step(loading).await {
             Ok(loaded) => loaded,
@@ -379,16 +395,20 @@ async fn run_founding<E: Context>(
             }
         };
         crate::founder::starts(procedure.level())?;
-        let recipient = model_node(context, workspace).map_err(|error| error.to_string())?;
-        let opening = Opening::Opened(Opened {
-            named: founder.named(recipient).await?,
-            created: None,
-        });
+        let recipient = model_node(context, workspace)
+            .map_err(|error| fault("이 노드의 키를 만들지 못했습니다", error))?;
+        let (named, languages) = founder
+            .named(recipient)
+            .await
+            .map_err(|why| fault("노드가 이름을 받지 못했습니다", why))?;
+        let created = None;
+        let opening = Opening::Opened {
+            opened: Opened { named, created },
+            languages,
+        };
         let why = match crate::founder::run_with(&founder, &node, opening, procedure).await {
             Ok(Ended::Found { network, halo }) => return Ok(SetUp::Founded { network, halo }),
-            Ok(Ended::Done | Ended::Recover(_)) => {
-                "The procedure finished without creating a network.".to_owned()
-            }
+            Ok(Ended::Done | Ended::Recover(_)) => NO_NETWORK.into(),
             Err(why) => why,
         };
         founder.restarted(why).await;
@@ -513,6 +533,7 @@ mod tests {
 
     use crate::catalog::online::Fetch;
     use crate::founder::Founder;
+    use crate::founder::words::{Phrase, phrase};
     use crate::wire::{SetupAnswer, SetupAsk, Watching};
 
     const ASK: &[u8] = b"POST /ask HTTP/1.1\r\nhost: node\r\ncontent-length: 0\r\n\r\n";
@@ -600,14 +621,28 @@ mod tests {
 
     #[test]
     fn the_programs_step_says_what_its_fetch_does() {
-        assert_eq!(super::told(Fetch::Reading), super::PROGRAMS_STEP.1);
+        let says = |fetch, english: &str, korean: &str| {
+            assert_eq!(super::told(fetch), phrase(english, korean));
+        };
+        assert_eq!(
+            super::told(Fetch::Reading),
+            Phrase::from(super::PROGRAMS_STEP.1)
+        );
         let downloading = Fetch::Downloading {
             got: 3,
             of: Some(9),
         };
-        assert_eq!(super::told(downloading), "Downloading the pack: 3 of 9 MB");
+        says(
+            downloading,
+            "Downloading the pack: 3 of 9 MB",
+            "내려받는 중: 9MB 중 3MB",
+        );
         let unsized_download = Fetch::Downloading { got: 3, of: None };
-        assert_eq!(super::told(unsized_download), "Downloading the pack: 3 MB");
+        says(
+            unsized_download,
+            "Downloading the pack: 3 MB",
+            "내려받는 중: 3MB",
+        );
     }
 
     #[test]

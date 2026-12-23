@@ -977,15 +977,24 @@ Every `Watch` names the level of the setup channel its app speaks. That level
 (`node_wire::setup::LEVEL`) is the channel's own and moves only when a founding must show an app
 something an earlier app cannot read; what the node and the pack's procedure say to each other has
 another (`abi::founding::LEVEL`), so a pack and its node move without the apps. Each has shapes of
-its own too, and the node turns one into the other (`noded`'s `founder/shown.rs`). For a new network
-the node checks the procedure in the channel's pack before asking for answers or
+its own too, and the node turns one into the other (`noded`'s `founder/shown.rs`). An app names the
+languages its reader wants, the most wanted first, with every ask (`WatchFor`, `SayFor`), and whoever
+says a sentence picks one of them by `abi::locale::pick`. The node says its own steps and refusals in
+each asker's language, so two devices on one founding each read theirs. A fault a founder can only
+pass on (a system's error, a library's, one part of the node refusing another) keeps the words it
+came in, under a sentence in the asker's language that says what did not work. The languages that
+came with the names go to the procedure (`OpenedFor`, from `LANGUAGES_LEVEL`) and stay with the
+founding. An app that names none, or a reader of a language a speaker is not written in, reads
+English. A node from before `WatchFor` answers it 400 and does nothing, so the app sends `Watch` or
+`Say` instead. For a new network the node checks the procedure in the channel's pack before asking for answers or
 making a genesis. The level also covers what the pack's founding file says and the `Genesis` its
 programs program is founded with, so a node starts a new founding only from a pack whose level is
 between `GENESIS_LEVEL` and its own, and one before or past that is refused saying which before the
 first question. A new watch can start
 after the release changes. A saved founding reopens its own pack and input instead, a saved
 interview included. The node reads a pack's progress in the pack's own level: a
-step from a pack below `PARTS_LEVEL` comes with no `about` and no parts, and a pack below
+step from a pack below `PARTS_LEVEL` comes with no `about` and no parts, a pack below
+`LANGUAGES_LEVEL` is opened with no language and speaks the one it is written in, and a pack below
 `SCHEME_LEVEL` is handed the founder's key without its scheme, which it writes down as Ed25519, so
 a founder with a key of any other scheme is refused there. `Details` gives the app the setup level both speak and the public key of the
 node's halo, and the app sends one `Name` with its level, the network's name and
@@ -996,7 +1005,8 @@ and calling a node's halo `Lane` itself, so a client holds no fact of any progra
 reads what the founding waits on (`Waiting::level`) and asks for an app update only where it does
 not. The names carry no level of the pack's: the node hands them to the procedure with the
 procedure's own. The pack's
-`founding.wasm` receives `Opened` (a pack before `NAMED_LEVEL`, `Build`) and runs off
+`founding.wasm` receives `OpenedFor` (a pack before `LANGUAGES_LEVEL`, `Opened`; one before
+`NAMED_LEVEL`, `Build`) and runs off
 chain in wasmtime with no imports (`abi::founding`; one whose level is above the node's is
 refused before its first request) and does what is its own: the founding time, the genesis with
 the params the procedure built, queries, blobs (a put answers once the blobs program says its
@@ -1031,7 +1041,8 @@ once; leaving setup ends every watch open there. The node records the founding i
 `open-founding` before it makes the genesis (a setup that starts again forgets a record whose
 genesis never landed), and the genesis ends setup with the founding still open: the node keeps the
 setup code, serves `POST /v1/setup/ask` beside its API and runs the procedure again from a start that
-names the founding. The record keeps the names and the founder's key and time (a record made
+names the founding. The record keeps the names, the languages they came with and the founder's key
+and time (a record made
 before `NAMED_LEVEL` keeps the sealed details, and is handed to its pack as `Build`); an older
 record keeps its original `Found` and is handed to its pack as `Start`. Opening the
 record hands the founder's key to the node's halo before it starts, which settles
@@ -3765,7 +3776,7 @@ own, never a reply's or another wire message's: history keeps a block as
 is evidence, kept as it was checked: a block, a certificate, a root, a proof, a
 trust or a rules bundle, so a change to one of those is a change to the record.
 The bytes of each layout are committed with the tests that read them, most in a
-`layout_1` or `layout_2` folder beside them. An older release that meets a layout it does not
+`layout_1`, `layout_2` or `layout_3` folder beside them. An older release that meets a layout it does not
 know refuses the record by its number.
 
 Four kinds of file and row are outside this. A JSON file is read by its field
@@ -3996,7 +4007,7 @@ once.
 
 | Layer | Where | What |
 | --- | --- | --- |
-| Kernel | `crates/kernel/` | `abi` (the bytes ABI, and the signed frame as a client writes it), `chain-frame` (signing and checking a frame, and a block's layout), `program` (the small program SDK the fixtures compile against), `runtime` (the wasmtime embedding), `state-proof` (the bytes state is committed in, and the checks of a proof against them), `state` (the authenticated store and its commitments), `stored` (how a node or a halo writes a record it keeps on its own disk, so every later release reads it), `host` (the sandbox: submit, query, and the messages a frame emits, run in that frame), `node` (frames, blocks, the mempool), `consensus` (Simplex BFT over marshal, per-epoch engines, catch-up), `statesync` (a joiner adopts a network's state); `fixtures/` is its own workspace of wasm32 test programs, which `fixture-wasm` compiles from source whenever the test suites build, packing the interface a fixture declares as its `ducktape.schema` section |
+| Kernel | `crates/kernel/` | `abi` (the bytes ABI, the signed frame as a client writes it, and which of its languages a speaker uses to a reader), `chain-frame` (signing and checking a frame, and a block's layout), `program` (the small program SDK the fixtures compile against), `runtime` (the wasmtime embedding), `state-proof` (the bytes state is committed in, and the checks of a proof against them), `state` (the authenticated store and its commitments), `stored` (how a node or a halo writes a record it keeps on its own disk, so every later release reads it), `host` (the sandbox: submit, query, and the messages a frame emits, run in that frame), `node` (frames, blocks, the mempool), `consensus` (Simplex BFT over marshal, per-epoch engines, catch-up), `statesync` (a joiner adopts a network's state); `fixtures/` is its own workspace of wasm32 test programs, which `fixture-wasm` compiles from source whenever the test suites build, packing the interface a fixture declares as its `ducktape.schema` section |
 | Programs | the `programs` repository | The contracts a program compiles against (`crates/kernel/abi` here, which it takes by git at the core rev it pins, and the full program SDK, programs `crates/sdk/program`), the system programs (programs `crates/system/`: the boot set, `programs`, `valset`, `identity`, `blobs`, `awaits` and `halo`, whose suite founds this host over their bytes, and `scheduler`, `access`, `ownership` and `crosspond`) and the app programs |
 | Disk | `crates/disk/` | `disk`: how much room the disk has, and what a failed read says of the disk, for every store a node keeps: a database's errors, and the rows it lays again once damaged (feature `table`), and the errors of the logs under the commitments and the marshal (feature `logs`) |
 | Blobs | `crates/blob/` | `blob`: the framing a blob's id hashes and the blobs program's contract (wasm32, no features); the content-addressed store (feature `store`), of which a process has one for each directory: an open answers the one still open there, a hold keeps it open, and one still closing on another thread is waited for; and the service a node gathers, serves and receipts blobs with over halo (feature `node`) |

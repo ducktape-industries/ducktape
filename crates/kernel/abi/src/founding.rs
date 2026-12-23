@@ -10,7 +10,7 @@ pub const FILE: &str = "founding.wasm";
 /// file or to the `kernel::programs::Genesis` its programs program is founded with raises it by one.
 /// No app is asked for it: the setup channel an app speaks has shapes and a level of its own
 /// (`node_wire::setup`), and the node turns one into the other.
-pub const LEVEL: u32 = 8;
+pub const LEVEL: u32 = 9;
 /// The first level whose Step says what it makes and each part it has started; a node reads an
 /// earlier pack's steps in their earlier shape.
 pub const PARTS_LEVEL: u32 = 5;
@@ -26,6 +26,9 @@ pub const GENESIS_LEVEL: u32 = 7;
 /// The first level whose Key names its scheme. An earlier pack writes every founder down as an
 /// Ed25519 key, so a node hands it the earlier shape for such a key and refuses it any other.
 pub const SCHEME_LEVEL: u32 = 8;
+/// The first level whose founding is opened with the languages its founder reads (`OpenedFor`), so its
+/// steps, questions and reasons come in one of them. A node opens an earlier pack with `Opened`.
+pub const LANGUAGES_LEVEL: u32 = 9;
 /// `founding_level() -> u32`: the LEVEL the wasm was built against.
 pub const LEVEL_EXPORT: &str = "founding_level";
 /// `founding_alloc(len: u32) -> u32`: a buffer of len bytes in MEMORY, owned by the wasm, which the
@@ -76,12 +79,20 @@ pub enum Answer {
     Written(u64),
     /// How a founding before NAMED_LEVEL starts, with the model account the device signed in to.
     Build(Build),
-    /// How a founding from NAMED_LEVEL starts: the names, and what a founding made already.
+    /// How a founding from NAMED_LEVEL and before LANGUAGES_LEVEL starts: the names, and what a
+    /// founding made already.
     Opened(Opened),
     /// The bytes a Random drew.
     Random(Vec<u8>),
     /// What a Lane's call answered, or why it was not answered.
     Laned(Result<Vec<u8>, String>),
+    /// How a founding from LANGUAGES_LEVEL starts: as Opened does, with the languages of the founder
+    /// who named it, the most wanted first, as `locale::pick` takes them; none where their app did not
+    /// say.
+    OpenedFor {
+        opened: Opened,
+        languages: Vec<String>,
+    },
 }
 
 /// The founding time and the founder's public key bound to it, of the scheme the genesis founds the

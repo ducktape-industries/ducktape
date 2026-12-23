@@ -307,10 +307,11 @@ fn a_next_is_its_progress_then_its_request() {
 
 #[test]
 fn the_contract_names_its_level_and_exports() {
-    assert_eq!(abi::founding::LEVEL, 8);
+    assert_eq!(abi::founding::LEVEL, 9);
     assert_eq!(abi::founding::NAMED_LEVEL, 6);
     assert_eq!(abi::founding::GENESIS_LEVEL, 7);
     assert_eq!(abi::founding::SCHEME_LEVEL, 8);
+    assert_eq!(abi::founding::LANGUAGES_LEVEL, 9);
     assert_eq!(abi::founding::FILE, "founding.wasm");
     assert_eq!(abi::founding::LEVEL_EXPORT, "founding_level");
     assert_eq!(abi::founding::ALLOC, "founding_alloc");
@@ -392,6 +393,27 @@ fn an_opened_founding_carries_only_the_names_after_every_earlier_answer() {
         created: None,
     });
     let bytes = tagged(11, &[&count(LEVEL), &text("pond"), &text("duck"), &[0]]);
+    assert_eq!(abi::encode(&opened), bytes);
+    assert_eq!(abi::decode::<Answer>(&bytes).unwrap(), opened);
+}
+
+#[test]
+fn a_founding_opened_for_its_founder_carries_their_languages_after_what_it_is_opened_with() {
+    use abi::founding::{LEVEL, Named, Opened};
+
+    let opened = Answer::OpenedFor {
+        opened: Opened {
+            named: Named {
+                level: LEVEL,
+                network: "pond".into(),
+                name: "duck".into(),
+            },
+            created: None,
+        },
+        languages: vec!["ko".into(), "en".into()],
+    };
+    let names = [&count(LEVEL)[..], &text("pond"), &text("duck"), &[0]].concat();
+    let bytes = tagged(14, &[&names, &count(2), &text("ko"), &text("en")]);
     assert_eq!(abi::encode(&opened), bytes);
     assert_eq!(abi::decode::<Answer>(&bytes).unwrap(), opened);
 }

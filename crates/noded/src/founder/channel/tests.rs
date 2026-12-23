@@ -83,6 +83,27 @@ async fn an_ask_of_the_nodes_last_start_is_not_heard_in_this_one() {
 }
 
 #[tokio::test]
+async fn an_ask_this_node_does_not_know_is_refused_as_none_of_its_own_and_does_nothing() {
+    let code = SetupCode::mint();
+    let node = node(&code);
+    let asking = Asking::new(code);
+    let first = asking.ask(b"").unwrap();
+    let (_, run) = sent(&node, route::SETUP_ASK, first.closed()).await;
+    asking.heard_run(&run).unwrap();
+    let newer = asking.ask(&[u8::MAX, 1]).unwrap();
+    let (status, _) = sent(&node, route::SETUP_ASK, newer.closed()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(node.asks.lock().unwrap().is_empty());
+    let known = asking.ask(&abi::encode(&restart(1))).unwrap();
+    let (status, _) = sent(&node, route::SETUP_ASK, known.closed()).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the app asks again in the form it knows"
+    );
+}
+
+#[tokio::test]
 async fn an_app_on_the_route_before_is_told_to_update_whatever_it_sends() {
     let node = node(&SetupCode::mint());
     let (status, said) = sent(&node, route::SETUP, b"an earlier app's ask").await;

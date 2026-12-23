@@ -1,6 +1,6 @@
-//! An open founding as the workspace keeps it, in types of its own. Layout 1 names no scheme for the
-//! founder's key, always Ed25519 then, and has two forms on disks: the older starts with its
-//! network's name, the newer with four zeros where that name's length would be.
+//! An open founding as the workspace keeps it, in types of its own. Layout 2 names no language. Layout 1
+//! names no scheme for the founder's key either, always Ed25519 then, and has two forms on disks: the
+//! older starts with its network's name, the newer with four zeros where that name's length would be.
 use std::io::{Read, Result};
 
 use abi::founding::{Details, Found, Key, ModelAccount, Named};
@@ -21,8 +21,15 @@ pub(super) struct KeptFounding {
 #[derive(BorshSerialize, BorshDeserialize)]
 enum Input {
     Found(KeptFound),
-    Build { details: KeptDetails, key: KeptKey },
-    Opened { named: KeptNamed, key: KeptKey },
+    Build {
+        details: KeptDetails,
+        key: KeptKey,
+    },
+    Opened {
+        named: KeptNamed,
+        languages: Vec<String>,
+        key: KeptKey,
+    },
 }
 
 #[derive(BorshSerialize, BorshDeserialize)]
@@ -70,11 +77,29 @@ struct KeptNamed {
 
 impl Stored for KeptFounding {
     const RECORD: &'static str = "the workspace's open founding";
-    const LAYOUT: u32 = 2;
+    const LAYOUT: u32 = 3;
 
     fn older(layout: u32, body: &[u8]) -> Option<std::result::Result<Self, Refusal>> {
-        (layout == 1).then(|| abi::decode::<Layout1>(body).map(KeptFounding::from))
+        let second = match layout {
+            1 => abi::decode::<Layout1>(body).map(Layout2::from),
+            2 => abi::decode::<Layout2>(body),
+            _ => return None,
+        };
+        Some(second.map(KeptFounding::from))
     }
+}
+
+#[derive(BorshDeserialize)]
+struct Layout2 {
+    folder: String,
+    input: Input2,
+}
+
+#[derive(BorshDeserialize)]
+enum Input2 {
+    Found(KeptFound),
+    Build { details: KeptDetails, key: KeptKey },
+    Opened { named: KeptNamed, key: KeptKey },
 }
 
 struct Layout1 {
@@ -112,21 +137,39 @@ impl BorshDeserialize for Layout1 {
     }
 }
 
-impl From<Layout1> for KeptFounding {
-    fn from(first: Layout1) -> KeptFounding {
+impl From<Layout1> for Layout2 {
+    fn from(first: Layout1) -> Layout2 {
         let input = match first.input {
-            Input1::Found(found) => Input::Found(found),
-            Input1::Build { details, key } => Input::Build {
+            Input1::Found(found) => Input2::Found(found),
+            Input1::Build { details, key } => Input2::Build {
                 details,
                 key: key.into(),
             },
-            Input1::Opened { named, key } => Input::Opened {
+            Input1::Opened { named, key } => Input2::Opened {
                 named,
                 key: key.into(),
             },
         };
-        KeptFounding {
+        Layout2 {
             folder: first.folder,
+            input,
+        }
+    }
+}
+
+impl From<Layout2> for KeptFounding {
+    fn from(second: Layout2) -> KeptFounding {
+        let input = match second.input {
+            Input2::Found(found) => Input::Found(found),
+            Input2::Build { details, key } => Input::Build { details, key },
+            Input2::Opened { named, key } => Input::Opened {
+                named,
+                languages: Vec::new(),
+                key,
+            },
+        };
+        KeptFounding {
+            folder: second.folder,
             input,
         }
     }
@@ -150,8 +193,13 @@ impl From<Record> for KeptFounding {
                 details: details.into(),
                 key: key.into(),
             },
-            Recorded::Opened { named, key } => Input::Opened {
+            Recorded::Opened {
+                named,
+                languages,
+                key,
+            } => Input::Opened {
                 named: named.into(),
+                languages,
                 key: key.into(),
             },
         };
@@ -170,8 +218,13 @@ impl From<KeptFounding> for Record {
                 details: details.into(),
                 key: key.into(),
             },
-            Input::Opened { named, key } => Recorded::Opened {
+            Input::Opened {
+                named,
+                languages,
+                key,
+            } => Recorded::Opened {
                 named: named.into(),
+                languages,
                 key: key.into(),
             },
         };

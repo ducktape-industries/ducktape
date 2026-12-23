@@ -2,6 +2,7 @@
 //! The shapes and their LEVEL are this channel's alone: what the node and a pack's founding.wasm say
 //! is `abi::founding`, and the node turns one into the other, so a pack can move without the apps.
 use abi::Scheme;
+use abi::open::Open;
 use borsh::{BorshDeserialize, BorshSerialize};
 
 use crate::Offered;
@@ -59,8 +60,50 @@ pub enum SetupAsk {
     Catalog = 3,
     Onboarding(OnboardingAsk) = 4,
     Shapes(ShapesAsk) = 5,
-    Watch { level: u32, watching: Watching } = 14,
-    Say { at: Watching, said: Said } = 16,
+    Watch {
+        level: u32,
+        watching: Watching,
+    } = 14,
+    Say {
+        at: Watching,
+        said: Said,
+    } = 16,
+    /// Watch and Say from an app that says who reads the answer. A node from before them refuses the
+    /// ask as none of its own and does nothing, so the app asks again without the reader.
+    WatchFor {
+        level: u32,
+        watching: Watching,
+        reader: Open<Reader>,
+    } = 17,
+    SayFor {
+        at: Watching,
+        said: Said,
+        reader: Open<Reader>,
+    } = 18,
+}
+
+/// Whoever reads what the node answers. A field added here is a `Later`, which a node from before it
+/// passes over.
+#[derive(Clone, Debug, Default, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct Reader {
+    /// The languages they want, the most wanted first, as `abi::locale::pick` takes them.
+    pub languages: Vec<String>,
+}
+
+impl SetupAsk {
+    /// The languages of whoever reads the answer, none where the ask does not say.
+    pub fn languages(&self) -> Vec<String> {
+        let reader = match self {
+            SetupAsk::WatchFor { reader, .. } | SetupAsk::SayFor { reader, .. } => reader.read(),
+            SetupAsk::Join(_)
+            | SetupAsk::Catalog
+            | SetupAsk::Onboarding(_)
+            | SetupAsk::Shapes(_)
+            | SetupAsk::Watch { .. }
+            | SetupAsk::Say { .. } => None,
+        };
+        reader.unwrap_or_default().languages
+    }
 }
 
 /// What the founder says to the state named beside it, which the node takes only while that state

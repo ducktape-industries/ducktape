@@ -8,6 +8,7 @@ pub mod carrier;
 pub mod chain;
 pub mod founding;
 pub mod kernel;
+pub mod locale;
 pub mod open;
 pub mod protocol;
 pub mod prove;
