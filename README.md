@@ -459,8 +459,7 @@ block it is due at.
 Below protocol version 4 (`abi::version::Version::ValidatorsAnswer`) the
 epoch's assigned member (`reads::assigned` over all members, invited ones
 included) alone answers, as those blocks ran. A network that ran before a version
-moves to it by its validators' vote. From `Version::Running` on that is the vote
-for the core that brings the version, one press on the app's Updates page.
+moves to it by its validators' vote (valset's `Upgrade`).
 Preparation and ordinary `Read` each keep a pin of their own, which names the
 validator that answers first the rows made from its block on; the others follow
 it in turn once it stops signing, since a member that answered alone would leave
@@ -741,11 +740,13 @@ was away through more than one may wait for a core nobody holds. When its source
 no longer serves that one, the node reads there which core the network runs now,
 takes it only as the validators' records prove it (`/v1/prove`, checked from the
 epoch the node stopped in), and goes on as it: a newer core executes every older
-version, so it applies the blocks the node missed. A validator needs no such
-way: a version a `CoreUpdate` brings begins only once every validator's node
-executes it. A node ends `failed` when the vote adopted no node for its platform
-(`Unreleased`), or when the adopted core itself does not execute the version
-(`Unrunnable`).
+version, so it applies the blocks the node missed. A node that keeps no source,
+as the one its network was founded on, cannot read that: away through more than
+one core, it waits until a member serves the one its own state names. Its owner
+starts it as the newer file with `follow_core = false`, and takes that out again
+once the node has caught up, or it takes no later core. A node ends `failed`
+when the vote adopted no node for its platform (`Unreleased`), or when the
+adopted core itself does not execute the version (`Unrunnable`).
 
 A halo on its own takes the `halo` beside it, into `core/<version>/halo`, only as
 its light node proves the validators' records at a closed epoch, whatever `[light]
@@ -760,10 +761,11 @@ that differs from what is recorded. The network takes that from
 `abi::version::Version::Running` on; below it nothing is told. Both programs keep the bytes they
 were told (`Open`, `docs/growing-shapes.md`), so a node of a later build is not recorded short. A halo the
 network did not hear tells it again in the next epoch. valset's `Running` and
-halo's `Running` answer them for every member and every listed halo. That is
-also how the versions a core brings begin: valset records the next one once
-every validator's node says it executes it, so whoever votes a core never has to
-know a version, nor update an app before it (`AGENTS.md`, Live contracts).
+halo's `Running` answer them for every member and every listed halo. A vote for a
+core names no version, and no app has to be updated before it (`AGENTS.md`, Live
+contracts): the network goes on by the version it runs, and a newer one that core
+executes begins by a vote of its own, valset's `Upgrade`, once `Running` shows who
+executes it. valset then names the same core for the new version.
 
 The core to vote comes from the release channel the connected node was built
 from. `/v1/core` takes a borsh `CoreAsk { take }` and answers a `CoreOffer {
@@ -776,7 +778,7 @@ platform, so no network is offered the way back. It answers once each binary in
 `take` is in the workspace's `apps` folder, checked against the sha256 the
 release names, or is the network's already. Each ask leaves in that folder only
 the binaries the release names now and the network does not hold.
-`/v1/catalog/put` puts them from there. The app's Updates page does both, then
+`/v1/catalog/put` puts them from there. The app's Apps page does both, then
 votes.
 
 A halo joins a network by itself and is kept running the same way:
