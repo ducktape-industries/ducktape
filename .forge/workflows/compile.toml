@@ -1,0 +1,17 @@
+# Whether every target of every workspace crate compiles, tests included, said on each change opened or
+# given a new head, so a test that does not compile shows there and never first in the merge line, where
+# it costs every change behind it a slot. No merge line requires it: gates.toml#tests compiles the same
+# targets there, and a second build of them would only hold the line longer. The run on each push to main
+# writes the cache line the heads read. It builds through the rust toolchain's target-used and ends with
+# its sweep, so that line keeps only the units it used.
+name = "compile"
+
+[on]
+change = ["opened", "updated"]
+push = ["main"]
+
+[[jobs]]
+id = "targets"
+runs-on = ["pods"]
+image = "rust-1.96.1"
+steps = ["target-used cargo check --locked --workspace --all-targets --keep-going", "target-used sweep"]

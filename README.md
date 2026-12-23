@@ -2918,11 +2918,13 @@ that names the live node, `locked` checks that `Cargo.lock` resolves under `--lo
 run UDP and Unix sockets of its own; it builds through `target-used cargo` and ends with
 `target-used sweep`, so the job's cache line keeps only the units that build used.
 `.forge/workflows/lint.toml` runs there too, and on each change opened or given a new head, so its
-author sees a red before asking to merge. Its `compile` checks that every target of every workspace
-crate compiles, tests included, and its `macos` runs
+author sees a red before asking to merge. Its `macos` runs
 clippy with `-D warnings` over what the macOS release builds (`node-bin` and `halo-bin`, with
 every workspace crate under them) on the compute slot labelled `mac-check`, the one place their
 macOS-only code compiles: a cross build from Linux has no macOS SDK for their dependencies' C.
+`.forge/workflows/compile.toml` checks that every target of every workspace crate compiles, tests
+included, on each change opened or given a new head and on each push to `main`, whose run writes the
+cache line the heads read. The merge line does not require it: `tests` compiles the same targets there.
 The host's depth test runs the full nesting cap on Tokio's fallback stack in debug
 and on half of that stack in release.
 

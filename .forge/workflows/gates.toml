@@ -1,10 +1,12 @@
 # Gates, each run once by forge's merge line on the squash commit a change lands, each a required
-# status; that squash is the commit main then holds, so a push runs nothing. live fails a test
+# status; that squash is the commit main then holds, so a push runs none of them. live fails a test
 # file that names the live node, locked resolves Cargo.lock under --locked, and tests runs every
 # unit and boundary test of the workspace on a slot whose sandbox gives a run UDP and Unix sockets
 # of its own. tests builds through the rust toolchain's target-used and ends with its sweep, so its
-# cache line keeps only the units that build used (ops/README.md). The macOS clippy and the check
-# that every target compiles are lint.toml's, which runs on a change's heads too.
+# cache line keeps only the units that build used (ops/README.md). The macOS clippy is
+# lint.toml's, which runs in the merge line and on a change's heads. The check that every target compiles
+# is compile.toml's, which runs on a change's heads and on main and never in the merge line, where tests
+# compiles the same targets.
 name = "gates"
 
 [on]
