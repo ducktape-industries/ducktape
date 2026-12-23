@@ -153,8 +153,10 @@ under `ops/`.
   `Chunks`: the store refuses a batch past its record limit, and a block that
   makes one stops every node.
 - A whole read is left only where nothing that stands is kept: a join, a rebuilt
-  index, or the first start of a release that keeps the fact after one that
-  does not.
+  index, or a store an older release wrote. Every network pays that last one on
+  the day it takes the release, and the largest pays most, so neither a start nor
+  a block waits for it: whoever asks first reads it beside the blocks
+  (`Reads::totals`).
 
 ## Assistant Guidance
 

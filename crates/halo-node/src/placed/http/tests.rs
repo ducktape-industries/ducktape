@@ -85,23 +85,26 @@ fn held(
 #[tokio::test]
 async fn a_request_no_connection_opened_for_is_told_apart_from_one_cut_after_it_was_sent() {
     use tokio::io::AsyncReadExt;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let pool = resolving(address);
-    let head = http::Head {
-        method: http::Method::Get,
-        target: format!("http://example.test:{}/", address.port()),
-        headers: Vec::new(),
+    let asking = |address: SocketAddr| {
+        let head = http::Head {
+            method: http::Method::Get,
+            target: format!("http://example.test:{}/", address.port()),
+            headers: Vec::new(),
+        };
+        (resolving(address), abi::encode(&(head, Vec::<u8>::new())))
     };
-    let ask = abi::encode(&(head, Vec::<u8>::new()));
     let streams = Streams::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (pool, ask) = asking(listener.local_addr().unwrap());
     let cut = async {
         let (mut server, _) = listener.accept().await.unwrap();
         server.read_u8().await.unwrap();
     };
     let (sent, ()) = tokio::join!(opened(&pool, &ask, &streams), cut);
     assert_eq!(sent.unwrap_err().reason, reason::WRONG_STATE);
-    drop(listener);
+    let unheard = tokio::net::TcpSocket::new_v4().unwrap();
+    unheard.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let (pool, ask) = asking(unheard.local_addr().unwrap());
     let refused = opened(&pool, &ask, &streams).await.unwrap_err();
     assert_eq!(refused.reason, reason::NOT_FOUND, "{}", refused.sentence);
 }

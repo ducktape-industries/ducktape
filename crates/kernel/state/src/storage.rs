@@ -10,6 +10,10 @@ use stored::Stored;
 
 use crate::{Error, LOCAL, Pending, Result, Slot, Writes};
 
+mod counting;
+
+use counting::{Counting, Moved};
+
 const SEPARATOR: u8 = 0;
 const HEIGHT: &[u8] = b"\xffheight";
 const PENDING: &[u8] = b"\xffpending";
@@ -40,10 +44,25 @@ impl Totals {
         self.value_bytes += value.len() as u64;
     }
 
-    fn went(&mut self, key: &[u8], value: &[u8]) {
-        self.keys -= 1;
-        self.key_bytes -= key.len() as u64;
-        self.value_bytes -= value.len() as u64;
+    fn and(self, more: Totals) -> Totals {
+        Totals {
+            keys: self.keys + more.keys,
+            key_bytes: self.key_bytes + more.key_bytes,
+            value_bytes: self.value_bytes + more.value_bytes,
+        }
+    }
+
+    fn after(self, moved: Moved) -> Totals {
+        let Totals {
+            keys,
+            key_bytes,
+            value_bytes,
+        } = self.and(moved.came);
+        Totals {
+            keys: keys - moved.went.keys,
+            key_bytes: key_bytes - moved.went.key_bytes,
+            value_bytes: value_bytes - moved.went.value_bytes,
+        }
     }
 }
 
@@ -56,6 +75,7 @@ pub struct Storage {
 pub struct Reads {
     db: Arc<Db>,
     at: At,
+    counting: Arc<Counting>,
 }
 
 #[derive(Clone)]
@@ -73,6 +93,15 @@ impl Reads {
         Reads {
             db: self.db.clone(),
             at,
+            counting: self.counting.clone(),
+        }
+    }
+
+    fn newest(&self) -> Reads {
+        Reads {
+            db: self.db.clone(),
+            at: At::Latest,
+            counting: self.counting.clone(),
         }
     }
 
@@ -124,29 +153,23 @@ impl Reads {
         self.raw(&namespaced(program, key))
     }
 
-    pub fn totals(&self, program: &str) -> Result<Totals> {
-        Ok(self.counted(program)?.unwrap_or_default())
-    }
-
     fn counted(&self, program: &str) -> Result<Option<Totals>> {
         self.raw(&totals_key(program))?
             .map(|bytes| record(&bytes))
             .transpose()
     }
 
-    fn moved(&self, program: &str, keys: &BTreeMap<Vec<u8>, Slot>) -> Result<Option<Totals>> {
-        let Some(mut totals) = self.counted(program)? else {
-            return Ok(None);
-        };
+    fn moved(&self, program: &str, keys: &BTreeMap<Vec<u8>, Slot>) -> Result<Moved> {
+        let mut moved = Moved::default();
         for (key, slot) in keys {
             if let Some(before) = self.get(program, key)? {
-                totals.went(key, &before);
+                moved.went.came(key, &before);
             }
             if let Some(value) = slot {
-                totals.came(key, value);
+                moved.came.came(key, value);
             }
         }
-        Ok(Some(totals))
+        Ok(moved)
     }
 
     pub(crate) fn raw(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -194,6 +217,7 @@ impl Storage {
             reads: Reads {
                 db: Arc::new(Db::open(dir, options)?),
                 at: At::Latest,
+                counting: Arc::default(),
             },
         })
     }
@@ -203,17 +227,30 @@ impl Storage {
     }
 
     pub fn commit(&self, height: u64, writes: &Writes) -> Result<()> {
+        let mut now = self.reads.counting.now();
+        let mut meanwhile = Moved::default();
         let mut batch = WriteBatch::new();
         stage(&mut batch, writes);
         for (program, keys) in &writes.programs {
-            if let Some(totals) = self.moved(program, keys)? {
-                batch.put(totals_key(program), stored::encode(&totals));
+            let standing = self.counted(program)?;
+            let being_counted = now.counts(program);
+            if standing.is_none() && !being_counted {
+                continue;
+            }
+            let moved = self.moved(program, keys)?;
+            if let Some(totals) = standing {
+                batch.put(totals_key(program), stored::encode(&totals.after(moved)));
+            }
+            if being_counted {
+                meanwhile = moved;
             }
         }
         batch.put(TOTALS_AT, abi::encode(&height));
         batch.put(HEIGHT, abi::encode(&height));
         batch.put(PENDING, stored::encode(&Pending::of(height, writes)));
-        Ok(self.db().write(batch)?)
+        self.db().write(batch)?;
+        now.follow(meanwhile);
+        Ok(())
     }
 
     pub fn flush(&self) -> Result<()> {
@@ -227,37 +264,25 @@ impl Storage {
             .map(|bytes| decode(&bytes))
             .transpose()?;
         let stand = height.is_some() && height == at;
-        match stand {
-            true => Ok(()),
-            false => self.rewrite_rows(TOTALS_AT, TOTALS_END)?.write(),
-        }
-    }
-
-    pub(crate) fn stamp_totals(&self) -> Result<()> {
-        let Some(height) = self.height()? else {
+        if stand {
             return Ok(());
-        };
-        let stamp = (TOTALS_AT.to_vec(), abi::encode(&height));
-        self.write_rows(vec![stamp], Vec::new())
-    }
-
-    pub(crate) fn count(&self, program: &str) -> Result<()> {
-        match self.counted(program)? {
-            Some(_) => Ok(()),
-            None => self.recount(program),
         }
+        let mut chunks = self.rewrite_rows(TOTALS_AT, TOTALS_END)?;
+        if let Some(height) = height {
+            chunks.put(TOTALS_AT.to_vec(), abi::encode(&height))?;
+        }
+        chunks.write()
     }
 
     pub(crate) fn recount(&self, program: &str) -> Result<()> {
-        let mut totals = Totals::default();
-        for entry in self.iter(program, b"", None, false)? {
-            let (key, value) = entry?;
-            totals.came(&key, &value);
-        }
+        let mut now = self.reads.counting.now();
+        let totals = self.read_whole(program)?;
         self.write_rows(
             vec![(totals_key(program), stored::encode(&totals))],
             Vec::new(),
-        )
+        )?;
+        now.give_up(program);
+        Ok(())
     }
 
     pub(crate) fn rows(
@@ -311,12 +336,16 @@ impl Storage {
     }
 
     pub fn clear(&self, program: &str) -> Result<()> {
+        let mut now = self.reads.counting.now();
+        now.give_up(program);
         let mut chunks = self.rewrite_rows(&namespaced(program, b""), &namespace_end(program))?;
         chunks.delete(totals_key(program))?;
         chunks.write()
     }
 
     pub fn install(&self, height: u64, writes: &Writes) -> Result<()> {
+        let mut now = self.reads.counting.now();
+        now.give_up_any();
         self.unmark()?;
         let snapshot = self.db().snapshot();
         let mut chunks = Chunks::new(self.db());
@@ -372,6 +401,8 @@ impl Storage {
         writes: &Writes,
         replaced: &BTreeSet<ProgramId>,
     ) -> Result<()> {
+        let mut now = self.reads.counting.now();
+        now.give_up_any();
         self.unmark()?;
         let pinned = self.reads.pinned();
         let mut chunks = Chunks::new(self.db());
@@ -384,12 +415,11 @@ impl Storage {
         }
         chunks.stage(writes)?;
         for (program, keys) in &writes.programs {
-            let totals = match replaced.contains(program) {
-                true => Some(whole(keys)),
-                false => pinned.moved(program, keys)?,
-            };
-            if let Some(totals) = totals {
-                chunks.total(program, totals)?;
+            if replaced.contains(program) {
+                chunks.total(program, whole(keys))?;
+            } else if let Some(totals) = pinned.counted(program)? {
+                let moved = pinned.moved(program, keys)?;
+                chunks.total(program, totals.after(moved))?;
             }
         }
         chunks.write()?;

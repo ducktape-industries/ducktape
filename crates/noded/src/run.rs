@@ -389,6 +389,10 @@ pub(crate) fn listed_before(workspace: &Workspace) -> abi::role::halo::Coordinat
     })
 }
 
+fn joined(workspace: &Workspace) -> Result<bool> {
+    Ok(kept_source(workspace)?.is_some())
+}
+
 pub(crate) fn kept_source(workspace: &Workspace) -> Result<Option<Kept>> {
     let kept = workspace.source()?.map(|text| Kept::read(&text));
     kept.transpose().map_err(crate::node_halo::halo_failed)
@@ -1238,7 +1242,9 @@ async fn start<E: Context>(
     )?;
     if let (Some(source), Some(handle)) = (source, rpc.handle()) {
         handle.spawn(crate::retain::hold(daemon.clone(), source.clone()));
-        handle.spawn(crate::fill::fill(daemon.clone(), source, following));
+        if joined(workspace)? {
+            handle.spawn(crate::fill::fill(daemon.clone(), source, following));
+        }
     }
     if let Some(handle) = rpc.handle() {
         crate::halo::spawn(daemon.clone(), handle);
@@ -4083,6 +4089,33 @@ mod tests {
         let mut filled = None;
         let event = fed_next(&mut filled, &mut deliveries, &mut asked, Housekeeping::Done).await;
         assert!(matches!(event, Event::Delivered(7)));
+    }
+
+    #[tokio::test]
+    async fn only_a_node_that_joined_waits_for_a_fill_before_its_blocks() {
+        use commonware_cryptography::Signer as _;
+        use halo_node::Kept;
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = crate::Workspace::at(dir.path());
+        assert!(!super::joined(&workspace).unwrap());
+        let (following, waiting) = futures::channel::oneshot::channel();
+        drop(following);
+        let (blocks, fed) = mpsc::unbounded();
+        let (_commands, mut asked) = mpsc::unbounded();
+        blocks.unbounded_send(7).unwrap();
+        let (mut filling, mut deliveries) = (Some(waiting), Some(fed));
+        let done = Housekeeping::Done;
+        let event = fed_next(&mut filling, &mut deliveries, &mut asked, done).await;
+        assert!(matches!(event, Event::Filled));
+        super::filled(&mut filling);
+        let event = fed_next(&mut filling, &mut deliveries, &mut asked, done).await;
+        assert!(matches!(event, Event::Delivered(7)));
+        let member = super::PrivateKey::from_seed(2).public_key();
+        let address = Kept::Address("http://a.example".to_owned());
+        for source in [address, Kept::Member(member)] {
+            workspace.write_source(&source.to_string()).unwrap();
+            assert!(super::joined(&workspace).unwrap());
+        }
     }
 
     #[test]

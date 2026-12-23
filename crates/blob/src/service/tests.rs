@@ -1631,13 +1631,11 @@ fn a_member_whose_stream_broke_before_a_byte_is_not_one_that_lacks_the_blob() {
         };
         let (sought, ()) = tokio::join!(service.seek(id), cut);
         assert!(!sought);
-        let woken = service
-            .inner
-            .state()
-            .wanted
-            .wake(&super::Wake::Member(&holder_seat.key));
-        assert!(
-            woken,
+        service.inner.wake(&super::Wake::Member(&holder_seat.key));
+        let again = lane.accept().await.unwrap();
+        let ask: Ask = abi::decode(&again.meta).unwrap();
+        assert_eq!(
+            ask.id, id,
             "a change of that member's link asks for the blob again"
         );
     });

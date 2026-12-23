@@ -360,9 +360,7 @@ fn a_node_that_answers_it_has_no_name_for_a_stream_of_proofs_is_told_in_the_plai
         assert_eq!(offered.meta, abi::encode(&LaneMeta::Proven));
         let kind = offered.meta[0];
         let unheard = Forward::Unheard { request: 0, kind };
-        framed(&mut offered.stream, &abi::encode(&unheard))
-            .await
-            .unwrap();
+        let _ = framed(&mut offered.stream, &abi::encode(&unheard)).await;
         let mut plain = lane.accept().await.unwrap();
         assert_eq!(plain.meta, abi::encode(&LaneMeta::Control));
         let told: OldForward = loop {

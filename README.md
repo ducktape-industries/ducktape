@@ -3474,8 +3474,9 @@ blobs the state names, and answers the ones this node lacks and the `next` to re
 holds every blob once every page to the last (`next` none) lists none missing. A source that does
 not answer is asked again every block time (`join_unanswered`, logged on the first try and every
 tenth), and one whose link ends gives way to the next member that holds one. While no member is
-linked and the node joined at no address, it fills nothing and applies its blocks: a founder alone
-in its network has no one to ask. New program
+linked and the node joined at no address, it fills nothing and applies its blocks. A node that did
+not join fills nothing either and begins its blocks at once, whatever its roster holds: its blocks
+brought it each blob its state names, and one it lacks is fetched when a block reads it. New program
 code is a bundle of kind `program`: the programs role schedules only code the
 blobs program reports held. `POST /v1/blobs/held` answers, for a list of ids,
 one bool each, whether the network holds each blob (a `$blobs` roster row, else
@@ -4060,7 +4061,11 @@ total with no rows. The state store keeps each namespace's totals in one row of
 its own, moved by the write that moves the keys, and one row says the height
 they all stand at, so a page reads one row for each namespace on it however much
 the namespace holds. A store that opens with totals at another height, as after
-blocks an older release applied, counts each namespace again. Framed files count only
+blocks an older release applied, drops them and counts nothing: neither a start nor
+a block ever waits for a count. The first ask for a namespace with no totals counts
+it from a snapshot, beside the blocks, one namespace at a time; what blocks move
+meanwhile is added as it ends, so that answer is what the newest block leaves, and
+the row stands from then on. An ask given up goes on counting. Framed files count only
 when they hold a blob the store holds, never a write in flight. The reply holds
 one observation with its time and tip height. The node keeps no storage history:
 growth needs two observations, and a reader that has none earlier has no growth

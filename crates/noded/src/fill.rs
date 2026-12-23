@@ -1,4 +1,4 @@
-// At every start, run fetches the blobs its state names and this node lacks before it applies a
+// When a node that joined starts, run fetches the blobs its state names and it lacks before a
 // block: one streamed /v1/blobs from the node the join read its state from, installed several at
 // once on the rpc runtime. A block missing a blob waits on the stream carrying it, then asks halo.
 

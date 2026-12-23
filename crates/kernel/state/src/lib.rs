@@ -249,7 +249,6 @@ where
         store.commitments = store
             .open_commitments(programs.into_iter().collect(), fresh)
             .await?;
-        store.storage.stamp_totals()?;
         Box::pin(store.reconcile()).await?;
         store.whole()?;
         Ok(store)
@@ -319,7 +318,9 @@ where
                 let storage = self.storage.clone();
                 let thread = self.context.child("opening").dedicated();
                 let task = thread.spawn(move |clock| async move {
-                    storage.count(&id)?;
+                    if fresh {
+                        storage.recount(&id)?;
+                    }
                     open_commitment(&clock, context, &id, &name, rows, fresh).await
                 });
                 (program, task)
@@ -433,7 +434,6 @@ where
         adoption.replaced = replaced;
         let mut commitments = commitments;
         for (program, commitment) in commitments.iter_mut() {
-            storage.count(program)?;
             commitment.attach(Rows::of(&storage, &commitment_name(name, program)))?;
         }
         let mut store = Store {

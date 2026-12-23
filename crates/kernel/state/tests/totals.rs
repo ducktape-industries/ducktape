@@ -1,6 +1,6 @@
 //! What a program holds, read in one row: the row follows every write that moves the program's
-//! rows, and a store no release counted yet, or one an older release wrote since, is counted as it
-//! opens.
+//! rows. A store no release counted yet, or one an older release wrote since, opens and follows
+//! blocks with nothing counted, and is counted for whoever asks first.
 mod common;
 
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
@@ -79,7 +79,7 @@ fn a_programs_totals_follow_every_block_and_go_with_it() {
 }
 
 #[test]
-fn a_store_an_older_release_wrote_is_counted_as_it_opens() {
+fn a_store_an_older_release_wrote_opens_and_follows_blocks_uncounted_until_it_is_asked() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().to_owned();
     let runner = deterministic::Runner::default();
@@ -94,15 +94,32 @@ fn a_store_an_older_release_wrote_is_counted_as_it_opens() {
     });
     put_back(dir.path(), Vec::new());
     let path = dir.path().to_owned();
-    deterministic::Runner::from(checkpoint).start(|context| async move {
+    let runner = deterministic::Runner::from(checkpoint);
+    let ((), checkpoint) = runner.start_and_recover(|context| async move {
         let mut store = Store::open(context.child("reopened"), "s", storage(&path), programs())
+            .await
+            .unwrap();
+        store.commit(3, block(3)).await.unwrap();
+        store.sync().await.unwrap();
+    });
+    let stamp: Vec<_> = kept(&raw(dir.path()))
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect();
+    assert_eq!(stamp, [b"\xfftotals".to_vec()], "nobody asked");
+    let path = dir.path().to_owned();
+    let runner = deterministic::Runner::from(checkpoint);
+    let ((), _) = runner.start_and_recover(|context| async move {
+        let mut store = Store::open(context.child("asked"), "s", storage(&path), programs())
             .await
             .unwrap();
         assert!(store.storage().totals("program3").unwrap().keys > 0);
         agrees(store.storage());
-        store.commit(3, block(3)).await.unwrap();
+        store.commit(4, block(4)).await.unwrap();
         agrees(store.storage());
+        store.sync().await.unwrap();
     });
+    assert_eq!(kept(&raw(dir.path())).len(), 1 + programs().len());
 }
 
 #[test]

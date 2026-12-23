@@ -291,10 +291,8 @@ where
 
     fn lacked_in_the_roster(&self, view: &View<'_>) -> Result<Vec<BlobId>> {
         let mut lacked = Vec::new();
-        for entry in view.scan(BLOBS, &Scan::prefix(b""))? {
-            if namespace::is_index(&entry.key) {
-                continue;
-            }
+        let ids = Scan::range(Vec::new(), Some(namespace::LINES.to_vec()));
+        for entry in view.scan(BLOBS, &ids)? {
             let id = abi::decode::<BlobId>(&entry.key).map_err(corrupt)?;
             if !self.blobs.has(&id)? {
                 lacked.push(id);
@@ -477,16 +475,8 @@ where
         request: Vec<u8>,
     ) -> Result<Queried> {
         let budget = self.loaded.query_budget();
-        self.queried_into(
-            layer,
-            time,
-            origin,
-            program,
-            request,
-            budget,
-            self.recorder,
-        )
-        .await
+        self.queried_into(layer, time, origin, program, request, budget, self.recorder)
+            .await
     }
 
     /// A query a program asked through `$reads`. Its answer goes on the chain, so it runs on what
@@ -500,16 +490,8 @@ where
         request: Vec<u8>,
     ) -> Result<Queried> {
         let budget = self.loaded.frame_fuel();
-        self.queried_into(
-            layer,
-            time,
-            origin,
-            program,
-            request,
-            budget,
-            self.recorder,
-        )
-        .await
+        self.queried_into(layer, time, origin, program, request, budget, self.recorder)
+            .await
     }
 
     pub async fn recorded(
