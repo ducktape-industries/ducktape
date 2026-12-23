@@ -39,7 +39,7 @@ use runtime::{Code, Host, Ran, Runtime};
 use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore, mpsc, watch};
 use tokio::task::{AbortHandle, JoinSet};
 
-use super::aside::aside;
+use super::aside::{aside, in_turn};
 use super::lane::{Arrival, Doors, Held, Lanes, Lived};
 use super::workdir::Reach;
 use super::{TARGET, http, locks, process, retain, secrets, state, workdir};
@@ -175,7 +175,10 @@ impl Placed {
     pub(crate) async fn retire(&self, successor: &Arc<Handing>) {
         let runs = {
             let _retired = self.handing.retire(successor);
-            let follows = self.follows.lock().expect("the follows lock is never poisoned");
+            let follows = self
+                .follows
+                .lock()
+                .expect("the follows lock is never poisoned");
             follows.values().for_each(|(_, follow)| follow.abort());
             self.runs.close()
         };
@@ -259,7 +262,10 @@ impl Runs {
     }
 
     fn close(&self) -> Option<JoinSet<()>> {
-        self.set.lock().expect("the runs lock is never poisoned").take()
+        self.set
+            .lock()
+            .expect("the runs lock is never poisoned")
+            .take()
     }
 
     pub(crate) async fn end(&self) {
@@ -357,7 +363,10 @@ impl Handing {
         gate.retired = true;
         let mut windows = gate.inherited.clone();
         windows.extend(gate.windows.clone());
-        let mut next = successor.gate.lock().expect("the gate lock is never poisoned");
+        let mut next = successor
+            .gate
+            .lock()
+            .expect("the gate lock is never poisoned");
         next.inherited = windows;
         drop(next);
         gate
@@ -384,8 +393,14 @@ impl Handing {
 
 async fn drained(runs: &mut JoinSet<()>, retired: &Handing, successor: &Handing) {
     while runs.join_next().await.is_some() {}
-    let mut left = retired.unfinished.lock().expect("the unfinished lock is never poisoned");
-    let mut next = successor.unfinished.lock().expect("the unfinished lock is never poisoned");
+    let mut left = retired
+        .unfinished
+        .lock()
+        .expect("the unfinished lock is never poisoned");
+    let mut next = successor
+        .unfinished
+        .lock()
+        .expect("the unfinished lock is never poisoned");
     next.extend(left.drain(..));
 }
 
@@ -633,6 +648,41 @@ fn process_needs(ask: &ProcessAsk) -> Needs {
     }
 }
 
+fn waits_on_other_than_the_node(target: &str, payload: &[u8]) -> bool {
+    match target {
+        HTTP | HTTP_OPEN | HTTP_NEXT | LANE | HOLD => true,
+        PROCESS => abi::decode(payload).is_ok_and(|ask| waits_on_a_process(&ask)),
+        _ => false,
+    }
+}
+
+fn waits_on_a_process(ask: &ProcessAsk) -> bool {
+    match ask {
+        ProcessAsk::Run { .. }
+        | ProcessAsk::RunWithin { .. }
+        | ProcessAsk::RunIn { .. }
+        | ProcessAsk::Next { .. }
+        | ProcessAsk::NextFiles { .. }
+        | ProcessAsk::NextWithin { .. }
+        | ProcessAsk::NextIn { .. } => true,
+        ProcessAsk::Steps(_)
+        | ProcessAsk::Start { .. }
+        | ProcessAsk::StartWithin { .. }
+        | ProcessAsk::StartKept { .. }
+        | ProcessAsk::StartAsking { .. }
+        | ProcessAsk::KeptIn { .. }
+        | ProcessAsk::AskingIn { .. }
+        | ProcessAsk::Held { .. }
+        | ProcessAsk::Answer { .. }
+        | ProcessAsk::AnswerIn { .. }
+        | ProcessAsk::PutAsked { .. }
+        | ProcessAsk::PutAskedIn { .. }
+        | ProcessAsk::Stop { .. }
+        | ProcessAsk::StopWithin { .. }
+        | ProcessAsk::StopIn { .. } => false,
+    }
+}
+
 fn paged(asked: Scan) -> Scan {
     let most = u64::from(MAX_PAGE);
     let limit = asked.limit.map_or(most, |limit| limit.min(most));
@@ -843,13 +893,7 @@ pub(crate) fn spawn(served: &Arc<Served>, placed: &Arc<Placed>, event: Event, he
         .start(logged(served.clone(), placed.clone(), event, head, begun));
 }
 
-async fn logged(
-    served: Arc<Served>,
-    placed: Arc<Placed>,
-    event: Event,
-    head: Head,
-    begun: Begun,
-) {
+async fn logged(served: Arc<Served>, placed: Arc<Placed>, event: Event, head: Head, begun: Begun) {
     started(&placed.placement, &event, head.height, begun);
     let lifecycle = handed(&event).lifecycle;
     let left = left(&event, head.height);
@@ -1034,7 +1078,7 @@ async fn run(
     let streams = http::Streams::default();
     let mut fuel = None;
     let let_go = LetGo::default();
-    let reading = served.began_reading(head.height);
+    let mut reading = Arc::new(served.began_reading(head.height));
     let pinned = served
         .pinned(node, head.height)
         .await
@@ -1082,18 +1126,24 @@ async fn run(
         };
         for (ticket, target, payload) in hosted.awaited.drain(..) {
             let placing = (target == PROCESS).then(|| reading.again());
+            let reads = (!waits_on_other_than_the_node(&target, &payload)).then(|| reading.clone());
             called(placement, begun, &target);
             flying.push(async move {
                 let asked = Instant::now();
                 let answer = answered(served, placed, at, own, &target, &payload, placing).await;
-                (ticket, target, asked, answer)
+                (ticket, target, asked, answer, reads)
             });
         }
-        let Some((ticket, target, asked, answer)) = flying.next().await else {
+        let in_flight = Arc::downgrade(&reading);
+        drop(reading);
+        let Some((ticket, target, asked, answer, reads)) = flying.next().await else {
             return Err("the program parked with nothing awaited".to_owned());
         };
         returned(placement, begun, &target, asked, &answer);
         let_go.held()?;
+        let newest = (*served.newest.borrow()).map_or(floor, |head| head.height);
+        reading = served.reads.resumed(reads, &in_flight, newest);
+        floor = floor.max(reading.height());
         let pinned = served
             .pinned(node, floor)
             .await
@@ -1255,17 +1305,14 @@ fn in_flight() -> usize {
 pub(crate) fn serve_lanes(
     served: &Arc<Served>,
     placed: &Arc<Placed>,
-    mut arrivals: mpsc::Receiver<Arrival>,
+    mut arrivals: mpsc::UnboundedReceiver<Arrival>,
 ) {
     let served = served.clone();
     let placed = Arc::downgrade(placed);
-    let running = Arc::new(Semaphore::new(in_flight()));
+    let places = Arc::new(Semaphore::new(in_flight()));
     tokio::spawn(async move {
         let mut newest = served.newest.subscribe();
         while let Some(arrival) = arrivals.recv().await {
-            let Ok(permit) = running.clone().acquire_owned().await else {
-                return;
-            };
             let Some(placed) = placed.upgrade() else {
                 return;
             };
@@ -1276,16 +1323,21 @@ pub(crate) fn serve_lanes(
             let Some(head) = head else {
                 return;
             };
+            let Ok(place) = places.clone().acquire_owned().await else {
+                return;
+            };
             let served = served.clone();
             let owned = placed.clone();
             let begun = placed.runs.begin();
+            let places = places.clone();
             placed.runs.start(async move {
                 let running = logged(served, owned.clone(), arrival.event, head, begun);
+                let running = in_turn(places, place, running);
                 if let Lived::Outlived = arrival.life.lived(running).await {
                     outlived(&owned.placement, begun);
                 }
                 drop(arrival.custody);
-                drop(permit);
+                drop(arrival.room);
             });
         }
     });

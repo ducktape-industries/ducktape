@@ -1,4 +1,5 @@
 use abi::chain::Tip;
+use abi::prove::SETTLED;
 use bytes::{BufMut, Bytes};
 use commonware_codec::{Buf, EncodeSize, Error, RangeCfg, Read, ReadExt as _, Write, varint::UInt};
 use commonware_consensus::Heightable;
@@ -10,7 +11,6 @@ pub type Digest = sha256::Digest;
 pub use abi::BLOCK_BYTES;
 const ENVELOPE_BYTES: usize = 1 << 17;
 pub const MESSAGE_BYTES: u32 = (BLOCK_BYTES + ENVELOPE_BYTES) as u32;
-const SETTLED: &[u8] = b"\xffducktape:settled";
 const FOUNDING: &[u8] = b"\xffducktape:founding";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

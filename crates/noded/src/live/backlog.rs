@@ -469,7 +469,7 @@ mod tests {
     fn group(alias: Alias, group: u64, end: Ending) -> WsFrame {
         let objects = match end {
             Ending::More => vec![b"x".to_vec()],
-            Ending::Complete | Ending::Cut => Vec::new(),
+            Ending::Complete | Ending::Cut | Ending::Other(_) => Vec::new(),
         };
         WsFrame::Group {
             header: GroupHeader { alias, group },

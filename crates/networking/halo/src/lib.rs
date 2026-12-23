@@ -29,7 +29,7 @@ use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use commonware_runtime::Metrics;
 
-pub use abi::role::halo::{Lane, LaneId};
+pub use abi::role::halo::{Lane, LaneId, UNNUMBERED};
 pub use class::Class;
 pub use links::{Carried, Linked, Links, Path, Queues, Unintroduced, Unmet};
 pub use members::{Members, Seat};

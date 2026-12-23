@@ -1,6 +1,7 @@
 //! A machine's build cache in lines: each keeps one layer, a passed run's folder, that a run starts
 //! from as a private copy-on-write clone (Linux FICLONE, macOS clonefile). Only a run at the line's
 //! stable path can leave a layer for the next one.
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
@@ -33,7 +34,11 @@ pub struct Cache {
     lines: Mutex<BTreeMap<LineKey, Arc<Mutex<Line>>>>,
     seats: Arc<Seats>,
     runs_leased: AtomicU64,
+    builds_from_nothing: Mutex<BuildsFromNothing>,
+    making_room: Mutex<()>,
 }
+
+type BuildsFromNothing = BTreeMap<PathBuf, LineKey>;
 
 struct Line {
     dir: PathBuf,
@@ -77,7 +82,19 @@ struct Manifest {
     #[serde(default)]
     line: Option<String>,
     #[serde(default)]
+    build_from_nothing: Option<u64>,
+    #[serde(default, skip_serializing)]
     room_a_first_run_took: u64,
+}
+
+impl Manifest {
+    fn earlier_record(&self) -> Option<u64> {
+        let bytes = self.layer?.bytes;
+        Some(match self.room_a_first_run_took {
+            0 => bytes,
+            room => room.min(bytes),
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,13 +109,13 @@ struct Layer {
 pub struct Lease {
     line: LineKey,
     writes: bool,
-    generation: u64,
     layer: Option<u64>,
     run: PathBuf,
-    laid_free: Result<u64, String>,
     lent: Lent,
     pub cache: PathBuf,
     pub seat: Option<PathBuf>,
+    #[serde(skip)]
+    pub emptied: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,8 +139,6 @@ pub enum Released {
 pub enum Unadded {
     /// The run did not pass.
     Failed,
-    /// The line emptied after the run leased it.
-    Reset,
     /// The run only read its line.
     Read,
     Beside,
@@ -132,7 +147,7 @@ pub enum Unadded {
 
 pub struct Ended {
     pub released: Released,
-    /// How many other lines emptied so the disk keeps room for the run to run again.
+    /// How many lines emptied so the disk keeps room for the run's line to build again.
     pub emptied: usize,
 }
 
@@ -141,25 +156,26 @@ enum Take {
     Skip(Unadded),
 }
 
-enum Upper {
-    Failed,
-    Read,
-    Beside,
-    Uncloneable,
-    Measured(u64),
+struct Weighed {
+    key: LineKey,
+    line: Arc<Mutex<Line>>,
+    manifest: Manifest,
 }
 
-struct Room {
-    emptied: usize,
-    bytes: u64,
+impl Weighed {
+    fn builds(&self, largest: u64) -> u64 {
+        let bytes = self.manifest.layer.map_or(0, |layer| layer.bytes);
+        bytes.checked_div(largest).unwrap_or_default().max(1)
+    }
+}
+
+fn largest_build(lines: &[Weighed]) -> u64 {
+    let recorded = (lines.iter()).filter_map(|line| line.manifest.build_from_nothing);
+    recorded.max().unwrap_or_default()
 }
 
 fn said(path: &Path) -> impl Fn(io::Error) -> String + '_ {
     move |error| format!("{}: {error}", path.display())
-}
-
-fn taken_since(laid: &Result<u64, String>, now: &Result<u64, String>) -> Result<u64, String> {
-    Ok(laid.clone()?.saturating_sub(now.clone()?))
 }
 
 fn poisoned<T>(_: T) -> String {
@@ -211,25 +227,6 @@ fn all_removed(paths: &[PathBuf]) -> Result<(), String> {
 fn free_on_disk(root: &Path) -> Result<u64, String> {
     let disk = rustix::fs::statvfs(root).map_err(|errno| said(root)(errno.into()))?;
     Ok(disk.f_bavail.saturating_mul(disk.f_frsize))
-}
-
-fn taken(line: &Line, lease: &Lease, upper: Upper) -> Take {
-    let reset_since_leased = lease.generation != line.manifest.generation;
-    match (upper, reset_since_leased) {
-        (Upper::Failed, _) => Take::Skip(Unadded::Failed),
-        (Upper::Read, _) => Take::Skip(Unadded::Read),
-        (Upper::Beside, _) => Take::Skip(Unadded::Beside),
-        (Upper::Uncloneable, _) => Take::Skip(Unadded::Uncloneable),
-        (Upper::Measured(_), true) => Take::Skip(Unadded::Reset),
-        (Upper::Measured(bytes), false) => Take::Add(bytes),
-    }
-}
-
-fn kept_line(held: &mut Line, room: u64, to_remove: &mut Vec<PathBuf>) -> Result<(), String> {
-    match held.layered_bytes() > room {
-        true => emptied(held, to_remove),
-        false => Ok(()),
-    }
 }
 
 fn emptied(held: &mut Line, to_remove: &mut Vec<PathBuf>) -> Result<(), String> {
@@ -301,6 +298,8 @@ impl Line {
         };
         let seated = lending == Lending::Lent;
         manifest.layer = manifest.layer.filter(|layer| layer.seated == seated);
+        let record = (manifest.build_from_nothing).or_else(|| manifest.earlier_record());
+        manifest.build_from_nothing = record;
         let line = Line {
             manifest,
             ..Line::empty(dir)
@@ -415,6 +414,10 @@ impl Cache {
             });
             line.lock().map_err(poisoned)?.leases += 1;
         }
+        let builds_from_nothing = (held.iter())
+            .filter(|lease| lease.layer.is_none())
+            .map(|lease| (lease.cache.clone(), lease.line.clone()))
+            .collect();
         Ok(Cache {
             root: root.to_path_buf(),
             lending,
@@ -422,6 +425,8 @@ impl Cache {
             lines: Mutex::new(lines),
             seats: Arc::default(),
             runs_leased: AtomicU64::new(leased_before),
+            builds_from_nothing: Mutex::new(builds_from_nothing),
+            making_room: Mutex::default(),
         })
     }
 
@@ -434,6 +439,10 @@ impl Cache {
             Arc::new(Mutex::new(line))
         });
         Ok(line.clone())
+    }
+
+    fn builds_from_nothing(&self) -> Result<MutexGuard<'_, BuildsFromNothing>, String> {
+        self.builds_from_nothing.lock().map_err(poisoned)
     }
 
     fn run_dir(&self, number: u64) -> PathBuf {
@@ -480,7 +489,6 @@ impl Cache {
             return Err(error);
         }
         let layer = held.manifest.layer.map(|layer| layer.number);
-        let generation = held.manifest.generation;
         let seat = held.seat();
         let laid = laid(
             self.lending,
@@ -495,157 +503,153 @@ impl Cache {
             Err(error) => return given_up(&line, &run, None, error),
         };
         let seat = (lent == Lent::Line).then_some(seat);
-        let first_run = match layer.is_none() {
-            true => self.room_for_a_first_run(&key, free),
-            false => Ok(()),
+        let room = match layer {
+            None => {
+                let build = (cache.clone(), key.clone());
+                self.builds_from_nothing()?.extend([build]);
+                self.room_made(|| self.left_to_build(), free)
+            }
+            Some(_) => Ok(0),
         };
-        if let Err(error) = first_run {
-            return given_up(&line, &run, seat.as_deref(), error);
-        }
+        let emptied = match room {
+            Ok(emptied) => emptied,
+            Err(error) => {
+                self.builds_from_nothing()?.remove(&cache);
+                return given_up(&line, &run, seat.as_deref(), error);
+            }
+        };
         Ok(Lease {
             line: key,
             writes,
-            generation,
             layer,
             run,
-            laid_free: free_on_disk(&self.root),
             lent,
             cache,
             seat,
+            emptied,
         })
     }
 
     pub fn release(&self, lease: Lease, passed: bool) -> Result<Ended, String> {
-        let free = free_on_disk(&self.root);
-        self.released(lease, passed, free)
+        self.released(lease, passed, || free_on_disk(&self.root))
     }
 
     fn released(
         &self,
         lease: Lease,
         passed: bool,
-        free: Result<u64, String>,
+        free: impl FnOnce() -> Result<u64, String>,
     ) -> Result<Ended, String> {
         let line = self.line(&lease.line)?;
         let cache = &lease.cache;
-        let kept = match (passed, lease.lent, lease.writes) {
-            (false, _, _) => Ok(Upper::Failed),
-            (true, Lent::Beside, _) => Ok(Upper::Beside),
-            (true, _, false) => Ok(Upper::Read),
+        self.builds_from_nothing()?.remove(cache);
+        let take = match (passed, lease.lent, lease.writes) {
+            (false, _, _) => Ok(Take::Skip(Unadded::Failed)),
+            (true, Lent::Beside, _) => Ok(Take::Skip(Unadded::Beside)),
+            (true, _, false) => Ok(Take::Skip(Unadded::Read)),
             (true, _, true) => match measured(cache, &mut BTreeSet::new()) {
-                Ok(Some(bytes)) => Ok(Upper::Measured(bytes)),
-                Ok(None) => Ok(Upper::Uncloneable),
+                Ok(Some(bytes)) => Ok(Take::Add(bytes)),
+                Ok(None) => Ok(Take::Skip(Unadded::Uncloneable)),
                 Err(error) => Err(said(cache)(error)),
             },
         };
         let mut held = line.lock().map_err(poisoned)?;
         let mut to_remove = Vec::new();
-        let released = match kept {
+        let released = match take {
             Err(error) => Err(error),
-            Ok(kept) => match taken(&held, &lease, kept) {
-                Take::Skip(why) => Ok((Released::Unadded(why), Ok(0))),
-                Take::Add(bytes) => {
-                    let room = room_to_run_again(&lease.laid_free, bytes, &free);
-                    let recorded = room
-                        .as_ref()
-                        .ok()
-                        .copied()
-                        .filter(|_| lease.layer.is_none());
-                    let seated = lease.lent == Lent::Line;
-                    added(&mut held, cache, bytes, seated, recorded, &mut to_remove)
-                        .map(|number| (Released::Added(number), room))
-                }
-            },
-        };
-        let room_to_run_again = match &released {
-            Ok((_, room)) => room.clone(),
-            Err(_) => Ok(0),
+            Ok(Take::Skip(why)) => Ok(Released::Unadded(why)),
+            Ok(Take::Add(bytes)) => {
+                let from_nothing = lease.layer.is_none();
+                let seated = lease.lent == Lent::Line;
+                added(
+                    &mut held,
+                    cache,
+                    bytes,
+                    seated,
+                    from_nothing,
+                    &mut to_remove,
+                )
+                .map(Released::Added)
+            }
         };
         let returned = match (lease.lent, &released) {
-            (Lent::Line, Ok((Released::Added(_), _))) => Ok(()),
+            (Lent::Line, Ok(Released::Added(_))) => Ok(()),
             (Lent::Line, _) => returned(cache, &lease.run),
             (Lent::Own | Lent::Beside, _) => Ok(()),
         };
         held.unleased();
+        let to_build_again = match held.leases {
+            0 => held.manifest.build_from_nothing,
+            _ => None,
+        };
         drop(held);
         to_remove.push(lease.run);
-        let room = self.room_beside(&lease.line, room_to_run_again, free, &mut to_remove);
-        let settled = match &room {
-            Ok(room) => {
-                let mut held = line.lock().map_err(poisoned)?;
-                kept_line(&mut held, room.bytes, &mut to_remove)
-            }
-            Err(_) => Ok(()),
-        };
         all_removed(&to_remove)?;
         returned?;
-        let emptied = room?.emptied;
-        settled?;
-        released.map(|(released, _)| Ended { released, emptied })
+        let emptied = match to_build_again {
+            Some(need) => self.room_made(|| Ok(need), free)?,
+            None => 0,
+        };
+        released.map(|released| Ended { released, emptied })
     }
 
-    fn room_for_a_first_run(
-        &self,
-        key: &LineKey,
-        free: impl FnOnce() -> Result<u64, String>,
-    ) -> Result<(), String> {
-        let mut to_remove = Vec::new();
-        let need = self.most_room_a_first_run_took();
-        let room = self.room_beside(key, need, free(), &mut to_remove);
-        all_removed(&to_remove)?;
-        room.map(drop)
-    }
-
-    fn most_room_a_first_run_took(&self) -> Result<u64, String> {
-        let every_line: Vec<Arc<Mutex<Line>>> = (self.lines.lock().map_err(poisoned)?)
-            .values()
-            .cloned()
-            .collect();
-        let mut most = 0;
-        for line in every_line {
-            if let Some(held) = unbusy(&line)? {
-                most = most.max(held.manifest.room_a_first_run_took);
-            }
-        }
-        Ok(most)
-    }
-
-    fn room_beside(
-        &self,
-        key: &LineKey,
-        need: Result<u64, String>,
-        free: Result<u64, String>,
-        to_remove: &mut Vec<PathBuf>,
-    ) -> Result<Room, String> {
-        let mut free = free?;
-        let need = need?;
+    fn weighed(&self) -> Result<Vec<Weighed>, String> {
         let every_line: Vec<(LineKey, Arc<Mutex<Line>>)> = (self.lines.lock().map_err(poisoned)?)
             .iter()
             .map(|(key, line)| (key.clone(), line.clone()))
             .collect();
-        let mut own = 0;
-        let mut stalest_first = Vec::new();
-        for (other, line) in every_line {
-            let weighed = {
-                let held = match other == *key {
-                    true => Some(line.lock().map_err(poisoned)?),
-                    false => unbusy(&line)?,
-                };
-                held.map(|held| (held.layered_bytes(), held.manifest.last_leased))
-            };
-            let Some((layered, last_leased)) = weighed else {
-                continue;
-            };
-            match other == *key {
-                true => own = layered,
-                false => stalest_first.push((last_leased, line)),
+        let mut weighed = Vec::new();
+        for (key, line) in every_line {
+            let read = unbusy(&line)?.map(|held| held.manifest.clone());
+            if let Some(manifest) = read {
+                weighed.push(Weighed {
+                    key,
+                    line,
+                    manifest,
+                });
             }
         }
-        stalest_first.sort_by_key(|(last_leased, _)| *last_leased);
+        Ok(weighed)
+    }
+
+    fn left_to_build(&self) -> Result<u64, String> {
+        let going = self.builds_from_nothing()?.clone();
+        let lines = self.weighed()?;
+        let largest = largest_build(&lines);
+        let left = going.iter().map(|(folder, key)| {
+            let line = lines.iter().find(|line| line.key == *key);
+            let record = line.and_then(|line| line.manifest.build_from_nothing);
+            let written = written_so_far(folder, &mut BTreeSet::new());
+            record.unwrap_or(largest).saturating_sub(written)
+        });
+        Ok(left.fold(0, u64::saturating_add))
+    }
+
+    fn room_made(
+        &self,
+        need: impl FnOnce() -> Result<u64, String>,
+        free: impl FnOnce() -> Result<u64, String>,
+    ) -> Result<usize, String> {
+        let _one_at_a_time = self.making_room.lock().map_err(poisoned)?;
+        let mut to_remove = Vec::new();
+        let emptied = self.lines_emptied(need()?, free()?, &mut to_remove);
+        all_removed(&to_remove)?;
+        emptied
+    }
+
+    fn lines_emptied(
+        &self,
+        need: u64,
+        mut free: u64,
+        to_remove: &mut Vec<PathBuf>,
+    ) -> Result<usize, String> {
+        let mut lines = self.weighed()?;
+        let largest = largest_build(&lines);
+        lines.sort_by_key(|line| (Reverse(line.builds(largest)), line.manifest.last_leased));
         let mut lines_emptied = 0;
-        for (_, line) in stalest_first {
-            let runs_again = free >= need;
-            if runs_again {
+        for Weighed { line, .. } in lines {
+            let has_room = free >= need;
+            if has_room {
                 break;
             }
             let Some(mut held) = unbusy(&line)? else {
@@ -659,21 +663,7 @@ impl Cache {
             emptied(&mut held, to_remove)?;
             lines_emptied += 1;
         }
-        Ok(Room {
-            emptied: lines_emptied,
-            bytes: own.saturating_add(free).saturating_sub(need),
-        })
-    }
-}
-
-fn room_to_run_again(
-    laid: &Result<u64, String>,
-    added: u64,
-    free: &Result<u64, String>,
-) -> Result<u64, String> {
-    match added {
-        0 => Ok(0),
-        _ => taken_since(laid, free),
+        Ok(lines_emptied)
     }
 }
 
@@ -682,7 +672,7 @@ fn added(
     cache: &Path,
     bytes: u64,
     seated: bool,
-    room_a_first_run_took: Option<u64>,
+    from_nothing: bool,
     to_remove: &mut Vec<PathBuf>,
 ) -> Result<u64, String> {
     let number = held.manifest.next;
@@ -690,8 +680,8 @@ fn added(
     fs::rename(cache, &layer).map_err(said(&layer))?;
     let mut manifest = held.manifest.clone();
     manifest.next = number + 1;
-    if let Some(room) = room_a_first_run_took {
-        manifest.room_a_first_run_took = room;
+    if from_nothing || manifest.build_from_nothing.is_none() {
+        manifest.build_from_nothing = Some(bytes);
     }
     let laid = Layer {
         number,
@@ -853,11 +843,33 @@ fn measured(dir: &Path, seen: &mut BTreeSet<(u64, u64)>) -> io::Result<Option<u6
                 Some(bytes) => bytes,
                 None => return Ok(None),
             },
-            false if seen.insert((meta.dev(), meta.ino())) => meta.blocks() * 512,
-            false => 0,
+            false => bytes_of(&meta, seen),
         };
     }
     Ok(Some(bytes))
+}
+
+fn written_so_far(dir: &Path, seen: &mut BTreeSet<(u64, u64)>) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut bytes = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        bytes += match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => written_so_far(&path, seen),
+            Ok(meta) => bytes_of(&meta, seen),
+            Err(_) => 0,
+        };
+    }
+    bytes
+}
+
+fn bytes_of(meta: &fs::Metadata, seen: &mut BTreeSet<(u64, u64)>) -> u64 {
+    match seen.insert((meta.dev(), meta.ino())) {
+        true => meta.blocks() * 512,
+        false => 0,
+    }
 }
 
 fn cloneable(meta: &fs::Metadata) -> bool {

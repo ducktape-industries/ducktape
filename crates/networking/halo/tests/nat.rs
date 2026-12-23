@@ -1,20 +1,23 @@
 // Members behind simulated NATs: a box punches through to a node it first reaches over the node's
 // https, and the relay closes with the streams on it; two nodes and two boxes punch through, even
 // when the relay drops what it carried, and to a node seated with no halo address; behind a
-// symmetric router the relayed link carries it all.
+// symmetric router the relayed link carries it all; a coordinator drops a caller that moved.
 
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use commonware_runtime::{Runner as _, Supervisor as _, tokio as runtime};
 use futures::StreamExt as _;
 use halo::nat::{Internet, Kind, Router};
+use halo::quic::Quic;
 use halo::{
-    Class, Config, Halo, Lane, Links, Path, Pipe, Queues, Reach, Reached, Seat, Streams, Udp,
+    Class, Config, Halo, Lane, Links, Members, Path, Pipe, Queues, Reach, Reached, Seat, Streams,
+    Udp,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::watch;
@@ -562,4 +565,88 @@ fn behind_a_firewall_refusing_every_udp_send_a_halo_node_reads_through_the_relay
         assert_eq!(pulled(&node, &boxed.key).await, PULLED);
         assert_eq!(boxed.halo.path(&node.key), Some(Path::Relayed));
     });
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_coordinator_lets_go_of_the_link_of_a_caller_that_moved_to_another_router() {
+    let internet = Internet::default();
+    let behind = |kind, public| {
+        let router = Router::new(kind, public, &internet);
+        router.behind(9100).unwrap()
+    };
+    let coordinating = PrivateKey::from_seed(9);
+    let coordinator = Quic::coordinating(
+        Udp::Abstract(behind(Kind::Open, NODE)),
+        &coordinating,
+        Arc::new(Members::default()),
+    )
+    .unwrap();
+    let phone = behind(Kind::Cone, BOX);
+    let members = Arc::new(Members::default());
+    members.coordinate([Seat {
+        key: coordinating.public_key(),
+        halo: None,
+        https: None,
+        validator: false,
+    }]);
+    let caller = Quic::bind(
+        Udp::Abstract(phone.clone()),
+        &PrivateKey::from_seed(2),
+        members,
+        "test",
+    )
+    .unwrap();
+    let key = coordinating.public_key();
+    let dialed = caller.dial(&key, SocketAddr::new(NODE.into(), 9100));
+    let answered = async {
+        coordinator
+            .endpoint()
+            .accept()
+            .await
+            .unwrap()
+            .await
+            .unwrap()
+    };
+    let (dialed, answered) = futures::join!(dialed, answered);
+    let dialed = dialed.unwrap();
+    phone
+        .moves_behind(&Router::new(Kind::Cone, OTHER_BOX, &internet))
+        .unwrap();
+    let mut said = dialed.open_uni().await.unwrap();
+    said.write_all(b"from elsewhere").await.unwrap();
+    let heard = answered.accept_uni().await;
+    assert!(
+        heard.is_err(),
+        "the coordinator followed a caller that moved"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dial_whose_first_packets_are_lost_links_by_itself_once_they_pass() {
+    let internet = Internet::default();
+    let behind = |public| {
+        let router = Router::new(Kind::Open, public, &internet);
+        router.behind(9100).unwrap()
+    };
+    let called = PrivateKey::from_seed(9);
+    let key = called.public_key();
+    let members = Arc::new(Members::default());
+    members.coordinate([Seat {
+        key: key.clone(),
+        halo: None,
+        https: None,
+        validator: false,
+    }]);
+    let phone = Udp::Abstract(behind(BOX));
+    let caller = Quic::bind(phone, &PrivateKey::from_seed(2), members, "test").unwrap();
+    let dialed = caller.dial(&key, SocketAddr::new(NODE.into(), 9100));
+    let passed = async {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let node = Udp::Abstract(behind(NODE));
+        let node = Quic::coordinating(node, &called, Arc::new(Members::default())).unwrap();
+        let answered = node.endpoint().accept().await.unwrap().await;
+        (node, answered.unwrap())
+    };
+    let (dialed, _answered) = futures::join!(dialed, passed);
+    assert!(dialed.is_ok(), "the dial gave up: {:?}", dialed.err());
 }

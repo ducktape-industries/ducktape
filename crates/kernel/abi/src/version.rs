@@ -24,6 +24,8 @@ versions! {
     Bulk,
     /// The answers to `$reads` from the epoch's validators alone, any of them.
     ValidatorsAnswer,
+    /// A word a later build named, read and kept by its byte in what a block brings.
+    OpenWords,
 }
 
 impl Version {
@@ -40,8 +42,13 @@ mod tests {
             .iter()
             .map(|version| (*version as u64, format!("{version:?}")))
             .collect();
-        let given = [(2, "First"), (3, "Bulk"), (4, "ValidatorsAnswer")]
-            .map(|(number, name)| (number, name.to_owned()));
+        let given = [
+            (2, "First"),
+            (3, "Bulk"),
+            (4, "ValidatorsAnswer"),
+            (5, "OpenWords"),
+        ]
+        .map(|(number, name)| (number, name.to_owned()));
         assert_eq!(numbered, given);
     }
 }

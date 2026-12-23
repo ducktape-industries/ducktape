@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use super::super::{
-    Adopting, Ask, Due, Local, State, adopt_unlocked, held_here, staged_asked, unlandable,
+    Adopting, Ask, Due, Local, State, Temp, Upload, Uploads, adopt_unlocked, held_here,
+    staged_asked, unlandable,
 };
 use super::Tally;
 use crate::contract::{Bundle, Custody, Entry};
@@ -182,23 +183,56 @@ fn the_tally_counts_bundles_lacking_blobs_and_those_the_network_does_not_hold() 
     assert_eq!(state.tally(), tally);
 }
 
+/// The framed bytes as each of these uploads staged them, whose puts may land up to these heights.
+fn uploaded(store: &Blobs, framed: &[u8], uploads: &[(u64, u64)]) -> BTreeMap<u64, Upload> {
+    let id = Entry::of(framed).unwrap().id;
+    let staged = uploads.iter().map(|(upload, last_landing)| {
+        let path = store.staging(&id, *upload).unwrap();
+        std::fs::write(&path, framed).unwrap();
+        let staged = Upload {
+            last_landing: *last_landing,
+            file: Arc::new(Temp { path }),
+        };
+        (*upload, staged)
+    });
+    staged.collect()
+}
+
+fn staged_files(store: &Blobs) -> BTreeSet<String> {
+    let folder = store.staging(&entries(1)[0].id, 0).unwrap();
+    std::fs::read_dir(folder.parent().unwrap())
+        .unwrap()
+        .map(|file| {
+            let name = file.unwrap().file_name().into_string().unwrap();
+            name.rsplit_once('.').unwrap().1.to_owned()
+        })
+        .collect()
+}
+
+fn numbered(uploads: &[u64]) -> BTreeSet<String> {
+    uploads.iter().map(u64::to_string).collect()
+}
+
 #[test]
-fn a_staged_upload_an_open_bundle_awaits_outlives_its_last_landing_until_none_awaits_it() {
-    let ids: Vec<_> = entries(3).into_iter().map(|entry| entry.id).collect();
-    let (awaited, spent, landable) = (ids[0], ids[1], ids[2]);
-    let mut staged = HashMap::from([
-        (awaited, BTreeMap::from([(0, 2)])),
-        (spent, BTreeMap::from([(1, 2)])),
-        (landable, BTreeMap::from([(2, 5)])),
+fn an_upload_goes_once_its_put_can_land_no_more_and_no_open_bundle_awaits_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Blobs::open(dir.path()).unwrap();
+    let framed: Vec<Vec<u8>> = (0..2u8).map(|n| frame("chunk", &[n]).unwrap()).collect();
+    let ids: Vec<_> = framed.iter().map(|f| Entry::of(f).unwrap().id).collect();
+    let mut staged: Uploads = HashMap::from([
+        (ids[0], uploaded(&store, &framed[0], &[(1, 2)])),
+        (ids[1], uploaded(&store, &framed[1], &[(2, 2), (3, 5)])),
     ]);
-    assert_eq!(unlandable(&mut staged, 2, |id| *id == awaited), vec![spent]);
-    assert!(
-        staged[&awaited].is_empty(),
-        "kept for the gatherer to adopt"
+    drop(unlandable(&mut staged, 2, |id| *id == ids[0]));
+    assert_eq!(
+        staged_files(&store),
+        numbered(&[1, 3]),
+        "the awaited one and the one another put may still land stay"
     );
-    assert_eq!(staged[&landable], BTreeMap::from([(2, 5)]));
-    assert_eq!(unlandable(&mut staged, 3, |_| false), vec![awaited]);
-    assert_eq!(staged.keys().copied().collect::<Vec<_>>(), vec![landable]);
+    drop(unlandable(&mut staged, 3, |_| false));
+    assert_eq!(staged_files(&store), numbered(&[3]));
+    drop(unlandable(&mut staged, 5, |_| false));
+    assert!(staged.is_empty() && staged_files(&store).is_empty());
 }
 
 #[test]
@@ -207,8 +241,7 @@ fn the_block_thread_check_does_not_adopt_a_staged_upload() {
     let store = Blobs::open(dir.path()).unwrap();
     let framed = frame("chunk", b"staged").unwrap();
     let entry = Entry::of(&framed).unwrap();
-    let staged = store.staged(&entry.id);
-    std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+    let staged = store.staging(&entry.id, 0).unwrap();
     std::fs::write(&staged, &framed).unwrap();
     assert_eq!(held_here(&store, &entry), Local::Absent);
     assert!(!store.has(&entry.id).unwrap(), "the check adopted nothing");
@@ -223,63 +256,57 @@ fn a_staged_upload_is_copied_into_the_store_with_no_lock_held() {
     let store = Blobs::open(dir.path()).unwrap();
     let framed = frame("chunk", b"staged").unwrap();
     let entry = Entry::of(&framed).unwrap();
-    let own = store.staging(&entry.id, 7).unwrap();
-    let staged = store.staged(&entry.id);
-    std::fs::write(&staged, &framed).unwrap();
-    let uploads = Mutex::new(HashMap::from([(entry.id, BTreeMap::from([(0, 2)]))]));
+    let staged = uploaded(&store, &framed, &[(7, 2)]);
+    let uploads = Mutex::new(HashMap::from([(entry.id, staged)]));
     let adopting = Adopting::default();
-    let adopted = adopt_unlocked(&store, &uploads, &adopting, &entry.id, &own, |own| {
-        let reaped = uploads
-            .try_lock()
-            .map(|mut uploads| unlandable(&mut uploads, 9, |_| true));
+    let adopted = adopt_unlocked(&store, &uploads, &adopting, &entry.id, |staged| {
         assert!(
-            reaped.is_ok(),
-            "the block thread's reap does not wait on the copy"
+            uploads.try_lock().is_ok(),
+            "a block that looks at the uploads does not wait on the copy"
         );
-        store.adopt(&entry.id, own).is_ok()
+        store.copy_in(&entry.id, staged).is_ok()
     });
     assert!(adopted);
     assert_eq!(held_here(&store, &entry), Local::Matches);
-    assert!(uploads.lock().unwrap().is_empty());
-    assert!(!staged.exists() && !own.exists());
+    assert_eq!(
+        staged_files(&store),
+        numbered(&[7]),
+        "its put may land after the store let go of the blob"
+    );
 }
 
 #[test]
-fn an_upload_the_store_did_not_take_goes_back_only_while_a_put_still_stages_it() {
+fn an_upload_spent_while_it_is_copied_is_read_to_its_end_and_then_goes() {
     let dir = tempfile::tempdir().unwrap();
     let store = Blobs::open(dir.path()).unwrap();
     let framed = frame("chunk", b"staged").unwrap();
     let entry = Entry::of(&framed).unwrap();
-    let own = store.staging(&entry.id, 7).unwrap();
-    let staged = store.staged(&entry.id);
-    std::fs::write(&staged, &framed).unwrap();
-    let uploads = Mutex::new(HashMap::from([(entry.id, BTreeMap::from([(0, 2)]))]));
+    let staged = uploaded(&store, &framed, &[(7, 2)]);
+    let uploads = Mutex::new(HashMap::from([(entry.id, staged)]));
     let adopting = Adopting::default();
+    let refused = |_: &Path| false;
     assert!(!adopt_unlocked(
+        &store, &uploads, &adopting, &entry.id, refused
+    ));
+    assert_eq!(
+        staged_files(&store),
+        numbered(&[7]),
+        "there for the next round"
+    );
+    let spent_meanwhile = |staged: &Path| {
+        drop(unlandable(&mut uploads.lock().unwrap(), 2, |_| false));
+        assert_eq!(std::fs::read(staged).unwrap(), framed);
+        store.copy_in(&entry.id, staged).is_ok()
+    };
+    assert!(adopt_unlocked(
         &store,
         &uploads,
         &adopting,
         &entry.id,
-        &own,
-        |_| false
+        spent_meanwhile
     ));
-    assert_eq!(
-        std::fs::read(&staged).unwrap(),
-        framed,
-        "back for the next round"
-    );
-    assert!(!own.exists());
-    let reap = |_: &Path| {
-        uploads.lock().unwrap().remove(&entry.id);
-        false
-    };
-    assert!(!adopt_unlocked(
-        &store, &uploads, &adopting, &entry.id, &own, reap
-    ));
-    assert!(
-        !staged.exists() && !own.exists(),
-        "reaped meanwhile: nothing is left"
-    );
+    assert_eq!(held_here(&store, &entry), Local::Matches);
+    assert!(staged_files(&store).is_empty());
 }
 
 #[test]
@@ -288,28 +315,24 @@ fn a_second_adopt_waits_for_the_copy_in_flight_and_answers_its_outcome() {
     let store = Blobs::open(dir.path()).unwrap();
     let framed = frame("chunk", b"staged").unwrap();
     let entry = Entry::of(&framed).unwrap();
-    let (first, second) = (
-        store.staging(&entry.id, 7).unwrap(),
-        store.staging(&entry.id, 8).unwrap(),
-    );
-    std::fs::write(store.staged(&entry.id), &framed).unwrap();
-    let uploads = Mutex::new(HashMap::from([(entry.id, BTreeMap::from([(0, 2)]))]));
+    let staged = uploaded(&store, &framed, &[(7, 2)]);
+    let uploads = Mutex::new(HashMap::from([(entry.id, staged)]));
     let adopting = Adopting::default();
     let (copying, in_copy) = std::sync::mpsc::channel::<()>();
     let (end_copy, copy_ends) = std::sync::mpsc::channel::<()>();
     std::thread::scope(|scope| {
         let one = scope.spawn(|| {
             let (copying, copy_ends) = (copying, copy_ends);
-            adopt_unlocked(&store, &uploads, &adopting, &entry.id, &first, |own| {
+            adopt_unlocked(&store, &uploads, &adopting, &entry.id, |staged| {
                 copying.send(()).unwrap();
                 copy_ends.recv().unwrap();
-                store.adopt(&entry.id, own).is_ok()
+                store.copy_in(&entry.id, staged).is_ok()
             })
         });
         in_copy.recv().unwrap();
         let two = scope.spawn(|| {
-            let adopted = adopt_unlocked(&store, &uploads, &adopting, &entry.id, &second, |_| {
-                unreachable!("nothing is staged once the first adopted it")
+            let adopted = adopt_unlocked(&store, &uploads, &adopting, &entry.id, |_| {
+                unreachable!("the store holds it once the first adopted it")
             });
             (adopted, store.has(&entry.id).unwrap())
         });
@@ -331,7 +354,7 @@ fn a_second_adopt_waits_for_the_copy_in_flight_and_answers_its_outcome() {
 #[test]
 fn a_member_asked_for_a_blob_it_has_staged_adopts_that_one_and_no_other() {
     let ids: Vec<_> = entries(2).into_iter().map(|entry| entry.id).collect();
-    let staged = HashMap::from([(ids[0], BTreeMap::from([(0, 2)]))]);
+    let staged: Uploads = HashMap::from([(ids[0], BTreeMap::new())]);
     let ask = |id| abi::encode(&Ask { id, offset: 0 });
     assert_eq!(staged_asked(&ask(ids[0]), &staged), Some(ids[0]));
     assert_eq!(staged_asked(&ask(ids[1]), &staged), None, "not staged here");

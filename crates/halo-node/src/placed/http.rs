@@ -126,14 +126,19 @@ fn public_url(target: &str) -> Result<Url, Refusal> {
     Ok(url)
 }
 
-fn method(method: http::Method) -> reqwest::Method {
-    match method {
+fn method(method: &http::Method) -> Result<reqwest::Method, Refusal> {
+    let known = match method {
         http::Method::Get => reqwest::Method::GET,
         http::Method::Post => reqwest::Method::POST,
         http::Method::Put => reqwest::Method::PUT,
         http::Method::Patch => reqwest::Method::PATCH,
         http::Method::Delete => reqwest::Method::DELETE,
-    }
+        http::Method::Named(token) => {
+            let read = reqwest::Method::from_bytes(token.as_bytes());
+            read.map_err(|_| Refusal::new(reason::INVALID_INPUT, "no HTTP token names the method"))?
+        }
+    };
+    Ok(known)
 }
 
 const KEEPALIVE: Duration = Duration::from_secs(45);
@@ -153,10 +158,10 @@ fn builder() -> reqwest::ClientBuilder {
 
 async fn sent(pool: &Pool, payload: &[u8]) -> Result<reqwest::Response, Refusal> {
     let (head, body): (http::Head, Vec<u8>) = abi::decode(payload)?;
-    head.check_url()?;
+    head.check()?;
     let url = public_url(&head.target)?;
     let client = pool.client().await?;
-    let mut request = client.request(method(head.method), url);
+    let mut request = client.request(method(&head.method)?, url);
     for (name, value) in &head.headers {
         request = request.header(name, value);
     }

@@ -7,7 +7,7 @@ use commonware_cryptography::ed25519;
 use rand_core::CryptoRng;
 use serde::{Deserialize, Deserializer};
 
-use crate::config::{LightSettings, Settings};
+use crate::config::{LightSettings, Retired, Settings};
 use crate::{Error, On as _, Result, whole};
 
 const IDENTITY: &str = "identity.key";
@@ -107,6 +107,7 @@ fn light_of_any_build<'de, D: Deserializer<'de>>(
         epoch_length: kept.epoch_length,
         epoch: kept.epoch,
         validators: kept.validators,
+        sources: Retired,
         verify: kept.verify,
     }))
 }
@@ -546,7 +547,7 @@ mod tests {
     use commonware_cryptography::Signer as _;
     use commonware_runtime::Runner as _;
 
-    use super::{Descriptor, HALO_NODE, HaloNode, Stamp, Workspace};
+    use super::{Descriptor, HALO_NODE, HaloNode, Retired, Stamp, Workspace};
     use crate::{Error, LightSettings};
 
     fn light(network: &str) -> LightSettings {
@@ -555,6 +556,7 @@ mod tests {
             epoch_length: 600,
             epoch: 7,
             validators: vec!["aa".repeat(32), "bb".repeat(32)],
+            sources: Retired,
             verify: true,
         }
     }

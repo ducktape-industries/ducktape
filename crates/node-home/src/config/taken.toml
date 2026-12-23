@@ -1,0 +1,48 @@
+# Every key of node.toml a published stable has taken since a7d171dd, and the run flag that sets it. A
+# line is added with its key and never taken out: a node starts on what it had before an update.
+
+listen = "127.0.0.1:9000"  # --listen
+http = "127.0.0.1:8844"  # --http
+tls = "127.0.0.1:9443"  # --tls
+halo = "0.0.0.0:9100"  # --halo
+live = "0.0.0.0:9200"  # --live
+log = "info"  # --log
+block_cpus = "0-5"  # --block-cpus
+own_halo = true
+halo_owner = 7  # --owner
+
+[load]
+halo_egress = 10000000  # --halo-egress
+halo_inbound_streams = 512  # --halo-inbound-streams
+halo_datagrams = 2048  # --halo-datagrams
+blob_serves_in_flight = 32  # --blob-serves-in-flight
+blob_backlog = 128  # --blob-backlog
+blob_gatherers = 8  # --blob-gatherers
+live_session_inbound = 1024  # --live-session-inbound
+live_session_outbound = 4096  # --live-session-outbound
+live_group_queue = 256  # --live-group-queue
+live_peer_queue = 1024  # --live-peer-queue
+live_lane_backlog = 64  # --live-lane-backlog
+live_lane_per_sender = 256  # --live-lane-per-sender
+live_linger_ms = 5000  # --live-linger-ms
+halo_lane_backlog = 64  # --halo-lane-backlog
+state_lane_backlog = 64  # --state-lane-backlog
+query_fuel = 1000000000  # --query-fuel
+proven_closes = 4  # --proven-closes
+
+[consensus]
+leader_timeout_ms = 1000  # --leader-timeout-ms
+certification_timeout_ms = 30000  # --certification-timeout-ms
+timeout_retry_ms = 2000  # --timeout-retry-ms
+
+[light]
+network = "mynet-01"
+epoch_length = 600
+epoch = 7
+validators = ["75bf"]
+sources = ["http://127.0.0.1:8845"]
+verify = true
+
+[artifact]
+origin = "https://artifact.example.org"  # --artifact-origin
+pages = ["https://example.org"]  # --artifact-page

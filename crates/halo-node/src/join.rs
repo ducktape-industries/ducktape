@@ -5,7 +5,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use node_client::Client;
-use node_home::{HaloNode, Hold, LightSettings, Workspace};
+use node_home::{HaloNode, Hold, LightSettings, Retired, Workspace};
 
 use crate::{Error, Result, Service};
 
@@ -82,6 +82,7 @@ async fn join(
         epoch_length: status.epoch_length,
         epoch: status.epoch,
         validators,
+        sources: Retired,
         verify: false,
     };
     let halo_node = HaloNode {

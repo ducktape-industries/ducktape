@@ -413,7 +413,8 @@ starts again; `/v1/health` names the same (`activity`). `POST /v1/activity` read
 `next`, `Indexed`, the first height whose frames it holds and the newest it has
 indexed, and `Refusal`, why the frame at a height and position did not apply)
 answered by a `Reply`; `Frames` and `Signed` answer `unsupported`, since
-`/v1/blocks` lists every frame a block carried. An index opens at
+`/v1/blocks` lists every frame a block carried. A page of either list holds at most
+`noded::wire::MOST_LISTED` rows, and as many when its ask names no limit. An index opens at
 the node's tip, seeded from the `activity` program's tables where the network
 still runs that program, so a node's history starts where its index did. An
 index an older build kept also holds every frame network-wide and by signing
@@ -831,7 +832,8 @@ keeps the request timeout, which goes once no member is left undeclared. A
 node rolled back below this code must first clear its declaration (valset
 `Declare` with nothing spoken) and wait one epoch, since peers re-read
 `Speaking` only at their next epoch; until then their credit frames end its
-links. The
+links. The frames members write each other are listed in
+[docs/mesh-frames.md](docs/mesh-frames.md). The
 commonware p2p and resolver crates carrying this are vendored
 (`vendor/README.md`).
 
@@ -923,16 +925,18 @@ again.
 
 A program reaches something outside the chain through the program bound to the
 egress role (programs' `egress-contract`): it calls that program with a `Request`, the
-chain elects a key serving the request's service, and the halo holding that key
-answers in a later block through its egress placement (below). A `Request::Http`
+chain elects a node that runs egress's placement (below), and that node's halo
+answers in a later block. A `Request::Http`
 names a service and an `http::Head`: for the reserved `http` service the target
 is a full URL on the public internet, for any other service a path under the
 service's own base. `relay` is the other reserved service: it is answered with
 nothing, a later block's call back. Any other service is registered on chain by
-an account. Any key serves any service by sending `Serve` naming it, the
-reserved ones too, and the chain elects among the keys serving it. A service's
-owner may `Assign` keys, and then the chain elects only among those. A member
-node answers nothing itself.
+an account, and answered by nobody until its owner gives it an `Endpoint` and
+says who may answer it: `Servers` admits every node or those of an ownership
+policy, `Assign` the keys it names. No node says what it serves: at each request
+the chain reads from halo which of the nodes admitted run egress now with every
+grant the endpoint needs, and elects the one holding the fewest open requests. A
+member node answers nothing itself.
 
 A request waits `wait` blocks for its answer, `DEFAULT_WAIT` (64) when the
 caller names none. The egress program schedules its own expiry through the
@@ -1049,7 +1053,9 @@ residents need; before founding it takes none), and over the lane it gets what t
 serves anyone at that address, whose authority is signatures and read lists, not the link. Its
 `GET /v1/access` answers its access info (`node_seal::reach`): its key, the
 chain its halo links under and the coordinators with their sequence, signed by the node, as one
-`ducktape-access:` text; `?after=<sequence>` waits until the list is newer. Its signing and
+`ducktape-access:` text; `?after=<sequence>` waits until the list is newer. That text is fixed. An app
+also reads `ducktape-home:` text, which may gain fields and ways to a coordinator: a node with more to
+say answers it beside this one, to an app whose request says it reads it. Its signing and
 proofs sit behind node-seal's feature `reach` (Ed25519 links aws-lc, which a phone's NDK may not
 build), so a client that only seals the setup channel leaves it off. An app that reaches
 no address of the node asks its coordinators for an introduction and speaks the node's API over
@@ -1115,8 +1121,12 @@ scroll counted in wheel lines, or types text or a chord of named keys),
 `lane` (streams and
 datagrams on a halo lane its program registered; a run's streams go when it
 ends, a run handed a peer's stream ends once that peer lets the stream go or
-the link under it is lost, and a placement runs at most as many lane runs at once as the computer
-has CPUs) and `shell` (workdir paths anywhere, and commands in an `Env`: a persistent
+the link under it is lost; as many of a placement's lane runs compute at once as the computer
+has CPUs, a run that waits giving its turn to another, and a placement holds at most 1024 arrivals
+unfinished: past them a request at its door is answered 503 and a peer's stream `backlog_full`; each
+started one is a run of its own, holding a session to the node and as much memory as its program
+takes, which nothing here bounds, and a halo, as a node, raises the files it may have open to the most
+its system gives it) and `shell` (workdir paths anywhere, and commands in an `Env`: a persistent
 folder, its scope's own under the placement's or, unconfined, the placement's own,
 and how far its commands are confined. `Isolation::Unconfined` runs them as the
 halo's own user; `Folder` has the sandbox keep them to writing the scope's folder
@@ -1213,15 +1223,20 @@ query's env names. A node that serves no pins refuses the pin, and the run ends
 with that refusal. A read at a pin its node no longer holds (the node restarted
 or withdrew its views) is refused `stale`, and that is never the program's
 answer: the step or the answer that met it ends the run as a refused run ends.
-While a run runs, from its start to its end (every step of it
-reads at or past the head it started at), while a `query` it asks is answered, and while
-a confined run it starts places its inputs, the halo holds at its node the blobs
-released past the height that read reads at
+While a step of a run runs, while a call it awaits is answered through its node (a
+`query`, a `blobs.read`, a `land`), and while a confined run it starts places its
+inputs, the halo holds at its node the blobs released past the height that read
+reads at. A step an answer resumes reads on at the height of the steps before it, so
+an id one step read is still answered in the next. A run all of whose calls in
+flight wait on something other than the node (an `http` server, the far end of a
+`lane`, another run's `hold`, or a process it runs or asks the next of) holds nothing, however long that takes: the node could
+otherwise delete no blob released since the oldest open call began. The step that
+ends such a wait holds from the newest head the halo knows, so a program reads the
+row again after the wait and not a blob id it kept from before. A halo keeps one hold
 (`POST /v1/blobs/hold` through `node_client::Holder`, signed with the halo's
-key: one hold from the lowest height a read in flight reads at, else the newest
-head, renewed from there once half the anchor window has passed and, once
-refused, asked again in the next epoch), so a blob a row it read names is still answered when it or the
-run asks for it; it logs `placed_reads_retained` when a hold opens after none was
+key), from the lowest height a read in flight reads at, else the newest
+head, renews it from there once half the anchor window has passed and, once
+refused, asks again in the next epoch; it logs `placed_reads_retained` when a hold opens after none was
 held and `placed_reads_unretained` when its node first takes none. Each extension is a program pair in programs
 (`crates/halo-extension-<name>/{contract,chain,halo}`): the chain side keeps its
 own queue of work and the halo side, the placed code, finds its work there.
@@ -1288,7 +1303,8 @@ the flag with `_` for `-`. A flag overrides the file, and the file overrides
 the built-in default. `listen` and `halo` have no default, so the node
 refuses to start unless the flag or the file names each. A key the file does
 not know is an error, so a misspelled key stops the node instead of being
-ignored.
+ignored. A key a release has retired is no error: the node starts and leaves it
+unread.
 
 ```toml
 listen = "127.0.0.1:9000"     # --listen; no default
@@ -1466,7 +1482,9 @@ to a linked network's peers and to its coordinators, dialing each again when its
 seated members, and on a lane capped below `Critical` also to a linked
 network's peer or to an unseated key while that key holds a link to it, at
 the lane id the key told it, so a node behind NAT is reached over the link
-it dialed. It takes
+it dialed. A stream or a datagram begins with its lane's number, one byte the
+chain hands out once; a lane opened after the last number, 254, has 255, which
+every such lane shares, and its name follows that byte. It takes
 the address any linked key tells it and tells every linked key its own, dials
 a key it does not keep only while that key holds a link and only at the IP
 the key's WebSocket came from, and forgets an unseated key once its last
@@ -1485,8 +1503,10 @@ relayed or not, and asks again on each new link to a coordinator, so whichever
 end reaches the coordinator later finds the other there. A
 coordinator (`halo coordinate`: the same binary under its workspace's key,
 joining no network) takes any key's link, passes an ask on with the address it
-saw the asker's link at in place of the written one, keeping beside it only the
-written private addresses, and carries no traffic. A node writes to a
+saw the link the ask came over at in place of the written one, keeping beside it only the
+written private addresses, and carries no traffic. One key may hold several links, one for each
+network its device reaches, so an ask never takes another link's address. It lets go of a link
+whose far end moves to another address, and the key links again and learns where it is seen now. A node writes to a
 coordinator, beside the addresses it is reached at, the inside address its link
 to that coordinator leaves from, as its host's routing picks it toward the
 coordinator (QUIC names a link's local address only to the side that was
@@ -1579,7 +1599,12 @@ for it to take them; past it the node takes no more until one is taken.
 Each end of a link lets the other hold 100 streams open at once to begin with
 and doubles that whenever the other holds half of them, for as long as the link
 lasts, so how many streams a key already holds never keeps it from opening
-another.
+another. What the other sends and this end has not read is bounded for the link
+as a whole, at the bytes the first 100 streams may hold, however many are open.
+What two linked keys say below the lanes is at most a whole lane table a
+message, the control stream ends at a longer one unread, and a coordinator
+keeps nothing for a key it holds no link to: it answers each ask for one on the
+link that asked, and reads the next ask once that answer is on its way.
 `--halo-datagrams` is how many datagrams from linked keys wait for the node to
 read them; past it a datagram is dropped.
 
@@ -1587,7 +1612,11 @@ Three more `run` flags set how much blob work a node takes on at once.
 `--blob-serves-in-flight` and `--blob-gatherers` are the blobs it sends to
 members and gathers from members together. `--blob-backlog` is how many
 members' blob requests wait for a send; past it a request is refused.
-The live relay's queues are `run` flags too: `--live-session-inbound` and
+The live relay keeps one table, and what a session or a peer's stream sends
+reaches it a message at a time: its reader takes the next once the table has
+handled the last, which holds that sender back and no other. What the node
+itself says to the table (a block's writes, a session's end) never waits.
+The relay's queues are `run` flags too: `--live-session-inbound` and
 `--live-session-outbound` are the messages waiting for one client session's
 loop and for its connection (a session that far behind is closed),
 `--live-group-queue` the objects waiting for one group stream's writer (past
@@ -1668,6 +1697,13 @@ then each track's newest datagram, then groups by track priority; a group a newe
 track supersedes is cut short (ended `Cut` if any of it went out, skipped whole if none did), so
 a slow socket falls behind by groups, not by seconds. Its groups are admitted as a QUIC client's
 are (`live/groups.rs`), and more control than `session_outbound` waiting closes it as behind.
+The node says why it closes a connection in the close itself, QUIC's or the websocket's, as one
+word: a client built before a word reads it as any other close and connects again. A message of a
+kind an end does not know is skipped, and refused as `unsupported` when it is a request. A client
+built before that rule ends every request it holds on the first message or word it has no name
+for, and the node can't tell which client is one, so a new message or refusal word is said only
+in answer to what such a client never sends, for as long as one is in use. A grant row this build
+does not read lets nobody in: the client hears `not_granted`, the node's log `grant_unreadable`.
 
 Sessions: a room's program declares a room's session to the program bound to the `sessions`
 role (`abi::session`, `program::session::declare`), and a member node runs it off chain from
@@ -1945,16 +1981,33 @@ leave absolute paths valid for the next writer. When a run passes and writes its
 line's layer and the one before goes; the folder of a failed run, or of one
 whose `writes` is false, is dropped, and so is one holding what a clone cannot
 carry (a socket, FIFO or device, or a file or folder its owner cannot read),
-which the run's log says. A run that adds a layer leaves the disk
-room to run again: the free space of the cache's filesystem (statvfs) must stay
-at least what the run took of it since its clone was laid. Short of that the
-least recently leased lines that no run holds empty first, in the lease order
-each line's manifest keeps across a restart, then the line just written must
-fit the room left, and short of it empties, so its next run builds cold. A run
-that adds nothing empties nothing. Each line's manifest records the room the run
-that built it from empty took, and a run that builds from nothing (no layer on its line) starts only after the stalest lines no
-run holds empty until the free space covers the largest such record on the
-machine; a machine with no record empties nothing. The run's log ends with what the cache kept of it. A toolchain's `env` points a tool's cache into it, as
+which the run's log says. Each line's
+manifest records the bytes its last build from nothing left, counted in the
+run's own folder and never by the disk's free space, which every other run moves
+too. A run that builds from nothing (no layer on its line) starts only once the
+free space of the cache's filesystem (statvfs) covers what each run now building
+from nothing, itself included, has still to write: its line's record less what
+its folder already holds. Whether a run builds from nothing is what its lease
+says, so one whose line gained a layer meanwhile still counts until it ends. A
+line without a record counts as the largest on the machine, and a machine with
+none empties nothing. A line an earlier halo kept opens with a record: the room
+that halo saw a first run take, or its layer's bytes where they are fewer. The
+last run to end on a line leaves the disk room to build the line again, as much
+as the record says, whether it added a layer or not: on a disk its line filled,
+every run of the line fails and none would add one. A run whose line others
+still hold empties nothing. One run makes room at a time, so runs
+that begin together each read the free space the one before it left. Short of
+room, lines empty whole. An emptied line costs its next run one build
+from nothing however much it held, so the line that holds the most builds goes
+first (its bytes over the largest record, whole ones counted): one whose runs
+sweep nothing gathers a build of every commit, and emptied last, as the line in
+most use, it would push out every other. Among lines that hold one build the
+least recently leased goes first, in the lease order each manifest keeps across a
+restart, so the line just written goes last and then builds cold. No line a run
+holds empties: its run writes a clone that shares the layer's bytes, which
+removing the layer would not free. The run's log says how many
+lines emptied before it began, and ends with what the cache kept of it and how
+many emptied then. A toolchain's `env` points a tool's cache into it, as
 `CARGO_HOME=${CACHE}/cargo`, and the rust toolchain's `target-used` keeps a run's
 cargo target dir to exactly the units its build used (`ops/README.md`, Build
 hosts' tools).
@@ -2103,6 +2156,19 @@ code, read from the node, so it is right for the version that runs there; `op`,
 `query` and `encode` read the same description. A program updated under you
 shows its new shape on the next call.
 
+Every answer, at the node's own door or on the halo lane, travels in the content
+coding its request's `accept-encoding` takes: brotli, or gzip for a reader that
+names no brotli (a browser asks a plain-HTTP node for none). One that names
+neither reads the answer's own bytes. `server::coding` codes each answer as it
+streams, so a length, an offset or a range of `/v1` counts the answer's own bytes,
+never the coded ones. These leave as they are whatever the request takes: an answer
+too small to shrink, a part of one (`content-range`), one that already names its
+coding, a session's (`/v1/session`), and one whose route says `cache-control:
+no-transform`, which holds for a proxy on the way too. Those routes are
+`/v1/blobs/zstd`, compressed inside already; `/v1/sync` and `/v1/snapshot`, which a
+joining node reads in bulk; and `/v1/pin`, `/v1/pin/close`, `/v1/sync/hold` and
+`/v1/blobs/hold`, a few bytes and then an answer held open.
+
 A query is a call to a program's `query`, which changes nothing. A signed
 query is a frame signed under the namespace `ducktape:query`
 (`node::Frame::sign_query`), never under `ducktape:frame`, which every op
@@ -2140,7 +2206,12 @@ judge it as they judge a request, and answers under the ask's `id` as borsh
 `wire::SessionTold { id, told }`: `Status(code)` first, then a `Body(bytes)`
 for each piece of the route's answer as it comes, then `Ended`, or `Cut(why)`
 where the answer broke. Asks are answered as each is ready, in no order between
-them. A head an ask pins stays pinned until the session sends `Release` with
+them. One session has open what one HTTP/2 connection to the node may, 200
+streams, each a request of at most a submission's body and 16 KiB beside it: at
+200 asks unanswered the node reads no further ask until one of them ends, a pin
+or a follow asked while 200 heads and programs stand pinned and followed is
+refused `capacity`, and a longer message ends the session. A head an ask pins
+stays pinned until the session sends `Release` with
 that ask's id or its socket ends, as a pin over HTTP lives while its answer is
 held open. A node that serves this names `session` in `/v1/capabilities`, and a
 halo runs nothing against a node that does not.
@@ -2152,8 +2223,9 @@ seed })` what `/v1/watch/<program>` with those parameters says (`writes` is `Eve
 which names no prefix where only the standing queries' answers are wanted), each answered
 `Status(200)` and then one `Body` for each message, the borsh `Head` or `Pushed` of that
 socket; a refusal is the route's status and body, then `Ended`. `Watch { follow,
-watch }` hands a `Watch` to the follow asked under the id `follow`, and
-`Release(id)` ends a follow as it ends a pin. A follow says nothing at a block
+watch }` hands a `Watch` to the follow asked under the id `follow`, an ask
+unanswered until that follow takes it, and `Release(id)` ends a follow as it
+ends a pin. A follow says nothing at a block
 that moves nothing of its own: the heads are how the session says its node is
 alive, so a follow asked before `Heads` is refused `wrong_state`. `Heads` is
 asked once and lasts as long as the session: a second is refused `wrong_state`
@@ -2254,13 +2326,18 @@ and reads none.
 A fork is a throwaway copy of a stopped network's state that runs alone. With
 the parent's node stopped, `ducktape --workspace <new> fork new --from
 <stopped>` makes it: a fluent31 fork of `state/`, the blob store hard-linked
-(the segments it still appends to are copied), and `Host::branch`, which names
+(the segments it still appends to are copied), and `ForkParent::branch`, which names
 the state `<parent>-fork-<height>-<nonce>`, writes `$network/parent`, and
 installs the fork's own `protocol` record: the parent's verified record with a
 fork entry binding the parent's tip, its state root, the fork's name and the
 parent's schedule, whose hash is the fork's genesis and its
 `$network/protocol/fork` row. A branch under the parent's own name is refused
-before anything is copied. Every commitment starts empty. The fork runs the
+before anything is copied. Every commitment starts empty. The parent's root is
+read in the parent's own `runtime/`, which keeps the logs its commitments' index
+rows in `state/` point into, and the fork is made in its own: `noded::fork` runs
+one after the other, so a copy to fork from holds both folders. It takes the
+parent's `state/` lock first, so a parent whose node runs is refused at once
+rather than waited for. The fork runs the
 parent's schedule, except that a fork taken below the block where its network's
 validators decided an imported history freezes that history as it stood at the
 fork's tip, and every block the fork makes runs under it. `ducktape
@@ -2357,20 +2434,68 @@ the hold at its tip once half that window has passed and logs
 `blobs_retained` when its first hold opens. While
 a hold is open, the source keeps the bytes of each blob a block above the
 hold's height releases and still answers them on `/v1/blobs`, though no
-program holds them; once no hold is below a blob's release, the writer drops
-them between blocks (`Host::reap`), at most `host::REAP_PAGE` of them a turn, so
-however much a long hold kept, its end lengthens no block. Each block it applies
-owes one such turn before the next block or command, whatever waits, so a node
-that is always behind still catches up while its blocks release fewer than a page
-each on average; the rest go whenever no block or command waits. Nothing on chain changes: the roster, what a program reads and
+program holds them.
+
+**A block never deletes a blob.** It marks what it released, as a row, and the
+node deletes the bytes by itself, outside consensus and outside the writer
+(orthory, engineering 15541, 19977 and 20030). The blob store's own thread
+(`blob::Tidier`, which also compacts the store) does it: each block wakes it, and
+it takes a page of marked blobs after another, whatever blocks do meanwhile,
+until none is left that no hold keeps. `Blobs` gives no other crate a way to
+delete. The mark says only that a blob was let go of once; which blobs are still
+named is the committed state's to say, and the sweep asks the state of the last
+block before it deletes. Its thread ends with the host and lets that state go as
+it does: a reader can keep the store open longer, and a state still open refuses
+the host's next open. Three things keep the two apart (`blob::Retention`):
+
+- A block tells the store the blobs it names before it writes their bytes
+  (`naming`). From then the sweep takes none of them until it reads the state
+  that block committed. If the page in its hand has one, the block waits for
+  that page to end, and for no later one, and writes the blob anew. The bytes a
+  blobs put brings do not come in the block: they were uploaded before it, and
+  the upload stays on disk until the last block that could land its put has
+  passed, even while the store holds the same blob, since the store may let go
+  of it before the put lands.
+- The sweep reads no mark newer than the state it asks, and drops only the mark
+  it read, so a blob released again meanwhile keeps its newer mark.
+- A hold returns once nothing it keeps is still in the sweep's hand.
+
+The same holds for every file a block lets go of: a segment the store has
+compacted away goes on the store's thread once a flush, a block's or its own,
+has written the rows that stop naming it, and an upload no block can land any
+more goes on a task of the blob service.
+
+Lookups share the store's log and read its index with the rows unlocked, so a
+block, a query and a serving peer that read blobs at once never wait for each
+other's disk reads. What changes the log takes it alone, and once it asks, the
+lookups that come after it wait behind it, so readers cannot keep a block from
+committing.
+
+The store's thread holds no lock a block takes while it writes to the disk. It
+takes the log a row at a time, and a block that asks for it meanwhile has the
+next turn. The index is written with its rows unlocked, by one thread at a time
+and in the order the rows were staged. A block writes no batch of the store's
+thread: when one is ahead of its own it leaves its rows to that thread and goes
+on, and they are in the segments it synced until then. The store's thread leaves
+its rows to nobody. It waits until they are stored, and only then drops the
+marks it read, so a stop in between makes it read them again. A block waits for
+that thread in two more places, for one write at most in each: when the records
+it puts open a new segment, whose rows go before any others, and when it marks
+what it released, since the store of the marks syncs one write at a time. The
+segment blocks append to is compacted once it is full, not before. A flush syncs
+every segment written since it was last synced, also one another thread is
+syncing at that moment, so a block commits no state whose blobs are on no disk.
+
+Nothing on chain changes: the roster, what a program reads and
 the roots are as they were. The source keeps the holds it admitted and the
-blobs they keep as rows of one store (`blobs/retention`), so both survive a
-restart alike: a restart drops nothing a hold still keeps, and the writer
-reads the kept blobs whose last hold has lapsed one row at a time. The node's own readers
+marks as rows of one store (`blobs/retention`), so both survive a
+restart alike: a restart drops nothing a hold still keeps. The rows of both stores are deleted by the million, and a
+deleted row costs a walk as much as a live one until the store compacts it away,
+so deleting a blob walks no rows of the blob index and no mark that went before it. The node's own readers
 hold in memory: each snapshot it reads
 at (the view a query, a blob read or a watch reads) holds the blobs released
 above its height until its last reader lets it go, so a read that began
-before a release still finds their bytes, and the writer drops them once
+before a release still finds their bytes, and the sweep deletes them once
 that reader is gone. A halo holds at its node through the same hold client
 (`node_client::Holder`), since it asks for rows and then for the blobs they
 name in separate requests: from the lowest height a placed run or query still
@@ -2401,7 +2526,8 @@ such a blob (`/v1/blob/get`, `/v1/blobs`) asks every member once, or none
 when the node already asks in the background: if none gives it, `/v1/blob/get` refuses it as not found and `/v1/blobs` answers its
 record as below and goes on to the next id, while the node keeps asking in the
 background, one fetch per blob however many read it. Each record of a `/v1/blobs` answer
-(and of `/v1/blobs/zstd`, the same answer as one zstd stream) is `0` for a blob it does not
+(and of `/v1/blobs/zstd`, the same answer as one zstd stream, served for a git-remote-duck
+from before answers were coded) is `0` for a blob it does not
 serve or `1`, a little-endian u32 length and the framed blob. A request that carries the
 `ducktape-blob-outcomes` header (`node_client::wire::OUTCOMES_HEADER`) reads each record as a
 borsh `node_client::wire::Served` instead: `0` only for a blob nothing names, `1` as before,
@@ -2500,13 +2626,13 @@ It writes as many blobs at once as the machine has threads, each through the sam
 blob another fetch is pulling to that fetch, and a block that needs a blob
 takes it over. It goes past each blob the source no longer serves. Once the
 stream ends and the next block has applied, it finds each blob it fetched
-that the state no longer names, then, on an RPC thread of its own, holds the
-writer between blocks and deletes each that the last block applied still
-leaves unnamed (if the newest view lags the tip, it keeps them and checks again
-after the next block): a release that
+that the state no longer names and marks it as a block marks what it releases:
+the store's own thread deletes those the state still leaves unnamed. So a release that
 landed while a blob was on its way leaves no file, and a block that put the
-same bytes again keeps it. A node holds every blob once `GET /v1/blob/missing`
-answers none. A source that has gone away is asked again every block time
+same bytes again keeps it. `POST /v1/blobs/missing` takes a borsh
+`noded::wire::MissingAsk` (`after`, `limit`, at most `MOST_LISTED`), looks at that many of the
+blobs the state names, and answers the ones this node lacks and the `next` to read on after; it
+holds every blob once every page to the last (`next` none) lists none missing. A source that has gone away is asked again every block time
 (`join_unanswered`, logged on the first try and every tenth): deleting the
 workspace's `source` file and restarting the node stops it. New program
 code is a bundle of kind `program`: the programs role schedules only code the
@@ -2564,10 +2690,13 @@ scheduled entry that ran (`scheduled`: entry id, target program, time), and wher
 their time inside them (`inside`: the program with the most time of its own, all programs' own
 time, and the time spent waiting on state, blobs, queries into other programs, loading code and
 freezing or thawing parked runs; what executing spent beyond these was charged to no run), and
-the time after the commit spent letting go of the blobs that block released
-(`releasing_ms`; what an ended hold kept is let go between blocks, in no block), apart from
-verifying. A kernel namespace is named as people read it
-(`abi::KERNEL_NAMES`: `$reads` as `kernel/reads`, `$parked` as `kernel/async`, and so on) on the
+the time after the commit spent marking the blobs that block released
+(`releasing_ms`; the store's own thread deletes them, in no block), apart from
+verifying. It sums the time inside runs over the slow blocks it answers, by program (`programs`,
+most time first): each program's own time, and what it waited on state, blobs, queries, code
+loading and parking while it was the program running; a wait while no program ran is in no row. A
+program that answers another's query is charged for its own part of it. A kernel namespace is
+named as people read it (`abi::KERNEL_NAMES`: `$reads` as `kernel/reads`, `$parked` as `kernel/async`, and so on) on the
 way out; its state key keeps the `$` name, the tally counts by it, and the programs role takes no
 id under the kernel's owner `kernel/`. It tallies
 every slow block the node still remembers by slowest program (`by_program`:
@@ -2594,7 +2723,8 @@ sends borsh `Watch` frames: `Ask { id, frame }`, with a query frame signed as
 no standing ask is also a transaction), and `Drop { id }`. The node checks the frame and its
 anchor once, runs the query on the confirmed layer as the frame's signer and
 answers `Pushed::Answer { id, height, outcome }`; an ask that is refused does
-not stand. A node that caps no query's fuel (no `load.query_fuel`) refuses
+not stand. A follow stands at most `MOST_LISTED` queries, whose payloads together
+are at most what one submission carries, and refuses the next `capacity`. A node that caps no query's fuel (no `load.query_fuel`) refuses
 every ask as `unsupported`, since a query there could run forever. While the query runs, the host records what it read: each key it
 got (a missing one too), the range each scan covered (up to the last key when
 the scan filled its limit), each program it read whole (`Root`), what every
@@ -2673,7 +2803,9 @@ node kept its receipt, never its payload, events or nested receipts. A page
 holds at most `limit` rows and reads at most `limit` blocks, and `next` is the
 `before` that reads on, none once the range is read. Both routes answer at most
 `noded::wire::MOST_LISTED` (1025, the blocks the history keeps) whatever
-`limit` asks. A list reads its rows through these two, and `/v1/tx` opens one
+`limit` asks, as `/v1/blocks` does, whose page also ends before the block that
+would take it past `BLOCK_BYTES`, one block at least; its reader goes on with the
+last height listed as `before`. A list reads its rows through these two, and `/v1/tx` opens one
 transaction whole.
 
 A node keeps the block history of its tip and the 1024 blocks below it (each
@@ -2728,9 +2860,10 @@ a reader (a program's query or op, or one `/v1/blobs/ranges` request) holds the
 record or frame it decoded last until a range falls outside it, so its ranges in
 one piece decode it once; peers and state sync get the original bytes. A
 removal of a blob some delta still names as its base waits, marked doomed by a
-row of the blob index, until its last delta goes; a start buries only the doomed
-blobs no delta names any more, and adopts an older build's `blobs/seg/doomed`
-journal once. The programs history packs from
+row of the blob index, until its last delta goes. Then the sweep asks the state
+about it again, as about any marked blob: a doom is a hint, and one that a stop
+kept or brought back deletes nothing the state names. A start buries nothing by
+itself, and adopts an older build's `blobs/seg/doomed` journal once. The programs history packs from
 377 MB of records to 105 MB (Git's aggressive pack: 97 MB). A build without
 packing cannot read a packed record, so run `ducktape blob unpack` before
 rolling a packing node back to one.
@@ -2834,7 +2967,11 @@ node has applied since it started (none before its first block). Like
 `/v1/changes`, it pings with the height at each epoch's last block and cuts a
 client that stops draining it: at an epoch's last block, a socket the node is
 still writing a block from before the previous epoch's last block to is cut. A
-client that reads is never cut however late its pongs come.
+client that reads is never cut however late its pongs come. `node_client::Client`
+reads each of these sockets on a task of its own, so a ping is answered whatever
+the stream's caller awaits, and that task reads one message ahead of its caller:
+past it what the node pushes waits in the socket, and a caller that reads none
+for so long is cut by the same rule.
 
 `ducktape shutdown`, SIGTERM and SIGINT stop `ducktape run` the same way.
 The node stops taking blocks and lets the block it is applying finish. It
@@ -2849,7 +2986,7 @@ once.
 | --- | --- | --- |
 | Kernel | `crates/kernel/` | `abi` (the bytes ABI, and the signed frame as a client writes it), `chain-frame` (signing and checking a frame, and a block's layout), `program` (the small program SDK the fixtures compile against), `runtime` (the wasmtime embedding), `state-proof` (the bytes state is committed in, and the checks of a proof against them), `state` (the authenticated store and its commitments), `host` (the sandbox: submit, query, and the messages a frame emits, run in that frame), `node` (frames, blocks, the mempool), `consensus` (Simplex BFT over marshal, per-epoch engines, catch-up), `statesync` (a joiner adopts a network's state); `fixtures/` is its own workspace of wasm32 test programs, which `fixture-wasm` compiles from source whenever the test suites build, packing the interface a fixture declares as its `ducktape.schema` section |
 | Programs | forge `programs` (`duck://duckpond-725bcad1/forge/programs`) | The contracts a program compiles against (`crates/kernel/abi` here, which it takes by git at the core rev it pins, and the full program SDK, programs `crates/sdk/program`), the system programs (programs `crates/system/`: the boot set, `programs`, `valset`, `identity`, `blobs`, `awaits` and `halo`, whose suite founds this host over their bytes, and `scheduler`, `access`, `ownership` and `crosspond`) and the app programs |
-| Blobs | `crates/blob/` | `blob`: the framing a blob's id hashes and the blobs program's contract (wasm32, no features); the content-addressed store (feature `store`); and the service a node gathers, serves and receipts blobs with over halo (feature `node`) |
+| Blobs | `crates/blob/` | `blob`: the framing a blob's id hashes and the blobs program's contract (wasm32, no features); the content-addressed store (feature `store`), of which a process has one for each directory: an open answers the one still open there, a hold keeps it open, and one still closing on another thread is waited for; and the service a node gathers, serves and receipts blobs with over halo (feature `node`) |
 | Network | `crates/networking/halo/`, `crates/networking/live-wire/` | `halo`, the network between members off consensus: QUIC on UDP at each member's registered halo address, admission of current members by node key, lanes bound by name over the halo role's table, the egress pacer and its priority classes; `live-wire`, the messages a desktop client and a node speak to publish and subscribe to live tracks, which a client links on its own |
 | Wire | `crates/node-wire/` | Every route and message of `/v1` once, over `abi`, borsh and serde alone, so the node, its clients (`crates/node-client/`) and the app, in a browser too, link one copy; its tests hold the bytes |
 | Daemon | `crates/noded/`, `bin/node/` | The `/v1` HTTP and WebSocket surface, the lookup mesh, the workspace on disk, the client, and the `ducktape` binary |
@@ -2972,8 +3109,10 @@ of the same Station lifetime; this accessor keeps no earlier history.
 and out like the other typed node reads. `halo_limit`, `peer_limit` and
 `egress_limit` independently bound lane/peer, member-connectivity and service
 pages. Each has its own exclusive cursor; zero returns that collection's totals
-with no rows or continuation, so paging one need not resend the others. There is no
-server-selected maximum or hidden earlier history. Malformed bodies or an
+with no rows or continuation, so paging one need not resend the others. A page holds
+at most `noded::wire::MOST_LISTED` rows whatever its limit asks. A lane/peer row lasts
+while the node links the peer or may dial it: a key no member goes with its last link,
+its counts kept in the total, and starts from zero when it links again. Malformed bodies or an
 invalid Halo cursor key are refused through the ordinary typed HTTP refusal.
 The additive route does not change the existing node contract or network reply.
 

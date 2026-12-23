@@ -207,6 +207,10 @@ impl<E: crate::Context> Relay<E> {
         local
     }
 
+    async fn heard(&self, event: Event) {
+        table::heard(&self.table, event).await;
+    }
+
     fn send(&self, event: Event) {
         let _ = self.table.send(event);
     }
@@ -324,12 +328,13 @@ impl<E: crate::Context> Relay<E> {
             true => self.borne_out(from, &said.voice, &said.topic).await,
             false => (None, None),
         };
-        self.send(Event::Said {
+        let word = Event::Said {
             from: from.clone(),
             said,
             by,
             member,
-        });
+        };
+        self.heard(word).await;
         self.settled(stamp, program);
     }
 
@@ -386,7 +391,9 @@ impl<E: crate::Context> Relay<E> {
                 };
                 self.asked(id, account, request, ask).await
             }
-            Control::Unpublish { request } => self.stepped(Event::Unpublished { id, request }),
+            Control::Unpublish { request } => {
+                self.stepped(Event::Unpublished { id, request }).await
+            }
             Control::Subscribe {
                 request,
                 track,
@@ -395,12 +402,14 @@ impl<E: crate::Context> Relay<E> {
                 let ask = Ask::Subscribe { track, from };
                 self.asked(id, account, request, ask).await
             }
-            Control::Unsubscribe { request } => self.stepped(Event::Unsubscribed { id, request }),
+            Control::Unsubscribe { request } => {
+                self.stepped(Event::Unsubscribed { id, request }).await
+            }
             Control::Watch { request, namespace } => {
                 let ask = Ask::Watch { namespace };
                 self.asked(id, account, request, ask).await
             }
-            Control::Unwatch { request } => self.stepped(Event::Unwatched { id, request }),
+            Control::Unwatch { request } => self.stepped(Event::Unwatched { id, request }).await,
             Control::Hello(_)
             | Control::Challenge(_)
             | Control::Proof(_)
@@ -422,32 +431,34 @@ impl<E: crate::Context> Relay<E> {
     async fn asked(&self, id: SessionId, account: Account, request: RequestId, ask: Ask) -> Step {
         let admissible = tracks::admissible_ask(&self.network.id, &ask);
         if !admissible {
-            return self.stepped(Event::Asked {
+            let unread = Event::Asked {
                 id,
                 request,
                 ask,
                 grant: None,
-            });
+            };
+            return self.stepped(unread).await;
         }
         let decided = self.decided(account, ask.namespace()).await;
-        let step = self.stepped(Event::Asked {
+        let read = Event::Asked {
             id,
             request,
             ask,
             grant: decided.grant.clone(),
-        });
+        };
+        let step = self.stepped(read).await;
         // Settled once the answer is out, so a re-check of the request comes after it.
         self.settled(decided.stamp, decided.program);
         step
     }
 
-    fn stepped(&self, event: Event) -> Step {
-        self.send(event);
+    async fn stepped(&self, event: Event) -> Step {
+        self.heard(event).await;
         Step::Moved
     }
 
-    fn flowed(&self, event: Event) -> Step {
-        self.send(event);
+    async fn flowed(&self, event: Event) -> Step {
+        self.heard(event).await;
         Step::Done
     }
 
@@ -611,11 +622,19 @@ enum Handshake {
 }
 
 async fn next_control(link: &mut Link) -> Option<Control> {
-    let arrived = tokio::time::timeout(HANDSHAKE_WAIT, link.inbound.recv()).await;
-    match arrived {
-        Ok(Some(Inbound::Control(control))) => Some(control),
-        Ok(Some(_)) | Ok(None) | Err(_) => None,
-    }
+    let next = async {
+        loop {
+            match link.inbound.recv().await {
+                Some(Inbound::Control(control)) => return Some(control),
+                Some(Inbound::Later(_)) => {}
+                Some(_) | None => return None,
+            }
+        }
+    };
+    tokio::time::timeout(HANDSHAKE_WAIT, next)
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Hello, challenge, proof: the key named in the hello signs the chain, this node, the nonce
@@ -909,6 +928,10 @@ async fn carry<E: crate::Context>(
     let outlet = &link.outlet;
     let up = async {
         while let Some(event) = inbound.recv().await {
+            if let Inbound::Later(request @ 1..) = event {
+                let code = Code::Unsupported;
+                outlet.send(Out::Control(Control::Refused { request, code }));
+            }
             let frame = match session::carried_frame(event) {
                 Carry::Pass(frame) => frame,
                 Carry::Skip => continue,
@@ -1008,30 +1031,41 @@ async fn session<E: crate::Context>(
                 header,
                 object,
                 body,
-            } => strong.flowed(Event::Object {
-                from: Some(id),
-                header,
-                object,
-                body,
-            }),
+            } => {
+                let object = Event::Object {
+                    from: Some(id),
+                    header,
+                    object,
+                    body,
+                };
+                strong.flowed(object).await
+            }
             Inbound::GroupEnd {
                 alias,
                 group,
                 complete,
-            } => strong.flowed(Event::GroupEnded {
-                from: Some(id),
-                alias,
-                group,
-                complete,
-            }),
-            Inbound::Oversize { alias, group } => {
-                strong.flowed(Event::Oversize { id, alias, group })
+            } => {
+                let ended = Event::GroupEnded {
+                    from: Some(id),
+                    alias,
+                    group,
+                    complete,
+                };
+                strong.flowed(ended).await
             }
-            Inbound::Datagram { header, payload } => strong.flowed(Event::Datagram {
-                from: Some(id),
-                header,
-                payload,
-            }),
+            Inbound::Oversize { alias, group } => {
+                strong.flowed(Event::Oversize { id, alias, group }).await
+            }
+            Inbound::Datagram { header, payload } => {
+                let datagram = Event::Datagram {
+                    from: Some(id),
+                    header,
+                    payload,
+                };
+                strong.flowed(datagram).await
+            }
+            Inbound::Later(0) => Step::Done,
+            Inbound::Later(request) => strong.flowed(Event::Unheard { id, request }).await,
             Inbound::Garbled => Step::Close("malformed_request"),
             Inbound::Closed => break "closed",
         };

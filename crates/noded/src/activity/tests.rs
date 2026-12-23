@@ -637,3 +637,20 @@ fn an_index_opened_over_frames_kept_network_wide_and_by_signing_key_lets_them_go
         .collect();
     assert_eq!(places, [(5, 0), (4, 5), (2, 1), (1, 2), (1, 0)]);
 }
+
+#[test]
+fn a_page_holds_at_most_the_rows_a_list_answers_whatever_it_asks() {
+    let dir = tempfile::tempdir().unwrap();
+    let frames = 0..=MOST_LISTED;
+    let records = frames.map(|position| record(1, position, 1, Some(1), "chat"));
+    let index = fed(dir.path(), vec![block(1, records.collect())]);
+    for limit in [None, Some(u64::MAX)] {
+        let page = PageRequest { after: None, limit };
+        let first = asked(&index, Query::Acted { account: 1, page }).unwrap();
+        let Reply::Frames(listed) = &first else {
+            panic!("an account's frames answer as such");
+        };
+        assert_eq!(listed.items.len(), MOST_LISTED as usize);
+        assert!(next_of(&first).is_some());
+    }
+}

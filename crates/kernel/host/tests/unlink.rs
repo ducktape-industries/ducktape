@@ -1,4 +1,4 @@
-//! A release lets go of line rows and index keys as well as blobs, and the unlink after commit
+//! A release lets go of line rows and index keys as well as blobs, and the sweep the block wakes
 //! logs none of them as a blob file that stayed.
 use std::fmt::Debug;
 use std::sync::{Arc, Mutex};
@@ -122,6 +122,7 @@ fn keep(body: &[u8], line: &[u8]) -> Step {
 
 fn gone(host: &Host<Ctx>, body: &[u8]) -> bool {
     let id = blob_id("file", body);
+    host.blobs().retention().swept();
     let row = host
         .view(Layer::Confirmed)
         .get(BLOBS, &abi::encode(&id))
@@ -165,42 +166,42 @@ fn a_release_on_a_line_logs_no_blob_unlink_failed() {
     let unlinks = Unlinks::default();
     let seen = unlinks.clone();
     let subscriber = tracing_subscriber::registry().with(unlinks.clone());
-    tracing::subscriber::with_default(subscriber, || {
-        deterministic::Runner::default().start(|context| async move {
-            let dir = tempfile::tempdir().unwrap();
-            let mut host = Host::found(context, "net", dir.path(), block_id(0), genesis())
-                .await
-                .unwrap()
-                .0;
+    tracing::subscriber::set_global_default(subscriber).unwrap();
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = Host::found(context, "net", dir.path(), block_id(0), genesis())
+            .await
+            .unwrap()
+            .0;
 
-            let lines = vec![keep(b"a", b"l/1"), keep(b"b", b"l/2"), keep(b"c", b"m")];
-            host.apply(block(1, lines)).await.unwrap();
-            host.apply(block(2, vec![keep(b"a2", b"l/1")]))
-                .await
-                .unwrap();
-            let under = HostOp::BlobReleaseLines {
-                prefix: b"l/".to_vec(),
-            };
-            host.apply(block(3, vec![Step::Op(under)])).await.unwrap();
-            let release = HostOp::BlobRelease(blob_id("file", b"c"));
-            host.apply(block(4, vec![Step::Op(release)])).await.unwrap();
-            let bodies: [&[u8]; 4] = [b"a", b"a2", b"b", b"c"];
-            assert_eq!(bodies.map(|body| gone(&host, body)), [true; 4]);
-            assert_eq!(*seen.0.lock().unwrap(), Vec::<String>::new());
+        let lines = vec![keep(b"a", b"l/1"), keep(b"b", b"l/2"), keep(b"c", b"m")];
+        host.apply(block(1, lines)).await.unwrap();
+        host.apply(block(2, vec![keep(b"a2", b"l/1")]))
+            .await
+            .unwrap();
+        let under = HostOp::BlobReleaseLines {
+            prefix: b"l/".to_vec(),
+        };
+        host.apply(block(3, vec![Step::Op(under)])).await.unwrap();
+        let release = HostOp::BlobRelease(blob_id("file", b"c"));
+        host.apply(block(4, vec![Step::Op(release)])).await.unwrap();
+        let bodies: [&[u8]; 4] = [b"a", b"a2", b"b", b"c"];
+        assert_eq!(bodies.map(|body| gone(&host, body)), [true; 4]);
+        assert_eq!(*seen.0.lock().unwrap(), Vec::<String>::new());
 
-            let id = blob_id("part", b"stuck on disk");
-            let put = HostOp::BlobPutAlone {
-                hash: HashKind::Sha256,
-                kind: "part".to_owned(),
-                body: b"stuck on disk".to_vec(),
-            };
-            host.apply(block(5, vec![Step::Op(put)])).await.unwrap();
-            let file = dir.path().join("blobs").join(blob::name_of(&id));
-            std::fs::create_dir(&file).unwrap();
-            std::fs::write(file.join("inside"), b"no remove_file takes a directory").unwrap();
-            let release = HostOp::BlobRelease(id);
-            host.apply(block(6, vec![Step::Op(release)])).await.unwrap();
-        });
+        let id = blob_id("part", b"stuck on disk");
+        let put = HostOp::BlobPutAlone {
+            hash: HashKind::Sha256,
+            kind: "part".to_owned(),
+            body: b"stuck on disk".to_vec(),
+        };
+        host.apply(block(5, vec![Step::Op(put)])).await.unwrap();
+        let file = dir.path().join("blobs").join(blob::name_of(&id));
+        std::fs::create_dir(&file).unwrap();
+        std::fs::write(file.join("inside"), b"no remove_file takes a directory").unwrap();
+        let release = HostOp::BlobRelease(id);
+        host.apply(block(6, vec![Step::Op(release)])).await.unwrap();
+        host.blobs().retention().swept();
     });
     assert_eq!(
         *unlinks.0.lock().unwrap(),

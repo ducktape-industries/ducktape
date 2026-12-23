@@ -14,6 +14,7 @@ use axum::routing::any;
 use bytes::Bytes;
 use futures::StreamExt as _;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream, ReadHalf, WriteHalf};
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::oneshot;
 
 use super::lane::{Doors, Knock, READ_CHUNK};
@@ -54,11 +55,12 @@ async fn entered(State(doors): State<Doors>, request: Request) -> Response {
         stream,
         gone,
     };
-    if knocks.send(knock).await.is_err() {
-        return refused(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "the placement that binds the lane stopped",
-        );
+    if let Err(unheard) = knocks.try_send(knock) {
+        let why = match unheard {
+            TrySendError::Full(_) => "the placement that binds the lane holds all it can",
+            TrySendError::Closed(_) => "the placement that binds the lane stopped",
+        };
+        return refused(StatusCode::SERVICE_UNAVAILABLE, why);
     }
     let (mut answer, asking) = tokio::io::split(door);
     tokio::spawn(sent(body, asking));
@@ -96,9 +98,16 @@ async fn answered(answer: &mut ReadHalf<DuplexStream>) -> Result<HttpAnswer, Str
         .map_err(|refusal| format!("the placement's answer head does not read: {refusal}"))
 }
 
-fn streamed(head: HttpAnswer, answer: ReadHalf<DuplexStream>, held: oneshot::Sender<()>) -> Response {
+fn streamed(
+    head: HttpAnswer,
+    answer: ReadHalf<DuplexStream>,
+    held: oneshot::Sender<()>,
+) -> Response {
     let Ok(status) = StatusCode::from_u16(head.status) else {
-        let why = format!("the placement answered status {}, which HTTP has not", head.status);
+        let why = format!(
+            "the placement answered status {}, which HTTP has not",
+            head.status
+        );
         return refused(StatusCode::BAD_GATEWAY, &why);
     };
     let mut response = axum::http::Response::builder().status(status);

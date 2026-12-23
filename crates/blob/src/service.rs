@@ -71,6 +71,8 @@ enum Answer {
     Lacks,
 }
 
+const ANSWER_BYTES: usize = std::mem::size_of::<u8>() + std::mem::size_of::<u64>();
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Local {
     Matches,
@@ -234,13 +236,30 @@ struct Inner {
     work: Notify,
     pulls: Mutex<Pulls>,
     uploads: AtomicU64,
-    staged_uploads: Mutex<HashMap<BlobId, BTreeMap<u64, u64>>>,
+    staged_uploads: Mutex<Uploads>,
     adopting: Adopting,
     parted_puts: Mutex<HashMap<[u8; 32], PartedPut>>,
     applied: watch::Sender<u64>,
     landed: watch::Sender<u64>,
     transfers: TransferLog,
+    #[cfg(test)]
+    unstaged: Unstaged,
 }
+
+#[cfg(test)]
+struct Unstaged {
+    gate: Mutex<()>,
+    at: watch::Sender<u64>,
+}
+
+/// The bytes a put brings for one blob, in a file of their own. They stay until no block can land
+/// the put, whatever the store holds: it may let go of the same blob before the put lands.
+struct Upload {
+    last_landing: u64,
+    file: Arc<Temp>,
+}
+
+type Uploads = HashMap<BlobId, BTreeMap<u64, Upload>>;
 
 pub struct Service {
     inner: Arc<Inner>,
@@ -285,6 +304,11 @@ impl Service {
             applied: watch::Sender::new(0),
             landed: watch::Sender::new(0),
             transfers: TransferLog::default(),
+            #[cfg(test)]
+            unstaged: Unstaged {
+                gate: Mutex::default(),
+                at: watch::Sender::new(0),
+            },
         });
         for (n, bundle) in bundles {
             inner.record(n, bundle);
@@ -298,6 +322,7 @@ impl Service {
         let mut tasks = vec![
             tokio::spawn(serving(inner.clone(), config.serving)).abort_handle(),
             tokio::spawn(waking(inner.clone(), heard)).abort_handle(),
+            tokio::spawn(unstaging(inner.clone(), inner.applied.subscribe())).abort_handle(),
         ];
         for _ in 0..config.gatherers.get() {
             tasks.push(tokio::spawn(gathering(inner.clone())).abort_handle());
@@ -356,8 +381,6 @@ impl Service {
 
     fn settled(&self, height: u64) -> crate::Result<Vec<Due>> {
         self.inner.unsent(height);
-        self.inner.unstage_unlandable(height);
-        self.inner.unpart_unlandable(height);
         self.inner.applied.send_replace(height);
         let due = self.inner.due();
         let touched = self.inner.state().touched();
@@ -677,15 +700,17 @@ impl Temp {
         let file = std::fs::File::create(&temp.path)?;
         Ok((temp, tokio::fs::File::from_std(file)))
     }
-
-    fn rename(self, to: &Path) -> std::io::Result<()> {
-        std::fs::rename(&self.path, to)
-    }
 }
 
 impl Drop for Temp {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        let Err(error) = std::fs::remove_file(&self.path) else {
+            return;
+        };
+        if error.kind() == std::io::ErrorKind::NotFound {
+            return;
+        }
+        tracing::warn!(target: "ducktape::blob", event = "blob_unstaged", file = %self.path.display(), %error, reason = "staging_unremoved", "a staged upload no put waits for any more could not be removed");
     }
 }
 
@@ -778,21 +803,6 @@ fn held_here(store: &Blobs, entry: &Entry) -> Local {
     Local::Mismatched
 }
 
-/// Drops each staged upload whose put can no longer land after height, and answers the ids
-/// left with no landable upload that no open bundle awaits: their files go. An id an open
-/// bundle awaits keeps its file (a put that landed in its last possible block) until the
-/// gatherer adopts it, which removes it here, or no bundle awaits it at a later reap.
-fn remove_staged(store: &Blobs, id: &BlobId) {
-    let removed = std::fs::remove_file(store.staged(id));
-    let Err(error) = removed else {
-        return;
-    };
-    if error.kind() == std::io::ErrorKind::NotFound {
-        return;
-    }
-    tracing::warn!(target: "ducktape::blob", event = "blob_unstaged", ?id, %error, reason = "staging_unremoved", "a staged upload no put waits for any more could not be removed");
-}
-
 /// The ids an adopter is copying into the store now. A second adopter of one waits for the
 /// first's outcome, so an adopt answers true only once the blob is adopted or nothing is
 /// staged for it; the block thread never waits here.
@@ -831,71 +841,53 @@ impl Drop for AdoptTurn<'_> {
     }
 }
 
-/// Adopts the upload staged for id through copy, holding the staged uploads lock only to
-/// move files: the staged file moves to own, a path no claim or reap touches, and is copied
-/// from there with no lock held. Adopted, id leaves the staged uploads and an upload claimed
-/// for it meanwhile goes; not adopted, the file goes back for the next round while a put
-/// still stages id and no later upload took its place, and is removed otherwise. One adopter
-/// of id runs at a time (adopting).
+/// Copies the upload staged for id into the store with no lock held, and leaves it staged. One
+/// adopter of id runs at a time (adopting); nothing to copy is adopted too.
 fn adopt_unlocked(
     store: &Blobs,
-    staged_uploads: &Mutex<HashMap<BlobId, BTreeMap<u64, u64>>>,
+    staged_uploads: &Mutex<Uploads>,
     adopting: &Adopting,
     id: &BlobId,
-    own: &Path,
     copy: impl FnOnce(&Path) -> bool,
 ) -> bool {
     let _turn = adopting.begin(*id);
-    let lock = || {
-        staged_uploads
+    if matches!(store.has(id), Ok(true)) {
+        return true;
+    }
+    let staged = {
+        let uploads = staged_uploads
             .lock()
-            .expect("the staged uploads lock is never poisoned")
+            .expect("the staged uploads lock is never poisoned");
+        let newest = uploads.get(id).and_then(BTreeMap::last_key_value);
+        newest.map(|(_, upload)| upload.file.clone())
     };
-    let staged = store.staged(id);
-    {
-        let _claims = lock();
-        if !staged.is_file() {
-            return true;
-        }
-        if std::fs::rename(&staged, own).is_err() {
-            return false;
-        }
+    match staged {
+        Some(file) => copy(&file.path),
+        None => true,
     }
-    let adopted = copy(own);
-    let mut uploads = lock();
-    let kept = !adopted && uploads.contains_key(id) && !staged.is_file();
-    let back = kept && std::fs::rename(own, &staged).is_ok();
-    if adopted {
-        uploads.remove(id);
-        remove_staged(store, id);
-    }
-    drop(uploads);
-    if !back {
-        let _ = std::fs::remove_file(own);
-    }
-    adopted
 }
 
-fn staged_asked(meta: &[u8], staged: &HashMap<BlobId, BTreeMap<u64, u64>>) -> Option<BlobId> {
+fn staged_asked(meta: &[u8], staged: &Uploads) -> Option<BlobId> {
     let ask = abi::decode::<Ask>(meta).ok()?;
     staged.contains_key(&ask.id).then_some(ask.id)
 }
 
-fn unlandable(
-    staged: &mut HashMap<BlobId, BTreeMap<u64, u64>>,
-    height: u64,
-    awaited: impl Fn(&BlobId) -> bool,
-) -> Vec<BlobId> {
-    let mut gone = Vec::new();
+/// Takes out each upload whose put can no longer land after height, but for the blobs an open
+/// bundle awaits: that put landed, and the gatherer adopts its upload.
+fn unlandable(staged: &mut Uploads, height: u64, awaited: impl Fn(&BlobId) -> bool) -> Vec<Upload> {
+    let mut spent = Vec::new();
     staged.retain(|id, uploads| {
-        uploads.retain(|_, last_landing| *last_landing > height);
-        if !uploads.is_empty() || awaited(id) {
+        if awaited(id) {
             return true;
         }
-        gone.push(*id);
-        false
+        let (landable, past): (BTreeMap<_, _>, BTreeMap<_, _>) = std::mem::take(uploads)
+            .into_iter()
+            .partition(|(_, upload)| upload.last_landing > height);
+        spent.extend(past.into_values());
+        *uploads = landable;
+        !uploads.is_empty()
     });
-    gone
+    spent
 }
 
 fn seed(partial: &Path, generation: u64, live: &HashSet<u64>) -> std::io::Result<PathBuf> {
@@ -965,29 +957,13 @@ impl Inner {
         held_here(&self.store, entry)
     }
 
-    /// Adopts the upload staged for id, off the block thread. The store's copy (seconds for
-    /// a large blob) runs with no lock held, so the block thread's reap never waits on it.
+    /// Adopts the upload staged for id, off the block thread.
     fn adopt_staged(&self, id: &BlobId) -> bool {
-        let upload = self.uploads.fetch_add(1, Ordering::Relaxed);
-        let Ok(own) = self.store.staging(id, upload) else {
-            return false;
-        };
-        let adopting = &self.adopting;
-        adopt_unlocked(
-            &self.store,
-            &self.staged_uploads,
-            adopting,
-            id,
-            &own,
-            |own| match self.store.has(id) {
-                Ok(true) => true,
-                Ok(false) => self.store.adopt(id, own).is_ok(),
-                Err(_) => false,
-            },
-        )
+        let copy = |staged: &Path| self.store.copy_in(id, staged).is_ok();
+        adopt_unlocked(&self.store, &self.staged_uploads, &self.adopting, id, copy)
     }
 
-    fn staged_uploads(&self) -> MutexGuard<'_, HashMap<BlobId, BTreeMap<u64, u64>>> {
+    fn staged_uploads(&self) -> MutexGuard<'_, Uploads> {
         self.staged_uploads
             .lock()
             .expect("the staged uploads lock is never poisoned")
@@ -1026,27 +1002,16 @@ impl Inner {
         }
     }
 
-    fn unpart_unlandable(&self, height: u64) {
-        self.parted_puts()
-            .retain(|_, parted| parted.last_landing > height);
-    }
-
-    fn claim(
-        self: &Arc<Self>,
-        id: BlobId,
-        upload: u64,
-        last_landing: u64,
-        temp: Temp,
-    ) -> std::io::Result<()> {
-        let mut staged_uploads = self.staged_uploads();
-        temp.rename(&self.store.staged(&id))?;
-        staged_uploads
+    fn claim(self: &Arc<Self>, id: BlobId, upload: u64, last_landing: u64, file: Temp) {
+        let staged = Upload {
+            last_landing,
+            file: Arc::new(file),
+        };
+        self.staged_uploads()
             .entry(id)
             .or_default()
-            .insert(upload, last_landing);
-        drop(staged_uploads);
+            .insert(upload, staged);
         self.adopt_for_its_want(id);
-        Ok(())
     }
 
     fn unclaim(&self, id: &BlobId, upload: u64) {
@@ -1054,45 +1019,38 @@ impl Inner {
         let Some(uploads) = staged_uploads.get_mut(id) else {
             return;
         };
-        uploads.remove(&upload);
+        let unclaimed = uploads.remove(&upload);
         if uploads.is_empty() {
             staged_uploads.remove(id);
-            remove_staged(&self.store, id);
         }
+        drop(staged_uploads);
+        drop(unclaimed);
     }
 
-    fn unstage_held(&self, held: &[BlobId]) {
-        let mut staged_uploads = self.staged_uploads();
-        for id in held {
-            if staged_uploads.remove(id).is_some() {
-                remove_staged(&self.store, id);
-            }
-        }
-    }
-
-    fn unstage_unlandable(&self, height: u64) {
-        // The ids an open bundle awaits, among those no upload can land any more: the state
-        // lock is taken alone, never under the staged uploads lock.
-        let spent: Vec<BlobId> = self
-            .staged_uploads()
-            .iter()
-            .filter(|(_, uploads)| uploads.values().all(|last| *last <= height))
-            .map(|(id, _)| *id)
-            .collect();
-        let awaited: HashSet<BlobId> = match spent.is_empty() {
-            true => HashSet::new(),
-            false => {
-                let state = self.state();
-                spent
-                    .into_iter()
-                    .filter(|id| state.awaiting.contains_key(id))
-                    .collect()
-            }
+    /// Removes what no block after height can land, uploads and puts sent in parts. A block never
+    /// waits for it: the files go with no lock held.
+    fn unstage(&self, height: u64) {
+        #[cfg(test)]
+        let _gate = self.unstaged.gate.lock().unwrap();
+        let staged: Vec<BlobId> = self.staged_uploads().keys().copied().collect();
+        let awaited: HashSet<BlobId> = {
+            let state = self.state();
+            staged
+                .into_iter()
+                .filter(|id| state.awaiting.contains_key(id))
+                .collect()
         };
-        let mut staged_uploads = self.staged_uploads();
-        for id in unlandable(&mut staged_uploads, height, |id| awaited.contains(id)) {
-            remove_staged(&self.store, &id);
-        }
+        let spent = unlandable(&mut self.staged_uploads(), height, |id| {
+            awaited.contains(id)
+        });
+        drop(spent);
+        let unparted: Vec<([u8; 32], PartedPut)> = self
+            .parted_puts()
+            .extract_if(|_, parted| parted.last_landing <= height)
+            .collect();
+        drop(unparted);
+        #[cfg(test)]
+        self.unstaged.at.send_replace(height);
     }
 
     fn record(self: &Arc<Self>, n: u64, bundle: Bundle) {
@@ -1100,16 +1058,13 @@ impl Inner {
         // what it lacks is known, so the store is not asked again.
         let known = self.state().lacking(n, &bundle);
         let mut absent = Vec::new();
-        let mut held = Vec::new();
         let missing = match known {
             Some(missing) => missing,
             None => {
                 let mut missing = BTreeSet::new();
                 for entry in &bundle.blobs {
                     let local = self.local(entry);
-                    if local == Local::Matches {
-                        held.push(entry.id);
-                    } else {
+                    if local != Local::Matches {
                         missing.insert(entry.id);
                     }
                     if local == Local::Absent {
@@ -1119,7 +1074,6 @@ impl Inner {
                 missing
             }
         };
-        self.unstage_held(&held);
         let absent_ids: Vec<BlobId> = absent.iter().map(|entry| entry.id).collect();
         let named: Vec<BlobId> = bundle.blobs.iter().map(|entry| entry.id).collect();
         let mut state = self.state();
@@ -1418,6 +1372,9 @@ impl Inner {
         };
         let adopter = self.clone();
         let adopting = tokio::task::spawn_blocking(move || {
+            if matches!(adopter.store.has(&id), Ok(true)) {
+                return;
+            }
             let held = adopter.adopt_staged(&id) && matches!(adopter.store.has(&id), Ok(true));
             if held {
                 adopter.landed_staged(&id);
@@ -1707,7 +1664,7 @@ impl Inner {
     ) -> Result<(), Refusal> {
         for entry in entries {
             let upload = self.stage(entry, body, last_landing).await?;
-            uploads.extend(upload.map(|upload| (entry.id, upload)));
+            uploads.push((entry.id, upload));
         }
         let mut past = [0u8; 1];
         let trailing = body.read(&mut past).await.map_err(unread)?;
@@ -1725,7 +1682,7 @@ impl Inner {
         entry: &Entry,
         body: &mut (impl AsyncRead + Unpin),
         last_landing: u64,
-    ) -> Result<Option<u64>, Refusal> {
+    ) -> Result<u64, Refusal> {
         let upload = self.uploads.fetch_add(1, Ordering::Relaxed);
         let mut filling = Filling::open(&self.store, entry, upload).await?;
         let mut chunk = vec![0u8; CHUNK];
@@ -1790,9 +1747,7 @@ impl Inner {
                 Ok(upload) => upload,
                 Err(refusal) => return Received::Unnamed(refusal),
             };
-            state
-                .uploads
-                .extend(upload.map(|upload| (entry.id, upload)));
+            state.uploads.push((entry.id, upload));
             state.staged_bytes += entry.len;
             state.next_entry += 1;
         }
@@ -1811,18 +1766,10 @@ impl Inner {
         Received::Whole
     }
 
-    fn staged_entry(
-        self: &Arc<Self>,
-        filling: Filling,
-        last_landing: u64,
-    ) -> Result<Option<u64>, Refusal> {
+    fn staged_entry(self: &Arc<Self>, filling: Filling, last_landing: u64) -> Result<u64, Refusal> {
         let Filled { id, upload, temp } = filling.filled()?;
-        if self.store.has(&id).map_err(unstored)? {
-            return Ok(None);
-        }
-        self.claim(id, upload, last_landing, temp)
-            .map_err(unstored)?;
-        Ok(Some(upload))
+        self.claim(id, upload, last_landing, temp);
+        Ok(upload)
     }
 }
 
@@ -1908,7 +1855,14 @@ async fn checked(path: &Path, id: &BlobId, declared: Option<&Entry>) -> Checked 
             Ok(Some(header)) => header,
             Err(Error::Collision(_)) => return Checked::Collision,
             Ok(None)
-            | Err(Error::Io(_) | Error::Corrupt(..) | Error::Misnamed(_) | Error::Index(_)) => {
+            | Err(
+                Error::Io(_)
+                | Error::Corrupt(..)
+                | Error::Misnamed(_)
+                | Error::Index(_)
+                | Error::IndexBroken(_)
+                | Error::Unread(_),
+            ) => {
                 return Checked::Misnamed;
             }
         };
@@ -2005,6 +1959,14 @@ async fn waking(inner: Arc<Inner>, mut heard: Heard) {
     }
 }
 
+async fn unstaging(inner: Arc<Inner>, mut applied: watch::Receiver<u64>) {
+    while applied.changed().await.is_ok() {
+        let height = *applied.borrow_and_update();
+        let unstager = inner.clone();
+        let _ = tokio::task::spawn_blocking(move || unstager.unstage(height)).await;
+    }
+}
+
 async fn serving(inner: Arc<Inner>, serving: NonZeroUsize) {
     let serving = Arc::new(Semaphore::new(serving.get()));
     loop {
@@ -2035,17 +1997,12 @@ async fn serving(inner: Arc<Inner>, serving: NonZeroUsize) {
 }
 
 async fn read_answer<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Answer, &'static str> {
-    let len = stream.read_u32_le().await.map_err(|_| "cut")?;
-    let mut bytes = Vec::new();
-    let read = stream
-        .take(u64::from(len))
-        .read_to_end(&mut bytes)
-        .await
-        .map_err(|_| "cut")?;
-    let whole = read == len as usize;
-    if !whole {
-        return Err("cut");
+    let len = stream.read_u32_le().await.map_err(|_| "cut")? as usize;
+    if len > ANSWER_BYTES {
+        return Err("malformed");
     }
+    let mut bytes = vec![0; len];
+    stream.read_exact(&mut bytes).await.map_err(|_| "cut")?;
     abi::decode(&bytes).map_err(|_| "malformed")
 }
 

@@ -114,7 +114,12 @@ fn a_path_reached_through_a_symlink_keeps_the_name_it_was_given_so_a_full_env_bi
     assert!(located.rules.read.contains(&link));
     assert!(!located.rules.read.contains(&real(&target)));
     let system = sandbox::system();
-    assert!(system.read.iter().all(|named| located.rules.read.contains(named)));
+    assert!(
+        system
+            .read
+            .iter()
+            .all(|named| located.rules.read.contains(named))
+    );
 }
 
 #[test]
@@ -235,7 +240,10 @@ fn a_fully_confined_commands_keeper_starts_it_under_confine_with_no_reach_of_its
     assert_eq!(said[1], OsStr::new(CONFINE));
     let connects = [OsStr::new("--connect"), OsStr::new("443")];
     assert!(said.windows(2).any(|pair| pair == connects));
-    let ends = said.iter().position(|arg| *arg == OsStr::new("--")).unwrap();
+    let ends = said
+        .iter()
+        .position(|arg| *arg == OsStr::new("--"))
+        .unwrap();
     let command = [OsStr::new("sh"), OsStr::new("-c"), OsStr::new("true")];
     assert_eq!(&said[ends + 1..], command);
     assert!(kept.path().join(ENV_FILE).exists());
@@ -251,7 +259,9 @@ fn a_folder_confined_commands_keeper_confines_it_to_the_folders_reach() {
         how: How::Folder,
     };
     let image = Path::new("/opt/halo/bin/halo");
-    let keeper = made.keeper(image, kept.path(), None, &argv(&["true"])).unwrap();
+    let keeper = made
+        .keeper(image, kept.path(), None, &argv(&["true"]))
+        .unwrap();
     assert_eq!(keeper.within.unwrap().write, write);
     assert_eq!(keeper.argv, [OsString::from("true")]);
 }

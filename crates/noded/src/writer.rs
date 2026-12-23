@@ -12,21 +12,7 @@ use futures::{Stream, StreamExt as _};
 use crate::{Error, Result};
 
 pub(crate) enum Command {
-    Hold(Hold),
     Close(oneshot::Sender<Result<u64>>),
-}
-
-pub(crate) struct Hold {
-    pub(crate) holding: oneshot::Sender<()>,
-    pub(crate) released: oneshot::Receiver<()>,
-}
-
-pub struct Held(oneshot::Sender<()>);
-
-impl Held {
-    pub fn release(self) {
-        let _ = self.0.send(());
-    }
 }
 
 #[derive(Clone)]
@@ -63,14 +49,6 @@ impl Writer {
         answer.await.map_err(|_| Error::Stopped)
     }
 
-    pub(crate) async fn hold(&self) -> Result<Held> {
-        let (holding, held) = oneshot::channel();
-        let (release, released) = oneshot::channel();
-        self.ask(Command::Hold(Hold { holding, released }), held)
-            .await?;
-        Ok(Held(release))
-    }
-
     pub(crate) async fn close(&self) -> Result<u64> {
         let (reply, answer) = oneshot::channel();
         self.ask(Command::Close(reply), answer).await?
@@ -105,25 +83,20 @@ mod tests {
     fn a_command_counts_from_its_ask_until_the_writer_takes_it() {
         let queued = gauge();
         let (writer, mut inbox) = Writer::new(queued.clone());
-        let mut hold = Box::pin(writer.hold());
-        let mut close = Box::pin(writer.close());
-        assert!(hold.as_mut().now_or_never().is_none());
-        assert!(close.as_mut().now_or_never().is_none());
+        let mut first = Box::pin(writer.close());
+        let mut second = Box::pin(writer.close());
+        assert!(first.as_mut().now_or_never().is_none());
+        assert!(second.as_mut().now_or_never().is_none());
         assert_eq!(queued.get(), 2);
-        let Some(Some(Command::Hold(taken))) = inbox.next().now_or_never() else {
-            panic!("the hold is taken first");
-        };
-        assert_eq!(queued.get(), 1);
-        let _ = taken.holding.send(());
-        let held = hold.as_mut().now_or_never().expect("held once taken");
-        held.unwrap().release();
-        let Some(Some(Command::Close(reply))) = inbox.next().now_or_never() else {
-            panic!("then the close");
-        };
-        assert_eq!(queued.get(), 0);
-        let _ = reply.send(Ok(7));
-        let closed = close.as_mut().now_or_never().map(|said| said.ok());
-        assert_eq!(closed, Some(Some(7)));
+        for (close, left) in [(&mut first, 1), (&mut second, 0)] {
+            let Some(Some(Command::Close(reply))) = inbox.next().now_or_never() else {
+                panic!("the closes are taken in the order they were asked");
+            };
+            assert_eq!(queued.get(), left);
+            let _ = reply.send(Ok(7));
+            let closed = close.as_mut().now_or_never().map(|said| said.ok());
+            assert_eq!(closed, Some(Some(7)));
+        }
     }
 
     #[test]

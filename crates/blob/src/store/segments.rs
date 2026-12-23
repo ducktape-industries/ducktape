@@ -6,16 +6,17 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, BufReader, Read, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
-use abi::{BlobHeader, BlobId};
+use abi::BlobId;
 use borsh::{BorshDeserialize, BorshSerialize};
 
+use super::rows::Shared;
 use super::{
-    Decoded, Error, Piece, Result, Usage, framed_len, gone, not_kept, read_at, synced_dir,
-    verified, window, write_at,
+    Decoded, Error, Piece, Result, Usage, framed_len, gone, landing, not_kept, read_at, synced,
+    synced_dir, verified, window, write_at,
 };
 use crate::parse;
 
@@ -487,25 +488,7 @@ pub(super) enum Hit {
         /// the files they lay in then even if a release takes them meanwhile.
         chain: Vec<Link>,
     },
-    Framed {
-        kind: String,
-        len: u64,
-    },
-}
-
-impl Hit {
-    pub(super) fn header(&self) -> BlobHeader {
-        match self {
-            Hit::Logged { logged, kind, .. } => BlobHeader {
-                kind: kind.clone(),
-                len: logged.len,
-            },
-            Hit::Framed { kind, len } => BlobHeader {
-                kind: kind.clone(),
-                len: *len,
-            },
-        }
-    }
+    Framed,
 }
 
 #[derive(Clone, BorshSerialize, BorshDeserialize)]
@@ -527,14 +510,84 @@ pub(super) struct Plan {
 
 #[derive(Default)]
 pub(super) struct Round {
-    records: Vec<(BlobId, Logged, Logged)>,
-    tombs: Vec<(Put, u64, u64, u64, u64)>,
+    copies: Vec<Copied>,
     spoiled: Vec<Logged>,
-    moved: Vec<(BlobId, String, Logged, PathBuf)>,
     sources: Vec<u64>,
 }
 
+/// What a round wrote beside what the index names, kept in the order it lies in the copy stream.
+enum Copied {
+    Record {
+        id: BlobId,
+        from: Logged,
+        copy: Logged,
+    },
+    Tomb {
+        put: Put,
+        from: (u64, u64),
+        to: (u64, u64),
+        size: u64,
+    },
+    Moved {
+        id: BlobId,
+        kind: String,
+        copy: Logged,
+        path: PathBuf,
+    },
+}
+
 impl Plan {
+    /// Reads what a segment still holds and the index still needs, up to the budget, the log locked
+    /// for one row at a time.
+    pub(super) fn read<'a>(
+        log: &impl Fn() -> RwLockReadGuard<'a, Log>,
+        segment: u64,
+        budget: u64,
+        whole: u64,
+    ) -> Result<Plan> {
+        let mut plan = Plan {
+            segment,
+            file: log().file(segment)?,
+            records: Vec::new(),
+            tombs: Vec::new(),
+            bytes: 0,
+            drains: false,
+        };
+        let fits =
+            |bytes: u64, size: u64| bytes + size <= budget || (bytes == 0 && budget == whole);
+        let held = log().held_in(segment)?;
+        for id in held {
+            let record = log().record_in(segment, &id)?;
+            let Some((logged, kind)) = record else {
+                continue;
+            };
+            let copied = logged.size() + logged.grows();
+            if !fits(plan.bytes, copied) {
+                return Ok(plan);
+            }
+            plan.bytes += copied;
+            plan.records.push((id, logged, kind));
+        }
+        let all_taken = plan.records.len() as u64 == log().records_in(segment)?;
+        if !all_taken {
+            return Ok(plan);
+        }
+        let tombs = log().tombs_in(segment)?;
+        for put in tombs {
+            let needed = log().needed_in(segment, &put)?;
+            let Some((at, size)) = needed else {
+                continue;
+            };
+            if !fits(plan.bytes, size) {
+                return Ok(plan);
+            }
+            plan.bytes += size;
+            plan.tombs.push((put, at, size));
+        }
+        plan.drains = true;
+        Ok(plan)
+    }
+
     pub(super) fn copy(self, copier: &mut Copier, round: &mut Round) -> Result<()> {
         round.sources.push(self.segment);
         for (id, logged, kind) in self.records {
@@ -563,7 +616,8 @@ impl Plan {
                     head: head.len() as u32,
                     ..logged
                 };
-                round.records.push((id, logged, copy));
+                let from = logged;
+                round.copies.push(Copied::Record { id, from, copy });
                 continue;
             }
             let carried = match logged.frame {
@@ -610,19 +664,61 @@ impl Plan {
                 frame,
                 ..logged
             };
-            round.records.push((id, logged, copy));
+            let from = logged;
+            round.copies.push(Copied::Record { id, from, copy });
         }
         for (put, from, size) in self.tombs {
             let mut bytes = vec![0u8; size as usize];
             read_at(&self.file, &mut bytes, from)?;
-            let (segment, at) = copier.append(&bytes)?;
-            round.tombs.push((put, self.segment, from, segment, at));
+            let to = copier.append(&bytes)?;
+            let from = (self.segment, from);
+            round.copies.push(Copied::Tomb {
+                put,
+                from,
+                to,
+                size,
+            });
         }
         Ok(())
     }
 }
 
 impl Round {
+    /// Points the index at what the round copied and retires the segments that drained, the log
+    /// locked for one row at a time.
+    pub(super) fn land<'a>(
+        self,
+        log: &impl Fn() -> RwLockWriteGuard<'a, Log>,
+        copier: &mut Copier,
+    ) -> Result<Landed> {
+        for logged in self.spoiled {
+            log().damage(logged.segment, logged.at)?;
+        }
+        let mut landed = Landed {
+            retired: 0,
+            moved: 0,
+        };
+        for copied in self.copies {
+            landed.moved += u64::from(log().land(copied)?);
+            landing();
+        }
+        log().written(copier)?;
+        for n in self.sources {
+            let drained = log().drained(n)?;
+            if !drained {
+                continue;
+            }
+            let naming = log().naming(n)?;
+            for row in naming {
+                log().unname(n, row)?;
+                landing();
+            }
+            log().retire(n)?;
+            landed.retired += 1;
+        }
+        Ok(landed)
+    }
+
     /// Writes `id`'s frame as `body`, a delta against `base`'s frame, beside `from`, the whole
     /// record it replaces once the round lands.
     pub(super) fn delta(
@@ -658,7 +754,7 @@ impl Round {
             base: Some(base),
             ..from
         };
-        self.records.push((id, from, copy));
+        self.copies.push(Copied::Record { id, from, copy });
         Ok(bytes.len() as u64)
     }
 
@@ -682,7 +778,7 @@ impl Round {
             base: None,
             ..from
         };
-        self.records.push((id, from, copy));
+        self.copies.push(Copied::Record { id, from, copy });
         Ok(record.bytes.len() as u64)
     }
 
@@ -693,7 +789,7 @@ impl Round {
         path: PathBuf,
     ) -> Result<()> {
         let (segment, at) = copier.append(&record.bytes)?;
-        let logged = Logged {
+        let copy = Logged {
             segment,
             at,
             head: record.head,
@@ -705,7 +801,12 @@ impl Round {
             origin: LEGACY,
             base: None,
         };
-        self.moved.push((record.id, record.kind, logged, path));
+        self.copies.push(Copied::Moved {
+            id: record.id,
+            kind: record.kind,
+            copy,
+            path,
+        });
         Ok(())
     }
 }
@@ -715,7 +816,7 @@ pub(super) struct Copier {
     segment_bytes: u64,
     frame: u64,
     next: Arc<AtomicU64>,
-    rows: log::Shared,
+    rows: Shared,
     active: Option<(u64, Arc<fs::File>, u64)>,
     touched: BTreeMap<u64, (Arc<fs::File>, u64)>,
     dirty: BTreeSet<u64>,
@@ -738,7 +839,7 @@ impl Copier {
             .as_ref()
             .filter(|(n, _, _)| self.dirty.remove(n));
         if let Some((_, file, _)) = sealing {
-            file.sync_data()?;
+            synced(file)?;
         }
         let n = log::register(&self.rows, &self.next, Stream::Copied)?;
         let file = fs::OpenOptions::new()
@@ -780,7 +881,7 @@ impl Copier {
     pub(super) fn sync(&mut self) -> Result<()> {
         for n in std::mem::take(&mut self.dirty) {
             if let Some((file, _)) = self.touched.get(&n) {
-                file.sync_data()?;
+                synced(file)?;
             }
         }
         if std::mem::take(&mut self.made) {

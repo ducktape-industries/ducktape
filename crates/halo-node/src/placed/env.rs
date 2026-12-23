@@ -244,7 +244,8 @@ fn wrapper(
     };
     match System::THIS {
         System::Linux => {
-            let bwrap = bwrap.ok_or_else(|| unconfinable("bwrap is not on this computer's PATH"))?;
+            let bwrap =
+                bwrap.ok_or_else(|| unconfinable("bwrap is not on this computer's PATH"))?;
             runs.as_ref()
                 .ok_or_else(|| unconfinable("the halo made no cgroup for its runs to enter"))?;
             Ok(Wrapper::Bubblewrap { bwrap, pasta })
@@ -265,8 +266,8 @@ fn node_reached(members: &[String], connect: &mut Vec<u16>) -> Option<String> {
 }
 
 fn kept_env(folder: &Path) -> Vec<(String, OsString)> {
-    let kept = (KEPT_ENV.iter())
-        .filter_map(|name| Some(((*name).to_owned(), std::env::var_os(name)?)));
+    let kept =
+        (KEPT_ENV.iter()).filter_map(|name| Some(((*name).to_owned(), std::env::var_os(name)?)));
     let home = ["HOME", "TMPDIR"].map(|name| (name.to_owned(), folder.as_os_str().to_owned()));
     kept.chain(home).collect()
 }
@@ -390,7 +391,15 @@ fn bubblewrapped(
         net,
     };
     let program = Path::new(program);
-    wrap::wrapped(bwrap, inside.rules, &mounts, inside.folder, inside.env_file, program, args)
+    wrap::wrapped(
+        bwrap,
+        inside.rules,
+        &mounts,
+        inside.folder,
+        inside.env_file,
+        program,
+        args,
+    )
 }
 
 fn seatbelted(

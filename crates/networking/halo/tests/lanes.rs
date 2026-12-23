@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex};
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use halo::sim::{SimLink, SimNet, SimStream};
-use halo::{Class, Ends as _, Error, Lane, LaneId, Members, Paced, Pacer, Plane, Refusal, Seat};
+use halo::{
+    Class, Ends as _, Error, Lane, LaneId, Members, Paced, Pacer, Plane, Refusal, Seat, UNNUMBERED,
+};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 const LANE: &str = "lane";
@@ -251,6 +253,31 @@ async fn a_stream_is_served_at_the_lower_of_what_it_asked_and_its_lanes_cap() {
         let inbound = bound.accept().await.unwrap();
         assert_eq!(inbound.class, served, "served, {asked:?}");
         assert_eq!(inbound.stream.class(), served);
+    }
+}
+
+#[tokio::test]
+async fn lanes_past_the_last_number_are_each_reached_by_name() {
+    let pair = pair();
+    let names = ["late/a", "late/b"];
+    let table: Vec<Lane> = names
+        .iter()
+        .map(|name| lane(name, UNNUMBERED, Class::Member, true))
+        .collect();
+    pair.serving.lanes(table.clone());
+    pair.asking.lanes(table);
+    for name in names {
+        let bound = pair.serving.streams(name, 4).unwrap();
+        let heard = pair.serving.datagrams(name, 4).unwrap();
+        let wanting = pair.asking.streams(name, 4).unwrap();
+        let _open = wanting
+            .open(&pair.server, Class::Member, name.as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(bound.accept().await.unwrap().meta, name.as_bytes());
+        let told = pair.asking.datagrams(name, 4).unwrap();
+        told.send(&pair.server, name.as_bytes()).await.unwrap();
+        assert_eq!(heard.recv().await.1, name.as_bytes());
     }
 }
 

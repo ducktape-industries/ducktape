@@ -1,6 +1,6 @@
-//! What halo needs from the medium under it: authenticated byte streams to and from members, each
-//! telling when its far end has gone, datagrams, whether a key links now, and the lane ids a linked
-//! key told. Links (QUIC) is the real medium; the sim medium serves tests, with no peers.
+//! What halo needs from the medium under it: authenticated byte streams, each telling when its far end
+//! has gone, datagrams, whether a key links now or is forgotten, and the lane ids a linked key told.
+//! Links (QUIC) is the real medium; the sim medium serves tests, with no peers.
 
 use std::future::Future;
 
@@ -52,6 +52,8 @@ pub trait Transport: Send + Sync + 'static {
     fn recv_datagram(&self) -> impl Future<Output = Option<(PublicKey, Bytes)>> + Send;
 
     fn served(&self, _lanes: Vec<(String, LaneId)>) {}
+
+    fn on_forgotten(&self, _forget: impl Fn(&PublicKey) + Send + Sync + 'static) {}
 
     fn holds_link(&self, _to: &PublicKey) -> bool {
         false

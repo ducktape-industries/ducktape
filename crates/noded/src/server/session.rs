@@ -1,10 +1,10 @@
-//! A reader's session on one websocket: a route's ask is answered by that route under the ask's id, and a
-//! head it pins stays pinned until the session lets it go. The heads go on for as long as the session does,
-//! the newest whenever its client takes one more message, and each follow until the session lets it go.
+//! A reader's session on one websocket: a route answers its ask under the ask's id, a pinned head and a
+//! follow stay until the session lets them go, and the newest heads go on as long as it does. It has as
+//! much open as one HTTP/2 connection may: past that the next ask waits, and a pin or a follow is refused.
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -23,7 +23,7 @@ use http_body_util::BodyExt as _;
 use tokio::sync::{mpsc, watch};
 use tower::ServiceExt as _;
 
-use super::{Reply, closing};
+use super::{Reply, SUBMIT_BODY_BYTES, closing};
 use crate::changes::{Newest, Writing};
 use crate::standing::{Over, Shared};
 use crate::wire::{
@@ -40,7 +40,7 @@ pub(crate) trait Followed: Clone + Send + Sync + 'static {
 pub(crate) struct Asked {
     pub(crate) pass: Option<String>,
     pub(crate) follow: Follow,
-    pub(crate) asks: queue::UnboundedReceiver<Watch>,
+    pub(crate) asks: BoxStream<'static, Watch>,
 }
 
 pub(crate) type Telling = BoxStream<'static, Told>;
@@ -79,6 +79,10 @@ fn why(over: Over) -> String {
     }
 }
 
+const AT_ONCE: usize = 200;
+const HEAD_BYTES: usize = 16 << 10;
+const ASK_BYTES: usize = SUBMIT_BODY_BYTES + HEAD_BYTES;
+
 pub(crate) fn sessioned(routes: Router, following: impl Followed) -> Router {
     let session = session(routes.clone(), following);
     routes.route(route::SESSION, session)
@@ -88,6 +92,7 @@ fn session(asked: Router, following: impl Followed) -> MethodRouter {
     let session = move |upgrade: WebSocketUpgrade| {
         let asked = asked.clone();
         let following = following.clone();
+        let upgrade = upgrade.max_message_size(ASK_BYTES).max_frame_size(ASK_BYTES);
         async move {
             upgrade.on_upgrade(move |socket| async move {
                 let (client, asks) = socket.split();
@@ -101,6 +106,8 @@ fn session(asked: Router, following: impl Followed) -> MethodRouter {
 enum Said {
     Told(SessionTold),
     Held(u64, Body),
+    Answered(u64),
+    Unfollowed(u64, AbortHandle),
 }
 
 enum Step {
@@ -122,8 +129,10 @@ enum Left {
     Closing,
 }
 
+type Waiting = (Watch, oneshot::Sender<()>);
+
 struct Standing {
-    asks: queue::UnboundedSender<Watch>,
+    asks: queue::UnboundedSender<Waiting>,
     letting_go: AbortHandle,
 }
 
@@ -138,6 +147,8 @@ struct Session<F> {
     following: F,
     writing: Arc<Writing>,
     flying: SelectAll<Answering>,
+    unanswered: usize,
+    pinning: BTreeSet<u64>,
     held: BTreeMap<u64, Body>,
     follows: BTreeMap<u64, Standing>,
     heads: Option<oneshot::Receiver<()>>,
@@ -155,6 +166,8 @@ where
         following,
         writing: writing.clone(),
         flying: SelectAll::new(),
+        unanswered: 0,
+        pinning: BTreeSet::new(),
         held: BTreeMap::new(),
         follows: BTreeMap::new(),
         heads: None,
@@ -211,7 +224,7 @@ impl<F: Followed> Session<F> {
                     let said = last.is_some_and(|room| room.send(closing()).is_ok());
                     return if said { Left::Closing } else { Left::Ended };
                 }
-                ask = asks.next() => {
+                ask = asks.next(), if self.unanswered < AT_ONCE => {
                     let Some(Ok(message)) = ask else {
                         return Left::Ended;
                     };
@@ -231,9 +244,12 @@ impl<F: Followed> Session<F> {
                 }
                 Some(said) = self.flying.next(), if room.is_some() && !self.flying.is_empty() => {
                     match said {
-                        Said::Held(id, body) => {
-                            self.held.insert(id, body);
+                        Said::Held(id, body) => self.hold(id, body),
+                        Said::Answered(id) => {
+                            self.unanswered -= 1;
+                            self.pinning.remove(&id);
                         }
+                        Said::Unfollowed(id, letting_go) => self.unfollowed(id, &letting_go),
                         Said::Told(told) => {
                             let message = Message::Binary(abi::encode(&told).into());
                             let given = room.take().is_some_and(|room| room.send(message).is_ok());
@@ -251,57 +267,118 @@ impl<F: Followed> Session<F> {
         let SessionAsk { id, pass, asked } = ask;
         match asked {
             SessionAsked::Release(asked) => {
+                self.pinning.remove(&asked);
                 self.held.remove(&asked);
-                self.follows.remove(&asked);
+                self.unfollow(asked);
             }
-            SessionAsked::Route { route, body } => {
-                let asked = request(route, pass, body);
-                let answering = answering(self.routes.clone(), id, route.pins(), asked);
-                self.flying.push(answering);
-            }
+            SessionAsked::Route { route, body } => self.route(id, pass, route, body),
             SessionAsked::Heads => self.heads(id),
             SessionAsked::Follow(follow) => self.follow(id, pass, follow),
-            SessionAsked::Watch { follow, watch } => {
-                if let Some(standing) = self.follows.get(&follow) {
-                    let _ = standing.asks.unbounded_send(watch);
-                }
-            }
+            SessionAsked::Watch { follow, watch } => self.watch(id, follow, watch),
+        }
+    }
+
+    fn full(&self) -> bool {
+        self.pinning.len() + self.held.len() + self.follows.len() >= AT_ONCE
+    }
+
+    fn route(&mut self, id: u64, pass: Option<String>, route: SessionRoute, body: Vec<u8>) {
+        let pins = route.pins();
+        let too_many = pins && self.full();
+        if too_many {
+            return self.refuse(id, reason::CAPACITY, FULL);
+        }
+        if pins {
+            self.pinning.insert(id);
+        }
+        let asked = request(route, pass, body);
+        self.answer(id, answering(self.routes.clone(), id, pins, asked));
+    }
+
+    fn hold(&mut self, id: u64, body: Body) {
+        let wanted = self.pinning.remove(&id);
+        if wanted {
+            self.held.insert(id, body);
         }
     }
 
     fn heads(&mut self, id: u64) {
         let hears_them = self.heads.is_some();
-        let telling = match hears_them {
-            true => refusing(HEARD),
-            false => {
-                let Newest { head, cut } = self.following.heads(self.writing.clone());
-                self.heads = Some(cut);
-                newest(head)
-            }
-        };
-        self.tell(id, telling);
+        if hears_them {
+            return self.refuse(id, reason::WRONG_STATE, HEARD);
+        }
+        let Newest { head, cut } = self.following.heads(self.writing.clone());
+        self.heads = Some(cut);
+        self.flying.push(Box::pin(saying(id, newest(head))));
     }
 
     fn follow(&mut self, id: u64, pass: Option<String>, follow: Follow) {
-        let (asks, asked) = queue::unbounded();
-        let hears_heads = self.heads.is_some();
-        let telling = match hears_heads {
-            true => {
-                let asks = asked;
-                let asked = Asked { pass, follow, asks };
-                self.following.follow(self.writing.clone(), asked)
-            }
-            false => refusing(UNHEARD),
+        let unheard = self.heads.is_none();
+        if unheard {
+            return self.refuse(id, reason::WRONG_STATE, UNHEARD);
+        }
+        self.unfollow(id);
+        if self.full() {
+            return self.refuse(id, reason::CAPACITY, FULL);
+        }
+        let (asks, waiting) = queue::unbounded::<Waiting>();
+        let asked = Asked {
+            pass,
+            follow,
+            asks: waiting.map(|(watch, _)| watch).boxed(),
         };
+        let telling = self.following.follow(self.writing.clone(), asked);
         let (telling, letting_go) = futures::stream::abortable(telling);
-        self.tell(id, telling);
+        let unfollowed = futures::stream::iter([Said::Unfollowed(id, letting_go.clone())]);
+        let telling = saying(id, telling).chain(unfollowed);
+        self.flying.push(Box::pin(telling));
         self.follows.insert(id, Standing { asks, letting_go });
     }
 
-    fn tell(&mut self, id: u64, telling: impl Stream<Item = Told> + Send + 'static) {
-        let told = telling.map(move |told| Said::Told(SessionTold { id, told }));
-        self.flying.push(Box::pin(told));
+    fn unfollow(&mut self, id: u64) {
+        let stood = self.follows.remove(&id).is_some();
+        if stood {
+            self.unanswered += 1;
+        }
     }
+
+    fn unfollowed(&mut self, id: u64, letting_go: &AbortHandle) {
+        if letting_go.is_aborted() {
+            self.unanswered -= 1;
+        } else {
+            self.follows.remove(&id);
+        }
+    }
+
+    fn watch(&mut self, id: u64, follow: u64, watch: Watch) {
+        let Some(follow) = self.follows.get(&follow) else {
+            return;
+        };
+        let (waiting, taken) = oneshot::channel();
+        let _ = follow.asks.unbounded_send((watch, waiting));
+        let taken = taken.map(move |_| Said::Answered(id));
+        self.unanswered += 1;
+        self.flying.push(Box::pin(taken.into_stream()));
+    }
+
+    fn refuse(&mut self, id: u64, reason: &str, why: &str) {
+        let response = Reply::<()>::Refused(Refusal::new(reason, why)).into_response();
+        let telling = futures::stream::once(refused(response)).flatten();
+        self.answer(id, saying(id, telling));
+    }
+
+    fn answer(&mut self, id: u64, answer: impl Stream<Item = Said> + Send + 'static) {
+        let answered = futures::stream::iter([Said::Answered(id)]);
+        self.unanswered += 1;
+        self.flying.push(Box::pin(answer.chain(answered)));
+    }
+}
+
+fn saying(
+    id: u64,
+    telling: impl Stream<Item = Told> + Send + 'static,
+) -> impl Stream<Item = Said> + Send + 'static {
+    telling.map(move |told| Said::Told(SessionTold { id, told }))
 }
 
 fn newest(head: watch::Receiver<Option<Head>>) -> Telling {
@@ -324,12 +401,7 @@ async fn cut(heads: &mut Option<oneshot::Receiver<()>>) -> Result<(), oneshot::C
 const HEARD: &str = "a session is told the heads already, for as long as it lasts";
 const UNHEARD: &str =
     "a quiet follow says nothing, so a session asks for the heads before it follows";
-
-fn refusing(why: &'static str) -> Telling {
-    let refusal = Refusal::new(reason::WRONG_STATE, why);
-    let response = Reply::<()>::Refused(refusal).into_response();
-    futures::stream::once(refused(response)).flatten().boxed()
-}
+const FULL: &str = "this session pins and follows as much as one may: let one go first";
 
 fn request(route: SessionRoute, pass: Option<String>, body: Vec<u8>) -> Request {
     let mut asked = Request::new(Body::from(body));
@@ -349,9 +421,14 @@ fn request(route: SessionRoute, pass: Option<String>, body: Vec<u8>) -> Request 
     asked
 }
 
-fn answering(routes: Router, id: u64, pins: bool, asked: Request) -> Answering {
+fn answering(
+    routes: Router,
+    id: u64,
+    pins: bool,
+    asked: Request,
+) -> impl Stream<Item = Said> + Send + 'static {
     let next = move |step: Step| said(routes.clone(), id, pins, step);
-    Box::pin(futures::stream::unfold(Step::Ask(Box::new(asked)), next))
+    futures::stream::unfold(Step::Ask(Box::new(asked)), next)
 }
 
 async fn said(routes: Router, id: u64, pins: bool, step: Step) -> Option<(Said, Step)> {

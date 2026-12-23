@@ -1,5 +1,6 @@
 //! The relay's table task: the one owner of the session table, the live lane's writers and the
-//! set of programs a block moved. Sessions, lane readers and the re-check send it events.
+//! set of programs a block moved. Sessions, lane readers and the re-check send it events in one
+//! order; what reads a client or a peer goes on once the table has handled what it heard.
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -14,7 +15,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use super::lane::Lanes;
 use super::said::{Said, Topic};
 use super::session::{Out, Outlet, Sent};
-use super::tracks::{Ask, Effect, GoingAway, Held, Recheck, SessionId, State};
+use super::tracks::{self, Ask, Effect, GoingAway, Held, Recheck, SessionId, State};
 
 /// What blocks moved that a decision here was read from: the programs whose grants did, and
 /// whether the identity, crosspond and sessions roles' states did.
@@ -112,6 +113,17 @@ pub(super) enum Event {
         header: DatagramHeader,
         payload: Bytes,
     },
+    /// A request of a kind this build has no name for.
+    Unheard {
+        id: SessionId,
+        request: RequestId,
+    },
+    /// A peer's message of one.
+    PeerUnheard {
+        from: PublicKey,
+        request: RequestId,
+        kind: u8,
+    },
     Garbled {
         id: SessionId,
         reason: &'static str,
@@ -137,6 +149,9 @@ pub(super) enum Event {
         reply: oneshot::Sender<Option<GoingAway>>,
     },
     Gone {
+        reply: oneshot::Sender<()>,
+    },
+    Reached {
         reply: oneshot::Sender<()>,
     },
     Moved(Dirty),
@@ -195,6 +210,13 @@ pub(super) enum Event {
     },
     #[cfg(test)]
     Inspect(Box<dyn FnOnce(&State) + Send>),
+}
+
+pub(super) async fn heard(table: &mpsc::UnboundedSender<Event>, event: Event) {
+    let (reply, reached) = oneshot::channel();
+    let _ = table.send(event);
+    let _ = table.send(Event::Reached { reply });
+    let _ = reached.await;
 }
 
 pub(super) struct Table<E: crate::Context> {
@@ -286,6 +308,12 @@ impl<E: crate::Context> Table<E> {
                 header,
                 payload,
             } => self.remote_datagram(from, header, payload),
+            Event::Unheard { id, request } => self.step(|state| state.unsupported(id, request)),
+            Event::PeerUnheard {
+                from,
+                request,
+                kind,
+            } => self.step(|_| vec![tracks::unheard(from, request, kind)]),
             Event::Garbled { id, reason, reply } => self.garbled(id, reason, reply),
             Event::Closed { id } => self.closed(id),
             Event::Rechecked {
@@ -298,6 +326,7 @@ impl<E: crate::Context> Table<E> {
             Event::GoAway { in_ms } => self.go_away(in_ms),
             Event::GoingAway { reply } => self.going_away(reply),
             Event::Gone { reply } => self.gone.push(reply),
+            Event::Reached { reply } => self.reached(reply),
             Event::Moved(dirty) => self.moved(dirty),
             Event::Readopted => self.readopted(),
             Event::Due { reply } => self.due(reply),
@@ -340,6 +369,10 @@ impl<E: crate::Context> Table<E> {
     ) {
         let welcomed = self.step_to(|state| state.welcome(account, speaker, outlet, datagrams));
         let _ = reply.send(welcomed);
+    }
+
+    fn reached(&self, reply: oneshot::Sender<()>) {
+        let _ = reply.send(());
     }
 
     fn idle(&mut self, id: SessionId, reply: oneshot::Sender<bool>) {
@@ -563,6 +596,9 @@ impl<E: crate::Context> Table<E> {
                 self.step(|state| state.node_refused(&from, request, code))
             }
             Forward::Resynced => self.step(|state| state.peer_resynced(&from)),
+            Forward::Unheard { request, kind } => {
+                tracing::debug!(target: "ducktape::live", %from, request, kind, reason = "unheard", "a member has no name for a kind of live message this node sent");
+            }
             Forward::Count { .. }
             | Forward::AnnounceFor { .. }
             | Forward::Subscribe { .. }
@@ -639,5 +675,38 @@ impl<E: crate::Context> Table<E> {
                 self.dropped.inc();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::FutureExt as _;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_reader_goes_on_once_the_table_has_handled_what_it_heard() {
+        let (table, mut inbox) = mpsc::unbounded_channel();
+        let word = Event::Unpublished { id: 1, request: 1 };
+        let mut hearing = Box::pin(heard(&table, word));
+        assert!(hearing.as_mut().now_or_never().is_none());
+        let first = inbox.recv().await.unwrap();
+        assert!(matches!(first, Event::Unpublished { .. }));
+        let Some(Event::Reached { reply }) = inbox.recv().await else {
+            panic!("the table is asked to say when it got there");
+        };
+        assert!(
+            hearing.as_mut().now_or_never().is_none(),
+            "the word is unhandled"
+        );
+        reply.send(()).unwrap();
+        hearing.await;
+    }
+
+    #[tokio::test]
+    async fn a_reader_goes_on_when_the_table_has_ended() {
+        let (table, inbox) = mpsc::unbounded_channel();
+        drop(inbox);
+        heard(&table, Event::Readopted).await;
     }
 }

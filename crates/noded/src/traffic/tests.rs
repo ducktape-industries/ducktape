@@ -94,3 +94,15 @@ fn a_default_wire_request_is_totals_only_with_independent_empty_cursors() {
     };
     assert_eq!(abi::decode::<Ask>(&abi::encode(&request)).unwrap(), request);
 }
+
+#[test]
+fn a_page_holds_at_most_the_rows_a_list_answers_whatever_it_asks() {
+    let most = crate::wire::MOST_LISTED as usize;
+    let everything = Ask {
+        halo_limit: u32::MAX,
+        peer_limit: u32::MAX,
+        ..Ask::default()
+    };
+    assert_eq!(super::listed(&everything), (most, most));
+    assert_eq!(super::listed(&Ask::default()), (0, 0));
+}

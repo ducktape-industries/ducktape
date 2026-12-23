@@ -60,9 +60,8 @@ impl Read {
 
 pub mod halo {
     use crate::AccountNumber;
-    use crate::role::halo::{
-        Capability, Coordinators, Grants, Lane, Placement, PlacementId, Slot,
-    };
+    use crate::open::Open;
+    use crate::role::halo::{Capability, Coordinators, Grants, Lane, Placement, PlacementId, Slot};
     use crate::{BorshDeserialize, BorshSchema, BorshSerialize};
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -100,6 +99,12 @@ pub mod halo {
             limit: Option<u32>,
         } = 4,
         Coordinators = 5,
+        /// The slots of `node`, each with the rows it is made of as the chain holds them.
+        Held {
+            node: Vec<u8>,
+            after: Option<PlacementId>,
+            limit: Option<u32>,
+        } = 6,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -117,6 +122,29 @@ pub mod halo {
             next: Option<PlacementId>,
         } = 4,
         Coordinators(Coordinators) = 5,
+        Held {
+            slots: Vec<Held>,
+            next: Option<PlacementId>,
+        } = 6,
+    }
+
+    /// A slot's row and its program's grants row. A reader proves each by its bytes as told and
+    /// reads it afterwards, so a row a later build grew still proves.
+    #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+    pub struct Held {
+        pub id: PlacementId,
+        pub slot: Open<Slot>,
+        pub grants: Open<Grants>,
+    }
+
+    impl From<Granted> for Held {
+        fn from(granted: Granted) -> Held {
+            Held {
+                id: granted.slot.id,
+                slot: Open::of(&granted.slot),
+                grants: Open::of(&granted.grants),
+            }
+        }
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]

@@ -7,11 +7,15 @@ pub const DATA_PREFIX: u8 = crate::authenticated::data::DATA_PREFIX; // 0
 /// Prefix that identifies the message as a Ping message.
 pub const PING_PREFIX: u8 = 1;
 /// Prefix that identifies the message as a Stated data message.
-pub const STATED_PREFIX: u8 = crate::authenticated::data::STATED_PREFIX; // 2
+pub const STATED_PREFIX: u8 = crate::authenticated::data::STATED_PREFIX; // 208
 /// Prefix that identifies the message as a Credit message.
-pub const CREDIT_PREFIX: u8 = 3;
+pub const CREDIT_PREFIX: u8 = STATED_PREFIX + 1;
 /// Prefix that identifies the message as a Refused message.
-pub const REFUSED_PREFIX: u8 = 4;
+pub const REFUSED_PREFIX: u8 = STATED_PREFIX + 2;
+/// Prefix of a Credit message from a node of before these prefixes moved. Such a node writes
+/// one to each peer it still takes for its like, and a peer that answers with none is written
+/// nothing else of theirs.
+pub const CREDIT_BEFORE_PREFIX: u8 = 3;
 
 /// The messages that can be sent between peers.
 #[derive(Clone, Debug)]
@@ -25,6 +29,8 @@ pub enum Message {
     Credit { channel: u64, amount: u64 },
     /// The stated message `token` on `channel` was not taken.
     Refused { channel: u64, token: u64 },
+    /// A credit under its earlier prefix, which the reader passes over.
+    CreditBefore { channel: u64, amount: u64 },
 }
 
 impl From<Data> for Message {
@@ -39,7 +45,7 @@ impl EncodeSize for Message {
             Self::Data(data) => data.encode_size(),
             Self::Ping => 0, // Ping has no payload
             Self::Stated { token, data } => data.encode_size() + UInt(*token).encode_size(),
-            Self::Credit { channel, amount } => {
+            Self::Credit { channel, amount } | Self::CreditBefore { channel, amount } => {
                 UInt(*channel).encode_size() + UInt(*amount).encode_size()
             }
             Self::Refused { channel, token } => {
@@ -75,6 +81,11 @@ impl Write for Message {
                 UInt(*channel).write(buf);
                 UInt(*token).write(buf);
             }
+            Self::CreditBefore { channel, amount } => {
+                CREDIT_BEFORE_PREFIX.write(buf);
+                UInt(*channel).write(buf);
+                UInt(*amount).write(buf);
+            }
         }
     }
 }
@@ -108,6 +119,11 @@ impl Read for Message {
                 let channel = UInt::read(buf)?.into();
                 let token = UInt::read(buf)?.into();
                 Ok(Self::Refused { channel, token })
+            }
+            CREDIT_BEFORE_PREFIX => {
+                let channel = UInt::read(buf)?.into();
+                let amount = UInt::read(buf)?.into();
+                Ok(Self::CreditBefore { channel, amount })
             }
             other => Err(Error::InvalidEnum(other)),
         }
@@ -154,6 +170,31 @@ mod tests {
     }
 
     #[test]
+    fn this_patchs_frames_are_numbered_far_from_upstreams() {
+        let credit = Message::Credit {
+            channel: 7,
+            amount: 128,
+        };
+        assert_eq!(credit.encode()[0], 209);
+        let refused = Message::Refused {
+            channel: 7,
+            token: 300,
+        };
+        assert_eq!(refused.encode()[0], 210);
+        let before: &[u8] = &[3, 7, 128, 1];
+        assert!(matches!(
+            Message::decode_cfg(IoBuf::from(before), &0),
+            Ok(Message::CreditBefore {
+                channel: 7,
+                amount: 128,
+            })
+        ));
+        for free in 4..208 {
+            assert!(Message::decode_cfg(IoBuf::from(vec![free, 0, 0]), &0).is_err());
+        }
+    }
+
+    #[test]
     fn stated_frames_round_trip() {
         let frames = [
             Message::Stated {
@@ -170,6 +211,10 @@ mod tests {
             Message::Refused {
                 channel: 7,
                 token: 300,
+            },
+            Message::CreditBefore {
+                channel: 7,
+                amount: 128,
             },
         ];
         for frame in frames {

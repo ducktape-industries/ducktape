@@ -1,3 +1,4 @@
+mod coding;
 mod session;
 mod traffic;
 pub(crate) use traffic::HttpLog;
@@ -31,8 +32,8 @@ use crate::readers::{Pass, Read as Reading};
 use crate::standing::{Watching, shared};
 use crate::wire::{
     Admin, BlockAsk, Blocks, CatalogAsk, CatalogPage, ConsentAsk, Consented, FactsAsk, FactsPage,
-    Finalized, Follow, Located, Network, Page, PartPut, Play, Query, Submit, Submitted, TxAsk,
-    TxPage, TxRange, Writes, route,
+    Finalized, Follow, Located, MissingAsk, MissingPage, Network, Page, PartPut, Play, Query,
+    Submit, Submitted, TxAsk, TxPage, TxRange, Writes, route,
 };
 use crate::{Context, Daemon, cores, offload};
 
@@ -197,11 +198,12 @@ fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
             timed::<E>,
         ))
         .with_state(daemon);
-    let routes = web.served(routes);
-    let routes = routes
-        .layer(node_home::cors())
-        .layer(axum::middleware::from_fn_with_state(http, traffic::counted));
-    session::sessioned(routes, following)
+    let routes = web.served(routes).layer(node_home::cors());
+    session::sessioned(outward(routes, http), following)
+}
+
+fn outward(routes: Router, http: HttpLog) -> Router {
+    coding::coded(routes).layer(axum::middleware::from_fn_with_state(http, traffic::counted))
 }
 
 fn api<E: Context>(daemon: &Arc<Daemon<E>>) -> Router<Arc<Daemon<E>>> {
@@ -209,7 +211,7 @@ fn api<E: Context>(daemon: &Arc<Daemon<E>>) -> Router<Arc<Daemon<E>>> {
         .route(route::BLOBS_RANGES, post(blobs_ranges::<E>))
         .route(route::BLOBS_ZSTD, post(blobs_zstd::<E>))
         .route(route::BLOBS_HELD, post(blobs_held::<E>))
-        .route(route::BLOB_MISSING, get(blob_missing::<E>));
+        .route(route::BLOBS_MISSING, post(blobs_missing::<E>));
     let blob_reads = judged_blobs(daemon, blob_reads);
     let chain_reads = Router::new()
         .route(route::BLOCKS, post(blocks::<E>))
@@ -329,9 +331,8 @@ pub(crate) fn halo_lane_router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
             daemon.clone(),
             timed::<E>,
         ))
-        .with_state(daemon)
-        .layer(axum::middleware::from_fn_with_state(http, traffic::counted));
-    session::sessioned(routes, following)
+        .with_state(daemon);
+    session::sessioned(outward(routes, http), following)
 }
 
 struct Following<E: Context>(Arc<Daemon<E>>);
@@ -536,20 +537,7 @@ fn holds_closed(ended: &AtomicU64, height: u64) {
     }
 }
 
-struct Whole(Bytes);
-
-impl<S: Send + Sync> FromRequest<S> for Whole {
-    type Rejection = Reply<()>;
-
-    async fn from_request(request: Request, _: &S) -> Result<Self, Reply<()>> {
-        match request.into_body().collect().await {
-            Ok(body) => Ok(Whole(body.to_bytes())),
-            Err(error) => Err(cut(error)),
-        }
-    }
-}
-
-struct Capped<const MAX: usize>(Bytes);
+struct Capped<const MAX: usize = SUBMIT_BODY_BYTES>(Bytes);
 
 impl<S: Send + Sync, const MAX: usize> FromRequest<S> for Capped<MAX> {
     type Rejection = Reply<()>;
@@ -633,10 +621,7 @@ async fn network<E: Context>(ctx: Ctx<E>) -> Reply<Network> {
     }
 }
 
-async fn submit<E: Context>(
-    ctx: Ctx<E>,
-    Capped(body): Capped<SUBMIT_BODY_BYTES>,
-) -> Reply<Submitted> {
+async fn submit<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<Submitted> {
     submit_body(&ctx, &body).await
 }
 
@@ -648,10 +633,7 @@ pub(crate) async fn submit_body<E: Context>(ctx: &Ctx<E>, body: &[u8]) -> Reply<
     taken(ctx.submit(frame, preconfirm).await)
 }
 
-async fn fork_as<E: Context>(
-    ctx: Ctx<E>,
-    Capped(body): Capped<SUBMIT_BODY_BYTES>,
-) -> Reply<Submitted> {
+async fn fork_as<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<Submitted> {
     let Play { body, preconfirm } = match abi::decode(&body) {
         Ok(play) => play,
         Err(refusal) => return Reply::Refused(refusal),
@@ -659,7 +641,7 @@ async fn fork_as<E: Context>(
     taken(ctx.play(body, preconfirm).await)
 }
 
-async fn fork_advance<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<u64> {
+async fn fork_advance<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<u64> {
     let height: u64 = match abi::decode(&body) {
         Ok(height) => height,
         Err(refusal) => return Reply::Refused(refusal),
@@ -685,7 +667,7 @@ fn submitted(prediction: Option<Receipt>) -> Submitted {
     }
 }
 
-async fn query<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<Vec<u8>> {
+async fn query<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<Vec<u8>> {
     let query: Query = match abi::decode(&body) {
         Ok(query) => query,
         Err(refusal) => return Reply::Refused(refusal),
@@ -718,10 +700,10 @@ fn held_pin<E: Context>(pinned: crate::ctx::PinAnswer<E>) -> Response {
     let told = Bytes::from(length_framed(&abi::encode(&pinned)));
     let first = futures::stream::once(async move { Ok::<_, std::io::Error>(told) });
     let held = pinning.held();
-    (StatusCode::OK, Body::from_stream(first.chain(held))).into_response()
+    coding::as_it_is((StatusCode::OK, Body::from_stream(first.chain(held))))
 }
 
-async fn scan_pinned<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<Vec<abi::Entry>> {
+async fn scan_pinned<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<Vec<abi::Entry>> {
     let scan: crate::wire::PinnedScan = match abi::decode(&body) {
         Ok(scan) => scan,
         Err(refusal) => return Reply::Refused(refusal),
@@ -733,7 +715,7 @@ async fn scan_pinned<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<Vec<a
     }
 }
 
-async fn scan_rows<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<Vec<abi::Entry>> {
+async fn scan_rows<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<Vec<abi::Entry>> {
     let query: Query = match abi::decode(&body) {
         Ok(query) => query,
         Err(refusal) => return Reply::Refused(refusal),
@@ -764,7 +746,7 @@ fn counted<E: Context>(ctx: &Ctx<E>, program: ProgramId, queried: host::Queried)
     }
 }
 
-async fn blob_get<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<Option<Vec<u8>>> {
+async fn blob_get<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<Option<Vec<u8>>> {
     let id: BlobId = match abi::decode(&body) {
         Ok(id) => id,
         Err(refusal) => return Reply::Refused(refusal),
@@ -803,7 +785,7 @@ impl Records {
 async fn blobs<E: Context>(
     ctx: Ctx<E>,
     headers: axum::http::HeaderMap,
-    Whole(body): Whole,
+    Capped(body): Capped,
 ) -> Response {
     let ids: Vec<BlobId> = match abi::decode(&body) {
         Ok(ids) => ids,
@@ -818,7 +800,7 @@ async fn blobs<E: Context>(
 async fn blobs_ranges<E: Context>(
     ctx: Ctx<E>,
     headers: axum::http::HeaderMap,
-    Whole(body): Whole,
+    Capped(body): Capped,
 ) -> Response {
     let ranges: Vec<(BlobId, u64, u64)> = match abi::decode(&body) {
         Ok(ranges) => ranges,
@@ -887,7 +869,7 @@ struct Compressor {
 async fn blobs_zstd<E: Context>(
     ctx: Ctx<E>,
     headers: axum::http::HeaderMap,
-    Whole(body): Whole,
+    Capped(body): Capped,
 ) -> Response {
     let ids: Vec<BlobId> = match abi::decode(&body) {
         Ok(ids) => ids,
@@ -898,7 +880,7 @@ async fn blobs_zstd<E: Context>(
         Err(error) => return failed::<()>(error).into_response(),
     };
     let answer = compressed(pieces(ctx, ids, Records::asked(&headers)), compressor);
-    (StatusCode::OK, Body::from_stream(answer)).into_response()
+    coding::as_it_is((StatusCode::OK, Body::from_stream(answer)))
 }
 
 fn compressed(
@@ -1110,7 +1092,7 @@ pub(crate) async fn put<E: Context>(
     submit_staged(ctx, put.frame, staged).await
 }
 
-async fn catalog<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<CatalogPage> {
+async fn catalog<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<CatalogPage> {
     let asked: CatalogAsk = match abi::decode(&body) {
         Ok(asked) => asked,
         Err(refusal) => return Reply::Refused(refusal),
@@ -1369,7 +1351,7 @@ fn put_entries(
     }
 }
 
-async fn blobs_held<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<Vec<bool>> {
+async fn blobs_held<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<Vec<bool>> {
     let ids: Vec<BlobId> = match abi::decode(&body) {
         Ok(ids) => ids,
         Err(refusal) => return Reply::Refused(refusal),
@@ -1388,9 +1370,18 @@ async fn blobs_held<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<Vec<bo
     )
 }
 
-async fn blob_missing<E: Context>(ctx: Ctx<E>) -> Reply<Vec<BlobId>> {
+async fn blobs_missing<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<MissingPage> {
+    let MissingAsk { after, limit } = match abi::decode(&body) {
+        Ok(ask) => ask,
+        Err(refusal) => return Reply::Refused(refusal),
+    };
+    let most = crate::blocks::listed_limit(limit).max(1) as u64;
     let view = ctx.view().clone();
-    answered(offload(move || view.source().missing_blobs()).await)
+    let page = move || {
+        let (missing, next) = view.source().missing_among(after, most)?;
+        Ok::<_, host::Error>(MissingPage { missing, next })
+    };
+    answered(offload(page).await)
 }
 
 async fn programs<E: Context>(ctx: Ctx<E>, Pass(reader): Pass) -> Response {
@@ -1586,7 +1577,7 @@ fn closing() -> Message {
     Message::Close(Some(stopped))
 }
 
-async fn blocks<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<Page> {
+async fn blocks<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<Page> {
     let page: Blocks = match abi::decode(&body) {
         Ok(page) => page,
         Err(refusal) => return Reply::Refused(refusal),
@@ -1597,7 +1588,7 @@ async fn blocks<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<Page> {
     }
 }
 
-async fn block<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<Option<Finalized>> {
+async fn block<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<Option<Finalized>> {
     let ask: BlockAsk = match abi::decode(&body) {
         Ok(ask) => ask,
         Err(refusal) => return Reply::Refused(refusal),
@@ -1608,7 +1599,7 @@ async fn block<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<Option<Fina
     }
 }
 
-async fn block_facts<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<FactsPage> {
+async fn block_facts<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<FactsPage> {
     let ask: FactsAsk = match abi::decode(&body) {
         Ok(ask) => ask,
         Err(refusal) => return Reply::Refused(refusal),
@@ -1619,7 +1610,7 @@ async fn block_facts<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<Facts
     }
 }
 
-async fn txs<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<TxPage> {
+async fn txs<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<TxPage> {
     let range: TxRange = match abi::decode(&body) {
         Ok(range) => range,
         Err(refusal) => return Reply::Refused(refusal),
@@ -1630,7 +1621,7 @@ async fn txs<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<TxPage> {
     }
 }
 
-async fn tx<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<Option<Located>> {
+async fn tx<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<Option<Located>> {
     let ask: TxAsk = match abi::decode(&body) {
         Ok(ask) => ask,
         Err(refusal) => return Reply::Refused(refusal),
@@ -1643,7 +1634,7 @@ async fn tx<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<Option<Located
 
 async fn activity<E: Context>(
     ctx: Ctx<E>,
-    Whole(body): Whole,
+    Capped(body): Capped,
 ) -> Reply<crate::wire::activity::Reply> {
     let query: crate::wire::activity::Query = match abi::decode(&body) {
         Ok(query) => query,
@@ -1656,7 +1647,7 @@ async fn activity<E: Context>(
     }
 }
 
-async fn prove<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<light::Proved> {
+async fn prove<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<light::Proved> {
     let asked: light::Prove = match abi::decode(&body) {
         Ok(asked) => asked,
         Err(refusal) => return Reply::Refused(refusal),
@@ -1669,7 +1660,7 @@ async fn prove<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<light::Prov
 
 async fn prove_protocol<E: Context>(
     ctx: Ctx<E>,
-    Whole(body): Whole,
+    Capped(body): Capped,
 ) -> Reply<crate::wire::ProtocolProof> {
     let at = match abi::decode(&body) {
         Ok(at) => at,
@@ -1685,7 +1676,10 @@ async fn prove_protocol<E: Context>(
     }
 }
 
-async fn prove_changes<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<abi::prove::Changes> {
+async fn prove_changes<E: Context>(
+    ctx: Ctx<E>,
+    Capped(body): Capped,
+) -> Reply<abi::prove::Changes> {
     let asked: abi::prove::ProveChanges = match abi::decode(&body) {
         Ok(asked) => asked,
         Err(refusal) => return Reply::Refused(refusal),
@@ -1703,7 +1697,7 @@ async fn prove_changes<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<abi
     }
 }
 
-async fn prove_pinned<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<light::Proved> {
+async fn prove_pinned<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<light::Proved> {
     let asked: crate::wire::PinnedProve = match abi::decode(&body) {
         Ok(asked) => asked,
         Err(refusal) => return Reply::Refused(refusal),
@@ -1745,7 +1739,10 @@ async fn logs<E: Context>(ctx: Ctx<E>) -> Reply<Vec<String>> {
     Reply::Answered(ctx.logs())
 }
 
-async fn traffic<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<crate::wire::traffic::Page> {
+async fn traffic<E: Context>(
+    ctx: Ctx<E>,
+    Capped(body): Capped,
+) -> Reply<crate::wire::traffic::Page> {
     let ask = match abi::decode(&body) {
         Ok(ask) => ask,
         Err(refusal) => return Reply::Refused(refusal),
@@ -1757,7 +1754,10 @@ async fn traffic<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<crate::wi
     }
 }
 
-async fn storage<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<crate::wire::storage::Page> {
+async fn storage<E: Context>(
+    ctx: Ctx<E>,
+    Capped(body): Capped,
+) -> Reply<crate::wire::storage::Page> {
     let ask = match abi::decode(&body) {
         Ok(ask) => ask,
         Err(refusal) => return Reply::Refused(refusal),
@@ -1770,7 +1770,7 @@ async fn storage<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<crate::wi
 
 async fn storage_holdings<E: Context>(
     ctx: Ctx<E>,
-    Whole(body): Whole,
+    Capped(body): Capped,
 ) -> Reply<crate::wire::storage::HoldingsPage> {
     let ask = match abi::decode(&body) {
         Ok(ask) => ask,
@@ -1795,7 +1795,7 @@ async fn health<E: Context>(ctx: Ctx<E>, RawQuery(query): RawQuery) -> Response 
     }
 }
 
-async fn admin<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<()> {
+async fn admin<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<()> {
     let submission = match node::verify(&body, &ctx.network_id()) {
         Ok(submission) => submission,
         Err(refusal) => return Reply::Refused(refusal),
@@ -1831,7 +1831,7 @@ async fn admin<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<()> {
     }
 }
 
-async fn consent<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<Consented> {
+async fn consent<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<Consented> {
     let signed = node_signed(&ctx, &body, crate::wire::CONSENT, "a consent ask");
     let payload = match signed {
         Ok(payload) => payload,
@@ -1901,14 +1901,14 @@ fn node_signed<E: Context, T>(
     Ok(submission.payload)
 }
 
-async fn sync<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<statesync::Response> {
+async fn sync<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Response {
     let request: SyncRequest = match abi::decode(&body) {
         Ok(request) => request,
-        Err(refusal) => return Reply::Refused(refusal),
+        Err(refusal) => return Reply::<()>::Refused(refusal).into_response(),
     };
     match ctx.sync(request).await {
-        Ok(response) => Reply::Answered(response),
-        Err(error) => failed(error),
+        Ok(response) => coding::as_it_is(Reply::Answered(response)),
+        Err(error) => failed::<()>(error).into_response(),
     }
 }
 
@@ -1966,10 +1966,10 @@ async fn sync_hold<E: Context>(ctx: Ctx<E>) -> Response {
     let heights = futures::stream::unfold(open, applied);
     let answer = futures::stream::once(async move { Ok::<_, std::io::Error>(head) }).chain(heights);
     let named = [(crate::wire::HOLD_HEADER, number)];
-    (StatusCode::OK, named, Body::from_stream(answer)).into_response()
+    coding::as_it_is((StatusCode::OK, named, Body::from_stream(answer)))
 }
 
-async fn blobs_hold<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Response {
+async fn blobs_hold<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Response {
     let admitted = match ctx.admit_hold(&body).await {
         Ok(admitted) => admitted,
         Err(refusal) => return Reply::<()>::Refused(refusal).into_response(),
@@ -1990,7 +1990,7 @@ async fn blobs_hold<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Response {
     };
     let first = futures::stream::once(async move { Ok::<_, std::io::Error>(now) });
     let heights = first.chain(futures::stream::unfold(open, retained_heights));
-    (StatusCode::OK, Body::from_stream(heights)).into_response()
+    coding::as_it_is((StatusCode::OK, Body::from_stream(heights)))
 }
 
 struct Retained {
@@ -2025,7 +2025,7 @@ fn length_framed(bytes: &[u8]) -> Vec<u8> {
     framed
 }
 
-async fn snapshot<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Response {
+async fn snapshot<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Response {
     let ask: crate::wire::snapshot::Ask = match abi::decode(&body) {
         Ok(ask) => ask,
         Err(refusal) => return Reply::<()>::Refused(refusal).into_response(),
@@ -2035,7 +2035,7 @@ async fn snapshot<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Response {
         return Reply::<()>::Refused(none).into_response();
     };
     let answer = crate::snapshot::served(kept, ask);
-    (StatusCode::OK, Body::from_stream(answer)).into_response()
+    coding::as_it_is((StatusCode::OK, Body::from_stream(answer)))
 }
 
 async fn metrics<E: Context>(ctx: Ctx<E>) -> Response {
@@ -2063,10 +2063,7 @@ async fn listed<E: Context>(ctx: Ctx<E>) -> (axum::http::StatusCode, String) {
     crate::node_halo::answered(ctx.node_halo()).await
 }
 
-async fn lane_call<E: Context>(
-    ctx: Ctx<E>,
-    Capped(body): Capped<SUBMIT_BODY_BYTES>,
-) -> Reply<Vec<u8>> {
+async fn lane_call<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<Vec<u8>> {
     let call: crate::wire::LaneCall = match abi::decode(&body) {
         Ok(call) => call,
         Err(refusal) => return Reply::Refused(refusal),
@@ -2289,20 +2286,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_hold_ends_once_the_tip_passes_where_its_anchor_lapses_and_lets_its_blobs_go() {
-        let dir = tempfile::tempdir().unwrap();
-        let blobs = blob::Blobs::open(dir.path()).unwrap();
+    async fn a_hold_ends_once_the_tip_passes_where_its_anchor_lapses() {
         let (tips, watching) = tokio::sync::watch::channel(4);
-        blobs.retention().hold_until(4, 5).unwrap();
         let open = Retained {
             tips: watching,
             lapses_past: 5,
         };
         let mut heights = std::pin::pin!(futures::stream::unfold(open, retained_heights));
-        assert!(
-            blobs.retention().keeps(5),
-            "the hold keeps what is released above it"
-        );
         tips.send_replace(5);
         assert!(
             heights.next().await.is_some(),
@@ -2310,10 +2300,6 @@ mod tests {
         );
         tips.send_replace(6);
         assert!(heights.next().await.is_none(), "past it the hold ends");
-        assert!(
-            !blobs.retention().keeps(6),
-            "and it keeps nothing released past it"
-        );
     }
 
     #[test]
@@ -2337,7 +2323,8 @@ mod tests {
             expires_at: u64::MAX,
         };
         let proof =
-            commonware_cryptography::ed25519::Signature::decode(Copying(&consented.proof[..])).unwrap();
+            commonware_cryptography::ed25519::Signature::decode(Copying(&consented.proof[..]))
+                .unwrap();
         assert!(key.public_key().verify(
             identity_contract::CONSENT_NAMESPACE,
             &admission.preimage(),
@@ -2433,10 +2420,24 @@ mod tests {
     const PAST_AXUM_DEFAULT_LIMIT: usize = (2 << 20) + 1;
 
     #[tokio::test]
+    async fn a_route_reads_what_a_submission_may_carry_and_refuses_a_byte_more() {
+        let body = |bytes: usize| Request::new(Body::from(vec![0; bytes]));
+        let read: Result<Capped, Reply<()>> =
+            Capped::from_request(body(SUBMIT_BODY_BYTES), &()).await;
+        assert!(read.is_ok_and(|Capped(read)| read.len() == SUBMIT_BODY_BYTES));
+        let read: Result<Capped, Reply<()>> =
+            Capped::from_request(body(SUBMIT_BODY_BYTES + 1), &()).await;
+        let Err(Reply::Refused(refusal)) = read else {
+            panic!("a body longer than any submission is refused");
+        };
+        assert_eq!(refusal.reason, reason::CAPACITY);
+    }
+
+    #[tokio::test]
     async fn a_body_past_the_frameworks_default_limit_is_read_whole() {
         let router = Router::new().route(
             "/whole",
-            post(|Whole(body): Whole| async move { body.len().to_string() }),
+            post(|Capped(body): Capped| async move { body.len().to_string() }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();

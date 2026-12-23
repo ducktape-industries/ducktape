@@ -1,6 +1,6 @@
-// The thread a node's blob store tidies on: each wake asks for one more round of one segment's
-// budget, wakes heard while a round runs fold into that one, a placement runs on the thread before
-// its next round while its caller waits for it, and a drop lets the round in hand end.
+// The thread a node's blob store deletes and tidies on, never a block's: each wake asks for one more
+// round, a page of released blobs and one segment's budget, and a full page asks for the next itself.
+// Wakes heard while a round runs fold into one, and a placement runs before the next round.
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -68,7 +68,10 @@ impl Tidier {
         let heard = bell.clone();
         let thread = std::thread::Builder::new()
             .name("blob-tidy".to_owned())
-            .spawn(move || tidying(&blobs, &heard, packer, &mut said))?;
+            .spawn(move || {
+                tidying(&blobs, &heard, packer, &mut said);
+                blobs.retention().uncommitted();
+            })?;
         Ok(Tidier {
             bell,
             thread: Some(thread),
@@ -117,6 +120,33 @@ impl Drop for Tidier {
 /// A tidy round at least this long is logged, so a slow block can be lined up with it.
 const SLOW_ROUND: Duration = Duration::from_millis(200);
 
+/// One page of the released blobs; whether another may be due.
+fn swept(blobs: &Blobs) -> bool {
+    let began = Instant::now();
+    let swept = blobs.sweep();
+    let spent = began.elapsed();
+    if spent >= SLOW_ROUND {
+        tracing::info!(
+            target: "ducktape::blobs",
+            event = "blob_swept",
+            spent_ms = spent.as_millis() as u64,
+            "a page of released blobs took longer to delete than a fifth of a block"
+        );
+    }
+    match swept {
+        Ok(more) => more,
+        Err(error) => {
+            tracing::warn!(
+                target: "ducktape::blobs",
+                event = "blob_sweep_failed",
+                %error,
+                "the blob store kept a page of released blobs; the next wake tries again"
+            );
+            false
+        }
+    }
+}
+
 /// Whether this node packs its blob store into deltas between tidy rounds: off unless
 /// `DUCKTAPE_BLOB_PACK=1`, so a build that carries packing still rolls back to one that cannot
 /// read a delta until an operator turns it on.
@@ -152,6 +182,7 @@ fn tidying(
             state.rounds += 1;
         }
         drop(state);
+        let more = swept(blobs);
         let began = Instant::now();
         let round = blobs.tidy();
         let spent = began.elapsed();
@@ -176,6 +207,10 @@ fn tidying(
                 %error,
                 "the blob store kept a worn segment or an old file this round; the next wake tries again"
             ),
+        }
+        if more {
+            bell.state().due = true;
+            continue;
         }
         // Large deltas go back whole whether or not this node packs, a bounded batch per wake.
         match blobs.unpack_large() {

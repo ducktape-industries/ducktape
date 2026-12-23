@@ -43,7 +43,7 @@ pub mod route {
     pub const BLOB_GET: &str = "/v1/blob/get";
     pub const BLOB_PUT: &str = "/v1/blob/put";
     pub const BLOB_PUT_PART: &str = "/v1/blob/put/part";
-    pub const BLOB_MISSING: &str = "/v1/blob/missing";
+    pub const BLOBS_MISSING: &str = "/v1/blobs/missing";
     pub const BLOBS: &str = "/v1/blobs";
     pub const BLOBS_RANGES: &str = "/v1/blobs/ranges";
     pub const BLOBS_HOLD: &str = "/v1/blobs/hold";
@@ -556,6 +556,18 @@ pub enum Outcome {
     Answered(Vec<u8>),
     Refused(Refusal),
     Moved,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct MissingAsk {
+    pub after: Option<abi::BlobId>,
+    pub limit: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct MissingPage {
+    pub missing: Vec<abi::BlobId>,
+    pub next: Option<abi::BlobId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]

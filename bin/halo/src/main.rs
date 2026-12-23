@@ -119,6 +119,7 @@ fn main() -> ExitCode {
     if let Some(code) = halo_node::child_verb() {
         return code;
     }
+    node_home::raise_open_file_limit();
     let done = execute(Cli::parse());
     if let Err(ended) = &done {
         eprintln!("halo: {ended}");

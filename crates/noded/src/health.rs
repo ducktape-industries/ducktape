@@ -1,6 +1,6 @@
 // `/v1/health`: whether the chain is slow and why, in one JSON answer: the tip, the block rate up to
-// now, the slow blocks, the build, members, roles, the blob store's live and dead bytes and whether
-// the activity index opened.
+// now, the slow blocks and each program's time in them, the build, members, roles, the blob store's
+// live and dead bytes and whether the activity index opened.
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
@@ -10,21 +10,29 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use arc_swap::ArcSwapOption;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use host::Ran;
 
 use crate::activity::Standing;
 use crate::wire::activity::Indexed;
 use crate::wire::health::{
-    Activity, BlobStore, Build, ByProgram, HaloLinked, Member, Rate, Refused, Remembered, Tipped,
+    Activity, BlobStore, Build, ByProgram, HaloLinked, Member, Rate, Refused, Remembered, Spent,
+    Tipped,
 };
 pub(crate) use crate::wire::health::{Health, Inside, Scheduled, Slow, Slowest, Step};
 use crate::wire::{Head, NODE_CONTRACT};
+use crate::run::ms;
 use crate::{Context, Daemon, Error, Result};
 use node_home::RING;
 
 const RATE_FLOOR_SHARE: f64 = 0.7;
 
+struct Kept {
+    slow: Slow,
+    programs: BTreeMap<String, Ran>,
+}
+
 pub(crate) struct Slowed {
-    slots: Box<[ArcSwapOption<Slow>]>,
+    slots: Box<[ArcSwapOption<Kept>]>,
     next: AtomicU64,
 }
 
@@ -36,19 +44,19 @@ impl Slowed {
         }
     }
 
-    pub(crate) fn keep(&self, slow: Slow) {
+    pub(crate) fn keep(&self, slow: Slow, programs: BTreeMap<String, Ran>) {
         let at = self.next.fetch_add(1, Ordering::AcqRel);
         let slot = &self.slots[(at % RING as u64) as usize];
-        slot.store(Some(Arc::new(slow)));
+        slot.store(Some(Arc::new(Kept { slow, programs })));
     }
 
-    fn remembered(&self) -> Vec<Arc<Slow>> {
-        let mut kept: Vec<Arc<Slow>> = self
+    fn remembered(&self) -> Vec<Arc<Kept>> {
+        let mut kept: Vec<Arc<Kept>> = self
             .slots
             .iter()
             .filter_map(ArcSwapOption::load_full)
             .collect();
-        kept.sort_unstable_by_key(|slow| slow.height);
+        kept.sort_unstable_by_key(|kept| kept.slow.height);
         kept
     }
 }
@@ -131,11 +139,10 @@ impl<E: Context> Daemon<E> {
         let now_ms = self.now();
         let block_time_ms = self.network.cadence.block_time_ms();
         let remembered = self.slowed.remembered();
-        let slow = remembered
-            .iter()
-            .filter(|slow| slow.height >= since)
-            .map(|slow| (**slow).clone())
-            .collect();
+        let before = remembered.partition_point(|kept| kept.slow.height < since);
+        let answered = &remembered[before..];
+        let slow = answered.iter().map(|kept| kept.slow.clone()).collect();
+        let programs = spent(answered);
         let store = self.blobs.store().clone();
         let usage = crate::offload(move || store.usage()).await??;
         Ok(Ok(Health {
@@ -157,6 +164,7 @@ impl<E: Context> Daemon<E> {
             },
             rate: rate(oldest, newest.height, now_ms, block_time_ms),
             slow,
+            programs,
             remembered: tally(&remembered),
             members,
             halo: self.halo.connected().into_iter().map(halo_linked).collect(),
@@ -190,9 +198,37 @@ fn rate(oldest: Head, tip: u64, now_ms: u64, block_time_ms: u64) -> Rate {
     }
 }
 
-fn tally(remembered: &[Arc<Slow>]) -> Remembered {
+fn spent(answered: &[Arc<Kept>]) -> Vec<Spent> {
+    let mut programs: BTreeMap<&str, Ran> = BTreeMap::new();
+    for (program, ran) in answered.iter().flat_map(|kept| &kept.programs) {
+        programs.entry(program.as_str()).or_default().add(ran);
+    }
+    let mut spent: Vec<Spent> = programs
+        .into_iter()
+        .map(|(program, ran)| Spent {
+            program: program.to_owned(),
+            own_ms: ms(ran.own),
+            state_ms: ms(ran.state),
+            blobs_ms: ms(ran.blobs),
+            queries_ms: ms(ran.queries),
+            loading_ms: ms(ran.loading),
+            parking_ms: ms(ran.parking),
+        })
+        .collect();
+    spent.sort_by_key(|row| {
+        let waited =
+            row.state_ms + row.blobs_ms + row.queries_ms + row.loading_ms + row.parking_ms;
+        Reverse(row.own_ms + waited)
+    });
+    spent
+}
+
+fn tally(remembered: &[Arc<Kept>]) -> Remembered {
     let mut programs: BTreeMap<&str, (u64, u64, u64)> = BTreeMap::new();
-    for slowest in remembered.iter().filter_map(|slow| slow.slowest.as_ref()) {
+    for slowest in remembered
+        .iter()
+        .filter_map(|kept| kept.slow.slowest.as_ref())
+    {
         let (blocks, max, sum) = programs.entry(slowest.program.as_str()).or_default();
         *blocks += 1;
         *max = (*max).max(slowest.ms);
@@ -210,7 +246,7 @@ fn tally(remembered: &[Arc<Slow>]) -> Remembered {
     by_program.sort_by_key(|row| Reverse(row.sum_ms));
     Remembered {
         blocks: remembered.len() as u64,
-        from: remembered.first().map(|slow| slow.height),
+        from: remembered.first().map(|kept| kept.slow.height),
         by_program,
     }
 }
@@ -306,16 +342,72 @@ mod tests {
         }
     }
 
+    fn kept(slow: Slow) -> Arc<Kept> {
+        Arc::new(Kept {
+            slow,
+            programs: BTreeMap::new(),
+        })
+    }
+
+    #[test]
+    fn the_slow_blocks_answered_sum_each_programs_time_by_what_it_went_to_most_first() {
+        let own = |us: u64| Ran {
+            own: std::time::Duration::from_micros(us),
+            ..Ran::default()
+        };
+        let reads = Ran {
+            state: std::time::Duration::from_millis(30),
+            ..own(1_600)
+        };
+        let blocks = [
+            BTreeMap::from([("harness".to_owned(), own(20_000)), ("$reads".into(), reads)]),
+            BTreeMap::from([("$reads".to_owned(), own(1_600))]),
+        ];
+        let answered: Vec<Arc<Kept>> = blocks
+            .into_iter()
+            .map(|programs| {
+                Arc::new(Kept {
+                    slow: slow(3, None),
+                    programs,
+                })
+            })
+            .collect();
+        let told = serde_json::to_value(spent(&answered)).unwrap();
+        assert_eq!(
+            told,
+            serde_json::json!([
+                {
+                    "program": "kernel/reads",
+                    "own_ms": 3,
+                    "state_ms": 30,
+                    "blobs_ms": 0,
+                    "queries_ms": 0,
+                    "loading_ms": 0,
+                    "parking_ms": 0,
+                },
+                {
+                    "program": "harness",
+                    "own_ms": 20,
+                    "state_ms": 0,
+                    "blobs_ms": 0,
+                    "queries_ms": 0,
+                    "loading_ms": 0,
+                    "parking_ms": 0,
+                },
+            ])
+        );
+    }
+
     #[test]
     fn the_ring_remembers_the_newest_slow_blocks_as_many_as_the_log_ring_holds_lines() {
         let slowed = Slowed::new();
         let kept = RING as u64 + 3;
         for height in (0..kept).rev() {
-            slowed.keep(slow(height, None));
+            slowed.keep(slow(height, None), BTreeMap::new());
         }
         let remembered = slowed.remembered();
         assert_eq!(remembered.len(), RING);
-        let heights: Vec<u64> = remembered.iter().map(|slow| slow.height).collect();
+        let heights: Vec<u64> = remembered.iter().map(|kept| kept.slow.height).collect();
         let expected: Vec<u64> = (0..RING as u64).collect();
         assert_eq!(heights, expected, "the newest kept, in height order");
     }
@@ -375,7 +467,7 @@ mod tests {
 
     #[test]
     fn slow_blocks_tally_by_their_slowest_program_most_time_first() {
-        let remembered: Vec<Arc<Slow>> = [
+        let remembered: Vec<Arc<Kept>> = [
             slow(3, Some(("chat", 50))),
             slow(4, Some(("harness", 400))),
             slow(5, None),
@@ -383,7 +475,7 @@ mod tests {
             slow(7, Some(("harness", 100))),
         ]
         .into_iter()
-        .map(Arc::new)
+        .map(kept)
         .collect();
         let tallied = tally(&remembered);
         assert_eq!(
@@ -425,11 +517,11 @@ mod tests {
             program: Some("$blobs".into()),
             ms: 1,
         });
-        let remembered: Vec<Arc<Slow>> = [kernel, slow(4, Some(("kernel/reads", 40)))]
+        let remembered: Vec<Arc<Kept>> = [kernel, slow(4, Some(("kernel/reads", 40)))]
             .into_iter()
-            .map(Arc::new)
+            .map(kept)
             .collect();
-        let answered = serde_json::to_value(&*remembered[0]).unwrap();
+        let answered = serde_json::to_value(&remembered[0].slow).unwrap();
         assert_eq!(answered["slowest"]["program"], "kernel/reads");
         assert_eq!(answered["commit_step"]["program"], "kernel/blobs");
         let tallied = serde_json::to_value(tally(&remembered)).unwrap();

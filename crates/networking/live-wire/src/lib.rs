@@ -1,6 +1,7 @@
 //! The live wire: what a desktop client and a node say to each other over QUIC or a websocket
 //! to publish and subscribe to tracks off consensus, and what two nodes say over halo's live lane
-//! to carry a track between them. Every message is borsh; a client depends on this crate alone.
+//! to carry a track between them. Every message is borsh, read here by one function per message so
+//! that no reader ends on a kind added after it; a client depends on this crate alone.
 
 use std::time::Duration;
 
@@ -49,6 +50,28 @@ pub const HANDSHAKE_WAIT: Duration = Duration::from_secs(5);
 pub const KEEP_ALIVE: Duration = Duration::from_secs(10);
 pub const IDLE: Duration = Duration::from_secs(30);
 
+/// What a message reads as in a build that may be older than the one that wrote it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Heard<T> {
+    Known(T),
+    /// A message of a kind added after this build, by its tag. Every kind added leads with the
+    /// request it is about, 0 for none, so a reader that has no name for it can still say whose
+    /// request it can't take.
+    Later {
+        kind: u8,
+        request: RequestId,
+    },
+}
+
+fn heard<T: BorshDeserialize>(bytes: &[u8], kinds: u8) -> Option<Heard<T>> {
+    let (&kind, rest) = bytes.split_first()?;
+    if kind < kinds {
+        return abi::open::read(bytes).map(Heard::Known);
+    }
+    let request = abi::open::read(rest).unwrap_or_default();
+    Some(Heard::Later { kind, request })
+}
+
 /// The default priority of a track, MoQ's: 0 is the highest.
 pub const DEFAULT_PRIORITY: Priority = 128;
 
@@ -61,15 +84,16 @@ pub struct Track {
     pub name: String,
 }
 
-/// How a track's objects travel, chosen by the publisher at `Publish` and fixed for its life.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub enum Mode {
-    /// One QUIC stream per group; objects ordered and reliable within the group; a group may
-    /// be cut short (reset) by the publisher when a newer one starts. Cached: the latest group.
-    Stream,
-    /// Each object its own datagram: unordered, unreliable, the latest wins. Cached: the
-    /// latest object of the latest group only.
-    Datagram,
+abi::words! {
+    /// How a track's objects travel, chosen by the publisher at `Publish` and fixed for its life.
+    pub enum Mode {
+        /// One QUIC stream per group; objects ordered and reliable within the group; a group may
+        /// be cut short (reset) by the publisher when a newer one starts. Cached: the latest group.
+        Stream = 0,
+        /// Each object its own datagram: unordered, unreliable, the latest wins. Cached: the
+        /// latest object of the latest group only.
+        Datagram = 1,
+    }
 }
 
 /// A publisher's priority for a track, 0 the highest. The node sets each of a client's group
@@ -216,6 +240,12 @@ pub enum Control {
 }
 
 impl Control {
+    const KINDS: u8 = 19;
+
+    pub fn heard(bytes: &[u8]) -> Option<Heard<Control>> {
+        heard(bytes, Control::KINDS)
+    }
+
     pub fn most_encoded_bytes(&self) -> usize {
         match self {
             Control::Hello(_) | Control::Proof(_) => WS_MESSAGE,
@@ -240,33 +270,38 @@ impl Control {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub enum Start {
-    /// The cached latest group first, then everything new.
-    Latest,
-    /// Only what is published from now on.
-    Next,
+abi::words! {
+    pub enum Start {
+        /// The cached latest group first, then everything new.
+        Latest = 0,
+        /// Only what is published from now on.
+        Next = 1,
+    }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub enum End {
-    TrackEnded,
-    PublisherGone,
-    GrantRevoked,
+abi::words! {
+    pub enum End {
+        TrackEnded = 0,
+        PublisherGone = 1,
+        GrantRevoked = 2,
+    }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub enum Code {
-    BadProof,
-    /// The program wrote no grant that covers this account, room and track.
-    NotGranted,
-    /// A subscribe to a track no one publishes.
-    Unknown,
-    /// The track is published already, by another account.
-    Duplicate,
-    /// An object or a group over its cap. A name or namespace over its cap is `Malformed`.
-    TooLarge,
-    Malformed,
+abi::words! {
+    pub enum Code {
+        BadProof = 0,
+        /// The program wrote no grant that covers this account, room and track.
+        NotGranted = 1,
+        /// A subscribe to a track no one publishes.
+        Unknown = 2,
+        /// The track is published already, by another account.
+        Duplicate = 3,
+        /// An object or a group over its cap. A name or namespace over its cap is `Malformed`.
+        TooLarge = 4,
+        Malformed = 5,
+        /// A request of a kind or a form this node doesn't know.
+        Unsupported = 6,
+    }
 }
 
 impl Code {
@@ -279,6 +314,8 @@ impl Code {
             Code::Duplicate => "duplicate_track",
             Code::TooLarge => "too_large",
             Code::Malformed => "malformed_request",
+            Code::Unsupported => "unsupported",
+            Code::Other(_) => "refused",
         }
     }
 }
@@ -329,15 +366,32 @@ pub enum WsFrame {
     },
 }
 
-/// How a group stands after a websocket slice of it: more follows; it is complete; or it is
-/// cut, by its publisher or on the way, and nothing more of it comes. What a QUIC group stream
-/// says with its FIN, [`GROUP_COMPLETE`] or reset, said in the frame, so a subscriber never
-/// infers a cut from the next group starting.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub enum Ending {
-    More,
-    Complete,
-    Cut,
+impl WsFrame {
+    const KINDS: u8 = 3;
+    const CONTROL: u8 = 0;
+
+    pub fn heard(bytes: &[u8]) -> Option<Heard<WsFrame>> {
+        let (&kind, rest) = bytes.split_first()?;
+        if kind == WsFrame::CONTROL {
+            return Some(match Control::heard(rest)? {
+                Heard::Known(control) => Heard::Known(WsFrame::Control(control)),
+                Heard::Later { kind, request } => Heard::Later { kind, request },
+            });
+        }
+        heard(bytes, WsFrame::KINDS)
+    }
+}
+
+abi::words! {
+    /// How a group stands after a websocket slice of it: more follows; it is complete; or it is
+    /// cut, by its publisher or on the way, and nothing more of it comes. What a QUIC group stream
+    /// says with its FIN, [`GROUP_COMPLETE`] or reset, said in the frame, so a subscriber never
+    /// infers a cut from the next group starting.
+    pub enum Ending {
+        More = 0,
+        Complete = 1,
+        Cut = 2,
+    }
 }
 
 /// The name of halo's lane between nodes, for both streams and datagrams, as the halo role's
@@ -348,6 +402,8 @@ pub const LANE: &str = "ducktape/live";
 /// [`Forward`]) or one group ([`GroupHeader`] then objects, the alias as the node that asked
 /// `Subscribe` picked it, then [`GROUP_COMPLETE`] when the group completes; an end without it
 /// is a group abandoned, which a path that cannot reset says this way).
+///
+/// A stream of a kind added later is answered with one [`Forward::Unheard`].
 ///
 /// `Carried` is one client's whole session carried from a linked network: the client proved its
 /// key to a node of `network`, a validator this network's crosspond link trusts, whose identity
@@ -384,7 +440,8 @@ pub fn carried_preimage(
 }
 
 /// Whom a node speaks for when it is not itself: each node checks it on its own, and takes
-/// neither an account nor a grant from the node that says it.
+/// neither an account nor a grant from the node that says it. It gains no way of speaking: a
+/// later one is a kind of [`Forward`] of its own, which a node with no name for it passes over.
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub enum Speaker {
     /// A client's key, by the [`Proof`] of the session it opened at the node that speaks: that
@@ -406,6 +463,14 @@ pub enum Speaker {
     /// The room's program: the sessions role names the node that speaks as the leader of the
     /// room's session.
     Leader,
+}
+
+impl LaneMeta {
+    const KINDS: u8 = 4;
+
+    pub fn heard(meta: &[u8]) -> Option<Heard<LaneMeta>> {
+        heard(meta, LaneMeta::KINDS)
+    }
 }
 
 /// The length prefix that ends a complete lane group: no object is this long.
@@ -482,6 +547,21 @@ pub enum Forward {
         track: Track,
         listener: ListenerId,
     },
+    /// The reader has no name for the kind of message or stream it was sent: `request` is the
+    /// one that message was about, as its sender numbered it, 0 for none. A stream of a kind the
+    /// reader doesn't know carries this back alone, then ends.
+    Unheard {
+        request: RequestId,
+        kind: u8,
+    },
+}
+
+impl Forward {
+    const KINDS: u8 = 12;
+
+    pub fn heard(bytes: &[u8]) -> Option<Heard<Forward>> {
+        heard(bytes, Forward::KINDS)
+    }
 }
 
 /// Whether a track name is one the node takes: within its cap, `/`-separated with no empty

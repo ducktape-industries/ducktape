@@ -14,7 +14,7 @@ use crate::{Context, Daemon, Result, offload};
 
 const TARGET: &str = "ducktape::speaks";
 
-pub(crate) const STATED: &str = "stated";
+pub(crate) const STATED: &str = "stated-frames";
 
 type Speaking = Vec<(Vec<u8>, Vec<String>)>;
 
@@ -187,7 +187,7 @@ mod tests {
         let me = key(0);
         let speaking = vec![
             (key(1).as_ref().to_vec(), vec![STATED.to_owned()]),
-            (key(2).as_ref().to_vec(), vec!["other".to_owned()]),
+            (key(2).as_ref().to_vec(), vec!["stated".to_owned()]),
             (vec![7; 3], vec![STATED.to_owned()]),
         ];
         assert_eq!(

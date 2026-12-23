@@ -5,15 +5,20 @@ version.workspace = true
 
 # a light client of a ducktape network: the header, finality and row-proof
 # checks a reader runs without trusting the node it asks. no runtime and no
-# std storage, so a browser build links it.
+# std storage, so a browser build links it. `local` computes the hashes and
+# signatures here; a program leaves it off and asks its host.
+[features]
+default = ["local"]
+local = ["dep:commonware-cryptography", "dep:keyscheme"]
+
 [dependencies]
 abi = { workspace = true }
 borsh = { workspace = true }
-keyscheme = { workspace = true }
+keyscheme = { workspace = true, optional = true }
 state-proof = { workspace = true }
 thiserror = { workspace = true }
-commonware-codec = { workspace = true }
-commonware-cryptography = { workspace = true }
+commonware-codec = { version = "2026.11.0", default-features = false }
+commonware-cryptography = { workspace = true, optional = true }
 
 [dev-dependencies]
 commonware-consensus = { workspace = true }

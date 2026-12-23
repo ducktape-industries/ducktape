@@ -2,15 +2,21 @@
 // ops signed at the node's tip and waited for until a block carries them.
 
 use std::io::Write as _;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::Failure;
 use abi::chain::{Layer, Tip};
 use abi::{BlobId, Outcome, Refusal, reason};
+use async_compression::tokio::bufread::BrotliDecoder;
 use chain_frame::frame::{Frame, Signing as _};
 use commonware_cryptography::{Signer as _, ed25519};
+use futures::stream::BoxStream;
+use futures::{StreamExt as _, TryStreamExt as _};
 use node_client::{Client, Keepalive, Upload};
+use reqwest::header::{ACCEPT_ENCODING, CONTENT_ENCODING};
+use tokio_util::bytes::Bytes;
+use tokio_util::io::{ReaderStream, StreamReader};
 
 const CLIENT: &str = concat!("git-remote-duck/", env!("CARGO_PKG_VERSION"));
 
@@ -27,7 +33,6 @@ pub struct Node {
 
     identity: String,
     blobs: String,
-    packs: Arc<OnceLock<bool>>,
     anchor: Arc<Mutex<Tip>>,
 }
 
@@ -65,7 +70,6 @@ impl Node {
             key,
             anchor: Arc::new(Mutex::new(status.anchor())),
             network: status.network,
-            packs: Arc::default(),
         })
     }
 
@@ -123,20 +127,24 @@ impl Node {
     }
 
     pub async fn read(&self, ids: &[BlobId]) -> Result<Streamed, Failure> {
-        let body = abi::encode(&ids);
-        let (response, decoder) = match self.packs().await? {
-            true => (
-                self.post(BLOBS_ZSTD, &body).await?,
-                Some(Decoder::new().map_err(host_failure)?),
-            ),
-            false => (
-                self.post(node_client::wire::route::BLOBS, &body).await?,
-                None,
-            ),
-        };
+        let url = format!("{}{}", self.client.base(), node_client::wire::route::BLOBS);
+        let asked = self
+            .client
+            .http()
+            .post(&url)
+            .header(node_client::wire::OUTCOMES_HEADER, "1")
+            .header(ACCEPT_ENCODING, BROTLI)
+            .body(abi::encode(&ids));
+        let response = asked
+            .send()
+            .await
+            .map_err(|error| failure(node_client::Error::from(error)))?;
         let status = response.status();
+        let answer = decoded(response)?;
         if status != reqwest::StatusCode::OK {
-            let body = response.bytes().await.map_err(http_failure)?;
+            let body = answer.try_collect::<Vec<Bytes>>().await;
+            let body = body.map_err(|error| Failure::Host(crate::with_causes(&error)))?;
+            let body = body.concat();
             let refused = (status == reqwest::StatusCode::BAD_REQUEST)
                 .then(|| abi::decode::<Refusal>(&body).ok())
                 .flatten();
@@ -149,8 +157,7 @@ impl Node {
             });
         }
         let mut streamed = Streamed {
-            response,
-            decoder,
+            answer,
             unframed: Unframed::default(),
             left: 0,
             asked: ids.len(),
@@ -170,36 +177,6 @@ impl Node {
         }
         streamed.left = count;
         Ok(streamed)
-    }
-
-    async fn packs(&self) -> Result<bool, Failure> {
-        if let Some(&packs) = self.packs.get() {
-            return Ok(packs);
-        }
-        let none: Vec<BlobId> = Vec::new();
-        let asked = self.post(BLOBS_ZSTD, &abi::encode(&none)).await?;
-        let packs = match asked.status() {
-            reqwest::StatusCode::OK => true,
-            reqwest::StatusCode::NOT_FOUND => false,
-            status => {
-                return Err(Failure::Host(format!(
-                    "the node answered {status} to an empty {BLOBS_ZSTD}"
-                )));
-            }
-        };
-        Ok(*self.packs.get_or_init(|| packs))
-    }
-
-    async fn post(&self, route: &str, body: &[u8]) -> Result<reqwest::Response, Failure> {
-        let url = format!("{}{route}", self.client.base());
-        self.client
-            .http()
-            .post(&url)
-            .header(node_client::wire::OUTCOMES_HEADER, "1")
-            .body(body.to_vec())
-            .send()
-            .await
-            .map_err(|error| failure(node_client::Error::from(error)))
     }
 
     pub async fn read_all(&self, ids: &[BlobId]) -> Result<Vec<Option<Vec<u8>>>, Failure> {
@@ -258,13 +235,29 @@ impl Node {
     }
 }
 
-const BLOBS_ZSTD: &str = "/v1/blobs/zstd";
+const BROTLI: &str = "br";
+const HTTP2_DEFAULT_FRAME: usize = 1 << 14;
 
-type Decoder = zstd::stream::raw::Decoder<'static>;
+type Answer = BoxStream<'static, std::io::Result<Bytes>>;
+
+fn decoded(response: reqwest::Response) -> Result<Answer, Failure> {
+    let coding = response.headers().get(CONTENT_ENCODING).cloned();
+    let sent = response.bytes_stream().map_err(std::io::Error::other);
+    match coding {
+        None => Ok(sent.boxed()),
+        Some(coding) if coding == BROTLI => {
+            let mut plain = BrotliDecoder::new(StreamReader::new(sent));
+            plain.multiple_members(true);
+            Ok(ReaderStream::with_capacity(plain, HTTP2_DEFAULT_FRAME).boxed())
+        }
+        Some(coding) => Err(Failure::Host(format!(
+            "the node answered in the coding {coding:?}, which was not asked for"
+        ))),
+    }
+}
 
 pub struct Streamed {
-    response: reqwest::Response,
-    decoder: Option<Decoder>,
+    answer: Answer,
     unframed: Unframed,
     left: u32,
     asked: usize,
@@ -292,15 +285,14 @@ impl Streamed {
     }
 
     async fn more(&mut self) -> Result<(), Failure> {
-        let chunk = match self.response.chunk().await {
-            Ok(Some(chunk)) => chunk,
-            Ok(None) => return Err(self.cut("ended".into())),
-            Err(error) => return Err(self.cut(format!("broke ({})", crate::with_causes(&error)))),
+        let chunk = match self.answer.next().await {
+            Some(Ok(chunk)) => chunk,
+            None => return Err(self.cut("ended".into())),
+            Some(Err(error)) => {
+                return Err(self.cut(format!("broke ({})", crate::with_causes(&error))));
+            }
         };
-        match &mut self.decoder {
-            Some(decoder) => self.unframed.feed(&inflated(decoder, &chunk)?),
-            None => self.unframed.feed(&chunk),
-        }
+        self.unframed.feed(&chunk);
         Ok(())
     }
 
@@ -310,25 +302,6 @@ impl Streamed {
             "the node's blob answer {how} after {} of the {} blobs asked",
             self.read, self.asked
         ))
-    }
-}
-
-fn inflated(decoder: &mut Decoder, packed: &[u8]) -> Result<Vec<u8>, Failure> {
-    use zstd::stream::raw::{InBuffer, Operation, OutBuffer};
-    let mut out = Vec::new();
-    let mut input = InBuffer::around(packed);
-    loop {
-        let mut room = vec![0; zstd::zstd_safe::DCtx::out_size()];
-        let mut output = OutBuffer::around(&mut room[..]);
-        decoder
-            .run(&mut input, &mut output)
-            .map_err(|error| Failure::Host(format!("the node's zstd blob answer: {error}")))?;
-        let wrote = output.pos();
-        out.extend_from_slice(&room[..wrote]);
-        let drained = input.pos() == packed.len() && wrote < room.len();
-        if drained {
-            return Ok(out);
-        }
     }
 }
 
@@ -372,10 +345,6 @@ impl Unframed {
 pub fn client(base: impl Into<String>) -> Result<Client, String> {
     let http = reqwest::Client::builder().user_agent(CLIENT);
     Client::using(http, base, KEEPALIVE).map_err(|error| format!("an HTTP client: {error}"))
-}
-
-fn http_failure(error: reqwest::Error) -> Failure {
-    Failure::Host(crate::with_causes(&error))
 }
 
 fn applied(outcome: Outcome) -> Result<Vec<u8>, Failure> {
@@ -451,52 +420,22 @@ mod tests {
         assert!(unframed.blob().is_err());
     }
 
-    #[test]
-    fn a_zstd_answer_reads_as_the_plain_one_however_it_is_cut() {
-        let blobs: Vec<Option<Vec<u8>>> = vec![
-            Some(b"blob 2\0ab".to_vec()),
-            None,
-            Some(vec![7; 3 << 20]),
-            Some((0..1 << 16).map(|n: u32| n.to_le_bytes()[0]).collect()),
-        ];
-        let plain = abi::encode(&blobs);
-        let packed = zstd::stream::encode_all(plain.as_slice(), 3).unwrap();
-        for cut in [1, 7, 4096, packed.len()] {
-            let mut decoder = Decoder::new().unwrap();
-            let mut read = Vec::new();
-            for chunk in packed.chunks(cut) {
-                read.extend(inflated(&mut decoder, chunk).unwrap());
-            }
-            assert_eq!(read, plain, "cut every {cut} bytes");
-        }
-        let mut decoder = Decoder::new().unwrap();
-        assert!(inflated(&mut decoder, b"not zstd").is_err());
+    async fn packed(plain: &[u8]) -> Vec<u8> {
+        let mut packed = Vec::new();
+        let mut encoder = async_compression::tokio::bufread::BrotliEncoder::new(plain);
+        encoder.read_to_end(&mut packed).await.unwrap();
+        packed
     }
 
-    type Asked = Arc<Mutex<Vec<(&'static str, usize)>>>;
-
-    fn served(with_zstd: bool, answer: Vec<u8>) -> (String, Asked) {
-        let asked = Asked::default();
-        let packed = zstd::stream::encode_all(answer.as_slice(), 3).unwrap();
-        let heard = asked.clone();
+    fn served(coding: Option<&'static str>, answer: Vec<u8>) -> String {
+        use axum::response::IntoResponse as _;
         let router = axum::Router::new().route(
             node_client::wire::route::BLOBS,
-            axum::routing::post(move |body: axum::body::Bytes| async move {
-                heard
-                    .lock()
-                    .unwrap()
-                    .push((node_client::wire::route::BLOBS, body.len()));
-                answer
-            }),
-        );
-        let heard = asked.clone();
-        let router = router.route(
-            BLOBS_ZSTD,
-            axum::routing::post(move |body: axum::body::Bytes| async move {
-                heard.lock().unwrap().push((BLOBS_ZSTD, body.len()));
-                match with_zstd {
-                    true => (axum::http::StatusCode::OK, packed),
-                    false => (axum::http::StatusCode::NOT_FOUND, Vec::new()),
+            axum::routing::post(move |headers: axum::http::HeaderMap| async move {
+                assert_eq!(headers[ACCEPT_ENCODING], BROTLI);
+                match coding {
+                    Some(coding) => ([(CONTENT_ENCODING, coding)], answer).into_response(),
+                    None => answer.into_response(),
                 }
             }),
         );
@@ -507,48 +446,32 @@ mod tests {
             let listener = tokio::net::TcpListener::from_std(listener).unwrap();
             axum::serve(listener, router).await.unwrap();
         });
-        (base, asked)
+        base
     }
 
     #[test]
-    fn the_zstd_route_is_asked_once_with_no_ids_and_reads_go_where_it_answered() {
-        let blobs: Vec<Option<Vec<u8>>> =
-            vec![Some(b"blob 2\0ab".to_vec()), None, Some(vec![7; 1 << 20])];
+    fn blobs_read_the_same_from_a_node_that_codes_its_answer_and_one_that_does_not() {
+        let blobs: Vec<Option<Vec<u8>>> = vec![
+            Some(b"blob 2\0ab".to_vec()),
+            None,
+            Some(vec![7; 3 << 20]),
+            Some((0..1 << 16).map(|n: u32| n.to_le_bytes()[0]).collect()),
+        ];
         let ids: Vec<BlobId> = (0..blobs.len() as u8)
             .map(|n| blob::id_of(abi::HashKind::Sha256, &[n]).unwrap())
             .collect();
-        let none: Vec<BlobId> = Vec::new();
-        let probe = (BLOBS_ZSTD, abi::encode(&none).len());
-        let asking = abi::encode(&ids).len();
-        for (with_zstd, routes) in [
-            (
-                true,
-                vec![probe, (BLOBS_ZSTD, asking), (BLOBS_ZSTD, asking)],
-            ),
-            (
-                false,
-                vec![
-                    probe,
-                    (node_client::wire::route::BLOBS, asking),
-                    (node_client::wire::route::BLOBS, asking),
-                ],
-            ),
-        ] {
-            let runtime = runtime();
-            let (read, asked) = runtime.block_on(async {
-                let (base, asked) = served(with_zstd, abi::encode(&blobs));
-                let node = node_at(base);
-                let first = node.read_all(&ids).await.unwrap();
-                assert_eq!(first, node.read_all(&ids).await.unwrap());
-                (first, asked)
-            });
-            assert_eq!(read, blobs, "zstd route served: {with_zstd}");
-            assert_eq!(
-                *asked.lock().unwrap(),
-                routes,
-                "zstd route served: {with_zstd}"
-            );
-        }
+        let plain = abi::encode(&blobs);
+        runtime().block_on(async {
+            let node = node_at(served(None, plain.clone()));
+            assert_eq!(node.read_all(&ids).await.unwrap(), blobs);
+            let node = node_at(served(Some(BROTLI), packed(&plain).await));
+            assert_eq!(node.read_all(&ids).await.unwrap(), blobs);
+            let node = node_at(served(Some("zstd"), plain));
+            let Err(Failure::Host(said)) = node.read_all(&ids).await else {
+                panic!("a coding nobody asked for is not read as blobs");
+            };
+            assert!(said.contains("zstd"), "{said}");
+        });
     }
 
     #[test]
@@ -583,17 +506,12 @@ mod tests {
         tokio::spawn(async move {
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
-                let (path, outcomes) = asked_path(&mut stream).await;
-                let answer = match path.as_str() {
-                    _ if !outcomes => {
+                let answer = match asked_outcomes(&mut stream).await {
+                    false => {
                         b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
                             .to_vec()
                     }
-                    BLOBS_ZSTD => {
-                        b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
-                            .to_vec()
-                    }
-                    _ => {
+                    true => {
                         let mut answer =
                             b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n".to_vec();
                         answer.extend(format!("{:x}\r\n", head.len()).into_bytes());
@@ -608,7 +526,7 @@ mod tests {
         base
     }
 
-    async fn asked_path(stream: &mut tokio::net::TcpStream) -> (String, bool) {
+    async fn asked_outcomes(stream: &mut tokio::net::TcpStream) -> bool {
         let mut read = Vec::new();
         let mut chunk = [0; 1024];
         let end = loop {
@@ -627,8 +545,7 @@ mod tests {
             let n = stream.read(&mut chunk).await.unwrap();
             read.extend_from_slice(&chunk[..n]);
         }
-        let outcomes = head.contains(node_client::wire::OUTCOMES_HEADER);
-        (head.split(' ').nth(1).unwrap().to_owned(), outcomes)
+        head.contains(node_client::wire::OUTCOMES_HEADER)
     }
 
     fn node_at(base: String) -> Node {
@@ -638,7 +555,6 @@ mod tests {
             network: "network".into(),
             identity: "identity".into(),
             blobs: "blobs".into(),
-            packs: Arc::default(),
             anchor: Arc::new(Mutex::new(Tip {
                 height: 0,
                 id: [0; 32],

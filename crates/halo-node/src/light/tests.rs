@@ -107,6 +107,7 @@ fn settings() -> LightSettings {
         epoch_length: 64,
         epoch: 5,
         validators: vec![hex::encode([7; 32])],
+        sources: node_home::Retired,
         verify: true,
     }
 }
@@ -143,6 +144,7 @@ fn a_block_past_its_epochs_opening_is_stamped() {
         epoch: 2,
         height: block - 1,
         block,
+        time: 0,
         roots: Vec::new(),
     };
     assert!(!stamped(&at(8), 4));
@@ -219,6 +221,7 @@ fn proof_in(epoch: u64, roots: Vec<abi::ProgramRoot>, key: &[u8], found: Found) 
         epoch,
         height: 447,
         block: 448,
+        time: 0,
         roots,
     };
     let header = Header {

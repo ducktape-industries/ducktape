@@ -1,17 +1,19 @@
 //! A light client of a ducktape network: it trusts one epoch's validators, takes a later block that
 //! settles an earlier height, with its finalization and validator set, and checks the rows a node
-//! proves under the roots that block settles, so a reader need not believe the node it asks.
+//! proves under the roots that block settles, so a reader need not believe the node it asks. Hashes
+//! and signatures are checked by whoever runs it: a program asks its host, a process computes.
 use abi::ProgramRoot;
-pub use abi::prove::{CertificateKind, Header, StateProof};
+pub use abi::prove::{CertificateKind, Header, NETWORK, StateProof};
+use abi::prove::{SETTLED, validators_key};
 use borsh::{BorshDeserialize, BorshSerialize};
 use commonware_codec::{Copying, ReadExt as _, varint::UInt};
+#[cfg(feature = "local")]
 use commonware_cryptography::{Hasher as _, Sha256};
+#[cfg(feature = "local")]
 use keyscheme::KeyScheme;
 
 pub use state_proof::roots;
 
-pub const NETWORK: &str = "$network";
-const SETTLED: &[u8] = b"\xffducktape:settled";
 const FINALIZE: &[u8] = b"_FINALIZE";
 const SIGNATURE: usize = 64;
 
@@ -23,11 +25,33 @@ pub struct Trust {
     pub validators: Vec<Vec<u8>>,
 }
 
+/// The two checks a header needs of where it is read.
+pub trait Checks {
+    fn sha256(&self, bytes: &[u8]) -> [u8; 32];
+    fn ed25519(&self, key: &[u8], namespace: &[u8], message: &[u8], signature: &[u8]) -> bool;
+}
+
+/// A process that computes them itself.
+#[cfg(feature = "local")]
+pub struct Local;
+
+#[cfg(feature = "local")]
+impl Checks for Local {
+    fn sha256(&self, bytes: &[u8]) -> [u8; 32] {
+        Sha256::hash(&[bytes]).0
+    }
+
+    fn ed25519(&self, key: &[u8], namespace: &[u8], message: &[u8], signature: &[u8]) -> bool {
+        KeyScheme::Ed25519.verify(key, namespace, message, signature)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Accepted {
     pub epoch: u64,
     pub height: u64,
     pub block: u64,
+    pub time: u64,
     pub roots: Vec<ProgramRoot>,
 }
 
@@ -55,9 +79,20 @@ fn forged(sentence: impl Into<String>) -> Refused {
 }
 
 impl Trust {
+    #[cfg(feature = "local")]
     pub fn accept(&self, header: &Header) -> Result<(Trust, Accepted), Refused> {
+        self.accept_by(&Local, header)
+    }
+
+    pub fn accept_by(
+        &self,
+        checks: &impl Checks,
+        header: &Header,
+    ) -> Result<(Trust, Accepted), Refused> {
         match header.kind {
-            CertificateKind::Ed25519SimplexFinalize => self.ed25519_simplex_finalize(header),
+            CertificateKind::Ed25519SimplexFinalize => {
+                self.ed25519_simplex_finalize(checks, header)
+            }
         }
     }
 
@@ -91,7 +126,11 @@ impl Trust {
         Ok(())
     }
 
-    fn ed25519_simplex_finalize(&self, header: &Header) -> Result<(Trust, Accepted), Refused> {
+    fn ed25519_simplex_finalize(
+        &self,
+        checks: &impl Checks,
+        header: &Header,
+    ) -> Result<(Trust, Accepted), Refused> {
         let validators = seated(&header.validators)?;
         let finalized = Finalized::read(&header.certificate, validators.len())?;
         let epoch = finalized.epoch;
@@ -101,7 +140,7 @@ impl Trust {
                 header: epoch,
             });
         }
-        if finalized.payload != sha256(&header.block) {
+        if finalized.payload != checks.sha256(&header.block) {
             return Err(forged(
                 "the certificate finalizes another block than the header's",
             ));
@@ -138,12 +177,11 @@ impl Trust {
             .map(|(_, program)| program.clone())
             .collect();
         let network = root_of(&opened, NETWORK)?;
-        let key = format!("validators/{epoch}");
         let seated_here = state_proof::holds(
             &network,
             header.validators_proof.location,
             &header.validators_proof.proof,
-            key.as_bytes(),
+            &validators_key(epoch),
             &abi::encode(&header.validators),
         );
         if !seated_here {
@@ -161,7 +199,7 @@ impl Trust {
         }
         let namespace = [self.network.as_bytes(), FINALIZE].concat();
         for (index, signature) in finalized.signers.iter().zip(&finalized.signatures) {
-            let signed = KeyScheme::Ed25519.verify(
+            let signed = checks.ed25519(
                 &validators[*index],
                 &namespace,
                 &finalized.proposal,
@@ -184,11 +222,13 @@ impl Trust {
             epoch,
             height: settled.height,
             block: block.height,
+            time: block.time,
             roots: opened,
         };
         Ok((trust, accepted))
     }
 
+    #[cfg(feature = "local")]
     pub fn read(&self, program: &str, proved: &Proved) -> Result<(Trust, Accepted), Refused> {
         let (trust, accepted) = self.accept(&proved.header)?;
         accepted.verify(program, &proved.rows)?;
@@ -219,15 +259,11 @@ impl Accepted {
     }
 }
 
-fn sha256(bytes: &[u8]) -> [u8; 32] {
-    Sha256::hash(&[bytes]).0
-}
-
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn seated(validators: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, Refused> {
+pub fn seated(validators: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, Refused> {
     let mut sorted = validators.to_vec();
     sorted.sort();
     sorted.dedup();
@@ -238,6 +274,10 @@ fn seated(validators: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, Refused> {
         return Err(forged("the validator set names a key twice"));
     }
     Ok(sorted)
+}
+
+pub fn settled_height(header: &Header) -> Result<u64, Refused> {
+    Ok(Block::read(&header.block)?.settled()?.height)
 }
 
 fn root_of(roots: &[ProgramRoot], program: &str) -> Result<[u8; 32], Refused> {
@@ -306,6 +346,7 @@ impl Finalized {
 
 struct Block<'a> {
     height: u64,
+    time: u64,
     last: Option<&'a [u8]>,
 }
 
@@ -319,7 +360,7 @@ impl<'a> Block<'a> {
         let mut rest = bytes;
         let height = uint(&mut rest)?;
         array::<32>(&mut rest)?;
-        uint(&mut rest)?;
+        let time = uint(&mut rest)?;
         let frames = uint(&mut rest)?;
         let mut last = None;
         for _ in 0..frames {
@@ -330,7 +371,7 @@ impl<'a> Block<'a> {
         if !rest.is_empty() {
             return Err(forged("the block runs on past its frames"));
         }
-        Ok(Block { height, last })
+        Ok(Block { height, time, last })
     }
 
     fn settled(&self) -> Result<Settled, Refused> {

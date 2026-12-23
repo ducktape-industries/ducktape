@@ -41,8 +41,9 @@ impl Read for Data {
 /// Prefix byte identifying a data frame on the wire.
 pub(crate) const DATA_PREFIX: u8 = 0;
 
-/// Prefix byte identifying a stated data frame on the lookup wire.
-pub(crate) const STATED_PREFIX: u8 = 2;
+/// Prefix byte identifying a stated data frame on the lookup wire. This patch's frames are
+/// numbered from here, far from upstream's, which count up from 0.
+pub(crate) const STATED_PREFIX: u8 = 208;
 
 /// The overhead (in bytes) when encoding a `message` into a data frame.
 ///

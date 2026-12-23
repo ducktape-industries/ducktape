@@ -15,6 +15,7 @@ use borsh::{BorshDeserialize, BorshSerialize};
 use fluent31::{Db, Options, Snapshot, WriteBatch};
 use tokio::sync::watch;
 
+use crate::wire::MOST_LISTED;
 use crate::wire::activity::{Frame, Indexed, PageRequest, PageResponse, Query, Reply, Used};
 use crate::{Error, Result};
 
@@ -609,12 +610,12 @@ impl Listing<'_> {
             None => scope.clone(),
         };
         let hi = abi::prefix_end(&scope);
-        let limit = page.limit.unwrap_or(u64::MAX).max(1);
-        let kept = usize::try_from(limit).unwrap_or(usize::MAX);
+        let most = u64::from(MOST_LISTED);
+        let kept = page.limit.unwrap_or(most).clamp(1, most) as usize;
         let mut items = self
             .db
             .iter_at(Some(&lo), hi.as_deref(), false, self.snapshot)?
-            .take(kept.saturating_add(1))
+            .take(kept + 1)
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let more = items.len() > kept;
         items.truncate(kept);

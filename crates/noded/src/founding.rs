@@ -245,7 +245,7 @@ pub fn halo_address(text: &str) -> Result<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::convert::Infallible;
     use std::sync::Arc;
 
@@ -356,7 +356,7 @@ mod tests {
         (abi::role::ACCESS, fixture_wasm::ACCESS),
     ];
 
-    fn pack(folder: &std::path::Path, network: &str, validator: &[u8]) -> Founding {
+    pub(crate) fn pack(folder: &std::path::Path, network: &str, validator: &[u8]) -> Founding {
         let mut text = format!(
             "network = \"{network}\"\ntime = 1\nepoch_length = 2\nblock_time_ms = 1000\n\
              [[validators]]\nkey = \"{}\"\nhalo = \"v1:1\"\n",

@@ -11,12 +11,13 @@ use axum::body::Bytes;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, close_code};
 use commonware_cryptography::{Hasher as _, Sha256, sha256};
 use futures::channel::mpsc;
-use futures::stream::{SplitSink, SplitStream};
+use futures::stream::{BoxStream, SplitSink, SplitStream};
 use futures::{SinkExt as _, Stream, StreamExt as _, pin_mut};
 use host::{Layer, ReadSet, Submission, Written};
 
 use crate::changes::{Merged, Pull, Told, Watched, Writing};
 use crate::readers::Read;
+use crate::server::SUBMIT_BODY_BYTES;
 use crate::view::{Reading, View};
 use crate::wire::{self, MOST_LISTED, Outcome, Pushed, Watch, Writes};
 use crate::{Context, Daemon, offload};
@@ -145,6 +146,12 @@ struct Standing {
     sent: Option<sha256::Digest>,
 }
 
+#[derive(Default)]
+struct Queries {
+    standing: BTreeMap<u32, Standing>,
+    bytes: usize,
+}
+
 enum Ran {
     Answered(Vec<u8>, ReadSet),
     Refused(Refusal, ReadSet),
@@ -229,7 +236,7 @@ struct Following<E: Context, L: Line> {
     line: L,
     pull: Pull<E>,
     daemon: Arc<Daemon<E>>,
-    standing: BTreeMap<u32, Standing>,
+    queries: Queries,
     stopping: bool,
     seed: Seed,
     follow: Follow,
@@ -258,7 +265,7 @@ pub(crate) async fn serve<E: Context>(socket: WebSocket, watching: Watching<E>) 
 /// Serves a follow on a session until it is over, and answers why.
 pub(crate) async fn shared<E: Context>(
     line: Shared,
-    asks: mpsc::UnboundedReceiver<Watch>,
+    asks: BoxStream<'static, Watch>,
     watching: Watching<E>,
 ) -> Over {
     Following::of(line, watching)
@@ -307,7 +314,7 @@ impl<E: Context, L: Line> Following<E, L> {
             line,
             pull,
             daemon,
-            standing: BTreeMap::new(),
+            queries: Queries::default(),
             stopping: false,
             seed: follow.owed(),
             follow,
@@ -363,6 +370,7 @@ impl<E: Context, L: Line> Following<E, L> {
             Seeded::Cut(flow) => return pulled_on(flow),
         };
         let due: Vec<(u32, Asked)> = self
+            .queries
             .standing
             .iter()
             .filter(|(_, standing)| standing.moved_by(step, &written))
@@ -478,13 +486,14 @@ impl<E: Context, L: Line> Following<E, L> {
     }
 
     fn land(&mut self, id: u32, step: u64, ran: Ran) -> Option<(u32, Outcome)> {
-        let standing = self.standing.get_mut(&id)?;
+        let standing = self.queries.standing.get_mut(&id)?;
         let outcome = standing.landed(step, ran)?;
         Some((id, outcome))
     }
 
     async fn ask(&mut self, id: u32, frame: Vec<u8>) -> Flow {
-        self.standing.remove(&id);
+        self.queries.let_go(id);
+        let room = self.queries.room(frame.len());
         let layer = self.layer();
         let Ok(reading) = self.daemon.current.reading(layer) else {
             return Flow::Over(Over::Stopped);
@@ -496,8 +505,11 @@ impl<E: Context, L: Line> Following<E, L> {
         let step = reading.step();
         let network = self.daemon.descriptor.id();
         let time = self.daemon.now();
-        let answered =
-            offload(move || asked_first(&newest, &reading, layer, &network, time, &frame)).await;
+        let first = move || asked_first(&newest, &reading, layer, &network, time, &frame);
+        let answered = match room {
+            Ok(()) => offload(first).await,
+            Err(refusal) => Ok(Err(refusal)),
+        };
         let outcome = match answered {
             Ok(Ok((asked, ran))) => self.stand(id, step, asked, ran),
             Ok(Err(refusal)) => Outcome::Refused(refusal),
@@ -522,12 +534,12 @@ impl<E: Context, L: Line> Following<E, L> {
             sent: None,
         };
         let outcome = standing.landed(step, ran).unwrap_or(Outcome::Moved);
-        self.standing.insert(id, standing);
+        self.queries.stand(id, standing);
         outcome
     }
 
     fn dropped(&mut self, id: u32) -> Flow {
-        self.standing.remove(&id);
+        self.queries.let_go(id);
         Flow::Watching
     }
 
@@ -639,6 +651,33 @@ fn decoded<E: Context>(bytes: &[u8]) -> Next<E> {
     match abi::decode::<Watch>(bytes) {
         Ok(watch) => Next::from(watch),
         Err(_) => Next::Malformed,
+    }
+}
+
+impl Queries {
+    fn room(&self, frame: usize) -> Result<(), Refusal> {
+        let too_many = self.standing.len() >= MOST_LISTED as usize;
+        let too_large = self.bytes + frame > SUBMIT_BODY_BYTES;
+        let full = too_many || too_large;
+        if full {
+            let why = format!(
+                "a follow stands at most {MOST_LISTED} queries, {SUBMIT_BODY_BYTES} bytes together"
+            );
+            return Err(Refusal::new(reason::CAPACITY, why));
+        }
+        Ok(())
+    }
+
+    fn stand(&mut self, id: u32, standing: Standing) {
+        self.let_go(id);
+        self.bytes += standing.asked.payload.len();
+        self.standing.insert(id, standing);
+    }
+
+    fn let_go(&mut self, id: u32) {
+        if let Some(gone) = self.standing.remove(&id) {
+            self.bytes -= gone.asked.payload.len();
+        }
     }
 }
 
@@ -777,8 +816,8 @@ mod tests {
     use futures::StreamExt as _;
 
     use super::{
-        Asked, Follow, Line as _, MOST_LISTED, Next, Owes, Ran, Said, Seed, Shared, Standing,
-        after_page, heard, owes, past, ran_refused,
+        Asked, Follow, Line as _, MOST_LISTED, Next, Owes, Queries, Ran, SUBMIT_BODY_BYTES, Said,
+        Seed, Shared, Standing, after_page, heard, owes, past, ran_refused,
     };
     use crate::wire::{self, Outcome, Pushed, Watch, Writes};
 
@@ -872,6 +911,41 @@ mod tests {
 
     fn answered(bytes: &[u8]) -> Ran {
         Ran::Answered(bytes.to_vec(), ReadSet::default())
+    }
+
+    #[test]
+    fn a_follow_stands_so_many_queries_and_so_many_bytes_of_them_and_refuses_the_next() {
+        let full = |queries: &Queries, frame| {
+            let refused = queries.room(frame).err();
+            refused.is_some_and(|refusal| refusal.reason == reason::CAPACITY)
+        };
+        let mut many = Queries::default();
+        for id in 0..MOST_LISTED {
+            assert!(!full(&many, 1));
+            many.stand(id, standing());
+        }
+        assert!(full(&many, 1));
+        many.let_go(0);
+        assert!(!full(&many, 1));
+    }
+
+    #[test]
+    fn a_query_replaced_or_let_go_gives_its_bytes_back_once() {
+        let of = |bytes: usize| {
+            let mut query = standing();
+            query.asked.payload = vec![0; bytes];
+            query
+        };
+        let mut queries = Queries::default();
+        queries.stand(1, of(SUBMIT_BODY_BYTES));
+        assert!(queries.room(1).is_err());
+        queries.stand(1, of(SUBMIT_BODY_BYTES - 1));
+        assert!(queries.room(1).is_ok());
+        assert!(queries.room(2).is_err());
+        queries.let_go(1);
+        queries.let_go(1);
+        assert!(queries.room(SUBMIT_BODY_BYTES).is_ok());
+        assert!(queries.room(SUBMIT_BODY_BYTES + 1).is_err());
     }
 
     #[test]

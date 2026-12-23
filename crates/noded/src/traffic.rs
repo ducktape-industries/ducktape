@@ -4,6 +4,7 @@ use commonware_cryptography::ed25519::PublicKey;
 
 use abi::{Refusal, reason};
 
+use crate::blocks::listed_limit;
 use crate::wire::traffic::{
     Ask, BlobTransfers, EgressCounts, EgressPage, HaloCounts, HaloKey, HaloPage, HaloRow,
     HttpCounts, Page, Peer, PeerPage, PeerPath, TransferCounts,
@@ -121,14 +122,19 @@ fn peers(
     page
 }
 
+fn listed(ask: &Ask) -> (usize, usize) {
+    (listed_limit(ask.halo_limit), listed_limit(ask.peer_limit))
+}
+
 impl<E: Context> Daemon<E> {
     pub async fn traffic(&self, ask: Ask) -> Result<std::result::Result<Page, Refusal>> {
+        let (halo_rows, peer_rows) = listed(&ask);
         let Ask {
             halo_after,
             peer_after,
             egress_after: _,
-            halo_limit,
-            peer_limit,
+            halo_limit: _,
+            peer_limit: _,
             egress_limit: _,
         } = ask;
         let after = match cursor(halo_after) {
@@ -136,10 +142,7 @@ impl<E: Context> Daemon<E> {
             Err(refusal) => return Ok(Err(refusal)),
         };
         let network = self.network().await?;
-        let observed = self
-            .halo
-            .plane()
-            .traffic(after.as_ref(), halo_limit as usize);
+        let observed = self.halo.plane().traffic(after.as_ref(), halo_rows);
         let halo = HaloPage {
             total: halo_counts(observed.total),
             rows: observed
@@ -155,7 +158,7 @@ impl<E: Context> Daemon<E> {
         let peers = peers(
             network.members,
             peer_after.as_deref(),
-            peer_limit as usize,
+            peer_rows,
             &self.halo,
         );
         let transfers = self.blobs.transfers();

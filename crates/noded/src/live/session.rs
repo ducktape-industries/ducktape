@@ -7,13 +7,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code};
 use bytes::Bytes;
 use futures::{SinkExt as _, StreamExt as _};
 use halo::{Class, Pacer};
 use live_wire::{
-    Alias, Control, DatagramHeader, Ending, GroupHeader, IDLE, KEEP_ALIVE, MAX_STREAM_OBJECT,
-    Priority, WS_MESSAGE, WsFrame,
+    Alias, Control, DatagramHeader, Ending, GroupHeader, Heard, IDLE, KEEP_ALIVE,
+    MAX_STREAM_OBJECT, Priority, RequestId, WS_MESSAGE, WsFrame,
 };
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::futures::Notified;
@@ -53,6 +53,8 @@ pub enum Inbound {
         header: DatagramHeader,
         payload: Bytes,
     },
+    /// A message of a kind added after this build, and the request it is about, 0 for none.
+    Later(RequestId),
     /// Bytes that are not the wire: the session is closed as malformed.
     Garbled,
     Closed,
@@ -422,7 +424,7 @@ impl Link {
     }
 }
 
-async fn read_control(recv: &mut quinn::RecvStream) -> Result<Option<Control>, ()> {
+async fn read_control(recv: &mut quinn::RecvStream) -> Result<Option<Inbound>, ()> {
     let len = match recv.read_u32_le().await {
         Ok(len) => len as usize,
         Err(_) => return Ok(None),
@@ -433,18 +435,19 @@ async fn read_control(recv: &mut quinn::RecvStream) -> Result<Option<Control>, (
     }
     let mut bytes = vec![0u8; len];
     recv.read_exact(&mut bytes).await.map_err(|_| ())?;
-    let control: Control = abi::decode(&bytes).map_err(|_| ())?;
-    let fits = len <= control.most_encoded_bytes();
-    match fits {
-        true => Ok(Some(control)),
-        false => Err(()),
+    match Control::heard(&bytes).ok_or(())? {
+        Heard::Later { request, .. } => Ok(Some(Inbound::Later(request))),
+        Heard::Known(control) if len <= control.most_encoded_bytes() => {
+            Ok(Some(Inbound::Control(control)))
+        }
+        Heard::Known(_) => Err(()),
     }
 }
 
 async fn quic_control_reading(mut recv: quinn::RecvStream, inbound: mpsc::Sender<Inbound>) {
     loop {
         let event = match read_control(&mut recv).await {
-            Ok(Some(control)) => Inbound::Control(control),
+            Ok(Some(event)) => event,
             Ok(None) => Inbound::Closed,
             Err(()) => Inbound::Garbled,
         };
@@ -762,8 +765,10 @@ async fn ws_reading(mut stream: WsStream, inbound: mpsc::Sender<Inbound>) {
 /// The caps QUIC's framing enforces, enforced on the websocket's: a control message within its
 /// `Control::most_encoded_bytes`, an object within `MAX_STREAM_OBJECT`.
 fn ws_arrived(bytes: Bytes, counting: &mut HashMap<(Alias, u64), u32>) -> Vec<Inbound> {
-    let Ok(frame) = abi::decode::<WsFrame>(&bytes) else {
-        return vec![Inbound::Garbled];
+    let frame = match WsFrame::heard(&bytes) {
+        Some(Heard::Known(frame)) => frame,
+        Some(Heard::Later { request, .. }) => return vec![Inbound::Later(request)],
+        None => return vec![Inbound::Garbled],
     };
     match frame {
         WsFrame::Control(control) => {
@@ -808,7 +813,7 @@ fn ws_arrived(bytes: Bytes, counting: &mut HashMap<(Alias, u64), u32>) -> Vec<In
             let complete = match end {
                 Ending::More => None,
                 Ending::Complete => Some(true),
-                Ending::Cut => Some(false),
+                Ending::Cut | Ending::Other(_) => Some(false),
             };
             if let Some(complete) = complete {
                 counting.remove(&key);
@@ -885,6 +890,12 @@ async fn ws_writing(mut sink: WsSink, mut egress: Egress, config: Config) {
             }
         };
         let Some(frames) = next else {
+            let reason = egress.closing.borrow().unwrap_or_default();
+            let close = CloseFrame {
+                code: close_code::NORMAL,
+                reason: reason.into(),
+            };
+            let _ = sink.send(Message::Close(Some(close))).await;
             let _ = sink.close().await;
             return;
         };
@@ -1049,7 +1060,7 @@ pub fn carried_frame(inbound: Inbound) -> Carry<WsFrame> {
             header,
             payload: payload.to_vec(),
         },
-        Inbound::Oversize { .. } => return Carry::Skip,
+        Inbound::Oversize { .. } | Inbound::Later(_) => return Carry::Skip,
         Inbound::Garbled | Inbound::Closed => return Carry::End,
     };
     Carry::Pass(frame)
@@ -1086,7 +1097,7 @@ pub fn carried_out(inbound: Inbound, datagrams: bool) -> Carry<Out> {
             complete,
         },
         Inbound::Datagram { header, payload } => Out::Datagram { header, payload },
-        Inbound::Oversize { .. } => return Carry::Skip,
+        Inbound::Oversize { .. } | Inbound::Later(_) => return Carry::Skip,
         Inbound::Garbled | Inbound::Closed => return Carry::End,
     };
     Carry::Pass(out)

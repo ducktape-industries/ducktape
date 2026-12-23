@@ -22,7 +22,7 @@ use borsh_json::discover::Ask;
 use clap::{Args, Parser, Subcommand};
 use commonware_cryptography::{Signer as _, ed25519};
 use commonware_runtime::Runner as _;
-use commonware_runtime::tokio::{Config, Runner};
+use commonware_runtime::tokio::Runner;
 use futures::StreamExt as _;
 use host::Layer;
 use node::{Frame, Preconfirm, Signing as _};
@@ -31,7 +31,7 @@ use noded::signalled;
 use noded::wire::{Admin, Submitted};
 use noded::{
     ArtifactSettings, Client, ConsensusSettings, CpuList, Endpoint, HaloConfig, LoadConfig,
-    LoadSettings, Logs, NodeConfig, Settings, Upload, Workspace,
+    LoadSettings, Logs, NodeConfig, Settings, Upload, Workspace, runtime_config,
 };
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -1119,33 +1119,11 @@ impl Queries {
     }
 }
 
-const DARWIN_OPEN_MAX: u64 = 10240;
-
-fn raise_open_file_limit() {
-    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
-    let held = getrlimit(Resource::Nofile);
-    let Some(current) = held.current else {
-        return;
-    };
-    for ceiling in [held.maximum, Some(DARWIN_OPEN_MAX)].into_iter().flatten() {
-        if current >= ceiling {
-            return;
-        }
-        let raised = Rlimit {
-            current: Some(ceiling),
-            maximum: held.maximum,
-        };
-        if setrlimit(Resource::Nofile, raised).is_ok() {
-            return;
-        }
-    }
-}
-
 fn main() -> std::process::ExitCode {
     if let Some(code) = halo_node::child_verb() {
         return code;
     }
-    raise_open_file_limit();
+    node_home::raise_open_file_limit();
     let cli = Cli::parse();
     exit(execute(cli))
 }
@@ -1272,18 +1250,16 @@ fn execute(cli: Cli) -> Result<(), String> {
         Verb::Fork(ForkVerb::New { from }) => {
             let log = workspace.settings().sentence()?.log;
             let log = log.unwrap_or_else(|| noded::DEFAULT_LOG.to_string());
-            Runner::new(runtime_config(&workspace)).start(|context| async move {
-                Logs::install(&log)?;
-                let source = Workspace::at(from);
-                let forked = noded::fork(context, &source, &workspace).await.sentence()?;
-                println!(
-                    "forked {} at height {} as network {}; start it with `ducktape run`",
-                    source.dir().display(),
-                    forked.height,
-                    forked.network
-                );
-                Ok(())
-            })
+            Logs::install(&log)?;
+            let source = Workspace::at(from);
+            let forked = noded::fork(&source, &workspace).sentence()?;
+            println!(
+                "forked {} at height {} as network {}; start it with `ducktape run`",
+                source.dir().display(),
+                forked.height,
+                forked.network
+            );
+            Ok(())
         }
         Verb::Wallet(verb) if !matches!(verb, WalletVerb::Consent { .. }) => {
             wallet(&workspace, verb)
@@ -1456,10 +1432,6 @@ fn stopped_starting() {
         reason = "signal",
         "the node stopped before it was up"
     );
-}
-
-fn runtime_config(workspace: &Workspace) -> Config {
-    Config::new().with_storage_directory(workspace.runtime_dir())
 }
 
 fn client_runtime() -> Result<tokio::runtime::Runtime, String> {
@@ -1714,10 +1686,20 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
             read_file(client, blob_id(&id)?, to, streams).await
         }
         Verb::Blob(BlobVerb::Missing) => {
-            for id in client.missing_blobs().await.sentence()? {
-                println!("{}", blob_text(&id));
+            let mut ask = noded::wire::MissingAsk {
+                after: None,
+                limit: noded::wire::MOST_LISTED,
+            };
+            loop {
+                let page = client.blobs_missing(&ask).await.sentence()?;
+                for id in page.missing {
+                    println!("{}", blob_text(&id));
+                }
+                if page.next.is_none() {
+                    return Ok(());
+                }
+                ask.after = page.next;
             }
-            Ok(())
         }
         Verb::Blob(BlobVerb::Holders) => print_holdings(client).await,
         Verb::Changes { program } => {

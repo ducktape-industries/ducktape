@@ -315,11 +315,6 @@ fn cached(line: &str, released: Result<Ended, String>) -> String {
         Released::Unadded(Unadded::Failed) => {
             format!("the cache keeps nothing of line {line}: the run did not pass")
         }
-        Released::Unadded(Unadded::Reset) => {
-            format!(
-                "the cache keeps nothing of line {line}: it emptied past its bound after the run began"
-            )
-        }
         Released::Unadded(Unadded::Read) => {
             format!("the cache keeps nothing of line {line}: the run only read it")
         }
@@ -336,9 +331,9 @@ fn cached(line: &str, released: Result<Ended, String>) -> String {
     };
     match ended.emptied {
         0 => said,
-        lines => format!(
-            "{said}; {lines} least recently leased lines emptied to keep the cache within its bound"
-        ),
+        lines => {
+            format!("{said}; lines emptied to leave the disk room to build this one again: {lines}")
+        }
     }
 }
 
@@ -484,6 +479,12 @@ async fn finished(
         }
     };
     let leased = leased(cache.as_ref(), steps).await;
+    let emptied: usize = leased.iter().flatten().map(|lease| lease.emptied).sum();
+    if emptied > 0 {
+        let _ = log.line(&format!(
+            "this run builds from nothing; lines emptied to make the disk room for it: {emptied}"
+        ));
+    }
     let tree = tree_of(leased.as_deref().unwrap_or_default(), &dir);
     let (bwrap, pasta) = (backend::on_path("bwrap"), backend::on_path("pasta"));
     let resolv = pasta.as_ref().map(|_| {

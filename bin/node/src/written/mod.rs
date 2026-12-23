@@ -163,9 +163,7 @@ fn the_documents_founding_file_and_node_toml_are_read_whole() {
     assert!(unread.is_empty(), "no node reads {}", unread.join(", "));
 }
 
-#[test]
-fn the_documents_node_toml_shows_every_key_a_run_flag_sets_beside_that_flag() {
-    let sample = toml_sample("listen =").text;
+fn flags_beside_keys(sample: &str) -> BTreeSet<(String, String)> {
     let mut table = String::new();
     let mut shown = BTreeSet::new();
     for line in sample.lines() {
@@ -183,6 +181,11 @@ fn the_documents_node_toml_shows_every_key_a_run_flag_sets_beside_that_flag() {
             shown.insert((format!("{table}{}", key.trim()), flag.to_owned()));
         }
     }
+    shown
+}
+
+#[test]
+fn the_documents_node_toml_and_the_stables_show_the_run_flag_beside_each_key_it_sets() {
     let command = Cli::command();
     let run = command.find_subcommand("run").unwrap();
     let set: BTreeSet<(String, String)> = run
@@ -194,5 +197,8 @@ fn the_documents_node_toml_shows_every_key_a_run_flag_sets_beside_that_flag() {
             Some((key.to_owned(), flag.get_long()?.to_owned()))
         })
         .collect();
-    assert_eq!(shown, set);
+    assert_eq!(flags_beside_keys(&toml_sample("listen =").text), set);
+    let taken = include_str!("../../../../crates/node-home/src/config/taken.toml");
+    let refused = &flags_beside_keys(taken) - &set;
+    assert!(refused.is_empty(), "a stable took {refused:?}");
 }

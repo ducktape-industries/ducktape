@@ -117,6 +117,13 @@ impl<P: PublicKey> Declared<P> {
         }
     }
 
+    /// Leaves `peer` out until the next [`Self::declare`]: its link ended with none of its own stated
+    /// frames heard after this side's, as every link does to a peer whose code of before it declared
+    /// was put back.
+    pub(crate) fn withdraw(&self, peer: &P) {
+        self.0.lock().declared.remove(peer);
+    }
+
     fn activation(&self, peer: &P) -> Activation {
         let mut speakers = self.0.lock();
         if speakers.declared.contains(peer) {

@@ -770,14 +770,7 @@ impl Processes {
             asks: asking.as_ref().map(|asking| asking.at().to_owned()),
         };
         let runs = self.runs_leaf();
-        let launched = match keeper_of(
-            &folder,
-            &record,
-            &image,
-            &starting,
-            runs,
-            asking.as_ref(),
-        ) {
+        let launched = match keeper_of(&folder, &record, &image, &starting, runs, asking.as_ref()) {
             Ok(launching) => {
                 let at = folder.clone();
                 blocking(move || launching.launched(&at))

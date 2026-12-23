@@ -51,7 +51,7 @@ fn existing_blob_holds_share_replace_release_and_rollback_on_the_callers_lines()
             vec![Reply::Host(HostReply::Done); 3]
         );
         act(&mut host, 3, "probe", vec![op(HostOp::BlobRelease(a))]).await;
-        assert!(host.blobs().has(&a).unwrap());
+        assert!(swept(&host).has(&a).unwrap());
         let failed = act(
             &mut host,
             4,
@@ -67,7 +67,7 @@ fn existing_blob_holds_share_replace_release_and_rollback_on_the_callers_lines()
             failed.submissions[0].outcome,
             Outcome::Rejected(_)
         ));
-        assert!(host.blobs().has(&a).unwrap());
+        assert!(swept(&host).has(&a).unwrap());
         assert_eq!(
             ask(&host, Layer::Confirmed, "other", read_blob(a)).await,
             blob_reply("chunk", b"a")
@@ -79,11 +79,11 @@ fn existing_blob_holds_share_replace_release_and_rollback_on_the_callers_lines()
             vec![hold(b, b"file/a"), release_prefix(b"file/b")],
         )
         .await;
-        assert!(!host.blobs().has(&a).unwrap());
+        assert!(!swept(&host).has(&a).unwrap());
         act(&mut host, 6, "probe", vec![op(HostOp::BlobRelease(b))]).await;
-        assert!(host.blobs().has(&b).unwrap());
+        assert!(swept(&host).has(&b).unwrap());
         act(&mut host, 7, "other", vec![release_prefix(b"file/")]).await;
-        assert!(!host.blobs().has(&b).unwrap());
+        assert!(!swept(&host).has(&b).unwrap());
         assert!(
             host.view(Layer::Confirmed)
                 .scan(BLOBS, &Scan::prefix(b"line/"))
@@ -164,7 +164,7 @@ fn a_held_upload_can_gain_path_custody_without_rewriting_its_bundle() {
                 .unwrap(),
             None
         );
-        assert!(host.blobs().has(&id).unwrap());
+        assert!(swept(&host).has(&id).unwrap());
     });
 }
 
@@ -218,7 +218,7 @@ fn a_bundle_its_putter_took_once_a_program_holds_its_blob_lets_that_programs_rel
             indexed(&host),
             "no program holds it, so its bundle keeps it"
         );
-        assert!(host.blobs().has(&id).unwrap());
+        assert!(swept(&host).has(&id).unwrap());
         act(&mut host, 5, "probe", vec![hold(id, b"file/chunk")]).await;
         let by_another_account = Submission {
             signer: stranger.to_vec(),
@@ -240,7 +240,7 @@ fn a_bundle_its_putter_took_once_a_program_holds_its_blob_lets_that_programs_rel
             blob_reply("chunk", b"uploaded")
         );
         act(&mut host, 8, "probe", vec![release_prefix(b"file/")]).await;
-        assert!(!host.blobs().has(&id).unwrap());
+        assert!(!swept(&host).has(&id).unwrap());
     });
 }
 
@@ -307,7 +307,7 @@ fn a_putters_release_of_a_kind_drops_its_bundles_claims_and_the_blobs_no_program
             ],
         )
         .await;
-        assert!(ids.iter().all(|id| host.blobs().has(id).unwrap()));
+        assert!(ids.iter().all(|id| swept(&host).has(id).unwrap()));
         let release = |height: u64, from: u64, to: u64| Submission {
             salt: Some(height),
             ..submit(
@@ -336,7 +336,7 @@ fn a_putters_release_of_a_kind_drops_its_bundles_claims_and_the_blobs_no_program
         assert_eq!(abi::decode::<u64>(output(&other.submissions[0])), Ok(0));
         assert!(ids.iter().all(|id| indexed(&host, id)));
         assert!(
-            host.blobs().has(&orphan.id).unwrap(),
+            swept(&host).has(&orphan.id).unwrap(),
             "only its putter ends a bundle's custody"
         );
         let released = host.apply(block(5, vec![release(5, 0, 1)])).await.unwrap();
@@ -345,7 +345,7 @@ fn a_putters_release_of_a_kind_drops_its_bundles_claims_and_the_blobs_no_program
         assert!(!indexed(&host, &kept.id));
         assert!(indexed(&host, &code.id), "a release names one kind");
         assert!(
-            host.blobs().has(&orphan.id).unwrap(),
+            swept(&host).has(&orphan.id).unwrap(),
             "a bundle still receipting names it"
         );
         assert!(
@@ -356,7 +356,7 @@ fn a_putters_release_of_a_kind_drops_its_bundles_claims_and_the_blobs_no_program
         let last = host.apply(block(6, vec![release(6, 1, 2)])).await.unwrap();
         assert_eq!(abi::decode::<u64>(output(&last.submissions[0])), Ok(1));
         assert!(
-            !host.blobs().has(&orphan.id).unwrap(),
+            !swept(&host).has(&orphan.id).unwrap(),
             "its last claim went, so it goes"
         );
         act(
@@ -366,7 +366,7 @@ fn a_putters_release_of_a_kind_drops_its_bundles_claims_and_the_blobs_no_program
             vec![op(HostOp::BlobRelease(kept.id))],
         )
         .await;
-        assert!(!host.blobs().has(&kept.id).unwrap());
+        assert!(!swept(&host).has(&kept.id).unwrap());
     });
 }
 

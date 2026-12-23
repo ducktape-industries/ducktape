@@ -19,7 +19,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -51,6 +51,27 @@ impl Allowance {
                 })
                 .is_ok()
         })
+    }
+}
+
+/// The stated frames a link has seen: whether this side wrote any, and whether the peer did.
+#[derive(Clone, Default)]
+pub(super) struct Seen {
+    wrote: Arc<AtomicBool>,
+    heard: Arc<AtomicBool>,
+}
+
+impl Seen {
+    pub(super) fn wrote(&self) {
+        self.wrote.store(true, Ordering::SeqCst);
+    }
+
+    pub(super) fn heard(&self) {
+        self.heard.store(true, Ordering::SeqCst);
+    }
+
+    pub(super) fn unanswered(&self) -> bool {
+        self.wrote.load(Ordering::SeqCst) && !self.heard.load(Ordering::SeqCst)
     }
 }
 

@@ -1173,7 +1173,9 @@ fn a_branch_reopens_with_its_own_genesis_and_rejects_a_changed_parent_record() {
         parent
             .node
             .host()
-            .branch(context.child("copy"), child.path(), "child", record)
+            .fork_parent(record)
+            .unwrap()
+            .branch(context.child("copy"), child.path(), "child")
             .await
             .unwrap();
         let node = Node::open(context.child("reopen"), "child", child.path())

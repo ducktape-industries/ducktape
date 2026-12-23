@@ -131,7 +131,7 @@ pub const NODE_KEY: usize = 32;
 pub const NODE_SIGNATURE: usize = 64;
 pub const PROGRAM_ID: usize = 64;
 
-pub const SETTLED_TAG: usize = b"\xffducktape:settled".len();
+pub const SETTLED_TAG: usize = crate::prove::SETTLED.len();
 pub const SETTLED_FRAME: usize = SETTLED_TAG + BORSH_U64 + DIGEST;
 pub const BLOCK_FRAMES: u64 = 2;
 pub const BLOCK_ENVELOPE: usize = WIDEST_VARINT

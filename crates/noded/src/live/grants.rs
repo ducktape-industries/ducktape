@@ -31,7 +31,7 @@ pub trait Chain: Send + Sync + 'static {
     fn account(&self, key: &[u8]) -> Answered<'_, Option<Account>>;
     /// The grant of `program` for `account` in `room`: its own row, else for an account of this
     /// chain the `*` row, read together so no block falls between them. A row that does not
-    /// decode is a deny.
+    /// read is a deny.
     fn grant(&self, program: &str, room: &str, account: Account) -> Answered<'_, Option<Grant>>;
     /// Whether a client of `account` speaks and hears in `room` through `node`: one `program`
     /// names for it, or any with no row. A row that does not read names none.
@@ -65,13 +65,6 @@ pub trait Chain: Send + Sync + 'static {
 /// a linked network's user acts as here.
 pub fn of_this_chain(account: Account) -> bool {
     account < FOREIGN
-}
-
-/// A row as the relay reads it: absent, or decoded with one that does not read as the empty one,
-/// which lets no one do anything.
-fn decoded<T: borsh::BorshDeserialize + Default>(row: Option<Vec<u8>>) -> Option<T> {
-    let row = row?;
-    Some(abi::decode(&row).unwrap_or_default())
 }
 
 impl<E: crate::Context> Chain for Views<E> {
@@ -203,12 +196,17 @@ fn granted<E: crate::Context>(
     room: &str,
     account: Account,
 ) -> Option<Grant> {
-    let row = |key: &[u8]| source.get(Layer::Confirmed, program, key).ok().flatten();
-    if let Some(own) = decoded(row(&live::key(room, Some(account)))) {
-        return Some(own);
+    let row = |key: &[u8]| source.get(Layer::Confirmed, program, key).transpose();
+    let everyone = || {
+        let key = of_this_chain(account).then(|| live::key(room, None))?;
+        row(&key)
+    };
+    let row = row(&live::key(room, Some(account))).or_else(everyone)?;
+    let grant = row.ok().and_then(|row| abi::open::read(&row));
+    if grant.is_none() {
+        tracing::warn!(target: "ducktape::live", program, room, account, reason = "grant_unreadable", "this build cannot read the grant row that decides for an account, so the row lets it do nothing");
     }
-    let everyone = of_this_chain(account).then(|| live::key(room, None))?;
-    decoded(row(&everyone))
+    Some(grant.unwrap_or_default())
 }
 
 fn lets_through<E: crate::Context>(
@@ -219,10 +217,16 @@ fn lets_through<E: crate::Context>(
     node: &[u8],
 ) -> bool {
     let key = live::nodes_key(room, account);
-    let Ok(row) = source.get(Layer::Confirmed, program, &key) else {
-        return false;
+    let nodes = match source.get(Layer::Confirmed, program, &key) {
+        Ok(None) => return true,
+        Ok(Some(row)) => named_nodes(&row),
+        Err(_) => return false,
     };
-    decoded::<Vec<Vec<u8>>>(row).is_none_or(|nodes| nodes.iter().any(|named| named == node))
+    nodes.iter().any(|named| named == node)
+}
+
+fn named_nodes(row: &[u8]) -> Vec<Vec<u8>> {
+    abi::open::read(row).unwrap_or_default()
 }
 
 async fn identity_account<E: crate::Context>(
@@ -266,7 +270,7 @@ async fn carried<E: crate::Context>(
     let Ok(Ok(bytes)) = answered else {
         return None;
     };
-    abi::decode(&bytes).ok()
+    abi::open::read(&bytes)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -759,18 +763,25 @@ mod tests {
     }
 
     #[test]
-    fn a_row_that_is_not_a_grant_denies_rather_than_falls_through() {
-        assert_eq!(decoded::<Grant>(None), None);
-        assert_eq!(
-            decoded(Some(vec![0xff, 0xff, 0xff])),
-            Some(Grant::default())
-        );
-        let open = abi::encode(&Grant::all());
-        assert_eq!(decoded(Some(open)), Some(Grant::all()));
-        assert_eq!(
-            decoded::<Vec<Vec<u8>>>(Some(vec![0xff, 0xff, 0xff])),
-            Some(Vec::new()),
-            "nor a row that names no nodes lets any through"
-        );
+    fn a_row_that_is_no_grant_denies_and_one_with_a_later_builds_field_grants_what_it_did() {
+        hosted(|mut hosted| async move {
+            let set = |account: Option<Account>, value: Vec<u8>| {
+                let key = live::key("room", account);
+                Step::Op(HostOp::Set { key, value })
+            };
+            let later = abi::encode(&(Grant::all(), Some(7u64)));
+            let rows = vec![
+                set(None, abi::encode(&Grant::all())),
+                set(Some(42), vec![0xff, 0xff, 0xff]),
+                set(Some(43), later),
+            ];
+            hosted.apply(1, vec![("probe", abi::encode(&rows))]).await;
+
+            let source = hosted.host.source();
+            let granted = |account| granted(&source, "probe", "room", account);
+            assert_eq!(granted(41), Some(Grant::all()));
+            assert_eq!(granted(42), Some(Grant::default()));
+            assert_eq!(granted(43), Some(Grant::all()));
+        });
     }
 }

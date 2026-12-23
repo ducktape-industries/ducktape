@@ -1,6 +1,6 @@
-//! A placement with Lane binds enabled lanes under the program's current and earlier ids.
-//! A peer's stream is handed to one run with its life and custody, then read by that run's
-//! asks; a datagram batch is handed on unless a route forwards it.
+//! A placement with Lane binds enabled lanes under the program's current and earlier ids. A peer's
+//! stream is handed to one run with its life and custody, then read by that run's asks; datagrams are
+//! handed on unless a route forwards them. Past so many arrivals unfinished, the next waits.
 #[cfg(test)]
 mod tests;
 
@@ -12,9 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 
-use abi::role::halo::{
-    Arrived, Batch, Coordinator, Event, HttpAsked, KeptPeer, LaneAsk, StreamId,
-};
+use abi::role::halo::{Arrived, Batch, Coordinator, Event, HttpAsked, KeptPeer, LaneAsk, StreamId};
 use abi::{Refusal, reason};
 use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::ed25519::PublicKey;
@@ -24,7 +22,7 @@ use tokio::io::{
     AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream, ReadBuf, ReadHalf,
     WriteHalf,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinSet;
 
 use super::TARGET;
@@ -98,6 +96,7 @@ pub(crate) struct Arrival {
     pub(crate) event: Event,
     pub(crate) life: Life,
     pub(crate) custody: Custody,
+    pub(crate) room: OwnedSemaphorePermit,
 }
 
 /// A handed stream's halves in this halo's maps, taken out when its custody drops.
@@ -212,7 +211,8 @@ struct Shared<T: Transport> {
     writers: Mutex<HashMap<StreamId, Writer<T>>>,
     routes: Mutex<HashMap<String, Vec<Route>>>,
     next: AtomicU64,
-    arrivals: mpsc::Sender<Arrival>,
+    arrivals: mpsc::UnboundedSender<Arrival>,
+    unfinished: Arc<Semaphore>,
     tasks: Mutex<JoinSet<()>>,
 }
 
@@ -242,8 +242,8 @@ impl<T: Transport> Lanes<T> {
         program: &str,
         earlier: &[String],
         doors: Doors,
-    ) -> (Lanes<T>, mpsc::Receiver<Arrival>) {
-        let (arrivals, arrived) = mpsc::channel(ARRIVALS);
+    ) -> (Lanes<T>, mpsc::UnboundedReceiver<Arrival>) {
+        let (arrivals, arrived) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
             bound: Mutex::default(),
             readers: Mutex::default(),
@@ -251,6 +251,7 @@ impl<T: Transport> Lanes<T> {
             routes: Mutex::default(),
             next: AtomicU64::new(0),
             arrivals,
+            unfinished: Arc::new(Semaphore::new(ARRIVALS)),
             tasks: Mutex::new(JoinSet::new()),
         });
         let lanes = Lanes {
@@ -319,11 +320,8 @@ impl<T: Transport> Lanes<T> {
             .bound()
             .insert(lane.to_owned(), Bound { streams, datagrams });
         let (knocks, knocked_at) = mpsc::channel(LANE_BACKLOG);
-        self.shared.spawn(knocked(
-            self.shared.clone(),
-            lane.to_owned(),
-            knocked_at,
-        ));
+        self.shared
+            .spawn(knocked(self.shared.clone(), lane.to_owned(), knocked_at));
         self.doors.open(lane, knocks);
     }
 
@@ -620,13 +618,19 @@ impl<T: Transport> Shared<T> {
             .cloned()
     }
 
-    async fn hand(
+    async fn room(&self) -> OwnedSemaphorePermit {
+        let room = self.unfinished.clone().acquire_owned().await;
+        room.expect("a placement's room is never closed")
+    }
+
+    fn hand(
         &self,
         lane: &str,
         arrived: Arrived,
         life: Life,
         custody: Custody,
-    ) -> Result<(), mpsc::error::SendError<Arrival>> {
+        room: OwnedSemaphorePermit,
+    ) -> bool {
         let event = Event::Lane {
             lane: lane.to_owned(),
             arrived,
@@ -635,13 +639,18 @@ impl<T: Transport> Shared<T> {
             event,
             life,
             custody,
+            room,
         };
-        self.arrivals.send(arrival).await
+        self.arrivals.send(arrival).is_ok()
     }
 }
 
 async fn accepting<T: Transport>(shared: Arc<Shared<T>>, lane: String, streams: Arc<Streams<T>>) {
-    while let Some(inbound) = streams.accept().await {
+    loop {
+        let room = shared.room().await;
+        let Some(inbound) = streams.accept().await else {
+            return;
+        };
         let from = match inbound.relayed {
             true => Vec::new(),
             false => inbound.from.as_ref().to_vec(),
@@ -651,7 +660,7 @@ async fn accepting<T: Transport>(shared: Arc<Shared<T>>, lane: String, streams: 
         let stream = shared.adopt(Duplex::Halo(Box::pin(inbound.stream)));
         let custody = Custody::of(&shared, stream);
         let opened = Arrived::Opened { stream, from, meta };
-        if shared.hand(&lane, opened, life, custody).await.is_err() {
+        if !shared.hand(&lane, opened, life, custody, room) {
             return;
         }
     }
@@ -662,17 +671,21 @@ async fn knocked<T: Transport>(
     lane: String,
     mut knocks: mpsc::Receiver<Knock>,
 ) {
-    while let Some(Knock {
-        asked,
-        stream,
-        gone,
-    }) = knocks.recv().await
-    {
+    loop {
+        let room = shared.room().await;
+        let Some(knock) = knocks.recv().await else {
+            return;
+        };
+        let Knock {
+            asked,
+            stream,
+            gone,
+        } = knock;
         let life = Life::door(gone);
         let stream = shared.adopt(Duplex::Door(stream));
         let custody = Custody::of(&shared, stream);
         let http = Arrived::Http { stream, asked };
-        if shared.hand(&lane, http, life, custody).await.is_err() {
+        if !shared.hand(&lane, http, life, custody, room) {
             return;
         }
     }
@@ -721,7 +734,8 @@ async fn receiving<T: Transport>(
             batch: handed,
         };
         let (life, unheld) = (Life::placement(), Custody::nothing());
-        if shared.hand(&lane, batch, life, unheld).await.is_err() {
+        let room = shared.room().await;
+        if !shared.hand(&lane, batch, life, unheld, room) {
             return;
         }
     }

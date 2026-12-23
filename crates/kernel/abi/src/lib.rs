@@ -8,6 +8,7 @@ pub mod carrier;
 pub mod chain;
 pub mod founding;
 pub mod kernel;
+pub mod open;
 pub mod prove;
 pub mod session;
 pub mod version;
@@ -740,6 +741,7 @@ pub mod role {
         /// The lane byte on the wire: a stream hello's first byte, a
         /// datagram's first byte.
         pub type LaneId = u8;
+        pub const UNNUMBERED: LaneId = LaneId::MAX;
         pub const MAX_NAME: usize = 64;
 
         /// The priority a halo stream is served at: Critical outranks
@@ -818,40 +820,27 @@ pub mod role {
             pub list: Vec<Coordinator>,
         }
 
-        /// What a placement lets its code do beyond verified chain reads.
-        #[derive(
-            Clone,
-            Copy,
-            Debug,
-            PartialEq,
-            Eq,
-            PartialOrd,
-            Ord,
-            Hash,
-            BorshSerialize,
-            BorshDeserialize,
-            BorshSchema,
-        )]
-        #[borsh(use_discriminant = true)]
-        #[repr(u8)]
-        pub enum Capability {
-            Http = 0,
-            Secrets = 1,
-            /// Runs sandboxed in the placement's folder and the folders the computer's operator
-            /// opens to runs (`ProcessAsk::Steps`).
-            Process = 2,
-            /// Reads and writes files inside the placement's folder, its secrets left out.
-            Workdir = 3,
-            Submit = 4,
-            Lane = 5,
-            /// Runs commands on the computer, unconfined (`ProcessAsk::Run`, `Start`) or confined to
-            /// a `Scope` (`RunWithin`, `StartWithin`, then `NextWithin`, `StopWithin`), each kept by
-            /// its keeper, named with `StartKept` and found again with `Held`, and lets
-            /// Workdir reach past the placement's folder: anywhere, or as far as a `Scope`
-            /// (`ReadWithin`, `WriteWithin`, `WalkWithin`).
-            Shell = 6,
-            Screen = 8,
-            Input = 9,
+        crate::words! {
+            /// What a placement lets its code do beyond verified chain reads.
+            pub enum Capability {
+                Http = 0,
+                Secrets = 1,
+                /// Runs sandboxed in the placement's folder and the folders the computer's operator
+                /// opens to runs (`ProcessAsk::Steps`).
+                Process = 2,
+                /// Reads and writes files inside the placement's folder, its secrets left out.
+                Workdir = 3,
+                Submit = 4,
+                Lane = 5,
+                /// Runs commands on the computer, unconfined (`ProcessAsk::Run`, `Start`) or confined to
+                /// a `Scope` (`RunWithin`, `StartWithin`, then `NextWithin`, `StopWithin`), each kept by
+                /// its keeper, named with `StartKept` and found again with `Held`, and lets
+                /// Workdir reach past the placement's folder: anywhere, or as far as a `Scope`
+                /// (`ReadWithin`, `WriteWithin`, `WalkWithin`).
+                Shell = 6,
+                Screen = 8,
+                Input = 9,
+            }
         }
 
         impl Capability {
@@ -888,6 +877,7 @@ pub mod role {
                     Capability::Shell => "shell",
                     Capability::Screen => "screen",
                     Capability::Input => "input",
+                    Capability::Other(_) => "a grant this build has no name for",
                 }
             }
         }
@@ -1896,7 +1886,7 @@ pub mod role {
             pub const NODE_PREFIX: &str = "ducktape-";
 
             #[derive(
-                Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema,
+                Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema,
             )]
             pub enum Method {
                 Get,
@@ -1904,16 +1894,19 @@ pub mod role {
                 Put,
                 Patch,
                 Delete,
+                /// Any other method, by the token HTTP sends.
+                Named(String),
             }
 
             impl Method {
-                pub fn as_str(self) -> &'static str {
+                pub fn as_str(&self) -> &str {
                     match self {
                         Method::Get => "GET",
                         Method::Post => "POST",
                         Method::Put => "PUT",
                         Method::Patch => "PATCH",
                         Method::Delete => "DELETE",
+                        Method::Named(token) => token,
                     }
                 }
             }
@@ -1951,7 +1944,7 @@ pub mod role {
             }
 
             impl Head {
-                pub fn check_url(&self) -> Result<(), Refusal> {
+                pub fn check(&self) -> Result<(), Refusal> {
                     let after_scheme = self
                         .target
                         .strip_prefix("https://")
@@ -2283,14 +2276,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_retired_listen_byte_reads_as_no_capability() {
+    fn the_retired_listen_byte_reads_as_no_capability_this_build_names() {
         use crate::role::halo::Capability;
         let bytes: Vec<u8> = Capability::ALL
             .iter()
             .map(|grant| borsh::to_vec(grant).unwrap()[0])
             .collect();
         assert_eq!(bytes, vec![0, 1, 2, 3, 4, 5, 6, 8, 9]);
-        assert!(borsh::from_slice::<Capability>(&[7]).is_err());
+        let retired = borsh::from_slice::<Capability>(&[7]).unwrap();
+        assert_eq!(retired, Capability::Other(7));
     }
 
     #[test]
@@ -2623,7 +2617,7 @@ mod tests {
         };
         let url = "https://api.example.org/v1/messages";
         for fits in [url, "http://127.0.0.1:8080/x?y=1"] {
-            assert_eq!(head(&[], fits).check_url(), Ok(()), "{fits}");
+            assert_eq!(head(&[], fits).check(), Ok(()), "{fits}");
         }
         for unfit in [
             "/v1/messages",
@@ -2631,7 +2625,7 @@ mod tests {
             "https:///path",
             "https://host/a b",
         ] {
-            let refusal = head(&[], unfit).check_url().unwrap_err();
+            let refusal = head(&[], unfit).check().unwrap_err();
             assert_eq!(refusal.reason, reason::INVALID_INPUT, "{unfit}");
         }
         for fits in ["/", "/v1/messages", "/v1/models/m?beta=true", "/a..b/c."] {

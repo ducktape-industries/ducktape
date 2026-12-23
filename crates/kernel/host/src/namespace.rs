@@ -12,8 +12,8 @@ use crate::{Error, Result, SubmissionId, corrupt};
 
 pub const BLOBS: &str = "$blobs";
 pub const PROGRAMS: &str = "$programs";
-pub const NETWORK: &str = "$network";
 pub use abi::chain::RECENT;
+pub use abi::prove::{NETWORK, validators_key as epoch_validators};
 pub const SPENT: &str = "$spent";
 pub const PARKED: &str = "$parked";
 pub const RESERVED: [&str; 6] = [BLOBS, PROGRAMS, NETWORK, RECENT, SPENT, PARKED];
@@ -165,10 +165,6 @@ pub fn carried<'a>(key: &'a [u8], row: &'a [u8]) -> Result<Vec<&'a [u8]>> {
 
 pub fn epoch(number: u64) -> Vec<u8> {
     [EPOCHS, number.to_string().as_bytes()].concat()
-}
-
-pub fn epoch_validators(number: u64) -> Vec<u8> {
-    format!("validators/{number}").into_bytes()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]

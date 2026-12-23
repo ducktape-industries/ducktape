@@ -153,7 +153,7 @@ async fn adopting<E: Context, X: Bulk>(
         };
         let unserved = crate::installed(&asking, code, &mut joining).await?;
         if unserved.is_empty() {
-            node.host().drop_unnamed(&fetched, node.now()).await?;
+            node.host().mark_unnamed(&fetched, node.now()).await?;
             let closing = checked.into_closing();
             let joined = Joined::over(node, closing.head.anchor).await?;
             if let Some(dir) = dir {

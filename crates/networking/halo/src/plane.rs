@@ -16,7 +16,7 @@ use crate::class::{Class, capped, claimed};
 use crate::members::Members;
 use crate::pacer::{Paced, Pacer};
 use crate::transport::{Error, Transport};
-use crate::{Lane, LaneId};
+use crate::{Lane, LaneId, UNNUMBERED};
 
 #[derive(Debug, thiserror::Error)]
 #[error("lane {0} is already bound")]
@@ -30,10 +30,70 @@ pub struct Inbound<S> {
     pub stream: Paced<S>,
 }
 
+/// How a stream or datagram says its lane: the byte the chain numbered it with, or, where the chain
+/// had none left, [`UNNUMBERED`] and the lane's name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Called {
+    Number(LaneId),
+    Name(String),
+}
+
+impl Called {
+    fn of(id: LaneId, name: &str) -> Called {
+        match id {
+            UNNUMBERED => Called::Name(name.to_owned()),
+            id => Called::Number(id),
+        }
+    }
+
+    fn write(&self, wire: &mut Vec<u8>) {
+        match self {
+            Called::Number(id) => wire.push(*id),
+            Called::Name(name) => {
+                let name = name.as_bytes();
+                let length = u8::try_from(name.len()).expect("a lane's name fits MAX_NAME");
+                wire.extend_from_slice(&[UNNUMBERED, length]);
+                wire.extend_from_slice(name);
+            }
+        }
+    }
+
+    fn split(frame: &[u8]) -> Option<(Called, &[u8])> {
+        let (&first, rest) = frame.split_first()?;
+        if first != UNNUMBERED {
+            return Some((Called::Number(first), rest));
+        }
+        let (&length, rest) = rest.split_first()?;
+        let (name, rest) = rest.split_at_checked(usize::from(length))?;
+        let name = std::str::from_utf8(name).ok()?;
+        Some((Called::Name(name.to_owned()), rest))
+    }
+
+    async fn read<S: AsyncRead + Unpin>(stream: &mut S) -> std::io::Result<Called> {
+        let first = stream.read_u8().await?;
+        if first != UNNUMBERED {
+            return Ok(Called::Number(first));
+        }
+        let mut name = vec![0; usize::from(stream.read_u8().await?)];
+        stream.read_exact(&mut name).await?;
+        let name = String::from_utf8(name).map_err(std::io::Error::other)?;
+        Ok(Called::Name(name))
+    }
+}
+
+impl std::fmt::Display for Called {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Called::Number(id) => id.fmt(f),
+            Called::Name(name) => name.fmt(f),
+        }
+    }
+}
+
 struct Hello {
-    lane: LaneId,
+    lane: Called,
     relayed: bool,
-    class: Class,
+    class: Result<Class, u8>,
     meta: Vec<u8>,
 }
 
@@ -59,6 +119,8 @@ pub enum Refusal {
     BacklogFull = 4,
     #[error("the lane's binding there takes no relayed stream")]
     Unrelayed = 5,
+    #[error("it has no class by the byte the stream asked for")]
+    NoClass = 6,
 }
 
 impl Refusal {
@@ -69,6 +131,7 @@ impl Refusal {
             Refusal::Unbound,
             Refusal::BacklogFull,
             Refusal::Unrelayed,
+            Refusal::NoClass,
         ]
         .into_iter()
         .find(|refusal| *refusal as u8 == byte)
@@ -81,6 +144,7 @@ impl Refusal {
             Refusal::Unbound => "unbound",
             Refusal::BacklogFull => "backlog_full",
             Refusal::Unrelayed => "unrelayed",
+            Refusal::NoClass => "no_class",
         }
     }
 }
@@ -100,6 +164,11 @@ struct Shared<T: Transport> {
 }
 
 impl<T: Transport> Shared<T> {
+    fn meter(&self, lane: &str, peer: &PublicKey) -> crate::traffic::Meter {
+        self.traffic
+            .at(lane, peer, || self.members.dialable(peer))
+    }
+
     fn served(&self, serves: impl Fn(&Lane) -> bool) -> Option<Lane> {
         self.lanes
             .read()
@@ -115,22 +184,25 @@ impl<T: Transport> Shared<T> {
         self.served(|lane| lane.name == name)
     }
 
-    /// The lane wire id `id` names, while the table lists it enabled.
-    async fn id_at(&self, to: &PublicKey, lane: &Lane) -> Result<LaneId, Error> {
+    async fn called_at(&self, to: &PublicKey, lane: &Lane) -> Result<Called, Error> {
         let member = self.members.seated(to);
         if member {
-            return Ok(lane.id);
+            return Ok(Called::of(lane.id, &lane.name));
         }
         let reachable = self.members.peered(to) || self.transport.holds_link(to);
         let peer = reachable && lane.cap != Class::Critical;
         if !peer {
             return Err(Error::Unreachable(to.clone()));
         }
-        self.transport.lane_of(to, &lane.name).await
+        let id = self.transport.lane_of(to, &lane.name).await?;
+        Ok(Called::of(id, &lane.name))
     }
 
-    fn numbered(&self, id: LaneId) -> Option<Lane> {
-        self.served(|lane| lane.id == id)
+    fn called(&self, called: &Called) -> Option<Lane> {
+        match called {
+            Called::Number(id) => self.served(|lane| lane.id == *id),
+            Called::Name(name) => self.named(name),
+        }
     }
 
     fn listed(&self, name: &str) -> bool {
@@ -196,6 +268,12 @@ impl<T: Transport> Plane<T> {
             datagrams: Mutex::default(),
             served: watch::channel(()).0,
             taking,
+        });
+        let metered = Arc::downgrade(&shared);
+        shared.transport.on_forgotten(move |key| {
+            if let Some(shared) = metered.upgrade() {
+                shared.traffic.forget(key);
+            }
         });
         let tasks = vec![
             tokio::spawn(accepting(shared.clone())),
@@ -399,21 +477,21 @@ async fn arrived<T: Transport>(shared: Arc<Shared<T>>, from: PublicKey, mut stre
     if !taken {
         return;
     }
-    let (lane, backlog) = match admitted(&shared, &from, &hello) {
+    let (lane, asked, backlog) = match admitted(&shared, &from, &hello) {
         Ok(admitted) => admitted,
-        Err(refusal) => return refuse(stream, &from, hello.lane, refusal).await,
+        Err(refusal) => return refuse(stream, &from, &hello.lane, refusal).await,
     };
     let Ok(room) = backlog.try_reserve() else {
-        return refuse(stream, &from, hello.lane, Refusal::BacklogFull).await;
+        return refuse(stream, &from, &hello.lane, Refusal::BacklogFull).await;
     };
     let validator = !hello.relayed && shared.members.validator(&from);
-    let class = capped(claimed(hello.class, validator), lane.cap);
+    let class = capped(claimed(asked, validator), lane.cap);
     let taken = async {
         stream.write_u8(TAKEN).await?;
         stream.flush().await
     };
     if let Err(error) = taken.await {
-        tracing::debug!(target: "ducktape::halo", %from, lane = hello.lane, %error, "halo could not tell a stream's opener it was taken");
+        tracing::debug!(target: "ducktape::halo", %from, lane = %hello.lane, %error, "halo could not tell a stream's opener it was taken");
         return;
     }
     room.send(Inbound {
@@ -424,7 +502,7 @@ async fn arrived<T: Transport>(shared: Arc<Shared<T>>, from: PublicKey, mut stre
         stream: shared
             .pacer
             .pace(stream, class)
-            .measured(shared.traffic.at(&lane.name, &from)),
+            .measured(shared.meter(&lane.name, &from)),
     });
 }
 
@@ -432,8 +510,9 @@ fn admitted<T: Transport>(
     shared: &Shared<T>,
     from: &PublicKey,
     hello: &Hello,
-) -> Result<(Lane, Backlog<T::Stream>), Refusal> {
-    let lane = shared.numbered(hello.lane).ok_or(Refusal::NoLane)?;
+) -> Result<(Lane, Class, Backlog<T::Stream>), Refusal> {
+    let lane = shared.called(&hello.lane).ok_or(Refusal::NoLane)?;
+    let class = hello.class.map_err(|_| Refusal::NoClass)?;
     let seated = !hello.relayed && shared.members.seated(from);
     let open = lane.cap != Class::Critical || seated;
     if !open {
@@ -448,13 +527,13 @@ fn admitted<T: Transport>(
     if unrelayed {
         return Err(Refusal::Unrelayed);
     }
-    Ok((lane, binding.backlog.clone()))
+    Ok((lane, class, binding.backlog.clone()))
 }
 
 async fn refuse<S: AsyncWrite + Unpin>(
     mut stream: S,
     from: &PublicKey,
-    lane: LaneId,
+    lane: &Called,
     refusal: Refusal,
 ) {
     let told = async {
@@ -462,15 +541,14 @@ async fn refuse<S: AsyncWrite + Unpin>(
         stream.flush().await
     };
     let told = told.await.is_ok();
-    tracing::debug!(target: "ducktape::halo", %from, lane, reason = refusal.reason(), %refusal, told, "halo refused a stream");
+    tracing::debug!(target: "ducktape::halo", %from, %lane, reason = refusal.reason(), %refusal, told, "halo refused a stream");
 }
 
 async fn read_hello<S: AsyncRead + Unpin>(stream: &mut S) -> std::io::Result<Hello> {
-    let lane = stream.read_u8().await?;
+    let lane = Called::read(stream).await?;
     let told = stream.read_u8().await?;
     let relayed = told & RELAYED != 0;
-    let class = Class::try_from(told & !RELAYED)
-        .map_err(|byte| std::io::Error::other(format!("{byte} names no class")))?;
+    let class = Class::try_from(told & !RELAYED);
     let len = usize::from(stream.read_u16_le().await?);
     let mut meta = vec![0; len];
     stream.read_exact(&mut meta).await?;
@@ -484,7 +562,7 @@ async fn read_hello<S: AsyncRead + Unpin>(stream: &mut S) -> std::io::Result<Hel
 
 async fn write_hello<S: AsyncWrite + Unpin>(
     stream: &mut S,
-    lane: LaneId,
+    lane: &Called,
     class: Class,
     meta: &[u8],
     relayed: bool,
@@ -495,7 +573,7 @@ async fn write_hello<S: AsyncWrite + Unpin>(
         )));
     };
     let mut hello = Vec::with_capacity(4 + meta.len());
-    hello.push(lane);
+    lane.write(&mut hello);
     let relayed = if relayed { RELAYED } else { 0 };
     hello.push(u8::from(class) | relayed);
     hello.extend_from_slice(&len.to_le_bytes());
@@ -512,7 +590,7 @@ async fn opened<T: Transport>(
     meta: &[u8],
     relayed: bool,
 ) -> Result<Paced<T::Stream>, Error> {
-    let meter = shared.traffic.at(name, to);
+    let meter = shared.meter(name, to);
     match open_stream(shared, name, to, class, meta, relayed).await {
         Ok(stream) => Ok(stream.measured(meter)),
         Err(error) => {
@@ -533,9 +611,9 @@ async fn open_stream<T: Transport>(
     let Some(lane) = shared.named(name) else {
         return Err(Error::NoLane(name.to_owned()));
     };
-    let id = shared.id_at(to, &lane).await?;
+    let called = shared.called_at(to, &lane).await?;
     let mut stream = shared.transport.connect(to).await?;
-    write_hello(&mut stream, id, class, meta, relayed).await?;
+    write_hello(&mut stream, &called, class, meta, relayed).await?;
     stream.flush().await?;
     match stream.read_u8().await? {
         TAKEN => Ok(shared.pacer.pace(stream, capped(class, lane.cap))),
@@ -593,10 +671,10 @@ impl<T: Transport> Drop for Streams<T> {
 
 async fn demuxing<T: Transport>(shared: Arc<Shared<T>>) {
     while let Some((from, frame)) = shared.transport.recv_datagram().await {
-        let Some((&id, payload)) = frame.split_first() else {
+        let Some((called, payload)) = Called::split(&frame) else {
             continue;
         };
-        let Some(lane) = shared.numbered(id) else {
+        let Some(lane) = shared.called(&called) else {
             continue;
         };
         let open = lane.cap != Class::Critical || shared.members.seated(&from);
@@ -612,7 +690,7 @@ async fn demuxing<T: Transport>(shared: Arc<Shared<T>>) {
         let Some(queues) = queues else {
             continue;
         };
-        let meter = shared.traffic.at(&lane.name, &from);
+        let meter = shared.meter(&lane.name, &from);
         meter.bytes_received(payload.len() as u64);
         meter.datagrams_received(1);
         let dropped = queues.push(from, payload.to_vec());
@@ -630,7 +708,7 @@ pub struct Datagrams<T: Transport> {
 
 impl<T: Transport> Datagrams<T> {
     pub async fn send(&self, to: &PublicKey, payload: &[u8]) -> Result<(), Error> {
-        let meter = self.shared.traffic.at(&self.name, to);
+        let meter = self.shared.meter(&self.name, to);
         let sent = self.send_datagram(to, payload).await;
         match &sent {
             Ok(()) => {
@@ -646,9 +724,9 @@ impl<T: Transport> Datagrams<T> {
         let Some(lane) = self.shared.named(&self.name) else {
             return Err(Error::NoLane(self.name.clone()));
         };
-        let id = self.shared.id_at(to, &lane).await?;
+        let called = self.shared.called_at(to, &lane).await?;
         let mut frame = Vec::with_capacity(1 + payload.len());
-        frame.push(id);
+        called.write(&mut frame);
         frame.extend_from_slice(payload);
         self.shared
             .transport

@@ -77,7 +77,7 @@ fn reads(blobs: &Blobs, versions: &[(BlobId, Vec<u8>)]) {
 }
 
 fn deltas(blobs: &Blobs, versions: &[(BlobId, Vec<u8>)]) -> usize {
-    let mut log = blobs.log();
+    let log = blobs.reading();
     versions
         .iter()
         .filter(|(id, _)| matches!(log.hit(id).unwrap(), Some(Hit::Logged { logged, .. }) if logged.base().is_some()))
@@ -90,6 +90,14 @@ fn a_base(blobs: &Blobs, versions: &[(BlobId, Vec<u8>)]) -> usize {
         .iter()
         .position(|(id, _)| log.dependents(id).unwrap() > 0)
         .expect("some version is another's base")
+}
+
+/// Sweeps, by a state that names these, until no doomed blob whose last delta went is left to ask of.
+fn swept(blobs: &Blobs, named: &[BlobId]) {
+    blobs.retention().committed(1, sweep_tests::names(named));
+    while !blobs.log().freed(1).is_empty() {
+        blobs.sweep().unwrap();
+    }
 }
 
 #[test]
@@ -118,6 +126,37 @@ fn versions_pack_into_deltas_that_read_back_whole_by_range_and_streamed() {
         again.packed, 0,
         "a packer that saw everything packs nothing more"
     );
+}
+
+fn rows_read(ask: impl FnOnce()) -> u64 {
+    let before = ROWS_READ.with(std::cell::Cell::get);
+    ask();
+    ROWS_READ.with(std::cell::Cell::get) - before
+}
+
+#[test]
+fn whether_a_delta_is_held_and_how_long_it_is_costs_one_row_however_deep_its_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let blobs = sized(dir.path());
+    let versions = put_versions(&blobs, 30);
+    packed_all(&blobs);
+    let deepest = versions
+        .iter()
+        .map(|(id, body)| {
+            assert_eq!(rows_read(|| assert!(blobs.has(id).unwrap())), 1);
+            let stat = || {
+                let header = blobs.stat(id).unwrap().unwrap();
+                assert_eq!(
+                    (header.kind.as_str(), header.len),
+                    ("chunk", body.len() as u64)
+                );
+            };
+            assert_eq!(rows_read(stat), 1);
+            rows_read(|| assert!(blobs.get(id).unwrap().is_some()))
+        })
+        .max()
+        .unwrap();
+    assert!(deepest > 2, "no version lies past one base: {deepest}");
 }
 
 #[test]
@@ -172,6 +211,8 @@ fn a_removed_base_keeps_its_bytes_until_its_last_delta_goes_even_across_a_reopen
             blobs.remove(id).unwrap();
         }
     }
+    assert!(blobs.has(&versions[base].0).unwrap(), "the state is asked");
+    swept(&blobs, &[]);
     assert!(
         !blobs.has(&versions[base].0).unwrap(),
         "the base goes with its last delta"
@@ -405,8 +446,29 @@ fn others(versions: &[(BlobId, Vec<u8>)], but: usize) -> Vec<BlobId> {
         .collect()
 }
 
+#[test]
+fn a_removal_walks_no_rows_of_the_index_however_many_went_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let blobs = sized(dir.path());
+    let versions = put_versions(&blobs, 30);
+    packed_all(&blobs);
+    let ids: Vec<BlobId> = versions.iter().map(|(id, _)| *id).collect();
+    let walked = blobs.log().walks();
+    for page in ids.chunks(10) {
+        assert!(blobs.remove_page(page).unwrap().is_empty());
+    }
+    swept(&blobs, &[]);
+    assert_eq!(blobs.log().walks(), walked);
+    for id in &ids {
+        assert!(
+            !blobs.has(id).unwrap(),
+            "every base goes with its last delta"
+        );
+    }
+}
+
 /// Review 460 #1: a stop after a doomed base's last dependent is tombed and before the base is
-/// buried reopens, and the reopen buries the base.
+/// buried reopens, and the next sweep buries the base.
 #[test]
 fn a_stop_between_a_last_dependents_tomb_and_its_bases_reopens() {
     let dir = tempfile::tempdir().unwrap();
@@ -427,11 +489,56 @@ fn a_stop_between_a_last_dependents_tomb_and_its_bases_reopens() {
         versions[base].0
     };
     let blobs = sized(dir.path());
-    assert!(
-        !blobs.has(&base).unwrap(),
-        "the reopen buries the freed base"
-    );
+    swept(&blobs, &[]);
+    assert!(!blobs.has(&base).unwrap());
     assert!(!blobs.log().doomed(&base).unwrap());
+}
+
+/// Review 10 of core change 1157, 1A: a put again lifts a doom by an index row, which a stop may lose.
+#[test]
+fn a_doomed_base_the_state_names_stays_once_its_deltas_go() {
+    let dir = tempfile::tempdir().unwrap();
+    let blobs = sized(dir.path());
+    let versions = put_versions(&blobs, 30);
+    packed_all(&blobs);
+    let base = a_base(&blobs, &versions);
+    let id = versions[base].0;
+    blobs.remove(&id).unwrap();
+    assert!(blobs.log().doomed(&id).unwrap());
+    blobs.retention().keep(&others(&versions, base), 1).unwrap();
+    blobs.retention().committed(1, sweep_tests::names(&[id]));
+    blobs.sweep().unwrap();
+    swept(&blobs, &[id]);
+    assert_eq!(blobs.log().dependents(&id).unwrap(), 0);
+    reads(&blobs, &versions[base..=base]);
+    assert!(!blobs.log().doomed(&id).unwrap());
+}
+
+/// Review 10 of core change 1157, 1B: an open that replays the last delta's tomb, the base's and the
+/// base put again leaves that put where it is.
+#[test]
+fn a_replay_of_a_doomed_bases_release_keeps_its_next_put() {
+    let (dir, stop) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let blobs = sized(dir.path());
+    let versions = put_versions(&blobs, 30);
+    packed_all(&blobs);
+    let base = a_base(&blobs, &versions);
+    let (id, body) = &versions[base];
+    blobs.remove(id).unwrap();
+    copy_dir(dir.path(), stop.path());
+    for other in others(&versions, base) {
+        blobs.remove(&other).unwrap();
+    }
+    swept(&blobs, &[]);
+    assert!(!blobs.has(id).unwrap());
+    let mut stage = Stage::default();
+    stage.put(HashKind::Sha256, "chunk", body).unwrap();
+    blobs.promote(stage).unwrap();
+    copy_dir(&dir.path().join(SEGMENTS), &stop.path().join(SEGMENTS));
+    let blobs = sized(stop.path());
+    reads(&blobs, &versions[base..=base]);
+    swept(&blobs, &[*id]);
+    reads(&blobs, &versions[base..=base]);
 }
 
 #[test]
@@ -446,6 +553,7 @@ fn a_blob_put_after_its_doomed_bases_go_inherits_none_of_their_doom() {
     for id in others(&versions, base) {
         blobs.remove(&id).unwrap();
     }
+    swept(&blobs, &[]);
     assert!(versions.iter().all(|(id, _)| !blobs.has(id).unwrap()));
     let body = version(1000);
     let mut stage = Stage::default();
@@ -793,4 +901,91 @@ fn a_large_blob_stays_whole_and_a_large_delta_goes_back_whole() {
     reads(&blobs, &versions);
     blobs.tidy().unwrap();
     reads(&blobs, &versions);
+}
+
+/// BLOB_BENCH_FILES=<files>: twelve versions of each are put and packed into chains, then a block
+/// reads 500 of them and commits 20 more, alone and beside threads that read all the while.
+#[test]
+#[ignore]
+fn bench_a_block_beside_readers() {
+    let files: u64 = std::env::var("BLOB_BENCH_FILES").unwrap().parse().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let blobs = Blobs::open(dir.path()).unwrap();
+    let body = |file: u64, version: u64| -> Vec<u8> {
+        (0..40u64)
+            .map(|line| match line == version {
+                true => format!("line {line} of file {file} as version {version} changed it\n"),
+                false => format!(
+                    "line {line} of file {file}, {:016x}\n",
+                    (file * 41 + line).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ),
+            })
+            .collect::<String>()
+            .into_bytes()
+    };
+    let mut ids = Vec::new();
+    for some in 0..files.div_ceil(100) {
+        for version in 0..12 {
+            let mut stage = Stage::default();
+            for file in some * 100..(some + 1) * 100 {
+                ids.push(
+                    stage
+                        .put(HashKind::Sha256, "tree", &body(file, version))
+                        .unwrap(),
+                );
+            }
+            blobs.promote(stage).unwrap();
+        }
+    }
+    println!("put {} blobs", ids.len());
+    println!("{:?}", packed_all(&blobs));
+    let ids = &ids;
+    let read = |blobs: &Blobs, state: &mut u64| {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        let id = &ids[(*state % ids.len() as u64) as usize];
+        assert!(blobs.get(id).unwrap().is_some());
+    };
+    for readers in [0u64, 1, 4, 8] {
+        let over = std::sync::atomic::AtomicBool::new(false);
+        let served = AtomicU64::new(0);
+        let mut looked = Vec::new();
+        let mut waited = Vec::new();
+        let began = Instant::now();
+        std::thread::scope(|scope| {
+            for reader in 0..readers {
+                let (over, served, blobs) = (&over, &served, &blobs);
+                scope.spawn(move || {
+                    let mut state = reader + 77;
+                    while !over.load(Ordering::Relaxed) {
+                        read(blobs, &mut state);
+                        served.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+            let mut state = 5;
+            for round in 0..60u64 {
+                let at = Instant::now();
+                for _ in 0..500 {
+                    read(&blobs, &mut state);
+                }
+                looked.push(at.elapsed());
+                let mut stage = Stage::default();
+                for n in 0..20u64 {
+                    let fresh = body(files + 1 + readers * 10_000 + round * 100 + n, 0);
+                    stage.put(HashKind::Sha256, "tree", &fresh).unwrap();
+                }
+                waited.push(blobs.promote(stage).unwrap().waiting);
+            }
+            over.store(true, Ordering::Relaxed);
+        });
+        let rate = served.load(Ordering::Relaxed) as f64 / began.elapsed().as_secs_f64();
+        looked.sort();
+        waited.sort();
+        println!(
+            "readers {readers}: a block's 500 reads {:?} median {:?} worst, its commit waited {:?} median {:?} worst, readers served {rate:.0}/s",
+            looked[30], looked[59], waited[30], waited[59]
+        );
+    }
 }

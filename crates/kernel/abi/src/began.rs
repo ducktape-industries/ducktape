@@ -1,13 +1,15 @@
 //! The protocol version each tag of what a frame or a program asks the kernel began at. A node
 //! decodes under the version its network voted, so a later tag refuses there as it does on a
-//! build that never knew it. A new tag gets its row in [`LATER`].
+//! build that never knew it. A new tag gets its row in [`LATER`], and a new word of an enum that
+//! has `Other` gets `Other`'s version: every build reads its byte from there on.
 use std::sync::LazyLock;
 
 use borsh::BorshDeserialize;
 use borsh::schema::{BorshSchemaContainer, Definition, Fields};
 
+use crate::open::{OTHER, OTHER_TAG};
 use crate::version::Version;
-use crate::{HostOp, Refusal, Scheme, carrier, reason, role::reads};
+use crate::{HostOp, Refusal, Scheme, carrier, open, reason, role::reads};
 
 pub const FIRST: u64 = Version::First as u64;
 
@@ -22,12 +24,20 @@ pub struct Later {
     pub version: Version,
 }
 
-pub const LATER: &[Later] = &[Later {
-    kind: SCHEME,
-    tag: Scheme::SlhDsaSha2_192s as u8,
-    name: "SlhDsaSha2_192s",
-    version: Version::Bulk,
-}];
+pub const LATER: &[Later] = &[
+    Later {
+        kind: SCHEME,
+        tag: Scheme::SlhDsaSha2_192s as u8,
+        name: "SlhDsaSha2_192s",
+        version: Version::Bulk,
+    },
+    Later {
+        kind: "Capability",
+        tag: OTHER_TAG,
+        name: OTHER,
+        version: Version::OpenWords,
+    },
+];
 
 pub fn began(kind: &str, tag: u8) -> u64 {
     LATER
@@ -204,16 +214,21 @@ impl Walk<'_> {
             } => {
                 let at = self.at;
                 let tag = self.number(usize::from(*tag_width))?;
-                let begins =
-                    u8::try_from(tag).map_or(FIRST, |tag| began(self.root.kind(declared), tag));
+                let named = variants
+                    .iter()
+                    .find(|(discriminant, _, _)| u64::try_from(*discriminant) == Ok(tag));
+                let other = || {
+                    variants
+                        .iter()
+                        .find(|(discriminant, name, _)| open::other(*discriminant, name))
+                };
+                let (discriminant, _, fields) = named.or_else(other).ok_or(Stop::Ended)?;
+                let begins = u8::try_from(*discriminant)
+                    .map_or(FIRST, |tag| began(self.root.kind(declared), tag));
                 if begins > self.version {
                     return Err(Stop::Unread(at));
                 }
-                let variant = variants
-                    .iter()
-                    .find(|(discriminant, _, _)| u64::try_from(*discriminant) == Ok(tag))
-                    .ok_or(Stop::Ended)?;
-                self.over(&variant.2)
+                self.over(fields)
             }
             Definition::Struct { fields } => match fields {
                 Fields::NamedFields(fields) => {

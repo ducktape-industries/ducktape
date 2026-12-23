@@ -27,7 +27,12 @@ fn posted(uri: &str, body: &'static str) -> Request<Body> {
         .unwrap()
 }
 
-async fn answer(stream: &mut DuplexStream, status: u16, headers: Vec<(String, Vec<u8>)>, body: &[u8]) {
+async fn answer(
+    stream: &mut DuplexStream,
+    status: u16,
+    headers: Vec<(String, Vec<u8>)>,
+    body: &[u8],
+) {
     let head = abi::encode(&HttpAnswer { status, headers });
     let length = u32::try_from(head.len()).unwrap();
     stream.write_all(&length.to_le_bytes()).await.unwrap();
@@ -51,7 +56,10 @@ async fn a_request_to_a_bound_lane_knocks_with_its_head_and_body_and_streams_bac
         answer(&mut stream, 201, typed, b"{\"ok\":true}").await;
         (asked, body)
     });
-    let request = posted("/v1/lane/connect/mcp/http/mcp?at=1", "{\"jsonrpc\":\"2.0\"}");
+    let request = posted(
+        "/v1/lane/connect/mcp/http/mcp?at=1",
+        "{\"jsonrpc\":\"2.0\"}",
+    );
     let response = routes(doors).oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::CREATED);
     assert_eq!(response.headers()["content-type"], "application/json");
@@ -72,7 +80,10 @@ async fn a_request_to_a_bound_lane_knocks_with_its_head_and_body_and_streams_bac
 async fn a_path_that_names_no_bound_lane_is_refused_and_nothing_knocks() {
     let (doors, mut knocked) = knocked_at(LANE);
     for uri in ["/v1/lane/other/http/mcp", "/v1/lane/connect/mcp/httpx"] {
-        let response = routes(doors.clone()).oneshot(posted(uri, "")).await.unwrap();
+        let response = routes(doors.clone())
+            .oneshot(posted(uri, ""))
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
     assert!(knocked.try_recv().is_err());
@@ -85,6 +96,18 @@ async fn a_lane_whose_placement_stopped_is_unavailable() {
     let request = posted("/v1/lane/connect/mcp/http", "");
     let response = routes(doors).oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn a_lane_whose_placement_holds_all_it_can_is_unavailable_at_once() {
+    let (doors, mut knocked) = knocked_at(LANE);
+    let waiting = routes(doors.clone()).oneshot(posted("/v1/lane/connect/mcp/http", ""));
+    let mut waiting = Box::pin(waiting);
+    assert!(futures::poll!(&mut waiting).is_pending());
+    let request = posted("/v1/lane/connect/mcp/http", "");
+    let response = routes(doors).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(knocked.try_recv().is_ok(), "the one that waits still knocks");
 }
 
 #[tokio::test]

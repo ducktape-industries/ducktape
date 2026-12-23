@@ -10,6 +10,7 @@ node-client = { workspace = true }
 node-home = { workspace = true }
 halo-lane = { workspace = true }
 arc-swap = { workspace = true }
+async-compression = { version = "0.4", features = ["brotli", "gzip", "tokio"] }
 axum = { version = "0.8", features = ["http2", "ws"] }
 blob = { workspace = true, features = ["node"] }
 borsh = { workspace = true }

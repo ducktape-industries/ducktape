@@ -91,8 +91,9 @@ fn answered(dir: &Path, node: &NodeKey, ask: SecretAsk) -> Result<Vec<u8>, Refus
         SecretAsk::Random { len } => Ok(abi::encode(&random(len))),
         SecretAsk::Sign { purpose, message } => Ok(node.sign(&purpose, &message)),
         SecretAsk::Remove { name } => removed(dir, &name),
-        SecretAsk::Key { name } => held(&dir.join(KEYS), &name)
-            .map(|key| abi::encode(&key.public_key().as_ref().to_vec())),
+        SecretAsk::Key { name } => {
+            held(&dir.join(KEYS), &name).map(|key| abi::encode(&key.public_key().as_ref().to_vec()))
+        }
     }
 }
 

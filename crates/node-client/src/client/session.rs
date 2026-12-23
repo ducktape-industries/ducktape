@@ -1,6 +1,6 @@
-//! A client's session with its node on one websocket: each ask is answered under its id, a head
-//! it pinned keeps the session and is let go when its handle drops, and the socket ending fails
-//! every ask still waiting, so the next ask opens a new one.
+//! A client's session with its node on one websocket: each ask is answered whole under its id and
+//! what is told an asker that left is dropped, a head it pinned keeps the session and is let go when
+//! its handle drops, and the socket ending fails every ask still waiting, so the next opens another.
 #[cfg(test)]
 mod tests;
 
@@ -10,11 +10,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use futures::{Sink, SinkExt as _, Stream, StreamExt as _};
 use reqwest::StatusCode;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
-use super::{Chunks, Client, PinnedHead, Socket, framed_pinned, read_as, unanswered};
+use super::{Client, PinnedHead, Socket, framed_pinned, read_as, unanswered};
 use crate::wire::{SessionAsk, SessionAsked, SessionRoute, SessionTold, Told, route};
 use crate::{Error, Result};
 
@@ -36,13 +36,16 @@ impl Drop for Open {
 }
 
 enum Asking {
-    Ask(SessionAsk, mpsc::UnboundedSender<Told>),
+    Ask(SessionAsk, Asker),
     Release(u64),
 }
 
+type Asker = oneshot::Sender<Result<Heard>>;
+
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct Heard {
     pub(super) status: StatusCode,
-    told: mpsc::UnboundedReceiver<Told>,
+    pub(super) body: Vec<u8>,
 }
 
 struct Released {
@@ -93,25 +96,22 @@ impl Session {
         Ok(asks)
     }
 
-    async fn told(
+    async fn asking(
         &self,
         client: &Client,
         route: SessionRoute,
         pass: Option<String>,
         body: Vec<u8>,
-    ) -> Result<(mpsc::UnboundedSender<Asking>, u64, Heard)> {
+    ) -> Result<(Released, oneshot::Receiver<Result<Heard>>)> {
         let asks = Box::pin(self.opened(client)).await?;
         let id = self.asked.fetch_add(1, Ordering::Relaxed);
-        let (telling, mut told) = mpsc::unbounded_channel();
+        let (asker, answer) = oneshot::channel();
         let asked = SessionAsked::Route { route, body };
         let ask = SessionAsk { id, pass, asked };
-        let sent = asks.send(Asking::Ask(ask, telling));
+        let sent = asks.send(Asking::Ask(ask, asker));
         sent.map_err(|_| Error::Closed)?;
-        let Some(Told::Status(status)) = told.recv().await else {
-            return Err(Error::Closed);
-        };
-        let status = StatusCode::from_u16(status).map_err(|_| Error::Closed)?;
-        Ok((asks, id, Heard { status, told }))
+        let pinned_by = id;
+        Ok((Released { asks, pinned_by }, answer))
     }
 
     pub(super) async fn asked(
@@ -121,8 +121,8 @@ impl Session {
         pass: Option<String>,
         body: Vec<u8>,
     ) -> Result<Heard> {
-        let (_, _, heard) = self.told(client, route, pass, body).await?;
-        Ok(heard)
+        let (_, answer) = self.asking(client, route, pass, body).await?;
+        answer.await.map_err(|_| Error::Closed)?
     }
 
     pub(super) async fn pinned(
@@ -131,14 +131,12 @@ impl Session {
         route: SessionRoute,
         pass: Option<String>,
     ) -> Result<PinnedHead> {
-        let (asks, pinned_by, heard) = self.told(client, route, pass, Vec::new()).await?;
-        let held = Released { asks, pinned_by };
-        let status = heard.status;
-        let mut read = heard.whole().await?;
-        if status != StatusCode::OK {
-            return Err(unanswered(status, &read));
+        let (held, answer) = self.asking(client, route, pass, Vec::new()).await?;
+        let mut heard = answer.await.map_err(|_| Error::Closed)??;
+        if heard.status != StatusCode::OK {
+            return Err(unanswered(heard.status, &heard.body));
         }
-        let Some(pinned) = framed_pinned(&mut read) else {
+        let Some(pinned) = framed_pinned(&mut heard.body) else {
             return Err(Error::Closed);
         };
         Ok(PinnedHead {
@@ -149,39 +147,51 @@ impl Session {
 }
 
 impl Heard {
-    pub(super) async fn answered<T: borsh::BorshDeserialize>(self) -> Result<T> {
-        let status = self.status;
-        let body = self.whole().await?;
-        read_as(status, &body)
-    }
-
-    pub(super) async fn whole(mut self) -> Result<Vec<u8>> {
-        let mut body = Vec::new();
-        loop {
-            match self.told.recv().await {
-                Some(Told::Body(bytes)) => body.extend_from_slice(&bytes),
-                Some(Told::Ended) => return Ok(body),
-                Some(Told::Cut(_)) => return Err(Error::Cut),
-                Some(Told::Status(_)) | None => return Err(Error::Closed),
-            }
-        }
-    }
-
-    pub(super) fn chunks(self) -> Chunks {
-        let next = |told: Option<mpsc::UnboundedReceiver<Told>>| async move {
-            let mut told = told?;
-            match told.recv().await {
-                Some(Told::Body(bytes)) => Some((Ok(bytes::Bytes::from(bytes)), Some(told))),
-                Some(Told::Ended) => None,
-                Some(Told::Cut(_)) => Some((Err(Error::Cut), None)),
-                Some(Told::Status(_)) | None => Some((Err(Error::Closed), None)),
-            }
-        };
-        Box::pin(futures::stream::unfold(Some(self.told), next))
+    pub(super) fn answered<T: borsh::BorshDeserialize>(self) -> Result<T> {
+        read_as(self.status, &self.body)
     }
 }
 
-type Waiting = (u64, mpsc::UnboundedSender<Told>);
+type Waiting = (u64, Asker);
+
+struct Answering {
+    asker: Asker,
+    status: Option<StatusCode>,
+    body: Vec<u8>,
+}
+
+impl Answering {
+    fn of(asker: Asker) -> Answering {
+        Answering {
+            asker,
+            status: None,
+            body: Vec::new(),
+        }
+    }
+
+    fn told(mut self, told: Told) -> Option<Answering> {
+        if self.asker.is_closed() {
+            return None;
+        }
+        let heard = match told {
+            Told::Status(status) => {
+                self.status = StatusCode::from_u16(status).ok();
+                return Some(self);
+            }
+            Told::Body(bytes) => {
+                self.body.extend_from_slice(&bytes);
+                return Some(self);
+            }
+            Told::Ended => self.status.ok_or(Error::Closed).map(|status| Heard {
+                status,
+                body: self.body,
+            }),
+            Told::Cut(_) => Err(Error::Cut),
+        };
+        let _ = self.asker.send(heard);
+        None
+    }
+}
 
 async fn driven(socket: Socket, asks: mpsc::UnboundedReceiver<Asking>) {
     let (asking, telling) = socket.split();
@@ -207,8 +217,8 @@ async fn sent<N: Sink<Message> + Unpin>(
 ) {
     while let Some(asking) = asks.recv().await {
         let ask = match asking {
-            Asking::Ask(ask, telling) => {
-                if waiting.send((ask.id, telling)).is_err() {
+            Asking::Ask(ask, asker) => {
+                if waiting.send((ask.id, asker)).is_err() {
                     return;
                 }
                 ask
@@ -230,7 +240,7 @@ async fn received<T, Failed>(mut node: T, mut waited: mpsc::UnboundedReceiver<Wa
 where
     T: Stream<Item = std::result::Result<Message, Failed>> + Unpin,
 {
-    let mut waiting = BTreeMap::new();
+    let mut waiting: BTreeMap<u64, Answering> = BTreeMap::new();
     while let Some(Ok(message)) = node.next().await {
         let Message::Binary(bytes) = message else {
             continue;
@@ -238,15 +248,14 @@ where
         let Ok(SessionTold { id, told }) = abi::decode(&bytes) else {
             return;
         };
-        while let Ok((asked, telling)) = waited.try_recv() {
-            waiting.insert(asked, telling);
+        while let Ok((asked, asker)) = waited.try_recv() {
+            waiting.insert(asked, Answering::of(asker));
         }
-        let last = matches!(told, Told::Ended | Told::Cut(_));
-        if let Some(telling) = waiting.get(&id) {
-            let _ = telling.send(told);
-        }
-        if last {
-            waiting.remove(&id);
+        let answering = waiting
+            .remove(&id)
+            .and_then(|answering| answering.told(told));
+        if let Some(answering) = answering {
+            waiting.insert(id, answering);
         }
     }
 }

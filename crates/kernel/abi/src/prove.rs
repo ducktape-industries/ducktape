@@ -4,6 +4,14 @@
 use crate::chain::{DIGEST, WIDEST_VARINT, varint_len};
 use crate::{BorshDeserialize, BorshSchema, BorshSerialize, ProgramId, ProgramRoot};
 
+pub const NETWORK: &str = "$network";
+
+pub const SETTLED: &[u8] = b"\xffducktape:settled";
+
+pub fn validators_key(epoch: u64) -> Vec<u8> {
+    format!("validators/{epoch}").into_bytes()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct Prove {
     pub program: ProgramId,

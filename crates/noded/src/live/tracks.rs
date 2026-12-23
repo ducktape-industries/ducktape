@@ -250,6 +250,14 @@ pub enum Ask {
 }
 
 impl Ask {
+    fn known(&self) -> bool {
+        match self {
+            Ask::Publish { mode, .. } => !matches!(mode, Mode::Other(_)),
+            Ask::Subscribe { from, .. } => !matches!(from, Start::Other(_)),
+            Ask::Watch { .. } => true,
+        }
+    }
+
     pub fn act(&self) -> Act {
         match self {
             Ask::Publish { .. } => Act::Publish,
@@ -361,6 +369,10 @@ enum Taken {
     Allowed,
     Refused(Code),
     Dropped,
+}
+
+pub fn unheard(from: PublicKey, request: RequestId, kind: u8) -> Effect {
+    Effect::Lane(from, ToPeer::Control(Forward::Unheard { request, kind }))
 }
 
 pub fn admissible_ask(chain: &str, ask: &Ask) -> bool {
@@ -591,6 +603,9 @@ impl State {
         let Some(account) = self.sessions.get(&id).map(|session| session.account) else {
             return Vec::new();
         };
+        if !ask.known() {
+            return self.unsupported(id, request);
+        }
         match ask {
             Ask::Publish {
                 track,
@@ -609,6 +624,12 @@ impl State {
                 self.watch(id, request, namespace, patterns)
             }
         }
+    }
+
+    pub fn unsupported(&self, id: SessionId, request: RequestId) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        self.refuse(id, request, Code::Unsupported, &mut effects);
+        effects
     }
 
     /// A waiting ask asked again on the grant a block wrote: answered as the client's own
@@ -665,7 +686,13 @@ impl State {
         let mut effects = Vec::new();
         match code {
             Code::NotGranted => self.wait(id, request, ask, &mut effects),
-            Code::BadProof | Code::Unknown | Code::Duplicate | Code::TooLarge | Code::Malformed => {
+            Code::BadProof
+            | Code::Unknown
+            | Code::Duplicate
+            | Code::TooLarge
+            | Code::Malformed
+            | Code::Unsupported
+            | Code::Other(_) => {
                 self.unwait(id, request, &ask);
                 self.refuse(id, request, code, &mut effects);
             }
@@ -1164,7 +1191,7 @@ impl State {
         // own grant is intact, the track simply has no publisher any more.
         let to_subscribers = match reason {
             End::GrantRevoked => End::PublisherGone,
-            End::TrackEnded | End::PublisherGone => reason,
+            End::TrackEnded | End::PublisherGone | End::Other(_) => reason,
         };
         for subscriber in &held.subscribers {
             self.group_cut(&held, subscriber, effects);
@@ -1416,7 +1443,7 @@ impl State {
             let (mut skip, replayed) = joining(held, from);
             let told = match from {
                 Start::Latest => replayed.or(coming),
-                Start::Next => {
+                Start::Next | Start::Other(_) => {
                     skip.extend(coming);
                     None
                 }
@@ -1499,9 +1526,13 @@ impl State {
     ) -> Vec<Effect> {
         let reason = match code {
             Code::NotGranted => End::GrantRevoked,
-            Code::BadProof | Code::Unknown | Code::Duplicate | Code::TooLarge | Code::Malformed => {
-                End::PublisherGone
-            }
+            Code::BadProof
+            | Code::Unknown
+            | Code::Duplicate
+            | Code::TooLarge
+            | Code::Malformed
+            | Code::Unsupported
+            | Code::Other(_) => End::PublisherGone,
         };
         self.node_ended(peer, request, reason)
     }
@@ -2478,7 +2509,7 @@ fn joining(held: &Published, from: Start) -> (HashSet<u64>, Option<u64>) {
     let replayed = match from {
         Start::Latest => held.replayable().map(|cached| cached.group),
         // Nothing is sent first for `Next`, so it knows no caught-up group.
-        Start::Next => None,
+        Start::Next | Start::Other(_) => None,
     };
     let skip = held
         .incoming
@@ -2583,7 +2614,7 @@ fn replayed(held: &Published, cached: &Cached) -> Vec<Out> {
                 end: closed.then_some(cached.complete),
             }]
         }
-        Mode::Datagram => cached
+        Mode::Datagram | Mode::Other(_) => cached
             .objects
             .iter()
             .map(|payload| Out::Datagram {

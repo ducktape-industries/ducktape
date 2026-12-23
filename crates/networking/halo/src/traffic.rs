@@ -1,4 +1,5 @@
-//! Cumulative lane payload accounting, separate from QUIC framing and connection health.
+//! Cumulative lane payload accounting, separate from QUIC framing and connection health: a total for
+//! the process, and a row per lane of each key this node links or may dial, forgotten with the key.
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -45,8 +46,8 @@ counters!(
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TrafficKey {
-    pub lane: String,
     pub peer: PublicKey,
+    pub lane: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,10 +63,12 @@ pub struct TrafficPage {
     pub next: Option<TrafficKey>,
 }
 
+type Lanes = BTreeMap<String, Arc<Counters>>;
+
 #[derive(Default)]
 pub(crate) struct TrafficLog {
     total: Arc<Counters>,
-    rows: Mutex<BTreeMap<TrafficKey, Arc<Counters>>>,
+    peers: Mutex<BTreeMap<PublicKey, Lanes>>,
 }
 
 #[derive(Clone)]
@@ -77,37 +80,53 @@ pub(crate) struct Meter {
 pub(crate) struct Active(Meter);
 
 impl TrafficLog {
-    pub(crate) fn at(&self, lane: &str, peer: &PublicKey) -> Meter {
-        let key = TrafficKey {
-            lane: lane.to_owned(),
-            peer: peer.clone(),
-        };
-        let row = self
-            .rows
+    pub(crate) fn at(&self, lane: &str, peer: &PublicKey, known: impl Fn() -> bool) -> Meter {
+        let mut peers = self
+            .peers
             .lock()
-            .expect("the traffic lock is never poisoned")
-            .entry(key)
-            .or_default()
-            .clone();
+            .expect("the traffic lock is never poisoned");
+        let row = match known() {
+            true => {
+                let lanes = peers.entry(peer.clone()).or_default();
+                lanes.entry(lane.to_owned()).or_default().clone()
+            }
+            false => Arc::default(),
+        };
         Meter {
             total: self.total.clone(),
             row,
         }
     }
 
+    pub(crate) fn forget(&self, peer: &PublicKey) {
+        self.peers
+            .lock()
+            .expect("the traffic lock is never poisoned")
+            .remove(peer);
+    }
+
     pub(crate) fn page(&self, after: Option<&TrafficKey>, limit: usize) -> TrafficPage {
-        use std::ops::Bound::{Excluded, Unbounded};
-        let table = self
-            .rows
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        let peers = self
+            .peers
             .lock()
             .expect("the traffic lock is never poisoned");
-        let lower = after.map_or(Unbounded, Excluded);
-        let mut entries = table.range((lower, Unbounded));
+        let from = after.map_or(Unbounded, |after| Included(&after.peer));
+        let standing = peers.range::<PublicKey, _>((from, Unbounded));
+        let mut entries = standing.flat_map(|(peer, lanes)| {
+            let paged = after.filter(|after| after.peer == *peer);
+            let from = paged.map_or(Unbounded, |after| Excluded(after.lane.as_str()));
+            let lanes = lanes.range::<str, _>((from, Unbounded));
+            lanes.map(move |(lane, counters)| (peer, lane, counters))
+        });
         let rows: Vec<_> = entries
             .by_ref()
             .take(limit)
-            .map(|(key, counters)| TrafficRow {
-                key: key.clone(),
+            .map(|(peer, lane, counters)| TrafficRow {
+                key: TrafficKey {
+                    peer: peer.clone(),
+                    lane: lane.clone(),
+                },
                 traffic: counters.read(),
             })
             .collect();

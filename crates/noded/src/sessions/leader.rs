@@ -319,7 +319,7 @@ impl<E: Context> Leader<E> {
             }
             Control::Ended { request, .. } => self.ended(request),
             Control::Refused { request, code } => self.refused(request, code.as_str()),
-            Control::Waiting { request, .. } => self.refused(request, "not_granted"),
+            Control::Waiting { request, code } => self.refused(request, code.as_str()),
             Control::Watching { request } if request == WATCH => {
                 self.watched = true;
                 Ok(())

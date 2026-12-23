@@ -1677,17 +1677,15 @@ fn a_fill_whose_blobs_are_released_while_it_streams_goes_past_them_and_keeps_no_
         assert_eq!(unserved.len(), missing.len() - 1);
 
         let now = joined.node.now();
+        let host = joined.node.host();
         for id in &landed {
-            let named = joined.node.host().readable(id, now).await.unwrap();
-            let held = joined.node.host().blobs().has(id).unwrap();
-            assert!(!named && held, "{id:?} landed after its node released it");
+            let named = host.readable(id, now).await.unwrap();
+            assert!(!named, "{id:?} landed after its node released it");
         }
-        joined.node.host().drop_unnamed(&landed, now).await.unwrap();
+        host.mark_unnamed(&landed, now).await.unwrap();
+        host.blobs().retention().swept();
         for id in &missing {
-            assert!(
-                !joined.node.host().blobs().has(id).unwrap(),
-                "{id:?} stays unnamed"
-            );
+            assert!(!host.blobs().has(id).unwrap(), "{id:?} stays unnamed");
         }
     });
 }

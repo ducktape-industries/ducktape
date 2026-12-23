@@ -59,3 +59,40 @@ fn a_read_carried_past_its_step_keeps_the_steps_height_until_it_ends() {
     drop(placing);
     assert_eq!(reads.lowest(), None);
 }
+
+#[test]
+fn a_run_waiting_on_nothing_that_reads_holds_nothing_and_reads_on_from_the_newest_head() {
+    let reads = Arc::new(Reads::default());
+    let step = Arc::new(reads.begin(44));
+    let in_flight = Arc::downgrade(&step);
+    drop(step);
+    assert_eq!(reads.lowest(), None);
+    let resumed = reads.resumed(None, &in_flight, 90);
+    assert_eq!((resumed.height(), reads.lowest()), (90, Some(90)));
+}
+
+#[test]
+fn a_run_keeps_its_height_from_a_call_that_reads_to_the_step_its_answer_resumes() {
+    let reads = Arc::new(Reads::default());
+    let step = Arc::new(reads.begin(44));
+    let in_flight = Arc::downgrade(&step);
+    let query = step.clone();
+    drop(step);
+    assert_eq!(reads.lowest(), Some(44));
+    let resumed = reads.resumed(Some(query), &in_flight, 90);
+    assert_eq!((resumed.height(), reads.lowest()), (44, Some(44)));
+}
+
+#[test]
+fn a_step_resumed_by_a_call_that_reads_nothing_keeps_the_height_of_one_that_still_reads() {
+    let reads = Arc::new(Reads::default());
+    let step = Arc::new(reads.begin(44));
+    let in_flight = Arc::downgrade(&step);
+    let query = step.clone();
+    drop(step);
+    let resumed = reads.resumed(None, &in_flight, 90);
+    assert_eq!(resumed.height(), 44);
+    drop(resumed);
+    drop(query);
+    assert_eq!(reads.lowest(), None);
+}

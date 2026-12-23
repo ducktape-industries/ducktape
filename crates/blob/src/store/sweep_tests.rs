@@ -1,0 +1,512 @@
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashMap};
+use std::fs;
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::{Arc, mpsc};
+
+use abi::{BlobId, HashKind};
+
+use super::retention::Names;
+use super::rows::Writer;
+use super::{Blobs, SEGMENTS, SWEEP_PAGE, Sizes, Stage, on_disk, on_landing, segments};
+use crate::{frame, id_of};
+
+pub(super) fn names(ids: &[BlobId]) -> Names {
+    let named: BTreeSet<BlobId> = ids.iter().copied().collect();
+    Arc::new(move |asked: &[BlobId]| {
+        Ok(asked
+            .iter()
+            .copied()
+            .filter(|id| named.contains(id))
+            .collect())
+    })
+}
+
+fn put(blobs: &Blobs, body: &[u8]) -> BlobId {
+    let framed = frame("part", body).unwrap();
+    let id = id_of(HashKind::Sha256, &framed).unwrap();
+    blobs.write(&id, &framed).unwrap();
+    id
+}
+
+fn opened() -> (tempfile::TempDir, Blobs) {
+    let dir = tempfile::tempdir().unwrap();
+    let blobs = Blobs::open(dir.path()).unwrap();
+    (dir, blobs)
+}
+
+#[test]
+fn a_sweep_takes_a_page_at_a_time_until_no_mark_is_left() {
+    let (_dir, blobs) = opened();
+    let ids: Vec<BlobId> = (0..=SWEEP_PAGE)
+        .map(|n| put(&blobs, &n.to_be_bytes()))
+        .collect();
+    let (last, first) = ids.split_last().unwrap();
+    let kept = |ids: &[BlobId]| ids.iter().filter(|id| blobs.has(id).unwrap()).count();
+    blobs.retention().keep(first, 1).unwrap();
+    blobs.retention().keep(&[*last], 2).unwrap();
+    assert!(!blobs.sweep().unwrap(), "no state was committed to read");
+    assert_eq!(kept(&ids), ids.len());
+    blobs.retention().committed(2, names(&[]));
+    assert!(blobs.sweep().unwrap(), "a full page may leave more");
+    assert_eq!((kept(first), kept(&[*last])), (0, 1));
+    assert!(!blobs.sweep().unwrap());
+    assert_eq!(kept(&ids), 0);
+}
+
+#[test]
+fn a_blob_the_committed_state_names_loses_its_mark_and_keeps_its_bytes() {
+    let (_dir, blobs) = opened();
+    let id = put(&blobs, b"named again");
+    blobs.retention().keep(&[id], 1).unwrap();
+    blobs.retention().committed(4, names(&[id]));
+    blobs.sweep().unwrap();
+    assert!(blobs.has(&id).unwrap());
+    assert!(!blobs.retention().kept(&id).unwrap());
+}
+
+#[test]
+fn a_block_naming_a_blob_the_sweep_has_in_hand_waits_and_writes_it_anew() {
+    let (_dir, blobs) = opened();
+    let id = put(&blobs, b"named as it leaves");
+    blobs.retention().keep(&[id], 1).unwrap();
+    blobs.retention().committed(1, names(&[]));
+    let gate = blobs.gate_sweeps();
+    let sweeping = std::thread::spawn({
+        let blobs = blobs.clone();
+        move || blobs.sweep().unwrap()
+    });
+    gate.reached();
+    let block = std::thread::spawn({
+        let blobs = blobs.clone();
+        move || {
+            blobs.retention().naming(BTreeSet::from([id]));
+            let left_over = blobs.has(&id).unwrap();
+            put(&blobs, b"named as it leaves");
+            left_over
+        }
+    });
+    drop(gate);
+    sweeping.join().unwrap();
+    let left_over = block.join().unwrap();
+    assert!(!left_over, "the block goes on once the blob has left");
+    blobs.sweep().unwrap();
+    blobs.retention().committed(2, names(&[id]));
+    blobs.sweep().unwrap();
+    assert!(blobs.has(&id).unwrap(), "what the block wrote stays");
+}
+
+#[test]
+fn a_blob_a_block_is_naming_is_not_claimed_until_the_sweep_reads_that_blocks_state() {
+    let (_dir, blobs) = opened();
+    let id = put(&blobs, b"named between two states");
+    blobs.retention().keep(&[id], 1).unwrap();
+    blobs.retention().committed(1, names(&[]));
+    blobs.retention().naming(BTreeSet::from([id]));
+    blobs.sweep().unwrap();
+    assert!(
+        blobs.has(&id).unwrap(),
+        "the state at 1 does not name it, and the block at 2 does"
+    );
+    blobs.retention().committed(2, names(&[id]));
+    blobs.sweep().unwrap();
+    assert!(blobs.has(&id).unwrap());
+    assert!(!blobs.retention().kept(&id).unwrap());
+}
+
+#[test]
+fn a_mark_left_while_the_sweep_has_an_older_one_outlives_it() {
+    let (_dir, blobs) = opened();
+    let id = put(&blobs, b"released twice");
+    blobs.retention().keep(&[id], 1).unwrap();
+    blobs.retention().committed(5, names(&[id]));
+    let gate = blobs.gate_sweeps();
+    let sweeping = std::thread::spawn({
+        let blobs = blobs.clone();
+        move || blobs.sweep().unwrap()
+    });
+    gate.reached();
+    blobs.retention().keep(&[id], 6).unwrap();
+    drop(gate);
+    sweeping.join().unwrap();
+    assert!(blobs.has(&id).unwrap(), "the state at 5 names it");
+    assert!(blobs.retention().kept(&id).unwrap());
+    blobs.retention().committed(6, names(&[]));
+    blobs.sweep().unwrap();
+    assert!(!blobs.has(&id).unwrap());
+}
+
+#[test]
+fn a_mark_past_the_state_the_sweep_reads_waits_for_the_state_that_left_it() {
+    let (_dir, blobs) = opened();
+    let id = put(&blobs, b"released at 7");
+    blobs.retention().keep(&[id], 7).unwrap();
+    blobs.retention().committed(6, names(&[id]));
+    blobs.sweep().unwrap();
+    assert!(blobs.retention().kept(&id).unwrap());
+    blobs.retention().committed(7, names(&[]));
+    blobs.sweep().unwrap();
+    assert!(!blobs.has(&id).unwrap());
+}
+
+#[test]
+fn a_hold_returns_once_nothing_it_keeps_is_still_leaving() {
+    let (_dir, blobs) = opened();
+    let leaving = put(&blobs, b"leaving");
+    let later = put(&blobs, b"later");
+    blobs.retention().keep(&[leaving], 3).unwrap();
+    blobs.retention().committed(3, names(&[]));
+    let gate = blobs.gate_sweeps();
+    let sweeping = std::thread::spawn({
+        let blobs = blobs.clone();
+        move || blobs.sweep().unwrap()
+    });
+    gate.reached();
+    let holder = std::thread::spawn({
+        let blobs = blobs.clone();
+        move || {
+            blobs.retention().hold_until(1, 100).unwrap();
+            blobs.has(&leaving).unwrap()
+        }
+    });
+    drop(gate);
+    sweeping.join().unwrap();
+    let still_there = holder.join().unwrap();
+    assert!(!still_there, "what was leaving left before the hold began");
+    blobs.retention().keep(&[later], 4).unwrap();
+    blobs.retention().committed(4, names(&[]));
+    blobs.sweep().unwrap();
+    assert!(blobs.has(&later).unwrap());
+}
+
+#[test]
+fn a_large_blobs_folder_is_synced_before_its_mark_goes() {
+    let dir = tempfile::tempdir().unwrap();
+    let blobs = Blobs::sized(dir.path(), SMALL).unwrap();
+    let id = put(&blobs, &[7; 9000]);
+    blobs.retention().keep(&[id], 1).unwrap();
+    blobs.retention().committed(1, names(&[]));
+    let synced = Rc::new(Cell::new(0));
+    on_disk({
+        let (blobs, synced) = (blobs.clone(), synced.clone());
+        move |file| {
+            let folder = file.is_some_and(|file| file.metadata().unwrap().is_dir());
+            if folder {
+                assert!(blobs.retention().kept(&id).unwrap());
+                assert!(!blobs.has(&id).unwrap());
+                synced.set(synced.get() + 1);
+            }
+        }
+    });
+    blobs.sweep().unwrap();
+    assert_eq!(synced.get(), 1);
+    assert!(!blobs.retention().kept(&id).unwrap());
+}
+
+#[test]
+fn no_sweep_reads_a_state_that_is_about_to_be_replaced() {
+    let (_dir, blobs) = opened();
+    let id = put(&blobs, b"named by the state that replaces this one");
+    blobs.retention().keep(&[id], 1).unwrap();
+    blobs.retention().committed(1, names(&[]));
+    blobs.retention().uncommitted();
+    blobs.sweep().unwrap();
+    assert!(blobs.has(&id).unwrap());
+}
+
+const SMALL: Sizes = Sizes {
+    segment: 4096,
+    frame: 512,
+};
+
+fn bytes(seed: u64) -> Vec<u8> {
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut bytes = Vec::new();
+    while bytes.len() < 300 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        bytes.extend(state.to_le_bytes());
+    }
+    bytes
+}
+
+/// Many segments, four of every five blobs in them released; the kept ones by their seed.
+fn released(dir: &Path, sizes: Sizes, count: u64) -> (Blobs, Vec<(BlobId, u64)>) {
+    let blobs = Blobs::sized(dir, sizes).unwrap();
+    let mut stage = Stage::default();
+    let ids: Vec<(BlobId, u64)> = (0..count)
+        .map(|seed| {
+            let id = stage.put(HashKind::Sha256, "part", &bytes(seed));
+            (id.unwrap(), seed)
+        })
+        .collect();
+    blobs.promote(stage).unwrap();
+    let (kept, released): (Vec<_>, Vec<_>) = ids
+        .into_iter()
+        .partition(|(_, seed)| seed.is_multiple_of(5));
+    let released: Vec<BlobId> = released.into_iter().map(|(id, _)| id).collect();
+    let named: Vec<BlobId> = kept.iter().map(|(id, _)| *id).collect();
+    blobs.retention().keep(&released, 1).unwrap();
+    blobs.retention().committed(1, names(&named));
+    (blobs, kept)
+}
+
+/// Rounds as the store's thread runs them, until one retires nothing; how many segments went.
+fn rounds(blobs: &Blobs) -> u64 {
+    let mut retired = 0;
+    loop {
+        let more = blobs.sweep().unwrap();
+        let round = blobs.tidy().unwrap().retired;
+        retired += round;
+        if !more && round == 0 {
+            return retired;
+        }
+    }
+}
+
+fn all_read(blobs: &Blobs, kept: &[(BlobId, u64)]) {
+    for (id, seed) in kept {
+        let read = blobs.get(id).unwrap().map(|blob| blob.body);
+        assert_eq!(read, Some(bytes(*seed)), "blob {seed}");
+    }
+    let indexed = blobs.log().indexed();
+    assert!(
+        indexed.disagreements.is_empty(),
+        "{:?}",
+        indexed.disagreements
+    );
+}
+
+#[test]
+fn the_sweep_holds_no_lock_a_block_takes_while_it_writes_to_the_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let (blobs, kept) = released(dir.path(), SMALL, 120);
+    let (synced, written) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+    on_disk({
+        let (blobs, synced, written) = (blobs.clone(), synced.clone(), written.clone());
+        move |file| {
+            let count = match file {
+                Some(_) => &synced,
+                None => &written,
+            };
+            count.set(count.get() + 1);
+            assert!(blobs.shared.log.try_write().is_ok(), "the log is held");
+            assert!(blobs.shared.turn.try_lock().is_ok(), "its turn is held");
+            assert!(blobs.retention().unlocked(), "the marks are held");
+        }
+    });
+    assert!(rounds(&blobs) > 1, "the rounds drain segments");
+    assert!(synced.get() > 0, "the rounds sync segments");
+    assert!(written.get() > 0, "the rounds write the index");
+    all_read(&blobs, &kept);
+}
+
+#[test]
+fn a_lookup_goes_on_beside_another_and_a_block_goes_before_the_next_one() {
+    let (_dir, blobs) = opened();
+    let id = put(&blobs, b"looked up by many");
+    let other = blobs.reading();
+    assert!(blobs.get(&id).unwrap().is_some());
+    let (done, order) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let (block, blobs) = (done.clone(), &blobs);
+        scope.spawn(move || {
+            let log = blobs.log();
+            block.send("block").unwrap();
+            drop(log);
+        });
+        while blobs.shared.turn.try_lock().is_ok() {
+            std::thread::yield_now();
+        }
+        scope.spawn(move || {
+            let log = blobs.reading();
+            done.send("lookup").unwrap();
+            drop(log);
+        });
+        drop(other);
+    });
+    assert_eq!(order.iter().collect::<Vec<_>>(), ["block", "lookup"]);
+}
+
+#[test]
+fn a_lookup_beside_the_sweep_finds_a_blob_whole_or_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let blobs = Blobs::sized(dir.path(), SMALL).unwrap();
+    let bodies: Vec<Vec<u8>> = (0..3 * SWEEP_PAGE as u64)
+        .map(|seed| match seed % 50 {
+            0 => bytes(seed).repeat(40),
+            _ => bytes(seed),
+        })
+        .collect();
+    let mut stage = Stage::default();
+    let ids: Vec<BlobId> = bodies
+        .iter()
+        .map(|body| stage.put(HashKind::Sha256, "part", body).unwrap())
+        .collect();
+    blobs.promote(stage).unwrap();
+    blobs.retention().keep(&ids, 1).unwrap();
+    blobs.retention().committed(1, names(&[]));
+    let sweeping = std::thread::spawn({
+        let blobs = blobs.clone();
+        move || {
+            while blobs.sweep().unwrap() {
+                blobs.tidy().unwrap();
+            }
+        }
+    });
+    loop {
+        let swept = sweeping.is_finished();
+        let mut held = 0;
+        for (id, body) in ids.iter().zip(&bodies) {
+            if let Some(blob) = blobs.get(id).unwrap() {
+                assert_eq!(&blob.body, body);
+                held += 1;
+            }
+        }
+        if swept {
+            assert_eq!(held, 0);
+            break;
+        }
+    }
+    sweeping.join().unwrap();
+}
+
+#[test]
+fn a_block_lands_while_the_sweep_writes_the_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let roomy = Sizes {
+        segment: 64 << 10,
+        frame: 512,
+    };
+    let (blobs, kept) = released(dir.path(), roomy, 800);
+    let (reached, at_the_write) = mpsc::sync_channel(0);
+    let (go, going) = mpsc::sync_channel::<()>(0);
+    let sweeping = std::thread::spawn({
+        let blobs = blobs.clone();
+        move || {
+            let mut once = Some(());
+            on_disk(move |file| {
+                let first = file.is_none() && once.take().is_some();
+                if first {
+                    reached.send(()).unwrap();
+                    going.recv().unwrap();
+                }
+            });
+            rounds(&blobs)
+        }
+    });
+    at_the_write.recv().unwrap();
+    let mut stage = Stage::default();
+    let fresh = stage.put(HashKind::Sha256, "part", &bytes(1000)).unwrap();
+    blobs.promote(stage).unwrap();
+    blobs.retention().keep(&[fresh], 9).unwrap();
+    assert!(blobs.has(&fresh).unwrap());
+    go.send(()).unwrap();
+    assert!(sweeping.join().unwrap() > 1);
+    drop(blobs);
+    let blobs = Blobs::sized(dir.path(), roomy).unwrap();
+    let read = blobs.get(&fresh).unwrap().map(|blob| blob.body);
+    assert_eq!(read, Some(bytes(1000)), "the sweep wrote the block's rows");
+    assert!(blobs.retention().kept(&fresh).unwrap());
+    all_read(&blobs, &kept);
+}
+
+#[test]
+fn a_flush_syncs_what_another_thread_is_still_syncing() {
+    let dir = tempfile::tempdir().unwrap();
+    let blobs = Blobs::sized(dir.path(), SMALL).unwrap();
+    let log = |seed: u64| {
+        let framed = frame("part", &bytes(seed)).unwrap();
+        let id = id_of(HashKind::Sha256, &framed).unwrap();
+        let record = segments::record(id, &framed, SMALL.frame).unwrap();
+        blobs.log().log(&record).unwrap();
+    };
+    log(1);
+    let theirs = blobs.log().dirty(Writer::Store).unwrap();
+    let ours = blobs.log().dirty(Writer::Block).unwrap();
+    assert_eq!((theirs.files.len(), ours.files.len()), (1, 1));
+    log(2);
+    blobs.flush_dirty(theirs).unwrap();
+    let after = blobs.log().dirty(Writer::Block).unwrap();
+    assert_eq!(after.files.len(), 1, "the second record is not synced");
+    blobs.flush_dirty(ours).unwrap();
+    blobs.flush_dirty(after).unwrap();
+    assert!(blobs.log().dirty(Writer::Block).unwrap().files.is_empty());
+}
+
+/// A stop as the disk would leave it: every segment cut back to what was synced of it.
+#[cfg(unix)]
+fn stopped(from: &Path, synced: &HashMap<u64, u64>) -> tempfile::TempDir {
+    use std::os::unix::fs::MetadataExt as _;
+
+    fn copied(from: &Path, to: &Path, synced: &HashMap<u64, u64>) {
+        fs::create_dir_all(to).unwrap();
+        for entry in fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let (path, target) = (entry.path(), to.join(entry.file_name()));
+            if path.is_dir() {
+                copied(&path, &target, synced);
+                continue;
+            }
+            fs::copy(&path, &target).unwrap();
+            if from.ends_with(SEGMENTS) {
+                let metadata = fs::metadata(&path).unwrap();
+                let kept = synced.get(&metadata.ino()).copied().unwrap_or(0);
+                let file = fs::OpenOptions::new().write(true).open(&target).unwrap();
+                file.set_len(kept.min(metadata.len())).unwrap();
+            }
+        }
+    }
+    let to = tempfile::tempdir().unwrap();
+    copied(from, to.path(), synced);
+    to
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stop_before_any_write_of_the_index_keeps_every_blob_the_state_names() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (blobs, kept) = released(dir.path(), SMALL, 120);
+    let length = |metadata: fs::Metadata| (metadata.ino(), metadata.len());
+    let mut synced: HashMap<u64, u64> = fs::read_dir(dir.path().join(SEGMENTS))
+        .unwrap()
+        .map(|entry| length(entry.unwrap().metadata().unwrap()))
+        .collect();
+    let stops = Rc::new(RefCell::new(Vec::new()));
+    on_disk({
+        let (at, stops) = (dir.path().to_path_buf(), stops.clone());
+        move |file| match file {
+            Some(file) => {
+                let (file, len) = length(file.metadata().unwrap());
+                synced.insert(file, len);
+            }
+            None => stops.borrow_mut().push(stopped(&at, &synced)),
+        }
+    });
+    on_landing({
+        let blobs = blobs.clone();
+        move || {
+            blobs.promote(Stage::default()).unwrap();
+        }
+    });
+    let retired = rounds(&blobs);
+    assert!(retired > 1);
+    all_read(&blobs, &kept);
+    on_disk(|_| {});
+    on_landing(|| {});
+    let stops = stops.take();
+    assert!(
+        stops.len() as u64 > retired,
+        "a block's flush writes a round's rows one by one"
+    );
+    for stop in &stops {
+        let blobs = Blobs::sized(stop.path(), SMALL).unwrap();
+        all_read(&blobs, &kept);
+        rounds(&blobs);
+        all_read(&blobs, &kept);
+    }
+}

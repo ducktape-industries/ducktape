@@ -3,9 +3,7 @@
 // run, a run's streams go when it ends, and a run ends when the stream it was handed does.
 use std::sync::{Arc, Mutex};
 
-use abi::role::halo::{
-    Arrived, Batch, Coordinator, Event, HttpAsked, KeptPeer, LaneAsk, StreamId,
-};
+use abi::role::halo::{Arrived, Batch, Coordinator, Event, HttpAsked, KeptPeer, LaneAsk, StreamId};
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use halo::sim::{SimLink, SimNet};
@@ -13,7 +11,7 @@ use halo::{Class, Error, Lane, LaneId, Members, Pacer, Plane, Refusal, Seat};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
-use super::{Arrival, Custody, Doors, Held, Knock, Lanes, Lived, Peer, Reaching};
+use super::{ARRIVALS, Arrival, Custody, Doors, Held, Knock, Lanes, Lived, Peer, Reaching};
 
 const LIVE: &str = "huddle/live";
 const OTHER: &str = "town/live";
@@ -79,7 +77,7 @@ fn net(nodes: u64) -> Net {
     Net { planes, keys }
 }
 
-type Binding = (Lanes<SimLink>, mpsc::Receiver<Arrival>, Peered);
+type Binding = (Lanes<SimLink>, mpsc::UnboundedReceiver<Arrival>, Peered);
 
 fn bound(net: &Net) -> Binding {
     bound_as(net, "huddle", &[])
@@ -102,14 +100,16 @@ fn ask(ask: &LaneAsk) -> Vec<u8> {
     abi::encode(ask)
 }
 
-async fn next(arrivals: &mut mpsc::Receiver<Arrival>) -> (String, Arrived) {
+async fn next(arrivals: &mut mpsc::UnboundedReceiver<Arrival>) -> (String, Arrived) {
     match arrivals.recv().await.map(|arrival| arrival.event) {
         Some(Event::Lane { lane, arrived }) => (lane, arrived),
         other => panic!("a lane event, not {other:?}"),
     }
 }
 
-async fn opened(arrivals: &mut mpsc::Receiver<Arrival>) -> (StreamId, Vec<u8>, Vec<u8>, Custody) {
+type Streamed = (StreamId, Vec<u8>, Vec<u8>, Custody);
+
+async fn opened(arrivals: &mut mpsc::UnboundedReceiver<Arrival>) -> Streamed {
     let arrival = arrivals.recv().await.unwrap();
     match arrival.event {
         Event::Lane {
@@ -541,7 +541,7 @@ async fn a_run_whose_peer_only_finished_writing_lives_to_answer_it() {
     assert_eq!(&answer, b"told");
 }
 
-fn bound_at(net: &Net, doors: &Doors) -> (Lanes<SimLink>, mpsc::Receiver<Arrival>) {
+fn bound_at(net: &Net, doors: &Doors) -> (Lanes<SimLink>, mpsc::UnboundedReceiver<Arrival>) {
     let peer: Peer = Arc::new(Told::default());
     Lanes::bind(net.planes[0].clone(), peer, "huddle", &[], doors.clone())
 }
@@ -586,9 +586,7 @@ async fn a_knock_at_a_bound_lanes_door_is_handed_as_http_and_its_stream_read_and
     door.shutdown().await.unwrap();
     assert_eq!(read(&held, stream).await, b"ping");
     write(&held, stream, b"pong").await;
-    held.asked(&ask(&LaneAsk::Finish { stream }))
-        .await
-        .unwrap();
+    held.asked(&ask(&LaneAsk::Finish { stream })).await.unwrap();
     let mut answer = Vec::new();
     door.read_to_end(&mut answer).await.unwrap();
     assert_eq!(answer, b"pong");
@@ -603,4 +601,25 @@ async fn a_bound_lane_opens_its_door_and_releasing_the_lanes_closes_it() {
     assert!(doors.entered("town/live/http").is_none());
     lanes.release().await;
     assert!(doors.entered("huddle/live/http").is_none());
+}
+
+#[tokio::test]
+async fn a_placement_holds_so_many_arrivals_and_takes_the_next_once_one_ends() {
+    let net = net(2);
+    let (lanes, mut arrivals, _) = bound(&net);
+    let room = lanes.shared.unfinished.clone();
+    assert_eq!(room.available_permits(), ARRIVALS);
+    let peer = net.planes[1].datagrams(LIVE, 4).unwrap();
+    peer.send(&net.keys[0], b"one").await.unwrap();
+    let first = arrivals.recv().await.unwrap();
+    let free = u32::try_from(room.available_permits()).unwrap();
+    let _others = room.try_acquire_many_owned(free).unwrap();
+    peer.send(&net.keys[0], b"two").await.unwrap();
+    let mut second = Box::pin(arrivals.recv());
+    for _ in 0..ARRIVALS {
+        assert!(futures::poll!(&mut second).is_pending(), "no room is left");
+        tokio::task::yield_now().await;
+    }
+    drop(first);
+    assert!(second.await.is_some());
 }

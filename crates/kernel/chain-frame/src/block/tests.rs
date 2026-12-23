@@ -1,9 +1,9 @@
 use abi::chain::Tip;
 use bytes::Bytes;
-use commonware_codec::{Decode as _, Encode as _};
+use commonware_codec::{Decode as _, Encode as _, EncodeSize as _};
 use commonware_cryptography::{Digestible as _, Hasher as _, Sha256};
 
-use super::{Block, Settled};
+use super::{BLOCK_BYTES, Block, Settled};
 
 const PARENT: Tip = Tip {
     height: 7,
@@ -97,4 +97,19 @@ fn the_first_protocol_is_bound_to_the_genesis_id_without_changing_old_blocks() {
     ] {
         assert_ne!(new.digest(), other.digest());
     }
+}
+
+#[test]
+fn a_block_of_one_frame_weighs_at_most_what_abi_counts_for_it() {
+    let widest = Tip {
+        height: u64::MAX - 1,
+        id: [0; 32],
+    };
+    let frame = BLOCK_BYTES / 2;
+    let mut block = Block::next(widest, u64::MAX, vec![vec![7; frame]]);
+    block.settle(Settled {
+        height: u64::MAX,
+        root: [0; 32],
+    });
+    assert_eq!(block.encode_size(), abi::chain::BLOCK_ENVELOPE + frame);
 }

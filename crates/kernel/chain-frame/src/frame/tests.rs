@@ -1,4 +1,4 @@
-use abi::chain::Tip;
+use abi::chain::{FRAME_ENVELOPE, Tip};
 use bytes::Bytes;
 use commonware_cryptography::{Hasher as _, Sha256, Signer as _, ed25519};
 
@@ -68,6 +68,13 @@ fn a_submission_id_is_the_hash_of_its_encoding() {
     let submission = signed(vec![5; 300]).body.into_submission();
     let encoded = abi::encode(&submission);
     assert_eq!(submission.id(), Sha256::hash(&[&encoded]).0);
+}
+
+#[test]
+fn a_frame_weighs_what_abi_counts_for_it() {
+    let frame = Frame::sign(&key(), NETWORK, ANCHOR, None, "probe", vec![5; 300]);
+    let named = frame.body.network.len() + frame.body.target.len();
+    assert_eq!(frame.encode().len(), FRAME_ENVELOPE + named + 300);
 }
 
 #[test]

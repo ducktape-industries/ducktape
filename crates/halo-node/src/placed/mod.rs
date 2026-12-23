@@ -18,6 +18,7 @@ pub(crate) use lane::Doors;
 pub use workdir::{FILE_CHILD, answer_confined};
 mod desktop;
 mod door;
+mod env;
 mod http;
 mod lane;
 mod locks;
@@ -25,7 +26,6 @@ mod process;
 mod query;
 mod retain;
 mod run;
-mod env;
 mod secrets;
 mod workdir;
 
@@ -38,13 +38,15 @@ use std::sync::Arc;
 
 use abi::carrier::{
     self,
-    halo::{Granted, Listed},
+    halo::{Granted, Held, Listed},
 };
 use abi::chain::Layer;
+use abi::open::Open;
 use abi::role::halo::{
-    Capability, Event, GRANTS, MAX_PAGE, OPTIONAL, OWNER_GRANTS, Placement, PlacementId, SLOTS,
+    Capability, Event, GRANTS, Grants, MAX_PAGE, OPTIONAL, OWNER_GRANTS, Placement, PlacementId,
+    SLOTS, Slot,
 };
-use abi::{AccountNumber, BlobId, ProgramId};
+use abi::{AccountNumber, BlobId, ProgramId, Refusal, reason};
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 use futures::StreamExt as _;
@@ -420,7 +422,9 @@ impl Host {
                 continue;
             };
             let (id, code) = (placement.id, placement.code);
-            let loaded = self.load(placement, targets, earlier, handing.clone()).await;
+            let loaded = self
+                .load(placement, targets, earlier, handing.clone())
+                .await;
             let (placed, arrivals) = match loaded {
                 Ok((placed, arrivals)) => (Arc::new(placed), arrivals),
                 Err(Unloaded::Later(why)) => {
@@ -491,34 +495,19 @@ impl Host {
         let mut reconciled = Reconciled::Current;
         let mut after = None;
         loop {
-            let asked = abi::encode(&carrier::Read::Halo(carrier::halo::Read::Slots {
-                node: self.me.clone(),
-                after,
-                limit: Some(MAX_PAGE),
-            }));
-            let answer = self
-                .served
-                .client
-                .ask(Layer::Confirmed, carrier::PROGRAM, asked)
-                .await
-                .map_err(|error| error.to_string())?;
-            let carrier::Answer::Halo(carrier::halo::Answer::Slots { slots, next }) =
-                abi::decode(&answer).map_err(|refusal| refusal.sentence)?
-            else {
-                return Err("halo answered Slots with something else".to_owned());
-            };
-            let slotted = |granted: &Granted| {
-                let slot = &granted.slot;
-                (slot_key(&slot.node, slot.id), abi::encode(slot))
-            };
-            let granting = |granted: &Granted| {
-                let program = &granted.slot.program;
-                (grants_key(program), abi::encode(&granted.grants))
-            };
+            let (slots, next) = self.held(after).await?;
+            let slotted = |held: &Held| (slot_key(&self.me, held.id), held.slot.bytes().to_vec());
             let told = slots.len();
             let slots = proven(&self.served.light, &halo, slots, slotted).await?;
+            let mut unproven = slots.len() < told;
+            let slots: Vec<(Slot, Open<Grants>)> = slots.into_iter().filter_map(readable).collect();
+            let granting = |(slot, grants): &(Slot, Open<Grants>)| {
+                (grants_key(&slot.program), grants.bytes().to_vec())
+            };
+            let told = slots.len();
             let proven = proven(&self.served.light, &halo, slots, granting).await?;
-            if proven.len() < told {
+            unproven |= proven.len() < told;
+            if unproven {
                 reconciled = Reconciled::Owed;
                 tracing::info!(
                     target: TARGET,
@@ -527,6 +516,7 @@ impl Host {
                     "a placement listed on this halo is not proven yet; the halo keeps what it runs and reads again on the next head"
                 );
             }
+            let proven: Vec<Granted> = proven.into_iter().filter_map(granted).collect();
             let programs: Vec<String> = (proven.iter())
                 .map(|granted| granted.slot.program.clone())
                 .collect();
@@ -561,6 +551,50 @@ impl Host {
                 Some(next) => after = Some(next),
                 None => return Ok((listed, reconciled)),
             }
+        }
+    }
+
+    async fn held(
+        &self,
+        after: Option<PlacementId>,
+    ) -> std::result::Result<(Vec<Held>, Option<PlacementId>), String> {
+        let node = self.me.clone();
+        let limit = Some(MAX_PAGE);
+        let held = carrier::halo::Read::Held { node, after, limit };
+        let unasked = match self.halo_read(held).await {
+            Ok(carrier::halo::Answer::Held { slots, next }) => return Ok((slots, next)),
+            Ok(_) => return Err("halo answered Held with something else".to_owned()),
+            Err(node_client::Error::Refused(refusal)) => refusal,
+            Err(error) => return Err(error.to_string()),
+        };
+        let earlier = [reason::PROTOCOL, reason::UNSUPPORTED].contains(&&*unasked.reason);
+        if !earlier {
+            return Err(unasked.sentence);
+        }
+        let node = self.me.clone();
+        let slots = carrier::halo::Read::Slots { node, after, limit };
+        match self.halo_read(slots).await {
+            Ok(carrier::halo::Answer::Slots { slots, next }) => {
+                Ok((slots.into_iter().map(Held::from).collect(), next))
+            }
+            Ok(_) => Err("halo answered Slots with something else".to_owned()),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    async fn halo_read(
+        &self,
+        read: carrier::halo::Read,
+    ) -> node_client::Result<carrier::halo::Answer> {
+        let asked = abi::encode(&carrier::Read::Halo(read));
+        let client = &self.served.client;
+        let answer = (client.ask(Layer::Confirmed, carrier::PROGRAM, asked)).await?;
+        match abi::decode(&answer).map_err(node_client::Error::Decode)? {
+            carrier::Answer::Halo(answer) => Ok(answer),
+            _ => Err(node_client::Error::Decode(Refusal::new(
+                reason::UNEXPECTED_REPLY,
+                "the halo role answered with another role's answer",
+            ))),
         }
     }
 
@@ -653,7 +687,7 @@ impl Host {
         targets: Vec<String>,
         earlier: Vec<String>,
         handing: Arc<Handing>,
-    ) -> std::result::Result<(Placed, Option<tokio::sync::mpsc::Receiver<Arrival>>), Unloaded> {
+    ) -> std::result::Result<(Placed, Option<tokio::sync::mpsc::UnboundedReceiver<Arrival>>), Unloaded> {
         let later = |error: String| Unloaded::Later(error);
         let framed = self
             .served
@@ -989,14 +1023,40 @@ fn optional_key(program: &str) -> Vec<u8> {
     keyed(OPTIONAL.as_bytes(), program.as_bytes())
 }
 
+fn readable(held: Held) -> Option<(Slot, Open<Grants>)> {
+    let Some(slot) = held.slot.read() else {
+        tracing::warn!(
+            target: TARGET,
+            event = "slot_unreadable",
+            id = held.id,
+            "a slot's row on the chain is none this halo reads, so the halo runs nothing in it"
+        );
+        return None;
+    };
+    Some((slot, held.grants))
+}
+
+fn granted((slot, grants): (Slot, Open<Grants>)) -> Option<Granted> {
+    let Some(grants) = grants.read() else {
+        tracing::warn!(
+            target: TARGET,
+            event = "grants_unreadable",
+            id = slot.id,
+            program = %slot.program,
+            "a program's grants row on the chain is none this halo reads, so the halo runs nothing in its slot"
+        );
+        return None;
+    };
+    Some(Granted { slot, grants })
+}
+
 fn offered(found: Sought) -> std::result::Result<Vec<Capability>, String> {
     match found {
         Sought::Written(bytes) => {
-            let told: Vec<u8> = abi::decode(&bytes).map_err(|refusal| refusal.sentence)?;
-            let known = told
-                .iter()
-                .filter_map(|byte| abi::decode::<Capability>(&[*byte]).ok());
-            Ok(known.collect())
+            let mut grants: Vec<Capability> =
+                abi::decode(&bytes).map_err(|refusal| refusal.sentence)?;
+            grants.retain(|grant| !matches!(grant, Capability::Other(_)));
+            Ok(grants)
         }
         Sought::Missing => Ok(Vec::new()),
     }

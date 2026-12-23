@@ -46,7 +46,7 @@ use crate::pool::{self, Offer, Pooling};
 use crate::relay::{self, Relay};
 use crate::transport;
 use crate::view::{Current, Facts, View, Views};
-use crate::writer::{Command, Hold, Inbox, Writer};
+use crate::writer::{Command, Inbox, Writer};
 use crate::{Client, Context, Daemon, Error, Logs, Result, millis};
 use crate::{Descriptor, Founding, Workspace};
 
@@ -1708,7 +1708,7 @@ impl Phases {
     }
 }
 
-fn ms(spent: Duration) -> u64 {
+pub(crate) fn ms(spent: Duration) -> u64 {
     spent.as_millis() as u64
 }
 
@@ -1738,16 +1738,16 @@ fn execute_parts(execute: &host::Executing) -> String {
             ms(scheduled.spent)
         ));
     }
-    let inside = &execute.inside;
-    if let Some((program, spent)) = &inside.program {
+    if let Some((program, spent)) = execute.inside.busiest() {
         parts.push(format!(
             "inside_program={program} inside_program_ms={}",
-            ms(*spent)
+            ms(spent)
         ));
     }
+    let inside = execute.inside.total();
     parts.push(format!(
         "inside_programs_ms={} inside_state_ms={} inside_blobs_ms={} inside_queries_ms={} inside_loading_ms={} inside_parking_ms={}",
-        ms(inside.programs),
+        ms(inside.own),
         ms(inside.state),
         ms(inside.blobs),
         ms(inside.queries),
@@ -1829,11 +1829,12 @@ fn slow_of(
         program: part.program.map(str::to_owned),
         ms: ms(part.spent),
     });
-    let inside = &phases.execute.inside;
+    let busiest = phases.execute.inside.busiest();
+    let inside = phases.execute.inside.total();
     let inside = crate::health::Inside {
-        program: inside.program.as_ref().map(|(program, _)| program.clone()),
-        program_ms: inside.program.as_ref().map_or(0, |(_, spent)| ms(*spent)),
-        programs_ms: ms(inside.programs),
+        program: busiest.map(|(program, _)| program.clone()),
+        program_ms: busiest.map_or(0, |(_, spent)| ms(spent)),
+        programs_ms: ms(inside.own),
         state_ms: ms(inside.state),
         blobs_ms: ms(inside.blobs),
         queries_ms: ms(inside.queries),
@@ -1962,8 +1963,8 @@ fn unfed(deliveries: &mut Option<mpsc::UnboundedReceiver<Delivery>>) -> Flow {
     Flow::Writing
 }
 
-/// Whose turn it is to let go of the releases the store has due, a page a turn, and to look at
-/// the bundles the blobs program put past the ones this node looked at, one a turn.
+/// Whose turn it is to look at the bundles the blobs program put past the ones this node looked at,
+/// one a turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Housekeeping {
     /// A block was applied: one turn goes before the next block or command, whatever waits.
@@ -1975,12 +1976,9 @@ enum Housekeeping {
 }
 
 fn housekept<E: Context>(writing: &mut Writing<E>) -> Flow {
-    let reaped = writing.node.reap();
-    writing.housekeeping = match (reaped, looked(writing)) {
-        (host::Reaped::Page, Some(_)) | (host::Reaped::Clear, Some(Looked::One)) => {
-            Housekeeping::Spare
-        }
-        (host::Reaped::Clear, Some(Looked::Caught)) | (_, None) => Housekeeping::Done,
+    writing.housekeeping = match looked(writing) {
+        Some(Looked::One) => Housekeeping::Spare,
+        Some(Looked::Caught) | None => Housekeeping::Done,
     };
     Flow::Writing
 }
@@ -2028,7 +2026,7 @@ async fn delivered<E: Context>(
                 writing.tally.commanding,
             );
             if let Some(slow) = slow {
-                daemon.slowed.keep(slow);
+                daemon.slowed.keep(slow, phases.execute.inside.programs);
             }
             writing.tally.commands = 0;
             writing.tally.commanding = Duration::ZERO;
@@ -2078,18 +2076,11 @@ async fn asked<E: Context>(tally: &mut Tally, clock: &E, command: Option<Command
     };
     let mut lap = Lap::start(clock);
     let flow = match command {
-        Command::Hold(hold) => held(hold).await,
         Command::Close(closer) => Flow::Closing(closer),
     };
     tally.commands += 1;
     tally.commanding += lap.lap();
     flow
-}
-
-async fn held(hold: Hold) -> Flow {
-    let _ = hold.holding.send(());
-    let _ = hold.released.await;
-    Flow::Writing
 }
 
 fn stopping(step: &'static str) {
@@ -3299,13 +3290,23 @@ mod tests {
             executing: Duration::from_millis(5695),
             ..Phases::default()
         };
-        phases.execute.inside = host::Inside {
-            program: Some(("harness".into(), Duration::from_millis(900))),
-            programs: Duration::from_millis(950),
-            state: Duration::from_millis(4200),
+        let harness = host::Ran {
+            own: Duration::from_millis(900),
+            state: Duration::from_millis(4000),
             blobs: Duration::from_millis(300),
-            parking: Duration::from_millis(40),
-            ..host::Inside::default()
+            ..host::Ran::default()
+        };
+        let files = host::Ran {
+            own: Duration::from_millis(50),
+            state: Duration::from_millis(200),
+            ..host::Ran::default()
+        };
+        phases.execute.inside = host::Inside {
+            programs: BTreeMap::from([("files".into(), files), ("harness".into(), harness)]),
+            outside_programs: host::Ran {
+                parking: Duration::from_millis(40),
+                ..host::Ran::default()
+            },
         };
         let kept = slow_of(&phases, 1, 1000, 0, Duration::ZERO).unwrap();
         assert_eq!(

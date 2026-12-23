@@ -43,7 +43,7 @@ use crate::unit::{Emitted, Frame, Loaded, World, refusal_of};
 
 pub use answering::{ReadsMoved, Responders};
 pub use blob::Promoted;
-pub use clock::Inside;
+pub use clock::{Inside, Ran};
 pub use crypto::serve as serve_crypto;
 pub use holdings::{Counted, HoldingKey, Holdings, holdings};
 pub use namespace::{
@@ -399,17 +399,6 @@ pub struct Predicted {
     pub flushed: Flushed,
 }
 
-pub const REAP_PAGE: usize = 256;
-
-/// What one reap of the blobs no hold keeps any more did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Reaped {
-    /// It let go of a page of due blobs, or kept one a block named again; more may be due.
-    Page,
-    /// No blob is due, or the store could not be read or written; the next block asks again.
-    Clear,
-}
-
 pub struct Host<E>
 where
     E: Context + Spawner,
@@ -440,6 +429,50 @@ where
     renamed_from: u64,
     carrier_from: u64,
     kernel_from: u64,
+}
+
+/// A network as a fork starts from it, read whole, so the fork needs no runtime but its own.
+pub struct ForkParent {
+    record: protocol::Recovery,
+    network: Vec<u8>,
+    tip: Tip,
+    root: Root,
+    schedule: protocol::Schedule,
+    storage: Storage,
+    blobs: Blobs,
+}
+
+impl ForkParent {
+    pub fn tip(&self) -> Tip {
+        self.tip
+    }
+
+    pub async fn branch<E>(self, context: E, dir: &Path, network: &str) -> Result<()>
+    where
+        E: Context + Spawner,
+    {
+        if self.network.as_slice() == network.as_bytes() {
+            return Err(Error::Unrenamed(network.to_owned()));
+        }
+        let proof = self.record.verify()?;
+        let record = self.record.branch(
+            self.network,
+            self.tip,
+            self.root.0,
+            network.to_owned(),
+            self.schedule,
+        )?;
+        let branch = record.fork.as_ref().ok_or(Error::ProtocolHistory)?;
+        self.storage.fork_to(&dir.join(STATE_DIR), network)?;
+        self.blobs.link(&dir.join(BLOBS_DIR))?;
+        let host = Host::recover(context, network, dir, Some(proof.copied_rows())).await?;
+        if host.tip()? != branch.tip || host.schedule() != self.schedule {
+            return Err(Error::ProtocolHistory);
+        }
+        record.install(dir)?;
+        host.rename_fork(network, branch.hash).await?;
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -850,6 +883,16 @@ where
         proof: Option<protocol::Verified>,
     ) -> Result<Host<E>> {
         let storage = Storage::open(&dir.join(STATE_DIR))?;
+        Box::pin(Host::recover_over(context, name, dir, storage, proof)).await
+    }
+
+    pub async fn recover_over(
+        context: E,
+        name: &str,
+        dir: &Path,
+        storage: Storage,
+        proof: Option<protocol::Verified>,
+    ) -> Result<Host<E>> {
         let height = storage.height()?.ok_or(Error::Unfounded)?;
         let protocol =
             protocol::Protocol::recover(&View::new(&storage, Vec::new()), height, proof.as_ref())?;
@@ -898,36 +941,16 @@ where
         Ok(host)
     }
 
-    pub async fn branch(
-        &self,
-        context: E,
-        dir: &Path,
-        network: &str,
-        parent: protocol::Recovery,
-    ) -> Result<()> {
-        if self.network.as_slice() == network.as_bytes() {
-            return Err(Error::Unrenamed(network.to_owned()));
-        }
-        let proof = parent.verify()?;
-        let record = parent.branch(
-            self.network.clone(),
-            self.tip()?,
-            self.root()?.0,
-            network.to_owned(),
-            self.schedule(),
-        )?;
-        let branch = record.fork.as_ref().ok_or(Error::ProtocolHistory)?;
-        self.store
-            .storage()
-            .fork_to(&dir.join(STATE_DIR), network)?;
-        self.blobs.link(&dir.join(BLOBS_DIR))?;
-        let host = Host::recover(context, network, dir, Some(proof.copied_rows())).await?;
-        if host.tip()? != branch.tip || host.schedule() != self.schedule() {
-            return Err(Error::ProtocolHistory);
-        }
-        record.install(dir)?;
-        host.rename_fork(network, branch.hash).await?;
-        Ok(())
+    pub fn fork_parent(&self, record: protocol::Recovery) -> Result<ForkParent> {
+        Ok(ForkParent {
+            record,
+            network: self.network.clone(),
+            tip: self.tip()?,
+            root: self.root()?,
+            schedule: self.schedule(),
+            storage: self.store.storage().clone(),
+            blobs: self.blobs.clone(),
+        })
     }
 
     async fn rename_fork(self, network: &str, fork: [u8; 32]) -> Result<Host<E>> {
@@ -995,6 +1018,7 @@ where
     }
 
     pub async fn release(&mut self) -> Result<(Parts, state::Adoption<E>)> {
+        self.blobs.retention().uncommitted();
         self.close().await?;
         let adoption = self.store.release()?;
         let storage = self.store.storage().clone();
@@ -1034,6 +1058,7 @@ where
             follows_from: _,
             calls_follow_from: _,
         } = protocol.activations()?;
+        blobs.retention().uncommitted();
         let tidier = tidier_of(&store, &blobs)?;
         let host = Host {
             protocol,
@@ -1220,7 +1245,7 @@ where
         Ok(Snapshot {
             pinned: self.store.pin()?,
             blobs: self.blobs.clone(),
-            retaining: Arc::new(self.blobs.retention().hold(height, u64::MAX)),
+            retaining: Arc::new(self.blobs.hold(height, u64::MAX)),
             loaded: self.loaded.clone(),
             network: self.network.clone(),
             roles: self.roles.clone(),
@@ -1589,7 +1614,7 @@ where
         self.protocol.advance(&view, block.height, ends_an_epoch)?;
         self.protocol
             .reconcile(&view, block.height, || Ok(self.root()?.0))?;
-        self.unlink(&applied);
+        self.mark_released(&applied);
         self.spent.releasing = self
             .store
             .clock()
@@ -3348,8 +3373,13 @@ where
             programs: writes.programs.clone(),
             local,
         };
+        let named = self.blobs_in(&committed, true);
+        self.blobs.retention().naming(named);
         let prepared = Instant::now();
-        let promoted = self.blobs.promote(stage)?;
+        let promoted = match stage.is_empty() {
+            true => blob::Promoted::default(),
+            false => self.blobs.promote(stage)?,
+        };
         let wrote = self.store.commit(tip.height, committed).await?;
         let stored = Instant::now();
         self.roles = roles_of(&self.store.view(Vec::new()))?;
@@ -3383,167 +3413,60 @@ where
         Ok((applied, commit))
     }
 
-    pub async fn drop_unnamed(&self, ids: &BTreeSet<BlobId>, time: u64) -> Result<()> {
-        for id in self.source().unnamed(ids, time).await? {
-            self.blobs.remove(&id)?;
-        }
+    /// Marks the blobs of a fill that its state does not name, as a block marks what it releases.
+    pub async fn mark_unnamed(&self, ids: &BTreeSet<BlobId>, time: u64) -> Result<()> {
+        let unnamed = self.source().unnamed(ids, time).await?;
+        self.blobs.retention().keep(&unnamed, self.height()?)?;
+        self.tidier.wake();
         Ok(())
     }
 
-    fn unlink(&self, applied: &Applied) {
-        let height = applied.height;
-        let dropped: Vec<&Vec<u8>> = applied
-            .writes
-            .programs
-            .get(BLOBS)
-            .into_iter()
-            .flatten()
-            .filter(|(key, slot)| slot.is_none() && !namespace::is_index(key))
-            .map(|(key, _)| key)
-            .collect();
-        let unindexed = self.unindexed(applied);
-        let nothing_to_unlink = dropped.is_empty() && unindexed.is_empty();
-        if nothing_to_unlink {
-            return;
-        }
+    /// A block marks what it released, deletes nothing and waits for no deletion (orthory, engineering
+    /// 15541, 19977 and 20030): a delete here is paid by every block. The store's own thread deletes,
+    /// after it asks the state this block committed which of the marked blobs are still named.
+    fn mark_released(&self, applied: &Applied) {
+        let released: Vec<BlobId> = self.blobs_in(&applied.writes, false).into_iter().collect();
         let retention = self.blobs.retention();
-        let keeping = retention.keeps(height);
-        let running: BTreeSet<BlobId> = match self.programs() {
-            Ok(programs) => programs.into_values().collect(),
-            Err(error) => return kept_on_disk("running_unread", None, &error.to_string()),
+        if let Err(error) = retention.keep(&released, applied.height) {
+            kept_on_disk("retention_unwritten", &error.to_string());
+        }
+        let claims_at = match self.roles.get(role::BLOBS) {
+            None => None,
+            Some(program) => match self.loaded.kept_at(program) {
+                Some(place) => Some(place.to_owned()),
+                None => return kept_on_disk("blobs_unplaced", program),
+            },
         };
-        let mut candidates = unindexed;
-        for key in dropped {
+        let reads = self.store.storage().pinned();
+        let names = move |ids: &[BlobId]| {
+            named_in(&reads, claims_at.as_deref(), ids).map_err(|error| error.to_string())
+        };
+        retention.committed(applied.height, Arc::new(names));
+    }
+
+    /// The blobs whose naming rows these writes put (`named`) or take away: the roster's, the blobs
+    /// program's index's, and the code a program runs.
+    fn blobs_in(&self, writes: &Writes, named: bool) -> BTreeSet<BlobId> {
+        let mut ids = BTreeSet::new();
+        for (key, _) in rows_in(writes, BLOBS, named) {
+            if namespace::is_index(key) {
+                continue;
+            }
             match abi::decode::<BlobId>(key) {
                 Ok(id) => {
-                    candidates.insert(id);
+                    ids.insert(id);
                 }
-                Err(refusal) => kept_on_disk("roster_key", None, &refusal.sentence),
+                Err(refusal) => kept_on_disk("roster_key", &refusal.sentence),
             }
         }
-        let mut kept = Vec::new();
-        for id in candidates {
-            if running.contains(&id) {
-                continue;
-            }
-            let still_named = match self.named(&id) {
-                Ok(named) => named,
-                Err(error) => {
-                    kept_on_disk("named_unread", Some(id), &error.to_string());
-                    continue;
-                }
-            };
-            if still_named {
-                continue;
-            }
-            if keeping {
-                kept.push(id);
-                continue;
-            }
-            if let Err(error) = self.blobs.remove(&id) {
-                kept_on_disk("remove_failed", Some(id), &error.to_string());
-            }
+        let blobs = self.roles.get(role::BLOBS);
+        if let Some(place) = blobs.and_then(|program| self.loaded.places().of(program)) {
+            let claims = rows_in(writes, place, named);
+            ids.extend(claims.filter_map(|(key, _)| blob::contract::index_blob(key)));
         }
-        if let Err(error) = retention.keep(&kept, height) {
-            kept_on_disk("retention_unwritten", None, &error.to_string());
-        }
-    }
-
-    pub fn reap(&self) -> Reaped {
-        let height = match self.height() {
-            Ok(height) => height,
-            Err(error) => {
-                kept_on_disk("tip_unread", None, &error.to_string());
-                return Reaped::Clear;
-            }
-        };
-        let retention = self.blobs.retention();
-        let page = retention.due(height).and_then(|due| {
-            due.take(REAP_PAGE)
-                .collect::<std::result::Result<Vec<_>, _>>()
-        });
-        let due = match page {
-            Ok(due) => due,
-            Err(error) => {
-                kept_on_disk("retention_unread", None, &error.to_string());
-                return Reaped::Clear;
-            }
-        };
-        if due.is_empty() {
-            return Reaped::Clear;
-        }
-        let running: BTreeSet<BlobId> = match self.programs() {
-            Ok(programs) => programs.into_values().collect(),
-            Err(error) => {
-                kept_on_disk("running_unread", None, &error.to_string());
-                return Reaped::Clear;
-            }
-        };
-        let mut settled = Vec::new();
-        let mut unheld = Vec::new();
-        for id in due {
-            match self.held(&id, &running) {
-                Ok(held) => {
-                    settled.push(id);
-                    if !held {
-                        unheld.push(id);
-                    }
-                }
-                Err(error) => kept_on_disk("named_unread", Some(id), &error.to_string()),
-            }
-        }
-        if settled.is_empty() {
-            return Reaped::Clear;
-        }
-        match self.blobs.remove_page(&unheld) {
-            Ok(failed) => {
-                for (id, error) in failed {
-                    kept_on_disk("remove_failed", Some(id), &error.to_string());
-                }
-            }
-            Err(error) => {
-                kept_on_disk("remove_failed", None, &error.to_string());
-                return Reaped::Clear;
-            }
-        }
-        match retention.forget(&settled) {
-            Ok(()) => Reaped::Page,
-            Err(error) => {
-                kept_on_disk("retention_unwritten", None, &error.to_string());
-                Reaped::Clear
-            }
-        }
-    }
-
-    fn unindexed(&self, applied: &Applied) -> BTreeSet<BlobId> {
-        let Some(program) = self.roles.get(role::BLOBS) else {
-            return BTreeSet::new();
-        };
-        applied
-            .wrote(program)
-            .into_iter()
-            .flatten()
-            .filter(|(_, slot)| slot.is_none())
-            .filter_map(|(key, _)| blob::contract::index_blob(key))
-            .collect()
-    }
-
-    fn held(&self, id: &BlobId, running: &BTreeSet<BlobId>) -> Result<bool> {
-        Ok(running.contains(id) || self.named(id)?)
-    }
-
-    fn named(&self, id: &BlobId) -> Result<bool> {
-        let view = self.store.view(Vec::new());
-        if view.get(BLOBS, &namespace::blob(id))?.is_some() {
-            return Ok(true);
-        }
-        let Some(program) = self.roles.get(role::BLOBS) else {
-            return Ok(false);
-        };
-        let kept_at = self.loaded.kept_at(program);
-        let place = kept_at.ok_or_else(|| Error::Unplaced(program.clone()))?;
-        let claims = Scan::prefix(blob::contract::index_prefix(id)).limit(1);
-        Ok(!view.scan(place, &claims)?.is_empty())
+        let running = rows_in(writes, PROGRAMS, named);
+        ids.extend(running.filter_map(|(_, code)| abi::decode::<BlobId>(code.as_deref()?).ok()));
+        ids
     }
 
     fn forget(&self, height: u64, overlay: &mut Overlay) -> Result<()> {
@@ -3610,12 +3533,43 @@ fn write_ids(storage: &Storage, batch: &mut Vec<Vec<u8>>, rebuilt: &mut Rebuilt)
     Ok(storage.write_local(slots)?)
 }
 
-fn kept_on_disk(reason: &'static str, blob: Option<BlobId>, error: &str) {
+fn rows_in<'w>(
+    writes: &'w Writes,
+    place: &str,
+    put: bool,
+) -> impl Iterator<Item = (&'w Vec<u8>, &'w Option<Vec<u8>>)> + use<'w> {
+    let rows = writes.programs.get(place).into_iter().flatten();
+    rows.filter(move |(_, slot)| slot.is_some() == put)
+}
+
+/// Which of the blobs the state behind `reads` names: in the roster, in the index the blobs program
+/// keeps at `claims_at`, or as the code a program runs.
+fn named_in(reads: &Reads, claims_at: Option<&str>, ids: &[BlobId]) -> Result<BTreeSet<BlobId>> {
+    let view = View::new(reads, Vec::new());
+    let mut named: BTreeSet<BlobId> = programs_of(&view)?.into_values().collect();
+    for id in ids {
+        let rostered = view.get(BLOBS, &namespace::blob(id))?.is_some();
+        if rostered {
+            named.insert(*id);
+            continue;
+        }
+        let Some(place) = claims_at else {
+            continue;
+        };
+        let claims = Scan::prefix(blob::contract::index_prefix(id)).limit(1);
+        let claimed = !view.scan(place, &claims)?.is_empty();
+        if claimed {
+            named.insert(*id);
+        }
+    }
+    Ok(named)
+}
+
+fn kept_on_disk(reason: &'static str, error: &str) {
     tracing::warn!(
         target: "ducktape::blobs",
         event = "blob_unlink_failed",
         reason,
-        blob = ?blob,
         error,
         "a blob its block released stays on disk; the block is applied"
     );

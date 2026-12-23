@@ -464,3 +464,49 @@ fn a_landing_answers_the_block_that_carries_the_frame_and_ages_out_past_its_wind
     );
     assert!(matches!(landing(last, last, None), Landing::AgedOut));
 }
+
+#[tokio::test]
+async fn what_a_node_pushes_waits_in_the_socket_while_its_reader_does_not_read() {
+    use tokio_tungstenite::WebSocketStream;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    const PUSHES: usize = 64;
+    let (near, far) = tokio::io::duplex(1 << 10);
+    let socket = WebSocketStream::from_raw_socket(near, Role::Client, None).await;
+    let mut node = WebSocketStream::from_raw_socket(far, Role::Server, None).await;
+    let mut heard = pushes::<Vec<u8>>(Box::new(socket));
+    let push = vec![7; 1 << 10];
+    let pushing = async {
+        for _ in 0..PUSHES {
+            let push = Message::Binary(abi::encode(&push));
+            futures::SinkExt::send(&mut node, push).await.unwrap();
+        }
+    };
+    let mut pushing = Box::pin(pushing);
+    for _ in 0..4 * PUSHES {
+        assert!(futures::poll!(&mut pushing).is_pending(), "nothing reads");
+        tokio::task::yield_now().await;
+    }
+    let reading = async {
+        for _ in 0..PUSHES {
+            assert_eq!(heard.next().await.unwrap().unwrap(), push);
+        }
+    };
+    futures::join!(pushing, reading);
+}
+
+#[tokio::test]
+async fn a_nodes_ping_is_answered_while_the_reader_of_its_pushes_awaits_something_else() {
+    use tokio_tungstenite::WebSocketStream;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    let (near, far) = tokio::io::duplex(1 << 10);
+    let socket = WebSocketStream::from_raw_socket(near, Role::Client, None).await;
+    let mut node = WebSocketStream::from_raw_socket(far, Role::Server, None).await;
+    let _unread = pushes::<Vec<u8>>(Box::new(socket));
+    let height = b"height".to_vec();
+    let ping = Message::Ping(height.clone());
+    futures::SinkExt::send(&mut node, ping).await.unwrap();
+    let answered = node.next().await.unwrap().unwrap();
+    assert_eq!(answered, Message::Pong(height));
+}

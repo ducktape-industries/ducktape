@@ -7,7 +7,8 @@ use std::io::{BufRead, Write};
 use crate::Failure;
 use crate::listing::{listed, packed, stored};
 use abi::BlobId;
-use forge_contract::{Query, Service};
+use forge_contract::Query;
+use gitcore::Hash;
 use gitcore::wire::upload::{Command, Fetch, parse_command};
 use gitcore::wire::{pktline, sideband};
 use tokio::runtime::Runtime;
@@ -15,7 +16,7 @@ use tokio::sync::mpsc;
 
 use crate::chain::Remote;
 use crate::node::Node;
-use crate::remote::{advertisement, ask, hash_of, io, read_request, repository, say};
+use crate::remote::{ask, hash_of, io, read_request, repository, say};
 
 pub fn upload_pack(
     runtime: &Runtime,
@@ -26,8 +27,7 @@ pub fn upload_pack(
 ) -> Result<(), String> {
     let (repo, _) = repository(runtime, node, remote)?;
     let hash = hash_of(&repo);
-    let advertised = advertisement(runtime, node, remote, Service::UploadPack)?;
-    say(output, &with_shallow(&advertised)?)?;
+    say(output, &offered(hash))?;
     while let Some(request) = read_request(input)? {
         let command =
             parse_command(&request, hash).map_err(|error| format!("git's request: {error}"))?;
@@ -38,7 +38,8 @@ pub fn upload_pack(
                     repo: remote.repo.clone(),
                     request,
                 };
-                let answer = ask(runtime, node, remote, &query).map_err(|failure| failure.to_string())?;
+                let answer =
+                    ask(runtime, node, remote, &query).map_err(|failure| failure.to_string())?;
                 say(output, &answer)?;
             }
             Some(Command::Fetch(command)) => {
@@ -58,9 +59,8 @@ pub fn upload_pack(
                 let trees = |ids: &[BlobId]| runtime.block_on(node.read_all(ids));
                 let served =
                     listed(&remote.repo, repo.hash, &command, asked, trees).and_then(|fetched| {
-                        let ask = |request: Vec<u8>| {
-                            runtime.block_on(node.ask(&remote.program, request))
-                        };
+                        let ask =
+                            |request: Vec<u8>| runtime.block_on(node.ask(&remote.program, request));
                         let planned = stored(&remote.repo, repo.hash, &fetched, ask)?;
                         let loose = planned.blob_ids();
                         progress.counted(loose.len());
@@ -91,37 +91,21 @@ pub fn upload_pack(
     Ok(())
 }
 
-fn with_shallow(advertised: &[u8]) -> Result<Vec<u8>, String> {
+fn offered(hash: Hash) -> Vec<u8> {
+    let agent = concat!("git-remote-duck/", env!("CARGO_PKG_VERSION"));
     let mut out = Vec::new();
-    for pkt in pktline::Reader::new(advertised) {
-        match pkt.map_err(|error| format!("forge's advertisement: {error}"))? {
-            pktline::Pkt::Data(data) => {
-                pktline::push_line(&mut out, &shallow_fetch(pktline::strip_newline(data)));
-            }
-            pktline::Pkt::Flush => out.extend_from_slice(pktline::flush()),
-            pktline::Pkt::Delim => out.extend_from_slice(pktline::delim()),
-            pktline::Pkt::ResponseEnd => out.extend_from_slice(pktline::response_end()),
-        }
+    for line in [
+        "version 2",
+        &format!("agent={agent}"),
+        "ls-refs=unborn",
+        "fetch=shallow wait-for-done",
+        "server-option",
+        &format!("object-format={}", hash.name()),
+    ] {
+        pktline::push_line(&mut out, line.as_bytes());
     }
-    Ok(out)
-}
-
-fn shallow_fetch(line: &[u8]) -> Vec<u8> {
-    let features: Vec<&[u8]> = match line.strip_prefix(b"fetch=") {
-        Some(features) => features.split(|byte| *byte == b' ').collect(),
-        None if line == b"fetch" => Vec::new(),
-        None => return line.to_vec(),
-    };
-    if features.contains(&&b"shallow"[..]) {
-        return line.to_vec();
-    }
-    let mut offered = b"fetch=".to_vec();
-    for feature in features {
-        offered.extend_from_slice(feature);
-        offered.push(b' ');
-    }
-    offered.extend_from_slice(b"shallow");
-    offered
+    out.extend_from_slice(pktline::flush());
+    out
 }
 
 fn refusal(answering: bool, why: &str) -> Vec<u8> {
@@ -249,20 +233,24 @@ mod tests {
     }
 
     #[test]
-    fn the_advertisement_offers_shallow_fetches_once() {
-        let advertised =
-            gitcore::wire::upload::capability_advertisement(gitcore::Hash::Sha1, b"forge");
-        let offered = with_shallow(&advertised).unwrap();
-        let lines: Vec<Vec<u8>> = Reader::new(&offered)
+    fn git_is_offered_only_what_this_helper_parses() {
+        let offered = offered(Hash::Sha1);
+        let lines: Vec<String> = pktline::Reader::new(&offered)
             .filter_map(|pkt| match pkt.unwrap() {
-                Pkt::Data(line) => Some(pktline::strip_newline(line).to_vec()),
+                pktline::Pkt::Data(data) => {
+                    Some(String::from_utf8(pktline::strip_newline(data).to_vec()).unwrap())
+                }
                 _ => None,
             })
             .collect();
-        assert!(lines.contains(&b"fetch=wait-for-done shallow".to_vec()));
-        assert!(lines.contains(&b"version 2".to_vec()));
-        assert!(offered.ends_with(pktline::flush()));
-        assert_eq!(with_shallow(&offered).unwrap(), offered);
-        assert_eq!(shallow_fetch(b"fetch"), b"fetch=shallow");
+        let fetch = lines.iter().find_map(|line| line.strip_prefix("fetch="));
+        assert_eq!(fetch, Some("shallow wait-for-done"));
+        let commands: Vec<&str> = ["ls-refs", "fetch"].to_vec();
+        for command in commands {
+            let mut request = Vec::new();
+            pktline::push_line(&mut request, format!("command={command}").as_bytes());
+            request.extend_from_slice(pktline::flush());
+            assert!(matches!(parse_command(&request, Hash::Sha1), Ok(Some(_))));
+        }
     }
 }

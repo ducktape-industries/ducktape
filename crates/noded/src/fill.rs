@@ -15,7 +15,7 @@ use blob::service::{Kept, Service, Source};
 use statesync::{Exchange as _, Install as _};
 
 use crate::exchange::Synced;
-use crate::{Client, Context, Daemon, Error, Result, View, offload};
+use crate::{Client, Context, Daemon, Result, View, offload};
 
 pub(crate) async fn fill<E: Context>(
     daemon: Arc<Daemon<E>>,
@@ -385,60 +385,24 @@ async fn settled<E: Context>(daemon: &Arc<Daemon<E>>, landed: BTreeSet<BlobId>) 
     if landed.is_empty() {
         return Ok(());
     }
-    let mut tips = daemon.tips.subscribe();
-    loop {
-        let stopped = tips.changed().await.is_err();
-        if stopped {
-            return Ok(());
-        }
-        let view = daemon.view()?;
-        let now = daemon.now();
-        let ids = landed.clone();
-        let unnamed = offload(move || unnamed_in(&view, &ids, now)).await??;
-        if unnamed.is_empty() {
-            return Ok(());
-        }
-        match daemon.drop_unnamed(unnamed.into_iter().collect()).await {
-            Ok(true) | Err(Error::Stopped) => return Ok(()),
-            Ok(false) => {}
-            Err(error) => return Err(error),
-        }
+    let stopped = daemon.tips.subscribe().changed().await.is_err();
+    if stopped {
+        return Ok(());
     }
-}
-
-fn view_is_current(viewed: u64, tip: u64) -> bool {
-    viewed >= tip
+    let view = daemon.view()?;
+    let now = daemon.now();
+    let blobs = daemon.blobs.store().clone();
+    offload(move || {
+        let unnamed = unnamed_in(&view, &landed, now)?;
+        Ok(blobs.retention().keep(&unnamed, view.tip().height)?)
+    })
+    .await?
 }
 
 fn unnamed_in<E: Context>(view: &View<E>, ids: &BTreeSet<BlobId>, now: u64) -> Result<Vec<BlobId>> {
     let source = view.source();
     let unnamed = tokio::runtime::Handle::current().block_on(source.unnamed(ids, now))?;
     Ok(unnamed)
-}
-
-impl<E: Context> Daemon<E> {
-    pub async fn drop_unnamed(self: &Arc<Self>, ids: BTreeSet<BlobId>) -> Result<bool> {
-        let daemon = self.clone();
-        offload(move || {
-            let held = tokio::runtime::Handle::current().block_on(daemon.hold())?;
-            let dropped = daemon.unnamed_dropped(&held, &ids);
-            held.release();
-            dropped
-        })
-        .await?
-    }
-
-    pub fn unnamed_dropped(&self, _held: &crate::Held, ids: &BTreeSet<BlobId>) -> Result<bool> {
-        let view = self.view()?;
-        let current = view_is_current(view.tip().height, *self.tips.borrow());
-        if !current {
-            return Ok(false);
-        }
-        for id in unnamed_in(&view, ids, self.now())? {
-            self.blobs.store().remove(&id)?;
-        }
-        Ok(true)
-    }
 }
 
 #[cfg(test)]
@@ -450,15 +414,6 @@ mod tests {
 
     fn id(n: u8) -> BlobId {
         BlobId::Sha256([n; 32])
-    }
-
-    #[test]
-    fn unnamed_blobs_are_dropped_only_from_a_view_at_the_tip() {
-        assert!(super::view_is_current(9, 9));
-        assert!(
-            !super::view_is_current(8, 9),
-            "the newest view lags the tip"
-        );
     }
 
     #[test]

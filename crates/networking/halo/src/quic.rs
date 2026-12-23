@@ -33,6 +33,8 @@ const NAME: &str = "ducktape-halo";
 pub const IDLE: Duration = Duration::from_secs(30);
 const KEEP_ALIVE: Duration = Duration::from_secs(10);
 pub(crate) const STREAMS_A_LINK_STARTS_WITH: u32 = 100;
+pub(crate) const STREAM_WINDOW: u32 = 1_250_000;
+pub(crate) const LINK_WINDOW: u32 = STREAMS_A_LINK_STARTS_WITH * STREAM_WINDOW;
 const ED25519_PKCS8: [u8; 16] = [
     0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
 ];
@@ -257,6 +259,8 @@ fn transport() -> Arc<quinn::TransportConfig> {
     transport.max_idle_timeout(Some(idle));
     transport.keep_alive_interval(Some(KEEP_ALIVE));
     transport.max_concurrent_bidi_streams(STREAMS_A_LINK_STARTS_WITH.into());
+    transport.stream_receive_window(STREAM_WINDOW.into());
+    transport.receive_window(LINK_WINDOW.into());
     Arc::new(transport)
 }
 
@@ -299,7 +303,9 @@ impl Quic {
         chain: &str,
     ) -> Result<Quic, Error> {
         let certified = Arc::new(certified(identity)?);
-        Quic::on(udp.into(), certified, members, offered(chain))
+        let alpns = offered(chain);
+        let server = server(&certified, &members, &alpns)?;
+        Quic::on(udp.into(), certified, members, alpns, server)
     }
 
     pub fn coordinating(
@@ -308,7 +314,10 @@ impl Quic {
         members: Arc<Members>,
     ) -> Result<Quic, Error> {
         let certified = Arc::new(certified(identity)?);
-        Quic::on(udp.into(), certified, members, vec![COORDINATING.to_vec()])
+        let alpns = vec![COORDINATING.to_vec()];
+        let mut server = server(&certified, &members, &alpns)?;
+        server.migration(false);
+        Quic::on(udp.into(), certified, members, alpns, server)
     }
 
     fn on(
@@ -316,8 +325,8 @@ impl Quic {
         certified: Arc<Certified>,
         members: Arc<Members>,
         alpns: Vec<Vec<u8>>,
+        server: quinn::ServerConfig,
     ) -> Result<Quic, Error> {
-        let server = server(&certified, &members, &alpns)?;
         let runtime = quinn::default_runtime()
             .ok_or_else(|| std::io::Error::other("halo runs QUIC on no async runtime"))?;
         let socket = match udp {
@@ -344,6 +353,7 @@ impl Quic {
             self.certified.clone(),
             self.members.clone(),
             self.alpns.clone(),
+            server(&self.certified, &self.members, &self.alpns)?,
         )
     }
 

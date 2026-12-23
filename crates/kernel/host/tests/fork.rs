@@ -193,22 +193,20 @@ fn spent_shapes(host: &Host<Ctx>) -> BTreeSet<usize> {
 
 #[test]
 fn a_fork_keeps_the_rows_and_the_tip_under_its_own_id_with_every_commitment_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let child = tempfile::tempdir().unwrap();
+    let from = dir.path();
+    let (parent, tip, identity) = deterministic::Runner::default().start(|context| async move {
+        let host = founded(context, "net", from).await;
+        let parent = host.fork_parent(record("net")).unwrap();
+        (parent, host.tip().unwrap(), rows(&host, "identity"))
+    });
+    assert!(!identity.is_empty());
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
-        let child = tempfile::tempdir().unwrap();
-        let host = founded(context.child("found"), "net", dir.path()).await;
-        let tip = host.tip().unwrap();
-        let identity = rows(&host, "identity");
-        assert!(!identity.is_empty());
-        host.branch(
-            context.child("branch"),
-            child.path(),
-            "net-fork-3-a",
-            record("net"),
-        )
-        .await
-        .unwrap();
-        drop(host);
+        parent
+            .branch(context.child("branch"), child.path(), "net-fork-3-a")
+            .await
+            .unwrap();
 
         let mut forked = reopened(context.child("forked"), "net-fork-3-a", child.path()).await;
         assert_eq!(forked.network(), b"net-fork-3-a");
@@ -235,14 +233,11 @@ fn the_parent_name_cannot_override_the_inherited_layout() {
         let child = tempfile::tempdir().unwrap();
         let host = founded(context.child("found"), "duckpond", dir.path()).await;
         assert_eq!(spent_shapes(&host), BTreeSet::from([8]));
-        host.branch(
-            context.child("branch"),
-            child.path(),
-            "duckpond-fork-3-a",
-            record("duckpond"),
-        )
-        .await
-        .unwrap();
+        host.fork_parent(record("duckpond"))
+            .unwrap()
+            .branch(context.child("branch"), child.path(), "duckpond-fork-3-a")
+            .await
+            .unwrap();
         drop(host);
 
         let mut forked = reopened(context.child("forked"), "duckpond-fork-3-a", child.path()).await;
@@ -259,24 +254,18 @@ fn a_fork_of_a_fork_names_the_first_parent_and_a_fork_under_its_own_id_is_refuse
         let second = tempfile::tempdir().unwrap();
         let again = tempfile::tempdir().unwrap();
         let host = founded(context.child("found"), "net", dir.path()).await;
-        host.branch(
-            context.child("first"),
-            first.path(),
-            "net-fork-3-a",
-            record("net"),
-        )
-        .await
-        .unwrap();
+        host.fork_parent(record("net"))
+            .unwrap()
+            .branch(context.child("first"), first.path(), "net-fork-3-a")
+            .await
+            .unwrap();
         drop(host);
         let forked = reopened(context.child("forked"), "net-fork-3-a", first.path()).await;
         let parent = Recovery::read(first.path()).unwrap();
         forked
-            .branch(
-                context.child("second"),
-                second.path(),
-                "net-fork-3-b",
-                parent,
-            )
+            .fork_parent(parent)
+            .unwrap()
+            .branch(context.child("second"), second.path(), "net-fork-3-b")
             .await
             .unwrap();
         drop(forked);
@@ -286,7 +275,9 @@ fn a_fork_of_a_fork_names_the_first_parent_and_a_fork_under_its_own_id_is_refuse
         assert_eq!(twice.parent(), Some(b"net".as_slice()));
         let own = Recovery::read(second.path()).unwrap();
         let refused = twice
-            .branch(context.child("again"), again.path(), "net-fork-3-b", own)
+            .fork_parent(own)
+            .unwrap()
+            .branch(context.child("again"), again.path(), "net-fork-3-b")
             .await;
         let unrenamed = matches!(refused, Err(Error::Unrenamed(ref id)) if id == "net-fork-3-b");
         assert!(unrenamed);
@@ -299,14 +290,11 @@ fn a_fork_inherits_the_new_foundings_measured_depth() {
         let dir = tempfile::tempdir().unwrap();
         let child = tempfile::tempdir().unwrap();
         let host = founded(context.child("found"), "duckpond", dir.path()).await;
-        host.branch(
-            context.child("branch"),
-            child.path(),
-            "duckpond-fork-3-a",
-            record("duckpond"),
-        )
-        .await
-        .unwrap();
+        host.fork_parent(record("duckpond"))
+            .unwrap()
+            .branch(context.child("branch"), child.path(), "duckpond-fork-3-a")
+            .await
+            .unwrap();
         drop(host);
         let mut forked = reopened(context.child("forked"), "duckpond-fork-3-a", child.path()).await;
         let network = b"duckpond-fork-3-a";

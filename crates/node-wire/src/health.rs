@@ -15,6 +15,8 @@ pub struct Health {
     pub tip: Tipped,
     pub rate: Rate,
     pub slow: Vec<Slow>,
+    #[serde(default)]
+    pub programs: Vec<Spent>,
     pub remembered: Remembered,
     pub members: Vec<Member>,
     #[serde(default)]
@@ -113,6 +115,19 @@ pub struct Inside {
     pub program: Option<String>,
     pub program_ms: u64,
     pub programs_ms: u64,
+    pub state_ms: u64,
+    pub blobs_ms: u64,
+    pub queries_ms: u64,
+    pub loading_ms: u64,
+    pub parking_ms: u64,
+}
+
+/// One program's time inside the slow blocks answered: its own, and its waits while it ran.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Spent {
+    #[serde(serialize_with = "shown")]
+    pub program: String,
+    pub own_ms: u64,
     pub state_ms: u64,
     pub blobs_ms: u64,
     pub queries_ms: u64,

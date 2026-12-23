@@ -46,8 +46,8 @@ async fn linked() -> (mpsc::UnboundedSender<Asking>, Node) {
     (asks, node)
 }
 
-fn asking(id: u64) -> (Asking, mpsc::UnboundedReceiver<Told>) {
-    let (telling, told) = mpsc::unbounded_channel();
+fn asking(id: u64) -> (Asking, oneshot::Receiver<Result<Heard>>) {
+    let (asker, answer) = oneshot::channel();
     let asked = SessionAsked::Route {
         route: SessionRoute::Tx,
         body: Vec::new(),
@@ -57,7 +57,7 @@ fn asking(id: u64) -> (Asking, mpsc::UnboundedReceiver<Told>) {
         pass: None,
         asked,
     };
-    (Asking::Ask(ask, telling), told)
+    (Asking::Ask(ask, asker), answer)
 }
 
 async fn heard(node: &mut Node) -> SessionAsk {
@@ -75,10 +75,10 @@ async fn tell(node: &mut Node, id: u64, told: Told) {
 }
 
 #[tokio::test]
-async fn each_ask_hears_what_the_node_tells_under_its_own_id() {
+async fn each_ask_hears_what_the_node_tells_under_its_own_id_once_it_is_whole() {
     let (asks, mut node) = linked().await;
-    let (first, mut first_told) = asking(1);
-    let (second, mut second_told) = asking(2);
+    let (first, first_answer) = asking(1);
+    let (second, second_answer) = asking(2);
     assert!(asks.send(first).is_ok());
     assert!(asks.send(second).is_ok());
     assert_eq!(heard(&mut node).await.id, 1);
@@ -86,31 +86,36 @@ async fn each_ask_hears_what_the_node_tells_under_its_own_id() {
     tell(&mut node, 2, Told::Status(200)).await;
     tell(&mut node, 1, Told::Status(400)).await;
     tell(&mut node, 2, Told::Body(vec![7])).await;
+    tell(&mut node, 2, Told::Body(vec![8])).await;
     tell(&mut node, 2, Told::Ended).await;
     tell(&mut node, 1, Told::Ended).await;
-    assert_eq!(second_told.recv().await, Some(Told::Status(200)));
-    assert_eq!(second_told.recv().await, Some(Told::Body(vec![7])));
-    assert_eq!(second_told.recv().await, Some(Told::Ended));
-    assert_eq!(second_told.recv().await, None);
-    assert_eq!(first_told.recv().await, Some(Told::Status(400)));
-    assert_eq!(first_told.recv().await, Some(Told::Ended));
+    let second = second_answer.await.unwrap().unwrap();
+    assert_eq!((second.status, second.body), (StatusCode::OK, vec![7, 8]));
+    let first = first_answer.await.unwrap().unwrap();
+    let refused = (StatusCode::BAD_REQUEST, Vec::new());
+    assert_eq!((first.status, first.body), refused);
 }
 
 #[tokio::test]
 async fn the_socket_ending_fails_an_ask_still_waiting_and_closes_the_session() {
     let (asks, mut node) = linked().await;
-    let (first, mut told) = asking(1);
+    let (first, answer) = asking(1);
     assert!(asks.send(first).is_ok());
     heard(&mut node).await;
     tell(&mut node, 1, Told::Status(200)).await;
-    assert_eq!(told.recv().await, Some(Told::Status(200)));
     drop(node);
-    let waiting = Heard {
-        status: StatusCode::OK,
-        told,
-    };
-    assert!(matches!(waiting.whole().await, Err(Error::Closed)));
+    assert!(answer.await.is_err());
     asks.closed().await;
+}
+
+#[test]
+fn an_answer_is_held_while_its_asker_waits_and_let_go_once_it_left() {
+    let (asker, answer) = oneshot::channel();
+    let answering = Answering::of(asker).told(Told::Status(200)).unwrap();
+    let answering = answering.told(Told::Body(vec![1, 2])).unwrap();
+    assert_eq!(answering.body, [1, 2]);
+    drop(answer);
+    assert!(answering.told(Told::Body(vec![3])).is_none());
 }
 
 #[tokio::test]
@@ -180,32 +185,28 @@ async fn an_ask_the_socket_takes_no_more_of_stops_no_answer_being_heard() {
     let (tell, told) = futures::channel::mpsc::unbounded::<Result<Message>>();
     let (asks, asked) = mpsc::unbounded_channel();
     tokio::spawn(over(node, told, asked));
-    let (first, mut first_told) = asking(1);
+    let (first, first_answer) = asking(1);
     assert!(asks.send(first).is_ok());
     assert!(matches!(taken.next().await, Some(Message::Binary(_))));
     for id in [2, 3] {
         assert!(asks.send(asking(id).0).is_ok());
     }
-    let answer = abi::encode(&SessionTold {
-        id: 1,
-        told: Told::Status(200),
-    });
-    assert!(tell.unbounded_send(Ok(Message::Binary(answer))).is_ok());
-    assert_eq!(first_told.recv().await, Some(Told::Status(200)));
+    for told in [Told::Status(200), Told::Ended] {
+        let answer = abi::encode(&SessionTold { id: 1, told });
+        assert!(tell.unbounded_send(Ok(Message::Binary(answer))).is_ok());
+    }
+    let answer = first_answer.await.unwrap().unwrap();
+    assert_eq!(answer.status, StatusCode::OK);
 }
 
 #[tokio::test]
-async fn a_cut_answer_ends_its_chunks_with_the_cut() {
-    let (telling, told) = mpsc::unbounded_channel();
-    assert!(telling.send(Told::Body(vec![1])).is_ok());
-    assert!(telling.send(Told::Cut("gone".to_owned())).is_ok());
-    let heard = Heard {
-        status: StatusCode::OK,
-        told,
-    };
-    let mut chunks = heard.chunks();
-    let first = chunks.next().await.unwrap().unwrap();
-    assert_eq!(first.as_ref(), [1]);
-    assert!(matches!(chunks.next().await, Some(Err(Error::Cut))));
-    assert!(chunks.next().await.is_none());
+async fn a_cut_answer_fails_its_ask_with_the_cut() {
+    let (asks, mut node) = linked().await;
+    let (first, answer) = asking(1);
+    assert!(asks.send(first).is_ok());
+    heard(&mut node).await;
+    tell(&mut node, 1, Told::Status(200)).await;
+    tell(&mut node, 1, Told::Body(vec![1])).await;
+    tell(&mut node, 1, Told::Cut("gone".to_owned())).await;
+    assert!(matches!(answer.await.unwrap(), Err(Error::Cut)));
 }

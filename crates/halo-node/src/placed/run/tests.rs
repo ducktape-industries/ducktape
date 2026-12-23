@@ -354,6 +354,7 @@ async fn an_unverified_placement_reads_its_rows_as_its_node_lists_them_without_w
         epoch_length: 64,
         epoch: 5,
         validators: vec![hex::encode([7; 32])],
+        sources: node_home::Retired,
         verify: false,
     };
     let unreachable = Client::new("http://127.0.0.1:9");
@@ -658,7 +659,10 @@ async fn a_run_that_computes_without_yielding_leaves_the_halos_links_served() {
     });
     assert!(started.is_some());
     let served = heard.await;
-    assert_eq!(served.expect("the run held the links' only worker"), *b"ping");
+    assert_eq!(
+        served.expect("the run held the links' only worker"),
+        *b"ping"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -697,6 +701,29 @@ fn reading_or_stopping_a_scoped_run_needs_shell() {
     assert_eq!(process(&next), Needs::AnyOf(&[Capability::Shell]));
     let stop = ProcessAsk::StopWithin { scope, id: 1 };
     assert_eq!(process(&stop), Needs::AnyOf(&[Capability::Shell]));
+}
+
+#[test]
+fn a_call_on_a_process_a_server_a_peer_or_another_run_waits_on_other_than_the_node() {
+    let waits = |ask: &ProcessAsk| waits_on_other_than_the_node(PROCESS, &abi::encode(ask));
+    assert!(waits(&ProcessAsk::NextFiles {
+        id: 1,
+        every_ms: None,
+    }));
+    assert!(waits(&ProcessAsk::Run {
+        argv: vec!["sh".into()],
+    }));
+    assert!(!waits(&ProcessAsk::Held { name: "7-1".into() }));
+    assert!(!waits(&ProcessAsk::Start {
+        argv: vec!["sh".into()],
+        background: true,
+    }));
+    for target in [HTTP, HTTP_OPEN, HTTP_NEXT, LANE, HOLD] {
+        assert!(waits_on_other_than_the_node(target, &[]), "{target}");
+    }
+    for target in [QUERY, QUERY_AT, QUERY_AS, BLOBS_READ, PROVE, SUBMIT, LAND] {
+        assert!(!waits_on_other_than_the_node(target, &[]), "{target}");
+    }
 }
 
 #[test]
@@ -777,6 +804,7 @@ async fn an_unverified_placement_reads_a_pinned_row_through_the_scan_it_is_given
         epoch_length: 64,
         epoch: 5,
         validators: vec![hex::encode([7; 32])],
+        sources: node_home::Retired,
         verify: false,
     };
     let unreachable = Client::new("http://127.0.0.1:9");
@@ -887,7 +915,10 @@ fn a_successors_follow_opens_cut_where_its_predecessor_was_last_handed_it() {
     drop(open);
     let successor = Handing::new(12);
     drop(predecessor.retire(&successor));
-    assert!(predecessor.open().is_none(), "a retired placement is handed nothing more");
+    assert!(
+        predecessor.open().is_none(),
+        "a retired placement is handed nothing more"
+    );
     assert_eq!(successor.window(&queue), handed);
     let own = Window {
         since: 12,
@@ -906,7 +937,11 @@ fn a_follow_its_predecessor_opened_and_never_handed_loads_from_the_predecessors_
     assert_eq!(successor.window(&queue), load);
     let next = Handing::new(20);
     drop(successor.retire(&next));
-    assert_eq!(next.window(&queue), load, "a window passes on through each replacement");
+    assert_eq!(
+        next.window(&queue),
+        load,
+        "a window passes on through each replacement"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

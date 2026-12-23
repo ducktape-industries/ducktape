@@ -4,10 +4,11 @@ use std::collections::BTreeSet;
 
 use super::*;
 use crate::kernel::validators::Member;
+use crate::role::halo::Capability;
 use crate::session::{Event, Input, Log, Replay, Sent, Session, Tick};
 use crate::{BlobId, CryptoOp, encode};
 
-const TAGS: [(Version, &[&str]); 2] = [
+const TAGS: [(Version, &[&str]); 3] = [
     (
         Version::First,
         &[
@@ -83,6 +84,7 @@ const TAGS: [(Version, &[&str]); 2] = [
         ],
     ),
     (Version::Bulk, &["Scheme 6 SlhDsaSha2_192s"]),
+    (Version::OpenWords, &["Capability 255 Other"]),
 ];
 
 const OLD: u64 = Version::First as u64;
@@ -167,6 +169,28 @@ fn an_acts_root_is_the_one_its_own_tag_carries() {
         };
         assert_eq!(act_root(encode(&act)[0]).unwrap().name, name);
     }
+}
+
+#[test]
+fn a_word_begins_where_the_byte_of_any_word_of_its_enum_does() {
+    for other in LATER.iter().filter(|later| later.name == OTHER) {
+        let words = LATER.iter().filter(|later| later.kind == other.kind);
+        for word in words {
+            assert_eq!(word.version, other.version, "{word:?}");
+        }
+    }
+}
+
+#[test]
+fn a_word_with_no_name_here_reads_from_the_version_words_opened() {
+    let opened = Version::OpenWords as u64;
+    let words = Root::of::<Vec<Capability>>("accepts");
+    let listed = |byte| encode(&vec![Capability::Http, Capability::of_byte(byte)]);
+    assert_eq!(words.unread_from(&listed(9), opened - 1), None);
+    assert_eq!(words.unread_from(&listed(200), opened - 1), Some(5));
+    assert_eq!(words.unread_from(&listed(200), opened), None);
+    let read: Vec<Capability> = crate::decode(&listed(200)).unwrap();
+    assert_eq!(read, [Capability::Http, Capability::Other(200)]);
 }
 
 fn verify(scheme: Scheme) -> HostOp {

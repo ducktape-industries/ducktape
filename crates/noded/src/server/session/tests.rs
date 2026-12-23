@@ -5,7 +5,10 @@ use axum::body::Bytes;
 use axum::http::HeaderMap;
 use axum::routing::post;
 use futures::channel::mpsc;
+use futures::executor::LocalPool;
+use futures::task::LocalSpawnExt as _;
 use tokio::sync::oneshot;
+use tokio_tungstenite::tungstenite;
 
 use super::*;
 use crate::changes::{Changes, Follows, Published, Subscription, Wrote, fan};
@@ -204,6 +207,207 @@ async fn an_answer_the_socket_takes_no_more_of_stops_no_ask_being_read() {
     assert!(let_go.await.is_err());
     drop(asks);
     serving.await.unwrap();
+}
+
+#[derive(Clone, Default)]
+struct Still(Arc<Mutex<Vec<futures::channel::oneshot::Sender<()>>>>);
+
+impl Followed for Still {
+    fn heads(&self, _: Arc<Writing>) -> Newest {
+        let (uncut, cut) = futures::channel::oneshot::channel();
+        self.0.lock().unwrap().push(uncut);
+        let (_, head) = watch::channel(None);
+        Newest { head, cut }
+    }
+
+    fn follow(&self, _: Arc<Writing>, asked: super::Asked) -> Telling {
+        if asked.follow.program == "spent" {
+            return futures::stream::empty().boxed();
+        }
+        let untaken = async move {
+            let _asks = asked.asks;
+            std::future::pending::<Told>().await
+        };
+        futures::stream::once(untaken).boxed()
+    }
+}
+
+fn session_over(routes: Router) -> impl FnMut(Asked) -> Vec<Told> {
+    let (asks, asked) = mpsc::unbounded();
+    let (client, mut answers) = mpsc::unbounded();
+    let mut pool = LocalPool::new();
+    pool.spawner()
+        .spawn_local(served(client, asked, routes, Still::default()))
+        .unwrap();
+    move |ask| {
+        asks.unbounded_send(ask).unwrap();
+        pool.run_until_stalled();
+        std::iter::from_fn(|| told(&mut answers).now_or_never()).collect()
+    }
+}
+
+fn read_while_nothing_is_taken(asks: impl Iterator<Item = Asked>) -> usize {
+    let read = std::rc::Rc::new(std::cell::Cell::new(0));
+    let reads = read.clone();
+    let asks: Vec<Asked> = asks.collect();
+    let asked = futures::stream::iter(asks)
+        .inspect(move |_| reads.set(reads.get() + 1))
+        .chain(futures::stream::pending());
+    let stalls = || std::future::pending::<StatusCode>();
+    let routes = Router::new().route(route::TX, post(stalls));
+    let (client, _untaken) = mpsc::channel(0);
+    let mut pool = LocalPool::new();
+    pool.spawner()
+        .spawn_local(served(client, asked, routes, Still::default()))
+        .unwrap();
+    pool.run_until_stalled();
+    read.get()
+}
+
+#[test]
+fn a_session_whose_client_takes_nothing_reads_so_many_asks_and_no_more_whatever_they_ask() {
+    let more = 2..3 * AT_ONCE as u64;
+    let routed = more.clone().map(|id| ask(id, None, SessionRoute::Tx, &[]));
+    assert_eq!(read_while_nothing_is_taken(routed), AT_ONCE);
+    let heads = || std::iter::once(asked(0, SessionAsked::Heads));
+    let refused = more.clone().map(|id| asked(id, SessionAsked::Heads));
+    let refused = heads().chain(refused);
+    assert_eq!(read_while_nothing_is_taken(refused), 1 + AT_ONCE);
+    let watched = more.map(|id| {
+        let watch = Watch::Drop { id: 0 };
+        asked(id, SessionAsked::Watch { follow: 1, watch })
+    });
+    let watched = heads().chain([follow(1, "still")]).chain(watched);
+    assert_eq!(read_while_nothing_is_taken(watched), 2 + AT_ONCE);
+}
+
+#[test]
+fn the_next_ask_is_answered_once_those_unanswered_end_together_though_one_of_them_stays() {
+    for first in [&b"ends"[..], &b"stays"[..]] {
+        let (end, ended) = oneshot::channel::<()>();
+        let ended = ended.shared();
+        let ends_or_stays = move |body: Bytes| {
+            let ended = ended.clone();
+            async move {
+                let _ = ended.await;
+                if body[..] == b"stays"[..] {
+                    std::future::pending::<()>().await;
+                }
+            }
+        };
+        let routes = Router::new().route(route::TX, post(ends_or_stays));
+        let (asks, asked) = mpsc::unbounded();
+        let (client, mut answers) = mpsc::unbounded();
+        asks.unbounded_send(ask(0, None, SessionRoute::Tx, first))
+            .unwrap();
+        let next = AT_ONCE as u64;
+        for id in 1..=next {
+            asks.unbounded_send(ask(id, None, SessionRoute::Tx, b"ends"))
+                .unwrap();
+        }
+        let mut pool = LocalPool::new();
+        pool.spawner()
+            .spawn_local(served(client, asked, routes, Unfollowed))
+            .unwrap();
+        pool.run_until_stalled();
+        end.send(()).unwrap();
+        pool.run_until_stalled();
+        let mut told = std::iter::from_fn(|| answer(&mut answers).now_or_never());
+        assert!(told.any(|told| told.id == next && told.told == Told::Ended));
+    }
+}
+
+#[test]
+fn a_pin_let_go_before_it_is_answered_is_never_held() {
+    let (kept, mut let_go) = oneshot::channel();
+    let (open, opened) = oneshot::channel::<()>();
+    let opened = opened.shared();
+    let once_opened = move |request: Request, next: axum::middleware::Next| {
+        let opened = opened.clone();
+        async move {
+            let _ = opened.await;
+            next.run(request).await
+        }
+    };
+    let routes = pinning(kept).layer(axum::middleware::from_fn(once_opened));
+    let mut says = session_over(routes);
+    assert!(says(ask(3, None, SessionRoute::Pin, &[])).is_empty());
+    assert!(says(release(3)).is_empty());
+    open.send(()).unwrap();
+    assert!(says(release(4)).contains(&Told::Ended));
+    assert_eq!(let_go.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+}
+
+#[test]
+fn pins_and_follows_fill_a_session_together_and_one_let_go_leaves_room_for_the_next() {
+    let held_open = || async {
+        let pinned = async { Ok::<_, Infallible>(Bytes::from_static(b"pinned")) };
+        let held = futures::stream::pending();
+        Body::from_stream(futures::stream::once(pinned).chain(held))
+    };
+    let mut says = session_over(Router::new().route(route::PIN, post(held_open)));
+    let pin = |id| ask(id, None, SessionRoute::Pin, &[]);
+    let refusal = abi::encode(&Refusal::new(reason::CAPACITY, FULL));
+    let full = [Told::Status(400), Told::Body(refusal), Told::Ended];
+    assert_eq!(says(asked(0, SessionAsked::Heads)), [Told::Status(200)]);
+    let last = AT_ONCE as u64;
+    for id in 1..last {
+        assert_eq!(says(pin(id))[0], Told::Status(200));
+    }
+    assert!(says(follow(last, "still")).is_empty());
+    assert_eq!(says(pin(last + 1)), full);
+    assert_eq!(says(follow(last + 1, "still")), full);
+    assert!(says(release(1)).is_empty());
+    assert!(says(follow(last + 1, "still")).is_empty());
+    assert_eq!(says(pin(last + 2)), full);
+    assert!(says(release(last)).is_empty());
+    assert_eq!(says(pin(last + 2))[0], Told::Status(200));
+    assert_eq!(says(pin(last + 3)), full);
+}
+
+#[test]
+fn a_follow_that_ends_alone_leaves_its_room() {
+    let mut says = session_over(Router::new());
+    assert_eq!(says(asked(0, SessionAsked::Heads)), [Told::Status(200)]);
+    for id in 1..=2 * AT_ONCE as u64 {
+        assert!(says(follow(id, "spent")).is_empty());
+    }
+}
+
+async fn first_told(at: std::net::SocketAddr, message: Vec<u8>) -> Option<Told> {
+    let url = format!("ws://{at}{}", route::SESSION);
+    let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    let _ = socket.send(tungstenite::Message::Binary(message)).await;
+    loop {
+        match socket.next().await {
+            Some(Ok(tungstenite::Message::Binary(told))) => {
+                return Some(abi::decode::<SessionTold>(&told).unwrap().told);
+            }
+            Some(Ok(tungstenite::Message::Close(_)) | Err(_)) | None => return None,
+            Some(Ok(_)) => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_message_as_long_as_a_request_is_answered_and_a_longer_one_ends_the_session() {
+    let routes = sessioned(Router::new(), Unfollowed);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, routes).await });
+    let message = |body: usize| {
+        let (route, body) = (SessionRoute::Submit, vec![0; body]);
+        abi::encode(&SessionAsk {
+            id: 1,
+            pass: None,
+            asked: SessionAsked::Route { route, body },
+        })
+    };
+    let room = ASK_BYTES - message(0).len();
+    assert!(room > SUBMIT_BODY_BYTES);
+    let longest = first_told(at, message(room)).await;
+    assert_eq!(longest, Some(Told::Status(404)));
+    assert_eq!(first_told(at, message(room + 1)).await, None);
 }
 
 type E = commonware_runtime::tokio::Context;

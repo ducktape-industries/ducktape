@@ -223,22 +223,39 @@ where
     }
 
     pub fn missing_blobs(&self) -> Result<Vec<BlobId>> {
+        Ok(self.missing_among(None, u64::MAX)?.0)
+    }
+
+    pub fn missing_among(
+        &self,
+        after: Option<BlobId>,
+        most: u64,
+    ) -> Result<(Vec<BlobId>, Option<BlobId>)> {
         let view = self.committed.view(Vec::new());
+        let ids = Scan::range(Vec::new(), Some(namespace::LINES.to_vec())).limit(most);
+        let ids = match &after {
+            Some(after) => ids.after(namespace::blob(after)),
+            None => ids,
+        };
         let mut named = BTreeSet::new();
-        for entry in view.scan(BLOBS, &Scan::prefix(b""))? {
-            if namespace::is_index(&entry.key) {
-                continue;
-            }
+        for entry in view.scan(BLOBS, &ids)? {
             named.insert(abi::decode::<BlobId>(&entry.key).map_err(corrupt)?);
         }
-        named.extend(programs_of(&view)?.into_values());
+        let more = named.len() as u64 == most;
+        let next = named.last().copied().filter(|_| more);
+        let running = programs_of(&view)?.into_values().filter(|code| {
+            let unread = after.is_none_or(|after| *code > after);
+            let here = next.is_none_or(|next| *code <= next);
+            unread && here
+        });
+        named.extend(running);
         let mut lacking = Vec::new();
         for id in named {
             if !self.blobs.has(&id)? {
                 lacking.push(id);
             }
         }
-        Ok(lacking)
+        Ok((lacking, next))
     }
 
     pub async fn readable(&self, id: &BlobId, time: u64) -> Result<bool> {

@@ -13,8 +13,8 @@ use commonware_cryptography::ed25519::PublicKey;
 use commonware_runtime::telemetry::metrics::Counter;
 use halo::{Carried, Class, Halo, Inbound, Links, Paced};
 use live_wire::{
-    Alias, DatagramHeader, FORWARD_BYTES, Forward, GROUP_COMPLETE, GroupHeader, LANE, LaneMeta,
-    MAX_STREAM_OBJECT, Speaker,
+    Alias, DatagramHeader, FORWARD_BYTES, Forward, GROUP_COMPLETE, GroupHeader, Heard, LANE,
+    LaneMeta, MAX_STREAM_OBJECT, Speaker,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::mpsc::{self, error::TrySendError};
@@ -123,7 +123,8 @@ impl Writer {
             | Forward::Resynced
             | Forward::AnnounceFor { .. }
             | Forward::SubscribeFor { .. }
-            | Forward::UnsubscribeFor { .. } => {}
+            | Forward::UnsubscribeFor { .. }
+            | Forward::Unheard { .. } => {}
         }
     }
 }
@@ -713,13 +714,20 @@ fn cut_short(stream: Stream) {
 async fn accepting<E: crate::Context>(relay: Weak<Relay<E>>, streams: Arc<Streams>) {
     let mut readers = JoinSet::new();
     while let Some(inbound) = streams.accept().await {
-        let Ok(meta) = abi::decode::<LaneMeta>(&inbound.meta) else {
+        let Some(heard) = LaneMeta::heard(&inbound.meta) else {
             continue;
         };
         if relay.strong_count() == 0 {
             return;
         }
         while readers.try_join_next().is_some() {}
+        let meta = match heard {
+            Heard::Known(meta) => meta,
+            Heard::Later { kind, .. } => {
+                readers.spawn(unheard(inbound.stream, kind));
+                continue;
+            }
+        };
         match meta {
             LaneMeta::Control => readers.spawn(control_reading(relay.clone(), inbound)),
             LaneMeta::Group => readers.spawn(group_reading(relay.clone(), inbound)),
@@ -750,7 +758,13 @@ async fn accepting<E: crate::Context>(relay: Weak<Relay<E>>, streams: Arc<Stream
     }
 }
 
-async fn read_forward(stream: &mut Stream) -> Option<Forward> {
+async fn unheard(mut stream: Stream, kind: u8) {
+    let word = abi::encode(&Forward::Unheard { request: 0, kind });
+    let _ = framed(&mut stream, &word).await;
+    let _ = stream.shutdown().await;
+}
+
+async fn read_forward(stream: &mut Stream) -> Option<Heard<Forward>> {
     let len = stream.read_u32_le().await.ok()?;
     let fits = len <= FORWARD_BYTES;
     if !fits {
@@ -758,7 +772,7 @@ async fn read_forward(stream: &mut Stream) -> Option<Forward> {
     }
     let mut bytes = vec![0u8; len as usize];
     stream.read_exact(&mut bytes).await.ok()?;
-    abi::decode(&bytes).ok()
+    Forward::heard(&bytes)
 }
 
 /// A peer's control stream: its announces, its asks for our tracks, and its answers to ours.
@@ -772,18 +786,35 @@ async fn control_reading<E: crate::Context>(relay: Weak<Relay<E>>, inbound: Inbo
     strong.send(Event::PeerFresh { from: from.clone() });
     let halo = strong.halo.clone();
     drop(strong);
-    while let Some(forward) = read_forward(&mut stream).await {
+    while let Some(heard) = read_forward(&mut stream).await {
         let Some(relay) = relay.upgrade() else {
             return;
         };
+        let forward = match heard {
+            Heard::Known(forward) => forward,
+            Heard::Later { kind, request } => {
+                relay
+                    .heard(Event::PeerUnheard {
+                        from: from.clone(),
+                        request,
+                        kind,
+                    })
+                    .await;
+                continue;
+            }
+        };
         let member = halo.members().seated(&from);
         match Told::of(forward) {
+            Told::Uncarried => {}
             Told::Word(said) => relay.hears(&from, said, member).await,
-            Told::Other(forward) => relay.send(Event::Heard {
-                from: from.clone(),
-                forward,
-                member,
-            }),
+            Told::Other(forward) => {
+                let heard = Event::Heard {
+                    from: from.clone(),
+                    forward,
+                    member,
+                };
+                relay.heard(heard).await;
+            }
         }
     }
 }
@@ -838,23 +869,25 @@ async fn group_reading<E: crate::Context>(relay: Weak<Relay<E>>, inbound: Inboun
         let Some(relay) = relay.upgrade() else {
             return;
         };
-        relay.send(Event::Object {
+        let read = Event::Object {
             from: None,
             header,
             object,
             body: body.into(),
-        });
+        };
+        relay.heard(read).await;
         object += 1;
     };
     let Some(relay) = relay.upgrade() else {
         return;
     };
-    relay.send(Event::GroupEnded {
+    let ended = Event::GroupEnded {
         from: None,
         alias,
         group: header.group,
         complete,
-    });
+    };
+    relay.heard(ended).await;
 }
 
 async fn receiving<E: crate::Context>(relay: Weak<Relay<E>>, datagrams: Arc<Datagrams>) {
@@ -872,10 +905,11 @@ async fn receiving<E: crate::Context>(relay: Weak<Relay<E>>, datagrams: Arc<Data
         let Some(relay) = relay.upgrade() else {
             return;
         };
-        relay.send(Event::RemoteDatagram {
+        let datagram = Event::RemoteDatagram {
             from,
             header: theirs,
             payload: bytes,
-        });
+        };
+        relay.heard(datagram).await;
     }
 }

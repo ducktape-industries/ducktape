@@ -79,12 +79,14 @@ fn layers_of(cache: &Cache, name: &str) -> usize {
 }
 
 fn written(cache: &Cache, name: &str, seed: u64, took: u64, free: u64) -> Ended {
-    let mut run = cache.leased_with(&writing(name), || Ok(u64::MAX)).unwrap();
-    put_bytes(&run.cache.join("target/a"), 1 << 16, seed);
-    let laid = free.saturating_add(took);
-    run.laid_free = Ok(laid);
+    built(cache, name, "target/a", seed, took, free)
+}
+
+fn built(cache: &Cache, name: &str, file: &str, seed: u64, took: u64, free: u64) -> Ended {
+    let run = cache.leased_with(&writing(name), || Ok(u64::MAX)).unwrap();
+    put_bytes(&run.cache.join(file), took as usize, seed);
     let seat = run.seat.clone();
-    let ended = cache.released(run, true, Ok(laid - took)).unwrap();
+    let ended = cache.released(run, true, || Ok(free)).unwrap();
     vacated(seat);
     ended
 }
@@ -368,19 +370,22 @@ fn a_run_waits_for_its_line_only_where_runs_share_its_path_and_a_found_run_never
 }
 
 #[test]
-fn a_line_emptied_while_a_run_held_it_keeps_nothing_of_that_run() {
+fn a_line_others_hold_neither_empties_nor_empties_another_until_its_last_run_ends() {
     let root = tempfile::tempdir().unwrap();
     let cache = cache_of(root.path(), Lending::Bound);
+    written(&cache, "idle", 1, TOOK, u64::MAX);
     let one = cache.leased_with(&writing("a"), || Ok(u64::MAX)).unwrap();
-    let mut two = cache.leased_with(&writing("a"), || Ok(u64::MAX)).unwrap();
-    put_bytes(&two.cache.join("target/a"), 1 << 16, 1);
-    two.laid_free = Ok(TOOK);
-    let ended = cache.released(two, true, Ok(0)).unwrap();
+    let two = cache.leased_with(&writing("a"), || Ok(u64::MAX)).unwrap();
+    put_bytes(&two.cache.join("target/a"), TOOK as usize, 1);
+    let ended = cache.released(two, true, || Ok(0)).unwrap();
     assert_eq!(ended.released, Released::Added(0));
-    assert_eq!(layers_of(&cache, "a"), 0, "too little room is left");
-    put(&one.cache.join("target/b"), "late");
-    let ended = cache.release(one, true).unwrap();
-    assert_eq!(ended.released, Released::Unadded(Unadded::Reset));
+    assert_eq!(ended.emptied, 0, "a is held, and what its clone shares stays");
+    assert_eq!((layers_of(&cache, "a"), layers_of(&cache, "idle")), (1, 1));
+    put_bytes(&one.cache.join("target/b"), TOOK as usize, 2);
+    let ended = cache.released(one, true, || Ok(0)).unwrap();
+    assert_eq!(ended.released, Released::Added(1), "its passed work is kept");
+    assert_eq!(ended.emptied, 1, "the last to end leaves the room");
+    assert_eq!((layers_of(&cache, "a"), layers_of(&cache, "idle")), (1, 0));
 }
 
 #[test]
@@ -501,7 +506,7 @@ fn short_of_room_to_run_again_the_cache_empties_its_least_recently_leased_lines_
 }
 
 #[test]
-fn a_lines_first_run_empties_the_stalest_lines_until_the_most_a_first_run_took_is_free() {
+fn a_lines_first_run_empties_the_stalest_lines_until_the_largest_build_from_nothing_has_room() {
     let root = tempfile::tempdir().unwrap();
     let cache = cache_of(root.path(), Lending::Bound);
     written(&cache, "a", 1, TOOK, u64::MAX);
@@ -509,8 +514,10 @@ fn a_lines_first_run_empties_the_stalest_lines_until_the_most_a_first_run_took_i
     let roomy = cache.leased_with(&writing("c"), || Ok(TOOK)).unwrap();
     let kept = (layers_of(&cache, "a"), layers_of(&cache, "b"));
     assert_eq!(kept, (1, 1), "the disk already has the room a run took");
+    assert_eq!(roomy.emptied, 0);
     cache.release(roomy, false).unwrap();
     let short = cache.leased_with(&writing("d"), || Ok(TOOK / 2)).unwrap();
+    assert_eq!(short.emptied, 1, "its log says so");
     assert_eq!(layers_of(&cache, "a"), 0, "a was leased before b");
     assert_eq!(layers_of(&cache, "b"), 1);
     cache.release(short, false).unwrap();
@@ -521,16 +528,168 @@ fn only_a_run_built_from_empty_sets_the_room_a_first_run_waits_for() {
     let root = tempfile::tempdir().unwrap();
     let cache = cache_of(root.path(), Lending::Bound);
     written(&cache, "a", 1, TOOK, u64::MAX);
-    let mut run = cache.leased_with(&writing("a"), || Ok(u64::MAX)).unwrap();
-    put_bytes(&run.cache.join("target/b"), 1 << 10, 2);
-    run.laid_free = Ok(u64::MAX);
-    let ended = cache.released(run, true, Ok(u64::MAX - 1)).unwrap();
+    let ended = built(&cache, "a", "target/b", 2, 1 << 10, u64::MAX);
     assert_eq!(ended.released, Released::Added(1));
-    let recorded = manifest_of(&cache, &line_of("a")).room_a_first_run_took;
-    assert_eq!(recorded, TOOK, "a's second run stood on its layer");
+    let recorded = manifest_of(&cache, &line_of("a")).build_from_nothing;
+    assert_eq!(recorded, Some(TOOK), "a's second run stood on its layer");
     let first = cache.leased_with(&writing("c"), || Ok(TOOK / 2)).unwrap();
     assert_eq!(layers_of(&cache, "a"), 0);
     cache.release(first, false).unwrap();
+}
+
+#[test]
+fn what_other_runs_write_meanwhile_is_no_part_of_the_room_a_build_asks() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = cache_of(root.path(), Lending::Bound);
+    written(&cache, "a", 1, TOOK, u64::MAX);
+    let ended = written(&cache, "b", 2, TOOK, TOOK);
+    assert_eq!(ended.emptied, 0, "the disk fell to what one build takes");
+    let next = cache.leased_with(&writing("c"), || Ok(TOOK)).unwrap();
+    assert_eq!(next.emptied, 0, "b asks for its own bytes alone");
+    cache.release(next, false).unwrap();
+}
+
+#[test]
+fn each_run_building_from_nothing_at_once_is_left_its_own_room() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = cache_of(root.path(), Lending::Bound);
+    written(&cache, "a", 1, TOOK, u64::MAX);
+    written(&cache, "b", 2, TOOK, u64::MAX);
+    let one = cache.leased_with(&writing("c"), || Ok(TOOK)).unwrap();
+    assert_eq!(one.emptied, 0);
+    let two = cache.leased_with(&writing("d"), || Ok(TOOK)).unwrap();
+    assert_eq!(two.emptied, 1, "c has written nothing yet");
+    assert_eq!(layers_of(&cache, "b"), 1);
+    cache.release(one, false).unwrap();
+    cache.release(two, false).unwrap();
+}
+
+#[test]
+fn a_build_going_asks_only_for_what_it_has_yet_to_write() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = cache_of(root.path(), Lending::Bound);
+    written(&cache, "a", 1, TOOK, u64::MAX);
+    let quarter = TOOK / 4;
+    let one = cache.leased_with(&writing("b"), || Ok(TOOK)).unwrap();
+    put_bytes(&one.cache.join("target/b"), (TOOK - quarter) as usize, 2);
+    let two = cache.leased_with(&writing("c"), || Ok(TOOK + quarter));
+    let two = two.unwrap();
+    assert_eq!(two.emptied, 0, "b has a quarter left and c the whole");
+    cache.release(two, false).unwrap();
+    put_bytes(&one.cache.join("target/more"), TOOK as usize, 3);
+    let three = cache.leased_with(&writing("d"), || Ok(TOOK)).unwrap();
+    assert_eq!(three.emptied, 0, "b is past its record and asks nothing");
+    cache.release(three, false).unwrap();
+    cache.release(one, false).unwrap();
+}
+
+#[test]
+fn a_build_from_nothing_counts_until_it_ends_whatever_its_line_gained_meanwhile() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = cache_of(root.path(), Lending::Bound);
+    written(&cache, "a", 1, TOOK, u64::MAX);
+    let [one, two] = [1, 2].map(|_| cache.leased_with(&writing("b"), || Ok(u64::MAX)));
+    let (one, two) = (one.unwrap(), two.unwrap());
+    put_bytes(&one.cache.join("target/b"), TOOK as usize, 2);
+    let ended = cache.released(one, true, || Ok(u64::MAX)).unwrap();
+    assert_eq!(ended.released, Released::Added(0));
+    let on_a_layer = cache.leased_with(&writing("b"), || Ok(0)).unwrap();
+    let next = cache.leased_with(&writing("c"), || Ok(TOOK)).unwrap();
+    assert_eq!(next.emptied, 1, "b's second run still has all to write");
+    cache.release(next, false).unwrap();
+    cache.release(two, false).unwrap();
+    written(&cache, "a", 1, TOOK, u64::MAX);
+    let last = cache.leased_with(&writing("d"), || Ok(TOOK)).unwrap();
+    assert_eq!(last.emptied, 0, "a run on b's layer builds nothing whole");
+    cache.release(last, false).unwrap();
+    cache.release(on_a_layer, false).unwrap();
+}
+
+#[test]
+fn builds_that_begin_together_make_room_one_at_a_time() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = cache_of(root.path(), Lending::Bound);
+    written(&cache, "a", 1, TOOK, u64::MAX);
+    let line = cache.line(&line_of("a")).unwrap();
+    let layer = line.lock().unwrap().top().unwrap();
+    let there_as_the_other_looked = Mutex::new(None);
+    let (cache, layer, there) = (&cache, &layer, &there_as_the_other_looked);
+    std::thread::scope(|scope| {
+        let first = cache.leased_with(&writing("b"), move || {
+            scope.spawn(move || {
+                let looked = || {
+                    *there.lock().unwrap() = Some(layer.exists());
+                    Ok(u64::MAX)
+                };
+                cache.leased_with(&writing("c"), looked).unwrap()
+            });
+            Ok(0)
+        });
+        assert_eq!(first.unwrap().emptied, 1);
+    });
+    let there = *there.lock().unwrap();
+    assert_eq!(there, Some(false), "it read the room the first had made");
+}
+
+#[test]
+fn a_reopened_cache_leaves_room_for_the_builds_its_held_leases_began() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = cache_of(root.path(), Lending::Bound);
+    written(&cache, "a", 1, TOOK, u64::MAX);
+    let held = cache.leased_with(&writing("b"), || Ok(TOOK)).unwrap();
+    drop(cache);
+    let one = std::slice::from_ref(&held);
+    let cache = Cache::opened(root.path(), Lending::Bound, copied, one).unwrap();
+    let next = cache.leased_with(&writing("c"), || Ok(TOOK)).unwrap();
+    assert_eq!(next.emptied, 1, "b still builds");
+    cache.release(next, false).unwrap();
+    cache.release(held, false).unwrap();
+}
+
+#[test]
+fn a_line_an_earlier_cache_kept_opens_with_a_record_no_larger_than_its_layer() {
+    for (room, record) in [(5, 5), (50, 9), (0, 9)] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join(LINES).join(line_of("7").dir_name());
+        put(&dir.join(LAYERS).join(named(0)).join("f"), "old");
+        let earlier = format!(
+            r#"{{"generation":0,"next":1,"line":"7","layer":{{"number":0,"bytes":9}},"room_a_first_run_took":{room}}}"#
+        );
+        fs::write(dir.join(MANIFEST), earlier).unwrap();
+        let cache = cache_of(root.path(), Lending::Bound);
+        let opened = manifest_of(&cache, &line_of("7"));
+        assert_eq!(opened.build_from_nothing, Some(record), "{room} taken");
+        let next = cache.leased_with(&writing("8"), || Ok(record - 1)).unwrap();
+        assert_eq!(next.emptied, 1, "a full disk still makes room");
+    }
+}
+
+#[test]
+fn a_line_that_gathered_many_builds_empties_before_the_stale_lines_that_hold_one() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = cache_of(root.path(), Lending::Bound);
+    for name in ["a", "b"] {
+        written(&cache, name, 1, TOOK, u64::MAX);
+    }
+    for file in ["one", "two", "three"] {
+        built(&cache, "gathers", file, 2, TOOK, u64::MAX);
+    }
+    let next = cache.leased_with(&writing("c"), || Ok(0)).unwrap();
+    assert_eq!(next.emptied, 1);
+    assert_eq!(layers_of(&cache, "gathers"), 0, "though leased last");
+    for name in ["a", "b"] {
+        assert_eq!(layers_of(&cache, name), 1, "line {name}");
+    }
+    cache.release(next, false).unwrap();
+    for file in ["one", "two"] {
+        built(&cache, "gathers", file, 2, TOOK, u64::MAX);
+    }
+    let ended = built(&cache, "gathers", "three", 2, TOOK, 0);
+    assert_eq!(ended.emptied, 1, "it makes room for itself first");
+    assert_eq!(layers_of(&cache, "gathers"), 0);
+    for name in ["a", "b"] {
+        assert_eq!(layers_of(&cache, name), 1, "line {name}");
+    }
 }
 
 #[test]
@@ -549,16 +708,47 @@ fn the_lease_order_holds_across_a_reopen() {
 }
 
 #[test]
-fn a_run_that_adds_nothing_empties_nothing_however_little_the_disk_has_free() {
+fn a_failed_build_of_a_line_without_a_record_asks_for_no_room() {
     let root = tempfile::tempdir().unwrap();
     let cache = cache_of(root.path(), Lending::Bound);
     written(&cache, "a", 1, TOOK, u64::MAX);
     let run = cache.leased_with(&writing("b"), || Ok(u64::MAX)).unwrap();
     put_bytes(&run.cache.join("target/a"), 1 << 16, 2);
-    let ended = cache.released(run, false, Ok(0)).unwrap();
+    let ended = cache.released(run, false, || Ok(0)).unwrap();
     assert_eq!(ended.released, Released::Unadded(Unadded::Failed));
     assert_eq!(ended.emptied, 0);
     assert_eq!(layers_of(&cache, "a"), 1);
+}
+
+#[test]
+fn runs_a_disk_their_line_filled_fails_leave_it_room() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = cache_of(root.path(), Lending::Bound);
+    written(&cache, "idle", 1, TOOK, u64::MAX);
+    built(&cache, "a", "target/a", 2, TOOK, u64::MAX);
+    built(&cache, "a", "target/b", 3, TOOK, u64::MAX);
+    let one = cache.leased_with(&writing("a"), || Ok(0)).unwrap();
+    let two = cache.leased_with(&writing("a"), || Ok(0)).unwrap();
+    let ended = cache.released(one, false, || Ok(0)).unwrap();
+    assert_eq!(ended.emptied, 0, "a is held");
+    let ended = cache.released(two, false, || Ok(0)).unwrap();
+    assert_eq!(ended.released, Released::Unadded(Unadded::Failed));
+    assert_eq!(ended.emptied, 1, "the next run of a has room");
+    assert_eq!((layers_of(&cache, "a"), layers_of(&cache, "idle")), (0, 1));
+}
+
+#[test]
+fn a_reader_that_ends_last_leaves_the_room_a_layer_added_before_it_took() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = cache_of(root.path(), Lending::Bound);
+    written(&cache, "idle", 1, TOOK, u64::MAX);
+    let reader = cache.leased_with(&reading("a"), || Ok(u64::MAX)).unwrap();
+    let ended = written(&cache, "a", 2, TOOK, 0);
+    assert_eq!((ended.released, ended.emptied), (Released::Added(0), 0));
+    let ended = cache.released(reader, true, || Ok(0)).unwrap();
+    assert_eq!(ended.released, Released::Unadded(Unadded::Read));
+    assert_eq!(ended.emptied, 1);
+    assert_eq!((layers_of(&cache, "a"), layers_of(&cache, "idle")), (1, 0));
 }
 
 #[test]

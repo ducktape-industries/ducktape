@@ -16,8 +16,8 @@ use fixture_wasm::{
 };
 use halo_contract as halo;
 use host::{
-    Applied, Block, BlockId, Founding, Genesis, Host, Layer, Limits, NETWORK, Places, Reaped,
-    Submission, Tip,
+    Applied, Block, BlockId, Founding, Genesis, Host, Layer, Limits, NETWORK, Places, Submission,
+    Tip,
 };
 
 const SIGNER: &[u8] = b"signer";
@@ -324,6 +324,7 @@ fn a_blob_the_renamed_blobs_program_claims_outlives_the_last_program_that_held_i
         let mut host = found(context, dir.path()).await;
         rename_the_blobs_program(&mut host, Vec::new()).await;
         host.apply(block(4, vec![let_go()])).await.unwrap();
+        host.blobs().retention().swept();
         assert!(host.blobs().has(&upload().id).unwrap());
     });
 }
@@ -342,6 +343,7 @@ fn a_blob_the_blobs_program_claims_stays_while_a_follower_refuses_its_rename() {
         assert_eq!(next.unwrap(), Some(abi::encode(&1u64)));
 
         let applied = host.apply(block(4, vec![let_go()])).await.unwrap();
+        host.blobs().retention().swept();
         assert!(host.blobs().has(&upload().id).unwrap());
         assert_eq!(applied.places.of(BLOBS_RENAMED), Some("blobs"));
 
@@ -350,6 +352,7 @@ fn a_blob_the_blobs_program_claims_stays_while_a_follower_refuses_its_rename() {
             .unwrap();
         host.apply(block(6, vec![unclaimed()])).await.unwrap();
         assert!(host.programs().unwrap().contains_key(BLOBS_RENAMED));
+        host.blobs().retention().swept();
         assert!(!host.blobs().has(&upload().id).unwrap());
     });
 }
@@ -375,16 +378,19 @@ fn a_host_reopened_while_a_rename_is_refused_finds_the_rows_and_keeps_a_claimed_
             refilled(role::BLOBS, BLOBS_RENAMED),
         ];
         host.apply(block(3, sent)).await.unwrap();
-        drop(snapshot);
         host.apply(block(4, Vec::new())).await.unwrap();
         drop(host);
+        drop(snapshot);
 
-        let host = Host::open(context.child("reopen"), "net", dir.path())
+        let mut host = Host::open(context.child("reopen"), "net", dir.path())
             .await
             .unwrap();
         assert_eq!(host.role(role::BLOBS).unwrap(), BLOBS_RENAMED);
         assert!(bundle_by(&host, BLOBS_RENAMED).is_some());
-        assert_eq!(host.reap(), Reaped::Page);
+        assert!(host.blobs().retention().kept(&upload().id).unwrap());
+        host.apply(block(5, Vec::new())).await.unwrap();
+        host.blobs().retention().swept();
+        assert!(!host.blobs().retention().kept(&upload().id).unwrap());
         assert!(host.blobs().has(&upload().id).unwrap());
     });
 }
@@ -396,6 +402,7 @@ fn the_last_claim_the_renamed_blobs_program_drops_takes_the_blob_with_it() {
         let mut host = found(context, dir.path()).await;
         rename_the_blobs_program(&mut host, vec![let_go()]).await;
         host.apply(block(4, vec![unclaimed()])).await.unwrap();
+        host.blobs().retention().swept();
         assert!(!host.blobs().has(&upload().id).unwrap());
     });
 }

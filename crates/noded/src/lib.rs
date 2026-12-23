@@ -74,7 +74,7 @@ pub use cores::pin_block_threads;
 pub use endpoint::{Endpoint, Scheme};
 pub use fork::{Forked, fork};
 pub use founding::Founding;
-pub use home::DescriptorChain;
+pub use home::{DescriptorChain, runtime_config};
 pub use mesh::Mesh;
 pub use node_client::{Client, Pooled, Upload};
 pub use node_client::{Seating, seating};
@@ -96,7 +96,6 @@ pub use server::HttpTraffic;
 pub use setup::{Programs, SetUp, set_up};
 pub use view::{View, Views};
 pub use wire::{NODE_CONTRACT, Status};
-pub use writer::Held;
 
 use crate::changes::{Changes, Follows, Subscription, Wrote};
 use crate::wire::Head;
@@ -366,10 +365,6 @@ impl<E: Context> Daemon<E> {
     pub(crate) async fn advance(&self, height: u64) -> Result<u64> {
         let solo = self.solo.as_ref().ok_or(Error::Unforked)?;
         solo.advance(height).await
-    }
-
-    pub async fn hold(&self) -> Result<Held> {
-        self.writer.hold().await
     }
 
     pub async fn held_head(&self) -> Result<(statesync::Response, HeldHead)> {

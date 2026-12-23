@@ -392,7 +392,7 @@ async fn adopting<E: Context, X: Exchange>(
         let unserved = installed(asking, code, &mut joining).await?;
         let Some(&blob) = unserved.first() else {
             if retargets > 0 {
-                node.host().drop_unnamed(&fetched, node.now()).await?;
+                node.host().mark_unnamed(&fetched, node.now()).await?;
             }
             let joined = Joined::over(node, head.anchor).await?;
             if let Some(dir) = dir {

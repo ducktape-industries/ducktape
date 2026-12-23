@@ -16,8 +16,8 @@ use sha2::Digest as _;
 pub use store::CopyGate;
 #[cfg(feature = "store")]
 pub use store::{
-    Blobs, Decoded, Error, FRAME_BYTES, Layered, Listed, Packed, Packer, Promoted, Reader, Result,
-    Retaining, Retention, SEGMENT_BYTES, Stage, Tidied, Tidier, Unpacked, Unsettled, Usage,
+    Blobs, Decoded, Error, FRAME_BYTES, Layered, Listed, Names, Packed, Packer, Promoted, Reader,
+    Result, Retaining, Retention, SEGMENT_BYTES, Stage, Tidied, Tidier, Unpacked, Unsettled, Usage,
     file_entry, names, size_of, window,
 };
 

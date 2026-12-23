@@ -1,9 +1,10 @@
-//! What a node's home holds beside node-home's layout: the stores a roll sets aside, and the
-//! chain a network descriptor names.
+//! What a node's home holds beside node-home's layout: the stores a roll sets aside, the runtime
+//! its commitments' logs are kept in, and the chain a network descriptor names.
 
 use std::path::PathBuf;
 use std::time::Duration;
 
+use commonware_runtime::tokio::Config;
 use consensus::{Cadence, CadenceError, Timeouts};
 use node::Block;
 
@@ -17,6 +18,10 @@ pub(crate) const STORE_DIRS: [&str; 6] = [
     crate::snapshot::DIR,
     host::STATE_DIR,
 ];
+
+pub fn runtime_config(workspace: &Workspace) -> Config {
+    Config::new().with_storage_directory(workspace.runtime_dir())
+}
 
 pub(crate) fn set_aside(workspace: &Workspace, name: &str) -> Result<PathBuf> {
     let journals = consensus::journals(&workspace.descriptor()?.network);

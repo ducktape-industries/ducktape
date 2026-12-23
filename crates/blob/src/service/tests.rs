@@ -16,10 +16,10 @@ use tokio::io::AsyncWriteExt as _;
 
 use super::{
     Answer, Ask, Config, Due, Kept, Parted, Service, Source, TransferFailure, Turn, answer,
-    generation_path, seed, write_answer,
+    generation_path, read_answer, seed, write_answer,
 };
 use crate::contract::{Bundle, Custody, Entry, LANE, bundle_key};
-use crate::{Blobs, frame, id_of};
+use crate::{Blobs, Tidier, frame, id_of};
 
 mod recovery;
 mod transfers;
@@ -763,8 +763,18 @@ fn put_of(bodies: &[&str]) -> (Vec<Vec<u8>>, Vec<Entry>, Vec<u8>) {
 fn staged_as_framed(service: &Service, framed: &[Vec<u8>]) -> bool {
     framed.iter().all(|framed| {
         let id = Entry::of(framed).unwrap().id;
-        std::fs::read(service.store().staged(&id)).ok().as_ref() == Some(framed)
+        let uploads = service.inner.staged_uploads();
+        let staged = uploads.get(&id).and_then(BTreeMap::last_key_value);
+        staged.is_some_and(|(_, upload)| {
+            std::fs::read(&upload.file.path).ok().as_ref() == Some(framed)
+        })
     })
+}
+
+fn staged_files(service: &Service) -> usize {
+    let any = Entry::of(&frame("output", b"any").unwrap()).unwrap().id;
+    let folder = service.store().staging(&any, 0).unwrap();
+    std::fs::read_dir(folder.parent().unwrap()).unwrap().count()
 }
 
 #[test]
@@ -901,7 +911,7 @@ fn an_entry_whose_bytes_are_not_its_blob_refuses_the_put_and_unstages_what_it_he
             .unwrap();
         assert!(matches!(held, Parted::Held(at) if at == half as u64));
         assert!(
-            service.store().staged(&entries[0].id).exists(),
+            staged_as_framed(&service, &framed[..1]),
             "the first entry is staged"
         );
         let mut rest = &body[half..];
@@ -912,8 +922,9 @@ fn an_entry_whose_bytes_are_not_its_blob_refuses_the_put_and_unstages_what_it_he
             refused.is_err(),
             "bytes that are not the named blob are refused"
         );
-        assert!(
-            !service.store().staged(&entries[0].id).exists(),
+        assert_eq!(
+            staged_files(&service),
+            0,
             "the refused put's staged entry goes"
         );
         let mut nothing: &[u8] = &[];
@@ -951,7 +962,11 @@ fn a_bundle_left_unsettled_and_how_far_the_walk_looked_are_kept_for_the_next_sta
             "the bundle the network holds and this node lacks nothing of is settled"
         );
         assert_eq!(listed.looked, None, "a bundle a block put moves no walk");
-        assert_eq!(service.unlooked(), 0, "a first start walks from the first bundle");
+        assert_eq!(
+            service.unlooked(),
+            0,
+            "a first start walks from the first bundle"
+        );
         for n in 0..=4 {
             service.look(n, None);
         }
@@ -961,7 +976,11 @@ fn a_bundle_left_unsettled_and_how_far_the_walk_looked_are_kept_for_the_next_sta
             .unwrap();
         let listed = store.unsettled().listed();
         assert!(listed.numbers.is_empty(), "a closed bundle leaves the list");
-        assert_eq!(listed.looked, Some(4), "a block keeps how far the walk looked");
+        assert_eq!(
+            listed.looked,
+            Some(4),
+            "a block keeps how far the walk looked"
+        );
         let (_, lacked, _) = put_of(&["looked at here"]);
         service.look(5, Some(recorded(5, lacked)));
         service.applied(3, &BTreeMap::new()).unwrap();
@@ -1058,6 +1077,125 @@ fn a_staged_upload_its_bundle_names_lands_and_is_owed_while_every_gatherer_is_he
         };
         assert_eq!(owed, vec![receipt]);
         drop(unanswered);
+    });
+}
+
+/// A block committed a state that names none of the released blobs, and the sweep ended.
+fn swept_of(service: &Service, tidier: &Tidier, height: u64) {
+    let retention = service.store().retention();
+    retention.committed(height, Arc::new(|_: &[abi::BlobId]| Ok(BTreeSet::new())));
+    tidier.wake();
+    retention.swept();
+}
+
+/// The put's bundle lands at a height and the store has its one blob again, as it was uploaded.
+async fn lands(service: &Service, height: u64, entry: &Entry, framed: &[u8]) {
+    assert!(
+        !service.store().has(&entry.id).unwrap(),
+        "the sweep took the blob before its put landed"
+    );
+    assert!(
+        staged_as_framed(service, &[framed.to_vec()]),
+        "the upload is still there for the put"
+    );
+    let mut landed = service.landed();
+    landed.mark_unchanged();
+    let bundle = bundle_written(height, vec![entry.clone()]);
+    service.applied(height, &bundle).unwrap();
+    landed.changed().await.unwrap();
+    let held = service.store().get(&entry.id).unwrap();
+    assert!(held.is_some(), "the put's blob is in the store");
+}
+
+#[test]
+fn a_blob_uploaded_again_before_the_sweep_takes_its_old_copy_lands_with_its_put() {
+    runtime::Runner::default().start(|context| async move {
+        let (service, _dir) = quiet(&context);
+        let tidier = Tidier::spawn(service.store().clone(), |_, _| {}).unwrap();
+        let (framed, entries, body) = put_of(&["let go of, then put again"]);
+        let id = entries[0].id;
+        service.store().write(&id, &framed[0]).unwrap();
+        service.store().retention().keep(&[id], 1).unwrap();
+        service
+            .stage(&entries, &mut body.as_slice(), 100)
+            .await
+            .unwrap();
+        swept_of(&service, &tidier, 1);
+        lands(&service, 2, &entries[0], &framed[0]).await;
+    });
+}
+
+#[test]
+fn a_blob_uploaded_again_while_the_sweep_has_its_old_copy_in_hand_lands_with_its_put() {
+    runtime::Runner::default().start(|context| async move {
+        let (service, _dir) = quiet(&context);
+        let tidier = Tidier::spawn(service.store().clone(), |_, _| {}).unwrap();
+        let (framed, entries, body) = put_of(&["put again as it leaves"]);
+        let id = entries[0].id;
+        service.store().write(&id, &framed[0]).unwrap();
+        service.store().retention().keep(&[id], 1).unwrap();
+        let retention = service.store().retention();
+        retention.committed(1, Arc::new(|_: &[abi::BlobId]| Ok(BTreeSet::new())));
+        let gate = service.store().gate_sweeps();
+        tidier.wake();
+        gate.reached();
+        service
+            .stage(&entries, &mut body.as_slice(), 100)
+            .await
+            .unwrap();
+        drop(gate);
+        retention.swept();
+        lands(&service, 2, &entries[0], &framed[0]).await;
+    });
+}
+
+#[test]
+fn an_upload_outlives_the_landing_and_the_release_of_an_earlier_put_of_the_same_blob() {
+    runtime::Runner::default().start(|context| async move {
+        let (service, _dir) = quiet(&context);
+        let tidier = Tidier::spawn(service.store().clone(), |_, _| {}).unwrap();
+        let (framed, entries, body) = put_of(&["named by two puts"]);
+        for _ in 0..2 {
+            service
+                .stage(&entries, &mut body.as_slice(), 100)
+                .await
+                .unwrap();
+        }
+        lands(&service, 2, &entries[0], &framed[0]).await;
+        service
+            .applied(3, &BTreeMap::from([(bundle_key(2), None)]))
+            .unwrap();
+        let retention = service.store().retention();
+        retention.keep(&[entries[0].id], 3).unwrap();
+        swept_of(&service, &tidier, 3);
+        lands(&service, 4, &entries[0], &framed[0]).await;
+    });
+}
+
+#[test]
+fn a_block_removes_no_upload_and_the_service_removes_the_spent_ones_by_itself() {
+    runtime::Runner::default().start(|context| async move {
+        let (service, _dir) = quiet(&context);
+        let (_, whole, body) = put_of(&["staged whole and never put"]);
+        service
+            .stage(&whole, &mut body.as_slice(), 5)
+            .await
+            .unwrap();
+        let (_, parted, body) = put_of(&["cut in its middle and never resumed"]);
+        let half = body.len() / 2;
+        let held = service
+            .stage_part([1; 32], &parted, 0, &mut &body[..half], 5)
+            .await
+            .unwrap();
+        assert!(matches!(held, Parted::Held(at) if at == half as u64));
+        let mut unstaged = service.inner.unstaged.at.subscribe();
+        {
+            let _gate = service.inner.unstaged.gate.lock().unwrap();
+            service.applied(5, &BTreeMap::new()).unwrap();
+            assert_eq!(staged_files(&service), 2, "the block removed none");
+        }
+        unstaged.wait_for(|height| *height == 5).await.unwrap();
+        assert_eq!(staged_files(&service), 0);
     });
 }
 
@@ -1225,4 +1363,15 @@ fn a_stream_cut_after_some_bytes_resumes_from_them_in_the_same_round_and_lands()
         );
         assert_eq!(service.store().framed(&id).unwrap(), Some(framed));
     });
+}
+
+#[tokio::test]
+async fn an_answer_reads_back_and_a_longer_one_is_refused_on_its_length_alone() {
+    let longest = Answer::Have { len: u64::MAX };
+    let mut wire = Vec::new();
+    write_answer(&mut wire, &longest).await.unwrap();
+    assert_eq!(wire.len(), size_of::<u32>() + super::ANSWER_BYTES);
+    assert_eq!(read_answer(&mut wire.as_slice()).await, Ok(longest));
+    let claimed = u32::MAX.to_le_bytes();
+    assert_eq!(read_answer(&mut claimed.as_slice()).await, Err("malformed"));
 }

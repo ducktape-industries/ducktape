@@ -1,7 +1,7 @@
 use super::{
     Config, Error, Mailbox, Message,
     ledger::{Event, Ledger},
-    link::{Lane, activated, returns},
+    link::{Lane, Seen, activated, returns},
 };
 use crate::{
     Link,
@@ -92,6 +92,9 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, C: PublicKey> Actor<E, C> {
         channels: Channels<C>,
     ) -> Result<(), Error<S::Error, R::Error>> {
         let mut activation = Some(channels.activation(&peer));
+        let (named, linked) = (channels.declared(), peer.clone());
+        let seen = Seen::default();
+        let (written, read) = (seen.clone(), seen.clone());
         let mut lane = Lane::new(self.stated, channels.stated().clone(), peer.clone(), link);
         let allowance = lane.allowance();
         let mut ledger = Ledger::new(peer.clone(), link, lane.bursts());
@@ -154,6 +157,7 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, C: PublicKey> Actor<E, C> {
                     declared = activated(&activation) => {
                         activation = None;
                         if declared {
+                            written.wrote();
                             ledger.on(Event::Activated, &mut steps);
                         }
                         ledger.settle(&mut steps);
@@ -216,6 +220,7 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, C: PublicKey> Actor<E, C> {
                 match msg {
                     types::Message::Data(data) => inbox.deliver(data).await?,
                     types::Message::Stated { token, data } => {
+                        read.heard();
                         // A stated message is never dropped: the peer sent it within credit this
                         // side granted for space it holds.
                         if !allowance.take(data.channel) {
@@ -227,11 +232,14 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, C: PublicKey> Actor<E, C> {
                     // Credit and refusals answer this side's own stated sends, so they are not
                     // paced.
                     types::Message::Credit { channel, amount } => {
+                        read.heard();
                         hearing.tell(Event::PeerCredit { channel, amount });
                     }
                     types::Message::Refused { channel, token } => {
+                        read.heard();
                         hearing.tell(Event::PeerRefused { channel, token });
                     }
+                    types::Message::CreditBefore { .. } => {}
                     types::Message::Ping => {
                         ping_throttle.receive(true).await;
 
@@ -243,9 +251,11 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, C: PublicKey> Actor<E, C> {
         });
 
         // Wait for one of the handlers to finish or shutdown
-        connection::wait(&self.context, send_handler, receive_handler)
-            .await
-            .map_err(Error::UnexpectedFailure)?
+        let ended = connection::wait(&self.context, send_handler, receive_handler).await;
+        if seen.unanswered() {
+            named.withdraw(&linked);
+        }
+        ended.map_err(Error::UnexpectedFailure)?
     }
 }
 
@@ -333,6 +343,82 @@ mod tests {
         let messenger = router::Messenger::unbound();
         messenger.bind(router::Mailbox::new(router_sender));
         Channels::new(messenger, MAX_MESSAGE_SIZE, NZUsize!(1))
+    }
+
+    #[test]
+    fn a_peer_whose_link_ends_on_a_stated_frame_is_written_none_until_the_records_are_read_again() {
+        deterministic::Runner::default().start(|context| async move {
+            let (local, remote) = (PrivateKey::from_seed(1), PrivateKey::from_seed(2));
+            let (peer, me) = (local.public_key(), remote.public_key());
+            let mut channels = create_channels(context.child("channels"));
+            let quota = Quota::per_second(NonZeroU32::new(100).unwrap());
+            let _channel = channels.register_stated(0, quota, context.child("channel"));
+            let declared = channels.declared();
+            for (label, answers) in [("answers", true), ("ends", false)] {
+                declared.declare([peer.clone()]);
+                let context = context.child(label);
+                let (local_sink, remote_stream) = mocks::Channel::init();
+                let (remote_sink, local_stream) = mocks::Channel::init();
+                let listening = context.child("listener").spawn({
+                    let handshake = handshake(remote.clone());
+                    move |context| async move {
+                        handshake
+                            .listen(
+                                context,
+                                STREAM_NAMESPACE,
+                                MAX_MESSAGE_SIZE,
+                                |_| async { true },
+                                remote_stream,
+                                remote_sink,
+                            )
+                            .await
+                            .map(|(_, sender, receiver)| (sender, receiver))
+                    }
+                });
+                let (mut sender, mut receiver) = handshake(local.clone())
+                    .dial(
+                        context.child("dialer"),
+                        STREAM_NAMESPACE,
+                        MAX_MESSAGE_SIZE,
+                        me.clone(),
+                        local_stream,
+                        local_sink,
+                    )
+                    .await
+                    .expect("dial failed");
+                let linked = listening
+                    .await
+                    .expect("listen failed")
+                    .expect("listen result failed");
+                let (actor, _mailbox, _relay) = Actor::<deterministic::Context, PublicKey>::new(
+                    context.child("actor"),
+                    default_peer_config(context.child("config")),
+                );
+                let running = context.child("running").spawn({
+                    let (peer, channels) = (peer.clone(), channels.clone());
+                    move |_| actor.run(peer, 0, linked, channels)
+                });
+
+                let first = receiver.recv().await.expect("no frame").coalesce();
+                assert_eq!(first.as_ref()[0], types::CREDIT_PREFIX);
+                if answers {
+                    let credit = types::Message::Credit {
+                        channel: 0,
+                        amount: 1,
+                    };
+                    sender.send(credit.encode()).await.expect("send failed");
+                }
+                drop((sender, receiver));
+                assert!(running.await.expect("actor failed").is_err());
+                assert_eq!(
+                    channels.activation(&peer).wait().now_or_never(),
+                    answers.then_some(true)
+                );
+            }
+            let waiting = channels.activation(&peer);
+            declared.declare([peer.clone()]);
+            assert_eq!(waiting.wait().now_or_never(), Some(true));
+        });
     }
 
     #[test]

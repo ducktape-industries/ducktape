@@ -128,12 +128,23 @@ pub struct Said {
 /// What a peer's message is: a word said for an account, or anything else it tells a node.
 pub enum Told {
     Word(Said),
+    /// A track of a mode this build can't carry, which is not up here.
+    Uncarried,
     Other(Forward),
 }
 
 impl Told {
     pub fn of(forward: Forward) -> Told {
         let (topic, word, voice) = match forward {
+            Forward::Announce {
+                mode: Mode::Other(_),
+                up: true,
+                ..
+            }
+            | Forward::AnnounceFor {
+                mode: Mode::Other(_),
+                ..
+            } => return Told::Uncarried,
             Forward::Announce {
                 track,
                 by,

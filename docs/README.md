@@ -14,6 +14,13 @@ nothing cites is deleted, not archived.
 | What rules bind an assistant working in this repo | [`../AGENTS.md`](../AGENTS.md) |
 | Which third-party crate is vendored, what our copy patches, and when the copy goes | [`../vendor/README.md`](../vendor/README.md) |
 
+## Build
+
+| Question | Read |
+| --- | --- |
+| What form does a wire shape take so that a reader built earlier still reads it once it gains a field or a kind | [`growing-shapes.md`](growing-shapes.md) |
+| Which frames do two members of the mesh write each other, and what number may a new one take | [`mesh-frames.md`](mesh-frames.md) |
+
 ## Operate
 
 | Question | Read |

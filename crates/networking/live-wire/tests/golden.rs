@@ -6,8 +6,9 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use live_wire::{
-    Challenge, Code, Control, DatagramHeader, End, Ending, Forward, GroupHeader, Hello, LaneMeta,
-    Mode, Proof, Scheme, Speaker, Start, Track, Welcome, WsFrame, carried_preimage, proof_preimage,
+    Challenge, Code, Control, DatagramHeader, End, Ending, Forward, GroupHeader, Heard, Hello,
+    LaneMeta, Mode, Proof, Scheme, Speaker, Start, Track, Welcome, WsFrame, carried_preimage,
+    proof_preimage,
 };
 
 const MESSAGE: &str = "the live wire changed: if intended, regenerate with LIVE_GOLDEN_WRITE=1";
@@ -158,6 +159,10 @@ fn controls() -> Vec<Control> {
             code: Code::NotGranted,
         },
         Control::GoAway { in_ms: 500 },
+        Control::Refused {
+            request: 1,
+            code: Code::Unsupported,
+        },
     ]
 }
 
@@ -224,6 +229,10 @@ fn forwards() -> Vec<Forward> {
         Forward::UnsubscribeFor {
             track,
             listener: 12,
+        },
+        Forward::Unheard {
+            request: 5,
+            kind: 40,
         },
     ]
 }
@@ -297,7 +306,7 @@ fn every_wire_variant_has_a_golden_sample() {
     // `Forward` variant fails to compile here until it is numbered, and the count fails until
     // its number is seen among the samples, so no variant goes without a golden sample.
     const CONTROLS: usize = 19;
-    const FORWARDS: usize = 11;
+    const FORWARDS: usize = 12;
     let control_index = |control: &Control| -> usize {
         match control {
             Control::Hello(_) => 0,
@@ -334,6 +343,7 @@ fn every_wire_variant_has_a_golden_sample() {
             Forward::AnnounceFor { .. } => 8,
             Forward::SubscribeFor { .. } => 9,
             Forward::UnsubscribeFor { .. } => 10,
+            Forward::Unheard { .. } => 11,
         }
     };
     let seen: BTreeSet<usize> = controls()
@@ -356,6 +366,78 @@ fn every_wire_variant_has_a_golden_sample() {
         (0..FORWARDS).collect(),
         "every forward variant has a sample"
     );
+}
+
+#[test]
+fn a_message_with_a_later_builds_field_after_its_own_reads_as_it_was() {
+    let later = |bytes: Vec<u8>| [bytes, vec![9; 5]].concat();
+    for control in controls() {
+        let bytes = later(abi::encode(&control));
+        assert_eq!(Control::heard(&bytes), Some(Heard::Known(control.clone())));
+        let frame = WsFrame::Control(control);
+        let bytes = later(abi::encode(&frame));
+        assert_eq!(WsFrame::heard(&bytes), Some(Heard::Known(frame)));
+    }
+    for forward in forwards() {
+        let bytes = later(abi::encode(&forward));
+        assert_eq!(Forward::heard(&bytes), Some(Heard::Known(forward)));
+    }
+    let guest = LaneMeta::Guest {
+        network: [1; 32],
+        account: 42,
+    };
+    let bytes = later(abi::encode(&guest));
+    assert_eq!(LaneMeta::heard(&bytes), Some(Heard::Known(guest)));
+}
+
+#[test]
+fn a_message_of_a_later_kind_names_its_request_and_ends_nothing() {
+    let sent = |kind: u8| abi::encode(&(kind, 7u64, "more".to_owned()));
+    let kinds = |tags: Vec<u8>| tags.into_iter().max().unwrap() + 1;
+    let after = kinds(controls().iter().map(|one| abi::encode(one)[0]).collect());
+    let later = Heard::Later {
+        kind: after,
+        request: 7,
+    };
+    assert_eq!(Control::heard(&sent(after)), Some(later));
+    let framed = [vec![0], sent(after)].concat();
+    assert!(matches!(
+        WsFrame::heard(&framed),
+        Some(Heard::Later { request: 7, .. })
+    ));
+    let after = kinds(forwards().iter().map(|one| abi::encode(one)[0]).collect());
+    let later = Heard::Later {
+        kind: after,
+        request: 7,
+    };
+    assert_eq!(Forward::heard(&sent(after)), Some(later));
+    assert_eq!(
+        LaneMeta::heard(&[4]),
+        Some(Heard::Later {
+            kind: 4,
+            request: 0
+        })
+    );
+}
+
+#[test]
+fn a_word_a_later_build_named_reads_as_one_this_build_has_no_name_for() {
+    let refused = |code: Code| abi::encode(&Control::Refused { request: 1, code });
+    let mut bytes = refused(Code::Malformed);
+    *bytes.last_mut().unwrap() = 200;
+    let other = Control::Refused {
+        request: 1,
+        code: Code::Other(200),
+    };
+    assert_eq!(Control::heard(&bytes), Some(Heard::Known(other)));
+}
+
+#[test]
+fn bytes_that_are_not_the_wire_are_no_message() {
+    assert_eq!(Control::heard(&[]), None);
+    let mut cut = abi::encode(&Control::GoAway { in_ms: 500 });
+    cut.pop();
+    assert_eq!(Control::heard(&cut), None);
 }
 
 #[test]
@@ -383,6 +465,8 @@ fn every_code_has_a_word_of_its_own() {
         Code::Duplicate,
         Code::TooLarge,
         Code::Malformed,
+        Code::Unsupported,
+        Code::Other(200),
     ];
     let mut words: Vec<&str> = codes.iter().map(|code| code.as_str()).collect();
     words.sort_unstable();

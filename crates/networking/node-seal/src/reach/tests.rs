@@ -27,13 +27,71 @@ fn access_info_reads_back_as_written_only_while_the_nodes_signature_holds() {
     let written = pass.write();
     assert!(written.starts_with("ducktape-access:"));
     assert_eq!(Pass::read(&written), Ok(pass.clone()));
-    assert_eq!(Pass::read(&written.to_ascii_uppercase()), Err(Unread::Prefix));
+    assert_eq!(
+        Pass::read(&written.to_ascii_uppercase()),
+        Err(Unread::Prefix)
+    );
     let mut forged = pass.clone();
     forged.signed.access.sequence = 4;
     assert_eq!(Pass::read(&forged.write()), Err(Unread::Signature));
     let mut other = pass;
     other.signed = access(&node, 3).sign(&PrivateKey::from_seed(2));
     assert_eq!(Pass::read(&other.write()), Err(Unread::Signature));
+}
+
+#[test]
+fn a_node_writes_the_access_info_every_installed_app_reads() {
+    let node = PrivateKey::from_seed(1);
+    let access = access(&node, 3);
+    let signature = node.sign(ACCESS, &borsh::to_vec(&access).unwrap());
+    let bytes = borsh::to_vec(&(&access, signature.as_ref().to_vec(), None::<[u8; 32]>)).unwrap();
+    let text = format!(
+        "ducktape-access:{}",
+        write_letters(&bytes).to_ascii_lowercase()
+    );
+    let pass = Pass {
+        signed: access.sign(&node),
+        invite: None,
+    };
+    assert_eq!(pass.write(), text);
+    assert_eq!(Pass::read(&text), Ok(pass.clone()));
+    let invited = Pass::inviting(pass.signed);
+    assert_eq!(Pass::read(&invited.write()), Ok(invited));
+}
+
+#[test]
+fn access_info_a_later_build_grew_is_read_for_what_this_build_knows_and_kept_whole() {
+    let node = PrivateKey::from_seed(1);
+    let access = access(&node, 3);
+    let frame = |bytes: Vec<u8>| borsh::to_vec(&bytes).unwrap();
+    let framed = |bytes: Vec<Vec<u8>>| {
+        let count = u32::try_from(bytes.len()).unwrap().to_le_bytes().to_vec();
+        [vec![count], bytes.into_iter().map(frame).collect()]
+            .concat()
+            .concat()
+    };
+    let wss = [vec![9u8], frame(b"wss://coordinator.example".to_vec())].concat();
+    let udp = [vec![0u8], frame(b"coordinator.example:9100".to_vec())].concat();
+    let both = [vec![7; 32], framed(vec![wss.clone(), udp]), vec![1, 1]].concat();
+    let later_alone = [vec![8; 32], framed(vec![wss])].concat();
+    let told = [
+        access.node.to_vec(),
+        frame(b"home".to_vec()),
+        framed(vec![both, later_alone]),
+        3u64.to_le_bytes().to_vec(),
+        frame(b"a later field".to_vec()),
+    ]
+    .concat();
+    let signature = node.sign(ACCESS, &told).as_ref().to_vec();
+    let text = [frame(told), frame(signature), vec![0], vec![5; 9]].concat();
+    let text = format!(
+        "ducktape-home:{}",
+        write_letters(&text).to_ascii_lowercase()
+    );
+    let pass = Pass::read(&text).unwrap();
+    assert_eq!(pass.signed.access, access);
+    let again = Pass::read(&Pass::inviting(pass.signed.clone()).write()).unwrap();
+    assert_eq!(again.signed, pass.signed);
 }
 
 #[test]

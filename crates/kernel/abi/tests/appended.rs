@@ -248,6 +248,47 @@ fn the_halo_carrier_answers_slots_with_their_grants_at_tag_four() {
 }
 
 #[test]
+fn the_halo_carrier_holds_rows_a_later_build_grew_at_tag_six() {
+    use abi::carrier::halo::{Answer, Held, Read};
+    use abi::open::Open;
+    use abi::role::halo::{Capability, Grants, Slot};
+    let read = Read::Held {
+        node: vec![9],
+        after: None,
+        limit: None,
+    };
+    assert_eq!(abi::encode(&read), tagged(6, &[&framed(&[9]), &[0], &[0]]));
+    let slot = Slot {
+        id: 1,
+        node: vec![9],
+        program: "compute".into(),
+        folder: None,
+        by: 2,
+        since: 3,
+    };
+    let grants = Grants {
+        grants: vec![Capability::Http, Capability::Other(40)],
+        targets: Vec::new(),
+    };
+    let later = [abi::encode(&slot), abi::encode(&"a later field")].concat();
+    let answer = Answer::Held {
+        slots: vec![Held {
+            id: 1,
+            slot: Open::carried(later.clone()),
+            grants: Open::of(&grants),
+        }],
+        next: None,
+    };
+    let sent = abi::encode(&answer);
+    let Answer::Held { slots, .. } = abi::decode(&sent).unwrap() else {
+        panic!("tag six answers Held");
+    };
+    assert_eq!(slots[0].slot.bytes(), later);
+    assert_eq!(slots[0].slot.read(), Some(slot));
+    assert_eq!(slots[0].grants.read(), Some(grants));
+}
+
+#[test]
 fn the_halo_carrier_reads_the_coordinators_at_tag_five() {
     use abi::carrier::halo::{Answer, Read};
     use abi::role::halo::{Coordinator, Coordinators};
@@ -257,7 +298,10 @@ fn the_halo_carrier_reads_the_coordinators_at_tag_five() {
         Read::Coordinators
     );
     let none = Answer::Coordinators(Coordinators::default());
-    assert_eq!(abi::encode(&none), tagged(5, &[&number(0), &number(0)[..4]]));
+    assert_eq!(
+        abi::encode(&none),
+        tagged(5, &[&number(0), &number(0)[..4]])
+    );
     let listed = Answer::Coordinators(Coordinators {
         sequence: 3,
         list: vec![Coordinator {
@@ -265,7 +309,10 @@ fn the_halo_carrier_reads_the_coordinators_at_tag_five() {
             at: "coordinator.example:9100".into(),
         }],
     });
-    assert_eq!(abi::decode::<Answer>(&abi::encode(&listed)).unwrap(), listed);
+    assert_eq!(
+        abi::decode::<Answer>(&abi::encode(&listed)).unwrap(),
+        listed
+    );
 }
 
 #[test]

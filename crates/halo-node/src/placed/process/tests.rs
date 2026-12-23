@@ -631,7 +631,10 @@ fn an_old_shell_ask_is_read_as_the_env_it_meant_and_a_new_one_as_it_says() {
         background: true,
     };
     let kept_unconfined = kept(Some("a".into()), ls(), true, Carrying::Nothing);
-    assert_eq!(asked_as(unscoped), in_env(placements_own(), kept_unconfined));
+    assert_eq!(
+        asked_as(unscoped),
+        in_env(placements_own(), kept_unconfined)
+    );
     let plain = ProcessAsk::Run { argv: ls() };
     let run = Verb::Run { argv: ls() };
     assert_eq!(asked_as(plain), in_env(placements_own(), run));
@@ -645,5 +648,8 @@ fn an_old_shell_ask_is_read_as_the_env_it_meant_and_a_new_one_as_it_says() {
         every_ms: None,
     };
     assert_eq!(asked_as(next), in_env(an_env(), waited));
-    assert_eq!(asked_as(ProcessAsk::Stop { id: 7 }), AskedAs::Stop { id: 7 });
+    assert_eq!(
+        asked_as(ProcessAsk::Stop { id: 7 }),
+        AskedAs::Stop { id: 7 }
+    );
 }

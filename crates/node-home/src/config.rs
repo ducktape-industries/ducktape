@@ -1,8 +1,10 @@
-//! The settings a node home keeps in `node.toml`, overridden by run flags.
+//! The settings a node home keeps in `node.toml`, overridden by run flags. A key a published stable
+//! took is taken by every later build: one that is no longer read stays here as `Retired`.
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::num::{NonZeroU64, NonZeroUsize};
 
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer};
 
 use crate::cpus::CpuList;
@@ -83,7 +85,18 @@ pub struct LightSettings {
     pub epoch: u64,
     pub validators: Vec<String>,
     #[serde(default)]
+    pub sources: Retired,
+    #[serde(default)]
     pub verify: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Retired;
+
+impl<'de> Deserialize<'de> for Retired {
+    fn deserialize<D: Deserializer<'de>>(held: D) -> std::result::Result<Retired, D::Error> {
+        IgnoredAny::deserialize(held).map(|IgnoredAny| Retired)
+    }
 }
 
 impl LightSettings {

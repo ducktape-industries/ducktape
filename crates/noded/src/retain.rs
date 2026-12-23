@@ -51,30 +51,39 @@ impl<E: Context> Daemon<E> {
 
     async fn placed_on(&self, view: Arc<View<E>>, node: Vec<u8>) -> Result<bool, Refusal> {
         let time = self.now();
-        let asked = abi::encode(&carrier::Read::Halo(carrier::halo::Read::Slots {
-            node,
-            after: None,
-            limit: Some(1),
-        }));
-        let answer = crate::offload(move || {
+        let (after, limit) = (None, Some(1));
+        let held = carrier::halo::Read::Held {
+            node: node.clone(),
+            after,
+            limit,
+        };
+        let slots = carrier::halo::Read::Slots { node, after, limit };
+        crate::offload(move || {
             let source = view.source();
-            tokio::runtime::Handle::current().block_on(source.query(
-                Layer::Confirmed,
-                time,
-                Origin::System,
-                carrier::PROGRAM,
-                asked,
-            ))
+            let ask = |read: carrier::halo::Read| {
+                let asked = abi::encode(&carrier::Read::Halo(read));
+                let (layer, asker) = (Layer::Confirmed, Origin::System);
+                let answering = source.query(layer, time, asker, carrier::PROGRAM, asked);
+                tokio::runtime::Handle::current().block_on(answering)
+            };
+            let answer = match ask(held).map_err(unchecked)? {
+                Err(refusal) if earlier(&refusal) => ask(slots).map_err(unchecked)??,
+                answer => answer?,
+            };
+            placed(&answer)
         })
         .await
         .map_err(unchecked)?
-        .map_err(unchecked)??;
-        placed(&answer)
     }
+}
+
+fn earlier(refusal: &Refusal) -> bool {
+    [reason::PROTOCOL, reason::UNSUPPORTED].contains(&&*refusal.reason)
 }
 
 fn placed(answer: &[u8]) -> Result<bool, Refusal> {
     match abi::decode::<carrier::Answer>(answer).map_err(unchecked)? {
+        carrier::Answer::Halo(carrier::halo::Answer::Held { slots, .. }) => Ok(!slots.is_empty()),
         carrier::Answer::Halo(carrier::halo::Answer::Slots { slots, .. }) => Ok(!slots.is_empty()),
         _ => Err(unchecked(
             "the halo role answered Slots with another answer",

@@ -13,7 +13,10 @@ pub(super) async fn asked(
 ) -> Result<Vec<u8>, Refusal> {
     let ask: ProveChanges = abi::decode(payload)?;
     let fetch = || node.prove_changes(&ask);
-    let page: Changes = served.asked(route::PROVE_CHANGES, fetch).await.map_err(refused)?;
+    let page: Changes = served
+        .asked(route::PROVE_CHANGES, fetch)
+        .await
+        .map_err(refused)?;
     Ok(abi::encode(&page))
 }
 

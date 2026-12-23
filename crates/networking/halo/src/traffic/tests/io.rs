@@ -61,7 +61,7 @@ fn pending_partial_error_and_eof_polls_charge_only_their_actual_payload() {
     };
     let mut stream = crate::Pacer::unlimited()
         .pace(stream, crate::Class::Member)
-        .measured(log.at("blob", &peer));
+        .measured(log.at("blob", &peer, || true));
     let mut cx = Context::from_waker(Waker::noop());
     let mut buffer = [0; 8];
     let mut buf = ReadBuf::new(&mut buffer);

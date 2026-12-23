@@ -4,8 +4,10 @@
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use abi::BlobHeader;
+
 use super::super::frames;
-use super::super::rows::{Rows, Token};
+use super::super::rows::{Bump, Rows, Token, Writer};
 use super::*;
 
 const ROW_LAID: &[u8] = b"m";
@@ -80,7 +82,12 @@ struct Totals {
     records: u64,
 }
 
-pub(in crate::store) type Shared = Arc<Mutex<Rows>>;
+/// A row that names a segment about to go.
+pub(super) enum Naming {
+    Left(Vec<u8>, BlobId),
+    Kept(Vec<u8>, Put),
+    Targeted(Vec<u8>, Put),
+}
 
 pub(in crate::store) struct Log {
     dir: PathBuf,
@@ -88,15 +95,21 @@ pub(in crate::store) struct Log {
     segment_bytes: u64,
     next: Arc<AtomicU64>,
     rows: Shared,
-    files: HashMap<u64, Arc<fs::File>>,
+    files: Mutex<HashMap<u64, Arc<fs::File>>>,
     kinds: Vec<String>,
     kind_of: HashMap<String, u32>,
     active: u64,
     copying: Option<u64>,
-    dirty: BTreeSet<u64>,
-    made: bool,
+    /// Each segment written since it was last synced, and up to where.
+    dirty: BTreeMap<u64, u64>,
+    /// The newest segment made since their folder was last synced, or 0.
+    made: u64,
     rolling: Duration,
     pins: HashMap<BlobId, u32>,
+    /// Doomed blobs whose last delta went: the sweep asks the state about them again.
+    freed: BTreeSet<BlobId>,
+    /// The rows of `ROW_WORN`: a tidy reads them each round, and a block waits for this lock.
+    worn: BTreeSet<(u8, u64)>,
     laying: bool,
 }
 
@@ -152,34 +165,36 @@ fn worn_key(rank: u8, n: u64) -> Vec<u8> {
 
 pub(super) fn register(rows: &Shared, next: &AtomicU64, stream: Stream) -> Result<u64> {
     let n = next.fetch_add(1, Ordering::Relaxed);
-    let mut rows = lock(rows);
     let summary = Summary {
         copied: stream == Stream::Copied,
         len: MARKED,
         ..Summary::default()
     };
-    rows.write_through(key(ROW_SUMMARY, &[&n.to_be_bytes()]), encoded(&summary))?;
-    rows.write_through(
-        key(ROW_STREAM, &[&[stream_tag(stream)], &n.to_be_bytes()]),
-        Vec::new(),
-    )?;
-    rows.write_through(key(ROW_OPEN, &[&n.to_be_bytes()]), Vec::new())?;
-    let recorded = match rows.get(ROW_NEXT)? {
-        Some(bytes) => decoded::<u64>(&bytes)?,
-        None => 0,
+    let puts = vec![
+        (key(ROW_SUMMARY, &[&n.to_be_bytes()]), encoded(&summary)),
+        (
+            key(ROW_STREAM, &[&[stream_tag(stream)], &n.to_be_bytes()]),
+            Vec::new(),
+        ),
+        (key(ROW_OPEN, &[&n.to_be_bytes()]), Vec::new()),
+    ];
+    let numbered = |was: Option<&[u8]>| -> Result<Vec<u8>> {
+        let recorded = was.map_or(Ok(0), decoded::<u64>)?;
+        Ok(encoded(&recorded.max(n + 1)))
     };
-    rows.write_through(ROW_NEXT.to_vec(), encoded(&recorded.max(n + 1)))?;
-    rows.bump_through(ROW_TOTALS, |bytes| {
-        let mut totals = bytes.map_or(Ok(Totals::default()), decoded::<Totals>)?;
+    let counted = |was: Option<&[u8]>| -> Result<Vec<u8>> {
+        let mut totals = was.map_or(Ok(Totals::default()), decoded::<Totals>)?;
         totals.segments += 1;
         totals.segment_bytes += MARKED;
         Ok(encoded(&totals))
-    })?;
+    };
+    let by = match stream {
+        Stream::Applied => Writer::Block,
+        Stream::Copied => Writer::Store,
+    };
+    let bumps: &[Bump<'_>] = &[(ROW_NEXT, &numbered), (ROW_TOTALS, &counted)];
+    rows.write_first(by, puts, bumps)?;
     Ok(n)
-}
-
-fn lock(rows: &Shared) -> MutexGuard<'_, Rows> {
-    rows.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Log {
@@ -193,37 +208,40 @@ impl Log {
     ) -> Result<(Log, Copier)> {
         fs::create_dir_all(dir)?;
         fs::create_dir_all(framed)?;
-        let rows: Shared = Arc::new(Mutex::new(Rows::open(index)?));
+        let rows = Shared::new(Rows::open(index, ROW_LEFT_TO_REMOVE)?);
         let mut log = Log {
             dir: dir.to_path_buf(),
             framed: framed.to_path_buf(),
             segment_bytes,
             next: Arc::new(AtomicU64::new(1)),
             rows,
-            files: HashMap::new(),
+            files: Mutex::default(),
             kinds: Vec::new(),
             kind_of: HashMap::new(),
             active: 0,
             copying: None,
-            dirty: BTreeSet::new(),
-            made: false,
+            dirty: BTreeMap::new(),
+            made: 0,
             rolling: Duration::ZERO,
             pins: HashMap::new(),
+            freed: BTreeSet::new(),
+            worn: BTreeSet::new(),
             laying: false,
         };
-        let laid = log.rows().has(ROW_LAID)? && heads.join(INDEXED).is_file();
+        let laid = log.rows.has(ROW_LAID)? && heads.join(INDEXED).is_file();
         match laid {
             true => log.reopen()?,
             false => log.lay(heads)?,
         }
         drop_heads(heads)?;
         let journal = log.adopt_doomed()?;
-        log.bury_freed()?;
+        log.freed = log.freed_rows()?;
+        log.worn = log.worn_rows()?;
         let left = log.left_behind()?;
         super::super::remove_left(&left)?;
         log.removed(left);
-        let token = log.rows().take();
-        log.rows().commit(token)?;
+        let token = log.rows().take(Writer::Store);
+        log.rows.commit(token)?;
         if let Some(journal) = journal {
             fs::remove_file(journal)?;
         }
@@ -246,14 +264,18 @@ impl Log {
         Ok((log, copier))
     }
 
+    fn files(&self) -> MutexGuard<'_, HashMap<u64, Arc<fs::File>>> {
+        self.files.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The rows locked, to change some. What only reads goes to `self.rows`, which leaves them
+    /// unlocked while it waits for the disk.
     fn rows(&self) -> MutexGuard<'_, Rows> {
-        lock(&self.rows)
+        self.rows.lock()
     }
 
     fn load_kinds(&mut self) -> Result<()> {
-        let rows = self
-            .rows()
-            .range(&[ROW_KIND], &[ROW_KIND + 1], None, false)?;
+        let rows = self.rows.range(&[ROW_KIND], &[ROW_KIND + 1], None, false)?;
         for (_, name) in rows {
             let name = String::from_utf8(name).map_err(|_| {
                 Error::Io(io::Error::new(
@@ -270,14 +292,12 @@ impl Log {
 
     fn reopen(&mut self) -> Result<()> {
         self.load_kinds()?;
-        let next = match self.rows().get(ROW_NEXT)? {
+        let next = match self.rows.get(ROW_NEXT)? {
             Some(bytes) => decoded::<u64>(&bytes)?,
             None => 1,
         };
         self.next.store(next, Ordering::Relaxed);
-        let open = self
-            .rows()
-            .range(&[ROW_OPEN], &[ROW_OPEN + 1], None, false)?;
+        let open = self.rows.range(&[ROW_OPEN], &[ROW_OPEN + 1], None, false)?;
         let mut streams: Vec<(u64, Stream)> = Vec::new();
         for (row, _) in open {
             let n = u64::from_be_bytes(row[1..9].try_into().expect("an open row names a segment"));
@@ -298,7 +318,7 @@ impl Log {
                 Err(error) => return Err(error.into()),
             };
             let len = file.metadata()?.len();
-            self.files.insert(n, Arc::new(file));
+            self.files().insert(n, Arc::new(file));
             if len < summary.len {
                 self.adjust(n, |summary| {
                     summary.damaged = Some(summary.damaged.unwrap_or(len).min(len))
@@ -317,7 +337,7 @@ impl Log {
         for (n, stream) in streams.clone() {
             let newest = Some(n) == applied || Some(n) == copied;
             self.replay(n, stream, newest)?;
-            self.files[&n].sync_data()?;
+            self.file(n)?.sync_data()?;
             if !newest {
                 self.rows().delete(key(ROW_OPEN, &[&n.to_be_bytes()]));
             }
@@ -500,7 +520,7 @@ impl Log {
             copied: stream_of == Stream::Copied,
             ..Summary::default()
         };
-        self.files.insert(n, file);
+        self.files().insert(n, file);
         self.rows().put(
             key(ROW_STREAM, &[&[stream_tag(stream_of)], &n.to_be_bytes()]),
             Vec::new(),
@@ -747,9 +767,10 @@ impl Log {
         self.dir.join(format!("{n:020}"))
     }
 
-    fn file(&mut self, n: u64) -> Result<Arc<fs::File>> {
-        if let Some(file) = self.files.get(&n) {
-            return Ok(file.clone());
+    pub(super) fn file(&self, n: u64) -> Result<Arc<fs::File>> {
+        let open = self.files().get(&n).cloned();
+        if let Some(file) = open {
+            return Ok(file);
         }
         let file = Arc::new(
             fs::OpenOptions::new()
@@ -757,12 +778,11 @@ impl Log {
                 .write(true)
                 .open(self.path(n))?,
         );
-        self.files.insert(n, file.clone());
-        Ok(file)
+        Ok(self.files().entry(n).or_insert(file).clone())
     }
 
     fn summary_of(&self, n: u64) -> Result<Option<Summary>> {
-        match self.rows().get(&key(ROW_SUMMARY, &[&n.to_be_bytes()]))? {
+        match self.rows.get(&key(ROW_SUMMARY, &[&n.to_be_bytes()]))? {
             Some(bytes) => decoded(&bytes).map(Some),
             None => Ok(None),
         }
@@ -790,6 +810,12 @@ impl Log {
             }
         }
         drop(rows);
+        if let Some(rank) = worn_was {
+            self.worn.remove(&(rank, n));
+        }
+        if let Some(rank) = worn_now {
+            self.worn.insert((rank, n));
+        }
         let created = u64::from(was.is_none());
         let was = was.unwrap_or_default();
         self.totals(|totals| {
@@ -823,7 +849,8 @@ impl Log {
     }
 
     fn blob(&self, id: &BlobId) -> Result<Option<BlobRow>> {
-        match self.rows().get(&key(ROW_BLOB, &[&encoded(id)]))? {
+        super::super::row_read();
+        match self.rows.get(&key(ROW_BLOB, &[&encoded(id)]))? {
             Some(bytes) => decoded(&bytes).map(Some),
             None => Ok(None),
         }
@@ -835,7 +862,7 @@ impl Log {
     }
 
     fn tomb(&self, put: &Put) -> Result<Option<Kept>> {
-        match self.rows().get(&key(ROW_TOMB, &[&put_key(put)]))? {
+        match self.rows.get(&key(ROW_TOMB, &[&put_key(put)]))? {
             Some(bytes) => decoded(&bytes).map(Some),
             None => Ok(None),
         }
@@ -846,7 +873,7 @@ impl Log {
             .put(key(ROW_TOMB, &[&put_key(put)]), encoded(kept));
     }
 
-    fn damage(&mut self, n: u64, at: u64) -> Result<()> {
+    pub(super) fn damage(&mut self, n: u64, at: u64) -> Result<()> {
         let first = self.summary(n)?.damaged.is_none_or(|was| at < was);
         if !first {
             return Ok(());
@@ -938,7 +965,7 @@ impl Log {
             &[&old.segment.to_be_bytes(), &old.at.to_be_bytes()],
         );
         let names_it = self
-            .rows()
+            .rows
             .get(&at)?
             .is_some_and(|named| named == encoded(id));
         if names_it {
@@ -1024,9 +1051,10 @@ impl Log {
     }
 
     fn roll(&mut self) -> Result<()> {
-        let was_dirty = self.dirty.remove(&self.active);
-        if was_dirty && let Some(file) = self.files.get(&self.active) {
-            file.sync_data()?;
+        let was_dirty = self.dirty.remove(&self.active).is_some();
+        if was_dirty {
+            let last = self.file(self.active)?;
+            synced(&last)?;
         }
         if self.active != 0 {
             self.rows()
@@ -1039,10 +1067,10 @@ impl Log {
             .create_new(true)
             .open(self.path(n))?;
         write_at(&file, &APPLIED, 0)?;
-        self.files.insert(n, Arc::new(file));
+        self.files().insert(n, Arc::new(file));
         self.active = n;
-        self.dirty.insert(n);
-        self.made = true;
+        self.dirty.insert(n, MARKED);
+        self.made = n;
         Ok(())
     }
 
@@ -1056,12 +1084,18 @@ impl Log {
             self.roll()?;
             self.rolling += began.elapsed();
         }
+        self.write(bytes)
+    }
+
+    /// Writes at the end of the segment blocks append to, however full it is.
+    fn write(&mut self, bytes: &[u8]) -> Result<(u64, u64)> {
         let active = self.active;
         let file = self.file(active)?;
         let at = self.summary(active)?.len;
         write_at(&file, bytes, at)?;
-        self.adjust(active, |summary| summary.len += bytes.len() as u64)?;
-        self.dirty.insert(active);
+        let end = at + bytes.len() as u64;
+        self.adjust(active, |summary| summary.len = end)?;
+        self.dirty.insert(active, end);
         Ok((active, at))
     }
 
@@ -1073,7 +1107,7 @@ impl Log {
     #[cfg(test)]
     fn stream_numbers(&self, stream: Stream) -> Result<Vec<u64>> {
         let prefix = key(ROW_STREAM, &[&[stream_tag(stream)]]);
-        let rows = self.rows().range(&prefix, &end_of(&prefix), None, false)?;
+        let rows = self.rows.range(&prefix, &end_of(&prefix), None, false)?;
         Ok(rows
             .into_iter()
             .map(|(row, _)| {
@@ -1098,7 +1132,7 @@ impl Log {
             .filter(|n| {
                 let prefix = key(ROW_HELD, &[&n.to_be_bytes()]);
                 let empty = self
-                    .rows()
+                    .rows
                     .range(&prefix, &end_of(&prefix), Some(1), false)
                     .unwrap()
                     .is_empty();
@@ -1133,9 +1167,7 @@ impl Log {
     }
 
     pub(in crate::store) fn ids(&self) -> Result<Vec<BlobId>> {
-        let rows = self
-            .rows()
-            .range(&[ROW_BLOB], &[ROW_BLOB + 1], None, false)?;
+        let rows = self.rows.range(&[ROW_BLOB], &[ROW_BLOB + 1], None, false)?;
         let mut ids = rows
             .into_iter()
             .map(|(row, _)| decoded::<BlobId>(&row[1..]))
@@ -1149,7 +1181,7 @@ impl Log {
         Ok(ids)
     }
 
-    fn chain(&mut self, logged: &Logged) -> Result<Vec<Link>> {
+    fn chain(&self, logged: &Logged) -> Result<Vec<Link>> {
         let mut chain = Vec::new();
         let mut next = logged.base;
         while let Some(base) = next {
@@ -1175,7 +1207,7 @@ impl Log {
     }
 
     pub(in crate::store) fn doomed(&self, id: &BlobId) -> Result<bool> {
-        self.rows().has(&key(ROW_DOOMED, &[&encoded(id)]))
+        self.rows.has(&key(ROW_DOOMED, &[&encoded(id)]))
     }
 
     pub(in crate::store) fn depth(&self, id: &BlobId, limit: u32) -> Result<Option<u32>> {
@@ -1201,7 +1233,7 @@ impl Log {
         for stream in [Stream::Applied, Stream::Copied] {
             let prefix = key(ROW_STREAM, &[&[stream_tag(stream)]]);
             let newest = self
-                .rows()
+                .rows
                 .range(&prefix, &end_of(&prefix), Some(1), true)?
                 .first()
                 .map(|(row, _)| u64::from_be_bytes(row[2..10].try_into().expect("a segment")));
@@ -1213,7 +1245,7 @@ impl Log {
             };
             let start = key(ROW_STREAM, &[&[stream_tag(stream)], &from.to_be_bytes()]);
             let numbers = self
-                .rows()
+                .rows
                 .range(&start, &end_of(&prefix), Some(limit + 1), false)?;
             for (visited, (row, _)) in numbers.iter().enumerate() {
                 let n = u64::from_be_bytes(row[2..10].try_into().expect("a segment"));
@@ -1230,7 +1262,7 @@ impl Log {
                 };
                 let want = limit - page.ids.len();
                 let held = self
-                    .rows()
+                    .rows
                     .range(&first, &end_of(&segment), Some(want + 1), false)?;
                 for (row, id) in held {
                     if page.ids.len() >= limit {
@@ -1259,7 +1291,17 @@ impl Log {
         }
     }
 
-    pub(in crate::store) fn hit(&mut self, id: &BlobId) -> Result<Option<Hit>> {
+    pub(in crate::store) fn header(&self, id: &BlobId) -> Result<Option<BlobHeader>> {
+        if let Some(row) = self.blob(id)? {
+            return Ok(Some(BlobHeader {
+                kind: self.kinds[row.logged.kind as usize].clone(),
+                len: row.logged.len,
+            }));
+        }
+        Ok(self.framed(id)?.map(|(kind, len)| BlobHeader { kind, len }))
+    }
+
+    pub(in crate::store) fn hit(&self, id: &BlobId) -> Result<Option<Hit>> {
         if let Some(row) = self.blob(id)? {
             return Ok(Some(Hit::Logged {
                 file: self.file(row.logged.segment)?,
@@ -1268,9 +1310,7 @@ impl Log {
                 chain: self.chain(&row.logged)?,
             }));
         }
-        Ok(self
-            .framed(id)?
-            .map(|(kind, len)| Hit::Framed { kind, len }))
+        Ok(self.framed(id)?.map(|_| Hit::Framed))
     }
 
     pub(in crate::store) fn log(&mut self, record: &Record) -> Result<()> {
@@ -1299,30 +1339,23 @@ impl Log {
     }
 
     pub(in crate::store) fn bury(&mut self, id: &BlobId) -> Result<()> {
-        if self.based(id)? {
-            return self.doom(id);
+        match self.based(id)? {
+            true => self.doom(id),
+            false => self.bury_one(id),
         }
-        self.bury_one(id)?;
-        self.bury_freed()
     }
 
-    fn bury_freed(&mut self) -> Result<()> {
-        loop {
-            let freed = self
-                .rows()
-                .range(&[ROW_FREED], &[ROW_FREED + 1], None, false)?;
-            let mut buried = false;
-            for (row, _) in freed {
-                let base: BlobId = decoded(&row[1..])?;
-                if !self.based(&base)? {
-                    self.bury_one(&base)?;
-                    buried = true;
-                }
-            }
-            if !buried {
-                return Ok(());
-            }
-        }
+    fn freed_rows(&self) -> Result<BTreeSet<BlobId>> {
+        let rows = self
+            .rows
+            .range(&[ROW_FREED], &[ROW_FREED + 1], None, false)?;
+        rows.iter().map(|(row, _)| decoded(&row[1..])).collect()
+    }
+
+    /// Doomed blobs whose last delta went. Nothing here buries them: a block may have named one again,
+    /// and a stop may have lost the row that said so, so the state is asked first, as for any other.
+    pub(in crate::store) fn freed(&self, most: usize) -> Vec<BlobId> {
+        self.freed.iter().take(most).copied().collect()
     }
 
     fn based(&self, id: &BlobId) -> Result<bool> {
@@ -1339,7 +1372,7 @@ impl Log {
         Ok(true)
     }
 
-    pub(in crate::store) fn unpin(&mut self, bases: &[BlobId]) -> Result<()> {
+    pub(in crate::store) fn unpin(&mut self, bases: &[BlobId]) {
         for base in bases {
             let left = self.pins.get_mut(base).map(|n| {
                 *n -= 1;
@@ -1349,7 +1382,6 @@ impl Log {
                 self.pins.remove(base);
             }
         }
-        self.bury_freed()
     }
 
     fn doom(&mut self, id: &BlobId) -> Result<()> {
@@ -1367,9 +1399,9 @@ impl Log {
         Ok(())
     }
 
-    fn free(&self, id: &BlobId) {
-        self.rows()
-            .put(key(ROW_FREED, &[&encoded(id)]), Vec::new());
+    fn free(&mut self, id: &BlobId) {
+        self.freed.insert(*id);
+        self.rows().put(key(ROW_FREED, &[&encoded(id)]), Vec::new());
     }
 
     pub(in crate::store) fn undoom(&mut self, id: &BlobId) -> Result<()> {
@@ -1379,9 +1411,21 @@ impl Log {
         Ok(())
     }
 
-    fn undoomed(&self, id: &BlobId) {
+    fn undoomed(&mut self, id: &BlobId) {
         self.rows().delete(key(ROW_DOOMED, &[&encoded(id)]));
-        self.rows().delete(key(ROW_FREED, &[&encoded(id)]));
+        if self.freed.remove(id) {
+            self.rows().delete(key(ROW_FREED, &[&encoded(id)]));
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::store) fn walks(&self) -> usize {
+        self.rows().walks.get()
+    }
+
+    #[cfg(test)]
+    pub(in crate::store) fn waited(&self) -> bool {
+        self.rows().waited
     }
 
     #[cfg(test)]
@@ -1439,6 +1483,8 @@ impl Log {
         self.entomb(*id, LEGACY, Vec::new())
     }
 
+    /// A tomb opens no new segment, which takes disk writes a block would wait for: the next record a
+    /// block puts does.
     fn entomb(&mut self, id: BlobId, origin: Origin, targets: Vec<u64>) -> Result<()> {
         let head = borsh::to_vec(&Head::Tomb {
             id,
@@ -1446,7 +1492,7 @@ impl Log {
             at: origin.at,
         })?;
         let bytes = laid(&head, &[]);
-        let (segment, at) = self.append(&bytes)?;
+        let (segment, at) = self.write(&bytes)?;
         self.keep_tomb((id, origin), segment, at, bytes.len() as u64, targets)
     }
 
@@ -1538,7 +1584,7 @@ impl Log {
     }
 
     pub(in crate::store) fn usage(&self) -> Result<Usage> {
-        let totals: Totals = match self.rows().get(ROW_TOTALS)? {
+        let totals: Totals = match self.rows.get(ROW_TOTALS)? {
             Some(bytes) => decoded(&bytes)?,
             None => Totals::default(),
         };
@@ -1554,95 +1600,73 @@ impl Log {
 
     pub(in crate::store) fn large_deltas(&self) -> Result<Vec<BlobId>> {
         let rows = self
-            .rows()
+            .rows
             .range(&[ROW_LARGE], &[ROW_LARGE + 1], None, false)?;
         rows.into_iter()
             .map(|(row, _)| decoded::<BlobId>(&row[1..]))
             .collect()
     }
 
-    pub(in crate::store) fn appending(&mut self) -> Result<(u64, Arc<fs::File>)> {
-        Ok((self.active, self.file(self.active)?))
+    /// The segment blocks append to: it is drained once it is full and another takes its place.
+    pub(in crate::store) fn active(&self) -> u64 {
+        self.active
     }
 
-    pub(in crate::store) fn worn(&self) -> Result<Vec<u64>> {
-        let rows = self
-            .rows()
-            .range(&[ROW_WORN], &[ROW_WORN + 1], None, false)?;
+    fn worn_rows(&self) -> Result<BTreeSet<(u8, u64)>> {
+        let rows = self.rows.range(&[ROW_WORN], &[ROW_WORN + 1], None, false)?;
+        let segment = |row: &[u8]| {
+            u64::from_be_bytes(row[2..10].try_into().expect("a worn row names a segment"))
+        };
         Ok(rows
-            .into_iter()
-            .map(|(row, _)| {
-                u64::from_be_bytes(row[2..10].try_into().expect("a worn row names a segment"))
-            })
+            .iter()
+            .map(|(row, _)| (row[1], segment(row)))
             .collect())
     }
 
-    pub(in crate::store) fn plan(&mut self, n: u64, budget: u64, whole: u64) -> Result<Plan> {
-        if n == self.active {
-            self.roll()?;
-        }
-        let prefix = key(ROW_HELD, &[&n.to_be_bytes()]);
-        let held = self.rows().range(&prefix, &end_of(&prefix), None, false)?;
-        let mut records = Vec::new();
-        for (_, id) in held {
-            let id: BlobId = decoded(&id)?;
-            if let Some(row) = self.blob(&id)?.filter(|row| row.logged.segment == n) {
-                records.push((id, row.logged));
-            }
-        }
-        let mut bytes = 0u64;
-        let mut taken = Vec::new();
-        let fits =
-            |bytes: u64, size: u64| bytes + size <= budget || (bytes == 0 && budget == whole);
-        for (id, logged) in records {
-            let copied = logged.size() + logged.grows();
-            if !fits(bytes, copied) {
-                break;
-            }
-            bytes += copied;
-            let kind = self.kinds[logged.kind as usize].clone();
-            taken.push((id, logged, kind));
-        }
-        let mut tombs = Vec::new();
-        let mut tombs_all_taken = false;
-        let records_all_taken = taken.len() as u64 == self.summary(n)?.records;
-        if records_all_taken {
-            let prefix = key(ROW_KEPT, &[&n.to_be_bytes()]);
-            let kept_here = self.rows().range(&prefix, &end_of(&prefix), None, false)?;
-            let mut kept = Vec::new();
-            for (_, put) in kept_here {
-                let put: Put = decoded(&put)?;
-                if let Some(tomb) = self.tomb(&put)? {
-                    let needed_here = tomb.segment == n && !tomb.targets.is_empty();
-                    if needed_here {
-                        kept.push((put, tomb.at, tomb.size));
-                    }
-                }
-            }
-            let needed = kept.len();
-            for (put, at, size) in kept {
-                if !fits(bytes, size) {
-                    break;
-                }
-                bytes += size;
-                tombs.push((put, at, size));
-            }
-            tombs_all_taken = tombs.len() == needed;
-        }
-        Ok(Plan {
-            segment: n,
-            file: self.file(n)?,
-            records: taken,
-            tombs,
-            bytes,
-            drains: tombs_all_taken,
-        })
+    /// The first `most` worn segments, the most wasted first. A store may hold as many as it has
+    /// segments, so a walk over all of them here would make a block wait longer the more was released.
+    pub(in crate::store) fn worn(&self, most: usize) -> Vec<u64> {
+        self.worn.iter().take(most).map(|(_, n)| *n).collect()
     }
 
-    fn written(&mut self, copier: &mut Copier) -> Result<()> {
+    fn under(&self, tag: u8, n: u64) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let prefix = key(tag, &[&n.to_be_bytes()]);
+        self.rows.range(&prefix, &end_of(&prefix), None, false)
+    }
+
+    pub(super) fn held_in(&self, n: u64) -> Result<Vec<BlobId>> {
+        let held = self.under(ROW_HELD, n)?;
+        held.iter().map(|(_, id)| decoded(id)).collect()
+    }
+
+    pub(super) fn records_in(&self, n: u64) -> Result<u64> {
+        Ok(self.summary(n)?.records)
+    }
+
+    pub(super) fn record_in(&self, n: u64, id: &BlobId) -> Result<Option<(Logged, String)>> {
+        let row = self.blob(id)?.filter(|row| row.logged.segment == n);
+        Ok(row.map(|row| {
+            let kind = self.kinds[row.logged.kind as usize].clone();
+            (row.logged, kind)
+        }))
+    }
+
+    pub(super) fn tombs_in(&self, n: u64) -> Result<Vec<Put>> {
+        let kept = self.under(ROW_KEPT, n)?;
+        kept.iter().map(|(_, put)| decoded(put)).collect()
+    }
+
+    /// Where the segment holds the tomb, while a segment it names is left.
+    pub(super) fn needed_in(&self, n: u64, put: &Put) -> Result<Option<(u64, u64)>> {
+        let tomb = self.tomb(put)?;
+        let needed = tomb.filter(|tomb| tomb.segment == n && !tomb.targets.is_empty());
+        Ok(needed.map(|tomb| (tomb.at, tomb.size)))
+    }
+
+    pub(super) fn written(&mut self, copier: &mut Copier) -> Result<()> {
         let active = copier.active();
         for (n, (file, len)) in copier.written() {
-            self.files.entry(n).or_insert(file);
+            self.files().entry(n).or_insert(file);
             self.adjust(n, |summary| summary.len = len)?;
             if Some(n) != active {
                 self.rows().delete(key(ROW_OPEN, &[&n.to_be_bytes()]));
@@ -1652,58 +1676,64 @@ impl Log {
         Ok(())
     }
 
-    pub(in crate::store) fn land(&mut self, round: Round, copier: &mut Copier) -> Result<Landed> {
-        self.written(copier)?;
-        for logged in round.spoiled {
-            self.damage(logged.segment, logged.at)?;
-        }
-        for (id, from, copy) in round.records {
-            let new_delta = from.base.is_none() && copy.base.is_some();
-            let base_held = match copy.base {
-                None => true,
-                Some(base) => base != id && self.blob(&base)?.is_some(),
-            };
-            let now = self.blob(&id)?.map(|row| row.logged);
-            let still = now == Some(from) && (!new_delta || base_held);
-            match still {
-                true => self.held(id, copy)?,
-                false => {
-                    self.adjust(copy.segment, |summary| summary.dead += copy.size())?;
-                    self.stray(id, copy.origin, copy.segment)?;
+    /// Points the index at one copy; whether it moved an older build's file in.
+    pub(super) fn land(&mut self, copied: Copied) -> Result<bool> {
+        match copied {
+            Copied::Record { id, from, copy } => {
+                self.reach(copy.segment, copy.at + copy.size())?;
+                let new_delta = from.base.is_none() && copy.base.is_some();
+                let base_held = match copy.base {
+                    None => true,
+                    Some(base) => base != id && self.blob(&base)?.is_some(),
+                };
+                let now = self.blob(&id)?.map(|row| row.logged);
+                let still = now == Some(from) && (!new_delta || base_held);
+                self.land_record(id, copy, still)?;
+                Ok(false)
+            }
+            Copied::Tomb {
+                put,
+                from,
+                to,
+                size,
+            } => {
+                self.reach(to.0, to.1 + size)?;
+                self.landed_tomb(put, from, to)?;
+                Ok(false)
+            }
+            Copied::Moved {
+                id,
+                kind,
+                copy,
+                path,
+            } => {
+                self.reach(copy.segment, copy.at + copy.size())?;
+                let copy = Logged {
+                    kind: self.kind(&kind)?,
+                    ..copy
+                };
+                let fresh = path.is_file() && !self.holds(&id)?;
+                self.land_record(id, copy, fresh)?;
+                let moved = self.holds(&id)?;
+                if moved {
+                    self.leave(&path)?;
                 }
+                Ok(moved)
             }
         }
-        for (put, from_segment, from_at, segment, at) in round.tombs {
-            self.landed_tomb(put, (from_segment, from_at), (segment, at))?;
+    }
+
+    fn land_record(&mut self, id: BlobId, copy: Logged, wanted: bool) -> Result<()> {
+        if wanted {
+            return self.held(id, copy);
         }
-        let mut moved = 0;
-        for (id, kind, copy, path) in round.moved {
-            let copy = Logged {
-                kind: self.kind(&kind)?,
-                ..copy
-            };
-            let fresh = path.is_file() && !self.holds(&id)?;
-            match fresh {
-                true => self.held(id, copy)?,
-                false => {
-                    self.adjust(copy.segment, |summary| summary.dead += copy.size())?;
-                    self.stray(id, copy.origin, copy.segment)?;
-                }
-            }
-            if self.holds(&id)? {
-                self.leave(&path)?;
-                moved += 1;
-            }
-        }
-        let mut retired = 0;
-        for n in round.sources {
-            if self.drained(n)? {
-                let path = self.retire(n)?;
-                self.leave(&path)?;
-                retired += 1;
-            }
-        }
-        Ok(Landed { retired, moved })
+        self.adjust(copy.segment, |summary| summary.dead += copy.size())?;
+        self.stray(id, copy.origin, copy.segment)
+    }
+
+    /// The index accounts for the copy stream up to here: after a stop an open reads the rest of it.
+    fn reach(&mut self, n: u64, end: u64) -> Result<()> {
+        self.adjust(n, |summary| summary.len = summary.len.max(end))
     }
 
     pub(in crate::store) fn leave(&mut self, path: &Path) -> Result<()> {
@@ -1725,12 +1755,19 @@ impl Log {
     pub(in crate::store) fn removed(&mut self, left: Vec<Left>) {
         let mut rows = self.rows();
         for file in left {
+            rows.stored.remove(&file.row);
             rows.delete(file.row);
         }
     }
 
+    /// The files whose rows are written, so nothing stored names them any more.
+    pub(in crate::store) fn removable(&self) -> Result<Vec<Left>> {
+        let stored: Vec<Vec<u8>> = self.rows().stored.iter().cloned().collect();
+        self.left_of(stored)
+    }
+
     fn left_behind(&mut self) -> Result<Vec<Left>> {
-        let rows = self.rows().range(
+        let rows = self.rows.range(
             &[ROW_LEFT_TO_REMOVE],
             &[ROW_LEFT_TO_REMOVE + 1],
             None,
@@ -1761,9 +1798,11 @@ impl Log {
 
     pub(in crate::store) fn strays(&mut self, round: Round, copier: &mut Copier) -> Result<()> {
         self.written(copier)?;
-        let copies = round.records.into_iter().map(|(id, _, copy)| (id, copy));
-        let moved = round.moved.into_iter().map(|(id, _, copy, _)| (id, copy));
-        for (id, copy) in copies.chain(moved) {
+        for copied in round.copies {
+            let (id, copy) = match copied {
+                Copied::Record { id, copy, .. } | Copied::Moved { id, copy, .. } => (id, copy),
+                Copied::Tomb { .. } => continue,
+            };
             self.adjust(copy.segment, |summary| summary.dead += copy.size())?;
             self.stray(id, copy.origin, copy.segment)?;
         }
@@ -1801,7 +1840,7 @@ impl Log {
         })
     }
 
-    fn drained(&self, n: u64) -> Result<bool> {
+    pub(super) fn drained(&self, n: u64) -> Result<bool> {
         let Some(summary) = self.summary_of(n)? else {
             return Ok(false);
         };
@@ -1810,70 +1849,69 @@ impl Log {
         Ok(empty && summary.damaged.is_none() && !open)
     }
 
-    fn retire(&mut self, n: u64) -> Result<PathBuf> {
-        let Some(summary) = self.summary_of(n)? else {
-            return Ok(self.path(n));
-        };
-        self.dirty.remove(&n);
-        self.files.remove(&n);
-        let segment = n.to_be_bytes();
-        let left_prefix = key(ROW_LEFT, &[&segment]);
-        let left = self
-            .rows()
-            .range(&left_prefix, &end_of(&left_prefix), None, false)?;
-        for (row, id) in left {
-            let id: BlobId = decoded(&id)?;
-            if let Some(mut held) = self.blob(&id)? {
-                held.left.retain(|left| *left != n);
-                self.set_blob(&id, &held);
-            }
-            self.rows().delete(row);
+    /// The rows elsewhere that name a drained segment.
+    pub(super) fn naming(&self, n: u64) -> Result<Vec<Naming>> {
+        let mut naming = Vec::new();
+        for (row, id) in self.under(ROW_LEFT, n)? {
+            naming.push(Naming::Left(row, decoded(&id)?));
         }
-        let kept_prefix = key(ROW_KEPT, &[&segment]);
-        let kept_here = self
-            .rows()
-            .range(&kept_prefix, &end_of(&kept_prefix), None, false)?;
-        for (row, put) in kept_here {
-            let put: Put = decoded(&put)?;
-            if let Some(kept) = self.tomb(&put)?.filter(|kept| kept.segment == n) {
-                let mut rows = self.rows();
-                for target in &kept.targets {
-                    rows.delete(key(ROW_TARGETED, &[&target.to_be_bytes(), &put_key(&put)]));
+        for (row, put) in self.under(ROW_KEPT, n)? {
+            naming.push(Naming::Kept(row, decoded(&put)?));
+        }
+        for (row, put) in self.under(ROW_TARGETED, n)? {
+            naming.push(Naming::Targeted(row, decoded(&put)?));
+        }
+        Ok(naming)
+    }
+
+    pub(super) fn unname(&mut self, n: u64, naming: Naming) -> Result<()> {
+        match naming {
+            Naming::Left(row, id) => {
+                if let Some(mut held) = self.blob(&id)? {
+                    held.left.retain(|left| *left != n);
+                    self.set_blob(&id, &held);
                 }
-                rows.delete(key(ROW_TOMB, &[&put_key(&put)]));
+                self.rows().delete(row);
             }
-            self.rows().delete(row);
-        }
-        let targeted_prefix = key(ROW_TARGETED, &[&segment]);
-        let targeted =
-            self.rows()
-                .range(&targeted_prefix, &end_of(&targeted_prefix), None, false)?;
-        let mut freed = Vec::new();
-        for (row, put) in targeted {
-            let put: Put = decoded(&put)?;
-            self.rows().delete(row);
-            let Some(mut kept) = self.tomb(&put)? else {
-                continue;
-            };
-            let had = !kept.targets.is_empty();
-            kept.targets.retain(|target| *target != n);
-            let freed_now = had && kept.targets.is_empty();
-            self.set_tomb(&put, &kept);
-            if freed_now {
-                freed.push((kept.segment, kept.size));
+            Naming::Kept(row, put) => {
+                let tomb = self.tomb(&put)?.filter(|kept| kept.segment == n);
+                let mut rows = self.rows();
+                if let Some(kept) = tomb {
+                    for target in &kept.targets {
+                        rows.delete(key(ROW_TARGETED, &[&target.to_be_bytes(), &put_key(&put)]));
+                    }
+                    rows.delete(key(ROW_TOMB, &[&put_key(&put)]));
+                }
+                rows.delete(row);
+            }
+            Naming::Targeted(row, put) => {
+                self.rows().delete(row);
+                let Some(mut kept) = self.tomb(&put)? else {
+                    return Ok(());
+                };
+                let needed = !kept.targets.is_empty();
+                kept.targets.retain(|target| *target != n);
+                let freed = needed && kept.targets.is_empty();
+                self.set_tomb(&put, &kept);
+                if freed {
+                    self.adjust(kept.segment, |summary| {
+                        summary.live = summary.live.saturating_sub(kept.size);
+                        summary.dead += kept.size;
+                        summary.tombs -= 1;
+                    })?;
+                }
             }
         }
-        for (segment, size) in freed {
-            self.adjust(segment, |summary| {
-                summary.live = summary.live.saturating_sub(size);
-                summary.dead += size;
-                summary.tombs -= 1;
-            })?;
-        }
-        let held_prefix = key(ROW_HELD, &[&segment]);
-        let held = self
-            .rows()
-            .range(&held_prefix, &end_of(&held_prefix), None, false)?;
+        Ok(())
+    }
+
+    /// Drops a drained segment no row elsewhere names, and leaves its file to go once that is written.
+    pub(super) fn retire(&mut self, n: u64) -> Result<()> {
+        let summary = self.summary(n)?;
+        self.dirty.remove(&n);
+        self.files().remove(&n);
+        let segment = n.to_be_bytes();
+        let held = self.under(ROW_HELD, n)?;
         let mut rows = self.rows();
         for (row, _) in held {
             rows.delete(row);
@@ -1888,6 +1926,9 @@ impl Log {
         ));
         rows.delete(key(ROW_OPEN, &[&segment]));
         drop(rows);
+        if let Some(rank) = summary.worn() {
+            self.worn.remove(&(rank, n));
+        }
         self.totals(|totals| {
             totals.segments = totals.segments.saturating_sub(1);
             totals.segment_bytes = totals.segment_bytes.saturating_sub(summary.len);
@@ -1895,7 +1936,7 @@ impl Log {
             totals.dead = totals.dead.saturating_sub(summary.dead);
             totals.records = totals.records.saturating_sub(summary.records);
         })?;
-        Ok(self.path(n))
+        self.leave(&self.path(n))
     }
 
     #[cfg(test)]
@@ -1907,7 +1948,7 @@ impl Log {
     pub(in crate::store) fn tomb_of(&self, id: &BlobId) -> Option<(u64, Vec<u64>)> {
         let prefix = key(ROW_TOMB, &[&encoded(id)]);
         let rows = self
-            .rows()
+            .rows
             .range(&prefix, &end_of(&prefix), Some(1), false)
             .unwrap();
         rows.first().map(|(_, kept)| {
@@ -1918,7 +1959,7 @@ impl Log {
 
     #[cfg(test)]
     pub(in crate::store) fn indexed(&self) -> Indexed {
-        let all = |tag: u8| self.rows().range(&[tag], &[tag + 1], None, false).unwrap();
+        let all = |tag: u8| self.rows.range(&[tag], &[tag + 1], None, false).unwrap();
         let mut from_maps = BTreeSet::new();
         let mut from_segments = BTreeSet::new();
         for (row, value) in all(ROW_BLOB) {
@@ -1966,6 +2007,12 @@ impl Log {
             let n = u64::from_be_bytes(row[1..9].try_into().unwrap());
             from_segments.insert(format!("left {n} {id:?}"));
         }
+        for (row, _) in all(ROW_WORN) {
+            from_maps.insert(format!("worn {row:?}"));
+        }
+        for (rank, n) in &self.worn {
+            from_segments.insert(format!("worn {:?}", worn_key(*rank, *n)));
+        }
         Indexed {
             tombs,
             targets,
@@ -1976,36 +2023,35 @@ impl Log {
         }
     }
 
-    pub(in crate::store) fn dirty(&mut self) -> Result<Flush> {
+    /// Everything written that is not synced yet, also what another thread is syncing now: a block that
+    /// left that to the other thread would commit a state whose blobs are on no disk.
+    pub(in crate::store) fn dirty(&mut self, by: Writer) -> Result<Flush> {
         let mut flush = Flush {
             files: Vec::new(),
-            numbers: Vec::new(),
-            made: std::mem::take(&mut self.made),
-            token: self.rows().take(),
+            ends: Vec::new(),
+            made: self.made,
+            token: self.rows().take(by),
+            rows: self.rows.clone(),
         };
-        for n in std::mem::take(&mut self.dirty) {
+        for (n, end) in self.dirty.clone() {
             if self.summary_of(n)?.is_some() {
                 flush.files.push(self.file(n)?);
-                flush.numbers.push(n);
+                flush.ends.push((n, end));
             }
         }
         Ok(flush)
     }
 
-    pub(in crate::store) fn synced(&mut self, flush: Flush) -> Result<Vec<Left>> {
-        let written = self.rows().commit(flush.token)?;
-        let rows = written
-            .into_iter()
-            .flatten()
-            .filter(|(row, value)| row.first() == Some(&ROW_LEFT_TO_REMOVE) && value.is_some())
-            .map(|(row, _)| row);
-        self.left_of(rows)
-    }
-
-    pub(in crate::store) fn unsynced(&mut self, flush: Flush) {
-        self.dirty.extend(flush.numbers);
-        self.made |= flush.made;
-        self.rows().restore(flush.token);
+    pub(in crate::store) fn synced(&mut self, flush: &Flush) {
+        for (n, end) in &flush.ends {
+            let unwritten_since = self.dirty.get(n) == Some(end);
+            if unwritten_since {
+                self.dirty.remove(n);
+            }
+        }
+        if self.made == flush.made {
+            self.made = 0;
+        }
     }
 }
 
@@ -2016,24 +2062,25 @@ pub(in crate::store) struct Left {
 
 pub(in crate::store) struct Flush {
     pub(in crate::store) files: Vec<Arc<fs::File>>,
-    numbers: Vec<u64>,
-    pub(in crate::store) made: bool,
+    ends: Vec<(u64, u64)>,
+    made: u64,
     token: Token,
+    rows: Shared,
 }
 
-impl Log {
-    pub(in crate::store) fn flushed(
-        &mut self,
-        flush: Flush,
-        synced: Result<()>,
-    ) -> Result<Vec<Left>> {
-        match synced {
-            Ok(()) => self.synced(flush),
-            Err(error) => {
-                self.unsynced(flush);
-                Err(error)
-            }
-        }
+impl Flush {
+    pub(in crate::store) fn made(&self) -> bool {
+        self.made != 0
+    }
+
+    /// Its files did not sync: stages its rows again.
+    pub(in crate::store) fn put_back(self) {
+        self.rows.restore(self.token);
+    }
+
+    /// Its files are synced: writes its rows, with the log unlocked.
+    pub(in crate::store) fn write(self) -> Result<()> {
+        self.rows.commit(self.token)
     }
 }
 

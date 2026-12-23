@@ -121,7 +121,7 @@ impl Router {
     pub fn behind(self: &Arc<Self>, port: u16) -> io::Result<Arc<Host>> {
         let (arrived, inbound) = mpsc::unbounded_channel();
         let host = Arc::new(Host {
-            router: self.clone(),
+            router: Mutex::new(self.clone()),
             inside: SocketAddr::new(Ipv4Addr::new(10, 0, 0, 1).into(), port),
             mappings: Mutex::default(),
             sent: Arc::default(),
@@ -150,7 +150,7 @@ impl Router {
 }
 
 pub struct Host {
-    router: Arc<Router>,
+    router: Mutex<Arc<Router>>,
     inside: SocketAddr,
     mappings: Mutex<HashMap<Option<SocketAddr>, SocketAddr>>,
     sent: Arc<Mutex<HashSet<SocketAddr>>>,
@@ -167,17 +167,35 @@ impl fmt::Debug for Host {
 }
 
 impl Host {
+    pub fn moves_behind(&self, router: &Arc<Router>) -> io::Result<()> {
+        let left = std::mem::replace(&mut *self.routed(), router.clone());
+        let mut mappings = self.mappings.lock().unwrap_or_else(PoisonError::into_inner);
+        for (_, mapped) in mappings.drain() {
+            left.internet.ports().remove(&mapped);
+        }
+        drop(mappings);
+        match router.kind {
+            Kind::Open | Kind::Cone => self.mapping(None).map(|_| ()),
+            Kind::Symmetric | Kind::Firewalled => Ok(()),
+        }
+    }
+
+    fn routed(&self) -> MutexGuard<'_, Arc<Router>> {
+        self.router.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn mapping(&self, remote: Option<SocketAddr>) -> io::Result<SocketAddr> {
+        let router = self.routed().clone();
         let mut mappings = self.mappings.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(mapped) = mappings.get(&remote) {
             return Ok(*mapped);
         }
         let (wanted, filter) = match remote {
-            None if self.router.kind == Kind::Open => (self.inside.port(), Filter::Everything),
+            None if router.kind == Kind::Open => (self.inside.port(), Filter::Everything),
             None => (self.inside.port(), Filter::SentTo(self.sent.clone())),
             Some(remote) => (0, Filter::Only(remote)),
         };
-        let mapped = self.router.bind(wanted, filter, self.arrived.clone())?;
+        let mapped = router.bind(wanted, filter, self.arrived.clone())?;
         mappings.insert(remote, mapped);
         Ok(mapped)
     }
@@ -199,7 +217,8 @@ impl AsyncUdpSocket for Host {
 
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
         let to = transmit.destination;
-        let remote = match self.router.kind {
+        let router = self.routed().clone();
+        let remote = match router.kind {
             Kind::Firewalled => return Err(io::ErrorKind::PermissionDenied.into()),
             Kind::Open | Kind::Cone => None,
             Kind::Symmetric => Some(to),
@@ -210,7 +229,7 @@ impl AsyncUdpSocket for Host {
             .insert(to);
         let mapped = self.mapping(remote)?;
         let packet = Bytes::copy_from_slice(transmit.contents);
-        self.router.internet.send(mapped, to, packet);
+        router.internet.send(mapped, to, packet);
         Ok(())
     }
 

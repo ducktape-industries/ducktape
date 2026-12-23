@@ -1,5 +1,5 @@
-// Where a block's executing went inside its runs: each program's own time and the host's state,
-// blob, query and code-loading waits, every instant charged to the innermost owner only.
+// Where a block's executing went inside its runs, by program: its own time and what it waited on
+// state, blobs, queries, code loading and parking, every instant charged to the innermost owner only.
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -57,15 +57,60 @@ impl Wait {
     }
 }
 
+/// One program's time: its own, and its waits while it was the program running.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Inside {
-    pub program: Option<(ProgramId, Duration)>,
-    pub programs: Duration,
+pub struct Ran {
+    pub own: Duration,
     pub state: Duration,
     pub blobs: Duration,
     pub queries: Duration,
     pub loading: Duration,
     pub parking: Duration,
+}
+
+impl Ran {
+    pub fn add(&mut self, other: &Ran) {
+        self.own += other.own;
+        self.state += other.state;
+        self.blobs += other.blobs;
+        self.queries += other.queries;
+        self.loading += other.loading;
+        self.parking += other.parking;
+    }
+
+    fn part(&mut self, owner: &Owner) -> &mut Duration {
+        match owner {
+            Owner::Program(_) => &mut self.own,
+            Owner::Wait(Wait::State) => &mut self.state,
+            Owner::Wait(Wait::Blobs) => &mut self.blobs,
+            Owner::Wait(Wait::Queries) => &mut self.queries,
+            Owner::Wait(Wait::Loading) => &mut self.loading,
+            Owner::Wait(Wait::Parking) => &mut self.parking,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Inside {
+    pub programs: BTreeMap<ProgramId, Ran>,
+    pub outside_programs: Ran,
+}
+
+impl Inside {
+    pub fn busiest(&self) -> Option<(&ProgramId, Duration)> {
+        self.programs
+            .iter()
+            .map(|(program, ran)| (program, ran.own))
+            .max_by_key(|(_, own)| *own)
+    }
+
+    pub fn total(&self) -> Ran {
+        let mut total = self.outside_programs.clone();
+        for ran in self.programs.values() {
+            total.add(ran);
+        }
+        total
+    }
 }
 
 #[derive(Debug, Default)]
@@ -75,7 +120,7 @@ pub struct Clock(Mutex<Ticking>);
 struct Ticking {
     mark: Option<SystemTime>,
     owners: Vec<Owner>,
-    spent: BTreeMap<Owner, Duration>,
+    inside: Inside,
 }
 
 impl Ticking {
@@ -85,7 +130,14 @@ impl Ticking {
             return;
         };
         let spent = at.duration_since(since).unwrap_or_default();
-        *self.spent.entry(owner.clone()).or_default() += spent;
+        let running = self.owners.iter().rev().find_map(|owner| match owner {
+            Owner::Program(program) => Some(program),
+            Owner::Wait(_) => None,
+        });
+        let ran = running
+            .and_then(|program| self.inside.programs.get_mut(program))
+            .unwrap_or(&mut self.inside.outside_programs);
+        *ran.part(owner) += spent;
     }
 }
 
@@ -107,6 +159,15 @@ impl Clock {
     pub fn enter_at(&self, owner: Owner, at: SystemTime) {
         let mut ticking = self.ticking();
         ticking.charge(at);
+        if let Owner::Program(program) = &owner {
+            let known = ticking.inside.programs.contains_key(program);
+            if !known {
+                ticking
+                    .inside
+                    .programs
+                    .insert(program.clone(), Ran::default());
+            }
+        }
         ticking.owners.push(owner);
     }
 
@@ -117,28 +178,7 @@ impl Clock {
     }
 
     pub fn take(&self) -> Inside {
-        let spent = std::mem::take(&mut *self.ticking()).spent;
-        let waited = |wait| spent.get(&Owner::Wait(wait)).copied().unwrap_or_default();
-        let own: Vec<(&ProgramId, Duration)> = spent
-            .iter()
-            .filter_map(|(owner, spent)| match owner {
-                Owner::Program(program) => Some((program, *spent)),
-                Owner::Wait(_) => None,
-            })
-            .collect();
-        let program = own
-            .iter()
-            .max_by_key(|(_, spent)| *spent)
-            .map(|(program, spent)| ((*program).clone(), *spent));
-        Inside {
-            program,
-            programs: own.iter().map(|(_, spent)| *spent).sum(),
-            state: waited(Wait::State),
-            blobs: waited(Wait::Blobs),
-            queries: waited(Wait::Queries),
-            loading: waited(Wait::Loading),
-            parking: waited(Wait::Parking),
-        }
+        std::mem::take(&mut *self.ticking()).inside
     }
 
     fn ticking(&self) -> MutexGuard<'_, Ticking> {
@@ -148,11 +188,12 @@ impl Clock {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::time::{Duration, SystemTime};
 
     use abi::HostOp;
 
-    use super::{Clock, Inside, Owner, Wait};
+    use super::{Clock, Inside, Owner, Ran, Wait};
 
     fn at(ms: u64) -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_millis(ms)
@@ -170,17 +211,44 @@ mod tests {
         clock.leave_at(at(40));
         clock.enter_at(Owner::Wait(Wait::Queries), at(50));
         clock.enter_at(program("access"), at(55));
+        clock.enter_at(Owner::Wait(Wait::State), at(60));
+        clock.leave_at(at(67));
         clock.leave_at(at(75));
         clock.leave_at(at(80));
         clock.leave_at(at(100));
+        let inside = clock.take();
+        let harness = Ran {
+            own: Duration::from_millis(40),
+            state: Duration::from_millis(30),
+            queries: Duration::from_millis(10),
+            ..Ran::default()
+        };
+        let access = Ran {
+            own: Duration::from_millis(13),
+            state: Duration::from_millis(7),
+            ..Ran::default()
+        };
         assert_eq!(
-            clock.take(),
+            inside,
             Inside {
-                program: Some(("harness".to_owned(), Duration::from_millis(40))),
-                programs: Duration::from_millis(60),
-                state: Duration::from_millis(30),
-                queries: Duration::from_millis(10),
+                programs: BTreeMap::from([
+                    ("access".to_owned(), access),
+                    ("harness".to_owned(), harness),
+                ]),
                 ..Inside::default()
+            }
+        );
+        assert_eq!(
+            inside.busiest(),
+            Some((&"harness".to_owned(), Duration::from_millis(40)))
+        );
+        assert_eq!(
+            inside.total(),
+            Ran {
+                own: Duration::from_millis(53),
+                state: Duration::from_millis(37),
+                queries: Duration::from_millis(10),
+                ..Ran::default()
             }
         );
     }
@@ -193,8 +261,8 @@ mod tests {
         clock.enter_at(program("forge"), at(100));
         clock.leave_at(at(103));
         assert_eq!(
-            clock.take().program,
-            Some(("chat".to_owned(), Duration::from_millis(5)))
+            clock.take().busiest(),
+            Some((&"chat".to_owned(), Duration::from_millis(5)))
         );
         clock.enter_at(Owner::Wait(Wait::Loading), at(200));
         clock.leave_at(at(207));
@@ -203,8 +271,11 @@ mod tests {
         assert_eq!(
             clock.take(),
             Inside {
-                loading: Duration::from_millis(7),
-                parking: Duration::from_millis(3),
+                outside_programs: Ran {
+                    loading: Duration::from_millis(7),
+                    parking: Duration::from_millis(3),
+                    ..Ran::default()
+                },
                 ..Inside::default()
             }
         );
@@ -220,10 +291,10 @@ mod tests {
         clock.leave_at(at(9));
         let inside = clock.take();
         assert_eq!(
-            inside.program.map(|(program, _)| program),
-            Some("files".to_owned())
+            inside.busiest().map(|(program, _)| program.as_str()),
+            Some("files")
         );
-        assert_eq!(inside.blobs, Duration::from_millis(9));
+        assert_eq!(inside.outside_programs.blobs, Duration::from_millis(9));
     }
 
     #[test]

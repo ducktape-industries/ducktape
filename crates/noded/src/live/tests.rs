@@ -480,6 +480,10 @@ impl Client {
             .unwrap();
     }
 
+    async fn send_bytes(&mut self, bytes: &[u8]) {
+        write_object(&mut self.send, bytes).await;
+    }
+
     async fn recv(&mut self) -> Control {
         let len = self.recv.read_u32_le().await.unwrap();
         let mut bytes = vec![0u8; len as usize];
@@ -1179,7 +1183,7 @@ fn the_same_session_runs_over_the_websocket_door_without_datagrams() {
                     objects.extend(more);
                     match end {
                         Ending::More => {}
-                        Ending::Complete | Ending::Cut => break end,
+                        last => break last,
                     }
                 }
                 other => panic!("a group slice: {other:?}"),
@@ -1790,6 +1794,58 @@ fn a_handshake_held_for_an_account_hears_the_node_go_away() {
             Control::GoAway { in_ms: GOAWAY_MS },
             "a held handshake hears the node go away, not nothing"
         );
+    });
+}
+
+#[test]
+fn a_websocket_closes_with_the_reason_the_node_had() {
+    runtime::Runner::default().start(|context| async move {
+        let ledger = Arc::new(Ledger::default());
+        let alice = seated(&ledger, 11, 42);
+        let node = node(context, 1, ledger.clone());
+        let at = ws_door(node.relay.clone()).await;
+        let (mut client, _) = WsClient::open(at, &node.key, &alice).await;
+        ledger.unseat(&alice);
+        node.relay.invalidate(&wrote_identity());
+        let close = loop {
+            match client.socket.next().await {
+                Some(Ok(Message::Ping(_))) => {}
+                Some(Ok(Message::Close(Some(close)))) => break close,
+                other => panic!("the socket's own close, which every client reads: {other:?}"),
+            }
+        };
+        assert_eq!(close.reason, "no_account");
+    });
+}
+
+#[test]
+fn a_request_of_a_later_kind_is_refused_and_the_session_goes_on() {
+    runtime::Runner::default().start(|context| async move {
+        let ledger = Arc::new(Ledger::default());
+        let alice = seated(&ledger, 11, 42);
+        ledger.grant("room", None, Grant::all());
+        let node = node(context, 1, ledger);
+        let (mut client, _) = Client::open(&node, &alice).await;
+        let later_kind = 200u8;
+        let unasked = abi::encode(&(later_kind, 0u64, "nobody's request".to_owned()));
+        client.send_bytes(&unasked).await;
+        let asked = abi::encode(&(later_kind, 7u64, "a request".to_owned()));
+        client.send_bytes(&asked).await;
+        let unsupported = |request| Control::Refused {
+            request,
+            code: Code::Unsupported,
+        };
+        assert_eq!(client.recv().await, unsupported(7));
+        client
+            .send(Control::Publish {
+                request: 8,
+                track: track("room", "doc"),
+                mode: Mode::Other(9),
+                priority: 128,
+            })
+            .await;
+        assert_eq!(client.recv().await, unsupported(8));
+        client.publish(9, track("room", "doc"), Mode::Stream).await;
     });
 }
 

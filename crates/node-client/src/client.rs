@@ -17,9 +17,9 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::wire::{
     self, Ask, BlockAsk, BlockRef, Blocks, Change, FactsAsk, FactsPage, Finalized, Follow,
-    HaloSelf, Head, Located, Network, Page, PartPut, Pinned, PinnedScan, Play, Pushed, Query,
-    READ_HEADER, READ_PARAM, SessionRoute, Status, Submit, Submitted, TxAsk, TxPage, TxRange,
-    activity, route,
+    HaloSelf, Head, Located, MissingAsk, MissingPage, Network, Page, PartPut, Pinned, PinnedScan,
+    Play, Pushed, Query, READ_HEADER, READ_PARAM, SessionRoute, Status, Submit, Submitted, TxAsk,
+    TxPage, TxRange, activity, route,
 };
 use crate::{Error, Result};
 
@@ -261,7 +261,7 @@ impl Client {
             .answering(move |_| async move {
                 if let Some((session, carried)) = self.session_for(route::STATUS) {
                     let heard = session.asked(self, carried, None, Vec::new()).await?;
-                    return heard.answered().await;
+                    return heard.answered();
                 }
                 let response = self.http.get(self.url(route::STATUS)).send().await?;
                 answered(response).await
@@ -477,7 +477,7 @@ impl Client {
                 if let Some((session, carried)) = self.session_for(route) {
                     let pass = self.passed(&used).await?;
                     let heard = session.asked(self, carried, pass, body(ask)).await?;
-                    return heard.answered().await;
+                    return heard.answered();
                 }
                 let asked = self.read(self.http.post(self.url(route)), &used).await?;
                 let response = asked.body(body(ask)).send().await?;
@@ -706,7 +706,25 @@ impl Client {
     }
 
     pub async fn blobs(&self, ids: &[BlobId]) -> Result<Vec<crate::wire::Served>> {
-        self.blob_stream(ids.to_vec()).await?.try_collect().await
+        let Some((session, carried)) = self.session_for(route::BLOBS) else {
+            return self.blob_stream(ids.to_vec()).await?.try_collect().await;
+        };
+        let body = &abi::encode(&ids);
+        let heard = self
+            .answering(move |used| async move {
+                let pass = self.passed(&used).await?;
+                session.asked(self, carried, pass, body.clone()).await
+            })
+            .await?;
+        if heard.status != StatusCode::OK {
+            return Err(unanswered(heard.status, &heard.body));
+        }
+        let whole = futures::future::ready(Ok(bytes::Bytes::from(heard.body)));
+        let reading = Reading {
+            body: Box::pin(futures::stream::once(whole)),
+            answer: Answer::default(),
+        };
+        reading.served().try_collect().await
     }
 
     pub async fn blob_stream(
@@ -743,8 +761,8 @@ impl Client {
         self.post(route::BLOBS_HELD, &ids).await
     }
 
-    pub async fn missing_blobs(&self) -> Result<Vec<BlobId>> {
-        self.fetch(route::BLOB_MISSING).await
+    pub async fn blobs_missing(&self, ask: &MissingAsk) -> Result<MissingPage> {
+        self.post(route::BLOBS_MISSING, ask).await
     }
 
     pub async fn blob_holdings(
@@ -964,12 +982,7 @@ impl Client {
                 }
             })
             .await?;
-        let (heard, received) = tokio::sync::mpsc::unbounded_channel();
-        let reading = tokio::spawn(read_changes(socket, heard));
-        Ok(Changes {
-            received,
-            reading: reading.abort_handle(),
-        })
+        Ok(pushes(socket))
     }
 
     pub async fn websocket(
@@ -1041,7 +1054,7 @@ impl Client {
                 if let Some((session, carried)) = self.session_for(route) {
                     let pass = self.passed(&used).await?;
                     let heard = session.asked(self, carried, pass, body.to_vec()).await?;
-                    return heard.answered().await;
+                    return heard.answered();
                 }
                 let asked = self.read(self.http.post(self.url(route)), &used).await?;
                 let response = asked.body(body).send().await?;
@@ -1095,7 +1108,7 @@ pub struct Upload {
 }
 
 struct Changes<T> {
-    received: tokio::sync::mpsc::UnboundedReceiver<Result<T>>,
+    received: tokio::sync::mpsc::Receiver<Result<T>>,
     reading: tokio::task::AbortHandle,
 }
 
@@ -1136,9 +1149,18 @@ impl<T> Wire for T where
 
 pub type Socket = Box<dyn Wire>;
 
+fn pushes<T: BorshDeserialize + Send + 'static>(socket: Socket) -> Changes<T> {
+    let (heard, received) = tokio::sync::mpsc::channel(1);
+    let reading = tokio::spawn(read_changes(socket, heard));
+    Changes {
+        received,
+        reading: reading.abort_handle(),
+    }
+}
+
 async fn read_changes<T: BorshDeserialize>(
     mut socket: Socket,
-    heard: tokio::sync::mpsc::UnboundedSender<Result<T>>,
+    heard: tokio::sync::mpsc::Sender<Result<T>>,
 ) {
     while let Some(message) = socket.next().await {
         let change = match message {
@@ -1146,7 +1168,7 @@ async fn read_changes<T: BorshDeserialize>(
             Ok(_) => continue,
             Err(error) => Err(Error::Ws(Box::new(error))),
         };
-        if heard.send(change).is_err() {
+        if heard.send(change).await.is_err() {
             return;
         }
     }
@@ -1312,16 +1334,6 @@ async fn answers(
         .answering(move |used| {
             let body = body.clone();
             async move {
-                if let Some((session, carried)) = asking.session_for(route) {
-                    let pass = asking.passed(&used).await?;
-                    let heard = session.asked(asking, carried, pass, body.to_vec()).await?;
-                    if heard.status != StatusCode::OK {
-                        let status = heard.status;
-                        let body = heard.whole().await?;
-                        return Err(unanswered(status, &body));
-                    }
-                    return Ok(heard.chunks());
-                }
                 let asked = (asking.read(asking.http.post(asking.url(route)), &used)).await?;
                 let asked = asked.header(crate::wire::OUTCOMES_HEADER, "1");
                 let response = asked.body(body).send().await?;
@@ -1339,12 +1351,18 @@ async fn answers(
         body: response,
         answer,
     };
-    Ok(futures::stream::unfold(Some(reading), next_blob))
+    Ok(reading.served())
 }
 
 struct Reading {
     body: Chunks,
     answer: Answer,
+}
+
+impl Reading {
+    fn served(self) -> impl Stream<Item = Result<crate::wire::Served>> + Send {
+        futures::stream::unfold(Some(self), next_blob)
+    }
 }
 
 async fn next_blob(

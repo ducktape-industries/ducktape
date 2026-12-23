@@ -3,7 +3,9 @@ use std::sync::Arc;
 
 use host::{ANCHOR_WINDOW, Tip};
 
-use super::{Kept, Ranged, Recent, facts_of, listed_limit, row_of};
+use node::BLOCK_BYTES;
+
+use super::{Kept, Listing, Ranged, Recent, facts_of, listed_limit, row_of};
 use crate::history::{History, Row, WINDOW};
 use crate::wire::{Finalized, MOST_LISTED, Tx, TxPage, TxPlace, TxRange};
 
@@ -239,6 +241,22 @@ fn every_list_answers_at_most_the_blocks_the_history_keeps() {
     let (page, _) = paged(&[kept(9, crowded)], &range(None, None, u32::MAX));
     assert_eq!(page.txs.len(), MOST_LISTED as usize);
     assert_eq!(page.next, Some(place(9, 1)));
+}
+
+#[test]
+fn a_page_of_blocks_ends_before_the_one_that_takes_it_past_a_block_and_holds_one_at_least() {
+    let carrying = |height: u64, bytes: usize| {
+        let mut block = kept(height, vec![tx(1, 0)]).block.clone();
+        block.txs[0].payload = Some(vec![0; bytes]);
+        block
+    };
+    let mut listing = Listing::default();
+    assert!(listing.takes(carrying(3, BLOCK_BYTES / 2)).unwrap());
+    assert!(!listing.takes(carrying(2, BLOCK_BYTES / 2)).unwrap());
+    let listed: Vec<u64> = listing.blocks.iter().map(|block| block.height).collect();
+    assert_eq!(listed, [3]);
+    let mut alone = Listing::default();
+    assert!(alone.takes(carrying(3, BLOCK_BYTES + 1)).unwrap());
 }
 
 #[test]

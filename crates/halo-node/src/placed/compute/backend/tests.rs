@@ -143,7 +143,8 @@ fn a_run_is_refused_whatever_would_reach_outside_its_tree_or_name_what_it_lacks(
 }
 
 #[test]
-fn a_step_sees_its_tree_and_only_the_lines_it_names_each_its_own_copy_written_whatever_it_gives_back() {
+fn a_step_sees_its_tree_and_only_the_lines_it_names_each_its_own_copy_written_whatever_it_gives_back()
+ {
     let root = tempfile::tempdir().unwrap();
     let machine = shell_machine(root.path());
     let dir = root.path().join("runs/r-1");
@@ -298,7 +299,13 @@ fn a_lent_helper_comes_before_the_toolchain_and_every_host_folder_on_a_steps_pat
     )
     .unwrap();
     let order: Vec<PathBuf> = std::env::split_paths(&path).collect();
-    let first = ["/halo/lent", "/t/rust/bin", "/usr/local/bin", "/usr/bin", "/bin"];
+    let first = [
+        "/halo/lent",
+        "/t/rust/bin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+    ];
     assert_eq!(order, first.map(PathBuf::from));
 }
 

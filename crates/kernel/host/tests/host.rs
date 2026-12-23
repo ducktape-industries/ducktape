@@ -26,8 +26,8 @@ use fixture_wasm::{
 use halo_contract as halo;
 use host::{
     ANCHOR_WINDOW, BLOBS, Block, BlockId, Error, Flush, Founding, FoundingView, Genesis, Host,
-    Layer, Limits, MAX_DEPTH, NETWORK, Predicted, Queried, REAP_PAGE, RECENT, Reaped, Roles, SPENT,
-    Snapshot, Submission, Tip,
+    Layer, Limits, MAX_DEPTH, NETWORK, Predicted, Queried, RECENT, Roles, SPENT, Snapshot,
+    Submission, Tip,
 };
 use keyscheme::testkit;
 use sha2::Digest as _;
@@ -236,6 +236,12 @@ fn block(height: u64, submissions: Vec<Submission>) -> Block {
         time: TIME + height,
         submissions,
     }
+}
+
+/// The host's blobs once its store has deleted every released one it may.
+fn swept(host: &Host<Ctx>) -> &blob::Blobs {
+    host.blobs().retention().swept();
+    host.blobs()
 }
 
 /// A relay message: `target` runs `script` in the frame, replying or not.
@@ -3204,6 +3210,20 @@ fn a_joiner_adopts_synced_commitments_and_installs_the_blobs_it_lacks() {
         let mut wanted: Vec<BlobId> = framed.keys().copied().collect();
         wanted.sort();
         assert_eq!(missing, wanted);
+        let mut paged = Vec::new();
+        let mut after = None;
+        let mut pages = 0;
+        loop {
+            let (lacking, next) = joiner.source().missing_among(after, 1).unwrap();
+            paged.extend(lacking);
+            pages += 1;
+            if next.is_none() {
+                break;
+            }
+            after = next;
+        }
+        assert!(pages > 1, "one named blob a page");
+        assert_eq!(paged, wanted);
         assert!(matches!(
             joiner.apply(block(2, Vec::new())).await,
             Err(Error::BlobUnavailable(_))
@@ -4077,13 +4097,13 @@ fn a_blob_is_released_once_no_program_that_put_it_holds_it() {
             .await
             .unwrap();
         assert_eq!(holders(&host, &id), Some(vec!["other".to_owned()]));
-        assert!(host.blobs().has(&id).unwrap());
+        assert!(swept(&host).has(&id).unwrap());
 
         host.apply(block(5, vec![run("other", vec![release(id)], 5)]))
             .await
             .unwrap();
         assert_eq!(row(&host, &id), None);
-        assert!(!host.blobs().has(&id).unwrap());
+        assert!(!swept(&host).has(&id).unwrap());
         assert_eq!(host.blob(&id, TIME).await.unwrap(), None);
         assert_eq!(
             ask(&host, Layer::Confirmed, "probe", read_blob(id)).await,
@@ -4095,7 +4115,7 @@ fn a_blob_is_released_once_no_program_that_put_it_holds_it() {
             .await
             .unwrap();
         assert_eq!(row(&host, &code), Some(Vec::new()));
-        assert!(host.blobs().has(&code).unwrap());
+        assert!(swept(&host).has(&code).unwrap());
 
         let fleeting = blob_id("part", b"fleeting");
         host.apply(block(
@@ -4144,13 +4164,13 @@ fn a_blob_is_released_once_no_program_that_put_it_holds_it() {
             .await
             .unwrap();
         assert_eq!(row(&host, &bundled), None);
-        assert!(host.blobs().has(&bundled).unwrap());
+        assert!(swept(&host).has(&bundled).unwrap());
         assert!(host.readable(&bundled, TIME).await.unwrap());
     });
 }
 
 #[test]
-fn what_an_ended_hold_kept_is_reaped_between_blocks() {
+fn what_an_ended_hold_kept_is_deleted_unless_a_later_block_named_it_again() {
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();
         let founded = genesis(vec![founding("probe", PROBE, script(Vec::new()))]);
@@ -4182,20 +4202,17 @@ fn what_an_ended_hold_kept_is_reaped_between_blocks() {
         ))
         .await
         .unwrap();
-        assert!(host.blobs().has(&let_go).unwrap());
-        host.apply(block(3, vec![run(vec![put_blob("part", b"named again")], 3)]))
-            .await
-            .unwrap();
+        assert!(swept(&host).has(&let_go).unwrap());
+        host.apply(block(
+            3,
+            vec![run(vec![put_blob("part", b"named again")], 3)],
+        ))
+        .await
+        .unwrap();
         drop(snapshot);
 
         host.apply(block(4, Vec::new())).await.unwrap();
-        assert!(
-            host.blobs().has(&let_go).unwrap(),
-            "a block leaves what came due to the reap"
-        );
-        assert_eq!(host.reap(), Reaped::Page);
-        assert_eq!(host.reap(), Reaped::Clear);
-        assert!(!host.blobs().has(&let_go).unwrap());
+        assert!(!swept(&host).has(&let_go).unwrap());
         assert!(
             host.blobs().has(&named_again).unwrap(),
             "a blob a later block named again keeps its bytes"
@@ -4203,8 +4220,10 @@ fn what_an_ended_hold_kept_is_reaped_between_blocks() {
     });
 }
 
+/// Blocks delete nothing (orthory, engineering 15541 and 19977): a block marks what it releases, and
+/// the store's own thread deletes it whatever blocks do meanwhile.
 #[test]
-fn a_reap_lets_go_of_the_oldest_releases_a_page_at_a_time() {
+fn a_block_deletes_nothing_it_releases_and_waits_on_nothing_that_does() {
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();
         let founded = genesis(vec![founding("probe", PROBE, script(Vec::new()))]);
@@ -4213,39 +4232,36 @@ fn a_reap_lets_go_of_the_oldest_releases_a_page_at_a_time() {
             salt: Some(salt),
             ..submit("probe", script(steps))
         };
-        let puts = |bodies: &[Vec<u8>]| bodies.iter().map(|body| put_blob("part", body)).collect();
-        let releases = |bodies: &[Vec<u8>]| {
-            let ids = bodies.iter().map(|body| blob_id("part", body));
-            ids.map(|id| op(HostOp::BlobRelease(id))).collect()
-        };
-        let held = |host: &Host<Ctx>, bodies: &[Vec<u8>]| {
-            let ids = bodies.iter().map(|body| blob_id("part", body));
-            ids.filter(|id| host.blobs().has(id).unwrap()).count()
-        };
-        let bodies: Vec<Vec<u8>> = (0..=REAP_PAGE)
-            .map(|n| format!("body {n}").into_bytes())
-            .collect();
-        let (last, first) = bodies.split_last().unwrap();
-        let last = std::slice::from_ref(last);
+        let id = blob_id("part", b"released");
+        let other = blob_id("part", b"put meanwhile");
+        host.apply(block(1, vec![run(vec![put_blob("part", b"released")], 1)]))
+            .await
+            .unwrap();
 
-        host.apply(block(1, vec![run(puts(&bodies), 1)]))
+        let gate = host.blobs().gate_sweeps();
+        host.apply(block(2, vec![run(vec![op(HostOp::BlobRelease(id))], 2)]))
             .await
             .unwrap();
-        let snapshot = host.snapshot().unwrap();
-        host.apply(block(2, vec![run(releases(first), 2)]))
-            .await
-            .unwrap();
-        host.apply(block(3, vec![run(releases(last), 3)]))
-            .await
-            .unwrap();
-        assert_eq!(held(&host, &bodies), bodies.len());
-        drop(snapshot);
+        gate.reached();
+        assert!(
+            host.blobs().has(&id).unwrap(),
+            "no hold keeps it, and the block that released it left its bytes"
+        );
+        host.apply(block(
+            3,
+            vec![run(vec![put_blob("part", b"put meanwhile")], 3)],
+        ))
+        .await
+        .unwrap();
+        assert!(
+            host.blobs().has(&other).unwrap(),
+            "a block is applied while the store's thread stands still"
+        );
+        assert!(host.blobs().has(&id).unwrap());
 
-        assert_eq!(host.reap(), Reaped::Page);
-        assert_eq!((held(&host, first), held(&host, last)), (0, 1));
-        assert_eq!(host.reap(), Reaped::Page);
-        assert_eq!(held(&host, last), 0);
-        assert_eq!(host.reap(), Reaped::Clear);
+        drop(gate);
+        assert!(!swept(&host).has(&id).unwrap());
+        assert!(host.blobs().has(&other).unwrap());
     });
 }
 
@@ -4269,7 +4285,7 @@ fn a_put_holds_its_blob_on_its_line_until_a_newer_put_there_lets_it_go() {
                 .get(BLOBS, &abi::encode(&id))
                 .unwrap()
                 .is_some();
-            assert_eq!(rostered, host.blobs().has(&id).unwrap(), "{body:?}");
+            assert_eq!(rostered, swept(host).has(&id).unwrap(), "{body:?}");
             rostered
         };
         let keep = |body: &[u8], line: &[u8]| {
@@ -4364,7 +4380,7 @@ fn a_blob_held_for_several_reasons_stays_until_the_last_one_goes_or_a_release() 
                 .get(BLOBS, &abi::encode(&id))
                 .unwrap()
                 .is_some();
-            assert_eq!(rostered, host.blobs().has(&id).unwrap(), "{body:?}");
+            assert_eq!(rostered, swept(host).has(&id).unwrap(), "{body:?}");
             rostered
         };
         let keep = |body: &[u8], line: &[u8]| {
@@ -4501,7 +4517,7 @@ fn a_release_leaves_no_line_behind_and_a_put_keeps_a_blobs_lines() {
             0,
             "a release leaves no line row or index key"
         );
-        assert!(!host.blobs().has(&id).unwrap());
+        assert!(!swept(&host).has(&id).unwrap());
     });
 }
 
@@ -4525,7 +4541,7 @@ fn a_release_by_line_prefix_lets_go_of_the_callers_lines_under_it_and_no_others(
                 .get(BLOBS, &abi::encode(&id))
                 .unwrap()
                 .is_some();
-            assert_eq!(rostered, host.blobs().has(&id).unwrap(), "{body:?}");
+            assert_eq!(rostered, swept(host).has(&id).unwrap(), "{body:?}");
             rostered
         };
         let keep = |body: &[u8], line: &[u8]| {
@@ -4789,29 +4805,37 @@ fn a_node_that_caps_no_query_fuel_refuses_to_watch_a_query() {
 }
 
 #[test]
-fn a_blob_a_hold_keeps_is_not_dropped_as_unnamed_until_no_hold_keeps_it() {
+fn a_blob_marked_released_is_not_found_unnamed_a_second_time() {
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();
-        let host = found(context, "net", dir.path(), standard()).await;
-        let framed = blob::frame("part", b"released past a hold").unwrap();
+        let mut host = found(context, "net", dir.path(), standard()).await;
+        let framed = blob::frame("part", b"fetched and named no more").unwrap();
         let id = blob::id_of(abi::HashKind::Sha256, &framed).unwrap();
         host.blobs().write(&id, &framed).unwrap();
         let ids = std::collections::BTreeSet::from([id]);
-        let retention = host.blobs().retention();
-        let held = retention.hold(1, u64::MAX);
-        retention.keep(&[id], 2).unwrap();
-        host.drop_unnamed(&ids, TIME).await.unwrap();
-        assert!(
-            host.blobs().has(&id).unwrap(),
-            "a kept blob outlives the drop of unnamed ones"
-        );
-        drop(held);
-        retention.forget(&[id]).unwrap();
-        host.drop_unnamed(&ids, TIME).await.unwrap();
-        assert!(
-            !host.blobs().has(&id).unwrap(),
-            "with no hold keeping it, it is unnamed"
-        );
+        let unnamed = host.source().unnamed(&ids, TIME).await.unwrap();
+        assert_eq!(unnamed, vec![id]);
+        host.mark_unnamed(&ids, TIME).await.unwrap();
+        let again = host.source().unnamed(&ids, TIME).await.unwrap();
+        assert!(again.is_empty());
+        host.apply(block(1, Vec::new())).await.unwrap();
+        assert!(!swept(&host).has(&id).unwrap());
+    });
+}
+
+#[test]
+fn a_host_opens_again_while_something_else_still_has_its_blob_store() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), "net", dir.path(), standard()).await;
+        host.apply(block(1, Vec::new())).await.unwrap();
+        let blobs = host.blobs().clone();
+        drop(host);
+        let reopened = Host::open(context.child("reopen"), "net", dir.path())
+            .await
+            .unwrap();
+        assert_eq!(reopened.height().unwrap(), 1);
+        drop(blobs);
     });
 }
 
@@ -4830,8 +4854,9 @@ fn a_blob_released_again_past_a_lapsed_release_keeps_its_bytes_for_the_newer_hol
         };
         let body = b"released twice";
         let id = blob_id("part", body);
-        let retention = host.blobs().retention().clone();
-        let first = retention.hold(0, u64::MAX);
+        let blobs = host.blobs().clone();
+        let retention = blobs.retention();
+        let first = blobs.hold(0, u64::MAX);
         host.apply(block(1, vec![run(vec![put_blob("part", body)], 1)]))
             .await
             .unwrap();
@@ -4842,12 +4867,13 @@ fn a_blob_released_again_past_a_lapsed_release_keeps_its_bytes_for_the_newer_hol
         host.apply(block(3, vec![run(vec![put_blob("part", body)], 3)]))
             .await
             .unwrap();
-        let second = retention.hold(3, u64::MAX);
+        let second = blobs.hold(3, u64::MAX);
         drop(first);
 
         host.apply(block(4, vec![run(vec![op(HostOp::BlobRelease(id))], 4)]))
             .await
             .unwrap();
+        retention.swept();
         assert!(
             retention.kept(&id).unwrap(),
             "the release at 4 is kept for the hold from 3"
@@ -4885,11 +4911,9 @@ fn a_blob_a_snapshot_names_keeps_its_bytes_until_the_snapshot_drops() {
         );
         drop(reading);
         host.apply(block(3, Vec::new())).await.unwrap();
-        assert_eq!(host.reap(), Reaped::Page);
-        assert_eq!(host.reap(), Reaped::Clear);
         assert!(
-            !host.blobs().has(&id).unwrap(),
-            "once no snapshot names it, the reap after the next block drops its bytes"
+            !swept(&host).has(&id).unwrap(),
+            "once no snapshot names it, the sweep the next block wakes deletes its bytes"
         );
     });
 }

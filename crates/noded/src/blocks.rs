@@ -11,7 +11,7 @@ use borsh::{BorshDeserialize, BorshSerialize};
 use commonware_cryptography::sha256;
 use consensus::{Certificate, validators_of};
 use host::{ANCHOR_WINDOW, Submission, SubmissionId};
-use node::{Block, Carried, Frame, Node};
+use node::{BLOCK_BYTES, Block, Carried, Frame, Node};
 
 use crate::history::Row;
 use crate::wire::{
@@ -96,6 +96,24 @@ impl Recent {
     }
 }
 
+#[derive(Default)]
+struct Listing {
+    blocks: Vec<Finalized>,
+    bytes: usize,
+}
+
+impl Listing {
+    fn takes(&mut self, block: Finalized) -> Result<bool> {
+        self.bytes += borsh::object_length(&block)?;
+        let full = !self.blocks.is_empty() && self.bytes > BLOCK_BYTES;
+        if full {
+            return Ok(false);
+        }
+        self.blocks.push(block);
+        Ok(true)
+    }
+}
+
 impl<E: Context> Daemon<E> {
     pub async fn blocks(&self, page: Blocks) -> Result<Page> {
         let Some((lowest, newest)) = self.history.span() else {
@@ -111,15 +129,18 @@ impl<E: Context> Daemon<E> {
                 listed_from,
             });
         };
-        let mut blocks = Vec::new();
-        for height in (lowest..=top).rev().take(page.limit as usize) {
+        let mut listing = Listing::default();
+        for height in (lowest..=top).rev().take(listed_limit(page.limit)) {
             let Some(kept) = self.summary(height).await? else {
                 break;
             };
-            blocks.push(self.listed(&kept, page.most).await?);
+            let block = self.listed(&kept, page.most).await?;
+            if !listing.takes(block)? {
+                break;
+            }
         }
         Ok(Page {
-            blocks,
+            blocks: listing.blocks,
             listed_from,
         })
     }
@@ -389,7 +410,7 @@ fn summary_of(block: &Finalized, position: u32, tx: &Tx) -> TxSummary {
     }
 }
 
-fn listed_limit(limit: u32) -> usize {
+pub(crate) fn listed_limit(limit: u32) -> usize {
     limit.min(MOST_LISTED) as usize
 }
 

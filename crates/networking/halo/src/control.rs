@@ -1,16 +1,24 @@
-//! What two linked keys say below the lanes, one stream each way: where each is reached, the same
-//! passed on for a key they do not share a link with (`reply` asks for one answer, `proof` is the
-//! asker's admission, opaque here) or word that no link to it is held; lane ids; where a link sees it.
+//! What two linked keys say below the lanes: where each is reached, the same passed on for a key
+//! they do not share a link with (`reply` asks for one answer, `proof` is the asker's admission,
+//! opaque here) or word that no link to it is held; lane ids; where a link sees it.
 
 use std::io;
 use std::net::SocketAddr;
 
+use abi::role::halo::MAX_NAME;
 use borsh::{BorshDeserialize, BorshSerialize};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
+use crate::LaneId;
+
 pub(crate) const VERSION: u8 = 0;
 
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+const LANE_IDS: usize = LaneId::MAX as usize + 1;
+const LANE_SAID: usize = size_of::<u32>() + MAX_NAME + size_of::<LaneId>();
+
+pub(crate) const SAID_BYTES: usize = 1 + size_of::<u32>() + LANE_IDS * LANE_SAID;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, BorshSerialize, BorshDeserialize)]
 pub(crate) enum Said {
     Mine {
         addrs: Vec<String>,
@@ -60,8 +68,19 @@ pub(crate) fn written(addrs: &[SocketAddr]) -> Vec<String> {
     addrs.iter().map(ToString::to_string).collect()
 }
 
+fn carried(len: usize) -> io::Result<()> {
+    if len > SAID_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("a message of {len} bytes, past the {SAID_BYTES} two linked keys say at once"),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) async fn write<S: AsyncWrite + Unpin>(stream: &mut S, said: &Said) -> io::Result<()> {
     let body = borsh::to_vec(said)?;
+    carried(body.len())?;
     let len = u32::try_from(body.len()).map_err(io::Error::other)?;
     stream.write_all(&len.to_le_bytes()).await?;
     stream.write_all(&body).await
@@ -91,13 +110,10 @@ async fn read_body<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<Option<Ve
         Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
         Err(error) => return Err(error),
     }
-    let len = u64::from(u32::from_le_bytes(len));
-    let mut body = Vec::new();
-    (&mut *stream).take(len).read_to_end(&mut body).await?;
-    let whole = body.len() as u64 == len;
-    if !whole {
-        return Err(io::ErrorKind::UnexpectedEof.into());
-    }
+    let len = usize::try_from(u32::from_le_bytes(len)).map_err(io::Error::other)?;
+    carried(len)?;
+    let mut body = vec![0; len];
+    stream.read_exact(&mut body).await?;
     Ok(Some(body))
 }
 
@@ -159,6 +175,26 @@ mod tests {
         let mut reading = wire.as_slice();
         assert_eq!(read(&mut reading).await.unwrap(), Some(next));
         assert_eq!(read(&mut reading).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_whole_lane_table_is_said_and_one_byte_more_is_refused_on_its_length_alone() {
+        let named = |id: LaneId| (format!("{id:0>MAX_NAME$}"), id);
+        let table = Said::Lanes {
+            lanes: (0..=LaneId::MAX).map(named).collect(),
+        };
+        let mut wire = Vec::new();
+        write(&mut wire, &table).await.unwrap();
+        assert_eq!(wire.len(), size_of::<u32>() + SAID_BYTES);
+        assert_eq!(read(&mut wire.as_slice()).await.unwrap(), Some(table));
+        let past = u32::try_from(SAID_BYTES + 1).unwrap().to_le_bytes();
+        let refused = read(&mut past.as_slice()).await.unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
+        let longer = Said::Seen {
+            addr: "9".repeat(SAID_BYTES),
+        };
+        let refused = write(&mut Vec::new(), &longer).await.unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]

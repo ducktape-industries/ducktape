@@ -40,7 +40,8 @@ under `ops/`.
   or behind a capability the node advertises, never into one of those. halo's
   control messages and the lanes' messages are append-only the same way: a new
   message is a new variant at the end, an existing one keeps its layout, and a
-  reader skips a message it does not decode. `ducktape roll` stamps a new contract only once every client channel
+  reader skips a message it does not decode. `docs/growing-shapes.md` has the one
+  form every shape takes that a reader built earlier must still read. `ducktape roll` stamps a new contract only once every client channel
   has published a build for it (eddy, duckpond #engineering 8475).
 - Every route and message of `/v1` is written once, in `crates/node-wire`, over
   `abi`, borsh and serde alone so a browser app links it. A client that reads a node
@@ -54,6 +55,13 @@ under `ops/`.
   (`noded`'s `founder/shown.rs`), so a field a pack gains does not compile until
   someone says what an app is shown. Installed apps cannot be moved, so nothing a
   pack needs may ask them to be.
+- A setting a published stable accepted is not refused by a later one. The app
+  and the service managers replace the binary under a `node.toml` and a command
+  line with nobody there to mend them. A key that is no longer read becomes
+  `Retired` in `node-home`'s `config.rs`: taken whatever it holds, and named in
+  no document. A run flag stays. `crates/node-home/src/config/taken.toml` holds
+  every key and the flag beside it; a line is added there with its key and never
+  taken out, and the tests of `node-home` and `bin/node` read it.
 - Other versioning, upgrade gating, or migration machinery still needs an
   explicit user decision, never a side effect of a task.
 

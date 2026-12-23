@@ -29,7 +29,10 @@ pub struct Fill {
 
 pub fn payload(step: &Step, outputs: &[Vec<u8>]) -> Result<Vec<u8>, Refusal> {
     let index = outputs.len();
-    if KERNEL_NAMES.iter().any(|(kernel, _)| *kernel == step.target) {
+    if KERNEL_NAMES
+        .iter()
+        .any(|(kernel, _)| *kernel == step.target)
+    {
         return Err(invalid(format!(
             "step {index} names the kernel's {}, which a bulk does not reach",
             step.target
@@ -90,7 +93,10 @@ mod tests {
             len: 3,
             at: 1,
         };
-        let filled = payload(&step("identity", &[9, 0, 0, 0, 7], vec![fill]), &[vec![1, 2, 3]]);
+        let filled = payload(
+            &step("identity", &[9, 0, 0, 0, 7], vec![fill]),
+            &[vec![1, 2, 3]],
+        );
         assert_eq!(filled, Ok(vec![9, 1, 2, 3, 7]));
     }
 

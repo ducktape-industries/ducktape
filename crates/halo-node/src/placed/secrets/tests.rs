@@ -241,7 +241,12 @@ fn a_key_is_made_once_and_answers_its_public_half_while_no_secret_ask_reads_its_
     };
     let unread: Option<Vec<u8>> = abi::decode(&ask(folder.path(), get).unwrap()).unwrap();
     assert_eq!(unread, None);
-    let hidden = ask(folder.path(), SecretAsk::Get { name: ".keys".into() });
+    let hidden = ask(
+        folder.path(),
+        SecretAsk::Get {
+            name: ".keys".into(),
+        },
+    );
     assert_eq!(hidden.unwrap_err().reason, abi::reason::INVALID_INPUT);
     let keys = folder.path().join("secrets").join(".keys");
     let kept = super::kept_key(&keys, "reader-185").unwrap();

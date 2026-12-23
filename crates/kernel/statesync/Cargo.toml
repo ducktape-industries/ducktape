@@ -23,7 +23,7 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 halo-contract = { workspace = true }
-blob = { workspace = true }
+blob = { workspace = true, features = ["testkit"] }
 commonware-utils = { workspace = true }
 fixture-programs = { path = "../fixtures/programs" }
 fixture-probe = { path = "../fixtures/probe" }

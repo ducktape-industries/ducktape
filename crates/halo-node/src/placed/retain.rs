@@ -6,7 +6,7 @@ mod tests;
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use node_client::wire::Head;
 use node_client::{Holder, Holding, Wanted};
@@ -33,6 +33,17 @@ impl Reads {
         }
     }
 
+    pub(super) fn resumed(
+        self: &Arc<Self>,
+        carried_by_the_answered_call: Option<Arc<Reading>>,
+        carried_by_calls_in_flight: &Weak<Reading>,
+        newest: u64,
+    ) -> Arc<Reading> {
+        carried_by_the_answered_call
+            .or_else(|| carried_by_calls_in_flight.upgrade())
+            .unwrap_or_else(|| Arc::new(self.begin(newest)))
+    }
+
     pub(super) fn lowest(&self) -> Option<u64> {
         self.begun().keys().next().copied()
     }
@@ -45,6 +56,10 @@ impl Reads {
 impl Reading {
     pub(crate) fn again(&self) -> Reading {
         self.reads.begin(self.height)
+    }
+
+    pub(super) fn height(&self) -> u64 {
+        self.height
     }
 }
 
