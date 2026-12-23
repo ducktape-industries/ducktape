@@ -44,6 +44,23 @@ struct Cells {
     counted: Compiled,
 }
 
+impl Cells {
+    fn compile(
+        &self,
+        native: &Runtime,
+        counted: Option<&Runtime>,
+        code: &BlobId,
+        blobs: &Layered<'_>,
+        images: &Path,
+    ) -> Result<()> {
+        compiled_once(native, &self.native, code, blobs, images)?;
+        if let Some(counted) = counted {
+            compiled_once(counted, &self.counted, code, blobs, images)?;
+        }
+        Ok(())
+    }
+}
+
 impl Prepared {
     fn lock(&self) -> MutexGuard<'_, BTreeMap<BlobId, Cells>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
@@ -260,6 +277,26 @@ impl Loaded {
         )
     }
 
+    pub fn compile(&self, codes: &BTreeSet<BlobId>, blobs: &Layered<'_>) -> Result<()> {
+        let counted = self.counts_depth().then_some(&self.counted);
+        std::thread::scope(|scope| {
+            let compiling: Vec<_> = codes
+                .iter()
+                .map(|code| {
+                    let cells = self.prepared.lock().entry(*code).or_default().clone();
+                    scope.spawn(move || {
+                        cells.compile(&self.runtime, counted, code, blobs, &self.images)
+                    })
+                })
+                .collect();
+            compiling.into_iter().try_for_each(|compiled| {
+                compiled
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+        })
+    }
+
     pub fn prepare(&self, scheduled: &BTreeSet<BlobId>, blobs: &Blobs) {
         let mut prepared = self.prepared.lock();
         prepared.retain(|code, _| scheduled.contains(code));
@@ -269,8 +306,8 @@ impl Loaded {
             }
             let cells = Cells::default();
             prepared.insert(*code, cells.clone());
-            let (native, counted) = (self.runtime.clone(), self.counted.clone());
-            let counts = self.counts_depth();
+            let native = self.runtime.clone();
+            let counted = self.counts_depth().then(|| self.counted.clone());
             let (code, blobs, images) = (*code, blobs.clone(), self.images.clone());
             let compiling = std::thread::Builder::new()
                 .name("prepare-code".to_owned())
@@ -280,10 +317,7 @@ impl Loaded {
                         stage: &stage,
                         blobs: &blobs,
                     };
-                    let _ = compiled_once(&native, &cells.native, &code, &layered, &images);
-                    if counts {
-                        let _ = compiled_once(&counted, &cells.counted, &code, &layered, &images);
-                    }
+                    let _ = cells.compile(&native, counted.as_ref(), &code, &layered, &images);
                 });
             if compiling.is_err() {
                 prepared.remove(&code);

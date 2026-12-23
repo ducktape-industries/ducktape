@@ -224,6 +224,7 @@ forge-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "e2f1f
 rand_core = "0.10.1"
 
 [patch.crates-io]
+commonware-runtime = { path = "vendor/commonware-runtime" }
 commonware-storage = { path = "vendor/commonware-storage" }
 commonware-p2p = { path = "vendor/commonware-p2p" }
 commonware-resolver = { path = "vendor/commonware-resolver" }

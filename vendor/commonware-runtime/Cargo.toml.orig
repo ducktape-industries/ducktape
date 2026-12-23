@@ -1,0 +1,110 @@
+[package]
+name = "commonware-runtime"
+edition.workspace = true
+rust-version.workspace = true
+publish = true
+version.workspace = true
+license.workspace = true
+description = "Execute asynchronous tasks with a configurable scheduler."
+readme = "README.md"
+homepage.workspace = true
+repository = "https://github.com/commonwarexyz/monorepo/tree/main/runtime"
+documentation = "https://docs.rs/commonware-runtime"
+
+[lints]
+workspace = true
+
+[dependencies]
+ahash = { workspace = true, features = ["std", "runtime-rng"] }
+arbitrary = { workspace = true, optional = true }
+bytes.workspace = true
+cfg-if.workspace = true
+commonware-codec.workspace = true
+commonware-conformance = { workspace = true, optional = true }
+commonware-cryptography = { workspace = true, features = ["std"] }
+commonware-formatting = { workspace = true, features = ["std"] }
+commonware-macros = { workspace = true, features = ["std"] }
+commonware-parallel = { workspace = true, features = ["std"] }
+commonware-runtime-macros.workspace = true
+commonware-utils = { workspace = true, features = ["std"] }
+futures.workspace = true
+governor.workspace = true
+libc.workspace = true
+loom = { workspace = true, optional = true }
+opentelemetry.workspace = true
+pin-project = { workspace = true, optional = true }
+prometheus-client.workspace = true
+rand = { workspace = true, features = ["std_rng"] }
+rand_core.workspace = true
+sysinfo.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-opentelemetry.workspace = true
+tracing-subscriber = { workspace = true, features = ["fmt", "json", "env-filter"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+crossbeam-utils.workspace = true
+io-uring.workspace = true
+once_cell = { workspace = true, features = ["std"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies.getrandom]
+# Enable the JS backend for transitive dependencies that use getrandom on WASM.
+version = "0.4.3"
+features = ["wasm_js"]
+
+[target.'cfg(target_arch = "wasm32")'.dependencies.getrandom_v2]
+# Enable the JS backend for transitive dependencies that still use getrandom 0.2 on WASM.
+package = "getrandom"
+version = "0.2"
+features = ["js"]
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+axum.workspace = true
+commonware-allocator = { workspace = true, features = ["mimalloc"], optional = true }
+console-subscriber = { workspace = true, features = ["parking_lot"], optional = true }
+criterion = { workspace = true, features = ["async"] }
+opentelemetry-otlp = { workspace = true, features = ["http-proto"] }
+opentelemetry_sdk = { workspace = true, features = ["rt-tokio"] }
+tokio = { workspace = true, features = ["full"] }
+
+[dev-dependencies]
+clap = { workspace = true, features = ["derive"] }
+commonware-allocator = { workspace = true, features = ["mimalloc"] }
+commonware-parallel = { workspace = true, features = ["test-utils"] }
+rstest.workspace = true
+serde_json.workspace = true
+
+[features]
+default = []
+arbitrary = [
+	"commonware-codec/arbitrary",
+	"commonware-cryptography/arbitrary",
+	"commonware-utils/arbitrary",
+	"dep:arbitrary",
+	"dep:commonware-conformance",
+]
+external = [ "pin-project" ]
+loom = [ "dep:loom" ]
+# Exports mimalloc's statistics as runtime metrics when commonware-allocator's
+# mimalloc is the global allocator.
+mimalloc = [ "dep:commonware-allocator" ]
+test-utils = []
+tokio-console = [ "dep:console-subscriber", "tokio/tracing" ]
+
+[lib]
+bench = false
+
+[[bench]]
+name = "storage"
+harness = false
+path = "src/storage/benches/main.rs"
+
+[[bench]]
+name = "buffer_paged"
+harness = false
+path = "src/utils/buffer/benches/bench.rs"
+
+[[bench]]
+name = "iobuf"
+harness = false
+path = "src/iobuf/benches/bench.rs"

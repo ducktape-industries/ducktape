@@ -726,9 +726,9 @@ where
                 got: 0,
             });
         }
-        let store = Store::open(context, name, storage, RESERVED.map(str::to_owned)).await?;
+        let own = RESERVED.into_iter().map(str::to_owned);
+        let programs = own.chain(entries.iter().map(|entry| entry.program.clone()));
         let blobs = Blobs::open(&dir.join(BLOBS_DIR))?;
-        let tidier = tidier_of(&store, &blobs)?;
         let namespace::Activations {
             layout_from,
             reads_from,
@@ -742,6 +742,30 @@ where
             follows_from,
             calls_follow_from,
         } = namespace::Activations::default();
+        let loaded = Loaded::new(
+            genesis.limits,
+            None,
+            counted_depth_from,
+            follows_from,
+            calls_follow_from,
+            dir.join(IMAGES_DIR),
+        );
+        let compiling = context.child("code").dedicated().spawn({
+            let codes: BTreeSet<BlobId> = entries.iter().map(|entry| entry.code).collect();
+            let (loaded, stage, blobs) = (loaded.clone(), stage.clone(), blobs.clone());
+            move |_| async move {
+                let layered = Layered {
+                    stage: &stage,
+                    blobs: &blobs,
+                };
+                loaded.compile(&codes, &layered)
+            }
+        });
+        let store = Store::open(context, name, storage, programs).await;
+        let compiled = compiling.await;
+        let store = store?;
+        compiled.map_err(Error::Unloaded)??;
+        let tidier = tidier_of(&store, &blobs)?;
         let mut host = Host {
             protocol: protocol::Protocol::created(founding),
             store,
@@ -750,14 +774,7 @@ where
             network: genesis.network,
             parent: None,
             roles: roles.clone(),
-            loaded: Loaded::new(
-                genesis.limits,
-                None,
-                counted_depth_from,
-                follows_from,
-                calls_follow_from,
-                dir.join(IMAGES_DIR),
-            ),
+            loaded,
             clock: Clock::default(),
             hook_streaks: BTreeMap::new(),
             scheduler_streak: 0,

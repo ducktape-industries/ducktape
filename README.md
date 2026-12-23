@@ -623,7 +623,10 @@ sealed under the code (`node_seal::SetupCode`: ChaCha20-Poly1305 under
 SHA-256 of a domain tag and the code, a fresh nonce before each), so only who
 holds the code asks; any other ask is refused 403. It answers a browser's
 preflight from any origin, a private network's included, as the running node's
-API does, so a hosted web app sets a node on the same computer up.
+API does, so a hosted web app sets a node on the same computer up. The network's
+node takes the same port once the network is founded, so each answer here closes
+its connection, and setup takes no more connections before it answers that the
+founding ended: the next ask waits at the port for that node.
 `Catalog` answers what the programs folder's `catalog.toml` offers: each
 program or view by id, with its title, line, the roles it fills, whether the
 founding file founds it, whether it is required (it fills a role the kernel

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use abi::Receipt;
@@ -14,7 +14,7 @@ use commonware_cryptography::bls12381::primitives::group::{Private, Scalar};
 use commonware_cryptography::bls12381::primitives::ops;
 use commonware_cryptography::bls12381::primitives::variant::MinPk;
 use commonware_cryptography::{Signer as _, ed25519};
-use commonware_runtime::{Runner as _, Storage as _, Supervisor as _, deterministic};
+use commonware_runtime::{Metrics as _, Runner as _, Storage as _, Supervisor as _, deterministic};
 use commonware_utils::probability;
 use fixture_probe::{Reply, Step};
 use fixture_programs::Change;
@@ -510,6 +510,52 @@ fn founding_admits_every_program_and_the_host_reopens() {
                 cause: Cause::Direct,
             })]
         );
+    });
+}
+
+#[test]
+fn founding_opens_every_programs_commitment_together_as_a_restart_does() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let founding = context.child("found");
+        let founded = Host::found(founding, "net", dir.path(), block_id(0), standard()).await;
+        drop(founded.unwrap());
+        let restarting = context.child("reopen");
+        drop(Host::open(restarting, "net", dir.path()).await.unwrap());
+        let encoded = context.encode();
+        let opened = |host: &str| -> u64 {
+            let task = format!("name=\"{host}_opening\"");
+            encoded
+                .lines()
+                .filter(|line| line.contains("tasks_spawned_total{") && line.contains(&task))
+                .filter_map(|line| line.rsplit(' ').next()?.parse::<u64>().ok())
+                .sum()
+        };
+        assert_ne!(opened("reopen"), 0, "{encoded}");
+        assert_eq!(opened("found"), opened("reopen"), "{encoded}");
+    });
+}
+
+#[test]
+fn founding_compiles_every_program_before_it_runs_one() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let images = dir.path().join("images");
+        std::fs::create_dir(&images).unwrap();
+        let genesis = refusing();
+        let codes: BTreeSet<Vec<u8>> = genesis
+            .programs
+            .iter()
+            .map(|founding| founding.code.clone())
+            .collect();
+        let refused = Host::found(context, "net", dir.path(), block_id(0), genesis).await;
+        assert!(matches!(refused, Err(Error::Genesis { .. })));
+        let kept: Vec<usize> = std::fs::read_dir(&images)
+            .unwrap()
+            .map(|engine| std::fs::read_dir(engine.unwrap().path()).unwrap().count())
+            .collect();
+        assert!(!kept.is_empty());
+        assert!(kept.iter().all(|kept| *kept == codes.len()), "{kept:?}");
     });
 }
 

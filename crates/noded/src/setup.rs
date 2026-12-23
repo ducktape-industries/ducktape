@@ -16,12 +16,17 @@ use abi::role::halo::Coordinators;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{RawQuery, State};
-use axum::http::StatusCode;
+use axum::http::header::CONNECTION;
+use axum::http::{HeaderValue, StatusCode};
+use axum::middleware::map_response;
+use axum::response::Response;
 use axum::routing::{get, post};
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 use node_seal::SetupCode;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
 
 use crate::Workspace;
 use crate::catalog::Shelf;
@@ -87,7 +92,7 @@ pub async fn set_up<E: Context>(
 ) -> Result<SetUp> {
     let identity = workspace.identity_or_create(&mut context)?;
     http.set_nonblocking(true)?;
-    let listener = tokio::net::TcpListener::from_std(http)?;
+    let listener = TcpListener::from_std(http)?;
     let (asks, mut asked) = mpsc::channel::<Asked>(1);
     let listed = workspace.coordinators()?;
     let reach = reaching(&context, &identity, &code, &listed)?;
@@ -104,16 +109,8 @@ pub async fn set_up<E: Context>(
         .with_state(channel);
     let lane = crate::halo::bind(&reach, LoadConfig::default().halo_lane_backlog)?;
     let lane = tokio::spawn(crate::halo::served(lane, routes.clone()));
-    let app = web.served(routes).layer(node_home::cors());
-    let (stop, stopping) = oneshot::channel::<()>();
-    let serving = tokio::spawn(async move {
-        let stopped = async {
-            stopping.await.ok();
-        };
-        axum::serve(listener, app)
-            .with_graceful_shutdown(stopped)
-            .await
-    });
+    let routes = routes.layer(map_response(last_on_its_connection));
+    let server = Server::start(listener, web.served(routes).layer(node_home::cors()));
     let published = crate::founding::published(halo);
     let online = Arc::new(Online::new(
         crate::catalog::online::published(),
@@ -231,19 +228,107 @@ pub async fn set_up<E: Context>(
         };
         reply.send(answer).ok();
     }
+    let interview = founding
+        .as_ref()
+        .is_none_or(|run| run.mode == EntryMode::Interview);
+    let serving = server.shut().await;
     founder.close();
     drop(founding);
     drop(held);
     lane.abort();
     drop(reach);
-    stop.send(()).ok();
-    let served = serving
-        .await
-        .map_err(|error| Error::Setup(error.to_string()))?;
-    served?;
+    drained(&founder, interview, asked, serving).await?;
     set_up.ok_or_else(|| {
         Error::Setup("setup ended before a network was founded or joined".to_owned())
     })
+}
+
+/// The setup server on the port the network's node serves next.
+struct Server {
+    stop: oneshot::Sender<()>,
+    shut: oneshot::Receiver<()>,
+    serving: JoinHandle<std::io::Result<()>>,
+}
+
+impl Server {
+    fn start(listener: TcpListener, app: Router) -> Server {
+        let (stop, stopping) = oneshot::channel::<()>();
+        let (open, shut) = oneshot::channel::<()>();
+        let door = Door {
+            listener,
+            _open: open,
+        };
+        let serving = tokio::spawn(async move {
+            let stopped = async {
+                stopping.await.ok();
+            };
+            axum::serve(door, app).with_graceful_shutdown(stopped).await
+        });
+        Server {
+            stop,
+            shut,
+            serving,
+        }
+    }
+
+    /// Returns once the server takes no more connections: one made from then on waits at the port
+    /// for the network's node. The requests it already took are still served.
+    async fn shut(self) -> JoinHandle<std::io::Result<()>> {
+        self.stop.send(()).ok();
+        self.shut.await.ok();
+        self.serving
+    }
+}
+
+/// The server's listener, whose drop is what `Server::shut` waits for.
+struct Door {
+    listener: TcpListener,
+    _open: oneshot::Sender<()>,
+}
+
+impl axum::serve::Listener for Door {
+    type Io = TcpStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (TcpStream, SocketAddr) {
+        axum::serve::Listener::accept(&mut self.listener).await
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.listener.local_addr()
+    }
+}
+
+/// An answer ends its connection: one kept open would close with this server, under the next ask.
+async fn last_on_its_connection(mut answer: Response) -> Response {
+    let headers = answer.headers_mut();
+    headers.insert(CONNECTION, HeaderValue::from_static("close"));
+    answer
+}
+
+/// Answers the asks still in the closing server from the founding that ended, until its last
+/// request is served: the server waits for each one, and each waits for its answer.
+async fn drained(
+    founder: &Founder,
+    interview: bool,
+    mut asked: mpsc::Receiver<Asked>,
+    mut serving: JoinHandle<std::io::Result<()>>,
+) -> Result<()> {
+    loop {
+        let (ask, reply) = tokio::select! {
+            served = &mut serving => {
+                served.map_err(|error| Error::Setup(error.to_string()))??;
+                return Ok(());
+            }
+            Some(asked) = asked.recv() => asked,
+        };
+        let answer = match crate::founder::watch_refusal(&ask, interview) {
+            Some(refusal) => Some(refusal),
+            None => founder.answer(ask).await,
+        };
+        let refused = || SetupAnswer::Refused("this node is founded".to_owned());
+        reply.send(answer.unwrap_or_else(refused)).ok();
+    }
 }
 
 async fn founded(founding: &mut Option<Running<'_>>) -> std::result::Result<SetUp, String> {
@@ -483,7 +568,101 @@ async fn fetched(
 
 #[cfg(test)]
 mod tests {
+    use axum::Router;
+    use axum::middleware::map_response;
+    use axum::routing::post;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::{Notify, mpsc, oneshot};
+
     use crate::catalog::online::Fetch;
+    use crate::founder::Founder;
+    use crate::wire::{SetupAnswer, SetupAsk, Watching};
+
+    const ASK: &[u8] = b"POST /ask HTTP/1.1\r\nhost: node\r\ncontent-length: 0\r\n\r\n";
+
+    #[tokio::test]
+    async fn an_ask_made_once_a_founding_answers_its_end_waits_for_the_networks_node() {
+        let port = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        port.set_nonblocking(true).unwrap();
+        let node = TcpListener::from_std(port.try_clone().unwrap()).unwrap();
+        let address = node.local_addr().unwrap();
+        let (asked, mut taken) = mpsc::unbounded_channel();
+        let ended = std::sync::Arc::new(Notify::new());
+        let end = ended.clone();
+        let ask = move || async move {
+            asked.send(()).ok();
+            end.notified().await;
+        };
+        let routes = Router::new()
+            .route("/ask", post(ask))
+            .layer(map_response(super::last_on_its_connection));
+        let setup = super::Server::start(TcpListener::from_std(port).unwrap(), routes);
+        let mut watching = TcpStream::connect(address).await.unwrap();
+        watching.write_all(ASK).await.unwrap();
+        taken.recv().await.unwrap();
+
+        let serving = setup.shut().await;
+        let mut next = TcpStream::connect(address).await.unwrap();
+        next.write_all(ASK).await.unwrap();
+        ended.notify_one();
+        let mut answered = String::new();
+        watching.read_to_string(&mut answered).await.unwrap();
+        assert!(answered.starts_with("HTTP/1.1 200"), "{answered}");
+        assert!(answered.contains("connection: close"), "{answered}");
+        serving.await.unwrap().unwrap();
+
+        let (mut taken, _) = node.accept().await.unwrap();
+        let mut heard = vec![0; ASK.len()];
+        taken.read_exact(&mut heard).await.unwrap();
+        assert_eq!(heard, ASK);
+    }
+
+    #[tokio::test]
+    async fn an_answer_of_the_setup_server_leaves_no_connection_to_ask_on_again() {
+        let port = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = port.local_addr().unwrap();
+        let routes = Router::new()
+            .route("/ask", post(|| async {}))
+            .layer(map_response(super::last_on_its_connection));
+        let _setup = super::Server::start(port, routes);
+        let mut asking = TcpStream::connect(address).await.unwrap();
+        asking.write_all(ASK).await.unwrap();
+        let mut answered = Vec::new();
+        while !answered.ends_with(b"\r\n\r\n") {
+            assert_ne!(asking.read_buf(&mut answered).await.unwrap(), 0);
+        }
+        let answered = String::from_utf8(answered).unwrap();
+        assert!(answered.contains("connection: close"), "{answered}");
+    }
+
+    #[tokio::test]
+    async fn an_ask_left_as_the_founding_ends_hears_its_state_before_the_server_closes() {
+        const FOUNDING: u64 = 7;
+        let founder = Founder::new(FOUNDING, super::PROGRAMS_STEP);
+        let (asks, asked) = mpsc::channel(1);
+        let (reply, replied) = oneshot::channel();
+        let watching = Watching {
+            founding: FOUNDING,
+            seen: 0,
+        };
+        let ask = SetupAsk::WatchAt {
+            level: abi::founding::LEVEL,
+            watching,
+        };
+        asks.send((ask, reply)).await.unwrap();
+        founder.close();
+        let (heard, hearing) = oneshot::channel();
+        let serving = tokio::spawn(async move {
+            heard.send(replied.await).ok();
+            Ok(())
+        });
+        super::drained(&founder, true, asked, serving)
+            .await
+            .unwrap();
+        let answered = hearing.await.unwrap();
+        assert!(matches!(answered, Ok(SetupAnswer::State(setup)) if setup.founding == FOUNDING));
+    }
 
     #[test]
     fn the_programs_step_says_what_its_fetch_does() {
