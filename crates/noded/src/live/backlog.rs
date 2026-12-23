@@ -630,6 +630,19 @@ mod tests {
     }
 
     #[test]
+    fn a_new_publications_first_group_is_written_beside_the_old_ones_queued_group() {
+        let mut backlog = backlog();
+        backlog.take(object(1, 41, 0, VIDEO));
+        backlog.take(subscribed(2, 18));
+        backlog.take(object(2, 0, 0, VIDEO));
+        let written = written(&mut backlog);
+        assert!(
+            written.contains(&group(2, 0, Ending::More)),
+            "its count is its own alias's: {written:?}"
+        );
+    }
+
+    #[test]
     fn a_track_losing_groups_counts_each_loss_until_one_is_written_whole() {
         let mut backlog = backlog();
         backlog.take(welcome(15));

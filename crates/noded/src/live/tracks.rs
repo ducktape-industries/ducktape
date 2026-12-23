@@ -82,6 +82,15 @@ struct Incoming {
     abandoned: bool,
 }
 
+/// What a subscriber waits for on the publisher's node's answer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Waits {
+    /// Its subscription, asked from here.
+    Joining(Start),
+    /// The groups of a publication begun after it subscribed, every one of them its.
+    Following,
+}
+
 pub struct Published {
     pub by: Account,
     pub mode: Mode,
@@ -107,7 +116,7 @@ pub struct Published {
     /// Local subscribers of a remote track whose `Subscribed` waits on the publisher's node's
     /// answer, with what each asked for: they hear nothing until then, and are then joined as a
     /// fresh subscriber of this node's own copy of the track.
-    pending: Vec<(SessionId, RequestId, Start)>,
+    pending: Vec<(SessionId, RequestId, Waits)>,
     /// The count the publisher was last told, so it hears every change once.
     told: u32,
     /// The groups being written, by group: each leaves when its own end arrives, so a group
@@ -168,6 +177,14 @@ impl Published {
     fn locals(&self) -> u32 {
         let local = |subscriber: &&Subscriber| matches!(subscriber, Subscriber::Local { .. });
         self.subscribers.iter().filter(local).count() as u32
+    }
+
+    fn local_subscribers(&self) -> Vec<(SessionId, RequestId)> {
+        let local = |subscriber: &Subscriber| match subscriber {
+            Subscriber::Local { session, request } => Some((*session, *request)),
+            Subscriber::Node { .. } => None,
+        };
+        self.subscribers.iter().filter_map(local).collect()
     }
 
     /// The cached group a late joiner gets: one complete, or one still being written, which
@@ -882,12 +899,6 @@ impl State {
         effects
     }
 
-    /// The account that publishes a track publishes it again from another session (a reconnect
-    /// before the old connection is known to be gone): the subscribers, local and behind nodes, are
-    /// handed to the new publication and hear no end; the groups the old one left open are cut
-    /// short, and the next group comes from the new publication under the track's alias. The
-    /// old session is no publisher of it any more and hears nothing (its connection is what
-    /// went). The new publisher is told the subscriber count as a new publisher is.
     fn hand_over(
         &mut self,
         track: &Track,
@@ -897,31 +908,27 @@ impl State {
         priority: Priority,
         effects: &mut Vec<Effect>,
     ) {
-        let Some(held) = self.tracks.get(track) else {
+        let Some(alias) = self.published_anew(track, effects) else {
             return;
         };
-        let old_request = held.request;
-        let open: Vec<u64> = held
-            .incoming
-            .iter()
-            .filter(|(_, incoming)| !incoming.abandoned)
-            .map(|(group, _)| *group)
-            .collect();
-        for group in open {
-            self.abandon(track, group, effects);
-        }
         let Some(held) = self.tracks.get_mut(track) else {
             return;
         };
-        // The old publication's groups are over, cut or not: the new one's groups start fresh,
-        // and no subscriber skips one of them.
-        held.incoming.clear();
-        held.skip.clear();
+        let old_request = std::mem::replace(&mut held.request, request);
         held.origin = Origin::Local(id);
-        held.request = request;
         held.priority = priority;
         held.told = 0;
-        let alias = held.alias;
+        let (by, mode) = (held.by, held.mode);
+        for (session, request) in held.local_subscribers() {
+            let anew = Control::Subscribed {
+                request,
+                alias,
+                by,
+                mode,
+                latest: None,
+            };
+            self.tell(session, anew, effects);
+        }
         if let Some(session) = self.sessions.get_mut(&old) {
             session.published.remove(&old_request);
         }
@@ -932,6 +939,27 @@ impl State {
         self.count_moved(track, effects);
         let held = self.tracks.get(track).expect("held above");
         self.announce(track, held, true, effects);
+    }
+
+    fn published_anew(&mut self, track: &Track, effects: &mut Vec<Effect>) -> Option<Alias> {
+        let incoming = &self.tracks.get(track)?.incoming;
+        let open: Vec<u64> = incoming
+            .iter()
+            .filter(|(_, incoming)| !incoming.abandoned)
+            .map(|(group, _)| *group)
+            .collect();
+        for group in open {
+            self.abandon(track, group, effects);
+        }
+        let alias = self.alias();
+        let held = self.tracks.get_mut(track)?;
+        let former = std::mem::replace(&mut held.alias, alias);
+        held.incoming.clear();
+        held.skip.clear();
+        held.latest = None;
+        self.aliases.remove(&former);
+        self.aliases.insert(alias, track.clone());
+        Some(alias)
     }
 
     pub fn unpublish(&mut self, id: SessionId, request: RequestId) -> Vec<Effect> {
@@ -1007,6 +1035,9 @@ impl State {
             judged,
         };
         self.standings.stand(peer.clone(), topic.clone(), standing);
+        if let (Word::Announce { mode, .. }, Borne::By(by)) = (word, borne) {
+            self.announced_again(&peer, track, by, mode, &mut effects);
+        }
         effects.extend(match (word, borne) {
             (Word::Announce { mode, priority }, Borne::By(by)) => {
                 self.remote_published(peer, topic.track, by, mode, priority)
@@ -1019,6 +1050,47 @@ impl State {
             }
         });
         effects
+    }
+
+    fn announced_again(
+        &mut self,
+        peer: &PublicKey,
+        track: &Track,
+        by: Account,
+        mode: Mode,
+        effects: &mut Vec<Effect>,
+    ) {
+        let held_of_the_peer = self.tracks.get(track).is_some_and(|held| {
+            held.origin == Origin::Remote(peer.clone()) && held.by == by && held.mode == mode
+        });
+        if !held_of_the_peer {
+            return;
+        }
+        self.published_anew(track, effects);
+        let Some(held) = self.tracks.get_mut(track) else {
+            return;
+        };
+        held.request = RequestId::from(held.alias);
+        let locals = held.local_subscribers();
+        if locals.is_empty() {
+            return;
+        }
+        let joining = std::mem::take(&mut held.pending);
+        held.pending
+            .extend(locals.into_iter().map(|(session, request)| {
+                let still = joining
+                    .iter()
+                    .find(|(waiting, req, _)| *waiting == session && *req == request);
+                let waits = still.map_or(Waits::Following, |(_, _, waits)| *waits);
+                (session, request, waits)
+            }));
+        held.asked = Some(Asked::default());
+        let held = self.tracks.get(track).expect("held above");
+        let asks = Words {
+            proven: self.asks(track, held, Wording::Proven),
+            plain: self.asks(track, held, Wording::Plain),
+        };
+        effects.push(Effect::Lane(Box::new(peer.clone()), ToPeer::Said(asks)));
     }
 
     /// A node asks for a track by its own alias of it, for every listener alike: under another
@@ -1445,7 +1517,7 @@ impl State {
         self.subscription_held(id, request, track.clone());
         if defer {
             if let Some(held) = self.tracks.get_mut(&track) {
-                held.pending.push((id, request, from));
+                held.pending.push((id, request, Waits::Joining(from)));
             }
             return effects;
         }
@@ -1492,19 +1564,24 @@ impl State {
         let (alias, by, mode) = (held.alias, held.by, held.mode);
         let coming = latest
             .filter(|group| !asked.ended.contains(group) && !held.incoming.contains_key(group));
-        for (id, req, from) in std::mem::take(&mut held.pending) {
+        for (id, req, waits) in std::mem::take(&mut held.pending) {
+            let from = match waits {
+                Waits::Joining(from) => from,
+                Waits::Following => Start::Latest,
+            };
             let held = self.tracks.get_mut(&track).expect("read above");
             let subscriber = Subscriber::Local {
                 session: id,
                 request: req,
             };
             let (mut skip, replayed) = joining(held, from);
-            let told = match from {
-                Start::Latest => replayed.or(coming),
-                Start::Next | Start::Other(_) => {
+            let told = match waits {
+                Waits::Joining(Start::Latest) => replayed.or(coming),
+                Waits::Joining(Start::Next | Start::Other(_)) => {
                     skip.extend(coming);
                     None
                 }
+                Waits::Following => None,
             };
             match skip.is_empty() {
                 true => held.skip.remove(&subscriber),
@@ -3454,7 +3531,8 @@ mod tests {
                 .any(|effect| matches!(effect, Effect::Announce(words) if matches!(words.proven[..], [Forward::AnnounceFor { .. }]))),
             "the track is announced up, not down and up"
         );
-        assert_eq!(state.track(&doc).unwrap().alias, alias, "the alias stays");
+        let anew = state.track(&doc).unwrap().alias;
+        assert_ne!(anew, alias, "a publication has an alias of its own");
         assert!(
             state
                 .session(old)
@@ -3465,7 +3543,10 @@ mod tests {
         // The next group comes from the new publication, to both; the old session is ignored.
         let next = state.object(
             Some(new),
-            GroupHeader { alias, group: 2 },
+            GroupHeader {
+                alias: anew,
+                group: 2,
+            },
             0,
             Bytes::from_static(b"b"),
         );
@@ -3480,20 +3561,177 @@ mod tests {
         assert!(sends(&next).iter().any(|out| matches!(
             out,
             Out::Object {
-                header: GroupHeader { group: 2, .. },
+                header: GroupHeader { alias, group: 2 },
                 object: 0,
                 ..
-            }
+            } if *alias == anew
         )));
         let stale = state.object(
             Some(old),
-            GroupHeader { alias, group: 3 },
+            GroupHeader {
+                alias: anew,
+                group: 3,
+            },
             0,
             Bytes::from_static(b"c"),
         );
         assert!(
             stale.is_empty(),
             "the old session is no publisher: {stale:?}"
+        );
+    }
+
+    #[test]
+    fn a_track_published_again_is_heard_from_its_first_object_here_and_behind_a_node() {
+        let voice = room("voice");
+        let object = |alias, group| DatagramHeader {
+            alias,
+            group,
+            object: 0,
+        };
+        let word = || Bytes::from_static(b"a");
+        let started_over = |effects: &[Effect]| {
+            effects.iter().find_map(|effect| match effect {
+                Effect::Send(
+                    _,
+                    Out::Control(Control::Subscribed {
+                        alias,
+                        latest: None,
+                        ..
+                    }),
+                ) => Some(*alias),
+                _ => None,
+            })
+        };
+
+        let mut state = state();
+        let (old, listener) = (open(&mut state, 1, 1), open(&mut state, 2, 2));
+        state.publish(old, 1, voice.clone(), Mode::Datagram, 128, true);
+        let first = state.track(&voice).unwrap().alias;
+        state.subscribe(listener, 1, voice.clone(), Start::Latest, true);
+        assert!(
+            !state
+                .datagram(Some(old), object(first, 600), word())
+                .is_empty()
+        );
+        let new = open(&mut state, 1, 1);
+        let handed = state.publish(new, 1, voice.clone(), Mode::Datagram, 128, true);
+        let second = state.track(&voice).unwrap().alias;
+        assert_ne!(second, first, "a publication has an alias of its own");
+        assert_eq!(
+            started_over(&handed),
+            Some(second),
+            "the listener starts over"
+        );
+        let late = open(&mut state, 2, 2);
+        let joined = state.subscribe(late, 1, voice.clone(), Start::Latest, true);
+        assert_eq!(
+            started_over(&joined),
+            Some(second),
+            "nothing of the old one is replayed"
+        );
+        assert!(
+            !state
+                .datagram(Some(new), object(second, 0), word())
+                .is_empty()
+        );
+        assert!(
+            state
+                .datagram(Some(new), object(second, 0), word())
+                .is_empty(),
+            "within one publication an old object is dropped"
+        );
+
+        let mut behind = State::new("net#00000000".into(), Metrics::unregistered());
+        let peer = PrivateKey::from_seed(9).public_key();
+        let announce = |state: &mut State| {
+            let up = Word::Announce {
+                mode: Mode::Datagram,
+                priority: 128,
+            };
+            let said = said(Topic::announce(voice.clone()), up);
+            state.said(peer.clone(), said, judged(Borne::By(1), 1), true)
+        };
+        announce(&mut behind);
+        let listener = open(&mut behind, 2, 2);
+        behind.subscribe(listener, 1, voice.clone(), Start::Latest, true);
+        let first = behind.track(&voice).unwrap().alias;
+        behind.node_forwarded(&peer, first.into(), None);
+        assert!(!behind.datagram(None, object(first, 600), word()).is_empty());
+        let read_on_a_block =
+            behind.remote_published(peer.clone(), voice.clone(), 1, Mode::Datagram, 128);
+        assert_eq!(started_over(&read_on_a_block), None);
+        assert!(
+            behind.datagram(None, object(first, 0), word()).is_empty(),
+            "a word only read again is no new publication"
+        );
+        let again = announce(&mut behind);
+        let second = behind.track(&voice).unwrap().alias;
+        assert_ne!(second, first, "a publication has an alias of its own");
+        assert!(
+            again
+                .iter()
+                .any(|effect| matches!(effect, Effect::Lane(_, ToPeer::Said(_)))),
+            "the publisher's node is asked under the new alias"
+        );
+        assert_eq!(started_over(&again), None, "its answer is waited for");
+        assert!(
+            behind.datagram(None, object(first, 601), word()).is_empty(),
+            "what the old publication still had on its way is dropped"
+        );
+        let answered = behind.node_forwarded(&peer, second.into(), None);
+        assert_eq!(started_over(&answered), Some(second));
+        assert!(!behind.datagram(None, object(second, 0), word()).is_empty());
+    }
+
+    #[test]
+    fn a_new_publications_group_that_outran_its_nodes_answer_is_heard_from_its_start() {
+        let mut state = state();
+        let peer = PrivateKey::from_seed(9).public_key();
+        let doc = room("doc");
+        let word = |body: &'static [u8]| Bytes::from_static(body);
+        announced(&mut state, &peer, &doc, 42, 128, true);
+        let bob = open(&mut state, 43, 1);
+        state.subscribe(bob, 1, doc.clone(), Start::Next, true);
+        let first = state.track(&doc).unwrap();
+        let (alias, request) = (first.alias, first.request);
+        state.node_forwarded(&peer, request, None);
+        let old = GroupHeader { alias, group: 41 };
+        assert!(!state.object(None, old, 0, word(b"old")).is_empty());
+
+        let again = announced(&mut state, &peer, &doc, 42, 128, true);
+        assert!(
+            again.iter().any(|effect| matches!(
+                effect,
+                Effect::Send(
+                    _,
+                    Out::GroupEnd {
+                        group: 41,
+                        complete: false,
+                        ..
+                    }
+                )
+            )),
+            "the old publication's open group is cut: {again:?}"
+        );
+        let second = state.track(&doc).unwrap();
+        let (alias, request) = (second.alias, second.request);
+        let new = GroupHeader { alias, group: 0 };
+        assert!(
+            state.object(None, new, 0, word(b"new")).is_empty(),
+            "bob is not told of it yet"
+        );
+        assert!(
+            state.object(None, old, 1, word(b"late")).is_empty(),
+            "what the old publication still had on its way is dropped"
+        );
+        let answered = state.node_forwarded(&peer, request, None);
+        assert!(
+            answered.iter().any(|effect| matches!(
+                effect,
+                Effect::Send(_, Out::Group { header, .. }) if *header == new
+            )),
+            "bob hears group 0 whole: {answered:?}"
         );
     }
 

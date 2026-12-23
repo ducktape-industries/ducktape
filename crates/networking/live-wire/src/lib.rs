@@ -185,7 +185,10 @@ pub enum Control {
     },
     /// `alias` names the track in data headers; `by` is the account that publishes it; `latest`
     /// is the cached group sent first for a `Latest` subscriber, and `None` for a `Next` one,
-    /// which hears only groups that begin after it subscribed.
+    /// which hears only groups that begin after it subscribed. Said again of a subscription that
+    /// goes on once its publisher published the track anew, with the alias the new publication's
+    /// groups come under, counted from their own start: a subscriber lets go of what it held of
+    /// the old ones, and drops what still comes under the old alias.
     Subscribed {
         request: RequestId,
         alias: Alias,

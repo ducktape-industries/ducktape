@@ -781,7 +781,7 @@ fn a_publisher_that_reconnects_keeps_its_subscribers_and_cuts_only_its_open_grou
         // end, his open group is cut, and the next group comes from the new publication.
         let (mut new, _) = Client::open(&node, &alice).await;
         let again = new.publish(2, doc.clone(), Mode::Stream).await;
-        assert_eq!(again, alias, "the track keeps its alias");
+        assert_ne!(again, alias, "a publication has an alias of its own");
         assert!(
             matches!(
                 new.recv().await,
@@ -801,8 +801,27 @@ fn a_publisher_that_reconnects_keeps_its_subscribers_and_cuts_only_its_open_grou
         new.group(again, 2, &[b"b"]).await;
         let (header, objects, complete) = bob.received_group().await;
         assert_eq!(
-            (header.group, objects, complete),
-            (2, vec![b"b".to_vec()], true)
+            (header, objects, complete),
+            (
+                GroupHeader {
+                    alias: again,
+                    group: 2
+                },
+                vec![b"b".to_vec()],
+                true
+            )
+        );
+        assert!(
+            matches!(
+                bob.recv().await,
+                Control::Subscribed {
+                    request: 1,
+                    alias,
+                    latest: None,
+                    ..
+                } if alias == again
+            ),
+            "bob is told the alias the new publication's groups come under"
         );
         // bob's control stream carries no end: his next ask is answered in order.
         new.publish(3, track("room", "other"), Mode::Stream).await;

@@ -626,6 +626,7 @@ impl<E: Context> Leader<E> {
             return;
         };
         if account == by {
+            self.inputs.retain(|_, held| *held != account);
             self.inputs.insert(alias, account);
         }
     }
