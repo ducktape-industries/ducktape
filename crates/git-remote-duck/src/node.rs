@@ -7,17 +7,13 @@ use std::time::Duration;
 
 use crate::Failure;
 use abi::chain::{Layer, Tip};
-use abi::{BlobId, Outcome, Refusal, reason};
-use async_compression::tokio::bufread::BrotliDecoder;
+use abi::{BlobId, Outcome, reason};
 use chain_frame::frame::{Frame, Signing as _};
 use commonware_cryptography::{Signer as _, ed25519};
 use futures::stream::BoxStream;
-use futures::{Stream, StreamExt as _, TryStreamExt as _};
-use node_client::wire::{Change, Head};
+use futures::{Stream, StreamExt as _};
+use node_client::wire::{Change, Head, Served};
 use node_client::{Client, Keepalive, Upload};
-use reqwest::header::{ACCEPT_ENCODING, CONTENT_ENCODING};
-use tokio_util::bytes::Bytes;
-use tokio_util::io::{ReaderStream, StreamReader};
 
 const CLIENT: &str = concat!("git-remote-duck/", env!("CARGO_PKG_VERSION"));
 
@@ -141,56 +137,12 @@ impl Node {
     }
 
     pub async fn read(&self, ids: &[BlobId]) -> Result<Streamed, Failure> {
-        let url = format!("{}{}", self.client.base(), node_client::wire::route::BLOBS);
-        let asked = self
-            .client
-            .http()
-            .post(&url)
-            .header(node_client::wire::OUTCOMES_HEADER, "1")
-            .header(ACCEPT_ENCODING, BROTLI)
-            .body(abi::encode(&ids));
-        let response = asked
-            .send()
-            .await
-            .map_err(|error| failure(node_client::Error::from(error)))?;
-        let status = response.status();
-        let answer = decoded(response)?;
-        if status != reqwest::StatusCode::OK {
-            let body = answer.try_collect::<Vec<Bytes>>().await;
-            let body = body.map_err(|error| Failure::Host(crate::with_causes(&error)))?;
-            let body = body.concat();
-            let refused = (status == reqwest::StatusCode::BAD_REQUEST)
-                .then(|| abi::decode::<Refusal>(&body).ok())
-                .flatten();
-            return Err(match refused {
-                Some(refusal) => Failure::Refused(refusal),
-                None => Failure::Host(format!(
-                    "the node answered {status}: {}",
-                    String::from_utf8_lossy(&body)
-                )),
-            });
-        }
-        let mut streamed = Streamed {
-            answer,
-            unframed: Unframed::default(),
-            left: 0,
+        let answer = self.client.blob_stream_in_brotli(ids.to_vec()).await;
+        Ok(Streamed {
+            answer: answer.map_err(failure)?.boxed(),
             asked: ids.len(),
             read: 0,
-        };
-        let count = loop {
-            if let Some(count) = streamed.unframed.word() {
-                break count;
-            }
-            streamed.more().await?;
-        };
-        if count as usize != ids.len() {
-            return Err(Failure::Host(format!(
-                "the node answers {count} blobs of the {} asked",
-                ids.len()
-            )));
-        }
-        streamed.left = count;
-        Ok(streamed)
+        })
     }
 
     pub async fn read_all(&self, ids: &[BlobId]) -> Result<Vec<Option<Vec<u8>>>, Failure> {
@@ -249,110 +201,25 @@ impl Node {
     }
 }
 
-const BROTLI: &str = "br";
-const HTTP2_DEFAULT_FRAME: usize = 1 << 14;
-
-type Answer = BoxStream<'static, std::io::Result<Bytes>>;
-
-fn decoded(response: reqwest::Response) -> Result<Answer, Failure> {
-    let coding = response.headers().get(CONTENT_ENCODING).cloned();
-    let sent = response.bytes_stream().map_err(std::io::Error::other);
-    match coding {
-        None => Ok(sent.boxed()),
-        Some(coding) if coding == BROTLI => {
-            let mut plain = BrotliDecoder::new(StreamReader::new(sent));
-            plain.multiple_members(true);
-            Ok(ReaderStream::with_capacity(plain, HTTP2_DEFAULT_FRAME).boxed())
-        }
-        Some(coding) => Err(Failure::Host(format!(
-            "the node answered in the coding {coding:?}, which was not asked for"
-        ))),
-    }
-}
-
 pub struct Streamed {
-    answer: Answer,
-    unframed: Unframed,
-    left: u32,
+    answer: BoxStream<'static, node_client::Result<Served>>,
     asked: usize,
     read: usize,
 }
 
 impl Streamed {
     pub async fn next(&mut self) -> Option<Result<Option<Vec<u8>>, Failure>> {
-        if self.left == 0 {
-            return None;
-        }
-        self.left -= 1;
-        let blob = self.blob().await;
+        let blob = match self.answer.next().await? {
+            Ok(served) => served.held().map_err(Failure::Refused),
+            Err(error) => Err(Failure::Host(format!(
+                "the node's blob answer broke ({}) after {} of the {} blobs asked",
+                crate::with_causes(&error),
+                self.read,
+                self.asked
+            ))),
+        };
         self.read += 1;
         Some(blob)
-    }
-
-    async fn blob(&mut self) -> Result<Option<Vec<u8>>, Failure> {
-        loop {
-            if let Some(served) = self.unframed.blob()? {
-                return served.held().map_err(Failure::Refused);
-            }
-            self.more().await?;
-        }
-    }
-
-    async fn more(&mut self) -> Result<(), Failure> {
-        let chunk = match self.answer.next().await {
-            Some(Ok(chunk)) => chunk,
-            None => return Err(self.cut("ended".into())),
-            Some(Err(error)) => {
-                return Err(self.cut(format!("broke ({})", crate::with_causes(&error))));
-            }
-        };
-        self.unframed.feed(&chunk);
-        Ok(())
-    }
-
-    fn cut(&mut self, how: String) -> Failure {
-        self.left = 0;
-        Failure::Host(format!(
-            "the node's blob answer {how} after {} of the {} blobs asked",
-            self.read, self.asked
-        ))
-    }
-}
-
-#[derive(Default)]
-struct Unframed {
-    held: Vec<u8>,
-    at: usize,
-}
-
-impl Unframed {
-    fn feed(&mut self, chunk: &[u8]) {
-        self.held.drain(..self.at);
-        self.at = 0;
-        self.held.extend_from_slice(chunk);
-    }
-
-    fn word_at(&self, at: usize) -> Option<u32> {
-        let bytes = self.held.get(at..at + 4)?;
-        let mut word = [0; 4];
-        word.copy_from_slice(bytes);
-        Some(u32::from_le_bytes(word))
-    }
-
-    fn word(&mut self) -> Option<u32> {
-        let word = self.word_at(self.at)?;
-        self.at += 4;
-        Some(word)
-    }
-
-    fn blob(&mut self) -> Result<Option<node_client::wire::Served>, Failure> {
-        let framed = node_client::wire::Served::framed(&self.held[self.at..])
-            .map_err(|refusal| Failure::Host(format!("the node's blob answer: {refusal}")))?;
-        let Some((served, used)) = framed else {
-            return Ok(None);
-        };
-        self.at += used;
-        Ok(Some(served))
     }
 }
 
@@ -396,43 +263,11 @@ pub fn reader_key() -> ed25519::PrivateKey {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use node_client::wire::Served;
-    use std::sync::Mutex;
+    use abi::Refusal;
+    use reqwest::header::{ACCEPT_ENCODING, CONTENT_ENCODING};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-    #[test]
-    fn a_streamed_answer_reads_as_the_whole_one_however_it_is_cut() {
-        let blobs = vec![
-            Served::Held(b"blob 2\0ab".to_vec()),
-            Served::Absent,
-            Served::Failed(Refusal::new(reason::NOT_FOUND, "not held here")),
-            Served::Held(Vec::new()),
-        ];
-        let whole = abi::encode(&blobs);
-        for cut in [1, 2, 3, 7, whole.len()] {
-            let mut unframed = Unframed::default();
-            let mut chunks = whole.chunks(cut);
-            let mut next = |unframed: &mut Unframed| unframed.feed(chunks.next().unwrap());
-            let count = loop {
-                if let Some(count) = unframed.word() {
-                    break count;
-                }
-                next(&mut unframed);
-            };
-            assert_eq!(count as usize, blobs.len());
-            let mut read = Vec::new();
-            while read.len() < blobs.len() {
-                match unframed.blob().unwrap() {
-                    Some(blob) => read.push(blob),
-                    None => next(&mut unframed),
-                }
-            }
-            assert_eq!(read, blobs, "cut every {cut} bytes");
-        }
-        let mut unframed = Unframed::default();
-        unframed.feed(&[7]);
-        assert!(unframed.blob().is_err());
-    }
+    const BROTLI: &str = "br";
 
     async fn packed(plain: &[u8]) -> Vec<u8> {
         let mut packed = Vec::new();
@@ -489,7 +324,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_blob_is_its_own_refusal_and_a_cut_answer_says_how_far_it_got() {
+    fn a_failed_blob_is_its_own_refusal_and_a_cut_that_brings_nothing_says_how_far_it_got() {
         let failed = Refusal::new(reason::NOT_FOUND, "this node does not hold it yet");
         let mut head = abi::encode(&3u32);
         head.extend(abi::encode(&Served::Held(b"blob 2\0ab".to_vec())));
@@ -497,8 +332,17 @@ mod tests {
         let ids: Vec<BlobId> = (0..3u8)
             .map(|n| blob::id_of(abi::HashKind::Sha256, &[n]).unwrap())
             .collect();
+        let asked_again = ids[2];
         runtime().block_on(async {
-            let node = node_at(cut_after(head).await);
+            let base = cut_after(move |nth, asked| match nth {
+                0 => ("", head.clone()),
+                _ => {
+                    let left: Vec<BlobId> = abi::decode(asked).unwrap();
+                    assert_eq!(left, vec![asked_again]);
+                    ("", abi::encode(&1u32))
+                }
+            });
+            let node = node_at(base.await);
             let mut answer = node.read(&ids).await.unwrap();
             let first = answer.next().await.unwrap().unwrap();
             assert_eq!(first, Some(b"blob 2\0ab".to_vec()));
@@ -507,40 +351,72 @@ mod tests {
             };
             assert_eq!(refusal, failed);
             let Some(Err(Failure::Host(said))) = answer.next().await else {
-                panic!("an answer cut mid-body fails");
+                panic!("an answer that brings nothing more fails");
             };
             assert!(said.contains("after 2 of the 3 blobs asked"), "{said}");
             assert!(answer.next().await.is_none());
         });
     }
 
-    async fn cut_after(head: Vec<u8>) -> String {
+    #[test]
+    fn a_coded_answer_cut_midway_is_gone_on_from_the_plain_bytes_it_gave() {
+        let mut state = 1u32;
+        let body: Vec<u8> = std::iter::repeat_with(|| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state.to_be_bytes()[0]
+        })
+        .take(1 << 20)
+        .collect();
+        let framed = blob::frame("blob", &body).unwrap();
+        let id = blob::id_of(abi::HashKind::Sha256, &framed).unwrap();
+        runtime().block_on(async {
+            let whole = abi::encode(&vec![Served::Held(framed.clone())]);
+            let mut coded = packed(&whole).await;
+            coded.truncate(coded.len() / 2);
+            let base = cut_after(move |nth, asked| match nth {
+                0 => ("content-encoding: br\r\n", coded.clone()),
+                _ => {
+                    let left: Vec<(BlobId, u64, u64)> = abi::decode(asked).unwrap();
+                    let [(of, offset, len)] = left[..] else {
+                        panic!("one blob is left: {left:?}");
+                    };
+                    let goes_on = offset > 0 && offset + len == body.len() as u64;
+                    assert!(of == id && goes_on, "{left:?}");
+                    let mut rest = abi::encode(&1u32);
+                    rest.push(1);
+                    rest.extend_from_slice(&body[offset as usize..]);
+                    ("", rest)
+                }
+            });
+            let read = node_at(base.await).read_all(&[id]).await.unwrap();
+            assert!(read == vec![Some(framed)]);
+        });
+    }
+
+    async fn cut_after(
+        mut answer: impl FnMut(usize, &[u8]) -> (&'static str, Vec<u8>) + Send + 'static,
+    ) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move {
-            loop {
+            for nth in 0.. {
                 let (mut stream, _) = listener.accept().await.unwrap();
-                let answer = match asked_outcomes(&mut stream).await {
-                    false => {
-                        b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
-                            .to_vec()
-                    }
-                    true => {
-                        let mut answer =
-                            b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n".to_vec();
-                        answer.extend(format!("{:x}\r\n", head.len()).into_bytes());
-                        answer.extend(&head);
-                        answer.extend(b"\r\n");
-                        answer
-                    }
-                };
-                stream.write_all(&answer).await.unwrap();
+                let asked = asked_outcomes(&mut stream).await;
+                let (header, bytes) = answer(nth, &asked);
+                let size = bytes.len();
+                let mut sent = format!(
+                    "HTTP/1.1 200 OK\r\n{header}transfer-encoding: chunked\r\n\r\n{size:x}\r\n"
+                )
+                .into_bytes();
+                sent.extend(bytes);
+                sent.extend(b"\r\n");
+                stream.write_all(&sent).await.unwrap();
             }
         });
         base
     }
 
-    async fn asked_outcomes(stream: &mut tokio::net::TcpStream) -> bool {
+    async fn asked_outcomes(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
         let mut read = Vec::new();
         let mut chunk = [0; 1024];
         let end = loop {
@@ -551,6 +427,10 @@ mod tests {
             read.extend_from_slice(&chunk[..n]);
         };
         let head = String::from_utf8_lossy(&read[..end]).to_ascii_lowercase();
+        assert!(
+            head.contains(node_client::wire::OUTCOMES_HEADER),
+            "a blob read asks for each blob's outcome: {head}"
+        );
         let length: usize = head
             .lines()
             .find_map(|line| line.strip_prefix("content-length:"))
@@ -559,7 +439,7 @@ mod tests {
             let n = stream.read(&mut chunk).await.unwrap();
             read.extend_from_slice(&chunk[..n]);
         }
-        head.contains(node_client::wire::OUTCOMES_HEADER)
+        read.split_off(end)
     }
 
     fn node_at(base: String) -> Node {

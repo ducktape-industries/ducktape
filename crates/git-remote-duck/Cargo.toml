@@ -6,7 +6,6 @@ description = "git-remote-duck, git's remote helper for duck:// links to forge, 
 
 [dependencies]
 abi = { workspace = true }
-async-compression = { version = "0.4", features = ["brotli", "tokio"] }
 blob = { workspace = true }
 ducklink = { workspace = true }
 forge-contract = { workspace = true }
@@ -17,7 +16,6 @@ node-client = { workspace = true }
 node-home = { workspace = true }
 ducktape-home = { workspace = true }
 tokio = { workspace = true }
-tokio-util = { version = "0.7", features = ["io"] }
 tempfile = { workspace = true }
 borsh = { workspace = true }
 base64 = { workspace = true }
@@ -36,4 +34,5 @@ keyring = { version = "3.6.3", features = ["apple-native", "windows-native", "as
 zeroize = { workspace = true }
 
 [dev-dependencies]
+async-compression = { version = "0.4", features = ["brotli", "tokio"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }

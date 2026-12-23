@@ -495,10 +495,6 @@ impl Client {
         Ok(Ask::Signed(frame.encode()))
     }
 
-    pub async fn blob(&self, id: BlobId) -> Result<Option<Vec<u8>>> {
-        self.post(route::BLOB_GET, &id).await
-    }
-
     pub async fn put_blobs(&self, frame: &Frame, uploads: Vec<Upload>) -> Result<Submitted> {
         let mut pieces = Vec::new();
         let mut entry_ends = Vec::new();
@@ -699,58 +695,6 @@ impl Client {
                 }
             });
         Ok(Box::pin(heights))
-    }
-
-    pub async fn blobs(&self, ids: &[BlobId]) -> Result<Vec<crate::wire::Served>> {
-        let Some((session, carried)) = self.session_for(route::BLOBS) else {
-            return self.blob_stream(ids.to_vec()).await?.try_collect().await;
-        };
-        let body = &abi::encode(&ids);
-        let heard = self
-            .answering(move |used| async move {
-                let pass = self.passed(&used).await?;
-                session.asked(self, carried, pass, body.clone()).await
-            })
-            .await?;
-        if heard.status != StatusCode::OK {
-            return Err(unanswered(heard.status, &heard.body));
-        }
-        let whole = futures::future::ready(Ok(bytes::Bytes::from(heard.body)));
-        let reading = Reading {
-            body: Box::pin(futures::stream::once(whole)),
-            answer: Answer::default(),
-        };
-        reading.served().try_collect().await
-    }
-
-    pub async fn blob_stream(
-        &self,
-        ids: Vec<BlobId>,
-    ) -> Result<impl Stream<Item = Result<crate::wire::Served>> + Send + use<>> {
-        answers(
-            self.clone(),
-            route::BLOBS,
-            abi::encode(&ids),
-            Answer::default(),
-        )
-        .await
-    }
-
-    pub async fn blob_ranges(
-        &self,
-        ranges: &[(BlobId, u64, u64)],
-    ) -> Result<impl Stream<Item = Result<crate::wire::Served>> + Send> {
-        let answer = Answer {
-            layout: Layout::Ranges(ranges.iter().map(|(_, _, len)| *len).collect()),
-            ..Answer::default()
-        };
-        answers(
-            self.clone(),
-            route::BLOBS_RANGES,
-            abi::encode(&ranges),
-            answer,
-        )
-        .await
     }
 
     pub async fn blobs_held(&self, ids: &[BlobId]) -> Result<Vec<bool>> {
@@ -1334,162 +1278,6 @@ fn framed_height(read: &mut Vec<u8>) -> Option<Result<u64>> {
 
 type Body = std::pin::Pin<Box<dyn Stream<Item = reqwest::Result<bytes::Bytes>> + Send>>;
 
-type Chunks = std::pin::Pin<Box<dyn Stream<Item = Result<bytes::Bytes>> + Send>>;
-
-async fn answers(
-    client: Client,
-    route: &'static str,
-    body: Vec<u8>,
-    answer: Answer,
-) -> Result<impl Stream<Item = Result<crate::wire::Served>> + Send> {
-    let body = bytes::Bytes::from(body);
-    let asking = &client;
-    let response = asking
-        .answering(move |used| {
-            let body = body.clone();
-            async move {
-                let asked = (asking.read(asking.http.post(asking.url(route)), &used)).await?;
-                let asked = asked.header(crate::wire::OUTCOMES_HEADER, "1");
-                let response = asked.body(body).send().await?;
-                let status = response.status();
-                if status != StatusCode::OK {
-                    let body = response.bytes().await?;
-                    return Err(unanswered(status, &body));
-                }
-                let chunks: Chunks = Box::pin(response.bytes_stream().map_err(Error::from));
-                Ok(chunks)
-            }
-        })
-        .await?;
-    let reading = Reading {
-        body: response,
-        answer,
-    };
-    Ok(reading.served())
-}
-
-struct Reading {
-    body: Chunks,
-    answer: Answer,
-}
-
-impl Reading {
-    fn served(self) -> impl Stream<Item = Result<crate::wire::Served>> + Send {
-        futures::stream::unfold(Some(self), next_blob)
-    }
-}
-
-async fn next_blob(
-    reading: Option<Reading>,
-) -> Option<(Result<crate::wire::Served>, Option<Reading>)> {
-    let mut reading = reading?;
-    loop {
-        match reading.answer.take() {
-            Ok(Taken::Blob(framed)) => return Some((Ok(framed), Some(reading))),
-            Ok(Taken::Ended) => return None,
-            Ok(Taken::Wanting) => {}
-            Err(error) => return Some((Err(error), None)),
-        }
-        match reading.body.next().await {
-            Some(Ok(bytes)) => reading.answer.held.extend_from_slice(&bytes),
-            Some(Err(error)) => return Some((Err(error), None)),
-            None => return Some((Err(Error::Short), None)),
-        }
-    }
-}
-
-#[derive(Default)]
-struct Answer {
-    held: Vec<u8>,
-    left: Option<u32>,
-    layout: Layout,
-}
-
-#[derive(Default)]
-enum Layout {
-    #[default]
-    Framed,
-    Ranges(std::collections::VecDeque<u64>),
-}
-
-enum Taken {
-    Blob(crate::wire::Served),
-    Wanting,
-    Ended,
-}
-
-impl Answer {
-    fn take(&mut self) -> Result<Taken> {
-        let Some(left) = self.left else {
-            return self.counted();
-        };
-        if left == 0 {
-            return Ok(Taken::Ended);
-        }
-        let Some((framed, used)) = self.layout.item(&self.held)? else {
-            return Ok(Taken::Wanting);
-        };
-        self.held.drain(..used);
-        self.left = Some(left - 1);
-        Ok(Taken::Blob(framed))
-    }
-
-    fn counted(&mut self) -> Result<Taken> {
-        let Some(count) = self.held.first_chunk::<4>() else {
-            return Ok(Taken::Wanting);
-        };
-        let count = u32::from_le_bytes(*count);
-        let wrong_count =
-            matches!(&self.layout, Layout::Ranges(lengths) if count as usize != lengths.len());
-        if wrong_count {
-            return Err(Error::Decode(Refusal::new(
-                reason::PROTOCOL,
-                "range answer count differs from the request",
-            )));
-        }
-        self.left = Some(count);
-        self.held.drain(..4);
-        self.take()
-    }
-}
-
-impl Layout {
-    fn item(&mut self, held: &[u8]) -> Result<Option<Item>> {
-        match self {
-            Layout::Framed => item(held),
-            Layout::Ranges(lengths) => {
-                let Some(len) = lengths.front() else {
-                    return Err(Error::Decode(Refusal::new(
-                        reason::PROTOCOL,
-                        "range answer has an extra item",
-                    )));
-                };
-                let read = range_item(held, *len)?;
-                if read.is_some() {
-                    lengths.pop_front();
-                }
-                Ok(read)
-            }
-        }
-    }
-}
-
-fn range_item(held: &[u8], len: u64) -> Result<Option<Item>> {
-    let len = usize::try_from(len).map_err(|_| {
-        Error::Decode(Refusal::new(
-            reason::PROTOCOL,
-            "range length does not fit this platform",
-        ))
-    })?;
-    crate::wire::Served::ranged(held, len).map_err(Error::Decode)
-}
-
-type Item = (crate::wire::Served, usize);
-
-fn item(held: &[u8]) -> Result<Option<Item>> {
-    crate::wire::Served::framed(held).map_err(Error::Decode)
-}
-
 impl Error {
     pub fn without_url(self) -> Error {
         match self {
@@ -1568,6 +1356,7 @@ fn built(body: &[u8]) -> Option<String> {
         .commit
 }
 
+mod blobs;
 mod read;
 pub use read::Leaf;
 

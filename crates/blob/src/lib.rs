@@ -43,10 +43,14 @@ pub fn header(kind: &str, len: u64) -> Vec<u8> {
     format!("{kind} {len}\0").into_bytes()
 }
 
-pub fn parse(framed: &[u8]) -> Option<(BlobHeader, &[u8])> {
+pub fn begun(framed: &[u8]) -> Option<(BlobHeader, &[u8])> {
     let nul = framed.iter().position(|&b| b == 0)?;
     let header = parse_header(&framed[..nul])?;
-    let body = &framed[nul + 1..];
+    Some((header, &framed[nul + 1..]))
+}
+
+pub fn parse(framed: &[u8]) -> Option<(BlobHeader, &[u8])> {
+    let (header, body) = begun(framed)?;
     let len_matches = body.len() as u64 == header.len;
     if !len_matches {
         return None;
@@ -147,6 +151,10 @@ mod tests {
         assert_eq!(header.kind, "blob");
         assert_eq!(header.len, 6);
         assert_eq!(body, b"hello\n");
+        let part_of_it = &framed[..9];
+        assert!(parse(part_of_it).is_none());
+        assert_eq!(begun(part_of_it).unwrap(), (header, &b"he"[..]));
+        assert!(begun(&framed[..6]).is_none());
     }
 
     #[test]

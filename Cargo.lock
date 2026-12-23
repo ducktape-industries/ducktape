@@ -3279,7 +3279,6 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tokio",
- "tokio-util",
  "zeroize",
 ]
 
@@ -4708,6 +4707,7 @@ name = "node-client"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "async-compression",
  "blob",
  "borsh",
  "bytes",

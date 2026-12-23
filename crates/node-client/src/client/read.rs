@@ -96,7 +96,7 @@ fn leaf_body<'a>(leaf: &Leaf, framed: &'a [u8]) -> Result<&'a [u8]> {
     Ok(body)
 }
 
-fn named_body(id: BlobId, framed: &[u8]) -> Result<&[u8]> {
+pub(super) fn named_body(id: BlobId, framed: &[u8]) -> Result<&[u8]> {
     let named = blob::id_of(id.kind(), framed).is_ok_and(|hashed| hashed == id);
     if !named {
         return Err(Error::Misnamed(id));

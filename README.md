@@ -2304,7 +2304,9 @@ with its command.
 
 Every `ducktape` command asks the node once: a refused, reset or cut
 connection, a cut answer and every error status, a 502 or 503 included, reach
-the command as its failure, and nothing asks the node again on a timer.
+the command as its failure, and nothing asks the node again on a timer. Only a
+blob read goes on past a cut answer, from the byte it holds, for as long as each
+answer brings more (`/v1/blobs/ranges`, below).
 
 A halo's placed runs ask their node again at its next head when it did not
 answer, so a run whose call a dropped link cut finishes once the link is back.
@@ -2764,10 +2766,26 @@ names, and `2` and a `Refusal` is one the node does not hold yet, could not read
 range is out of its body or overflows (`invalid_input`);
 zero bytes at the end of a body is a valid range. Disk reads run off the RPC
 executor, and a request decodes a blob, or a frame of a framed one, once for the
-ranges that follow each other inside it, holding only that piece. `Client::blob_ranges` yields each decoded record before reading the
-next, so callers can retain completed records and resume unfinished ranges
-after a cut. Ranges cannot be checked against a whole blob's hash: clients
-use them only when they trust the node for the returned bytes.
+ranges that follow each other inside it, holding only that piece.
+
+An answer can end before the records it counted, by no doing of the node's: a
+proxy in front of it ends one whose reader stops taking bytes for a while, as a
+git fetch does while git writes (`ops/README.md` says when Cloudflare's does).
+So every blob read of `node_client::Client` over HTTP (`blob`, `blobs`,
+`blob_stream`, `blob_ranges`, `read_leaves`), which git-remote-duck, a node
+filling itself, a compute run and the `ducktape` commands all read through, is
+one run of records however many answers carry it. When an answer ends part way
+the read keeps what came, asks `/v1/blobs/ranges` for the rest of the blob it
+was in, and then asks for the blobs after it (`blob_answer_cut` logs each time).
+An answer that brought not one byte more ends the read with that cut; a node
+that refuses the next request, or answers that it no longer serves the blob, ends
+it with that answer. Nothing is timed or counted: a connection that dies without
+a word is ended by its TCP keepalive, and that is a cut like any other. A range
+cannot be checked against a whole blob's hash, so a blob joined from several
+answers is checked against its id before it is yielded, and a caller that asks
+for ranges itself does so only where it trusts the node for the returned bytes.
+A session's answer (`/v1/session`) is not gone on from: a halo's run whose answer
+broke asks again at its node's next head.
  A blob's roster row
 names the programs that hold it. A put holds its blob on a line the program
 names (`BlobPut { hash, kind, body, line }`: a path, a slot, or for a one-off
@@ -2817,7 +2835,8 @@ names. A source that refuses code its own tip names ends the join. Every other
 blob comes after: when a joined node starts, `run` asks the node it joined
 through (the workspace's `source`) for every blob its state names and it
 lacks, in one stream on the RPC threads, and applies no block until that stream
-ends or the source first fails to answer it (`blobs_deferred`), after which it
+ends or the source first fails to answer it (`blobs_deferred`; an answer cut
+part way is gone on from the byte held, and is no such failure), after which it
 goes on beside the blocks: a joined node holds the blobs its state names before it follows, so
 catching up never waits on them one at a time, and a restart fetches only the
 remainder (`blobs_filled` logs how many it asked for and the seconds it took).

@@ -142,15 +142,16 @@ fn a_blob_answer_read_in_pieces_gives_each_blob_whole() {
 }
 
 #[test]
-fn a_blob_answer_cut_short_is_asked_again() {
+fn a_blob_answer_that_ends_before_it_brings_a_blob_is_asked_again() {
     runtime().block_on(async {
-        let page = vec![Some(b"first".to_vec()), Some(b"second".to_vec())];
-        let mut bytes = abi::encode(&page);
-        bytes.truncate(bytes.len() - 3);
-        let read = streamed(streaming(vec![bytes]).await, page.len()).await;
-        let first = Ok(Some(b"first".to_vec()));
-        let cut = Err(Failure::Transient("source_dropped"));
-        assert_eq!(read, vec![first, cut]);
+        let page = vec![Some(b"first".to_vec())];
+        let whole = abi::encode(&page);
+        for ended in [0, 4, whole.len() - 3] {
+            let answer = streaming(vec![whole[..ended].to_vec()]).await;
+            let read = streamed(answer, page.len()).await;
+            let cut = Err(Failure::Transient("source_dropped"));
+            assert_eq!(read, vec![cut], "ended after {ended} bytes");
+        }
     });
 }
 

@@ -203,6 +203,12 @@ A roll to a new node contract follows `node-roll/README.md`: who is told, what i
   tunnel deployment starts a new cloudflared, waits until its `/ready`
   answers, and only then stops the old one. Restarting the node leaves the
   tunnel up; the public address fails only while the node is down.
+- Cloudflare's edge ends an answer whose reader takes no bytes for about half a
+  minute: a 218 MB `/v1/blob/get` comes whole at a steady 500 KB/s over seven
+  minutes and through a pause of 15 seconds, and is cut after one of 35.
+  cloudflared logs it as `canceled by remote with error code 0`, the node logs
+  nothing, and the reader's answer ends short. A reader of large answers goes on
+  from the byte it holds, as `node_client`'s blob reads do.
 - The node's pod runs at PriorityClass `system-node-critical`, the tunnel's
   at `system-cluster-critical`. The kubelet never evicts a pod of either
   class when the machine runs short. It gives the node's processes OOM score
