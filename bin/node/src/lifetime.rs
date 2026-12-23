@@ -147,6 +147,7 @@ fn print_started(dir: &Path, answer: &Answer, pid: u32, started: bool) {
         "workspace": dir.display().to_string(),
         "pid": pid,
         "started": started,
+        "stops_at_logout": node_home::stops_at_logout(),
     });
     println!("{started}");
 }

@@ -4,10 +4,11 @@ use std::cmp::Ordering;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use halo_node::Kept;
 use node::Node;
 
 use crate::wire::NODE_CONTRACT;
-use crate::{Client, Context, Error, Result};
+use crate::{Context, Error, Result};
 use crate::{Descriptor, Stamp, Workspace};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,7 +48,7 @@ pub async fn roll<E: Context>(
 ) -> Result<Rolled> {
     let descriptor = workspace.descriptor()?;
     let Some(stamp) = workspace.stamp()? else {
-        let Some(base) = workspace.source()? else {
+        let Some(kept) = crate::run::kept_source(workspace)? else {
             return Err(node_home::Error::Unfinished(workspace.dir().to_owned()).into());
         };
         return synced(
@@ -55,7 +56,7 @@ pub async fn roll<E: Context>(
             workspace,
             &descriptor,
             height,
-            base,
+            kept,
             "pre-roll-cut",
         )
         .await;
@@ -86,14 +87,14 @@ pub async fn roll<E: Context>(
             network = descriptor.network
         ))),
         Ordering::Less => {
-            let Some(base) = workspace.source()? else {
+            let Some(kept) = crate::run::kept_source(workspace)? else {
                 return Err(Error::Unrolled(format!(
                     "this workspace's tip {tip} is behind the roll height {height} and it names \
                      no source to sync from"
                 )));
             };
             let aside = format!("pre-roll-{tip}");
-            synced(context, workspace, &descriptor, height, base, &aside).await
+            synced(context, workspace, &descriptor, height, kept, &aside).await
         }
     }
 }
@@ -108,10 +109,11 @@ pub(crate) async fn resynced<E: Context>(
     if !older {
         return Ok(());
     }
-    let Some(base) = workspace.source()? else {
+    let Some(source) = crate::run::kept_source(workspace)? else {
         return Ok(());
     };
-    let source = Client::new(base).asking_as(workspace.identity()?);
+    let network = &descriptor.network;
+    let reached = crate::run::sourced_again(context, workspace, network, &source).await?;
     let name = untaken(workspace, &format!("pre-contract-{NODE_CONTRACT}"));
     let aside = crate::home::set_aside(workspace, &name)?;
     let joined = statesync::join(
@@ -120,7 +122,7 @@ pub(crate) async fn resynced<E: Context>(
         workspace.dir(),
         descriptor.id(),
         Duration::from_millis(descriptor.block_time_ms),
-        crate::exchange::Synced(source),
+        crate::exchange::Synced(reached.client.clone()),
     )
     .await?;
     let head = joined.node.tip()?.height;
@@ -146,10 +148,13 @@ async fn synced<E: Context>(
     workspace: &Workspace,
     descriptor: &Descriptor,
     height: u64,
-    base: String,
+    kept: Kept,
     aside: &str,
 ) -> Result<Rolled> {
-    let source = Client::new(base.clone()).asking_as(workspace.identity()?);
+    let base = kept.to_string();
+    let network = &descriptor.network;
+    let reached = crate::run::sourced_again(&context, workspace, network, &kept).await?;
+    let source = reached.client.clone();
     let status = source.status().await?;
     let serves = status.contract >= NODE_CONTRACT && status.height >= height;
     if !serves {

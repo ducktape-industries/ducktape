@@ -94,7 +94,7 @@ pub async fn set_up<E: Context>(
     http.set_nonblocking(true)?;
     let listener = TcpListener::from_std(http)?;
     let (asks, mut asked) = mpsc::channel::<Asked>(1);
-    let listed = workspace.coordinators()?;
+    let listed = workspace.coordinators()?.unwrap_or_default();
     let reach = reaching(&context, &identity, &code, &listed)?;
     let (held, coordinators) = watch::channel(listed);
     let channel = Channel {
@@ -529,6 +529,15 @@ pub(crate) fn founding_of(
     Ok((founding, base))
 }
 
+/// Where a founded network's nodes meet: what the founder's workspace lists, none included, else
+/// what the pack names.
+pub(crate) fn meeting(workspace: &Workspace, pack: &Path) -> Result<Coordinators> {
+    match workspace.coordinators()? {
+        Some(listed) => Ok(listed),
+        None => Ok(node_home::coordinators_in(pack)?.unwrap_or_default()),
+    }
+}
+
 pub(crate) fn seated(workspace: &Workspace) -> Result<(Vec<u8>, Vec<String>)> {
     let halo = workspace.halo().identity()?;
     Ok((halo.public_key().as_ref().to_vec(), host_read(workspace)?))
@@ -674,6 +683,30 @@ mod tests {
         assert_eq!(super::told(downloading), "Downloading the pack: 3 of 9 MB");
         let unsized_download = Fetch::Downloading { got: 3, of: None };
         assert_eq!(super::told(unsized_download), "Downloading the pack: 3 MB");
+    }
+
+    #[test]
+    fn a_network_meets_where_its_pack_names_unless_its_founder_lists_another_or_none() {
+        let listing = |at: &str| {
+            let key = "07".repeat(32);
+            format!("sequence = 1\n\n[[list]]\nkey = \"{key}\"\nat = \"{at}\"\n")
+        };
+        let [dir, pack, bare] = [(); 3].map(|()| tempfile::tempdir().unwrap());
+        let workspace = crate::Workspace::at(dir.path());
+        let met_at = |pack: &std::path::Path| {
+            let named = super::meeting(&workspace, pack).unwrap();
+            let at = named.list.into_iter().map(|listed| listed.at);
+            at.collect::<Vec<_>>()
+        };
+        let named = pack.path().join("coordinators.toml");
+        std::fs::write(named, listing("pack.example:9100")).unwrap();
+        assert_eq!(met_at(pack.path()), ["pack.example:9100"]);
+        assert!(met_at(bare.path()).is_empty());
+        let own = dir.path().join("coordinators.toml");
+        std::fs::write(&own, listing("own.example:9100")).unwrap();
+        assert_eq!(met_at(pack.path()), ["own.example:9100"]);
+        std::fs::write(&own, "").unwrap();
+        assert!(met_at(pack.path()).is_empty());
     }
 
     #[test]

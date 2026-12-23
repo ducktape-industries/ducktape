@@ -3,20 +3,51 @@
 //! seating and kept in its workspace, with the account that owns it.
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 
+use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use node_client::Client;
 use node_home::{HaloNode, Hold, LightSettings, Retired, Workspace};
 
+use crate::mesh::book::{Book, Entry};
+use crate::reach::{self, Meeting, Source};
 use crate::{Error, Result, Service};
 
-pub async fn joined(
+pub async fn joined<E: commonware_runtime::Metrics>(
+    context: &E,
     workspace: &Workspace,
     key: &PrivateKey,
-    node: String,
+    source: &Source,
     owner: u64,
     hold: &Hold,
 ) -> Result<HaloNode> {
-    join(workspace, key, &Client::new(node), owner, hold, None).await
+    let reached = reach::reached(context, key, source, workspace.dir()).await?;
+    let without_an_address = match source {
+        Source::Address(_) => Unaddressed::No,
+        Source::Access(pass) => {
+            let meeting = Meeting::invited(pass, &key.public_key())?;
+            let entry = Entry {
+                key: meeting.node,
+                proof: meeting.proof,
+            };
+            Book::open(workspace.dir()).entered(&entry, &meeting.coordinators);
+            Unaddressed::Introduced
+        }
+    };
+    join(
+        workspace,
+        key,
+        &reached.client,
+        owner,
+        hold,
+        without_an_address,
+    )
+    .await
+}
+
+enum Unaddressed<'a> {
+    No,
+    Introduced,
+    Beside(&'a LocalMember<'a>),
 }
 
 pub struct LocalMember<'a> {
@@ -34,7 +65,15 @@ impl LocalMember<'_> {
         owner: u64,
         hold: &Hold,
     ) -> Result<HaloNode> {
-        join(workspace, key, client, owner, hold, Some(self)).await
+        join(
+            workspace,
+            key,
+            client,
+            owner,
+            hold,
+            Unaddressed::Beside(self),
+        )
+        .await
     }
 
     pub fn alongside(
@@ -67,12 +106,16 @@ async fn join(
     client: &Client,
     owner: u64,
     _hold: &Hold,
-    local: Option<&LocalMember<'_>>,
+    without_an_address: Unaddressed<'_>,
 ) -> Result<HaloNode> {
     let status = client.status().await?;
     let seating = node_client::seating(client, key, &status).await?;
-    let alongside = local.filter(|member| member.network == status.network);
-    let peers = peers_of(&seating.seats, &status.network, alongside.map(|m| m.key))?;
+    let found_without_an_address = match without_an_address {
+        Unaddressed::No => false,
+        Unaddressed::Introduced => true,
+        Unaddressed::Beside(member) => member.network == status.network,
+    };
+    let peers = peers_of(&seating.seats, &status.network, found_without_an_address)?;
     let validators: Vec<String> = seating
         .seats
         .iter()
@@ -100,7 +143,11 @@ async fn join(
     Ok(halo_node)
 }
 
-fn peers_of(seats: &[halo::Seat], network: &str, local: Option<&PublicKey>) -> Result<Vec<String>> {
+fn peers_of(
+    seats: &[halo::Seat],
+    network: &str,
+    found_without_an_address: bool,
+) -> Result<Vec<String>> {
     let peers: Vec<String> = seats
         .iter()
         .filter(|seat| seat.validator)
@@ -112,13 +159,10 @@ fn peers_of(seats: &[halo::Seat], network: &str, local: Option<&PublicKey>) -> R
             halo.chain(seat.https.iter().cloned())
         })
         .collect();
-    let alongside_validator = seats
-        .iter()
-        .any(|seat| seat.validator && Some(&seat.key) == local);
-    let unreachable = peers.is_empty() && !alongside_validator;
+    let unreachable = peers.is_empty() && !found_without_an_address;
     if unreachable {
         return Err(Error::Setup(format!(
-            "no validator of {network} names a halo or wss address to reach it through"
+            "no validator of {network} names a halo or wss address to reach it through: join with the access text of one of its nodes"
         )));
     }
     Ok(peers)

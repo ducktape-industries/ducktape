@@ -1,17 +1,18 @@
-//! A halo's one way to its network: a Unix socket in its workspace whose every connection goes
-//! over halo to a member on the `ducktape/halo` lane, trying the members that hold a link now in the
-//! order its round set; while none holds a link it waits for one, and one no linked member takes is closed.
+//! A Unix socket in a workspace whose every connection goes over halo to a member on the
+//! `ducktape/halo` lane: a halo's way to its network waits until a member it dials holds a link, and
+//! one to a single member closes at once while halo holds no link to it.
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use commonware_cryptography::ed25519::PublicKey;
-use halo::{Class, Linked, Links, Plane};
+use halo::{Class, Halo, Linked, Links, Plane};
 use halo_lane::LANE as HALO_LANE;
 use node_client::Client;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
+use tokio::task::AbortHandle;
 
 use crate::mesh::TARGET;
 
@@ -52,16 +53,35 @@ impl Tunnel {
     ) -> std::io::Result<watch::Receiver<Option<PublicKey>>> {
         let listener = UnixListener::from_std(self.listener)?;
         let (passing, through) = watch::channel(None);
-        tokio::spawn(accepting(
-            listener,
-            plane,
-            self.class,
-            Ways {
-                linked,
-                passing: Arc::new(passing),
-            },
-        ));
+        let class = self.class;
+        let ways = Ways {
+            linked,
+            passing: Arc::new(passing),
+        };
+        tokio::spawn(accepting(listener, move |local| {
+            let plane = plane.clone();
+            let open = move |member: PublicKey| {
+                let plane = plane.clone();
+                async move { plane.open(HALO_LANE, &member, class, &[]).await }
+            };
+            tokio::spawn(piped(local, open, ways.clone()));
+        }));
         Ok(through)
+    }
+
+    /// Carries each connection to `member` alone and closes one it cannot carry, so its client fails
+    /// as it would at an address nobody answers.
+    pub(crate) fn serve_member(
+        self,
+        halo: Arc<Halo>,
+        member: PublicKey,
+    ) -> std::io::Result<AbortHandle> {
+        let listener = UnixListener::from_std(self.listener)?;
+        let class = self.class;
+        let accepting = tokio::spawn(accepting(listener, move |local| {
+            tokio::spawn(carried(local, halo.clone(), member.clone(), class));
+        }));
+        Ok(accepting.abort_handle())
     }
 }
 
@@ -90,7 +110,7 @@ struct Ways {
     passing: Arc<watch::Sender<Option<PublicKey>>>,
 }
 
-async fn accepting(listener: UnixListener, plane: Plane<Arc<Links>>, class: Class, ways: Ways) {
+async fn accepting(listener: UnixListener, each: impl Fn(UnixStream) + Send) {
     let mut failed: u64 = 0;
     loop {
         let local = match listener.accept().await {
@@ -109,12 +129,20 @@ async fn accepting(listener: UnixListener, plane: Plane<Arc<Links>>, class: Clas
                 continue;
             }
         };
-        let plane = plane.clone();
-        let open = move |member: PublicKey| {
-            let plane = plane.clone();
-            async move { plane.open(HALO_LANE, &member, class, &[]).await }
-        };
-        tokio::spawn(piped(local, open, ways.clone()));
+        each(local);
+    }
+}
+
+async fn carried(mut local: UnixStream, halo: Arc<Halo>, member: PublicKey, class: Class) {
+    let opened = async {
+        if halo.path(&member).is_none() {
+            return Err(halo::transport::Error::Unreachable(member.clone()));
+        }
+        halo.plane().open(HALO_LANE, &member, class, &[]).await
+    };
+    match opened.await {
+        Ok(stream) => copied(&mut local, stream, &member).await,
+        Err(error) => unopened(&member, &error),
     }
 }
 
@@ -173,41 +201,13 @@ where
         let stream = match open(member.clone()).await {
             Ok(stream) => stream,
             Err(error) => {
-                tracing::debug!(
-                    target: TARGET,
-                    event = "egress_member_unreached",
-                    %member,
-                    %error,
-                    "the halo node could not open the halo lane to a member"
-                );
+                unopened(&member, &error);
                 failures.push(error);
                 continue;
             }
         };
         passing.send_if_modified(|passing| passes_through(passing, &member));
-        tracing::debug!(
-            target: TARGET,
-            event = "egress_tunnel_opened",
-            %member,
-            "a connection through the halo node's tunnel went to a member"
-        );
-        let mut stream = Box::pin(stream);
-        match tokio::io::copy_bidirectional(local, &mut stream).await {
-            Ok((asked, answered)) => tracing::debug!(
-                target: TARGET,
-                event = "egress_tunnel_ended",
-                %member,
-                asked,
-                answered,
-                "a connection through the halo node's tunnel ended"
-            ),
-            Err(error) => tracing::debug!(
-                target: TARGET,
-                event = "egress_tunnel_cut",
-                %error,
-                "a connection through the halo node's tunnel ended with an error"
-            ),
-        }
+        copied(local, stream, &member).await;
         return Passed::Through;
     }
     let a_member_answered = failures.iter().any(|error| !unlinked(error));
@@ -215,6 +215,42 @@ where
         return Passed::Answered;
     }
     Passed::Unlinked
+}
+
+fn unopened(member: &PublicKey, error: &halo::transport::Error) {
+    tracing::debug!(
+        target: TARGET,
+        event = "egress_member_unreached",
+        %member,
+        %error,
+        "the halo node could not open the halo lane to a member"
+    );
+}
+
+async fn copied<S: AsyncRead + AsyncWrite>(local: &mut UnixStream, stream: S, member: &PublicKey) {
+    tracing::debug!(
+        target: TARGET,
+        event = "egress_tunnel_opened",
+        %member,
+        "a connection through the halo node's tunnel went to a member"
+    );
+    let mut stream = Box::pin(stream);
+    match tokio::io::copy_bidirectional(local, &mut stream).await {
+        Ok((asked, answered)) => tracing::debug!(
+            target: TARGET,
+            event = "egress_tunnel_ended",
+            %member,
+            asked,
+            answered,
+            "a connection through the halo node's tunnel ended"
+        ),
+        Err(error) => tracing::debug!(
+            target: TARGET,
+            event = "egress_tunnel_cut",
+            %error,
+            "a connection through the halo node's tunnel ended with an error"
+        ),
+    }
 }
 
 #[cfg(test)]

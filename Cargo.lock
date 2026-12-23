@@ -3419,6 +3419,7 @@ dependencies = [
  "ducktape-home",
  "halo-node",
  "node-home",
+ "serde_json",
 ]
 
 [[package]]
@@ -3458,6 +3459,7 @@ dependencies = [
  "axum",
  "blob",
  "borsh",
+ "borsh-json",
  "bytes",
  "chain-frame",
  "clap",
@@ -3480,6 +3482,7 @@ dependencies = [
  "model-wire",
  "node-client",
  "node-home",
+ "node-seal",
  "rand 0.8.6",
  "reqwest 0.12.28",
  "runtime",

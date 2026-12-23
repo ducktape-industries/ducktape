@@ -1,6 +1,6 @@
 //! A machine's build cache in lines: each keeps one layer, a passed run's folder, that a run starts
-//! from as a private copy-on-write clone (Linux FICLONE, macOS clonefile). Only a run at the line's
-//! stable path can leave a layer for the next one.
+//! from as a private copy-on-write clone (Linux FICLONE, macOS clonefile), or as a plain copy on a
+//! disk that makes none. Only a run at the line's stable path can leave a layer for the next one.
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -31,6 +31,7 @@ pub struct Cache {
     root: PathBuf,
     lending: Lending,
     cloner: Cloner,
+    copies: bool,
     lines: Mutex<BTreeMap<LineKey, Arc<Mutex<Line>>>>,
     seats: Arc<Seats>,
     runs_leased: AtomicU64,
@@ -154,6 +155,11 @@ pub struct Ended {
 enum Take {
     Add(u64),
     Skip(Unadded),
+}
+
+struct Room {
+    free: u64,
+    emptied: usize,
 }
 
 struct Weighed {
@@ -352,12 +358,12 @@ impl Cache {
 
     #[cfg(test)]
     pub(crate) fn copying(root: &Path, held: &[Lease]) -> Result<Self, String> {
-        Cache::opened(root, Lending::THIS, tests::copied, held)
+        Cache::opened(root, Lending::THIS, copied, held)
     }
 
     #[cfg(test)]
     pub(crate) fn lending(root: &Path) -> Result<Self, String> {
-        Cache::opened(root, Lending::Lent, tests::copied, &[])
+        Cache::opened(root, Lending::Lent, copied, &[])
     }
 
     fn opened(
@@ -374,7 +380,11 @@ impl Cache {
                 removed(&entry.path())?;
             }
         }
-        cloning(root, cloner)?;
+        let copies = !clones(root, cloner)?;
+        let cloner = match copies {
+            true => copied,
+            false => cloner,
+        };
         let runs = root.join(RUNS);
         fs::create_dir_all(&runs).map_err(said(root))?;
         for entry in fs::read_dir(&runs).map_err(said(&runs))? {
@@ -422,6 +432,7 @@ impl Cache {
             root: root.to_path_buf(),
             lending,
             cloner,
+            copies,
             lines: Mutex::new(lines),
             seats: Arc::default(),
             runs_leased: AtomicU64::new(leased_before),
@@ -471,7 +482,7 @@ impl Cache {
     fn leased_with(
         &self,
         leasing: &Leasing,
-        free: impl FnOnce() -> Result<u64, String>,
+        free: impl Fn() -> Result<u64, String>,
     ) -> Result<Lease, String> {
         let key = LineKey {
             line: leasing.line.clone(),
@@ -482,22 +493,40 @@ impl Cache {
         let run = self.run_dir(number);
         removed(&run)?;
         fs::create_dir_all(&run).map_err(said(&run))?;
-        let mut held = line.lock().map_err(poisoned)?;
-        if let Err(error) = held.leased(number + 1) {
-            drop(held);
+        let leased = line.lock().map_err(poisoned)?.leased(number + 1);
+        if let Err(error) = leased {
             removed(&run)?;
             return Err(error);
         }
-        let layer = held.manifest.layer.map(|layer| layer.number);
+        let making_room = match self.copies {
+            true => Some(self.making_room.lock().map_err(poisoned)?),
+            false => None,
+        };
+        let to_copy = match &making_room {
+            Some(_) => self.room_for_a_copy(&line, &free),
+            None => Ok(Room {
+                free: u64::MAX,
+                emptied: 0,
+            }),
+        };
+        let to_copy = match to_copy {
+            Ok(to_copy) => to_copy,
+            Err(error) => return given_up(&line, &run, None, error),
+        };
+        let held = line.lock().map_err(poisoned)?;
+        let layer = (held.manifest.layer).filter(|layer| layer.bytes <= to_copy.free);
+        let layer = layer.map(|layer| layer.number);
+        let top = layer.map(|layer| held.layer(layer));
         let seat = held.seat();
         let laid = laid(
             self.lending,
             self.cloner,
-            held.top().as_deref(),
+            top.as_deref(),
             &seat,
             run.join(UPPER),
         );
         drop(held);
+        drop(making_room);
         let (cache, lent) = match laid {
             Ok(laid) => laid,
             Err(error) => return given_up(&line, &run, None, error),
@@ -512,7 +541,7 @@ impl Cache {
             Some(_) => Ok(0),
         };
         let emptied = match room {
-            Ok(emptied) => emptied,
+            Ok(emptied) => to_copy.emptied + emptied,
             Err(error) => {
                 self.builds_from_nothing()?.remove(&cache);
                 return given_up(&line, &run, seat.as_deref(), error);
@@ -579,7 +608,8 @@ impl Cache {
         };
         held.unleased();
         let to_build_again = match held.leases {
-            0 => held.manifest.build_from_nothing,
+            0 => (held.manifest.build_from_nothing)
+                .map(|record| record.saturating_add(self.copied_first(&held))),
             _ => None,
         };
         drop(held);
@@ -625,16 +655,46 @@ impl Cache {
         Ok(left.fold(0, u64::saturating_add))
     }
 
+    fn copied_first(&self, line: &Line) -> u64 {
+        match self.copies {
+            true => line.layered_bytes(),
+            false => 0,
+        }
+    }
+
+    fn room_for_a_copy(
+        &self,
+        line: &Mutex<Line>,
+        free: impl FnOnce() -> Result<u64, String>,
+    ) -> Result<Room, String> {
+        let layer = line.lock().map_err(poisoned)?.layered_bytes();
+        let building = self.left_to_build()?;
+        let need = match layer {
+            0 => 0,
+            layer => layer.saturating_add(building),
+        };
+        let room = self.lines_emptied_for(need, free()?)?;
+        Ok(Room {
+            free: room.free.saturating_sub(building),
+            ..room
+        })
+    }
+
     fn room_made(
         &self,
         need: impl FnOnce() -> Result<u64, String>,
         free: impl FnOnce() -> Result<u64, String>,
     ) -> Result<usize, String> {
         let _one_at_a_time = self.making_room.lock().map_err(poisoned)?;
+        let room = self.lines_emptied_for(need()?, free()?)?;
+        Ok(room.emptied)
+    }
+
+    fn lines_emptied_for(&self, need: u64, free: u64) -> Result<Room, String> {
         let mut to_remove = Vec::new();
-        let emptied = self.lines_emptied(need()?, free()?, &mut to_remove);
+        let room = self.lines_emptied(need, free, &mut to_remove);
         all_removed(&to_remove)?;
-        emptied
+        room
     }
 
     fn lines_emptied(
@@ -642,7 +702,7 @@ impl Cache {
         need: u64,
         mut free: u64,
         to_remove: &mut Vec<PathBuf>,
-    ) -> Result<usize, String> {
+    ) -> Result<Room, String> {
         let mut lines = self.weighed()?;
         let largest = largest_build(&lines);
         lines.sort_by_key(|line| (Reverse(line.builds(largest)), line.manifest.last_leased));
@@ -663,7 +723,10 @@ impl Cache {
             emptied(&mut held, to_remove)?;
             lines_emptied += 1;
         }
-        Ok(lines_emptied)
+        Ok(Room {
+            free,
+            emptied: lines_emptied,
+        })
     }
 }
 
@@ -735,19 +798,23 @@ fn cloned(cloner: Cloner, top: Option<&Path>, into: &Path) -> io::Result<()> {
     }
 }
 
-fn cloning(root: &Path, cloner: Cloner) -> Result<(), String> {
+fn clones(root: &Path, cloner: Cloner) -> Result<bool, String> {
     let probe = root.join(PROBE);
     let from = probe.join("from");
     fs::create_dir_all(&from).map_err(said(&from))?;
     fs::write(from.join(PROBE), PROBE).map_err(said(&from))?;
     let cloned = cloner(&from, &probe.join("into"));
     removed(&probe)?;
-    cloned.map_err(|error| {
-        let root = root.display();
-        format!(
-            "{root} holds no build cache: its filesystem makes no copy-on-write clone ({error})"
-        )
-    })
+    if let Err(why) = &cloned {
+        tracing::info!(
+            target: super::TARGET,
+            event = "cache_copied",
+            root = %root.display(),
+            %why,
+            "this disk makes no copy-on-write clone, so each run's build cache is copied whole"
+        );
+    }
+    Ok(cloned.is_ok())
 }
 
 fn returned(lent: &Path, run: &Path) -> Result<(), String> {
@@ -781,7 +848,6 @@ fn clonefile(from: &Path, into: &Path) -> io::Result<()> {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
 type FileClone = dyn Fn(&fs::File, &fs::File) -> io::Result<()>;
 
 #[cfg(not(target_os = "macos"))]
@@ -791,7 +857,12 @@ fn clonefile(from: &Path, into: &Path) -> io::Result<()> {
     })
 }
 
-#[cfg(not(target_os = "macos"))]
+fn copied(from: &Path, into: &Path) -> io::Result<()> {
+    walked(from, into, &|mut target, mut source| {
+        io::copy(&mut source, &mut target).map(drop)
+    })
+}
+
 fn walked(from: &Path, into: &Path, file: &FileClone) -> io::Result<()> {
     let meta = fs::symlink_metadata(from)?;
     fs::create_dir(into)?;
@@ -814,7 +885,6 @@ fn walked(from: &Path, into: &Path, file: &FileClone) -> io::Result<()> {
     dir.set_permissions(meta.permissions())
 }
 
-#[cfg(not(target_os = "macos"))]
 fn carried(from: &Path, into: &Path, file: &FileClone) -> io::Result<()> {
     let source = fs::File::open(from)?;
     let meta = source.metadata()?;
@@ -824,7 +894,6 @@ fn carried(from: &Path, into: &Path, file: &FileClone) -> io::Result<()> {
     target.set_permissions(meta.permissions())
 }
 
-#[cfg(not(target_os = "macos"))]
 fn times_of(meta: &fs::Metadata) -> io::Result<fs::FileTimes> {
     let times = fs::FileTimes::new().set_accessed(meta.accessed()?);
     Ok(times.set_modified(meta.modified()?))

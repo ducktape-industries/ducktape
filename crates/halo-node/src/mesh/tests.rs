@@ -177,14 +177,19 @@ fn away_at_start_the_halo_waits_for_the_members_its_light_node_trusts_and_never_
     ];
     let trusted = vec![key(1).as_ref().to_vec(), key(2).as_ref().to_vec()];
     assert_eq!(
-        relays_awaited(&seats, Some(&trusted), &key(2)),
+        relays_awaited(&seats, Some(&trusted), None, &key(2)),
         vec![key(1)]
     );
     assert_eq!(
-        relays_awaited(&seats, None, &key(9)),
+        relays_awaited(&seats, None, None, &key(9)),
         vec![key(1), key(2), key(3)]
     );
-    assert!(relays_awaited(&[], Some(&trusted), &key(9)).is_empty());
+    assert!(relays_awaited(&[], Some(&trusted), None, &key(9)).is_empty());
+    assert_eq!(
+        relays_awaited(&seats, Some(&trusted), Some(&key(3)), &key(9)),
+        vec![key(1), key(2), key(3)],
+        "the member an access text named is a way in though it is no validator"
+    );
 }
 
 #[tokio::test]
@@ -228,7 +233,7 @@ fn a_member_that_answered_at_loopback_is_awaited_there_after_the_halo_restarts()
     assert_eq!(at(2).as_deref(), Some("198.51.100.7:9100"));
     let trusted = vec![key(1).as_ref().to_vec()];
     assert_eq!(
-        relays_awaited(&dialed, Some(&trusted), &key(9)),
+        relays_awaited(&dialed, Some(&trusted), None, &key(9)),
         vec![key(1)]
     );
 }
@@ -459,6 +464,34 @@ async fn a_halo_node_admits_every_key_a_coordinator_introduces_as_it_takes_any_d
     assert!(admission.strangers());
     assert!(admission.admits(stranger.clone(), None).await);
     assert!(admission.admits(stranger, Some(b"any proof".to_vec())).await);
+}
+
+#[test]
+fn a_halo_that_entered_by_an_access_text_finds_its_network_again_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let entry = book::Entry {
+        key: key(1),
+        proof: Some(b"signed".to_vec()),
+    };
+    let coordinator = |seed, at| Seat {
+        validator: false,
+        ..seat(seed, Some(at), None)
+    };
+    let met_at = coordinator(7, "198.51.100.7:9100");
+    let mut book = Book::open(dir.path());
+    book.entered(&entry, std::slice::from_ref(&met_at));
+    let mut restarted = Book::open(dir.path());
+    let kept = restarted.entry().unwrap();
+    assert_eq!((kept.key, kept.proof), (entry.key, entry.proof));
+    assert_eq!(restarted.coordinators(), vec![met_at]);
+    let unaddressed = restarted
+        .seats()
+        .into_iter()
+        .find(|seat| seat.key == key(1));
+    assert_eq!(unaddressed.unwrap().halo, None);
+    let moved = coordinator(8, "198.51.100.8:9100");
+    restarted.keep_coordinators(std::slice::from_ref(&moved));
+    assert_eq!(Book::open(dir.path()).coordinators(), vec![moved]);
 }
 
 #[tokio::test]

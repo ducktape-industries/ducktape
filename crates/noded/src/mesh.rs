@@ -14,10 +14,9 @@ use commonware_utils::{NZU32, NZUsize, hostname};
 use consensus::channel::{BACKFILL, BROADCAST, CERTIFICATE, RELAY, RESOLVER, VOTE};
 use consensus::{Cadence, EngineChannels, MarshalLanes};
 
-use crate::endpoint::Endpoint;
 use crate::handshake;
 use crate::link::Linked;
-use crate::transport::{self, Bridges};
+use crate::transport::{self, Bridges, Meeting, OverHalo};
 use crate::{Context, Result};
 
 pub const QUOTA_PER_SECOND: u32 = 1024;
@@ -64,6 +63,7 @@ impl<E: Context> Mesh<E> {
         listener: std::net::TcpListener,
         member_cap: u32,
         cadence: Cadence,
+        halo: OverHalo,
     ) -> Result<Started<E>> {
         // An epoch seats at most `member_cap` members; this node takes one more
         // place whenever it is not among them (commonware `peer_set_limit`), and
@@ -104,7 +104,7 @@ impl<E: Context> Mesh<E> {
             oracle: oracle.clone(),
             me,
             listen: transport::loopback(listen),
-            bridges: Bridges::new(transport::dialer()?),
+            bridges: Bridges::new(transport::dialer()?, halo),
         };
         let mesh = Mesh {
             oracle,
@@ -144,12 +144,15 @@ pub struct Tracker {
 impl Tracker {
     pub fn track(&mut self, epoch: u64, members: &[Member]) {
         let mut kept = HashSet::new();
+        let named = members
+            .iter()
+            .any(|member| member.key == self.me.as_ref() && member.address.is_some());
         let peers: Vec<(PublicKey, Address)> = members
             .iter()
             .filter_map(|member| {
                 let key = PublicKey::decode(Copying(member.key.as_slice())).ok()?;
                 let address = self
-                    .dialed_at(epoch, &key, member, &mut kept)
+                    .dialed_at(epoch, &key, member, named, &mut kept)
                     .unwrap_or_else(undialed);
                 Some((key, address))
             })
@@ -166,15 +169,15 @@ impl Tracker {
         epoch: u64,
         key: &PublicKey,
         member: &Member,
-        kept: &mut HashSet<Endpoint>,
+        named: bool,
+        kept: &mut HashSet<Meeting>,
     ) -> Option<Address> {
         if *key == self.me {
             return Some(Address::Symmetric(self.listen));
         }
-        let address = member.address.as_deref()?;
-        let endpoint = match address.parse::<Endpoint>() {
-            Ok(endpoint) => endpoint,
-            Err(error) => {
+        let meeting = match member.address.as_deref().map(str::parse) {
+            Some(Ok(endpoint)) => Meeting::At(endpoint),
+            Some(Err(error)) => {
                 tracing::warn!(
                     target: "ducktape::mesh",
                     epoch,
@@ -184,22 +187,24 @@ impl Tracker {
                 );
                 return None;
             }
+            None if named => return None,
+            None => Meeting::OverHalo(key.clone()),
         };
-        let local = match self.bridges.local(&endpoint) {
+        let local = match self.bridges.local(&meeting) {
             Ok(local) => local,
             Err(error) => {
                 tracing::warn!(
                     target: "ducktape::mesh",
                     epoch,
                     reason = "bridge_unbound",
-                    %endpoint,
+                    endpoint = %meeting,
                     %error,
                     "a member of the epoch is not dialed; it is accepted when it dials"
                 );
                 return None;
             }
         };
-        kept.insert(endpoint);
+        kept.insert(meeting);
         Some(Address::Symmetric(local))
     }
 }
@@ -243,6 +248,10 @@ mod tests {
         assert_eq!(link_timeout(tuned), link_timeout(one_second));
     }
 
+    fn unlinked() -> OverHalo {
+        std::sync::Arc::new(|_| Box::pin(futures::future::pending()))
+    }
+
     /// Starts a mesh capped at three members and tracks `foreign` members,
     /// none of them this node.
     fn track_foreign(foreign: u64) {
@@ -256,6 +265,7 @@ mod tests {
                 listen,
                 3,
                 cadence(),
+                unlinked(),
             )
             .unwrap();
             let members: Vec<Member> = (1..=foreign)
@@ -291,6 +301,7 @@ mod tests {
                 listen,
                 3,
                 cadence(),
+                unlinked(),
             )
             .unwrap();
             let undialed = PrivateKey::from_seed(1).public_key();
@@ -304,6 +315,54 @@ mod tests {
             );
             let tracked = mesh.oracle().peer_set(0).await.unwrap();
             assert!(tracked.primary.position(&undialed).is_some(), "{tracked:?}");
+        });
+    }
+
+    #[test]
+    fn two_members_meet_over_halo_only_where_neither_names_an_address() {
+        tokio::Runner::default().start(|context| async move {
+            let listen = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let me = PrivateKey::from_seed(0);
+            let (_mesh, mut tracker, _, _, _) = Mesh::start(
+                Steady::new(context),
+                me.clone(),
+                b"mesh",
+                listen,
+                3,
+                cadence(),
+                unlinked(),
+            )
+            .unwrap();
+            let member = |key: &PrivateKey, address: Option<&str>| Member {
+                key: key.public_key().as_ref().to_vec(),
+                address: address.map(str::to_owned),
+                halo: String::new(),
+            };
+            let other = PrivateKey::from_seed(1);
+            tracker.track(0, &[member(&me, None), member(&other, None)]);
+            assert!(
+                tracker
+                    .bridges
+                    .holds(&Meeting::OverHalo(other.public_key()))
+            );
+            let reached = "tcp://a.example.org:9000";
+            tracker.track(1, &[member(&me, Some(reached)), member(&other, None)]);
+            assert!(
+                !tracker
+                    .bridges
+                    .holds(&Meeting::OverHalo(other.public_key()))
+            );
+            tracker.track(2, &[member(&me, None), member(&other, Some(reached))]);
+            assert!(
+                !tracker
+                    .bridges
+                    .holds(&Meeting::OverHalo(other.public_key()))
+            );
+            assert!(
+                tracker
+                    .bridges
+                    .holds(&Meeting::At(reached.parse().unwrap()))
+            );
         });
     }
 }

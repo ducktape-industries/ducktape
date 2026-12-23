@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# A ducktape release's builds: `ops/release-ducktape.sh programs <out>` packs the programs a founding unpacks, offering the networks the file ANCHORS names and recording the commit that holds it, `web <out>` packs the web app a node serves from the app checkout Forge pinned for this run, and `<target> <out>` builds the node and halo for one target, each stamped with the core commit it builds (DUCKTAPE_COMMIT), and ducktape-found, the founding CLI, from the app commit the web pack was built at (its app.commit), their paths neutral (ops/neutral-paths.sh) and checked in each binary.
+# A ducktape release's builds: `ops/release-ducktape.sh programs <out>` packs the programs a founding unpacks, offering the networks the file ANCHORS names, with the file COORDINATORS as the pack's `coordinators.toml`, and recording the commit that holds the two, `web <out>` packs the web app a node serves from the app checkout Forge pinned for this run, and `<target> <out>` builds the node and halo for one target, each stamped with the core commit it builds (DUCKTAPE_COMMIT), and ducktape-found, the founding CLI, from the app commit the web pack was built at (its app.commit), their paths neutral (ops/neutral-paths.sh) and checked in each binary.
 # The release workflows run each in a check of its own; ops/README.md § A ducktape release says where the outputs are published.
 set -euo pipefail
 what=${1:?programs, web, or the target triple to build for}
@@ -18,8 +18,10 @@ digest() {
 if [[ "$what" == programs ]]; then
   programs="${WORK:?the workflow inputs}/programs"
   recommends=$(dirname "${ANCHORS:?the file naming the networks this pack recommends}")
+  founding="$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/founding"
   make -C "$programs" -j"$(nproc)" wasm-founding
-  "$programs/tools/release-pack.sh" "$out" "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/founding"
+  cp "${COORDINATORS:?the file listing the coordinators a network founded from this pack starts with}" "$founding/coordinators.toml"
+  "$programs/tools/release-pack.sh" "$out" "$founding"
   core=$(git -C "$repo" rev-parse HEAD)
   core_time=$(git -C "$repo" show -s --format=%ct HEAD)
   anchors=$(git -C "$recommends" rev-parse HEAD)

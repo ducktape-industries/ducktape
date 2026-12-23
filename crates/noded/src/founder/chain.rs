@@ -296,10 +296,8 @@ impl<E: Context> Host for Node<E> {
         )
         .map_err(said)?;
         founding.params = params;
-        founding.coordinators = self
-            .workspace
-            .coordinators()
-            .map_err(|error| error.to_string())?;
+        founding.coordinators =
+            crate::setup::meeting(&self.workspace, &self.folder).map_err(said)?;
         let record = Record {
             input,
             folder: self.folder.display().to_string(),

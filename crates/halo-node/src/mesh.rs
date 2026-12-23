@@ -115,6 +115,10 @@ impl Mesh {
             seated: None,
             moving,
         };
+        mesh.halo.coordinate(mesh.book.coordinators());
+        if let Some(entry) = mesh.book.entry() {
+            mesh.halo.prove(&entry.key, entry.proof);
+        }
         let relay = match mesh.first_peer().await {
             Ok(relay) => relay,
             Err(unreached) => mesh.network_back(unreached, reach).await?,
@@ -185,6 +189,7 @@ impl Mesh {
         match seating(client, &self.key, &status).await {
             Ok(seating) => {
                 if let Some(coordinators) = seating.coordinators {
+                    self.book.keep_coordinators(&coordinators);
                     self.halo.coordinate(coordinators);
                 }
                 self.book.add(seating.seats.clone());
@@ -279,7 +284,8 @@ impl Mesh {
             None => None,
         };
         let seats = self.seats();
-        let awaited = relays_awaited(&seats, trusted.as_deref(), self.halo.me());
+        let entry = self.book.entry().map(|entry| entry.key);
+        let awaited = relays_awaited(&seats, trusted.as_deref(), entry.as_ref(), self.halo.me());
         let nothing_to_wait_for = awaited.is_empty();
         if nothing_to_wait_for {
             return Err(unreached);
@@ -328,9 +334,10 @@ impl Mesh {
         }
         let halo = &self.halo;
         let light = self.light.as_deref();
+        let beside = self.local.as_ref().map(|route| &route.key);
         let mut introductions: futures::stream::FuturesUnordered<_> = asked
             .iter()
-            .map(|peer| async move { (peer, introduced(halo, peer, light).await) })
+            .map(|peer| async move { (peer, introduced(halo, peer, light, beside).await) })
             .collect();
         let mut unreached = Vec::new();
         while let Some((peer, answered)) = introductions.next().await {
@@ -430,11 +437,16 @@ async fn introduced(
     halo: &Halo,
     peer: &str,
     light: Option<&LightNode>,
+    beside: Option<&PublicKey>,
 ) -> std::result::Result<PublicKey, String> {
     let key = halo
         .introduce(peer)
         .await
         .map_err(|unintroduced| unintroduced.to_string())?;
+    let this_computers_own = Some(&key) == beside;
+    if this_computers_own {
+        return Ok(key);
+    }
     let Some(light) = light else {
         return Ok(key);
     };
@@ -452,12 +464,20 @@ async fn introduced(
     }
 }
 
-fn relays_awaited(seats: &[Seat], trusted: Option<&[Vec<u8>]>, me: &PublicKey) -> Vec<PublicKey> {
+fn relays_awaited(
+    seats: &[Seat],
+    trusted: Option<&[Vec<u8>]>,
+    entry: Option<&PublicKey>,
+    me: &PublicKey,
+) -> Vec<PublicKey> {
     let is_trusted = |key: &PublicKey| match trusted {
         None => true,
-        Some(validators) => validators
-            .iter()
-            .any(|validator| validator.as_slice() == key.as_ref()),
+        Some(validators) => {
+            let validates = validators
+                .iter()
+                .any(|validator| validator.as_slice() == key.as_ref());
+            validates | (Some(key) == entry)
+        }
     };
     seats
         .iter()
@@ -606,7 +626,7 @@ fn lanes_to_serve(
     }
 }
 
-async fn joined_lanes(
+pub(crate) async fn joined_lanes(
     mut told: watch::Receiver<Option<HashMap<String, halo::LaneId>>>,
     kept: Option<Vec<halo::Lane>>,
 ) -> Result<Vec<halo::Lane>> {

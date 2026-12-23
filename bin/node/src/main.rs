@@ -31,7 +31,7 @@ use noded::signalled;
 use noded::wire::{Admin, Submitted};
 use noded::{
     ArtifactSettings, Client, ConsensusSettings, CpuList, Endpoint, HaloConfig, LoadConfig,
-    LoadSettings, Logs, NodeConfig, Settings, Upload, Workspace, runtime_config,
+    LoadSettings, Logs, NodeConfig, Pass, Settings, Source, Upload, Workspace, runtime_config,
 };
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -318,6 +318,13 @@ enum Verb {
         #[arg(long, default_value_t = 72)]
         hours: u64,
     },
+    #[command(
+        about = "print the text a phone, an app or another computer reaches this node with from \
+                 anywhere, a router between them or not, with a new invite in it that the active \
+                 wallet's account makes: whoever holds the text may knock and make one account \
+                 here, until that account is made or the invite is withdrawn"
+    )]
+    Access,
     #[command(about = "take back an invite this node signed and nobody has enrolled with")]
     WithdrawInvite {
         #[arg(value_name = "HEX", value_parser = decode_invite, help = "the invite as `invite` printed it")]
@@ -412,8 +419,10 @@ struct JoinArgs {
     #[arg(
         long = "join",
         value_name = "SOURCE",
-        help = "a running node's URL: a workspace that joined no network enrolls this node there \
-                and syncs its state from it, then runs; a joined workspace runs as it is"
+        help = "a running node, by its URL or by the access text its app or `ducktape access` \
+                shows, which reaches one behind a router: a workspace that joined no network \
+                enrolls this node there and syncs its state from it, then runs; a joined \
+                workspace runs as it is"
     )]
     source: Option<String>,
     #[arg(
@@ -429,7 +438,8 @@ struct JoinArgs {
         value_parser = registered_halo,
         requires = "source",
         help = "with --join, the host:port where members reach this node over halo (QUIC on \
-                UDP); --halo's socket when its host is one members can dial"
+                UDP); without it, --halo's socket when its host is one members can dial, else \
+                none, and the network's coordinators introduce this node to the others"
     )]
     halo_address: Option<String>,
     #[arg(
@@ -1194,16 +1204,11 @@ fn execute(cli: Cli) -> Result<(), String> {
             invite,
         } => {
             let invite = invite.map(|hex| decode_invite(&hex)).transpose()?;
+            let source = Source::read(&source).sentence()?;
             Runner::new(runtime_config(&workspace)).start(|context| async move {
-                noded::enroll(
-                    Steady::new(context),
-                    &workspace,
-                    Client::new(source),
-                    halo,
-                    invite,
-                )
-                .await
-                .sentence()
+                noded::enroll(Steady::new(context), &workspace, source, Some(halo), invite)
+                    .await
+                    .sentence()
             })
         }
         Verb::Run(args) => {
@@ -1762,6 +1767,36 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
             );
             Ok(())
         }
+        Verb::Access => {
+            let pass = Pass::read(&client.access().await.sentence()?).sentence()?;
+            let pass = Pass::inviting(pass.signed);
+            let invite = pass.invite_key().ok_or("a new invite holds no key")?;
+            let key = signer(workspace)?;
+            let status = client.status().await.sentence()?;
+            let program = (status.roles.bound(role::IDENTITY))
+                .map_err(|refusal| refusal.sentence)?
+                .to_owned();
+            let interface = json::of_role(workspace, client, &status, role::IDENTITY).await?;
+            let op = serde_json::json!({ "invite": { "key": hex::encode(invite) } });
+            let payload = interface.encode_op(&op).sentence()?;
+            let frame = Frame::sign_as(
+                CLIENT,
+                &key,
+                status.network.as_bytes(),
+                status.anchor(),
+                Some(salt()),
+                &program,
+                payload.clone(),
+            );
+            let sent = json::Sent {
+                interface: &interface,
+                program: &program,
+                payload: &payload,
+            };
+            sent.land(client, &frame).await?;
+            println!("{}", pass.write());
+            Ok(())
+        }
         Verb::WithdrawInvite { invite } => {
             let identity = workspace.identity().sentence()?;
             let withdraw = withdrawal(&invite, identity.public_key().as_ref())?;
@@ -2172,10 +2207,9 @@ fn joined_first(
 ) -> Result<bool, String> {
     let invite = join.invite.map(|hex| decode_invite(&hex)).transpose()?;
     let settings = workspace.settings().sentence()?;
-    let halo = match join.halo_address {
-        Some(halo) => halo,
-        None => halo_bound(flags.halo.or(settings.halo))?,
-    };
+    let source = Source::read(&source).sentence()?;
+    let bound = flags.halo.or(settings.halo);
+    let halo = join.halo_address.or_else(|| bound.and_then(halo_bound));
     let log = flags.log.clone().or(settings.log);
     let log = log.unwrap_or_else(|| noded::DEFAULT_LOG.to_string());
     Runner::new(runtime_config(workspace)).start(|context| async move {
@@ -2184,7 +2218,7 @@ fn joined_first(
         let joining = noded::join(
             Steady::new(context),
             workspace,
-            Client::new(source),
+            source,
             join.address,
             halo,
             invite,
@@ -2401,16 +2435,8 @@ fn programs_of(programs: Option<PathBuf>) -> Result<noded::Programs, String> {
     Ok(noded::Programs::Released)
 }
 
-fn halo_bound(bound: Option<SocketAddr>) -> Result<String, String> {
-    let Some(bound) = bound else {
-        return Err(
-            "a join registers where members reach this node over halo: give --halo-address \
-             host:port"
-                .to_string(),
-        );
-    };
-    registered_halo(&bound.to_string())
-        .map_err(|refused| format!("{refused}; give --halo-address host:port"))
+fn halo_bound(bound: SocketAddr) -> Option<String> {
+    registered_halo(&bound.to_string()).ok()
 }
 
 fn decode_invite(text: &str) -> Result<Invite, String> {
@@ -2825,13 +2851,10 @@ mod tests {
         ] {
             assert!(run(&unjoined).is_err(), "{unjoined:?}");
         }
-        let unbound = halo_bound(None).unwrap_err();
-        assert!(unbound.contains("--halo-address"), "{unbound}");
-        let unspecified = halo_bound(Some("0.0.0.0:9100".parse().unwrap())).unwrap_err();
-        assert!(unspecified.contains("--halo-address"), "{unspecified}");
+        assert_eq!(halo_bound("0.0.0.0:9100".parse().unwrap()), None);
         assert_eq!(
-            halo_bound(Some("198.51.100.7:9100".parse().unwrap())),
-            Ok("198.51.100.7:9100".to_string())
+            halo_bound("198.51.100.7:9100".parse().unwrap()),
+            Some("198.51.100.7:9100".to_string())
         );
     }
 

@@ -1,5 +1,6 @@
 //! What this repository's Markdown tells a reader to type or keep, held to the code that reads it:
-//! each `ducktape` command, the JSON it is given, and each `node.toml` and founding file.
+//! each `ducktape` command, the JSON it is given, and each `node.toml`, founding file and
+//! `coordinators.toml`.
 mod commands;
 
 use std::collections::BTreeSet;
@@ -146,13 +147,18 @@ fn every_ducktape_command_in_the_documents_is_one_this_binary_takes() {
 }
 
 #[test]
-fn the_documents_founding_file_and_node_toml_are_read_whole() {
+fn the_documents_founding_file_coordinators_and_node_toml_are_read_whole() {
     assert_eq!(founding_sample().network, "mynet");
     let sample = toml_sample("listen =");
     let read = Settings::parse(&sample.text);
     assert!(read.is_ok(), "{}: {read:?}", sample.at);
+    let listing = toml_sample("sequence =");
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("coordinators.toml"), &listing.text).unwrap();
+    let listed = node_home::coordinators_in(dir.path());
+    assert!(listed.is_ok(), "{}: {listed:?}", listing.at);
     let others = commands::blocks().into_iter().filter(|block| {
-        let known = ["network =", "listen ="];
+        let known = ["network =", "listen =", "sequence ="];
         let read_above = known.iter().any(|begins| block.text.starts_with(begins));
         block.language == "toml" && !read_above
     });

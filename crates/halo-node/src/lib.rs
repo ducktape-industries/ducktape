@@ -7,6 +7,7 @@ mod light;
 mod mesh;
 mod placed;
 pub mod process;
+mod reach;
 mod tunnel;
 mod verb;
 
@@ -20,6 +21,7 @@ use node_home::{HaloNode, Workspace};
 
 pub use join::LocalMember;
 pub use light::{LightNode, Seek, Sought};
+pub use reach::{Kept, Reached, Source, reached, reached_again, through};
 
 pub const LISTED: &str = node_client::wire::route::LISTED;
 pub const TAKEN_OFF: &str = "the network took this halo off its list: start it again to ask once more, under a new identity.key if its owner had claimed it";

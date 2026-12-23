@@ -29,19 +29,6 @@ fn emptied_folder(path: &Path) -> bool {
     fs::read_dir(path).unwrap().next().is_none()
 }
 
-pub(super) fn copied(from: &Path, into: &Path) -> io::Result<()> {
-    fs::create_dir(into)?;
-    for entry in fs::read_dir(from)? {
-        let entry = entry?;
-        let (source, target) = (entry.path(), into.join(entry.file_name()));
-        match entry.file_type()?.is_dir() {
-            true => copied(&source, &target)?,
-            false => fs::copy(&source, &target).map(drop)?,
-        }
-    }
-    Ok(())
-}
-
 fn refused(_: &Path, _: &Path) -> io::Result<()> {
     Err(io::Error::from(io::ErrorKind::Unsupported))
 }
@@ -202,7 +189,6 @@ fn bound_runs_of_one_line_each_clone_it_and_the_last_to_pass_leaves_the_layer() 
     assert_eq!(text(&next.cache.join("who")).as_deref(), Some("two"));
 }
 
-#[cfg(not(target_os = "macos"))]
 #[test]
 fn the_walk_keeps_each_files_mode_and_times_and_each_link_whatever_clones_its_bytes() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -215,27 +201,87 @@ fn the_walk_keeps_each_files_mode_and_times_and_each_link_whatever_clones_its_by
     let file = fs::File::options().write(true).open(&tool).unwrap();
     file.set_modified(then).unwrap();
     std::os::unix::fs::symlink("bin/tool", from.join("tool")).unwrap();
-    let bytes =
-        |mut target: &fs::File, mut source: &fs::File| io::copy(&mut source, &mut target).map(drop);
-    walked(&from, &into, &bytes).unwrap();
+    copied(&from, &into).unwrap();
     let meta = fs::metadata(into.join("bin/tool")).unwrap();
     assert_eq!(meta.permissions().mode() & 0o777, 0o755);
     assert_eq!(meta.modified().unwrap(), then);
     assert_eq!(text(&into.join("bin/tool")).as_deref(), Some("#!/bin/sh"));
     let link = fs::read_link(into.join("tool")).unwrap();
     assert_eq!(link, Path::new("bin/tool"));
-    let again = walked(&from, &into, &bytes).unwrap_err();
+    let again = copied(&from, &into).unwrap_err();
     assert_eq!(again.kind(), io::ErrorKind::AlreadyExists);
 }
 
 #[test]
-fn a_cache_on_a_filesystem_that_makes_no_clone_does_not_open() {
+fn a_cache_on_a_disk_that_makes_no_clone_copies_its_layers() {
     let root = tempfile::tempdir().unwrap();
-    let Err(why) = Cache::opened(root.path(), Lending::Bound, refused, &[]) else {
-        panic!("a cache opened that cannot clone a layer");
-    };
-    assert!(why.contains("copy-on-write"), "{why}");
+    let cache = Cache::opened(root.path(), Lending::Bound, refused, &[]).unwrap();
     assert!(!root.path().join(PROBE).exists());
+    let first = cache.lease(&writing("a")).unwrap();
+    put(&first.cache.join("who"), "first");
+    assert_eq!(
+        cache.release(first, true).unwrap().released,
+        Released::Added(0)
+    );
+    let second = cache.lease(&writing("a")).unwrap();
+    let beside = cache.lease(&writing("a")).unwrap();
+    put(&second.cache.join("who"), "second");
+    assert_eq!(text(&beside.cache.join("who")).as_deref(), Some("first"));
+}
+
+#[test]
+fn a_line_a_run_copies_is_kept_only_where_the_disk_holds_its_copy_too() {
+    let layers_left = |cloner: Cloner, free_for_builds: u64| {
+        let root = tempfile::tempdir().unwrap();
+        let cache = Cache::opened(root.path(), Lending::Bound, cloner, &[]).unwrap();
+        let first = cache.lease(&writing("a")).unwrap();
+        put_bytes(&first.cache.join("built"), TOOK as usize, 1);
+        let build = measured(&first.cache, &mut BTreeSet::new());
+        let free = free_for_builds * build.unwrap().unwrap();
+        cache.released(first, true, || Ok(free)).unwrap();
+        layers_of(&cache, "a")
+    };
+    assert_eq!(layers_left(refused, 2), 1);
+    assert_eq!(layers_left(refused, 1), 0);
+    assert_eq!(layers_left(copied, 1), 1);
+}
+
+#[test]
+fn a_run_whose_copy_does_not_fit_starts_cold_once_the_other_lines_gave_way() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = Cache::opened(root.path(), Lending::Bound, refused, &[]).unwrap();
+    written(&cache, "other", 1, TOOK, u64::MAX);
+    written(&cache, "a", 2, TOOK, u64::MAX);
+    let layered = |name: &str| {
+        let line = cache.line(&line_of(name)).unwrap();
+        let held = line.lock().unwrap();
+        held.layered_bytes()
+    };
+    let (a, other) = (layered("a"), layered("other"));
+    let lease = |free: u64| cache.leased_with(&writing("a"), || Ok(free)).unwrap();
+    let fits = lease(a);
+    assert!(fits.cache.join("target/a").exists());
+    assert_eq!(layered("other"), other);
+    let given_way = lease(a.saturating_sub(other));
+    assert!(given_way.cache.join("target/a").exists());
+    assert_eq!(layered("other"), 0);
+    let cold = lease(a - 1);
+    assert!(emptied_folder(&cold.cache));
+    assert_eq!(cold.layer, None);
+    assert_eq!(layered("a"), a, "the runs that hold the layer keep it");
+}
+
+#[test]
+fn a_copy_leaves_the_builds_going_what_they_have_yet_to_write() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = Cache::opened(root.path(), Lending::Bound, refused, &[]).unwrap();
+    written(&cache, "a", 1, TOOK, u64::MAX);
+    let manifest = manifest_of(&cache, &line_of("a"));
+    let need = manifest.layer.unwrap().bytes + manifest.build_from_nothing.unwrap();
+    let _going = cache.leased_with(&writing("b"), || Ok(u64::MAX)).unwrap();
+    let layer = |free: u64| cache.leased_with(&writing("a"), || Ok(free)).unwrap().layer;
+    assert_eq!(layer(need), Some(0));
+    assert_eq!(layer(need - 1), None);
 }
 
 #[test]

@@ -47,6 +47,18 @@ ducktape --version
 
 ## 2. Start the node
 
+Two computers behind home routers, or a phone away from home, find each other through a coordinator: a small server that tells each one where the other is reached. It sees each one's key and outside address, and nothing the two say to each other. A network founded from this release starts with the coordinator its publisher runs, `relay.ducktape.industries:9100`, so finding each other rests on that one server. Tell the person so. To start with another, or with none, write `$ROOT/node/coordinators.toml` before the founding; the network then starts with exactly what the file lists, and an empty file lists none. The release's own list reads:
+
+```toml
+sequence = 1
+
+[[list]]
+key = "7458c2f335802a05f970e628ede14294c1ee2ee6ad87ac5bac1284b4b069d01d"
+at = "relay.ducktape.industries:9100"
+```
+
+README § Reach a node says how a computer with an address runs one of your own. In a network that starts with none, another computer or a phone joins only at an address of this one that it can dial. After founding, the validators' vote changes the list.
+
 Start the node on its empty workspace, kept running by the user's service manager (systemd --user on Linux, launchd on macOS):
 
 ```sh
@@ -59,7 +71,7 @@ Where no user service manager answers, such as a container with no user session,
 ducktape --workspace "$ROOT/node" start
 ```
 
-Either prints JSON with the `address` the node answers at and the `setup_code` it waits under. Set `URL` to that address. Its API answers on 127.0.0.1, and until the network is founded it answers nothing but setup requests sealed under that code. It keeps the code in the workspace's `setup-code` file, readable by its owner alone, so a restart waits under the same code.
+Either prints JSON with the `address` the node answers at, the `setup_code` it waits under and `stops_at_logout`. On Linux a user's services end when that user's last session does, so both commands ask systemd to keep this account's running past it, which an account may do for itself. `stops_at_logout` is null when nothing ends the node at logout. Otherwise it says why the node stops when the person logs out: tell the person, and keep a session open or choose another computer, since what that computer refuses is its owner's to change. Set `URL` to that address. Its API answers on 127.0.0.1, and until the network is founded it answers nothing but setup requests sealed under that code. It keeps the code in the workspace's `setup-code` file, readable by its owner alone, so a restart waits under the same code.
 
 ## 3. Found the network
 
@@ -108,6 +120,39 @@ Follow events with `changes` rather than a timed query loop. A routed agent or a
 What only the founder may sign (placing compute or the agents' workspace on this computer, another node, a vote), chief asks as an approvals request and posts its link, `duck://<network>/@ducktape-industries/approvals/<n>`. With no app, read it with approvals `approval {n}` and decode its target with `ducktape decode <program> <payload hex>`. Read what it does before signing. Send an `op` target as the founder with `ducktape --workspace "$ROOT/account" --node "$URL" op <program> '<the decoded JSON>' --land`. A `vote` target is the validators' vote, signed by the node as the network's one validator with its own key, not by the founder's wallet: `ducktape --workspace "$ROOT/node" vote role <role> <file>`, the file holding the op's bytes (its hex decoded). Then record it with approvals `ran {n}`.
 
 To stop the node, use `ducktape --workspace "$ROOT/node" service stop`, or `stop` for one started with `start`. Starting it again keeps the network; founding happens once.
+
+## 6. Add another computer
+
+A second computer joins with no address of its own and no port opened on either side: the network's coordinators, at known addresses, tell the two where the other is reached, and each opens a path through its own router to the other. The network stays one with a single validator: other computers follow it and work for it, and it runs while the first one does. On the first, print the text that reaches it and an invite for one node:
+
+```sh
+ducktape --workspace "$ROOT/account" --node "$URL" access
+ducktape --workspace "$ROOT/node" invite
+```
+
+The first prints a line that begins `ducktape-access:`. The app shows the same text for a device it invites. Whoever holds it may reach this node and make one account here, so hand it over privately. The second prints an invite that seats one node, good for 72 hours. On the second computer, install the release as in step 1 and join once in the foreground, with `ACCESS` and `INVITE` set to the two:
+
+```sh
+ducktape --workspace "$ROOT/node" run --join "$ACCESS" --invite "$INVITE"
+```
+
+If it cannot reach the first computer it ends, naming for each coordinator what failed: the coordinator did not answer, it holds no link to the first computer, which may be off, or it introduced the two and no path opened. Inside one network, such as one home's, the first computer did not answer there: its firewall, or a Wi-Fi that keeps its devices apart, is the place to look. Between two networks, neither router let the other in. Some routers and offices never do; then one of the two needs an address the other can dial (README § Reach a node), such as an HTTPS tunnel. A text whose invite already made an account opens nothing more: the first computer answers it with silence and the join keeps waiting, so stop it and print a new one. Once the two are linked, the second is seated at the next epoch and then follows the chain. Once `ducktape --workspace "$ROOT/node" status` answers there with the network's height, stop it (Ctrl-C) and keep it running with `ducktape --workspace "$ROOT/node" service install`, which needs neither text again.
+
+For the second computer to work for the network too, not only follow it, its halo needs an owner: add `--owner N` to that first run, `N` the founder's account number (identity's `of_key` query answers it for the key `ducktape --workspace "$ROOT/account" wallet list` shows). The halo program's `nodes` query then lists it as asking the founder, who claims it once on the first computer:
+
+```sh
+ducktape --workspace "$ROOT/account" --node "$URL" op halo '{"claim":{"node":"<its key>"}}' --land
+```
+
+## What a computer needs to run builds and agents
+
+A node on any of the platforms above keeps the network. Running builds and an agent's confined work on it also needs:
+
+- Linux 6.12 or later, whose kernel confines a run, or macOS.
+- On Linux, `bwrap` on `PATH` (the `bubblewrap` package), which gives each run its own `/proc`. Whether to install it is the computer owner's choice.
+- On Linux, systemd running the user's services, which hands the node a cgroup for its runs.
+
+A computer without one of these takes no such work: placing compute there is refused with the reason its own node told, before any build is sent to it. The disk may be any. On one that shares no copies between files, such as ext4 (Ubuntu's default), each build copies its cache in full, so it takes longer and needs that much more room than on btrfs or XFS.
 
 ## Boundaries
 

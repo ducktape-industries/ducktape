@@ -593,8 +593,12 @@ its store still lacks the adopted one. The halo a vote adopts beside the node
 is not taken here: the app's halo still comes from the release its build names.
 
 A halo joins a network by itself and is kept running the same way:
-`halo --workspace <workspace> --join <node http> --owner <account> service
-install`. `--join` reads the member's status and seating, as a ducktape Join
+`halo --workspace <workspace> --join <member> --owner <account> service
+install`. `<member>` is a member node's HTTP address, or the access text its app or
+`ducktape access` shows, which reaches a member behind a router (see "Any node joins
+through a running one" below): from an access text the halo also keeps the network's
+coordinators and that member with its proof of the invite, so it finds the network
+again at every start with no address in it. `--join` reads the member's status and seating, as a ducktape Join
 does, and keeps the validators' halo and wss addresses as peers (a validator's halo address that
 is one of this computer's own also as a loopback address on its port, so a halo beside
 its node keeps reaching it when the computer's address moves), the chain id,
@@ -629,7 +633,7 @@ This works even when the validator has no public address. While that member is
 seated, its current socket takes precedence over the peer book's hints on each
 link and seating refresh. It neither publishes that route nor changes which
 validators the light node trusts. A separate
-`halo --join` still needs a validator address from the network.
+`halo --join` needs a validator's halo address or an access text.
 
 The node's own `GET /v1/listed` waits until that halo is
 listed and answers 200 with its key, in hex, which is not the node's (a client reads it with
@@ -661,7 +665,8 @@ nothing but `POST /v1/setup`, `GET /v1/access` and its web app until it is found
 serves the first two over halo as well, on an ephemeral UDP port under the chain label `setup`,
 to an app whose key the setup code proves, introduced by the coordinators its workspace's
 `coordinators.toml` lists (`sequence = N`, then `[[list]]` entries of a hex `key` and an `at`
-address). The web app
+address). The network it founds starts with that list, an empty file's none included; a workspace
+with no such file starts it with the pack's own `coordinators.toml`, and a pack without one with none. The web app
 is served under `/app/`, where `/` and `/app` send with their query, before and
 after founding, with
 its brotli and gzip copies: a path beneath `/app` that names no file reads
@@ -805,7 +810,21 @@ the `halo` binary's and `ducktape run` never reads it.
 
 Any node joins through a running one: `ducktape run --join <source>` on a
 workspace that joined no network signs an enrollment with the node's key and
-sends it to the program in the validators role. Once the epoch that seats the
+sends it to the program in the validators role. The source is a member's HTTP
+address, or its access text (`ducktape-access:…`), which the app shows and
+`ducktape access` prints: the member's key, its network's coordinators and an
+invite. With a text the joining node opens a halo of its own, proves the invite
+to the member, and the coordinators introduce the two, so neither needs an
+address; everything the join then asks of the member's HTTP crosses that link.
+A halo opens only the lanes its own table lists, so this one first takes the table
+the member tells it, as a `halo` does (below).
+The workspace keeps that member's key as its source, with no invite, since from
+there on the seat is what admits the node, and beside it the coordinators the
+network lists now, which a running node writes again when the validators' vote
+changes them. While the member is away, what the node asks of it fails as at an
+address nobody answers, and the node asks the other members. Joining as a node
+also takes the door open or a validator's `ducktape invite`, given as
+`--invite`. Once the epoch that seats the
 node begins, the join adopts the network's state and fetches every program's
 code, and the same process runs the node like a founder. A joined workspace
 skips the join, so one command starts the node the first time and every time
@@ -860,6 +879,7 @@ runs no node (an egress halo node, below).
 ```sh
 ducktape run --join https://a.example.org --halo-address b.example.org:9100 --invite <hex> \
   --listen 127.0.0.1:9000 --http 127.0.0.1:8844 --halo 0.0.0.0:9100
+ducktape run --join ducktape-access:<letters> --invite <hex>   # both behind routers
 ```
 
 Each epoch's first block carries, as its last frame, the root of the
@@ -1177,7 +1197,7 @@ its slots may submit to. `Slots { node }` answers a node's slots, each with its
 program's grants row.
 Coordinators: the network's list of coordinators, each a key and the address it answers UDP
 at, with a sequence, which only the validators' vote sets (`Op::Coordinators`) and a founding
-seeds from what follows `Genesis` in halo's params, the founder's `coordinators.toml`, so the
+seeds from what follows `Genesis` in halo's params, the founder's `coordinators.toml` or else its pack's, so the
 sequence an app already holds goes on. A coordinator (`halo coordinate`) carries no traffic: it
 tells each key linked to it the outside address it sees it at and passes an introduction to the
 key asked for. A node links to every listed coordinator and dials a key one introduces only where
@@ -1306,8 +1326,8 @@ paths it opens read-only, on the computer's own network (Seatbelt included);
 bubblewrap with namespaces and `/proc` of their own and the runs' cgroup, a
 network of their own through pasta reaching their node (`DUCKTAPE_NODE`) and the
 TCP ports it names alone, and Landlock and seccomp inside; on macOS under
-Seatbelt with that network rule. A computer that cannot confine fully (no
-`bwrap`, no `/proc` of a run's own or no cgroup for runs) refuses a `Full` env
+Seatbelt with that network rule. A computer that cannot confine fully (a kernel
+below Linux 6.12, no `bwrap`, no `/proc` of a run's own or no cgroup for runs) refuses a `Full` env
 with its reason and never confines it less. Every confinement is built in
 `crates/halo-node/src/placed/env.rs`, which hands each system folder and opened
 path to the confiner under the name it was given: bubblewrap binds a path at
@@ -1596,8 +1616,9 @@ Peers check who they reached by the node's key, never by its IP, so the
 connection may pass through a tunnel or a proxy. A connection carries
 traffic both ways, so a node need not be reachable: one that joins or is
 founded without an address dials the others and is never dialed. Two such
-nodes never connect to each other, so the validators of a larger network
-need addresses.
+nodes meet over the halo link between them, which the network's coordinators
+introduce, on the same `/v1/p2p` a `wss://` address serves. Only that pair does:
+where either names an address the other dials it.
 
 - `tcp://host:port`: the `--listen` socket.
 - `tls://host:port`: the `--tls` socket. The node presents a certificate it
@@ -1617,7 +1638,8 @@ Halo is the network members move blobs over. It runs QUIC on UDP, apart
 from the mesh. A member's direct halo address is the `host:port` other members
 dial. An app founding can start without one. A founder can register one in the founding file or with `init
 --halo-address`, a joiner with `run --join <source> --halo-address` (without
-it, the `--halo` socket when its host is one members can dial), and any member
+it, the `--halo` socket when its host is one members can dial, else it enrolls with no
+direct address, as `clear-halo` leaves a member), and any member
 changes its own with
 `ducktape halo <host:port>`. A registered address with an unspecified or
 loopback host (`0.0.0.0`, `::`, `127.0.0.1`, `localhost`) is refused. A
@@ -1808,7 +1830,9 @@ as a whole, at the bytes the first 100 streams may hold, however many are open.
 One message two linked keys say below the lanes is at most a lane table with one
 lane a number, the control stream ends at a longer one unread, and a coordinator
 keeps nothing for a key it holds no link to: it answers each ask for one on the
-link that asked, and reads the next ask once that answer is on its way.
+link that asked, and reads the next ask once that answer is on its way. When a
+key it passed an ask on to lets go of its last link, it answers that ask the
+same way, so the asker waits for no one who left.
 `--halo-datagrams` is how many datagrams from linked keys wait for the node to
 read them; past it a datagram is dropped.
 
@@ -1962,7 +1986,8 @@ turns a run's inputs into those places and steps (programs
 `crates/halo-extension-compute`), so the host knows no input kind, fetches
 nothing and builds no path of compute's, and the host evicts no run. A halo
 reads once, as it starts, whether its computer runs confined work: either
-Seatbelt on macOS or, on Linux, `bwrap` that gives a run its own `/proc`
+Seatbelt on macOS or, on Linux, a kernel that confines a run with Landlock and
+seccomp (Linux 6.12 or later), `bwrap` that gives a run its own `/proc`
 and a cgroup for runs apart from the halo's. Until those hold, it does not accept the
 `process` grant: it tells halo so and logs each that is missing, halo places no
 compute code on it, and it runs none placed before, so it is handed no run.
@@ -2042,7 +2067,10 @@ process, so its pid, descriptors and environment stay, under `lead`, which makes
 the scope's `halo` leaf, moves into it and runs the line the process was started
 with; there `delegated` finds the leaf and returns. A scope, like a `--user`
 service, lives as long as the user's systemd, which ends with the user's last
-session unless lingering is on. Where the user's systemd gives no such scope
+session unless the account lingers. `service install` and `ducktape start` turn
+lingering on for the account they run as, which systemd lets an account do for
+itself, and where that is refused they say so in what they print, as
+`stops_at_logout`. Where the user's systemd gives no such scope
 (none runs, or it may not take the process), the process runs where it started.
 As the halo starts it makes `runs` beside its leaf, turns the memory controller
 on for both and writes `max` to `halo/memory.min`; `runs` has no limit. A halo
@@ -2158,10 +2186,11 @@ names them, so keeping one account's runs from reading what another's wrote is
 the guest's (compute names each line by its requester). A step writes a line
 only when it names it with `writes`. A
 line keeps one layer, a passed run's folder, never changed after. A run starts
-from a copy-on-write clone of that layer (`FICLONE` on Linux, so the cache must
-lie on a filesystem with reflinks, such as btrfs or XFS; APFS `clonefile` on
-macOS; a cache whose filesystem makes no such clone does not open, and the halo
-refuses confined runs saying so): a plain folder, in which a build renames, links and records absolute
+from a copy-on-write clone of that layer (`FICLONE` on Linux, on a filesystem
+with reflinks such as btrfs or XFS; APFS `clonefile` on macOS), or from a plain
+copy of it where the filesystem makes no such clone, such as ext4, which costs
+each run the time and room of the whole layer; opening the cache tries a clone
+and settles which. Either is a plain folder, in which a build renames, links and records absolute
 paths as anywhere. Every writer sees the same path, and so does the rest of the
 run's tree, so a path a build records into the cache that names its `work`, its
 `out` or its `tmp` names the same place in the line's next run. On Linux each
@@ -2199,9 +2228,13 @@ its folder already holds. Whether a run builds from nothing is what its lease
 says, so one whose line gained a layer meanwhile still counts until it ends. A
 line without a record counts as the largest on the machine, and a machine with
 none empties nothing. A line an earlier halo kept opens with a record: the room
-that halo saw a first run take, or its layer's bytes where they are fewer. The
+that halo saw a first run take, or its layer's bytes where they are fewer. Where
+runs copy the layer, a lease first makes room for the copy beside what those
+builds have still to write. It copies while no other run makes room, and its run
+builds from nothing where the layer does not fit. The
 last run to end on a line leaves the disk room to build the line again, as much
-as the record says, whether it added a layer or not: on a disk its line filled,
+as the record says and, where runs copy it, the layer once more, whether it
+added a layer or not: on a disk its line filled,
 every run of the line fails and none would add one. A run whose line others
 still hold empties nothing. One run makes room at a time, so runs
 that begin together each read the free space the one before it left. Short of
@@ -2212,8 +2245,9 @@ sweep nothing gathers a build of every commit, and emptied last, as the line in
 most use, it would push out every other. Among lines that hold one build the
 least recently leased goes first, in the lease order each manifest keeps across a
 restart, so the line just written goes last and then builds cold. No line a run
-holds empties: its run writes a clone that shares the layer's bytes, which
-removing the layer would not free. The run's log says how many
+holds empties: where runs clone, its run shares the layer's bytes, which
+removing the layer would not free, and where they copy, a run that holds the line
+may not have copied it yet. The run's log says how many
 lines emptied before it began, and ends with what the cache kept of it and how
 many emptied then. A toolchain's `env` points a tool's cache into it, as
 `CARGO_HOME=${CACHE}/cargo`, and the rust toolchain's `target-used` keeps a run's
@@ -2513,8 +2547,9 @@ forked, its descriptor `network`, and `Workspace::mark_founded` writes it last,
 after the state, the anchor and the stamp; no other path writes it. State found
 without that mark was never founded: a founding, a fork and a join clear it
 (`Workspace::clear_unfounded`: the stores, the `protocol` record, the anchor, the
-stamp and the source; the keys, `node.toml` and the runtime stay, and a join
-keeps the blobs it already holds) before they write their own. Only a marked
+stamp, the source and the listed coordinators; the keys, `node.toml` and the
+runtime stay, and a join keeps the blobs it already holds) before they write
+their own. Only a marked
 workspace's records are read as its network's.
 
 A contract bump that changes how blocks decode rolls as a stop at one announced
@@ -3060,18 +3095,18 @@ A borsh record a node or a halo keeps on its own disk outlives the release that
 wrote it, so each is `stored::Stored` (`crates/kernel/stored`): the state's
 pending row, history's block summaries, closes, openings, set changes and first
 protocol decision, the activity index's frames and refusals, the workspace's
-`network`, `anchor`, `contract`, `protocol` and `open-founding` files, the
-light node's trust, the lanes table in a halo's peer book and a confined run's
-`asked` and `ended`. A record of layout 1 is its bare borsh bytes; a later
-layout starts with a mark and its number. A change to a record's shape raises
-its `LAYOUT` and reads each earlier one in `older`. A record has a type of its
-own, never a reply's or another wire message's: history keeps a block as
-`Summary` and the routes make `Finalized` from it. What it takes from elsewhere
-is evidence, kept as it was checked: a block, a certificate, a root, a proof, a
-trust or a rules bundle, so a change to one of those is a change to the record.
-The bytes of layout 1 are committed with the tests that read them, most in a
-`layout_1` folder beside them. An older release that meets a layout it does not
-know refuses the record by its number.
+`network`, `anchor`, `contract`, `protocol`, `open-founding` and `coordinators`
+files, the light node's trust, the lanes table in a halo's peer book and a
+confined run's `asked` and `ended`. A record of layout 1 is its bare borsh
+bytes; a later layout starts with a mark and its number. A change to a record's
+shape raises its `LAYOUT` and reads each earlier one in `older`. A record has a
+type of its own, never a reply's or another wire message's: history keeps a
+block as `Summary` and the routes make `Finalized` from it. What it takes from
+elsewhere is evidence, kept as it was checked: a block, a certificate, a root,
+a proof, a trust or a rules bundle, so a change to one of those is a change to
+the record. The bytes of layout 1 are committed with the tests that read them,
+most in a `layout_1` folder beside them. An older release that meets a layout
+it does not know refuses the record by its number.
 
 Four kinds of file and row are outside this. A JSON file is read by its field
 names, so it grows by a field (the peer book but for that table, a kept

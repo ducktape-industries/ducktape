@@ -1,6 +1,7 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+use abi::role::halo::{Coordinator, Coordinators};
 use borsh::{BorshDeserialize, BorshSerialize};
 use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::ed25519;
@@ -22,6 +23,7 @@ const HALO_NODE: &str = "halo-node.toml";
 const OWNER: &str = "owner";
 const NODE: &str = "node.toml";
 const COORDINATORS: &str = "coordinators.toml";
+const LISTED: &str = "coordinators";
 const STAMP: &str = "contract";
 const FOUNDING: &str = "open-founding";
 const APPLIED_FILES: [&str; 3] = [STAMP, ANCHOR, HTTP];
@@ -70,6 +72,48 @@ impl Stored for Stamp {
 
 impl Stored for Descriptor {
     const RECORD: &'static str = "the workspace's descriptor";
+}
+
+#[derive(BorshSerialize, BorshDeserialize)]
+struct Listed {
+    coordinators: Vec<ListedCoordinator>,
+    sequence: u64,
+}
+
+#[derive(BorshSerialize, BorshDeserialize)]
+struct ListedCoordinator {
+    key: Vec<u8>,
+    at: String,
+}
+
+impl Stored for Listed {
+    const RECORD: &'static str = "the workspace's listed coordinators";
+}
+
+impl From<&Coordinators> for Listed {
+    fn from(listed: &Coordinators) -> Listed {
+        let coordinators = listed.list.iter().map(|coordinator| ListedCoordinator {
+            key: coordinator.key.clone(),
+            at: coordinator.at.clone(),
+        });
+        Listed {
+            coordinators: coordinators.collect(),
+            sequence: listed.sequence,
+        }
+    }
+}
+
+impl From<Listed> for Coordinators {
+    fn from(kept: Listed) -> Coordinators {
+        let list = kept.coordinators.into_iter().map(|kept| Coordinator {
+            key: kept.key,
+            at: kept.at,
+        });
+        Coordinators {
+            sequence: kept.sequence,
+            list: list.collect(),
+        }
+    }
 }
 
 impl Descriptor {
@@ -440,7 +484,7 @@ impl Workspace {
         if self.joined() {
             return Ok(());
         }
-        let left = left.iter().copied().chain([ANCHOR, STAMP, SOURCE]);
+        let left = left.iter().copied().chain([ANCHOR, STAMP, SOURCE, LISTED]);
         for path in left.map(|name| self.dir.join(name)) {
             let removed = match path.is_dir() {
                 true => std::fs::remove_dir_all(&path),
@@ -514,6 +558,24 @@ impl Workspace {
         whole::replace(&self.dir.join(SOURCE), base.as_bytes())
     }
 
+    /// The coordinators this workspace's network listed when it last read them, for a sync that
+    /// starts with no state to read them from.
+    pub fn listed_coordinators(&self) -> Result<Coordinators> {
+        let recorded = self.dir.join(LISTED).try_exists();
+        match recorded.on(LISTED)? {
+            true => self.read_record::<Listed>(LISTED).map(Coordinators::from),
+            false => Ok(Coordinators::default()),
+        }
+    }
+
+    pub fn write_listed_coordinators(&self, listed: &Coordinators) -> Result<()> {
+        let held = self.listed_coordinators()?;
+        match held == *listed {
+            true => Ok(()),
+            false => self.write_record(LISTED, &Listed::from(listed)),
+        }
+    }
+
     pub fn settings_file(&self) -> PathBuf {
         self.dir.join(NODE)
     }
@@ -530,16 +592,8 @@ impl Workspace {
         Settings::parse(&text).map_err(|reason| Error::Settings { path, reason })
     }
 
-    pub fn coordinators(&self) -> Result<abi::role::halo::Coordinators> {
-        let path = self.dir.join(COORDINATORS);
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(abi::role::halo::Coordinators::default());
-            }
-            Err(error) => return Err(Error::io(path.display(), error)),
-        };
-        crate::config::coordinators(&text).map_err(|reason| Error::Settings { path, reason })
+    pub fn coordinators(&self) -> Result<Option<Coordinators>> {
+        coordinators_in(&self.dir)
     }
 
     fn read_record<T: Stored>(&self, name: &str) -> Result<T> {
@@ -558,12 +612,29 @@ fn read<T: Stored>(bytes: &[u8]) -> Result<T> {
     stored::decode(bytes).map_err(|unread| Error::Corrupt(unread.to_string()))
 }
 
+/// The coordinators a folder's `coordinators.toml` lists; an empty file lists none.
+pub fn coordinators_in(folder: &Path) -> Result<Option<Coordinators>> {
+    let path = folder.join(COORDINATORS);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(Error::io(path.display(), error)),
+    };
+    let listed = crate::config::coordinators(&text);
+    listed
+        .map(Some)
+        .map_err(|reason| Error::Settings { path, reason })
+}
+
 #[cfg(test)]
 mod tests {
     use commonware_cryptography::Signer as _;
     use commonware_runtime::Runner as _;
 
-    use super::{Descriptor, HALO_NODE, HaloNode, Retired, Stamp, Workspace};
+    use super::{
+        Coordinator, Coordinators, Descriptor, HALO_NODE, HaloNode, LISTED, Retired, Stamp,
+        Workspace,
+    };
     use crate::{Error, LightSettings};
 
     fn light(network: &str) -> LightSettings {
@@ -678,7 +749,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let workspace = Workspace::at(dir.path());
         let kept = ["identity.key", "node.toml", "open-founding"];
-        let left = ["anchor", "contract", "source"];
+        let left = ["anchor", "contract", "source", "coordinators"];
         let fill = || {
             std::fs::create_dir_all(dir.path().join("state/log")).unwrap();
             for name in kept.iter().chain(&left) {
@@ -824,6 +895,32 @@ mod tests {
         assert!(code.is_some() && again == code);
         std::fs::write(dir.path().join("network"), b"").unwrap();
         assert!(workspace.waiting_setup_code().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_workspace_holds_the_coordinators_its_network_listed_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::at(dir.path());
+        let none = Coordinators::default();
+        assert_eq!(workspace.listed_coordinators().unwrap(), none);
+        let moved = |sequence, at: &str| Coordinators {
+            sequence,
+            list: vec![Coordinator {
+                key: vec![7; 32],
+                at: at.to_owned(),
+            }],
+        };
+        for listed in [moved(1, "a.example:9100"), moved(2, "b.example:9100"), none] {
+            workspace.write_listed_coordinators(&listed).unwrap();
+            assert_eq!(workspace.listed_coordinators().unwrap(), listed);
+        }
+        let layout_1 = concat!(
+            "01000000200000000707070707070707070707070707070707070707070707070707070707070707",
+            "0e000000612e6578616d706c653a393130300200000000000000",
+        );
+        std::fs::write(dir.path().join(LISTED), hex::decode(layout_1).unwrap()).unwrap();
+        let read = workspace.listed_coordinators().unwrap();
+        assert_eq!(read, moved(2, "a.example:9100"));
     }
 
     #[test]

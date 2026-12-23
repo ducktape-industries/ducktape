@@ -72,9 +72,10 @@ struct Cli {
     owner: Option<u64>,
     #[arg(
         long,
-        help = "a member node's HTTP address to join its network through, when this workspace \
-                has joined none: it keeps the peers, chain id, owner (--owner) and the \
-                validators its light node trusts in halo-node.toml"
+        help = "a member node to join its network through, by its HTTP address or by the access \
+                text its app or `ducktape access` shows, when this workspace has joined none: it \
+                keeps the peers, chain id, owner (--owner) and the validators its light node \
+                trusts in halo-node.toml"
     )]
     join: Option<String>,
     #[command(subcommand)]
@@ -101,7 +102,8 @@ enum ServiceVerb {
     #[command(
         about = "register this workspace's halo with the service manager, run with the peers, \
                  chain id and owner given here, and start it; it starts again at each login. \
-                 Prints JSON: the address the halo answers at"
+                 Prints JSON: the address the halo answers at and `stops_at_logout`: why it \
+                 would stop when this account logs out, or null"
     )]
     Install,
     #[command(about = "print whether the service manager runs this workspace's halo")]
@@ -263,7 +265,11 @@ fn install(
     };
     service::keep_private(&unit.log)?;
     service::install(&unit)?;
-    println!("{{\"address\":\"http://{http}\"}}");
+    let installed = serde_json::json!({
+        "address": format!("http://{http}"),
+        "stops_at_logout": node_home::stops_at_logout(),
+    });
+    println!("{installed}");
     Ok(())
 }
 

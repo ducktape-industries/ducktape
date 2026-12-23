@@ -504,7 +504,7 @@ pub(crate) async fn ended_serving(mut node_halo: watch::Receiver<NodeHalo>) -> S
     }
 }
 
-fn halo_failed(error: halo_node::Error) -> Error {
+pub(crate) fn halo_failed(error: halo_node::Error) -> Error {
     Error::Setup(error.to_string())
 }
 

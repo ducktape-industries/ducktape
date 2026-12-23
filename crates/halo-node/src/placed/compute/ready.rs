@@ -1,11 +1,12 @@
-//! Whether this computer runs confined work, read once as its halo starts: on Linux bwrap that
-//! gives a run its own /proc and the halo a cgroup apart from its runs', on macOS Seatbelt and
-//! any Xcode it finds; on both the folders its operator opens to every run.
+//! Whether this computer runs confined work, read once as its halo starts: on Linux a
+//! kernel whose Landlock and seccomp confine a run, bwrap that gives a run its own /proc and the
+//! halo a cgroup apart from its runs', on macOS Seatbelt and any Xcode it finds; on both the folders its operator opens to every run.
 use std::path::{Path, PathBuf};
 
 use super::{System, backend, wrap};
 
 pub struct Found {
+    pub kernel: Result<(), String>,
     pub confiner: Result<Option<PathBuf>, String>,
     pub xcode: Option<Xcode>,
     pub opened: Vec<PathBuf>,
@@ -42,10 +43,14 @@ const UNCONFINED: &str = "confined runs need Linux or macOS, where each run's fo
 pub async fn checked(opened: Vec<PathBuf>) -> Readiness {
     let (confiner, xcode) = match System::THIS {
         System::Linux => (bubblewrap().await, None),
-        System::Mac => (seatbelt().map(|()| None), xcode().await),
+        System::Mac => (Ok(None), xcode().await),
         System::Other => return Readiness::Refused(UNCONFINED.to_owned()),
     };
+    let kernel = sandbox::backend()
+        .map(drop)
+        .map_err(|refused| refused.to_string());
     let found = Found {
+        kernel,
         confiner,
         xcode,
         opened,
@@ -59,12 +64,6 @@ async fn bubblewrap() -> Result<Option<PathBuf>, String> {
         .await
         .map_err(|why| format!("bwrap gives a run no /proc of its own: {why}"))?;
     super::cgroup::split_here().map(Some)
-}
-
-fn seatbelt() -> Result<(), String> {
-    sandbox::backend()
-        .map(|_| ())
-        .map_err(|refused| refused.to_string())
 }
 
 async fn xcode() -> Option<Xcode> {
@@ -135,11 +134,12 @@ async fn mounts_proc(bwrap: &Path) -> Result<(), String> {
 
 pub fn verdict(found: Found) -> Readiness {
     let Found {
+        kernel,
         confiner,
         xcode,
         opened,
     } = found;
-    match confiner {
+    match kernel.and(confiner) {
         Ok(runs) => Readiness::Ready {
             xcode,
             runs,
@@ -155,6 +155,7 @@ mod tests {
 
     fn ready() -> Found {
         Found {
+            kernel: Ok(()),
             confiner: Ok(None),
             xcode: None,
             opened: Vec::new(),
@@ -183,12 +184,19 @@ mod tests {
         let why = refused.refused().unwrap();
         assert!(why.contains("bwrap is not"), "{why}");
         let unconfined = Found {
-            confiner: Err("this macOS offers no /usr/bin/sandbox-exec".to_owned()),
+            kernel: Err("this macOS offers no /usr/bin/sandbox-exec".to_owned()),
             ..ready()
         };
         let refused = verdict(unconfined);
         let why = refused.refused().unwrap();
         assert!(why.contains("sandbox-exec"), "{why}");
+        let old_kernel = Found {
+            kernel: Err(sandbox::Refused::BelowFloor { found: 4 }.to_string()),
+            ..ready()
+        };
+        let refused = verdict(old_kernel);
+        let why = refused.refused().unwrap();
+        assert!(why.contains("Linux 6.12"), "{why}");
     }
 
     #[test]

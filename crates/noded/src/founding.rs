@@ -517,7 +517,8 @@ pub(crate) mod tests {
                     context.child("join"),
                     &workspace,
                     &descriptor,
-                    "https://source.example",
+                    &halo_node::Kept::Address("https://source.example".to_owned()),
+                    &Default::default(),
                     source.clone(),
                     statesync::Unplaced,
                 )

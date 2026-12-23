@@ -12,7 +12,7 @@ id = "programs"
 inputs = [{path = "programs", forge = {repo = "programs", rev = "main"}}, {path = "tools", forge = {repo = "tools", rev = "main"}}]
 runs-on = ["pods"]
 image = "rust-1.96.1"
-steps = ["git config --global --add safe.directory '*'", "ANCHORS=\"$WORK/tools/release/anchors.toml\" ops/release-ducktape.sh programs \"$OUT\""]
+steps = ["git config --global --add safe.directory '*'", "ANCHORS=\"$WORK/tools/release/anchors.toml\" COORDINATORS=\"$WORK/tools/release/coordinators.toml\" ops/release-ducktape.sh programs \"$OUT\""]
 
 [jobs.env]
 DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape/development"

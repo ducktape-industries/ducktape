@@ -11,6 +11,8 @@ use futures::channel::oneshot;
 use futures::future::BoxFuture;
 use node_home::{End, HaloNode, Hold, Holder, Logs, Page, Settings, Workspace};
 
+use crate::reach::Source;
+
 #[derive(Clone, Debug, Default)]
 pub struct Bootstrap {
     pub peers: Option<Vec<String>>,
@@ -185,6 +187,7 @@ fn joining(
     if workspace.halo_node().map_err(said)?.is_some() {
         return Ok(Joining::Joined);
     }
+    let source = Source::read(&node).map_err(said)?;
     let Some(owner) = bootstrap.owner else {
         return Err(Ended::Failed(
             "joining a network needs --owner: the account that owns this halo".to_owned(),
@@ -202,7 +205,7 @@ fn joining(
     let runtime = Config::new().with_storage_directory(workspace.runtime_dir());
     Runner::new(runtime).start(|mut context| async move {
         let key = workspace.identity_or_create(&mut context).map_err(said)?;
-        let joining = crate::join::joined(&workspace, &key, node, owner, hold);
+        let joining = crate::join::joined(&context, &workspace, &key, &source, owner, hold);
         let joined = match stop {
             None => joining.await,
             Some(stop) => tokio::select! {

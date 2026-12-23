@@ -13,8 +13,9 @@ pub enum ServiceVerb {
     #[command(
         about = "register this workspace's node with the service manager and start it; it starts \
                  again at each login, and one already running as this would install it is left \
-                 running. Prints JSON: the address the node answers at and, until a \
-                 network is founded or joined there, the setup code it waits under"
+                 running. Prints JSON: the address the node answers at, until a network is \
+                 founded or joined there the setup code it waits under, and `stops_at_logout`: \
+                 why it would stop when this account logs out, or null"
     )]
     Install,
     #[command(about = "print whether the service manager runs this workspace's node")]
@@ -51,6 +52,7 @@ fn install(workspace: &Workspace, dir: &Path, id: String) -> Result<(), String> 
         "address": address,
         "setup_code": setup_code,
         "workspace": dir.display().to_string(),
+        "stops_at_logout": node_home::stops_at_logout(),
     });
     println!("{installed}");
     Ok(())

@@ -21,7 +21,9 @@ promotes it and nothing builds it again. A setup-mode founding takes the pack
 its release channel's `release.json` names at that time, by its sha256 (README
 § Found a network). Forge pins the `main` commits of programs and app when the stable dispatch arrives. It reuses a going or passed run only for the same inputs. The `programs` check packs the pinned programs checkout:
 it builds that checkout's founding (`make -j"$(nproc)" wasm-founding`) in the
-step's own target folder, and the checkout's `tools/release-pack.sh` packs that
+step's own target folder, puts in it the file `COORDINATORS` names (tools
+`release/coordinators.toml`) as `coordinators.toml`, the coordinators a network founded
+from the pack starts with, and the checkout's `tools/release-pack.sh` packs that
 folder's contents as a zstd tar named by its sha256,
 `programs-<sha256>.tar.zst`, taking cargo's sources from `CARGO_HOME`. Each
 platform's check builds `ducktape` with `DUCKTAPE_PUBLISHED`
@@ -52,7 +54,7 @@ changing what is built.
 
 | check | runs on | output |
 |---|---|---|
-| `programs` | a compute machine (forge's CI, toolchain `rust-1.96.1`) | `programs-<sha256>.tar.zst`, `programs.sha256`, `release.json` (this core commit and its time, the programs commit and pack name of the pack it made, and the commit and time of the repository whose file names the networks the pack recommends, `anchors` and `anchors_time`: the workflow's `ANCHORS`, tools `release/anchors.toml`) |
+| `programs` | a compute machine (forge's CI, toolchain `rust-1.96.1`) | `programs-<sha256>.tar.zst`, `programs.sha256`, `release.json` (this core commit and its time, the programs commit and pack name of the pack it made, and the commit and time of the repository whose files name the networks the pack recommends and its coordinators, `anchors` and `anchors_time`: the workflow's `ANCHORS` and `COORDINATORS`, tools `release/anchors.toml` and `release/coordinators.toml`) |
 | `web` | a compute machine, with the host's `brotli` | `web-<sha256>.tar.zst` (app `ops/web/build.sh` at the pinned app commit), `web.sha256`, `app.time` (its commit time), `app.commit` (the app commit it packed, which each platform check builds `ducktape-found` from) |
 | `linux-x86_64` | a compute machine, linked by the toolchain's zig against glibc 2.28 (`<toolchain>/bin/x86_64-linux-gnu.2.28-cc`, `toolchain/install`), so it runs on any glibc from 2.28 on | `ducktape-linux-x86_64` and `halo-linux-x86_64` (the halo binary, `halo-bin`), each with its `.sha256`, either of which runs as git-remote-duck when called by that name; `ducktape-found-linux-x86_64` (the founding CLI, app `crates/found`) with its `.sha256` |
 | `linux-aarch64` | a compute machine, built the same way against glibc 2.28 (`<toolchain>/bin/aarch64-linux-gnu.2.28-cc`) | `ducktape-linux-aarch64`, `halo-linux-aarch64` and `ducktape-found-linux-aarch64`, each with its `.sha256` |
@@ -65,9 +67,9 @@ A compute run reads none of its machine user's home, so a host's `git duck login
 
 `mirror` records core (`commit`, `time`), app (`app`, `app_time`) and what the
 pack was made from: programs (`programs`, `programs_time`) and the networks it
-recommends (`anchors`, `anchors_time`). Stable never mixes a stale input with a newer one.
+recommends and its coordinators (`anchors`, `anchors_time`). Stable never mixes a stale input with a newer one.
 An advance of either core or app replaces the web pack and platform binaries
-together, and an advance of either programs or the recommended networks replaces the pack. Only those two replace just the founding pack. `ducktape.industries/start` links
+together, and an advance of either programs or the repository that names those networks and coordinators replaces the pack. Only those two replace just the founding pack. `ducktape.industries/start` links
 each binary at `DUCKTAPE_PUBLISHED` by those names.
 
 The stable release's `mirror` runs with `CHANNEL` `stable` and uploads under

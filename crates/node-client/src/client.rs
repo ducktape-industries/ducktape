@@ -837,8 +837,17 @@ impl Client {
     }
 
     pub async fn metrics(&self) -> Result<String> {
+        self.text(route::METRICS).await
+    }
+
+    /// The node's access text, with no invite.
+    pub async fn access(&self) -> Result<String> {
+        self.text(route::ACCESS).await
+    }
+
+    async fn text(&self, route: &str) -> Result<String> {
         let asked = self
-            .read(self.http.get(self.url(route::METRICS)), &Used::default())
+            .read(self.http.get(self.url(route)), &Used::default())
             .await?;
         let response = asked.send().await?;
         Ok(response.error_for_status()?.text().await?)

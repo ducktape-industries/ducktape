@@ -6,6 +6,7 @@ mod built;
 mod config;
 mod cpus;
 mod hold;
+mod logout;
 mod logs;
 mod open_files;
 pub mod service;
@@ -24,12 +25,13 @@ pub use config::{
 };
 pub use cpus::CpuList;
 pub use hold::{End, Hold, Holder, Keeping, NodeEnded, Phase, Record};
+pub use logout::stops_at_logout;
 pub use logs::{Logs, RING};
 pub use open_files::raise_open_file_limit;
 pub use signal::signalled;
 pub use sockets::settle_sockets;
 pub use web::{Page, Pairing, Placement, Web};
-pub use workspace::{Descriptor, HaloNode, HaloOwner, RUNTIME, Stamp, Workspace};
+pub use workspace::{Descriptor, HaloNode, HaloOwner, RUNTIME, Stamp, Workspace, coordinators_in};
 
 pub fn cors() -> tower_http::cors::CorsLayer {
     use tower_http::cors::{Any, CorsLayer};

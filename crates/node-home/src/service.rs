@@ -174,7 +174,7 @@ pub fn keep_private(path: &Path) -> Result<(), String> {
         .map_err(|error| format!("{}: {error}", path.display()))
 }
 
-fn ran(program: &str, arguments: &[&str]) -> Result<String, String> {
+pub(crate) fn ran(program: &str, arguments: &[&str]) -> Result<String, String> {
     let output = Command::new(program)
         .args(arguments)
         .output()

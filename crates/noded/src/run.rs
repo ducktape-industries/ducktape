@@ -31,6 +31,7 @@ use consensus::{
 use futures::StreamExt as _;
 use futures::channel::mpsc;
 use halo::{Class, Halo, Lane, Seat};
+use halo_node::{Kept, Reached};
 use host::{Applied, Layer, Source};
 use node::{Block, Frame, Node, Sequenced, Signing as _};
 use statesync::Anchors as _;
@@ -220,6 +221,7 @@ pub struct Running<E: Context> {
     pump: Handle<()>,
     tasks: Vec<Handle<()>>,
     rpc: crate::server::Rpc,
+    _source: Option<Reached>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -319,9 +321,9 @@ pub fn init<'a, E: Context>(
 pub fn join<'a, E: Context>(
     context: E,
     workspace: &'a Workspace,
-    source: Client,
+    source: halo_node::Source,
     address: Option<Endpoint>,
-    halo: String,
+    halo: Option<String>,
     invite: Option<Invite>,
 ) -> Boxed<'a, Result<()>> {
     Box::pin(adopt(context, workspace, source, address, halo, invite))
@@ -330,14 +332,52 @@ pub fn join<'a, E: Context>(
 pub fn enroll<'a, E: Context>(
     mut context: E,
     workspace: &'a Workspace,
-    source: Client,
-    halo: String,
+    source: halo_node::Source,
+    halo: Option<String>,
     invite: Option<Invite>,
 ) -> Boxed<'a, Result<()>> {
     Box::pin(async move {
-        enrolled(&mut context, workspace, &source, None, halo, invite).await?;
+        workspace.identity_or_create(&mut context)?;
+        let reached = sourced(&context, workspace, &source).await?;
+        enrolled(&mut context, workspace, &reached.client, None, halo, invite).await?;
         Ok(())
     })
+}
+
+pub(crate) async fn sourced<E: Context>(
+    context: &E,
+    workspace: &Workspace,
+    source: &halo_node::Source,
+) -> Result<Reached> {
+    let identity = workspace.identity()?;
+    let context = context.child("source");
+    let reached = halo_node::reached(&context, &identity, source, workspace.dir()).await;
+    asking(reached, identity)
+}
+
+pub(crate) async fn sourced_again<E: Context>(
+    context: &E,
+    workspace: &Workspace,
+    network: &str,
+    kept: &Kept,
+) -> Result<Reached> {
+    let identity = workspace.identity()?;
+    let listed = workspace.listed_coordinators()?;
+    let context = context.child("source");
+    let dir = workspace.dir();
+    let reached = halo_node::reached_again(&context, &identity, kept, network, &listed, dir).await;
+    asking(reached, identity)
+}
+
+fn asking(reached: halo_node::Result<Reached>, identity: PrivateKey) -> Result<Reached> {
+    let mut reached = reached.map_err(crate::node_halo::halo_failed)?;
+    reached.client = reached.client.asking_as(identity);
+    Ok(reached)
+}
+
+pub(crate) fn kept_source(workspace: &Workspace) -> Result<Option<Kept>> {
+    let kept = workspace.source()?.map(|text| Kept::read(&text));
+    kept.transpose().map_err(crate::node_halo::halo_failed)
 }
 
 pub fn invite(identity: &PrivateKey, grant: Grant) -> Invite {
@@ -428,30 +468,43 @@ pub(crate) async fn founded<E: Context>(
 async fn adopt<E: Context>(
     mut context: E,
     workspace: &Workspace,
-    source: Client,
+    source: halo_node::Source,
     address: Option<Endpoint>,
-    halo: String,
+    halo: Option<String>,
     invite: Option<Invite>,
 ) -> Result<()> {
-    let status = enrolled(&mut context, workspace, &source, address, halo, invite).await?;
-    let source = source.asking_as(workspace.identity()?);
+    workspace.identity_or_create(&mut context)?;
+    let reached = sourced(&context, workspace, &source).await?;
+    let member = reached.client.clone();
+    let status = enrolled(&mut context, workspace, &member, address, halo, invite).await?;
     let descriptor = Descriptor {
         network: status.network,
         time: status.time,
         block_time_ms: status.block_time_ms,
     };
-    let base = source.base().to_owned();
     let placing =
-        crate::snapshot::Placing::new(source.clone(), workspace.dir(), workspace.runtime_dir());
-    let exchange = crate::exchange::Synced(source);
-    adopted(context, workspace, &descriptor, &base, exchange, placing).await
+        crate::snapshot::Placing::new(member.clone(), workspace.dir(), workspace.runtime_dir());
+    let exchange = crate::exchange::Synced(member);
+    let kept = source.kept().map_err(crate::node_halo::halo_failed)?;
+    let listed = source.listed();
+    adopted(
+        context,
+        workspace,
+        &descriptor,
+        &kept,
+        &listed,
+        exchange,
+        placing,
+    )
+    .await
 }
 
 pub(crate) async fn adopted<E: Context>(
     context: E,
     workspace: &Workspace,
     descriptor: &Descriptor,
-    base: &str,
+    kept: &Kept,
+    listed: &abi::role::halo::Coordinators,
     exchange: impl statesync::Exchange,
     placing: impl statesync::Place,
 ) -> Result<()> {
@@ -467,7 +520,8 @@ pub(crate) async fn adopted<E: Context>(
     )
     .await?;
     workspace.forget_founding()?;
-    workspace.write_source(base)?;
+    workspace.write_listed_coordinators(listed)?;
+    workspace.write_source(&kept.to_string())?;
     let stamp = crate::Stamp {
         contract: crate::wire::NODE_CONTRACT,
         from: joined.node.tip()?.height + 1,
@@ -480,10 +534,11 @@ async fn enrolled<E: Context>(
     workspace: &Workspace,
     source: &Client,
     address: Option<Endpoint>,
-    halo: String,
+    halo: Option<String>,
     invite: Option<Invite>,
 ) -> Result<crate::Status> {
-    let halo = crate::founding::halo_address(&halo)?;
+    let halo = halo.map(|halo| crate::founding::halo_address(&halo));
+    let halo = halo.transpose()?.unwrap_or_default();
     let identity = workspace.identity_or_create(&mut *context)?;
     let enroll = abi::encode(&carrier::Act::Valset(valset::Act::Enroll {
         address: address.as_ref().map(Endpoint::to_string),
@@ -577,16 +632,17 @@ async fn opened<E: Context>(
     let Some(reason) = reason else {
         return Err(error.into());
     };
-    let Some(source) = workspace.source()? else {
+    let Some(source) = kept_source(workspace)? else {
         return Err(error.into());
     };
+    let reached = sourced_again(context, workspace, &descriptor.network, &source).await?;
     let joined = Box::pin(statesync::join(
         context.child("rejoin"),
         &descriptor.network,
         workspace.dir(),
         descriptor.id(),
         Duration::from_millis(descriptor.block_time_ms),
-        crate::exchange::Synced(Client::new(source).asking_as(workspace.identity()?)),
+        crate::exchange::Synced(reached.client.clone()),
     ))
     .await?;
     workspace.write_anchor(&joined.anchor)?;
@@ -636,7 +692,7 @@ async fn start<E: Context>(
     )
     .await?;
     let (coordinators, _) = watch::channel(abi::role::halo::Coordinators::default());
-    coordinate_halo(&halo, &this.node, tip.height, &coordinators).await;
+    coordinate_halo(&halo, workspace, &this.node, tip.height, &coordinators).await;
     let ThisNode {
         descriptor,
         identity,
@@ -723,6 +779,7 @@ async fn start<E: Context>(
             listeners.p2p,
             member_cap,
             cadence,
+            crate::transport::over_halo(halo.clone()),
         )?;
     if !solo {
         tracker.track(epoch, &members);
@@ -950,10 +1007,17 @@ async fn start<E: Context>(
         daemon.opened(head);
     }
 
-    let source = workspace
-        .source()?
-        .map(|base| Client::using(reqwest::Client::builder(), base, SOURCE_KEEPALIVE))
-        .transpose()?;
+    let source = match kept_source(workspace)? {
+        None => None,
+        Some(Kept::Address(base)) => {
+            let client = Client::using(reqwest::Client::builder(), base, SOURCE_KEEPALIVE)?;
+            Some(Reached::at(client))
+        }
+        Some(Kept::Member(node)) => {
+            let reached = halo_node::through(daemon.halo.clone(), node, workspace.dir());
+            Some(reached.map_err(crate::node_halo::halo_failed)?)
+        }
+    };
     if let Some(blob) = core_awaited {
         fetch_core(&daemon, blob);
     }
@@ -966,7 +1030,7 @@ async fn start<E: Context>(
             consensus,
             tracker,
             tally,
-            source: source.clone(),
+            source: source.as_ref().map(|reached| reached.client.clone()),
             query_fuel: load.query_fuel.map(NonZeroU64::get),
             rpc_cpus,
             unmarked: None,
@@ -999,9 +1063,10 @@ async fn start<E: Context>(
         load.rpc_cpus,
         load.rpc_blocking_threads,
     )?;
-    if let (Some(source), Some(handle)) = (source, rpc.handle()) {
-        handle.spawn(crate::retain::hold(daemon.clone(), source.clone()));
-        handle.spawn(crate::fill::fill(daemon.clone(), source, following));
+    if let (Some(reached), Some(handle)) = (&source, rpc.handle()) {
+        let client = reached.client.clone();
+        handle.spawn(crate::retain::hold(daemon.clone(), client.clone()));
+        handle.spawn(crate::fill::fill(daemon.clone(), client, following));
     }
     if let Some(handle) = rpc.handle() {
         crate::state_lane::spawn(daemon.clone(), handle);
@@ -1068,6 +1133,7 @@ async fn start<E: Context>(
         pump,
         tasks,
         rpc,
+        _source: source,
     })
 }
 
@@ -1396,6 +1462,7 @@ async fn halo_coordinators<E: Context>(node: &Node<E>) -> Result<abi::role::halo
 
 async fn coordinate_halo<E: Context>(
     halo: &Halo,
+    workspace: &Workspace,
     node: &Node<E>,
     height: u64,
     held: &watch::Sender<abi::role::halo::Coordinators>,
@@ -1403,6 +1470,16 @@ async fn coordinate_halo<E: Context>(
     match halo_coordinators(node).await {
         Ok(listed) => {
             halo.coordinate(node_client::coordinator_seats(&listed));
+            if let Err(error) = workspace.write_listed_coordinators(&listed) {
+                tracing::warn!(
+                    target: "ducktape::halo",
+                    event = "halo_uncoordinated",
+                    height,
+                    %error,
+                    reason = "coordinators_unwritten",
+                    "a sync that finds no state reaches its source through the coordinators listed before"
+                );
+            }
             held.send_replace(listed);
         }
         Err(error) => tracing::warn!(
@@ -1417,7 +1494,8 @@ async fn coordinate_halo<E: Context>(
 }
 
 async fn retable_halo<E: Context>(daemon: &Daemon<E>, node: &Node<E>, height: u64) {
-    coordinate_halo(&daemon.halo, node, height, &daemon.coordinators).await;
+    let workspace = Workspace::at(&daemon.dir);
+    coordinate_halo(&daemon.halo, &workspace, node, height, &daemon.coordinators).await;
     match halo_lanes(node).await {
         Ok(lanes) => tabled(&daemon.halo, lanes, height),
         Err(error) => tracing::warn!(

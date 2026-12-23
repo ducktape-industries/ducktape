@@ -20,6 +20,7 @@ mod desktop;
 mod door;
 mod env;
 mod http;
+mod lacks;
 mod lane;
 mod locks;
 mod process;
@@ -65,6 +66,7 @@ use tenancy::{Tenancy, Work};
 pub(crate) const TARGET: &str = "ducktape::placed";
 const FOLDERS: &str = "placed";
 const LOGS: &str = "process-logs";
+const UNDISPLAYED: &str = "this computer's halo was handed no display";
 
 pub(crate) struct NodeApi {
     pub(crate) client: Client,
@@ -81,6 +83,7 @@ pub(crate) struct Host {
     unrunnable: BTreeMap<String, Unrunnable>,
     reconciled: Reconciled,
     accepts: Vec<Capability>,
+    lacked: lacks::Lacked,
     description: Description,
     way_moves: watch::Receiver<u64>,
 }
@@ -230,7 +233,7 @@ impl Host {
         doors: Doors,
     ) -> Host {
         let me = key.public_key().as_ref().to_vec();
-        let accepts = grants_served(accepts, &ready, &desktop);
+        let (accepts, lacked) = grants_served(accepts, &ready, &desktop);
         let served = Served {
             client: api.client,
             key,
@@ -259,6 +262,7 @@ impl Host {
             unrunnable: BTreeMap::new(),
             reconciled: Reconciled::Owed,
             accepts,
+            lacked,
             description: Description::Owed,
             way_moves,
         }
@@ -430,6 +434,7 @@ impl Host {
                 for unrunnable in self.unrunnable.values_mut() {
                     unrunnable.answered = None;
                 }
+                self.say_lacked().await;
             }
             Err(refusal) => {
                 tracing::warn!(
@@ -440,6 +445,31 @@ impl Host {
                 );
                 self.description = Description::Refused;
             }
+        }
+    }
+
+    async fn say_lacked(&self) {
+        if self.lacked.is_empty() {
+            return;
+        }
+        let node = self.served.client.sessioned();
+        let said = match lacks::told(&node, &self.lacked).await {
+            Ok((program, op)) => (self.served.land(&node, &program, op).await)
+                .map(drop)
+                .map_err(|refusal| refusal.sentence),
+            Err(lacks::Unsaid::Untaken) => Err(
+                "the network's halo program takes no reason yet, only which grants it cannot do"
+                    .to_owned(),
+            ),
+            Err(lacks::Unsaid::Unread(why)) => Err(why),
+        };
+        if let Err(why) = said {
+            tracing::warn!(
+                target: TARGET,
+                event = "halo_lacks_unsaid",
+                %why,
+                "the network was not told why this computer cannot take a grant; the halo tells it again when it starts"
+            );
         }
     }
 
@@ -872,37 +902,29 @@ fn grants_served(
     accepts: Vec<Capability>,
     ready: &compute::ready::Readiness,
     desktop: &desktop::Shown,
-) -> Vec<Capability> {
-    let confined = match ready.refused() {
-        None => true,
-        Some(why) => {
-            if accepts.contains(&Capability::Process) {
-                tracing::warn!(
-                    target: TARGET,
-                    event = "process_unaccepted",
-                    %why,
-                    "this computer runs no confined work, so it does not accept the process grant"
-                );
-            }
-            false
-        }
-    };
+) -> (Vec<Capability>, lacks::Lacked) {
     let displayed = desktop.is_some();
-    let shown = |grant: &Capability| matches!(grant, Capability::Screen | Capability::Input);
-    if !displayed && accepts.iter().any(shown) {
+    let lack = |grant: &Capability| match grant {
+        Capability::Process => ready.refused().map(str::to_owned),
+        Capability::Screen | Capability::Input if !displayed => Some(UNDISPLAYED.to_owned()),
+        _ => None,
+    };
+    let lacked: lacks::Lacked = (accepts.iter())
+        .filter_map(|grant| Some((*grant, lack(grant)?)))
+        .collect();
+    for (grant, why) in &lacked {
         tracing::warn!(
             target: TARGET,
-            event = "desktop_unaccepted",
-            "this halo was handed no display, so it does not accept the screen and input grants"
+            event = "grant_unaccepted",
+            grant = grant.as_str(),
+            %why,
+            "this computer cannot do this grant, so it does not accept it"
         );
     }
-    (accepts.into_iter())
-        .filter(|grant| match grant {
-            Capability::Process => confined,
-            Capability::Screen | Capability::Input => displayed,
-            _ => true,
-        })
-        .collect()
+    let accepts = (accepts.into_iter())
+        .filter(|grant| lack(grant).is_none())
+        .collect();
+    (accepts, lacked)
 }
 
 fn followed(renames: Vec<(ProgramId, ProgramId)>) -> BTreeMap<ProgramId, ProgramId> {
@@ -1405,7 +1427,10 @@ mod current_tests {
         let refused = compute::ready::Readiness::Refused("no bwrap here".to_owned());
         assert_eq!(
             grants_served(all.clone(), &refused, &None),
-            [Capability::Shell, Capability::Submit]
+            (
+                vec![Capability::Shell, Capability::Submit],
+                vec![(Capability::Process, "no bwrap here".to_owned())]
+            )
         );
         assert_eq!(
             grants_served(
@@ -1417,7 +1442,7 @@ mod current_tests {
                 },
                 &None
             ),
-            all
+            (all, Vec::new())
         );
     }
 
@@ -1442,10 +1467,13 @@ mod current_tests {
             opened: Vec::new(),
         };
         assert_eq!(
-            grants_served(all.clone(), &ready, &None),
+            grants_served(all.clone(), &ready, &None).0,
             [Capability::Shell]
         );
         let shown: desktop::Shown = Some(Arc::new(Dark));
-        assert_eq!(grants_served(all.clone(), &ready, &shown), all);
+        assert_eq!(
+            grants_served(all.clone(), &ready, &shown),
+            (all, Vec::new())
+        );
     }
 }

@@ -192,13 +192,12 @@ mod program {
             let mut roster = Roster::read(ctx)?;
             match abi::decode(payload)? {
                 Op::Enroll { address, halo, .. } => {
-                    if halo.is_empty() {
-                        return Err(Refusal::new(
-                            reason::INVALID_INPUT,
-                            "a member names its halo",
-                        ));
+                    let introduced = halo.is_empty();
+                    roster.enroll(signer.clone(), address, halo);
+                    roster.haloless.retain(|held| held != signer);
+                    if introduced {
+                        roster.haloless.push(signer.clone());
                     }
-                    roster.enroll(signer.clone(), address, halo)
                 }
                 Op::SetHalo { halo } => {
                     let member = roster.member(signer).ok_or_else(not_a_member)?;

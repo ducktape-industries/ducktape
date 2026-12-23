@@ -1,0 +1,352 @@
+use std::future::Future;
+
+use commonware_runtime::{Runner as _, Supervisor as _, tokio as runtime};
+use futures::FutureExt as _;
+use halo::nat::{Internet, Kind, Router};
+use node_seal::reach::{Access, Coordinator, Proof};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+use super::*;
+
+const CHAIN: &str = "home-1";
+const HALO: u16 = 9100;
+const MEETING: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 1);
+const HOME: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 7);
+const OTHER_HOME: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 9);
+
+struct Vouching {
+    node: PublicKey,
+    invite: [u8; 32],
+}
+
+impl halo::Admission for Vouching {
+    fn admits(
+        &self,
+        key: PublicKey,
+        proof: Option<Vec<u8>>,
+    ) -> futures::future::BoxFuture<'static, bool> {
+        let proven = proof.as_deref().and_then(Proof::read);
+        let invite = proven.and_then(|proof| proof.invite(self.node.as_ref(), key.as_ref()));
+        futures::future::ready(invite == Some(self.invite)).boxed()
+    }
+
+    fn strangers(&self) -> bool {
+        true
+    }
+}
+
+fn udp() -> Udp {
+    UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().into()
+}
+
+fn behind(kind: Kind, public: Ipv4Addr, internet: &Internet) -> Udp {
+    let router = Router::new(kind, public, internet);
+    Udp::Abstract(router.behind(HALO).unwrap())
+}
+
+fn lanes() -> Vec<Lane> {
+    vec![Lane {
+        name: halo_lane::LANE.to_owned(),
+        id: 0,
+        cap: Class::Client,
+        enabled: true,
+        pinned: false,
+        since: 0,
+    }]
+}
+
+fn started(
+    context: &runtime::Context,
+    identity: &PrivateKey,
+    udp: Udp,
+    admission: Option<Arc<dyn halo::Admission>>,
+) -> Halo {
+    let halo = laneless(context, identity, udp, admission);
+    halo.plane().lanes(lanes());
+    halo
+}
+
+fn laneless(
+    context: &runtime::Context,
+    identity: &PrivateKey,
+    udp: Udp,
+    admission: Option<Arc<dyn halo::Admission>>,
+) -> Halo {
+    let config = halo::Config {
+        chain: CHAIN.to_owned(),
+        egress_bytes_per_sec: None,
+        udp,
+        queues: halo::Queues::default(),
+        reach: halo::Https::shared(),
+        admission,
+    };
+    Halo::start(context, identity.clone(), config).unwrap()
+}
+
+fn seat(key: PublicKey, halo: Option<String>) -> Seat {
+    Seat {
+        key,
+        halo,
+        https: None,
+        validator: false,
+    }
+}
+
+fn answering(halo: &Halo) {
+    let Ok(lane) = halo.plane().streams(halo_lane::LANE, 8) else {
+        panic!("the lane is bound once");
+    };
+    tokio::spawn(async move {
+        while let Some(inbound) = lane.accept().await {
+            let mut stream = Box::pin(inbound.stream);
+            let mut asked = Vec::new();
+            while !asked.ends_with(b"\r\n\r\n") {
+                asked.push(stream.read_u8().await.unwrap());
+            }
+            let answer = b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\nconnection: close\r\n\r\nthere";
+            stream.write_all(answer).await.unwrap();
+            stream.shutdown().await.unwrap();
+        }
+    });
+}
+
+async fn said(client: &Client) -> String {
+    let asked = client.http().get(format!("{}/v1/status", client.base()));
+    asked.send().await.unwrap().text().await.unwrap()
+}
+
+fn access(node: &PrivateKey, coordinators: Vec<Coordinator>) -> node_seal::reach::Signed {
+    let access = Access {
+        node: node.public_key().as_ref().try_into().unwrap(),
+        chain: CHAIN.to_owned(),
+        coordinators,
+        sequence: 1,
+    };
+    access.sign(node)
+}
+
+fn run<F: Future<Output = ()>>(test: impl FnOnce(runtime::Context) -> F) {
+    runtime::Runner::default().start(test);
+}
+
+#[test]
+fn a_node_behind_a_router_is_reached_with_the_text_its_app_shows() {
+    run(|context| async move {
+        let [meeting, node, joining] = [1, 2, 3].map(PrivateKey::from_seed);
+        let internet = Internet::default();
+        let _coordinator = halo::Coordinator::start(
+            &context.child("meeting"),
+            meeting.clone(),
+            behind(Kind::Open, MEETING, &internet),
+        )
+        .unwrap();
+        let listed = Coordinator {
+            key: meeting.public_key().as_ref().try_into().unwrap(),
+            at: format!("{MEETING}:{HALO}"),
+        };
+        let pass = Pass::inviting(access(&node, vec![listed]));
+        let vouching = Vouching {
+            node: node.public_key(),
+            invite: pass.invite_key().unwrap(),
+        };
+        let member = started(
+            &context.child("node"),
+            &node,
+            behind(Kind::Cone, HOME, &internet),
+            Some(Arc::new(vouching)),
+        );
+        answering(&member);
+        member.coordinate(coordinator_seats(&listed_in(&pass)));
+        member.linked(&meeting.public_key()).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let Ok(Source::Access(shown)) = Source::read(&pass.write()) else {
+            panic!("an access text reads as one");
+        };
+        let reached = introduced(
+            &context.child("joining"),
+            &joining,
+            Meeting::invited(&shown, &joining.public_key()).unwrap(),
+            dir.path(),
+            behind(Kind::Cone, OTHER_HOME, &internet),
+        )
+        .await
+        .unwrap();
+        assert_eq!(said(&reached.client).await, "there");
+        drop(reached);
+        member.unlinked(&joining.public_key()).await;
+    });
+}
+
+async fn untold(context: &runtime::Context) -> (Halo, Halo, PublicKey) {
+    let [node, joining] = [2, 3].map(PrivateKey::from_seed);
+    let member = laneless(&context.child("node"), &node, udp(), None);
+    let own = laneless(&context.child("joining"), &joining, udp(), None);
+    let at = own.udp().unwrap().to_string();
+    member.seat([seat(joining.public_key(), Some(at))]);
+    own.linked(&node.public_key()).await;
+    (member, own, node.public_key())
+}
+
+#[test]
+fn a_join_waits_for_the_lanes_its_node_tells() {
+    run(|context| async move {
+        let (member, own, node) = untold(&context).await;
+        let told = lanes_told(&own, &node, &[]);
+        futures::pin_mut!(told);
+        assert!(futures::poll!(told.as_mut()).is_pending());
+        member.plane().lanes(lanes());
+        let told = told.await.unwrap().into_iter().map(|lane| lane.name);
+        assert_eq!(told.collect::<Vec<_>>(), [halo_lane::LANE]);
+    });
+}
+
+#[test]
+fn a_node_that_leaves_before_it_tells_its_lanes_ends_the_join() {
+    run(|context| async move {
+        let (member, own, node) = untold(&context).await;
+        let told = lanes_told(&own, &node, &[]);
+        futures::pin_mut!(told);
+        assert!(futures::poll!(told.as_mut()).is_pending());
+        member.seat([]);
+        let Err(why) = told.await else {
+            panic!("took lanes no node told");
+        };
+        assert!(
+            why.to_string().contains("no coordinator is listed"),
+            "{why}"
+        );
+    });
+}
+
+#[test]
+fn a_running_node_reaches_its_source_over_its_own_halo() {
+    run(|context| async move {
+        let [node, joined] = [2, 3].map(PrivateKey::from_seed);
+        let member = started(&context.child("node"), &node, udp(), None);
+        answering(&member);
+        let own = Arc::new(started(&context.child("joined"), &joined, udp(), None));
+        linked(&member, &joined, &own, &node).await;
+        let dir = tempfile::tempdir().unwrap();
+        let reached = through(own, node.public_key(), dir.path()).unwrap();
+        assert_eq!(said(&reached.client).await, "there");
+    });
+}
+
+async fn linked(member: &Halo, joined: &PrivateKey, own: &Halo, node: &PrivateKey) {
+    let at = |halo: &Halo| Some(halo.udp().unwrap().to_string());
+    member.seat([seat(joined.public_key(), at(own))]);
+    own.seat([seat(node.public_key(), at(member))]);
+    own.linked(&node.public_key()).await;
+}
+
+#[test]
+fn a_source_that_is_away_fails_what_it_is_asked_so_its_node_turns_to_the_other_members() {
+    run(|context| async move {
+        let [node, joined] = [2, 3].map(PrivateKey::from_seed);
+        let own = Arc::new(started(&context.child("joined"), &joined, udp(), None));
+        own.peer([seat(node.public_key(), None)]);
+        let away = PrivateKey::from_seed(9).public_key();
+        own.coordinate([seat(away, Some("a name with no port".to_owned()))]);
+        let dir = tempfile::tempdir().unwrap();
+        let reached = through(own, node.public_key(), dir.path()).unwrap();
+        assert!(reached.client.status().await.is_err());
+    });
+}
+
+#[test]
+fn a_source_whose_link_goes_fails_the_request_it_had_taken() {
+    run(|context| async move {
+        let [node, joined] = [2, 3].map(PrivateKey::from_seed);
+        let member = started(&context.child("node"), &node, udp(), None);
+        let Ok(lane) = member.plane().streams(halo_lane::LANE, 8) else {
+            panic!("the lane is bound once");
+        };
+        let own = Arc::new(started(&context.child("joined"), &joined, udp(), None));
+        linked(&member, &joined, &own, &node).await;
+        let dir = tempfile::tempdir().unwrap();
+        let reached = through(own, node.public_key(), dir.path()).unwrap();
+        let client = reached.client.clone();
+        let asking = tokio::spawn(async move { client.status().await.is_err() });
+        let _taken = lane.accept().await.unwrap();
+        member.seat([]);
+        member.unlink(&joined.public_key());
+        assert!(asking.await.unwrap());
+    });
+}
+
+#[test]
+fn a_kept_source_is_an_address_or_the_nodes_key_and_reads_back() {
+    let given = |text: &str| Source::read(text).map(|source| source.kept().unwrap());
+    let url = "https://a.example.org";
+    let address = given(&format!(" {url}\n")).unwrap();
+    assert_eq!(address, Kept::Address(url.to_owned()));
+    assert_eq!(address.to_string(), url);
+    let node = PrivateKey::from_seed(2);
+    let shown = Pass::inviting(access(&node, Vec::new())).write();
+    let member = given(&shown).unwrap();
+    assert_eq!(member, Kept::Member(node.public_key()));
+    for kept in [address, member] {
+        assert_eq!(Kept::read(&kept.to_string()).unwrap(), kept);
+    }
+    assert!(Kept::read("halo:00").is_err());
+    let cut = &shown[..shown.len() - 4];
+    assert!(given(cut).is_err(), "a cut text is no address");
+}
+
+#[test]
+fn a_kept_member_is_met_only_where_its_network_lists_now() {
+    run(|context| async move {
+        let [node, joined] = [2, 3].map(PrivateKey::from_seed);
+        let kept = Kept::Member(node.public_key());
+        let none = Coordinators::default();
+        let dir = tempfile::tempdir().unwrap();
+        let again = reached_again(&context, &joined, &kept, CHAIN, &none, dir.path()).await;
+        let Err(why) = again else {
+            panic!("reached a node through no coordinator");
+        };
+        assert!(
+            why.to_string().contains("no coordinator is listed"),
+            "{why}"
+        );
+    });
+}
+
+#[test]
+fn an_access_text_naming_no_coordinator_says_so() {
+    run(|context| async move {
+        let pass = Pass::inviting(access(&PrivateKey::from_seed(2), Vec::new()));
+        let dir = tempfile::tempdir().unwrap();
+        let joining = PrivateKey::from_seed(3);
+        let source = Source::Access(Box::new(pass));
+        let Err(why) = reached(&context, &joining, &source, dir.path()).await else {
+            panic!("reached a node through no coordinator");
+        };
+        assert!(
+            why.to_string().contains("no coordinator is listed"),
+            "{why}"
+        );
+    });
+}
+
+#[test]
+fn an_unreached_node_is_told_by_what_each_coordinator_did() {
+    let key = PrivateKey::from_seed(9).public_key();
+    let coordinators = [seat(key.clone(), Some("meet.example:9100".to_owned()))];
+    let told = |step| unreached(&coordinators, &[(key.clone(), step)]);
+    let steps = [
+        (Unmet::Unreached, "did not answer this computer"),
+        (Unmet::Unlinked, "holds no link to the node"),
+        (Unmet::Undialed { inside: true }, "inside one network"),
+        (
+            Unmet::Undialed { inside: false },
+            "neither could open a path",
+        ),
+    ];
+    for (step, words) in steps {
+        let said = told(step);
+        assert!(said.contains("meet.example:9100"), "{said}");
+        assert!(said.contains(words), "{said}");
+    }
+    assert!(unreached(&[], &[]).contains("no coordinator is listed"));
+}

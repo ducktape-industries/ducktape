@@ -12,3 +12,4 @@ clap = { workspace = true }
 ducktape-home = { workspace = true }
 halo-node = { workspace = true }
 node-home = { workspace = true }
+serde_json = { workspace = true }

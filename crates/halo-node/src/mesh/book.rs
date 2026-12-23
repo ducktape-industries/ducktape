@@ -1,5 +1,6 @@
 //! The halo's peer book: every relay it has known, kept on disk and only ever added to, so no
-//! chain row and no restart takes away a relay it could reach, with the last lanes table read.
+//! chain row and no restart takes away a relay it could reach, with the last lanes table read,
+//! the network's coordinators and, where an access text named it, the member it entered through.
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -30,6 +31,28 @@ struct Peer {
 struct Kept {
     peers: Vec<Peer>,
     lanes: Option<String>,
+    #[serde(default)]
+    coordinators: Vec<Coordinator>,
+    #[serde(default)]
+    entry: Option<Entered>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Coordinator {
+    key: String,
+    at: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Entered {
+    key: String,
+    proof: Option<String>,
+}
+
+/// The member an access text named, and the proof its invite gave this halo's key.
+pub(crate) struct Entry {
+    pub(crate) key: PublicKey,
+    pub(crate) proof: Option<Vec<u8>>,
 }
 
 pub(crate) struct Book {
@@ -55,9 +78,21 @@ fn read_kept(path: &Path) -> Kept {
     }
 }
 
-fn key_of(peer: &Peer) -> Option<PublicKey> {
-    let bytes = hex::decode(&peer.key).ok()?;
+fn key_of(hex: &str) -> Option<PublicKey> {
+    let bytes = hex::decode(hex).ok()?;
     PublicKey::decode(Copying(bytes.as_slice())).ok()
+}
+
+fn listed(coordinators: &[Seat]) -> Vec<Coordinator> {
+    coordinators
+        .iter()
+        .filter_map(|seat| {
+            Some(Coordinator {
+                key: hex::encode(seat.key.as_ref()),
+                at: seat.halo.clone()?,
+            })
+        })
+        .collect()
 }
 
 fn now_ms() -> u64 {
@@ -112,13 +147,59 @@ impl Book {
         known.is_none() || *peer != before
     }
 
+    pub(crate) fn entered(&mut self, entry: &Entry, coordinators: &[Seat]) {
+        self.kept.entry = Some(Entered {
+            key: hex::encode(entry.key.as_ref()),
+            proof: entry.proof.as_ref().map(hex::encode),
+        });
+        self.kept.coordinators = listed(coordinators);
+        self.add_one(Seat {
+            key: entry.key.clone(),
+            halo: None,
+            https: None,
+            validator: false,
+        });
+        self.save();
+    }
+
+    pub(crate) fn entry(&self) -> Option<Entry> {
+        let entered = self.kept.entry.as_ref()?;
+        let proof = entered.proof.as_ref();
+        Some(Entry {
+            key: key_of(&entered.key)?,
+            proof: proof.and_then(|proof| hex::decode(proof).ok()),
+        })
+    }
+
+    pub(crate) fn keep_coordinators(&mut self, coordinators: &[Seat]) {
+        let coordinators = listed(coordinators);
+        let moved = self.kept.coordinators != coordinators;
+        if moved {
+            self.kept.coordinators = coordinators;
+            self.save();
+        }
+    }
+
+    pub(crate) fn coordinators(&self) -> Vec<Seat> {
+        (self.kept.coordinators.iter())
+            .filter_map(|coordinator| {
+                Some(Seat {
+                    key: key_of(&coordinator.key)?,
+                    halo: Some(coordinator.at.clone()),
+                    https: None,
+                    validator: false,
+                })
+            })
+            .collect()
+    }
+
     pub(crate) fn seats(&self) -> Vec<Seat> {
         self.kept
             .peers
             .iter()
             .filter_map(|peer| {
                 Some(Seat {
-                    key: key_of(peer)?,
+                    key: key_of(&peer.key)?,
                     halo: peer.halo.clone(),
                     https: peer.https.clone(),
                     validator: peer.validator,
@@ -141,14 +222,17 @@ impl Book {
 
     pub(crate) fn on_this_host(&self) -> HashMap<PublicKey, String> {
         (self.kept.peers.iter())
-            .filter_map(|peer| Some((key_of(peer)?, peer.on_this_host.clone()?)))
+            .filter_map(|peer| Some((key_of(&peer.key)?, peer.on_this_host.clone()?)))
             .collect()
     }
 
     pub(crate) fn by_last_served(&self) -> Vec<PublicKey> {
         let mut peers: Vec<&Peer> = self.kept.peers.iter().collect();
         peers.sort_by_key(|peer| std::cmp::Reverse(peer.served_ms));
-        peers.into_iter().filter_map(key_of).collect()
+        peers
+            .into_iter()
+            .filter_map(|peer| key_of(&peer.key))
+            .collect()
     }
 
     fn peer_mut(&mut self, key: &PublicKey) -> Option<&mut Peer> {

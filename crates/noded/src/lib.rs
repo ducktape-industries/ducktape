@@ -63,7 +63,7 @@ use std::sync::Arc;
 use abi::{ProgramId, Refusal, reason};
 use consensus::{Network, Votes};
 use host::Applied;
-use node::{Checked, Preconfirm, Source, Taken};
+use node::{Checked, Preconfirm, Taken};
 use tokio::sync::watch;
 
 pub use ::halo_lane::LANE as HALO_LANE;
@@ -75,6 +75,7 @@ pub use cores::pin_block_threads;
 pub use endpoint::{Endpoint, Scheme};
 pub use fork::{Forked, fork};
 pub use founding::Founding;
+pub use halo_node::Source;
 pub use home::{DescriptorChain, runtime_config};
 pub use mesh::Mesh;
 pub use node_client::{Client, Pooled, Upload};
@@ -88,6 +89,7 @@ pub use node_home::signalled;
 pub use node_home::{Descriptor, HaloNode, Stamp, Workspace};
 pub use node_home::{Page, Pairing, Placement, Web};
 pub use node_seal::SetupCode;
+pub use node_seal::reach::Pass;
 pub use published::{CLIENTS, PUBLISHER, client_record};
 pub use roll::{Rolled, roll};
 pub use run::{
@@ -315,7 +317,7 @@ impl<E: Context> Daemon<E> {
     pub async fn submit(
         &self,
         frame: Vec<u8>,
-        source: Source,
+        source: node::Source,
         preconfirm: Preconfirm,
     ) -> Result<std::result::Result<Taken, Refusal>> {
         let checked = match self.admit(frame.into()).await? {
@@ -336,7 +338,7 @@ impl<E: Context> Daemon<E> {
     pub(crate) async fn take(
         &self,
         checked: Checked,
-        source: Source,
+        source: node::Source,
         preconfirm: Preconfirm,
     ) -> Result<std::result::Result<Taken, Refusal>> {
         self.pool.submit(checked, source, preconfirm).await
@@ -362,7 +364,7 @@ impl<E: Context> Daemon<E> {
             Ok(checked) => checked,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        self.take(checked, Source::Client, preconfirm).await
+        self.take(checked, node::Source::Client, preconfirm).await
     }
 
     pub(crate) async fn advance(&self, height: u64) -> Result<u64> {

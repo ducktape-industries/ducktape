@@ -1,6 +1,7 @@
 //! How mesh connections reach other nodes. The mesh dials each member at a loopback bridge
-//! that carries the bytes to the member's tcp, tls, ws or wss endpoint; tls and websocket
-//! connections that arrive at this node are carried into the mesh's own listener.
+//! that carries the bytes to the member's tcp, tls, ws or wss endpoint, or over halo to one no
+//! address reaches; tls and websocket connections that arrive at this node, over halo included,
+//! are carried into the mesh's own listener.
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -8,7 +9,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures::{Sink, SinkExt as _, Stream, StreamExt as _};
+use commonware_cryptography::ed25519::PublicKey;
+use futures::future::BoxFuture;
+use futures::{FutureExt as _, Sink, SinkExt as _, Stream, StreamExt as _};
+use halo::{Class, Halo};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
@@ -114,9 +118,52 @@ pub fn acceptor() -> Result<TlsAcceptor> {
     Ok(TlsAcceptor::from(Arc::new(server)))
 }
 
-pub struct Bridges {
+/// Where the mesh meets a member: at the endpoint it names, or by its key over halo.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Meeting {
+    At(Endpoint),
+    OverHalo(PublicKey),
+}
+
+impl std::fmt::Display for Meeting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Meeting::At(endpoint) => write!(f, "{endpoint}"),
+            Meeting::OverHalo(member) => write!(f, "halo:{member}"),
+        }
+    }
+}
+
+pub trait Duplex: AsyncRead + AsyncWrite + Send {}
+
+impl<S: AsyncRead + AsyncWrite + Send> Duplex for S {}
+
+pub type Carried = std::pin::Pin<Box<dyn Duplex>>;
+
+pub type OverHalo = Arc<dyn Fn(PublicKey) -> BoxFuture<'static, io::Result<Carried>> + Send + Sync>;
+
+pub fn over_halo(halo: Arc<Halo>) -> OverHalo {
+    Arc::new(move |member| {
+        let halo = halo.clone();
+        async move {
+            let plane = halo.plane();
+            let opened = plane.open(halo_lane::LANE, &member, Class::Member, &[]);
+            let stream = opened.await.map_err(io::Error::other)?;
+            Ok(Box::pin(stream) as Carried)
+        }
+        .boxed()
+    })
+}
+
+#[derive(Clone)]
+struct Dialer {
     client: Arc<ClientConfig>,
-    open: HashMap<Endpoint, Bridge>,
+    halo: OverHalo,
+}
+
+pub struct Bridges {
+    dialer: Dialer,
+    open: HashMap<Meeting, Bridge>,
 }
 
 struct Bridge {
@@ -125,16 +172,16 @@ struct Bridge {
 }
 
 impl Bridges {
-    pub fn new(client: Arc<ClientConfig>) -> Bridges {
+    pub fn new(client: Arc<ClientConfig>, halo: OverHalo) -> Bridges {
         Bridges {
-            client,
+            dialer: Dialer { client, halo },
             open: HashMap::new(),
         }
     }
 
-    pub fn keep(&mut self, endpoints: &HashSet<Endpoint>) {
-        self.open.retain(|endpoint, bridge| {
-            let kept = endpoints.contains(endpoint);
+    pub fn keep(&mut self, meetings: &HashSet<Meeting>) {
+        self.open.retain(|meeting, bridge| {
+            let kept = meetings.contains(meeting);
             if !kept {
                 bridge.accepting.abort();
             }
@@ -142,8 +189,13 @@ impl Bridges {
         });
     }
 
-    pub fn local(&mut self, endpoint: &Endpoint) -> io::Result<SocketAddr> {
-        if let Some(bridge) = self.open.get(endpoint) {
+    #[cfg(test)]
+    pub fn holds(&self, meeting: &Meeting) -> bool {
+        self.open.contains_key(meeting)
+    }
+
+    pub fn local(&mut self, meeting: &Meeting) -> io::Result<SocketAddr> {
+        if let Some(bridge) = self.open.get(meeting) {
             return Ok(bridge.local);
         }
         let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
@@ -151,9 +203,9 @@ impl Bridges {
         let local = listener.local_addr()?;
         let listener = TcpListener::from_std(listener)?;
         let accepting =
-            tokio::spawn(outbound(listener, endpoint.clone(), self.client.clone())).abort_handle();
+            tokio::spawn(outbound(listener, meeting.clone(), self.dialer.clone())).abort_handle();
         self.open
-            .insert(endpoint.clone(), Bridge { local, accepting });
+            .insert(meeting.clone(), Bridge { local, accepting });
         Ok(local)
     }
 }
@@ -175,16 +227,16 @@ async fn accepted(listener: &TcpListener) -> TcpStream {
     }
 }
 
-async fn outbound(listener: TcpListener, endpoint: Endpoint, client: Arc<ClientConfig>) {
+async fn outbound(listener: TcpListener, meeting: Meeting, dialer: Dialer) {
     loop {
         let mesh = accepted(&listener).await;
-        let endpoint = endpoint.clone();
-        let client = client.clone();
+        let meeting = meeting.clone();
+        let dialer = dialer.clone();
         tokio::spawn(async move {
-            if let Err(error) = carry(mesh, &endpoint, client).await {
+            if let Err(error) = carry(mesh, &meeting, dialer).await {
                 tracing::debug!(
                     target: "ducktape::mesh",
-                    %endpoint,
+                    endpoint = %meeting,
                     %error,
                     "a bridged connection ended"
                 );
@@ -197,15 +249,12 @@ enum Remote {
     Tcp(TcpStream),
     Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
     WebSocket(Box<WebSocketStream<MaybeTlsStream<TcpStream>>>),
+    Halo(Box<WebSocketStream<Carried>>),
 }
 
-async fn carry(
-    mut mesh: TcpStream,
-    endpoint: &Endpoint,
-    client: Arc<ClientConfig>,
-) -> io::Result<()> {
+async fn carry(mut mesh: TcpStream, meeting: &Meeting, dialer: Dialer) -> io::Result<()> {
     mesh.set_nodelay(true)?;
-    let (remote, early) = opened(&mut mesh, endpoint, client).await?;
+    let (remote, early) = opened(&mut mesh, meeting, dialer).await?;
     match remote {
         Remote::Tcp(mut stream) => {
             stream.write_all(&early).await?;
@@ -215,32 +264,39 @@ async fn carry(
             stream.write_all(&early).await?;
             pipe(mesh, stream).await
         }
-        Remote::WebSocket(mut socket) => {
-            let any_early = !early.is_empty();
-            if any_early {
-                socket
-                    .send(tungstenite::Message::Binary(early))
-                    .await
-                    .map_err(io::Error::other)?;
-            }
-            splice(
-                socket,
-                mesh,
-                tungstenite::Message::Binary,
-                tungstenite_frame,
-            )
-            .await
-        }
+        Remote::WebSocket(socket) => framed(mesh, *socket, early).await,
+        Remote::Halo(socket) => framed(mesh, *socket, early).await,
     }
+}
+
+async fn framed<S: AsyncRead + AsyncWrite + Unpin>(
+    mesh: TcpStream,
+    mut socket: WebSocketStream<S>,
+    early: Vec<u8>,
+) -> io::Result<()> {
+    let any_early = !early.is_empty();
+    if any_early {
+        socket
+            .send(tungstenite::Message::Binary(early))
+            .await
+            .map_err(io::Error::other)?;
+    }
+    splice(
+        socket,
+        mesh,
+        tungstenite::Message::Binary,
+        tungstenite_frame,
+    )
+    .await
 }
 
 async fn opened(
     mesh: &mut TcpStream,
-    endpoint: &Endpoint,
-    client: Arc<ClientConfig>,
+    meeting: &Meeting,
+    dialer: Dialer,
 ) -> io::Result<(Remote, Vec<u8>)> {
     let mut early = Vec::new();
-    let open = open(endpoint, client);
+    let open = open(meeting, dialer);
     futures::pin_mut!(open);
     loop {
         tokio::select! {
@@ -255,7 +311,19 @@ async fn opened(
     }
 }
 
-async fn open(endpoint: &Endpoint, client: Arc<ClientConfig>) -> io::Result<Remote> {
+async fn open(meeting: &Meeting, dialer: Dialer) -> io::Result<Remote> {
+    let endpoint = match meeting {
+        Meeting::At(endpoint) => endpoint,
+        Meeting::OverHalo(member) => {
+            let stream = (dialer.halo)(member.clone()).await?;
+            let url = format!("ws://{member}{}", route::P2P);
+            let (socket, _) = tokio_tungstenite::client_async(url, stream)
+                .await
+                .map_err(io::Error::other)?;
+            return Ok(Remote::Halo(Box::new(socket)));
+        }
+    };
+    let client = dialer.client;
     match endpoint.scheme {
         Scheme::Tcp => dial(endpoint).await.map(Remote::Tcp),
         Scheme::Tls => tls(endpoint, client)
