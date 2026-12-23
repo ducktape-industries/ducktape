@@ -15,6 +15,7 @@ use commonware_runtime::Handle;
 use commonware_runtime::buffer::paged::CacheRef;
 use commonware_storage::metadata::{self, Metadata};
 use commonware_utils::ordered::Set;
+use disk::{Damage, log_damage};
 use host::Tip;
 use node::Digest;
 
@@ -83,11 +84,11 @@ impl Engine {
         let partition = partition.to_owned();
         let marshal = marshal.clone();
         let handle = context.spawn(move |context| async move {
-            let cadence = network.cadence;
             let pace = epoch.pace.among(epoch.scheme.participants().len());
+            let cadence = pace.cadence();
             let inline = Inline::new(
                 context.child("inline"),
-                App::<E, C>::new(chain, pace, Some(epoch.opening)),
+                App::<E, C>::new(chain, pace, epoch.opening),
                 marshal.clone(),
                 FixedEpocher::new(
                     NonZeroU64::new(network.epoch_length).expect("an epoch spans blocks"),
@@ -200,15 +201,25 @@ const SWEPT: u8 = 0;
 pub(crate) type Swept<E> = Metadata<E, u8, u64>;
 
 pub(crate) async fn swept<E: Context>(context: E, partition: &str) -> Swept<E> {
-    Metadata::init(
-        context,
-        metadata::Config {
-            partition: format!("{partition}-votes-swept"),
-            codec_config: (),
-        },
-    )
-    .await
-    .expect("the vote journal sweep record opens")
+    let partition = format!("{partition}-votes-swept");
+    let config = || metadata::Config {
+        partition: partition.clone(),
+        codec_config: (),
+    };
+    let opened = Swept::init(context.child("kept"), config()).await;
+    let damaged = matches!(&opened, Err(error) if log_damage(error) != Damage::None);
+    if !damaged {
+        return opened.expect("the vote journal sweep record opens");
+    }
+    let removed = context.remove(&partition, None).await;
+    removed.expect("a damaged vote journal sweep record is removed");
+    Swept::init(context.child("again"), config())
+        .await
+        .expect("a new vote journal sweep record opens")
+}
+
+pub(crate) fn kept_from<E: Context>(swept: &Swept<E>) -> u64 {
+    swept.get(&SWEPT).copied().unwrap_or(0)
 }
 
 pub(crate) async fn sweep<E: Context>(
@@ -217,7 +228,7 @@ pub(crate) async fn sweep<E: Context>(
     swept: Swept<E>,
     epoch: u64,
 ) -> Swept<E> {
-    let from = swept.get(&SWEPT).copied().unwrap_or(0);
+    let from = kept_from(&swept);
     let kept = epoch.saturating_sub(1);
     let mut reached = from;
     while reached < kept {
@@ -247,12 +258,31 @@ pub(crate) async fn sweep<E: Context>(
 
 #[cfg(test)]
 mod tests {
-    use commonware_runtime::{Runner as _, Storage as _, Supervisor as _, deterministic};
+    use commonware_runtime::{
+        Blob as _, Runner as _, Storage as _, Supervisor as _, WriteOptions, deterministic,
+    };
 
     use super::{SWEPT, journal, sweep, swept};
 
     async fn held(context: &deterministic::Context, epoch: u64) -> bool {
         context.scan(&journal("p", epoch)).await.is_ok()
+    }
+
+    #[test]
+    fn a_damaged_record_of_the_sweep_begins_again() {
+        deterministic::Runner::default().start(|context| async move {
+            let _ = context.open(&journal("p", 0), b"j").await.unwrap();
+            let record = swept(context.child("first"), "p").await;
+            let record = sweep(&context, "p", record, 6).await;
+            drop(sweep(&context, "p", record, 7).await);
+            for copy in [b"left".as_slice(), b"right"] {
+                let (copy, _) = context.open("p-votes-swept", copy).await.unwrap();
+                let lost = copy.write_at(0, vec![7; 64], WriteOptions::SYNC);
+                lost.await.unwrap();
+            }
+            let record = swept(context.child("second"), "p").await;
+            assert_eq!(record.get(&SWEPT), None);
+        });
     }
 
     #[test]

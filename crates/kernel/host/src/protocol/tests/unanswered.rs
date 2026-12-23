@@ -1,7 +1,8 @@
 //! Reads and preparations asked below `UntilAnswered` run as those blocks ran them: one no validator
 //! answers is refused to its caller at its due block, each caller resumed on a budget of its own and
 //! only while the block has room, a pinned member answers alone and an answer is never given again.
-//! Once the version runs, who answers them and whether an answer is given again go by its rules.
+//! Once the version runs, who answers them and whether an answer is given again go by its rules, and
+//! a frame may bring the reply only once `Replied` runs.
 use std::path::Path;
 
 use abi::role::reads::{self, Entry, Op, Read, Row, State};
@@ -118,6 +119,12 @@ fn frames(host: &Host<Ctx>) -> usize {
     view.scan(PARKED, &Scan::prefix(b"frame/")).unwrap().len()
 }
 
+fn bundles(host: &Host<Ctx>) -> usize {
+    let view = host.view(Layer::Confirmed);
+    let named = Scan::prefix(blob::contract::BUNDLES);
+    view.scan("blobs", &named).unwrap().len()
+}
+
 fn kept(host: &Host<Ctx>, program: &str) -> Kept {
     let kept = host.view(Layer::Confirmed).get(program, ANSWERS).unwrap();
     kept.map(|kept| abi::decode(&kept).unwrap())
@@ -223,6 +230,7 @@ fn a_read_asked_before_the_version_is_answered_by_its_rules_once_it_runs_and_sti
                 at: ASKED_AT,
             };
             assert_eq!(put(&host), Some(read), "block {height}");
+            assert_eq!(bundles(&host), 1, "block {height}");
         }
         for height in ACTIVE + 2..=DUE {
             assert_eq!(open(&host).len(), 1, "block {height}");
@@ -230,6 +238,37 @@ fn a_read_asked_before_the_version_is_answered_by_its_rules_once_it_runs_and_sti
         }
         assert!(open(&host).is_empty());
         assert_eq!(kept(&host, "awaiter"), Some(vec![Err(reads::expired(id))]));
+        assert_eq!(bundles(&host), 0, "an expired read's answer is nobody's");
+    });
+}
+
+#[test]
+fn a_reply_in_a_frame_is_no_answer_until_its_version_runs() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let founding = founded(context.child("founded"), dir.path(), Limits::default());
+        let mut host = founding.await.unwrap();
+        let vote = submission(VOTED, "valset", upgrade(Version::Limits as u64));
+        let asking = asked("awaiter", &[read(b"grep")]);
+        apply(&mut host, VOTED, vec![asking, vote]).await;
+        let id = open(&host)[0].0;
+        for height in VOTED + 1..=ACTIVE {
+            let reply = Op::Reply {
+                id,
+                at: ASKED_AT,
+                body: b"found".to_vec(),
+            };
+            let replied = Submission {
+                signer: V1.to_vec(),
+                ..submission(height, reads::PROGRAM, abi::encode(&reply))
+            };
+            let block = apply(&mut host, height, vec![replied]).await;
+            let unread = (height < ACTIVE).then(|| reason::PROTOCOL.to_owned());
+            assert_eq!(refused(&block, 0), unread, "block {height}");
+        }
+        assert!(open(&host).is_empty());
+        let heard = kept(&host, "awaiter").expect("the caller went on");
+        assert!(heard[0].is_ok(), "{heard:?}");
     });
 }
 

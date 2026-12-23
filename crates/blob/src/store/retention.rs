@@ -1,16 +1,18 @@
-// The blobs blocks marked released, and the holds that keep their bytes: a follower's signed hold, a
-// row until the block past which it lapses, or one of this process (a snapshot), until it is dropped.
-// The store's sweep claims a page of what no hold keeps; a block naming a claimed blob waits for it.
+// The blobs blocks marked released, and the holds that keep their bytes: a signed one, a row until the
+// block it lapses past, or one of this process, until it is dropped. The sweep claims what no hold keeps
+// and the oldest of what outgrows the disk's room; a block naming a claimed blob waits for it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use abi::BlobId;
-use fluent31::{Db, Options, WriteBatch};
+use disk::{Table, Together};
+use fluent31::{Options, WriteBatch};
+use tokio::sync::watch;
 
-use super::{Blobs, Error, Result, index_writing};
+use super::{Blobs, Error, Result, index_writing, reopened};
 
 pub(super) const DIR: &str = "retention";
 const RETAINED: &str = "retained";
@@ -20,9 +22,13 @@ const RELEASED: u8 = b'r';
 const HOLD: u8 = b'h';
 
 pub struct Retention {
-    db: Db,
+    db: Table,
     index: Mutex<Index>,
     left: Condvar,
+    /// The newest release height some of whose blobs may have left. One released past it is here or still
+    /// marked, so a reader is never told that it was not. This process says it of what it saw itself, from
+    /// the state it opened on, so no row has to be right beside a delete, a stop or an older release.
+    let_go: watch::Sender<u64>,
 }
 
 /// Which of the blobs it is asked about the state a block committed names.
@@ -40,21 +46,39 @@ struct Leaving {
     newest: u64,
 }
 
+/// A released blob, and the bytes it takes on the disk once the sweep has weighed it.
+#[derive(Clone, Copy)]
+struct Mark {
+    released: u64,
+    id: BlobId,
+    weighs: Option<u64>,
+}
+
+/// The bytes of every kept row whose key lies below `to`. The rows from there on wait to be weighed.
+struct Weighed {
+    to: Vec<u8>,
+    bytes: u64,
+}
+
 /// A page of released blobs the sweep has in hand until it drops.
 pub(super) struct Claim<'a> {
-    rows: Vec<(u64, BlobId)>,
+    marks: Vec<Mark>,
     names: Names,
     retention: &'a Retention,
+    unmarked: bool,
 }
 
 /// The holds the rows and this process name, held beside the rows, and a key no kept row lies below,
 /// where a read of the kept rows starts: a deleted row costs a read as much as a live one until the
-/// store compacts it away. `naming` is what a block names and `committed` does not hold yet.
+/// store compacts it away. Of the signed holds that lapse past one block it holds the lowest alone,
+/// so however many ask, their rows are no more than the blocks a hold outlives. `naming` is what a
+/// block names and `committed` does not hold yet.
 struct Index {
     floors: BTreeMap<(u64, u64), usize>,
-    signed: BTreeSet<(u64, u64)>,
-    lapsing: BTreeSet<(u64, u64)>,
+    /// The height each signed hold keeps from, by the block past which it lapses.
+    signed: BTreeMap<u64, u64>,
     first_kept: Vec<u8>,
+    weighed: Weighed,
     committed: Option<Committed>,
     naming: BTreeSet<BlobId>,
     leaving: Option<Leaving>,
@@ -66,14 +90,23 @@ impl Default for Index {
     fn default() -> Index {
         Index {
             floors: BTreeMap::new(),
-            signed: BTreeSet::new(),
-            lapsing: BTreeSet::new(),
+            signed: BTreeMap::new(),
             first_kept: vec![KEPT],
+            weighed: Weighed::default(),
             committed: None,
             naming: BTreeSet::new(),
             leaving: None,
             #[cfg(test)]
             waited: false,
+        }
+    }
+}
+
+impl Default for Weighed {
+    fn default() -> Weighed {
+        Weighed {
+            to: vec![KEPT],
+            bytes: 0,
         }
     }
 }
@@ -98,21 +131,26 @@ impl Blobs {
 
 impl Retention {
     pub(super) fn fork_to(&self, to: &Path) -> Result<()> {
-        Blobs::fork_rows(&self.db, to, DIR)
+        Ok(self.db.fork_to(to, DIR)?)
     }
 
-    pub(super) fn open(dir: PathBuf) -> Result<Retention> {
-        let options = Options {
+    pub(super) fn open(dir: &Path) -> Result<Retention> {
+        reopened(|| Retention::read(dir))
+    }
+
+    fn read(dir: &Path) -> Result<Retention> {
+        let options = || Options {
             wasm_enabled: false,
             ..Options::default()
         };
-        let db = Db::open(dir.join(DIR), options)?;
+        let db = Table::open(&dir.join(DIR), options)?;
         let retention = Retention {
             db,
             index: Mutex::default(),
             left: Condvar::new(),
+            let_go: watch::Sender::new(0),
         };
-        retention.fold(&dir)?;
+        retention.fold(dir)?;
         retention.recall()?;
         Ok(retention)
     }
@@ -146,17 +184,18 @@ impl Retention {
 
     fn recall(&self) -> Result<()> {
         let mut index = Index::default();
+        let mut covered = Vec::new();
         for row in self
             .db
             .iter(Some(&[HOLD][..]), Some(&[HOLD + 1][..]), false)?
         {
             let (key, _) = row?;
             if let Some((from, lapses_past)) = hold_of(&key) {
-                index.sign(from, lapses_past);
+                covered.extend(index.sign(from, lapses_past));
             }
         }
         *self.index() = index;
-        Ok(())
+        self.unsign(&covered)
     }
 
     /// The blobs a block names, told before it writes their bytes: no claim takes one from here until
@@ -188,26 +227,141 @@ impl Retention {
             return Ok(None);
         };
         let lapsed = index.lapse(height);
-        let mut rows = self.due(&mut index, height, most)?;
+        let mut marks = self.due(&mut index, height, most)?;
         for id in freed {
             let again = index.naming.contains(id) || self.released(id)?.is_some();
-            if !again && rows.len() < most {
-                rows.push((0, *id));
+            if !again && marks.len() < most {
+                marks.push(Mark {
+                    released: 0,
+                    id: *id,
+                    weighs: None,
+                });
             }
         }
-        let newest = rows.iter().map(|(released, _)| *released).max();
-        index.leaving = newest.map(|newest| Leaving {
-            ids: rows.iter().map(|(_, id)| *id).collect(),
-            newest,
-        });
-        drop(index);
-        let claim = newest.map(|_| Claim {
-            rows,
-            names,
-            retention: self,
-        });
+        let claim = self.taken(index, marks, names);
         self.unsign(&lapsed)?;
         Ok(claim)
+    }
+
+    /// Takes the oldest blobs that holds keep, as many as outweigh the `room`. No hold stands against
+    /// it, whoever has it, so no number of holds keeps more.
+    pub(super) fn claim_over(&self, room: u64, most: usize) -> Result<Option<Claim<'_>>> {
+        let mut index = self.index();
+        let Some(Committed { names, .. }) = index.committed.clone() else {
+            return Ok(None);
+        };
+        let mut over = index.weighed.bytes.saturating_sub(room);
+        if over == 0 {
+            return Ok(None);
+        }
+        let to = index.weighed.to.clone();
+        let marks = self.first(&mut index, to, most, |mark| {
+            let wanted = over > 0;
+            over = over.saturating_sub(mark.weighs.unwrap_or(0));
+            wanted
+        })?;
+        Ok(self.taken(index, marks, names))
+    }
+
+    /// Blobs released up to this height may be gone from here on.
+    fn leaves(&self, height: u64) {
+        self.let_go.send_if_modified(|let_go| {
+            let further = height > *let_go;
+            *let_go = height.max(*let_go);
+            further
+        });
+    }
+
+    /// The blocks from here on run on the state at this height. What the ones before released may have
+    /// left while another process ran them, or never have been here where another node gave the state.
+    pub fn opened(&self, height: u64) {
+        self.uncommitted();
+        self.leaves(height);
+    }
+
+    fn taken(
+        &self,
+        mut index: MutexGuard<'_, Index>,
+        marks: Vec<Mark>,
+        names: Names,
+    ) -> Option<Claim<'_>> {
+        let newest = marks.iter().map(|mark| mark.released).max()?;
+        let weighed = marks.iter().map(|mark| index.weighed.holds(mark)).sum();
+        index.weighed.bytes = index.weighed.bytes.saturating_sub(weighed);
+        index.leaving = Some(Leaving {
+            ids: marks.iter().map(|mark| mark.id).collect(),
+            newest,
+        });
+        self.leaves(newest);
+        drop(index);
+        Some(Claim {
+            marks,
+            names,
+            retention: self,
+            unmarked: false,
+        })
+    }
+
+    /// Writes beside each of the next `most` kept marks what its blob `weighs` and counts it, up to the
+    /// newest block, which may still mark more. Whether every mark below that block is weighed now.
+    pub(super) fn weigh(
+        &self,
+        most: usize,
+        weighs: impl Fn(&BlobId) -> Result<u64>,
+    ) -> Result<bool> {
+        let (from, to) = {
+            let index = self.index();
+            let Some(Committed { height, .. }) = &index.committed else {
+                return Ok(true);
+            };
+            let from = index.weighed.to.clone().max(index.first_kept.clone());
+            (from, kept_from(*height))
+        };
+        if from >= to {
+            return Ok(true);
+        }
+        let mut marks = self
+            .rows(&from, &to)?
+            .take(most)
+            .collect::<Result<Vec<Mark>>>()?;
+        let mut fresh = Vec::new();
+        for mark in marks.iter_mut().filter(|mark| mark.weighs.is_none()) {
+            let bytes = weighs(&mark.id)?;
+            mark.weighs = Some(bytes);
+            fresh.push((mark.key(), bytes));
+        }
+        self.write_weights(&fresh)?;
+        let all = marks.len() < most;
+        let mut index = self.index();
+        for mark in &marks {
+            if self.db.get(&mark.key())?.is_some() {
+                index.weighed.bytes += mark.weighs.unwrap_or(0);
+            }
+        }
+        index.weighed.to = match marks.last() {
+            Some(last) if !all => [last.key(), vec![0]].concat(),
+            _ => to,
+        };
+        Ok(all)
+    }
+
+    fn write_weights(&self, fresh: &[(Vec<u8>, u64)]) -> Result<()> {
+        if fresh.is_empty() {
+            return Ok(());
+        }
+        self.together(|marks| {
+            for (key, bytes) in fresh {
+                if marks.get(key)?.is_some() {
+                    marks.put(key.clone(), bytes.to_be_bytes().to_vec())?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Every blob a block released past the height this holds is in the store, or marked as to come.
+    pub fn let_go(&self) -> watch::Receiver<u64> {
+        self.let_go.subscribe()
     }
 
     #[cfg(test)]
@@ -234,26 +388,41 @@ impl Retention {
         }
     }
 
-    pub fn hold_until(&self, from: u64, lapses_past: u64) -> Result<()> {
+    /// Keeps the blobs released past `from` until the block past which this lapses, for as long as the
+    /// disk has the room, and answers how far back that reaches: to `from`, or only to the height past
+    /// which none has left yet.
+    pub fn hold_until(&self, from: u64, lapses_past: u64) -> Result<u64> {
         let mut index = self.once_left(|leaving| leaving.newest > from);
-        self.db.put(hold_key(from, lapses_past), Vec::new())?;
-        index.sign(from, lapses_past);
-        Ok(())
+        let covered = |held: &u64| *held <= from;
+        if !index.signed.get(&lapses_past).is_some_and(covered) {
+            let mut batch = WriteBatch::new();
+            batch.put(hold_key(from, lapses_past), Vec::new());
+            if let Some((higher, _)) = index.sign(from, lapses_past) {
+                batch.delete(hold_key(higher, lapses_past));
+            }
+            self.db.write(batch)?;
+        }
+        Ok(from.max(*self.let_go.borrow()))
     }
 
-    /// Marks the blobs released at a height; a blob marked already keeps its newer mark.
+    /// Marks the blobs released at a height, or at the newest committed one where that is past it: what
+    /// is kept of the blocks before was weighed already. A blob marked already keeps its newer mark.
     pub fn keep(&self, ids: &[BlobId], released: u64) -> Result<()> {
         if ids.is_empty() {
             return Ok(());
         }
         let ids: BTreeSet<&BlobId> = ids.iter().collect();
         let mut index = self.index();
+        let committed = index.committed.as_ref().map(|state| state.height);
+        let released = released.max(committed.unwrap_or(0));
+        let mut moved = 0;
         let mut batch = WriteBatch::new();
         for id in &ids {
             if let Some(before) = self.released(id)? {
                 if before >= released {
                     continue;
                 }
+                moved += self.counted(&index, before, id)?;
                 batch.delete(kept_key(before, id));
             }
             let kept = kept_key(released, id);
@@ -263,7 +432,20 @@ impl Retention {
             batch.put(kept, Vec::new());
             batch.put(released_key(id), released.to_be_bytes().to_vec());
         }
-        Ok(self.db.write(batch)?)
+        self.db.write(batch)?;
+        index.weighed.bytes = index.weighed.bytes.saturating_sub(moved);
+        Ok(())
+    }
+
+    /// What a mark adds to the bytes weighed: nothing while a claim has it in hand, which took it out.
+    fn counted(&self, index: &Index, released: u64, id: &BlobId) -> Result<u64> {
+        let leaving = index.leaving.as_ref();
+        if leaving.is_some_and(|leaving| leaving.ids.contains(id)) {
+            return Ok(0);
+        }
+        let key = kept_key(released, id);
+        let mark = self.db.get(&key)?.and_then(|row| marked(&key, &row));
+        Ok(mark.map_or(0, |mark| index.weighed.holds(&mark)))
     }
 
     pub fn kept(&self, id: &BlobId) -> Result<bool> {
@@ -271,46 +453,67 @@ impl Retention {
     }
 
     /// The first rows marked at or below `height` that no hold keeps and no block is naming.
-    fn due(&self, index: &mut Index, height: u64, most: usize) -> Result<Vec<(u64, BlobId)>> {
+    fn due(&self, index: &mut Index, height: u64, most: usize) -> Result<Vec<Mark>> {
         let newest = index.lowest_live(height).unwrap_or(height).min(height);
         let to = match newest.checked_add(1) {
             Some(above) => kept_from(above),
             None => vec![KEPT + 1],
         };
+        self.first(index, to, most, |_| true)
+    }
+
+    /// The first kept rows below `to` that no block is naming, as far as `wanted` goes along.
+    fn first(
+        &self,
+        index: &mut Index,
+        to: Vec<u8>,
+        most: usize,
+        mut wanted: impl FnMut(&Mark) -> bool,
+    ) -> Result<Vec<Mark>> {
         let from = index.first_kept.clone().min(to.clone());
-        let mut rows = self
-            .db
-            .iter(Some(from.as_slice()), Some(to.as_slice()), false)?
-            .peekable();
+        let mut rows = self.rows(&from, &to)?.peekable();
         match rows.peek() {
-            Some(Ok((first, _))) => index.first_kept.clone_from(first),
+            Some(Ok(first)) => index.first_kept = first.key(),
             Some(Err(_)) => {}
             None if index.first_kept < to => index.first_kept = to,
             None => {}
         }
         let naming = &index.naming;
-        rows.filter_map(|row| match row {
-            Ok((key, _)) => kept_row(&key).map(Ok),
-            Err(error) => Some(Err(error.into())),
-        })
-        .filter(|row| !matches!(row, Ok((_, id)) if naming.contains(id)))
-        .take(most)
-        .collect()
+        rows.filter(|row| !matches!(row, Ok(mark) if naming.contains(&mark.id)))
+            .take_while(|row| row.as_ref().map_or(true, &mut wanted))
+            .take(most)
+            .collect()
     }
 
-    /// Drops these marks, and not a newer one a block left on the same blob since. A block marks
-    /// blobs meanwhile and waits for nothing here: a mark it wrote under this one is read again.
-    fn unmark(&self, rows: &[(u64, BlobId)]) -> Result<()> {
-        loop {
-            let mut marks = self.db.begin();
-            for (released, id) in rows {
-                marks.delete(kept_key(*released, id))?;
-                let row = released_key(id);
-                let newest = marks.get(&row)?.as_deref() == Some(&released.to_be_bytes()[..]);
+    fn rows(&self, from: &[u8], to: &[u8]) -> Result<impl Iterator<Item = Result<Mark>> + use<>> {
+        let rows = self.db.iter(Some(from), Some(to), false)?;
+        Ok(rows.filter_map(|row| match row {
+            Ok((key, value)) => marked(&key, &value).map(Ok),
+            Err(error) => Some(Err(error.into())),
+        }))
+    }
+
+    /// Drops these marks, and not a newer one a block left on the same blob since.
+    fn unmark(&self, gone: &[Mark]) -> Result<()> {
+        self.together(|marks| {
+            for mark in gone {
+                marks.delete(mark.key())?;
+                let row = released_key(&mark.id);
+                let newest = marks.get(&row)?.as_deref() == Some(&mark.released.to_be_bytes()[..]);
                 if newest {
                     marks.delete(row)?;
                 }
             }
+            Ok(())
+        })
+    }
+
+    /// Writes to the marks beside the blocks, which mark blobs meanwhile and wait for nothing here: a
+    /// row one wrote under this is read again.
+    fn together(&self, write: impl Fn(&mut Together<'_>) -> Result<()>) -> Result<()> {
+        loop {
+            let mut marks = self.db.begin();
+            write(&mut marks)?;
             index_writing();
             let done = marks.commit();
             let marked_since = matches!(done, Err(fluent31::Error::Conflict));
@@ -339,16 +542,8 @@ impl Retention {
     }
 
     fn released(&self, id: &BlobId) -> Result<Option<u64>> {
-        let Some(row) = self.db.get(&released_key(id))? else {
-            return Ok(None);
-        };
-        let height = row.try_into().map(u64::from_be_bytes).map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "a kept blob's release height is not eight bytes",
-            )
-        })?;
-        Ok(Some(height))
+        let row = self.db.get(&released_key(id))?;
+        row.map(|row| number_of(&row)).transpose()
     }
 
     fn unsign(&self, lapsed: &[(u64, u64)]) -> Result<()> {
@@ -365,28 +560,26 @@ impl Retention {
 }
 
 impl Index {
-    fn sign(&mut self, from: u64, lapses_past: u64) {
-        self.signed.insert((from, lapses_past));
-        self.lapsing.insert((lapses_past, from));
+    /// Of two holds that lapse together, the one the lower covers.
+    fn sign(&mut self, from: u64, lapses_past: u64) -> Option<(u64, u64)> {
+        let held = self.signed.entry(lapses_past).or_insert(from);
+        let higher = from.max(*held);
+        *held = from.min(*held);
+        (higher > *held).then_some((higher, lapses_past))
     }
 
     fn lapse(&mut self, height: u64) -> Vec<(u64, u64)> {
-        let live = self.lapsing.split_off(&(height, 0));
-        let lapsed = std::mem::replace(&mut self.lapsing, live);
-        let lapsed: Vec<(u64, u64)> = lapsed
+        let live = self.signed.split_off(&height);
+        std::mem::replace(&mut self.signed, live)
             .into_iter()
             .map(|(lapses_past, from)| (from, lapses_past))
-            .collect();
-        for hold in &lapsed {
-            self.signed.remove(hold);
-        }
-        lapsed
+            .collect()
     }
 
     fn lowest_live(&self, height: u64) -> Option<u64> {
         let live = |(from, lapses_past): &(u64, u64)| (*lapses_past >= height).then_some(*from);
         let held = self.floors.keys().find_map(live);
-        let signed = self.signed.iter().find_map(live);
+        let signed = self.signed.range(height..).map(|(_, from)| *from).min();
         match (held, signed) {
             (Some(held), Some(signed)) => Some(held.min(signed)),
             (held, signed) => held.or(signed),
@@ -394,26 +587,51 @@ impl Index {
     }
 }
 
+impl Mark {
+    fn key(&self) -> Vec<u8> {
+        kept_key(self.released, &self.id)
+    }
+}
+
+impl Weighed {
+    /// What a mark adds to the bytes: nothing where it still waits to be weighed.
+    fn holds(&self, mark: &Mark) -> u64 {
+        match mark.key() < self.to {
+            true => mark.weighs.unwrap_or(0),
+            false => 0,
+        }
+    }
+}
+
 impl Claim<'_> {
     pub(super) fn len(&self) -> usize {
-        self.rows.len()
+        self.marks.len()
     }
 
     /// The blobs the committed state names, and those it does not.
     pub(super) fn asked(&self) -> Result<(Vec<BlobId>, Vec<BlobId>)> {
-        let ids: Vec<BlobId> = self.rows.iter().map(|(_, id)| *id).collect();
+        let ids: Vec<BlobId> = self.marks.iter().map(|mark| mark.id).collect();
         let named = (self.names)(&ids).map_err(Error::Unread)?;
         Ok(ids.into_iter().partition(|id| named.contains(id)))
     }
 
-    pub(super) fn unmark(&self) -> Result<()> {
-        self.retention.unmark(&self.rows)
+    pub(super) fn unmark(mut self) -> Result<()> {
+        self.retention.unmark(&self.marks)?;
+        self.unmarked = true;
+        Ok(())
     }
 }
 
+/// A claim that keeps its marks leaves bytes in the store it took out of the count, so every mark is
+/// counted again.
 impl Drop for Claim<'_> {
     fn drop(&mut self) {
-        self.retention.index().leaving = None;
+        let mut index = self.retention.index();
+        index.leaving = None;
+        if !self.unmarked {
+            index.weighed = Weighed::default();
+        }
+        drop(index);
         self.retention.left.notify_all();
     }
 }
@@ -439,10 +657,24 @@ fn kept_key(released: u64, id: &BlobId) -> Vec<u8> {
     [kept_from(released), abi::encode(id)].concat()
 }
 
-fn kept_row(key: &[u8]) -> Option<(u64, BlobId)> {
+/// The mark a kept row holds. An empty value is one the sweep has not weighed.
+fn marked(key: &[u8], value: &[u8]) -> Option<Mark> {
     let released = key.get(1..1 + size_of::<u64>())?.try_into().ok()?;
-    let id = abi::decode(key.get(1 + size_of::<u64>()..)?).ok()?;
-    Some((u64::from_be_bytes(released), id))
+    Some(Mark {
+        released: u64::from_be_bytes(released),
+        id: abi::decode(key.get(1 + size_of::<u64>()..)?).ok()?,
+        weighs: value.try_into().ok().map(u64::from_be_bytes),
+    })
+}
+
+fn number_of(row: &[u8]) -> Result<u64> {
+    let number = row.try_into().map(u64::from_be_bytes).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "a height the retention rows hold is not eight bytes",
+        )
+    })?;
+    Ok(number)
 }
 
 fn released_key(id: &BlobId) -> Vec<u8> {

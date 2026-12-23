@@ -4,14 +4,6 @@ use super::*;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::num::{NonZeroU64, NonZeroUsize};
 
-fn descriptor() -> Descriptor {
-    Descriptor {
-        network: "config".into(),
-        time: 0,
-        block_time_ms: 250,
-    }
-}
-
 fn socket(port: u16) -> SocketAddr {
     SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
 }
@@ -51,7 +43,6 @@ const EVERY_KEY: &str = "listen = \"127.0.0.1:9000\"\n\
                          live_lane_per_sender = 16\n\
                          live_linger_ms = 700\n\
                          halo_lane_backlog = 2\n\
-                         state_lane_backlog = 6\n\
                          query_fuel = 5000000\n\
                          proven_closes = 5\n\
                          [consensus]\n\
@@ -90,7 +81,6 @@ fn every_key() -> Settings {
             live_lane_per_sender: Some(count(16)),
             live_linger_ms: NonZeroU64::new(700),
             halo_lane_backlog: Some(count(2)),
-            state_lane_backlog: Some(count(6)),
             query_fuel: NonZeroU64::new(5_000_000),
             proven_closes: Some(count(5)),
         },
@@ -143,7 +133,6 @@ fn a_count_the_file_names_must_be_nonzero_and_fit_a_tokio_semaphore() {
         "blob_serves_in_flight",
         "blob_backlog",
         "halo_lane_backlog",
-        "state_lane_backlog",
     ] {
         assert!(
             Settings::parse(&format!("[load]\n{key} = 0\n")).is_err(),
@@ -169,10 +158,7 @@ fn permits_refuses_a_count_past_a_tokio_semaphore() {
 
 #[test]
 fn file_only_settings_reach_the_config() {
-    let config = Settings::default()
-        .over(every_key())
-        .resolve(&descriptor())
-        .unwrap();
+    let config = Settings::default().over(every_key()).resolve().unwrap();
     assert_eq!(
         config.listen,
         Listen {
@@ -207,7 +193,6 @@ fn file_only_settings_reach_the_config() {
             live_lane_per_sender: count(16),
             live_linger: Duration::from_millis(700),
             halo_lane_backlog: count(2),
-            state_lane_backlog: count(6),
             rpc_cpus: None,
             rpc_blocking_threads: None,
             query_fuel: NonZeroU64::new(5_000_000),
@@ -215,12 +200,12 @@ fn file_only_settings_reach_the_config() {
         }
     );
     assert_eq!(config.block_cpus.unwrap().cpus(), &[0, 1, 2, 3, 4, 5]);
-    assert_eq!(config.cadence.leader_timeout(), Duration::from_millis(4250));
+    assert_eq!(config.timeouts.leader, Some(Duration::from_millis(4000)));
     assert_eq!(
-        config.cadence.certification_timeout(),
-        Duration::from_millis(6250)
+        config.timeouts.certification,
+        Some(Duration::from_millis(6000))
     );
-    assert_eq!(config.cadence.timeout_retry(), Duration::from_millis(2000));
+    assert_eq!(config.timeouts.retry, Some(Duration::from_millis(2000)));
 }
 
 #[test]
@@ -246,7 +231,7 @@ fn a_flag_beats_the_file_and_the_file_beats_the_default() {
         consensus: ConsensusSettings {
             leader_timeout_ms: Some(4000),
             certification_timeout_ms: Some(6000),
-            timeout_retry_ms: None,
+            timeout_retry_ms: Some(500),
         },
         ..Settings::default()
     };
@@ -264,7 +249,7 @@ fn a_flag_beats_the_file_and_the_file_beats_the_default() {
         },
         ..Settings::default()
     };
-    let config = flags.over(file).resolve(&descriptor()).unwrap();
+    let config = flags.over(file).resolve().unwrap();
     assert_eq!(
         config.listen,
         Listen {
@@ -291,29 +276,23 @@ fn a_flag_beats_the_file_and_the_file_beats_the_default() {
             ..LoadConfig::default()
         }
     );
-    assert_eq!(config.cadence.leader_timeout(), Duration::from_millis(3250));
+    assert_eq!(config.timeouts.leader, Some(Duration::from_millis(3000)));
     assert_eq!(
-        config.cadence.certification_timeout(),
-        Duration::from_millis(6250)
+        config.timeouts.certification,
+        Some(Duration::from_millis(6000))
     );
-    assert_eq!(config.cadence.timeout_retry(), Duration::from_millis(500));
+    assert_eq!(config.timeouts.retry, Some(Duration::from_millis(500)));
 }
 
 #[test]
 fn no_flag_and_no_file_is_the_default() {
-    let config = required()
-        .over(Settings::default())
-        .resolve(&descriptor())
-        .unwrap();
+    let config = required().over(Settings::default()).resolve().unwrap();
     assert_eq!(config.listen.http, DEFAULT_HTTP);
     assert_eq!(config.listen.tls, None);
     assert_eq!(config.log, DEFAULT_LOG);
     assert_eq!(config.halo, HaloConfig::default());
     assert_eq!(config.load, LoadConfig::default());
-    assert_eq!(
-        config.cadence,
-        descriptor().cadence(Timeouts::default()).unwrap()
-    );
+    assert_eq!(config.timeouts, Timeouts::default());
 }
 
 #[test]
@@ -322,7 +301,7 @@ fn a_required_socket_named_nowhere_is_refused_naming_the_flag_and_the_key() {
         listen: None,
         ..required()
     };
-    let refusal = no_listen.resolve(&descriptor()).unwrap_err();
+    let refusal = no_listen.resolve().unwrap_err();
     assert!(matches!(refusal, Error::NoListen), "{refusal}");
     let sentence = refusal.to_string();
     assert!(sentence.contains("--listen"), "{sentence}");
@@ -332,7 +311,7 @@ fn a_required_socket_named_nowhere_is_refused_naming_the_flag_and_the_key() {
         halo: None,
         ..required()
     };
-    let refusal = no_halo.resolve(&descriptor()).unwrap_err();
+    let refusal = no_halo.resolve().unwrap_err();
     assert!(matches!(refusal, Error::NoHalo), "{refusal}");
     let sentence = refusal.to_string();
     assert!(sentence.contains("--halo"), "{sentence}");
@@ -341,10 +320,7 @@ fn a_required_socket_named_nowhere_is_refused_naming_the_flag_and_the_key() {
 
 #[test]
 fn a_required_socket_from_the_file_alone_is_enough() {
-    let config = Settings::default()
-        .over(required())
-        .resolve(&descriptor())
-        .unwrap();
+    let config = Settings::default().over(required()).resolve().unwrap();
     assert_eq!(config.listen.p2p, socket(9000));
     assert_eq!(config.listen.halo, socket(9200));
 }
@@ -359,7 +335,7 @@ fn invalid_timeouts_are_refused() {
         },
         ..required()
     };
-    let refusal = file.resolve(&descriptor()).unwrap_err();
+    let refusal = file.resolve().unwrap_err();
     assert!(
         matches!(
             refusal,
@@ -370,20 +346,6 @@ fn invalid_timeouts_are_refused() {
         ),
         "{refusal}"
     );
-}
-
-#[test]
-fn the_link_follows_the_block_time_and_not_the_leader_timeout() {
-    let flags = Settings {
-        consensus: ConsensusSettings {
-            leader_timeout_ms: Some(8000),
-            certification_timeout_ms: Some(12_000),
-            timeout_retry_ms: None,
-        },
-        ..required()
-    };
-    let config = flags.resolve(&descriptor()).unwrap();
-    assert_eq!(config.link_timeout(), Duration::from_secs(5));
 }
 
 #[test]
@@ -404,9 +366,6 @@ fn a_missing_file_is_every_default_and_a_bad_one_names_its_path() {
 fn load_reads_the_file_under_the_flags() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = Workspace::at(dir.path());
-    workspace
-        .mark_founded(&descriptor(), None::<&statesync::Anchor>)
-        .unwrap();
     std::fs::write(workspace.settings_file(), EVERY_KEY).unwrap();
     let flags = Settings {
         http: Some(socket(8855)),
@@ -422,7 +381,7 @@ fn load_reads_the_file_under_the_flags() {
     assert_eq!(config.listen.halo, socket(9200));
     assert_eq!(config.load.blob_gatherers, count(9));
     assert_eq!(config.load.blob_backlog, count(40));
-    assert_eq!(config.cadence.leader_timeout(), Duration::from_millis(4250));
+    assert_eq!(config.timeouts.leader, Some(Duration::from_millis(4000)));
 }
 
 #[test]

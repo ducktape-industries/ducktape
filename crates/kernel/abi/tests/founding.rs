@@ -2,7 +2,7 @@ use abi::founding::{
     Answer, Blob, Choice, Consent, Found, Founded, Genesis, Input, InputKind, Key, ModelAccount,
     Next, Part, Progress, Reply, Request, Start, Step,
 };
-use abi::{BlobId, Outcome, Refusal};
+use abi::{BlobId, Outcome, Refusal, Scheme};
 
 fn framed(bytes: &[u8]) -> Vec<u8> {
     let len = u32::try_from(bytes.len()).unwrap();
@@ -96,9 +96,10 @@ fn every_answer_keeps_its_tag_and_bytes() {
         (
             Answer::Keyed(Key {
                 founded: 5,
+                scheme: Scheme::MlDsa65,
                 founder: vec![7],
             }),
-            tagged(4, &[&number(5), &framed(&[7])]),
+            tagged(4, &[&number(5), &[5], &framed(&[7])]),
         ),
         (
             Answer::Genesis(Ok(genesis)),
@@ -306,9 +307,10 @@ fn a_next_is_its_progress_then_its_request() {
 
 #[test]
 fn the_contract_names_its_level_and_exports() {
-    assert_eq!(abi::founding::LEVEL, 7);
+    assert_eq!(abi::founding::LEVEL, 8);
     assert_eq!(abi::founding::NAMED_LEVEL, 6);
     assert_eq!(abi::founding::GENESIS_LEVEL, 7);
+    assert_eq!(abi::founding::SCHEME_LEVEL, 8);
     assert_eq!(abi::founding::FILE, "founding.wasm");
     assert_eq!(abi::founding::LEVEL_EXPORT, "founding_level");
     assert_eq!(abi::founding::ALLOC, "founding_alloc");

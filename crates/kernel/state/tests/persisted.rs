@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use commonware_runtime::{
     Blob as _, Runner as _, Storage as _, Supervisor as _, WriteOptions, deterministic,
 };
-use state::{Commitment, Reopened, Rows, Slot, Storage, Store, Writes};
+use state::{Commitment, Log, Reopened, Rows, Slot, Storage, Store, Writes};
 use tracing::field::{Field, Visit};
 use tracing::{Event, Subscriber};
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt as _};
@@ -248,4 +248,104 @@ fn a_reopened_commitment_reads_what_its_oldest_log_blobs_hold() {
         assert_eq!(entries.get(b"early".as_slice()), Some(&b"kept".to_vec()));
         assert_eq!(commitment.entries().await.unwrap(), entries);
     });
+}
+
+fn torn(dir: &Path, kind: u8) -> usize {
+    let options = fluent31::Options {
+        wasm_enabled: false,
+        ..fluent31::Options::default()
+    };
+    let db = fluent31::Db::open(dir, options).unwrap();
+    let from = [&b"\xffindex\0c\0"[..], &[kind]].concat();
+    let to = [&b"\xffindex\0c\0"[..], &[kind + 1]].concat();
+    let rows: Vec<_> = db
+        .iter(Some(&from), Some(&to), false)
+        .unwrap()
+        .map(|row| row.unwrap())
+        .collect();
+    let mut batch = fluent31::WriteBatch::new();
+    for (key, row) in &rows {
+        batch.put(key.clone(), row[..row.len() - 1].to_vec());
+    }
+    db.write(batch).unwrap();
+    rows.len()
+}
+
+async fn past_unread_rows(
+    context: &deterministic::Context,
+    dir: &Path,
+    height: u64,
+) -> (usize, Commitment<deterministic::Context>) {
+    let mut unread = 0;
+    loop {
+        let storage = Storage::open(dir).unwrap();
+        let rows = Rows::of(&storage, "c");
+        let (mut commitment, reopened) = Commitment::reopen(context.child("again"), "c", rows)
+            .await
+            .unwrap();
+        unread += usize::from(reopened == Reopened::Built);
+        match commitment.apply(height, &keys(APP, height)).await {
+            Ok(_) => return (unread, commitment),
+            Err(state::Error::Index(_)) => {}
+            Err(error) => panic!("{error}"),
+        }
+    }
+}
+
+#[test]
+fn a_reader_an_index_row_is_torn_for_reads_the_log_in_its_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    deterministic::Runner::default().start(|context| async move {
+        let storage = Storage::open(dir).unwrap();
+        let rows = Rows::of(&storage, "c");
+        let first = Commitment::reopen(context.child("first"), "c", rows).await;
+        let (mut commitment, _) = first.unwrap();
+        for height in 0..BLOCKS {
+            commitment.apply(height, &keys(APP, height)).await.unwrap();
+        }
+        drop((commitment, storage));
+        assert!(torn(dir, b'k') > 0);
+
+        let storage = Storage::open(dir).unwrap();
+        let rows = Rows::of(&storage, "c");
+        let again = Commitment::reopen(context.child("again"), "c", rows).await;
+        let (commitment, _) = again.unwrap();
+        let size = commitment.size().unwrap();
+        let whole = Log::new(commitment.serving(), None);
+        for key in keys(APP, 0).into_keys() {
+            let read = commitment.log().row_at(size, &key, None, None, None).await;
+            let told = whole.row_at(size, &key, None, None, None).await;
+            assert_eq!(read.unwrap(), told.unwrap());
+        }
+    });
+}
+
+#[test]
+fn an_index_with_torn_rows_is_built_again_from_the_log_to_the_same_roots() {
+    for kind in [b'k', b'c'] {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        deterministic::Runner::default().start(|context| async move {
+            let mut reference = Commitment::open(context.child("reference"), "reference")
+                .await
+                .unwrap();
+            let storage = Storage::open(dir).unwrap();
+            let (mut commitment, _) =
+                Commitment::reopen(context.child("first"), "c", Rows::of(&storage, "c"))
+                    .await
+                    .unwrap();
+            for height in 0..BLOCKS {
+                commitment.apply(height, &keys(APP, height)).await.unwrap();
+                reference.apply(height, &keys(APP, height)).await.unwrap();
+            }
+            drop((commitment, storage));
+            assert!(torn(dir, kind) > 0);
+
+            let (unread, commitment) = past_unread_rows(&context, dir, BLOCKS).await;
+            reference.apply(BLOCKS, &keys(APP, BLOCKS)).await.unwrap();
+            assert_eq!(unread, 1);
+            assert_eq!(commitment.root().unwrap(), reference.root().unwrap());
+        });
+    }
 }

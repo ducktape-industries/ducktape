@@ -1,14 +1,16 @@
-//! The node's reads worker: it keeps the open `$reads` rows from what each applied block wrote and
-//! answers the ones that are this node's turn on the rpc runtime, each reply put as a blob, with
-//! `Answer`, then `Ready` once the blobs role holds that blob; an answer whose bytes no member holds
-//! is answered again. A read's turn passes to the next validator when a block shows the one before
-//! it no longer signs. Spawned by `run.rs`.
+//! The node's reads worker, spawned by `run.rs`: it keeps the open `$reads` rows from what each
+//! applied block wrote and answers the ones that are this node's turn on the rpc runtime. A reply
+//! goes in the frame that answers (`Reply`), or, longer than one piece of the blob store, as a blob
+//! beside `Answer`, then `Ready` once the blobs role holds it; an answer whose bytes no member holds
+//! is answered again. A read's turn passes to the next validator when a block shows the one before it
+//! no longer signs.
 mod preparation;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use abi::role::reads::{self, Entry, Op, PreparationRow, PreparationState, Row, State};
+use abi::version::Version;
 use abi::{BlobId, Origin, Refusal, reason};
 use blob::service::Fetched;
 use host::{ANCHOR_WINDOW, Layer, ReadsMoved, Responders};
@@ -302,6 +304,13 @@ impl Saying {
         match &mut self.op {
             Op::Answer { outcome, .. } => *outcome = Err(refusal),
             Op::PreparedAnswer { outcome, .. } => *outcome = Err(refusal),
+            Op::Reply { id, at, .. } => {
+                self.op = Op::Answer {
+                    id: *id,
+                    at: *at,
+                    outcome: Err(refusal),
+                }
+            }
             Op::Read { .. } | Op::Ready { .. } | Op::Prepare { .. } => {}
         }
     }
@@ -468,8 +477,8 @@ async fn said<E: Context>(daemon: &Daemon<E>, id: u64, row: Row) -> Option<Said>
     let at = daemon.view().ok()?.tip().height;
     let mut brought = BTreeSet::new();
     loop {
-        let error = match answer(daemon, row.clone()).await {
-            Ok((at, outcome, reply)) => return Some((Op::Answer { id, at, outcome }, reply)),
+        let error = match answer(daemon, id, row.clone()).await {
+            Ok(said) => return Some(said),
             Err(Error::Stopped) => return None,
             Err(error) => error,
         };
@@ -497,12 +506,11 @@ fn unrun(id: u64, error: &Error) -> Refusal {
     Refusal::new(reason::CORRUPT, failed)
 }
 
-async fn answer<E: Context>(
-    daemon: &Daemon<E>,
-    row: Row,
-) -> Result<(u64, std::result::Result<Entry, Refusal>, Option<Framed>)> {
+async fn answer<E: Context>(daemon: &Daemon<E>, id: u64, row: Row) -> Result<Said> {
     let view = daemon.view()?;
     let at = view.tip().height;
+    let next_block = at.saturating_add(1);
+    let replies = view.source().runs(next_block, Version::Replied);
     let time = daemon.now();
     let Row {
         requester,
@@ -528,29 +536,39 @@ async fn answer<E: Context>(
         fuel: queried.fuel,
         ran_out: queried.ran_out,
     });
-    let reply = match queried.answer {
-        Ok(reply) => reply,
-        Err(refusal) => return Ok((at, Err(refusal), None)),
-    };
-    let framed = match blob::frame(reads::KIND, &reply) {
+    match queried.answer {
+        Ok(reply) => given(id, at, reply, replies),
+        Err(refusal) => Ok(refused(id, at, refusal)),
+    }
+}
+
+fn refused(id: u64, at: u64, refusal: Refusal) -> Said {
+    let outcome = Err(refusal);
+    (Op::Answer { id, at, outcome }, None)
+}
+
+fn given(id: u64, at: u64, body: Vec<u8>, replies: bool) -> Result<Said> {
+    let one_piece = body.len() as u64 <= blob::FRAME_BYTES;
+    let in_the_frame = replies && one_piece;
+    if in_the_frame {
+        return Ok((Op::Reply { id, at, body }, None));
+    }
+    let framed = match blob::frame(reads::KIND, &body) {
         Ok(framed) => framed,
-        Err(refusal) => return Ok((at, Err(refusal), None)),
+        Err(refusal) => return Ok(refused(id, at, refusal)),
     };
     let entry = blob::contract::Entry::of(&framed)
         .ok_or_else(|| Error::Corrupt("a framed reply names no blob".into()))?;
-    let read = Entry {
+    let outcome = Ok(Entry {
         id: entry.id,
         len: entry.len,
         kind: entry.kind.clone(),
+    });
+    let reply = Framed {
+        entries: vec![entry],
+        framed,
     };
-    Ok((
-        at,
-        Ok(read),
-        Some(Framed {
-            entries: vec![entry],
-            framed,
-        }),
-    ))
+    Ok((Op::Answer { id, at, outcome }, Some(reply)))
 }
 
 fn sign<E: Context>(daemon: &Daemon<E>, op: &Op) -> Result<(Vec<u8>, u64)> {

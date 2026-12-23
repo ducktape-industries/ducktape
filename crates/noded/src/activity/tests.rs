@@ -534,7 +534,7 @@ fn rows_an_earlier_release_kept_are_listed_and_name_their_refusal() {
         max_txn_write_bytes: usize::MAX,
         ..Options::default()
     };
-    let db = Db::open(dir.path(), options).unwrap();
+    let db = fluent31::Db::open(dir.path(), options).unwrap();
     db.put([ACTED, &7u64.to_be_bytes(), &at].concat(), acted.concat())
         .unwrap();
     db.put([REFUSED, &at].concat(), refused.concat()).unwrap();
@@ -570,14 +570,7 @@ fn rows_an_earlier_release_kept_are_listed_and_name_their_refusal() {
 fn an_index_opened_over_frames_kept_network_wide_and_by_signing_key_lets_them_go_and_answers_acted()
 {
     let dir = tempfile::tempdir().unwrap();
-    let options = Options {
-        wasm_enabled: false,
-        max_key_size: usize::MAX,
-        max_value_size: usize::MAX,
-        max_txn_write_bytes: usize::MAX,
-        ..Options::default()
-    };
-    let db = Db::open(dir.path(), options).unwrap();
+    let db = spanned(dir.path()).unwrap();
     for block in chain() {
         let span = Indexed {
             from: 1,

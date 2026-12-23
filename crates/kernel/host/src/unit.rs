@@ -129,6 +129,20 @@ impl Places {
         self.placed.get(program).map_or(program, String::as_str)
     }
 
+    pub(crate) fn place_for(&self, program: &str, height: u64) -> String {
+        match self.is_place(program) {
+            true => format!("{program}@{height}"),
+            false => program.to_owned(),
+        }
+    }
+
+    pub(crate) fn came_by_a_rename(&self, program: &str) -> bool {
+        self.placed.get(program).is_some_and(|place| {
+            let landed_under_its_id = place.split_once('@').is_some_and(|(id, _)| id == program);
+            !landed_under_its_id
+        })
+    }
+
     fn is_place(&self, program: &str) -> bool {
         self.placed.values().any(|place| place == program)
     }
@@ -178,7 +192,7 @@ impl Loaded {
         &self.images
     }
 
-    pub fn sweep_images(&self) -> Result<()> {
+    pub fn sweep_images(&self) {
         let codes = self
             .programs
             .values()
@@ -187,7 +201,7 @@ impl Loaded {
             })
             .collect();
         let runtimes = [&self.native, &self.counted, &self.bounded];
-        Runtime::sweep_kept(&self.images, &runtimes, &codes).map_err(Error::Images)
+        Runtime::sweep_kept(&self.images, &runtimes, &codes);
     }
 
     pub fn limits(&self) -> Option<Limits> {
@@ -468,10 +482,6 @@ impl Loaded {
         self.places.placed.contains_key(program)
     }
 
-    pub fn is_place(&self, program: &str) -> bool {
-        self.places.is_place(program)
-    }
-
     pub fn set_place(&mut self, program: ProgramId, place: String) {
         self.places.placed.insert(program, place);
     }
@@ -599,9 +609,7 @@ fn compiled_once(
     let Some(body) = code_body(id, blobs)? else {
         return Ok(None);
     };
-    let loaded = runtime
-        .load_kept(&body, Side::Chain, images, &blob::name_of(id))
-        .map_err(Error::Images)?;
+    let loaded = runtime.load_kept(&body, Side::Chain, images, &blob::name_of(id));
     Ok(Some(compiled.insert(loaded).clone()))
 }
 
@@ -2103,7 +2111,7 @@ mod tests {
         let mut first = limited(&dir);
         first.sync(&wanted, 1, &blobs).unwrap();
         let kept_first = kept(&images);
-        assert_eq!(kept_first.len(), 1);
+        assert_eq!(kept_first.len(), 2, "a module and its digest");
         let stamps: Vec<_> = std::fs::read_dir(&images)
             .unwrap()
             .flat_map(|engine| std::fs::read_dir(engine.unwrap().path()).unwrap())
@@ -2111,7 +2119,7 @@ mod tests {
             .collect();
         let mut again = limited(&dir);
         again.sync(&wanted, 1, &blobs).unwrap();
-        again.sweep_images().unwrap();
+        again.sweep_images();
         assert_eq!(kept(&images), kept_first);
         let restamped: Vec<_> = std::fs::read_dir(&images)
             .unwrap()
@@ -2121,7 +2129,7 @@ mod tests {
         assert_eq!(restamped, stamps);
         let mut emptied = limited(&dir);
         emptied.sync(&BTreeMap::new(), 1, &blobs).unwrap();
-        emptied.sweep_images().unwrap();
+        emptied.sweep_images();
         assert!(kept(&images).is_empty());
     }
 

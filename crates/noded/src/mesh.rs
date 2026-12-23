@@ -12,7 +12,7 @@ use commonware_runtime::{Handle, Quota};
 use commonware_utils::ordered::Map;
 use commonware_utils::{NZU32, NZUsize, hostname};
 use consensus::channel::{BACKFILL, BROADCAST, CERTIFICATE, RELAY, RESOLVER, VOTE};
-use consensus::{Cadence, EngineChannels, MarshalLanes};
+use consensus::{EngineChannels, MarshalLanes};
 
 use crate::handshake;
 use crate::link::Linked;
@@ -22,13 +22,11 @@ use crate::{Context, Result};
 pub const QUOTA_PER_SECOND: u32 = 1024;
 const MAILBOX: usize = 1_000;
 
-pub fn ping_frequency(cadence: Cadence) -> Duration {
-    Duration::from_millis(cadence.block_time_ms()) * 5
-}
+const ROOM: usize = 16;
 
-pub fn link_timeout(cadence: Cadence) -> Duration {
-    ping_frequency(cadence) * 4
-}
+pub const PING_FREQUENCY: Duration = Duration::from_secs(5);
+
+pub const LINK_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub type Outbound<E> = Sender<PublicKey, Linked<E>>;
 
@@ -61,14 +59,12 @@ impl<E: Context> Mesh<E> {
         identity: PrivateKey,
         namespace: &[u8],
         listener: std::net::TcpListener,
-        member_cap: u32,
-        cadence: Cadence,
+        members: usize,
         halo: OverHalo,
     ) -> Result<Started<E>> {
-        // An epoch seats at most `member_cap` members; this node takes one more
-        // place whenever it is not among them (commonware `peer_set_limit`), and
-        // it can leave or join the set without a restart, so the +1 is kept.
-        let peers = NZUsize!(member_cap as usize + 1);
+        // what the mesh's queues are sized for: this node takes one more place
+        // whenever it is not among the members (commonware `peer_set_limit`)
+        let peers = NZUsize!(members.max(ROOM) + 1);
         let me = identity.public_key();
         let listen = listener.local_addr()?;
         let mut config = Config::local(
@@ -81,11 +77,11 @@ impl<E: Context> Mesh<E> {
         );
         config.bypass_ip_check = true;
         config.allow_dns = false;
-        config.ping_frequency = ping_frequency(cadence);
+        config.ping_frequency = PING_FREQUENCY;
         // only the current epoch's set: nothing reads an older one, and the
         // previous epoch's engine is gone at the switch
         config.tracked_peer_sets = NZUsize!(1);
-        let linked = Linked::handing(context, link_timeout(cadence), listener);
+        let linked = Linked::handing(context, LINK_TIMEOUT, listener);
         let (mut network, oracle) = Network::new(linked, config);
         let quota = Quota::per_second(NZU32!(QUOTA_PER_SECOND));
         let marshal = MarshalLanes {
@@ -217,54 +213,20 @@ mod tests {
 
     use super::*;
 
-    fn cadence() -> Cadence {
-        Cadence::new(Duration::from_millis(250), consensus::Timeouts::default()).unwrap()
-    }
-
-    #[test]
-    fn a_link_pings_every_five_block_times_and_dies_after_twenty_silent_ones() {
-        assert_eq!(ping_frequency(cadence()), Duration::from_millis(1_250));
-        assert_eq!(link_timeout(cadence()), Duration::from_secs(5));
-        let one_second =
-            Cadence::new(Duration::from_secs(1), consensus::Timeouts::default()).unwrap();
-        assert_eq!(ping_frequency(one_second), Duration::from_secs(5));
-        assert_eq!(link_timeout(one_second), Duration::from_secs(20));
-    }
-
-    #[test]
-    fn the_consensus_timeouts_leave_the_link_alone() {
-        let one_second =
-            Cadence::new(Duration::from_secs(1), consensus::Timeouts::default()).unwrap();
-        let tuned = Cadence::new(
-            Duration::from_secs(1),
-            consensus::Timeouts {
-                leader: Some(Duration::from_secs(8)),
-                certification: Some(Duration::from_secs(12)),
-                retry: Some(Duration::from_secs(4)),
-            },
-        )
-        .unwrap();
-        assert_eq!(ping_frequency(tuned), ping_frequency(one_second));
-        assert_eq!(link_timeout(tuned), link_timeout(one_second));
-    }
-
     fn unlinked() -> OverHalo {
         std::sync::Arc::new(|_| Box::pin(futures::future::pending()))
     }
 
-    /// Starts a mesh capped at three members and tracks `foreign` members,
-    /// none of them this node.
     fn track_foreign(foreign: u64) {
         tokio::Runner::default().start(|context| async move {
             let listen = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let identity = PrivateKey::from_seed(0);
-            let (_mesh, mut tracker, _, _, _) = Mesh::start(
+            let (mesh, mut tracker, _, _, _) = Mesh::start(
                 Steady::new(context),
                 identity,
                 b"mesh",
                 listen,
-                3,
-                cadence(),
+                1,
                 unlinked(),
             )
             .unwrap();
@@ -276,18 +238,15 @@ mod tests {
                 })
                 .collect();
             tracker.track(0, &members);
+            let tracked = mesh.oracle().peer_set(0).await.unwrap();
+            assert_eq!(tracked.primary.len() as u64, foreign);
         });
     }
 
     #[test]
-    fn a_full_set_that_omits_this_node_is_tracked() {
-        track_foreign(3);
-    }
-
-    #[test]
-    #[should_panic(expected = "peer set too large: 5 > 4")]
-    fn a_set_past_the_cap_panics() {
-        track_foreign(4);
+    fn an_epoch_past_what_the_mesh_was_sized_for_is_tracked() {
+        track_foreign(ROOM as u64);
+        track_foreign(4 * ROOM as u64);
     }
 
     #[test]
@@ -299,8 +258,7 @@ mod tests {
                 PrivateKey::from_seed(0),
                 b"mesh",
                 listen,
-                3,
-                cadence(),
+                1,
                 unlinked(),
             )
             .unwrap();
@@ -328,8 +286,7 @@ mod tests {
                 me.clone(),
                 b"mesh",
                 listen,
-                3,
-                cadence(),
+                2,
                 unlinked(),
             )
             .unwrap();

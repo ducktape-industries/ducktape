@@ -65,6 +65,18 @@ pub const LATER: &[Later] = &[
         name: "Fail",
         version: Version::RoomFaults,
     },
+    Later {
+        kind: "sessions::Act",
+        tag: 6,
+        name: "Checked",
+        version: Version::Growth,
+    },
+    Later {
+        kind: "reads::Op",
+        tag: 5,
+        name: "Reply",
+        version: Version::Replied,
+    },
 ];
 
 pub fn began(kind: &str, tag: u8) -> u64 {

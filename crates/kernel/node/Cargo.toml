@@ -2,6 +2,7 @@
 name = "node"
 edition.workspace = true
 version.workspace = true
+license.workspace = true
 
 [dependencies]
 abi = { workspace = true }
@@ -12,6 +13,7 @@ commonware-cryptography = { workspace = true }
 commonware-runtime = { workspace = true }
 commonware-storage = { workspace = true }
 dashmap = "6"
+disk = { workspace = true }
 governor = { workspace = true }
 chain-frame = { workspace = true }
 host = { workspace = true }

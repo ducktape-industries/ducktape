@@ -1,5 +1,6 @@
-//! Reads a program asks the kernel for: the call parks its frame until a validator answers with the
-//! reply's blob entry, and the frame resumes once the blobs role holds that blob.
+//! Reads a program asks the kernel for: the call parks its frame until a validator answers. A frame
+//! that brings the reply resumes it in that block; one that names the reply's blob, once the blobs
+//! role holds that blob.
 #[path = "answering/preparation.rs"]
 mod preparation;
 #[path = "answering/preparation_pin.rs"]
@@ -82,6 +83,7 @@ fn genesis_with(members: &[&[u8]], limits: Limits) -> Genesis {
         epoch_length: 1_000,
         time: TIME,
         member_cap: 16,
+        block_time_ms: std::num::NonZeroU64::MIN,
         founder: None,
         queries: validators::QueryPolicy::Signed,
     }
@@ -155,6 +157,25 @@ fn answer_at(signer: &[u8], id: u64, at: u64, outcome: Result<Entry, Refusal>) -
 
 fn ready(signer: &[u8], id: u64) -> Submission {
     signed(signer, reads::PROGRAM, abi::encode(&Op::Ready { id }))
+}
+
+fn reply(signer: &[u8], id: u64, at: u64, body: &[u8]) -> Submission {
+    let body = body.to_vec();
+    let op = Op::Reply { id, at, body };
+    signed(signer, reads::PROGRAM, abi::encode(&op))
+}
+
+fn replied(body: &[u8]) -> Read {
+    let framed = blob::frame(reads::KIND, body).unwrap();
+    let entry = blob::contract::Entry::of(&framed).unwrap();
+    Read {
+        entry: Entry {
+            id: entry.id,
+            len: entry.len,
+            kind: entry.kind,
+        },
+        at: ASKED_AT,
+    }
 }
 
 fn receipt(signer: &[u8], bundle: u64) -> Submission {
@@ -238,6 +259,14 @@ fn rostered(host: &Host<Ctx>, id: &BlobId) -> bool {
         .get(BLOBS, &abi::encode(id))
         .unwrap()
         .is_some()
+}
+
+async fn in_custody(host: &Host<Ctx>, seeds: [u8; 2]) -> [bool; 2] {
+    let mut held = [false; 2];
+    for (held, seed) in held.iter_mut().zip(seeds) {
+        *held = host.source().holds(&entry(seed, 0).id, TIME).await.unwrap();
+    }
+    held
 }
 
 type Shape = Vec<(String, usize, Option<usize>)>;
@@ -547,6 +576,128 @@ fn an_answer_whose_bytes_nobody_holds_is_given_again_until_the_validators_hold_o
         let done = finished(&block.submissions[0]);
         assert_eq!(done.answers, vec![Ok(abi::encode(&second))]);
         assert_eq!(frames(&host), 0);
+    });
+}
+
+#[test]
+fn a_read_leaves_nothing_in_custody_once_its_caller_holds_the_reply() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context, dir.path(), &[V1]).await;
+        apply(&mut host, ASKED_AT, vec![read(b"grep /shared")]).await;
+        let (id, _) = one_read(&host);
+        apply(&mut host, 2, vec![answer(V1, id, Ok(entry(1, 1)))]).await;
+        apply(&mut host, 3, vec![receipt(V1, 0)]).await;
+        assert_eq!(in_custody(&host, [1, 2]).await, [true, false]);
+        apply(&mut host, 4, vec![ready(b"anyone", id)]).await;
+        assert_eq!(in_custody(&host, [1, 2]).await, [false, false]);
+        assert!(rostered(&host, &entry(1, 1).id), "its caller holds it");
+    });
+}
+
+#[test]
+fn an_answer_another_takes_the_place_of_leaves_custody_as_the_other_lands() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context, dir.path(), &[V1]).await;
+        apply(&mut host, ASKED_AT, vec![read(b"grep /shared")]).await;
+        let (id, _) = one_read(&host);
+        apply(&mut host, 2, vec![answer(V1, id, Ok(entry(1, 1)))]).await;
+        apply(&mut host, 3, vec![answer(V1, id, Ok(entry(2, 1)))]).await;
+        let arrived = apply(&mut host, 4, vec![receipt(V1, 0), receipt(V1, 1)]).await;
+        assert_eq!(refusal(&arrived.submissions[0]).reason, reason::NOT_FOUND);
+        applied(&arrived.submissions[1]);
+        assert_eq!(in_custody(&host, [1, 2]).await, [false, true]);
+
+        apply(&mut host, 5, vec![ready(b"anyone", id), read(b"again")]).await;
+        let (id, _) = one_read(&host);
+        apply(&mut host, 6, vec![answer_at(V1, id, 5, Ok(entry(3, 1)))]).await;
+        let failed = Err(Refusal::new(reason::CORRUPT, "the validator failed"));
+        let closed = apply(&mut host, 7, vec![answer_at(V1, id, 5, failed)]).await;
+        applied(&closed.submissions[0]);
+        assert!(open_reads(&host).is_empty());
+        let arrived = apply(&mut host, 8, vec![receipt(V1, 2)]).await;
+        assert_eq!(refusal(&arrived.submissions[0]).reason, reason::NOT_FOUND);
+        assert_eq!(in_custody(&host, [2, 3]).await, [false, false]);
+    });
+}
+
+#[test]
+fn a_reply_in_its_answer_s_frame_resumes_the_caller_in_that_block() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context, dir.path(), &[V1]).await;
+        apply(&mut host, ASKED_AT, vec![read(b"grep /shared")]).await;
+        let (id, _) = one_read(&host);
+        let answers = vec![
+            reply(V1, id, ASKED_AT, b"found"),
+            reply(V1, id, ASKED_AT, b"found again"),
+        ];
+        let block = apply(&mut host, 2, answers).await;
+        applied(&block.submissions[0]);
+        let told = replied(b"found");
+        let done = finished(&block.submissions[0]);
+        assert_eq!(done.answers, vec![Ok(abi::encode(&told))]);
+        assert_eq!(refusal(&block.submissions[1]).reason, reason::NOT_FOUND);
+        assert_eq!(frames(&host), 0);
+        assert!(open_reads(&host).is_empty());
+        let reply = told.entry.id;
+        assert!(rostered(&host, &reply), "the caller holds the reply");
+        assert!(
+            host.blobs().has(&reply).unwrap(),
+            "the block brought the reply's bytes"
+        );
+        assert!(!rostered(&host, &replied(b"found again").entry.id));
+        let in_custody = host.source().holds(&reply, TIME).await.unwrap();
+        assert!(!in_custody, "no bundle was put for it");
+    });
+}
+
+#[test]
+fn a_reply_in_a_frame_is_taken_from_whom_and_when_an_answer_is() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context, dir.path(), &[V1]).await;
+        let asks = vec![read(b"grep /shared"), prepare(b"captured bytes", 4)];
+        apply(&mut host, ASKED_AT, asks).await;
+        let (id, _) = one_read(&host);
+        let (preparation, _) = one_preparation(&host);
+        let answers = vec![
+            reply(b"stranger", id, ASKED_AT, b"found"),
+            reply(V1, id, ASKED_AT - 1, b"found"),
+            reply(V1, id, 3, b"found"),
+            reply(V1, preparation, ASKED_AT, b"found"),
+            answer(V1, id, Ok(entry(1, 1))),
+        ];
+        let block = apply(&mut host, 2, answers).await;
+        let refused = |index: usize| refusal(&block.submissions[index]).reason.clone();
+        assert_eq!(refused(0), reason::UNAUTHORIZED);
+        assert_eq!(refused(1), reason::INVALID_INPUT);
+        assert_eq!(refused(2), reason::INVALID_INPUT);
+        assert_eq!(refused(3), reason::NOT_FOUND);
+        applied(&block.submissions[4]);
+        assert_eq!(frames(&host), 2);
+        let held = vec![receipt(V1, 0), reply(V1, id, ASKED_AT, b"found")];
+        let block = apply(&mut host, 3, held).await;
+        applied(&block.submissions[0]);
+        assert_eq!(refusal(&block.submissions[1]).reason, reason::WRONG_STATE);
+    });
+}
+
+#[test]
+fn a_reply_in_a_frame_takes_the_place_of_an_answer_whose_bytes_nobody_holds() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context, dir.path(), &[V1]).await;
+        apply(&mut host, ASKED_AT, vec![read(b"grep /shared")]).await;
+        let (id, _) = one_read(&host);
+        apply(&mut host, 2, vec![answer(V1, id, Ok(entry(1, 1)))]).await;
+        let block = apply(&mut host, 3, vec![reply(V1, id, ASKED_AT, b"found")]).await;
+        let done = finished(&block.submissions[0]);
+        assert_eq!(done.answers, vec![Ok(abi::encode(&replied(b"found")))]);
+        assert_eq!(frames(&host), 0);
+        let arrived = apply(&mut host, 4, vec![receipt(V1, 0)]).await;
+        assert_eq!(refusal(&arrived.submissions[0]).reason, reason::NOT_FOUND);
     });
 }
 

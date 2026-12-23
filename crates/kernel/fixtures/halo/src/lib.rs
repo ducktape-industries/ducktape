@@ -1,6 +1,7 @@
 //! A halo program for the kernel's tests: the lane table, changed only by a message from the
-//! program bound to the validators role. Ids go up from 0 and are never handed out again, and a
-//! lane founded pinned is never paused or closed.
+//! program bound to the validators role, and the nodes that register themselves, each with the slot
+//! its owner places on it. Lane ids go up from 0 and are never handed out again, and a lane founded
+//! pinned is never paused or closed.
 use abi::role::halo::{Class, Lane};
 use borsh::{BorshDeserialize, BorshSerialize};
 
@@ -33,6 +34,13 @@ pub enum Op {
     Register {
         owner: u64,
     },
+    Claim {
+        node: Vec<u8>,
+    },
+    PlaceOn {
+        node: Vec<u8>,
+        program: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -51,8 +59,8 @@ pub enum Reply {
 mod program {
     use abi::carrier::{self, halo::Listed};
     use abi::kernel::access::{Need, Resource};
-    use abi::role::halo::{Class, Lane};
-    use abi::{Env, Origin, Refusal, Scan, reason};
+    use abi::role::halo::{Class, Grants, Lane, Slot};
+    use abi::{AccountNumber, Env, Origin, Principal, Refusal, Scan, reason};
     use program::{Execute, Program, Query, Reads};
 
     use crate::{Founded, Genesis, Op, Query as Ask, Reply};
@@ -60,6 +68,7 @@ mod program {
     const LANES: &[u8] = b"l/";
     const NEXT: &[u8] = b"next";
     const NODES: &[u8] = b"n/";
+    const SLOTS: &[u8] = b"s/";
 
     struct Halo;
 
@@ -97,6 +106,71 @@ mod program {
         };
         ctx.put(node_key(key), &listed);
         Ok(())
+    }
+
+    fn account(env: &Env) -> Result<AccountNumber, Refusal> {
+        match env.sender {
+            Some(Principal::Account(account)) => Ok(account),
+            _ => Err(Refusal::new(
+                reason::UNAUTHORIZED,
+                "the key holds no account",
+            )),
+        }
+    }
+
+    fn listed_node(ctx: &impl Reads, node: &[u8]) -> Result<Listed, Refusal> {
+        ctx.record(node_key(node))?
+            .ok_or_else(|| Refusal::new(reason::NOT_FOUND, "no such node"))
+    }
+
+    fn claim(ctx: &mut Execute, env: &Env, node: &[u8]) -> Result<(), Refusal> {
+        let account = account(env)?;
+        if listed_node(ctx, node)?.asks != Some(account) {
+            return Err(Refusal::new(
+                reason::UNAUTHORIZED,
+                "the node asks another account to claim it",
+            ));
+        }
+        let claimed = Listed {
+            owner: Some(account),
+            asks: None,
+        };
+        ctx.put(node_key(node), &claimed);
+        Ok(())
+    }
+
+    fn place(
+        ctx: &mut Execute,
+        env: &Env,
+        node: Vec<u8>,
+        program: String,
+    ) -> Result<(), Refusal> {
+        let by = account(env)?;
+        if listed_node(ctx, &node)?.owner != Some(by) {
+            return Err(Refusal::new(
+                reason::UNAUTHORIZED,
+                "only a node's owner places on it",
+            ));
+        }
+        let slot = Slot {
+            id: 0,
+            node,
+            program,
+            folder: None,
+            by,
+            since: env.height,
+        };
+        ctx.put([SLOTS, &slot.node].concat(), &slot);
+        Ok(())
+    }
+
+    fn slots(ctx: &impl Reads, node: &[u8]) -> Result<Vec<carrier::halo::Granted>, Refusal> {
+        let slot: Option<Slot> = ctx.record([SLOTS, node].concat())?;
+        let granted = slot.map(|slot| carrier::halo::Granted {
+            slot,
+            grants: Grants::default(),
+        });
+        Ok(granted.into_iter().collect())
     }
 
     fn lane_key(name: &str) -> Vec<u8> {
@@ -196,6 +270,11 @@ mod program {
         }
 
         fn execute(ctx: &mut Execute, env: &Env, payload: &[u8]) -> Result<(), Refusal> {
+            let op = match abi::decode(payload)? {
+                Op::Claim { node } => return claim(ctx, env, &node),
+                Op::PlaceOn { node, program } => return place(ctx, env, node, program),
+                op => op,
+            };
             let voted =
                 env.origin == Origin::Program(env.roles.bound(abi::role::VALIDATORS)?.clone());
             if !voted {
@@ -204,11 +283,11 @@ mod program {
                     "only the validators' vote changes the lanes",
                 ));
             }
-            match abi::decode(payload)? {
+            match op {
                 Op::Open { name, cap } => open(ctx, name, cap, env.height),
                 Op::Set { name, cap, enabled } => set(ctx, name, cap, enabled),
                 Op::Close { name } => close(ctx, name),
-                Op::Register { .. } => Err(lanes_only()),
+                Op::Register { .. } | Op::Claim { .. } | Op::PlaceOn { .. } => Err(lanes_only()),
             }
         }
 
@@ -251,9 +330,11 @@ mod program {
                 carrier::halo::Read::Node { key } => {
                     carrier::halo::Answer::Node(ctx.record(node_key(&key))?)
                 }
-                carrier::halo::Read::Placements { .. } | carrier::halo::Read::Slots { .. } => {
-                    return Err(lanes_only());
-                }
+                carrier::halo::Read::Placements { .. } => return Err(lanes_only()),
+                carrier::halo::Read::Slots { node, .. } => carrier::halo::Answer::Slots {
+                    slots: slots(ctx, &node)?,
+                    next: None,
+                },
                 other => return Err(program::carrier_unasked(&other)),
             };
             ctx.respond(abi::encode(&carrier::Answer::Halo(answer)));

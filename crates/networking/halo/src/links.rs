@@ -984,6 +984,10 @@ impl Links {
         self.known(key).map(|peer| peer.paths()).unwrap_or_default()
     }
 
+    pub(crate) fn endpoint(&self) -> quinn::Endpoint {
+        self.quic.endpoint().clone()
+    }
+
     pub fn link_changes(&self, key: &PublicKey) -> watch::Receiver<()> {
         self.peer(key).changed.subscribe()
     }

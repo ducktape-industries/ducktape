@@ -32,6 +32,7 @@ struct Reader<'s, 'b> {
 
 impl<'s, 'b> Reader<'s, 'b> {
     fn value(&mut self, declaration: &'s str, at: &At) -> Result<Value, Fault> {
+        let at = &at.deeper()?;
         match kind(self.schema, declaration)? {
             Kind::Unit => Ok(Value::Null),
             Kind::Bool => self.boolean(at),

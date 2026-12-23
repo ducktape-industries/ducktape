@@ -885,6 +885,33 @@ fn a_read_refused_for_its_own_reason_leaves_the_runs_pins_held() {
     assert_eq!(let_go.held(), Ok(()));
 }
 
+#[test]
+fn an_absent_blob_ends_the_run_where_its_node_let_go_of_blobs_past_the_height_it_reads_at() {
+    let let_go = super::LetGo::default();
+    assert!(let_go.blobs(7, Ok(Some(9))).is_err());
+    assert!(let_go.held().is_err(), "the run is handed again");
+}
+
+#[test]
+fn an_absent_blob_never_was_where_its_node_holds_back_to_the_height_or_cannot_say() {
+    let let_go = super::LetGo::default();
+    let refused = |reason: &str| Err(node_client::Error::Refused(abi::Refusal::new(reason, "")));
+    assert_eq!(let_go.blobs(7, Ok(Some(7))), Ok(()));
+    assert_eq!(let_go.blobs(7, Ok(None)), Ok(()));
+    assert_eq!(let_go.blobs(7, refused(abi::reason::UNAUTHORIZED)), Ok(()));
+    assert_eq!(let_go.held(), Ok(()));
+}
+
+#[test]
+fn an_absent_blob_is_not_believed_while_its_node_has_not_said_how_far_back_it_holds() {
+    let let_go = super::LetGo::default();
+    let unchecked = abi::Refusal::new(abi::reason::WRONG_STATE, "its state did not read");
+    let asked = Err(node_client::Error::Refused(unchecked));
+    assert!(let_go.blobs(7, asked).is_err());
+    assert!(let_go.blobs(7, Err(node_client::Error::Closed)).is_err());
+    assert_eq!(let_go.held(), Ok(()), "the run goes on and may ask again");
+}
+
 fn followed_by(prefix: &[u8]) -> FollowAsk {
     FollowAsk {
         id: 1,

@@ -23,9 +23,11 @@ mod handshake;
 mod health;
 mod history;
 mod home;
+mod known;
 mod lane_call;
 mod link;
 pub mod live;
+mod loans;
 mod mesh;
 mod network;
 mod newest_core;
@@ -35,6 +37,7 @@ mod pool;
 mod query;
 mod readers;
 mod reads;
+mod rejoin;
 mod relay;
 mod retain;
 mod run;
@@ -44,9 +47,9 @@ mod settling;
 mod setup;
 mod showing;
 mod snapshot;
+mod source;
 mod speaks;
 mod standing;
-pub mod state_lane;
 mod storage;
 #[cfg(feature = "testkit")]
 pub mod testkit;
@@ -57,6 +60,7 @@ pub use node_client::wire;
 mod writer;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use abi::{ProgramId, Refusal, reason};
 use consensus::{Network, Votes};
@@ -75,7 +79,7 @@ pub use fork::{Forked, fork};
 pub use founding::Founding;
 pub use halo_node::Source;
 pub use home::{DescriptorChain, runtime_config};
-pub use mesh::Mesh;
+pub use mesh::{LINK_TIMEOUT, Mesh};
 pub use node_client::{Client, Pooled, Upload};
 pub use node_client::{Seating, seating};
 pub use node_halo::OwnHalo;
@@ -143,6 +147,8 @@ pub enum Error {
     },
     #[error(transparent)]
     Client(#[from] node_client::Error),
+    #[error("the node cannot tell whether its source's state is its network's: {0}")]
+    SourceUnfollowed(#[from] node_client::Unfollowed),
     #[error(transparent)]
     Home(#[from] node_home::Error),
     #[error(transparent)]
@@ -153,7 +159,7 @@ pub enum Error {
     Blob(#[from] blob::Error),
     #[error(transparent)]
     Sync(#[from] statesync::Error),
-    #[error(transparent)]
+    #[error("a database the node keeps beside its state: {0}")]
     Store(#[from] fluent31::Error),
     #[error(transparent)]
     Marshal(#[from] consensus::MarshalError),
@@ -195,6 +201,35 @@ pub enum Error {
     Unfollowed { version: u64 },
     #[error("the network's vote adopted no {platform} binaries for protocol {version}")]
     Unreleased { version: u64, platform: String },
+}
+
+impl Error {
+    pub(crate) fn state_damage(&self) -> disk::Damage {
+        match self {
+            Error::Host(error) => error.state_damage(),
+            Error::Node(error) => error.state_damage(),
+            Error::Sync(error) => error.state_damage(),
+            Error::Diverged { .. } => disk::Damage::Found,
+            _ => disk::Damage::None,
+        }
+    }
+
+    pub(crate) fn begins_again(&self) -> bool {
+        match self {
+            Error::Store(error) => disk::table_damage(error) == disk::Damage::Found,
+            Error::Blob(error) => error.begins_again(),
+            Error::Host(error) => error.begins_again(),
+            Error::Node(error) => error.begins_again(),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn of_a_table(&self) -> Option<&fluent31::Error> {
+        match self {
+            Error::Store(error) => Some(error),
+            _ => None,
+        }
+    }
 }
 
 /// A role program's refusal of what this node reads from it to run.
@@ -249,6 +284,7 @@ pub struct Daemon<E: Context> {
     pub descriptor: Descriptor,
     pub network: Network,
     pub identity: Vec<u8>,
+    loans: Arc<loans::Loans>,
     holds: statesync::Holds<E>,
     holds_ended: Arc<std::sync::atomic::AtomicU64>,
     snapshot: snapshot::Served,
@@ -284,7 +320,6 @@ pub struct Daemon<E: Context> {
     halo_self: watch::Sender<wire::HaloSelf>,
     node_halo: watch::Sender<node_halo::NodeHalo>,
     doors: halo_node::Doors,
-    state_lane: state_lane::Lane<E>,
     solo: Option<fork::Solo>,
 }
 
@@ -301,6 +336,12 @@ impl<E: Context> Daemon<E> {
 
     pub fn view(&self) -> Result<Arc<View<E>>> {
         self.current.view()
+    }
+
+    pub(crate) fn block_time(&self) -> Duration {
+        let founded = || self.descriptor.block_time(None);
+        self.view()
+            .map_or_else(|_| founded(), |view| view.block_time)
     }
 
     pub(crate) fn facts(&self) -> view::Facts<'_> {

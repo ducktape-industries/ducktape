@@ -84,6 +84,7 @@ fn genesis(bound: bool) -> Genesis {
         epoch_length: 1_000,
         time: TIME,
         member_cap: 16,
+        block_time_ms: std::num::NonZeroU64::MIN,
         founder: None,
         queries: abi::kernel::validators::QueryPolicy::Signed,
     }
@@ -633,5 +634,26 @@ fn entries_a_block_has_no_room_for_run_in_the_next_ones_and_none_runs_twice() {
         assert_eq!(ran_at, [3, 4, 5, 9]);
         let behind = host.view(Layer::Confirmed).get(host::NETWORK, b"scheduled");
         assert_eq!(behind.unwrap(), None);
+    });
+}
+
+#[test]
+fn an_entry_whose_receipt_the_scheduler_cannot_take_counts_as_run_and_runs_once() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), dir.path(), true).await;
+        let long = vec![7; 2 * fixture_scheduler::MOST_KEPT];
+        let read = Step::Op(HostOp::Get(b"long".to_vec()));
+        let answers_at_length = schedule(2, "probe", vec![set(b"long", &long), read]);
+        apply(&mut host, 1, vec![asks("awaiter", vec![answers_at_length])]).await;
+        let [id] = scheduled(&host, "awaiter")[..] else {
+            panic!("one entry was scheduled");
+        };
+        apply(&mut host, 2, Vec::new()).await;
+        assert_eq!(stored(&host, "probe", b"long"), Some(long));
+        let kept = receipt(&host, id).await;
+        assert_eq!(kept.program, "probe");
+        assert_eq!(kept.outcome, Outcome::Applied { output: Vec::new() });
+        assert!(kept.nested.is_empty());
     });
 }

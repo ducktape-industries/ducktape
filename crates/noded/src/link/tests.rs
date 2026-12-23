@@ -7,11 +7,10 @@ use commonware_runtime::{
     Clock as _, Error, IoBufs, Listener as _, Network as _, Runner as _, Sink as _, Spawner as _,
     Stream as _, Supervisor as _, deterministic,
 };
-use consensus::{Cadence, Timeouts};
 
 use super::{Linked, Sink, Stream};
 use crate::handshake::tests::started_a_day_ahead;
-use crate::mesh::{link_timeout, ping_frequency};
+use crate::mesh::{LINK_TIMEOUT, PING_FREQUENCY};
 
 const IDLE: Duration = Duration::from_secs(20);
 
@@ -118,15 +117,10 @@ fn a_send_to_a_peer_that_stops_reading_dies_after_the_idle_limit() {
     });
 }
 
-fn five_second_blocks() -> Cadence {
-    Cadence::new(Duration::from_secs(5), Timeouts::default()).unwrap()
-}
-
 #[test]
-fn at_five_second_blocks_a_silent_link_dies_after_twenty_block_times() {
+fn a_silent_link_dies_after_its_timeout() {
     deterministic::Runner::default().start(|context| async move {
-        let cadence = five_second_blocks();
-        let linked = Linked::new(context.child("linked"), link_timeout(cadence));
+        let linked = Linked::new(context.child("linked"), LINK_TIMEOUT);
         let address = SocketAddr::from(([127, 0, 0, 1], 9000));
         let mut listener = linked.bind(address).await.unwrap();
         let (dialed, _) = linked.dial(address).await.unwrap();
@@ -136,16 +130,15 @@ fn at_five_second_blocks_a_silent_link_dies_after_twenty_block_times() {
         let refused = stream.recv(1).await;
 
         assert!(matches!(refused, Err(Error::Timeout)), "{refused:?}");
-        assert_eq!(seconds_since(&context, start), 100);
+        assert_eq!(seconds_since(&context, start), LINK_TIMEOUT.as_secs());
         drop(dialed);
     });
 }
 
 #[test]
-fn at_five_second_blocks_an_idle_link_pinged_every_five_block_times_stays_up() {
+fn an_idle_link_pinged_at_its_frequency_stays_up() {
     deterministic::Runner::default().start(|context| async move {
-        let cadence = five_second_blocks();
-        let linked = Linked::new(context.child("linked"), link_timeout(cadence));
+        let linked = Linked::new(context.child("linked"), LINK_TIMEOUT);
         let address = SocketAddr::from(([127, 0, 0, 1], 9000));
         let mut listener = linked.bind(address).await.unwrap();
         let (mut pinger, _) = linked.dial(address).await.unwrap();
@@ -153,7 +146,7 @@ fn at_five_second_blocks_an_idle_link_pinged_every_five_block_times_stays_up() {
         let pings = 12;
         let _pinging = context.child("pinger").spawn(move |context| async move {
             for _ in 0..pings {
-                context.sleep(ping_frequency(cadence)).await;
+                context.sleep(PING_FREQUENCY).await;
                 pinger.send(IoBufs::from(vec![0u8])).await.unwrap();
             }
             pinger
@@ -164,7 +157,8 @@ fn at_five_second_blocks_an_idle_link_pinged_every_five_block_times_stays_up() {
             stream.recv(1).await.unwrap();
         }
 
-        assert_eq!(seconds_since(&context, start), 300);
+        let pinged = PING_FREQUENCY * pings;
+        assert_eq!(seconds_since(&context, start), pinged.as_secs());
     });
 }
 

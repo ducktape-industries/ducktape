@@ -1,10 +1,10 @@
 //! What a node's home holds beside node-home's layout: the stores it is counted by, the runtime
 //! its commitments' logs are kept in, and the chain a network descriptor names.
 
+use std::num::NonZeroU64;
 use std::time::Duration;
 
 use commonware_runtime::tokio::Config;
-use consensus::{Cadence, CadenceError, Timeouts};
 use node::Block;
 
 use crate::{Descriptor, Result, Workspace};
@@ -33,7 +33,7 @@ pub(crate) fn clear_unfounded(workspace: &Workspace, kept: &[&str]) -> Result<()
 
 pub trait DescriptorChain {
     fn genesis_block(&self) -> Block;
-    fn cadence(&self, timeouts: Timeouts) -> std::result::Result<Cadence, CadenceError>;
+    fn block_time(&self, in_force: Option<NonZeroU64>) -> Duration;
 }
 
 impl DescriptorChain for Descriptor {
@@ -41,7 +41,7 @@ impl DescriptorChain for Descriptor {
         Block::genesis(self.network.as_bytes(), self.time)
     }
 
-    fn cadence(&self, timeouts: Timeouts) -> std::result::Result<Cadence, CadenceError> {
-        Cadence::new(Duration::from_millis(self.block_time_ms), timeouts)
+    fn block_time(&self, in_force: Option<NonZeroU64>) -> Duration {
+        Duration::from_millis(in_force.map_or(self.block_time_ms, NonZeroU64::get))
     }
 }

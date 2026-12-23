@@ -2,8 +2,10 @@ use super::*;
 use abi::protocol::Upgrade;
 
 mod unanswered;
+mod untold;
 mod untried;
 mod upgrade;
+mod upgraded;
 
 #[test]
 fn an_old_reader_stops_on_the_first_unsupported_block_not_on_the_vote() {

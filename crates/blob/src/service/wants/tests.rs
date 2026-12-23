@@ -162,7 +162,7 @@ fn a_landed_or_unnamed_blob_is_wanted_no_more() {
 }
 
 #[test]
-fn a_want_this_node_could_not_store_rests_until_a_fact_names_it_again() {
+fn a_want_this_node_could_not_store_rests_until_its_store_takes_a_write() {
     let blob = entry(1);
     let mut wants = Wants::default();
     wants.want(blob.id, blob.clone());
@@ -174,6 +174,81 @@ fn a_want_this_node_could_not_store_rests_until_a_fact_names_it_again() {
     assert!(!wants.wake(&Wake::Member(&member(1))));
     assert!(!wants.wake(&Wake::Served));
     assert!(wants.next().is_none());
-    assert!(wants.named([&blob.id]));
+    assert!(wants.stored());
     pulled(&mut wants, &blob);
+    assert!(!wants.stored(), "a want under way is not due twice");
+}
+
+#[test]
+fn a_blob_the_store_lost_is_wanted_again() {
+    let blob = entry(1);
+    let mut wants = Wants::default();
+    wants.lost(blob.id, None);
+    pulled(&mut wants, &blob);
+}
+
+#[test]
+fn a_fetch_rests_on_why_its_round_missed_as_a_want_does() {
+    let blob = entry(1);
+    let asked = member(1);
+    let mut wants = Wants::default();
+    let unreached = wants.fetching(blob.id);
+    let unstored = wants.fetching(blob.id);
+    assert!(!wants.fetch_rests(unreached), "a fetch begins due");
+    wants.fetch_pulled(unreached);
+    wants.fetch_pulled(unstored);
+    let seen = BTreeMap::from([(asked.clone(), wants.offer_seen(&asked))]);
+    wants.fetch_missed(unreached, Missed::Unreached(seen), false);
+    wants.fetch_missed(unstored, Missed::Unstored, false);
+    assert!(wants.next().is_none(), "no gatherer takes a caller's fetch");
+    assert!(!wants.wake(&Wake::Member(&member(2))));
+    assert!(wants.wake(&Wake::Member(&asked)));
+    assert!(!wants.fetch_rests(unreached));
+    assert!(wants.fetch_rests(unstored));
+    assert!(wants.stored());
+    assert!(!wants.fetch_rests(unstored));
+}
+
+#[test]
+fn an_upload_of_a_blob_makes_its_fetch_due_and_leaves_its_want_resting() {
+    let blob = entry(1);
+    let mut wants = Wants::default();
+    wants.want(blob.id, blob.clone());
+    pulled(&mut wants, &blob);
+    wants.missed(&blob.id, Missed::Unheld);
+    let fetch = wants.fetching(blob.id);
+    wants.fetch_pulled(fetch);
+    wants.fetch_missed(fetch, Missed::Unheld, false);
+    assert!(wants.fetch_rests(fetch));
+    assert!(wants.staged(&blob.id));
+    assert!(!wants.fetch_rests(fetch));
+    assert!(wants.next().is_none());
+}
+
+#[test]
+fn what_a_linked_member_or_the_source_did_not_answer_is_due_once_the_network_goes_on() {
+    let blob = entry(1);
+    let asked = member(1);
+    let mut wants = Wants::default();
+    assert!(!wants.went_on());
+    wants.want(blob.id, blob.clone());
+    pulled(&mut wants, &blob);
+    let seen = BTreeMap::from([(asked.clone(), wants.offer_seen(&asked))]);
+    let unlinked = Missed::Unreached(seen.clone());
+    wants.missed(&blob.id, unlinked);
+    assert!(
+        !wants.went_on(),
+        "a member without a link is asked once one opens"
+    );
+    assert!(wants.wake(&Wake::Member(&asked)));
+    pulled(&mut wants, &blob);
+    let seen = BTreeMap::from([(asked.clone(), wants.offer_seen(&asked))]);
+    wants.missed(&blob.id, Missed::Unanswered(seen));
+    let unsourced = wants.fetching(blob.id);
+    wants.fetch_pulled(unsourced);
+    wants.fetch_missed(unsourced, Missed::Unheld, true);
+    assert!(wants.went_on());
+    assert!(!wants.fetch_rests(unsourced));
+    pulled(&mut wants, &blob);
+    assert!(!wants.went_on(), "a round that asks is not asked for twice");
 }

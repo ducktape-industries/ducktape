@@ -22,6 +22,11 @@ enum Heard {
     Ended { why: String, after: Later<u64> },
 }
 
+#[derive(BorshSerialize, BorshSchema)]
+struct Link {
+    next: Option<Open<Link>>,
+}
+
 abi::words! {
     enum Grant {
         Web = 0,
@@ -141,4 +146,32 @@ fn an_example_of_a_shape_that_grows_is_written_and_read_back_the_same() {
     let schema = schema_of::<Grant>();
     let every = examples(&schema, schema.declaration()).unwrap();
     assert!(every.contains(&("Other".to_owned(), json!({ "other": 255 }))));
+}
+
+#[test]
+fn an_open_value_past_the_bound_is_its_bytes_and_writes_back_the_same() {
+    let last = Link { next: None };
+    let chain = (0..MAX_DEPTH).fold(last, |held, _| Link {
+        next: Some(Open::of(&held)),
+    });
+    let read = json_of(&chain).to_string();
+    assert!(read.contains(UNREAD), "{read}");
+}
+
+#[test]
+fn a_type_wrapped_past_the_bound_is_refused_and_not_followed() {
+    let wraps = 1_000_000;
+    let wrapped = format!("{}u8{}", "Open<".repeat(wraps), ">".repeat(wraps));
+    let fields = Fields::NamedFields(vec![("held".to_owned(), wrapped)]);
+    let holder = ("Holder".to_owned(), Definition::Struct { fields });
+    let byte = ("u8".to_owned(), Definition::Primitive(1));
+    let schema = BorshSchemaContainer::new("Holder".to_owned(), [holder, byte].into());
+    let written = |value| encode(&schema, "Holder", "value", &value);
+    let left_out = Err(Fault::MissingField {
+        at: "value".into(),
+        field: "held".into(),
+    });
+    assert_eq!(written(json!({})), left_out);
+    let given = written(json!({ "held": 1 }));
+    assert!(matches!(given, Err(Fault::Deep { .. })), "{given:?}");
 }

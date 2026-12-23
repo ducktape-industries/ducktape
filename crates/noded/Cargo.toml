@@ -2,6 +2,7 @@
 name = "noded"
 edition.workspace = true
 version.workspace = true
+license.workspace = true
 
 [dependencies]
 halo-node = { workspace = true }
@@ -23,6 +24,7 @@ commonware-runtime = { workspace = true }
 commonware-stream = { workspace = true }
 commonware-utils = { workspace = true }
 consensus = { workspace = true }
+disk = { workspace = true, features = ["table"] }
 fluent31 = { workspace = true }
 futures = { workspace = true }
 governor = { workspace = true }
@@ -75,6 +77,7 @@ rustix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
 commonware-actor = { workspace = true }
+commonware-parallel = { workspace = true }
 fixture-halo = { path = "../kernel/fixtures/halo" }
 delivery = { path = "../networking/delivery" }
 fixture-awaiter = { path = "../kernel/fixtures/awaiter" }

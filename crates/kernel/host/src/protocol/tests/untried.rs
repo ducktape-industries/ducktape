@@ -1,19 +1,26 @@
 //! Below the version that changed it, a block does what it did when it was first applied: a
 //! validators build that answers nothing lands and stops the epoch's close, a program that refuses
-//! to follow a rename holds it, and a rename ends the frames the program had parked.
+//! to follow a rename holds it, a rename ends the frames the program had parked, and new code is not
+//! told of its upgrade.
 use abi::kernel::programs::Entry;
+use abi::version::Version;
 use abi::{HashKind, HostOp, Scan, role};
 use blob::contract as blobs;
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 use fixture_awaiter::Plan;
 use fixture_oracle::Ask;
-use fixture_probe::{RENAMES, Step};
+use fixture_probe::{RENAMES, Step, UPGRADED_FROM, UPGRADES};
 use fixture_programs::Change;
+use fixture_wasm::PROBE_BATCH;
 
-use super::upgrade::{Ctx, TIME, block_id, founded, submission};
-use crate::{Applied, Block, Error, Host, Layer, PARKED, Result};
+use super::upgrade::{Ctx, TIME, block_id, founded, founded_at, genesis, submission};
+use crate::{Applied, Block, CODE_KIND, Error, Host, Layer, PARKED, Result};
 
-async fn apply(host: &mut Host<Ctx>, height: u64, sent: Vec<(&str, Vec<u8>)>) -> Result<Applied> {
+pub(super) async fn apply(
+    host: &mut Host<Ctx>,
+    height: u64,
+    sent: Vec<(&str, Vec<u8>)>,
+) -> Result<Applied> {
     let submissions = sent
         .into_iter()
         .map(|(target, payload)| submission(height, target, payload))
@@ -152,6 +159,48 @@ fn a_program_that_refuses_to_follow_a_rename_holds_it() {
         for height in 2..4 {
             apply(&mut host, height, Vec::new()).await.unwrap();
             assert!(host.programs().unwrap().contains_key("probe"));
+        }
+    });
+}
+
+#[test]
+fn new_code_is_told_of_its_upgrade_only_from_the_version_that_tells_it() {
+    deterministic::Runner::default().start(|context| async move {
+        for (label, version, told) in [
+            ("untold", Version::Told, false),
+            ("told", Version::Upgraded, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let founding = founded_at(context.child(label), dir.path(), genesis(), version);
+            let mut host = founding.await;
+            let steps = vec![
+                Step::Op(HostOp::BlobPutAlone {
+                    hash: HashKind::Sha256,
+                    kind: CODE_KIND.to_owned(),
+                    body: PROBE_BATCH.to_vec(),
+                }),
+                Step::Op(HostOp::Set {
+                    key: UPGRADES.to_vec(),
+                    value: abi::encode(&Vec::<Step>::new()),
+                }),
+            ];
+            let framed = blob::frame(CODE_KIND, PROBE_BATCH).unwrap();
+            let code = blob::id_of(HashKind::Sha256, &framed).unwrap();
+            let set = Change::Set(Entry {
+                program: "probe".into(),
+                code,
+                params: Vec::new(),
+            });
+            let sent = vec![
+                ("probe", abi::encode(&steps)),
+                ("programs", abi::encode(&set)),
+            ];
+            apply(&mut host, 1, sent).await.unwrap();
+            apply(&mut host, 2, Vec::new()).await.unwrap();
+            assert_eq!(host.programs().unwrap()["probe"], code, "{label}");
+            let view = host.view(Layer::Confirmed);
+            let from = view.get("probe", UPGRADED_FROM).unwrap();
+            assert_eq!(from.is_some(), told, "{label}");
         }
     });
 }

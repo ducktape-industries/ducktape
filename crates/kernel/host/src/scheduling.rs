@@ -3,6 +3,7 @@
 use abi::kernel::scheduler::{Ask, Read, Reply};
 use abi::kernel::scheduler::{Entry, EntryId};
 use abi::role;
+use abi::version::Version;
 use abi::{Cause, Env, Origin, Outcome, Principal, ProgramCall, Receipt, Refusal, reason};
 use blob::Stage;
 use borsh::{BorshDeserialize, BorshSerialize};
@@ -182,6 +183,7 @@ where
             height,
             applied = matches!(receipt.outcome, Outcome::Applied { .. }),
         );
+        let outcome_alone = outcome_alone(&receipt);
         let op = Ask::Ran {
             entry: entry.id,
             receipt,
@@ -189,6 +191,15 @@ where
         let refused = self
             .tell_scheduler(scheduler, op, height, time, overlay, stage)
             .await?;
+        let tells_less = refused.is_some() && self.protocol.schedule.runs(height, Version::Told);
+        if tells_less {
+            let op = Ask::Ran {
+                entry: entry.id,
+                receipt: outcome_alone,
+            };
+            self.tell_scheduler(scheduler, op, height, time, overlay, stage)
+                .await?;
+        }
         ran.refusals.extend(refused);
         let spent = self
             .store
@@ -345,6 +356,19 @@ where
                 )
             })
         }))
+    }
+}
+
+fn outcome_alone(receipt: &Receipt) -> Receipt {
+    let outcome = match &receipt.outcome {
+        Outcome::Applied { .. } => Outcome::Applied { output: Vec::new() },
+        Outcome::Rejected(refusal) => Outcome::Rejected(refusal.clone()),
+    };
+    Receipt {
+        program: receipt.program.clone(),
+        outcome,
+        events: Vec::new(),
+        nested: Vec::new(),
     }
 }
 

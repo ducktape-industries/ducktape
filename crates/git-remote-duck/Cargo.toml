@@ -2,6 +2,7 @@
 name = "git-remote-duck"
 edition.workspace = true
 version.workspace = true
+license.workspace = true
 description = "git-remote-duck, git's remote helper for duck:// links to forge, and git duck, which sets git up for them."
 
 [dependencies]

@@ -1,5 +1,9 @@
-#[path = "sync/bulk.rs"]
-mod bulk;
+#[path = "sync/damage.rs"]
+mod damage;
+#[path = "sync/own.rs"]
+mod own;
+#[path = "sync/trust.rs"]
+mod trust;
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -27,6 +31,7 @@ use fixture_wasm::{ACCESS, AWAITS, BLOBS, HALO, IDENTITY, PROBE, PROGRAMS, RELAY
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use futures::{Stream, StreamExt as _};
 use host::{Founding, Genesis, Layer, Limits, Tip};
+use light::{Followed, Trust};
 use node::{Block, Frame, Node, Sequenced, Signing as _};
 use state::{Storage, Store};
 use statesync::{
@@ -133,6 +138,7 @@ fn genesis(members: &[validators::Member]) -> Genesis {
         epoch_length: EPOCH_LENGTH,
         time: TIME,
         member_cap: 16,
+        block_time_ms: std::num::NonZeroU64::MIN,
         founder: None,
         queries: abi::kernel::validators::QueryPolicy::Signed,
     }
@@ -227,6 +233,7 @@ struct Source {
     blocks: Mutex<Vec<Block>>,
     holds: statesync::Holds<Ctx>,
     answers: statesync::AnswerBounds,
+    followed: Mutex<Followed>,
     applied: Mutex<Vec<futures::channel::oneshot::Sender<()>>>,
 }
 
@@ -286,6 +293,10 @@ impl Exchange for Loopback {
         })
     }
 
+    async fn trusted(&self) -> Result<Followed, Infallible> {
+        Ok(self.0.followed.lock().unwrap().clone())
+    }
+
     fn stream_blobs(
         &self,
         ids: Vec<BlobId>,
@@ -312,6 +323,10 @@ impl Exchange for Refusing {
             abi::reason::NOT_FOUND,
             "nothing here",
         )))
+    }
+
+    async fn trusted(&self) -> Result<Followed, Infallible> {
+        unreachable!("a source that refused its head is not asked what it stands on")
     }
 
     async fn hold(&self, _: Option<u64>) -> Result<statesync::Held, Infallible> {
@@ -349,6 +364,10 @@ impl Exchange for Withholding {
             abi::reason::NOT_FOUND,
             "withheld",
         )))
+    }
+
+    async fn trusted(&self) -> Result<Followed, Infallible> {
+        self.source.trusted().await
     }
 
     async fn hold(&self, _: Option<u64>) -> Result<statesync::Held, Infallible> {
@@ -393,6 +412,10 @@ impl Exchange for Counting {
             )));
         }
         self.source.exchange(request).await
+    }
+
+    async fn trusted(&self) -> Result<Followed, Infallible> {
+        self.source.trusted().await
     }
 
     async fn hold(&self, past: Option<u64>) -> Result<statesync::Held, Infallible> {
@@ -502,8 +525,31 @@ async fn found_answering_as(
     name: &'static str,
     answers: statesync::AnswerBounds,
 ) -> Network {
-    let keys: Vec<_> = (1..=3).map(key).collect();
+    found_by(context, name, answers, (1..=3).map(key).collect()).await
+}
+
+fn founding(members: &[validators::Member]) -> Followed {
+    let mut validators: Vec<_> = members.iter().map(|member| member.key.clone()).collect();
+    validators.sort();
+    Followed {
+        trust: Trust {
+            network: String::from_utf8(NETWORK.to_vec()).unwrap(),
+            epoch_length: EPOCH_LENGTH,
+            epoch: 0,
+            validators,
+        },
+        close: None,
+    }
+}
+
+async fn found_by(
+    context: &Ctx,
+    name: &'static str,
+    answers: statesync::AnswerBounds,
+    keys: Vec<ed25519::PrivateKey>,
+) -> Network {
     let members: Vec<_> = keys.iter().map(member).collect();
+    let followed = Mutex::new(founding(&members));
     let dir = tempfile::tempdir().unwrap();
     let (node, genesis, _) = Node::found(
         context.child(name),
@@ -524,6 +570,7 @@ async fn found_answering_as(
             blocks: Mutex::new(Vec::new()),
             holds: statesync::Holds::default(),
             answers,
+            followed,
             applied: Mutex::default(),
         }),
         _dir: dir,
@@ -624,8 +671,8 @@ fn a_joiner_adopts_the_state_at_a_finalized_tip() {
         );
         assert!(joined.node.host().missing_blobs().unwrap().is_empty());
         assert_eq!(
-            joined.node.member_cap().unwrap(),
-            source.member_cap().unwrap()
+            joined.node.block_time_ms().unwrap(),
+            source.block_time_ms().unwrap()
         );
         assert_eq!(
             joined
@@ -1001,62 +1048,6 @@ fn a_join_resyncs_what_another_chain_left_under_its_name() {
         assert_eq!(joined.node.tip().unwrap(), tip);
         assert_eq!(joined.node.host().root().unwrap(), network.root().await);
     });
-}
-
-#[test]
-fn a_join_over_a_damaged_state_store_reads_none_of_it_and_adopts_the_sources() {
-    deterministic::Runner::default().start(|context| async move {
-        let alice = key(11);
-        let mut network = found(&context).await;
-        network
-            .advance(vec![frame(&alice, vec![set(b"a", b"1")])])
-            .await;
-        let dir = tempfile::tempdir().unwrap();
-        let first = join(
-            context.child("first"),
-            "joiner",
-            dir.path(),
-            NETWORK.to_vec(),
-            PAUSE,
-            network.exchange(),
-        )
-        .await
-        .unwrap();
-        drop(first);
-        let state = dir.path().join("state");
-        assert!(damaged(&state) > 0);
-
-        let tip = network
-            .advance(vec![frame(&alice, vec![set(b"a", b"2")])])
-            .await;
-        let joined = join(
-            context.child("joined"),
-            "joiner",
-            dir.path(),
-            NETWORK.to_vec(),
-            PAUSE,
-            network.exchange(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(joined.node.tip().unwrap(), tip);
-        assert_eq!(joined.node.host().root().unwrap(), network.root().await);
-    });
-}
-
-fn damaged(dir: &Path) -> usize {
-    let mut overwritten = 0;
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            overwritten += damaged(&path);
-        } else {
-            let len = std::fs::metadata(&path).unwrap().len() as usize;
-            std::fs::write(&path, vec![0xa5; len.max(1)]).unwrap();
-            overwritten += 1;
-        }
-    }
-    overwritten
 }
 
 /// A join that failed after it adopted one chain's state leaves none of
@@ -1480,6 +1471,10 @@ impl Exchange for Pruning {
         })
     }
 
+    async fn trusted(&self) -> Result<Followed, Infallible> {
+        self.source.trusted().await
+    }
+
     fn stream_blobs(
         &self,
         ids: Vec<BlobId>,
@@ -1570,6 +1565,10 @@ impl Exchange for Churning {
 
     async fn exchange(&self, request: Request) -> Result<Response, Infallible> {
         self.source.exchange(request).await
+    }
+
+    async fn trusted(&self) -> Result<Followed, Infallible> {
+        self.source.trusted().await
     }
 
     async fn hold(&self, _: Option<u64>) -> Result<statesync::Held, Infallible> {
@@ -1804,6 +1803,11 @@ impl Exchange for Cut {
         Ok(response)
     }
 
+    async fn trusted(&self) -> Result<Followed, Outage> {
+        let Ok(followed) = self.source.trusted().await;
+        Ok(followed)
+    }
+
     async fn hold(&self, _: Option<u64>) -> Result<statesync::Held, Outage> {
         Ok(statesync::Held::unheld(self.exchange(Request::Head).await?))
     }
@@ -1877,7 +1881,7 @@ async fn join_through(
     joined
 }
 
-fn goes_on_after_an_outage(cuts: fn(Asked<'_>) -> bool) {
+fn goes_on_after_an_outage(cuts: fn(Asked<'_>) -> bool, heads: usize) {
     deterministic::Runner::default().start(|context| async move {
         let mut network = found(&context).await;
         let tip = network
@@ -1906,25 +1910,112 @@ fn goes_on_after_an_outage(cuts: fn(Asked<'_>) -> bool) {
         assert_eq!(joined.node.tip().unwrap(), tip);
         assert_eq!(joined.node.host().root().unwrap(), network.root().await);
         assert!(joined.node.host().missing_blobs().unwrap().is_empty());
-        assert_eq!(broken.heads.load(Ordering::SeqCst), 1);
-        let served = broken.served.load(Ordering::SeqCst);
-        assert_eq!(served, unbroken.served.load(Ordering::SeqCst));
+        assert_eq!(broken.heads.load(Ordering::SeqCst), heads);
     });
 }
 
 #[test]
 fn a_join_whose_source_drops_mid_sync_asks_again_and_goes_on() {
-    goes_on_after_an_outage(probe_sync);
+    goes_on_after_an_outage(probe_sync, 2);
 }
 
 #[test]
 fn a_join_whose_source_drops_while_it_fetches_blobs_asks_again_and_goes_on() {
-    goes_on_after_an_outage(blobs);
+    goes_on_after_an_outage(blobs, 1);
 }
 
 #[test]
 fn a_join_whose_blob_stream_is_cut_mid_way_asks_for_the_blobs_it_lacks_and_goes_on() {
-    goes_on_after_an_outage(past_the_first_blob);
+    goes_on_after_an_outage(past_the_first_blob, 1);
+}
+
+/// Two members a joining node holds a link to. One of them never answers what `broken` names.
+#[derive(Clone)]
+struct Two {
+    good: Loopback,
+    broken: fn(Asked<'_>) -> bool,
+    turns: Arc<AtomicUsize>,
+}
+
+impl Two {
+    fn answers(&self, asked: Asked<'_>) -> Result<(), Outage> {
+        let good = self.turns.load(Ordering::SeqCst) % 2 == 1;
+        match good || !(self.broken)(asked) {
+            true => Ok(()),
+            false => Err(Outage(Failure::Transient("source_failed"))),
+        }
+    }
+}
+
+impl Exchange for Two {
+    type Error = Outage;
+
+    async fn exchange(&self, request: Request) -> Result<Response, Outage> {
+        self.answers(Asked::Request(&request))?;
+        let Ok(response) = self.good.exchange(request).await;
+        Ok(response)
+    }
+
+    async fn hold(&self, _: Option<u64>) -> Result<statesync::Held, Outage> {
+        Ok(statesync::Held::unheld(self.exchange(Request::Head).await?))
+    }
+
+    async fn trusted(&self) -> Result<Followed, Outage> {
+        let Ok(followed) = self.good.trusted().await;
+        Ok(followed)
+    }
+
+    fn stream_blobs(
+        &self,
+        ids: Vec<BlobId>,
+    ) -> impl Stream<Item = Result<Option<Vec<u8>>, Outage>> + Send {
+        let asked = self.clone();
+        self.good
+            .stream_blobs(ids)
+            .enumerate()
+            .map(move |(nth, read)| {
+                asked.answers(Asked::Blob(nth))?;
+                let Ok(framed) = read;
+                Ok(framed)
+            })
+    }
+
+    async fn turn(&self) {
+        self.turns.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn a_join_leaves_a_member_that_never_answers_for_the_one_beside_it() {
+    let every = |_: Asked<'_>| true;
+    let syncs = |asked: Asked<'_>| matches!(asked, Asked::Request(Request::Sync { .. }));
+    let broken: [fn(Asked<'_>) -> bool; 4] = [every, syncs, blobs, past_the_first_blob];
+    for broken in broken {
+        deterministic::Runner::timed(std::time::Duration::from_secs(60)).start(
+            |context| async move {
+                let mut network = found(&context).await;
+                let tip = network
+                    .advance(vec![frame(&key(11), vec![set(b"a", b"1")])])
+                    .await;
+                let two = Two {
+                    good: network.exchange(),
+                    broken,
+                    turns: Arc::default(),
+                };
+                let dir = tempfile::tempdir().unwrap();
+                let joined = join(
+                    context.child("joiner"),
+                    "joiner",
+                    dir.path(),
+                    NETWORK.to_vec(),
+                    PAUSE,
+                    two.clone(),
+                );
+                assert_eq!(joined.await.unwrap().node.tip().unwrap(), tip);
+                assert_eq!(two.turns.load(Ordering::SeqCst), 1);
+            },
+        );
+    }
 }
 
 #[test]
@@ -2118,6 +2209,10 @@ impl Exchange for Unholding {
         Ok(statesync::Held { ending, ..held })
     }
 
+    async fn trusted(&self) -> Result<Followed, Infallible> {
+        self.source.trusted().await
+    }
+
     fn stream_blobs(
         &self,
         ids: Vec<BlobId>,
@@ -2247,6 +2342,10 @@ impl Exchange for Releasing {
         self.source.hold(past).await
     }
 
+    async fn trusted(&self) -> Result<Followed, Infallible> {
+        self.source.trusted().await
+    }
+
     fn stream_blobs(
         &self,
         ids: Vec<BlobId>,
@@ -2341,6 +2440,11 @@ impl Exchange for Unreleasing {
         let names_its_hold = !matches!(self.unknown, Unknown::NamesNoHold);
         let hold = held.hold.filter(|_| names_its_hold);
         Ok(statesync::Held { hold, ..held })
+    }
+
+    async fn trusted(&self) -> Result<Followed, Outage> {
+        let Ok(followed) = self.source.trusted().await;
+        Ok(followed)
     }
 
     fn stream_blobs(
@@ -2501,14 +2605,9 @@ impl statesync::Place for Snapshot {
         self.discards.fetch_add(1, Ordering::SeqCst);
         for program in self.head.targets.keys() {
             let name = state::commitment_name(self.name, program);
-            let prefix = state::partition_prefix(&name);
-            for partition in PARTITIONS {
-                let partition = format!("{prefix}{partition}");
-                match self.context.remove(&partition, None).await {
-                    Ok(()) | Err(commonware_runtime::Error::PartitionMissing(_)) => {}
-                    Err(error) => panic!("{partition} is not removed: {error}"),
-                }
-            }
+            state::Commitment::destroy_named(&self.context, &name)
+                .await
+                .unwrap();
             let context = self
                 .context
                 .child("discarded")
@@ -2520,17 +2619,6 @@ impl statesync::Place for Snapshot {
         Ok(())
     }
 }
-
-const PARTITIONS: [&str; 8] = [
-    "merkle-journal",
-    "merkle-journal-blobs",
-    "merkle-journal-metadata",
-    "merkle-meta",
-    "log_data",
-    "log_offsets",
-    "log_offsets-blobs",
-    "log_offsets-metadata",
-];
 
 async fn snapshot_of(
     context: &Ctx,

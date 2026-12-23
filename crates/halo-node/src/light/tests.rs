@@ -163,6 +163,7 @@ fn a_block_past_its_epochs_opening_is_stamped() {
         height: block - 1,
         block,
         time: 0,
+        settled: [0; 32],
         roots: Vec::new(),
     };
     assert!(!stamped(&at(8), 4));
@@ -240,6 +241,7 @@ fn proof_in(epoch: u64, roots: Vec<abi::ProgramRoot>, key: &[u8], found: Found) 
         height: 447,
         block: 448,
         time: 0,
+        settled: [0; 32],
         roots,
     };
     let header = Header {

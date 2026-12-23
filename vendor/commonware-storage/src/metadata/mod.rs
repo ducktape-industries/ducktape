@@ -78,6 +78,10 @@ pub enum Error {
     Runtime(#[from] commonware_runtime::Error),
     #[error("corruption: {0}")]
     Corruption(String),
+    /// An entry passed its checksum and does not decode as the caller's types, so the bytes are
+    /// what was written.
+    #[error("undecodable: {0}")]
+    Undecodable(commonware_codec::Error),
 }
 
 /// Configuration for [Metadata] storage.
@@ -2077,7 +2081,7 @@ mod tests {
     }
 
     /// A value whose checksum is valid but whose encoding breaks the reader's codec bounds is
-    /// reported as corruption.
+    /// told apart from corruption.
     #[test_traced]
     fn test_value_outside_codec_bounds() {
         let executor = deterministic::Runner::default();
@@ -2093,7 +2097,7 @@ mod tests {
             drop(metadata.sync().await.unwrap());
 
             let result = Metadata::<_, U64, Vec<u8>>::init(context.child("second"), cfg(8)).await;
-            assert!(matches!(result, Err(Error::Corruption(_))));
+            assert!(matches!(result, Err(Error::Undecodable(_))));
         });
     }
 }

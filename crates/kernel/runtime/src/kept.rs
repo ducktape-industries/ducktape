@@ -1,5 +1,6 @@
 //! Compiled modules kept on disk: under a root, one folder per engine named by its fingerprint,
-//! and in it one file per code named by the code and the sha256 of the wasm compiled for it.
+//! and in it one file per code named by the code and the sha256 of the wasm compiled for it, with
+//! its own digest beside it. A file that is not its digest's is compiled again, never run.
 use std::collections::BTreeSet;
 use std::fs;
 use std::hash::{Hash, Hasher};
@@ -13,6 +14,7 @@ use wasmtime::{Engine, Module};
 use crate::compile;
 
 const PART: &str = ".part";
+const SUM: &str = ".sum";
 
 static PARTS: AtomicU64 = AtomicU64::new(0);
 
@@ -30,39 +32,64 @@ pub(crate) fn module(
     wasm: &[u8],
     root: &Path,
     code: &str,
-) -> io::Result<wasmtime::Result<Module>> {
+) -> wasmtime::Result<Module> {
     let folder = root.join(engine_name);
     let name = format!("{code}.{}", hex(&Sha256::digest(wasm)));
-    let path = folder.join(&name);
-    if path.try_exists()? {
-        let kept = unsafe { Module::deserialize_file(engine, &path) };
-        return kept.map(Ok).map_err(|error| unread(&path, error));
+    if let Some(kept) = read(engine, &folder, &name) {
+        return Ok(kept);
     }
-    let image = match compile::image(engine, wasm) {
-        Ok(image) => image,
-        Err(error) => return Ok(Err(error)),
-    };
-    fs::create_dir_all(&folder)?;
-    let part = folder.join(format!(
-        "{name}.{}{PART}",
-        PARTS.fetch_add(1, Ordering::Relaxed)
-    ));
-    let written = fs::write(&part, &image).and_then(|()| fs::File::open(&part)?.sync_data());
-    if let Err(error) = written.and_then(|()| fs::rename(&part, &path)) {
-        let _ = fs::remove_file(&part);
-        return Err(error);
+    let image = compile::image(engine, wasm)?;
+    let module = unsafe { Module::deserialize(engine, &image) }?;
+    if let Err(error) = keep(&folder, code, &name, &image) {
+        tracing::warn!(target: "ducktape::runtime", event = "module_unkept", folder = %folder.display(), %error, "a compiled module could not be kept on disk; it runs from memory and the next start compiles it again");
+        return Ok(module);
     }
+    Ok(read(engine, &folder, &name).unwrap_or(module))
+}
+
+fn read(engine: &Engine, folder: &Path, name: &str) -> Option<Module> {
+    let path = folder.join(name);
+    let image = fs::read(&path).ok()?;
+    let sum = fs::read(folder.join(summed(name))).ok()?;
+    let intact = Sha256::digest(&image)[..] == sum[..];
+    if !intact {
+        return None;
+    }
+    unsafe { Module::deserialize_file(engine, &path) }.ok()
+}
+
+fn keep(folder: &Path, code: &str, name: &str, image: &[u8]) -> io::Result<()> {
+    fs::create_dir_all(folder)?;
+    let sum = summed(name);
+    replace(folder, &sum, &Sha256::digest(image))?;
+    replace(folder, name, image)?;
     let older = format!("{code}.");
-    for entry in fs::read_dir(&folder)? {
+    for entry in fs::read_dir(folder)? {
         let other = entry?.file_name();
         let other = other.to_string_lossy();
-        let replaced = other.starts_with(&older) && !other.ends_with(PART) && other != name;
+        let of_this_code = other.starts_with(&older) && !other.ends_with(PART);
+        let current = other == name || other == sum;
+        let replaced = of_this_code && !current;
         if replaced {
             removed(fs::remove_file(folder.join(&*other)))?;
         }
     }
-    let module = unsafe { Module::deserialize_file(engine, &path) };
-    module.map(Ok).map_err(|error| unread(&path, error))
+    Ok(())
+}
+
+fn replace(folder: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+    let n = PARTS.fetch_add(1, Ordering::Relaxed);
+    let part = folder.join(format!("{name}.{n}{PART}"));
+    let written = fs::write(&part, bytes).and_then(|()| fs::File::open(&part)?.sync_data());
+    let placed = written.and_then(|()| fs::rename(&part, folder.join(name)));
+    if placed.is_err() {
+        let _ = fs::remove_file(&part);
+    }
+    placed
+}
+
+fn summed(name: &str) -> String {
+    format!("{name}{SUM}")
 }
 
 pub(crate) fn sweep(
@@ -101,16 +128,6 @@ fn removed(removal: io::Result<()>) -> io::Result<()> {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
     }
-}
-
-fn unread(path: &Path, error: wasmtime::Error) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        format!(
-            "the compiled module {} does not read: {error}",
-            path.display()
-        ),
-    )
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -154,7 +171,11 @@ mod tests {
         format!("{code}.{}", hex(&Sha256::digest(ONE_EMPTY_FUNCTION)))
     }
 
-    fn keep(engine: &Engine, root: &Path, code: &str) -> io::Result<wasmtime::Result<Module>> {
+    fn kept_names(code: &str) -> Vec<String> {
+        vec![kept_name(code), summed(&kept_name(code))]
+    }
+
+    fn kept(engine: &Engine, root: &Path, code: &str) -> wasmtime::Result<Module> {
         module(
             engine,
             &engine_name(engine),
@@ -179,14 +200,14 @@ mod tests {
     fn a_compiled_module_is_kept_once_and_read_back_without_compiling() {
         let root = tempfile::tempdir().unwrap();
         let engine = Engine::default();
-        keep(&engine, root.path(), "aa").unwrap().unwrap();
+        kept(&engine, root.path(), "aa").unwrap();
         let folder = root.path().join(engine_name(&engine));
-        assert_eq!(names(&folder), vec![kept_name("aa")]);
-        let kept = folder.join(kept_name("aa"));
-        let written = fs::metadata(&kept).unwrap().modified().unwrap();
-        let again = keep(&engine, root.path(), "aa").unwrap().unwrap();
+        assert_eq!(names(&folder), kept_names("aa"));
+        let at = folder.join(kept_name("aa"));
+        let written = fs::metadata(&at).unwrap().modified().unwrap();
+        let again = kept(&engine, root.path(), "aa").unwrap();
         assert!(Engine::same(again.engine(), &engine));
-        assert_eq!(fs::metadata(&kept).unwrap().modified().unwrap(), written);
+        assert_eq!(fs::metadata(&at).unwrap().modified().unwrap(), written);
     }
 
     #[test]
@@ -198,14 +219,14 @@ mod tests {
         fs::write(folder.join("aa.older"), b"x").unwrap();
         fs::write(folder.join("bb.other"), b"x").unwrap();
         fs::write(folder.join(format!("aa.older.0{PART}")), b"x").unwrap();
-        keep(&engine, root.path(), "aa").unwrap().unwrap();
+        kept(&engine, root.path(), "aa").unwrap();
         assert_eq!(
             names(&folder),
-            vec![
-                kept_name("aa"),
-                format!("aa.older.0{PART}"),
-                "bb.other".to_owned()
+            [
+                kept_names("aa"),
+                vec![format!("aa.older.0{PART}"), "bb.other".to_owned()]
             ]
+            .concat()
         );
     }
 
@@ -213,8 +234,8 @@ mod tests {
     fn a_sweep_keeps_the_named_codes_of_the_named_engines_and_nothing_else() {
         let root = tempfile::tempdir().unwrap();
         let engine = Engine::default();
-        keep(&engine, root.path(), "aa").unwrap().unwrap();
-        keep(&engine, root.path(), "bb").unwrap().unwrap();
+        kept(&engine, root.path(), "aa").unwrap();
+        kept(&engine, root.path(), "bb").unwrap();
         let folder = root.path().join(engine_name(&engine));
         fs::write(folder.join(format!("aa.older.0{PART}")), b"x").unwrap();
         fs::create_dir_all(root.path().join("retired")).unwrap();
@@ -226,7 +247,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(names(root.path()), vec![name]);
-        assert_eq!(names(&folder), vec![kept_name("aa")]);
+        assert_eq!(names(&folder), kept_names("aa"));
     }
 
     #[test]
@@ -234,19 +255,45 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let engine = Engine::default();
         let name = engine_name(&engine);
-        let compiled = module(&engine, &name, b"not a module", root.path(), "aa").unwrap();
+        let compiled = module(&engine, &name, b"not a module", root.path(), "aa");
         assert!(compiled.is_err());
         assert!(names(root.path()).is_empty());
     }
 
     #[test]
-    fn a_kept_file_that_does_not_read_is_an_error_of_the_disk_not_of_the_program() {
+    fn a_kept_file_that_does_not_read_is_compiled_again_and_replaced() {
         let root = tempfile::tempdir().unwrap();
         let engine = Engine::default();
         let folder = root.path().join(engine_name(&engine));
         fs::create_dir_all(&folder).unwrap();
-        fs::write(folder.join(kept_name("aa")), b"torn").unwrap();
-        let read = keep(&engine, root.path(), "aa");
-        assert_eq!(read.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        let path = folder.join(kept_name("aa"));
+        fs::write(&path, b"torn").unwrap();
+        kept(&engine, root.path(), "aa").unwrap();
+        assert_ne!(fs::read(&path).unwrap(), b"torn");
+    }
+
+    #[test]
+    fn a_kept_file_one_bit_of_which_flipped_is_never_run() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = Engine::default();
+        kept(&engine, root.path(), "aa").unwrap();
+        let path = root.path().join(engine_name(&engine)).join(kept_name("aa"));
+        let good = fs::read(&path).unwrap();
+        for at in (0..good.len()).step_by(good.len() / 16) {
+            let mut bytes = good.clone();
+            bytes[at] ^= 1;
+            fs::remove_file(&path).unwrap();
+            fs::write(&path, bytes).unwrap();
+            kept(&engine, root.path(), "aa").unwrap();
+            assert_eq!(fs::read(&path).unwrap(), good, "the byte at {at}");
+        }
+    }
+
+    #[test]
+    fn a_folder_that_takes_no_file_still_answers_the_module() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("images");
+        fs::write(&root, b"a file where the folder belongs").unwrap();
+        kept(&Engine::default(), &root, "aa").unwrap();
     }
 }

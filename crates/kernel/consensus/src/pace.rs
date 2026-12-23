@@ -14,11 +14,13 @@ use crate::Cadence;
 pub struct Pace {
     cadence: Cadence,
     every_vote_counts: bool,
-    seen: Arc<Mutex<Seen>>,
+    seen: Kept,
 }
 
+pub(crate) type Kept = Arc<Mutex<Seen>>;
+
 #[derive(Default)]
-struct Seen {
+pub(crate) struct Seen {
     wrote: Option<u64>,
     passed_over: bool,
     others_far_behind: bool,
@@ -41,11 +43,19 @@ pub(crate) enum Dated {
 
 impl Pace {
     pub fn new(cadence: Cadence) -> Pace {
+        Pace::keeping(cadence, Kept::default())
+    }
+
+    pub(crate) fn keeping(cadence: Cadence, seen: Kept) -> Pace {
         Pace {
             cadence,
             every_vote_counts: false,
-            seen: Arc::default(),
+            seen,
         }
+    }
+
+    pub(crate) fn cadence(&self) -> Cadence {
+        self.cadence
     }
 
     pub fn among(&self, validators: usize) -> Pace {

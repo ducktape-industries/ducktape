@@ -2,6 +2,7 @@
 name = "runtime"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 abi = { workspace = true }
@@ -12,6 +13,7 @@ rayon = "1.12"
 rustix = { workspace = true, features = ["mm", "param"] }
 sha2 = { workspace = true }
 tokio = { workspace = true, features = ["sync"] }
+tracing = { workspace = true }
 wasm-encoder = { version = "0.262", features = ["wasmparser"] }
 wasmparser = "0.262"
 wasmtime = { workspace = true }

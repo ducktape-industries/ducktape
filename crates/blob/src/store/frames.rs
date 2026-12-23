@@ -10,7 +10,7 @@ use std::sync::Arc;
 use abi::{BlobHeader, BlobId};
 use borsh::{BorshDeserialize, BorshSerialize};
 
-use super::{Decoded, Error, Piece, Result, framed_len, read_at, window};
+use super::{Decoded, Error, Piece, Result, framed_len, read_at, stored, window};
 use crate::{Hasher, parse_header};
 
 const MAGIC: [u8; 8] = *b"dtframe1";
@@ -121,7 +121,7 @@ impl Frames {
             return Err(corrupt("is missing"));
         }
         let mut tail = [0u8; TAIL as usize];
-        read_at(&file, &mut tail, len - TAIL)?;
+        stored(id, read_at(&file, &mut tail, len - TAIL))?;
         let marked = tail[8..] == MAGIC;
         if !marked {
             return Err(corrupt("is missing"));
@@ -133,7 +133,7 @@ impl Frames {
             return Err(corrupt("runs past the file"));
         }
         let mut bytes = vec![0u8; index_len as usize];
-        read_at(&file, &mut bytes, len - TAIL - index_len)?;
+        stored(id, read_at(&file, &mut bytes, len - TAIL - index_len))?;
         let intact = crc32fast::hash(&bytes) == crc;
         if !intact {
             return Err(corrupt("disagrees with its checksum"));
@@ -159,7 +159,7 @@ impl Frames {
         let id = self.index.id;
         let frame = self.index.frames[n];
         let mut encoded = vec![0u8; frame.encoded as usize];
-        read_at(&self.file, &mut encoded, frame.at)?;
+        stored(&id, read_at(&self.file, &mut encoded, frame.at))?;
         let start = n as u64 * self.index.frame;
         let want = (self.framed_len() - start).min(self.index.frame);
         let decoded = zstd::bulk::decompress(&encoded, want as usize)
@@ -215,6 +215,15 @@ pub(super) fn whole(path: &Path, id: &BlobId) -> Result<Option<Vec<u8>>> {
     Ok(Some(framed))
 }
 
+pub(super) fn sound(path: &Path, id: &BlobId) -> Result<()> {
+    if let Some(frames) = Frames::open(path, id)? {
+        for n in 0..frames.index.frames.len() {
+            frames.decode(n)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn read(
     path: &Path,
     id: &BlobId,
@@ -231,9 +240,6 @@ pub(super) fn read(
 }
 
 pub(super) fn header(path: &Path, id: &BlobId) -> Result<Option<(String, u64)>> {
-    match Frames::open(path, id) {
-        Ok(Some(frames)) => Ok(Some((frames.index.kind, frames.index.len))),
-        Ok(None) | Err(Error::Corrupt(..)) => Ok(None),
-        Err(error) => Err(error),
-    }
+    let frames = Frames::open(path, id)?;
+    Ok(frames.map(|frames| (frames.index.kind, frames.index.len)))
 }

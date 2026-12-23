@@ -431,6 +431,12 @@ pub mod sessions {
             reason: String,
             detail: String,
         },
+        /// A validator disputes no commit of the session below `commits`: each it checked, passed
+        /// over as one nobody can check any more, or settled.
+        Checked {
+            session: Session,
+            commits: u64,
+        },
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]

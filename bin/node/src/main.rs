@@ -648,6 +648,15 @@ struct RunArgs {
     )]
     live_linger_ms: Option<NonZeroU64>,
     #[arg(
+        long = "state-lane-backlog",
+        hide = true,
+        help = setting(
+            "taken because an earlier release did, and read by nothing",
+            "load.state_lane_backlog"
+        )
+    )]
+    _state_lane_backlog: Option<String>,
+    #[arg(
         long,
         value_parser = permits,
         help = defaulted(
@@ -657,16 +666,6 @@ struct RunArgs {
         )
     )]
     halo_lane_backlog: Option<NonZeroUsize>,
-    #[arg(
-        long,
-        value_parser = permits,
-        help = defaulted(
-            "the state lane streams joiners opened that wait for this node to take them",
-            "load.state_lane_backlog",
-            LoadConfig::default().state_lane_backlog
-        )
-    )]
-    state_lane_backlog: Option<NonZeroUsize>,
     #[arg(
         long,
         help = defaulted(
@@ -754,7 +753,6 @@ impl RunArgs {
                 live_lane_per_sender: self.live_lane_per_sender,
                 live_linger_ms: self.live_linger_ms,
                 halo_lane_backlog: self.halo_lane_backlog,
-                state_lane_backlog: self.state_lane_backlog,
                 query_fuel: self.query_fuel,
                 proven_closes: self.proven_closes,
             },
@@ -1300,7 +1298,7 @@ fn run(
     if let Some(block) = &config.block_cpus {
         config.load.rpc_cpus = Some(noded::pin_block_threads(block).sentence()?);
     }
-    let runtime = runtime_config(workspace).with_read_write_timeout(config.link_timeout());
+    let runtime = runtime_config(workspace).with_read_write_timeout(noded::LINK_TIMEOUT);
     Runner::new(runtime).start(|context| async move {
         let logs = Logs::install(&config.log)?;
         let mut signalled = Box::pin(signalled().sentence()?);
@@ -1318,7 +1316,7 @@ fn run(
             listeners,
             config.halo,
             config.load,
-            config.cadence,
+            config.timeouts,
         );
         let running = tokio::select! {
             running = starting => match running {
@@ -3218,7 +3216,6 @@ mod tests {
                     live_lane_per_sender: Some(count(16)),
                     live_linger_ms: NonZeroU64::new(700),
                     halo_lane_backlog: Some(count(2)),
-                    state_lane_backlog: None,
                     query_fuel: NonZeroU64::new(5_000_000),
                     proven_closes: None,
                 },

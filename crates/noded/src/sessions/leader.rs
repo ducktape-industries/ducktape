@@ -145,17 +145,40 @@ async fn loaded<E: Context>(
         .await
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Resumed {
+    StartOf(u64),
+    EndOf(u64),
+}
+
+pub(super) fn resumed(last: u64, standing: &Standing, redo: &[u64]) -> Resumed {
+    let ends_at_the_tip = *standing == Standing::Standing;
+    match redo.first() {
+        Some(&voided) if !ends_at_the_tip => Resumed::StartOf(voided),
+        _ => Resumed::EndOf(last),
+    }
+}
+
 async fn rebuilt<E: Context>(
     daemon: &Daemon<E>,
     session: &Session,
     row: &Row,
     process: &mut Process,
 ) -> Result<State> {
-    let Some(log) = last_log(daemon, session, row).await? else {
+    let Some(last) = row.commits.checked_sub(1) else {
         return Ok(State::new());
     };
-    let code = blob_body(daemon, &log.code).await?;
+    let committed = commit_at(daemon, session, last).await?;
+    let log = match resumed(last, &committed.standing, &row.redo) {
+        Resumed::StartOf(voided) => {
+            let voided = commit_at(daemon, session, voided).await?;
+            let log = log_of(daemon, &voided.commit).await?;
+            return Ok(log.snapshot.into_iter().collect());
+        }
+        Resumed::EndOf(_) => log_of(daemon, &committed.commit).await?,
+    };
     let mut state: State = log.snapshot.into_iter().collect();
+    let code = blob_body(daemon, &log.code).await?;
     loaded(daemon, process, &session.program, code, state.clone()).await?;
     for Tick { tick, inputs, .. } in log.ticks {
         let (writes, _) = process.step(tick, inputs).await?;
@@ -226,7 +249,7 @@ impl<E: Context> Seat<E> {
     }
 
     fn rest(&mut self) {
-        let nobody_plays = self.room.present().is_empty() && self.room.all_committed();
+        let nobody_plays = self.room.empty() && self.room.all_committed();
         if nobody_plays {
             self.process = None;
         }
@@ -257,7 +280,7 @@ impl<E: Context> Seat<E> {
             let mut ticks = Vec::with_capacity(log.ticks.len());
             for (tick, inputs) in again(&log, &committed.standing) {
                 let (writes, root) = self.run(tick, inputs.clone()).await?;
-                self.room.took(&inputs, &writes, root);
+                self.room.took(tick, &inputs, &writes, root);
                 ticks.push(Tick { tick, inputs, root });
             }
             let again = self.room.again(self.code, log.from, log.to, ticks);
@@ -347,7 +370,6 @@ struct Leader<E: Context> {
     overhead: usize,
     origin_tick: u64,
     origin: Instant,
-    last_tick: Option<u64>,
     subscribers: u32,
     inputs: HashMap<Alias, u64>,
     holders: HashMap<(u64, Vec<u8>), bool>,
@@ -399,7 +421,6 @@ impl<E: Context> Leader<E> {
             overhead,
             origin_tick,
             origin: Instant::now(),
-            last_tick: None,
             subscribers: 0,
             inputs: HashMap::new(),
             holders: HashMap::new(),
@@ -578,7 +599,7 @@ impl<E: Context> Leader<E> {
             from: Start::Next,
         };
         self.say([Inbound::Control(subscribe)]).await?;
-        if self.seat.room.present().contains(&account) {
+        if self.seat.room.holds(account) {
             return Ok(());
         }
         self.step(vec![Input {
@@ -590,7 +611,7 @@ impl<E: Context> Leader<E> {
 
     async fn left(&mut self, account: u64) -> Led<()> {
         self.up.remove(&account);
-        if !self.seat.room.present().contains(&account) {
+        if !self.seat.room.holds(account) {
             return Ok(());
         }
         self.step(vec![Input {
@@ -624,9 +645,15 @@ impl<E: Context> Leader<E> {
         let Ok(sent) = abi::decode::<Sent>(body) else {
             return Ok(());
         };
-        if !self.signed_by(account, &sent).await {
+        let in_turn = self.seat.room.in_turn(self.next_tick(), account, sent.seq);
+        let dropped = match in_turn {
+            false => Some("out_of_turn"),
+            true if !self.signed_by(account, &sent).await => Some("unsigned"),
+            true => None,
+        };
+        if let Some(reason) = dropped {
             let session = &self.seat.session;
-            tracing::debug!(target: TARGET, event = "session_input_dropped", program = %session.program, room = %session.room, account, reason = "unsigned");
+            tracing::debug!(target: TARGET, event = "session_input_dropped", program = %session.program, room = %session.room, account, seq = sent.seq, reason);
             return Ok(());
         }
         self.step(vec![Input {
@@ -654,13 +681,13 @@ impl<E: Context> Leader<E> {
         self.origin_tick + elapsed / self.tick_micros
     }
 
+    fn next_tick(&self) -> u64 {
+        self.now_tick().max(self.seat.room.tick() + 1)
+    }
+
     async fn step(&mut self, inputs: Vec<Input>) -> Led<()> {
-        let tick = match self.last_tick {
-            Some(last) => self.now_tick().max(last + 1),
-            None => self.now_tick(),
-        };
+        let tick = self.next_tick();
         let (writes, root) = self.seat.run(tick, inputs.clone()).await?;
-        self.last_tick = Some(tick);
         let said = self.seat.room.ran(tick, inputs, writes, root)?;
         self.say(said).await
     }
@@ -671,13 +698,7 @@ impl<E: Context> Leader<E> {
             return Err(Ended::Interrupted("the room's code moved".into()));
         }
         let gone: Vec<u64> = match self.watched {
-            true => self
-                .seat
-                .room
-                .present()
-                .difference(&self.up)
-                .copied()
-                .collect(),
+            true => self.seat.room.gone(&self.up),
             false => Vec::new(),
         };
         for account in gone {
@@ -719,11 +740,9 @@ impl<E: Context> Leader<E> {
                 a_block_carries(overhead, bytes)
             })?;
         let act = match log {
-            Some(log) => {
-                self.keys_held(&log.ticks).await?;
-                sessions::Act::Commit(log)
-            }
-            None if self.seat.room.present().is_empty() => return Ok(()),
+            Some(log) => sessions::Act::Commit(log),
+            None if !self.seat.room.all_committed() => return Ok(()),
+            None if self.seat.room.empty() => return Ok(()),
             None => sessions::Act::Claim(self.seat.session.clone()),
         };
         let (tell, answer) = oneshot::channel();
@@ -738,44 +757,4 @@ impl<E: Context> Leader<E> {
         });
         Ok(())
     }
-
-    async fn keys_held(&self, ticks: &[Tick]) -> Led<()> {
-        for (account, key) in signers(ticks) {
-            let held = key_account(&self.seat.daemon, &key).await? == Some(account);
-            if !held {
-                return Err(Ended::Interrupted(format!(
-                    "a key of account {account} left it before its inputs were committed"
-                )));
-            }
-        }
-        Ok(())
-    }
-}
-
-fn signers(ticks: &[Tick]) -> BTreeSet<(u64, Vec<u8>)> {
-    ticks
-        .iter()
-        .flat_map(|tick| &tick.inputs)
-        .filter_map(|input| match &input.event {
-            Event::Sent(sent) => Some((input.account, sent.key.clone())),
-            Event::Joined | Event::Left => None,
-        })
-        .collect()
-}
-
-async fn last_log<E: Context>(
-    daemon: &Daemon<E>,
-    session: &Session,
-    row: &Row,
-) -> Result<Option<Log>> {
-    for index in (0..row.commits).rev() {
-        let committed = commit_at(daemon, session, index).await?;
-        let standing = committed.standing == Standing::Standing;
-        let ends_at_the_tip = committed.commit.end_root == row.tip.root
-            && committed.commit.to.saturating_add(1) == row.tip.next;
-        if standing && ends_at_the_tip {
-            return log_of(daemon, &committed.commit).await.map(Some);
-        }
-    }
-    Ok(None)
 }

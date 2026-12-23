@@ -8,7 +8,8 @@ use std::sync::Arc;
 
 use abi::prove::{CertificateKind, Change, Changes, Header, StateProof};
 use borsh::{BorshDeserialize, BorshSerialize};
-use fluent31::{Db, WriteBatch};
+use disk::Table;
+use fluent31::WriteBatch;
 use node::Node;
 
 use super::History;
@@ -291,7 +292,7 @@ impl Taken {
     }
 }
 
-pub(super) fn newest(db: &Db) -> Result<Option<Newest>> {
+pub(super) fn newest(db: &Table) -> Result<Option<Newest>> {
     let end = abi::prefix_end(CHANGE);
     let mut kept = Vec::with_capacity(2);
     for entry in db.iter(Some(CHANGE), end.as_deref(), true)?.take(2) {

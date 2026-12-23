@@ -2,7 +2,8 @@
 # status; that squash is the commit main then holds, so a push runs none of them. live fails a
 # file that names one network's address or machine or a privileged command, ops runs the scripts'
 # own tests, locked refuses a crate fetched
-# from a ducktape network and resolves Cargo.lock under --locked, and tests runs every
+# from a ducktape network, resolves Cargo.lock under --locked and fails a crate that states no
+# license (ops/check-licenses.py), and tests runs every
 # unit and boundary test of the workspace on a slot whose sandbox gives a run UDP and Unix sockets
 # of its own. tests builds through the rust toolchain's target-used and ends with its sweep, so its
 # cache line keeps only the units that build used (ops/README.md), and its test programs wait for no
@@ -30,11 +31,11 @@ image = "rust-1.96.1"
 steps = ["""
 sources=$(git grep -nE 'git = "duck://|git\\+duck://|^\\[patch[.]"duck://' -- '*Cargo.toml' '*Cargo.lock' || true)
 if [ -n "$sources" ]; then printf '%s\\n' "$sources"; echo 'core builds with no network of ours reachable: a crate it needs lives in it or on crates.io'; exit 1; fi
-""", "cargo metadata --format-version 1 --locked > /dev/null"]
+""", "cargo metadata --format-version 1 --locked > /dev/null", "python3 ops/check-licenses.py"]
 
 [[jobs]]
 id = "ops"
-runs-on = ["pods"]
+runs-on = ["check"]
 image = "rust-1.96.1"
 steps = ["git config --global --add safe.directory '*'", "make ops-test"]
 

@@ -24,7 +24,7 @@ fn actual_service_fetch_and_serve_count_once_and_cache_hits_do_not_transfer() {
         )
         .unwrap();
         assert_eq!(client.transfers(), Transfers::default());
-        client.fetch(id, Class::Client).await;
+        client.fetch(id, Class::Client).landed().await;
         server.inner.transfers.serving_idle().await;
         let done = TransferCounts {
             started: 1,
@@ -34,7 +34,7 @@ fn actual_service_fetch_and_serve_count_once_and_cache_hits_do_not_transfer() {
         assert_eq!(client.transfers().fetching, done);
         assert_eq!(server.transfers().serving, done);
         assert_eq!(client.store().framed(&id).unwrap(), Some(framed));
-        client.fetch(id, Class::Critical).await;
+        client.fetch(id, Class::Critical).landed().await;
         assert_eq!(client.transfers().fetching, done);
         assert_eq!(server.transfers().serving, done);
     });
@@ -127,9 +127,9 @@ fn dropped_joiner_and_critical_supersession_follow_the_actual_attempts() {
         )
         .unwrap();
         let parked = {
-            let joining = client.fetch(id, Class::Client);
+            let joining = client.fetch(id, Class::Client).landed();
             tokio::select! {
-                _ = joining => panic!("the member has not answered"),
+                () = joining => panic!("the member has not answered"),
                 inbound = lane.accept() => inbound.unwrap(),
             }
         };
@@ -139,7 +139,7 @@ fn dropped_joiner_and_critical_supersession_follow_the_actual_attempts() {
             assert_eq!(inbound.class, Class::Critical);
             answer(&store, inbound).await.unwrap();
         };
-        tokio::join!(client.fetch(id, Class::Critical), served);
+        tokio::join!(client.fetch(id, Class::Critical).landed(), served);
         client.inner.transfers.fetching_idle().await;
         assert_eq!(
             client.transfers().fetching,

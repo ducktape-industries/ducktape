@@ -18,6 +18,7 @@ use abi::founding::{
 };
 use abi::{BlobId, Outcome, Refusal, Scheme};
 use blob::contract::{Entry, Op};
+use keyscheme::KeyScheme;
 use node::{Body, Frame};
 use tokio::sync::{oneshot, watch};
 
@@ -73,7 +74,7 @@ pub(crate) trait Host: Sync {
         &self,
         program: &str,
         op: Vec<u8>,
-        founder: &[u8],
+        founder: &Key,
     ) -> impl Future<Output = Result<Body, String>> + Send;
     fn land(
         &self,
@@ -430,9 +431,10 @@ fn takes_key(waiting: &Waiting, said: &Said) -> Result<(), String> {
     let Said::Keyed { scheme, key } = said else {
         return refused(waiting, said);
     };
-    let is_ed25519_key = (*scheme, key.len()) == (Scheme::Ed25519, 32);
-    if !is_ed25519_key {
-        return Err("the founder's key is an ed25519 public key, 32 bytes".to_owned());
+    let is_a_key_of_its_scheme =
+        KeyScheme::from_scheme(*scheme).is_some_and(|scheme| scheme.pubkey_wellformed(key));
+    if !is_a_key_of_its_scheme {
+        return Err("the founder's key is no public key of the scheme it names".to_owned());
     }
     Ok(())
 }
@@ -491,6 +493,7 @@ pub(crate) async fn run_with<H: Host>(
         Opening::Interview(start) => {
             let key = start.founded.as_ref().map(|made| Key {
                 founded: made.found.founded,
+                scheme: Scheme::Ed25519,
                 founder: made.found.founder.clone(),
             });
             (key, None, Answer::Start(start))
@@ -664,15 +667,11 @@ impl<H: Host> Run<'_, H> {
         op: Vec<u8>,
         framed: Vec<Vec<u8>>,
     ) -> Result<Outcome, String> {
-        let founder = self
-            .key
-            .as_ref()
-            .map(|key| key.founder.clone())
-            .ok_or_else(|| {
-                "the procedure sent an op before the founder's key was made".to_owned()
-            })?;
+        let founder = self.key.as_ref().ok_or_else(|| {
+            "the procedure sent an op before the founder's key was made".to_owned()
+        })?;
         loop {
-            let body = self.host.body(program, op.clone(), &founder).await?;
+            let body = self.host.body(program, op.clone(), founder).await?;
             let shown = abi::encode(&body);
             let Said::Signed(proof) = self.founder.ask(Waiting::Sign { body: shown }).await? else {
                 return Err("the founder answered a signature with something else".to_owned());
@@ -702,12 +701,18 @@ impl<H: Host> Run<'_, H> {
             return Err("the procedure requested a key for another network".to_owned());
         }
         let founded = self.host.now();
-        let Said::Keyed { key: founder, .. } =
-            self.founder.ask(Waiting::Key { network, founded }).await?
+        let Said::Keyed {
+            scheme,
+            key: founder,
+        } = self.founder.ask(Waiting::Key { network, founded }).await?
         else {
             return Err("the founder answered the key with something else".to_owned());
         };
-        let key = Key { founded, founder };
+        let key = Key {
+            founded,
+            scheme,
+            founder,
+        };
         self.key = Some(key.clone());
         Ok(Turn::Answer(Answer::Keyed(key)))
     }

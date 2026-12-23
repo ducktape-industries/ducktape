@@ -29,7 +29,7 @@ use statesync::Request as SyncRequest;
 
 use crate::catalog::online::Framed;
 use crate::changes::{self, Fanout, Newest, Published, Subscription, Watched, Writing};
-use crate::ctx::Ctx;
+use crate::ctx::{Ctx, UnreadCtx};
 use crate::readers::{Pass, Read as Reading};
 use crate::standing::{Watching, shared};
 use crate::wire::{
@@ -72,13 +72,18 @@ impl Rpc {
             builder.max_blocking_threads(blocking.get());
         }
         let runtime = builder.build()?;
-        let block_time = Duration::from_millis(daemon.network.cadence.block_time_ms());
+        let paced = daemon.clone();
         let router = router(daemon.clone());
         runtime.spawn(slow_lines(
-            block_time,
+            move || paced.block_time(),
             answers,
             daemon.tips.subscribe(),
             daemon.holds_ended.clone(),
+        ));
+        runtime.spawn(crate::loans::bounded(
+            daemon.loans.clone(),
+            daemon.dir.clone(),
+            daemon.tips.subscribe(),
         ));
         runtime.spawn(changes::fan(fanout));
         runtime.spawn(crate::census::census(
@@ -239,7 +244,6 @@ fn api<E: Context>(daemon: &Arc<Daemon<E>>) -> Router<Arc<Daemon<E>>> {
         .route(route::LANE_CALL, post(lane_call::<E>))
         .route(route::BLOBS_HOLD, post(blobs_hold::<E>))
         .route(route::PROGRAMS, get(programs::<E>))
-        .route(route::CATALOG_PUT, post(catalog_put::<E>))
         .route(route::CONSENT, post(consent::<E>))
         .route(route::ADMIN, post(admin::<E>))
         .route(live_wire::PORT_ROUTE, get(live_port::<E>))
@@ -247,8 +251,6 @@ fn api<E: Context>(daemon: &Arc<Daemon<E>>) -> Router<Arc<Daemon<E>>> {
         .route(route::SCAN, post(scan_rows::<E>))
         .route(route::SCAN_PINNED, post(scan_pinned::<E>))
         .route(route::SUBMIT, post(submit::<E>))
-        .route(route::BLOB_PUT, post(blob_put::<E>))
-        .route(route::BLOB_PUT_PART, post(blob_put_part::<E>))
         .route(
             &format!("{}/{{*program}}", route::CHANGES),
             get(changes::<E>),
@@ -267,7 +269,7 @@ fn api<E: Context>(daemon: &Arc<Daemon<E>>) -> Router<Arc<Daemon<E>>> {
         Some(open) => routes.merge(open.route()),
         None => routes,
     };
-    match daemon.forked() {
+    let routes = match daemon.forked() {
         true => routes
             .route(route::FORK_AS, post(fork_as::<E>))
             .route(route::FORK_ADVANCE, post(fork_advance::<E>)),
@@ -281,7 +283,17 @@ fn api<E: Context>(daemon: &Arc<Daemon<E>>) -> Router<Arc<Daemon<E>>> {
                     chain_read::<E>,
                 )),
         ),
-    }
+    };
+    let uploads = Router::new()
+        .route(route::CATALOG_PUT, post(catalog_put::<E>))
+        .route(route::BLOB_PUT, post(blob_put::<E>))
+        .route(route::BLOB_PUT_PART, post(blob_put_part::<E>));
+    routes
+        .layer(axum::middleware::from_fn_with_state(
+            daemon.loans.clone(),
+            crate::loans::lent,
+        ))
+        .merge(uploads)
 }
 
 fn shared_blob_reads<S: Clone + Send + Sync + 'static>(
@@ -435,7 +447,7 @@ async fn admitted<E: Context>(
 }
 
 async fn timed<E: Context>(
-    ctx: Ctx<E>,
+    unread: UnreadCtx<E>,
     request: Request,
     next: axum::middleware::Next,
 ) -> Response {
@@ -458,7 +470,7 @@ async fn timed<E: Context>(
         elapsed_ms,
         "a request answered its head"
     );
-    ctx.answered(Answered {
+    unread.answered(Answered {
         route: route.to_owned(),
         spent,
     });
@@ -466,7 +478,7 @@ async fn timed<E: Context>(
 }
 
 async fn slow_lines(
-    slow: Duration,
+    block_time: impl Fn() -> Duration,
     mut answers: tokio::sync::mpsc::UnboundedReceiver<Answered>,
     mut tips: tokio::sync::watch::Receiver<u64>,
     holds_ended: Arc<AtomicU64>,
@@ -481,6 +493,7 @@ async fn slow_lines(
             },
             Some(answered) = answers.recv() => Heard::Answered(answered),
         };
+        let slow = block_time();
         match heard {
             Heard::Tip => window = tipped(window, slow, &mut answers, &mut tips, &holds_ended),
             Heard::Answered(answered) => window.observe(answered, slow),
@@ -1070,22 +1083,22 @@ fn ranged(served: node_client::wire::Served) -> Vec<Bytes> {
     }
 }
 
-async fn blob_put<E: Context>(ctx: Ctx<E>, request: Request) -> Response {
+async fn blob_put<E: Context>(unread: UnreadCtx<E>, request: Request) -> Response {
     let mut upload = Upload::of(request);
-    let reply = put(&ctx, &mut upload.body).await;
+    let reply = put(&unread, &mut upload.body).await;
     upload.answer(reply)
 }
 
-pub(crate) async fn put<E: Context>(
-    ctx: &Ctx<E>,
+async fn put<E: Context>(
+    unread: &UnreadCtx<E>,
     body: &mut (impl tokio::io::AsyncRead + Unpin),
 ) -> Reply<Submitted> {
     let mut body = body;
-    let put = match verified_put(ctx, &mut body).await {
+    let put = match verified_put(unread, &mut body).await {
         Ok(put) => put,
         Err(unput) => return unput.reply(),
     };
-    let staged = match ctx
+    let staged = match unread
         .blobs()
         .stage(&put.entries, &mut body, put.last_landing)
         .await
@@ -1093,7 +1106,7 @@ pub(crate) async fn put<E: Context>(
         Ok(staged) => staged,
         Err(refusal) => return Reply::Refused(refusal),
     };
-    submit_staged(ctx, put.frame, staged).await
+    submit_staged(unread, put.frame, staged).await
 }
 
 async fn catalog<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<CatalogPage> {
@@ -1132,17 +1145,17 @@ async fn core_offered<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<Co
     }
 }
 
-async fn catalog_put<E: Context>(ctx: Ctx<E>, request: Request) -> Response {
+async fn catalog_put<E: Context>(unread: UnreadCtx<E>, request: Request) -> Response {
     let mut upload = Upload::of(request);
-    let reply = catalog_upload(&ctx, &mut upload.body).await;
+    let reply = catalog_upload(&unread, &mut upload.body).await;
     upload.answer(reply)
 }
 
 async fn catalog_upload<E: Context>(
-    ctx: &Ctx<E>,
+    unread: &UnreadCtx<E>,
     body: &mut (impl tokio::io::AsyncRead + Unpin),
 ) -> Reply<Submitted> {
-    let put = match verified_put(ctx, body).await {
+    let put = match verified_put(unread, body).await {
         Ok(put) => put,
         Err(unput) => return unput.reply(),
     };
@@ -1151,22 +1164,22 @@ async fn catalog_upload<E: Context>(
     }
     let of_a_core = put.entries.iter().all(|entry| entry.kind == CORE_KIND);
     let framed = match of_a_core {
-        true => Ok(ctx.catalog().framed_core(&put.entries).await),
-        false => framed_apps(ctx, put.entries.clone()).await,
+        true => Ok(unread.catalog().framed_core(&put.entries).await),
+        false => framed_apps(unread, put.entries.clone()).await,
     };
     let mut framed = match framed {
         Ok(Ok(framed)) => framed,
         Ok(Err(refusal)) => return Reply::Refused(refusal),
         Err(error) => return failed(error),
     };
-    let staged = ctx
+    let staged = unread
         .blobs()
         .stage(&put.entries, &mut framed, put.last_landing);
     let staged = match staged.await {
         Ok(staged) => staged,
         Err(refusal) => return Reply::Refused(refusal),
     };
-    submit_staged(ctx, put.frame, staged).await
+    submit_staged(unread, put.frame, staged).await
 }
 
 /// A put from the disk carries no bytes, so one that repeated a blob would cost its sender nothing and
@@ -1181,10 +1194,10 @@ fn names_each_once(entries: &[blob::contract::Entry]) -> Result<(), Refusal> {
 }
 
 async fn framed_apps<E: Context>(
-    ctx: &Ctx<E>,
+    unread: &UnreadCtx<E>,
     entries: Vec<blob::contract::Entry>,
 ) -> crate::Result<Result<Framed, Refusal>> {
-    let shelf = match ctx.catalog().listed().await {
+    let shelf = match unread.catalog().listed().await {
         Ok(shelf) => shelf,
         Err(refusal) => return Ok(Err(refusal)),
     };
@@ -1192,19 +1205,19 @@ async fn framed_apps<E: Context>(
     Ok(framed.map(|framed| -> Framed { Box::new(std::io::Cursor::new(framed)) }))
 }
 
-async fn blob_put_part<E: Context>(ctx: Ctx<E>, request: Request) -> Response {
+async fn blob_put_part<E: Context>(unread: UnreadCtx<E>, request: Request) -> Response {
     let mut upload = Upload::of(request);
-    let reply = put_part(&ctx, &mut upload.body).await;
+    let reply = put_part(&unread, &mut upload.body).await;
     upload.answer(reply)
 }
 
-pub(crate) async fn put_part<E: Context>(
-    ctx: &Ctx<E>,
+async fn put_part<E: Context>(
+    unread: &UnreadCtx<E>,
     body: &mut (impl tokio::io::AsyncRead + Unpin),
 ) -> Reply<PartPut> {
     use tokio::io::AsyncReadExt as _;
     let mut body = body;
-    let put = match verified_put(ctx, &mut body).await {
+    let put = match verified_put(unread, &mut body).await {
         Ok(put) => put,
         Err(unput) => return unput.reply(),
     };
@@ -1217,7 +1230,7 @@ pub(crate) async fn put_part<E: Context>(
             ));
         }
     };
-    let parted = ctx
+    let parted = unread
         .blobs()
         .stage_part(put.id, &put.entries, from, &mut body, put.last_landing)
         .await;
@@ -1227,7 +1240,7 @@ pub(crate) async fn put_part<E: Context>(
         Ok(blob::service::Parted::Taken(settled)) => return taken_before(settled),
         Err(refusal) => return Reply::Refused(refusal),
     };
-    let submitted = submit_staged(ctx, put.frame, staged).await;
+    let submitted = submit_staged(unread, put.frame, staged).await;
     settling.settle(submit_outcome(&submitted));
     match submitted {
         Reply::Answered(submitted) => Reply::Answered(PartPut::Submitted(submitted)),
@@ -1313,11 +1326,16 @@ impl Unput {
     }
 }
 
+/// Takes the node's state only once the put is read, and lets it go before the blobs follow: an
+/// upload comes in as slowly as its sender likes.
 async fn verified_put<E: Context>(
-    ctx: &Ctx<E>,
+    unread: &UnreadCtx<E>,
     body: &mut (impl tokio::io::AsyncRead + Unpin),
 ) -> Result<VerifiedPut, Unput> {
     let frame = framed_put(body).await.map_err(Unput::Refused)?;
+    let ctx = unread
+        .read()
+        .map_err(|error| Unput::Failed(error.to_string()))?;
     let submission = node::verify(&frame, &ctx.network_id()).map_err(Unput::Refused)?;
     let role = ctx
         .view()
@@ -1342,10 +1360,14 @@ async fn verified_put<E: Context>(
 }
 
 async fn submit_staged<E: Context>(
-    ctx: &Ctx<E>,
+    unread: &UnreadCtx<E>,
     frame: Vec<u8>,
     staged: blob::service::Staged,
 ) -> Reply<Submitted> {
+    let ctx = match unread.read() {
+        Ok(ctx) => ctx,
+        Err(error) => return failed(error),
+    };
     let submitted = ctx.submit(frame, Preconfirm::Off).await;
     if let Ok(Err(_)) = &submitted {
         staged.refused();
@@ -2034,34 +2056,53 @@ async fn blobs_hold<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Response {
         Ok(admitted) => admitted,
         Err(refusal) => return Reply::<()>::Refused(refusal).into_response(),
     };
-    let held = ctx
-        .blobs()
-        .store()
-        .retention()
-        .hold_until(admitted.from, admitted.lapses_past);
-    if let Err(error) = held {
-        return failed::<()>(error).into_response();
-    }
+    let retention = ctx.blobs().store().retention();
+    let reaches = match retention.hold_until(admitted.from, admitted.lapses_past) {
+        Ok(reaches) => reaches,
+        Err(error) => return failed::<()>(error).into_response(),
+    };
     let tips = ctx.tips();
     let now = Bytes::from(length_framed(&tips.borrow().to_le_bytes()));
+    let whole = reaches == admitted.from;
     let open = Retained {
         tips,
         lapses_past: admitted.lapses_past,
+        whole: whole.then(|| (admitted.from, retention.let_go())),
     };
     let first = futures::stream::once(async move { Ok::<_, std::io::Error>(now) });
     let heights = first.chain(futures::stream::unfold(open, retained_heights));
-    coding::as_it_is((StatusCode::OK, Body::from_stream(heights)))
+    let told = [(crate::wire::HOLD_REACHES_HEADER, reaches.to_string())];
+    coding::as_it_is((StatusCode::OK, told, Body::from_stream(heights)))
 }
 
 struct Retained {
     tips: tokio::sync::watch::Receiver<u64>,
     lapses_past: u64,
+    /// The height a hold keeps every blob from, and how far the store has let blobs go since.
+    whole: Option<(u64, tokio::sync::watch::Receiver<u64>)>,
 }
 
+/// Each height until the hold lapses, or ends because it does not reach its own height any more: its
+/// holder asks again and is told how far it does.
 async fn retained_heights(mut open: Retained) -> Option<(std::io::Result<Bytes>, Retained)> {
-    open.tips.changed().await.ok()?;
-    let height = *open.tips.borrow_and_update();
-    let lapsed = height > open.lapses_past;
+    let Retained {
+        tips,
+        lapses_past,
+        whole,
+    } = &mut open;
+    let cut_short = async move {
+        match whole {
+            Some((from, let_go)) => drop(let_go.wait_for(|past| *past > *from).await),
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        biased;
+        () = cut_short => return None,
+        changed = tips.changed() => changed.ok()?,
+    }
+    let height = *tips.borrow_and_update();
+    let lapsed = height > *lapses_past;
     if lapsed {
         return None;
     }
@@ -2269,14 +2310,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_changes_socket_whose_client_stops_reading_ends_at_the_epoch_close_past_its_stall() {
-        let network = consensus::Network {
-            epoch_length: 4,
-            cadence: consensus::Cadence::new(
-                std::time::Duration::from_secs(1),
-                consensus::Timeouts::default(),
-            )
-            .unwrap(),
-        };
+        let network = consensus::Network { epoch_length: 4 };
         let (feed, fanout) = changes::Changes::<E>::new(network);
         let subscription = feed.subscribe(changes::Follows::Heads);
         let (began, stalled) = tokio::sync::oneshot::channel();
@@ -2363,6 +2397,7 @@ mod tests {
         let open = Retained {
             tips: watching,
             lapses_past: 5,
+            whole: None,
         };
         let mut heights = std::pin::pin!(futures::stream::unfold(open, retained_heights));
         tips.send_replace(5);
@@ -2372,6 +2407,27 @@ mod tests {
         );
         tips.send_replace(6);
         assert!(heights.next().await.is_none(), "past it the hold ends");
+    }
+
+    #[tokio::test]
+    async fn a_hold_ends_once_blobs_released_past_its_height_may_have_left() {
+        let (tips, watching) = tokio::sync::watch::channel(4);
+        let (let_go, past) = tokio::sync::watch::channel(0);
+        let open = Retained {
+            tips: watching,
+            lapses_past: 100,
+            whole: Some((3, past)),
+        };
+        let mut heights = std::pin::pin!(futures::stream::unfold(open, retained_heights));
+        let_go.send_replace(3);
+        tips.send_replace(5);
+        assert!(
+            heights.next().await.is_some(),
+            "the hold keeps what was released past 3"
+        );
+        let_go.send_replace(4);
+        tips.send_replace(6);
+        assert!(heights.next().await.is_none(), "it keeps that no more");
     }
 
     #[test]
@@ -2580,7 +2636,7 @@ mod tests {
             runtime.block_on(async {
                 let (answered, answers) = tokio::sync::mpsc::unbounded_channel();
                 let (tips, tipped) = tokio::sync::watch::channel(0);
-                let lining = tokio::spawn(slow_lines(BLOCK, answers, tipped, Arc::default()));
+                let lining = tokio::spawn(slow_lines(|| BLOCK, answers, tipped, Arc::default()));
                 let requests = [
                     (BLOCK * 2, "/v1/query"),
                     (BLOCK * 5, "/v1/tx"),

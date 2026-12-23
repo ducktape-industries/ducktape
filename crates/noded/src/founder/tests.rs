@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use abi::chain::Tip;
 use abi::founding::{
     Action, Answer, Blob, Consent, GENESIS_LEVEL, Input, InputKind, Key, LEVEL, Named, Next,
-    Opened, PARTS_LEVEL, Request, Start,
+    Opened, PARTS_LEVEL, Request, SCHEME_LEVEL, Start,
 };
 use abi::{Outcome, Scheme};
 use blob::contract::{Entry, Op};
@@ -195,12 +195,12 @@ impl Host for Fake {
         }
     }
 
-    async fn body(&self, program: &str, op: Vec<u8>, founder: &[u8]) -> Result<Body, String> {
+    async fn body(&self, program: &str, op: Vec<u8>, founder: &Key) -> Result<Body, String> {
         let mut bodies = self.bodies.lock().unwrap();
         *bodies += 1;
         Ok(Body {
-            scheme: Scheme::Ed25519,
-            signer: founder.to_vec(),
+            scheme: founder.scheme,
+            signer: founder.founder.clone(),
             network: b"net".to_vec(),
             anchor: Tip {
                 height: *bodies,
@@ -346,6 +346,7 @@ async fn a_founding_asks_the_founder_takes_their_key_and_signs_with_it() {
     );
     let key = Key {
         founded: 7,
+        scheme: Scheme::Ed25519,
         founder: vec![5; 32],
     };
     let answers = vec![
@@ -396,6 +397,99 @@ async fn a_frame_whose_anchor_aged_out_is_shown_again_over_a_fresh_anchor() {
     said(&founder, Said::Signed(vec![7])).await;
     assert!(matches!(running.await.unwrap(), Ok(Ended::Done)));
     assert_eq!(fake.landed.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn an_mldsa_founder_signs_every_frame_and_the_procedure_hears_its_scheme() {
+    let script = vec![
+        Request::FounderKey {
+            network: "pond".to_owned(),
+        },
+        Request::Send {
+            program: "chat".to_owned(),
+            op: vec![1],
+        },
+        Request::Done,
+    ];
+    let (founder, fake) = (
+        Arc::new(Founder::new(FOUNDING, FIRST)),
+        Fake::running(vec![script]),
+    );
+    let running = started(&founder, &fake, start());
+    let mut seen = 0;
+    waiting(&founder, &mut seen).await;
+    let public = mldsa::SigningKey::from_seed(&[5; mldsa::SEED_LEN]).public_key();
+    let said_as = |scheme, key: &[u8]| Said::Keyed {
+        scheme,
+        key: key.to_vec(),
+    };
+    let misnamed = said(&founder, said_as(Scheme::Ed25519, &public)).await;
+    assert!(matches!(misnamed, SetupAnswer::Refused(_)));
+    said(&founder, said_as(Scheme::MlDsa65, &public)).await;
+    let (_, body) = body_of(&waiting(&founder, &mut seen).await);
+    assert_eq!(
+        (body.scheme, body.signer.as_slice()),
+        (Scheme::MlDsa65, &public[..])
+    );
+    said(&founder, Said::Signed(vec![6])).await;
+    assert!(matches!(running.await.unwrap(), Ok(Ended::Done)));
+    let key = Key {
+        founded: 7,
+        scheme: Scheme::MlDsa65,
+        founder: public.to_vec(),
+    };
+    assert_eq!(fake.heard()[1], Answer::Keyed(key));
+}
+
+#[test]
+fn a_pack_before_schemes_is_handed_the_key_it_reads_and_refused_a_newer_one() {
+    let keyed = |scheme| {
+        Answer::Keyed(Key {
+            founded: 5,
+            scheme,
+            founder: vec![7],
+        })
+    };
+    let handed = |level, scheme| super::wasm::encoded(level, &keyed(scheme));
+    let recorded = [4, 5, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 7];
+    assert_eq!(
+        handed(GENESIS_LEVEL, Scheme::Ed25519),
+        Ok(recorded.to_vec())
+    );
+    assert!(handed(GENESIS_LEVEL, Scheme::MlDsa65).is_err());
+    for scheme in [Scheme::Ed25519, Scheme::MlDsa65] {
+        assert_eq!(
+            handed(SCHEME_LEVEL, scheme),
+            Ok(abi::encode(&keyed(scheme)))
+        );
+    }
+    let created = abi::founding::Created {
+        key: Key {
+            founded: 5,
+            scheme: Scheme::Ed25519,
+            founder: vec![7],
+        },
+        genesis: abi::founding::Genesis {
+            node: vec![1],
+            halo: vec![2],
+            read: Vec::new(),
+        },
+        action: Action::Retry,
+    };
+    let opened = Opened {
+        named: both_names(),
+        created: Some(Box::new(created)),
+    };
+    let whole = [
+        vec![11],
+        abi::encode(&both_names()),
+        vec![1],
+        recorded[1..].to_vec(),
+        vec![1, 0, 0, 0, 1, 1, 0, 0, 0, 2, 0, 0, 0, 0, 1],
+    ]
+    .concat();
+    let answer = Answer::Opened(opened);
+    assert_eq!(super::wasm::encoded(GENESIS_LEVEL, &answer), Ok(whole));
 }
 
 #[tokio::test]
@@ -593,6 +687,7 @@ async fn the_bundle_and_the_keyed_time_are_the_only_inputs_to_creation() {
     assert_eq!(network, "pond");
     let key = Key {
         founded: 7,
+        scheme: Scheme::Ed25519,
         founder: vec![5; 32],
     };
     let saved = fake.founded.lock().unwrap();

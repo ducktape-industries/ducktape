@@ -11,6 +11,7 @@ use abi::kernel::validators;
 use abi::protocol::{Adoption, LATEST, Upgrade, change_key};
 use abi::role::reads::{self, Row};
 use abi::session::{Event, Input, Log, Sent, Session, Tick};
+use abi::version::Version;
 use abi::{BlobId, CryptoOp, HashKind, HostOp, Outcome, Scan, Scheme, carrier, reason, role};
 use commonware_cryptography::Digestible as _;
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
@@ -28,8 +29,8 @@ use crate::protocol::{
     self, Activation, CURRENT, Execution, OLDEST, Recovery, RulesBundle, governing,
 };
 use crate::{
-    Block, BlockId, CODE_KIND, Founding, Genesis, Host, Layer, Limits, PARKED, Submission, Tip,
-    namespace,
+    Block, BlockId, CODE_KIND, Error, Founding, Genesis, Host, Layer, Limits, PARKED, STATE_DIR,
+    Submission, Tip, namespace,
 };
 
 pub(super) const NETWORK: &str = "net";
@@ -44,6 +45,7 @@ const LIMITED: u64 = 8;
 const LIMITS_TAKEN_OFF: u64 = 10;
 const UNLIMITED: u64 = 12;
 const LAST: u64 = 13;
+const VOTED_MS: u64 = 250;
 const MEMORY_BYTES: u64 = Limits::LEAST.memory_bytes;
 const PAGES_PAST_IT: u32 = 1_024;
 const PLAIN: &[u8] = b"plain";
@@ -152,6 +154,7 @@ pub(super) fn genesis() -> Genesis {
         epoch_length: EPOCH,
         time: TIME,
         member_cap: 16,
+        block_time_ms: std::num::NonZeroU64::MIN,
         founder: None,
         queries: validators::QueryPolicy::Signed,
     }
@@ -264,10 +267,12 @@ pub(super) fn upgrade(from: u64) -> Vec<u8> {
             },
         },
     };
+    let settings = BTreeMap::from([(validators::BLOCK_TIME_MS.to_owned(), abi::encode(&VOTED_MS))]);
     let motion = fixture_valset::Motion::Write {
         rows: vec![
             (change_key(ACTIVE), abi::encode(&adoption)),
             (LATEST.as_bytes().to_vec(), abi::encode(&ACTIVE)),
+            (fixture_valset::SETTINGS.to_vec(), abi::encode(&settings)),
         ],
     };
     abi::encode(&fixture_valset::Op::Vote(motion))
@@ -281,7 +286,10 @@ fn limits() -> Option<Limits> {
 }
 
 fn vote(limits: Option<Limits>) -> Vec<u8> {
-    let settings = BTreeMap::from([(validators::LIMITS.to_owned(), abi::encode(&limits))]);
+    let settings = BTreeMap::from([
+        (validators::LIMITS.to_owned(), abi::encode(&limits)),
+        (validators::BLOCK_TIME_MS.to_owned(), abi::encode(&VOTED_MS)),
+    ]);
     let motion = fixture_valset::Motion::Write {
         rows: vec![(fixture_valset::SETTINGS.to_vec(), abi::encode(&settings))],
     };
@@ -322,12 +330,12 @@ fn answers(ticket: u64, told: &[u8]) -> Vec<u8> {
     abi::encode(&Oracle::Answer { ticket, answer })
 }
 
-fn code_of(body: &[u8]) -> BlobId {
+pub(super) fn code_of(body: &[u8]) -> BlobId {
     let framed = blob::frame(CODE_KIND, body).unwrap();
     blob::id_of(HashKind::Sha256, &framed).unwrap()
 }
 
-fn put_unloadable() -> Vec<u8> {
+pub(super) fn put_unloadable() -> Vec<u8> {
     abi::encode(&vec![Step::Op(HostOp::BlobPutAlone {
         hash: HashKind::Sha256,
         kind: CODE_KIND.to_owned(),
@@ -335,7 +343,7 @@ fn put_unloadable() -> Vec<u8> {
     })])
 }
 
-fn set_unloadable() -> Vec<u8> {
+pub(super) fn set_unloadable() -> Vec<u8> {
     abi::encode(&Change::Set(Entry {
         program: "spare".into(),
         code: code_of(NO_WASM),
@@ -452,6 +460,13 @@ fn runs_every_height_its_decisions_govern(host: &Host<Ctx>) {
     }
 }
 
+fn records_no_pace_until_the_version_that_reads_the_vote(host: &Host<Ctx>) {
+    let first_close = EPOCH * 2 - 1;
+    let reads_the_vote = host.height().unwrap() >= first_close;
+    let in_force = host.block_time_ms().unwrap().map(|pace| pace.get());
+    assert_eq!(in_force, reads_the_vote.then_some(VOTED_MS));
+}
+
 async fn applied(host: &mut Host<Ctx>, height: u64) -> [u8; 32] {
     let applied = host.apply(block(height)).await.unwrap();
     let [plain, bulked, grown, verified, committed, others @ ..] = applied.submissions.as_slice()
@@ -504,14 +519,24 @@ async fn applied(host: &mut Host<Ctx>, height: u64) -> [u8; 32] {
     applied.root.0
 }
 
+pub(super) async fn founded_at(
+    context: Ctx,
+    dir: &Path,
+    genesis: Genesis,
+    version: Version,
+) -> Host<Ctx> {
+    let version = version as u64;
+    let founding = Host::found_in(context, NETWORK, dir, genesis_id(), genesis, version);
+    Box::pin(founding).await.unwrap().0
+}
+
 pub(super) async fn founded(context: Ctx, dir: &Path) -> Host<Ctx> {
-    let founding = Host::found_in(context, NETWORK, dir, genesis_id(), genesis(), OLDEST);
-    let (host, _) = Box::pin(founding).await.unwrap();
+    let host = founded_at(context, dir, genesis(), Version::First).await;
     recovery().install(dir).unwrap();
     host
 }
 
-async fn reopened(context: Ctx, dir: &Path) -> Host<Ctx> {
+pub(super) async fn reopened(context: Ctx, dir: &Path) -> Host<Ctx> {
     let proof = Recovery::read(dir).unwrap().verify().unwrap();
     Host::recover(context, NETWORK, dir, Some(proof), TIME)
         .await
@@ -531,6 +556,7 @@ async fn chain(context: Ctx, restarts: &[(u64, &'static str)]) -> Vec<[u8; 32]> 
             host = reopened(context.child(label), dir.path()).await;
         }
         runs_every_height_its_decisions_govern(&host);
+        records_no_pace_until_the_version_that_reads_the_vote(&host);
     }
     assert_eq!(host.programs().unwrap()["spare"], code_of(PROBE));
     let kept = host
@@ -550,6 +576,65 @@ async fn chain(context: Ctx, restarts: &[(u64, &'static str)]) -> Vec<[u8; 32]> 
     let seated = host.epoch_validators(LAST / EPOCH).unwrap();
     assert_eq!(seated, Some(vec![b"v1".to_vec()]));
     roots
+}
+
+fn copied(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let from = entry.unwrap().path();
+        let to = to.join(from.file_name().unwrap());
+        match from.is_dir() {
+            true => copied(&from, &to),
+            false => assert!(std::fs::copy(&from, &to).is_ok()),
+        }
+    }
+}
+
+async fn taken_back_to(context: Ctx, at: u64) -> Vec<[u8; 32]> {
+    let dir = tempfile::tempdir().unwrap();
+    let earlier = tempfile::tempdir().unwrap();
+    let database = dir.path().join(STATE_DIR);
+    let mut host = founded(context.child("founded"), dir.path()).await;
+    for height in 1..=at {
+        applied(&mut host, height).await;
+    }
+    drop(host);
+    copied(&database, earlier.path());
+    let mut host = reopened(context.child("goes_on"), dir.path()).await;
+    for height in at + 1..=ACTIVE + 1 {
+        applied(&mut host, height).await;
+    }
+    drop(host);
+    std::fs::remove_dir_all(&database).unwrap();
+    copied(earlier.path(), &database);
+
+    let proof = Recovery::read(dir.path()).unwrap().verify().unwrap();
+    let again = context.child("refused");
+    let refused = Host::recover(again, NETWORK, dir.path(), Some(proof), TIME).await;
+    let refused = refused.err();
+    let Some(Error::State(state::Error::Behind(behind))) = refused else {
+        panic!("the state opened behind its op logs: {refused:?}");
+    };
+    let storage = state::Storage::open(&database).unwrap();
+    let cut = state::cut_back(&context, NETWORK, &storage, &behind).await;
+    cut.unwrap();
+    drop(storage);
+    let mut host = reopened(context.child("cut"), dir.path()).await;
+    let mut roots = Vec::new();
+    for height in at + 1..=LAST {
+        runs_every_height_its_decisions_govern(&host);
+        roots.push(applied(&mut host, height).await);
+    }
+    roots
+}
+
+#[test]
+fn a_state_taken_back_to_before_its_network_decided_a_version_decides_it_again() {
+    let unbroken = deterministic::Runner::default().start(|context| chain(context, &[]));
+    for at in [0, VOTED, ACTIVE - 1] {
+        let again = deterministic::Runner::default().start(|context| taken_back_to(context, at));
+        assert_eq!(again, unbroken[at as usize..], "from block {at}");
+    }
 }
 
 #[test]

@@ -82,7 +82,6 @@ where
             tracker::Config {
                 public_key: cfg.handshake.public_key(),
                 mailbox_size: cfg.mailbox_size,
-                max_peers_per_set: cfg.max_peers_per_set.get(),
                 tracked_peer_sets: cfg.tracked_peer_sets,
                 peer_connection_cooldown: cfg.peer_connection_cooldown,
                 allow_private_ips: cfg.allow_private_ips,

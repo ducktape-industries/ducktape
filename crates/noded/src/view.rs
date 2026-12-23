@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 
@@ -14,14 +15,15 @@ use host::{Layer, Snapshot, Source, Tip};
 use node::Node;
 use tokio::sync::watch;
 
-use crate::Descriptor;
 use crate::wire::{NODE_CONTRACT, Status};
-use crate::{Context, Result};
+use crate::{Context, Descriptor, DescriptorChain as _, Result};
 
 pub struct View<E: Context> {
     snapshot: Snapshot<E>,
     tip: Tip,
     root: abi::Root,
+    pub(crate) block_time: Duration,
+    pub(crate) paced_since: u64,
     status: Bytes,
     programs: OnceLock<Bytes>,
     read_lists: OnceLock<Arc<crate::readers::Lists>>,
@@ -46,10 +48,12 @@ impl<E: Context> View<E> {
         let source = snapshot.source();
         let tip = source.tip()?;
         let root = source.root()?;
+        let paced_since = source.paced_since()?;
+        let block_time = facts.descriptor.block_time(source.block_time_ms()?);
         let status = Status {
             network: facts.descriptor.network.clone(),
             time: facts.descriptor.time,
-            block_time_ms: facts.descriptor.block_time_ms,
+            block_time_ms: block_time.as_millis() as u64,
             epoch_length: facts.network.epoch_length,
             height: tip.height,
             tip: tip.id,
@@ -64,6 +68,8 @@ impl<E: Context> View<E> {
             snapshot,
             tip,
             root,
+            block_time,
+            paced_since,
             status: Bytes::from(abi::encode(&status)),
             programs: OnceLock::new(),
             read_lists: OnceLock::new(),
@@ -400,7 +406,7 @@ pub(crate) mod tests {
     use abi::role;
     use commonware_cryptography::{Signer as _, ed25519};
     use commonware_runtime::{Runner as _, Supervisor as _, tokio as runtime};
-    use consensus::{Network, Timeouts};
+    use consensus::Network;
     use fixture_halo as halo;
     use fixture_probe::Step;
     use fixture_wasm::{ACCESS, AWAITS, BLOBS, HALO, IDENTITY, PROBE, PROGRAMS, VALSET};
@@ -410,7 +416,6 @@ pub(crate) mod tests {
 
     use super::{Facts, View};
     use crate::Descriptor;
-    use crate::DescriptorChain as _;
 
     pub(crate) const NETWORK: &[u8] = b"net";
     pub(crate) const TIME: u64 = 1_700_000_000;
@@ -466,6 +471,7 @@ pub(crate) mod tests {
             epoch_length: EPOCH_LENGTH,
             time: TIME,
             member_cap: 1,
+            block_time_ms: std::num::NonZeroU64::new(BLOCK_TIME_MS).unwrap(),
             queries: validators::QueryPolicy::Signed,
             founder: None,
         }
@@ -496,10 +502,20 @@ pub(crate) mod tests {
             height: u64,
             sent: Vec<(&str, Vec<u8>)>,
         ) -> host::Applied {
+            let signer = self.signer.clone();
+            self.apply_signed(signer, height, sent).await
+        }
+
+        pub(crate) async fn apply_signed(
+            &mut self,
+            signer: Vec<u8>,
+            height: u64,
+            sent: Vec<(&str, Vec<u8>)>,
+        ) -> host::Applied {
             let submissions = sent
                 .into_iter()
                 .map(|(target, payload)| host::Submission {
-                    signer: self.signer.clone(),
+                    signer: signer.clone(),
                     anchor: host::Tip {
                         height: 0,
                         id: [0; 32],
@@ -521,6 +537,31 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn hosted<F, R>(test: F)
+    where
+        F: FnOnce(Hosted) -> R,
+        R: Future<Output = ()>,
+    {
+        hosted_on(genesis, test)
+    }
+
+    /// A network with no access program. Under one, a node cannot list itself with the halo fixture,
+    /// which says no needs for a carried act.
+    pub(crate) fn hosted_without_access<F, R>(test: F)
+    where
+        F: FnOnce(Hosted) -> R,
+        R: Future<Output = ()>,
+    {
+        let without = |key: &ed25519::PrivateKey| {
+            let mut founded = genesis(key);
+            founded
+                .programs
+                .retain(|founding| founding.program != "access");
+            founded
+        };
+        hosted_on(without, test)
+    }
+
+    fn hosted_on<F, R>(genesis: impl FnOnce(&ed25519::PrivateKey) -> Genesis, test: F)
     where
         F: FnOnce(Hosted) -> R,
         R: Future<Output = ()>,
@@ -563,7 +604,6 @@ pub(crate) mod tests {
             };
             let network = Network {
                 epoch_length: EPOCH_LENGTH,
-                cadence: descriptor.cadence(Timeouts::default()).unwrap(),
             };
             let identity = key.public_key().as_ref().to_vec();
             let (readers, _) = watch::channel(());

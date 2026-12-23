@@ -1,7 +1,7 @@
 //! What a node and the founding.wasm a pack ships say to each other: the node hands each answer to
 //! the wasm's NEXT export and takes back the next request with the founding's progress.
 
-use crate::{BlobId, BorshDeserialize, BorshSchema, BorshSerialize, Outcome, Refusal};
+use crate::{BlobId, BorshDeserialize, BorshSchema, BorshSerialize, Outcome, Refusal, Scheme};
 
 /// The file a pack's founding folder holds the procedure in.
 pub const FILE: &str = "founding.wasm";
@@ -10,7 +10,7 @@ pub const FILE: &str = "founding.wasm";
 /// file or to the `kernel::programs::Genesis` its programs program is founded with raises it by one.
 /// No app is asked for it: the setup channel an app speaks has shapes and a level of its own
 /// (`node_wire::setup`), and the node turns one into the other.
-pub const LEVEL: u32 = 7;
+pub const LEVEL: u32 = 8;
 /// The first level whose Step says what it makes and each part it has started; a node reads an
 /// earlier pack's steps in their earlier shape.
 pub const PARTS_LEVEL: u32 = 5;
@@ -23,6 +23,9 @@ pub const NAMED_LEVEL: u32 = 6;
 /// programs program is founded with them, the founder and params of its own. A node makes no new
 /// genesis from an earlier pack.
 pub const GENESIS_LEVEL: u32 = 7;
+/// The first level whose Key names its scheme. An earlier pack writes every founder down as an
+/// Ed25519 key, so a node hands it the earlier shape for such a key and refuses it any other.
+pub const SCHEME_LEVEL: u32 = 8;
 /// `founding_level() -> u32`: the LEVEL the wasm was built against.
 pub const LEVEL_EXPORT: &str = "founding_level";
 /// `founding_alloc(len: u32) -> u32`: a buffer of len bytes in MEMORY, owned by the wasm, which the
@@ -81,10 +84,12 @@ pub enum Answer {
     Laned(Result<Vec<u8>, String>),
 }
 
-/// The founding time and the founder's public key bound to it.
+/// The founding time and the founder's public key bound to it, of the scheme the genesis founds the
+/// founder's account with.
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
 pub struct Key {
     pub founded: u64,
+    pub scheme: Scheme,
     pub founder: Vec<u8>,
 }
 

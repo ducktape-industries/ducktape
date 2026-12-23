@@ -989,8 +989,12 @@ fn the_counted_runtime_loads_what_the_native_one_loads() {
 }
 
 fn only_entry(folder: &std::path::Path) -> std::path::PathBuf {
-    let mut entries = std::fs::read_dir(folder).unwrap();
-    let entry = entries.next().unwrap().unwrap().path();
+    let entries = std::fs::read_dir(folder).unwrap();
+    let mut entries = entries.map(|entry| entry.unwrap().path()).filter(|path| {
+        let is_a_sum = path.extension().is_some_and(|kind| kind == "sum");
+        !is_a_sum
+    });
+    let entry = entries.next().unwrap();
     assert!(entries.next().is_none());
     entry
 }
@@ -1008,7 +1012,6 @@ fn no_runtime_compiles_a_module_whose_functions_enter_the_process_wide_unwind_ta
         let images = tempfile::tempdir().unwrap();
         runtime
             .load_kept(PROBE, Side::Chain, images.path(), "probe")
-            .unwrap()
             .unwrap();
         let image = std::fs::read(only_entry(&only_entry(images.path()))).unwrap();
         let registers = image

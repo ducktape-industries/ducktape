@@ -2,6 +2,7 @@
 name = "node-home"
 edition.workspace = true
 version.workspace = true
+license.workspace = true
 
 [dependencies]
 abi = { workspace = true }

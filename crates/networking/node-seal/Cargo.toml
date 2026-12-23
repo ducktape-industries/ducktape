@@ -2,6 +2,7 @@
 name = "node-seal"
 edition.workspace = true
 version.workspace = true
+license.workspace = true
 
 # The setup channel a client speaks to a node before it is founded, keyed by the code the node
 # prints, and with `reach` the signed access info and proofs a client reaches a node with from

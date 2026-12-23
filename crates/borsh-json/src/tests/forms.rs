@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use borsh::schema::Fields;
 use borsh::{BorshSchema, BorshSerialize};
 use serde_json::json;
 
@@ -216,12 +217,56 @@ fn an_option_is_null_or_its_value_and_an_option_of_an_option_names_some() {
 }
 
 #[test]
-fn a_recursive_type_reads_to_any_depth_its_data_has() {
+fn a_recursive_type_reads_as_deep_as_the_bound_and_no_deeper() {
     let tree = Tree::Node(vec![Tree::Leaf(1), Tree::Node(vec![Tree::Leaf(2)])]);
     assert_eq!(
         json_of(&tree),
         json!({ "node": [{ "leaf": 1 }, { "node": [{ "leaf": 2 }] }] })
     );
+    let values_a_node_adds = 2;
+    let values_a_leaf_takes = 2;
+    let nodes = (MAX_DEPTH - values_a_leaf_takes) / values_a_node_adds;
+    let nested = |nodes| (0..nodes).fold(Tree::Leaf(1), |held, _| Tree::Node(vec![held]));
+    let deepest = json_of(&nested(nodes));
+    let schema = schema_of::<Tree>();
+    let bytes = borsh::to_vec(&nested(nodes + 1)).unwrap();
+    let read = decode(&schema, schema.declaration(), "value", &bytes);
+    assert!(matches!(read, Err(Fault::Deep { .. })), "{read:?}");
+    let written = bytes_of::<Tree>(json!({ "node": [deepest] }));
+    assert!(matches!(written, Err(Fault::Deep { .. })), "{written:?}");
+}
+
+#[test]
+fn a_strangers_long_nested_reply_is_refused_and_not_followed_to_its_end() {
+    let schema = schema_of::<Tree>();
+    let one_node: Vec<u8> = [vec![1], 1u32.to_le_bytes().to_vec()].concat();
+    let bytes = one_node.repeat(1_000_000);
+    let read = decode(&schema, schema.declaration(), "value", &bytes);
+    assert!(matches!(read, Err(Fault::Deep { .. })), "{read:?}");
+}
+
+#[test]
+fn a_type_that_is_only_itself_has_no_value_no_example_and_no_shape_past_its_name() {
+    let held = |by: &str, holds: &str| {
+        let fields = Fields::UnnamedFields(vec![holds.to_owned()]);
+        (by.to_owned(), Definition::Struct { fields })
+    };
+    let schema = BorshSchemaContainer::new("Loop".to_owned(), [held("Loop", "Loop")].into());
+    let deep = |refused: Result<Value, Fault>| {
+        assert!(matches!(refused, Err(Fault::Deep { .. })), "{refused:?}");
+    };
+    deep(decode(&schema, "Loop", "value", &[]));
+    deep(encode(&schema, "Loop", "value", &json!(null)).map(|_| Value::Null));
+    deep(declared_at(&schema, "Loop", "value", "part").map(Value::String));
+    let chain = |at: usize| format!("({at},)");
+    let links = (0..=MAX_DEPTH).map(|at| {
+        let elements = vec![chain(at + 1)];
+        (chain(at), Definition::Tuple { elements })
+    });
+    let unit = (chain(MAX_DEPTH + 1), Definition::Primitive(0));
+    let schema = BorshSchemaContainer::new(chain(0), links.chain([unit]).collect());
+    deep(shape(&schema, &[("value", &chain(0))], None));
+    deep(example(&schema, &chain(0)));
 }
 
 #[test]

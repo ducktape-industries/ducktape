@@ -16,7 +16,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::home::runtime_config;
 use crate::pool::Pooling;
 use crate::run::Delivery;
-use crate::{Context, Error, Result};
+use crate::{Context, Daemon, Error, Result};
 use crate::{Descriptor, Workspace};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,7 +100,6 @@ pub(crate) struct Driving<E: Context> {
     inbox: futures::channel::mpsc::UnboundedSender<Delivery>,
     parent: Tip,
     last: Option<Arc<Block>>,
-    block_time: Duration,
     advances: mpsc::UnboundedReceiver<Advance>,
 }
 
@@ -108,7 +107,6 @@ pub(crate) fn solo<E: Context>(
     pool: Pooling<E>,
     inbox: futures::channel::mpsc::UnboundedSender<Delivery>,
     parent: Tip,
-    block_time: Duration,
 ) -> (Solo, Driving<E>) {
     let (advances, asked) = mpsc::unbounded_channel();
     let driving = Driving {
@@ -116,7 +114,6 @@ pub(crate) fn solo<E: Context>(
         inbox,
         parent,
         last: None,
-        block_time,
         advances: asked,
     };
     (Solo { advances }, driving)
@@ -133,9 +130,9 @@ enum Flow {
     Stopped,
 }
 
-pub(crate) async fn drive<E: Context>(context: E, mut driving: Driving<E>) {
+pub(crate) async fn drive<E: Context>(context: E, daemon: Arc<Daemon<E>>, mut driving: Driving<E>) {
     loop {
-        let heard = next(&context, &mut driving.advances, driving.block_time).await;
+        let heard = next(&context, &mut driving.advances, daemon.block_time()).await;
         let flow = match heard {
             Heard::Due => due(&context, &mut driving).await,
             Heard::Asked(advance) => advanced(&context, &mut driving, advance).await,

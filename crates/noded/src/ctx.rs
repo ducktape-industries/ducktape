@@ -1,6 +1,8 @@
 // One RPC request's context, built by the server before routing: the newest view, taken once, and
-// the handles a handler may use. Handlers see the node only through it.
+// the handles a handler may use. Handlers see the node only through it, or through an `UnreadCtx`,
+// which takes no view until its handler asks for one.
 
+use std::convert::Infallible;
 use std::sync::Arc;
 
 use abi::{ProgramId, Refusal};
@@ -48,6 +50,39 @@ impl<E: Context> FromRequestParts<Arc<Daemon<E>>> for Ctx<E> {
         daemon: &Arc<Daemon<E>>,
     ) -> std::result::Result<Self, Stopped> {
         Ctx::of(daemon).map_err(Stopped)
+    }
+}
+
+/// The context of a request that has read nothing of this node's state yet, and keeps none of it: an
+/// upload comes in as slowly as its sender likes.
+pub(crate) struct UnreadCtx<E: Context>(Arc<Daemon<E>>);
+
+impl<E: Context> FromRequestParts<Arc<Daemon<E>>> for UnreadCtx<E> {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(
+        _: &mut Parts,
+        daemon: &Arc<Daemon<E>>,
+    ) -> std::result::Result<Self, Infallible> {
+        Ok(UnreadCtx(daemon.clone()))
+    }
+}
+
+impl<E: Context> UnreadCtx<E> {
+    pub(crate) fn read(&self) -> Result<Ctx<E>> {
+        Ctx::of(&self.0)
+    }
+
+    pub(crate) fn blobs(&self) -> &blob::service::Service {
+        &self.0.blobs
+    }
+
+    pub(crate) fn catalog(&self) -> &crate::catalog::online::Online {
+        &self.0.catalog
+    }
+
+    pub(crate) fn answered(&self, answered: crate::server::Answered) {
+        let _ = self.0.answered.send(answered);
     }
 }
 
@@ -380,10 +415,6 @@ impl<E: Context> Ctx<E> {
 
     pub(crate) fn halo(self) -> Arc<halo::Halo> {
         self.daemon.halo.clone()
-    }
-
-    pub(crate) fn answered(&self, answered: crate::server::Answered) {
-        let _ = self.daemon.answered.send(answered);
     }
 
     pub(crate) fn queried(&self, queried: crate::census::Queried) {

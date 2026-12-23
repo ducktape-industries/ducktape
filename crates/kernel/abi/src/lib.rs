@@ -685,6 +685,9 @@ pub enum ProgramCall {
     CarrierAccess(carrier::Act),
     Kernel(kernel::Ask),
     KernelRead(kernel::Read),
+    Upgraded {
+        from: BlobId,
+    },
 }
 
 pub enum Starts<'a> {
@@ -718,7 +721,8 @@ impl ProgramCall {
             | ProgramCall::Read(_)
             | ProgramCall::CarrierAccess(_)
             | ProgramCall::Kernel(_)
-            | ProgramCall::KernelRead(_) => None,
+            | ProgramCall::KernelRead(_)
+            | ProgramCall::Upgraded { .. } => None,
         }
     }
 }
@@ -741,6 +745,10 @@ pub mod hook {
 
 pub mod rename {
     pub const EXPORT: &str = "renamed";
+}
+
+pub mod upgrade {
+    pub const EXPORT: &str = "upgraded";
 }
 
 pub type ProgramReply = Result<(), Refusal>;
@@ -2103,6 +2111,11 @@ pub mod role {
                 at: u64,
                 outcome: Result<Product, Refusal>,
             } = 4,
+            Reply {
+                id: Ticket,
+                at: u64,
+                body: Vec<u8>,
+            } = 5,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]

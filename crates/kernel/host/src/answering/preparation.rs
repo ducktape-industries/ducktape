@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use super::*;
 use reads::{Preparation, PreparationState, Product};
 
@@ -9,6 +11,35 @@ fn preparation(view: &View<'_>, id: Ticket) -> Result<Option<PreparationRow>> {
     view.get(PARKED, &key(id))?
         .map(|bytes| abi::decode(&bytes).map_err(corrupt))
         .transpose()
+}
+
+pub(super) fn given(
+    view: &View<'_>,
+    id: Ticket,
+) -> Result<Option<(ProgramId, Vec<blob::contract::Op>)>> {
+    let Some(open) = preparation(view, id)? else {
+        return Ok(None);
+    };
+    Ok(match open.state {
+        PreparationState::Asked => None,
+        PreparationState::Putting {
+            bundle,
+            read,
+            produced,
+        } => Some((open.requester, releases(bundle, &read, &produced))),
+    })
+}
+
+fn releases(bundle: u64, read: &Read, produced: &[Entry]) -> Vec<blob::contract::Op> {
+    let kinds: BTreeSet<&str> = produced
+        .iter()
+        .chain([&read.entry])
+        .map(|entry| entry.kind.as_str())
+        .collect();
+    kinds
+        .into_iter()
+        .map(|kind| release(bundle, kind))
+        .collect()
 }
 
 impl<'a, E> Source<'a, E>
@@ -155,8 +186,10 @@ where
                 "preparation answer is outside its asked and current heights",
             )));
         }
-        let mut frame = self.open_frame(None, overlay)?;
         let mut receipt = kernel(Outcome::Applied { output: Vec::new() });
+        self.end_given(id, height, time, &mut receipt, overlay, stage)
+            .await?;
+        let mut frame = self.open_frame(None, overlay)?;
         let awaited = self
             .awaited(id, height, time, overlay, stage, &mut frame)
             .await?;
@@ -242,7 +275,12 @@ where
         let Some(open) = open else {
             return Ok(refused(not_open(id)));
         };
-        let PreparationState::Putting { bundle, read, .. } = open.state else {
+        let PreparationState::Putting {
+            bundle,
+            read,
+            produced,
+        } = open.state
+        else {
             return Ok(refused(Refusal::new(
                 reason::WRONG_STATE,
                 "preparation is not answered yet",
@@ -275,6 +313,18 @@ where
             self.resume_read(
                 id,
                 Ok(abi::encode(&read)),
+                height,
+                time,
+                &mut receipt,
+                overlay,
+                stage,
+                &mut frame,
+            )
+            .await?;
+        } else {
+            self.end_custody(
+                &open.requester,
+                releases(bundle, &read, &produced),
                 height,
                 time,
                 &mut receipt,

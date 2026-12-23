@@ -1,8 +1,8 @@
-use node_client::{Keepalive, seats};
+use node_client::seats;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::num::{NonZeroU64, NonZeroUsize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -25,9 +25,10 @@ use commonware_runtime::telemetry::metrics::{Gauge, Histogram, MetricsExt as _, 
 use commonware_utils::Acknowledgement as _;
 use commonware_utils::acknowledgement::Exact;
 use consensus::{
-    Ancestry, Anchor, Cadence, Chain, EngineMux, Marshal, MarshalMailbox, Membership, Network,
-    Roster, Transport, validators_of,
+    Ancestry, Anchor, Cadence, Chain, EngineMux, Finalized, Marshal, MarshalMailbox, Membership,
+    Network, Roster, Stores, Timeouts, Transport, validators_of,
 };
+use disk::Damage;
 use futures::StreamExt as _;
 use futures::channel::mpsc;
 use halo::{Class, Halo, Lane, Seat};
@@ -42,26 +43,24 @@ use tokio::sync::watch;
 use crate::changes::Changes;
 use crate::endpoint::Endpoint;
 use crate::history::History;
+use crate::known::{self, Known};
 use crate::live;
 use crate::mesh::{Mesh, Outbound, Tracker};
 use crate::newest_core::{self, CoreSource, Named, Now};
 use crate::pool::{self, Pooling};
 use crate::relay::{self, Relay};
+use crate::source;
 use crate::transport;
 use crate::view::{Current, Facts, View, Views};
 use crate::writer::{Command, Inbox, Writer};
 use crate::{Client, Context, Daemon, Error, Logs, Result};
-use crate::{Descriptor, Founding, Workspace};
+use crate::{Descriptor, DescriptorChain as _, Founding, Workspace};
 
 const ROLE: adopted::Role = adopted::Role::Node;
 
 type Boxed<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub(crate) type Delivery = (Arc<Block>, Exact);
 
-const SOURCE_KEEPALIVE: Keepalive = Keepalive {
-    idle: Duration::from_secs(45),
-    interval: Duration::from_secs(45),
-};
 type Seating<E> =
     Membership<E, Outbound<E>, Receiver<PublicKey>, Oracle<PublicKey>, Participant<E>>;
 
@@ -138,6 +137,22 @@ impl Default for HaloConfig {
 }
 
 impl HaloConfig {
+    pub(crate) fn on(
+        &self,
+        descriptor: &Descriptor,
+        socket: std::net::UdpSocket,
+        admission: Option<Arc<dyn halo::Admission>>,
+    ) -> halo::Config {
+        halo::Config {
+            chain: descriptor.network.clone(),
+            egress_bytes_per_sec: self.egress_bytes_per_sec,
+            udp: socket.into(),
+            reach: halo::Https::shared(),
+            queues: self.queues(),
+            admission,
+        }
+    }
+
     fn queues(&self) -> halo::Queues {
         halo::Queues {
             inbound: self.inbound_streams,
@@ -159,7 +174,6 @@ pub struct LoadConfig {
     pub live_lane_per_sender: NonZeroUsize,
     pub live_linger: Duration,
     pub halo_lane_backlog: NonZeroUsize,
-    pub state_lane_backlog: NonZeroUsize,
     pub rpc_cpus: Option<Vec<usize>>,
     pub rpc_blocking_threads: Option<NonZeroUsize>,
     pub query_fuel: Option<NonZeroU64>,
@@ -184,7 +198,6 @@ impl Default for LoadConfig {
             live_lane_per_sender: live.lane_per_sender,
             live_linger: live.linger,
             halo_lane_backlog: live.lane_backlog,
-            state_lane_backlog: live.lane_backlog,
             rpc_cpus: None,
             rpc_blocking_threads: None,
             query_fuel: None,
@@ -225,7 +238,6 @@ pub struct Running<E: Context> {
     pump: Handle<()>,
     tasks: Vec<Handle<()>>,
     rpc: crate::server::Rpc,
-    _source: Option<Reached>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -359,24 +371,22 @@ pub(crate) async fn sourced<E: Context>(
     asking(reached, identity)
 }
 
-pub(crate) async fn sourced_again<E: Context>(
-    context: &E,
-    workspace: &Workspace,
-    network: &str,
-    kept: &Kept,
-) -> Result<Reached> {
-    let identity = workspace.identity()?;
-    let listed = workspace.listed_coordinators()?;
-    let context = context.child("source");
-    let dir = workspace.dir();
-    let reached = halo_node::reached_again(&context, &identity, kept, network, &listed, dir).await;
-    asking(reached, identity)
-}
-
 fn asking(reached: halo_node::Result<Reached>, identity: PrivateKey) -> Result<Reached> {
     let mut reached = reached.map_err(crate::node_halo::halo_failed)?;
     reached.client = reached.client.asking_as(identity);
     Ok(reached)
+}
+
+pub(crate) fn listed_before(workspace: &Workspace) -> abi::role::halo::Coordinators {
+    workspace.listed_coordinators().unwrap_or_else(|error| {
+        tracing::warn!(
+            target: "ducktape::halo",
+            event = "listed_coordinators_unread",
+            %error,
+            "the coordinators the network listed last do not read; they are kept again once the state opens"
+        );
+        abi::role::halo::Coordinators::default()
+    })
 }
 
 pub(crate) fn kept_source(workspace: &Workspace) -> Result<Option<Kept>> {
@@ -402,12 +412,12 @@ pub fn run<'a, E: Context>(
     listen: Listen,
     halo: HaloConfig,
     load: LoadConfig,
-    cadence: Cadence,
+    timeouts: Timeouts,
 ) -> Boxed<'a, Result<Running<E>>> {
     Box::pin(async move {
         let listeners = listen.bind()?;
         start(
-            context, workspace, logs, web, listeners, halo, load, cadence,
+            context, workspace, logs, web, listeners, halo, load, timeouts,
         )
         .await
     })
@@ -423,10 +433,10 @@ pub fn run_on<'a, E: Context>(
     listeners: Listeners,
     halo: HaloConfig,
     load: LoadConfig,
-    cadence: Cadence,
+    timeouts: Timeouts,
 ) -> Boxed<'a, Result<Running<E>>> {
     Box::pin(start(
-        context, workspace, logs, web, listeners, halo, load, cadence,
+        context, workspace, logs, web, listeners, halo, load, timeouts,
     ))
 }
 
@@ -473,7 +483,7 @@ async fn adopt<E: Context>(
     halo: Option<String>,
     invite: Option<Invite>,
 ) -> Result<()> {
-    workspace.identity_or_create(&mut context)?;
+    let identity = workspace.identity_or_create(&mut context)?;
     let reached = sourced(&context, workspace, &source).await?;
     let member = reached.client.clone();
     let status = enrolled(&mut context, workspace, &member, address, halo, invite).await?;
@@ -484,7 +494,7 @@ async fn adopt<E: Context>(
     };
     let placing =
         crate::snapshot::Placing::new(member.clone(), workspace.dir(), workspace.runtime_dir());
-    let exchange = crate::exchange::Synced(member);
+    let exchange = crate::exchange::Synced::at(member, identity, workspace);
     let kept = source.kept().map_err(crate::node_halo::halo_failed)?;
     let listed = source.listed();
     adopted(
@@ -602,17 +612,81 @@ async fn seated(source: &Client, key: &[u8]) -> Result<()> {
     }
 }
 
+/// The state store a workspace keeps, both halves of it.
+struct StateStore {
+    network: String,
+    database: PathBuf,
+    runtime: PathBuf,
+}
+
+impl StateStore {
+    fn of(workspace: &Workspace, network: &str) -> StateStore {
+        StateStore {
+            network: network.to_owned(),
+            database: workspace.dir().join(host::STATE_DIR),
+            runtime: workspace.runtime_dir(),
+        }
+    }
+
+    async fn lost(&self, damage: Damage) -> bool {
+        match damage {
+            Damage::None => return false,
+            Damage::Found => return true,
+            Damage::Suspected => {}
+        }
+        let (database, runtime) = (self.database.clone(), self.runtime.clone());
+        let network = self.network.clone();
+        let read = move || state::unreadable(&database, &runtime, &network);
+        let read = crate::offload(read).await.and_then(|read| Ok(read?));
+        read.unwrap_or_else(|error| {
+            tracing::warn!(
+                target: "ducktape::node",
+                event = "state_unread",
+                %error,
+                "the node could not read its state store through to tell whether the disk holds it; it keeps it"
+            );
+            false
+        })
+    }
+
+    async fn discard<E: Context>(&self, context: &E) -> Result<()> {
+        state::discard(context, &self.database, &self.runtime, &self.network).await?;
+        Ok(())
+    }
+}
+
+/// Why a state does not open, though a member may give it again.
+#[derive(Clone, Copy)]
+enum Unopened {
+    /// It records no height, as a stop while the node re-adopted it leaves it. What was synced of
+    /// it stays, for the join to go on from.
+    Unmarked,
+    Damaged,
+}
+
+impl Unopened {
+    fn reason(self) -> &'static str {
+        match self {
+            Unopened::Unmarked => "state_unmarked",
+            Unopened::Damaged => "state_corrupt",
+        }
+    }
+}
+
 async fn opened<E: Context>(
     context: &E,
     workspace: &Workspace,
     descriptor: &Descriptor,
     beside: Vec<usize>,
+    halo: &HaloConfig,
+    socket: &std::net::UdpSocket,
+    known: &Known,
 ) -> Result<Node<E>> {
     let network = descriptor.network.clone();
     let dir = workspace.dir().to_path_buf();
     let opened = crate::cores::open_beside_blocks(
         context.child("node"),
-        beside,
+        beside.clone(),
         move |context| async move { Node::open(context, &network, &dir).await },
     )
     .await?;
@@ -620,37 +694,119 @@ async fn opened<E: Context>(
         Ok(node) => return Ok(node),
         Err(error) => error,
     };
-    let reason = match &error {
-        node::Error::Host(host::Error::Unfounded) => Some("state_unmarked"),
-        failed if state::corrupt(failed) => Some("state_corrupt"),
-        _ => None,
+    if let Some(behind) = behind(&error) {
+        let taken = taken_back(context, workspace, descriptor, beside, behind).await?;
+        if let Some(node) = taken {
+            return Ok(node);
+        }
+    }
+    let store = StateStore::of(workspace, &descriptor.network);
+    let unmarked = matches!(&error, node::Error::Host(host::Error::Unfounded));
+    let damage = error.state_damage();
+    let unopened = match unmarked {
+        true => Some(Unopened::Unmarked),
+        false => store.lost(damage).await.then_some(Unopened::Damaged),
     };
-    let Some(reason) = reason else {
+    let Some(unopened) = unopened else {
         return Err(error.into());
     };
-    let Some(source) = kept_source(workspace)? else {
+    let me = workspace.identity()?.public_key();
+    let leads_back = known::leads_back(workspace, me.as_ref())?;
+    if !leads_back {
         return Err(error.into());
-    };
-    let reached = sourced_again(context, workspace, &descriptor.network, &source).await?;
-    let joined = Box::pin(statesync::join(
-        context.child("rejoin"),
-        &descriptor.network,
-        workspace.dir(),
-        descriptor.id(),
-        Duration::from_millis(descriptor.block_time_ms),
-        crate::exchange::Synced(reached.client.clone()),
-    ))
+    }
+    let reason = unopened.reason();
+    tracing::warn!(
+        target: "ducktape::node",
+        event = "state_rejoining",
+        reason,
+        %error,
+        "the state records no height, as a stop while the node re-adopted it leaves it, or fails its own checks; the node joins again from the first member that links"
+    );
+    match unopened {
+        Unopened::Unmarked => {}
+        Unopened::Damaged => store.discard(context).await?,
+    }
+    let runtime = workspace.runtime_dir();
+    let own = Finalized::open(&context.child("kept"), &descriptor.network, &runtime).await;
+    let joined = crate::rejoin::rejoined(
+        context,
+        workspace,
+        descriptor,
+        halo,
+        socket,
+        known,
+        own.as_ref(),
+    )
     .await?;
-    workspace.write_anchor(&joined.anchor)?;
+    if let Some(own) = own {
+        own.close().await;
+    }
+    known::anchored(workspace, &joined.anchor)?;
     tracing::warn!(
         target: "ducktape::node",
         event = "state_rejoined",
         height = joined.node.tip()?.height,
         reason,
         %error,
-        "the state records no height, as a stop while the node re-adopted it leaves it, or fails its own checks; the node joined again from its source"
+        "the node joined its network again"
     );
     Ok(joined.node)
+}
+
+fn behind(error: &node::Error) -> Option<state::Behind> {
+    match error {
+        node::Error::Host(host::Error::State(state::Error::Behind(behind))) => Some(behind.clone()),
+        _ => None,
+    }
+}
+
+async fn taken_back<E: Context>(
+    context: &E,
+    workspace: &Workspace,
+    descriptor: &Descriptor,
+    beside: Vec<usize>,
+    behind: state::Behind,
+) -> Result<Option<Node<E>>> {
+    let network = descriptor.network.clone();
+    let (dir, runtime) = (workspace.dir().to_path_buf(), workspace.runtime_dir());
+    let state::Behind { at, reached, .. } = behind;
+    let taken = crate::cores::open_beside_blocks(
+        context.child("taken_back"),
+        beside,
+        move |context| async move {
+            let own = Finalized::open(&context, &network, &runtime).await?;
+            let state = context.child("state");
+            let taken = statesync::taken_back(state, &network, &dir, &behind, &own).await;
+            own.close().await;
+            Some(taken)
+        },
+    )
+    .await?;
+    match taken {
+        Some(Ok(node)) => {
+            tracing::warn!(
+                target: "ducktape::node",
+                event = "state_taken_back",
+                height = at,
+                reached,
+                "the disk lost the newest blocks of the state; the node goes on from the block it still holds and applies its own finalized blocks after it once more"
+            );
+            Ok(Some(node))
+        }
+        Some(Err(error)) => {
+            tracing::warn!(
+                target: "ducktape::node",
+                event = "state_not_taken_back",
+                height = at,
+                reached,
+                %error,
+                "the finalized blocks this node keeps do not lead on from what is left of its state"
+            );
+            Ok(None)
+        }
+        None => Ok(None),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -662,33 +818,49 @@ async fn start<E: Context>(
     listeners: Listeners,
     halo: HaloConfig,
     load: LoadConfig,
-    cadence: Cadence,
+    timeouts: Timeouts,
 ) -> Result<Running<E>> {
     let p2p = listeners.p2p.local_addr()?;
     let udp = listeners.halo.local_addr()?;
     let own_halo = halo.own;
-    let this = open_this_node(&context, workspace, &listeners, &load, cadence).await?;
+    let mut remembered = Known::open(workspace);
+    let this = open_this_node(
+        &context,
+        workspace,
+        &listeners,
+        &load,
+        timeouts,
+        &halo,
+        &remembered,
+    )
+    .await?;
     let tip = this.node.tip()?;
     let root = this.node.host().root()?;
     let at_tip = epoch_at_tip(&this.node, &this.network, tip.height)?;
     let current = Arc::new(Current::new());
-    let admission = crate::admission::Founded {
-        context: context.child("admission"),
-        current: current.clone(),
-        node: this.identity.public_key().as_ref().to_vec(),
-    };
-    let (halo, first_halo) = halo_started(
-        &context,
-        &this,
-        halo,
-        listeners.halo,
-        udp,
-        tip.height,
-        admission,
-    )
-    .await?;
+    let Standing {
+        seats,
+        lanes,
+        first_halo,
+    } = halo_standing(&this, udp).await?;
+    let halo = halo_started(&context, &this, halo, listeners.halo, udp, &current)?;
+    halo.seat(seats.clone());
+    tabled(&halo, lanes.clone(), tip.height);
     let (coordinators, _) = watch::channel(abi::role::halo::Coordinators::default());
     coordinate_halo(&halo, workspace, &this.node, tip.height, &coordinators).await;
+    let source = match this.solo {
+        true => None,
+        false => Some(source::Source::of(&halo, workspace, this.identity.clone())?),
+    };
+    if !this.solo {
+        let trust = trust_of(
+            &this.descriptor,
+            &this.network,
+            at_tip.epoch,
+            &at_tip.validators,
+        );
+        remembered.keep(known::Network::of(trust, &seats, lanes));
+    }
     let ThisNode {
         descriptor,
         identity,
@@ -697,6 +869,7 @@ async fn start<E: Context>(
         rpc_cpus,
         solo,
         network,
+        cadence,
         voted,
     } = this;
     let EpochAtTip {
@@ -714,7 +887,6 @@ async fn start<E: Context>(
         )?,
         load.blobs(),
     )?;
-    let member_cap = node.member_cap()?;
     let identity_role = node.host().role(role::IDENTITY)?.clone();
     let identity_key = identity.public_key().as_ref().to_vec();
     let (readers, _) = watch::channel(());
@@ -773,8 +945,7 @@ async fn start<E: Context>(
             identity.clone(),
             &descriptor.id(),
             listeners.p2p,
-            member_cap,
-            cadence,
+            members.len(),
             crate::transport::over_halo(halo.clone()),
         )?;
     if !solo {
@@ -817,13 +988,22 @@ async fn start<E: Context>(
         finalized: Arc::new(finalized),
         history: history.clone(),
         settling: settling.clone(),
+        heard: blobs.heard(),
     };
     let steered = match solo {
         true => None,
         false => {
+            let another_votes = validators.iter().any(|key| *key != identity_key);
+            let stores = match another_votes {
+                true => {
+                    let runtime = workspace.runtime_dir();
+                    Stores::given_again(&descriptor.network, tip.height, runtime)
+                }
+                false => Stores::alone(&descriptor.network, tip.height),
+            };
             let marshal = Marshal::start(
                 context.child("marshal"),
-                &descriptor.network,
+                stores,
                 &network,
                 roster.clone(),
                 workspace.anchor()?,
@@ -846,7 +1026,7 @@ async fn start<E: Context>(
                 &marshal,
                 chain,
             );
-            let standing = membership.seat(tip, root, &validators).await?;
+            let standing = membership.seat(tip, root, &validators, cadence).await?;
             Some((marshal, membership, standing))
         }
     };
@@ -863,8 +1043,8 @@ async fn start<E: Context>(
         leader_timeout_ms = cadence.leader_timeout().as_millis() as u64,
         certification_timeout_ms = cadence.certification_timeout().as_millis() as u64,
         timeout_retry_ms = cadence.timeout_retry().as_millis() as u64,
-        link_timeout_ms = crate::mesh::link_timeout(cadence).as_millis() as u64,
-        ping_frequency_ms = crate::mesh::ping_frequency(cadence).as_millis() as u64,
+        link_timeout_ms = crate::mesh::LINK_TIMEOUT.as_millis() as u64,
+        ping_frequency_ms = crate::mesh::PING_FREQUENCY.as_millis() as u64,
         "the node is up"
     );
 
@@ -883,12 +1063,10 @@ async fn start<E: Context>(
     let founder = founding_open.as_ref().map(|(_, record)| record.founder().to_vec());
     let halo_cpus = rpc_cpus.clone();
     let node_halo = watch::Sender::new(crate::node_halo::NodeHalo::Unlisted);
-    let state_lane = crate::state_lane::Lane::bind(&halo, load.state_lane_backlog)?;
     let halo_lane = crate::halo::bind(&halo, load.halo_lane_backlog)?;
-    let block_time = Duration::from_millis(descriptor.block_time_ms);
     let (solo_handle, driving) = match solo {
         true => {
-            let (handle, driving) = crate::fork::solo(pooling.clone(), inbox, tip, block_time);
+            let (handle, driving) = crate::fork::solo(pooling.clone(), inbox, tip);
             (Some(handle), Some(driving))
         }
         false => (None, None),
@@ -906,6 +1084,7 @@ async fn start<E: Context>(
         descriptor: descriptor.clone(),
         network,
         identity: identity_key,
+        loans: Arc::default(),
         holds: statesync::Holds::default(),
         holds_ended: Default::default(),
         http: Default::default(),
@@ -950,7 +1129,6 @@ async fn start<E: Context>(
         node_halo,
         doors: halo_node::Doors::default(),
         halo_lane,
-        state_lane,
         solo: solo_handle,
     });
     let first = steered.as_ref().map(|(marshal, _, _)| marshal.anchor());
@@ -964,6 +1142,7 @@ async fn start<E: Context>(
     let (marshal, consensus) = match steered {
         Some((marshal, membership, _)) => {
             let consensus = Consensus {
+                timeouts,
                 anchors: marshal.mailbox().clone(),
                 membership,
                 snapshots: crate::snapshot::Snapshots::new(
@@ -1004,23 +1183,12 @@ async fn start<E: Context>(
         daemon.opened(head);
     }
 
-    let source = match kept_source(workspace)? {
-        None => None,
-        Some(Kept::Address(base)) => {
-            let client = Client::using(reqwest::Client::builder(), base, SOURCE_KEEPALIVE)?;
-            Some(Reached::at(client))
-        }
-        Some(Kept::Member(node)) => {
-            let reached = halo_node::through(daemon.halo.clone(), node, workspace.dir());
-            Some(reached.map_err(crate::node_halo::halo_failed)?)
-        }
-    };
     let (mut core, mut runs_next) = (None, true);
     awaits(
         &daemon,
         &node,
         workspace,
-        source.as_ref().map(|reached| &reached.client),
+        source.as_ref(),
         voted,
         &mut core,
         &mut runs_next,
@@ -1034,7 +1202,8 @@ async fn start<E: Context>(
             consensus,
             tracker,
             tally,
-            source: source.as_ref().map(|reached| reached.client.clone()),
+            source: source.clone(),
+            known: remembered,
             query_fuel: load.query_fuel.map(NonZeroU64::get),
             rpc_cpus,
             unmarked: None,
@@ -1044,7 +1213,6 @@ async fn start<E: Context>(
             runs_next,
             streams: Arc::default(),
             workspace: workspace.clone(),
-            closed: None,
             housekeeping: Housekeeping::Owed,
         };
         move |_| write(writing, deliveries, filling)
@@ -1068,13 +1236,9 @@ async fn start<E: Context>(
         load.rpc_cpus,
         load.rpc_blocking_threads,
     )?;
-    if let (Some(reached), Some(handle)) = (&source, rpc.handle()) {
-        let client = reached.client.clone();
-        handle.spawn(crate::retain::hold(daemon.clone(), client.clone()));
-        handle.spawn(crate::fill::fill(daemon.clone(), client, following));
-    }
-    if let Some(handle) = rpc.handle() {
-        crate::state_lane::spawn(daemon.clone(), handle);
+    if let (Some(source), Some(handle)) = (source, rpc.handle()) {
+        handle.spawn(crate::retain::hold(daemon.clone(), source.clone()));
+        handle.spawn(crate::fill::fill(daemon.clone(), source, following));
     }
     if let Some(handle) = rpc.handle() {
         crate::halo::spawn(daemon.clone(), handle);
@@ -1111,9 +1275,10 @@ async fn start<E: Context>(
         tokio::spawn(open.run(founding, workspace.clone(), record, base, network, halo));
     }
     if let Some(driving) = driving {
-        let driven = context
-            .child("solo")
-            .spawn(move |context| crate::fork::drive(context, driving));
+        let driven = context.child("solo").spawn({
+            let daemon = daemon.clone();
+            move |context| crate::fork::drive(context, daemon, driving)
+        });
         tasks.push(driven);
     }
     if let Some((listener, acceptor)) = tls {
@@ -1135,7 +1300,6 @@ async fn start<E: Context>(
         pump,
         tasks,
         rpc,
-        _source: source,
     })
 }
 
@@ -1147,6 +1311,7 @@ struct ThisNode<E: Context> {
     rpc_cpus: Vec<usize>,
     solo: bool,
     network: Network,
+    cadence: Cadence,
     voted: Voted,
 }
 
@@ -1155,7 +1320,9 @@ async fn open_this_node<E: Context>(
     workspace: &Workspace,
     listeners: &Listeners,
     load: &LoadConfig,
-    cadence: Cadence,
+    timeouts: Timeouts,
+    halo: &HaloConfig,
+    known: &Known,
 ) -> Result<ThisNode<E>> {
     let descriptor = workspace.descriptor()?;
     descriptor.named()?;
@@ -1166,7 +1333,16 @@ async fn open_this_node<E: Context>(
     };
     let history = History::open(&workspace.dir().join(crate::history::DIR))?;
     history.adopt_protocol(&descriptor, workspace.dir())?;
-    let mut node = opened(context, workspace, &descriptor, rpc_cpus.clone()).await?;
+    let mut node = opened(
+        context,
+        workspace,
+        &descriptor,
+        rpc_cpus.clone(),
+        halo,
+        &listeners.halo,
+        known,
+    )
+    .await?;
     node.meter_queries(load.query_fuel.map(NonZeroU64::get));
     let voted = follows_the_vote(&node, workspace)?;
     let solo = node.host().parent().is_some();
@@ -1176,8 +1352,8 @@ async fn open_this_node<E: Context>(
     }
     let network = Network {
         epoch_length: node.epoch_length()?,
-        cadence,
     };
+    let cadence = cadence_in_force(&node, &descriptor, timeouts)?;
     Ok(ThisNode {
         descriptor,
         identity,
@@ -1186,8 +1362,28 @@ async fn open_this_node<E: Context>(
         rpc_cpus,
         solo,
         network,
+        cadence,
         voted,
     })
+}
+
+fn cadence_in_force<E: Context>(
+    node: &Node<E>,
+    descriptor: &Descriptor,
+    timeouts: Timeouts,
+) -> Result<Cadence> {
+    let block_time = descriptor.block_time(node.block_time_ms()?);
+    let (cadence, unfit) = Cadence::fitting(block_time, timeouts)?;
+    if let Some(unfit) = unfit {
+        tracing::warn!(
+            target: "ducktape::node",
+            event = "timeouts_unfit",
+            block_time_ms = cadence.block_time_ms(),
+            %unfit,
+            "the consensus timeouts this node is set to do not fit the network's block time; it runs at that block time's defaults"
+        );
+    }
+    Ok(cadence)
 }
 
 struct EpochAtTip {
@@ -1217,30 +1413,31 @@ fn epoch_at_tip<E: Context>(node: &Node<E>, network: &Network, height: u64) -> R
     })
 }
 
-async fn halo_started<E: Context>(
-    context: &E,
-    this: &ThisNode<E>,
-    config: HaloConfig,
-    socket: std::net::UdpSocket,
-    udp: SocketAddr,
-    tip: u64,
-    admission: crate::admission::Founded<E>,
-) -> Result<(Arc<Halo>, Option<String>)> {
-    let halo = Arc::new(
-        Halo::holding(
-            &context.child("halo"),
-            this.identity.clone(),
-            ::halo::Config {
-                chain: this.descriptor.network.clone(),
-                egress_bytes_per_sec: config.egress_bytes_per_sec,
-                udp: socket.into(),
-                reach: halo::Https::shared(),
-                queues: config.queues(),
-                admission: Some(Arc::new(admission)),
-            },
-        )
-        .map_err(|error| Error::Address(format!("--halo {udp}: {error}")))?,
-    );
+fn trust_of(
+    descriptor: &Descriptor,
+    network: &Network,
+    epoch: u64,
+    validators: &[Vec<u8>],
+) -> light::Trust {
+    let mut validators = validators.to_vec();
+    validators.sort();
+    light::Trust {
+        network: descriptor.network.clone(),
+        epoch_length: network.epoch_length,
+        epoch,
+        validators,
+    }
+}
+
+/// What the state says of this node's halo: whom it seats, the lanes it serves, and the address it
+/// registers first when it has none on the chain.
+struct Standing {
+    seats: Vec<Seat>,
+    lanes: Vec<Lane>,
+    first_halo: Option<String>,
+}
+
+async fn halo_standing<E: Context>(this: &ThisNode<E>, udp: SocketAddr) -> Result<Standing> {
     let mut first_halo = None;
     let seats = match this.solo {
         true => Vec::new(),
@@ -1255,9 +1452,34 @@ async fn halo_started<E: Context>(
             .await?
         }
     };
-    halo.seat(seats);
-    tabled(&halo, halo_lanes(&this.node).await?, tip);
-    Ok((halo, first_halo))
+    let lanes = halo_lanes(&this.node).await?;
+    Ok(Standing {
+        seats,
+        lanes,
+        first_halo,
+    })
+}
+
+fn halo_started<E: Context>(
+    context: &E,
+    this: &ThisNode<E>,
+    config: HaloConfig,
+    socket: std::net::UdpSocket,
+    udp: SocketAddr,
+    current: &Arc<Current<E>>,
+) -> Result<Arc<Halo>> {
+    let admission = crate::admission::Founded {
+        context: context.child("admission"),
+        current: current.clone(),
+        node: this.identity.public_key().as_ref().to_vec(),
+    };
+    let halo = Halo::holding(
+        &context.child("halo"),
+        this.identity.clone(),
+        config.on(&this.descriptor, socket, Some(Arc::new(admission))),
+    )
+    .map_err(|error| Error::Address(format!("--halo {udp}: {error}")))?;
+    Ok(Arc::new(halo))
 }
 
 fn loopback_only(listeners: &Listeners) -> Result<()> {
@@ -1493,11 +1715,19 @@ async fn coordinate_halo<E: Context>(
     }
 }
 
-async fn retable_halo<E: Context>(daemon: &Daemon<E>, node: &Node<E>, height: u64) {
+async fn retable_halo<E: Context>(
+    daemon: &Daemon<E>,
+    node: &Node<E>,
+    height: u64,
+    known: &mut Known,
+) {
     let workspace = Workspace::at(&daemon.dir);
     coordinate_halo(&daemon.halo, &workspace, node, height, &daemon.coordinators).await;
     match halo_lanes(node).await {
-        Ok(lanes) => tabled(&daemon.halo, lanes, height),
+        Ok(lanes) => {
+            tabled(&daemon.halo, lanes.clone(), height);
+            known.tabled(lanes);
+        }
         Err(error) => tracing::warn!(
             target: "ducktape::halo",
             event = "halo_untabled",
@@ -1543,9 +1773,21 @@ fn listing(lanes: &[Lane]) -> String {
     lanes.iter().map(lane).collect::<Vec<_>>().join(", ")
 }
 
-async fn reseat_halo<E: Context>(daemon: &Daemon<E>, node: &Node<E>, height: u64) {
+async fn reseat_halo<E: Context>(
+    daemon: &Daemon<E>,
+    node: &Node<E>,
+    height: u64,
+    known: &mut Known,
+) {
     match halo_seats(node, &daemon.network, |_| {}).await {
-        Ok(seats) => daemon.halo.seat(seats),
+        Ok(seats) => {
+            daemon.halo.seat(seats.clone());
+            let epoch = daemon.network.epoch_after(height);
+            if let Ok(Some(validators)) = node.epoch_validators(epoch) {
+                let trust = trust_of(&daemon.descriptor, &daemon.network, epoch, &validators);
+                known.seated(trust, &seats);
+            }
+        }
         Err(error) => tracing::warn!(
             target: "ducktape::halo",
             event = "halo_unseated",
@@ -1577,6 +1819,7 @@ pub struct Participant<E: Context> {
     finalized: Arc<watch::Sender<u64>>,
     history: History,
     settling: Arc<crate::settling::Settling>,
+    heard: blob::service::NetworkHeard,
 }
 
 impl<E: Context> Clone for Participant<E> {
@@ -1588,12 +1831,14 @@ impl<E: Context> Clone for Participant<E> {
             finalized: self.finalized.clone(),
             history: self.history.clone(),
             settling: self.settling.clone(),
+            heard: self.heard.clone(),
         }
     }
 }
 
 impl<E: Context> Chain for Participant<E> {
     fn supports(&self, height: u64) -> impl std::future::Future<Output = bool> + Send {
+        self.heard.went_on();
         let settling = self.settling.clone();
         let epoch_length = self.epoch_length;
         async move { settling.supports(height, epoch_length).await }
@@ -1615,6 +1860,7 @@ impl<E: Context> Chain for Participant<E> {
     }
 
     fn finalized(&mut self, height: u64) {
+        self.heard.went_on();
         self.finalized.send_replace(height);
     }
 
@@ -1643,7 +1889,8 @@ struct Writing<E: Context> {
     consensus: Option<Consensus<E>>,
     tracker: Tracker,
     tally: Tally,
-    source: Option<Client>,
+    source: Option<source::Source>,
+    known: Known,
     query_fuel: Option<u64>,
     rpc_cpus: Vec<usize>,
     unmarked: Option<u64>,
@@ -1653,13 +1900,12 @@ struct Writing<E: Context> {
     runs_next: bool,
     streams: Arc<crate::fill::Streams>,
     workspace: Workspace,
-    closed: Option<Arc<statesync::Published<E>>>,
     housekeeping: Housekeeping,
 }
 
 enum Ended {
     Core(Error),
-    Broke { corrupt: bool, error: Error },
+    Broke { damage: Damage, error: Error },
 }
 
 impl Ended {
@@ -1674,9 +1920,8 @@ impl Ended {
         if left {
             return Self::Core(error);
         }
-        let diverged = matches!(error, Error::Diverged { .. });
-        let corrupt = diverged || state::corrupt(&error);
-        Self::Broke { corrupt, error }
+        let damage = error.state_damage();
+        Self::Broke { damage, error }
     }
 }
 
@@ -1690,11 +1935,11 @@ impl<E: Context> Writing<E> {
                 %error,
                 "the node stops for the core its network adopted"
             ),
-            Ended::Broke { corrupt, error } => tracing::error!(
+            Ended::Broke { damage, error } => tracing::error!(
                 target: "ducktape::node",
                 event,
                 height,
-                corrupt,
+                ?damage,
                 %error,
                 "the node cannot go on and stops"
             ),
@@ -1705,6 +1950,7 @@ impl<E: Context> Writing<E> {
 }
 
 struct Consensus<E: Context> {
+    timeouts: Timeouts,
     anchors: MarshalMailbox,
     membership: Seating<E>,
     snapshots: crate::snapshot::Snapshots,
@@ -2184,7 +2430,7 @@ async fn delivered<E: Context>(
         Ok(Flow::Writing) => {
             ack.acknowledge();
             phases.total = whole.lap();
-            let block_time_ms = daemon.network.cadence.block_time_ms();
+            let block_time_ms = daemon.block_time().as_millis() as u64;
             reported(&phases, &writing.tally, block.height, block_time_ms);
             let slow = slow_of(
                 &phases,
@@ -2258,7 +2504,9 @@ struct Lacked {
 /// validators of the epoch it stopped in.
 #[derive(Clone)]
 struct Proving {
-    light: Arc<halo_node::LightNode>,
+    workspace: Workspace,
+    source: source::Source,
+    trusts: node_home::LightSettings,
     valset: String,
     after: u64,
 }
@@ -2268,7 +2516,7 @@ impl Proving {
         daemon: &Daemon<E>,
         node: &Node<E>,
         workspace: &Workspace,
-        source: &Client,
+        source: &source::Source,
     ) -> Result<Proving> {
         let after = node.tip()?.height;
         let at_tip = epoch_at_tip(node, &daemon.network, after)?;
@@ -2279,41 +2527,35 @@ impl Proving {
             validators: at_tip.validators.iter().map(hex::encode).collect(),
             verify: true,
         };
-        let source = source.clone().asking_as(daemon.key.clone());
-        let light = halo_node::LightNode::open(workspace, &trusts, &source);
         Ok(Proving {
-            light: Arc::new(light.map_err(Error::Corrupt)?),
+            workspace: workspace.clone(),
+            source: source.clone(),
+            trusts,
             valset: node.host().role(role::VALIDATORS)?.to_string(),
             after,
         })
     }
 
     async fn runs_now(self) -> std::result::Result<Now, String> {
-        newest_core::runs_now(&self.light, &self.valset, self.after).await
+        let client = self.source.client();
+        let light = halo_node::LightNode::open(&self.workspace, &self.trusts, &client)?;
+        newest_core::runs_now(&light, &self.valset, self.after).await
     }
 }
 
 impl Lacked {
     fn fetched<E: Context>(
         daemon: &Arc<Daemon<E>>,
-        source: Option<(Client, Option<Proving>)>,
+        source: Option<(source::Source, Option<Proving>)>,
         blob: abi::BlobId,
         holds: bool,
     ) -> Lacked {
-        let (landing, landed) = futures::channel::oneshot::channel();
+        let (mut landing, landed) = futures::channel::oneshot::channel();
         let fetcher = daemon.clone();
-        let source = source.map(|(source, proving)| {
-            let runs_now = proving.map(|proving| move || proving.clone().runs_now());
-            CoreSource::new(crate::exchange::Synced(source), runs_now)
-        });
         daemon.context.child("core").spawn(move |_| async move {
-            let blobs = &fetcher.blobs;
-            let since = match &source {
-                Some(source) => newest_core::fetched(blobs, blob, source).await,
-                None => {
-                    blobs.fetch(blob, halo::Class::Critical).await;
-                    None
-                }
+            let since = tokio::select! {
+                since = core_fetched(&fetcher, source, blob) => since,
+                () = landing.cancellation() => return,
             };
             let _ = landing.send(since);
         });
@@ -2325,11 +2567,43 @@ impl Lacked {
     }
 }
 
+async fn core_fetched<E: Context>(
+    daemon: &Daemon<E>,
+    source: Option<(source::Source, Option<Proving>)>,
+    blob: abi::BlobId,
+) -> Option<Now> {
+    let Some((source, proving)) = source else {
+        let fetching = daemon.blobs.fetch(blob, Class::Critical);
+        fetching.landed().await;
+        return None;
+    };
+    let after = proving.as_ref().map(|proving| proving.after);
+    let runs_now = proving.map(|proving| move || proving.clone().runs_now());
+    let core = CoreSource::new(source.clone(), runs_now);
+    let fetched = newest_core::fetched(&daemon.blobs, blob, &core);
+    let Some(after) = after else {
+        return fetched.await;
+    };
+    let heard = daemon.blobs.heard();
+    let pause = daemon.block_time();
+    let ahead = |past| {
+        let context = daemon.context.child("core_source");
+        let passed = statesync::ahead(context, pause, source.clone(), past);
+        async move { passed.await.map_err(|error| error.to_string()) }
+    };
+    let moves = blob::service::Source::moves(&source);
+    let going_on = newest_core::going_on(|| heard.went_on(), moves, after, ahead);
+    tokio::select! {
+        since = fetched => since,
+        never = going_on => match never {},
+    }
+}
+
 fn awaits<E: Context>(
     daemon: &Arc<Daemon<E>>,
     node: &Node<E>,
     workspace: &Workspace,
-    source: Option<&Client>,
+    source: Option<&source::Source>,
     voted: Voted,
     core: &mut Option<Lacked>,
     runs_next: &mut bool,
@@ -2342,7 +2616,7 @@ fn awaits<E: Context>(
         *core = match voted.lacks {
             None => None,
             Some(blob) => {
-                let proving = |source: &Client| {
+                let proving = |source: &source::Source| {
                     let proving = holds.then(|| Proving::from(daemon, node, workspace, source));
                     proving.transpose().map(|proving| (source.clone(), proving))
                 };
@@ -2499,13 +2773,21 @@ async fn closing<E: Context>(writing: Writing<E>, closer: Closer) {
     stopping("state_closed");
     let answer = match ended {
         Some(Ended::Broke {
-            corrupt: true,
+            damage: damage @ (Damage::Suspected | Damage::Found),
             error,
         }) => {
+            daemon.loans.end_all();
             daemon.readers.closed().await;
             stopping("readers_closed");
             drop(node);
-            Err(corrupted(&workspace, &error))
+            let store = StateStore::of(&workspace, &daemon.descriptor.network);
+            match store.lost(damage).await {
+                true => {
+                    let me = &daemon.identity;
+                    Err(corrupted(&daemon.context, &store, &workspace, me, &error).await)
+                }
+                false => outcome(Some(Ended::Broke { damage, error }), closed, began),
+            }
         }
         ended => outcome(ended, closed, began),
     };
@@ -2526,19 +2808,27 @@ fn outcome(ended: Option<Ended>, closed: Result<u64>, began: u64) -> Result<u64>
             "the node broke and could not close its state either"
         );
     }
-    let again = closed.is_ok_and(|height| height > began);
+    let gone_on = |height| height > began || error.begins_again();
+    let again = closed.is_ok_and(gone_on);
     Err(Error::Broke { again, error })
 }
 
-fn corrupted(workspace: &Workspace, error: &Error) -> Error {
-    let (again, then) = match cleared(workspace) {
+async fn corrupted<E: Context>(
+    context: &E,
+    store: &StateStore,
+    workspace: &Workspace,
+    me: &[u8],
+    error: &Error,
+) -> Error {
+    let (again, then) = match cleared(context, store, workspace, me).await {
         Ok(true) => (
             true,
-            "the node removed its state and joins again from its source when it starts".to_owned(),
+            "the node removed its state and joins again from a member of its network when it starts"
+                .to_owned(),
         ),
         Ok(false) => (
             false,
-            "the node has no source to join again from, so it keeps its state".to_owned(),
+            "the node knows no other member to join again from, so it keeps its state".to_owned(),
         ),
         Err(kept) => (
             false,
@@ -2551,10 +2841,15 @@ fn corrupted(workspace: &Workspace, error: &Error) -> Error {
     }
 }
 
-fn cleared(workspace: &Workspace) -> Result<bool> {
-    let rejoins = workspace.source()?.is_some();
+async fn cleared<E: Context>(
+    context: &E,
+    store: &StateStore,
+    workspace: &Workspace,
+    me: &[u8],
+) -> Result<bool> {
+    let rejoins = known::leads_back(workspace, me)?;
     if rejoins {
-        std::fs::remove_dir_all(workspace.dir().join(host::STATE_DIR))?;
+        store.discard(context).await?;
     }
     tracing::error!(
         target: "ducktape::node",
@@ -2615,7 +2910,8 @@ fn viewed<E: Context>(
 }
 
 async fn holding<E: Context>(writing: &mut Writing<E>, block: &Block) -> Result<Held> {
-    if let Some(source) = &writing.source {
+    let reachable = writing.source.as_ref().filter(|source| source.reachable());
+    if let Some(source) = reachable {
         crate::fill::landing(&writing.daemon, source, block, &writing.streams);
     }
     loop {
@@ -2632,56 +2928,21 @@ async fn holding<E: Context>(writing: &mut Writing<E>, block: &Block) -> Result<
             "the block reads a blob this node lacks; the node fetches it and applies again"
         );
         let daemon = writing.daemon.clone();
-        let source = writing.source.clone().map(crate::exchange::Synced);
+        let source = writing.source.clone();
         let streams = writing.streams.clone();
-        let fetching = async {
-            match &source {
-                Some(source) => {
-                    if let Ok(read) = crate::fill::batch(&daemon, &source.0, id, &streams) {
-                        streams.settled(&read).await;
-                    }
-                    if matches!(daemon.blobs.store().has(&id), Ok(true)) {
-                        Fetched::Landed
-                    } else {
-                        daemon
-                            .blobs
-                            .fetch_or(id, halo::Class::Critical, source)
-                            .await
-                    }
-                }
-                None => daemon.blobs.fetch(id, halo::Class::Critical).await,
-            }
-        };
-        futures::pin_mut!(fetching);
-        let fetched = loop {
-            let command = tokio::select! {
-                fetched = &mut fetching => break fetched,
-                command = writing.commands.next() => command,
-            };
-            match asked(&mut writing.tally, &daemon.context, command).await {
-                Flow::Writing => {}
-                Flow::Closing(closer) => return Ok(Held::Closing(closer)),
-                Flow::Unasked => return Ok(Held::Unasked),
-            }
-        };
-        let Fetched::Unheld = fetched else {
-            continue;
-        };
-        let Some(source) = writing.source.clone() else {
-            continue;
-        };
         let past = writing.node.tip()?.height;
-        let pause = Duration::from_millis(daemon.descriptor.block_time_ms);
-        let waiting = Box::pin(statesync::ahead(
-            daemon.context.child("readopt"),
-            pause,
-            crate::exchange::Synced(source.clone()),
-            past,
-        ));
-        match racing(writing, waiting).await {
-            Raced::Done(ahead) => ahead?,
+        let unblocking = Box::pin(unblocked(&daemon, source.as_ref(), id, &streams, past));
+        match racing(writing, unblocking).await {
+            Raced::Done(unblocked) => match unblocked? {
+                Unblocked::Landed => continue,
+                Unblocked::Passed => {}
+            },
             Raced::Held(held) => return Ok(held),
         }
+        let Some(source) = source else {
+            continue;
+        };
+        let pause = daemon.block_time();
         let recovery = writing.node.recovery().clone();
         let (parts, adoption) = writing.node.release().await?;
         writing.unmarked = Some(past);
@@ -2692,7 +2953,7 @@ async fn holding<E: Context>(writing: &mut Writing<E>, block: &Block) -> Result<
             adoption,
             daemon.descriptor.id(),
             pause,
-            crate::exchange::Synced(source.clone()),
+            source.clone(),
             past,
             recovery,
         ));
@@ -2701,10 +2962,10 @@ async fn holding<E: Context>(writing: &mut Writing<E>, block: &Block) -> Result<
             Raced::Held(held) => return Ok(held),
         };
         writing.node = joined.node;
-        writing.workspace.write_anchor(&joined.anchor)?;
+        known::anchored(&writing.workspace, &joined.anchor)?;
         writing.unmarked = None;
         let tip = writing.node.tip()?;
-        let head = match racing(writing, Box::pin(head_at(&source, tip))).await {
+        let head = match racing(writing, Box::pin(head_at(source.client(), tip))).await {
             Raced::Done(head) => head,
             Raced::Held(held) => return Ok(held),
         };
@@ -2721,7 +2982,55 @@ async fn holding<E: Context>(writing: &mut Writing<E>, block: &Block) -> Result<
     }
 }
 
-async fn head_at(source: &Client, tip: host::Tip) -> Option<crate::wire::Head> {
+/// How a block that reads a blob this node lacks goes on.
+enum Unblocked {
+    Landed,
+    /// Nobody gave it, and a member is past the block that reads it.
+    Passed,
+}
+
+async fn unblocked<E: Context>(
+    daemon: &Arc<Daemon<E>>,
+    source: Option<&source::Source>,
+    id: abi::BlobId,
+    streams: &Arc<crate::fill::Streams>,
+    past: u64,
+) -> Result<Unblocked> {
+    let reachable = source.filter(|source| source.reachable());
+    let read = reachable.map(|source| (source, crate::fill::batch(daemon, source, id, streams)));
+    if let Some((source, Ok(read))) = read {
+        tokio::select! {
+            () = streams.settled(&read) => {}
+            () = source.unreachable() => {}
+        }
+    }
+    let mut fetching = daemon.blobs.fetch_or(id, halo::Class::Critical, source);
+    loop {
+        match (fetching.next().await, source) {
+            (Fetched::Landed, _) => return Ok(Unblocked::Landed),
+            (Fetched::Unheld, None) => {}
+            (Fetched::Unheld, Some(source)) => {
+                let ahead = statesync::ahead(
+                    daemon.context.child("readopt"),
+                    daemon.block_time(),
+                    source.clone(),
+                    past,
+                );
+                let landed = async { while fetching.next().await == Fetched::Unheld {} };
+                tokio::select! {
+                    ahead = ahead => ahead.map(drop)?,
+                    () = landed => return Ok(Unblocked::Landed),
+                }
+                return Ok(match fetching.again().await {
+                    Fetched::Landed => Unblocked::Landed,
+                    Fetched::Unheld => Unblocked::Passed,
+                });
+            }
+        }
+    }
+}
+
+async fn head_at(source: Client, tip: host::Tip) -> Option<crate::wire::Head> {
     let ask = crate::wire::BlockAsk {
         by: crate::wire::BlockRef::Height(tip.height),
         most: 0,
@@ -2772,6 +3081,7 @@ async fn readopted<E: Context>(
         node,
         consensus,
         tracker,
+        known,
         query_fuel,
         rpc_cpus,
         ..
@@ -2788,10 +3098,10 @@ async fn readopted<E: Context>(
         reason = "blob_unheld",
         "the block reads a blob that no member gave and the source no longer serves; the node re-adopted the state at the source's head and goes on from there"
     );
-    retable_halo(&daemon, node, tip.height).await;
+    retable_halo(&daemon, node, tip.height, known).await;
     let consenting = consensus.is_some();
     if consenting {
-        reseat_halo(&daemon, node, tip.height).await;
+        reseat_halo(&daemon, node, tip.height, known).await;
     }
     published(node, &daemon, Some(anchor.clone()));
     daemon.settling.adopted(
@@ -2823,11 +3133,44 @@ async fn readopted<E: Context>(
         daemon.pool.seated(seated.as_ref().to_vec());
         tracker.track(epoch, &members);
         consensus.membership.anchored(anchor);
+        let cadence = cadence_in_force(node, &daemon.descriptor, consensus.timeouts)?;
         consensus
             .membership
-            .seat(tip, node.host().root()?, &validators)
+            .seat(tip, node.host().root()?, &validators, cadence)
             .await?;
+    } else {
+        votes_again(&daemon, node, consensus, tip).await?;
     }
+    Ok(())
+}
+
+async fn votes_again<E: Context>(
+    daemon: &Daemon<E>,
+    node: &Node<E>,
+    consensus: &mut Consensus<E>,
+    tip: host::Tip,
+) -> Result<()> {
+    let caught_up = consensus.membership.caught_up(tip.height);
+    if !caught_up {
+        return Ok(());
+    }
+    let epoch = daemon.network.epoch_after(tip.height);
+    let unrecorded = || Error::Corrupt(format!("the state records no epoch {epoch}"));
+    let validators = node.epoch_validators(epoch)?.ok_or_else(unrecorded)?;
+    let root = node.host().root()?;
+    let cadence = cadence_in_force(node, &daemon.descriptor, consensus.timeouts)?;
+    let standing = consensus
+        .membership
+        .seat(tip, root, &validators, cadence)
+        .await?;
+    tracing::info!(
+        target: "ducktape::node",
+        event = "state_caught_up",
+        height = tip.height,
+        epoch,
+        ?standing,
+        "the state took every finalized block the node held when it started"
+    );
     Ok(())
 }
 
@@ -2860,9 +3203,6 @@ fn receipts_for<E: Context>(
 }
 
 fn vouched<E: Context>(writing: &Writing<E>, block: &Block) -> Result<()> {
-    if writing.source.is_none() {
-        return Ok(());
-    }
     let tip = writing.node.tip()?;
     let carried = block
         .records()
@@ -2901,7 +3241,7 @@ async fn applied<E: Context>(
         node,
         consensus,
         tracker,
-        closed,
+        known,
         core,
         source,
         runs_next,
@@ -2930,11 +3270,11 @@ async fn applied<E: Context>(
         Sequenced::Replayed => (false, false),
     };
     if lanes_written {
-        retable_halo(daemon, node, block.height).await;
+        retable_halo(daemon, node, block.height, known).await;
     }
     let reseats = consenting && (members_written || closes);
     if reseats {
-        reseat_halo(daemon, node, block.height).await;
+        reseat_halo(daemon, node, block.height, known).await;
     }
     let replayed = matches!(sequenced, Sequenced::Replayed);
     let opens_an_epoch = !replayed && closes;
@@ -2947,32 +3287,32 @@ async fn applied<E: Context>(
             .protocol_close(node, &daemon.network, &daemon.descriptor)?
             .await?;
     }
-    if closes && linked {
+    if closes {
         record_close(daemon, node, block.height, state_view.clone())?;
     }
-    if !closes && linked {
+    let stamped_only = linked && !closes;
+    if stamped_only {
         remember_close(daemon, node, block.height, state_view.clone())?;
     }
-    let opening = block
-        .height
-        .checked_sub(1)
-        .is_some_and(|last| daemon.network.closes_an_epoch(last));
+    let opening = daemon.network.opens_an_epoch(block.height);
     let carried = block.records().last().map(|(_, settled)| settled.height);
-    if let Some(carried) = carried.filter(|_| linked) {
+    if let Some(carried) = carried {
         let opened = record_opening(daemon, node, block, carried, finalization.as_ref())?;
         if let Some((closed, opened)) = opened {
             keep_change(daemon, node, closed, opened).await;
         }
     }
-    if opening {
-        if consenting {
-            daemon
-                .history
-                .protocol_opening(block, finalization.as_ref())
-                .await?;
-        }
-        serve_close(daemon, node, closed.take(), block, finalization.as_ref());
+    let protocol_opening = opening && consenting;
+    if protocol_opening {
+        daemon
+            .history
+            .protocol_opening(block, finalization.as_ref())
+            .await?;
     }
+    let anchored_anew = daemon
+        .network
+        .anchors_anew(block.height, node.tip()?.height);
+    let opened_on = finalization.clone().filter(|_| anchored_anew);
     let id = block.digest();
     daemon.votes.applied(id, block.height);
     let floor = daemon
@@ -3018,11 +3358,11 @@ async fn applied<E: Context>(
             (None, in_history)
         }
     };
+    if let Some(certificate) = opened_on {
+        known::anchored(&workspace, &Anchor::Finalized(certificate))?;
+    }
     phases.recording = lap.lap();
     announce(daemon, in_history, state_view, wrote.as_ref());
-    if closes {
-        *closed = closed_state(daemon, block.height, anchor.is_some());
-    }
     phases.publishing += lap.lap();
     let adopts_a_core = match &wrote {
         Some(applied) => node.host().adopts_core(&applied.writes)?,
@@ -3056,6 +3396,9 @@ async fn applied<E: Context>(
         )?;
     }
     if !opens_an_epoch {
+        if let Some(consensus) = consensus.as_mut() {
+            votes_again(daemon, node, consensus, block.tip()).await?;
+        }
         phases.seating = lap.lap();
         return Ok(Flow::Writing);
     }
@@ -3068,6 +3411,7 @@ async fn applied<E: Context>(
     )))?;
     daemon.pool.seated(seated.as_ref().to_vec());
     let Some(Consensus {
+        timeouts,
         membership,
         snapshots,
         ..
@@ -3079,8 +3423,9 @@ async fn applied<E: Context>(
     // The mesh admits every member, so a resident follows the chain; only
     // the validators vote and propose.
     tracker.track(epoch, &members);
+    let cadence = cadence_in_force(node, &daemon.descriptor, *timeouts)?;
     membership
-        .seat(block.tip(), node.host().root()?, &validators)
+        .seat(block.tip(), node.host().root()?, &validators, cadence)
         .await?;
     phases.seating = lap.lap();
     let follows = !validators.contains(&daemon.identity);
@@ -3165,48 +3510,13 @@ async fn keep_change<E: Context>(
     }
 }
 
-fn closed_state<E: Context>(
-    daemon: &Daemon<E>,
-    height: u64,
-    anchored: bool,
-) -> Option<Arc<statesync::Published<E>>> {
-    let view = daemon.view().ok()?;
-    let published = view.sync();
-    let at_the_close = published.tip().height == height;
-    let servable = at_the_close && anchored;
-    servable.then(|| published.clone())
-}
-
-fn serve_close<E: Context>(
-    daemon: &Daemon<E>,
-    node: &Node<E>,
-    closed: Option<Arc<statesync::Published<E>>>,
-    block: &Block,
-    finalization: Option<&consensus::Certificate>,
-) {
-    let Some(published) = closed else {
-        return;
-    };
-    let Some(certificate) = finalization else {
-        return;
-    };
-    let at_the_tip = node.tip().is_ok_and(|tip| tip.height == block.height);
-    let opens_the_close = published.tip().height + 1 == block.height;
-    let servable = at_the_tip && opens_the_close;
-    if !servable {
-        return;
-    }
-    daemon
-        .state_lane
-        .opened(published, block.clone(), certificate.clone());
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
     use std::time::Duration;
 
+    use commonware_runtime::{Runner as _, Storage as _, Supervisor as _, tokio as runtime};
     use futures::channel::mpsc;
 
     fn listen(live: Option<std::net::SocketAddr>) -> super::Listen {
@@ -3283,6 +3593,7 @@ mod tests {
 
     use abi::{Outcome, role};
     use blob::contract::{Entry, Op};
+    use disk::Damage;
     use fixture_programs::Change;
     use host::Applied;
 
@@ -3478,7 +3789,7 @@ mod tests {
             let unread = super::follows_the_vote(&node, &workspace).err().unwrap();
             let broke = super::Ended::of(unread);
             assert!(
-                matches!(broke, super::Ended::Broke { corrupt: false, .. }),
+                matches!(broke, super::Ended::Broke { damage: Damage::None, .. }),
                 "a landing that fails for the node's own reason never reads as left for the core"
             );
         });
@@ -3510,45 +3821,108 @@ mod tests {
     }
 
     #[test]
-    fn a_store_corruption_under_the_node_and_host_errors_reads_as_corrupt() {
-        let stored =
-            || state::Error::Storage(fluent31::Error::Corruption("block crc mismatch".into()));
-        let nested = crate::Error::from(node::Error::Host(host::Error::State(stored())));
-        assert!(state::corrupt(&nested));
-        let hosted = crate::Error::from(host::Error::State(stored()));
-        assert!(state::corrupt(&hosted));
-        let ended = super::Ended::of(hosted);
-        assert!(matches!(ended, super::Ended::Broke { corrupt: true, .. }));
+    fn only_a_failure_of_the_state_store_says_its_disk_lost_it() {
+        let failed = || fluent31::Error::Corruption("block crc mismatch".into());
+        let state = || host::Error::State(state::Error::Storage(failed()));
+        let of_the_state = [
+            crate::Error::from(state()),
+            crate::Error::from(node::Error::Host(state())),
+            crate::Error::from(statesync::Error::from(state())),
+        ];
+        for error in of_the_state {
+            assert_eq!(error.state_damage(), Damage::Found, "{error}");
+            assert!(!error.begins_again(), "{error}");
+            let ended = super::Ended::of(error);
+            let found = Damage::Found;
+            assert!(matches!(ended, super::Ended::Broke { damage, .. } if damage == found));
+        }
+        let beside_it = [
+            crate::Error::from(failed()),
+            crate::Error::from(blob::Error::from(failed())),
+            crate::Error::from(host::Error::from(blob::Error::from(failed()))),
+        ];
+        for error in beside_it {
+            assert_eq!(error.state_damage(), Damage::None, "{error}");
+            assert!(error.begins_again(), "{error}");
+        }
         let unfloored = crate::Error::Corrupt("epoch 3 has no floor".into());
-        assert!(!state::corrupt(&unfloored));
-        let failed = state::Error::Storage(fluent31::Error::Background("wal sync failed".into()));
-        let unsynced = crate::Error::from(host::Error::State(failed));
-        assert!(!state::corrupt(&unsynced));
+        assert_eq!(unfloored.state_damage(), Damage::None);
+        assert!(!unfloored.begins_again());
     }
 
     #[test]
-    fn a_corrupt_state_is_removed_only_where_a_source_can_join_it_again() {
+    fn a_writer_that_what_the_next_open_builds_again_broke_starts_again() {
+        let failed = fluent31::Error::Corruption("block crc mismatch".into());
+        let index = state::Error::Index("a key's row ends inside a place".into());
+        let beside_the_state = [failed.into(), host::Error::from(index).into()];
+        for error in beside_the_state {
+            let broke = super::Ended::of(error);
+            let of_the_state =
+                matches!(&broke, super::Ended::Broke { damage, .. } if *damage != Damage::None);
+            assert!(!of_the_state);
+            let ended = super::outcome(Some(broke), Ok(7), 7).unwrap_err();
+            assert!(matches!(ended, crate::Error::Broke { again: true, .. }));
+        }
+    }
+
+    #[test]
+    fn a_corrupt_state_is_removed_whole_and_only_where_a_member_can_give_it_again() {
         let dir = tempfile::tempdir().unwrap();
         let workspace = crate::Workspace::at(dir.path());
-        let state = dir.path().join(host::STATE_DIR);
-        std::fs::create_dir(&state).unwrap();
-        let found = crate::Error::Diverged {
-            height: 40,
-            held: "aa".to_owned(),
-            carried: "bb".to_owned(),
-        };
-        let kept = super::corrupted(&workspace, &found);
-        assert!(matches!(kept, crate::Error::Broke { again: false, .. }));
-        assert!(kept.to_string().contains(&found.to_string()), "{kept}");
-        assert!(state.exists());
-        workspace.write_source("https://source.example").unwrap();
-        let removed = super::corrupted(&workspace, &found);
-        assert!(matches!(removed, crate::Error::Broke { again: true, .. }));
-        assert!(
-            removed.to_string().contains(&found.to_string()),
-            "{removed}"
-        );
-        assert!(!state.exists());
+        let partitions = workspace.runtime_dir();
+        let config = runtime::Config::new().with_storage_directory(&partitions);
+        runtime::Runner::new(config).start(|context| async move {
+            let context = node::Steady::new(context);
+            let store = super::StateStore::of(&workspace, "pond");
+            let state = workspace.dir().join(host::STATE_DIR);
+            let storage = state::Storage::open(&state).unwrap();
+            let programs = ["kept".to_owned()];
+            let opened = state::Store::open(context.child("store"), "pond", storage, programs);
+            drop(opened.await.unwrap());
+            let (marshal, _) = context.open("pond-marshal", b"tip").await.unwrap();
+            drop(marshal);
+            let commitments = || state::commitments(&partitions, "pond").unwrap().len();
+            assert!(commitments() > 0);
+
+            let found = crate::Error::Diverged {
+                height: 40,
+                held: "aa".to_owned(),
+                carried: "bb".to_owned(),
+            };
+            let corrupted = || super::corrupted(&context, &store, &workspace, &[1; 32], &found);
+            let kept = corrupted().await;
+            assert!(matches!(kept, crate::Error::Broke { again: false, .. }));
+            assert!(kept.to_string().contains(&found.to_string()), "{kept}");
+            assert!(state.exists());
+            assert!(commitments() > 0);
+            workspace.write_source("https://source.example").unwrap();
+            let removed = corrupted().await;
+            assert!(matches!(removed, crate::Error::Broke { again: true, .. }));
+            assert!(
+                removed.to_string().contains(&found.to_string()),
+                "{removed}"
+            );
+            assert!(!state.exists());
+            assert_eq!(commitments(), 0);
+            assert!(partitions.join("pond-marshal").exists());
+        });
+    }
+
+    #[test]
+    fn a_read_that_gave_nothing_back_leaves_a_store_the_disk_still_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = crate::Workspace::at(dir.path());
+        std::fs::create_dir(workspace.dir().join(host::STATE_DIR)).unwrap();
+        std::fs::write(workspace.dir().join(host::STATE_DIR).join("page"), b"held").unwrap();
+        let store = super::StateStore::of(&workspace, "pond");
+        futures::executor::block_on(async {
+            assert!(store.lost(Damage::Found).await);
+            assert!(!store.lost(Damage::None).await);
+        });
+        let config = runtime::Config::new().with_storage_directory(workspace.runtime_dir());
+        runtime::Runner::new(config).start(|_| async move {
+            assert!(!store.lost(Damage::Suspected).await);
+        });
     }
 
     #[test]

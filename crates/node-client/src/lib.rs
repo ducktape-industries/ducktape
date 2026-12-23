@@ -5,7 +5,7 @@ pub mod wire;
 
 use abi::{BlobId, Refusal};
 
-pub use client::{Client, Heights, Keepalive, Leaf, PinnedHead, Pooled, Upload, known};
+pub use client::{BlobsHeld, Client, Heights, Keepalive, Leaf, PinnedHead, Pooled, Upload, known};
 pub use hold::{HoldSource, Holder, Holding, Wanted, next_epoch};
 
 #[derive(Debug, thiserror::Error)]
@@ -52,8 +52,10 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 pub mod endpoint;
 mod seating;
+mod trust;
 
 pub use seating::{
     Laned, Seating, coordinator_seats, laned, roles_the_seating_reads, seated, seating, seats,
     valset_answer,
 };
+pub use trust::{Unfollowed, followed, named};

@@ -1,12 +1,15 @@
 //! What the kernel asks code before a role rests on it. An upgrade lands, and a role moves, only
-//! once the program answers what the kernel will ask it there, and an epoch closes on the seats
-//! before it when the validators program names none a network can run on.
+//! once the new code has moved its own data and answers what the kernel will ask it there, and an
+//! epoch closes on the seats before it when the validators program names none a network can run on.
 use std::collections::{BTreeMap, BTreeSet};
 
 use abi::carrier::{self, halo, valset};
 use abi::kernel::{self, awaits, identity, programs, validators};
 use abi::version::Version;
-use abi::{BlobId, Origin, Outcome, ProgramId, Receipt, Refusal, Roles, reason, role};
+use abi::{
+    BlobId, Cause, Env, Origin, Outcome, Principal, ProgramCall, ProgramId, Receipt, Refusal,
+    Roles, Scan, reason, role, upgrade,
+};
 use blob::Stage;
 use borsh::BorshDeserialize;
 use commonware_codec::{Copying, DecodeExt as _};
@@ -14,10 +17,13 @@ use commonware_cryptography::ed25519::PublicKey;
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
 use sha2::{Digest as _, Sha256};
-use state::Overlay;
+use state::{Overlay, valid_program_id};
 
-use crate::unit::{self, World, refusal_of};
-use crate::{Error, Host, PROGRAMS, Result, member_cap_of, rejected, roster_of};
+use crate::unit::{self, Places, World, refusal_of};
+use crate::{
+    Error, Host, NETWORK, PROGRAMS, Result, namespace, program_id, programs_of, refused_with,
+    rejected, roster_of,
+};
 
 const READ_AS_A_NODE_STARTS: [carrier::Read; 3] = [
     carrier::Read::Valset(valset::Read::Members),
@@ -32,6 +38,14 @@ type Answered<T> = Result<std::result::Result<T, Refusal>>;
 pub(crate) struct Roster {
     pub(crate) entries: Vec<programs::Entry>,
     pub(crate) roles: Roles,
+}
+
+pub(crate) type Rename = (ProgramId, ProgramId);
+
+pub(crate) struct Taken<'a> {
+    pub(crate) codes: BTreeMap<ProgramId, BlobId>,
+    pub(crate) refused: &'a [(ProgramId, Refusal)],
+    pub(crate) waits: &'a [ProgramId],
 }
 
 pub(crate) struct Seats {
@@ -152,6 +166,28 @@ where
             .map(|roles| Roster { entries, roles }))
     }
 
+    pub(crate) async fn renames(
+        &self,
+        roles: &Roles,
+        height: u64,
+        time: u64,
+        overlay: &Overlay,
+        stage: &Stage,
+    ) -> Answered<Vec<Rename>> {
+        let asking = kernel::Read::Programs(programs::Read::Renames(height));
+        let told = self
+            .asked(roles, asking, height, time, overlay, stage)
+            .await?;
+        let named = told.and_then(|bytes| answer(role::PROGRAMS, &bytes));
+        Ok(named.and_then(|reply| match reply {
+            programs::Reply::Renames(renames) => Ok(renames),
+            _ => Err(Refusal::new(
+                reason::UNEXPECTED_REPLY,
+                "the programs role answered Renames with another reply",
+            )),
+        }))
+    }
+
     pub(crate) async fn seats(
         &self,
         roles: &Roles,
@@ -169,11 +205,11 @@ where
             Ok(_) => return Ok(Err(another_reply("Members"))),
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let cap = member_cap_of(&self.store.view(vec![overlay]))?;
-        if members.len() > cap as usize {
+        if members.len() > validators::MAX_MEMBERS as usize {
             let sentence = format!(
-                "the validators program seats {} members, past the network's cap of {cap}",
-                members.len()
+                "the validators program seats {} members, and a block carries the signatures of {}",
+                members.len(),
+                validators::MAX_MEMBERS
             );
             return Ok(Err(Refusal::new(reason::CAPACITY, sentence)));
         }
@@ -336,7 +372,12 @@ where
         match role {
             role::PROGRAMS => {
                 let roster = self.roster(roles, height, time, overlay, stage).await?;
-                Ok(roster.map(|_| ()))
+                let refuses_whole = self.protocol.schedule.runs(height, Version::Told);
+                if roster.is_err() || !refuses_whole {
+                    return Ok(roster.map(|_| ()));
+                }
+                let renames = self.renames(roles, height, time, overlay, stage).await?;
+                Ok(renames.map(|_| ()))
             }
             role::VALIDATORS => {
                 let seats = self.seats(roles, height, time, overlay, stage).await?;
@@ -393,53 +434,161 @@ where
         Ok(Ok(()))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn upgrade(
         &mut self,
         entry: &programs::Entry,
+        from: BlobId,
         named: &Roles,
         height: u64,
         time: u64,
         overlay: &mut Overlay,
-        stage: &Stage,
+        stage: &mut Stage,
     ) -> Result<Landing> {
         let module = match self.load(entry, height, stage)? {
             Ok(module) => module,
             Err(refusal) => return Ok(refused(entry, refusal)),
         };
+        let mark = overlay.checkpoint();
         let replaced = self.loaded.admit(entry.program.clone(), entry.code, module);
-        let stands = self
-            .stands(entry, named, height, time, overlay, stage)
+        let told = Box::pin(self.tell_upgraded(&entry.program, from, height, time, overlay, stage))
             .await?;
+        let stands = match told.iter().find_map(refused_with) {
+            Some(refusal) => Err(refusal),
+            None => {
+                self.stands(entry, named, height, time, overlay, stage)
+                    .await?
+            }
+        };
         if let Err(refusal) = stands {
+            overlay.restore(mark);
             self.loaded.put_back(&entry.program, replaced);
             return Ok(refused(entry, refusal));
         }
-        Ok((vec![landed(entry, overlay)], None))
+        let landed = landed(entry, overlay);
+        Ok((vec![told.unwrap_or(landed)], None))
+    }
+
+    async fn tell_upgraded(
+        &self,
+        program: &str,
+        from: BlobId,
+        height: u64,
+        time: u64,
+        overlay: &mut Overlay,
+        stage: &mut Stage,
+    ) -> Result<Option<Receipt>> {
+        if !self.hears_of_upgrades(program, height, stage)? {
+            return Ok(None);
+        }
+        let env = Env {
+            network: self.network.clone(),
+            height,
+            time,
+            me: program.to_owned(),
+            origin: Origin::System,
+            sender: Some(Principal::System),
+            roles: self.roles.clone(),
+            cause: Cause::Direct,
+        };
+        let call = ProgramCall::Upgraded { from };
+        self.source()
+            .run(program, call, env, overlay, stage)
+            .await
+            .map(Some)
+    }
+
+    fn hears_of_upgrades(&self, program: &str, height: u64, stage: &Stage) -> Result<bool> {
+        if !self.protocol.schedule.runs(height, Version::Upgraded) {
+            return Ok(false);
+        }
+        let compiled = self.loaded.module_at(program, height, &self.blobs, stage)?;
+        Ok(matches!(compiled, Some(Ok(code)) if code.exports(upgrade::EXPORT)))
+    }
+
+    pub(crate) async fn tell_running(
+        &self,
+        height: u64,
+        time: u64,
+        overlay: &mut Overlay,
+        stage: &mut Stage,
+    ) -> Result<Vec<Receipt>> {
+        let mut receipts = Vec::new();
+        if !self.protocol.schedule.runs(height, Version::Upgraded) {
+            return Ok(receipts);
+        }
+        let begins = self.protocol.schedule.opens(height, Version::Upgraded);
+        let view = self.store.view(vec![&*overlay]);
+        let untold: Vec<ProgramId> = match begins {
+            true => programs_of(&view)?
+                .keys()
+                .map(|program| self.loaded.place(program).to_owned())
+                .collect(),
+            false => view
+                .scan(NETWORK, &Scan::prefix(namespace::UNTOLD))?
+                .into_iter()
+                .map(|row| program_id(row.key[namespace::UNTOLD.len()..].to_vec()))
+                .collect::<Result<_>>()?,
+        };
+        for place in untold {
+            let program = self.loaded.runs_at(&place).to_owned();
+            let hears = self.hears_of_upgrades(&program, height, stage)?;
+            let waits = hears && !self.meter.room();
+            match (begins, waits) {
+                (true, true) => overlay.set(NETWORK, namespace::untold(&place), Vec::new()),
+                (false, false) => overlay.delete(NETWORK, namespace::untold(&place)),
+                (true, false) | (false, true) => {}
+            }
+            let code = self.loaded.code(&program).filter(|_| hears && !waits);
+            let Some(code) = code else {
+                continue;
+            };
+            let mark = overlay.checkpoint();
+            let told =
+                Box::pin(self.tell_upgraded(&program, code, height, time, overlay, stage)).await?;
+            if let Some(refusal) = told.iter().find_map(refused_with) {
+                overlay.restore(mark);
+                tracing::warn!(
+                    target: "ducktape::programs",
+                    event = "upgraded_refused",
+                    program = %program,
+                    height,
+                    reason = %refusal.reason,
+                    sentence = %refusal.sentence,
+                );
+            }
+            receipts.extend(told);
+        }
+        Ok(receipts)
     }
 
     pub(crate) async fn roles_that_answer(
         &self,
         named: Roles,
-        codes: &BTreeMap<ProgramId, BlobId>,
+        taken: &Taken<'_>,
         height: u64,
         time: u64,
         overlay: &Overlay,
         stage: &Stage,
-    ) -> Result<(Roles, Option<Refusal>)> {
-        let mut refused = BTreeSet::new();
-        let mut first = None;
+    ) -> Result<(Roles, Vec<(String, Refusal)>)> {
+        let mut refused: BTreeMap<&ProgramId, Refusal> = taken
+            .refused
+            .iter()
+            .map(|(program, refusal)| (program, refusal.clone()))
+            .collect();
         let moves: Vec<_> = named
             .iter()
             .filter(|(role, program)| self.roles.get(role) != Some(*program))
             .collect();
         for &(role, program) in &moves {
-            if refused.contains(program) {
+            let decided = refused.contains_key(program) || taken.waits.contains(program);
+            if decided {
                 continue;
             }
             let runs_other_code = self
                 .loaded
                 .code(program)
-                .is_some_and(|code| codes.get(program) != Some(&code));
+                .is_some_and(|code| taken.codes.get(program) != Some(&code));
             let answered = match runs_other_code {
                 true => Err(Refusal::new(
                     reason::WRONG_STATE,
@@ -451,18 +600,25 @@ where
                 }
             };
             if let Err(refusal) = answered {
-                let sentence = format!(
-                    "the {role} role does not move to {program}: {}",
-                    refusal.sentence
-                );
-                first.get_or_insert(Refusal::new(refusal.reason, sentence));
-                refused.insert(program);
+                refused.insert(program, refusal);
             }
         }
-        let stays: BTreeSet<&str> = moves
+        let stayed: Vec<(String, Refusal)> = moves
             .iter()
-            .filter(|(_, program)| refused.contains(program))
-            .map(|(role, _)| *role)
+            .filter_map(|&(role, program)| {
+                let Refusal { reason, sentence } = refused.get(program)?;
+                let sentence = format!("the {role} role does not move to {program}: {sentence}");
+                Some((role.to_owned(), Refusal::new(reason.clone(), sentence)))
+            })
+            .collect();
+        let waits = moves
+            .iter()
+            .filter(|(_, program)| taken.waits.contains(program))
+            .map(|&(role, _)| role);
+        let stays: BTreeSet<&str> = stayed
+            .iter()
+            .map(|(role, _)| role.as_str())
+            .chain(waits)
             .collect();
         let moved = named.iter().filter(|(role, _)| !stays.contains(role));
         let kept = self.roles.iter().filter(|(role, _)| stays.contains(role));
@@ -470,7 +626,46 @@ where
             .chain(kept)
             .map(|(role, program)| (role, program.as_str()))
             .collect();
-        Ok((filled, first))
+        Ok((filled, stayed))
+    }
+
+    pub(crate) async fn tell_programs(
+        &self,
+        told: programs::Ask,
+        height: u64,
+        time: u64,
+        overlay: &mut Overlay,
+        stage: &mut Stage,
+    ) -> Result<()> {
+        let program = self.role(role::PROGRAMS)?;
+        let env = Env {
+            network: self.network.clone(),
+            height,
+            time,
+            me: program.clone(),
+            origin: Origin::System,
+            sender: Some(Principal::System),
+            roles: self.roles.clone(),
+            cause: Cause::Direct,
+        };
+        let call = ProgramCall::Kernel(kernel::Ask::Programs(told));
+        let checkpoint = overlay.checkpoint();
+        let heard = self
+            .source()
+            .run(program, call, env, overlay, stage)
+            .await?;
+        if let Outcome::Rejected(refusal) = heard.outcome {
+            overlay.restore(checkpoint);
+            tracing::warn!(
+                target: "ducktape::programs",
+                event = "landing_unheard",
+                height,
+                program = %program,
+                reason = %refusal.reason,
+                sentence = %refusal.sentence,
+            );
+        }
+        Ok(())
     }
 }
 
@@ -521,6 +716,67 @@ pub(crate) fn renamed(roles: &Roles, moves: &[(ProgramId, ProgramId)]) -> Roles 
         .collect()
 }
 
+pub(crate) fn renames_due(
+    asked: Vec<Rename>,
+    running: &BTreeMap<ProgramId, BlobId>,
+    entries: &[programs::Entry],
+    places: &Places,
+) -> (Vec<Rename>, Vec<(Rename, Refusal)>) {
+    let listed = |program: &str| entries.iter().any(|entry| entry.program == program);
+    let made_before = |to: &str| running.contains_key(to) && places.came_by_a_rename(to);
+    let due: BTreeSet<Rename> = asked
+        .into_iter()
+        .filter(|(from, to)| running.contains_key(from) && !listed(from) && listed(to))
+        .filter(|(_, to)| !made_before(to))
+        .collect();
+    let why_not = |(from, to): &Rename| {
+        if !valid_program_id(to) {
+            return Some(no_id(to));
+        }
+        if running.contains_key(to) {
+            let sentence = format!("{to} runs already, so {from} keeps its id");
+            return Some(Refusal::new(reason::ALREADY_EXISTS, sentence));
+        }
+        let clash = due
+            .iter()
+            .find(|(other, new)| (other == from) != (new == to));
+        clash.map(|(other, new)| {
+            let sentence = format!("{from} is to become {to} and {other} is to become {new}");
+            Refusal::new(reason::INVALID_INPUT, sentence)
+        })
+    };
+    let mut made = Vec::new();
+    let mut unmade = Vec::new();
+    for rename in &due {
+        match why_not(rename) {
+            None => made.push(rename.clone()),
+            Some(refusal) => unmade.push((rename.clone(), refusal)),
+        }
+    }
+    (made, unmade)
+}
+
+pub(crate) fn unusable(entries: &[programs::Entry]) -> Vec<(programs::Entry, Refusal)> {
+    let mut named = BTreeSet::new();
+    let mut unusable = Vec::new();
+    for entry in entries {
+        let program = &entry.program;
+        if !valid_program_id(program) {
+            unusable.push((entry.clone(), no_id(program)));
+        } else if !named.insert(program) {
+            let sentence = format!("the roster names {program} more than once");
+            let refusal = Refusal::new(reason::INVALID_INPUT, sentence);
+            unusable.push((entry.clone(), refusal));
+        }
+    }
+    unusable
+}
+
+fn no_id(program: &str) -> Refusal {
+    let sentence = format!("{program:?} is no program id");
+    Refusal::new(reason::INVALID_INPUT, sentence)
+}
+
 pub(crate) fn codes_named(
     entries: &[programs::Entry],
     waiting: &[(ProgramId, ProgramId)],
@@ -552,3 +808,6 @@ fn roles_among(entries: &[programs::Entry], bytes: &[u8]) -> std::result::Result
         None => Ok(roles),
     }
 }
+
+#[cfg(test)]
+mod tests;

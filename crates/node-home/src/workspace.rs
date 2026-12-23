@@ -25,6 +25,7 @@ const NODE: &str = "node.toml";
 const COORDINATORS: &str = "coordinators.toml";
 const LISTED: &str = "coordinators";
 const FOUNDING: &str = "open-founding";
+const KNOWN_NETWORK: &str = "known-network";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HaloOwner {
@@ -427,15 +428,30 @@ impl Workspace {
         self.read_record(ANCHOR)
     }
 
+    pub fn last_anchor<T: Stored>(&self) -> Result<Option<T>> {
+        self.kept_record(ANCHOR)
+    }
+
     pub fn write_anchor<T: Stored>(&self, anchor: &T) -> Result<()> {
         self.write_record(ANCHOR, anchor)
+    }
+
+    pub fn known_network<T: Stored>(&self) -> Result<Option<T>> {
+        self.kept_record(KNOWN_NETWORK)
+    }
+
+    pub fn write_known_network<T: Stored>(&self, network: &T) -> Result<()> {
+        self.write_record(KNOWN_NETWORK, network)
     }
 
     pub fn clear_unfounded(&self, left: &[&str]) -> Result<()> {
         if self.joined() {
             return Ok(());
         }
-        let left = left.iter().copied().chain([ANCHOR, SOURCE, LISTED]);
+        let left = left
+            .iter()
+            .copied()
+            .chain([ANCHOR, SOURCE, LISTED, KNOWN_NETWORK]);
         for path in left.map(|name| self.dir.join(name)) {
             let removed = match path.is_dir() {
                 true => std::fs::remove_dir_all(&path),
@@ -487,8 +503,9 @@ impl Workspace {
     }
 
     pub fn write_listed_coordinators(&self, listed: &Coordinators) -> Result<()> {
-        let held = self.listed_coordinators()?;
-        match held == *listed {
+        let held = self.listed_coordinators();
+        let unmoved = held.is_ok_and(|held| held == *listed);
+        match unmoved {
             true => Ok(()),
             false => self.write_record(LISTED, &Listed::from(listed)),
         }
@@ -518,6 +535,15 @@ impl Workspace {
         let path = self.dir.join(name);
         let bytes = std::fs::read(&path).on(path.display())?;
         read(&bytes)
+    }
+
+    fn kept_record<T: Stored>(&self, name: &str) -> Result<Option<T>> {
+        let path = self.dir.join(name);
+        match std::fs::read(&path) {
+            Ok(bytes) => read(&bytes).map(Some),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(Error::io(path.display(), error)),
+        }
     }
 
     fn write_record<T: Stored>(&self, name: &str, record: &T) -> Result<()> {
@@ -655,7 +681,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let workspace = Workspace::at(dir.path());
         let kept = ["identity.key", "node.toml", "open-founding"];
-        let left = ["anchor", "source", "coordinators"];
+        let left = ["anchor", "source", "coordinators", "known-network"];
         let fill = || {
             std::fs::create_dir_all(dir.path().join("state/log")).unwrap();
             for name in kept.iter().chain(&left) {
@@ -812,6 +838,11 @@ mod tests {
         std::fs::write(dir.path().join(LISTED), hex::decode(layout_1).unwrap()).unwrap();
         let read = workspace.listed_coordinators().unwrap();
         assert_eq!(read, moved(2, "a.example:9100"));
+        std::fs::write(dir.path().join(LISTED), b"\xff").unwrap();
+        assert!(workspace.listed_coordinators().is_err());
+        let again = moved(3, "c.example:9100");
+        workspace.write_listed_coordinators(&again).unwrap();
+        assert_eq!(workspace.listed_coordinators().unwrap(), again);
     }
 
     #[test]

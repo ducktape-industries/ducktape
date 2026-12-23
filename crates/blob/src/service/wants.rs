@@ -1,7 +1,8 @@
-// The blobs this node wants and lacks. A want is asked of the members, then rests on why its round
-// missed; only an event that changes that fact makes it due again: no want is asked on a timer.
+// The blobs this node lacks: a want its gatherers ask for, and a fetch a caller waits on. Each is
+// asked of the members, then rests on why its round missed; only an event that changes that fact
+// makes it due again: nothing is asked on a timer.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use abi::BlobId;
 use commonware_cryptography::ed25519::PublicKey;
@@ -18,6 +19,9 @@ pub(super) enum Missed {
     Unheld,
     /// These members could not be asked, each with the count of its offer changes the round saw.
     Unreached(BTreeMap<PublicKey, u64>),
+    /// As [Missed::Unreached], though this node holds a link to one of them: its link may stay as
+    /// it is, so no event of its own is sure to follow.
+    Unanswered(BTreeMap<PublicKey, u64>),
     /// This node could not read or write its own blob files.
     Unstored,
 }
@@ -28,6 +32,7 @@ impl Missed {
             Missed::Unlaned => "no_lane",
             Missed::Unheld => "unheld",
             Missed::Unreached(_) => "unreached",
+            Missed::Unanswered(_) => "unanswered",
             Missed::Unstored => "unstored",
         }
     }
@@ -61,19 +66,38 @@ struct Want {
     standing: Standing,
 }
 
-impl Want {
+/// A blob a caller waits for, pulled by that caller at its own class.
+struct Fetch {
+    id: BlobId,
+    standing: Standing,
+}
+
+impl Standing {
     fn wake(&mut self) -> bool {
-        match &mut self.standing {
+        match self {
             Standing::Due => false,
             Standing::Pulling { woken } => {
                 *woken = true;
                 false
             }
             Standing::Resting(_) => {
-                self.standing = Standing::Due;
+                *self = Standing::Due;
                 true
             }
         }
+    }
+
+    fn missed(&mut self, missed: Missed, offer_changed_while_asked: bool) -> Option<Missed> {
+        let Standing::Pulling { woken } = *self else {
+            return None;
+        };
+        let asks_again = woken || offer_changed_while_asked;
+        if asks_again {
+            *self = Standing::Due;
+            return None;
+        }
+        *self = Standing::Resting(missed.clone());
+        Some(missed)
     }
 }
 
@@ -98,16 +122,20 @@ fn wakes_a_rest(missed: &Missed, wake: &Wake) -> bool {
         Wake::Members => true,
         Wake::Served => *missed == Missed::Unlaned,
         Wake::Member(key) => match missed {
-            Missed::Unreached(seen) => seen.contains_key(*key),
+            Missed::Unreached(seen) | Missed::Unanswered(seen) => seen.contains_key(*key),
             Missed::Unlaned | Missed::Unheld | Missed::Unstored => false,
         },
     }
 }
 
-/// Every blob this node wants, and how often each member's offer changed.
+/// Every blob this node wants or fetches, and how often each member's offer changed.
 #[derive(Default)]
 pub(super) struct Wants {
     wants: BTreeMap<BlobId, Want>,
+    fetches: BTreeMap<u64, Fetch>,
+    fetches_begun: u64,
+    unstored: BTreeSet<BlobId>,
+    unanswered: BTreeSet<BlobId>,
     offers_changed: HashMap<PublicKey, u64>,
 }
 
@@ -134,17 +162,75 @@ impl Wants {
             return true;
         };
         want.declared = Some(declared);
-        want.wake()
+        want.standing.wake()
     }
 
     pub(super) fn named<'a>(&mut self, ids: impl IntoIterator<Item = &'a BlobId>) -> bool {
         let mut due = false;
         for id in ids {
             if let Some(want) = self.wants.get_mut(id) {
-                due |= want.wake();
+                due |= want.standing.wake();
+            }
+            due |= self.staged(id);
+        }
+        due
+    }
+
+    pub(super) fn staged(&mut self, id: &BlobId) -> bool {
+        let mut due = false;
+        for fetch in self.fetches.values_mut() {
+            if fetch.id == *id {
+                due |= fetch.standing.wake();
             }
         }
         due
+    }
+
+    pub(super) fn fetching(&mut self, id: BlobId) -> u64 {
+        self.fetches_begun += 1;
+        let fetch = Fetch {
+            id,
+            standing: Standing::Due,
+        };
+        self.fetches.insert(self.fetches_begun, fetch);
+        self.fetches_begun
+    }
+
+    pub(super) fn fetched(&mut self, number: u64) {
+        self.fetches.remove(&number);
+    }
+
+    pub(super) fn wake_fetch(&mut self, number: u64) {
+        if let Some(fetch) = self.fetches.get_mut(&number) {
+            fetch.standing.wake();
+        }
+    }
+
+    pub(super) fn fetch_rests(&self, number: u64) -> bool {
+        self.fetches
+            .get(&number)
+            .is_some_and(|fetch| matches!(fetch.standing, Standing::Resting(_)))
+    }
+
+    pub(super) fn fetch_pulled(&mut self, number: u64) {
+        if let Some(fetch) = self.fetches.get_mut(&number) {
+            fetch.standing = Standing::Pulling { woken: false };
+        }
+    }
+
+    pub(super) fn fetch_missed(&mut self, number: u64, missed: Missed, source_failed: bool) {
+        let offer_changed = self.offer_changed_while_asked(&missed);
+        let Some(fetch) = self.fetches.get_mut(&number) else {
+            return;
+        };
+        let id = fetch.id;
+        let Some(missed) = fetch.standing.missed(missed, offer_changed) else {
+            return;
+        };
+        self.rests(id, &missed);
+        if source_failed {
+            self.unanswered.insert(id);
+        }
     }
 
     pub(super) fn sought(&mut self, id: BlobId, declared: Option<Entry>) -> bool {
@@ -156,6 +242,23 @@ impl Wants {
             standing: Standing::Pulling { woken: false },
         });
         true
+    }
+
+    pub(super) fn lost(&mut self, id: BlobId, declared: Option<Entry>) {
+        self.wants.entry(id).or_insert(Want {
+            declared,
+            standing: Standing::Due,
+        });
+    }
+
+    pub(super) fn stored(&mut self) -> bool {
+        let unstored = std::mem::take(&mut self.unstored);
+        self.named(&unstored)
+    }
+
+    pub(super) fn went_on(&mut self) -> bool {
+        let unanswered = std::mem::take(&mut self.unanswered);
+        self.named(&unanswered)
     }
 
     pub(super) fn next(&mut self) -> Option<(BlobId, Option<Entry>)> {
@@ -190,34 +293,41 @@ impl Wants {
         self.offers_changed.get(member).copied().unwrap_or(0)
     }
 
-    pub(super) fn missed(&mut self, id: &BlobId, missed: Missed) -> Option<Missed> {
-        let offer_changed_while_asked = match &missed {
-            Missed::Unreached(seen) => seen
+    fn offer_changed_while_asked(&self, missed: &Missed) -> bool {
+        match missed {
+            Missed::Unreached(seen) | Missed::Unanswered(seen) => seen
                 .iter()
                 .any(|(member, at)| self.offer_seen(member) != *at),
             Missed::Unlaned | Missed::Unheld | Missed::Unstored => false,
-        };
-        let want = self.wants.get_mut(id)?;
-        let Standing::Pulling { woken } = want.standing else {
-            return None;
-        };
-        let asks_again = woken || offer_changed_while_asked;
-        if asks_again {
-            want.standing = Standing::Due;
-            return None;
         }
-        want.standing = Standing::Resting(missed.clone());
+    }
+
+    pub(super) fn missed(&mut self, id: &BlobId, missed: Missed) -> Option<Missed> {
+        let offer_changed = self.offer_changed_while_asked(&missed);
+        let want = self.wants.get_mut(id)?;
+        let missed = want.standing.missed(missed, offer_changed)?;
+        self.rests(*id, &missed);
         Some(missed)
+    }
+
+    fn rests(&mut self, id: BlobId, missed: &Missed) {
+        match missed {
+            Missed::Unstored => self.unstored.insert(id),
+            Missed::Unanswered(_) => self.unanswered.insert(id),
+            Missed::Unlaned | Missed::Unheld | Missed::Unreached(_) => false,
+        };
     }
 
     pub(super) fn wake(&mut self, wake: &Wake) -> bool {
         if let Wake::Member(member) = wake {
             *self.offers_changed.entry((*member).clone()).or_default() += 1;
         }
+        let wants = self.wants.values_mut().map(|want| &mut want.standing);
+        let fetches = self.fetches.values_mut().map(|fetch| &mut fetch.standing);
         let mut due = false;
-        for want in self.wants.values_mut() {
-            if wakes(&want.standing, wake) {
-                due |= want.wake();
+        for standing in wants.chain(fetches) {
+            if wakes(standing, wake) {
+                due |= standing.wake();
             }
         }
         due

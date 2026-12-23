@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
 
 use futures::{FutureExt as _, StreamExt as _};
 
@@ -8,11 +7,7 @@ use super::*;
 type E = node::Steady<commonware_runtime::tokio::Context>;
 
 fn network() -> Network {
-    Network {
-        epoch_length: 4,
-        cadence: consensus::Cadence::new(Duration::from_secs(1), consensus::Timeouts::default())
-            .unwrap(),
-    }
+    Network { epoch_length: 4 }
 }
 
 fn head(height: u64) -> Head {
@@ -277,12 +272,8 @@ fn a_watch_socket_that_pulls_late_gets_every_block_since_merged_into_one_then_wa
         .enable_all()
         .build()
         .unwrap();
-    let cadence =
-        consensus::Cadence::new(Duration::from_millis(250), consensus::Timeouts::default())
-            .unwrap();
     let network = Network {
         epoch_length: 1_000,
-        cadence,
     };
     let (changes, fanout) = Changes::<E>::new(network);
     runtime.spawn(fan(fanout));

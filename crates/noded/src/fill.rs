@@ -6,20 +6,20 @@ use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use futures::stream::{FuturesUnordered, StreamExt as _};
 
 use abi::BlobId;
-use blob::service::{Kept, Service, Source};
+use blob::service::{Kept, Service};
 use statesync::{Exchange as _, Install as _};
 
-use crate::exchange::Synced;
-use crate::{Client, Context, Daemon, Result, View, offload};
+use crate::source::Source;
+use crate::{Context, Daemon, Result, View, offload};
 
 pub(crate) async fn fill<E: Context>(
     daemon: Arc<Daemon<E>>,
-    source: Client,
+    source: Source,
     following: futures::channel::oneshot::Sender<()>,
 ) {
     let missing = match missing(&daemon).await {
@@ -31,7 +31,7 @@ pub(crate) async fn fill<E: Context>(
     }
     let blobs = missing.len();
     let began = Instant::now();
-    let pause = Duration::from_millis(daemon.descriptor.block_time_ms);
+    let pause = daemon.block_time();
     let mut held = Held {
         blobs: &daemon.blobs,
         landed: BTreeSet::new(),
@@ -40,9 +40,11 @@ pub(crate) async fn fill<E: Context>(
         following: Some(following),
         streams: None,
     };
+    if !source.reachable() {
+        held.follow();
+    }
     let context = daemon.context.child("fill");
-    let streamed =
-        statesync::fill(context, pause, Synced(source.clone()), missing, &mut held).await;
+    let streamed = statesync::fill(context, pause, source.clone(), missing, &mut held).await;
     let drained = held.drained().await;
     let filled = streamed.and_then(|unserved| drained.map(|()| unserved));
     held.follow();
@@ -162,7 +164,7 @@ impl Streams {
 
 pub(crate) fn landing<E: Context>(
     daemon: &Arc<Daemon<E>>,
-    source: &Client,
+    source: &Source,
     block: &node::Block,
     streams: &Arc<Streams>,
 ) {
@@ -175,7 +177,7 @@ pub(crate) fn landing<E: Context>(
 
 pub(crate) fn batch<E: Context>(
     daemon: &Arc<Daemon<E>>,
-    source: &Client,
+    source: &Source,
     id: BlobId,
     streams: &Arc<Streams>,
 ) -> std::result::Result<Vec<BlobId>, blob::Error> {
@@ -198,7 +200,7 @@ pub(crate) fn batch<E: Context>(
 
 fn stream<E: Context>(
     daemon: &Arc<Daemon<E>>,
-    source: &Client,
+    source: &Source,
     claimed: Claimed,
     streams: &Arc<Streams>,
     cause: &'static str,
@@ -213,7 +215,7 @@ fn stream<E: Context>(
 
 async fn streamed<E: Context>(
     daemon: &Daemon<E>,
-    source: &Client,
+    source: &Source,
     claimed: Claimed,
     streams: &Streams,
     cause: &'static str,
@@ -228,8 +230,7 @@ async fn streamed<E: Context>(
         following: None,
         streams: Some((streams, stream)),
     };
-    let synced = Synced(source.clone());
-    let answers = synced.stream_blobs(ids.clone());
+    let answers = source.stream_blobs(ids.clone());
     futures::pin_mut!(answers);
     let mut failed: Option<String> = None;
     for id in ids.iter().copied() {
@@ -363,20 +364,6 @@ impl statesync::Install for Held<'_> {
                 reason = "source_cut",
                 "the source did not answer the whole fill; the node applies blocks while it keeps asking"
             );
-        }
-    }
-}
-
-impl Source for Synced {
-    async fn blob(&self, id: BlobId) -> std::result::Result<Option<Vec<u8>>, &'static str> {
-        let mut answers = self
-            .0
-            .blobs(&[id])
-            .await
-            .map_err(|error| error.transient().unwrap_or("source_refused"))?;
-        match answers.pop() {
-            Some(answer) if answers.is_empty() => answer.held().map_err(|_| "source_unserved"),
-            _ => Err("source_misanswered"),
         }
     }
 }

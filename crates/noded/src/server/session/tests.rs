@@ -484,11 +484,7 @@ impl Followed for Node {
 }
 
 fn network(epoch_length: u64) -> consensus::Network {
-    let timeouts = consensus::Timeouts::default();
-    consensus::Network {
-        epoch_length,
-        cadence: consensus::Cadence::new(std::time::Duration::from_secs(1), timeouts).unwrap(),
-    }
+    consensus::Network { epoch_length }
 }
 
 fn head(height: u64) -> Head {

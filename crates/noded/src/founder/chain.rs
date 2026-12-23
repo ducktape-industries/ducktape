@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use abi::Scheme;
 use abi::chain::Layer;
 use abi::founding::{
     Action, Build, Consent, Created, Details, Found, Founded, Genesis, Key, Named, Opened, Start,
@@ -260,15 +259,9 @@ impl<E: Context> Host for Node<E> {
         let said = |error: crate::Error| error.to_string();
         let node = self.key.public_key().as_ref().to_vec();
         let halo = self.published.clone();
-        let (mut founding, base) = crate::setup::founding_of(
-            &self.folder,
-            named.network.clone(),
-            key.founded,
-            &key.founder,
-            picked,
-            &node,
-        )
-        .map_err(said)?;
+        let (mut founding, base) =
+            crate::setup::founding_of(&self.folder, named.network.clone(), &key, picked, &node)
+                .map_err(said)?;
         founding.params = params;
         founding.coordinators =
             crate::setup::meeting(&self.workspace, &self.folder).map_err(said)?;
@@ -342,7 +335,7 @@ impl<E: Context> Host for Node<E> {
         }
     }
 
-    async fn body(&self, program: &str, op: Vec<u8>, founder: &[u8]) -> Result<Body, String> {
+    async fn body(&self, program: &str, op: Vec<u8>, founder: &Key) -> Result<Body, String> {
         let chain = self.chain()?;
         let status = chain
             .client
@@ -350,8 +343,8 @@ impl<E: Context> Host for Node<E> {
             .await
             .map_err(|error| format!("this node did not say its tip: {error}"))?;
         Ok(Body {
-            scheme: Scheme::Ed25519,
-            signer: founder.to_vec(),
+            scheme: founder.scheme,
+            signer: founder.founder.clone(),
             network: status.network.as_bytes().to_vec(),
             anchor: status.anchor(),
             salt: Some(salt()),
@@ -664,6 +657,14 @@ mod records {
         stored::decode::<KeptFounding>(bytes).unwrap().into()
     }
 
+    fn key(scheme: abi::Scheme) -> Key {
+        Key {
+            founded: 3,
+            scheme,
+            founder: vec![4],
+        }
+    }
+
     #[test]
     fn stored_found_reopens_with_its_original_start() {
         let found = Found {
@@ -700,15 +701,12 @@ mod records {
                 sealed: vec![5],
             },
         };
-        let key = Key {
-            founded: 3,
-            founder: vec![4],
-        };
+        let ed25519 = key(abi::Scheme::Ed25519);
         let saved = Record {
             folder: "pack".into(),
             input: Recorded::Build {
                 details: details.clone(),
-                key: key.clone(),
+                key: ed25519.clone(),
             },
         };
         let written = stored::encode(&KeptFounding::from(saved));
@@ -723,7 +721,7 @@ mod records {
             };
             assert_eq!(build.details, details);
             let created = build.created.unwrap();
-            assert_eq!(created.key, key);
+            assert_eq!(created.key, ed25519);
             assert_eq!(created.action, action);
             assert_eq!(created.genesis, genesis());
         }
@@ -736,20 +734,19 @@ mod records {
             network: "pond".into(),
             name: "duck".into(),
         };
-        let key = Key {
-            founded: 3,
-            founder: vec![4],
-        };
+        let mldsa = key(abi::Scheme::MlDsa65);
         let saved = Record {
             folder: "pack".into(),
             input: Recorded::Opened {
                 named: named.clone(),
-                key: key.clone(),
+                key: mldsa.clone(),
             },
         };
         let written = stored::encode(&KeptFounding::from(saved));
+        assert_eq!(written, hexed(include_str!("chain/layout_2/opened.hex")));
         let earlier = hexed(include_str!("chain/layout_1/opened.hex"));
-        for bytes in [written, earlier] {
+        let kept = [(written, mldsa), (earlier, key(abi::Scheme::Ed25519))];
+        for (bytes, key) in kept {
             let record = reopened(&bytes);
             assert_eq!(record.founder(), &[4]);
             let Opening::Opened(opened) = record.opening(genesis(), Action::Retry) else {
@@ -757,7 +754,7 @@ mod records {
             };
             assert_eq!(opened.named, named);
             let created = opened.created.unwrap();
-            assert_eq!((created.key, created.action), (key.clone(), Action::Retry));
+            assert_eq!((created.key, created.action), (key, Action::Retry));
         }
     }
 }

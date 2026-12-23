@@ -7,7 +7,8 @@ use borsh::schema::{BorshSchemaContainer, Fields};
 use serde_json::{Map, Value, json};
 
 use super::{
-    Fault, Kind, Length, Variants, kind, named, payload, spelled, spelled_all, unit_variant,
+    Fault, Kind, Length, MAX_DEPTH, Variants, kind, named, payload, spelled, spelled_all,
+    unit_variant,
 };
 
 // Under `returns` (when given), each op that names what it returns, and that type's shape.
@@ -101,6 +102,11 @@ impl<'s> Shaper<'s> {
         if by_name {
             self.name(declaration);
             return Ok(json!(declaration));
+        }
+        if self.inlining.len() >= MAX_DEPTH {
+            return Err(Fault::Deep {
+                at: declaration.to_owned(),
+            });
         }
         self.inlining.insert(declaration);
         let inline = self.inline(declaration, kind);

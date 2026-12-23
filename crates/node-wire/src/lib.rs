@@ -21,6 +21,8 @@ pub const NODE_CONTRACT: u32 = 13;
 pub const ADMIN: &str = "$admin";
 pub const CONSENT: &str = "$consent";
 pub const HOLD_HEADER: &str = "ducktape-hold";
+/// On the answer of a blobs hold: the height past which the node has every blob the blocks released.
+pub const HOLD_REACHES_HEADER: &str = "ducktape-hold-reaches";
 pub const OUTCOMES_HEADER: &str = "ducktape-blob-outcomes";
 pub const READ_HEADER: &str = "ducktape-read";
 pub const SOCKET_PROTOCOL: &str = "ducktape";

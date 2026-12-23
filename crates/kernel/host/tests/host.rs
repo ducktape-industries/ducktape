@@ -131,6 +131,7 @@ fn genesis(programs: Vec<Founding>) -> Genesis {
         epoch_length: EPOCH_LENGTH,
         time: TIME,
         member_cap: 16,
+        block_time_ms: std::num::NonZeroU64::MIN,
         founder: None,
         queries: abi::kernel::validators::QueryPolicy::Signed,
     }
@@ -159,6 +160,12 @@ async fn restart(context: Ctx, dir: &Path, host: Host<Ctx>) -> Host<Ctx> {
     drop(host);
     let reopened = Host::open(context, "net", dir, TIME).await.unwrap();
     assert_eq!(reopened.root().unwrap(), root);
+    let let_go = *reopened.blobs().retention().let_go().borrow();
+    assert_eq!(
+        let_go,
+        reopened.height().unwrap(),
+        "an earlier process may have deleted what blocks up to here released"
+    );
     reopened
 }
 
@@ -202,6 +209,11 @@ fn enroll(key: &[u8], address: &str) -> Submission {
         signer: key.to_vec(),
         ..submit("valset", abi::encode(&enroll))
     }
+}
+
+fn node_key(seed: u64) -> Vec<u8> {
+    let key = ed25519::PrivateKey::from_seed(seed).public_key();
+    key.as_ref().to_vec()
 }
 
 fn promote(key: &[u8]) -> Submission {
@@ -579,7 +591,15 @@ fn founding_compiles_every_program_before_it_runs_one() {
         assert!(matches!(refused, Err(Error::Genesis { .. })));
         let kept: Vec<usize> = std::fs::read_dir(&images)
             .unwrap()
-            .map(|engine| std::fs::read_dir(engine.unwrap().path()).unwrap().count())
+            .map(|engine| {
+                let files = std::fs::read_dir(engine.unwrap().path()).unwrap();
+                let modules = files.filter(|file| {
+                    let path = file.as_ref().unwrap().path();
+                    let is_a_sum = path.extension().is_some_and(|kind| kind == "sum");
+                    !is_a_sum
+                });
+                modules.count()
+            })
             .collect();
         assert!(!kept.is_empty());
         assert!(kept.iter().all(|kept| *kept == codes.len()), "{kept:?}");
@@ -3285,6 +3305,8 @@ fn a_joiner_adopts_synced_commitments_and_installs_the_blobs_it_lacks() {
         assert_eq!(joiner.height().unwrap(), height);
         assert_eq!(joiner.root().unwrap(), root);
         assert_eq!(joiner.programs().unwrap(), programs);
+        let reaches = joiner.blobs().retention().hold_until(0, 100).unwrap();
+        assert_eq!(reaches, height, "earlier blocks' blobs never were here");
         let mut missing = joiner.missing_blobs().unwrap();
         missing.sort();
         let mut wanted: Vec<BlobId> = framed.keys().copied().collect();
@@ -3640,95 +3662,23 @@ fn a_block_that_drops_a_program_and_tears_leaves_it_nothing_once_reopened() {
 }
 
 #[test]
-fn a_member_cap_outside_1_to_128_is_refused() {
-    deterministic::Runner::default().start(|context| async move {
-        for cap in [0, validators::MAX_MEMBERS + 1] {
-            let dir = tempfile::tempdir().unwrap();
-            let mut founding = standard();
-            founding.member_cap = cap;
-            let refused = Host::found(
-                context.child("found"),
-                "net",
-                dir.path(),
-                block_id(0),
-                founding,
-            )
-            .await
-            .err();
-            assert!(
-                matches!(refused, Some(Error::MemberCap { cap: got }) if got == cap),
-                "cap {cap}: {refused:?}"
-            );
-            assert_eq!(
-                refused.unwrap().to_string(),
-                format!("a network's member cap is 1 to 128; this founding asks for {cap}")
-            );
-            assert!(!dir.path().join("state").exists(), "cap {cap} wrote state");
-        }
-    });
-}
-
-/// The fixture valset ignores the cap, so the kernel's backstop at epoch 0
-/// is what refuses (valset's own `init` refuses first).
-#[test]
-fn more_founding_validators_than_the_cap_is_refused() {
+fn an_epoch_seats_every_member_the_validators_program_answers() {
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();
-        let mut founding = standard();
-        founding.validators = vec![member(b"v1", "v1:1"), member(b"v2", "v2:2")];
-        founding.member_cap = 1;
-        let refused = Host::found(context, "net", dir.path(), block_id(0), founding)
-            .await
-            .err();
-        assert!(
-            matches!(&refused, Some(Error::Corrupt(why)) if why.contains("past the network's cap of 1")),
-            "{refused:?}"
-        );
-        assert!(!dir.path().join("state").exists());
-        assert!(!dir.path().join("blobs").exists());
-    });
-}
-
-#[test]
-fn the_cap_is_recorded_at_founding_and_read_on_open() {
-    deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
-        let mut founding = standard();
-        founding.member_cap = 7;
-        let host = found(context.child("found"), "net", dir.path(), founding).await;
-        assert_eq!(host.member_cap().unwrap(), 7);
-        assert_eq!(
-            host.view(Layer::Confirmed)
-                .get(NETWORK, b"member_cap")
-                .unwrap(),
-            Some(vec![7, 0, 0, 0])
-        );
-        let host = restart(context.child("restart"), dir.path(), host).await;
-        assert_eq!(host.member_cap().unwrap(), 7);
-    });
-}
-
-#[test]
-fn an_epoch_seating_more_members_than_the_cap_keeps_the_seats_before_it() {
-    deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
-        let mut founding = standard();
-        founding.member_cap = 2;
+        let founding = Genesis {
+            validators: vec![member(&node_key(1), "v1:1")],
+            member_cap: 2,
+            ..standard()
+        };
         let mut host = found(context, "net", dir.path(), founding).await;
-        let past_the_cap = vec![enroll(b"v2", "v2:2"), enroll(b"r3", "r3:3")];
-        host.apply(block(1, past_the_cap)).await.unwrap();
-        host.apply(block(2, Vec::new())).await.unwrap();
-        host.apply(block(3, Vec::new())).await.unwrap();
-        assert_eq!(
-            host.epoch_members(1).unwrap(),
-            Some(vec![member(b"v1", "v1:1")])
-        );
+        let (v2, r3) = (node_key(2), node_key(3));
+        let past_the_founding_cap = vec![enroll(&v2, "v2:2"), enroll(&r3, "r3:3"), promote(&v2)];
+        host.apply(block(1, past_the_founding_cap)).await.unwrap();
+        for height in 2..EPOCH_LENGTH {
+            host.apply(block(height, Vec::new())).await.unwrap();
+        }
+        assert_eq!(host.epoch_members(1).unwrap().unwrap().len(), 3);
     });
-}
-
-fn limits_of(host: &Host<Ctx>) -> Option<Limits> {
-    let row = host.view(Layer::Confirmed).get(NETWORK, b"bounds").unwrap();
-    row.and_then(|row| abi::decode(&row).unwrap())
 }
 
 fn settings(voted: &[(&str, Vec<u8>)]) -> Submission {
@@ -3740,6 +3690,90 @@ fn settings(voted: &[(&str, Vec<u8>)]) -> Submission {
         rows: vec![(fixture_valset::SETTINGS.to_vec(), abi::encode(&named))],
     };
     submit("valset", abi::encode(&fixture_valset::Op::Vote(motion)))
+}
+
+fn millis(host: &Host<Ctx>) -> u64 {
+    host.block_time_ms().unwrap().unwrap().get()
+}
+
+#[test]
+fn a_voted_block_time_is_in_force_once_its_epoch_closes_and_after_a_restart() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut founding = standard();
+        founding.block_time_ms = std::num::NonZeroU64::new(1_000).unwrap();
+        let mut host = found(context.child("found"), "net", dir.path(), founding).await;
+        assert_eq!(millis(&host), 1_000);
+        let vote = settings(&[(validators::BLOCK_TIME_MS, abi::encode(&250u64))]);
+        host.apply(block(1, vec![vote])).await.unwrap();
+        host.apply(block(2, Vec::new())).await.unwrap();
+        assert_eq!(millis(&host), 1_000);
+        assert_eq!(host.source().paced_since().unwrap(), 0);
+        for height in 3..=2 * EPOCH_LENGTH {
+            host.apply(block(height, Vec::new())).await.unwrap();
+            assert_eq!(millis(&host), 250);
+        }
+        let host = restart(context.child("restart"), dir.path(), host).await;
+        assert_eq!(millis(&host), 250);
+        assert_eq!(
+            host.source().paced_since().unwrap(),
+            EPOCH_LENGTH,
+            "the block the pace began at, which the epoch closed since then does not move"
+        );
+    });
+}
+
+#[test]
+fn a_block_time_the_kernel_cannot_read_leaves_the_one_in_force() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context, "net", dir.path(), standard()).await;
+        let before = millis(&host);
+        let unread = settings(&[
+            ("a_later_setting", vec![9; 40]),
+            (validators::BLOCK_TIME_MS, abi::encode(&0u64)),
+        ]);
+        host.apply(block(1, vec![unread])).await.unwrap();
+        for height in 2..EPOCH_LENGTH {
+            host.apply(block(height, Vec::new())).await.unwrap();
+        }
+        assert_eq!(millis(&host), before);
+        let known = settings(&[
+            ("a_later_setting", vec![9; 40]),
+            (validators::BLOCK_TIME_MS, abi::encode(&30u64)),
+        ]);
+        host.apply(block(EPOCH_LENGTH, vec![known])).await.unwrap();
+        for height in EPOCH_LENGTH + 1..2 * EPOCH_LENGTH {
+            host.apply(block(height, Vec::new())).await.unwrap();
+        }
+        assert_eq!(millis(&host), 30);
+    });
+}
+
+#[test]
+fn an_epoch_seating_more_members_than_a_message_carries_keeps_the_seats_before_it() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let alone = vec![member(&node_key(1), "v1:1")];
+        let founding = Genesis {
+            validators: alone.clone(),
+            ..standard()
+        };
+        let mut host = found(context, "net", dir.path(), founding).await;
+        let one_too_many = (0..validators::MAX_MEMBERS)
+            .map(|n| enroll(&n.to_be_bytes(), &format!("m{n}:1")))
+            .collect();
+        host.apply(block(1, one_too_many)).await.unwrap();
+        for height in 2..EPOCH_LENGTH {
+            host.apply(block(height, Vec::new())).await.unwrap();
+        }
+        assert_eq!(host.epoch_members(1).unwrap(), Some(alone));
+    });
+}
+
+fn limits_of(host: &Host<Ctx>) -> Option<Limits> {
+    let row = host.view(Layer::Confirmed).get(NETWORK, b"bounds").unwrap();
+    row.and_then(|row| abi::decode(&row).unwrap())
 }
 
 #[test]
@@ -3797,7 +3831,13 @@ fn a_network_founded_without_limits_runs_what_the_default_ones_refuse() {
             let applied = host.apply(block(1, vec![grow])).await.unwrap();
             let fits = matches!(applied.submissions[0].outcome, Outcome::Applied { .. });
             assert_eq!((fits, limits_of(&host)), (limits.is_none(), limits));
-            let told = BTreeMap::from([(validators::LIMITS.to_owned(), abi::encode(&limits))]);
+            let told = BTreeMap::from([
+                (validators::LIMITS.to_owned(), abi::encode(&limits)),
+                (
+                    validators::BLOCK_TIME_MS.to_owned(),
+                    abi::encode(&standard().block_time_ms),
+                ),
+            ]);
             let view = host.view(Layer::Confirmed);
             let kept = view.get("valset", fixture_valset::SETTINGS).unwrap();
             assert_eq!(kept, Some(abi::encode(&told)));
@@ -5245,6 +5285,7 @@ fn a_role_waits_for_its_program_and_no_later_change_goes_before_the_ones_that_wa
         let later = submit("programs", change("a-later-one", relay, Vec::new()));
         let mut sent = vec![Vec::new(), vec![later]];
         let mut landed = Vec::new();
+        let mut waits = Vec::new();
         for height in 3..=6 {
             let frames = sent.pop().unwrap_or_default();
             host.apply(block(height, frames)).await.unwrap();
@@ -5263,6 +5304,7 @@ fn a_role_waits_for_its_program_and_no_later_change_goes_before_the_ones_that_wa
                     "block {height}"
                 );
             }
+            waits.push(told_to_wait(&host, height).unwrap());
             host = restart(context.child(restarted(height)), dir.path(), host).await;
         }
         let expected = [
@@ -5272,7 +5314,44 @@ fn a_role_waits_for_its_program_and_no_later_change_goes_before_the_ones_that_wa
             [true, true, true, true],
         ];
         assert_eq!(landed, expected);
+        let told: [&[&str]; 4] = [
+            &["tracer", "probe"],
+            &["probe", "a-later-one"],
+            &["a-later-one"],
+            &[],
+        ];
+        assert_eq!(waits, told);
         assert_eq!(kept_rows(&host, b"waiting/"), 0);
+    });
+}
+
+#[test]
+fn a_program_that_is_removed_runs_on_while_the_one_that_takes_its_role_waits() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context, "net", dir.path(), tight()).await;
+        let relay = host.programs().unwrap()["ping"];
+        let filled = fill(role::EGRESS, Some("ping"));
+        host.apply(block(1, vec![filled])).await.unwrap();
+        host.apply(block(2, Vec::new())).await.unwrap();
+        let removed = Change::Remove("ping".to_owned());
+        let asked = at_once(vec![
+            submit("programs", change("courier", relay, Vec::new())),
+            submit("programs", change("tracer", relay, Vec::new())),
+            submit("programs", abi::encode(&removed)),
+            fill(role::APPROVALS, Some("courier")),
+            fill(role::EGRESS, Some("tracer")),
+        ]);
+        host.apply(block(3, vec![asked])).await.unwrap();
+        host.apply(block(4, Vec::new())).await.unwrap();
+        let filling = |host: &Host<Ctx>| host.roles().get(role::EGRESS).cloned();
+        assert_eq!(told_to_wait(&host, 4).unwrap(), ["tracer", "ping"]);
+        assert_eq!(filling(&host).as_deref(), Some("ping"));
+        assert!(host.programs().unwrap().contains_key("ping"));
+        host.apply(block(5, Vec::new())).await.unwrap();
+        assert!(told_to_wait(&host, 5).unwrap().is_empty());
+        assert_eq!(filling(&host).as_deref(), Some("tracer"));
+        assert!(!host.programs().unwrap().contains_key("ping"));
     });
 }
 
@@ -5310,6 +5389,60 @@ fn what_a_block_has_no_room_for_lands_in_the_order_it_came_renames_included() {
         ];
         assert_eq!(landed, expected);
         assert_eq!(kept_rows(&host, b"waiting/"), 0);
+    });
+}
+
+fn told_to_wait(host: &Host<Ctx>, height: u64) -> Option<Vec<String>> {
+    let key = fixture_programs::told_key(height);
+    let kept = host.view(Layer::Confirmed).get("programs", &key).unwrap()?;
+    let programs::Ask::Landed {
+        refused,
+        roles,
+        waits,
+    } = abi::decode(&kept).unwrap()
+    else {
+        panic!("the roster was refused at {height}");
+    };
+    assert!(refused.is_empty() && roles.is_empty(), "block {height}");
+    Some(waits)
+}
+
+#[test]
+fn programs_is_told_at_each_block_what_still_waits_and_at_the_one_that_ends_the_last_wait() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), "net", dir.path(), tight()).await;
+        let relay = host.programs().unwrap()["ping"];
+        let listed = |name: &str| submit("programs", change(name, relay, Vec::new()));
+        let rename = Change::Rename {
+            from: "probe".into(),
+            to: "owner/probe".into(),
+        };
+        let mut sent = vec![
+            vec![at_once(vec![listed("last"), listed("middle")])],
+            vec![submit("programs", abi::encode(&rename))],
+            vec![listed("first")],
+        ]
+        .into_iter();
+        let mut waits = Vec::new();
+        for height in 1..=6 {
+            let frames = sent.next().unwrap_or_default();
+            host.apply(block(height, frames)).await.unwrap();
+            waits.push(told_to_wait(&host, height));
+            host = restart(context.child(restarted(height)), dir.path(), host).await;
+        }
+        let one = |name: &str| Some(vec![name.to_owned()]);
+        let expected = [
+            None,
+            one("middle"),
+            one("probe"),
+            one("first"),
+            Some(Vec::new()),
+            None,
+        ];
+        assert_eq!(waits, expected);
+        let programs = host.programs().unwrap();
+        assert!(programs.contains_key("first") && programs.contains_key("owner/probe"));
     });
 }
 

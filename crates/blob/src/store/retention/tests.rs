@@ -3,8 +3,9 @@ use std::sync::Arc;
 
 use abi::{BlobId, HashKind};
 
-use super::{Blobs, Retention};
-use crate::store::Result;
+use super::{Blobs, Mark, Retention};
+use crate::store::sweep_tests::{bytes, names, put};
+use crate::store::{Result, SWEEP_PAGE};
 
 trait ById {
     fn keeps(&self, released: u64) -> bool;
@@ -18,11 +19,15 @@ impl ById for Retention {
     }
 
     fn forget(&self, ids: &[BlobId]) -> Result<()> {
-        let mut rows = Vec::new();
+        let mut marks = Vec::new();
         for id in ids {
-            rows.extend(self.released(id)?.map(|released| (released, *id)));
+            marks.extend(self.released(id)?.map(|released| Mark {
+                released,
+                id: *id,
+                weighs: None,
+            }));
         }
-        self.unmark(&rows)
+        self.unmark(&marks)
     }
 }
 
@@ -31,7 +36,7 @@ fn id(n: u8) -> BlobId {
 }
 
 fn opened(dir: &tempfile::TempDir) -> Retention {
-    Retention::open(dir.path().to_path_buf()).unwrap()
+    Retention::open(dir.path()).unwrap()
 }
 
 fn sorted(mut ids: Vec<BlobId>) -> Vec<BlobId> {
@@ -45,7 +50,7 @@ fn due(retention: &Retention, height: u64) -> Vec<BlobId> {
     let rows = retention.due(&mut index, height, usize::MAX).unwrap();
     drop(index);
     retention.unsign(&lapsed).unwrap();
-    rows.into_iter().map(|(_, id)| id).collect()
+    rows.into_iter().map(|mark| mark.id).collect()
 }
 
 fn kept_at(retention: &Retention) -> Vec<(u64, usize)> {
@@ -59,15 +64,41 @@ fn kept_at(retention: &Retention) -> Vec<(u64, usize)> {
         .unwrap();
     let mut kept: BTreeMap<u64, usize> = BTreeMap::new();
     for row in rows {
-        let (key, _) = row.unwrap();
-        let (released, _) = super::kept_row(&key).unwrap();
-        *kept.entry(released).or_default() += 1;
+        let (key, value) = row.unwrap();
+        let mark = super::marked(&key, &value).unwrap();
+        *kept.entry(mark.released).or_default() += 1;
     }
     kept.into_iter().collect()
 }
 
 fn signed(retention: &Retention) -> Vec<(u64, u64)> {
-    retention.index().signed.iter().copied().collect()
+    let index = retention.index();
+    let held = index.signed.iter();
+    held.map(|(lapses_past, from)| (*from, *lapses_past))
+        .collect()
+}
+
+fn hold_rows(retention: &Retention) -> Vec<(u64, u64)> {
+    let holds = (&[super::HOLD][..], &[super::HOLD + 1][..]);
+    let rows = retention.db.iter(Some(holds.0), Some(holds.1), false);
+    rows.unwrap()
+        .map(|row| super::hold_of(&row.unwrap().0).unwrap())
+        .collect()
+}
+
+/// Every mark below the newest block weighed, as the sweep leaves them, and the bytes counted.
+fn weighed(blobs: &Blobs) -> u64 {
+    let retention = blobs.retention();
+    while !retention.weigh(2, |id| blobs.weighs(id)).unwrap() {}
+    retention.index().weighed.bytes
+}
+
+fn weights(blobs: &Blobs, ids: &[BlobId]) -> u64 {
+    ids.iter().map(|id| blobs.weighs(id).unwrap()).sum()
+}
+
+fn part(blobs: &Blobs, n: u64) -> BlobId {
+    put(blobs, &bytes(n))
 }
 
 #[test]
@@ -342,4 +373,120 @@ fn a_block_waits_for_the_claim_in_hand_and_no_later_claim_takes_a_blob_it_names(
         );
         drop(claim);
     });
+}
+
+#[test]
+fn the_holds_that_lapse_past_one_block_are_one_row_from_the_lowest() {
+    let dir = tempfile::tempdir().unwrap();
+    let retention = opened(&dir);
+    for (from, lapses_past) in [(9, 300), (4, 300), (7, 300), (4, 300), (6, 301)] {
+        assert_eq!(retention.hold_until(from, lapses_past).unwrap(), from);
+    }
+    assert_eq!(signed(&retention), vec![(4, 300), (6, 301)]);
+    assert_eq!(hold_rows(&retention), vec![(4, 300), (6, 301)]);
+}
+
+#[test]
+fn holds_an_older_build_wrote_for_one_block_become_the_lowest_at_the_next_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let retention = opened(&dir);
+    for from in [3, 8, 5] {
+        let row = super::hold_key(from, 40);
+        retention.db.put(row, Vec::new()).unwrap();
+    }
+    drop(retention);
+    let reopened = opened(&dir);
+    assert_eq!(signed(&reopened), vec![(3, 40)]);
+    assert_eq!(hold_rows(&reopened), vec![(3, 40)]);
+}
+
+#[test]
+fn each_kept_blob_is_weighed_once_whatever_is_marked_again_and_however_often_it_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let blobs = Blobs::open(dir.path()).unwrap();
+    let ids: Vec<BlobId> = (1..=5).map(|n| part(&blobs, n)).collect();
+    let retention = blobs.retention();
+    retention.hold_until(0, 100).unwrap();
+    retention.keep(&ids[..3], 1).unwrap();
+    retention.keep(&ids[3..4], 2).unwrap();
+    retention.committed(2, names(&[]));
+    assert_eq!(
+        weighed(&blobs),
+        weights(&blobs, &ids[..3]),
+        "the newest block may still mark more, so what it released waits"
+    );
+    retention.keep(&[ids[0], ids[4]], 3).unwrap();
+    assert_eq!(weighed(&blobs), weights(&blobs, &ids[1..3]));
+    retention.committed(4, names(&[]));
+    assert_eq!(weighed(&blobs), weights(&blobs, &ids));
+    drop(blobs);
+    let reopened = Blobs::open(dir.path()).unwrap();
+    reopened.retention().committed(4, names(&[]));
+    assert_eq!(weighed(&reopened), weights(&reopened, &ids));
+}
+
+#[test]
+fn a_mark_that_lands_below_the_newest_block_counts_from_that_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let blobs = Blobs::open(dir.path()).unwrap();
+    let retention = blobs.retention();
+    retention.hold_until(0, 100).unwrap();
+    retention.committed(5, names(&[]));
+    assert_eq!(weighed(&blobs), 0);
+    let late = part(&blobs, 1);
+    retention.keep(&[late], 2).unwrap();
+    assert_eq!(kept_at(retention), vec![(5, 1)]);
+    retention.committed(6, names(&[]));
+    assert_eq!(weighed(&blobs), weights(&blobs, &[late]));
+}
+
+#[test]
+fn a_claim_that_ends_with_its_marks_leaves_their_bytes_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let blobs = Blobs::open(dir.path()).unwrap();
+    let ids: Vec<BlobId> = (1..=3).map(|n| part(&blobs, n)).collect();
+    let retention = blobs.retention();
+    retention.hold_until(0, 100).unwrap();
+    retention.keep(&ids, 1).unwrap();
+    retention.committed(2, names(&[]));
+    let whole = weighed(&blobs);
+    let claim = retention.claim_over(0, SWEEP_PAGE).unwrap().unwrap();
+    assert_eq!((claim.len(), retention.index().weighed.bytes), (3, 0));
+    drop(claim);
+    assert_eq!(weighed(&blobs), whole, "nothing it had in hand left");
+    let claim = retention.claim_over(0, SWEEP_PAGE).unwrap().unwrap();
+    claim.unmark().unwrap();
+    assert_eq!(weighed(&blobs), 0);
+}
+
+#[test]
+fn a_hold_is_told_how_far_back_it_reaches_and_when_blobs_it_kept_leave() {
+    let dir = tempfile::tempdir().unwrap();
+    let blobs = Blobs::open(dir.path()).unwrap();
+    let ids: Vec<BlobId> = (1..=4).map(|n| part(&blobs, n)).collect();
+    let retention = blobs.retention();
+    let mut let_go = retention.let_go();
+    assert_eq!(retention.hold_until(0, 100).unwrap(), 0);
+    for (id, height) in ids.iter().zip(1..) {
+        retention.keep(&[*id], height).unwrap();
+    }
+    retention.committed(5, names(&[]));
+    let all = weighed(&blobs);
+    let room = all - 1;
+    let claim = retention.claim_over(room, SWEEP_PAGE).unwrap().unwrap();
+    assert_eq!(claim.len(), 1, "the oldest alone brings the rest within");
+    claim.unmark().unwrap();
+    assert!(let_go.has_changed().unwrap());
+    assert_eq!(*let_go.borrow_and_update(), 1);
+    assert_eq!(retention.hold_until(0, 101).unwrap(), 1);
+    assert_eq!(retention.hold_until(3, 101).unwrap(), 3);
+    assert!(retention.claim_over(room, SWEEP_PAGE).unwrap().is_none());
+    retention.opened(3);
+    assert_eq!(*let_go.borrow_and_update(), 3, "a state taken whole");
+    drop(blobs);
+    let reopened = opened(&dir);
+    reopened.opened(5);
+    let reaches = |from| reopened.hold_until(from, 102).unwrap();
+    assert_eq!(reaches(0), 5, "an earlier process may have deleted these");
+    assert_eq!(reaches(6), 6);
 }

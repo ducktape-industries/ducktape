@@ -75,10 +75,12 @@ impl Index {
         }))
     }
 
-    pub fn chain(&self, key: u64) -> Result<Vec<u64>> {
+    pub fn chain(&self, key: u64) -> Result<Option<Vec<u64>>> {
         let row = self.reads.raw(&self.key(CHAIN, key))?;
         let row = row.unwrap_or_default();
-        Ok((0..row.len() / 8).map(|at| u64_at(&row, at * 8)).collect())
+        let (places, rest) = row.as_chunks::<8>();
+        let reads = rest.is_empty();
+        Ok(reads.then(|| places.iter().copied().map(u64::from_le_bytes).collect()))
     }
 }
 
@@ -109,7 +111,15 @@ impl Rows {
     }
 
     pub fn chain(&self, key: u64) -> Result<Vec<u64>> {
-        self.index.chain(key)
+        let chain = self.index.chain(key)?;
+        chain.ok_or_else(|| self.unread("a key's row ends inside a place"))
+    }
+
+    pub fn unread(&self, why: &str) -> Error {
+        match self.forget() {
+            Ok(()) => Error::Index(why.to_owned()),
+            Err(error) => error,
+        }
     }
 
     pub fn chunks(&self, header: Header) -> Result<Vec<(u64, Chunk)>> {
@@ -125,9 +135,9 @@ impl Rows {
                     .and_then(|index| <[u8; 8]>::try_from(index).ok())
                     .map(u64::from_be_bytes);
                 let chunk = Chunk::try_from(value.as_slice()).ok();
-                index.zip(chunk).ok_or_else(|| {
-                    Error::Corrupt("a commitment's activity chunk row does not read".into())
-                })
+                index
+                    .zip(chunk)
+                    .ok_or_else(|| self.unread("an activity chunk's row does not read"))
             })
             .collect()
     }

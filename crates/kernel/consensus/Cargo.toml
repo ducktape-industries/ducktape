@@ -2,6 +2,7 @@
 name = "consensus"
 edition.workspace = true
 version.workspace = true
+license.workspace = true
 
 [dependencies]
 arc-swap = { workspace = true }
@@ -9,6 +10,7 @@ abi = { workspace = true }
 borsh = { workspace = true }
 node = { workspace = true }
 host = { workspace = true }
+disk = { workspace = true, features = ["logs"] }
 commonware-broadcast = "2026.11.0"
 commonware-consensus = { workspace = true }
 commonware-cryptography = { workspace = true }
@@ -31,4 +33,5 @@ sim = []
 
 [dev-dependencies]
 consensus = { path = ".", features = ["sim"] }
+tempfile = { workspace = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

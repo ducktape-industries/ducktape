@@ -2,26 +2,43 @@ use std::pin::Pin;
 
 use abi::{BlobId, Refusal, reason};
 use bytes::Bytes;
+use commonware_cryptography::ed25519::PrivateKey;
 use futures::{Stream, StreamExt as _};
-use node_client::Client;
+use light::Followed;
 use node_client::wire::{HOLD_HEADER, route};
+use node_client::{Client, Unfollowed};
 use statesync::{Ending, Exchange, Failure, Fault, Held, Response};
 
-use crate::{Error, Result};
+use crate::{Error, Result, Workspace};
 
+/// The one node a workspace joins its network at.
 #[derive(Clone)]
-pub struct Synced(pub Client);
+pub struct Synced {
+    client: Client,
+    key: PrivateKey,
+    workspace: Workspace,
+}
+
+impl Synced {
+    pub fn at(client: Client, key: PrivateKey, workspace: &Workspace) -> Synced {
+        Synced {
+            client,
+            key,
+            workspace: workspace.clone(),
+        }
+    }
+}
 
 impl Exchange for Synced {
     type Error = Error;
 
     async fn exchange(&self, request: statesync::Request) -> Result<Response> {
-        self.0.post(route::SYNC, &request).await.map_err(unurled)
+        answered(&self.client, &request).await
     }
 
     async fn hold(&self, past: Option<u64>) -> Result<Held> {
         loop {
-            let (held, applied) = opened(&self.0).await?;
+            let (held, applied) = opened(&self.client).await?;
             let Some(past) = past.filter(|past| at_or_below(&held.head, *past)) else {
                 return Ok(applied.under(held));
             };
@@ -30,8 +47,16 @@ impl Exchange for Synced {
     }
 
     fn stream_blobs(&self, ids: Vec<BlobId>) -> impl Stream<Item = Result<Option<Vec<u8>>>> + Send {
-        streamed_blobs(self.0.clone(), ids)
+        streamed_blobs(self.client.clone(), ids)
     }
+
+    async fn trusted(&self) -> Result<Followed> {
+        crate::known::trusted(&self.workspace, &self.client, &self.key).await
+    }
+}
+
+pub(crate) async fn answered(client: &Client, request: &statesync::Request) -> Result<Response> {
+    client.post(route::SYNC, request).await.map_err(unurled)
 }
 
 pub fn streamed_blobs(
@@ -53,13 +78,13 @@ fn unurled(error: node_client::Error) -> Error {
     Error::Client(error.without_url())
 }
 
-fn at_or_below(head: &Response, past: u64) -> bool {
+pub(crate) fn at_or_below(head: &Response, past: u64) -> bool {
     matches!(head, Response::Head(head) if head.tip.height <= past)
 }
 
 type Body = Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>>;
 
-struct Applied {
+pub(crate) struct Applied {
     body: Body,
     read: Vec<u8>,
 }
@@ -78,7 +103,7 @@ impl Applied {
         }
     }
 
-    async fn above(mut self, past: u64) -> Result<()> {
+    pub(crate) async fn above(mut self, past: u64) -> Result<()> {
         loop {
             let line = self.framed().await?;
             let Some(line) = line else {
@@ -91,14 +116,14 @@ impl Applied {
         }
     }
 
-    fn under(mut self, held: Held) -> Held {
+    pub(crate) fn under(mut self, held: Held) -> Held {
         let ending: Ending =
             Box::pin(async move { while let Some(Ok(_)) = self.body.next().await {} });
         Held { ending, ..held }
     }
 }
 
-async fn opened(client: &Client) -> Result<(Held, Applied)> {
+pub(crate) async fn opened(client: &Client) -> Result<(Held, Applied)> {
     let response = client
         .opened(route::SYNC_HOLD, Vec::new())
         .await
@@ -140,7 +165,7 @@ fn undecoded(refusal: Refusal) -> Error {
 impl Fault for Error {
     fn failure(&self) -> Failure {
         match self {
-            Error::Client(error) => error
+            Error::Client(error) | Error::SourceUnfollowed(Unfollowed::Unanswered(error)) => error
                 .transient()
                 .map_or(Failure::Definite, Failure::Transient),
             _ => Failure::Definite,

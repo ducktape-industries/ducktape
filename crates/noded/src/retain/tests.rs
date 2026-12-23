@@ -1,8 +1,10 @@
 use abi::carrier::{self, halo};
-use abi::reason;
 use abi::role::halo::{Grants, Slot};
+use abi::{Outcome, reason};
+use fixture_halo::Op;
 
-use super::placed;
+use super::{placed, placed_on};
+use crate::view::tests::{Hosted, hosted_without_access};
 
 fn slots(slots: Vec<halo::Granted>) -> Vec<u8> {
     abi::encode(&carrier::Answer::Halo(halo::Answer::Slots {
@@ -26,6 +28,43 @@ fn a_node_the_halo_role_places_a_slot_on_holds() {
         grants: Grants::default(),
     };
     assert!(matches!(placed(&slots(vec![granted])), Ok(true)));
+}
+
+async fn holds(hosted: &Hosted, node: &[u8]) -> bool {
+    let state = hosted.host.snapshot().unwrap();
+    placed_on(state, 0, node.to_vec()).await.unwrap()
+}
+
+fn all_applied(block: &host::Applied) {
+    for receipt in &block.submissions {
+        assert!(
+            matches!(receipt.outcome, Outcome::Applied { .. }),
+            "{receipt:?}"
+        );
+    }
+}
+
+#[test]
+fn a_strangers_node_holds_once_any_account_claimed_it_and_placed_a_program_on_it() {
+    hosted_without_access(|mut hosted| async move {
+        let stranger = vec![7; 32];
+        let owner = 1;
+        let register = carrier::Act::Halo(halo::Act::Register { owner });
+        let registers = vec![(carrier::PROGRAM, abi::encode(&register))];
+        all_applied(&hosted.apply_signed(stranger.clone(), 1, registers).await);
+        assert!(!holds(&hosted, &stranger).await);
+
+        let claim = Op::Claim {
+            node: stranger.clone(),
+        };
+        let place = Op::PlaceOn {
+            node: stranger.clone(),
+            program: "compute".to_owned(),
+        };
+        let takes = vec![("halo", abi::encode(&claim)), ("halo", abi::encode(&place))];
+        all_applied(&hosted.apply(2, takes).await);
+        assert!(holds(&hosted, &stranger).await);
+    });
 }
 
 #[test]

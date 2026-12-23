@@ -9,7 +9,7 @@ use futures::StreamExt as _;
 use node_home::adopted::{self, Due, Role};
 
 use super::TARGET;
-use super::run::{Served, fetched, held_roles};
+use super::run::{Served, fetched_from, held_roles};
 use super::state::{asked, moved_at};
 use crate::{Error, LightNode, Seek, Sought};
 
@@ -129,8 +129,8 @@ async fn proven(
 }
 
 async fn body(served: &Served, blob: BlobId) -> Result<Vec<u8>, String> {
-    let held = fetched(served, &served.client, blob).await;
-    let held = held.map_err(|refusal| refusal.sentence)?;
+    let held = fetched_from(served, &served.client, &[blob]).await;
+    let held = held.map_err(|refusal| refusal.sentence)?.pop().flatten();
     let held =
         held.ok_or_else(|| format!("the halo's node does not hold the blob {blob:?} yet"))?;
     Ok(held.body)

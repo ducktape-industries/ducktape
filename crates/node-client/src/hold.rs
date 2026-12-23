@@ -13,11 +13,11 @@ use futures::StreamExt as _;
 use tokio::sync::watch;
 
 use crate::wire::Status;
-use crate::{Client, Error, Heights, Result};
+use crate::{BlobsHeld, Client, Error, Heights, Result};
 
 pub trait HoldSource {
     fn status(&self) -> impl Future<Output = Result<Status>> + Send;
-    fn hold_blobs(&self, hold: &Frame) -> impl Future<Output = Result<Heights>> + Send;
+    fn hold_blobs(&self, hold: &Frame) -> impl Future<Output = Result<BlobsHeld>> + Send;
 }
 
 impl HoldSource for Client {
@@ -25,7 +25,7 @@ impl HoldSource for Client {
         Client::status(self)
     }
 
-    fn hold_blobs(&self, hold: &Frame) -> impl Future<Output = Result<Heights>> + Send {
+    fn hold_blobs(&self, hold: &Frame) -> impl Future<Output = Result<BlobsHeld>> + Send {
         Client::hold_blobs(self, hold)
     }
 }
@@ -37,9 +37,9 @@ pub struct Wanted {
 }
 
 pub enum Holding<'a> {
-    Held {
-        from: u64,
-    },
+    /// Everything released past the height wanted, unless the node says some of it had left up to a
+    /// `later` one.
+    Held { from: u64, later: Option<u64> },
     Unheld {
         from: u64,
         error: &'a Error,
@@ -55,6 +55,7 @@ pub struct Holder<'a, S> {
 
 struct Open {
     answer: Heights,
+    reaches: Option<u64>,
     renews_at: u64,
 }
 
@@ -75,10 +76,11 @@ impl<S: HoldSource> Holder<'_, S> {
                 if asks {
                     match self.opened(from).await {
                         Ok(opened) => {
+                            let later = opened.reaches.filter(|reaches| *reaches > from);
                             open = Some(opened);
                             due = false;
                             asks_from = 0;
-                            told(Holding::Held { from });
+                            told(Holding::Held { from, later });
                         }
                         Err((error, epoch)) => {
                             let refused = error.transient().is_none();
@@ -117,14 +119,22 @@ impl<S: HoldSource> Holder<'_, S> {
         }
     }
 
+    /// The height past which the node still has every blob it released, asked by a reader at `from`:
+    /// `from` itself, or a higher one where the node let some go. An older node does not say.
+    pub async fn reaches(&self, from: u64) -> Result<Option<u64>> {
+        let opened = self.opened(from).await.map_err(|(error, _)| error)?;
+        Ok(opened.reaches)
+    }
+
     async fn opened(&self, from: u64) -> std::result::Result<Open, (Error, u64)> {
         let status = self.source.status().await.map_err(|error| (error, 0))?;
         let epoch = status.epoch_length;
         let anchor = status.anchor();
         let frame = Frame::sign_hold(self.key, self.network, anchor, abi::encode(&from));
-        let answer = (self.source.hold_blobs(&frame).await).map_err(|error| (error, epoch))?;
+        let held = (self.source.hold_blobs(&frame).await).map_err(|error| (error, epoch))?;
         Ok(Open {
-            answer,
+            answer: held.heights,
+            reaches: held.reaches,
             renews_at: anchor.height + ANCHOR_WINDOW / 2,
         })
     }

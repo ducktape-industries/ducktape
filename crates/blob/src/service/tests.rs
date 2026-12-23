@@ -13,6 +13,7 @@ use commonware_runtime::{Runner as _, Supervisor as _, tokio as runtime};
 use halo::{Class, Halo, Lane, Queues, Seat};
 
 use tokio::io::AsyncWriteExt as _;
+use tokio::sync::watch;
 
 use super::{
     Answer, Ask, Config, Due, Kept, Parted, Service, Source, TransferFailure, Turn, answer,
@@ -21,8 +22,20 @@ use super::{
 use crate::contract::{Bundle, Custody, Entry, LANE, bundle_key};
 use crate::{Blobs, Tidier, frame, id_of};
 
+mod fetching;
 mod recovery;
 mod transfers;
+
+fn blobs_lane() -> Lane {
+    Lane {
+        name: LANE.into(),
+        id: 0,
+        cap: Class::Critical,
+        enabled: true,
+        pinned: false,
+        since: 0,
+    }
+}
 
 fn member(context: &runtime::Context, seed: u64) -> (Arc<Halo>, Seat) {
     let identity = PrivateKey::from_seed(seed);
@@ -36,14 +49,7 @@ fn member(context: &runtime::Context, seed: u64) -> (Arc<Halo>, Seat) {
         admission: None,
     };
     let halo = Arc::new(Halo::start(context, identity, config).unwrap());
-    halo.plane().lanes(vec![Lane {
-        name: LANE.into(),
-        id: 0,
-        cap: Class::Critical,
-        enabled: true,
-        pinned: false,
-        since: 0,
-    }]);
+    halo.plane().lanes(vec![blobs_lane()]);
     let seat = Seat {
         key,
         halo: Some(format!("localhost:{}", halo.udp().unwrap().port())),
@@ -83,13 +89,13 @@ fn a_critical_fetch_takes_over_a_client_pull_whose_task_never_runs_again() {
             Config::default(),
         )
         .unwrap();
-        let mut client = pin!(service.fetch(id, Class::Client));
+        let mut client = pin!(service.fetch(id, Class::Client).landed());
         let parked = {
             let _stalled = parked_on.enter();
             client.as_mut().poll(&mut Task::from_waker(Waker::noop()))
         };
         assert!(parked.is_pending(), "the client's pull is under way");
-        let critical = service.fetch(id, Class::Critical);
+        let critical = service.fetch(id, Class::Critical).landed();
         let served = async {
             let mut asks = Vec::new();
             loop {
@@ -134,9 +140,9 @@ fn a_client_pull_whose_request_is_dropped_mid_answer_runs_to_its_end_and_lands()
         .unwrap();
         let mut landed = service.landed();
         let inbound = {
-            let client = service.fetch(id, Class::Client);
+            let client = service.fetch(id, Class::Client).landed();
             tokio::select! {
-                _ = client => panic!("the client's fetch ends before any member answers"),
+                () = client => panic!("the client's fetch ends before any member answers"),
                 inbound = lane.accept() => inbound.unwrap(),
             }
         };
@@ -149,7 +155,7 @@ fn a_client_pull_whose_request_is_dropped_mid_answer_runs_to_its_end_and_lands()
         assert_eq!(counted.completed, 1);
         assert_eq!(counted.cancelled, 0);
         assert_eq!(counted.in_flight, 0);
-        service.fetch(id, Class::Critical).await;
+        service.fetch(id, Class::Critical).landed().await;
         assert_eq!(service.transfers().fetching, counted);
     });
 }
@@ -177,7 +183,7 @@ fn a_partial_file_an_earlier_process_left_is_resumed_and_leaves_nothing_behind()
         let prefix = framed.len() / 2;
         std::fs::write(generation_path(&partial, 5), &framed[..prefix]).unwrap();
         let service = Service::start(asker, earlier, Vec::new(), Config::default()).unwrap();
-        let critical = service.fetch(id, Class::Critical);
+        let critical = service.fetch(id, Class::Critical).landed();
         let served = async {
             let inbound = lane.accept().await.unwrap();
             answer(&store, inbound).await.unwrap();
@@ -553,6 +559,7 @@ fn a_keep_leaves_a_blob_another_pull_owns_to_that_pull() {
 }
 
 struct Offered {
+    moves: watch::Sender<u64>,
     framed: Vec<u8>,
     asked: std::sync::Mutex<Vec<abi::BlobId>>,
 }
@@ -561,6 +568,10 @@ impl Source for Offered {
     async fn blob(&self, id: abi::BlobId) -> Result<Option<Vec<u8>>, &'static str> {
         self.asked.lock().unwrap().push(id);
         Ok(Some(self.framed.clone()))
+    }
+
+    fn moves(&self) -> watch::Receiver<u64> {
+        self.moves.subscribe()
     }
 }
 
@@ -589,6 +600,7 @@ fn a_fetch_no_member_gives_takes_the_blob_from_its_source_after_one_round() {
         )
         .unwrap();
         let source = Offered {
+            moves: watch::Sender::default(),
             framed: framed.clone(),
             asked: std::sync::Mutex::default(),
         };
@@ -600,15 +612,165 @@ fn a_fetch_no_member_gives_takes_the_blob_from_its_source_after_one_round() {
                 Err(TransferFailure::Unserved)
             );
         };
-        tokio::join!(service.fetch_or(id, Class::Critical, &source), lacked);
+        tokio::join!(
+            service
+                .fetch_or(id, Class::Critical, Some(&source))
+                .landed(),
+            lacked
+        );
         assert_eq!(*source.asked.lock().unwrap(), vec![id]);
         assert_eq!(service.store().framed(&id).unwrap(), Some(framed));
         assert_eq!(partials_left(&service), 0);
     });
 }
 
+fn alone(context: &runtime::Context) -> (Service, tempfile::TempDir) {
+    let (asker, asker_seat) = member(&context.child("asker"), 1);
+    asker.seat(vec![asker_seat]);
+    let dir = tempfile::tempdir().unwrap();
+    let store = Blobs::open(dir.path()).unwrap();
+    let service = Service::start(asker, store, Vec::new(), Config::default()).unwrap();
+    (service, dir)
+}
+
 #[test]
-fn bytes_a_source_offers_that_do_not_hash_to_the_id_are_refused_and_the_fetch_asks_again() {
+fn a_fetch_from_its_source_ends_only_once_its_own_landing_has() {
+    runtime::Runner::default().start(|context| async move {
+        let (service, _dir) = alone(&context);
+        let framed = frame("part", b"landing").unwrap();
+        let id = id_of(abi::HashKind::Sha256, &framed).unwrap();
+        let source = Offered {
+            moves: watch::Sender::default(),
+            framed: framed.clone(),
+            asked: std::sync::Mutex::default(),
+        };
+        let landings = service.landed();
+        let before = *landings.borrow();
+        let gate = service.store().gate_copies();
+        let copied = tokio::task::spawn_blocking(move || {
+            gate.reached();
+            gate
+        });
+        let mut fetching = pin!(
+            service
+                .fetch_or(id, Class::Critical, Some(&source))
+                .landed()
+        );
+        let gate = tokio::select! {
+            () = &mut fetching => panic!("the fetch ended while its landing was under way"),
+            gate = copied => gate.unwrap(),
+        };
+        assert!(service.store().has(&id).unwrap());
+        let polled = fetching.as_mut().poll(&mut Task::from_waker(Waker::noop()));
+        assert!(
+            polled.is_pending(),
+            "the store holds the blob, though its landing is under way"
+        );
+        drop(gate);
+        fetching.await;
+        assert_eq!(service.store().framed(&id).unwrap(), Some(framed));
+        assert_eq!(partials_left(&service), 0);
+        assert_eq!(*landings.borrow(), before + 1);
+    });
+}
+
+struct Silent {
+    moves: watch::Sender<u64>,
+    asked: tokio::sync::Notify,
+}
+
+impl Source for Silent {
+    async fn blob(&self, _: abi::BlobId) -> Result<Option<Vec<u8>>, &'static str> {
+        self.asked.notify_one();
+        std::future::pending().await
+    }
+
+    fn moves(&self) -> watch::Receiver<u64> {
+        self.moves.subscribe()
+    }
+}
+
+#[test]
+fn a_fetch_ends_once_another_brings_the_blob_its_source_never_answers_for() {
+    runtime::Runner::default().start(|context| async move {
+        let (service, _dir) = alone(&context);
+        let framed = frame("part", b"brought").unwrap();
+        let id = id_of(abi::HashKind::Sha256, &framed).unwrap();
+        let source = Silent {
+            moves: watch::Sender::default(),
+            asked: tokio::sync::Notify::new(),
+        };
+        let brought = async {
+            source.asked.notified().await;
+            assert_eq!(service.keep(id, framed.clone()).await, Ok(Kept::Landed));
+        };
+        tokio::join!(
+            service
+                .fetch_or(id, Class::Critical, Some(&source))
+                .landed(),
+            brought
+        );
+        assert_eq!(partials_left(&service), 0);
+    });
+}
+
+struct Overtaken<'a> {
+    service: &'a Service,
+    framed: Vec<u8>,
+    owning: std::sync::Mutex<Option<Turn>>,
+    moves: watch::Sender<u64>,
+}
+
+impl Source for Overtaken<'_> {
+    async fn blob(&self, id: abi::BlobId) -> Result<Option<Vec<u8>>, &'static str> {
+        let owning = self.service.inner.turn(&id, Class::Critical);
+        assert!(matches!(owning, Turn::Mine(_)));
+        *self.owning.lock().unwrap() = Some(owning);
+        Ok(Some(self.framed.clone()))
+    }
+
+    fn moves(&self) -> watch::Receiver<u64> {
+        self.moves.subscribe()
+    }
+}
+
+#[test]
+fn a_fetch_ends_once_another_brings_the_blob_a_pull_that_goes_on_owns() {
+    runtime::Runner::default().start(|context| async move {
+        let (service, dir) = alone(&context);
+        let framed = frame("part", b"owned").unwrap();
+        let id = id_of(abi::HashKind::Sha256, &framed).unwrap();
+        let source = Overtaken {
+            service: &service,
+            framed: framed.clone(),
+            owning: std::sync::Mutex::default(),
+            moves: watch::Sender::default(),
+        };
+        let mut fetching = pin!(
+            service
+                .fetch_or(id, Class::Critical, Some(&source))
+                .landed()
+        );
+        let owned = async {
+            while source.owning.lock().unwrap().is_none() {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            () = &mut fetching => panic!("nothing brought the blob yet"),
+            () = owned => {}
+        }
+        let brought = dir.path().join("brought");
+        std::fs::write(&brought, &framed).unwrap();
+        service.store().adopt(&id, &brought).unwrap();
+        fetching.await;
+        assert_eq!(service.store().framed(&id).unwrap(), Some(framed));
+    });
+}
+
+#[test]
+fn bytes_a_source_offers_that_do_not_hash_to_the_id_are_refused_and_the_fetch_asks_again_once_the_source_moves()
+ {
     runtime::Runner::default().start(|context| async move {
         let (holder, holder_seat) = member(&context.child("holder"), 1);
         let (asker, asker_seat) = member(&context.child("asker"), 2);
@@ -632,6 +794,7 @@ fn bytes_a_source_offers_that_do_not_hash_to_the_id_are_refused_and_the_fetch_as
         )
         .unwrap();
         let source = Offered {
+            moves: watch::Sender::default(),
             framed: frame("part", b"offered").unwrap(),
             asked: std::sync::Mutex::default(),
         };
@@ -642,11 +805,14 @@ fn bytes_a_source_offers_that_do_not_hash_to_the_id_are_refused_and_the_fetch_as
                 Err(TransferFailure::Unserved)
             );
             store.write(&id, &framed).unwrap();
+            source.moves.send_modify(|moves| *moves += 1);
             let inbound = lane.accept().await.unwrap();
             answer(&store, inbound).await.unwrap();
         };
         tokio::join!(
-            service.fetch_or(id, Class::Critical, &source),
+            service
+                .fetch_or(id, Class::Critical, Some(&source))
+                .landed(),
             given_on_the_second_round
         );
         assert_eq!(*source.asked.lock().unwrap(), vec![id]);
@@ -656,6 +822,7 @@ fn bytes_a_source_offers_that_do_not_hash_to_the_id_are_refused_and_the_fetch_as
 }
 
 struct Unserving {
+    moves: watch::Sender<u64>,
     asked: std::sync::Mutex<Vec<abi::BlobId>>,
 }
 
@@ -663,6 +830,10 @@ impl Source for Unserving {
     async fn blob(&self, id: abi::BlobId) -> Result<Option<Vec<u8>>, &'static str> {
         self.asked.lock().unwrap().push(id);
         Ok(None)
+    }
+
+    fn moves(&self) -> watch::Receiver<u64> {
+        self.moves.subscribe()
     }
 }
 
@@ -691,6 +862,7 @@ fn a_fetch_no_member_gives_and_its_source_does_not_serve_is_unheld_after_one_rou
         )
         .unwrap();
         let source = Unserving {
+            moves: watch::Sender::default(),
             asked: std::sync::Mutex::default(),
         };
         let lacked = async {
@@ -700,11 +872,62 @@ fn a_fetch_no_member_gives_and_its_source_does_not_serve_is_unheld_after_one_rou
                 Err(TransferFailure::Unserved)
             );
         };
-        let (fetched, ()) = tokio::join!(service.fetch_or(id, Class::Critical, &source), lacked);
+        let mut fetching = service.fetch_or(id, Class::Critical, Some(&source));
+        let (fetched, ()) = tokio::join!(fetching.next(), lacked);
         assert_eq!(fetched, super::Fetched::Unheld);
         assert_eq!(*source.asked.lock().unwrap(), vec![id]);
         assert!(!service.store().has(&id).unwrap());
         assert_eq!(partials_left(&service), 0);
+    });
+}
+
+/// A source that drops its first request, and nothing about it changes after.
+struct Dropping {
+    moves: watch::Sender<u64>,
+    framed: Vec<u8>,
+    dropped: std::sync::atomic::AtomicBool,
+}
+
+impl Source for Dropping {
+    async fn blob(&self, _: abi::BlobId) -> Result<Option<Vec<u8>>, &'static str> {
+        match self.dropped.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            true => Ok(Some(self.framed.clone())),
+            false => Err("source_dropped"),
+        }
+    }
+
+    fn moves(&self) -> watch::Receiver<u64> {
+        self.moves.subscribe()
+    }
+}
+
+#[test]
+fn a_fetch_whose_only_source_dropped_it_once_asks_again_as_the_network_goes_on() {
+    runtime::Runner::default().start(|context| async move {
+        let (asker, asker_seat) = member(&context.child("asker"), 1);
+        asker.seat(vec![asker_seat]);
+        let framed = frame("part", b"dropped once").unwrap();
+        let id = id_of(abi::HashKind::Sha256, &framed).unwrap();
+        let fetched = tempfile::tempdir().unwrap();
+        let store = Blobs::open(fetched.path()).unwrap();
+        let service = Service::start(asker, store, Vec::new(), Config::default()).unwrap();
+        let source = Dropping {
+            moves: watch::Sender::default(),
+            framed: framed.clone(),
+            dropped: std::sync::atomic::AtomicBool::default(),
+        };
+        let heard = service.heard();
+        let blocks = async {
+            loop {
+                heard.went_on();
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            () = service.fetch_or(id, Class::Critical, Some(&source)).landed() => {}
+            () = blocks => {}
+        }
+        assert_eq!(service.store().framed(&id).unwrap(), Some(framed));
     });
 }
 
@@ -1374,4 +1597,78 @@ async fn an_answer_reads_back_and_a_longer_one_is_refused_on_its_length_alone() 
     assert_eq!(read_answer(&mut wire.as_slice()).await, Ok(longest));
     let claimed = u32::MAX.to_le_bytes();
     assert_eq!(read_answer(&mut claimed.as_slice()).await, Err("malformed"));
+}
+
+#[test]
+fn a_member_whose_stream_broke_before_a_byte_is_not_one_that_lacks_the_blob() {
+    runtime::Runner::default().start(|context| async move {
+        let (holder, holder_seat) = member(&context.child("holder"), 1);
+        let (asker, asker_seat) = member(&context.child("asker"), 2);
+        for halo in [&holder, &asker] {
+            halo.seat(vec![holder_seat.clone(), asker_seat.clone()]);
+        }
+        let framed = frame("part", b"held, and cut before its first byte").unwrap();
+        let id = id_of(abi::HashKind::Sha256, &framed).unwrap();
+        let lane = holder
+            .plane()
+            .streams(LANE, Config::default().backlog.get())
+            .unwrap();
+        let fetched = tempfile::tempdir().unwrap();
+        let service = Service::start(
+            asker,
+            Blobs::open(fetched.path()).unwrap(),
+            Vec::new(),
+            Config::default(),
+        )
+        .unwrap();
+        let cut = async {
+            let mut inbound = lane.accept().await.unwrap();
+            let len = framed.len() as u64;
+            write_answer(&mut inbound.stream, &Answer::Have { len })
+                .await
+                .unwrap();
+            inbound.stream.shutdown().await.unwrap();
+        };
+        let (sought, ()) = tokio::join!(service.seek(id), cut);
+        assert!(!sought);
+        let woken = service
+            .inner
+            .state()
+            .wanted
+            .wake(&super::Wake::Member(&holder_seat.key));
+        assert!(
+            woken,
+            "a change of that member's link asks for the blob again"
+        );
+    });
+}
+
+#[test]
+fn a_blob_found_damaged_is_fetched_again_from_a_member_that_holds_it() {
+    runtime::Runner::default().start(|context| async move {
+        let (holder, holder_seat) = member(&context.child("holder"), 1);
+        let (asker, asker_seat) = member(&context.child("asker"), 2);
+        for halo in [&holder, &asker] {
+            halo.seat(vec![holder_seat.clone(), asker_seat.clone()]);
+        }
+        let framed = frame("part", b"flipped on one disk, whole on another").unwrap();
+        let id = id_of(abi::HashKind::Sha256, &framed).unwrap();
+        let held = tempfile::tempdir().unwrap();
+        let store = Blobs::open(held.path()).unwrap();
+        store.write(&id, &framed).unwrap();
+        let _holding = Service::start(holder, store, Vec::new(), Config::default()).unwrap();
+        let damaged = tempfile::tempdir().unwrap();
+        let store = Blobs::open(damaged.path()).unwrap();
+        store.write(&id, &framed).unwrap();
+        let service = Service::start(asker, store, Vec::new(), Config::default()).unwrap();
+        let mut landed = service.landed();
+        service.store().damage(&id);
+        let read = service.store().framed(&id).unwrap();
+        assert!(
+            read.is_none_or(|read| read == framed),
+            "a read that found the damage answers nothing false"
+        );
+        landed.wait_for(|landed| *landed == 1).await.unwrap();
+        assert_eq!(service.store().framed(&id).unwrap(), Some(framed));
+    });
 }

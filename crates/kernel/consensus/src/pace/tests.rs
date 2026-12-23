@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use node::Block;
 
-use super::{Dated, Pace};
+use super::{Dated, Kept, Pace};
 use crate::{Cadence, Timeouts};
 
 const BLOCK_TIME: u64 = 1_000;
@@ -59,6 +59,17 @@ fn a_parent_whose_time_is_not_when_it_was_made_is_rested_on_one_block_time() {
         by_a_slower_clock.rest(&block(5, NOW - 8_000), NOW),
         ms(1_000)
     );
+}
+
+#[test]
+fn what_a_validator_made_of_the_last_times_holds_through_a_change_of_the_block_time() {
+    let seen = Kept::default();
+    let paced = |block_time| {
+        let cadence = Cadence::new(ms(block_time), Timeouts::default()).unwrap();
+        Pace::keeping(cadence, seen.clone()).among(4)
+    };
+    taken(&paced(BLOCK_TIME), 5, NOW - 9_000, NOW - 9_000, NOW);
+    assert_eq!(paced(250).rest(&block(5, NOW - 9_000), NOW), ms(250));
 }
 
 #[test]

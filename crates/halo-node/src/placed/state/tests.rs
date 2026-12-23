@@ -6,7 +6,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tokio::sync::watch;
 
-use super::{Entries, Failed, ROLES, asked, failed, held, lacking, moved_at, roles_told};
+use super::{
+    Entries, Failed, Moved, ROLES, asked, codes_moved, failed, held, lacking, placements_moved,
+    roles_told,
+};
 
 fn roles(halo: &str) -> Roles {
     Roles::declared([(HALO, halo)]).unwrap()
@@ -63,9 +66,20 @@ fn told_roles_are_held_unverified_or_once_a_close_proves_them_as_told() {
 
 #[test]
 fn placements_move_at_their_seed_and_at_each_block_that_writes_under_them_only() {
-    assert_eq!(moved_at(&Pushed::Seeded { height: 7 }), Some(7));
-    assert_eq!(moved_at(&block(8, vec![(b"p/k".to_vec(), None)])), Some(8));
-    assert_eq!(moved_at(&block(9, Vec::new())), None);
+    let seeded = placements_moved(&Pushed::Seeded { height: 7 });
+    assert_eq!(seeded, Some(Moved::Placements));
+    let written = placements_moved(&block(8, vec![(b"p/k".to_vec(), None)]));
+    assert_eq!(written, Some(Moved::Placements));
+    assert_eq!(placements_moved(&block(9, Vec::new())), None);
+}
+
+#[test]
+fn a_live_code_moves_by_its_programs_name_and_every_code_when_the_follow_begins_anew() {
+    let seeded = codes_moved(&Pushed::Seeded { height: 7 });
+    assert_eq!(seeded, Some(Moved::EveryCode));
+    let written = codes_moved(&block(8, vec![(b"compute".to_vec(), Some(vec![1]))]));
+    assert_eq!(written, Some(Moved::Codes(vec!["compute".to_owned()])));
+    assert_eq!(codes_moved(&block(9, Vec::new())), None);
 }
 
 fn the_node_failed(status: u16) -> node_client::Error {

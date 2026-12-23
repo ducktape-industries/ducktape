@@ -14,6 +14,7 @@ use super::rows::{CHUNK_BYTES, Chunk, Header, Rows, Taken};
 use crate::{Error, Op, Result};
 
 const CHUNK_BITS: u64 = CHUNK_BYTES as u64 * 8;
+const TORN: &str = "the activity rows do not reach the size their header names";
 
 pub struct Active {
     index: Index,
@@ -51,12 +52,12 @@ impl Active {
         let mut bits = pruned(header.pruned_chunks)?;
         for (expected, (n, chunk)) in (header.pruned_chunks..).zip(rows.chunks(header)?) {
             if n != expected {
-                return Err(torn());
+                return Err(rows.unread(TORN));
             }
             bits.push_chunk(&chunk);
         }
         if bits.len() < header.size {
-            return Err(torn());
+            return Err(rows.unread(TORN));
         }
         bits.truncate(header.size);
         Ok(Active {
@@ -259,8 +260,4 @@ pub(super) fn prefix(key: &Digest) -> u64 {
 fn pruned(chunks: u64) -> Result<Prunable<CHUNK_BYTES>> {
     Prunable::new_with_pruned_chunks(chunks as usize)
         .map_err(|error| Error::Corrupt(error.to_string()))
-}
-
-fn torn() -> Error {
-    Error::Corrupt("a commitment's activity rows do not reach the size their header names".into())
 }

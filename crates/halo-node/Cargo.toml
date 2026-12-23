@@ -2,6 +2,7 @@
 name = "halo-node"
 edition.workspace = true
 version.workspace = true
+license.workspace = true
 
 [dependencies]
 abi = { workspace = true }
@@ -28,6 +29,7 @@ http-body-util = "0.1"
 light = { workspace = true }
 async-trait = { workspace = true }
 delivery = { path = "../networking/delivery" }
+disk = { workspace = true }
 runtime = { workspace = true }
 node-client = { workspace = true }
 ducklink = { workspace = true }

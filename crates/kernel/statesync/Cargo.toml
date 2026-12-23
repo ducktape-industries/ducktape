@@ -2,6 +2,7 @@
 name = "statesync"
 edition.workspace = true
 version.workspace = true
+license.workspace = true
 
 [dependencies]
 abi = { workspace = true }
@@ -14,8 +15,10 @@ commonware-parallel = { workspace = true }
 commonware-runtime = { workspace = true }
 commonware-storage = { workspace = true }
 consensus = { workspace = true }
+disk = { workspace = true }
 futures = { workspace = true }
 host = { workspace = true }
+light = { workspace = true }
 node = { workspace = true }
 state = { workspace = true }
 thiserror = { workspace = true }
@@ -25,6 +28,7 @@ tracing = { workspace = true }
 fixture-halo = { path = "../fixtures/halo" }
 blob = { workspace = true, features = ["testkit"] }
 commonware-utils = { workspace = true }
+consensus = { path = "../consensus", features = ["sim"] }
 fixture-programs = { path = "../fixtures/programs" }
 fixture-probe = { path = "../fixtures/probe" }
 fixture-relay = { path = "../fixtures/relay" }

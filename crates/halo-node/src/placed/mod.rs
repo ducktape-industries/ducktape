@@ -63,6 +63,7 @@ use crate::mesh::vouched::{joined, keyed};
 use crate::{Error, LightNode, Result, Seek, Sought, TAKEN_OFF};
 use lane::{Arrival, Lanes};
 use run::{Handing, Placed, Served};
+use state::Moved;
 use tenancy::{Tenancy, Work};
 
 pub(crate) const TARGET: &str = "ducktape::placed";
@@ -95,7 +96,7 @@ pub(crate) struct Host {
 
 enum Woke {
     Head(Option<Head>),
-    Placements,
+    Moved(Moved),
     Closed,
 }
 
@@ -318,23 +319,24 @@ impl Host {
     async fn track(
         &mut self,
         newest: &mut watch::Receiver<Option<Head>>,
-        placements: &mut mpsc::UnboundedReceiver<u64>,
+        placements: &mut mpsc::UnboundedReceiver<Moved>,
     ) -> Result<()> {
         loop {
             match woke(newest, placements).await {
                 Woke::Head(head) => self.headed(head).await,
-                Woke::Placements => self.moved().await,
+                Woke::Moved(moved) => self.moved(&moved).await,
                 Woke::Closed => return Err(Error::Client(node_client::Error::Closed)),
             }
         }
     }
 
-    async fn moved(&mut self) {
+    async fn moved(&mut self, moved: &Moved) {
         self.reconciled = Reconciled::Owed;
         self.own_row = Reconciled::Owed;
         if self.description == Description::Refused {
             self.description = Description::Owed;
         }
+        forget_rewritten(&mut self.unrunnable, moved);
         for unrunnable in self.unrunnable.values_mut() {
             unrunnable.moved();
         }
@@ -1056,9 +1058,17 @@ fn taking_over(
     Some((Arc::new(Handing::new(height)), first))
 }
 
+fn forget_rewritten(unrunnable: &mut BTreeMap<String, Unrunnable>, moved: &Moved) {
+    match moved {
+        Moved::Placements => {}
+        Moved::Codes(programs) => unrunnable.retain(|program, _| !programs.contains(program)),
+        Moved::EveryCode => unrunnable.clear(),
+    }
+}
+
 async fn woke(
     newest: &mut watch::Receiver<Option<Head>>,
-    placements: &mut mpsc::UnboundedReceiver<u64>,
+    placements: &mut mpsc::UnboundedReceiver<Moved>,
 ) -> Woke {
     tokio::select! {
         changed = newest.changed() => match changed {
@@ -1066,7 +1076,7 @@ async fn woke(
             Err(_) => Woke::Closed,
         },
         moved = placements.recv() => match moved {
-            Some(_) => Woke::Placements,
+            Some(moved) => Woke::Moved(moved),
             None => Woke::Closed,
         },
     }

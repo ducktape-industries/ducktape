@@ -252,6 +252,35 @@ pub(super) async fn log_of<E: Context>(daemon: &Daemon<E>, commit: &Commit) -> R
     abi::decode(&blob_body(daemon, &commit.log).await?).map_err(Error::Decode)
 }
 
+pub(super) async fn first_kept<E: Context>(
+    daemon: &Daemon<E>,
+    session: &Session,
+    from: u64,
+) -> Result<Option<(u64, Committed)>> {
+    let read = sessions::Read::Commits {
+        session: session.clone(),
+        after: from.checked_sub(1),
+        limit: 1,
+    };
+    match ask(daemon, read).await? {
+        sessions::Answer::Commits(page) => Ok(page.into_iter().next()),
+        _ => Err(Error::Session(
+            "the sessions role answered commits with something else".into(),
+        )),
+    }
+}
+
+pub(super) async fn kept_commit<E: Context>(
+    daemon: &Daemon<E>,
+    session: &Session,
+    index: u64,
+) -> Result<Option<Committed>> {
+    let kept = first_kept(daemon, session, index).await?;
+    Ok(kept
+        .filter(|(at, _)| *at == index)
+        .map(|(_, committed)| committed))
+}
+
 pub(super) async fn commit_at<E: Context>(
     daemon: &Daemon<E>,
     session: &Session,
@@ -262,23 +291,8 @@ pub(super) async fn commit_at<E: Context>(
         .ok_or_else(|| Error::Session(format!("commit {index} is not kept")))
 }
 
-pub(super) async fn kept_commit<E: Context>(
-    daemon: &Daemon<E>,
-    session: &Session,
-    index: u64,
-) -> Result<Option<Committed>> {
-    let read = sessions::Read::Commits {
-        session: session.clone(),
-        after: index.checked_sub(1),
-        limit: 1,
-    };
-    match ask(daemon, read).await? {
-        sessions::Answer::Commits(page) => Ok(page
-            .into_iter()
-            .find(|(at, _)| *at == index)
-            .map(|(_, committed)| committed)),
-        _ => Err(Error::Session(
-            "the sessions role answered commits with something else".into(),
-        )),
-    }
+pub(super) fn validators<E: Context>(daemon: &Daemon<E>) -> Result<Vec<Vec<u8>>> {
+    let view = daemon.view()?;
+    let epoch = daemon.network.epoch_after(view.tip().height);
+    Ok(view.source().epoch_validators(epoch)?.unwrap_or_default())
 }

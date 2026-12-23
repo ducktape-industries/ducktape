@@ -78,6 +78,7 @@ fn genesis(network: &[u8]) -> Genesis {
         epoch_length: EPOCH,
         time: TIME,
         member_cap: 16,
+        block_time_ms: std::num::NonZeroU64::MIN,
         founder: None,
     }
 }

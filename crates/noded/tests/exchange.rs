@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
 use axum::http::StatusCode;
+use commonware_cryptography::Signer as _;
+use commonware_cryptography::ed25519::PrivateKey;
 use futures::StreamExt as _;
 use noded::Client;
 use statesync::{Exchange as _, Failure, Fault as _, Request, Response};
@@ -10,10 +12,13 @@ fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Runtime::new().unwrap()
 }
 
+fn synced(base: String) -> noded::Synced {
+    let workspace = noded::Workspace::at("no-workspace-yet");
+    noded::Synced::at(Client::new(base), PrivateKey::from_seed(1), &workspace)
+}
+
 async fn failure_of(base: String) -> Failure {
-    let asked = noded::Synced(Client::new(base))
-        .exchange(Request::Head)
-        .await;
+    let asked = synced(base).exchange(Request::Head).await;
     asked.expect_err("the source answered").failure()
 }
 
@@ -117,7 +122,7 @@ async fn streaming(chunks: Vec<Vec<u8>>) -> String {
 
 async fn streamed(base: String, asked: usize) -> Vec<Result<Option<Vec<u8>>, Failure>> {
     let ids = vec![abi::BlobId::Sha1([0; 20]); asked];
-    noded::Synced(Client::new(base))
+    synced(base)
         .stream_blobs(ids)
         .map(|read| read.map_err(|error| error.failure()))
         .collect()
@@ -156,7 +161,7 @@ fn a_blob_answer_that_ends_before_it_brings_a_blob_is_asked_again() {
 }
 
 async fn hold_failure_of(base: String) -> Failure {
-    match noded::Synced(Client::new(base)).hold(None).await {
+    match synced(base).hold(None).await {
         Ok(_) => panic!("the source held a head"),
         Err(error) => error.failure(),
     }
@@ -210,7 +215,7 @@ fn a_hold_whose_head_arrives_in_pieces_takes_it_whole() {
         framed.extend_from_slice(&encoded);
         let chunks = framed.chunks(3).map(<[u8]>::to_vec).collect();
         let base = streaming(chunks).await;
-        let held = noded::Synced(Client::new(base)).hold(None).await.unwrap();
+        let held = synced(base).hold(None).await.unwrap();
         assert_eq!(abi::encode(&held.head), encoded);
         assert_eq!(
             held.hold, None,
@@ -233,7 +238,7 @@ fn a_hold_reads_each_line_after_its_head_and_ends_when_its_answer_does() {
             chunks.push(line);
         }
         let base = streaming(chunks).await;
-        let held = noded::Synced(Client::new(base)).hold(None).await.unwrap();
+        let held = synced(base).hold(None).await.unwrap();
         held.ending.await;
     });
 }
@@ -252,7 +257,7 @@ fn a_hold_takes_its_number_from_the_answer_header() {
             async move { ([("ducktape-hold", "42")], framed) }
         });
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let held = noded::Synced(Client::new(base)).hold(None).await.unwrap();
+        let held = synced(base).hold(None).await.unwrap();
         assert_eq!(abi::encode(&held.head), encoded);
         assert_eq!(held.hold, Some(42));
     });
@@ -299,10 +304,7 @@ fn a_hold_past_a_height_waits_for_the_sources_word_of_a_block_above_it() {
         let line = |height: u64| framed(&height.to_le_bytes());
         let behind = vec![head_at(5), line(6), line(7), line(8)];
         let base = holding(vec![behind, vec![head_at(8)]]).await;
-        let held = noded::Synced(Client::new(base))
-            .hold(Some(7))
-            .await
-            .unwrap();
+        let held = synced(base).hold(Some(7)).await.unwrap();
         let Response::Head(head) = held.head else {
             panic!("the source answered no head");
         };
@@ -314,7 +316,7 @@ fn a_hold_past_a_height_waits_for_the_sources_word_of_a_block_above_it() {
 fn a_hold_whose_answer_ends_before_the_block_it_waits_for_is_asked_again() {
     runtime().block_on(async {
         let base = streaming(vec![head_at(5)]).await;
-        let waited = noded::Synced(Client::new(base)).hold(Some(5)).await;
+        let waited = synced(base).hold(Some(5)).await;
         let Err(error) = waited else {
             panic!("the source held a head");
         };

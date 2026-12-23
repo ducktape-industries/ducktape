@@ -1,9 +1,10 @@
-//! An open founding as the workspace keeps it, in types of its own. The first layout has two
-//! forms on disks: the older starts with its network's name, the newer with four zeros where that
-//! name's length would be. This record's reader is the one place that tells them apart.
-use std::io::{Read, Result, Write};
+//! An open founding as the workspace keeps it, in types of its own. Layout 1 names no scheme for the
+//! founder's key, always Ed25519 then, and has two forms on disks: the older starts with its
+//! network's name, the newer with four zeros where that name's length would be.
+use std::io::{Read, Result};
 
 use abi::founding::{Details, Found, Key, ModelAccount, Named};
+use abi::{Refusal, Scheme};
 use borsh::{BorshDeserialize, BorshSerialize};
 use stored::Stored;
 
@@ -11,6 +12,7 @@ use super::{Record, Recorded};
 
 const NO_NETWORK_NAME: u32 = 0;
 
+#[derive(BorshSerialize, BorshDeserialize)]
 pub(super) struct KeptFounding {
     folder: String,
     input: Input,
@@ -55,6 +57,7 @@ struct KeptAccount {
 #[derive(BorshSerialize, BorshDeserialize)]
 struct KeptKey {
     founded: u64,
+    scheme: Scheme,
     founder: Vec<u8>,
 }
 
@@ -67,30 +70,75 @@ struct KeptNamed {
 
 impl Stored for KeptFounding {
     const RECORD: &'static str = "the workspace's open founding";
-}
+    const LAYOUT: u32 = 2;
 
-impl BorshSerialize for KeptFounding {
-    fn serialize<W: Write>(&self, writer: &mut W) -> Result<()> {
-        NO_NETWORK_NAME.serialize(writer)?;
-        self.folder.serialize(writer)?;
-        self.input.serialize(writer)
+    fn older(layout: u32, body: &[u8]) -> Option<std::result::Result<Self, Refusal>> {
+        (layout == 1).then(|| abi::decode::<Layout1>(body).map(KeptFounding::from))
     }
 }
 
-impl BorshDeserialize for KeptFounding {
+struct Layout1 {
+    folder: String,
+    input: Input1,
+}
+
+#[derive(BorshDeserialize)]
+enum Input1 {
+    Found(KeptFound),
+    Build { details: KeptDetails, key: Key1 },
+    Opened { named: KeptNamed, key: Key1 },
+}
+
+#[derive(BorshDeserialize)]
+struct Key1 {
+    founded: u64,
+    founder: Vec<u8>,
+}
+
+impl BorshDeserialize for Layout1 {
     fn deserialize_reader<R: Read>(reader: &mut R) -> Result<Self> {
         let name = u32::deserialize_reader(reader)?;
         if name == NO_NETWORK_NAME {
-            let (folder, input) = <(String, Input)>::deserialize_reader(reader)?;
-            return Ok(KeptFounding { folder, input });
+            let (folder, input) = <(String, Input1)>::deserialize_reader(reader)?;
+            return Ok(Layout1 { folder, input });
         }
         let name = name.to_le_bytes();
         let mut whole = name.as_slice().chain(reader);
         let (found, folder) = <(KeptFound, String)>::deserialize_reader(&mut whole)?;
-        Ok(KeptFounding {
+        Ok(Layout1 {
             folder,
-            input: Input::Found(found),
+            input: Input1::Found(found),
         })
+    }
+}
+
+impl From<Layout1> for KeptFounding {
+    fn from(first: Layout1) -> KeptFounding {
+        let input = match first.input {
+            Input1::Found(found) => Input::Found(found),
+            Input1::Build { details, key } => Input::Build {
+                details,
+                key: key.into(),
+            },
+            Input1::Opened { named, key } => Input::Opened {
+                named,
+                key: key.into(),
+            },
+        };
+        KeptFounding {
+            folder: first.folder,
+            input,
+        }
+    }
+}
+
+impl From<Key1> for KeptKey {
+    fn from(Key1 { founded, founder }: Key1) -> KeptKey {
+        KeptKey {
+            founded,
+            scheme: Scheme::Ed25519,
+            founder,
+        }
     }
 }
 
@@ -234,14 +282,27 @@ impl From<KeptAccount> for ModelAccount {
 }
 
 impl From<Key> for KeptKey {
-    fn from(Key { founded, founder }: Key) -> KeptKey {
-        KeptKey { founded, founder }
+    fn from(key: Key) -> KeptKey {
+        let Key {
+            founded,
+            scheme,
+            founder,
+        } = key;
+        KeptKey {
+            founded,
+            scheme,
+            founder,
+        }
     }
 }
 
 impl From<KeptKey> for Key {
-    fn from(KeptKey { founded, founder }: KeptKey) -> Key {
-        Key { founded, founder }
+    fn from(kept: KeptKey) -> Key {
+        Key {
+            founded: kept.founded,
+            scheme: kept.scheme,
+            founder: kept.founder,
+        }
     }
 }
 

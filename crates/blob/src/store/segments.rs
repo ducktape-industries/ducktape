@@ -15,8 +15,8 @@ use borsh::{BorshDeserialize, BorshSerialize};
 
 use super::rows::Shared;
 use super::{
-    Decoded, Error, Piece, Result, Usage, framed_len, gone, landing, not_kept, read_at, synced,
-    synced_dir, verified, window, write_at,
+    Decoded, Error, Piece, Result, Usage, framed_len, gone, landing, not_kept, read_at, stored,
+    synced, synced_dir, unreadable, verified, window, write_at,
 };
 use crate::parse;
 
@@ -225,6 +225,15 @@ fn laid(head: &[u8], body: &[u8]) -> Vec<u8> {
     bytes
 }
 
+fn tomb((id, origin): &Put) -> Result<Vec<u8>> {
+    let head = borsh::to_vec(&Head::Tomb {
+        id: *id,
+        segment: origin.segment,
+        at: origin.at,
+    })?;
+    Ok(laid(&head, &[]))
+}
+
 pub(super) fn framed(
     file: &fs::File,
     id: &BlobId,
@@ -233,7 +242,7 @@ pub(super) fn framed(
     once: bool,
 ) -> Result<Vec<u8>> {
     let mut body = vec![0u8; logged.encoded as usize];
-    read_at(file, &mut body, logged.body())?;
+    stored(id, read_at(file, &mut body, logged.body()))?;
     if once {
         not_kept(file, logged.body(), logged.encoded)?;
     }
@@ -282,7 +291,7 @@ pub(super) fn range(
             };
             let decoded = kept.piece(id, piece, || {
                 let mut encoded = vec![0u8; frame.encoded as usize];
-                read_at(file, &mut encoded, at)?;
+                stored(id, read_at(file, &mut encoded, at))?;
                 inflated_frame(id, n, &encoded, hi - lo, frame.crc)
             })?;
             let (first, last) = (from.max(lo) - lo, to.min(hi) - lo);
@@ -303,7 +312,7 @@ fn inflated_whole(id: &BlobId, kind: &str, logged: &Logged, body: &[u8]) -> Resu
 /// The encoded body of a delta record, checked against its checksum.
 pub(super) fn delta_body(file: &fs::File, id: &BlobId, logged: &Logged) -> Result<Vec<u8>> {
     let mut body = vec![0u8; logged.encoded as usize];
-    read_at(file, &mut body, logged.body())?;
+    stored(id, read_at(file, &mut body, logged.body()))?;
     let intact = crc32fast::hash(&body) == logged.crc;
     if !intact {
         return Err(Error::Corrupt(
@@ -394,7 +403,7 @@ fn frames_of(file: &fs::File, id: &BlobId, logged: &Logged, kind: &str) -> Resul
     let corrupt = |why: &str| Error::Corrupt(*id, format!("its record's frame index {why}"));
     let laid = 4 + logged.head as usize;
     let mut bytes = vec![0u8; laid + 4];
-    read_at(file, &mut bytes, logged.at)?;
+    stored(id, read_at(file, &mut bytes, logged.at))?;
     let crc = u32::from_le_bytes([
         bytes[laid],
         bytes[laid + 1],
@@ -434,6 +443,10 @@ pub(super) struct Logged {
 }
 
 impl Logged {
+    pub(super) fn segment(&self) -> u64 {
+        self.segment
+    }
+
     /// The bytes its body takes on disk.
     pub(super) fn encoded(&self) -> u64 {
         self.encoded
@@ -511,7 +524,7 @@ pub(super) struct Plan {
 #[derive(Default)]
 pub(super) struct Round {
     copies: Vec<Copied>,
-    spoiled: Vec<Logged>,
+    spoiled: Vec<(BlobId, Logged)>,
     sources: Vec<u64>,
 }
 
@@ -592,10 +605,14 @@ impl Plan {
         round.sources.push(self.segment);
         for (id, logged, kind) in self.records {
             let mut body = vec![0u8; logged.encoded as usize];
-            read_at(&self.file, &mut body, logged.body())?;
-            let intact = crc32fast::hash(&body) == logged.crc;
+            let read = stored(&id, read_at(&self.file, &mut body, logged.body()));
+            let intact = match read {
+                Ok(()) => crc32fast::hash(&body) == logged.crc,
+                Err(Error::Corrupt(..)) => false,
+                Err(error) => return Err(error),
+            };
             if !intact {
-                round.spoiled.push(logged);
+                round.spoiled.push((id, logged));
                 continue;
             }
             if let Some(base) = logged.base {
@@ -637,7 +654,7 @@ impl Plan {
             } = match carried {
                 Ok(carried) => carried,
                 Err(Error::Corrupt(..) | Error::Collision(_)) => {
-                    round.spoiled.push(logged);
+                    round.spoiled.push((id, logged));
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -668,9 +685,7 @@ impl Plan {
             round.copies.push(Copied::Record { id, from, copy });
         }
         for (put, from, size) in self.tombs {
-            let mut bytes = vec![0u8; size as usize];
-            read_at(&self.file, &mut bytes, from)?;
-            let to = copier.append(&bytes)?;
+            let to = copier.append(&tomb(&put)?)?;
             let from = (self.segment, from);
             round.copies.push(Copied::Tomb {
                 put,
@@ -683,7 +698,20 @@ impl Plan {
     }
 }
 
+pub(super) fn retire<'a>(log: &impl Fn() -> RwLockWriteGuard<'a, Log>, n: u64) -> Result<()> {
+    let naming = log().naming(n)?;
+    for row in naming {
+        log().unname(n, row)?;
+        landing();
+    }
+    log().retire(n)
+}
+
 impl Round {
+    pub(super) fn spoiled(&mut self) -> Vec<(BlobId, Logged)> {
+        std::mem::take(&mut self.spoiled)
+    }
+
     /// Points the index at what the round copied and retires the segments that drained, the log
     /// locked for one row at a time.
     pub(super) fn land<'a>(
@@ -691,9 +719,6 @@ impl Round {
         log: &impl Fn() -> RwLockWriteGuard<'a, Log>,
         copier: &mut Copier,
     ) -> Result<Landed> {
-        for logged in self.spoiled {
-            log().damage(logged.segment, logged.at)?;
-        }
         let mut landed = Landed {
             retired: 0,
             moved: 0,
@@ -708,12 +733,7 @@ impl Round {
             if !drained {
                 continue;
             }
-            let naming = log().naming(n)?;
-            for row in naming {
-                log().unname(n, row)?;
-                landing();
-            }
-            log().retire(n)?;
+            retire(log, n)?;
             landed.retired += 1;
         }
         Ok(landed)

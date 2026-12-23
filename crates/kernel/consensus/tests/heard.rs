@@ -13,7 +13,7 @@ use commonware_utils::acknowledgement::{Acknowledgement as _, Exact};
 use commonware_utils::{NZU32, NZUsize, probability};
 use consensus::{
     Ancestry, Anchor, Cadence, Chain, EngineMux, Marshal, Membership, Network, Roster, SimMesh,
-    Timeouts, Transport,
+    Stores, Timeouts, Transport,
 };
 use futures::StreamExt as _;
 use futures::channel::mpsc;
@@ -48,12 +48,8 @@ impl Chain for Applying {
     }
 }
 
-fn network(epoch_length: u64) -> Network {
-    let block_time = Duration::from_millis(BLOCK_TIME);
-    Network {
-        epoch_length,
-        cadence: Cadence::new(block_time, Timeouts::default()).unwrap(),
-    }
+fn cadence() -> Cadence {
+    Cadence::new(Duration::from_millis(BLOCK_TIME), Timeouts::default()).unwrap()
 }
 
 async fn validate(
@@ -77,7 +73,7 @@ async fn validate(
     };
     let marshal = Marshal::start(
         context.child("marshal"),
-        &name,
+        Stores::alone(&name, 0),
         &network,
         roster.clone(),
         Anchor::Genesis(genesis.clone()),
@@ -102,13 +98,13 @@ async fn validate(
     );
     let root = abi::Root([0; 32]);
     membership
-        .seat(genesis.tip(), root, &validators)
+        .seat(genesis.tip(), root, &validators, cadence())
         .await
         .unwrap();
     while let Some(block) = blocks.next().await {
         if network.closes_an_epoch(block.height) {
             membership
-                .seat(block.tip(), root, &validators)
+                .seat(block.tip(), root, &validators, cadence())
                 .await
                 .unwrap();
         }
@@ -219,7 +215,7 @@ impl Running {
             }
             let quota = Quota::per_second(NZU32!(1024));
             let lanes = SimMesh::new(mesh.oracle.clone(), key.public_key(), quota);
-            let (validators, network) = (validators.clone(), network(epoch_length));
+            let (validators, network) = (validators.clone(), Network { epoch_length });
             let telling = (index == 0).then(|| telling.clone());
             let context = context.child("node").with_attribute("index", index);
             nodes.push(

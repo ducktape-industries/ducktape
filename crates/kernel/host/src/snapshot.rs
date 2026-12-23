@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use abi::kernel::validators;
@@ -19,7 +20,7 @@ use crate::reads::{ReadSet, Recorder};
 use crate::unit::{self, Loaded, Runs, World};
 use crate::{
     Accounts, BLOBS, Error, Flush, Layer, NETWORK, Preconfirmed, Predicted, RECENT, Result,
-    Submission, Tip, bound, corrupt, fresh, member_cap_of, namespace, programs_of, runnable,
+    Submission, Tip, block_time_ms_of, bound, corrupt, fresh, namespace, programs_of, runnable,
     sync_code,
 };
 
@@ -98,8 +99,16 @@ where
         abi::decode(&bytes).map_err(corrupt)
     }
 
-    pub fn member_cap(&self) -> Result<u32> {
-        member_cap_of(&self.committed.view(Vec::new()))
+    pub fn block_time_ms(&self) -> Result<Option<NonZeroU64>> {
+        block_time_ms_of(&self.committed.view(Vec::new()))
+    }
+
+    pub fn paced_since(&self) -> Result<u64> {
+        let row = self
+            .committed
+            .view(Vec::new())
+            .get(NETWORK, namespace::PACED_SINCE)?;
+        row.map_or(Ok(0), |bytes| abi::decode(&bytes).map_err(corrupt))
     }
 
     pub fn epoch_members(&self, epoch: u64) -> Result<Option<Vec<validators::Member>>> {

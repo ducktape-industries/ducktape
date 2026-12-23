@@ -1,6 +1,6 @@
-//! Reads a program asks the kernel for (`$reads`): the call parks its frame, a validator runs the
-//! query off the block path and answers with the reply's blob entry, and once the blobs role holds
-//! that blob the kernel holds it for the caller and resumes the frame.
+//! Reads a program asks the kernel for (`$reads`): the call parks its frame and a validator runs the
+//! query off the block path. Its answer brings the reply, which resumes the caller at once, or names
+//! the reply's blob, which resumes it once the blobs role holds that blob.
 mod preparation;
 #[cfg(test)]
 mod tests;
@@ -12,11 +12,15 @@ use abi::kernel::awaits::{self, Ticket};
 use abi::kernel::validators;
 use abi::role::reads::{self, Entry, Op, PreparationRow, Read, Row, State};
 use abi::version::Version;
-use abi::{BlobId, Cause, Env, Origin, Outcome, ProgramCall, Receipt, Refusal, Scan, reason, role};
+use abi::{
+    BlobId, Cause, Env, HashKind, Origin, Outcome, ProgramCall, ProgramId, Receipt, Refusal, Scan,
+    reason, role,
+};
 use blob::Stage;
 use borsh::BorshDeserialize;
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
+use runtime::price;
 use state::{Overlay, View, Writes};
 
 use crate::parked::Waiter;
@@ -219,6 +223,12 @@ struct Answer {
     outcome: std::result::Result<Entry, Refusal>,
 }
 
+struct Reply {
+    id: Ticket,
+    at: u64,
+    body: Vec<u8>,
+}
+
 fn due_id(key: &[u8]) -> Result<Ticket> {
     key.get(namespace::READS_DUE.len() + 8..)
         .and_then(|rest| <[u8; 8]>::try_from(rest).ok())
@@ -240,6 +250,26 @@ fn bundle_of(put: &Outcome) -> std::result::Result<u64, Refusal> {
         }),
         Outcome::Rejected(refusal) => Err(refusal.clone()),
     }
+}
+
+fn release(bundle: u64, kind: &str) -> blob::contract::Op {
+    blob::contract::Op::Release {
+        from: bundle,
+        to: bundle.saturating_add(1),
+        kind: kind.to_owned(),
+    }
+}
+
+fn given(view: &View<'_>, id: Ticket) -> Result<Option<(ProgramId, Vec<blob::contract::Op>)>> {
+    let Some(open) = row(view, id)? else {
+        return preparation::given(view, id);
+    };
+    Ok(match open.state {
+        State::Asked => None,
+        State::Putting { bundle, read } => {
+            Some((open.requester, vec![release(bundle, &read.entry.kind)]))
+        }
+    })
 }
 
 impl<'a, E> Source<'a, E>
@@ -347,7 +377,9 @@ where
                 };
                 return self.prepare_call(program, ticket, preparation, height, overlay);
             }
-            Ok(Op::Answer { .. } | Op::Ready { .. } | Op::PreparedAnswer { .. }) => {
+            Ok(
+                Op::Answer { .. } | Op::Ready { .. } | Op::PreparedAnswer { .. } | Op::Reply { .. },
+            ) => {
                 let refusal = Refusal::new(
                     reason::UNSUPPORTED,
                     "a program asks $reads to read; only a node answers a read",
@@ -396,12 +428,145 @@ where
                 self.answered(signer, answer, height, time, overlay, stage)
                     .await
             }
+            Ok(Op::Reply { id, at, body }) => {
+                let reply = Reply { id, at, body };
+                self.replied(signer, reply, height, time, overlay, stage)
+                    .await
+            }
             Ok(Op::Ready { id }) => self.ready(id, height, time, overlay, stage).await,
             Ok(Op::PreparedAnswer { id, at, outcome }) => {
                 self.prepared_answer(signer, id, at, outcome, height, time, overlay, stage)
                     .await
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn answerable(
+        &self,
+        signer: &[u8],
+        id: Ticket,
+        at: u64,
+        height: u64,
+        time: u64,
+        overlay: &Overlay,
+        stage: &Stage,
+    ) -> Result<std::result::Result<Row, Refusal>> {
+        let (open, responders) = {
+            let view = self.committed.view(vec![overlay]);
+            (row(&view, id)?, self.seated_over(&view, height)?)
+        };
+        let Some(open) = open else {
+            return Ok(Err(not_open(id)));
+        };
+        let answered = match &open.state {
+            State::Asked => false,
+            State::Putting { .. } if !self.schedule.runs(height, Version::UntilAnswered) => true,
+            State::Putting { read, .. } => {
+                let mut fuel = self.allowance();
+                unit::held(
+                    self.world(height, time),
+                    vec![overlay],
+                    stage,
+                    &[],
+                    &read.entry.id,
+                    &mut fuel,
+                )
+                .await?
+            }
+        };
+        if answered {
+            let answered = format!("read {id} is answered already");
+            return Ok(Err(Refusal::new(reason::WRONG_STATE, answered)));
+        }
+        let theirs_to_answer =
+            responders.is_some_and(|seated| seated.readers(id, open.made).contains(&signer));
+        if !theirs_to_answer {
+            let theirs = format!("read {id} is not this key's to answer");
+            return Ok(Err(Refusal::new(reason::UNAUTHORIZED, theirs)));
+        }
+        let read_since_asked = open.made <= at;
+        let read_by_now = at <= height;
+        let in_bounds = read_since_asked && read_by_now;
+        if !in_bounds {
+            let made = open.made;
+            let stale = format!(
+                "read {id} was asked at {made}; an answer read at {at} is outside {made}..={height}"
+            );
+            return Ok(Err(Refusal::new(reason::INVALID_INPUT, stale)));
+        }
+        Ok(Ok(open))
+    }
+
+    async fn replied(
+        &self,
+        signer: &[u8],
+        reply: Reply,
+        height: u64,
+        time: u64,
+        overlay: &mut Overlay,
+        stage: &mut Stage,
+    ) -> Result<Receipt> {
+        let Reply { id, at, body } = reply;
+        let open = match self
+            .answerable(signer, id, at, height, time, overlay, stage)
+            .await?
+        {
+            Ok(open) => open,
+            Err(refusal) => return Ok(refused(refusal)),
+        };
+        let mut receipt = kernel(Outcome::Applied { output: Vec::new() });
+        self.end_given(id, height, time, &mut receipt, overlay, stage)
+            .await?;
+        let mut frame = self.open_frame(None, overlay)?;
+        self.closed(id, open.made, overlay)?;
+        let awaited = self
+            .awaited(id, height, time, overlay, stage, &mut frame)
+            .await?;
+        if awaited {
+            let answer = match self.keep_reply(&body, stage)? {
+                Ok(entry) => {
+                    self.hold(&open.requester, &entry.id, &row_key(id), height, overlay)?;
+                    Ok(abi::encode(&Read { entry, at }))
+                }
+                Err(refusal) => Err(refusal),
+            };
+            self.resume_read(
+                id,
+                answer,
+                height,
+                time,
+                &mut receipt,
+                overlay,
+                stage,
+                &mut frame,
+            )
+            .await?;
+        }
+        self.close_frame(overlay, &frame);
+        Ok(receipt)
+    }
+
+    fn keep_reply(
+        &self,
+        body: &[u8],
+        stage: &mut Stage,
+    ) -> Result<std::result::Result<Entry, Refusal>> {
+        if let Some(meter) = self.meter {
+            meter.spend(price::kept(body.len() as u64));
+        }
+        let id = match stage.put(HashKind::Sha256, reads::KIND, body) {
+            Ok(id) => id,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let framed = stage
+            .get(&id)
+            .ok_or_else(|| Error::Corrupt("a staged reply is not in the stage".into()))?;
+        Ok(Ok(Entry {
+            id,
+            len: framed.len() as u64,
+            kind: reads::KIND.to_owned(),
+        }))
     }
 
     async fn answered(
@@ -414,51 +579,17 @@ where
         stage: &mut Stage,
     ) -> Result<Receipt> {
         let Answer { id, at, outcome } = answer;
-        let (open, responders) = {
-            let view = self.committed.view(vec![&*overlay]);
-            (row(&view, id)?, self.seated_over(&view, height)?)
+        let mut open = match self
+            .answerable(signer, id, at, height, time, overlay, stage)
+            .await?
+        {
+            Ok(open) => open,
+            Err(refusal) => return Ok(refused(refusal)),
         };
-        let Some(mut open) = open else {
-            return Ok(refused(not_open(id)));
-        };
-        let answered = match &open.state {
-            State::Asked => false,
-            State::Putting { .. } if !self.schedule.runs(height, Version::UntilAnswered) => true,
-            State::Putting { read, .. } => {
-                let mut fuel = self.allowance();
-                unit::held(
-                    self.world(height, time),
-                    vec![&*overlay],
-                    &*stage,
-                    &[],
-                    &read.entry.id,
-                    &mut fuel,
-                )
-                .await?
-            }
-        };
-        if answered {
-            let answered = format!("read {id} is answered already");
-            return Ok(refused(Refusal::new(reason::WRONG_STATE, answered)));
-        }
-        let theirs_to_answer =
-            responders.is_some_and(|seated| seated.readers(id, open.made).contains(&signer));
-        if !theirs_to_answer {
-            let theirs = format!("read {id} is not this key's to answer");
-            return Ok(refused(Refusal::new(reason::UNAUTHORIZED, theirs)));
-        }
-        let read_since_asked = open.made <= at;
-        let read_by_now = at <= height;
-        let in_bounds = read_since_asked && read_by_now;
-        if !in_bounds {
-            let made = open.made;
-            let stale = format!(
-                "read {id} was asked at {made}; an answer read at {at} is outside {made}..={height}"
-            );
-            return Ok(refused(Refusal::new(reason::INVALID_INPUT, stale)));
-        }
-        let mut frame = self.open_frame(None, overlay)?;
         let mut receipt = kernel(Outcome::Applied { output: Vec::new() });
+        self.end_given(id, height, time, &mut receipt, overlay, stage)
+            .await?;
+        let mut frame = self.open_frame(None, overlay)?;
         let awaited = self
             .awaited(id, height, time, overlay, stage, &mut frame)
             .await?;
@@ -540,7 +671,7 @@ where
                 .ready_preparation(id, height, time, overlay, stage)
                 .await;
         };
-        let State::Putting { read, .. } = open.state else {
+        let State::Putting { bundle, read } = open.state else {
             let early = format!("read {id} is not answered yet");
             return Ok(refused(Refusal::new(reason::WRONG_STATE, early)));
         };
@@ -571,6 +702,19 @@ where
                 height,
                 overlay,
             )?;
+        }
+        self.end_custody(
+            &open.requester,
+            vec![release(bundle, &read.entry.kind)],
+            height,
+            time,
+            &mut receipt,
+            overlay,
+            stage,
+            &mut frame,
+        )
+        .await?;
+        if awaited {
             let answer = Ok(abi::encode(&read));
             self.resume_read(
                 id,
@@ -610,11 +754,13 @@ where
                 return Ok(());
             };
             let id = due_id(&entry.key)?;
+            let mut receipt = kernel(Outcome::Applied { output: Vec::new() });
+            self.end_given(id, height, time, &mut receipt, overlay, stage)
+                .await?;
+            let mut frame = self.open_frame(None, overlay)?;
             overlay.delete(PARKED, entry.key);
             overlay.delete(PARKED, row_key(id));
             overlay.delete(PARKED, preparation::key(id));
-            let mut frame = self.open_frame(None, overlay)?;
-            let mut receipt = kernel(Outcome::Applied { output: Vec::new() });
             let awaited = self
                 .awaited(id, height, time, overlay, stage, &mut frame)
                 .await?;
@@ -694,15 +840,6 @@ where
         stage: &mut Stage,
         frame: &mut Frame<'a>,
     ) -> Result<Receipt> {
-        let blobs = self.role(role::BLOBS)?.clone();
-        let requester = self.runs_as(requester, height);
-        let sender = match self
-            .account_of(requester, height, time, overlay, stage, frame)
-            .await?
-        {
-            Ok(sender) => sender,
-            Err(refusal) => return Ok(rejected(&blobs, refusal)),
-        };
         let put = blob::contract::Op::Put {
             blobs: entries
                 .iter()
@@ -713,8 +850,79 @@ where
                 })
                 .collect(),
         };
+        self.tell_blobs(requester, &put, height, time, overlay, stage, frame)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn end_given(
+        &self,
+        id: Ticket,
+        height: u64,
+        time: u64,
+        receipt: &mut Receipt,
+        overlay: &mut Overlay,
+        stage: &mut Stage,
+    ) -> Result<()> {
+        let given = given(&self.committed.view(vec![&*overlay]), id)?;
+        let Some((requester, ended)) = given else {
+            return Ok(());
+        };
+        let mut frame = self.open_frame(None, overlay)?;
+        self.end_custody(
+            &requester, ended, height, time, receipt, overlay, stage, &mut frame,
+        )
+        .await?;
+        self.close_frame(overlay, &frame);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn end_custody(
+        &self,
+        requester: &str,
+        ended: Vec<blob::contract::Op>,
+        height: u64,
+        time: u64,
+        receipt: &mut Receipt,
+        overlay: &mut Overlay,
+        stage: &mut Stage,
+        frame: &mut Frame<'a>,
+    ) -> Result<()> {
+        if !self.schedule.runs(height, Version::Growth) {
+            return Ok(());
+        }
+        for op in ended {
+            let told = self
+                .tell_blobs(requester, &op, height, time, overlay, stage, frame)
+                .await?;
+            receipt.nested.push(told);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn tell_blobs(
+        &self,
+        requester: &str,
+        op: &blob::contract::Op,
+        height: u64,
+        time: u64,
+        overlay: &mut Overlay,
+        stage: &mut Stage,
+        frame: &mut Frame<'a>,
+    ) -> Result<Receipt> {
+        let blobs = self.role(role::BLOBS)?.clone();
+        let requester = self.runs_as(requester, height);
+        let sender = match self
+            .account_of(requester, height, time, overlay, stage, frame)
+            .await?
+        {
+            Ok(sender) => sender,
+            Err(refusal) => return Ok(rejected(&blobs, refusal)),
+        };
         let env = self.env(&blobs, requester, sender, Cause::Direct, height, time);
-        let call = ProgramCall::Execute(abi::encode(&put));
+        let call = ProgramCall::Execute(abi::encode(op));
         let ran =
             Box::pin(self.run_frame(&blobs, call, env, Waiter::Nobody, overlay, stage, frame, 1))
                 .await?;

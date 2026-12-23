@@ -123,8 +123,12 @@ impl<E: Context> Daemon<E> {
                 tip
             )));
         };
-        let Some(oldest) = self.head(since).await? else {
+        let Some(asked) = self.head(since).await? else {
             return Ok(Err(format!("the node keeps no block at {since}")));
+        };
+        let oldest = match judged_from(since, tip, view.paced_since) {
+            from if from == since => asked,
+            from => self.head(from).await?.unwrap_or(asked),
         };
         let members = self
             .network()
@@ -137,7 +141,7 @@ impl<E: Context> Daemon<E> {
             })
             .collect();
         let now_ms = self.now();
-        let block_time_ms = self.network.cadence.block_time_ms();
+        let block_time_ms = view.block_time.as_millis() as u64;
         let remembered = self.slowed.remembered();
         let before = remembered.partition_point(|kept| kept.slow.height < since);
         let answered = &remembered[before..];
@@ -182,12 +186,19 @@ fn read_tip(published: u64, recorded: Option<(u64, u64)>) -> Result<u64> {
     Ok(newest.min(published))
 }
 
+fn judged_from(since: u64, tip: u64, paced_since: u64) -> u64 {
+    let last_of_the_pace_before = paced_since.saturating_sub(1);
+    since.max(last_of_the_pace_before.min(tip))
+}
+
 fn rate(oldest: Head, tip: u64, now_ms: u64, block_time_ms: u64) -> Rate {
     let blocks = tip.saturating_sub(oldest.height);
     let seconds = now_ms.saturating_sub(oldest.time) as f64 / 1000.0;
-    let blocks_per_s = (seconds > 0.0).then(|| blocks as f64 / seconds);
+    let per_s = |blocks: u64| (seconds > 0.0).then(|| blocks as f64 / seconds);
+    let blocks_per_s = per_s(blocks);
     let floor = RATE_FLOOR_SHARE * 1000.0 / block_time_ms as f64;
-    let below_floor = blocks_per_s.is_some_and(|per_s| per_s < floor);
+    let with_the_next = per_s(blocks.saturating_add(1));
+    let below_floor = with_the_next.is_some_and(|per_s| per_s < floor);
     Rate {
         since: oldest.height,
         blocks,
@@ -463,6 +474,38 @@ mod tests {
         let unmeasured = rate(oldest, 10, 1_000, 1_000);
         assert_eq!(unmeasured.blocks_per_s, None);
         assert!(!unmeasured.below_floor);
+    }
+
+    #[test]
+    fn a_window_is_judged_only_by_the_pace_its_blocks_ran_at() {
+        let founded = 0;
+        assert_eq!(judged_from(40, 100, founded), 40);
+        let voted = 91;
+        assert_eq!(
+            judged_from(40, 100, voted),
+            90,
+            "from the last block of the pace before"
+        );
+        assert_eq!(judged_from(95, 100, voted), 95);
+        let closing_block = 90;
+        assert_eq!(judged_from(40, closing_block, voted), closing_block);
+        let last_of_the_pace_before = Head {
+            height: 90,
+            id: [0; 32],
+            time: 90_000,
+        };
+        let begins = |tip, now_ms| rate(last_of_the_pace_before, tip, now_ms, 500);
+        assert!(
+            !begins(90, 90_400).below_floor,
+            "its first block is being made"
+        );
+        assert!(!begins(91, 90_950).below_floor);
+        assert!(!begins(100, 95_100).below_floor);
+        assert!(begins(90, 91_000).below_floor, "its first block is late");
+        assert!(
+            begins(100, 100_000).below_floor,
+            "ten blocks at the pace before"
+        );
     }
 
     #[test]

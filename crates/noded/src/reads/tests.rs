@@ -57,6 +57,7 @@ fn genesis(members: &[&[u8]]) -> Genesis {
         epoch_length: EPOCH_LENGTH,
         time: TIME,
         member_cap: 16,
+        block_time_ms: std::num::NonZeroU64::MIN,
         founder: None,
         queries: validators::QueryPolicy::Signed,
     }
@@ -393,8 +394,41 @@ fn what_the_node_refuses_of_an_answer_is_the_answer_its_asker_hears() {
     let told = Op::Answer {
         id: 7,
         at: 1,
-        outcome: Err(too_big),
+        outcome: Err(too_big.clone()),
     };
     assert_eq!(saying.op, told);
     assert!(saying.reply.is_none());
+    saying.op = Op::Reply {
+        id: 7,
+        at: 1,
+        body: b"found".to_vec(),
+    };
+    untaken(7, &mut saying, too_big);
+    assert_eq!(saying.op, told);
+}
+
+#[test]
+fn a_reply_of_one_piece_goes_in_the_answer_s_frame_and_any_other_as_a_blob_beside_it() {
+    let piece = vec![7; blob::FRAME_BYTES as usize];
+    let longer = vec![7; piece.len() + 1];
+    let (op, beside) = given(7, 1, piece.clone(), true).unwrap();
+    assert!(beside.is_none());
+    let reply = Op::Reply {
+        id: 7,
+        at: 1,
+        body: piece.clone(),
+    };
+    assert!(op == reply, "the frame brings the reply whole");
+    for (body, replies) in [(longer, true), (piece, false)] {
+        let (op, beside) = given(7, 1, body.clone(), replies).unwrap();
+        let beside = beside.expect("the reply travels beside the frame");
+        assert!(beside.framed == blob::frame(reads::KIND, &body).unwrap());
+        let Op::Answer {
+            outcome: Ok(named), ..
+        } = op
+        else {
+            panic!("the answer names the blob");
+        };
+        assert_eq!(named.id, beside.entries[0].id);
+    }
 }

@@ -41,10 +41,21 @@ enum Failed {
     Refused,
 }
 
+/// What moved of what the halo reads its placements from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Moved {
+    /// Its own row, its slots or the grants they run with.
+    Placements,
+    /// The live code of these programs was written.
+    Codes(Vec<String>),
+    /// The follow of the live codes began anew: any of them may have been written unheard.
+    EveryCode,
+}
+
 pub(crate) async fn followed(
     served: Arc<Served>,
     me: Vec<u8>,
-    moved: mpsc::UnboundedSender<u64>,
+    moved: mpsc::UnboundedSender<Moved>,
 ) -> String {
     let mut heads = served.newest.subscribe();
     let client = &served.client;
@@ -266,7 +277,7 @@ fn roles_told(pushed: Pushed, seed: &mut Entries) -> Result<Option<Roles>, Strin
 fn following(
     served: &Arc<Served>,
     me: &[u8],
-    moved: &mpsc::UnboundedSender<u64>,
+    moved: &mpsc::UnboundedSender<Moved>,
     ended: &mpsc::UnboundedSender<String>,
     held: Option<Following>,
     halo: Option<String>,
@@ -281,10 +292,16 @@ fn following(
         served.clone(),
         halo.clone(),
         halo_prefixes(me),
+        placements_moved,
         moved.clone(),
     );
-    let roster = super::query::ROSTER.to_owned();
-    let coded = self::placed(served.clone(), roster, vec![Vec::new()], moved.clone());
+    let coded = self::placed(
+        served.clone(),
+        super::query::ROSTER.to_owned(),
+        vec![Vec::new()],
+        codes_moved,
+        moved.clone(),
+    );
     let ended = ended.clone();
     let task = tokio::spawn(async move {
         let why = tokio::select! {
@@ -313,7 +330,8 @@ async fn placed(
     served: Arc<Served>,
     halo: String,
     prefixes: Vec<Vec<u8>>,
-    moved: mpsc::UnboundedSender<u64>,
+    read: fn(&Pushed) -> Option<Moved>,
+    moved: mpsc::UnboundedSender<Moved>,
 ) -> String {
     let mut heads = served.newest.subscribe();
     let client = &served.client;
@@ -324,10 +342,10 @@ async fn placed(
             Err(why) => return format!("the node refused to follow {halo}'s placements: {why}"),
         };
         while let Some(Ok(pushed)) = stream.next().await {
-            let Some(height) = moved_at(&pushed) else {
+            let Some(told) = read(&pushed) else {
                 continue;
             };
-            if moved.send(height).is_err() {
+            if moved.send(told).is_err() {
                 return "the halo stopped hearing its placements".to_owned();
             }
         }
@@ -338,6 +356,23 @@ pub(crate) fn moved_at(pushed: &Pushed) -> Option<u64> {
     match pushed {
         Pushed::Seeded { height } => Some(*height),
         Pushed::Block { height, writes, .. } => (!writes.is_empty()).then_some(*height),
+        Pushed::Seed { .. } | Pushed::Answer { .. } | Pushed::Flushed { .. } => None,
+    }
+}
+
+fn placements_moved(pushed: &Pushed) -> Option<Moved> {
+    moved_at(pushed).map(|_| Moved::Placements)
+}
+
+fn codes_moved(pushed: &Pushed) -> Option<Moved> {
+    match pushed {
+        Pushed::Seeded { .. } => Some(Moved::EveryCode),
+        Pushed::Block { writes, .. } => {
+            let programs: Vec<String> = (writes.iter())
+                .map(|(program, _)| String::from_utf8_lossy(program).into_owned())
+                .collect();
+            (!programs.is_empty()).then_some(Moved::Codes(programs))
+        }
         Pushed::Seed { .. } | Pushed::Answer { .. } | Pushed::Flushed { .. } => None,
     }
 }

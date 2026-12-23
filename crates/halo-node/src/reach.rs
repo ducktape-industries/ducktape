@@ -151,29 +151,6 @@ pub async fn reached<E: commonware_runtime::Metrics>(
     }
 }
 
-/// Reaches the source a workspace of `network` kept, as `key`, whose own halo is not running.
-pub async fn reached_again<E: commonware_runtime::Metrics>(
-    context: &E,
-    key: &PrivateKey,
-    kept: &Kept,
-    network: &str,
-    listed: &Coordinators,
-    dir: &Path,
-) -> Result<Reached> {
-    match kept {
-        Kept::Address(base) => Ok(Reached::at(Client::new(base.clone()))),
-        Kept::Member(node) => {
-            let meeting = Meeting {
-                node: node.clone(),
-                network: network.to_owned(),
-                coordinators: coordinator_seats(listed),
-                proof: None,
-            };
-            introduced(context, key, meeting, dir, any_socket()?).await
-        }
-    }
-}
-
 fn any_socket() -> Result<Udp> {
     Ok(UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?.into())
 }
@@ -220,7 +197,7 @@ async fn introduced<E: commonware_runtime::Metrics>(
     let lanes = lanes_told(&halo, &node, &coordinators).await?;
     halo.plane().lanes(lanes);
     let halo = Arc::new(halo);
-    let mut reached = over(halo.clone(), node, Class::Client, dir)?;
+    let mut reached = over(halo.clone(), node, dir)?;
     if let Some(passage) = &mut reached.passage {
         passage.own = Some(halo);
     }
@@ -233,16 +210,26 @@ async fn lanes_told(halo: &Halo, node: &PublicKey, coordinators: &[Seat]) -> Res
         if let Err(unmet) = halo.sought(node).await {
             return Err(Error::Setup(unreached(coordinators, &unmet)));
         }
-        tokio::select! {
-            lanes = joined_lanes(halo.told_lanes(node), None) => return lanes,
-            () = halo.unlinked(node) => {}
+        if let Some(lanes) = told_over_its_link(halo, node).await {
+            return Ok(lanes);
         }
     }
 }
 
-/// Reaches `node` over the halo a running node holds.
-pub fn through(halo: Arc<Halo>, node: PublicKey, dir: &Path) -> Result<Reached> {
-    over(halo, node, Class::Member, dir)
+pub async fn lanes_told_by(halo: &Halo, member: &PublicKey) -> Vec<Lane> {
+    loop {
+        halo.linked(member).await;
+        if let Some(lanes) = told_over_its_link(halo, member).await {
+            return lanes;
+        }
+    }
+}
+
+async fn told_over_its_link(halo: &Halo, member: &PublicKey) -> Option<Vec<Lane>> {
+    tokio::select! {
+        lanes = joined_lanes(halo.told_lanes(member), None) => lanes.ok(),
+        () = halo.unlinked(member) => None,
+    }
 }
 
 fn node_of(pass: &Pass) -> Result<PublicKey> {
@@ -262,8 +249,8 @@ fn listed_in(pass: &Pass) -> Coordinators {
     }
 }
 
-fn over(halo: Arc<Halo>, node: PublicKey, class: Class, dir: &Path) -> Result<Reached> {
-    let tunnel = Tunnel::bind(&dir.join(SOCKET), class)?;
+fn over(halo: Arc<Halo>, node: PublicKey, dir: &Path) -> Result<Reached> {
+    let tunnel = Tunnel::bind(&dir.join(SOCKET), Class::Client)?;
     let client = tunnel.client()?;
     let accepting = tunnel.serve_member(halo, node.clone())?;
     Ok(Reached {

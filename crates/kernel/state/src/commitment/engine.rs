@@ -20,7 +20,7 @@ use super::active::Active;
 use super::joined::Joined;
 use super::rows::{Header, Rows, Taken};
 use super::{Tuning, runtime};
-use crate::{Error, Family, Location, Op, Result, SyncTarget};
+use crate::{Cut, Error, Family, Location, Op, Result, SyncTarget};
 
 pub type Log<E> = variable::Journal<Joined<E>, Op>;
 pub type Nodes<E> = full::Merkle<Family, Joined<E>, Digest, Sequential>;
@@ -367,7 +367,7 @@ async fn committed_log<E: Context>(context: &E, config: variable::Config<()>) ->
         end -= 1;
     }
     if end == bounds.start {
-        return Err(Error::Corrupt("an op log holds no commit".into()));
+        return Err(Cut("an op log holds no commit".into()).into());
     }
     if end == bounds.end {
         return Ok(log);
@@ -376,11 +376,48 @@ async fn committed_log<E: Context>(context: &E, config: variable::Config<()>) ->
     Ok(Log::init_at_most(Joined(context.child("cut")), config, end).await?)
 }
 
+pub async fn cut_back<E: Context>(
+    context: &E,
+    config: variable::Config<()>,
+    at: u64,
+) -> Result<()> {
+    let log = Log::init(Joined(context.child("log")), config.clone()).await?;
+    let bounds = log.bounds();
+    let mut end = bounds.end;
+    let floor = loop {
+        if end == bounds.start {
+            return Err(Cut(format!("an op log holds no commit from block {at} back")).into());
+        }
+        if let Op::Commit(metadata, floor) = log.read(end - 1).await? {
+            let height = metadata.map(|metadata| height_of(&metadata)).transpose()?;
+            if height.is_none_or(|height| height <= at) {
+                break *floor;
+            }
+        }
+        end -= 1;
+    };
+    if floor < bounds.start {
+        return Err(Cut(format!(
+            "an op log starts at {}, past the {floor} its commit of block {at} reads from",
+            bounds.start
+        ))
+        .into());
+    }
+    drop(log);
+    let cut = Log::init_at_most(Joined(context.child("cut")), config, end).await?;
+    cut.sync().await?;
+    Ok(())
+}
+
+pub fn height_of(metadata: &[u8]) -> Result<u64> {
+    abi::decode(metadata).map_err(|refusal| Error::Corrupt(refusal.sentence))
+}
+
 async fn last_commit<E: Context>(log: &Log<E>) -> Result<Commit> {
     let last = log.size() - 1;
     match log.read(last).await? {
         Op::Commit(metadata, floor) if *floor <= last => Ok(Commit { metadata, floor }),
-        _ => Err(Error::Corrupt("an op log does not end in a commit".into())),
+        _ => Err(Cut("an op log does not end in a commit".into()).into()),
     }
 }
 
@@ -412,10 +449,10 @@ async fn grown<E: Context>(mut nodes: Nodes<E>, log: &Log<E>) -> Result<Nodes<E>
         return Ok(nodes);
     }
     if from < bounds.start {
-        return Err(Error::Corrupt(format!(
+        return Err(Error::Cut(Cut(format!(
             "a commitment's tree ends at {from}, before its op log starts at {}",
             bounds.start
-        )));
+        ))));
     }
     let buffer = Tuning::default().replay_buffer;
     let read = log

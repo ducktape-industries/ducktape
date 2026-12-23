@@ -87,6 +87,7 @@ fn genesis(probed: Vec<u8>) -> Genesis {
         epoch_length: 64,
         time: TIME,
         member_cap: 16,
+        block_time_ms: std::num::NonZeroU64::MIN,
         founder: None,
         queries: abi::kernel::validators::QueryPolicy::Signed,
     }

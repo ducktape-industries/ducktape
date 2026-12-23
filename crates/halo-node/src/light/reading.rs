@@ -404,7 +404,14 @@ impl LightNode {
         let trust = self.trusted()?;
         let told = (self.node.prove(asked).await)
             .map_err(|error| format!("{}: {error}", self.node.base()))?;
-        let proof = self.trusted_proof(&trust, asked, told)?;
+        let proof = match self.accepted(&trust, asked, &told)? {
+            Err(Refused::Unlinked { .. }) => {
+                let trust = (self.followed(&self.node).await)
+                    .map_err(|why| format!("{}: {why}", self.node.base()))?;
+                self.trusted_proof(&trust, asked, told)?
+            }
+            judged => self.judged(&trust, judged, told)?,
+        };
         if let Proof::Early(early) = &proof {
             self.proved_early(early);
         }
@@ -428,8 +435,25 @@ impl LightNode {
         }
     }
 
+    pub(crate) async fn followed(&self, node: &Client) -> crate::Result<Trust> {
+        let trust = self.trusted().map_err(crate::Error::Setup)?;
+        let followed = node_client::followed(node, trust).await?;
+        self.moved(followed.trust).map_err(crate::Error::Setup)?;
+        self.trusted().map_err(crate::Error::Setup)
+    }
+
     fn trusted_proof(&self, trust: &Trust, asked: &Prove, told: Proved) -> Result<Proof, String> {
-        match self.accepted(trust, asked, &told)? {
+        let judged = self.accepted(trust, asked, &told)?;
+        self.judged(trust, judged, told)
+    }
+
+    fn judged(
+        &self,
+        trust: &Trust,
+        judged: Result<Accepted, Refused>,
+        told: Proved,
+    ) -> Result<Proof, String> {
+        match judged {
             Ok(accepted) => Ok(Proof::At(Box::new((accepted, told)))),
             Err(Refused::Earlier { header, .. }) => {
                 Ok(Proof::Early(behind(trust, header, self.tip())))

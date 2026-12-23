@@ -74,6 +74,17 @@ macro_rules! renamed {
 }
 
 #[macro_export]
+macro_rules! upgraded {
+    () => {
+        #[cfg(target_arch = "wasm32")]
+        const _: () = {
+            #[unsafe(no_mangle)]
+            pub extern "C" fn upgraded() {}
+        };
+    };
+}
+
+#[macro_export]
 macro_rules! hooks {
     () => {
         #[cfg(target_arch = "wasm32")]
@@ -172,6 +183,9 @@ mod context {
         fn renamed(_ctx: &mut Execute, _env: &Env, _from: &str, _to: &str) -> Result<(), Refusal> {
             Ok(())
         }
+        fn upgraded(_ctx: &mut Execute, _env: &Env, _from: BlobId) -> Result<(), Refusal> {
+            Ok(())
+        }
         fn carrier(_ctx: &mut Execute, _env: &Env, _act: abi::carrier::Act) -> Result<(), Refusal> {
             Err(Refusal::new(
                 reason::UNSUPPORTED,
@@ -224,6 +238,7 @@ mod context {
             ProgramCall::Hooks(records) => hooks::<P>(&env, records),
             ProgramCall::Session(call) => P::session(&mut Execute(()), &env, call),
             ProgramCall::Renamed { from, to } => P::renamed(&mut Execute(()), &env, &from, &to),
+            ProgramCall::Upgraded { from } => P::upgraded(&mut Execute(()), &env, from),
             ProgramCall::Carrier(act) => P::carrier(&mut Execute(()), &env, act),
             ProgramCall::Read(read) => P::read(&mut Query(()), &env, read),
             ProgramCall::CarrierAccess(act) => carrier_access::<P>(&env, &act),

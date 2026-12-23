@@ -2,6 +2,7 @@
 name = "target-used"
 edition.workspace = true
 version.workspace = true
+license.workspace = true
 description = "target-used, the compute toolchain's record of the units a run's cargo calls used and its sweep of the run's target dir to them."
 
 [dependencies]

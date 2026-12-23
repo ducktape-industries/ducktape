@@ -1,5 +1,5 @@
 use super::*;
-use crate::chain::Chain;
+use crate::chain::{App, Chain, Opening};
 use crate::{Ancestry, Cadence, Pace, SimMesh, Timeouts, Votes};
 use commonware_consensus::marshal::standard::Inline;
 use commonware_consensus::simplex::types::{Activity, Context as Proposing, Finalize, Proposal};
@@ -60,16 +60,18 @@ fn a_finalization_the_engine_reports_releases_a_staged_proposal_without_a_broadc
         .await;
         network.start();
         let mesh = SimMesh::new(oracle, key.public_key(), Quota::per_second(NZU32!(1024)));
-        let network = Network {
-            epoch_length: 64,
-            cadence: Cadence::new(Duration::from_millis(1000), Timeouts::default()).unwrap(),
+        let network = Network { epoch_length: 64 };
+        let opening = Opening {
+            first: 1,
+            settled: None,
         };
+        let cadence = Cadence::new(Duration::from_millis(1000), Timeouts::default()).unwrap();
         let genesis = Block::genesis(b"inline-report", 0);
         let (dropped, mut drops) = mpsc::unbounded();
         let chain = Building(dropped);
         let marshal = Marshal::start(
             context.child("marshal"),
-            "inline-report",
+            Stores::alone("inline-report", 0),
             &network,
             Roster::new(b"inline-report".to_vec(), Some(key.clone()), |_| None),
             Anchor::Genesis(genesis.clone()),
@@ -85,7 +87,7 @@ fn a_finalization_the_engine_reports_releases_a_staged_proposal_without_a_broadc
         .unwrap();
         let mut inline = Inline::new(
             context.child("staged"),
-            App::<deterministic::Context, _>::new(chain.clone(), Pace::new(network.cadence), None),
+            App::<deterministic::Context, _>::new(chain.clone(), Pace::new(cadence), opening),
             marshal.mailbox().clone(),
             FixedEpocher::new(NonZeroU64::new(network.epoch_length).unwrap()),
         );

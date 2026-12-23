@@ -2,6 +2,7 @@
 name = "fixture-probe-batch"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [lib]
 path = "../probe/src/lib.rs"

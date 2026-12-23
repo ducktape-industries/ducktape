@@ -62,11 +62,11 @@ programs pack ([`docs/start-a-network.md`](docs/start-a-network.md), and
 network = "mynet"
 time = 1700000000000          # the genesis block's time, unix milliseconds
 epoch_length = 64             # blocks per validator epoch
-block_time_ms = 1000
-member_cap = 16               # optional, default 16: the most members (validators and residents) it ever holds, 1 to 128; fixed at founding
+block_time_ms = 1000          # until the validators vote another: `ducktape op valset '{"vote": {"setting": {"block_time": {"millis": 500}}}}'`, from the next epoch on
+member_cap = 16               # optional, default 16: the most members (validators and residents) it admits, 1 to 1024, until the validators vote another: `{"member_cap": {"members": 64}}`
 queries = "signed"            # optional, default "signed": "open" answers unsigned queries too; the validators program holds it from here on (`ducktape vote queries`)
 hooks = ["ducktape-industries/activity"]  # optional: founding programs the kernel tells of every frame; the programs role holds the list from here on
-founder = "…"                 # optional: the hex ed25519 key of who founds it, handed to identity and to the programs role; setup's Found writes it
+# founder = "<key>"           # optional: who founds it, handed to identity and to the programs role: a hex ed25519 key, or the scheme `ducktape wallet new` names, `:` and the key in hex (`ml_dsa65:…`); setup writes it
 
 [[validators]]
 key = "…"                     # hex ed25519 public key: `ducktape identity`
@@ -185,8 +185,9 @@ programs program its roster and a roles table that roster runs, a validators
 program seats a network can run on (no more members than the cap, at least one
 validator, each a distinct ed25519 key and a member), an identity program the
 account a key holds and its own account, an awaits program a ticket, a blobs
-program whether it holds that code. A validators or a halo program is also
-asked what a node reads of it through the carrier as it starts. A program that
+program whether it holds that code. From `Version::Told` a programs program has
+to answer its renames too. A validators or a halo program is also asked what a
+node reads of it through the carrier as it starts. A program that
 fills any other role only has to run. Code that fails is refused the way an
 admission is: the program's `namespace::UNADMITTED` row keeps the code and the
 refusal, the code that ran goes on running, and no call it waits on is
@@ -206,14 +207,69 @@ no longer names it, a role no program filled stays unfilled, the kernel logs
 role the network fills comes to name a program that does not run; only a roster
 that gives the role to nobody unbinds it.
 
+Where the protocol version `abi::version::Version::Told` or later governs the
+height, the kernel tells the programs role what it did with the roster, once, as
+the last act of the reading, as `ProgramCall::Kernel` with a
+`kernel::programs::Ask`: at the height a scheduled change lands (`Lands` names
+that very height), and at each block that began with a change waiting
+(`$network/waiting/`). The roster is what the role answers to `At`, `Roles` and
+`Renames` together. `Landed` says what the kernel runs is that, save for what it
+lists: each name it refused and each role it refused to the program the roster
+gives it to, both with the reason, and in `waits` each program whose change it has
+yet to take up, a rename by the old name. What waits is neither landed nor
+refused: the programs role goes on naming it, the kernel takes it up in a later
+block, and that block tells how it ended. A role given to a program that waits
+waits with it and is not listed; a program the roster removed that still fills
+such a role runs on and is in `waits` itself. A name is refused too when it is no
+program id or the roster lists it twice, and so is a rename that is due and cannot
+be made: its new id is none or runs already, or it clashes with another. Its
+program runs on under the old id. A rename is due while its old id runs and `At`
+names the new one and no longer the old, since `Renames` goes on answering the
+ones made before. One of those is not due again when another program took the old
+id since and is removed or renamed on: a program whose place (`place/<id>`) is not
+one it landed at under its own id came to that id by a rename. `Refused` says one
+of the three could not be read, so nothing took effect at this height and what
+waited waits on. Nothing else tells the programs role that a change it scheduled
+did not land. The kernel reads the roster again at the next block, so a programs
+program that takes the refused changes back names what runs from then on and
+nothing is tried again; it reads the hooks after it told, as the role answers them
+then. When the role refuses the ask, the kernel logs `landing_unheard` and goes on
+as if it had not asked.
+
 When an epoch closes and the validators program refuses, or names seats
 that fail that check, the epoch keeps the seats of the one before it and the
 kernel logs `epoch_seats_kept`; the next close asks again. A change to any of
 this is a change to what a block does, so it takes a new protocol version.
-Under an older protocol an upgrade is not tried: code that does not load leaves
-the old code running but still cancels the calls it waits on, code the network
-does not hold drops the running program until it is held, and a block that
-closes an epoch whose validators do not answer, or seat more members than the
+
+Where protocol version `abi::version::Version::Upgraded` or later governs the
+height, new code moves its program's data in the block it lands in. Once the
+code loads and before the roles are asked, the kernel calls `ProgramCall::Upgraded { from }`,
+`from` being the code it replaces, from the `System` origin under the per-frame
+limits, on new code that exports `abi::upgrade::EXPORT` (an empty function named
+`upgraded`; the core fixture SDK's `upgraded!()` writes it). Code without the
+export is not called. The call runs before any frame of the block, so a frame
+meets the old code on the old data or the new code on what the call left. A
+refusal undoes everything the call wrote, in every program, and the upgrade is
+refused as above. Data that does not fit one frame is moved a page at a time:
+the call moves the first page and the program schedules the next as its own run.
+Programs changed at one height are called in the order they land, so one that lands
+later still runs its old code when an earlier one calls it. Every run the replaced code left waiting is cancelled; a run of the
+new code waits on.
+
+As that version begins, before the roster of that block is read, the kernel calls
+every program that runs and exports it, `from` being the code it runs: its code may
+have landed while an older version governed and nothing called it. Each call has a
+frame's budget and comes off the step that lands the roster's changes ("What a run
+may spend"). A program the block has no room for stays in `$network/untold/` and is
+called in a later block, before that block's roster is read. A refusal undoes what
+that program's call wrote and nothing else, keeps its code, since there is none before
+it to go back to, and is logged as `upgraded_refused`; it is not asked again. A
+network founded at the version has nothing to move, so its programs are not called.
+
+Under a protocol older than `Version::Trial` an upgrade is not tried: code that
+does not load leaves the old code running but still cancels the calls it waits
+on, code the network does not hold drops the running program until it is held,
+and a block that closes an epoch whose validators do not answer, or seat more members than the
 cap, is not applied.
 
 A node reads the validators and halo programs through the carrier as it
@@ -343,6 +399,14 @@ A program can call the kernel's `$reads` target when its network's
 caller while a validator runs the query outside block application:
 its reads worker hears each read from the writes of the block that opened it
 and runs the query on the RPC runtime, off the block threads' CPUs.
+A reply no longer than one piece of the blob store (`blob::FRAME_BYTES`) comes in
+the frame that answers, `Reply { id, at, body }`: the block that takes it makes the
+reply a blob, holds it for the caller and resumes the caller, so a read waits for
+one frame of the validator's. A longer reply travels as a blob beside `Answer`,
+which names it and puts it in custody, and `Ready` resumes the caller once the
+blobs role holds it. Either way the caller is told `Read { entry, at }` and reads
+the reply by its blob. Below `abi::version::Version::Replied` every reply takes the
+second way.
 `Prepare { body, hash, kind, chunk_bytes }` uses the same ticket lifecycle for
 pure byte chunking, framing and hashing outside block application. The chunk
 size is nonzero and the kind follows the blob kind grammar. Preparation
@@ -351,7 +415,13 @@ repeated chunks retain their order. `PreparedAnswer` registers reply and
 products in one blobs-role bundle as the requesting program. Preparation
 `Ready` waits for that recorded bundle's custody, even if its reply was
 already held elsewhere, then holds the reply for the caller and resolves
-the ticket with `Read { entry, at }`. Ordinary `Read`, `Answer`, `Ready` and
+the ticket with `Read { entry, at }`. The kernel put a read's bundle in the
+caller's name, so from `abi::version::Version::Growth` on it also ends that
+bundle's custody: an answered read's as the caller holds the reply, an
+answer's as another lands in its place, and an expired read's as it expires. A
+preparation the caller took is the caller's to end, with
+`Release` or `Taken`, because only the caller knows when it holds the products.
+Ordinary `Read`, `Answer`, `Ready` and
 its parked rows retain their wire shapes. An answer is one validator's word: no
 block replays it and no other node checks it, so it is worth less than what a
 block itself reads, which more than two thirds of the validators sign, and one
@@ -372,12 +442,12 @@ answers. A query that refuses is answered with its refusal. A node that cannot
 run it (its state does not read, a blob the query reads is held by no member),
 or that refuses its own answer (one larger than a block carries), answers with
 a refusal that says so. Only a node that is stopping says nothing, and its turn
-passes on as it stops signing. An answer's bytes are first on the node that
-gave it alone. If that node is gone before another has them, the validator whose
-turn it is finds no member holding them and answers again, and a block takes that
-answer in place of the first for as long as the blobs role does not hold the
-first (the bundle, for a preparation). A caller that is gone by then leaves
-nothing behind: the answer closes its row.
+passes on as it stops signing. The bytes of a reply an answer only names are at
+first on the node that gave it alone. If that node is gone before another has
+them, the validator whose turn it is finds no member holding them and answers
+again, and a block takes that answer in place of the first for as long as the
+blobs role does not hold the first (the bundle, for a preparation). A caller
+that is gone by then leaves nothing behind: the answer closes its row.
 
 Below `Version::UntilAnswered` a row carries the block it is due at, `reads::WAIT`
 blocks after it was made, where a block's end refuses it to its caller, answered
@@ -426,7 +496,10 @@ network's per-frame limits, if it has any, while the block has room; the rest ru
 next one, each once. A refused run undoes only its own writes. The
 host then sends the scheduler `Ran { entry, receipt }` from the `System`
 origin, and the scheduler keeps the receipt on the entry; the block does not
-carry the receipts of scheduled runs. A scheduled run may schedule entries
+carry the receipts of scheduled runs. From `Version::Told` a scheduler that
+refuses `Ran` is told once more with the outcome alone, no output, events or
+nested receipts, so an entry whose receipt it can't take still counts as run. A
+scheduled run may schedule entries
 for later heights. On a network that binds no scheduler role nothing runs.
 
 A rename (the programs role's `Renames(height)`) lands at the start of its
@@ -436,11 +509,11 @@ program whose code exports `abi::rename::EXPORT` (an empty function named
 `renamed`; the core fixture SDK's `renamed!()` writes it), so each program that
 stores program ids follows the rename in the same step. A refusal by a program
 that fills a role, identity among them, undoes the whole step, and the rename
-is tried again at the next block: those programs keep what a renamed program is
-allowed and owed under its id (its account, who may write its keys, its open
-calls, its booked runs). A refusal by any other program undoes only what that
-program wrote: the rename lands, the block's receipts hold the refusal and the
-kernel logs it as `rename_unfollowed`, so a program the roster binds to no role
+is tried again at the next block while the programs role still names it: those
+programs keep what a renamed program is allowed and owed under its id (its
+account, who may write its keys, its open calls, its booked runs). A refusal by
+any other program undoes only what that program wrote: the rename lands, the
+block's receipts hold the refusal and the kernel logs it as `rename_unfollowed`, so a program the roster binds to no role
 cannot hold another's rename. While a rename is held, each role the roster
 gives the new id stays with the program under the id it still runs by, so a
 role never names an id that does not run. Below `Version::Trial` a refusal by
@@ -524,8 +597,8 @@ directory takes a reflink, keeps a snapshot of its state in
 `snapshots/<height>/`; a validator makes none, since the clone holds its
 writer up. At the last block of each epoch, after that block's commit and
 the next epoch's seating, and before the next block's commit, the writer
-clones each of every program's commitment files (every runtime partition
-under `state::partition_prefix`) whose device, inode, length or times moved
+clones each of every program's commitment files (the runtime partitions
+`state::commitments` lists) whose device, inode, length or times moved
 since the snapshot before it into the snapshot's `runtime/`; a thread of its
 own then hard-links the unchanged files from that snapshot and
 writes its `manifest`, a borsh `statesync::Manifest`: the tip and each
@@ -659,8 +732,10 @@ does not execute (`Unfollowed`).
 A node that was away while its network moved on starts all the same. A height
 whose protocol its binary cannot execute holds only the blocks from there on:
 the node opens, serves what it has and fetches the adopted core. Each round asks
-the members and then, when it follows one member (its source), that source too,
-and goes on until one of them has it. Its landing is what makes the node go on,
+the members and then its source: any member it holds a halo link to, or, while it
+holds none, the address it joined at. The node asks again as for any blob it needs,
+and at each block its source passes, since it passes none itself, until one of them
+has it. Its landing is what makes the node go on,
 as that core. A network lets go of a core once it adopts another, so a node that
 was away through more than one may wait for a core nobody holds. When its source
 no longer serves that one, the node reads there which core the network runs now,
@@ -877,7 +952,9 @@ between `GENESIS_LEVEL` and its own, and one before or past that is refused sayi
 first question. A new watch can start
 after the release changes. A saved founding reopens its own pack and input instead, a saved
 interview included. The node reads a pack's progress in the pack's own level: a
-step from a pack below `PARTS_LEVEL` comes with no `about` and no parts. `Details` gives the app the setup level both speak and the public key of the
+step from a pack below `PARTS_LEVEL` comes with no `about` and no parts, and a pack below
+`SCHEME_LEVEL` is handed the founder's key without its scheme, which it writes down as Ed25519, so
+a founder with a key of any other scheme is refused there. `Details` gives the app the setup level both speak and the public key of the
 node's halo, and the app sends one `Name` with its level, the network's name and
 the founder's. What a founding needs once the network runs, such as its
 first model account, it asks with the generic inputs (`Open` a page in the person's browser and
@@ -909,7 +986,8 @@ answers (`founding` and `seen`) and the node takes it while that state stands an
 time, so an answer reaches the question its founder read. A state holds its steps and what it
 waits on, which is the names (`Name`), a question from the
 procedure (`Reply`), the founder's public key and its scheme
-for the network and time shown (`Keyed`, ed25519), the founder's signature of the frame body the state shows (`Signed`,
+for the network and time shown (`Keyed`: any scheme the node verifies a
+frame by; the app makes ML-DSA-65), the founder's signature of the frame body the state shows (`Signed`,
 the body built over the node's tip when it is shown and shown again over a fresh tip when its
 anchor ages out), `Done`, or why it stopped (`Restart` runs it again from its start; work done
 already is read back from the chain). `State` names the founding it counts in, a number the node
@@ -953,8 +1031,9 @@ the member tells it, as a `halo` does (below).
 The workspace keeps that member's key as its source, with no invite, since from
 there on the seat is what admits the node, and beside it the coordinators the
 network lists now, which a running node writes again when the validators' vote
-changes them. While the member is away, what the node asks of it fails as at an
-address nobody answers, and the node asks the other members. Joining as a node
+changes them. While the member is away, what a join asks of it fails as at an
+address nobody answers. A node that runs asks any member it is linked to, so it
+never waits for that one. Joining as a node
 also takes the door open or a validator's `ducktape invite`, given as
 `--invite`. Once the epoch that seats the
 node begins, the join adopts the network's state and fetches every program's
@@ -985,15 +1064,36 @@ opens the state only once that record verifies against the state's own
 decision; it keeps the record as `protocol` in its workspace, which every later
 start opens with. A marked workspace that already holds one (a node joining
 again) keeps its own, and a state whose decision differs from it is refused. Either
-way a join trusts its source for the state: it checks that the tip's
-certificate verifies against the validators that state records and that the
-state's `$recent` names that tip. The join does not check the adopted state
-against the next epoch's `node::Settled` record, so a source that made up a
-whole state with the right tip and validators would pass. While it syncs the state by proof, `join` holds the head it read open (`POST /v1/sync/hold`):
+way a join takes a state only when it stands under validators the node trusts: a
+state names its own validators and carries its own certificate, so by itself it
+vouches for nothing. A node that was in the network before trusts the validators
+it last followed (`known-network`, below) and goes on from them over the closes
+its source proves (`/v1/prove`). A node joining for the first time knows none,
+so it believes the ones named at the address it was given, as a joining halo
+does. This holds for every join over a directory, one after damage included. Whoever
+named the validators, no state is
+taken from an epoch before the last the node was in, since under an older state it could
+vote again where it voted already. `anchor`, the finalized block the node starts from,
+says which epoch that is, and a node whose `anchor` does not read stops with the reason
+rather than guess it. One older state is taken: where no member gives a newer one, a
+state whose tip is a block the node itself keeps as finalized, and whose root is the
+one a later block of its own carries for that height, if one does. The node votes in no
+epoch until that state is past every block it had finalized, so it still votes nowhere
+twice.
+Where a close those validators signed settled the very height of the tip,
+as it did for a snapshot, the state's root must be the one it settled. Elsewhere
+the validators the state names for the epoch that signed the tip must be the
+trusted ones, or, in a later epoch, more than a third of the trusted ones must
+have signed the tip; if not, the join is refused and the node keeps nothing of
+it. A source still behind the epoch the node trusts is asked for its head again,
+and refused if that has not moved. The root of a tip inside an epoch is settled
+only by a later block: a node that adopted a false one meets the true root there,
+drops the state and joins again. While it syncs the state by proof, `join` holds the head it read open (`POST /v1/sync/hold`):
 the node it joins through keeps serving that head, past its own prunes, until
-the hold closes: once the state is synced, or when the hold's connection drops (the
-joiner stops, or a proxy between them closes it), so a busy network cannot
-prune past a slow join. The hold's answer names the hold in its
+the hold closes: once the state is synced, when the hold's connection drops (the
+joiner stops, or a proxy between them closes it), or once the source's disk runs
+short of what the join keeps on it (see what a node keeps for others, below), so a
+busy network with room on its disks cannot prune past a slow join. The hold's answer names the hold in its
 `ducktape-hold` header, and once the joiner has synced a program it sends
 `Release` for it on `/v1/sync`: the source then lets go of that program,
 and of the journal sections it pruned under it, so a join pins only the
@@ -1139,10 +1239,8 @@ new ask works from the block its validators voted. A tag that a published stable
 release already reads at some version began no later than that version, because a
 computer joins with the stable of that day and the two builds then run side by
 side with no vote. So SLH-DSA keys (`slh_dsa_sha2_192s`), which came with a stable
-that reads them at version 2, began there. The rows today are the byte of a word
-this build has no name for (`docs/growing-shapes.md`), at version 5, a halo's
-`Unrunnable`, at version 6, and what a node and a halo tell of what they run
-(`Version::Running`). No published stable reads any of them.
+that reads them at version 2, began there. No published stable reads a tag of
+the table below its version.
 `abi::version::Version` lists the versions in order, one variant for each change
 that adds one, and a variant's place is its number. A binary speaks every version
 from `host::protocol::OLDEST` to `CURRENT`, the first and last of them, and runs
@@ -1182,6 +1280,16 @@ may spend"); a network that voted none runs on as it did below it.
 `Version::UntilAnswered` lets a read of `$reads` wait for its answer however many blocks pass, takes
 an answer again while nobody holds the bytes of the one given, and has the validators follow a pinned
 one in turn. A read made below it still ends 64 blocks after it was made.
+`Version::Growth` reads the block time the validators voted as each epoch closes, ends the custody
+of what a read put, and takes a validator's word on how far it disputes no commit of a room
+(`Checked`). Below it the block time stays the founding's, and a read's bundle and a room's old commits
+are never let go.
+`Version::Told` tells the programs role what became of the roster it scheduled, and a scheduler that
+refuses `Ran` the outcome alone.
+`Version::Upgraded` lets new code move its program's data in the block it lands in, tells the programs
+already running once as it begins, and cancels only the runs the replaced code left waiting.
+`Version::Replied` takes the reply of a read in the frame that answers it (`Reply`), and resumes the
+read's caller in that block. Below it the frame is refused, and no node sends one.
 `ducktape vote programs schedule-over --program <name> --code <id> --expected
 <id>|none --at <height> --params <hex>` builds the programs op from its flags: a
 Set of the program to the code and params at that height, refused unless the
@@ -1374,7 +1482,15 @@ that cleared its address (`clear_halo`) is no longer dialed there. It serves the
 lane table the first member it dials and holds a link to tells it, and the table
 it kept in `halo-peers.json` only until a linked member tells one.
 Of the lanes that share number 255 a member tells one, and the halo takes the
-others from the table it reads on chain.
+others from the table it reads on chain. Meeting a member
+and trusting it are two steps: a halo that slept while the validators changed asks
+the first member that links for the proofs of each change since the set it trusts,
+whoever that member is, dials the validators those proofs name, and takes only one of
+them as its relay. A member that did not answer (`halo_trust_unanswered`) is asked again
+over its next link, and one that was itself behind also once it tells a head in a later
+epoch. Only a member whose proofs do not lead on from the halo's trust
+(`halo_trust_unlinked`) is asked no more; where that is every member, the halo needs a
+new trust anchor.
 `halo --join` writes `[light]` into `halo-node.toml` with the validators its
 source names at join, so a joined halo is a light node: it takes each row as its
 member tells it, and checks each against those validators only with
@@ -1393,9 +1509,11 @@ that row moves: it sends Register while the row neither lists it under its owner
 asks that owner, tells the grants its computer accepts with `Describe`, and once the
 row goes, or its Register is refused because its key may not act, it was taken off the
 list: it asks no more until it is started again, and says so at `/v1/listed`. It
-tells a slot whose code it cannot run with `Unrunnable { id, code, why }`. What the
-chain refused of these it tells again when its row, a placement or a program's code
-moves. `NodesOf { owner }` answers an owner's halos a page at a time.
+tells a slot whose code it cannot run with `Unrunnable { id, code, why }`. The
+halo program holds that word only while the code stays live, so the halo forgets it each
+time that program's code is written, tries the code that is live then, and tells again
+what it cannot run. What the chain refused of these it tells again when its row, a
+placement or a program's code moves. `NodesOf { owner }` answers an owner's halos a page at a time.
 Placements: the node's owner, or the validators' vote, places a program on a
 node with `PlaceOn { node, program, folder }`, its grants taken from the
 program's grants row; its owner, the node itself or the vote takes one away
@@ -1626,9 +1744,12 @@ one submission id lands at most once. A node that already holds the frame
 refuses the second submit `duplicate`, which goes on to the same lookup.
 A `query` or `query.at` the step awaits pins a head of its own, which its
 query's env names. A node that serves no pins refuses the pin, and the run ends
-with that refusal. A read at a pin its node no longer holds (the node restarted
-or withdrew its views) is refused `stale`, and that is never the program's
-answer: the step or the answer that met it ends the run as a refused run ends.
+with that refusal. A read at a pin its node no longer holds (the node restarted,
+withdrew its views or ran short of disk) is refused `stale`, and that is never the program's
+answer: the step or the answer that met it ends the run as a refused run ends. So does
+a blob the node does not have, where it may have let go of blobs released past the height the
+run reads at: the halo asks it how far back it still has them all (`Holder::reaches`) before it tells a
+program that a blob never was. A run that ended so is handed out again and reads at a newer head.
 While a step of a run runs, while a call it awaits is answered through its node (a
 `query`, a `blobs.read`, a `land`), and while a confined run it starts places its
 inputs, the halo holds at its node the blobs released past the height that read
@@ -1643,7 +1764,8 @@ row again after the wait and not a blob id it kept from before. A halo keeps one
 key), from the lowest height a read in flight reads at, else the newest
 head, renews it from there once half the anchor window has passed and, once
 refused, asks again in the next epoch; it logs `placed_reads_retained` when a hold opens after none was
-held and `placed_reads_unretained` when its node first takes none. Each extension is a program pair in programs
+held, `placed_reads_retained_from_later` when its node had let some of those blobs go,
+and `placed_reads_unretained` when its node first takes none. Each extension is a program pair in programs
 (`crates/halo-extension-<name>/{contract,chain,halo}`): the chain side keeps its
 own queue of work and the halo side, the placed code, finds its work there.
 
@@ -1654,9 +1776,11 @@ needs). It follows the requests elected to its node and sends each as it lands,
 answering whole or as the reply's events; a load fails what an earlier run
 on the node left half done.
 
-With the crosspond role bound, every node records a close at each block that
-closes an epoch, and from a block that writes crosspond's state on, it
-remembers each block's close until a later block stamps one of those heights:
+Every node records a close at each block that closes an epoch, whatever programs
+its network runs: the proofs built from it are how a reader follows the
+validators from an epoch it trusts, a computer that slept through their change
+included. With the crosspond role bound, it also remembers each block's close
+until a later block stamps one of those heights. A close is
 the program roots, the commitments' log sizes and the validators of the epoch
 after it. It keeps that close, and the block whose record names it, its
 opening, with that block's certificate, in its block history (`history/` in the
@@ -1714,6 +1838,8 @@ build does not have is left unread, and the log names it as the node starts
 (`setting_unread`): the file a workspace is started as may be older than the core
 it becomes, or newer than its `node.toml`. A misspelled key shows only there, so
 read the log after you write the file. A value a key does not take is an error.
+A flag an earlier build read and this one does not is taken and does nothing, because a
+service may still start the node with it.
 
 ```toml
 listen = "127.0.0.1:9000"     # --listen; no default
@@ -1742,7 +1868,6 @@ live_lane_backlog = 64        # --live-lane-backlog
 live_lane_per_sender = 256    # --live-lane-per-sender
 live_linger_ms = 5000         # --live-linger-ms
 halo_lane_backlog = 64        # --halo-lane-backlog
-state_lane_backlog = 64       # --state-lane-backlog
 query_fuel = 1000000000       # --query-fuel; default the network's fuel for one frame
 proven_closes = 4             # --proven-closes; default 4: how many closes back a deleted row still proves at the newest close
 
@@ -1774,13 +1899,17 @@ shows each default. A count in `[load]` is above zero, and every count but
 holds the consensus timeouts. A computer's compute settings are its compute
 offer on chain ("Run compute work"), never `node.toml`.
 
-The block time is the network's, from the founding file, so the defaults
-follow it. A leader rests up to one block time before it proposes, so a view
-gives it that block time first, and the leader timeout and the certification
-timeout both count from the end of it. The proposal is to arrive within the
-leader timeout, and the node gives up on certifying it after the certification
-timeout. Once a view has timed out, the node resends its timeout vote every
-retry interval. It gives up on a fetch after one block time.
+The block time is the network's: the founding file's until the validators vote
+another, which every node takes up at the next epoch's first block without a
+restart, so the defaults follow it. A leader rests up to one block time before
+it proposes, so a view gives it that block time first, and the leader timeout
+and the certification timeout both count from the end of it. The proposal is to
+arrive within the leader timeout, and the node gives up on certifying it after
+the certification timeout. Once a view has timed out, the node resends its
+timeout vote every retry interval. It gives up on a fetch of a view's
+certificate after one block time. A fetch of a past block goes to another peer
+after one second, whatever the block time, since the part that fetches those
+runs from the node's start to its end, through every block time a vote sets.
 
 A validator does not wait for a leader it takes for silent: it votes at once to
 skip that view. It takes a leader for silent once it has heard nothing from it
@@ -1794,16 +1923,19 @@ until the certification timeout. The node keeps whom it has heard from one
 epoch to the next (`Listening`, in `vendor/commonware-consensus`), so a new
 epoch does not start the listening over.
 
-`ducktape run` refuses to start unless the leader timeout is above zero, the
-certification timeout exceeds the leader timeout, and the retry interval is
-above zero and below the skip timeout.
+`ducktape run` refuses a leader timeout or a retry interval of zero and a
+certification timeout at or below the leader timeout set beside it. Timeouts the
+block time in force does not fit (a certification timeout at or below the leader
+timeout where one of the two is left to its default, a retry interval at or
+above the skip timeout) are left out with a `timeouts_unfit` log line, and the
+node runs at the block time's defaults.
 
-A peer link is dropped and dialed again after twenty block times in which
+A peer link is dropped and dialed again after twenty seconds in which
 no bytes move on it. A message that is still arriving keeps its link alive
 however long it takes, so a large block on a slow link is never cut off. The
-node pings each peer every five block times, so a healthy idle link is never
-silent that long. Both follow the network's block time, not the consensus
-timeouts, so every node uses the same values. The node's `node_started` log
+node pings each peer every five seconds, so a healthy idle link is never
+silent that long. Neither follows the block time, which a vote may move while
+nodes run, so every node uses the same values. The node's `node_started` log
 event carries the timeouts as they run, the leader's and the certification one
 each with that first block time, the link timeout and the ping interval.
 A start reads no epoch the chain lived through: consensus reads an epoch's
@@ -1822,8 +1954,8 @@ finishes, in order: `sessions_gone`, `serving_stopped`, `changes_hung_up`, `pool
 `activity_closed` and `history_closed`, then `node_stopped`, and the
 process ends there: what the node holds only in memory is the operating
 system's to free, so a stop never waits on it. A node whose state is
-corrupt also waits for its readers (`readers_closed`) and drops its state
-before it clears it for a rejoin.
+corrupt also waits for its readers (`readers_closed`) and lets go of its state
+before it throws both halves of it away for a rejoin.
 
 Whoever ends the node says why, and that is how the node ends. When the
 writer cannot apply a block, read a bundle or take the core its network voted
@@ -2089,8 +2221,7 @@ peers' streams waiting to be taken and the datagrams waiting per peer.
 `--live-linger-ms` is how long a
 closed session's last message gets to reach the client before the connection
 is closed under it. `--halo-lane-backlog` is how many halo lane streams halo nodes
-opened wait for the node to take them, and `--state-lane-backlog` how many streams joiners
-opened to copy the state. A member answers every stream's hello with one byte,
+opened wait for the node to take them. A member answers every stream's hello with one byte,
 taken or why not (`no_lane`, `critical_unseated`, `unbound`, `backlog_full`), so a stream past
 a lane's backlog fails at its open and a halo's tunnel goes on to the next member. A node's
 halo holds the streams that arrive while the node starts and answers none of them until the node
@@ -2122,21 +2253,6 @@ the vote. A stream is served at the lower of the class it asks and its lane's ca
 already open when its lane is paused or closed runs on. Every node binds `ducktape/egress` at
 start, for egress halo nodes (above); it carries streams once a vote opens it. So does
 `ducktape/crosspond`, for the crosspond relay (above), opened at class `Member`.
-
-Every node also binds `ducktape/state` at start, and it carries streams once a vote opens it
-(`Open { name: "ducktape/state", cap: Member }`). When a node applies an epoch's first block at
-its tip, it keeps the state it published at the block before, the close, with that first block
-and its finalization. A `Head` stream answers the newest close it keeps (with `past`, the first
-one above that height, waiting for it): the tip, its anchor, every program's target, a hold
-number, the opening block and its certificate. With no `past`, a node that keeps no close yet,
-as after any restart until it applies the next close and the block after it, answers a `not_yet`
-refusal, which a joiner reads as passing and asks again. The hold pins that state until the stream closes.
-An `Ops` stream sends one held program's merkle boundary nodes, then its raw operations from
-`from` to the target's end in pages, then an end; an ask for a hold or range the node does not
-serve is answered with a framed refusal, not a cut. A `Blobs` stream reads one framed list of ids
-and answers each blob framed, or none, in order. A `Rules` stream answers one page of the node's
-protocol record from `at`, as `/v1/sync`'s `Rules` does, so a fresh raw joiner fetches the
-record over the same lane. Nothing in the node asks this lane yet.
 
 Live tracks: the relay in every node (`crates/noded/src/live/`) lets a desktop
 client publish and subscribe to tracks of a room off consensus, in what the
@@ -2187,18 +2303,28 @@ place), and the one the role names leads it. The leader runs the code in its own
 `ducktape session`, confined by the sandbox to its folder under the workspace with no socket,
 spoken to over its stdin and stdout (`session::wire`), and only while someone is in the room. It opens a session of its own on the relay as the room program's account
 (`Relay::open_local`), takes each player's `session/input/<account>` track (each input signed by
-a key of that account over its view's statement, or dropped), stamps it with the tick its clock
-reads, runs it and publishes the signed `Preconf` on `session/state`, opening a group with a
-signed `Keyframe` on start, when a subscriber comes and when the next update would pass the
+a key of that account over its view's statement and in its turn, or dropped), stamps it with the
+tick its clock reads, runs it and publishes the signed `Preconf` on `session/state`, opening a group
+with a signed `Keyframe` on start, when a subscriber comes and when the next update would pass the
 relay's group bound (`MAX_GROUP_BYTES`); an update longer than an object (`MAX_STREAM_OBJECT`)
 goes as `Update::Part`s in a row. Every `commit_every` blocks it commits the ticks it ran with
-their log as a blob, as many as one block holds and the rest next; the role checks each signing
-key against identity at the block that takes it. A room nobody is in writes nothing: its leader
-keeps it with no claim, and once the lapse is over another member listens on the relay for a
-player, taking the room when one comes and the leader does not answer within a commit period.
+their log as a blob, as many as one block holds and the rest next. The leader checks that a key is
+its account's as it takes an input, and the role checks that it was at some height since the commit
+before, so a key that leaves an account undoes nothing it signed before. A room nobody is in writes
+nothing: its leader keeps it with no claim, and once the lapse is over another member listens on the
+relay for a player, taking the room when one comes and the leader does not answer within a commit
+period.
 
-A node stops leading in one of two ways. Interrupted (the relay closed, the code moved, a key
-left its account), it sends `Release` and any member may lead at once. Failed (the room's code
+An input's number says which stay in the room it belongs to, so nothing about a player is kept once
+it left (`abi::session::in_turn`, read by the leader and the role alike). It is a tick: one more
+than the last the player heard, or than its last input's number, whichever is later. A player's
+first number is no lower than the tick it joined at, each next one is higher, and none is higher
+than the tick that runs it. So an input runs once, and one signed in an earlier stay never runs
+again. An input a player sends before it hears that it joined may carry too low a number and is
+dropped, so a view says a held intent again once it hears its `Joined`, and after a new state.
+
+A node stops leading in one of two ways. Interrupted (the relay closed, the code moved),
+it sends `Release` and any member may lead at once. Failed (the room's code
 or history is gone or refused, its program holds no account or grant, its state is past a group
 or a block, the role refuses its commits), it sends `Fail` with a word of `abi::session::unled`
 and a sentence, which the role keeps for readers, and does not try that code again until the
@@ -2222,8 +2348,13 @@ from, until the commit is settled. It keeps the number of the last commit it pas
 workspace (`checks/`), so a restart goes on from there. A fault of its own (no process, a blob
 not here yet) passes no commit: it looks again at the next block, in an ended room too. It passes
 over, saying so, only what no member can settle: a commit whose log or code the network does not
-name, a log that does not decode, code that does not load, a state longer than a block. When the
-room's code moves, the leader ends its lead and the next one rebuilds the committed state with
+name, a log that does not decode, code that does not load, a state longer than a block. A
+validator tells the role how far it disputes no commit (`Checked`, from `Version::Growth` on), once
+it checked as many since it last told as there are validators, so a commit costs the chain about one
+such act however many validate. What more than two thirds of the validators passed is settled for
+good: the role takes no dispute of it any more and lets its log and code go, save the last commit
+and those still to be committed again, which the next leader starts from. When the room's code
+moves, the leader ends its lead and the next one rebuilds the committed state with
 the code that made it, then runs the new code from there; ticks not yet committed are dropped.
 
 ```sh
@@ -2729,8 +2860,9 @@ program's raw entries in the range (`Vec<abi::Entry>`), at most `MOST_LISTED`.
 `POST /v1/pin` pins the node's head for a reader: it answers a length-framed
 borsh `wire::Pinned { pin, head }`, the block its reads see with that block's
 height, id and time, and holds that block's state while the reader keeps the
-answer open; the pin ends when the reader lets the answer go or when the node
-withdraws its views (as it does to stop), which ends the answer, and nothing
+answer open; the pin ends when the reader lets the answer go, when the node
+withdraws its views (as it does to stop) or when its disk runs short of what the pin keeps
+(see what a node keeps for others, below), which ends the answer, and no age
 expires it. `/v1/scan/pinned` takes a borsh `wire::PinnedScan { pin, query }`, a
 `/v1/scan` query of the confirmed layer, judges it as `/v1/scan` does, at the
 node's newest view its anchor names, and answers it from the pinned state; a
@@ -2846,8 +2978,9 @@ forked, its descriptor `network`, and `Workspace::mark_founded` writes it last,
 after the state and the anchor; no other path writes it. State found
 without that mark was never founded: a founding, a fork and a join clear it
 (`Workspace::clear_unfounded`: the stores, the `protocol` record, the anchor, the
-source and the listed coordinators; the keys, `node.toml` and the runtime stay, and a join
-keeps the blobs it already holds) before they write their own. Only a marked
+source, the listed coordinators and `known-network`; the keys, `node.toml` and the
+runtime stay, and a join keeps the blobs it already holds) before they write their
+own. Only a marked
 workspace's records are read as its network's.
 
 A fork is a throwaway copy of a stopped network's state that runs alone. With
@@ -2940,24 +3073,34 @@ from the first bundle on a first start, and again after each block. `--wait` fol
 Consensus never waits on a blob: a program reads a blob that a program put
 or a held bundle names (`ctx.blob_get`), and a node that lacks one when a
 block reads it fetches it over halo before it applies the block. When a round
-over every member brings nothing, a joined node asks the node it joined
-through (the workspace's `source`) for it on `/v1/blobs`, keeps it only if its
-bytes hash to its id, and logs `blob_from_source` as an error once for that
-blob, since halo is not reaching the members. Until one of them gives it, the
-node asks the members and then the source again after each pause. When a
+over every member brings nothing, the node asks its source for it on `/v1/blobs`:
+any member it holds a halo link to now, over the `ducktape/halo` lane, or, while
+it holds no link, the address it joined at, if it joined at one (the workspace's
+`source`; a node that joined by an access text keeps a member's key there). It keeps
+the blob only if its bytes hash to its id, and logs `blob_from_source` as an error
+once for that blob, since the blobs lane is not reaching the members. Until one of
+them gives it, the fetch rests, and asks again once what it missed on changes: the
+members, a member's link or lanes, this node's own store, an upload of the blob, or
+the source. Where the source, or a member that still holds its link, failed to answer,
+nothing of theirs need ever change, so the fetch also asks again as the node sees its
+network go on: at each block it finalizes or is asked to vote on, and, while it
+waits for its core, at each its source passes. A member that could
+not be asked, or whose answer was cut before its
+first byte, is not one that lacks the blob. When a
 pass has asked the members (whether or not each answered), and the source
 answers that it does not serve it, the blob was released after the block that reads it: the
-node waits until the source's head has applied that block (it holds the source's
-head on `/v1/sync/hold` and reads the line the source sends for each block it
-applies, so it asks an idle source once), re-adopts the
+node waits until a source has applied that block (it holds the head of every member it
+is linked to on `/v1/sync/hold`, or of the address it joined at while it is linked to
+none, and reads the line each sends for a block it applies, so it asks an idle one once
+and goes on at the first to pass), re-adopts the
 state at that head through the join's own sync (each program's op log
 resumes from what the node holds, so only what changed is fetched, and in the
 files it already has open, since a reader of an earlier view may still hold
 them and no file opens twice), logs
 `state_readopted` with the height, the block and the blob, and goes on: the
 blocks up to that head are replayed, not applied. So that a follower behind
-its source replays such blocks instead, a joined node with a source holds
-there the blobs released past its own tip: `POST /v1/blobs/hold` takes a
+its source replays such blocks instead, a node holds at its source
+the blobs released past its own tip: `POST /v1/blobs/hold` takes a
 frame the node signs with its node key, naming the height it has applied and
 anchored to a recent block of the source. The source admits it only for a
 member of the network (a validator or a resident halo seats) or a node the halo
@@ -2965,9 +3108,13 @@ role places a slot on (its `Slots` read at the hold's anchor), refuses a stale
 anchor, and answers with its own height as it moves until that anchor leaves
 the window a submission's anchor has, or the request closes. The hold keeps
 until that block whether or not its request is still open, and nothing past
-it. The node renews
+it. The answer's `ducktape-hold-reaches` header says from which height on the
+source still has every blob the blocks released: the one named, or a later one where it
+had let some go. It speaks only of what its own process saw, so it names no height below
+the state it opened on: an earlier process may have deleted what blocks before that
+released, or the node that gave the state never sent it. The node renews
 the hold at its tip once half that window has passed and logs
-`blobs_retained` when its first hold opens. While
+`blobs_retained` when its first hold opens, or `blobs_retained_from_later`. While
 a hold is open, the source keeps the bytes of each blob a block above the
 hold's height releases and still answers them on `/v1/blobs`, though no
 program holds them.
@@ -2995,6 +3142,35 @@ the host's next open. Three things keep the two apart (`blob::Retention`):
 - The sweep reads no mark newer than the state it asks, and drops only the mark
   it read, so a blob released again meanwhile keeps its newer mark.
 - A hold returns once nothing it keeps is still in the sweep's hand.
+
+**What a node keeps for others never outweighs the room its disk has left.** Any
+account can list a node of its own with the halo role and place a program on it, a
+hold lasts for as long as its holder renews it, and a pin for as long as its answer is
+left open. So no rule about one holder bounds what all of them keep. The node's own
+disk does: how much the file system still lets it write (`disk::space`), a fact no
+holder chooses. Two owners go by it, each for what it keeps:
+
+- **Released blobs** (`blob::Retention`). The sweep writes beside each mark what its
+  blob takes on the disk, and adds up those that only a hold still keeps. While they
+  outweigh the room left, it deletes the longest released first, whoever holds them,
+  the node's own snapshots too. So one that stands at height 0 for ever costs a
+  follower near the tip nothing. A hold that reached its height and no longer does
+  ends its answer, so its holder asks again and is told how far back it goes now.
+  Then a follower that reads a blob its source let go of re-adopts the state, and a
+  halo's run that does ends and is run again, both as above.
+- **Replaced state** (`noded::loans`). Whatever answers a `/v1` request reads the
+  state of one block, and what later blocks replace of it stays on the disk until
+  the request ends: a pin, a join's hold, a snapshot download, the seed of a watch, or
+  any answer whose reader stopped taking it. At each block the node measures its disk, and ends every
+  request since whose beginning the disk has lost more room than it has left, counted
+  from the most it had in that time. An answer under way breaks off, one not begun is
+  `503`, and what it read goes with it. The reader asks again and reads the state
+  there is then. An upload is no such request: it holds no state while its bytes come
+  in.
+
+Nothing here ends on a clock. Where something else fills the disk, the node
+keeps less for others, and where the system does not say how much room there is, it
+keeps what they hold.
 
 The same holds for every file a block lets go of: a segment the store has
 compacted away goes on the store's thread once a flush, a block's or its own,
@@ -3030,7 +3206,7 @@ deleted row costs a walk as much as a live one until the store compacts it away,
 so deleting a blob walks no rows of the blob index and no mark that went before it. The node's own readers
 hold in memory: each snapshot it reads
 at (the view a query, a blob read or a watch reads) holds the blobs released
-above its height until its last reader lets it go, so a read that began
+above its height until its last reader lets it go, within the same bound, so a read that began
 before a release still finds their bytes, and the sweep deletes them once
 that reader is gone. A halo holds at its node through the same hold client
 (`node_client::Holder`), since it asks for rows and then for the blobs they
@@ -3043,19 +3219,87 @@ head (a heads socket, and a session's heads, open on it, as the source names it)
 and the live relay re-reads every grant and key it admitted. A
 stop asked while it waits or re-adopts is answered at once. A stop while it re-adopts
 leaves a state with no height: when the node starts again, it joins again
-from its source by itself, writes the anchor it joined at, and logs
-`state_rejoined` with reason `state_unmarked`. A state store that fails its
-own checks (a block, journal entry or page whose checksum no longer matches
-what was written) is joined over the same way, with reason `state_corrupt`. So
-is the state of a node with a source whose root, at the last block of an
+by itself, writes the anchor it joined at, and logs
+`state_rejoined` with reason `state_unmarked`. A state has two halves, the
+database in `state/` and each program's commitment in the runtime's storage, and
+they are thrown away together (`state::discard`), the database first, because
+either one left behind would be read as the state's again. A state the disk
+damaged in either half (`state::damage`) is joined over the same way, with reason
+`state_corrupt`: a block, journal entry or page whose checksum no longer matches
+what was written, a file that is gone or cut short, a read the disk refuses, or halves that end at different blocks
+by more than the last one, which the store writes again by itself. A database that
+lost its newest rows opens some blocks back, before the block the commitments are at.
+Where the node's own finalized blocks lead on from there it goes on by itself: it cuts
+the commitments back to the database's block (`state_taken_back`), checks the root
+against the one those blocks carry, and applies them once more, as it applies any
+finalized block. Each commitment's root from before the cut is kept in the database
+until the state is past it: a block that ends at another root there is damage, so a
+node alone in its network never takes a wrong state for its own. Where the blocks do
+not lead on (`state_not_taken_back`), it is damage like the rest. A read that
+gave nothing back may also be the node stopping, so the node then reads every
+file of the state through before it calls it damaged. An index row that does not
+read damages nothing: a proof reads the log in its place, and a node whose block
+needs that row starts again and builds that program's index from its log. Joined
+over as well
+is a state whose root, at the last block of an
 epoch, is not the root the next epoch's first finalized block carries for it
 (`apply_failed` names the two roots): a node that meets one
-while it applies a block logs `state_corrupt`, removes the store and stops
-with an error, so its supervisor starts it again and it joins from its source;
-one met as the node opens its state is joined over at once. A node with no
-source keeps the store and stops. Every join over a directory removes the state store it
+while it applies a block logs `state_corrupt`, removes both halves and stops
+with an error, so its supervisor starts it again and it joins again;
+one met as the node opens its state is joined over at once.
+
+What a failed read says of the disk is told in one place (`crates/disk`), and each
+store asks it of its own errors alone, so a bad sector under one store never throws
+another away. Damage is a checksum that fails, a file that is gone or cut short, or a
+read the disk refuses. Data that reads whole and does not decode is not damage: a
+release that reads an older one's files wrongly would find that on every node at once,
+so the node stops and says so instead. Beside the state a node keeps:
+
+- `history/`, `activity/` and the blob store's own databases. One that fails its checks
+  is marked (`table_damaged`) and the next open begins it empty; a damage met while the
+  node runs ends it with an error, so its supervisor starts it again.
+- The marshal's finalized blocks, in the runtime's storage. Where another validator is
+  seated, a finalized block is surely held elsewhere: damaged stores are thrown away
+  together (`marshal_discarded`) and the marshal asks the members for the blocks from the
+  node's anchor on, which moves to the first block of each epoch the node reaches. A
+  file beside them, `<network>-marshal.mark`, says whether a run is using them and what it
+  met; after a run that was cut off, the blocks of the rounds in hand are read through.
+  The marshal goes on from the block the state is at, wherever it had got to itself
+  (`marshal_set_back`), so a state that lost its newest blocks is handed them again. The
+  node takes its seat only once it is past the newest finalized block it holds and the
+  oldest epoch whose votes it still keeps (`state_caught_up`), because under an earlier
+  state it could vote a second time.
+- What nobody else can give stays as it is, and the node stops with the reason: the
+  votes of the running epoch (a node that forgot them could sign two blocks at one
+  height), the `anchor` that says which epoch it was last in, the node's keys and
+  descriptor, and the marshal's stores of a network's only validator. So a network's
+  only node goes on after losing the newest blocks of its state or of these stores, and
+  stops where it lost the same blocks of both.
+
+`history/` takes a block applied once more as it did the first time, and `activity/`
+passes over the ones it holds. An activity index that itself lost its newest blocks is
+filled by nothing: it says that it holds history from the next block on
+(`activity_gap`).
+
+No node depends on the one it joined at, and the founder is no exception. Beside
+its state, in `known-network`, each node keeps what it last read of its network
+there: the members with their halo addresses, the lanes and the validators it
+believes, written whole whenever one of them changes. The coordinators the network
+listed last are in `coordinators` beside it. A node whose
+state does not open starts a halo on those two records (`state_rejoining`), waits for a
+member to link, and joins through it; one that does not give a state the node can
+take (`member_unjoined`) hands over to the next, each asked once. A member that stops
+answering while the node syncs from it hands over too, and the sync goes on from what
+the node holds, for as long as it takes. A node that joined by an access text links to
+the member that text named as well; where `known-network` does not read, that member is
+the only one it knows, and the halo takes the lanes it opens from the table the member
+tells. That halo then
+leaves its socket to the one the node runs on. A node that knows no
+other member and joined at no address keeps the store and stops. Every join over a directory removes the state store it
 finds there before it adopts, keeping the blobs, so a damaged or half-written
-store never ends a join and is never read. A re-adoption that ends writes its anchor too, so a plain
+store never ends a join and is never read. What an earlier join synced of a
+commitment is gone on with, and synced once more from nothing when it does not
+read. A re-adoption that ends writes its anchor too, so a plain
 restart starts marshal from the adopted head, which marshal's own archive
 may not reach. A read of
 such a blob (`/v1/blob/get`, `/v1/blobs`) asks every member once, or none
@@ -3146,8 +3390,8 @@ part way leaves a store with no height, which a node never runs, and the next
 join clears it and writes it again. Once it has all
 of it, it deletes each blob it fetched that the state it ends at no longer
 names. A source that refuses code its own tip names ends the join. Every other
-blob comes after: when a joined node starts, `run` asks the node it joined
-through (the workspace's `source`) for every blob its state names and it
+blob comes after: when a joined node starts, `run` asks a member it is linked
+to (the address it joined at while it is linked to none) for every blob its state names and it
 lacks, in one stream on the RPC threads, and applies no block until that stream
 ends or the source first fails to answer it (`blobs_deferred`; an answer cut
 part way is gone on from the byte held, and is no such failure), after which it
@@ -3155,7 +3399,8 @@ goes on beside the blocks: a joined node holds the blobs its state names before 
 catching up never waits on them one at a time, and a restart fetches only the
 remainder. The blob store keeps the ids it lacks: a block adds each blob it first
 names that is not here and drops each it stops naming, and the state store's
-write of that block says the height the list stands at. A blob is left off the list as
+write of that block says the height the list stands at. A blob the disk damaged joins
+the list before the store lets go of it. A blob is left off the list as
 here only once its bytes are synced, so a power cut loses none unlisted. So a start reads the whole
 roster only when the list does not stand at the store's height: after a join, a
 rebuilt blob index, or blocks an older release applied (`blobs_filled` logs how
@@ -3178,7 +3423,7 @@ a round trip per blob, and a blob a stream already carries is never fetched a
 second time; the source's own hold ends each stream. Only a blob that answer
 leaves unheld (the source did not serve it, the stream failed or the blob did not
 install) is then fetched over halo and from the source, as a node with no source
-fetches every blob. The node's connection to its source has OS TCP keepalive on
+fetches every blob. The node's connection to the address it joined at has OS TCP keepalive on
 (45 s idle, 45 s between probes), so a source that dies without closing fails its
 stream and the block goes on to halo. A hold the source failed to answer is asked
 again every block time.
@@ -3192,9 +3437,11 @@ landed while a blob was on its way leaves no file, and a block that put the
 same bytes again keeps it. `POST /v1/blobs/missing` takes a borsh
 `noded::wire::MissingAsk` (`after`, `limit`, at most `MOST_LISTED`), looks at that many of the
 blobs the state names, and answers the ones this node lacks and the `next` to read on after; it
-holds every blob once every page to the last (`next` none) lists none missing. A source that has gone away is asked again every block time
-(`join_unanswered`, logged on the first try and every tenth): deleting the
-workspace's `source` file and restarting the node stops it. New program
+holds every blob once every page to the last (`next` none) lists none missing. A source that does
+not answer is asked again every block time (`join_unanswered`, logged on the first try and every
+tenth), and one whose link ends gives way to the next member that holds one. While no member is
+linked and the node joined at no address, it fills nothing and applies its blocks: a founder alone
+in its network has no one to ask. New program
 code is a bundle of kind `program`: the programs role schedules only code the
 blobs program reports held. `POST /v1/blobs/held` answers, for a list of ids,
 one bool each, whether the network holds each blob (a `$blobs` roster row, else
@@ -3236,8 +3483,9 @@ node's own identity key. Each verb's
 
 `/v1/health` answers JSON, unsigned, for an agent or a person asking whether
 the chain is slow and why. It names the tip (height, time and age), the block
-rate from `since` up to now (`?since=<height>`, else one epoch back) against a
-floor of 0.7 of the rate the cadence aims at, which is the floor watch alerts
+rate from `since` up to now (`?since=<height>`, else one epoch back, and no
+earlier than the block time in force began, which `rate.since` says) against a
+floor of 0.7 of the rate that block time aims at, which is the floor watch alerts
 on, and each block from `since` on that the writer took longer than a block
 time to apply, with its `apply_slow` phases and slowest frame, and for a
 slow commit its slowest step (`commit_step`: the blob store's lookups, record
@@ -3377,10 +3625,10 @@ transaction whole.
 
 A borsh record a node or a halo keeps on its own disk outlives the release that
 wrote it, so each is `stored::Stored` (`crates/kernel/stored`): the state's
-pending row and each namespace's totals, history's block summaries, closes, openings, set changes and first
+pending row, each namespace's totals and the roots it keeps from before a cut, history's block summaries, closes, openings, set changes and first
 protocol decision, the activity index's frames and refusals, the workspace's
-`network`, `anchor`, `protocol`, `open-founding` and `coordinators` files, the
-light node's trust, the lanes table in a halo's peer book and a confined run's
+`network`, `anchor`, `protocol`, `open-founding`, `coordinators` and
+`known-network` files, the light node's trust, the lanes table in a halo's peer book and a confined run's
 `asked` and `ended`. A record of layout 1 is its bare borsh bytes; a later
 layout starts with a mark and its number. A change to a record's shape raises
 its `LAYOUT` and reads each earlier one in `older`. A record has a type of its
@@ -3388,18 +3636,20 @@ own, never a reply's or another wire message's: history keeps a block as
 `Summary` and the routes make `Finalized` from it. What it takes from elsewhere
 is evidence, kept as it was checked: a block, a certificate, a root, a proof, a
 trust or a rules bundle, so a change to one of those is a change to the record.
-The bytes of layout 1 are committed with the tests that read them, most in a
-`layout_1` folder beside them. An older release that meets a layout it does not
+The bytes of each layout are committed with the tests that read them, most in a
+`layout_1` or `layout_2` folder beside them. An older release that meets a layout it does not
 know refuses the record by its number.
 
 Four kinds of file and row are outside this. A JSON file is read by its field
 names, so it grows by a field (the peer book but for that table, a kept
 command's record, a run's leases, its keeper's steps, the cache's manifest). A
 bare height, count, position or blob id has no shape to change
-(`core/<version>/node.blob` is one). What can be made again is: a snapshot that
-does not read is left for a new one, and the blob index and each commitment's
-index are rebuilt when their `LAYOUT` is another. Commonware's own journals are
-its to read.
+(`core/<version>/node.blob` is one), nor has the digest beside a kept compiled
+module or a file that says in one word how a store was left
+(`<network>-marshal.mark`). What can be made again is: a snapshot that does not
+read is left for a new one, and the blob index and each commitment's index are
+rebuilt when their `LAYOUT` is another. Commonware's own journals are its to
+read.
 
 A node keeps the block history of its tip and the 1024 blocks below it (each
 block's summary, where each transaction first landed and the payload of each
@@ -3433,7 +3683,11 @@ live ones is copied forward and deleted on the next block. A larger blob is its
 own file (`blobs/big/`) of independent zstd frames of 1 MiB with an index at
 its end, so a range read decodes only the frames it covers. A blob's bytes are
 checked against its id once, as the node keeps them; a read checks each record's
-and frame's own checksum, and a file an older build left against its id. A node
+and frame's own checksum, and a file an older build left against its id. A blob
+whose bytes fail those checks is not here (`blob_damaged`): its row goes, reads
+answer that the node lacks it, and the node fetches it again from a member that
+holds it, as any blob it lacks. A segment or file that is gone, or that the disk
+does not read, is the same finding. A node
 started on a workspace an older build left reads its one file per blob where it
 lies and moves them into segments, at most 16 MiB of them a block. Before an
 older build starts on the same workspace, `ducktape blob unpack`, run with the
@@ -3441,7 +3695,11 @@ node stopped, writes every blob back as one framed file.
 
 Where each blob lies, the tombstones still needed and each segment's accounting
 are rows of a database of their own (`blobs/index`), committed only after the
-segment bytes they name are synced. A file the rows stop naming, such as a
+segment bytes they name are synced. The segments are what the store holds and the
+rows are laid from them, so a database that fails its own checks is set aside at the
+next open and its rows are laid again; its damage is never the state's. One that opens
+before the newest segment there is has lost rows without saying so, and is laid again
+the same way. A file the rows stop naming, such as a
 segment a tidy drained, is removed only once those rows are written, and a row
 records it until then, so a start removes what a stop left. A start reads the rows and only the segments
 a stop can have left ahead of them, not every segment it retains. A larger blob
@@ -3473,8 +3731,12 @@ rolling a packing node back to one.
 A node keeps each program's compiled module under `images/` in the workspace,
 in a folder named by the fingerprint of the wasmtime engine that compiled it
 (`Engine::precompile_compatibility_hash`), as a file named by the code's blob id
-and the sha256 of the wasm it compiled. A start maps the kept module instead of
-compiling it again, so only a code the node has not run before compiles. An
+and the sha256 of the wasm it compiled, with its own sha256 beside it in a
+`.sum` file. A start maps the kept module instead of
+compiling it again, so only a code the node has not run before compiles. A kept
+module that does not read, or whose bytes are not its digest's, is compiled
+again and replaced, and a folder that takes no file (`module_unkept`) leaves the
+module running from memory. An
 engine whose configuration or wasmtime version differs names another folder and
 compiles its own. Each open removes the folders of engines it does not run and
 the modules of codes no program runs.
@@ -3542,7 +3804,8 @@ opened close of the same set that such signers finalize. A full replacement is
 kept unlinked: no signature bridges it, and none is made up. A reader accepts
 the headers in order from its own trust (`Trust::accept`), so the node is
 believed in nothing; one that cannot link still needs a new trust anchor.
-A node keeps only the changes it saw open: one started from a snapshot holds
+A halo or node that slept through every one of its trusted validators being replaced
+walks these pages so, from any member (`node_client::followed`). A node keeps only the changes it saw open: one started from a snapshot holds
 none before it. An older node answers the route 404.
 
 A light node is a workspace whose `halo-node.toml` or `node.toml` holds `[light]`: a trust anchor
@@ -3554,7 +3817,8 @@ node about nothing: it checks every row against the close roots the validators
 finalized, and refuses one that does not check. That read waits for the next
 epoch close, so it is slower. Either way it keeps its trust in the workspace's
 `light.trust` and moves it on at each epoch close the node proves: a block that
-more than a third of the set it trusts finalized.
+more than a third of the set it trusts finalized. Where the newest close does not
+link to that set, it goes on by the walk above.
 
 `/v1/heads` is a WebSocket of the chain's finalized heads, for a client that
 needs the chain's height and time without its blocks: one borsh `Head { height,
@@ -3582,6 +3846,7 @@ once.
 | --- | --- | --- |
 | Kernel | `crates/kernel/` | `abi` (the bytes ABI, and the signed frame as a client writes it), `chain-frame` (signing and checking a frame, and a block's layout), `program` (the small program SDK the fixtures compile against), `runtime` (the wasmtime embedding), `state-proof` (the bytes state is committed in, and the checks of a proof against them), `state` (the authenticated store and its commitments), `stored` (how a node or a halo writes a record it keeps on its own disk, so every later release reads it), `host` (the sandbox: submit, query, and the messages a frame emits, run in that frame), `node` (frames, blocks, the mempool), `consensus` (Simplex BFT over marshal, per-epoch engines, catch-up), `statesync` (a joiner adopts a network's state); `fixtures/` is its own workspace of wasm32 test programs, which `fixture-wasm` compiles from source whenever the test suites build, packing the interface a fixture declares as its `ducktape.schema` section |
 | Programs | the `programs` repository | The contracts a program compiles against (`crates/kernel/abi` here, which it takes by git at the core rev it pins, and the full program SDK, programs `crates/sdk/program`), the system programs (programs `crates/system/`: the boot set, `programs`, `valset`, `identity`, `blobs`, `awaits` and `halo`, whose suite founds this host over their bytes, and `scheduler`, `access`, `ownership` and `crosspond`) and the app programs |
+| Disk | `crates/disk/` | `disk`: how much room the disk has, and what a failed read says of the disk, for every store a node keeps: a database's errors, and the rows it lays again once damaged (feature `table`), and the errors of the logs under the commitments and the marshal (feature `logs`) |
 | Blobs | `crates/blob/` | `blob`: the framing a blob's id hashes and the blobs program's contract (wasm32, no features); the content-addressed store (feature `store`), of which a process has one for each directory: an open answers the one still open there, a hold keeps it open, and one still closing on another thread is waited for; and the service a node gathers, serves and receipts blobs with over halo (feature `node`) |
 | Readers | `crates/borsh-json/`, `crates/program-client/`, `crates/ducklink/`, `crates/gitcore/` | What anything outside a program reads one by: `borsh-json`, a program's ops, queries and replies as JSON by the schema its code carries; `program-client`, which reads a live program's code from a node and speaks to it that way, so core links no program's crate; `ducklink`, the one grammar of `duck://`; `gitcore`, git's objects, packs, walks and merges |
 | Network | `crates/networking/halo/`, `crates/networking/live-wire/` | `halo`, the network between members off consensus: QUIC on UDP at each member's registered halo address, admission of current members by node key, lanes bound by name over the halo role's table, the egress pacer and its priority classes; `live-wire`, the messages a desktop client and a node speak to publish and subscribe to live tracks, which a client links on its own |
@@ -3648,8 +3913,10 @@ make test                                                       # everything the
 
 `.forge/workflows/gates.toml` runs once in forge's merge line on the squash commit
 a change lands, which is the commit `main` then holds, and never on a push; a job gates the
-merge when core's required statuses (forge `status_required`) name it. `live` fails a test file
-that names the live node, `locked` checks that `Cargo.lock` resolves under `--locked`, and
+merge when core's required statuses (forge `status_required`) name it. `live` fails a file that
+names one network's address or machine or a privileged command, `locked` refuses a crate fetched
+from a ducktape network and checks that `Cargo.lock` resolves under `--locked`, `ops` parses the
+shell scripts under `ops/` and runs the tests beside them (`make ops-test`), and
 `tests` runs every test of the workspace on a compute slot labelled `udp`, whose sandbox gives a
 run UDP and Unix sockets of its own; it builds through `target-used cargo` and ends with
 `target-used sweep`, so the job's cache line keeps only the units that build used.
@@ -3665,8 +3932,8 @@ macOS-only code compiles: a cross build from Linux has no macOS SDK for their de
 `.forge/workflows/compile.toml` checks that every target of every workspace crate compiles, tests
 included, on each change opened or given a new head and on each push to `main`, whose run writes the
 cache line the heads read. The merge line does not require it: `tests` compiles the same targets there.
-A check leaves only pass or fail, so `live`, `locked` and `compile.toml`'s job ask for a slot labelled
-`check`. A network that hosts this repository rules that label on the terms of the compute slots that take
+A check leaves only pass or fail, so `live`, `locked`, `ops` and `compile.toml`'s job ask for a slot
+labelled `check`. A network that hosts this repository rules that label on the terms of the compute slots that take
 its checks (halo `terms`), or they wait in compute's queue; a slot kept `reserved` because its machine may
 build nothing that ships takes them through it. A job whose output ships asks for `pods`, which names no
 label, so such a slot never takes it.
@@ -3763,3 +4030,6 @@ one observation with its time and tip height. The node keeps no storage history:
 growth needs two observations, and a reader that has none earlier has no growth
 to show.
 
+## License
+
+[Apache-2.0](LICENSE). Each crate under `vendor/` keeps its own license, beside it.

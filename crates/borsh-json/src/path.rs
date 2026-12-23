@@ -26,6 +26,7 @@ fn reach(
     let Some((step, rest)) = steps.split_first() else {
         return Ok(declaration.to_owned());
     };
+    let at = &at.deeper()?;
     match kind(schema, declaration)? {
         Kind::Option(inner) if nullable(schema, inner)? => {
             if *step != "some" {

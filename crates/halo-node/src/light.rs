@@ -210,12 +210,6 @@ impl LightNode {
             .ok()
             .and_then(|bytes| stored::decode::<KeptTrust>(&bytes).ok())
             .map(|KeptTrust(trust)| trust);
-        tracing::info!(
-            target: TARGET,
-            event = "light_opened",
-            verify = settings.verify,
-            "the light node reads rows through its node, proving them only when it verifies"
-        );
         Ok(LightNode {
             trust: Mutex::new(kept_trust(configured, read)),
             kept,

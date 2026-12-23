@@ -14,7 +14,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
-use fluent31::{Compression, Db, Options, SyncMode, WriteBatch};
+use disk::Table;
+use fluent31::{Compression, Options, SyncMode, WriteBatch};
 
 use crate::wire::Covers;
 use crate::{Error, Result};
@@ -44,14 +45,18 @@ pub(crate) struct Found {
 
 #[derive(Clone)]
 pub(crate) struct History {
-    db: Arc<Db>,
+    db: Arc<Table>,
     span: Arc<ArcSwapOption<(u64, u64)>>,
     changed: Arc<ArcSwapOption<changes::Newest>>,
 }
 
 impl History {
     pub(crate) fn open(dir: &Path) -> Result<History> {
-        let options = Options {
+        disk::reopened(|| History::read(dir), Error::of_a_table)
+    }
+
+    fn read(dir: &Path) -> Result<History> {
+        let options = || Options {
             sync: SyncMode::Always,
             wasm_enabled: false,
             compression: Compression::Lz4,
@@ -60,7 +65,7 @@ impl History {
             max_txn_write_bytes: usize::MAX,
             ..Options::default()
         };
-        let db = Arc::new(Db::open(dir, options)?);
+        let db = Arc::new(Table::open(dir, options)?);
         let span = spanned(&db)?.map(Arc::new);
         let changed = changes::newest(&db)?.map(Arc::new);
         Ok(History {
@@ -258,7 +263,7 @@ fn adjoins(height: u64, lowest: u64, newest: u64) -> bool {
     (lowest.saturating_sub(1)..=newest.saturating_add(1)).contains(&height)
 }
 
-fn spanned(db: &Db) -> Result<Option<(u64, u64)>> {
+fn spanned(db: &Table) -> Result<Option<(u64, u64)>> {
     let end = abi::prefix_end(SUMMARY);
     let mut run = None;
     for entry in db.iter(Some(SUMMARY), end.as_deref(), true)? {

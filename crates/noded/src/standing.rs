@@ -435,7 +435,14 @@ impl<E: Context, L: Line> Following<E, L> {
         }
     }
 
+    /// The reader takes the seed as slowly as it likes, and all of it reads the state of one block.
     async fn seeded(&mut self, height: u64, reading: Option<Reading<E>>) -> Seeded {
+        let loans = self.daemon.loans.clone();
+        let seeded = loans.lending(self.seeding(height, reading)).await;
+        seeded.unwrap_or(Seeded::Cut(Flow::Over(Over::Ended)))
+    }
+
+    async fn seeding(&mut self, height: u64, reading: Option<Reading<E>>) -> Seeded {
         let reading = match owes(self.seed, reading) {
             Owes::Writes => return Seeded::Before,
             Owes::Nothing => return Seeded::Unread,

@@ -441,22 +441,18 @@ async fn access(State(reached): State<Reached>, RawQuery(query): RawQuery) -> St
 pub(crate) fn founding_of(
     folder: &Path,
     network: String,
-    time: u64,
-    founder: &[u8],
+    founder: &abi::founding::Key,
     picked: &[String],
     node: &[u8],
 ) -> Result<(Founding, PathBuf)> {
-    let founder_key = founder.len() == 32;
-    if !founder_key {
-        return Err(Error::Setup(
-            "the founder is an ed25519 public key, 32 bytes".to_owned(),
-        ));
-    }
     let (mut founding, base) = Founding::read(&crate::catalog::manifest(folder)?)?;
     crate::catalog::Catalog::read(folder)?.pick(&mut founding, picked)?;
-    founding.founder = Some(hex::encode(founder));
+    founding.founder = Some(abi::kernel::identity::Founder {
+        scheme: founder.scheme,
+        key: founder.founder.clone(),
+    });
     founding.network = network;
-    founding.time = time;
+    founding.time = founder.founded;
     founding.validators = vec![Validator {
         key: hex::encode(node),
         address: None,

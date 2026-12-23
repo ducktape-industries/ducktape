@@ -235,8 +235,8 @@ fn all_removed(paths: &[PathBuf]) -> Result<(), String> {
 }
 
 fn free_on_disk(root: &Path) -> Result<u64, String> {
-    let disk = rustix::fs::statvfs(root).map_err(|errno| said(root)(errno.into()))?;
-    Ok(disk.f_bavail.saturating_mul(disk.f_frsize))
+    let space = disk::space(root).map_err(said(root))?;
+    Ok(space.map_or(u64::MAX, |space| space.available))
 }
 
 fn emptied(held: &mut Line, to_remove: &mut Vec<PathBuf>) -> Result<(), String> {

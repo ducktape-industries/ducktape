@@ -418,7 +418,7 @@ impl Host for Reading<'_> {
     }
 
     async fn call(&mut self, op: HostOp, _fuel: &mut Option<u64>) -> HostReply {
-        let (served, node) = (self.reader.served, self.pinned.node);
+        let (served, pinned) = (self.reader.served, self.pinned);
         match op {
             HostOp::Respond(bytes) => {
                 self.response.extend(bytes);
@@ -436,12 +436,12 @@ impl Host for Reading<'_> {
             HostOp::Resource { program, key } => {
                 HostReply::Query(self.nested(program, ProgramCall::Resource(key)).await)
             }
-            HostOp::BlobGet(id) => replied(fetched(served, node, id).await, HostReply::Blob),
-            HostOp::BlobStat(id) => replied(fetched(served, node, id).await, |blob| {
+            HostOp::BlobGet(id) => replied(fetched(served, pinned, id).await, HostReply::Blob),
+            HostOp::BlobStat(id) => replied(fetched(served, pinned, id).await, |blob| {
                 HostReply::BlobHeader(header(blob))
             }),
             HostOp::BlobRead { id, offset, len } => {
-                replied(fetched(served, node, id).await, |blob| {
+                replied(fetched(served, pinned, id).await, |blob| {
                     HostReply::Value(sliced(blob, offset, len))
                 })
             }

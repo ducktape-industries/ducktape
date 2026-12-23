@@ -156,10 +156,13 @@ impl Opening {
     }
 }
 
+#[derive(Clone)]
+pub struct Delivery<C>(pub C);
+
 pub struct App<E, C> {
     chain: C,
     pace: Pace,
-    opening: Option<Opening>,
+    opening: Opening,
     _runtime: PhantomData<fn() -> E>,
 }
 
@@ -175,7 +178,7 @@ impl<E, C: Clone> Clone for App<E, C> {
 }
 
 impl<E, C: Chain> App<E, C> {
-    pub fn new(chain: C, pace: Pace, opening: Option<Opening>) -> App<E, C> {
+    pub fn new(chain: C, pace: Pace, opening: Opening) -> App<E, C> {
         App {
             chain,
             pace,
@@ -185,10 +188,7 @@ impl<E, C: Chain> App<E, C> {
     }
 
     async fn opened(&self, block: &Block) -> bool {
-        let Some(opening) = self.opening else {
-            return true;
-        };
-        let (unopened, held) = match opening.admits(block) {
+        let (unopened, held) = match self.opening.admits(block) {
             Ok(None) => return true,
             Ok(Some(stamped)) => {
                 let applied = self.chain.settled_at(stamped.height).await;
@@ -197,7 +197,7 @@ impl<E, C: Chain> App<E, C> {
                 }
                 (Unopened::Wrong, applied)
             }
-            Err(unopened) => (unopened, opening.settled.map(|settled| settled.root)),
+            Err(unopened) => (unopened, self.opening.settled.map(|settled| settled.root)),
         };
         let held = held.map(|root| abi::hex(&root));
         let carried = block
@@ -266,10 +266,9 @@ where
         }
         let time = self.pace.writes(&parent, context.date_ms());
         let mut block = self.chain.propose(parent, ancestry, time).await?;
-        let sealing = self.opening.and_then(|opening| {
-            let opens = opening.sealing(block.height);
-            opens.or_else(|| opening.stamps(block.height, self.chain.settled_tip()?))
-        });
+        let opens = self.opening.sealing(block.height);
+        let stamps = || self.opening.stamps(block.height, self.chain.settled_tip()?);
+        let sealing = opens.or_else(stamps);
         if let Some(settled) = sealing {
             self.chain.seal(&mut block, settled);
         }
@@ -298,17 +297,14 @@ where
     }
 }
 
-impl<E, C> Reporter for App<E, C>
-where
-    E: Send + 'static,
-    C: Chain,
-{
+impl<C: Chain> Reporter for Delivery<C> {
     type Activity = Update<Block>;
 
     fn report(&mut self, update: Update<Block>) -> Feedback {
+        let Delivery(chain) = self;
         match update {
-            Update::Block(block, ack) => self.chain.deliver(block.inner_shared(), ack),
-            Update::Tip(_, height, _) => self.chain.finalized(height.get()),
+            Update::Block(block, ack) => chain.deliver(block.inner_shared(), ack),
+            Update::Tip(_, height, _) => chain.finalized(height.get()),
         }
         Feedback::Ok
     }

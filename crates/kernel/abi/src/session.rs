@@ -1,7 +1,12 @@
+use std::collections::BTreeMap;
+
 use crate::{
     AccountNumber, BlobId, BorshDeserialize, BorshSchema, BorshSerialize, ProgramId, Root, Scheme,
     view_sign,
 };
+
+#[cfg(test)]
+mod tests;
 
 /// The track a session publishes its signed [`Update`]s on: a [`Keyframe`] opening each group,
 /// then one [`Preconf`] for every tick that took inputs, either in pieces ([`Update::Part`])
@@ -47,7 +52,9 @@ pub struct Declared {
     pub commit_every: u64,
 }
 
-/// What a player signs for one input: the session, its own sequence number and the body.
+/// What a player signs for one input: the session, its number and the body. The number is a tick,
+/// one more than the last the player heard or than its last input's number, whichever is later: it
+/// belongs to this stay in the room and to no earlier one ([`in_turn`]).
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
 pub struct Signing {
     pub session: Session,
@@ -56,9 +63,8 @@ pub struct Signing {
 }
 
 /// One input as a player's host sent it on its input track: its [`Signing`]'s seq and body,
-/// the key that signed [`input_statement`] and in which scheme, and the proof. Seq rises per
-/// key; whether the key is the account's is the sessions role's to check, at the block that
-/// takes the commit holding it.
+/// the key that signed [`input_statement`] and in which scheme, and the proof. Whether the key is
+/// the account's is the sessions role's to check, at the block that takes the commit holding it.
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
 pub struct Sent {
     pub seq: u64,
@@ -84,6 +90,36 @@ pub enum Event {
 pub struct Input {
     pub account: AccountNumber,
     pub event: Event,
+}
+
+/// The least number the next input of each player in the room may carry: the tick it joined at,
+/// then one more than its last input's. A player who left is not in it.
+pub type Floors = BTreeMap<AccountNumber, u64>;
+
+/// Whether `account`'s input numbered `seq` may run at `tick`: it is in the room, and the number
+/// is no lower than its floor and no later than the tick itself, so none runs twice and none of an
+/// earlier stay runs again.
+pub fn in_turn(floors: &Floors, tick: u64, account: AccountNumber, seq: u64) -> bool {
+    floors
+        .get(&account)
+        .is_some_and(|floor| (*floor..=tick).contains(&seq))
+}
+
+/// Moves `floors` past an input that runs at `tick`.
+pub fn take_turn(floors: &mut Floors, tick: u64, input: &Input) {
+    match &input.event {
+        Event::Joined => {
+            floors.insert(input.account, tick);
+        }
+        Event::Sent(sent) => {
+            if let Some(floor) = floors.get_mut(&input.account) {
+                *floor = sent.seq.saturating_add(1);
+            }
+        }
+        Event::Left => {
+            floors.remove(&input.account);
+        }
+    }
 }
 
 /// What a session asks its program for one input at one tick.

@@ -9,7 +9,7 @@ use crate::role::halo::Capability;
 use crate::session::{Event, Input, Log, Replay, Sent, Session, Tick};
 use crate::{BlobId, CryptoOp, encode};
 
-const TAGS: [(Version, &[&str]); 8] = [
+const TAGS: [(Version, &[&str]); 10] = [
     (
         Version::First,
         &[
@@ -98,6 +98,8 @@ const TAGS: [(Version, &[&str]); 8] = [
         Version::RoomFaults,
         &["sessions::Act 4 Unsigned", "sessions::Act 5 Fail"],
     ),
+    (Version::Growth, &["sessions::Act 6 Checked"]),
+    (Version::Replied, &["reads::Op 5 Reply"]),
 ];
 
 const OLD: u64 = Version::First as u64;

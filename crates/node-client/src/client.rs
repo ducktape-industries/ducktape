@@ -662,7 +662,7 @@ impl Client {
         }
     }
 
-    pub async fn hold_blobs(&self, hold: &Frame) -> Result<Heights> {
+    pub async fn hold_blobs(&self, hold: &Frame) -> Result<BlobsHeld> {
         let response = self
             .answering(move |_| async move {
                 let asked = self.http.post(self.url(route::BLOBS_HOLD));
@@ -675,6 +675,8 @@ impl Client {
                 Ok(response)
             })
             .await?;
+        let reaches = (response.headers().get(crate::wire::HOLD_REACHES_HEADER))
+            .and_then(|height| height.to_str().ok()?.parse().ok());
         let body: Body = Box::pin(response.bytes_stream());
         let heights =
             futures::stream::unfold((body, Vec::new()), |(mut body, mut read)| async move {
@@ -689,7 +691,8 @@ impl Client {
                     }
                 }
             });
-        Ok(Box::pin(heights))
+        let heights = Box::pin(heights);
+        Ok(BlobsHeld { reaches, heights })
     }
 
     pub async fn blobs_held(&self, ids: &[BlobId]) -> Result<Vec<bool>> {
@@ -1257,6 +1260,13 @@ fn unanswered(status: StatusCode, body: &[u8]) -> Error {
 }
 
 pub type Heights = std::pin::Pin<Box<dyn Stream<Item = Result<u64>> + Send>>;
+
+/// A hold on the blobs a node releases: the height past which the node says it still has every one,
+/// which an older node does not say, and each height it applies until the hold ends.
+pub struct BlobsHeld {
+    pub reaches: Option<u64>,
+    pub heights: Heights,
+}
 
 /// A head the node pinned for this client, held until this value is dropped.
 pub struct PinnedHead {

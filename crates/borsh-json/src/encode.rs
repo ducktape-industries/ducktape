@@ -70,6 +70,7 @@ impl<'s> Writer<'s> {
         if self.hole.is_some_and(|hole| hole(value)) {
             return Ok(());
         }
+        let at = &at.deeper()?;
         match kind(self.schema, declaration)? {
             Kind::Unit => unit(value, at),
             Kind::Bool => self.boolean(value, at),

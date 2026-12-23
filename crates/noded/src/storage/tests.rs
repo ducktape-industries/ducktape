@@ -45,16 +45,6 @@ fn workspace_lists_only_the_stores_own_directories_with_their_bytes() {
     );
 }
 
-#[cfg(unix)]
-#[test]
-fn disk_answers_the_filesystem_holding_the_workspace() {
-    let dir = tempfile::tempdir().unwrap();
-    let disk = disk(dir.path()).unwrap().unwrap();
-    assert!(disk.total_bytes > 0);
-    assert!(disk.free_bytes <= disk.total_bytes);
-    assert!(disk.available_bytes <= disk.free_bytes);
-}
-
 #[test]
 fn blob_log_carries_every_usage_field_in_wire_order() {
     let usage = blob::Usage {

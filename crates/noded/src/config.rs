@@ -1,14 +1,12 @@
-//! The node's settings resolved against its network descriptor into what `run` starts with.
+//! The node's settings resolved into what `run` starts with.
 
 use std::time::Duration;
 
-use consensus::{Cadence, Timeouts};
+use consensus::Timeouts;
 
 use crate::OwnHalo;
-use crate::home::DescriptorChain as _;
-use crate::mesh;
 use crate::run::{HaloConfig, Listen, LoadConfig};
-use crate::{Descriptor, Error, Result, Workspace};
+use crate::{Error, Result, Workspace};
 
 pub use node_home::{
     ArtifactSettings, ConsensusSettings, CpuList, DEFAULT_HTTP, DEFAULT_LOG, LightSettings,
@@ -21,20 +19,20 @@ pub struct NodeConfig {
     pub log: String,
     pub halo: HaloConfig,
     pub load: LoadConfig,
-    pub cadence: Cadence,
+    pub timeouts: Timeouts,
     pub block_cpus: Option<CpuList>,
     pub unread: Vec<String>,
 }
 
 pub trait Resolve {
-    fn resolve(self, descriptor: &Descriptor) -> Result<NodeConfig>;
+    fn resolve(self) -> Result<NodeConfig>;
 }
 
 impl Resolve for Settings {
-    fn resolve(self, descriptor: &Descriptor) -> Result<NodeConfig> {
+    fn resolve(self) -> Result<NodeConfig> {
         let p2p = self.listen.ok_or(Error::NoListen)?;
         let halo = self.halo.ok_or(Error::NoHalo)?;
-        let cadence = descriptor.cadence(timeouts(self.consensus))?;
+        let timeouts = timeouts(self.consensus).sound()?;
         Ok(NodeConfig {
             listen: Listen {
                 p2p,
@@ -46,7 +44,7 @@ impl Resolve for Settings {
             log: self.log.unwrap_or_else(|| DEFAULT_LOG.to_string()),
             halo: halo_config(self.load, OwnHalo::of(self.own_halo, self.halo_owner)),
             load: load_config(self.load),
-            cadence,
+            timeouts,
             block_cpus: self.block_cpus,
             unread: self.unread,
         })
@@ -56,12 +54,7 @@ impl Resolve for Settings {
 impl NodeConfig {
     pub fn load(workspace: &Workspace, flags: Settings) -> Result<NodeConfig> {
         let file = workspace.settings()?;
-        let descriptor = workspace.descriptor()?;
-        flags.over(file).resolve(&descriptor)
-    }
-
-    pub fn link_timeout(&self) -> Duration {
-        mesh::link_timeout(self.cadence)
+        flags.over(file).resolve()
     }
 }
 
@@ -99,9 +92,6 @@ fn load_config(load: LoadSettings) -> LoadConfig {
             .live_linger_ms
             .map_or(default.live_linger, |ms| Duration::from_millis(ms.get())),
         halo_lane_backlog: load.halo_lane_backlog.unwrap_or(default.halo_lane_backlog),
-        state_lane_backlog: load
-            .state_lane_backlog
-            .unwrap_or(default.state_lane_backlog),
         rpc_cpus: None,
         rpc_blocking_threads: None,
         query_fuel: load.query_fuel,

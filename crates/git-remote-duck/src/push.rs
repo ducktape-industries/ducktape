@@ -6,7 +6,6 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, Read as _, Write};
 use std::process::Command;
 
-use abi::BlobId;
 use gitcore::wire::pktline;
 use gitcore::wire::receive::{PushRequest, RefStatus, parse_request, report_status};
 use gitcore::wire::sideband::{self, Band};
@@ -264,35 +263,45 @@ impl Push<'_> {
         Ok(steps)
     }
 
-    fn put(&self, pack: &[u8]) -> Result<BlobId, Failure> {
-        self.runtime.block_on(self.node.put(PACK_KIND, pack))
-    }
-
     fn land(&self, op: &Op) -> Result<(u64, Vec<u8>), Failure> {
         let landed = self.node.land(&self.remote.program, op);
         self.runtime.block_on(landed)
     }
 
+    fn land_pack(
+        &self,
+        pack: &[u8],
+        op: impl FnOnce(Blob) -> Op,
+    ) -> Result<(u64, Vec<u8>), Failure> {
+        let kind = PACK_KIND;
+        let put = self.runtime.block_on(self.node.put(kind, pack))?;
+        let landed = self.land(&op(put.id.into()));
+        if matches!(landed, Ok(_) | Err(Failure::Refused(_))) {
+            let released = self.node.release(kind, put.bundle);
+            if let Err(failure) = self.runtime.block_on(released) {
+                eprintln!("duck: the network still keeps this push's upload: {failure}");
+            }
+        }
+        landed
+    }
+
     fn stage(&self, pack: &[u8]) -> Result<u64, Failure> {
-        let stage = Op::Stage {
-            repo: self.remote.repo.clone(),
-            pack: self.put(pack)?.into(),
-        };
-        let (height, _) = self.land(&stage)?;
+        let repo = self.remote.repo.clone();
+        let (height, _) = self.land_pack(pack, |pack| Op::Stage { repo, pack })?;
         Ok(height)
     }
 
     fn land_push(&self, request: &[u8], pack: Option<&[u8]>) -> Result<Vec<u8>, String> {
-        let pack = pack
-            .map(|pack| self.put(pack).map(Blob::from))
-            .transpose()
-            .map_err(|failure| failure.to_string())?;
-        let op = Op::Push {
+        let push = |pack| Op::Push {
             repo: self.remote.repo.clone(),
             request: request.to_vec(),
             pack,
         };
-        let (_, report) = self.land(&op).map_err(|failure| failure.to_string())?;
+        let landed = match pack {
+            Some(pack) => self.land_pack(pack, |pack| push(Some(pack))),
+            None => self.land(&push(None)),
+        };
+        let (_, report) = landed.map_err(|failure| failure.to_string())?;
         Ok(report)
     }
 }

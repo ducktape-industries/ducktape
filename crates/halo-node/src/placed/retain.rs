@@ -9,7 +9,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use node_client::wire::Head;
-use node_client::{Holder, Holding, Wanted};
+use node_client::{Client, Holder, Holding, Wanted};
 
 use super::TARGET;
 use super::run::Served;
@@ -78,6 +78,14 @@ impl Drop for Reading {
 }
 
 impl Served {
+    pub(super) fn holder<'a>(&'a self, node: &'a Client) -> Holder<'a, Client> {
+        Holder {
+            source: node,
+            key: &self.key,
+            network: self.network.as_bytes(),
+        }
+    }
+
     pub(crate) fn began_reading(&self, head: u64) -> Reading {
         self.reads.begin(head)
     }
@@ -88,6 +96,14 @@ impl Served {
     }
 }
 
+/// How much the node keeps of what the reads in flight may need.
+#[derive(PartialEq, Eq)]
+enum Kept {
+    All,
+    Part,
+    Nothing,
+}
+
 fn wanted(head: Option<Head>, lowest: Option<u64>) -> Option<Wanted> {
     let at = head?.height;
     let from = lowest.map_or(at, |lowest| lowest.min(at));
@@ -95,21 +111,24 @@ fn wanted(head: Option<Head>, lowest: Option<u64>) -> Option<Wanted> {
 }
 
 pub(crate) async fn held(served: &Served) {
-    let holder = Holder {
-        source: &served.client,
-        key: &served.key,
-        network: served.network.as_bytes(),
-    };
-    let mut was_held: Option<bool> = None;
+    let holder = served.holder(&served.client);
+    let mut said = None;
     let told = |holding: Holding<'_>| {
-        let held_now = matches!(holding, Holding::Held { .. });
-        let turned = was_held != Some(held_now);
-        was_held = Some(held_now);
-        if !turned {
+        let kept = Some(match holding {
+            Holding::Held { later: None, .. } => Kept::All,
+            Holding::Held { .. } => Kept::Part,
+            Holding::Unheld { .. } => Kept::Nothing,
+        });
+        if said == kept {
             return;
         }
+        said = kept;
         match holding {
-            Holding::Held { from } => retained(from),
+            Holding::Held { from, later: None } => retained(from),
+            Holding::Held {
+                from,
+                later: Some(later),
+            } => retained_from_later(from, later),
             Holding::Unheld {
                 from,
                 error,
@@ -130,6 +149,16 @@ fn retained(from: u64) {
         event = "placed_reads_retained",
         from,
         "the halo's node holds the blobs released past this height, so a blob a placed read names stays readable until that read ends"
+    );
+}
+
+fn retained_from_later(from: u64, later: u64) {
+    tracing::info!(
+        target: TARGET,
+        event = "placed_reads_retained_from_later",
+        from,
+        later,
+        "the halo's node has every blob it released past a later height, and not surely those past this one; a run that reads below that at a blob the node does not have ends and runs again"
     );
 }
 

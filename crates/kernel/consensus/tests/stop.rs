@@ -11,7 +11,7 @@ use commonware_utils::acknowledgement::Exact;
 use commonware_utils::{NZU32, NZUsize};
 use consensus::{
     Ancestry, Anchor, Cadence, Chain, EngineMux, Marshal, Membership, Network, Roster, SimMesh,
-    Timeouts, Transport,
+    Stores, Timeouts, Transport,
 };
 use futures::StreamExt as _;
 use futures::channel::mpsc;
@@ -79,15 +79,15 @@ fn an_actor_ended_by_a_dropped_acknowledgement_leaves_its_engines_no_closed_mail
             let mesh = SimMesh::new(oracle, key.public_key(), Quota::per_second(NZU32!(1024)));
             let network = Network {
                 epoch_length: 1_000,
-                cadence: Cadence::new(Duration::from_millis(1_000), Timeouts::default()).unwrap(),
             };
+            let cadence = Cadence::new(Duration::from_millis(1_000), Timeouts::default()).unwrap();
             let genesis = Block::genesis(NETWORK, 0);
             let roster = Roster::new(NETWORK.to_vec(), Some(key.clone()), |_| None);
             let (delivered, mut deliveries) = mpsc::unbounded();
             let chain = Dropping(delivered);
             let marshal = Marshal::start(
                 context.child("marshal"),
-                "stop",
+                Stores::alone("stop", 0),
                 &network,
                 roster.clone(),
                 Anchor::Genesis(genesis.clone()),
@@ -122,7 +122,7 @@ fn an_actor_ended_by_a_dropped_acknowledgement_leaves_its_engines_no_closed_mail
             let validators = vec![key.public_key().as_ref().to_vec()];
             let unopened = abi::Root([0; 32]);
             membership
-                .seat(genesis.tip(), unopened, &validators)
+                .seat(genesis.tip(), unopened, &validators, cadence)
                 .await
                 .unwrap();
             deliveries.next().await.expect("a block is delivered");

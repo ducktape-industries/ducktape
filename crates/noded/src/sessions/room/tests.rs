@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use abi::session::{Event, Input, Log, Row, Sent, Session, Tip, Update, Write, state_root};
 use abi::{BlobId, Root, Scheme};
@@ -126,6 +126,35 @@ impl Player {
             }
         }
     }
+}
+
+#[test]
+fn a_room_taken_over_takes_an_input_only_in_the_stay_it_was_numbered_in() {
+    let session = Session {
+        program: "town".into(),
+        room: "plaza".into(),
+    };
+    let tip = Tip {
+        next: 100,
+        root: root(&State::new()),
+        present: vec![5, 6],
+    };
+    let key = ed25519::PrivateKey::from_seed(7);
+    let mut room = Room::new(session, key, State::new(), &tip);
+    assert!(!room.in_turn(101, 5, 99), "from before the tip");
+    assert_eq!(room.gone(&BTreeSet::from([5])), [6]);
+    let runs = |room: &mut Room, tick, event| {
+        let inputs = vec![Input { account: 5, event }];
+        room.ran(tick, inputs, Vec::new(), root(&State::new()))
+            .expect("nobody watches yet");
+    };
+    runs(&mut room, 104, Event::Joined);
+    assert_eq!(room.tick(), 104);
+    assert!(!room.in_turn(106, 5, 103), "from before it joined here");
+    assert!(room.in_turn(106, 5, 105));
+    runs(&mut room, 110, Event::Left);
+    assert!(!room.holds(5));
+    assert!(!room.in_turn(111, 5, 111));
 }
 
 fn wide(bytes: usize) -> State {

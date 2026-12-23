@@ -39,28 +39,56 @@ pub enum CadenceError {
     RetryNotBelowSkip { retry: u128, skip: u128 },
 }
 
+impl Timeouts {
+    pub fn sound(self) -> Result<Timeouts, CadenceError> {
+        let zero = Some(Duration::ZERO);
+        if self.leader == zero {
+            return Err(CadenceError::LeaderZero);
+        }
+        if self.retry == zero {
+            return Err(CadenceError::RetryZero);
+        }
+        if let (Some(leader), Some(certification)) = (self.leader, self.certification) {
+            above(leader, certification)?;
+        }
+        Ok(self)
+    }
+}
+
+fn above(leader: Duration, certification: Duration) -> Result<(), CadenceError> {
+    let certification_above_leader = certification > leader;
+    if !certification_above_leader {
+        return Err(CadenceError::CertificationNotAboveLeader {
+            leader: leader.as_millis(),
+            certification: certification.as_millis(),
+        });
+    }
+    Ok(())
+}
+
 impl Cadence {
+    pub fn fitting(
+        block_time: Duration,
+        timeouts: Timeouts,
+    ) -> Result<(Cadence, Option<CadenceError>), CadenceError> {
+        match Cadence::new(block_time, timeouts) {
+            Ok(cadence) => Ok((cadence, None)),
+            Err(unfit) => {
+                let cadence = Cadence::new(block_time, Timeouts::default())?;
+                Ok((cadence, Some(unfit)))
+            }
+        }
+    }
+
     pub fn new(block_time: Duration, timeouts: Timeouts) -> Result<Cadence, CadenceError> {
-        let zero = Duration::ZERO;
+        if block_time == Duration::ZERO {
+            return Err(CadenceError::BlockTimeZero);
+        }
+        let timeouts = timeouts.sound()?;
         let leader = timeouts.leader.unwrap_or(block_time);
         let certification = timeouts.certification.unwrap_or(block_time * 30);
         let retry = timeouts.retry.unwrap_or(block_time * 2);
-        if block_time == zero {
-            return Err(CadenceError::BlockTimeZero);
-        }
-        if leader == zero {
-            return Err(CadenceError::LeaderZero);
-        }
-        let certification_above_leader = certification > leader;
-        if !certification_above_leader {
-            return Err(CadenceError::CertificationNotAboveLeader {
-                leader: leader.as_millis(),
-                certification: certification.as_millis(),
-            });
-        }
-        if retry == zero {
-            return Err(CadenceError::RetryZero);
-        }
+        above(leader, certification)?;
         let cadence = Cadence {
             block_time,
             leader_timeout: block_time + leader,

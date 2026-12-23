@@ -129,6 +129,24 @@ fn history_keeps_its_window_and_lets_go_of_each_block_that_falls_below_it() {
 }
 
 #[test]
+fn blocks_applied_once_more_leave_the_history_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let history = History::open(dir.path()).unwrap();
+    let newest = 8;
+    for height in (0..=newest).chain(5..7) {
+        history.keep(summarized(height)).unwrap();
+    }
+    assert_eq!(history.span(), Some((0, newest)));
+    for height in 0..=newest {
+        assert!(history.summary(height).unwrap().is_some());
+        assert_eq!(
+            history.place(landed(height).hash).unwrap(),
+            Some((height, 0))
+        );
+    }
+}
+
+#[test]
 fn a_tx_not_found_is_answered_with_the_blocks_that_were_read_for_it() {
     let dir = tempfile::tempdir().unwrap();
     let history = History::open(dir.path()).unwrap();

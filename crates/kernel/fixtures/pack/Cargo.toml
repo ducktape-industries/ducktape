@@ -2,6 +2,7 @@
 name = "fixture-pack"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 fixture-programs = { path = "../programs" }

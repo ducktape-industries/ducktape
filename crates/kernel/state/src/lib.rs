@@ -1,5 +1,8 @@
+mod behind;
 mod commitment;
+mod damage;
 mod overlay;
+mod place;
 mod receiving;
 mod storage;
 mod sync;
@@ -13,11 +16,15 @@ use borsh::{BorshDeserialize, BorshSerialize};
 use commonware_runtime::{Clock, Spawner};
 use commonware_storage::Context;
 
+use behind::Witness;
+pub use behind::{Behind, Reached, cut_back};
 pub use commitment::{
     Commitment, Family, Files, Index, Location, Log, OpProof, Reopened, RowAt, Rows, Serving,
     Steps, Tuning, digest, partition_prefix,
 };
+pub use damage::damage;
 pub use overlay::{Checkpoint, Entry, Overlay, Slot};
+pub use place::{commitments, discard, unreadable};
 pub use receiving::Receiving;
 pub use state_proof::Op;
 pub use storage::{RESERVED_PREFIX, Reads, Storage, Totals, reserved, valid_program_id};
@@ -42,6 +49,12 @@ pub enum Error {
     },
     #[error("state is corrupt: {0}")]
     Corrupt(String),
+    #[error("the disk lost some of what the node wrote: {0}")]
+    Cut(#[from] Cut),
+    #[error(transparent)]
+    Behind(#[from] Behind),
+    #[error("a commitment's index does not read: {0}; the next open builds it from the log")]
+    Index(String),
     #[error("sync operations at {from}, count {count}, are outside {start}..{end}")]
     SyncRange {
         from: u64,
@@ -57,32 +70,15 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// What a store held once and holds no more, told by its parts naming different ends.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct Cut(String);
+
 impl From<commonware_storage::journal::Error> for Error {
     fn from(error: commonware_storage::journal::Error) -> Error {
         Error::Commitment(error.into())
     }
-}
-
-pub fn corrupt(error: &(dyn std::error::Error + 'static)) -> bool {
-    std::iter::successors(Some(error), |error| error.source()).any(failed_its_checks)
-}
-
-fn failed_its_checks(error: &(dyn std::error::Error + 'static)) -> bool {
-    use commonware_storage::journal::Error as Journal;
-    let store = matches!(error.downcast_ref(), Some(fluent31::Error::Corruption(_)));
-    let journal = matches!(
-        error.downcast_ref(),
-        Some(
-            Journal::Corruption(_)
-                | Journal::ChecksumMismatch(..)
-                | Journal::OffsetDataMismatch { .. }
-        )
-    );
-    let page = matches!(
-        error.downcast_ref(),
-        Some(commonware_runtime::Error::InvalidChecksum)
-    );
-    store || journal || page
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -226,6 +222,7 @@ where
     name: String,
     storage: Storage,
     commitments: BTreeMap<ProgramId, Commitment<E>>,
+    witness: Witness,
 }
 
 impl<E> Store<E>
@@ -243,6 +240,7 @@ where
             name: name.to_owned(),
             storage,
             commitments: BTreeMap::new(),
+            witness: Witness::default(),
         };
         // only a founding opens a store with no committed height, and
         // nothing under its name is its own: a failed founding's or join's
@@ -253,7 +251,57 @@ where
             .await?;
         store.storage.stamp_totals()?;
         Box::pin(store.reconcile()).await?;
+        store.whole()?;
         Ok(store)
+    }
+
+    fn reaches_its_logs(&self, at: u64) -> Result<()> {
+        let mut behind = Behind {
+            at,
+            reached: at,
+            programs: Vec::new(),
+        };
+        for (program, commitment) in &self.commitments {
+            if let Some(ahead) = commitment.height()?.filter(|height| *height > at) {
+                behind.reached = behind.reached.max(ahead);
+                behind.programs.push(Reached {
+                    program: program.clone(),
+                    height: ahead,
+                    root: commitment.root()?,
+                });
+            }
+        }
+        match behind.programs.is_empty() {
+            true => Ok(()),
+            false => Err(behind.into()),
+        }
+    }
+
+    fn whole(&mut self) -> Result<()> {
+        if let Some(at) = self.storage.height()? {
+            self.reaches_its_logs(at)?;
+        }
+        for (program, commitment) in &mut self.commitments {
+            let (size, recorded) = (commitment.size()?, commitment.recorded());
+            if size < recorded {
+                return Err(Error::Cut(Cut(format!(
+                    "the op log of {program} ends at {size}, before the {recorded} it had reached"
+                ))));
+            }
+            let name = commitment_name(&self.name, program);
+            commitment.attach(Rows::of(&self.storage, &name))?;
+        }
+        self.witness = Witness::read(&self.storage, &self.name)?;
+        match self.storage.height()? {
+            Some(at) => self.witnessed(at),
+            None => Ok(()),
+        }
+    }
+
+    fn witnessed(&mut self, at: u64) -> Result<()> {
+        let commitments = &self.commitments;
+        let root = |program: &ProgramId| commitments.get(program).map(Commitment::root).transpose();
+        self.witness.holds(&self.storage, at, root)
     }
 
     async fn open_commitments(
@@ -388,12 +436,15 @@ where
             storage.count(program)?;
             commitment.attach(Rows::of(&storage, &commitment_name(name, program)))?;
         }
-        Ok(Store {
+        let mut store = Store {
             context,
             name: name.to_owned(),
+            witness: Witness::read(&storage, name)?,
             storage,
             commitments,
-        })
+        };
+        store.witnessed(height)?;
+        Ok(store)
     }
 
     /// Adds an admitted program's commitment, empty: what another chain, a
@@ -430,7 +481,7 @@ where
             Some(commitment) => commitment.destroy().await?,
             None => {
                 let name = commitment_name(&self.name, program);
-                Commitment::destroy_named(self.context(program), &name).await?
+                Commitment::destroy_named(&self.context, &name).await?
             }
         }
         Ok(())
@@ -595,6 +646,7 @@ where
             .into_iter()
             .max_by_key(|(_, steps)| steps.total())
             .map(|(program, steps)| (program.clone(), steps));
+        self.witnessed(height)?;
         Ok(Wrote {
             storing: stored.duration_since(began),
             commitments: stored.elapsed(),
@@ -625,7 +677,7 @@ where
 {
     let started = clock.current();
     if fresh {
-        Commitment::destroy_named(context.child("fresh"), name).await?;
+        Commitment::destroy_named(&context, name).await?;
         rows.clear()?;
     }
     let (commitment, reopened) = Box::pin(Commitment::reopen(context, name, rows)).await?;
@@ -715,33 +767,5 @@ where
             Committed::Live(store) => store.roots(),
             Committed::Pinned(pinned) => Ok(pinned.roots()),
         }
-    }
-}
-
-#[cfg(test)]
-mod corrupt_tests {
-    use super::{Error, corrupt};
-
-    #[test]
-    fn only_a_store_that_fails_its_own_checks_is_corrupt() {
-        let stored = Error::Storage(fluent31::Error::Corruption("block crc mismatch".into()));
-        assert!(corrupt(&stored));
-        let failed = Error::Storage(fluent31::Error::Background("wal sync failed".into()));
-        assert!(!corrupt(&failed));
-        let unknown = Error::Corrupt("a write reached the unknown program p".into());
-        assert!(!corrupt(&unknown));
-    }
-
-    #[test]
-    fn a_commitment_page_or_journal_entry_that_fails_its_checksum_is_corrupt() {
-        use commonware_storage::journal::Error as Journal;
-        let page = Journal::Runtime(commonware_runtime::Error::InvalidChecksum);
-        assert!(corrupt(&page));
-        assert!(corrupt(&Journal::ChecksumMismatch(1, 2)));
-        assert!(corrupt(&Journal::Corruption("torn".into())));
-        assert!(!corrupt(&Journal::ItemPruned(7)));
-        assert!(!corrupt(&Journal::Runtime(
-            commonware_runtime::Error::Closed
-        )));
     }
 }

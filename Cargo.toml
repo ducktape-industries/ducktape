@@ -12,6 +12,9 @@
 #                        wasm32 test programs, which fixture-wasm compiles,
 #                        with the interfaces they declare packed, for the
 #                        test suites
+#   crates/disk/       — how much room the disk has, what a failed read says of
+#                        it, and the database of rows a node lays again when its
+#                        own checks fail
 #   crates/blob/       — blobs: the content-addressed store, the blobs program's
 #                        contract, and (feature `node`) how a node gathers,
 #                        serves and receipts them over halo
@@ -62,6 +65,7 @@ members = [
     "crates/kernel/fixture-wasm",
     "crates/kernel/session",
     "crates/blob",
+    "crates/disk",
     "crates/borsh-json",
     "crates/ducklink",
     "crates/gitcore",
@@ -86,6 +90,7 @@ exclude = ["crates/kernel/fixtures", "vendor/fluent31"]
 [workspace.package]
 edition = "2024"
 version = "0.1.0"
+license = "Apache-2.0"
 
 [workspace.dependencies]
 # the ducktape CLI's argument grammar (derive). already in the graph
@@ -211,6 +216,7 @@ halo-lane = { path = "crates/networking/halo-lane" }
 # publish and subscribe to tracks; a client links this and nothing of the node.
 live-wire = { path = "crates/networking/live-wire" }
 blob = { path = "crates/blob", default-features = false }
+disk = { path = "crates/disk" }
 # what a reader says to any program: the codec over a code's own interface, the duck:// link, git's
 # objects and wire, and a running node's program asked through its live interface.
 borsh-json = { path = "crates/borsh-json" }

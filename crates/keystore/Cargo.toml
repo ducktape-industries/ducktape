@@ -2,6 +2,7 @@
 name = "keystore"
 edition.workspace = true
 version.workspace = true
+license.workspace = true
 
 # No node and no consensus here: a GUI links this without a validator arriving behind it.
 [dependencies]

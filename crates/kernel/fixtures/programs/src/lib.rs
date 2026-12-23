@@ -21,10 +21,13 @@ pub enum Change {
         height: u64,
         told: bool,
     },
+    HoldRenames,
 }
 
 pub const ROLES: &[u8] = b"roles";
 pub const FOUNDING: &[u8] = b"founding";
+pub const LANDS: &[u8] = b"lands";
+pub const HOLDS_RENAMES: &[u8] = b"holds";
 
 pub fn key(program: &str) -> Vec<u8> {
     format!("p/{program}").into_bytes()
@@ -42,6 +45,10 @@ pub fn leave_key(program: &str) -> Vec<u8> {
     format!("l/{program}").into_bytes()
 }
 
+pub fn told_key(height: u64) -> Vec<u8> {
+    format!("t/{height:020}").into_bytes()
+}
+
 pub fn interface() -> std::io::Result<Vec<u8>> {
     borsh::to_vec(
         &schema::interface::<Change, programs::Read, programs::Reply>("programs", &[], &[]),
@@ -51,10 +58,13 @@ pub fn interface() -> std::io::Result<Vec<u8>> {
 #[cfg(target_arch = "wasm32")]
 mod program {
     use abi::kernel::access::{Need, Resource};
-    use abi::{Env, ProgramId, Refusal, Roles, Scan, kernel::programs, reason};
+    use abi::{Env, Origin, ProgramId, Refusal, Roles, Scan, kernel::programs, reason};
     use program::{Execute, Program, Query, Reads};
 
-    use crate::{Change, FOUNDING, ROLES, hook_key, key, leave_key, rename_key};
+    use crate::{
+        Change, FOUNDING, HOLDS_RENAMES, LANDS, ROLES, hook_key, key, leave_key, rename_key,
+        told_key,
+    };
 
     fn refill(
         ctx: &mut Execute,
@@ -86,6 +96,17 @@ mod program {
     struct Programs;
 
     impl Program for Programs {
+        fn kernel(ctx: &mut Execute, env: &Env, ask: abi::kernel::Ask) -> Result<(), Refusal> {
+            let from_the_kernel = env.origin == Origin::System;
+            match ask {
+                abi::kernel::Ask::Programs(told) if from_the_kernel => {
+                    ctx.put(told_key(env.height), &told);
+                    Ok(())
+                }
+                other => Err(program::kernel_unasked(&other)),
+            }
+        }
+
         fn kernel_read(ctx: &mut Query, env: &Env, read: abi::kernel::Read) -> Result<(), Refusal> {
             Self::query(ctx, env, &read.inner())
         }
@@ -103,8 +124,13 @@ mod program {
             Ok(())
         }
 
-        fn execute(ctx: &mut Execute, _env: &Env, payload: &[u8]) -> Result<(), Refusal> {
-            match abi::decode(payload)? {
+        fn execute(ctx: &mut Execute, env: &Env, payload: &[u8]) -> Result<(), Refusal> {
+            let change = abi::decode(payload)?;
+            let lands_at_once = !matches!(change, Change::Leave { .. });
+            if lands_at_once {
+                ctx.put(LANDS, &(env.height + 1));
+            }
+            match change {
                 Change::Set(entry) => ctx.set(key(&entry.program), abi::encode(&entry)),
                 Change::Remove(program) => {
                     ctx.delete(key(&program));
@@ -131,6 +157,7 @@ mod program {
                     height,
                     told,
                 } => ctx.set(leave_key(&program), abi::encode(&(height, told))),
+                Change::HoldRenames => ctx.set(HOLDS_RENAMES, Vec::new()),
             }
             Ok(())
         }
@@ -167,6 +194,7 @@ mod program {
                         .into_iter()
                         .filter(|(_, at, told)| *told && *at >= height)
                         .map(|(_, at, _)| at)
+                        .chain(ctx.record(LANDS)?.filter(|at| *at >= height))
                         .min(),
                 ),
                 programs::Read::Roles => {
@@ -178,6 +206,9 @@ mod program {
                         .map(|entry| String::from_utf8_lossy(&entry.key[2..]).into_owned())
                         .collect(),
                 ),
+                programs::Read::Renames(_) if ctx.get(HOLDS_RENAMES).is_some() => {
+                    return Err(Refusal::new(reason::NOT_YET, "the renames are held"));
+                }
                 programs::Read::Renames(_) => programs::Reply::Renames(
                     ctx.scan(Scan::prefix(b"r/"))
                         .into_iter()

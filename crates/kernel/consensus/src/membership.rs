@@ -13,13 +13,13 @@ use node::Settled;
 use crate::anchor::Anchor;
 use crate::catchup::{self, Signal};
 use crate::chain::{Chain, Opening};
-use crate::engine::{Engine, Epoch, Swept, floor, sweep, swept};
+use crate::engine::{Engine, Epoch, Swept, floor, kept_from, sweep, swept};
 use crate::lanes::{EngineMux, Lanes};
 use crate::marshal::{Marshal, MarshalMailbox};
-use crate::pace::Pace;
+use crate::pace::{Kept, Pace};
 use crate::roster::{Roster, validators_of};
 use crate::votes::Votes;
-use crate::{Context, Network};
+use crate::{Cadence, Context, Network};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -37,6 +37,9 @@ pub enum Error {
 pub enum Standing {
     Validator,
     Follower,
+    /// The node's state is behind what the node had finalized or voted on, and it votes in no epoch
+    /// until it is past both, since it could give a second vote where it gave one before.
+    CatchingUp,
 }
 
 pub struct Membership<E: Context, S: Sender, R: Receiver, B, C> {
@@ -49,9 +52,10 @@ pub struct Membership<E: Context, S: Sender, R: Receiver, B, C> {
     anchor: Anchor,
     chain: C,
     votes: Votes,
-    pace: Pace,
+    seen: Kept,
     listening: Listening<PublicKey>,
     engine: Option<Engine>,
+    held: Option<u64>,
     swept: Option<Swept<E>>,
     seats: mpsc::UnboundedSender<Signal>,
     catch_up: Handle<()>,
@@ -91,7 +95,6 @@ where
             let marshal = marshal.mailbox().clone();
             move |_| catchup::run(network, marshal, signals)
         });
-        let pace = Pace::new(network.cadence);
         Membership {
             context,
             partition,
@@ -102,9 +105,10 @@ where
             anchor: marshal.anchor().clone(),
             chain,
             votes: Votes::default(),
-            pace,
+            seen: Kept::default(),
             listening: Listening::default(),
             engine: None,
+            held: Some(marshal.held()),
             swept: None,
             seats,
             catch_up,
@@ -139,6 +143,7 @@ where
         tip: Tip,
         root: Root,
         validators: &[Vec<u8>],
+        cadence: Cadence,
     ) -> Result<Standing, Error> {
         let Seat {
             epoch,
@@ -148,27 +153,47 @@ where
         let validators = validators_of(validators).ok_or(Error::Validators { epoch })?;
         self.roster.seat(epoch, validators);
         let opening = Opening { first, settled };
-        let standing = self.engine(epoch, tip, opening).await?;
+        let catching_up = self.held.is_some_and(|held| tip.height < held);
+        let standing = match catching_up {
+            true => Standing::CatchingUp,
+            false => self.engine(epoch, tip, opening, cadence).await?,
+        };
+        self.held = self.held.filter(|_| catching_up);
         let _ = self.seats.unbounded_send(Signal::Seated(epoch));
         Ok(standing)
     }
 
-    async fn engine(&mut self, epoch: u64, tip: Tip, opening: Opening) -> Result<Standing, Error> {
+    pub fn caught_up(&self, height: u64) -> bool {
+        self.held.is_some_and(|held| height >= held)
+    }
+
+    async fn engine(
+        &mut self,
+        epoch: u64,
+        tip: Tip,
+        opening: Opening,
+        cadence: Cadence,
+    ) -> Result<Standing, Error> {
         let Some((scheme, standing)) = self.roster.standing(epoch) else {
             self.engine = None;
             self.votes.clear();
             return Ok(Standing::Follower);
         };
+        let record = match self.swept.take() {
+            Some(record) => record,
+            None => swept(self.context.child("swept"), &self.partition).await,
+        };
+        let votes_are_gone = epoch < kept_from(&record);
+        if votes_are_gone {
+            self.swept = Some(record);
+            return Ok(Standing::CatchingUp);
+        }
         let previous = self.previous(epoch)?;
         let floor = floor(&self.marshal, &self.anchor, &self.network, tip, &self.chain)
             .await
             .ok_or(Error::Floor { epoch })?;
         let lanes = self.lanes.register(epoch).await;
         self.engine = None;
-        let record = match self.swept.take() {
-            Some(record) => record,
-            None => swept(self.context.child("swept"), &self.partition).await,
-        };
         self.swept = Some(sweep(&self.context, &self.partition, record, epoch).await);
         self.votes.seat(scheme.participants());
         self.engine = Some(Engine::start(
@@ -182,7 +207,7 @@ where
                 floor,
                 votes: self.votes.clone(),
                 opening,
-                pace: self.pace.clone(),
+                pace: Pace::keeping(cadence, self.seen.clone()),
                 listening: self.listening.clone(),
             },
             lanes,
@@ -227,17 +252,10 @@ fn seat_after(network: &Network, tip: Tip, root: Root) -> Seat {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
-    use crate::{Cadence, Timeouts};
 
     fn network() -> Network {
-        let cadence = Cadence::new(Duration::from_millis(1000), Timeouts::default()).unwrap();
-        Network {
-            epoch_length: 10,
-            cadence,
-        }
+        Network { epoch_length: 10 }
     }
 
     fn tip(height: u64) -> Tip {

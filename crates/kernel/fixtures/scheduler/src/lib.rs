@@ -17,6 +17,8 @@ pub enum Op {
     },
 }
 
+pub const MOST_KEPT: usize = 4096;
+
 #[cfg(target_arch = "wasm32")]
 mod program {
     use abi::kernel::access::{Need, Resource};
@@ -24,7 +26,7 @@ mod program {
     use abi::{Env, Origin, ProgramId, Receipt, Refusal, Scan, reason};
     use program::{Execute, Program, Query, Reads};
 
-    use crate::Op;
+    use crate::{MOST_KEPT, Op};
 
     const NEXT: &[u8] = b"next";
 
@@ -122,6 +124,12 @@ mod program {
         let ran = entry.receipt.is_some();
         if ran {
             return Err(Refusal::new(reason::WRONG_STATE, format!("entry {id} ran")));
+        }
+        if abi::encode(&receipt).len() > MOST_KEPT {
+            return Err(Refusal::new(
+                reason::CAPACITY,
+                format!("entry {id}'s receipt is longer than {MOST_KEPT} bytes"),
+            ));
         }
         ctx.delete(due_key(entry.height, id));
         entry.receipt = Some(receipt);

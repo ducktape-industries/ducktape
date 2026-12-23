@@ -12,7 +12,7 @@ use abi::{Entry, Root};
 use commonware_codec::Encode as _;
 use commonware_cryptography::sha256::Digest;
 use commonware_parallel::Sequential;
-use commonware_runtime::{ReadOptions, Spawner, buffer::paged::CacheRef};
+use commonware_runtime::{ReadOptions, Spawner, Storage as Partitioned, buffer::paged::CacheRef};
 use commonware_storage::{
     Context,
     journal::{
@@ -22,12 +22,13 @@ use commonware_storage::{
     merkle::{self, Family as _, full, storage::Storage as _, verification},
 };
 use commonware_utils::range::NonEmptyRange;
+use disk::Damage;
 use futures::{Stream, TryStreamExt as _};
 use sha2::Digest as _;
 use state_proof::tree::Tree;
 
 use crate::sync::{Proof, Source, SyncRequest, SyncResponse, SyncTarget};
-use crate::{Error, Op, Receiving, Result, Slot, SyncFailure};
+use crate::{Error, Op, Receiving, Result, Slot, SyncFailure, damage};
 
 mod active;
 mod engine;
@@ -266,7 +267,9 @@ impl<E: Context> Log<E> {
         let Some(header) = index.header()? else {
             return Ok(Newest::Unsaid);
         };
-        let locations = index.chain(active::prefix(hashed))?;
+        let Some(locations) = index.chain(active::prefix(hashed))? else {
+            return Ok(Newest::Unsaid);
+        };
         let behind = header.size < size;
         let moved_past = locations.iter().any(|location| *location >= size);
         let says_nothing_of_it = behind || moved_past;
@@ -402,6 +405,24 @@ pub fn partition_prefix(name: &str) -> String {
     format!("commitment-{name}-")
 }
 
+const PARTITIONS: [&str; 8] = [
+    "log_data",
+    "log_offsets",
+    "log_offsets-blobs",
+    "log_offsets-metadata",
+    "merkle-journal",
+    "merkle-journal-blobs",
+    "merkle-journal-metadata",
+    "merkle-meta",
+];
+
+async fn removed(context: &impl Partitioned, partition: &str) -> Result<()> {
+    match context.remove(partition, None).await {
+        Ok(()) | Err(commonware_runtime::Error::PartitionMissing(_)) => Ok(()),
+        Err(error) => Err(runtime(error)),
+    }
+}
+
 pub(crate) fn config(name: &str) -> engine::Config {
     let tuning = Tuning::default();
     let prefix = partition_prefix(name);
@@ -432,6 +453,8 @@ pub(crate) fn config(name: &str) -> engine::Config {
 pub enum Reopened {
     Persisted,
     Built,
+    /// The log ends before the size the index was written at, which rests as it was.
+    Short,
 }
 
 impl Reopened {
@@ -439,6 +462,7 @@ impl Reopened {
         match self {
             Reopened::Persisted => "persisted",
             Reopened::Built => "built",
+            Reopened::Short => "short",
         }
     }
 }
@@ -486,6 +510,7 @@ where
     held: AtomicU64,
     kept_whole: AtomicBool,
     rows: Option<(Rows, Header)>,
+    recorded: u64,
 }
 
 impl<E> Commitment<E>
@@ -503,23 +528,38 @@ where
     /// the size they were written at, or, when they hold none, building it from the log and
     /// writing it whole.
     pub async fn reopen(context: E, name: &str, rows: Rows) -> Result<(Commitment<E>, Reopened)> {
-        match context
-            .remove(&format!("{}kept", partition_prefix(name)), None)
-            .await
-        {
-            Ok(()) | Err(commonware_runtime::Error::PartitionMissing(_)) => {}
-            Err(error) => return Err(runtime(error)),
-        }
+        removed(&context, &format!("{}kept", partition_prefix(name))).await?;
         let header = rows.header()?;
         let kept = header.map(|header| (rows.clone(), header));
-        let mut engine = Engine::open(context, config(name), kept).await?;
-        let (header, reopened) = match header.filter(|_| engine.indexed()) {
-            Some(header) => (header, Reopened::Persisted),
-            None => (engine.keep(&rows)?, Reopened::Built),
+        let opened = Engine::open(context.child("indexed"), config(name), kept).await;
+        let mut engine = match opened {
+            Err(Error::Index(why)) => {
+                tracing::warn!(
+                    target: "ducktape::state",
+                    event = "commitment_index_unread",
+                    commitment = name,
+                    why,
+                    "a commitment's index does not read; the node builds it again from the log"
+                );
+                Engine::open(context.child("unindexed"), config(name), None).await?
+            }
+            opened => opened?,
+        };
+        let recorded = header.map_or(0, |header| header.size);
+        let short = engine.bounds().end < recorded;
+        let (kept, reopened) = match header.filter(|_| engine.indexed()) {
+            Some(header) => (Some(header), Reopened::Persisted),
+            None if short => (None, Reopened::Short),
+            None => (Some(engine.keep(&rows)?), Reopened::Built),
         };
         let mut commitment = Self::over(name.to_owned(), engine).await?;
-        commitment.rows = Some((rows, header));
+        commitment.recorded = recorded;
+        commitment.rows = kept.map(|header| (rows, header));
         Ok((commitment, reopened))
+    }
+
+    pub(crate) fn recorded(&self) -> u64 {
+        self.recorded
     }
 
     /// Writes a commitment whose index lives in memory alone, as a sync leaves it, into `rows`,
@@ -547,6 +587,7 @@ where
             kept_whole: AtomicBool::new(false),
             held: AtomicU64::new(u64::MAX),
             rows: None,
+            recorded: 0,
         })
     }
 
@@ -573,29 +614,16 @@ where
         self.held.store(0, Ordering::Release);
     }
 
-    /// Destroys what the commitment `name` holds, whatever it was left holding: its op log and
-    /// merkle open apart, because a log a sync left short of its target opens into no commitment.
-    pub(crate) async fn destroy_named(context: E, name: &str) -> Result<()> {
-        let config = config(name);
-        let log = async {
-            engine::Log::<E>::init(Joined(context.child("log")), config.log)
-                .await?
-                .destroy()
-                .await
-        };
-        let nodes = async {
-            let files = Joined(context.child("merkle"));
-            engine::Nodes::<E>::init(files, &Tree::new(), config.nodes)
-                .await?
-                .destroy()
-                .await
-        };
-        // both are tried: a log that will not go leaves no merkle behind
-        let log = log.await;
-        let nodes = nodes.await;
-        log?;
-        nodes?;
+    pub async fn destroy_named(context: &E, name: &str) -> Result<()> {
+        let prefix = partition_prefix(name);
+        for partition in PARTITIONS {
+            removed(context, &format!("{prefix}{partition}")).await?;
+        }
         Ok(())
+    }
+
+    pub(crate) async fn cut_back(context: &E, name: &str, at: u64) -> Result<()> {
+        engine::cut_back(context, config(name).log, at).await
     }
 
     pub async fn destroy(self) -> Result<()> {
@@ -612,9 +640,6 @@ where
     }
 
     /// Syncs the commitment `name` to `target` from `source`, resuming what an earlier sync left.
-    /// A log another chain left under `name` is reused and ends in another root or in no commit: it
-    /// is destroyed and the sync runs once more from nothing. Any other failure destroys nothing,
-    /// so a retry resumes.
     pub async fn sync_from<S: Source>(
         context: E,
         name: &str,
@@ -634,19 +659,18 @@ where
         source: S,
     ) -> std::result::Result<Commitment<E>, SyncFailure<S::Error>> {
         let first = synced(context.child("sync"), name, files, &target, &source).await;
-        let foreign = matches!(
-            first,
-            Err(SyncFailure::State(
-                Error::RootMismatch { .. } | Error::Corrupt(_)
-            ))
-        );
-        if !foreign {
+        let starts_over = match &first {
+            Err(SyncFailure::State(error)) => {
+                another_chains(error) || damage(error) != Damage::None
+            }
+            Ok(_) | Err(SyncFailure::Source(_)) => false,
+        };
+        if !starts_over {
             return first;
         }
-        match files.take() {
-            Some(files) => files.destroy().await?,
-            None => Self::destroy_named(context.child("heal"), name).await?,
-        }
+        drop(first);
+        drop(files.take());
+        Self::destroy_named(&context, name).await?;
         synced(context.child("resync"), name, files, &target, &source).await
     }
 
@@ -682,12 +706,8 @@ where
     }
 
     pub fn height(&self) -> Result<Option<u64>> {
-        let Some(metadata) = self.engine()?.metadata() else {
-            return Ok(None);
-        };
-        abi::decode(metadata)
-            .map(Some)
-            .map_err(|refusal| Error::Corrupt(refusal.sentence))
+        let metadata = self.engine()?.metadata();
+        metadata.map(engine::height_of).transpose()
     }
 
     pub fn target(&self) -> Result<SyncTarget> {
@@ -816,7 +836,8 @@ where
             return Ok(None);
         }
         let start = self.bounds()?.start;
-        for location in index.chain(active::prefix(name))? {
+        let locations = index.chain(active::prefix(name))?;
+        for location in locations.unwrap_or_default() {
             let held = start <= location && location < end;
             if !held {
                 continue;
@@ -941,6 +962,10 @@ where
         receiving = receiving.append(&operations).await?.sync().await?;
     }
     Ok(receiving.finish_or(pinned, files).await?)
+}
+
+fn another_chains(error: &Error) -> bool {
+    matches!(error, Error::RootMismatch { .. } | Error::Corrupt(_))
 }
 
 fn unproven(start: Location) -> Error {

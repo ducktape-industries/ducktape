@@ -386,7 +386,6 @@ struct Own<'a, 'h> {
 struct Hosted<'a> {
     tenancy: &'a Tenancy,
     served: &'a Served,
-    node: &'a Client,
     awaited: VecDeque<(Ticket, String, Vec<u8>)>,
     tickets: Ticket,
 }
@@ -437,11 +436,38 @@ impl LetGo {
         Err(why)
     }
 
+    /// A blob its node does not have never was, for a run that reads at `height`, only where the node
+    /// still has every blob it released past that. An older node does not say, and one that takes no
+    /// hold of this halo's keeps nothing for it: both are taken at their word.
+    fn blobs(&self, height: u64, reaches: node_client::Result<Option<u64>>) -> Result<(), String> {
+        let reaches = match reaches {
+            Ok(reaches) => reaches.unwrap_or(height),
+            Err(error) if unsaid(&error) => height,
+            Err(error) => return Err(error.to_string()),
+        };
+        if reaches <= height {
+            return Ok(());
+        }
+        let why = format!(
+            "the node may have let go of blobs it released up to {reaches}, and the run reads at {height}"
+        );
+        let _ = self.0.set(why.clone());
+        Err(why)
+    }
+
     pub(crate) fn held(&self) -> Result<(), String> {
         let Some(why) = self.0.get() else {
             return Ok(());
         };
-        Err(format!("the run read at a pin its node let go: {why}"))
+        Err(format!("the run read what its node let go: {why}"))
+    }
+}
+
+fn unsaid(error: &node_client::Error) -> bool {
+    match error {
+        node_client::Error::Refused(refusal) => refusal.reason == reason::UNAUTHORIZED,
+        node_client::Error::Failed { .. } => error.transient().is_none(),
+        _ => false,
     }
 }
 
@@ -708,29 +734,42 @@ impl Hosted<'_> {
         self.awaited.push_back((ticket, target, payload));
         HostReply::Ticket(ticket)
     }
-
-    async fn blob(&self, id: BlobId) -> Result<Option<Blob>, Refusal> {
-        fetched(self.served, self.node, id).await
-    }
 }
 
 pub(super) async fn fetched(
     served: &Served,
-    node: &Client,
+    pinned: AtPin<'_>,
     id: BlobId,
 ) -> Result<Option<Blob>, Refusal> {
-    let mut read = fetched_all(served, node, &[id]).await?;
+    let height = pinned.pinned.head.height;
+    let mut read = fetched_all(served, pinned.node, height, pinned.let_go, &[id]).await?;
     Ok(read.pop().flatten())
 }
 
 async fn fetched_all(
     served: &Served,
     node: &Client,
+    height: u64,
+    let_go: &LetGo,
     ids: &[BlobId],
 ) -> Result<Vec<Option<Blob>>, Refusal> {
-    let read = || node.blobs(ids);
-    let framed = (served.asked("blobs", read).await)
-        .map_err(|error| Refusal::new(reason::WRONG_STATE, error.to_string()))?;
+    let read = fetched_from(served, node, ids).await?;
+    if read.iter().any(Option::is_none) {
+        let holder = served.holder(node);
+        let reaches = served.asked("blobs held", || holder.reaches(height));
+        let refused = |why| Refusal::new(reason::WRONG_STATE, why);
+        let_go.blobs(height, reaches.await).map_err(refused)?;
+    }
+    Ok(read)
+}
+
+pub(super) async fn fetched_from(
+    served: &Served,
+    node: &Client,
+    ids: &[BlobId],
+) -> Result<Vec<Option<Blob>>, Refusal> {
+    let framed = served.asked("blobs", || node.blobs(ids)).await;
+    let framed = framed.map_err(|error| Refusal::new(reason::WRONG_STATE, error.to_string()))?;
     read_framed(ids, framed)
 }
 
@@ -767,7 +806,7 @@ impl Host for Step<'_, '_> {
                 HostReply::Query(self.hosted.query(self.pinned, &program, request).await)
             }
             HostOp::Crypto(op) => host::serve_crypto(op),
-            HostOp::BlobGet(id) => match self.hosted.blob(id).await {
+            HostOp::BlobGet(id) => match fetched(self.hosted.served, self.pinned, id).await {
                 Ok(blob) => HostReply::Blob(blob),
                 Err(refusal) => HostReply::Refused(refusal),
             },
@@ -1045,7 +1084,6 @@ async fn run(
     let mut hosted = Hosted {
         tenancy: &placed.tenancy,
         served: served.as_ref(),
-        node,
         awaited: VecDeque::new(),
         tickets: 0,
     };
@@ -1191,7 +1229,7 @@ async fn answered(
         LOCK => own.taken.asked(payload),
         PROVE => proved(served, own, payload).await,
         PROVE_CHANGES => changes::asked(served, own.node, payload).await,
-        BLOBS_READ => blobs_read(served, own.node, payload).await,
+        BLOBS_READ => blobs_read(served, own, at.height, payload).await,
         SCREEN => super::desktop::shot(&served.desktop, payload).await,
         INPUT => super::desktop::input(&served.desktop, payload).await,
         PLACEMENT => Ok(abi::encode(&placed.placement)),
@@ -1463,9 +1501,14 @@ fn unreached(own: &str, earlier: &[String], targets: &[String], target: &str) ->
     })
 }
 
-async fn blobs_read(served: &Served, node: &Client, payload: &[u8]) -> Result<Vec<u8>, Refusal> {
+async fn blobs_read(
+    served: &Served,
+    own: &Own<'_, '_>,
+    height: u64,
+    payload: &[u8],
+) -> Result<Vec<u8>, Refusal> {
     let ask: BlobsRead = abi::decode(payload)?;
-    let read = fetched_all(served, node, &ask.ids).await?;
+    let read = fetched_all(served, own.node, height, own.let_go, &ask.ids).await?;
     Ok(abi::encode(&read))
 }
 

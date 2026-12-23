@@ -2,6 +2,7 @@
 name = "keyscheme"
 edition.workspace = true
 version.workspace = true
+license.workspace = true
 
 # the CLOSED set of signature schemes a ducktape key can carry, and the one
 # `(scheme, pubkey, proof) -> verified?` dispatch every signed artifact rides:

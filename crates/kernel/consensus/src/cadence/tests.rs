@@ -174,3 +174,51 @@ fn invalid_timeouts_are_refused() {
         })
     );
 }
+
+#[test]
+fn a_block_time_the_timeouts_do_not_fit_runs_at_its_own_defaults() {
+    let timeouts = Timeouts {
+        certification: ms(6_000),
+        ..Timeouts::default()
+    };
+    let (fits, unfit) = Cadence::fitting(BLOCK, timeouts).unwrap();
+    assert_eq!(fits.certification_timeout(), Duration::from_millis(6_250));
+    assert_eq!(unfit, None);
+    let slower = Duration::from_secs(8);
+    let (defaults, unfit) = Cadence::fitting(slower, timeouts).unwrap();
+    assert_eq!(defaults, Cadence::new(slower, Timeouts::default()).unwrap());
+    assert_eq!(
+        unfit,
+        Some(CadenceError::CertificationNotAboveLeader {
+            leader: 8_000,
+            certification: 6_000
+        })
+    );
+    assert_eq!(
+        Cadence::fitting(Duration::ZERO, timeouts),
+        Err(CadenceError::BlockTimeZero)
+    );
+}
+
+#[test]
+fn timeouts_no_block_time_fits_are_unsound() {
+    let given = |leader, certification, retry| {
+        Timeouts {
+            leader,
+            certification,
+            retry,
+        }
+        .sound()
+    };
+    assert_eq!(given(ms(0), None, None), Err(CadenceError::LeaderZero));
+    assert_eq!(given(None, None, ms(0)), Err(CadenceError::RetryZero));
+    assert_eq!(
+        given(ms(3), ms(3), None),
+        Err(CadenceError::CertificationNotAboveLeader {
+            leader: 3,
+            certification: 3
+        })
+    );
+    assert!(given(ms(2), ms(3), ms(9)).is_ok());
+    assert!(given(None, ms(1), None).is_ok());
+}

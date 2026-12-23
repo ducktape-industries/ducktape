@@ -17,9 +17,9 @@ use live_wire::Code;
 use tokio::sync::watch;
 
 use super::chain::{Handed, Telling};
-use super::checker::{After, Cursor, Due, Kept, Stage, Told, first_unsigned, woken};
+use super::checker::{After, Cursor, Due, Kept, Stage, Told, first_unsigned, tells, woken};
 use super::decide::{Doing, Known, Now, Step, leaders, place};
-use super::leader::{Ended, unloaded, unstepped, untracked};
+use super::leader::{Ended, Resumed, resumed, unloaded, unstepped, untracked};
 use super::left;
 use super::listing::{Answered, Listing, PAGE};
 use crate::Error;
@@ -392,6 +392,34 @@ fn the_role_is_told_again_after_a_period_and_no_more_after_two_refusals_in_a_row
     assert_eq!(telling.heard(Handed::Taken, 17), None);
     assert_eq!(telling.heard(refused(), 27), None);
     assert_eq!(telling.heard(refused(), 28), Some("no".into()));
+}
+
+#[test]
+fn a_validator_tells_what_it_checked_once_for_as_many_commits_as_validators() {
+    assert!(tells(1, 0, 1));
+    assert!(!tells(1, 1, 1));
+    let told: Vec<u64> = (0..=20)
+        .scan(0, |told, next| {
+            let due = tells(next, *told, 7);
+            *told = if due { next } else { *told };
+            Some(due.then_some(next))
+        })
+        .flatten()
+        .collect();
+    assert_eq!(told, [7, 14]);
+}
+
+#[test]
+fn a_room_goes_on_from_the_last_commit_made_again_or_from_the_start_of_the_first_voided() {
+    let voided = Standing::Voided { by: 2 };
+    assert_eq!(resumed(4, &voided, &[2, 3, 4]), Resumed::StartOf(2));
+    assert_eq!(resumed(5, &Standing::Standing, &[3, 4]), Resumed::EndOf(5));
+    let forged = Standing::Forged {
+        position: 0,
+        replayed: Root([9; 32]),
+    };
+    assert_eq!(resumed(5, &forged, &[5, 3, 4]), Resumed::StartOf(5));
+    assert_eq!(resumed(7, &Standing::Standing, &[]), Resumed::EndOf(7));
 }
 
 #[test]

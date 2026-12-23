@@ -2,7 +2,6 @@
 // the commitments the snapshot's head names into the runtime's storage in place of what was there,
 // and removes them, with the download, when the join refuses them.
 
-use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -18,7 +17,7 @@ pub(crate) struct Placing {
     source: Client,
     staging: PathBuf,
     runtime: PathBuf,
-    prefixes: Vec<String>,
+    placed: Option<String>,
 }
 
 impl Placing {
@@ -27,7 +26,7 @@ impl Placing {
             source,
             staging: workspace.join(JOINING),
             runtime,
-            prefixes: Vec::new(),
+            placed: None,
         }
     }
 }
@@ -40,23 +39,19 @@ impl Place for Placing {
             Ok(head) => head,
             Err(error) => return unserved(error),
         };
-        self.prefixes = head
-            .targets
-            .keys()
-            .map(|program| state::partition_prefix(&state::commitment_name(name, program)))
-            .collect();
+        self.placed = Some(name.to_owned());
         let staging = self.staging.clone();
         let runtime = self.runtime.clone();
-        let prefixes = self.prefixes.clone();
-        crate::offload(move || moved(&staging, &runtime, &prefixes)).await??;
+        let store = name.to_owned();
+        crate::offload(move || moved(&staging, &runtime, &store)).await??;
         Ok(Some(head))
     }
 
     async fn discard(&mut self) -> Result<()> {
         let staging = self.staging.clone();
         let runtime = self.runtime.clone();
-        let prefixes = self.prefixes.clone();
-        crate::offload(move || discarded(&staging, &runtime, &prefixes)).await??;
+        let placed = self.placed.take();
+        crate::offload(move || discarded(&staging, &runtime, placed.as_deref())).await??;
         Ok(())
     }
 }
@@ -69,53 +64,33 @@ fn unserved(error: Error) -> Result<Option<Head>> {
     }
 }
 
-pub(super) fn moved(staging: &Path, runtime: &Path, prefixes: &[String]) -> io::Result<()> {
+pub(super) fn moved(staging: &Path, runtime: &Path, store: &str) -> io::Result<()> {
     let downloaded = staging.join(super::RUNTIME);
     synced(&downloaded)?;
-    removed(runtime, prefixes)?;
+    removed(runtime, store)?;
     std::fs::create_dir_all(runtime)?;
-    for entry in std::fs::read_dir(&downloaded)? {
-        let entry = entry?;
-        let partition = entry.file_name();
-        if !committed(&partition, prefixes) {
-            continue;
-        }
-        std::fs::rename(entry.path(), runtime.join(&partition))?;
+    for partition in state::commitments(&downloaded, store)? {
+        std::fs::rename(downloaded.join(&partition), runtime.join(&partition))?;
     }
     File::open(runtime)?.sync_all()?;
     std::fs::remove_dir_all(staging)
 }
 
-pub(super) fn discarded(staging: &Path, runtime: &Path, prefixes: &[String]) -> io::Result<()> {
-    removed(runtime, prefixes)?;
+pub(super) fn discarded(staging: &Path, runtime: &Path, placed: Option<&str>) -> io::Result<()> {
+    if let Some(store) = placed {
+        removed(runtime, store)?;
+    }
     match std::fs::remove_dir_all(staging) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         removed => removed,
     }
 }
 
-fn removed(runtime: &Path, prefixes: &[String]) -> io::Result<()> {
-    let entries = match std::fs::read_dir(runtime) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    for entry in entries {
-        let entry = entry?;
-        if committed(&entry.file_name(), prefixes) {
-            std::fs::remove_dir_all(entry.path())?;
-        }
+fn removed(runtime: &Path, store: &str) -> io::Result<()> {
+    for partition in state::commitments(runtime, store)? {
+        std::fs::remove_dir_all(runtime.join(partition))?;
     }
     Ok(())
-}
-
-fn committed(partition: &OsStr, prefixes: &[String]) -> bool {
-    let Some(partition) = partition.to_str() else {
-        return false;
-    };
-    prefixes
-        .iter()
-        .any(|prefix| partition.starts_with(prefix.as_str()))
 }
 
 fn synced(path: &Path) -> io::Result<()> {

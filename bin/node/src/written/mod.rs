@@ -3,7 +3,7 @@
 //! `coordinators.toml`.
 mod commands;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use clap::error::ErrorKind;
 use clap::{CommandFactory as _, Parser as _};
@@ -160,18 +160,21 @@ fn flags_beside_keys(sample: &str) -> BTreeSet<(String, String)> {
 fn the_documents_node_toml_and_the_stables_show_the_run_flag_beside_each_key_it_sets() {
     let command = Cli::command();
     let run = command.find_subcommand("run").unwrap();
-    let set: BTreeSet<(String, String)> = run
+    let taken: BTreeMap<(String, String), bool> = run
         .get_arguments()
         .filter_map(|flag| {
             let help = flag.get_help()?.to_string();
             let (_, told) = help.split_once("[node.toml: ")?;
             let (key, _) = told.split_once(']')?;
-            Some((key.to_owned(), flag.get_long()?.to_owned()))
+            let sets = (key.to_owned(), flag.get_long()?.to_owned());
+            Some((sets, flag.is_hide_set()))
         })
         .collect();
-    assert_eq!(flags_beside_keys(&toml_sample("listen =").text), set);
-    let taken = include_str!("../../../../crates/node-home/src/config/taken.toml");
-    assert_eq!(flags_beside_keys(taken), set);
+    let shown = taken.iter().filter(|(_, retired)| !**retired);
+    let shown: BTreeSet<(String, String)> = shown.map(|(sets, _)| sets.clone()).collect();
+    assert_eq!(flags_beside_keys(&toml_sample("listen =").text), shown);
+    let stables = include_str!("../../../../crates/node-home/src/config/taken.toml");
+    assert_eq!(flags_beside_keys(stables), taken.into_keys().collect());
 }
 
 #[test]

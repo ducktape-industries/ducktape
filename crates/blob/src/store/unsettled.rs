@@ -6,16 +6,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use fluent31::{Db, Options, WriteBatch};
+use disk::Table;
+use fluent31::{Options, WriteBatch};
 
-use super::Result;
+use super::{Result, reopened};
 
 pub(super) const DIR: &str = "bundles";
 const UNSETTLED: u8 = b'u';
 const LOOKED: &[u8] = b"n";
 
 pub struct Unsettled {
-    db: Db,
+    db: Table,
     listed: Mutex<Listed>,
 }
 
@@ -27,15 +28,19 @@ pub struct Listed {
 
 impl Unsettled {
     pub(super) fn fork_to(&self, to: &Path) -> Result<()> {
-        super::Blobs::fork_rows(&self.db, to, DIR)
+        Ok(self.db.fork_to(to, DIR)?)
     }
 
     pub(super) fn open(dir: &Path) -> Result<Unsettled> {
-        let options = Options {
+        reopened(|| Unsettled::read(dir))
+    }
+
+    fn read(dir: &Path) -> Result<Unsettled> {
+        let options = || Options {
             wasm_enabled: false,
             ..Options::default()
         };
-        let db = Db::open(dir.join(DIR), options)?;
+        let db = Table::open(&dir.join(DIR), options)?;
         let mut numbers = BTreeSet::new();
         for row in db.iter(Some(&[UNSETTLED][..]), Some(&[UNSETTLED + 1][..]), false)? {
             let (key, _) = row?;

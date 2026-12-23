@@ -1,6 +1,7 @@
 // Epoch snapshots keep commitment files, a manifest and the tip's anchor.
 // The writer clones what changed since the last snapshot; a thread links the rest and publishes it whole.
-// A download holds the snapshot it reads until its answer ends, however many newer ones land.
+// A download holds the snapshot it reads until its answer ends, however many newer ones land; `loans`
+// ends one that keeps more than the disk has room for.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -270,12 +271,7 @@ impl Snapshots {
             anchor,
             targets: manifest.targets,
         };
-        let store = node.host().store();
-        let prefixes: Vec<String> = store
-            .programs()
-            .map(|program| state::partition_prefix(&state::commitment_name(store.name(), program)))
-            .collect();
-        self.keep(height, &prefixes, &head);
+        self.keep(height, node.host().store().name(), &head);
     }
 
     fn due(&self, height: u64) -> bool {
@@ -283,7 +279,7 @@ impl Snapshots {
         self.able && *self.finalized.borrow() < next
     }
 
-    pub(crate) fn keep(&mut self, height: u64, prefixes: &[String], head: &Head) {
+    pub(crate) fn keep(&mut self, height: u64, store: &str, head: &Head) {
         if !self.due(height) {
             return;
         }
@@ -293,7 +289,7 @@ impl Snapshots {
         if held.as_ref().map(|kept| kept.height) != based {
             self.base = None;
         }
-        match self.cut(height, prefixes) {
+        match self.cut(height, store) {
             Ok(cut) => self.finish(cut, head.clone(), held),
             Err(Refused::Unsupported(error)) => self.unsupported(&error),
             Err(Refused::Failed(error)) => failed(height, &error.to_string()),
@@ -340,7 +336,7 @@ impl Snapshots {
         );
     }
 
-    fn cut(&self, height: u64, prefixes: &[String]) -> Result<Cut, Refused> {
+    fn cut(&self, height: u64, store: &str) -> Result<Cut, Refused> {
         let fresh = self.dir.join(format!(".{height}"));
         removed(&fresh)?;
         std::fs::create_dir_all(fresh.join(RUNTIME))?;
@@ -353,16 +349,8 @@ impl Snapshots {
             unchanged: Vec::new(),
             partitions: 0,
         };
-        for entry in std::fs::read_dir(&self.runtime)? {
-            let partition = PathBuf::from(entry?.file_name());
-            let label = partition.to_string_lossy();
-            let committed = prefixes
-                .iter()
-                .any(|prefix| label.starts_with(prefix.as_str()));
-            if !committed {
-                continue;
-            }
-            self.taken(&partition, &mut cut)?;
+        for partition in state::commitments(&self.runtime, store)? {
+            self.taken(Path::new(&partition), &mut cut)?;
             cut.partitions += 1;
         }
         Ok(cut)

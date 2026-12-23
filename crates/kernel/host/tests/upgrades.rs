@@ -1,20 +1,20 @@
 //! An upgrade is tried before it lands: code that does not load, or that does not answer for the
 //! role its program fills, leaves the running code, its waiting calls and the role as they were on
 //! every node alike, and an epoch whose seats cannot be used keeps the ones before it.
-use abi::kernel::programs::Entry;
+use abi::kernel::programs::{Ask as Told, Entry};
 use abi::kernel::validators;
-use abi::{BlobId, HashKind, HostOp, Outcome, Scan, role};
+use abi::{BlobId, HashKind, HostOp, HostReply, Message, Outcome, Scan, role};
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 use fixture_awaiter::Plan;
 use fixture_halo as halo;
 use fixture_oracle::Ask;
-use fixture_probe::Step;
+use fixture_probe::{Reply, Step, UPGRADED_FROM, UPGRADES};
 use fixture_programs::Change;
 use fixture_wasm::{
-    ACCESS, AWAITER, AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, ORACLE, PROBE, PROGRAMS,
-    RELAY, VALSET,
+    ACCESS, AWAITER, AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, ORACLE, PROBE, PROBE_BATCH,
+    PROGRAMS, RELAY, VALSET,
 };
 use host::{
     Applied, Block, BlockId, Founding, Genesis, Host, Layer, Limits, NETWORK, PARKED, Submission,
@@ -71,6 +71,7 @@ fn genesis() -> Genesis {
         hooks: Vec::new(),
         limits: Some(Limits::default()),
         epoch_length: EPOCH,
+        block_time_ms: std::num::NonZeroU64::MIN,
         time: TIME,
         member_cap: 2,
         founder: None,
@@ -161,6 +162,10 @@ fn fill(role: &str, program: &str) -> (&'static str, Vec<u8>) {
 }
 
 fn wait() -> (&'static str, Vec<u8>) {
+    ("awaiter", waits_on_the_oracle())
+}
+
+fn waits_on_the_oracle() -> Vec<u8> {
     let plan = Plan {
         target: "oracle".into(),
         acting: None,
@@ -171,14 +176,17 @@ fn wait() -> (&'static str, Vec<u8>) {
         fail: false,
         spin: false,
     };
-    ("awaiter", abi::encode(&plan))
+    abi::encode(&plan)
+}
+
+fn parked_frames(host: &Host<Ctx>) -> Vec<Vec<u8>> {
+    let view = host.view(Layer::Confirmed);
+    let frames = view.scan(PARKED, &Scan::prefix(b"frame/")).unwrap();
+    frames.into_iter().map(|frame| frame.key).collect()
 }
 
 fn waiting(host: &Host<Ctx>) -> usize {
-    host.view(Layer::Confirmed)
-        .scan(PARKED, &Scan::prefix(b"frame/"))
-        .unwrap()
-        .len()
+    parked_frames(host).len()
 }
 
 fn refused(host: &Host<Ctx>, program: &str) -> bool {
@@ -187,6 +195,13 @@ fn refused(host: &Host<Ctx>, program: &str) -> bool {
         .get(NETWORK, row.as_bytes())
         .unwrap()
         .is_some()
+}
+
+fn told(host: &Host<Ctx>, height: u64) -> Option<Told> {
+    host.view(Layer::Confirmed)
+        .get("programs", &fixture_programs::told_key(height))
+        .unwrap()
+        .map(|told| abi::decode(&told).unwrap())
 }
 
 fn runs(host: &Host<Ctx>, program: &str) -> Option<BlobId> {
@@ -575,5 +590,282 @@ fn an_epoch_whose_seats_cannot_be_used_keeps_the_ones_before_it() {
                 "{label}"
             );
         }
+    });
+}
+
+const MOVED: &[u8] = b"moved";
+
+fn write(key: &[u8], value: &[u8]) -> Step {
+    Step::Op(HostOp::Set {
+        key: key.to_vec(),
+        value: value.to_vec(),
+    })
+}
+
+fn row(host: &Host<Ctx>, key: &[u8]) -> Option<Vec<u8>> {
+    let view = host.view(Layer::Confirmed);
+    view.get("probe", key).unwrap()
+}
+
+fn on_upgrade(steps: Vec<Step>) -> (&'static str, Vec<u8>) {
+    let script = write(UPGRADES, &abi::encode(&steps));
+    ("probe", abi::encode(&vec![script]))
+}
+
+#[test]
+fn new_code_moves_its_data_before_any_frame_of_the_block_it_lands_in() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), dir.path()).await;
+        let sent = vec![
+            put(PROBE_BATCH),
+            on_upgrade(vec![write(MOVED, b"whole")]),
+            set("probe", PROBE_BATCH),
+        ];
+        host.apply(block(1, sent)).await.unwrap();
+        assert_eq!(row(&host, MOVED), None);
+        let read = abi::encode(&vec![Step::Op(HostOp::Get(MOVED.to_vec()))]);
+        let landed = host.apply(block(2, vec![("probe", read)])).await.unwrap();
+        let Outcome::Applied { output } = &landed.submissions[0].outcome else {
+            panic!("{:?}", landed.submissions[0].outcome);
+        };
+        let seen: Vec<Reply> = abi::decode(output).unwrap();
+        let moved = Reply::Host(HostReply::Value(Some(b"whole".to_vec())));
+        assert_eq!(seen, [moved]);
+        assert_eq!(
+            row(&host, UPGRADED_FROM),
+            Some(abi::encode(&code_of(PROBE)))
+        );
+        assert_eq!(runs(&host, "probe"), Some(code_of(PROBE_BATCH)));
+        host.apply(block(
+            3,
+            vec![("probe", abi::encode(&vec![write(MOVED, b"kept")]))],
+        ))
+        .await
+        .unwrap();
+        quiet(&mut host, 4).await;
+        assert_eq!(row(&host, MOVED), Some(b"kept".to_vec()));
+    });
+}
+
+#[test]
+fn a_call_the_new_code_makes_as_it_lands_waits_on_and_only_the_old_codes_calls_are_cancelled() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), dir.path()).await;
+        let empty_section = [0, 2, 1, b'n'];
+        let newer = [AWAITER, &empty_section].concat();
+        let asks_the_new_awaiter = Step::Op(HostOp::Emit(Message {
+            target: "awaiter".into(),
+            payload: waits_on_the_oracle(),
+            reply: false,
+            acting: None,
+        }));
+        let sent = vec![
+            wait(),
+            put(&newer),
+            put(PROBE_BATCH),
+            on_upgrade(vec![asks_the_new_awaiter]),
+            set("awaiter", &newer),
+            set("probe", PROBE_BATCH),
+        ];
+        host.apply(block(1, sent)).await.unwrap();
+        let by_the_old_code = parked_frames(&host);
+        assert_eq!(by_the_old_code.len(), 1);
+        quiet(&mut host, 2).await;
+        assert_eq!(runs(&host, "awaiter"), Some(code_of(&newer)));
+        assert_eq!(runs(&host, "probe"), Some(code_of(PROBE_BATCH)));
+        let by_the_new_code = parked_frames(&host);
+        assert_eq!(by_the_new_code.len(), 1);
+        assert_ne!(by_the_new_code, by_the_old_code);
+    });
+}
+
+async fn cannot_move(context: Ctx, restarts: bool) -> Vec<[u8; 32]> {
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = found(context.child("found"), dir.path()).await;
+    let half = vec![write(MOVED, b"half"), Step::Fail("no room".into())];
+    let sent = vec![
+        put(PROBE_BATCH),
+        on_upgrade(half),
+        set("probe", PROBE_BATCH),
+    ];
+    host.apply(block(1, sent)).await.unwrap();
+    quiet(&mut host, 2).await;
+    if restarts {
+        drop(host);
+        host = Host::open(context.child("reopened"), "net", dir.path(), TIME)
+            .await
+            .unwrap();
+    }
+    let mut roots = Vec::new();
+    for height in 3..=4 {
+        roots.push(quiet(&mut host, height).await.root.0);
+    }
+    assert_eq!(runs(&host, "probe"), Some(code_of(PROBE)));
+    assert_eq!(row(&host, MOVED), None);
+    assert_eq!(row(&host, UPGRADED_FROM), None);
+    assert!(refused(&host, "probe"));
+    let written = block(5, vec![("probe", abi::encode(&vec![write(MOVED, b"old")]))]);
+    host.apply(written).await.unwrap();
+    assert_eq!(row(&host, MOVED), Some(b"old".to_vec()));
+    roots
+}
+
+#[test]
+fn new_code_that_cannot_move_its_data_leaves_the_old_code_on_the_old_data() {
+    let unbroken = deterministic::Runner::default().start(|context| cannot_move(context, false));
+    let restarted = deterministic::Runner::default().start(|context| cannot_move(context, true));
+    assert_eq!(unbroken, restarted);
+}
+
+#[test]
+fn programs_is_told_at_its_block_what_the_kernel_did_with_the_roster() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), dir.path()).await;
+        let sent = vec![
+            put(NO_WASM),
+            set("awaiter", NO_WASM),
+            set("missing", b"held by no one"),
+            set("fresh", ORACLE),
+            fill(role::ACCESS, "awaiter"),
+        ];
+        host.apply(block(1, sent)).await.unwrap();
+        quiet(&mut host, 2).await;
+        let Some(Told::Landed { refused, roles, .. }) = told(&host, 2) else {
+            panic!("programs heard what landed at 2");
+        };
+        let names: Vec<&str> = refused.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["awaiter", "missing"]);
+        let stayed: Vec<&str> = roles.iter().map(|(role, _)| role.as_str()).collect();
+        assert_eq!(stayed, [role::ACCESS]);
+        assert_eq!(filling(&host, role::ACCESS), Some("access"));
+        assert_eq!(runs(&host, "fresh"), Some(code_of(ORACLE)));
+
+        host.apply(block(
+            3,
+            vec![
+                set("awaiter", AWAITER),
+                set("missing", ORACLE),
+                fill(role::ACCESS, "access"),
+            ],
+        ))
+        .await
+        .unwrap();
+        quiet(&mut host, 4).await;
+        let nothing_refused = Told::Landed {
+            refused: Vec::new(),
+            roles: Vec::new(),
+            waits: Vec::new(),
+        };
+        assert_eq!(told(&host, 4), Some(nothing_refused));
+        quiet(&mut host, 5).await;
+        assert_eq!(told(&host, 5), None, "nothing lands at 5");
+    });
+}
+
+#[test]
+fn programs_is_told_why_a_role_stayed_and_why_a_whole_roster_was_refused() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), dir.path()).await;
+        let moves = vec![
+            fill(role::VALIDATORS, "probe"),
+            fill(role::ACCESS, "probe"),
+            fill(role::SCHEDULER, "oracle"),
+        ];
+        host.apply(block(1, moves)).await.unwrap();
+        quiet(&mut host, 2).await;
+        let Some(Told::Landed { refused, roles, .. }) = told(&host, 2) else {
+            panic!("programs heard what landed at 2");
+        };
+        assert!(refused.is_empty());
+        let stayed: Vec<&str> = roles.iter().map(|(role, _)| role.as_str()).collect();
+        assert_eq!(stayed, [role::ACCESS, role::VALIDATORS]);
+        assert_eq!(filling(&host, role::ACCESS), Some("access"));
+        assert_eq!(filling(&host, role::SCHEDULER), Some("oracle"));
+
+        host.apply(block(3, vec![fill(role::VALIDATORS, "nobody")]))
+            .await
+            .unwrap();
+        quiet(&mut host, 4).await;
+        let Some(Told::Refused(refusal)) = told(&host, 4) else {
+            panic!("programs heard the roster was refused at 4");
+        };
+        assert!(refusal.sentence.contains("nobody"), "{refusal}");
+    });
+}
+
+#[test]
+fn a_rename_onto_an_id_that_runs_is_refused_and_its_program_runs_on() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), dir.path()).await;
+        let onto = change(Change::Rename {
+            from: "probe".into(),
+            to: "oracle".into(),
+        });
+        host.apply(block(1, vec![onto])).await.unwrap();
+        quiet(&mut host, 2).await;
+        let Some(Told::Landed { refused, .. }) = told(&host, 2) else {
+            panic!("programs heard what landed at 2");
+        };
+        let names: Vec<&str> = refused.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["probe"]);
+        assert_eq!(runs(&host, "probe"), Some(code_of(PROBE)));
+        assert_eq!(runs(&host, "oracle"), Some(code_of(PROBE)));
+    });
+}
+
+#[test]
+fn a_program_under_an_id_renamed_twice_over_can_be_removed() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), dir.path()).await;
+        let rename = |from: &str, to: &str| {
+            change(Change::Rename {
+                from: from.into(),
+                to: to.into(),
+            })
+        };
+        let sent = [
+            rename("probe", "first/probe"),
+            rename("first/probe", "second/probe"),
+            set_with("first/probe", PROBE, abi::encode(&Vec::<Step>::new())),
+            remove("first/probe"),
+        ];
+        for (height, sent) in (1..).step_by(2).zip(sent) {
+            host.apply(block(height, vec![sent])).await.unwrap();
+            quiet(&mut host, height + 1).await;
+            let Some(Told::Landed { refused, waits, .. }) = told(&host, height + 1) else {
+                panic!("programs heard what landed at {}", height + 1);
+            };
+            assert_eq!((refused, waits), (Vec::new(), Vec::new()));
+        }
+        assert_eq!(runs(&host, "first/probe"), None);
+        assert_eq!(runs(&host, "second/probe"), Some(code_of(PROBE)));
+    });
+}
+
+#[test]
+fn a_roster_whose_renames_cannot_be_read_is_refused_and_drops_nothing() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), dir.path()).await;
+        let before = host.programs().unwrap();
+        let renamed = change(Change::Rename {
+            from: "probe".into(),
+            to: "owner/probe".into(),
+        });
+        host.apply(block(1, vec![renamed, change(Change::HoldRenames)]))
+            .await
+            .unwrap();
+        quiet(&mut host, 2).await;
+        let Some(Told::Refused(refusal)) = told(&host, 2) else {
+            panic!("programs heard the roster was refused at 2");
+        };
+        assert_eq!(refusal.sentence, "the renames are held");
+        assert_eq!(host.programs().unwrap(), before);
     });
 }

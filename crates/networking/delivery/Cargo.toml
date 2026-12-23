@@ -2,6 +2,7 @@
 name = "delivery"
 edition.workspace = true
 version.workspace = true
+license.workspace = true
 
 # Age ephemeral delivery: a receiver's one-time X25519 recipient, a value sealed to it as an age v1
 # file, and the one accept that opens it and drops the key. A leaf crate that draws no randomness,

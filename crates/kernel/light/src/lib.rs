@@ -52,7 +52,15 @@ pub struct Accepted {
     pub height: u64,
     pub block: u64,
     pub time: u64,
+    pub settled: [u8; 32],
     pub roots: Vec<ProgramRoot>,
+}
+
+/// A trust as far as a node's proofs led it on, and the newest height they settled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Followed {
+    pub trust: Trust,
+    pub close: Option<Accepted>,
 }
 
 pub use abi::prove::{Asked, Found, Prove, Proved, Proven};
@@ -223,6 +231,7 @@ impl Trust {
             height: settled.height,
             block: block.height,
             time: block.time,
+            settled: settled.root,
             roots: opened,
         };
         Ok((trust, accepted))

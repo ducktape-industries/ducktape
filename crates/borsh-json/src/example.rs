@@ -5,7 +5,9 @@ use abi::open;
 use borsh::schema::{BorshSchemaContainer, Declaration, Fields};
 use serde_json::{Map, Value, json};
 
-use super::{Fault, Kind, Length, Variants, kind, named, payload, spelled, unit_variant};
+use super::{
+    Fault, Kind, Length, MAX_DEPTH, Variants, kind, named, payload, spelled, unit_variant,
+};
 
 pub fn example<'s>(schema: &'s BorshSchemaContainer, declaration: &'s str) -> Result<Value, Fault> {
     let mut maker = Maker {
@@ -93,6 +95,11 @@ impl<'s> Maker<'s> {
     fn value(&mut self, declaration: &'s str) -> Result<Value, Stop> {
         if self.open.contains(&declaration) {
             return Err(Stop::Cycle);
+        }
+        if self.open.len() >= MAX_DEPTH {
+            return Err(Stop::Fault(Fault::Deep {
+                at: declaration.to_owned(),
+            }));
         }
         let kind = kind(self.schema, declaration)?;
         self.open.push(declaration);

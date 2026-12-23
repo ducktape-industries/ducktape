@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::Failure;
-use abi::chain::{Layer, Tip};
+use abi::chain::{Layer, Preconfirm, Tip};
 use abi::{BlobId, Outcome, Refusal, reason};
 use borsh_json::Interface;
 use chain_frame::frame::{Frame, Signing as _};
@@ -218,7 +218,7 @@ impl Node {
         Ok(read)
     }
 
-    pub async fn put(&self, kind: &str, body: &[u8]) -> Result<BlobId, Failure> {
+    pub async fn put(&self, kind: &str, body: &[u8]) -> Result<Kept, Failure> {
         let (entry, _) = crate::framed(kind, body)?;
         let id = entry.id;
         let mut file = tempfile::NamedTempFile::new().map_err(host_failure)?;
@@ -239,7 +239,18 @@ impl Node {
             .held(&self.blobs, bundle, &self.key)
             .await
             .map_err(failure)?;
-        Ok(id)
+        Ok(Kept { id, bundle })
+    }
+
+    pub async fn release(&self, kind: &str, bundle: u64) -> Result<(), Failure> {
+        let release = blob::contract::Op::Release {
+            from: bundle,
+            to: bundle + 1,
+            kind: kind.to_owned(),
+        };
+        let frame = self.frame(&self.blobs, abi::encode(&release)).await?;
+        let sent = self.client.submit(frame.encode(), Preconfirm::Off).await;
+        sent.map(|_| ()).map_err(failure)
     }
 
     async fn frame(&self, program: &str, payload: Vec<u8>) -> Result<Frame, Failure> {
@@ -265,6 +276,11 @@ impl Node {
         let (height, receipt) = self.client.land(&frame).await.map_err(failure)?;
         Ok((height, applied(receipt.outcome)?))
     }
+}
+
+pub struct Kept {
+    pub id: BlobId,
+    pub bundle: u64,
 }
 
 pub struct Streamed {

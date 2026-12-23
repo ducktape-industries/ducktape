@@ -5,6 +5,7 @@ mod attached;
 mod cpus;
 mod join;
 mod light;
+mod members;
 mod mesh;
 mod placed;
 pub mod process;
@@ -22,7 +23,8 @@ use node_home::{CpuList, HaloNode, Workspace};
 
 pub use join::LocalMember;
 pub use light::{LightNode, Seek, Sought};
-pub use reach::{Kept, Reached, Source, reached, reached_again, through};
+pub use members::Members;
+pub use reach::{Kept, Reached, Source, lanes_told_by, reached};
 
 pub const LISTED: &str = node_client::wire::route::LISTED;
 pub const TAKEN_OFF: &str = "the network took this halo off its list: start it again to ask once more, under a new identity.key if its owner had claimed it";
@@ -41,6 +43,8 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Client(#[from] node_client::Error),
+    #[error(transparent)]
+    Unfollowed(#[from] node_client::Unfollowed),
     #[error(transparent)]
     Home(#[from] node_home::Error),
     #[error(transparent)]
@@ -158,6 +162,14 @@ pub async fn serve<E: commonware_runtime::Metrics>(
         .transpose()
         .map_err(Error::Setup)?
         .map(Arc::new);
+    if let Some(light) = &light {
+        tracing::info!(
+            target: mesh::TARGET,
+            event = "light_opened",
+            verify = light.verifies(),
+            "the light node reads rows through its node, proving them only when it verifies"
+        );
+    }
     let (moving, way_moves) = tokio::sync::watch::channel(0);
     if let Some(light) = light.clone() {
         let way_moves = way_moves.clone();

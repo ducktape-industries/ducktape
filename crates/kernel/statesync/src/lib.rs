@@ -1,7 +1,7 @@
-mod bulk;
-pub mod lane;
+mod own;
 mod remote;
 mod serve;
+mod trust;
 mod wire;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,15 +13,19 @@ use abi::{BlobId, ProgramId, Refusal, reason};
 use commonware_consensus::simplex::scheme::ed25519::Scheme;
 use commonware_cryptography::{Hasher as _, Sha256};
 use commonware_parallel::Sequential;
-use consensus::{Certificate, validators_of};
+use consensus::{Certificate, Finalized, validators_of};
+use disk::Damage;
 use futures::{FutureExt as _, Stream, StreamExt as _};
 use host::protocol::Recovery;
+use light::Followed;
 use node::{Node, Synced};
 use state::{Adoption, Commitment, Files, SyncFailure, SyncTarget, commitment_name};
 
-pub use bulk::{Bulk, HeldClosing, bulk_join, bulk_readopt};
+use trust::{Standing, standing};
+
 pub use consensus::Anchor;
 pub use consensus::Context;
+pub use own::taken_back;
 pub use remote::Remote;
 pub use serve::{
     Anchors, AnswerBounds, Hold, Holds, Published, Served, anchored, held, manifest, serve,
@@ -51,7 +55,8 @@ pub enum Error {
     #[error("the peer's head names a tip its anchor and state do not")]
     Head,
     #[error(
-        "epoch {epoch} does not verify against the trusted validators; needs a newer checkpoint"
+        "the validators the state names for epoch {epoch} are not ones this node trusts, so the \
+         state may be anyone's"
     )]
     Untrusted { epoch: u64 },
     #[error("the adopted root {actual:?} differs from the finalized root {expected:?}")]
@@ -77,6 +82,19 @@ pub enum Error {
     Rules,
     #[error("the sync stopped short of the head it was to reach")]
     Stopped,
+    #[error("the source did not answer the sync of the head it named: {0}")]
+    Unanswered(&'static str),
+}
+
+impl Error {
+    pub fn state_damage(&self) -> Damage {
+        match self {
+            Error::Host(error) => error.state_damage(),
+            Error::Node(error) => error.state_damage(),
+            Error::State(error) => state::damage(error),
+            _ => Damage::None,
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -139,6 +157,12 @@ pub trait Exchange: Clone + Send + Sync + 'static {
         &self,
         ids: Vec<BlobId>,
     ) -> impl Stream<Item = std::result::Result<Option<Vec<u8>>, Self::Error>> + Send;
+
+    fn trusted(&self) -> impl Future<Output = std::result::Result<Followed, Self::Error>> + Send;
+
+    fn turn(&self) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
 }
 
 pub trait Install: Send {
@@ -220,6 +244,36 @@ pub async fn join_with<E: Context, X: Exchange, P: Place>(
         None,
         placed,
         None,
+        None,
+    )
+    .await
+}
+
+pub async fn rejoin<E: Context, X: Exchange>(
+    context: E,
+    name: &str,
+    dir: &Path,
+    network: Vec<u8>,
+    pause: Duration,
+    exchange: X,
+    own: Option<&Finalized<E>>,
+) -> Result<Joined<E>> {
+    let asking = Asking {
+        context: context.child("ask"),
+        exchange,
+        pause,
+    };
+    adopting(
+        context,
+        name,
+        Over::Dir(dir),
+        Adoption::default(),
+        network,
+        &asking,
+        None,
+        None,
+        None,
+        own,
     )
     .await
 }
@@ -229,13 +283,14 @@ pub async fn ahead<E: Context, X: Exchange>(
     pause: Duration,
     exchange: X,
     past: u64,
-) -> Result<()> {
+) -> Result<u64> {
     let asking = Asking {
         context,
         exchange,
         pause,
     };
-    held_head(&asking, Some(past)).await.map(drop)
+    let (head, ..) = held_head(&asking, Some(past)).await?;
+    Ok(head.tip.height)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -265,6 +320,7 @@ pub async fn readopt<E: Context, X: Exchange>(
         Some(past),
         None,
         Some(recovery),
+        None,
     )
     .await
 }
@@ -345,6 +401,7 @@ async fn adopting<E: Context, X: Exchange>(
     past: Option<u64>,
     mut placed: Option<Placed<E>>,
     recovery: Option<Recovery>,
+    own: Option<&Finalized<E>>,
 ) -> Result<Joined<E>> {
     let dir = over.dir();
     let recovery = match recovery {
@@ -352,6 +409,7 @@ async fn adopting<E: Context, X: Exchange>(
         None => recorded(dir, asking).await?,
     };
     let mut retargets: u64 = 0;
+    let mut healed = false;
     let mut fetched = BTreeSet::new();
     loop {
         let (head, commitments) = match placed.take() {
@@ -362,7 +420,7 @@ async fn adopting<E: Context, X: Exchange>(
             height: head.tip.height,
             commitments,
         };
-        let mut node = Node::adopt_over(
+        let adopted = Node::adopt_over(
             context.child("node"),
             name,
             over.opened()?,
@@ -370,7 +428,20 @@ async fn adopting<E: Context, X: Exchange>(
             &mut adoption,
             recovery.clone(),
         )
-        .await?;
+        .await;
+        let mut node = match adopted {
+            Ok(node) => node,
+            Err(error) => {
+                let heals = !healed && error.state_damage() != Damage::None;
+                if !heals {
+                    return Err(error.into());
+                }
+                healed = true;
+                adoption = Adoption::default();
+                unkept(&context, name, &head, &error).await?;
+                continue;
+            }
+        };
         let state_names_this_network = node.network() == network;
         if !state_names_this_network {
             return Err(Error::Network);
@@ -382,13 +453,27 @@ async fn adopting<E: Context, X: Exchange>(
         if let Anchor::Finalized(certificate) = &head.anchor {
             verified(&mut context, &network, &node, certificate)?;
         }
-        let code = unheld_code(&node)?;
-        let mut joining = Joining {
-            node: &mut node,
-            fetched: &mut fetched,
+        let vouched = match own {
+            Some(own) => own::vouched(&node, own).await?,
+            None => false,
         };
-        let unserved = installed(asking, code, &mut joining).await?;
-        let Some(&blob) = unserved.first() else {
+        let stands = match vouched {
+            true => Standing::Trusted,
+            false => standing(&node, &head, &asking.trusted().await?)?,
+        };
+        let short = match stands {
+            Standing::Passed { epoch } => Some(Short::Passed { epoch }),
+            Standing::Trusted => {
+                let code = unheld_code(&node)?;
+                let mut joining = Joining {
+                    node: &mut node,
+                    fetched: &mut fetched,
+                };
+                let unserved = installed(asking, code, &mut joining).await?;
+                unserved.first().map(|blob| Short::Unserved { blob: *blob })
+            }
+        };
+        let Some(short) = short else {
             if retargets > 0 {
                 node.host().mark_unnamed(&fetched, node.now()).await?;
             }
@@ -401,7 +486,7 @@ async fn adopting<E: Context, X: Exchange>(
         let now = crate::head(asking).await?;
         let source_moved = now.tip != head.tip;
         if !source_moved {
-            return Err(Error::Blob(blob));
+            return Err(short.into());
         }
         let rewritten = adoption.replaced().len();
         (_, adoption) = node.release().await?;
@@ -409,14 +494,61 @@ async fn adopting<E: Context, X: Exchange>(
         tracing::info!(
             target: "ducktape::sync",
             event = "join_retargeted",
-            reason = "blob_released",
+            reason = short.reason(),
             height = head.tip.height,
-            unserved = unserved.len(),
             rewritten,
             retargets,
-            "the source no longer serves code the adopted state runs; it reads the head again"
+            "the source moved past the state the join adopted; it reads the head again"
         );
     }
+}
+
+/// Why an adopted state is not the one to run, though its source may give a later one that is.
+enum Short {
+    /// The source no longer serves code the state runs.
+    Unserved {
+        blob: BlobId,
+    },
+    Passed {
+        epoch: u64,
+    },
+}
+
+impl Short {
+    fn reason(&self) -> &'static str {
+        match self {
+            Short::Unserved { .. } => "blob_released",
+            Short::Passed { .. } => "trust_passed",
+        }
+    }
+}
+
+impl From<Short> for Error {
+    fn from(short: Short) -> Error {
+        match short {
+            Short::Unserved { blob } => Error::Blob(blob),
+            Short::Passed { epoch } => Error::Untrusted { epoch },
+        }
+    }
+}
+
+async fn unkept<E: Context>(
+    context: &E,
+    name: &str,
+    head: &Head,
+    error: &node::Error,
+) -> Result<()> {
+    tracing::warn!(
+        target: "ducktape::sync",
+        event = "join_kept_damaged",
+        programs = head.targets.len(),
+        %error,
+        "what the join kept from before does not read; it syncs every program again from nothing"
+    );
+    for program in head.targets.keys() {
+        Commitment::destroy_named(context, &commitment_name(name, program)).await?;
+    }
+    Ok(())
 }
 
 pub async fn fill<E: Context, X: Exchange>(
@@ -546,6 +678,7 @@ async fn adopted_head<E: Context, X: Exchange>(
 ) -> Result<(Head, BTreeMap<ProgramId, Commitment<E>>)> {
     let mut retargets: u64 = 0;
     let mut ended: u64 = 0;
+    let mut unanswered: u64 = 0;
     loop {
         let (head, number, hold) = held_head(asking, past).await?;
         let anchor_names_the_tip = head.anchor.names(head.tip);
@@ -572,6 +705,10 @@ async fn adopted_head<E: Context, X: Exchange>(
                 );
             }
             asking.context.sleep(asking.pause).await;
+            continue;
+        }
+        if let Error::Unanswered(reason) = error {
+            asking.elsewhere(reason, &mut unanswered).await;
             continue;
         }
         if !pruned_past(&error) {
@@ -608,7 +745,7 @@ async fn synced_to<E: Context, X: Exchange>(
         .iter()
         .map(|(program, target)| {
             let source = Remote {
-                asking: asking.clone(),
+                exchange: asking.exchange.clone(),
                 program: program.clone(),
                 stopped: stopped.clone(),
             };
@@ -648,7 +785,7 @@ async fn synced_to<E: Context, X: Exchange>(
             Err(SyncFailure::Source(error)) => error,
             Err(SyncFailure::State(error)) => return Err(error.into()),
         };
-        let goes_on = pruned_past(&error) || matches!(error, Error::Stopped);
+        let goes_on = pruned_past(&error) || matches!(error, Error::Stopped | Error::Unanswered(_));
         if !goes_on {
             return Err(error);
         }
@@ -869,16 +1006,6 @@ struct Asking<E, X> {
     pause: Duration,
 }
 
-impl<E: Context, X: Exchange> Clone for Asking<E, X> {
-    fn clone(&self) -> Self {
-        Asking {
-            context: self.context.child("ask"),
-            exchange: self.exchange.clone(),
-            pause: self.pause,
-        }
-    }
-}
-
 impl<E: Context, X: Exchange> Asking<E, X> {
     async fn ask(&self, request: Request) -> Result<Response> {
         let mut attempts: u64 = 0;
@@ -902,12 +1029,28 @@ impl<E: Context, X: Exchange> Asking<E, X> {
         }
     }
 
+    async fn trusted(&self) -> Result<Followed> {
+        let mut attempts: u64 = 0;
+        loop {
+            let error = match self.exchange.trusted().await {
+                Ok(followed) => return Ok(followed),
+                Err(error) => error,
+            };
+            self.again(error, &mut attempts).await?;
+        }
+    }
+
     async fn again(&self, error: X::Error, attempts: &mut u64) -> Result<()> {
         let Failure::Transient(reason) = error.failure() else {
             return Err(Error::Exchange(Box::new(error)));
         };
-        self.waited(reason, attempts).await;
+        self.elsewhere(reason, attempts).await;
         Ok(())
+    }
+
+    async fn elsewhere(&self, reason: &'static str, attempts: &mut u64) {
+        self.exchange.turn().await;
+        self.waited(reason, attempts).await;
     }
 
     async fn waited(&self, reason: &'static str, attempts: &mut u64) {
@@ -919,7 +1062,7 @@ impl<E: Context, X: Exchange> Asking<E, X> {
                 event = "join_unanswered",
                 reason,
                 attempts = *attempts,
-                "the source did not answer the join; it asks again"
+                "the source did not answer the join; it asks again, another where it knows one"
             );
         }
         self.context.sleep(self.pause).await;

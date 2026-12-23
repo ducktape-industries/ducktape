@@ -989,3 +989,114 @@ fn bench_a_block_beside_readers() {
         );
     }
 }
+
+#[test]
+fn a_damaged_base_given_again_is_kept_for_the_deltas_on_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let blobs = sized(dir.path());
+    let mut versions = put_versions(&blobs, 4);
+    packed_all(&blobs);
+    let (base, body) = versions.remove(a_base(&blobs, &versions));
+    let deltas = blobs.log().dependents(&base).unwrap();
+    blobs.damage(&base);
+    assert_eq!(blobs.get(&base).unwrap(), None);
+    drop(blobs);
+
+    let blobs = sized(dir.path());
+    blobs.write(&base, &frame("chunk", &body).unwrap()).unwrap();
+    assert_eq!(blobs.log().dependents(&base).unwrap(), deltas);
+    blobs.remove(&base).unwrap();
+    reads(&blobs, &versions);
+}
+
+#[test]
+fn a_delta_tidied_while_its_base_is_lost_still_rests_on_it_once_it_is_given_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let blobs = sized(dir.path());
+    let mut versions = put_versions(&blobs, 8);
+    packed_all(&blobs);
+    let record = |id: &BlobId| blobs.log().record(id).unwrap().unwrap();
+    let dependents = |id: &BlobId| blobs.log().dependents(id).unwrap();
+    let whole = versions
+        .iter()
+        .position(|(id, _)| record(id).base().is_none() && dependents(id) > 0);
+    let (base, body) = versions.remove(whole.unwrap());
+    let resting = versions
+        .iter()
+        .position(|(id, _)| record(id).base() == Some(base));
+    let kept = versions.remove(resting.unwrap());
+    blobs.damage(&base);
+    assert_eq!(blobs.get(&base).unwrap(), None);
+    while !versions.is_empty() {
+        let last = versions.iter().position(|(id, _)| dependents(id) == 0);
+        let (id, _) = versions.remove(last.unwrap());
+        blobs.remove(&id).unwrap();
+    }
+
+    let before = record(&kept.0);
+    while record(&kept.0) == before {
+        let tidied = blobs.tidy().unwrap();
+        assert!(tidied != Tidied::default(), "the delta's segment is worn");
+    }
+    blobs.write(&base, &frame("chunk", &body).unwrap()).unwrap();
+    assert_eq!(dependents(&base), 1);
+    blobs.remove(&base).unwrap();
+    reads(&blobs, &[kept]);
+}
+
+#[test]
+fn a_stop_with_the_index_behind_its_segments_keeps_the_count_of_deltas_on_a_lost_base() {
+    let dir = tempfile::tempdir().unwrap();
+    let blobs = sized(dir.path());
+    let mut versions = put_versions(&blobs, 4);
+    packed_all(&blobs);
+    let (base, body) = versions.remove(a_base(&blobs, &versions));
+    let given = frame("chunk", &body).unwrap();
+    let deltas = blobs.log().dependents(&base).unwrap();
+    let stops: [_; 3] = std::array::from_fn(|_| tempfile::tempdir().unwrap());
+    let [lost, given_again, both] = stops.each_ref().map(|stop| stop.path());
+    let indexed = |stop: &Path| {
+        blobs.promote(Stage::default()).unwrap();
+        copy_dir(dir.path(), stop);
+    };
+    let written = |stop: &Path| copy_dir(&dir.path().join(SEGMENTS), &stop.join(SEGMENTS));
+
+    indexed(lost);
+    indexed(both);
+    blobs.damage(&base);
+    assert_eq!(blobs.get(&base).unwrap(), None);
+    written(lost);
+    indexed(given_again);
+    blobs.write(&base, &given).unwrap();
+    written(given_again);
+    written(both);
+
+    for stop in [lost, given_again, both] {
+        let blobs = sized(stop);
+        blobs.write(&base, &given).unwrap();
+        assert_eq!(blobs.log().dependents(&base).unwrap(), deltas, "{stop:?}");
+        blobs.remove(&base).unwrap();
+        reads(&blobs, &versions);
+    }
+}
+
+#[test]
+fn a_damaged_base_leaves_its_deltas_not_here_until_each_is_given_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let blobs = sized(dir.path());
+    let versions = put_versions(&blobs, 4);
+    packed_all(&blobs);
+    let (base, _) = versions[a_base(&blobs, &versions)];
+    blobs.damage(&base);
+
+    for (id, body) in &versions {
+        let read = blobs.get(id).unwrap().map(|blob| blob.body);
+        let whole_or_lost = read.as_ref().is_none_or(|read| read == body);
+        assert!(whole_or_lost, "nothing false is read");
+        assert_eq!(blobs.has(id).unwrap(), read.is_some());
+        blobs.write(id, &frame("chunk", body).unwrap()).unwrap();
+    }
+    reads(&blobs, &versions);
+    drop(blobs);
+    reads(&sized(dir.path()), &versions);
+}

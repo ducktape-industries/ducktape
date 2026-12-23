@@ -26,6 +26,10 @@ pub const RENAMES: &[u8] = b"#renames";
 
 pub const RENAMED_AS: &[u8] = b"#renamed";
 
+pub const UPGRADES: &[u8] = b"#upgrades";
+
+pub const UPGRADED_FROM: &[u8] = b"#upgraded";
+
 pub fn resource_key(key: &str) -> Vec<u8> {
     format!("#resource/{key}").into_bytes()
 }
@@ -42,10 +46,13 @@ pub fn seen(height: u64, position: u32) -> Vec<u8> {
 #[cfg(target_arch = "wasm32")]
 mod program {
     use abi::kernel::access::{Need, Resource};
-    use abi::{Env, Refusal, hook};
+    use abi::{BlobId, Env, Refusal, hook};
     use program::{Execute, Program, Query, Reads};
 
-    use crate::{HOOK, NEEDS, RENAMED_AS, RENAMES, Reply, Step, UNTOLD, resource_key, seen};
+    use crate::{
+        HOOK, NEEDS, RENAMED_AS, RENAMES, Reply, Step, UNTOLD, UPGRADED_FROM, UPGRADES,
+        resource_key, seen,
+    };
 
     struct Probe;
 
@@ -93,6 +100,15 @@ mod program {
             ctx.set(RENAMED_AS, abi::encode(&(from.to_owned(), to.to_owned())));
             Ok(())
         }
+
+        fn upgraded(ctx: &mut Execute, env: &Env, from: BlobId) -> Result<(), Refusal> {
+            let Some(script) = ctx.get(UPGRADES) else {
+                return Ok(());
+            };
+            ctx.set(UPGRADED_FROM, abi::encode(&from));
+            run(ctx, env, &script)?;
+            Ok(())
+        }
     }
 
     fn run(ctx: &impl Reads, env: &Env, script: &[u8]) -> Result<Vec<Reply>, Refusal> {
@@ -118,6 +134,8 @@ mod program {
     program::program!(Probe);
 
     program::renamed!();
+
+    program::upgraded!();
 
     #[cfg(feature = "batch")]
     program::hooks!();

@@ -59,27 +59,15 @@ fn measured<E: Context>(
     ask: &Ask,
 ) -> Result<Measured> {
     Ok(Measured {
-        disk: disk(dir)?,
+        disk: disk::space(dir)?.map(|space| Disk {
+            total_bytes: space.total,
+            free_bytes: space.free,
+            available_bytes: space.available,
+        }),
         workspace: workspace(dir)?,
         blobs: blob_log(blobs.usage()?),
         namespaces: namespaces(view, ask)?,
     })
-}
-
-#[cfg(unix)]
-fn disk(dir: &Path) -> Result<Option<Disk>> {
-    let stats = rustix::fs::statvfs(dir).map_err(std::io::Error::from)?;
-    let unit = stats.f_frsize;
-    Ok(Some(Disk {
-        total_bytes: stats.f_blocks.saturating_mul(unit),
-        free_bytes: stats.f_bfree.saturating_mul(unit),
-        available_bytes: stats.f_bavail.saturating_mul(unit),
-    }))
-}
-
-#[cfg(not(unix))]
-fn disk(_: &Path) -> Result<Option<Disk>> {
-    Ok(None)
 }
 
 fn workspace(dir: &Path) -> Result<Vec<WorkspaceEntry>> {

@@ -3,8 +3,9 @@
 mod tests;
 
 use std::collections::BTreeMap;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 
+use abi::version::Version;
 use abi::{BlobId, ProgramId, Refusal, reason};
 use borsh::{BorshDeserialize, BorshSerialize};
 
@@ -23,9 +24,11 @@ pub const LIMITS: &[u8] = b"limits";
 pub const BOUNDS: &[u8] = b"bounds";
 pub const CANCELLING: &[u8] = b"cancelling/";
 pub const WAITING: &[u8] = b"waiting/";
+pub const UNTOLD: &[u8] = b"untold/";
 pub const SCHEDULED: &[u8] = b"scheduled";
 pub const EPOCH_LENGTH: &[u8] = b"epoch_length";
-pub const MEMBER_CAP: &[u8] = b"member_cap";
+pub const BLOCK_TIME_MS: &[u8] = b"block_time_ms";
+pub const PACED_SINCE: &[u8] = b"paced_since";
 pub const ROLES: &[u8] = b"roles";
 pub const NEXT_ITEM: &[u8] = b"next_item";
 pub const LINES: &[u8] = b"line/";
@@ -118,16 +121,38 @@ pub fn waiting(program: &str) -> Vec<u8> {
     [WAITING, program.as_bytes()].concat()
 }
 
+pub fn untold(place: &str) -> Vec<u8> {
+    [UNTOLD, place.as_bytes()].concat()
+}
+
 pub fn unadmitted(program: &str) -> Vec<u8> {
     [UNADMITTED, program.as_bytes()].concat()
 }
 
-pub fn setting(name: &str, value: &[u8]) -> Option<&'static [u8]> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Setting {
+    pub row: &'static [u8],
+    pub since: Option<&'static [u8]>,
+    pub began: Version,
+}
+
+pub fn setting(name: &str, value: &[u8]) -> Option<Setting> {
     match name {
         abi::kernel::validators::LIMITS => {
             let limits = abi::decode::<Option<crate::Limits>>(value).ok()?;
             let runs_a_vote = limits.is_none_or(|limits| limits.short().is_none());
-            runs_a_vote.then_some(BOUNDS)
+            runs_a_vote.then_some(Setting {
+                row: BOUNDS,
+                since: None,
+                began: Version::Limits,
+            })
+        }
+        abi::kernel::validators::BLOCK_TIME_MS => {
+            abi::decode::<NonZeroU64>(value).is_ok().then_some(Setting {
+                row: BLOCK_TIME_MS,
+                since: Some(PACED_SINCE),
+                began: Version::Growth,
+            })
         }
         _ => None,
     }

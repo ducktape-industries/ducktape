@@ -28,6 +28,10 @@ pub use path::declared_at;
 pub use shape::{shape, variant_shape};
 pub use spoken::{spoken, unquoted};
 
+/// How many values may hold one another, in a type's shape as in its data: twice the 128 levels
+/// serde_json reads, since an option or a one-field struct is a level the JSON does not show.
+pub const MAX_DEPTH: usize = 256;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Fault {
     Mismatch {
@@ -71,6 +75,9 @@ pub enum Fault {
         at: String,
     },
     NotANumber {
+        at: String,
+    },
+    Deep {
         at: String,
     },
     Undefined {
@@ -138,6 +145,12 @@ impl fmt::Display for Fault {
             Fault::Tag { at, tag } => write!(f, "at {at}: no variant has tag {tag}"),
             Fault::NotUtf8 { at } => write!(f, "at {at}: the string is not UTF-8"),
             Fault::NotANumber { at } => write!(f, "at {at}: the float is not a number"),
+            Fault::Deep { at } => {
+                write!(
+                    f,
+                    "at {at}: values hold one another more than {MAX_DEPTH} deep"
+                )
+            }
             Fault::Undefined { declaration } => {
                 write!(f, "the schema does not define {declaration}")
             }
@@ -163,6 +176,7 @@ enum Step<'a> {
 struct At<'a> {
     up: Option<&'a At<'a>>,
     step: Step<'a>,
+    depth: usize,
 }
 
 impl<'a> At<'a> {
@@ -170,6 +184,7 @@ impl<'a> At<'a> {
         At {
             up: None,
             step: Step::Root(name),
+            depth: 0,
         }
     }
 
@@ -177,6 +192,7 @@ impl<'a> At<'a> {
         At {
             up: Some(self),
             step: Step::Field(name),
+            depth: self.depth,
         }
     }
 
@@ -184,7 +200,16 @@ impl<'a> At<'a> {
         At {
             up: Some(self),
             step: Step::Index(index),
+            depth: self.depth,
         }
+    }
+
+    fn deeper(&self) -> Result<At<'a>, Fault> {
+        let depth = self.depth + 1;
+        if depth > MAX_DEPTH {
+            return Err(Fault::Deep { at: self.render() });
+        }
+        Ok(At { depth, ..*self })
     }
 
     fn render(&self) -> String {
@@ -264,10 +289,13 @@ const LATER: &str = "$later";
 const UNREAD: &str = "$unread";
 
 fn nullable(schema: &BorshSchemaContainer, declaration: &str) -> Result<bool, Fault> {
-    match kind(schema, declaration)? {
-        Kind::Unit | Kind::Option(_) => Ok(true),
-        Kind::Open(inner) | Kind::Later(inner) => nullable(schema, inner),
-        _ => Ok(false),
+    let mut held = declaration;
+    loop {
+        match kind(schema, held)? {
+            Kind::Unit | Kind::Option(_) => return Ok(true),
+            Kind::Open(inner) | Kind::Later(inner) => held = inner,
+            _ => return Ok(false),
+        }
     }
 }
 

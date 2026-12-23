@@ -5,7 +5,7 @@ pub mod pool;
 mod verified;
 
 use std::collections::BTreeMap;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::Path;
 
 use abi::Receipt;
@@ -36,6 +36,22 @@ pub enum Error {
     Link { height: u64, tip: u64 },
     #[error("the host returned no receipt for a submission it preconfirmed")]
     Unpredicted,
+}
+
+impl Error {
+    pub fn state_damage(&self) -> disk::Damage {
+        match self {
+            Error::Host(error) => error.state_damage(),
+            Error::Link { .. } | Error::Unpredicted => disk::Damage::None,
+        }
+    }
+
+    pub fn begins_again(&self) -> bool {
+        match self {
+            Error::Host(error) => error.begins_again(),
+            Error::Link { .. } | Error::Unpredicted => false,
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -221,8 +237,8 @@ where
         Ok(self.host.epoch_length()?)
     }
 
-    pub fn member_cap(&self) -> Result<u32> {
-        Ok(self.host.member_cap()?)
+    pub fn block_time_ms(&self) -> Result<Option<NonZeroU64>> {
+        Ok(self.host.block_time_ms()?)
     }
 
     pub fn epoch_members(&self, epoch: u64) -> Result<Option<Vec<validators::Member>>> {

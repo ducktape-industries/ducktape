@@ -80,6 +80,14 @@ pub enum KeyScheme {
 /// in a frame are exactly what the signer signed over in `frame_preimage`.
 const COMPRESSED_SEC1_LEN: usize = 33;
 
+/// the one written name of a scheme, for a person and in JSON alike: a command, a file or a page
+/// that names one writes this.
+impl std::fmt::Display for KeyScheme {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        Serialize::serialize(self, f)
+    }
+}
+
 impl KeyScheme {
     /// the one-byte wire tag: folded into signing preimages and the frame
     /// header. NEVER renumber — only append.

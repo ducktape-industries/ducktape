@@ -1,10 +1,12 @@
 //! The founding file a network starts from: its validators, programs, stored blobs and limits.
 
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 use abi::kernel::identity::Founder;
 use abi::kernel::validators::{Member, QueryPolicy};
 use host::{Founding as FoundingProgram, FoundingBlob, Genesis, Limits};
+use keyscheme::KeyScheme;
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, MapAccess, Unexpected, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -17,10 +19,10 @@ use crate::{Descriptor, Error, Result};
 pub struct Founding {
     pub network: String,
     pub time: u64,
-    pub epoch_length: u64,
-    pub block_time_ms: u64,
-    /// How many members the network ever holds at once, 1 to 128; 16 when
-    /// the file leaves it out.
+    pub epoch_length: NonZeroU64,
+    pub block_time_ms: NonZeroU64,
+    /// How many members the network admits until its validators vote another
+    /// number; 16 when the file leaves it out.
     #[serde(default = "default_member_cap")]
     pub member_cap: u32,
     pub validators: Vec<Validator>,
@@ -33,12 +35,32 @@ pub struct Founding {
     pub limits: Metering,
     #[serde(default)]
     pub queries: Queries,
-    #[serde(default)]
-    pub founder: Option<String>,
+    #[serde(default, deserialize_with = "founder_named")]
+    pub founder: Option<Founder>,
     #[serde(skip)]
     pub params: Vec<(String, Vec<u8>)>,
     #[serde(skip)]
     pub coordinators: abi::role::halo::Coordinators,
+}
+
+/// `founder` in the founding file: a hex Ed25519 key, or the scheme's name, as `KeyScheme` writes
+/// it, before a `:` and the key in hex.
+fn founder_named<'de, D: Deserializer<'de>>(
+    file: D,
+) -> std::result::Result<Option<Founder>, D::Error> {
+    use serde::de::{Error as _, IntoDeserializer};
+    let text = String::deserialize(file)?;
+    let (scheme, key) = match text.split_once(':') {
+        None => (KeyScheme::Ed25519, text.as_str()),
+        Some((name, key)) => {
+            let name = IntoDeserializer::<D::Error>::into_deserializer(name);
+            (KeyScheme::deserialize(name)?, key)
+        }
+    };
+    Ok(Some(Founder {
+        scheme: scheme.scheme(),
+        key: hex::decode(key).map_err(D::Error::custom)?,
+    }))
 }
 
 fn default_member_cap() -> u32 {
@@ -221,7 +243,7 @@ impl Founding {
         Descriptor {
             network: self.network.clone(),
             time: self.time,
-            block_time_ms: self.block_time_ms,
+            block_time_ms: self.block_time_ms.get(),
         }
     }
 
@@ -245,22 +267,12 @@ impl Founding {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let key = self
-            .founder
-            .as_deref()
-            .map(hex::decode)
-            .transpose()
-            .map_err(node_home::Error::from)?;
-        let founder = key.map(|key| Founder {
-            scheme: abi::Scheme::Ed25519,
-            key,
-        });
         let programs = self
             .programs
             .iter()
             .map(|program| {
                 let given = self.params.iter().find(|(id, _)| *id == program.id);
-                let params = match (given, founded(founder.as_ref(), program), &program.params) {
+                let params = match (given, founded(self.founder.as_ref(), program), &program.params) {
                     (Some((_, given)), _, _) => given.clone(),
                     (None, Some(_), Some(path)) => {
                         return Err(Error::Address(format!(
@@ -303,11 +315,12 @@ impl Founding {
             blobs,
             hooks: self.hooks.clone(),
             limits,
-            epoch_length: self.epoch_length,
+            epoch_length: self.epoch_length.get(),
             time: self.time,
             member_cap: self.member_cap,
+            block_time_ms: self.block_time_ms,
             queries: self.queries.policy(),
-            founder,
+            founder: self.founder.clone(),
         })
     }
 }
@@ -449,6 +462,19 @@ pub(crate) mod tests {
         };
         assert_eq!(identity.programs[0].params, abi::encode(&expected));
         assert!(founded("").programs[0].params.is_empty());
+        let named = |founder: &str| {
+            FILE.replace("HOOKS", &format!("founder = \"{founder}\"\n"))
+                .replace("ROLES", "roles = [\"identity\"]\n")
+        };
+        let mldsa = genesis_of(&named(&format!("ml_dsa65:{}", "22".repeat(1952))));
+        let expected = abi::kernel::identity::Genesis {
+            founder: abi::kernel::identity::Founding::Key(abi::kernel::identity::Founder {
+                scheme: abi::Scheme::MlDsa65,
+                key: vec![0x22; 1952],
+            }),
+        };
+        assert_eq!(mldsa.programs[0].params, abi::encode(&expected));
+        assert!(toml::from_str::<Founding>(&named("later:22")).is_err());
         let unfounded = FILE
             .replace("HOOKS", "")
             .replace("ROLES", "roles = [\"identity\"]\n");
@@ -546,6 +572,7 @@ pub(crate) mod tests {
         node: Arc<Mutex<node::Node<Ctx>>>,
         published: Arc<statesync::Published<Ctx>>,
         holds: Arc<statesync::Holds<Ctx>>,
+        followed: light::Followed,
     }
 
     impl statesync::Exchange for Source {
@@ -555,6 +582,10 @@ pub(crate) mod tests {
             let bounds = statesync::AnswerBounds::default();
             let served = statesync::serve(&self.published, &self.holds, request, bounds).await;
             Ok(statesync::anchored(served, &*self.published).await)
+        }
+
+        async fn trusted(&self) -> Result<light::Followed, Infallible> {
+            Ok(self.followed.clone())
         }
 
         async fn hold(&self, past: Option<u64>) -> Result<statesync::Held, Infallible> {
@@ -608,7 +639,14 @@ pub(crate) mod tests {
             let founded = node::Node::found(source, "source", kept.path(), genesis).await;
             let (node, block, _) = founded.unwrap();
             let anchor = statesync::Anchor::Genesis(block);
+            let trust = light::Trust {
+                network: "pond".to_owned(),
+                epoch_length: 2,
+                epoch: 0,
+                validators: vec![validator.public_key().as_ref().to_vec()],
+            };
             let source = Source {
+                followed: light::Followed { trust, close: None },
                 published: Arc::new(statesync::Published::of(&node, Some(anchor)).unwrap()),
                 node: Arc::new(Mutex::new(node)),
                 holds: Arc::default(),

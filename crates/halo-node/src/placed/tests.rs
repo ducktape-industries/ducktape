@@ -281,3 +281,26 @@ fn a_refused_unrunnable_is_told_again_only_once_something_moved() {
     unrunnable.moved();
     assert!(unrunnable.owed(3, code).is_some());
 }
+
+#[test]
+fn what_was_told_of_a_programs_code_is_forgotten_once_that_programs_code_is_written_again() {
+    let code = placed(3, "compute", b"new").code;
+    let told = || Unrunnable {
+        code,
+        why: "it asks a call this halo does not have".to_owned(),
+        answered: Some(Answered::Heard(3)),
+    };
+    let mut unrunnable = BTreeMap::from([
+        ("compute".to_owned(), told()),
+        ("model".to_owned(), told()),
+        ("rank".to_owned(), told()),
+    ]);
+    let mut after = |moved: Moved| -> Vec<String> {
+        forget_rewritten(&mut unrunnable, &moved);
+        unrunnable.keys().cloned().collect()
+    };
+    assert_eq!(after(Moved::Placements), ["compute", "model", "rank"]);
+    let written = Moved::Codes(vec!["compute".to_owned()]);
+    assert_eq!(after(written), ["model", "rank"]);
+    assert!(after(Moved::EveryCode).is_empty());
+}

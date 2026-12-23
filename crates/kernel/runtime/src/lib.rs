@@ -9,7 +9,6 @@ mod stacks;
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::future::Future;
-use std::io;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -336,16 +335,12 @@ impl Runtime {
         side: Side,
         root: &Path,
         code: &str,
-    ) -> io::Result<Result<Code, Fault>> {
-        let wasm = match self.compiled_wasm(bytes) {
-            Ok(wasm) => wasm,
-            Err(fault) => return Ok(Err(fault)),
-        };
-        let module = kept::module(&self.engine, &self.engine_name, &wasm, root, code)?;
-        Ok(module.map_err(load(NOT_A_MODULE)).map(|module| {
-            perf::note(&module, &self.perf_name(code));
-            self.code(module, side)
-        }))
+    ) -> Result<Code, Fault> {
+        let wasm = self.compiled_wasm(bytes)?;
+        let module = kept::module(&self.engine, &self.engine_name, &wasm, root, code)
+            .map_err(load(NOT_A_MODULE))?;
+        perf::note(&module, &self.perf_name(code));
+        Ok(self.code(module, side))
     }
 
     fn perf_name(&self, code: &str) -> String {
@@ -356,16 +351,14 @@ impl Runtime {
         }
     }
 
-    pub fn sweep_kept(
-        root: &Path,
-        runtimes: &[&Runtime],
-        codes: &BTreeSet<String>,
-    ) -> io::Result<()> {
+    pub fn sweep_kept(root: &Path, runtimes: &[&Runtime], codes: &BTreeSet<String>) {
         let engines = runtimes
             .iter()
             .map(|runtime| &*runtime.engine_name)
             .collect();
-        kept::sweep(root, &engines, codes)
+        if let Err(error) = kept::sweep(root, &engines, codes) {
+            tracing::warn!(target: "ducktape::runtime", event = "modules_unswept", root = %root.display(), %error, "compiled modules nothing runs could not be removed; the next start removes them");
+        }
     }
 
     fn compiled_wasm<'b>(&self, bytes: &'b [u8]) -> Result<Cow<'b, [u8]>, Fault> {

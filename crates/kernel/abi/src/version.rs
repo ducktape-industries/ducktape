@@ -42,6 +42,16 @@ versions! {
     Limits,
     /// A read of `$reads` waits for its answer, however many blocks pass.
     UntilAnswered,
+    /// What a network outgrows: the member cap and the block interval by the validators' vote,
+    /// `Checked`, after which a room's commits stand for good, and the end of a read's custody.
+    Growth,
+    /// The programs role is told what became of the roster it scheduled.
+    Told,
+    /// New code is told of its upgrade and moves its program's data, as is every program that runs
+    /// when this begins.
+    Upgraded,
+    /// The reply of a read comes in the frame that answers it, and its caller goes on at once.
+    Replied,
 }
 
 impl Version {
@@ -70,6 +80,10 @@ mod tests {
             (10, "RoomFaults"),
             (11, "Limits"),
             (12, "UntilAnswered"),
+            (13, "Growth"),
+            (14, "Told"),
+            (15, "Upgraded"),
+            (16, "Replied"),
         ]
         .map(|(number, name)| (number, name.to_owned()));
         assert_eq!(numbered, given);

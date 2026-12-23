@@ -16,8 +16,8 @@ use commonware_utils::acknowledgement::{Acknowledgement as _, Exact};
 use commonware_utils::vec::NonEmptyVec;
 use commonware_utils::{NZU32, NZUsize, probability};
 use consensus::{
-    Ancestry, Anchor, App, Cadence, Chain, EngineMux, Marshal, Membership, Network, Pace, Roster,
-    SimMesh, Timeouts, Transport,
+    Ancestry, Anchor, App, Cadence, Chain, EngineMux, Marshal, Membership, Network, Opening, Pace,
+    Roster, SimMesh, Stores, Timeouts, Transport,
 };
 use futures::StreamExt as _;
 use futures::channel::mpsc;
@@ -127,7 +127,11 @@ fn cadence() -> Cadence {
 
 fn app(validators: usize) -> App<Ctx, Dating> {
     let (chain, _) = dating();
-    App::new(chain, Pace::new(cadence()).among(validators), None)
+    let unsettled = Opening {
+        first: 0,
+        settled: None,
+    };
+    App::new(chain, Pace::new(cadence()).among(validators), unsettled)
 }
 
 fn read(context: &Ctx) -> u64 {
@@ -180,7 +184,6 @@ impl Seat {
 fn network() -> Network {
     Network {
         epoch_length: 1_000,
-        cadence: cadence(),
     }
 }
 
@@ -237,7 +240,7 @@ async fn marshal(
     };
     Marshal::start(
         context.child("marshal"),
-        &mesh.me().to_string(),
+        Stores::alone(&mesh.me().to_string(), 0),
         &network(),
         roster,
         Anchor::Genesis(genesis.clone()),
@@ -272,7 +275,7 @@ async fn seat(
         chain,
     );
     membership
-        .seat(genesis.tip(), abi::Root([0; 32]), validators)
+        .seat(genesis.tip(), abi::Root([0; 32]), validators, cadence())
         .await
         .unwrap();
     Seat {

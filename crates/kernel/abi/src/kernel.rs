@@ -1,6 +1,7 @@
 //! The kernel's own asks of role programs, sent by the host alone: writes as `ProgramCall::Kernel`,
 //! reads as `ProgramCall::KernelRead`. Each inner ask and reply keeps the tags it had inside the role
-//! program's interface, so below the kernel activation the same bytes go as `Execute`/`Query`.
+//! program's interface, so below the kernel activation the same bytes go as `Execute`/`Query`; what
+//! programs is told came after it and is sent only from its own protocol version.
 
 use crate::{BorshDeserialize, BorshSerialize, role};
 
@@ -12,6 +13,7 @@ pub enum Ask {
     Scheduler(scheduler::Ask),
     Ownership(ownership::Ask),
     Access(access::Ask),
+    Programs(programs::Ask),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -32,6 +34,7 @@ impl Ask {
             Ask::Scheduler(_) => role::SCHEDULER,
             Ask::Ownership(_) => role::OWNERSHIP,
             Ask::Access(_) => role::ACCESS,
+            Ask::Programs(_) => role::PROGRAMS,
         }
     }
 
@@ -42,6 +45,7 @@ impl Ask {
             Ask::Scheduler(ask) => crate::encode(ask),
             Ask::Ownership(ask) => crate::encode(ask),
             Ask::Access(ask) => crate::encode(ask),
+            Ask::Programs(ask) => crate::encode(ask),
         }
     }
 }
@@ -70,7 +74,27 @@ impl Read {
 
 /// Which code runs at a height.
 pub mod programs {
-    use crate::{BlobId, BorshDeserialize, BorshSchema, BorshSerialize, ProgramId, Roles};
+    use crate::{BlobId, BorshDeserialize, BorshSchema, BorshSerialize, ProgramId, Refusal, Roles};
+
+    /// What the kernel did with the roster it read at this height: the programs `At` names, the
+    /// roles, and each rename still to make, a pair of `Renames` not made before whose old id
+    /// runs while `At` names the new one and no longer the old. Hooks are read after this is told.
+    #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+    #[non_exhaustive]
+    pub enum Ask {
+        /// It runs as it was read, save three kinds. A name in `refused` keeps what it had, a
+        /// renamed one its old name. A role in `roles` stays with the program that filled it. A
+        /// program in `waits`, a renamed one by its old name, has a change the kernel takes up in a
+        /// later block, which tells how it ended: a role given to it waits too, and so does the
+        /// removal of the program that fills that role, in `waits` itself.
+        Landed {
+            refused: Vec<(ProgramId, Refusal)>,
+            roles: Vec<(String, Refusal)>,
+            waits: Vec<ProgramId>,
+        },
+        /// The roster could not be read, so nothing took effect at this height. What waited waits on.
+        Refused(Refusal),
+    }
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
     #[borsh(use_discriminant = true)]
@@ -589,8 +613,12 @@ pub mod validators {
         }
     }
 
-    /// The most members a network's cap can name.
-    pub const MAX_MEMBERS: u32 = 128;
+    /// The milliseconds between blocks from the next epoch on, a `u64` above zero.
+    pub const BLOCK_TIME_MS: &str = "block_time_ms";
+
+    /// The most members a network's cap can name: every one of them signs a finalized block, and
+    /// the block travels with their signatures in one message.
+    pub const MAX_MEMBERS: u32 = 1024;
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
     pub struct Member {

@@ -220,16 +220,20 @@ fn a_node_that_leaves_before_it_tells_its_lanes_ends_the_join() {
 }
 
 #[test]
-fn a_running_node_reaches_its_source_over_its_own_halo() {
+fn a_member_that_leaves_before_it_tells_its_lanes_is_waited_for_again() {
     run(|context| async move {
-        let [node, joined] = [2, 3].map(PrivateKey::from_seed);
-        let member = started(&context.child("node"), &node, udp(), None);
-        answering(&member);
-        let own = Arc::new(started(&context.child("joined"), &joined, udp(), None));
-        linked(&member, &joined, &own, &node).await;
-        let dir = tempfile::tempdir().unwrap();
-        let reached = through(own, node.public_key(), dir.path()).unwrap();
-        assert_eq!(said(&reached.client).await, "there");
+        let (member, own, node) = untold(&context).await;
+        let told = lanes_told_by(&own, &node);
+        futures::pin_mut!(told);
+        assert!(futures::poll!(told.as_mut()).is_pending());
+        member.seat([]);
+        own.unlinked(&node).await;
+        assert!(futures::poll!(told.as_mut()).is_pending());
+        member.plane().lanes(lanes());
+        let at = own.udp().unwrap().to_string();
+        member.seat([seat(own.me().clone(), Some(at))]);
+        let told = told.await.into_iter().map(|lane| lane.name);
+        assert_eq!(told.collect::<Vec<_>>(), [halo_lane::LANE]);
     });
 }
 
@@ -241,7 +245,7 @@ async fn linked(member: &Halo, joined: &PrivateKey, own: &Halo, node: &PrivateKe
 }
 
 #[test]
-fn a_source_that_is_away_fails_what_it_is_asked_so_its_node_turns_to_the_other_members() {
+fn a_source_that_is_away_fails_what_it_is_asked() {
     run(|context| async move {
         let [node, joined] = [2, 3].map(PrivateKey::from_seed);
         let own = Arc::new(started(&context.child("joined"), &joined, udp(), None));
@@ -249,7 +253,7 @@ fn a_source_that_is_away_fails_what_it_is_asked_so_its_node_turns_to_the_other_m
         let away = PrivateKey::from_seed(9).public_key();
         own.coordinate([seat(away, Some("a name with no port".to_owned()))]);
         let dir = tempfile::tempdir().unwrap();
-        let reached = through(own, node.public_key(), dir.path()).unwrap();
+        let reached = over(own, node.public_key(), dir.path()).unwrap();
         assert!(reached.client.status().await.is_err());
     });
 }
@@ -265,7 +269,7 @@ fn a_source_whose_link_goes_fails_the_request_it_had_taken() {
         let own = Arc::new(started(&context.child("joined"), &joined, udp(), None));
         linked(&member, &joined, &own, &node).await;
         let dir = tempfile::tempdir().unwrap();
-        let reached = through(own, node.public_key(), dir.path()).unwrap();
+        let reached = over(own, node.public_key(), dir.path()).unwrap();
         let client = reached.client.clone();
         let asking = tokio::spawn(async move { client.status().await.is_err() });
         let _taken = lane.accept().await.unwrap();
@@ -292,24 +296,6 @@ fn a_kept_source_is_an_address_or_the_nodes_key_and_reads_back() {
     assert!(Kept::read("halo:00").is_err());
     let cut = &shown[..shown.len() - 4];
     assert!(given(cut).is_err(), "a cut text is no address");
-}
-
-#[test]
-fn a_kept_member_is_met_only_where_its_network_lists_now() {
-    run(|context| async move {
-        let [node, joined] = [2, 3].map(PrivateKey::from_seed);
-        let kept = Kept::Member(node.public_key());
-        let none = Coordinators::default();
-        let dir = tempfile::tempdir().unwrap();
-        let again = reached_again(&context, &joined, &kept, CHAIN, &none, dir.path()).await;
-        let Err(why) = again else {
-            panic!("reached a node through no coordinator");
-        };
-        assert!(
-            why.to_string().contains("no coordinator is listed"),
-            "{why}"
-        );
-    });
 }
 
 #[test]

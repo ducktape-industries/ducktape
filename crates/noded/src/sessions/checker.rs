@@ -1,6 +1,7 @@
 //! A session another node commits, checked by this member: each standing commit it did not make has
 //! its players' signatures verified and is run again from its log in a confined process, and the first
-//! input no key signed, or tick whose root its node forged, is told to the role until it is settled.
+//! input no key signed, or tick whose root its node forged, is told to the role until it is settled. A
+//! validator tells the role how far it disputes none.
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -12,7 +13,10 @@ use session::Replayed;
 use tokio::sync::watch;
 
 use super::TARGET;
-use super::chain::{Telling, a_block_carries, commit_overhead, held, kept_commit, setting};
+use super::chain::{
+    Handed, Telling, a_block_carries, commit_overhead, first_kept, held, kept_commit, setting,
+    speaks, submit, validators,
+};
 use super::process::Process;
 use crate::{Context, Daemon, Error, Result, offload};
 
@@ -157,6 +161,10 @@ pub(super) async fn woken(
     }
 }
 
+pub(super) fn tells(checked: u64, told: u64, validators: usize) -> bool {
+    checked.saturating_sub(told) >= validators as u64
+}
+
 /// What of a commit is looked at next: its players' proofs, then what its ticks run to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Stage {
@@ -199,6 +207,7 @@ struct Checker<E: Context> {
     fault: Option<Telling>,
     process: Option<Process>,
     said: Option<String>,
+    told: u64,
 }
 
 pub(super) async fn check<E: Context>(
@@ -218,11 +227,13 @@ pub(super) async fn check<E: Context>(
         fault: None,
         process: None,
         said: None,
+        told: 0,
     };
     loop {
         let now = due.borrow_and_update().clone();
-        let after = checker.goes_on(&now).await;
+        let looked = checker.goes_on(&now).await;
         checker.process = None;
+        let after = checker.says_checked(looked).await;
         if !woken(after, &now, &mut due, &mut tips).await {
             return now;
         }
@@ -244,6 +255,28 @@ impl<E: Context> Checker<E> {
             self.said = None;
         }
         After::Next
+    }
+
+    async fn says_checked(&mut self, after: After) -> After {
+        let checked = self.cursor.at;
+        let validators = validators(&self.daemon).unwrap_or_default();
+        let validates = validators.contains(&self.daemon.identity);
+        let is_due = validates && tells(checked, self.told, validators.len());
+        let act = sessions::Act::Checked {
+            session: self.session.clone(),
+            commits: checked,
+        };
+        let says = is_due && speaks(&self.daemon, &act);
+        if !says {
+            return after;
+        }
+        match submit(&self.daemon, act).await {
+            Handed::Taken | Handed::Refused(_) => {
+                self.told = checked;
+                after
+            }
+            Handed::Unsent => After::Block,
+        }
     }
 
     fn could_not(&mut self, error: &Error) {
@@ -297,10 +330,15 @@ impl<E: Context> Checker<E> {
     }
 
     async fn look(&mut self) -> Result<Found> {
-        let index = self.cursor.at;
-        let Some(committed) = kept_commit(&self.daemon, &self.session, index).await? else {
+        let kept = first_kept(&self.daemon, &self.session, self.cursor.at).await?;
+        let Some((index, committed)) = kept else {
             return Ok(Found::Never("the sessions role does not keep it".into()));
         };
+        let passed_over = index != self.cursor.at;
+        if passed_over {
+            self.cursor.at = index;
+            self.stage = Stage::Proofs;
+        }
         let Committed {
             commit,
             by,

@@ -10,13 +10,13 @@ use tokio::sync::{mpsc, watch};
 
 use super::{HoldSource, Holder, Holding, Wanted};
 use crate::wire::Status;
-use crate::{Error, Heights, Result};
+use crate::{BlobsHeld, Error, Result};
 
 const EPOCH: u64 = 64;
 const AT: u64 = 10;
 
 struct Fake {
-    answers: Locked<VecDeque<Result<Heights>>>,
+    answers: Locked<VecDeque<Result<BlobsHeld>>>,
 }
 
 impl HoldSource for Fake {
@@ -37,22 +37,26 @@ impl HoldSource for Fake {
         })
     }
 
-    async fn hold_blobs(&self, _hold: &Frame) -> Result<Heights> {
+    async fn hold_blobs(&self, _hold: &Frame) -> Result<BlobsHeld> {
         let next = self.answers.lock().unwrap().pop_front();
         next.expect("the test scripted an answer for every hold asked")
     }
 }
 
-fn answer() -> (Result<Heights>, mpsc::UnboundedSender<Result<u64>>) {
-    let (heights, read) = mpsc::unbounded_channel();
-    let answer = futures::stream::unfold(read, |mut read| async move {
+fn answer() -> (Result<BlobsHeld>, mpsc::UnboundedSender<Result<u64>>) {
+    reaching(None)
+}
+
+fn reaching(reaches: Option<u64>) -> (Result<BlobsHeld>, mpsc::UnboundedSender<Result<u64>>) {
+    let (sent, read) = mpsc::unbounded_channel();
+    let heights = futures::stream::unfold(read, |mut read| async move {
         read.recv().await.map(|height| (height, read))
     })
     .boxed();
-    (Ok(answer), heights)
+    (Ok(BlobsHeld { reaches, heights }), sent)
 }
 
-fn refused() -> Result<Heights> {
+fn refused() -> Result<BlobsHeld> {
     Err(Error::Refused(Refusal::new(
         abi::reason::UNAUTHORIZED,
         "only a member of the network holds released blobs at its source",
@@ -64,12 +68,12 @@ fn wanted(at: u64, from: u64) -> Option<Wanted> {
 }
 
 enum Told {
-    Held { from: u64 },
+    Held { from: u64, later: Option<u64> },
     Unheld { refused: bool },
 }
 
 async fn driven(
-    answers: Vec<Result<Heights>>,
+    answers: Vec<Result<BlobsHeld>>,
     wants: watch::Receiver<Option<Wanted>>,
     script: impl std::future::Future<Output = ()>,
     told: mpsc::UnboundedSender<Told>,
@@ -85,7 +89,7 @@ async fn driven(
     };
     let tell = |holding: Holding<'_>| {
         let told_now = match holding {
-            Holding::Held { from } => Told::Held { from },
+            Holding::Held { from, later } => Told::Held { from, later },
             Holding::Unheld { refused, .. } => Told::Unheld { refused },
         };
         told.send(told_now).unwrap();
@@ -98,10 +102,50 @@ async fn driven(
 }
 
 fn held_from(told: Option<Told>) -> u64 {
+    held_later(told).0
+}
+
+fn held_later(told: Option<Told>) -> (u64, Option<u64>) {
     match told {
-        Some(Told::Held { from }) => from,
+        Some(Told::Held { from, later }) => (from, later),
         _ => panic!("a hold was taken"),
     }
+}
+
+#[tokio::test]
+async fn a_hold_the_node_cuts_short_is_taken_again_and_says_how_far_back_it_goes() {
+    let (first, first_heights) = reaching(Some(AT - 4));
+    let (second, second_heights) = reaching(Some(AT - 1));
+    let (_wants, wants) = watch::channel(wanted(AT, AT - 4));
+    let (tell, mut told) = mpsc::unbounded_channel();
+    let script = async move {
+        let whole = held_later(told.recv().await);
+        assert_eq!(whole, (AT - 4, None));
+        drop(first_heights);
+        let short = held_later(told.recv().await);
+        assert_eq!(short, (AT - 4, Some(AT - 1)));
+        assert!(!second_heights.is_closed(), "the short hold is kept");
+    };
+    driven(vec![first, second], wants, script, tell).await;
+}
+
+#[tokio::test]
+async fn a_reader_that_asks_how_far_back_a_node_holds_hears_what_the_node_says() {
+    let (told, _told_heights) = reaching(Some(AT));
+    let (untold, _untold_heights) = answer();
+    let fake = Fake {
+        answers: Locked::new(vec![told, untold, refused()].into()),
+    };
+    let key = PrivateKey::from_seed(7);
+    let holder = Holder {
+        source: &fake,
+        key: &key,
+        network: b"n",
+    };
+    assert_eq!(holder.reaches(AT - 4).await.unwrap(), Some(AT));
+    assert_eq!(holder.reaches(AT - 4).await.unwrap(), None);
+    let refused = holder.reaches(AT - 4).await.unwrap_err();
+    assert!(refused.transient().is_none());
 }
 
 #[tokio::test]

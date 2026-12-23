@@ -23,7 +23,7 @@ pub(super) fn names(ids: &[BlobId]) -> Names {
     })
 }
 
-fn put(blobs: &Blobs, body: &[u8]) -> BlobId {
+pub(super) fn put(blobs: &Blobs, body: &[u8]) -> BlobId {
     let framed = frame("part", body).unwrap();
     let id = id_of(HashKind::Sha256, &framed).unwrap();
     blobs.write(&id, &framed).unwrap();
@@ -215,12 +215,108 @@ fn no_sweep_reads_a_state_that_is_about_to_be_replaced() {
     assert!(blobs.has(&id).unwrap());
 }
 
+/// Blocks that each release one blob while `held` says who holds what before each, and the sweep after
+/// it. The released blobs, by the block that released them.
+fn blocks(blobs: &Blobs, count: u64, held: impl Fn(u64)) -> Vec<BlobId> {
+    let released = (1..=count).map(|height| {
+        held(height);
+        let id = put(blobs, &bytes(height));
+        blobs.retention().keep(&[id], height).unwrap();
+        blobs.retention().committed(height, names(&[]));
+        while blobs.sweep().unwrap() {}
+        id
+    });
+    released.collect()
+}
+
+fn still(blobs: &Blobs, released: &[BlobId]) -> Vec<usize> {
+    let kept = |id: &BlobId| blobs.has(id).unwrap();
+    (0..released.len())
+        .filter(|at| kept(&released[*at]))
+        .collect()
+}
+
+/// The room `count` of the blobs that `blocks` releases take.
+fn room_of(count: u64) -> u64 {
+    let (_dir, blobs) = opened();
+    let ids: Vec<BlobId> = (1..=count).map(|n| put(&blobs, &bytes(n))).collect();
+    ids.iter().map(|id| blobs.weighs(id).unwrap()).sum()
+}
+
+#[test]
+fn a_hold_from_the_first_block_renewed_for_ever_keeps_no_more_than_the_disk_has_room_for() {
+    let (_dir, blobs) = opened();
+    let retention = blobs.retention();
+    blobs.give_room(room_of(10));
+    let released = blocks(&blobs, 60, |height| {
+        retention.hold_until(0, height + 256).unwrap();
+    });
+    let newest: Vec<usize> = (49..60).collect();
+    assert_eq!(
+        still(&blobs, &released),
+        newest,
+        "ten that fit, and what the newest block released"
+    );
+    assert_eq!(retention.hold_until(0, 400).unwrap(), 49);
+}
+
+#[test]
+fn any_number_of_holds_keeps_no_more_than_one_does() {
+    let (_dir, blobs) = opened();
+    let retention = blobs.retention();
+    blobs.give_room(room_of(10));
+    let _of_this_process: Vec<_> = (0..20).map(|from| blobs.hold(from, u64::MAX)).collect();
+    let released = blocks(&blobs, 60, |height| {
+        for from in 0..height {
+            retention.hold_until(from, height + 256).unwrap();
+        }
+    });
+    assert_eq!(still(&blobs, &released).len(), 11);
+}
+
+#[test]
+fn a_hold_near_the_newest_block_keeps_its_own_beside_one_that_stands_at_the_first() {
+    let (_dir, blobs) = opened();
+    let retention = blobs.retention();
+    blobs.give_room(room_of(10));
+    let released = blocks(&blobs, 60, |height| {
+        retention.hold_until(0, height + 256).unwrap();
+        let near = height.saturating_sub(5);
+        assert_eq!(retention.hold_until(near, height + 256).unwrap(), near);
+    });
+    assert!(still(&blobs, &released[55..]).len() == 5);
+}
+
+#[test]
+fn a_hold_the_disk_has_room_for_keeps_everything_released_past_it() {
+    let (_dir, blobs) = opened();
+    let retention = blobs.retention();
+    blobs.give_room(room_of(60));
+    let released = blocks(&blobs, 60, |height| {
+        assert_eq!(retention.hold_until(20, height + 256).unwrap(), 20);
+    });
+    assert_eq!(still(&blobs, &released), (20..60).collect::<Vec<_>>());
+}
+
+#[test]
+fn no_room_at_all_takes_nothing_the_state_names() {
+    let (_dir, blobs) = opened();
+    let id = put(&blobs, b"named again");
+    let _held = blobs.hold(0, u64::MAX);
+    blobs.give_room(0);
+    blobs.retention().keep(&[id], 1).unwrap();
+    blobs.retention().committed(4, names(&[id]));
+    while blobs.sweep().unwrap() {}
+    assert!(blobs.has(&id).unwrap());
+    assert!(!blobs.retention().kept(&id).unwrap());
+}
+
 const SMALL: Sizes = Sizes {
     segment: 4096,
     frame: 512,
 };
 
-fn bytes(seed: u64) -> Vec<u8> {
+pub(super) fn bytes(seed: u64) -> Vec<u8> {
     let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     let mut bytes = Vec::new();
     while bytes.len() < 300 {

@@ -42,6 +42,10 @@ impl Tunnel {
         })
     }
 
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub fn client(&self) -> node_client::Result<Client> {
         Client::over_unix(self.path.clone())
     }
@@ -50,7 +54,7 @@ impl Tunnel {
         self,
         plane: Plane<Arc<Links>>,
         linked: watch::Receiver<Vec<Way>>,
-    ) -> std::io::Result<watch::Receiver<Option<PublicKey>>> {
+    ) -> std::io::Result<(watch::Receiver<Option<PublicKey>>, AbortHandle)> {
         let listener = UnixListener::from_std(self.listener)?;
         let (passing, through) = watch::channel(None);
         let class = self.class;
@@ -58,7 +62,7 @@ impl Tunnel {
             linked,
             passing: Arc::new(passing),
         };
-        tokio::spawn(accepting(listener, move |local| {
+        let accepting = tokio::spawn(accepting(listener, move |local| {
             let plane = plane.clone();
             let open = move |member: PublicKey| {
                 let plane = plane.clone();
@@ -66,7 +70,7 @@ impl Tunnel {
             };
             tokio::spawn(piped(local, open, ways.clone()));
         }));
-        Ok(through)
+        Ok((through, accepting.abort_handle()))
     }
 
     /// Carries each connection to `member` alone and closes one it cannot carry, so its client fails

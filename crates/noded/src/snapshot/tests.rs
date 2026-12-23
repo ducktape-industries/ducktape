@@ -20,6 +20,7 @@ use super::{
 };
 use crate::wire::snapshot::{Ask, Part, Resume};
 
+const STORE: &str = "s";
 const PROGRAMS: [&str; 3] = ["a", "b", "c"];
 
 fn programs() -> Vec<String> {
@@ -32,7 +33,7 @@ fn programs() -> Vec<String> {
 fn prefixes() -> Vec<String> {
     PROGRAMS
         .iter()
-        .map(|program| state::partition_prefix(&commitment_name("s", program)))
+        .map(|program| state::partition_prefix(&commitment_name(STORE, program)))
         .collect()
 }
 
@@ -154,7 +155,7 @@ fn a_snapshot_opens_at_the_targets_its_manifest_names_and_only_the_newest_is_kep
                         anchor: anchor(),
                         targets: manifest.targets.clone(),
                     };
-                    snapshots.keep(height, &prefixes(), &head);
+                    snapshots.keep(height, STORE, &head);
                     kept.push(manifest);
                 }
             }
@@ -230,12 +231,12 @@ fn a_follower_replaying_finalized_epochs_clones_nothing_until_it_reaches_the_new
     let boundaries = (1..=8).map(|epoch| epoch * EPOCH - 1);
     let mut cloned = Vec::new();
     for boundary in boundaries {
-        kept.keep(boundary, &prefixes(), &empty_head(boundary));
+        kept.keep(boundary, STORE, &empty_head(boundary));
         cloned.push(CLONED.load(Ordering::SeqCst));
     }
     assert_eq!(cloned, [0, 0, 0, 0, 0, 0, 0, 1]);
     finalized.send_replace(9 * EPOCH);
-    kept.keep(9 * EPOCH - 1, &prefixes(), &empty_head(9 * EPOCH - 1));
+    kept.keep(9 * EPOCH - 1, STORE, &empty_head(9 * EPOCH - 1));
     assert_eq!(CLONED.load(Ordering::SeqCst), 1);
     drop(kept);
     assert_eq!(listed(&snapshots_dir), [(9 * EPOCH - 1).to_string()]);
@@ -294,8 +295,8 @@ fn a_node_whose_filesystem_does_not_reflink_keeps_no_snapshot_and_asks_once() {
     partition_with_a_file(&runtime);
     let snapshots_dir = temp.path().join(DIR);
     let mut kept = snapshots(&snapshots_dir, &runtime, unsupported);
-    kept.keep(7, &prefixes(), &empty_head(7));
-    kept.keep(15, &prefixes(), &empty_head(15));
+    kept.keep(7, STORE, &empty_head(7));
+    kept.keep(15, STORE, &empty_head(15));
     assert!(kept.removals.served().load_full().is_none());
     drop(kept);
     assert_eq!(UNSUPPORTED.load(Ordering::SeqCst), 1);
@@ -308,8 +309,8 @@ fn a_snapshot_that_fails_leaves_the_one_before_it_whole() {
     let runtime = temp.path().join("runtime");
     partition_with_a_file(&runtime);
     let snapshots_dir = temp.path().join(DIR);
-    snapshots(&snapshots_dir, &runtime, copied).keep(7, &prefixes(), &empty_head(7));
-    snapshots(&snapshots_dir, &runtime, failing).keep(15, &prefixes(), &empty_head(15));
+    snapshots(&snapshots_dir, &runtime, copied).keep(7, STORE, &empty_head(7));
+    snapshots(&snapshots_dir, &runtime, failing).keep(15, STORE, &empty_head(15));
     let before = snapshots_dir.join("7");
     let written: Manifest = abi::decode(&std::fs::read(before.join(MANIFEST)).unwrap()).unwrap();
     assert_eq!(written, empty_manifest(7));
@@ -471,7 +472,7 @@ async fn a_snapshot_a_download_reads_stays_until_its_answer_ends_and_goes_then()
     let kept = snapshots.removals.served().load_full().unwrap();
     let mut answer = Box::pin(served(kept, Ask::default()));
     let head = answer.next().await.unwrap().unwrap();
-    snapshots.keep(15, &prefixes(), &empty_head(15));
+    snapshots.keep(15, STORE, &empty_head(15));
     snapshots.settled();
     assert_eq!(listed(&snapshots_dir), ["15", "7"]);
     let serving = snapshots.removals.served().load_full().unwrap();
@@ -500,7 +501,7 @@ async fn a_download_resumed_after_a_newer_snapshot_took_over_holds_the_newer_one
     let into = temp.path().join("into");
     let short = fetched(pieces(&whole[..whole.len() / 2], 7), &into).await;
     assert!(short.is_err());
-    snapshots.keep(15, &prefixes(), &empty_head(15));
+    snapshots.keep(15, STORE, &empty_head(15));
     snapshots.settled();
     let resume = resumed(&into).await.unwrap();
     assert_eq!(resume.as_ref().map(|resume| resume.height), Some(7));
@@ -543,7 +544,7 @@ async fn a_stalled_download_keeps_its_snapshot_however_many_newer_ones_land_and_
         2 * unit + 1
     );
     for height in [15, 23, 31] {
-        snapshots.keep(height, &prefixes(), &empty_head(height));
+        snapshots.keep(height, STORE, &empty_head(height));
         snapshots.settled();
     }
     assert_eq!(
@@ -640,7 +641,7 @@ fn file_at(path: PathBuf, bytes: &[u8]) {
 }
 
 #[test]
-fn a_placed_snapshot_replaces_the_commitments_it_names_in_the_runtime_and_a_discard_removes_them() {
+fn a_placed_snapshot_replaces_the_stores_commitments_in_the_runtime_and_a_discard_removes_them() {
     let temp = tempfile::tempdir().unwrap();
     let staging = temp.path().join("joining");
     let runtime = temp.path().join("runtime");
@@ -664,7 +665,7 @@ fn a_placed_snapshot_replaces_the_commitments_it_names_in_the_runtime_and_a_disc
     );
     file_at(runtime.join("elsewhere").join("0"), b"the node's");
 
-    moved(&staging, &runtime, &prefixes).unwrap();
+    moved(&staging, &runtime, STORE).unwrap();
     assert!(!staging.exists(), "the download stays after its move");
     let placed = BTreeMap::from([
         (
@@ -676,7 +677,7 @@ fn a_placed_snapshot_replaces_the_commitments_it_names_in_the_runtime_and_a_disc
     assert_eq!(tree(&runtime), placed);
 
     file_at(staging.join(MANIFEST), b"a later download");
-    discarded(&staging, &runtime, &prefixes).unwrap();
+    discarded(&staging, &runtime, Some(STORE)).unwrap();
     assert!(!staging.exists(), "the download stays after a discard");
     let left = BTreeMap::from([("elsewhere/0".to_owned(), b"the node's".to_vec())]);
     assert_eq!(tree(&runtime), left);
@@ -699,14 +700,14 @@ fn a_snapshot_clones_only_what_changed_since_the_one_before_it_and_links_the_res
     std::fs::write(&tail, b"tail").unwrap();
     let snapshots_dir = temp.path().join(DIR);
     let mut kept = snapshots(&snapshots_dir, &runtime, changed);
-    kept.keep(7, &prefixes(), &empty_head(7));
+    kept.keep(7, STORE, &empty_head(7));
     assert_eq!(CHANGED.load(Ordering::SeqCst), 2);
     let mut appended = std::fs::OpenOptions::new()
         .append(true)
         .open(&tail)
         .unwrap();
     appended.write_all(b"+").unwrap();
-    kept.keep(15, &prefixes(), &empty_head(15));
+    kept.keep(15, STORE, &empty_head(15));
     assert_eq!(CHANGED.load(Ordering::SeqCst), 3);
     kept.settled();
     let held = snapshots_dir.join("15").join(RUNTIME).join(partition());
@@ -736,9 +737,9 @@ fn a_file_last_changed_in_the_tick_of_a_cut_is_cloned_again_at_the_next_one() {
         same_tick,
         watch::channel(0).1,
     );
-    kept.keep(7, &prefixes(), &empty_head(7));
+    kept.keep(7, STORE, &empty_head(7));
     std::fs::write(runtime.join(partition()).join("0000"), b"opz").unwrap();
-    kept.keep(15, &prefixes(), &empty_head(15));
+    kept.keep(15, STORE, &empty_head(15));
     assert_eq!(REWRITTEN.load(Ordering::SeqCst), 2);
     kept.settled();
     let held = snapshots_dir.join("15").join(RUNTIME).join(partition());

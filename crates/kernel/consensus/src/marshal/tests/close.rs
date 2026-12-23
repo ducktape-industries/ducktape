@@ -1,12 +1,15 @@
+use super::super::stores::archive_config;
 use super::*;
 use crate::chain::Chain;
-use crate::{Ancestry, Cadence, SimMesh, Timeouts};
+use crate::{Ancestry, SimMesh};
+use commonware_cryptography::certificate::Verifier as _;
 use commonware_cryptography::{Signer as _, ed25519};
 use commonware_p2p::simulated;
 use commonware_runtime::{
     Blob as _, IoBuf, Quota, ReadOptions, Runner as _, Storage as _, Supervisor as _, WriteOptions,
     deterministic,
 };
+use commonware_storage::archive::immutable;
 use commonware_utils::acknowledgement::Acknowledgement as _;
 use commonware_utils::{NZU32, NZUsize};
 use std::time::Duration;
@@ -87,13 +90,10 @@ fn a_stopped_marshal_closes_its_archives_and_their_next_open_consumes_the_record
         .await;
         network.start();
         let mesh = SimMesh::new(oracle, key.public_key(), Quota::per_second(NZU32!(1024)));
-        let network = Network {
-            epoch_length: 64,
-            cadence: Cadence::new(Duration::from_millis(1000), Timeouts::default()).unwrap(),
-        };
+        let network = Network { epoch_length: 64 };
         let marshal = Marshal::start(
             context.child("marshal"),
-            "close",
+            Stores::alone("close", 0),
             &network,
             Roster::new(b"close".to_vec(), Some(key.clone()), |_| None),
             Anchor::Genesis(Block::genesis(b"close", 0)),

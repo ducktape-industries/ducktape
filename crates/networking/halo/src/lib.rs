@@ -183,6 +183,13 @@ impl Halo {
         })
     }
 
+    pub async fn stopped(self) {
+        let endpoint = self.links.endpoint();
+        drop(self);
+        endpoint.close(0u32.into(), b"halo stopped");
+        endpoint.wait_idle().await;
+    }
+
     pub fn seat(&self, seats: impl IntoIterator<Item = Seat>) {
         let changed = self.members.seat(seats);
         let moved = !changed.is_empty();

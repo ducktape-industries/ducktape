@@ -273,7 +273,7 @@ under `ops/`.
   crates' gates are green locally and the change is understood, merge the
   forge change at once. Do not wait for a review round, do not open a
   follow-up "verify" pass. core's CI, `.forge/workflows/gates.toml` (the grep for one network's
-  addresses, the locked lock, the scripts under `ops/` and the workspace's tests) and `lint.toml` (the macOS clippy of what the macOS release
+  addresses, the locked lock, each crate's license, the scripts under `ops/` and the workspace's tests) and `lint.toml` (the macOS clippy of what the macOS release
   builds), runs once in the merge line on the squash a change lands (the merge
   lands only when every job core's required statuses name passes); that squash is the
   commit `main` then holds, so a push to `main` runs only the development

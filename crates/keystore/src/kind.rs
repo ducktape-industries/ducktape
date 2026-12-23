@@ -45,10 +45,7 @@ impl Kind {
 
 impl std::fmt::Display for Kind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Kind::Ed25519 => "ed25519",
-            Kind::MlDsa65 => "ml_dsa65",
-        })
+        std::fmt::Display::fmt(&self.scheme(), f)
     }
 }
 
@@ -78,6 +75,10 @@ mod tests {
 
     #[test]
     fn a_kind_reads_back_from_its_name_and_its_scheme() {
+        assert_eq!(
+            Kind::ALL.map(|kind| kind.to_string()),
+            ["ed25519", "ml_dsa65"]
+        );
         for kind in Kind::ALL {
             assert_eq!(kind.to_string().parse(), Ok(kind));
             assert_eq!(Kind::of(kind.scheme()), Some(kind));

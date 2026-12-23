@@ -14,7 +14,8 @@ use abi::AccountNumber;
 use abi::hook::Record;
 use abi::{Entry, Outcome, Receipt, Refusal, reason};
 use borsh::{BorshDeserialize, BorshSerialize};
-use fluent31::{Db, Options, Snapshot, WriteBatch};
+use disk::Table;
+use fluent31::{Options, Snapshot, WriteBatch};
 use tokio::sync::watch;
 
 use crate::wire::MOST_LISTED;
@@ -92,17 +93,17 @@ pub(crate) struct Index {
 
 #[derive(Clone)]
 pub(crate) struct Reads {
-    db: Arc<Db>,
+    db: Arc<Table>,
     standing: watch::Receiver<Standing>,
 }
 
 struct Writer {
-    db: Arc<Db>,
+    db: Arc<Table>,
     standing: watch::Sender<Standing>,
 }
 
 struct Listing<'a> {
-    db: &'a Db,
+    db: &'a Table,
     snapshot: &'a Snapshot,
     height: u64,
 }
@@ -117,14 +118,7 @@ impl Index {
     where
         S: FnOnce() -> Result<Seed> + Send + 'static,
     {
-        let options = Options {
-            wasm_enabled: false,
-            max_key_size: usize::MAX,
-            max_value_size: usize::MAX,
-            max_txn_write_bytes: usize::MAX,
-            ..Options::default()
-        };
-        let db = Arc::new(Db::open(dir, options)?);
+        let db = Arc::new(disk::reopened(|| spanned(dir), Error::of_a_table)?);
         let (feed, events) = mpsc::channel();
         let (told, standing) = watch::channel(Standing::Opening);
         let writer = Writer {
@@ -383,7 +377,7 @@ fn used_key(account: AccountNumber, program: &str) -> Vec<u8> {
     [USED, &account.to_be_bytes(), &escaped(program.as_bytes())].concat()
 }
 
-fn written(db: &Db, block: &Block, span: Indexed) -> Result<()> {
+fn written(db: &Table, block: &Block, span: Indexed) -> Result<()> {
     let mut batch = WriteBatch::new();
     let mut used: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
     for record in &block.records {
@@ -425,7 +419,7 @@ fn written(db: &Db, block: &Block, span: Indexed) -> Result<()> {
     Ok(db.write(batch)?)
 }
 
-fn unframed(db: &Db) -> Result<u64> {
+fn unframed(db: &Table) -> Result<u64> {
     let snapshot = db.snapshot();
     let end = abi::prefix_end(FRAMES);
     let mut batch = WriteBatch::new();
@@ -453,14 +447,14 @@ fn unframed(db: &Db) -> Result<u64> {
     Ok(heights)
 }
 
-fn counted(db: &Db, key: &[u8]) -> Result<u64> {
+fn counted(db: &Table, key: &[u8]) -> Result<u64> {
     let Some(bytes) = db.get(key)? else {
         return Ok(0);
     };
     decoded(&bytes)
 }
 
-fn seeded(db: &Db, seed: Seed) -> Result<Indexed> {
+fn seeded(db: &Table, seed: Seed) -> Result<Indexed> {
     let kept: Vec<Entry> = seed
         .rows
         .into_iter()
@@ -496,7 +490,20 @@ fn framed_at(key: &[u8]) -> Option<u64> {
     Some(u64::MAX - u64::from_be_bytes(newest.try_into().ok()?))
 }
 
-fn span_at(db: &Db, snapshot: &Snapshot) -> Result<Option<Indexed>> {
+fn spanned(dir: &Path) -> Result<Table> {
+    let options = || Options {
+        wasm_enabled: false,
+        max_key_size: usize::MAX,
+        max_value_size: usize::MAX,
+        max_txn_write_bytes: usize::MAX,
+        ..Options::default()
+    };
+    let db = Table::open(dir, options)?;
+    span_at(&db, &db.snapshot())?;
+    Ok(db)
+}
+
+fn span_at(db: &Table, snapshot: &Snapshot) -> Result<Option<Indexed>> {
     let height = db.get_at(HEIGHT, snapshot)?;
     let from = db.get_at(FROM, snapshot)?;
     let (Some(height), Some(from)) = (height, from) else {

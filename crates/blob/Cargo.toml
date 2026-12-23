@@ -2,15 +2,18 @@
 name = "blob"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [features]
 store = [
+    "dep:disk",
     "dep:fluent31",
     "dep:thiserror",
     "dep:hashbrown",
     "dep:rustix",
     "dep:zstd",
     "dep:crc32fast",
+    "dep:tokio",
     "dep:tracing",
 ]
 node = [
@@ -26,6 +29,7 @@ testkit = ["store"]
 abi = { workspace = true }
 borsh = { workspace = true }
 crc32fast = { workspace = true, optional = true }
+disk = { workspace = true, features = ["table"], optional = true }
 fluent31 = { workspace = true, optional = true }
 hashbrown = { workspace = true, optional = true }
 imbl = { workspace = true }

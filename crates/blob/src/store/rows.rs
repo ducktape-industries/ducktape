@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
-use fluent31::{Db, Options, WriteBatch};
+use disk::Table;
+use fluent31::{Options, WriteBatch};
 
 use super::{Error, Result, index_reading, index_writing};
 
@@ -17,7 +18,7 @@ type Overlay = Box<dyn Iterator<Item = (Vec<u8>, Option<Vec<u8>>)>>;
 pub(super) type Bump<'a> = (&'a [u8], &'a dyn Fn(Option<&[u8]>) -> Result<Vec<u8>>);
 
 pub(super) struct Rows {
-    db: Arc<Db>,
+    db: Arc<Table>,
     bound: usize,
     staged: Batch,
     staged_bytes: usize,
@@ -276,16 +277,16 @@ impl Shared {
 
 impl Rows {
     pub(super) fn open(dir: &Path, watched: u8) -> Result<Rows> {
-        let options = Options {
+        let options = || Options {
             wasm_enabled: false,
             max_key_size: usize::MAX,
             max_value_size: usize::MAX,
             max_txn_write_bytes: usize::MAX,
             ..Options::default()
         };
-        let bound = options.memtable_size;
+        let bound = options().memtable_size;
         Ok(Rows {
-            db: Arc::new(Db::open(dir, options)?),
+            db: Arc::new(Table::open(dir, options)?),
             bound,
             staged: Batch::new(),
             staged_bytes: 0,
@@ -452,7 +453,7 @@ impl Rows {
 }
 
 fn write_all(
-    db: &Db,
+    db: &Table,
     bound: usize,
     rows: impl IntoIterator<Item = (Vec<u8>, Option<Vec<u8>>)>,
 ) -> Result<()> {

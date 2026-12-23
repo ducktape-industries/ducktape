@@ -16,8 +16,7 @@ use commonware_utils::iter::NonEmpty;
 use commonware_utils::ordered::Set;
 use commonware_utils::{NZU32, NZUsize};
 use consensus::{
-    Ancestry, Anchor, Cadence, Certificate, Chain, Marshal, Network, Roster, SimMesh, Timeouts,
-    Transport,
+    Ancestry, Anchor, Certificate, Chain, Marshal, Network, Roster, SimMesh, Stores, Transport,
 };
 use futures::channel::mpsc;
 use node::Block;
@@ -54,10 +53,7 @@ impl Chain for Held {
 }
 
 fn network() -> Network {
-    Network {
-        epoch_length: 10,
-        cadence: Cadence::new(Duration::from_millis(1_000), Timeouts::default()).unwrap(),
-    }
+    Network { epoch_length: 10 }
 }
 
 fn anchor(epoch: u64) -> (Set<ed25519::PublicKey>, Certificate) {
@@ -110,7 +106,7 @@ async fn join(
     let (inbox, deliveries) = mpsc::unbounded();
     let marshal = Marshal::start(
         context.child("marshal"),
-        NAME,
+        Stores::alone(NAME, network().first(ANCHOR_EPOCH)),
         &network(),
         roster,
         Anchor::Finalized(certificate),

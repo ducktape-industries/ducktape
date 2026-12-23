@@ -22,6 +22,7 @@ fn a_member_that_resets_leaves_the_source_to_say_a_blob_is_unheld() {
         .unwrap();
         let id = id_of(abi::HashKind::Sha256, &frame("part", b"reset").unwrap()).unwrap();
         let source = Unserving {
+            moves: watch::Sender::default(),
             asked: std::sync::Mutex::default(),
         };
         let reset = async {
@@ -29,7 +30,8 @@ fn a_member_that_resets_leaves_the_source_to_say_a_blob_is_unheld() {
             assert_eq!(inbound.class, Class::Critical);
             drop(inbound);
         };
-        let (fetched, ()) = tokio::join!(service.fetch_or(id, Class::Critical, &source), reset);
+        let mut fetching = service.fetch_or(id, Class::Critical, Some(&source));
+        let (fetched, ()) = tokio::join!(fetching.next(), reset);
         assert_eq!(
             fetched,
             super::super::Fetched::Unheld,
@@ -92,7 +94,7 @@ fn an_explicit_lacks_after_a_reset_does_not_erase_the_failed_answer() {
         };
         let (round, ()) = tokio::join!(service.inner.round(&id, None, Class::Critical), served);
         let unreached = match round {
-            Err(super::super::Missed::Unreached(unreached)) => unreached,
+            Err(super::super::Missed::Unanswered(unreached)) => unreached,
             other => panic!("a member that reset may still hold the blob: {other:?}"),
         };
         assert_eq!(
