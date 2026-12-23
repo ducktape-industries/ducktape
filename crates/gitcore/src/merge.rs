@@ -13,7 +13,7 @@ use std::ops::Range;
 pub enum Clash {
     // both sides changed the same lines, or lines next to each other
     Lines,
-    // the two edits are too interleaved to search within the cost a line merge is held to
+    // the edits are too long or too interleaved to search within the cost a line merge is held to
     Searched,
     // both sides changed a file that holds a NUL
     Binary,
@@ -290,60 +290,85 @@ fn settle_one_sided_change<T: PartialEq + Copy>(base: Option<T>, ours: T, theirs
     None
 }
 
-struct Edit {
+// A line of the base that both sides kept, by its place in each file.
+struct Kept {
+    base: usize,
+    ours: usize,
+    theirs: usize,
+}
+
+struct Gap {
     base: Range<usize>,
-    side: Range<usize>,
+    ours: Range<usize>,
+    theirs: Range<usize>,
 }
 
-fn edits(ops: &[Op]) -> Vec<Edit> {
-    let mut edits: Vec<Edit> = Vec::new();
-    let (mut base, mut side, mut open) = (0, 0, false);
+fn kept_at(ops: &[Op]) -> Vec<Option<usize>> {
+    let mut places = Vec::new();
+    let mut at = 0;
     for op in ops {
-        if *op == Op::Equal {
-            (base, side, open) = (base + 1, side + 1, false);
-            continue;
-        }
-        if !open {
-            edits.push(Edit {
-                base: base..base,
-                side: side..side,
-            });
-            open = true;
-        }
         match op {
-            Op::Delete => base += 1,
-            _ => side += 1,
+            Op::Equal => places.push(Some(at)),
+            Op::Delete => places.push(None),
+            Op::Insert => {}
         }
-        let edit = edits.last_mut().expect("an edit is open");
-        (edit.base.end, edit.side.end) = (base, side);
+        at += usize::from(*op != Op::Delete);
     }
-    edits
+    places
 }
 
-fn side_span(edits: &[Edit], base: &Range<usize>) -> Range<usize> {
-    let first = &edits[0];
-    let last = &edits[edits.len() - 1];
-    let start = first.side.start - (first.base.start - base.start);
-    let end = last.side.end + (base.end - last.base.end);
-    start..end
+fn changed(ops: &[Op]) -> usize {
+    ops.iter().filter(|op| **op != Op::Equal).count()
 }
 
-fn side_lines_for_base_span(
-    edits: &[Edit],
-    lines: &[&[u8]],
+fn gaps_between(kept: &[Kept], base: usize, ours: usize, theirs: usize) -> Vec<Gap> {
+    let mut gaps = Vec::new();
+    let mut from = [0; 3];
+    let end = Kept { base, ours, theirs };
+    for line in kept.iter().chain([&end]) {
+        gaps.push(Gap {
+            base: from[0]..line.base,
+            ours: from[1]..line.ours,
+            theirs: from[2]..line.theirs,
+        });
+        from = [line.base + 1, line.ours + 1, line.theirs + 1];
+    }
+    gaps
+}
+
+fn lines_both_sides_kept(
     base: &[&[u8]],
-    span: &Range<usize>,
-) -> Vec<u8> {
-    if edits.is_empty() {
-        return base[span.clone()].concat();
+    ours: &[&[u8]],
+    theirs: &[&[u8]],
+    max_cost: usize,
+) -> Result<Vec<Kept>> {
+    let to_ours = myers(base, ours, max_cost)?;
+    let to_theirs = myers(base, theirs, max_cost)?;
+    let both_costs = max_cost.saturating_mul(2);
+    let across = myers(ours, theirs, both_costs)?;
+    let mut kept: Vec<Kept> = kept_at(&to_ours)
+        .into_iter()
+        .zip(kept_at(&to_theirs))
+        .enumerate()
+        .filter_map(|(base, (ours, theirs))| {
+            Some(Kept {
+                base,
+                ours: ours?,
+                theirs: theirs?,
+            })
+        })
+        .collect();
+    let mut apart_through_kept = 0;
+    for gap in gaps_between(&kept, base.len(), ours.len(), theirs.len()) {
+        apart_through_kept += changed(&myers(&ours[gap.ours], &theirs[gap.theirs], both_costs)?);
     }
-    lines[side_span(edits, span)].concat()
+    if apart_through_kept > changed(&across) {
+        let in_theirs = kept_at(&across);
+        kept.retain(|line| in_theirs[line.ours] == Some(line.theirs));
+    }
+    Ok(kept)
 }
 
-// A 3-way line merge, lines split at `\n` as `diff::split_lines` splits them. Each side's edits
-// to `base` (Myers, held to `max_cost`) are taken where they stand apart; edits of the two sides
-// that overlap or touch (adjacent lines, two insertions at one point) are one group, which
-// merges only when both sides wrote the same lines. `None` on a conflict.
 pub fn diff3(base: &[u8], ours: &[u8], theirs: &[u8], max_cost: usize) -> Result<Option<Vec<u8>>> {
     let merged = diff3_marked(base, ours, theirs, max_cost)?;
     Ok((merged.hunks.is_empty()).then_some(merged.text))
@@ -359,60 +384,36 @@ pub fn diff3_marked(base: &[u8], ours: &[u8], theirs: &[u8], max_cost: usize) ->
     let base = split_lines(base);
     let our_lines = split_lines(ours);
     let their_lines = split_lines(theirs);
-    let our_edits = edits(&myers(&base, &our_lines, max_cost)?);
-    let their_edits = edits(&myers(&base, &their_lines, max_cost)?);
+    let kept = lines_both_sides_kept(&base, &our_lines, &their_lines, max_cost)?;
     let mut merged = Vec::new();
     let mut hunks = Vec::new();
-    let (mut copied, mut i, mut j) = (0, 0, 0);
-    loop {
-        let start = match (our_edits.get(i), their_edits.get(j)) {
-            (None, None) => break,
-            (Some(edit), None) | (None, Some(edit)) => edit.base.start,
-            (Some(ours), Some(theirs)) => ours.base.start.min(theirs.base.start),
-        };
-        let (mut end, mut oi, mut tj) = (start, i, j);
-        loop {
-            let touches = |edit: &&Edit| edit.base.start <= end;
-            if let Some(edit) = our_edits.get(oi).filter(touches) {
-                end = end.max(edit.base.end);
-                oi += 1;
-            } else if let Some(edit) = their_edits.get(tj).filter(touches) {
-                end = end.max(edit.base.end);
-                tj += 1;
-            } else {
-                break;
-            }
-        }
-        let span = start..end;
-        let ours = side_lines_for_base_span(&our_edits[i..oi], &our_lines, &base, &span);
-        let theirs = side_lines_for_base_span(&their_edits[j..tj], &their_lines, &base, &span);
-        let text = match (oi > i, tj > j) {
-            (true, false) => ours,
-            (false, true) => theirs,
-            _ if ours == theirs => ours,
-            _ => {
-                let kind = if span.is_empty() {
+    for gap in gaps_between(&kept, base.len(), our_lines.len(), their_lines.len()) {
+        let before = &base[gap.base.clone()];
+        let ours = &our_lines[gap.ours.clone()];
+        let theirs = &their_lines[gap.theirs.clone()];
+        match settle_one_sided_change(Some(before), ours, theirs) {
+            Some(lines) => merged.extend(lines.concat()),
+            None => {
+                let kind = if before.is_empty() {
                     HunkKind::AddAdd
                 } else {
                     HunkKind::BothChanged
                 };
+                merged.extend(between_markers(ours.concat(), theirs.concat()));
                 hunks.push(Hunk {
                     kind,
-                    base: span.clone().into(),
-                    target: side_span(&our_edits[i..oi], &span).into(),
-                    change: side_span(&their_edits[j..tj], &span).into(),
-                    base_text: base[span.clone()].concat(),
-                    target_text: ours.clone(),
-                    change_text: theirs.clone(),
+                    base: gap.base.clone().into(),
+                    target: gap.ours.into(),
+                    change: gap.theirs.into(),
+                    base_text: before.concat(),
+                    target_text: ours.concat(),
+                    change_text: theirs.concat(),
                 });
-                between_markers(ours, theirs)
             }
-        };
-        merged.extend(base[copied..start].concat());
-        merged.extend(text);
-        (copied, i, j) = (end, oi, tj);
+        }
+        let kept_line = base[gap.base.end..].iter().take(1);
+        merged.extend(kept_line.copied().flatten());
     }
-    merged.extend(base[copied..].concat());
     Ok(Marked {
         text: merged,
         hunks,
@@ -438,6 +439,7 @@ fn push_closed_lines(text: &mut Vec<u8>, lines: Vec<u8>) {
 
 #[cfg(test)]
 mod tests {
+    mod alike;
     mod hunks;
     use super::*;
     use crate::store::MemoryObjects;

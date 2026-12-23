@@ -3501,14 +3501,6 @@ An opening that consensus accepts without a settlement leaves no proof, not a fa
 A different ledger or pair, or no sealed proof, returns `not_found`, never the newest proof.
 Readers must authenticate the header from their own trust anchor and check the log, key, decision and exact heights.
 
-`POST /v1/prove/protocol` reads one retained proof by Borsh `ProtocolAt { network, genesis, close, opening }`.
-For the first decision imported into an existing ledger, the node proves the validators role's immutable start row and the next validator set at the last block of the deciding epoch.
-It keeps these witnesses in history outside the rolling window, binding them to the next block and its finalization certificate before serving them.
-`ProtocolProof { place, proved }` names the log and carries the signed header and a single written row.
-An opening that consensus accepts without a settlement leaves no proof, not a failed writer or a pending close to reopen.
-A different ledger or pair, or no sealed proof, returns `not_found`, never the newest proof.
-Readers must authenticate the header from their own trust anchor and check the log, key, decision and exact heights.
-
 `POST /v1/prove` answers a light client (`crates/kernel/light`): a borsh
 `Prove { program, rows }` names one program and, for each row, its key,
 the bytes its value starts with (else its latest write, which a delete ends) and
