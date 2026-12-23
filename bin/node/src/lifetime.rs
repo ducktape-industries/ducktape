@@ -32,7 +32,7 @@ pub fn start(workspace: &Workspace) -> Result<(), String> {
             return Err(why);
         }
     };
-    drop(hold);
+    hold.left_to_another_process();
     print_started(&dir, &answer, pid, true);
     Ok(())
 }

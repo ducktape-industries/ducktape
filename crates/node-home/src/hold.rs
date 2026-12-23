@@ -90,10 +90,16 @@ pub enum NodeEnded {
 }
 
 pub struct Hold {
-    _held: File,
+    lock: Lock,
     record: PathBuf,
     holder: Holder,
     serving: AtomicBool,
+}
+
+/// A lock on the hold, unlocked as it ends: a child process carries a closed file until its exec.
+struct Lock {
+    file: File,
+    left: bool,
 }
 
 impl Holder {
@@ -154,10 +160,8 @@ impl NodeEnded {
 
 impl Workspace {
     pub fn hold(&self, holder: Holder) -> Result<Hold> {
-        let file = self.hold_file()?;
-        let locked = rustix::fs::flock(&file, FlockOperation::NonBlockingLockExclusive);
-        match locked {
-            Ok(()) => self.kept(file, holder),
+        match Lock::taken(self.hold_file()?, FlockOperation::NonBlockingLockExclusive) {
+            Ok(lock) => self.kept(lock, holder),
             Err(rustix::io::Errno::WOULDBLOCK) => Err(Error::Held(self.dir().join(HOLD))),
             Err(errno) => Err(Error::io(self.dir().join(HOLD).display(), errno.into())),
         }
@@ -166,31 +170,29 @@ impl Workspace {
     pub fn handed_hold(&self, handed: OwnedFd) -> Result<Hold> {
         rustix::io::fcntl_setfd(&handed, rustix::io::FdFlags::CLOEXEC)
             .map_err(|errno| Error::io("the hold this node was handed", errno.into()))?;
-        self.kept(File::from(handed), Holder::Run)
+        self.kept(Lock::of(File::from(handed)), Holder::Run)
     }
 
     pub fn keeping(&self) -> Result<Keeping> {
-        let file = self.hold_file()?;
-        let locked = rustix::fs::flock(&file, FlockOperation::NonBlockingLockShared);
+        let looked = Lock::taken(self.hold_file()?, FlockOperation::NonBlockingLockShared);
         let record = read_record(&self.dir().join(RECORD))?;
-        match locked {
-            Ok(()) => Ok(Keeping::Free(record)),
+        match looked {
+            Ok(_) => Ok(Keeping::Free(record)),
             Err(rustix::io::Errno::WOULDBLOCK) => Ok(Keeping::Kept(record)),
             Err(errno) => Err(Error::io(self.dir().join(HOLD).display(), errno.into())),
         }
     }
 
     pub fn let_go(&self) -> Result<Option<Record>> {
-        let file = self.hold_file()?;
         let path = self.dir().join(HOLD);
-        rustix::fs::flock(&file, FlockOperation::LockShared)
+        let _looked = Lock::taken(self.hold_file()?, FlockOperation::LockShared)
             .map_err(|errno| Error::io(path.display(), errno.into()))?;
         read_record(&self.dir().join(RECORD))
     }
 
-    fn kept(&self, file: File, holder: Holder) -> Result<Hold> {
+    fn kept(&self, lock: Lock, holder: Holder) -> Result<Hold> {
         let hold = Hold {
-            _held: file,
+            lock,
             record: self.dir().join(RECORD),
             holder,
             serving: AtomicBool::new(false),
@@ -211,11 +213,35 @@ impl Workspace {
     }
 }
 
+impl Lock {
+    fn of(file: File) -> Lock {
+        let left = false;
+        Lock { file, left }
+    }
+
+    fn taken(file: File, how: FlockOperation) -> rustix::io::Result<Lock> {
+        rustix::fs::flock(&file, how)?;
+        Ok(Lock::of(file))
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        if !self.left {
+            let _ = rustix::fs::flock(&self.file, FlockOperation::Unlock);
+        }
+    }
+}
+
 impl Hold {
     pub fn handed(&self) -> Result<OwnedFd> {
         let path = self.record.with_file_name(HOLD);
-        let held = self._held.try_clone().on(path.display())?;
+        let held = self.lock.file.try_clone().on(path.display())?;
         Ok(OwnedFd::from(held))
+    }
+
+    pub fn left_to_another_process(mut self) {
+        self.lock.left = true;
     }
 
     pub fn serving(&self) -> Result<()> {
@@ -259,7 +285,7 @@ fn read_record(path: &Path) -> Result<Option<Record>> {
 mod tests {
     use std::os::fd::OwnedFd;
 
-    use super::{End, Holder, Keeping, NodeEnded, Phase, Record};
+    use super::{End, FlockOperation, Holder, Keeping, Lock, NodeEnded, Phase, Record};
     use crate::{Error, Workspace};
 
     fn home() -> (tempfile::TempDir, Workspace) {
@@ -286,6 +312,31 @@ mod tests {
         assert!(matches!(home.hold(Holder::Join), Err(Error::Held(refused)) if refused == path));
         drop(held);
         home.hold(Holder::Join).unwrap();
+    }
+
+    #[test]
+    fn a_hold_that_ended_lets_the_next_in_though_a_child_process_still_carries_it() {
+        let (_dir, home) = home();
+        let held = home.hold(Holder::Run).unwrap();
+        let carried = held.handed().unwrap();
+        drop(held);
+        home.hold(Holder::Run).unwrap();
+        drop(carried);
+    }
+
+    #[test]
+    fn a_look_that_ended_keeps_nobody_out_though_a_child_process_still_carries_it() {
+        for how in [
+            FlockOperation::NonBlockingLockShared,
+            FlockOperation::LockShared,
+        ] {
+            let (_dir, home) = home();
+            let file = home.hold_file().unwrap();
+            let carried = file.try_clone().unwrap();
+            drop(Lock::taken(file, how).unwrap());
+            home.hold(Holder::Run).unwrap();
+            drop(carried);
+        }
     }
 
     #[test]
@@ -324,7 +375,7 @@ mod tests {
         };
         assert_eq!(record.holder, Holder::Start);
         let handed = starting.handed().unwrap();
-        drop(starting);
+        starting.left_to_another_process();
         let node = home.handed_hold(handed).unwrap();
         let Keeping::Kept(Some(record)) = home.keeping().unwrap() else {
             panic!("the node keeps the hold and names itself");
@@ -430,7 +481,7 @@ mod tests {
         let file = home.hold_file().unwrap();
         rustix::io::fcntl_setfd(&file, rustix::io::FdFlags::empty()).unwrap();
         let held = home.handed_hold(OwnedFd::from(file)).unwrap();
-        let flags = rustix::io::fcntl_getfd(&held._held).unwrap();
+        let flags = rustix::io::fcntl_getfd(&held.lock.file).unwrap();
         assert!(flags.contains(rustix::io::FdFlags::CLOEXEC));
     }
 }
