@@ -129,7 +129,13 @@ ducktape --workspace "$ROOT/account" --node "$URL" op ducktape-industries/conver
 ducktape --workspace "$ROOT/account" --node "$URL" changes ducktape-industries/conversations
 ```
 
-`$ROOM` is the room's `channel_id` in the first answer. The op prints JSON with `"ok":true` and the block it landed in once the network has applied it.
+`$ROOM` is the room's `id` in the first answer. The op prints JSON with `"ok":true` and the block it landed in once the network has applied it.
+
+`changes` prints a line for each thing that moves, as the program stores it, not the message. When one comes, read the room: its messages, newest first, each with its author and text:
+
+```sh
+ducktape --workspace "$ROOT/account" --node "$URL" query ducktape-industries/conversations "{\"roots\":{\"at\":{\"resource\":{\"program\":\"ducktape-industries/chat\",\"kind\":\"room\",\"id\":\"$ROOM\"},\"anchor\":[]},\"page\":{\"limit\":5},\"viewer\":[]}}"
+```
 
 Follow events with `changes` rather than a timed query loop. A routed agent or a ready model account is not an answer: require chief's actual reply. If none comes, harness's `final_errors {agent, page}` query names the conversation whose model asks failed and why; fix the provider or the account first, then send harness `retry {thread}` once.
 
