@@ -3653,6 +3653,10 @@ that names the live node, `locked` checks that `Cargo.lock` resolves under `--lo
 `tests` runs every test of the workspace on a compute slot labelled `udp`, whose sandbox gives a
 run UDP and Unix sockets of its own; it builds through `target-used cargo` and ends with
 `target-used sweep`, so the job's cache line keeps only the units that build used.
+Its test programs have their `fsync` and `fdatasync` answered at once by `ops/unsynced.c`: a disk
+may confirm fewer than a hundred writes a second, the stores the tests open wait for thousands, and
+every file they write is deleted with the run. cargo and rustc, which write the cache line, wait
+for the disk as ever, and so does a test you run yourself.
 `.forge/workflows/lint.toml` runs there too, and on each change opened or given a new head, so its
 author sees a red before asking to merge. Its `macos` runs
 clippy with `-D warnings` over what the macOS release builds (`node-bin` and `halo-bin`, with

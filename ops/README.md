@@ -237,6 +237,12 @@ A network's move to a new core follows `node-roll/README.md`: what is published,
   `env`: the halo reads a folder with none as empty, so a run's cargo
   writes outside `$CACHE` and every run on the line builds from nothing.
 
+## The tests' disk
+
+- `unsynced.c`, built and preloaded by `.forge/workflows/gates.toml`'s `tests` into the test programs
+  alone, answers their `fsync` and `fdatasync` at once. No test can tell: one that kills a process and
+  opens its store again reads the kernel's page cache, which outlives the process.
+
 ## Worktrees
 
 - `worktree-clean.sh` — removes task worktrees whose work is on
