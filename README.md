@@ -3931,7 +3931,9 @@ names one network's address or machine or a privileged command, `locked` refuses
 from a ducktape network and checks that `Cargo.lock` resolves under `--locked`, `ops` parses the
 shell scripts under `ops/` and runs the tests beside them (`make ops-test`), and
 `tests` runs every test of the workspace on a compute slot labelled `udp`, whose sandbox gives a
-run UDP and Unix sockets of its own; it builds through `target-used cargo` and ends with
+run UDP and Unix sockets of its own, and `merge`: every change behind a landing waits for its
+slowest job, and compute hands a run to the machine holding the fewest, however fast that machine is,
+so a network rules `merge` on the slots of its fastest machines alone. It builds through `target-used cargo` and ends with
 `target-used sweep`, so the job's cache line keeps only the units that build used.
 Its test programs have their `fsync` and `fdatasync` answered at once by `ops/unsynced.c`: a disk
 may confirm fewer than a hundred writes a second, the stores the tests open wait for thousands, and

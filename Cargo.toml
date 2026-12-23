@@ -235,6 +235,12 @@ commonware-storage = { path = "vendor/commonware-storage" }
 commonware-p2p = { path = "vendor/commonware-p2p" }
 commonware-resolver = { path = "vendor/commonware-resolver" }
 
+# No check, test or local run reads debug info, and writing it was a third of the workspace's test build and
+# nine tenths of its size. Whoever opens a debugger, or wants lines in a backtrace, asks for it on that
+# build: CARGO_PROFILE_DEV_DEBUG=2.
+[profile.dev]
+debug = false
+
 # dev/test builds compile wasm programs through cranelift (the fixture programs
 # in the kernel tests). unoptimized
 # cranelift is 10-30x slower — enough that a fleet of e2e daemons booting

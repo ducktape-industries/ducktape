@@ -459,8 +459,9 @@ fn a_new_leader_has_its_own_room_read_again_and_no_other() {
         let (mut bob, _) = Client::open(&node, &bob).await;
         bob.watch(1, namespace("room")).await;
         bob.watch(2, namespace("other")).await;
+        bob.asks_are_settled(3).await;
         changed.says(announce_for("state", Speaker::Leader)).await;
-        for (request, room) in [(1, "room"), (2, "other")] {
+        for (request, room) in [(2, "other"), (1, "room")] {
             announced(&mut changed.control, track(room, "own"), 50).await;
             let own = Control::Announce {
                 request,
@@ -482,7 +483,10 @@ fn a_new_leader_has_its_own_room_read_again_and_no_other() {
         let state = heard(track("room", "state"), PROGRAM_ACCOUNT, true);
         assert_eq!(bob.recv().await, state);
         let reads = ledger.grant_reads.lock().unwrap().clone();
-        assert!(reads.iter().all(|(_, room, _)| room == "room"), "{reads:?}");
+        assert!(
+            reads.iter().all(|(_, room, _)| room == "room"),
+            "the word in the other room was settled before the one in this room was heard, so nothing reads it again: {reads:?}"
+        );
         node.shutdown.send_replace(true);
     });
 }

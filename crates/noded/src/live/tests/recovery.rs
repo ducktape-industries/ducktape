@@ -66,6 +66,8 @@ fn readoption_rechecks_active_and_waiting_requests_of_a_removed_program() {
             }
         );
 
+        alice.asks_are_settled(3).await;
+        bob.asks_are_settled(7).await;
         ledger
             .grants
             .lock()
