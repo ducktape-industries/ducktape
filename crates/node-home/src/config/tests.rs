@@ -41,7 +41,6 @@ fn every_key_this_build_takes_is_written_where_no_key_is_taken_out() {
                 live_lane_per_sender: Some(_),
                 live_linger_ms: Some(_),
                 halo_lane_backlog: Some(_),
-                asks_at_once: Some(_),
                 query_fuel: Some(_),
                 proven_closes: Some(_),
             },

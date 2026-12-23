@@ -33,8 +33,6 @@ use super::grants::{Answered, Chain, Found, Leaders, Links, Named, Rows, Whose};
 use super::lane::{Lanes, ToPeer};
 use super::said::Wording;
 use super::{Config, GOAWAY, Network, Relay, ws_upgrade};
-use crate::turns::tests::{Flood, turns};
-use crate::turns::{Party, Turns};
 
 mod older;
 mod proven;
@@ -362,16 +360,6 @@ fn node(context: Context, seed: u64, ledger: Arc<Ledger>) -> Node {
 }
 
 fn node_of(genesis: [u8; 32], context: Context, seed: u64, ledger: Arc<Ledger>) -> Node {
-    node_in(turns(4), genesis, context, seed, ledger)
-}
-
-fn node_in(
-    turns: Arc<Turns>,
-    genesis: [u8; 32],
-    context: Context,
-    seed: u64,
-    ledger: Arc<Ledger>,
-) -> Node {
     let identity = PrivateKey::from_seed(seed);
     let key = identity.public_key();
     let config = halo::Config {
@@ -402,7 +390,6 @@ fn node_in(
             crosspond: Some("crosspond".into()),
         },
         ledger,
-        turns,
         halo.clone(),
         Some(super::door(&identity, std::net::UdpSocket::bind("127.0.0.1:0").unwrap()).unwrap()),
         Config::default(),
@@ -906,51 +893,6 @@ fn a_seated_key_is_welcomed_as_its_account_and_a_bad_proof_or_an_unseated_key_is
                 code: Code::BadProof
             }
         );
-    });
-}
-
-#[test]
-fn a_handshake_waits_for_its_turn_in_a_flood_and_is_never_told_it_has_no_account() {
-    runtime::Runner::default().start(|context| async move {
-        let ledger = Arc::new(Ledger::default());
-        let alice = seated(&ledger, 2, 42);
-        let turns = turns(1);
-        let node = node_in(turns.clone(), GENESIS, context, 1, ledger);
-        let mut flood = Flood::of(&turns);
-        flood.fills(&Party::Strangers);
-        flood.fills(&Party::Unmet);
-        let unmet = flood.asks_of(&Party::Unmet);
-        let mut client = Client::dial(&node).await;
-        let greeting = client.handshake(&alice, GENESIS, &node.key, &alice);
-        let ending = async {
-            while flood.asks_of(&Party::Unmet) == unmet {
-                tokio::task::yield_now().await;
-            }
-            flood.over().await;
-        };
-        let (answer, ()) = tokio::join!(greeting, ending);
-        assert!(matches!(answer, Control::Welcome(_)), "{answer:?}");
-    });
-}
-
-#[test]
-fn a_session_is_checked_again_in_a_flood_as_at_any_other_time() {
-    runtime::Runner::default().start(|context| async move {
-        let ledger = Arc::new(Ledger::default());
-        let (alice, bob) = (seated(&ledger, 2, 42), seated(&ledger, 3, 43));
-        let turns = turns(1);
-        let node = node_in(turns.clone(), GENESIS, context, 1, ledger.clone());
-        let (mut alice_session, _) = Client::open(&node, &alice).await;
-        let (bob_session, _) = Client::open(&node, &bob).await;
-        let mut flood = Flood::of(&turns);
-        flood.fills(&Party::Strangers);
-        flood.fills(&Party::Unmet);
-        node.relay.invalidate(&wrote_identity(42));
-        ledger.unseat(&bob);
-        node.relay.invalidate(&wrote_identity(43));
-        bob_session.connection.closed().await;
-        alice_session.asks_are_settled(1).await;
-        flood.over().await;
     });
 }
 

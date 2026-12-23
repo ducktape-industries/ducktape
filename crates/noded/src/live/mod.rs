@@ -36,7 +36,6 @@ use live_wire::{
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
-use crate::turns::{Asker, Turns};
 pub use grants::{Chain, Leaders};
 use grants::{Found, Grants, Moves, Rows, Stamp, Whose};
 use said::{Borne, Judged, Said, proven as proven_speaker};
@@ -117,8 +116,7 @@ pub struct Relay<E: crate::Context> {
     context: E,
     network: Network,
     config: Config,
-    grants: Arc<Grants>,
-    turns: Arc<Turns>,
+    grants: Grants,
     halo: Arc<Halo>,
     /// The QUIC door, on its own UDP socket; `None` without `run --live`, and then clients take
     /// the websocket alone.
@@ -140,12 +138,11 @@ impl<E: crate::Context> Relay<E> {
 
     /// The relay, serving `door` when one was opened (`door()`), and the websocket either way.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn start(
+    pub fn start(
         context: E,
         identity: PrivateKey,
         network: Network,
         chain: Arc<dyn Chain>,
-        turns: Arc<Turns>,
         halo: Arc<Halo>,
         door: Option<quinn::Endpoint>,
         config: Config,
@@ -181,8 +178,7 @@ impl<E: crate::Context> Relay<E> {
                 context,
                 network,
                 config,
-                grants: Arc::new(Grants::new(chain)),
-                turns,
+                grants: Grants::new(chain),
                 halo,
                 door,
                 identity,
@@ -629,12 +625,11 @@ async fn next_control<E: crate::Context>(
 
 /// Hello, challenge, proof: the key named in the hello signs the chain, this node, the nonce
 /// and itself. What it proves is what this node shows the others when it speaks for the client.
-/// Whoever proved it asks for the rest in its key's own turns.
 async fn proven<E: crate::Context>(
     relay: &Weak<Relay<E>>,
     moves: &mut Moves,
     link: &mut Link,
-) -> Result<([u8; 32], Vec<u8>, Speaker, Asker), Handshake> {
+) -> Result<([u8; 32], Vec<u8>, Speaker), Handshake> {
     let Control::Hello(hello) = next_control(relay, moves, link).await? else {
         return Err(Handshake::Gone);
     };
@@ -656,7 +651,7 @@ async fn proven<E: crate::Context>(
     }
     let mut nonce = [0u8; 32];
     rand_core::Rng::fill_bytes(&mut strong.context.child("nonce"), &mut nonce);
-    let (me, turns) = (strong.me.clone(), strong.turns.clone());
+    let me = strong.me.clone();
     drop(strong);
     link.outlet
         .send(Out::Control(Control::Challenge(Challenge { nonce })));
@@ -670,25 +665,10 @@ async fn proven<E: crate::Context>(
         nonce,
         signature,
     };
-    let check = move || match proven_speaker(&speaker, &chain, &me) {
-        true => Ok(speaker),
-        false => Err(Code::BadProof),
-    };
-    let greeted = turns.greeted();
-    let proved = tokio::select! {
-        proved = greeted.proving(scheme, key.clone(), check) => proved,
-        () = left(link) => return Err(Handshake::Gone),
-    };
-    match proved {
-        Ok(Ok((speaker, asker))) => Ok((chain, key, speaker, asker)),
-        Ok(Err(code)) => Err(Handshake::Refused(code)),
-        Err(_) => Err(Handshake::Gone),
+    if !proven_speaker(&speaker, &chain, &me) {
+        return Err(Handshake::Refused(Code::BadProof));
     }
-}
-
-/// Returns once the client is gone, or spoke before it was welcomed and is let go for it.
-async fn left(link: &mut Link) {
-    while let Some(Inbound::Later(_)) = link.inbound.recv().await {}
+    Ok((chain, key, speaker))
 }
 
 async fn handshake<E: crate::Context>(relay: &Weak<Relay<E>>, link: &mut Link) -> Handshake {
@@ -697,7 +677,7 @@ async fn handshake<E: crate::Context>(relay: &Weak<Relay<E>>, link: &mut Link) -
     };
     let mut moves = strong.grants.moves();
     drop(strong);
-    let (chain, key, speaker, asker) = match proven(relay, &mut moves, link).await {
+    let (chain, key, speaker) = match proven(relay, &mut moves, link).await {
         Ok(proven) => proven,
         Err(handshake) => return handshake,
     };
@@ -706,24 +686,8 @@ async fn handshake<E: crate::Context>(relay: &Weak<Relay<E>>, link: &mut Link) -
         let Some(strong) = relay.upgrade() else {
             return Handshake::Gone;
         };
-        let (grants, whose) = (strong.grants.clone(), key.clone());
-        drop(strong);
-        let reading = asker.offload(move || {
-            let read = grants.stamp();
-            let account = grants.account(&whose);
-            let found = tokio::runtime::Handle::current().block_on(account);
-            (read, found)
-        });
-        let found = tokio::select! {
-            found = reading => found,
-            () = left(link) => return Handshake::Gone,
-        };
-        let Ok((read, Found { value, rows })) = found else {
-            return Handshake::Gone;
-        };
-        let Some(strong) = relay.upgrade() else {
-            return Handshake::Gone;
-        };
+        let read = strong.grants.stamp();
+        let Found { value, rows } = strong.grants.account(&key).await;
         if let Some(account) = value {
             let carried = chain != strong.network.genesis;
             return match carried {
@@ -742,7 +706,7 @@ async fn handshake<E: crate::Context>(relay: &Weak<Relay<E>>, link: &mut Link) -
         drop(strong);
         tokio::select! {
             () = moves.moved(&rows) => {}
-            () = left(link) => return Handshake::Gone,
+            _ = link.inbound.recv() => return Handshake::Gone,
         }
     }
 }

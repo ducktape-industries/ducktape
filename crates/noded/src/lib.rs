@@ -55,7 +55,6 @@ mod storage;
 pub mod testkit;
 mod traffic;
 mod transport;
-mod turns;
 mod view;
 pub use node_client::wire;
 mod writer;
@@ -178,11 +177,6 @@ pub enum Error {
     Stopped,
     #[error("the node's reader stopped: {0}")]
     Offloaded(String),
-    #[error(
-        "this node has no room for the request: too many wait here already, from the same account or \
-         from others no account here speaks for, and it is taken once they are answered"
-    )]
-    Full,
     #[error("the node's open stopped: {0}")]
     Unopened(commonware_runtime::Error),
     #[error("this node runs consensus, and only a fork makes a block by hand")]
@@ -291,7 +285,6 @@ pub struct Daemon<E: Context> {
     pub network: Network,
     pub identity: Vec<u8>,
     loans: Arc<loans::Loans>,
-    turns: Arc<turns::Turns>,
     holds: statesync::Holds<E>,
     holds_ended: Arc<std::sync::atomic::AtomicU64>,
     snapshot: snapshot::Served,
@@ -362,18 +355,6 @@ impl<E: Context> Daemon<E> {
 
     pub(crate) fn now(&self) -> u64 {
         self.context.date_ms()
-    }
-
-    pub(crate) async fn proven<T: Send + 'static>(
-        &self,
-        asker: &turns::Asker,
-        frame: bytes::Bytes,
-        check: impl FnOnce(bytes::Bytes, &[u8]) -> std::result::Result<T, Refusal> + Send + 'static,
-    ) -> Result<std::result::Result<(T, turns::Asker), Refusal>> {
-        let network = self.descriptor.id();
-        asker
-            .proven(frame, move |frame| check(frame, &network))
-            .await
     }
 
     pub async fn submit(

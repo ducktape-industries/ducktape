@@ -10,13 +10,11 @@ use std::sync::Arc;
 
 use abi::carrier;
 use abi::{Origin, Refusal, reason};
-use bytes::Bytes;
 use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::ed25519::PublicKey;
-use host::{ANCHOR_WINDOW, Layer, Snapshot, Submission};
+use host::{ANCHOR_WINDOW, Layer, Snapshot};
 
 use crate::source::Source;
-use crate::turns::Asker;
 use crate::{Context, Daemon};
 use node_client::{Holder, Holding, Wanted};
 
@@ -26,67 +24,39 @@ pub(crate) struct Admitted {
 }
 
 impl<E: Context> Daemon<E> {
-    pub(crate) async fn admit_hold(
-        &self,
-        asker: &Asker,
-        frame: Bytes,
-    ) -> crate::Result<Result<Admitted, Refusal>> {
-        let check = |frame: Bytes, network: &[u8]| node::verify_hold(&frame, network);
-        let (submission, asker) = match self.proven(asker, frame, check).await? {
-            Ok(proven) => proven,
-            Err(refusal) => return Ok(Err(refusal)),
-        };
-        let state = match self.held_from(&submission).await {
-            Ok(state) => state,
-            Err(refusal) => return Ok(Err(refusal)),
-        };
-        let holder = match self.member(&submission.signer) {
-            Ok(true) => Ok(true),
-            Ok(false) => placed_on(&asker, state, self.now(), submission.signer.clone()).await?,
-            Err(refusal) => Err(refusal),
-        };
-        Ok(holder.and_then(|holder| admitted(holder, &submission)))
-    }
-
-    /// The state a hold is judged at, once the block it is anchored at is applied here.
-    async fn held_from(&self, submission: &Submission) -> Result<Snapshot<E>, Refusal> {
+    pub(crate) async fn admit_hold(&self, frame: &[u8]) -> Result<Admitted, Refusal> {
+        let submission = node::verify_hold(frame, &self.descriptor.id())?;
         let tips = self.tips.subscribe();
         let view = self
             .current
             .for_anchor(tips, &self.finalized, submission.anchor.height)
             .await
             .map_err(unchecked)?;
-        view.source().fresh(submission).map_err(unchecked)??;
-        Ok(view.snapshot())
-    }
-
-    fn member(&self, signer: &[u8]) -> Result<bool, Refusal> {
-        let signer = PublicKey::decode(Copying(signer))
+        view.source().fresh(&submission).map_err(unchecked)??;
+        let signer = PublicKey::decode(Copying(submission.signer.as_slice()))
             .map_err(|_| Refusal::new(reason::INVALID_INPUT, "a hold is signed with a node key"))?;
-        Ok(self.halo.members().seated(&signer))
+        let member = self.halo.members().seated(&signer);
+        let placed_on = placed_on(view.snapshot(), self.now(), submission.signer.clone());
+        let holder = member || placed_on.await?;
+        if !holder {
+            return Err(Refusal::new(
+                reason::UNAUTHORIZED,
+                "only a member of the network or a node the halo role places a slot on holds released blobs at its source",
+            ));
+        }
+        let from: u64 = abi::decode(&submission.payload)?;
+        Ok(Admitted {
+            from,
+            lapses_past: submission.anchor.height + ANCHOR_WINDOW,
+        })
     }
-}
-
-fn admitted(holder: bool, submission: &Submission) -> Result<Admitted, Refusal> {
-    if !holder {
-        return Err(Refusal::new(
-            reason::UNAUTHORIZED,
-            "only a member of the network or a node the halo role places a slot on holds released blobs at its source",
-        ));
-    }
-    let from: u64 = abi::decode(&submission.payload)?;
-    Ok(Admitted {
-        from,
-        lapses_past: submission.anchor.height + ANCHOR_WINDOW,
-    })
 }
 
 async fn placed_on<E: Context>(
-    asker: &Asker,
     state: Snapshot<E>,
     time: u64,
     node: Vec<u8>,
-) -> crate::Result<Result<bool, Refusal>> {
+) -> Result<bool, Refusal> {
     let (after, limit) = (None, Some(1));
     let held = carrier::halo::Read::Held {
         node: node.clone(),
@@ -94,7 +64,7 @@ async fn placed_on<E: Context>(
         limit,
     };
     let slots = carrier::halo::Read::Slots { node, after, limit };
-    let reading = asker.offload(move || {
+    crate::offload(move || {
         let source = state.source();
         let ask = |read: carrier::halo::Read| {
             let asked = abi::encode(&carrier::Read::Halo(read));
@@ -107,8 +77,9 @@ async fn placed_on<E: Context>(
             answer => answer?,
         };
         placed(&answer)
-    });
-    reading.await
+    })
+    .await
+    .map_err(unchecked)?
 }
 
 fn earlier(refusal: &Refusal) -> bool {

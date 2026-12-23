@@ -28,7 +28,6 @@ live_lane_per_sender = 256  # --live-lane-per-sender
 live_linger_ms = 5000  # --live-linger-ms
 halo_lane_backlog = 64  # --halo-lane-backlog
 state_lane_backlog = 64  # --state-lane-backlog
-asks_at_once = 4  # --asks-at-once
 query_fuel = 1000000000  # --query-fuel
 proven_closes = 4  # --proven-closes
 

@@ -17,7 +17,6 @@ use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _, AsyncWriteExt as _};
 use tokio_util::io::ReaderStream;
 
 use super::{Kept, MANIFEST, RUNTIME};
-use crate::turns::Asker;
 use crate::wire::snapshot::{Ask, Part, Resume};
 use crate::{Error, Result};
 
@@ -29,15 +28,15 @@ struct Listed {
     len: u64,
 }
 
-pub(crate) async fn served(
+pub(crate) fn served(
     kept: Arc<Kept>,
     ask: Ask,
-    asker: Asker,
-) -> Result<impl Stream<Item = io::Result<Bytes>> + Send + 'static> {
+) -> impl Stream<Item = io::Result<Bytes>> + Send + 'static {
     let head = Bytes::from(framed(&abi::encode(&kept.head)));
-    let runtime = kept.dir.join(RUNTIME);
-    let listed = asker.offload(move || walked(&runtime)).await??;
-    let parts = futures::stream::iter(sent(listed, &ask, kept.height)).flat_map(part);
+    let parts = futures::stream::once(sent(kept.clone(), ask)).flat_map(|listed| match listed {
+        Ok(parts) => futures::stream::iter(parts).flat_map(part).left_stream(),
+        Err(error) => futures::stream::once(ready(Err(error))).right_stream(),
+    });
     let pieces = futures::stream::once(ready(Ok(head)))
         .chain(parts)
         .chain(futures::stream::once(ready(Ok(Bytes::from_static(&END)))))
@@ -46,7 +45,7 @@ pub(crate) async fn served(
         pieces,
         _held: kept,
     };
-    Ok(futures::stream::unfold(answer, next_piece))
+    futures::stream::unfold(answer, next_piece)
 }
 
 struct Answer {
@@ -59,11 +58,16 @@ async fn next_piece(mut answer: Answer) -> Option<(io::Result<Bytes>, Answer)> {
     Some((piece, answer))
 }
 
-fn sent(listed: Vec<Listed>, ask: &Ask, height: u64) -> Vec<(Listed, u64)> {
-    let resume = ask.resume.as_ref();
-    let resume = resume.filter(|resume| resume.height == height);
-    let left = listed.into_iter().filter_map(|file| from(file, resume));
-    left.collect()
+async fn sent(kept: Arc<Kept>, ask: Ask) -> io::Result<Vec<(Listed, u64)>> {
+    let runtime = kept.dir.join(RUNTIME);
+    let listed = crate::offload(move || walked(&runtime))
+        .await
+        .map_err(|error| io::Error::other(error.to_string()))??;
+    let resume = ask.resume.filter(|resume| resume.height == kept.height);
+    Ok(listed
+        .into_iter()
+        .filter_map(|file| from(file, resume.as_ref()))
+        .collect())
 }
 
 fn from(file: Listed, resume: Option<&Resume>) -> Option<(Listed, u64)> {

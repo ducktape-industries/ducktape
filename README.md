@@ -1885,7 +1885,6 @@ live_lane_backlog = 64        # --live-lane-backlog
 live_lane_per_sender = 256    # --live-lane-per-sender
 live_linger_ms = 5000         # --live-linger-ms
 halo_lane_backlog = 64        # --halo-lane-backlog
-asks_at_once = 6              # --asks-at-once; default the CPUs that answer requests: how many asks of one account run at once
 query_fuel = 1000000000       # --query-fuel; default the network's fuel for one frame
 proven_closes = 4             # --proven-closes; default 4: how many closes back a deleted row still proves at the newest close
 
@@ -2289,8 +2288,7 @@ writes a row its last answer was read from: the session ends once the link close
 the carrier, or the client's key no longer acts as its account at home. `GET /v1/live/port` names the QUIC port, or
 none without `--live`, and then clients take the WebSocket. A handshake and a session last until the
 client ends them, its connection ends or the node goes away; neither has a deadline, and a session
-holding nothing stays open. The node looks up whose key a handshake proved in that key's turns
-(`noded::turns`, below), and lets go of a client that says anything before it is answered. A node going away says `GoAway` to every session and every handshake, and
+holding nothing stays open. A node going away says `GoAway` to every session and every handshake, and
 the client dials again once the node answers it; the message's `in_ms` serves older clients alone.
 The last message of a session, that `GoAway` or a refusal, is waited for until the client has it, at
 most `--live-linger-ms`: on QUIC until the client acknowledged it, on a websocket until the client
@@ -3208,55 +3206,6 @@ Nothing here ends on a clock. Where something else fills the disk, the node
 keeps less for others, and where the system does not say how much room there is, it
 keeps what they hold.
 
-**Nobody waits behind a stranger's questions.** A key costs its maker nothing, so no count
-of keys, connections or asks says whom a node should serve. What a request has the node
-work out runs in turns (`noded::turns`), in the line of whoever asks. Each account has a
-line of its own, by the key that signed the ask or its read pass, and so has the node of
-each member and of each network linked here. Whoever has neither, or signs nothing, shares
-one line with all the others like it. A line works on as many asks at once as the node
-has CPUs to answer with (`--asks-at-once`), and the rest of it waits, the first to come
-first.
-
-- There is room for as many bytes to wait as that many of the largest requests take. While
-  some is left, any line may use it. Once there is none, a line that holds its even share
-  already is refused its next ask at once, with `429` and the reason, and one that holds
-  less is still taken, its first ask whatever its size. So a flood of new keys makes
-  strangers wait for each other, a newcomer without an account is served as strangers leave
-  room, and accounts that flood get an even share each, whichever asks the most.
-- Telling who asks costs no one their turn. A key this node looked up before, and a
-  member's node, is known by the key the ask claims, and its signature is checked at once.
-  Whose line that is, is asked again for every turn: once identity's state moves, the key's
-  account is looked up again in the line it had, so a key its account let go leaves that line
-  with its next turn, and one that was just given an account joins that account's, a watch
-  open all the while included. Any other signature is checked and looked up in a line of its
-  own, for keys not met yet, and so is each one of a scheme far slower to check than to send
-  (SLH-DSA), or claiming such a key would cost the node much and the sender little. A node
-  that starts has met none, so a flood can hold up an account's first ask to it, and no later
-  one.
-- A turn is held for work alone, never while an ask waits for something else: a block it is
-  anchored at, a blob another node holds, a reader that takes its answer slowly. An answer
-  of blobs takes a turn for each, and one it finds no room for ends the answer: no record
-  ever says a blob is missing that this node had no room to read. Each standing query of a
-  watch runs in its signer's turns, and a watch that brings one this node has no room to
-  check ends, to be opened again. A frame waits for the pool in a queue of its line apart
-  from its reads, as many at once, so one the pool is slow to take holds up none of them.
-- A device a coordinator introduces is looked up in the turns of the account that vouches for
-  it, else in its own. Where there is no room it is not dialed, just as one nobody vouches for
-  is not, and is introduced again when it next links to a coordinator. A live client's
-  handshake is checked and looked up in its key's turns as well, but it waits for them
-  however little room there is: its connection stands open either way, and it leaves the line
-  with it.
-- What a block has the node look up again for what is open already (whose key a live session
-  is, whether its grants stand) is the node's own work and waits for no turn, so a node with
-  no room takes nothing from a person that the chain did not.
-- What a node answers from memory (its status, its tip) takes no turn, and neither does
-  what it asks of others for a request: `/v1/lane/call`, and the newest catalog, read where
-  the release channel publishes it.
-
-An asker that is refused decides when to ask again. No client here does so on its own at
-once: a halo does at the next head it hears of, a node that joins a block time later, and
-the app says the read failed.
-
 The same holds for every file a block lets go of: a segment the store has
 compacted away goes on the store's thread once a flush, a block's or its own,
 has written the rows that stop naming it, and an upload no block can land any
@@ -3630,10 +3579,9 @@ standing query whose read set the block wrote, run again at that block's
 view, whose answer differs from the last one sent. A socket holds at most one
 unsent block: until the client can take it, newer blocks merge into it (their
 writes joined, the newer value winning) and no query runs again.
-`Outcome::Moved` says the node could not run the query (out of fuel, code it
-lacks, a host error, or no room for it among what its signer has waiting here)
-and the client asks it itself. A query's clock is not a read, so a query whose
-answer moves only with time is not run again.
+`Outcome::Moved` says the node could not run the query again (out of fuel,
+code it lacks, a host error) and the client asks it itself. A query's clock
+is not a read, so a query whose answer moves only with time is not run again.
 With `flushed` the socket watches the flushed layer instead, and only keys
 cross it: each frame the node predicts whose op flushes is sent at once as
 `Pushed::Flushed { height, writes, answers }`, `height` the block it was

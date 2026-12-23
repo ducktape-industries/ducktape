@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# A ducktape release's builds: `ops/release-ducktape.sh programs <out>` packs the programs a founding unpacks, offering the networks the file ANCHORS names, with the file COORDINATORS as the pack's `coordinators.toml`, and recording the commit that holds the two, `web <out>` packs the web app a node serves from the app checkout Forge pinned for this run, and `<target> <out>` builds the node and halo for one target, each stamped with the core commit it builds (DUCKTAPE_COMMIT), and ducktape-found, the founding CLI, from the app commit the web pack was built at (its app.commit), their paths neutral (ops/neutral-paths.sh) and checked in each binary. `founds <out>` starts the node this release built and asks it once with the ducktape-found beside it, and fails when the node turns that command away.
+# A ducktape release's builds: `ops/release-ducktape.sh programs <out>` packs the programs a founding unpacks, offering the networks the file ANCHORS names, with the file COORDINATORS as the pack's `coordinators.toml`, and recording the commit that holds the two, `web <out>` packs the web app a node serves from the app checkout Forge pinned for this run, and `<target> <out>` builds the node and halo for one target, each stamped with the core commit it builds (DUCKTAPE_COMMIT), and ducktape-found, the founding CLI, from the app commit the web pack was built at (its app.commit), their paths neutral (ops/neutral-paths.sh) and checked in each binary.
 # The release workflows run each in a check of its own; ops/README.md § A ducktape release says where the outputs are published.
 set -euo pipefail
-what=${1:?programs, web, founds, or the target triple to build for}
+what=${1:?programs, web, or the target triple to build for}
 out=${2:?the folder the check keeps}
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 mkdir -p "$out"
@@ -33,24 +33,6 @@ packed = json.load(open(written))
 record = {"commit": core, "time": core_time, **packed, "anchors": anchors, "anchors_time": anchors_time}
 open(written, "w").write(json.dumps(record) + "\n")
 PY
-  exit 0
-fi
-
-if [[ "$what" == founds ]]; then
-  built=${NEEDS:?the outputs of the linux-x86_64 job}/linux-x86_64
-  for binary in ducktape ducktape-found; do
-    install -m 755 "$built/$binary-linux-x86_64" "$scratch/$binary"
-  done
-  node=("$scratch/ducktape" --workspace "$scratch/node")
-  address=$("${node[@]}" start | python3 -c 'import json, sys; print(json.load(sys.stdin)["address"])')
-  ended=0
-  "$scratch/ducktape-found" --node "$address" --workspace "$scratch/account" \
-    --code-file "$scratch/node/setup-code" </dev/null || ended=$?
-  "${node[@]}" stop
-  if [[ "$ended" != 3 ]]; then
-    echo "ducktape-found of this release ended $ended on this release's own node, where 3 says the node took its ask: nobody could found a network with this release" >&2
-    exit 1
-  fi
   exit 0
 fi
 
