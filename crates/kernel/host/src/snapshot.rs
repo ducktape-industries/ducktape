@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
 use std::num::NonZeroU64;
+use std::path::Path;
 use std::sync::Arc;
 
 use abi::kernel::validators;
@@ -267,7 +268,7 @@ where
                 missing.insert(id);
             }
         }
-        for code in programs_of(&view)?.into_values() {
+        for code in self.loaded.codes() {
             let unread = after.is_none_or(|after| code > after);
             let here = next.is_none_or(|next| code <= next);
             let paged = unread && here;
@@ -306,18 +307,22 @@ where
     }
 
     pub async fn readable(&self, id: &BlobId, time: u64) -> Result<bool> {
+        if self.loaded.names(id) {
+            return Ok(true);
+        }
         let height = self.height()?;
         self.readable_in(id, height, time, &Overlay::default(), &Stage::default())
             .await
     }
 
+    pub fn images(&self) -> &'a Path {
+        self.loaded.images()
+    }
+
     pub async fn unnamed(&self, ids: &BTreeSet<BlobId>, time: u64) -> Result<Vec<BlobId>> {
-        let running: BTreeSet<BlobId> = self.programs()?.into_values().collect();
         let mut unnamed = Vec::new();
         for id in ids {
-            let named = running.contains(id)
-                || self.blobs.retention().kept(id)?
-                || self.readable(id, time).await?;
+            let named = self.blobs.retention().kept(id)? || self.readable(id, time).await?;
             if !named {
                 unnamed.push(*id);
             }

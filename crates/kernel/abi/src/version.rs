@@ -52,6 +52,8 @@ versions! {
     Upgraded,
     /// The reply of a read comes in the frame that answers it, and its caller goes on at once.
     Replied,
+    /// New code runs once a quorum of the validators signed that they prepared it.
+    Prepared,
 }
 
 impl Version {
@@ -84,6 +86,7 @@ mod tests {
             (14, "Told"),
             (15, "Upgraded"),
             (16, "Replied"),
+            (17, "Prepared"),
         ]
         .map(|(number, name)| (number, name.to_owned()));
         assert_eq!(numbered, given);

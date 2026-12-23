@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use abi::AccountNumber;
 use abi::kernel::awaits::{Answer, FrameId, Ticket};
 use abi::kernel::ownership::{self, Write};
+use abi::version::Version;
 use abi::{
     BlobId, Cause, Env, HostOp, HostReply, Invocation, ItemRef, Message, Origin, Outcome,
     ProgramCall, ProgramId, Receipt, Refusal, Roles, reason, role,
@@ -12,7 +13,7 @@ use abi::{
 use blob::{Blobs, Decoded, Layered, Stage};
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
-use runtime::{Code, Fault, Ran, Runtime, Side, Suspended, price};
+use runtime::{Code, Fault, Ran, Recipe, Runtime, Side, Suspended, price};
 use state::{Committed, Overlay, Reads, View};
 
 use crate::clock::{Clock, Entered, Owner, Wait};
@@ -33,7 +34,7 @@ pub struct Loaded {
     places: Places,
     follows_from: u64,
     calls_follow_from: u64,
-    prepared: Prepared,
+    before: BTreeMap<ProgramId, Slot>,
     images: PathBuf,
 }
 
@@ -46,10 +47,11 @@ enum Rules {
     Bounded,
 }
 
-#[derive(Clone, Default)]
-struct Prepared(Arc<Mutex<BTreeMap<BlobId, Compiled>>>);
-
 type Cell = Arc<Mutex<Option<std::result::Result<Code, Fault>>>>;
+
+fn locked<T>(kept: &Mutex<T>) -> MutexGuard<'_, T> {
+    kept.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// One code as each rules' engine compiled it, once something ran it there.
 #[derive(Clone, Default)]
@@ -66,16 +68,6 @@ impl Compiled {
             Rules::Counted => &self.counted,
             Rules::Bounded => &self.bounded,
         }
-    }
-}
-
-impl Prepared {
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<BlobId, Compiled>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn of(&self, code: &BlobId) -> Compiled {
-        self.lock().get(code).cloned().unwrap_or_default()
     }
 }
 
@@ -154,6 +146,28 @@ pub enum Slot {
     Awaiting { code: BlobId },
 }
 
+impl Slot {
+    pub fn code(&self) -> BlobId {
+        match self {
+            Slot::Running { code, .. } | Slot::Awaiting { code } => *code,
+        }
+    }
+
+    fn runs(&self, asked: &BlobId) -> Option<&Compiled> {
+        match self {
+            Slot::Running { code, compiled } if code == asked => Some(compiled),
+            Slot::Running { .. } | Slot::Awaiting { .. } => None,
+        }
+    }
+
+    fn compiled(&self) -> Compiled {
+        match self {
+            Slot::Running { compiled, .. } => compiled.clone(),
+            Slot::Awaiting { .. } => Compiled::default(),
+        }
+    }
+}
+
 pub struct Rulings {
     pub counted_depth_from: u64,
     pub metered_from: u64,
@@ -183,7 +197,7 @@ impl Loaded {
             places: Places::default(),
             follows_from: rulings.follows_from,
             calls_follow_from: rulings.calls_follow_from,
-            prepared: Prepared::default(),
+            before: BTreeMap::new(),
             images,
         }
     }
@@ -192,13 +206,11 @@ impl Loaded {
         &self.images
     }
 
-    pub fn sweep_images(&self) {
+    pub fn sweep_images(&self, named: &BTreeSet<BlobId>) {
         let codes = self
-            .programs
-            .values()
-            .map(|slot| match slot {
-                Slot::Running { code, .. } | Slot::Awaiting { code } => blob::name_of(code),
-            })
+            .codes()
+            .chain(named.iter().copied())
+            .map(|code| blob::name_of(&code))
             .collect();
         let runtimes = [&self.native, &self.counted, &self.bounded];
         Runtime::sweep_kept(&self.images, &runtimes, &codes);
@@ -257,6 +269,25 @@ impl Loaded {
             true => Rules::Bounded,
             false => Rules::Native,
         }
+    }
+
+    /// What code that runs may be asked to run on: the engine of this height, and the two a vote
+    /// on the limits moves it between, `Bounded` for queries too.
+    fn running_at(&self, height: u64) -> BTreeSet<Rules> {
+        [self.rules_at(height), Rules::Counted, Rules::Bounded].into()
+    }
+
+    /// What a code must compile on before no block compiles it: all it may run on, and the engine
+    /// that admits it.
+    fn compiling_at(&self, height: u64) -> BTreeSet<Rules> {
+        let mut compiling = self.running_at(height);
+        compiling.insert(self.admitting_at(height));
+        compiling
+    }
+
+    pub fn recipes(&self, height: u64) -> Vec<Recipe> {
+        let compiling = self.compiling_at(height).into_iter();
+        compiling.map(|rules| self.engine(rules).recipe()).collect()
     }
 
     fn engine(&self, rules: Rules) -> &Runtime {
@@ -333,20 +364,12 @@ impl Loaded {
         id: &BlobId,
         height: u64,
     ) -> Result<Option<std::result::Result<Compiled, Fault>>> {
-        let compiled = self.prepared.of(id);
+        let compiled = Compiled::default();
         let admitted = self.compile(self.admitting_at(height), &compiled, id, blobs)?;
         Ok(admitted.map(|admitted| admitted.map(|_| compiled)))
     }
 
-    fn compiling_at(&self, height: u64) -> BTreeSet<Rules> {
-        [
-            self.admitting_at(height),
-            self.rules_at(height),
-            Rules::Bounded,
-        ]
-        .into()
-    }
-
+    /// Compiles what a founding runs, all at once: the founding maps the images this leaves.
     pub fn compile_all(
         &self,
         codes: &BTreeSet<BlobId>,
@@ -358,8 +381,8 @@ impl Loaded {
             let started: Vec<_> = codes
                 .iter()
                 .map(|code| {
-                    let compiled = self.prepared.lock().entry(*code).or_default().clone();
                     scope.spawn(move || {
+                        let compiled = Compiled::default();
                         compiling.iter().try_for_each(|rules| {
                             self.compile(*rules, &compiled, code, blobs).map(|_| ())
                         })
@@ -372,39 +395,6 @@ impl Loaded {
                     .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
             })
         })
-    }
-
-    pub fn prepare(&self, scheduled: &BTreeSet<BlobId>, height: u64, blobs: &Blobs) {
-        let mut prepared = self.prepared.lock();
-        prepared.retain(|code, _| scheduled.contains(code));
-        for code in scheduled {
-            if prepared.contains_key(code) || !matches!(blobs.has(code), Ok(true)) {
-                continue;
-            }
-            let compiled = Compiled::default();
-            prepared.insert(*code, compiled.clone());
-            let compiling: Vec<(Runtime, Cell)> = self
-                .compiling_at(height)
-                .into_iter()
-                .map(|rules| (self.engine(rules).clone(), compiled.under(rules).clone()))
-                .collect();
-            let (code, blobs, images) = (*code, blobs.clone(), self.images.clone());
-            let started = std::thread::Builder::new()
-                .name("prepare-code".to_owned())
-                .spawn(move || {
-                    let stage = Stage::default();
-                    let layered = Layered {
-                        stage: &stage,
-                        blobs: &blobs,
-                    };
-                    for (engine, cell) in &compiling {
-                        let _ = compiled_once(engine, cell, &code, &layered, &images);
-                    }
-                });
-            if started.is_err() {
-                prepared.remove(&code);
-            }
-        }
     }
 
     pub fn module_at(
@@ -443,9 +433,51 @@ impl Loaded {
     }
 
     pub fn admit(&mut self, program: ProgramId, code: BlobId, compiled: Compiled) -> Option<Slot> {
-        self.prepared.lock().remove(&code);
         self.programs
             .insert(program, Slot::Running { code, compiled })
+    }
+
+    pub fn keep_before(&mut self, program: &str, replaced: Slot) {
+        self.before.insert(program.to_owned(), replaced);
+    }
+
+    pub fn before(&self, program: &str) -> Option<BlobId> {
+        self.before.get(program).map(Slot::code)
+    }
+
+    /// The codes the chain itself names, whoever holds their blobs: what each program runs and
+    /// what it ran just before.
+    pub fn codes(&self) -> impl Iterator<Item = BlobId> + '_ {
+        let slots = self.programs.values().chain(self.before.values());
+        slots.map(Slot::code)
+    }
+
+    pub fn names(&self, code: &BlobId) -> bool {
+        self.codes().any(|named| named == *code)
+    }
+
+    pub fn runs(&self, code: &BlobId) -> bool {
+        self.programs.values().any(|slot| slot.code() == *code)
+    }
+
+    pub fn took_in(&self, program: &str, code: &BlobId) -> bool {
+        self.runs(code) || self.before(program) == Some(*code)
+    }
+
+    /// `code` on the engine a query runs on, if `program` runs it or ran it just before.
+    pub fn taken_in(
+        &self,
+        program: &str,
+        code: &BlobId,
+        blobs: &Layered<'_>,
+    ) -> Result<Option<std::result::Result<Code, Fault>>> {
+        let slots = [self.programs.get(program), self.before.get(program)];
+        let mut slots = slots.into_iter().flatten();
+        let Some(slot) = slots.find(|slot| slot.code() == *code) else {
+            return Ok(None);
+        };
+        let compiled = self.compile(Rules::Bounded, &slot.compiled(), code, blobs)?;
+        compiled.map(Some).ok_or(Error::BlobUnavailable(*code))
     }
 
     pub fn put_back(&mut self, program: &str, replaced: Option<Slot>) {
@@ -461,6 +493,7 @@ impl Loaded {
 
     pub fn unload(&mut self, program: &str) {
         self.programs.remove(program);
+        self.before.remove(program);
         self.places.placed.remove(program);
     }
 
@@ -532,6 +565,9 @@ impl Loaded {
         if let Some(slot) = self.programs.remove(from) {
             self.programs.insert(to.clone(), slot);
         }
+        if let Some(slot) = self.before.remove(from) {
+            self.before.insert(to.clone(), slot);
+        }
         self.places.placed.remove(from);
         self.places.placed.insert(to, place);
     }
@@ -539,6 +575,7 @@ impl Loaded {
     pub fn sync(
         &mut self,
         wanted: &BTreeMap<ProgramId, BlobId>,
+        before: &BTreeMap<ProgramId, BlobId>,
         height: u64,
         blobs: &Blobs,
     ) -> Result<()> {
@@ -548,11 +585,34 @@ impl Loaded {
             .iter()
             .filter(|(program, code)| self.running(program) != Some(*code))
             .collect();
-        let loaded = &*self;
+        for (program, slot) in self.slots(stale, height, blobs)? {
+            self.programs.insert(program, slot);
+        }
+        self.before
+            .retain(|program, _| before.contains_key(program));
+        let stale: Vec<(&ProgramId, &BlobId)> = before
+            .iter()
+            .filter(|(program, code)| {
+                let before = self.before.get(*program);
+                before.is_none_or(|slot| slot.runs(code).is_none())
+            })
+            .collect();
+        for (program, slot) in self.slots(stale, height, blobs)? {
+            self.before.insert(program, slot);
+        }
+        Ok(())
+    }
+
+    fn slots(
+        &self,
+        stale: Vec<(&ProgramId, &BlobId)>,
+        height: u64,
+        blobs: &Blobs,
+    ) -> Result<Vec<(ProgramId, Slot)>> {
         let slots: Vec<Result<Slot>> = std::thread::scope(|scope| {
             let loading: Vec<_> = stale
                 .iter()
-                .map(|(_, code)| scope.spawn(move || loaded.slot(code, height, blobs)))
+                .map(|(_, code)| scope.spawn(move || self.slot(code, height, blobs)))
                 .collect();
             loading
                 .into_iter()
@@ -562,10 +622,11 @@ impl Loaded {
                 })
                 .collect()
         });
-        for ((program, _), slot) in stale.iter().zip(slots) {
-            self.programs.insert((*program).clone(), slot?);
-        }
-        Ok(())
+        let programs = stale.into_iter().map(|(program, _)| program.clone());
+        programs
+            .zip(slots)
+            .map(|(program, slot)| Ok((program, slot?)))
+            .collect()
     }
 
     fn slot(&self, code: &BlobId, height: u64, blobs: &Blobs) -> Result<Slot> {
@@ -575,7 +636,7 @@ impl Loaded {
             blobs,
         };
         let compiled = Compiled::default();
-        for rules in BTreeSet::from([self.rules_at(height), Rules::Bounded]) {
+        for rules in self.running_at(height) {
             let held = self.compile(rules, &compiled, code, &layered)?.is_some();
             if !held {
                 return Ok(Slot::Awaiting { code: *code });
@@ -602,7 +663,7 @@ fn compiled_once(
     blobs: &Layered<'_>,
     images: &Path,
 ) -> Result<Option<std::result::Result<Code, Fault>>> {
-    let mut compiled = cell.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut compiled = locked(cell);
     if let Some(compiled) = &*compiled {
         return Ok(Some(compiled.clone()));
     }
@@ -613,7 +674,7 @@ fn compiled_once(
     Ok(Some(compiled.insert(loaded).clone()))
 }
 
-fn code_body(id: &BlobId, blobs: &Layered<'_>) -> Result<Option<Vec<u8>>> {
+pub(crate) fn code_body(id: &BlobId, blobs: &Layered<'_>) -> Result<Option<Vec<u8>>> {
     let Some(framed) = blobs.framed(id)? else {
         return Ok(None);
     };
@@ -743,11 +804,13 @@ impl Pieces {
             return 0;
         }
         let (first, last) = (offset / blob::FRAME_BYTES, (end - 1) / blob::FRAME_BYTES);
-        let mut paid = self.paid.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut paid = locked(&self.paid);
         let kept = paid.replace((*id, last)) == Some((*id, first));
         (last - first + 1 - u64::from(kept)).saturating_mul(price::BLOB_FRAME_READ)
     }
 }
+
+type Replaying = std::result::Result<(Runtime, Code), HostReply>;
 
 struct Reader<'r, E>
 where
@@ -878,6 +941,38 @@ where
         Ok(root)
     }
 
+    fn taken_in(&self, replay: &abi::session::Replay) -> Result<Replaying> {
+        let loaded = self.world.loaded;
+        let program = loaded.current(&replay.program, self.env.height);
+        let refused = match loaded.taken_in(program, &replay.code, &self.blobs())? {
+            Some(Ok(code)) => return Ok(Ok((session::budgeted(loaded.queries()), code))),
+            Some(Err(fault)) => Refusal::new(reason::INVALID_INPUT, fault.to_string()),
+            None => Refusal::new(
+                reason::WRONG_STATE,
+                "the session's program neither runs this code nor ran it just before",
+            ),
+        };
+        Ok(Err(HostReply::Refused(refused)))
+    }
+
+    fn compiled(&self, code: &BlobId, len: u64, fuel: &mut Option<u64>) -> Result<Replaying> {
+        if !self.world.pays(fuel, price::compiled(len)) {
+            return Ok(Err(unpaid()));
+        }
+        let runtime = match self.world.loaded.metered_at(self.env.height) {
+            true => session::bounded(),
+            false => self.world.loaded.runtime(self.env.height).clone(),
+        };
+        let body = code_body(code, &self.blobs())?.ok_or(Error::BlobUnavailable(*code))?;
+        Ok(match runtime.load(&body) {
+            Ok(code) => Ok((runtime, code)),
+            Err(fault) => Err(HostReply::Refused(Refusal::new(
+                reason::INVALID_INPUT,
+                fault.to_string(),
+            ))),
+        })
+    }
+
     async fn replayed(
         &self,
         replay: abi::session::Replay,
@@ -889,28 +984,20 @@ where
                 "only the program bound to the sessions role replays a session's tick",
             )));
         }
-        let runtime = match self.world.loaded.metered_at(self.env.height) {
-            true => session::bounded(),
-            false => self.world.loaded.runtime(self.env.height).clone(),
-        };
         let Some(header) = self.stat(&replay.code, fuel).await? else {
             return Ok(HostReply::Refused(Refusal::new(
                 reason::NOT_FOUND,
                 "the session's code is no blob this network holds",
             )));
         };
-        if !self.world.pays(fuel, price::compiled(header.len)) {
-            return Ok(unpaid());
-        }
-        let code = match code_body(&replay.code, &self.blobs())?.map(|body| runtime.load(&body)) {
-            None => return Err(Error::BlobUnavailable(replay.code)),
-            Some(Err(fault)) => {
-                return Ok(HostReply::Refused(Refusal::new(
-                    reason::INVALID_INPUT,
-                    fault.to_string(),
-                )));
-            }
-            Some(Ok(code)) => code,
+        let prepared = self.world.version >= Version::Prepared as u64;
+        let replaying = match prepared {
+            true => self.taken_in(&replay)?,
+            false => self.compiled(&replay.code, header.len, fuel)?,
+        };
+        let (runtime, code) = match replaying {
+            Ok(replaying) => replaying,
+            Err(refused) => return Ok(refused),
         };
         let state: session::State = replay.state.into_iter().collect();
         let starts_from_the_named_root = session::state_root(&state) == replay.prev_root;
@@ -1983,9 +2070,8 @@ mod kernel_tests {
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::Path;
-    use std::sync::Arc;
 
-    use super::{Limits, Loaded, Rules, Rulings, Slot};
+    use super::{Error, Limits, Loaded, Rules, Rulings, Slot};
     use abi::HashKind;
     use blob::{Blobs, Layered, Stage};
 
@@ -2040,63 +2126,115 @@ mod tests {
         kept
     }
 
+    fn stamps(images: &Path) -> Vec<std::time::SystemTime> {
+        std::fs::read_dir(images)
+            .unwrap()
+            .flat_map(|engine| std::fs::read_dir(engine.unwrap().path()).unwrap())
+            .map(|file| file.unwrap().metadata().unwrap().modified().unwrap())
+            .collect()
+    }
+
+    fn prepare(loaded: &Loaded, code: &abi::BlobId, height: u64) {
+        let job = runtime::prepare::Job {
+            code: blob::name_of(code),
+            engines: loaded.recipes(height),
+            memory_bytes: u64::MAX,
+            wasm: EMPTY_MODULE.to_vec(),
+        };
+        job.run(&loaded.images).unwrap();
+    }
+
     #[test]
-    fn a_scheduled_code_is_compiled_ahead_and_its_admission_runs_what_was_compiled() {
+    fn a_prepared_code_lands_and_runs_under_either_limits_on_what_was_prepared() {
+        let limits = Some(Limits::default());
+        let cases = [
+            (limits, None, false),
+            (limits, None, true),
+            (None, limits, false),
+            (None, limits, true),
+        ];
+        for (landed, voted, founding) in cases {
+            for height in [COUNTED_FROM - 1, COUNTED_FROM, METERED_FROM] {
+                let dir = tempfile::tempdir().unwrap();
+                let (blobs, code) = held(&dir);
+                let mut loaded = loaded(&dir, landed);
+                let unstaged = Stage::default();
+                let layered = Layered {
+                    stage: &unstaged,
+                    blobs: &blobs,
+                };
+                match founding {
+                    true => loaded
+                        .compile_all(&BTreeSet::from([code]), height, &layered)
+                        .unwrap(),
+                    false => prepare(&loaded, &code, height),
+                }
+                let images = loaded.images.clone();
+                let prepared = (kept(&images), stamps(&images));
+                let compiled = loaded.load(&layered, &code, height);
+                let compiled = compiled.unwrap().unwrap().unwrap();
+                loaded.admit("p".to_owned(), code, compiled);
+                for limits in [landed, voted] {
+                    loaded.set_limits(runtime::Limits::default(), limits);
+                    let ran = loaded.module_at("p", height, &blobs, &unstaged).unwrap();
+                    assert!(matches!(ran, Some(Ok(_))));
+                }
+                assert_eq!((kept(&images), stamps(&images)), prepared);
+            }
+        }
+    }
+
+    #[test]
+    fn a_program_has_taken_in_the_code_it_runs_and_the_one_it_ran_just_before() {
         let dir = tempfile::tempdir().unwrap();
         let (blobs, code) = held(&dir);
         let mut loaded = limited(&dir);
-        loaded.prepare(&BTreeSet::from([code]), METERED_FROM, &blobs);
-        let prepared = loaded.prepared.of(&code);
-        let unstaged = Stage::default();
+        let stage = Stage::default();
         let layered = Layered {
-            stage: &unstaged,
+            stage: &stage,
             blobs: &blobs,
         };
-        let compiled = loaded
-            .load(&layered, &code, METERED_FROM)
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert!(Arc::ptr_eq(&compiled.bounded, &prepared.bounded));
-        assert!(prepared.bounded.lock().unwrap().is_some());
-        loaded.admit("p".to_owned(), code, compiled);
-        assert!(loaded.prepared.lock().is_empty());
-        let ran = loaded
-            .module_at("p", METERED_FROM, &blobs, &unstaged)
-            .unwrap();
-        assert!(matches!(ran, Some(Ok(_))));
-        assert_eq!(super::tests::compiled(&loaded, "p"), vec![Rules::Bounded]);
-    }
-
-    #[test]
-    fn only_codes_still_scheduled_and_held_stay_prepared() {
-        let dir = tempfile::tempdir().unwrap();
-        let (blobs, code) = held(&dir);
+        let taken_in = |loaded: &Loaded, program: &str| {
+            let module = loaded.taken_in(program, &code, &layered).unwrap();
+            module.is_some()
+        };
+        let rows = BTreeMap::from([("p".to_owned(), code)]);
+        loaded.sync(&rows, &BTreeMap::new(), 1, &blobs).unwrap();
+        assert!(taken_in(&loaded, "p") && !taken_in(&loaded, "q"));
+        loaded.sync(&BTreeMap::new(), &rows, 1, &blobs).unwrap();
+        assert!(taken_in(&loaded, "p") && loaded.took_in("p", &code));
+        loaded.rename("p", "q".to_owned(), "p".to_owned());
+        assert!(taken_in(&loaded, "q") && !taken_in(&loaded, "p"));
+        loaded.unload("q");
+        assert!(!taken_in(&loaded, "q") && !loaded.took_in("q", &code));
         let missing = abi::BlobId::Sha256([7; 32]);
-        let loaded = limited(&dir);
-        loaded.prepare(&BTreeSet::from([code, missing]), 1, &blobs);
-        assert_eq!(
-            loaded.prepared.lock().keys().copied().collect::<Vec<_>>(),
-            vec![code]
-        );
-        loaded.prepare(&BTreeSet::new(), 1, &blobs);
-        assert!(loaded.prepared.lock().is_empty());
+        let rows = BTreeMap::from([("p".to_owned(), missing)]);
+        loaded.sync(&BTreeMap::new(), &rows, 1, &blobs).unwrap();
+        assert!(loaded.took_in("p", &missing));
+        let unheld = loaded.taken_in("p", &missing, &layered);
+        assert!(matches!(unheld, Err(Error::BlobUnavailable(id)) if id == missing));
     }
 
     #[test]
-    fn a_node_that_starts_compiles_what_its_next_block_and_its_queries_run_and_nothing_older() {
+    fn a_node_that_starts_compiles_every_engine_a_later_block_may_run_and_nothing_older() {
         let dir = tempfile::tempdir().unwrap();
         let (blobs, code) = held(&dir);
         let wanted = BTreeMap::from([("a".to_owned(), code), ("b".to_owned(), code)]);
         let limits = Some(Limits::default());
         for (next, limits, runs) in [
-            (COUNTED_FROM - 1, None, vec![Rules::Native, Rules::Bounded]),
+            (
+                COUNTED_FROM - 1,
+                None,
+                vec![Rules::Native, Rules::Counted, Rules::Bounded],
+            ),
             (COUNTED_FROM, None, vec![Rules::Counted, Rules::Bounded]),
             (METERED_FROM, None, vec![Rules::Counted, Rules::Bounded]),
-            (METERED_FROM, limits, vec![Rules::Bounded]),
+            (METERED_FROM, limits, vec![Rules::Counted, Rules::Bounded]),
         ] {
             let mut loaded = loaded(&dir, limits);
-            loaded.sync(&wanted, next, &blobs).unwrap();
+            loaded
+                .sync(&wanted, &BTreeMap::new(), next, &blobs)
+                .unwrap();
             assert_eq!(compiled(&loaded, "a"), runs);
             assert_eq!(compiled(&loaded, "b"), runs);
         }
@@ -2109,27 +2247,24 @@ mod tests {
         let images = dir.path().join("images");
         let wanted = BTreeMap::from([("a".to_owned(), code)]);
         let mut first = limited(&dir);
-        first.sync(&wanted, 1, &blobs).unwrap();
+        first.sync(&wanted, &BTreeMap::new(), 1, &blobs).unwrap();
         let kept_first = kept(&images);
-        assert_eq!(kept_first.len(), 2, "a module and its digest");
-        let stamps: Vec<_> = std::fs::read_dir(&images)
-            .unwrap()
-            .flat_map(|engine| std::fs::read_dir(engine.unwrap().path()).unwrap())
-            .map(|file| file.unwrap().metadata().unwrap().modified().unwrap())
-            .collect();
+        assert_eq!(
+            kept_first.len(),
+            4,
+            "a module and its digest for each engine"
+        );
+        let stamped = stamps(&images);
         let mut again = limited(&dir);
-        again.sync(&wanted, 1, &blobs).unwrap();
-        again.sweep_images();
+        again.sync(&wanted, &BTreeMap::new(), 1, &blobs).unwrap();
+        again.sweep_images(&BTreeSet::new());
         assert_eq!(kept(&images), kept_first);
-        let restamped: Vec<_> = std::fs::read_dir(&images)
-            .unwrap()
-            .flat_map(|engine| std::fs::read_dir(engine.unwrap().path()).unwrap())
-            .map(|file| file.unwrap().metadata().unwrap().modified().unwrap())
-            .collect();
-        assert_eq!(restamped, stamps);
+        assert_eq!(stamps(&images), stamped);
         let mut emptied = limited(&dir);
-        emptied.sync(&BTreeMap::new(), 1, &blobs).unwrap();
-        emptied.sweep_images();
+        emptied
+            .sync(&BTreeMap::new(), &BTreeMap::new(), 1, &blobs)
+            .unwrap();
+        emptied.sweep_images(&BTreeSet::new());
         assert!(kept(&images).is_empty());
     }
 
@@ -2178,7 +2313,9 @@ mod tests {
         let (blobs, code) = held(&dir);
         let mut loaded = limited(&dir);
         let wanted = BTreeMap::from([("a".to_owned(), code)]);
-        loaded.sync(&wanted, METERED_FROM, &blobs).unwrap();
+        loaded
+            .sync(&wanted, &BTreeMap::new(), METERED_FROM, &blobs)
+            .unwrap();
         let limits = Limits {
             fuel: 7,
             memory_bytes: 1 << 20,
@@ -2191,6 +2328,6 @@ mod tests {
         );
         let runtime = loaded.runtime(METERED_FROM);
         assert_eq!(runtime.limits().memory_bytes, Some(1 << 20));
-        assert_eq!(compiled(&loaded, "a"), vec![Rules::Bounded]);
+        assert_eq!(compiled(&loaded, "a"), vec![Rules::Counted, Rules::Bounded]);
     }
 }

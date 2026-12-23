@@ -32,6 +32,7 @@ light = { workspace = true }
 program-client = { workspace = true }
 rand = { version = "0.10", features = ["sys_rng"] }
 rand_core = { workspace = true }
+runtime = { workspace = true }
 rustix = { workspace = true }
 sandbox = { workspace = true }
 session = { workspace = true }
@@ -46,4 +47,6 @@ tikv-jemallocator = { workspace = true }
 
 [dev-dependencies]
 borsh = { workspace = true }
+fixture-wasm = { workspace = true }
 tempfile = { workspace = true }
+wat = "1"

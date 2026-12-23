@@ -96,6 +96,12 @@ impl Activations {
 }
 
 pub const UNADMITTED: &[u8] = b"unadmitted/";
+/// The code a program is to run once a quorum of the validators signed that they prepared it.
+pub const UNPREPARED: &[u8] = b"unprepared/";
+/// The code a program ran before the one it runs, which it may go back to and be replayed on.
+pub const BEFORE: &[u8] = b"before/";
+/// The bytes one preparation of a code may hold, where a vote moved it.
+pub const PREPARATION_MEMORY: &[u8] = b"preparation_memory";
 
 /// A roster entry whose code the kernel refused: that code, a digest of what decided it, and why.
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -129,6 +135,14 @@ pub fn unadmitted(program: &str) -> Vec<u8> {
     [UNADMITTED, program.as_bytes()].concat()
 }
 
+pub fn unprepared(program: &str) -> Vec<u8> {
+    [UNPREPARED, program.as_bytes()].concat()
+}
+
+pub fn before(program: &str) -> Vec<u8> {
+    [BEFORE, program.as_bytes()].concat()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Setting {
     pub row: &'static [u8],
@@ -152,6 +166,13 @@ pub fn setting(name: &str, value: &[u8]) -> Option<Setting> {
                 row: BLOCK_TIME_MS,
                 since: Some(PACED_SINCE),
                 began: Version::Growth,
+            })
+        }
+        abi::kernel::validators::PREPARATION_MEMORY => {
+            abi::decode::<u64>(value).is_ok().then_some(Setting {
+                row: PREPARATION_MEMORY,
+                since: None,
+                began: Version::Prepared,
             })
         }
         _ => None,

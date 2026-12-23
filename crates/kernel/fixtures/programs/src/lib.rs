@@ -1,5 +1,5 @@
 use abi::section::schema;
-use abi::{ProgramId, kernel::programs};
+use abi::{BlobId, ProgramId, kernel::programs};
 use borsh::{BorshDeserialize, BorshSchema, BorshSerialize};
 
 #[derive(BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -21,12 +21,16 @@ pub enum Change {
         height: u64,
         told: bool,
     },
+    /// Of how many codes at once it tells who prepared them, or none for a build that knows no
+    /// such question.
+    Tells(Option<u64>),
     HoldRenames,
 }
 
 pub const ROLES: &[u8] = b"roles";
 pub const FOUNDING: &[u8] = b"founding";
 pub const LANDS: &[u8] = b"lands";
+pub const TELLS: &[u8] = b"tells";
 pub const HOLDS_RENAMES: &[u8] = b"holds";
 
 pub fn key(program: &str) -> Vec<u8> {
@@ -45,6 +49,15 @@ pub fn leave_key(program: &str) -> Vec<u8> {
     format!("l/{program}").into_bytes()
 }
 
+pub fn signed_key(code: &BlobId) -> Vec<u8> {
+    [b"s/", code.digest(), b"/"].concat()
+}
+
+pub fn waiting_key(place: &programs::Place) -> Vec<u8> {
+    let (asked, due, program) = place;
+    format!("w/{asked:020}/{due:020}/{program}").into_bytes()
+}
+
 pub fn told_key(height: u64) -> Vec<u8> {
     format!("t/{height:020}").into_bytes()
 }
@@ -58,12 +71,15 @@ pub fn interface() -> std::io::Result<Vec<u8>> {
 #[cfg(target_arch = "wasm32")]
 mod program {
     use abi::kernel::access::{Need, Resource};
-    use abi::{Env, Origin, ProgramId, Refusal, Roles, Scan, kernel::programs, reason};
+    use abi::{
+        BlobId, Env, Origin, Principal, ProgramId, Refusal, Roles, Scan, carrier, kernel::programs,
+        reason,
+    };
     use program::{Execute, Program, Query, Reads};
 
     use crate::{
-        Change, FOUNDING, HOLDS_RENAMES, LANDS, ROLES, hook_key, key, leave_key, rename_key,
-        told_key,
+        Change, FOUNDING, HOLDS_RENAMES, LANDS, ROLES, TELLS, hook_key, key, leave_key, rename_key,
+        signed_key, told_key, waiting_key,
     };
 
     fn refill(
@@ -93,6 +109,78 @@ mod program {
             .collect()
     }
 
+    const PAGE: usize = 2;
+
+    fn named(ctx: &mut Query) -> Result<Vec<programs::Entry>, Refusal> {
+        let rows = ctx.scan(Scan::prefix(b"p/")).into_iter();
+        rows.map(|row| abi::decode(&row.value)).collect()
+    }
+
+    fn prepared(ctx: &mut Query, codes: Vec<BlobId>) -> Result<programs::Reply, Refusal> {
+        let most: Option<u64> = ctx.record(TELLS)?.flatten();
+        let tells = most.is_some_and(|most| codes.len() as u64 <= most);
+        if !tells {
+            return Err(program::kernel_unasked(&programs::Read::Prepared(codes)));
+        }
+        let mut brought = Vec::new();
+        for row in ctx.scan(Scan::prefix(b"w/")) {
+            let waiting: programs::Waiting = abi::decode(&row.value)?;
+            brought.push(waiting.code);
+        }
+        let told = codes.iter().map(|code| {
+            let prefix = signed_key(code);
+            let signed = ctx.scan(Scan::prefix(&prefix)).into_iter();
+            let signed = signed.map(|row| row.key[prefix.len()..].to_vec()).collect();
+            brought.contains(code).then_some(signed)
+        });
+        Ok(programs::Reply::Prepared(told.collect()))
+    }
+
+    fn waiting(
+        ctx: &mut Query,
+        after: Option<programs::Place>,
+    ) -> Result<programs::Reply, Refusal> {
+        let mut rows = Scan::prefix(b"w/");
+        if let Some(after) = after {
+            rows = rows.after(waiting_key(&after));
+        }
+        let rows = ctx.scan(rows).into_iter().take(PAGE);
+        let page: Result<_, Refusal> = rows.map(|row| abi::decode(&row.value)).collect();
+        page.map(programs::Reply::Waiting)
+    }
+
+    fn asked_for(ctx: &mut Execute, env: &Env, entry: &programs::Entry) -> Result<(), Refusal> {
+        for row in ctx.scan(Scan::prefix(b"w/")) {
+            let waiting: programs::Waiting = abi::decode(&row.value)?;
+            if waiting.place.2 == entry.program {
+                ctx.delete(row.key);
+            }
+        }
+        let by = match env.sender {
+            Some(Principal::Account(account)) => Some(account),
+            _ => None,
+        };
+        let waiting = programs::Waiting {
+            place: (env.height, env.height + 1, entry.program.clone()),
+            code: entry.code,
+            by,
+        };
+        ctx.put(waiting_key(&waiting.place), &waiting);
+        Ok(())
+    }
+
+    fn landed(ctx: &mut Execute, height: u64, open: &[ProgramId]) -> Result<(), Refusal> {
+        for row in ctx.scan(Scan::prefix(b"w/")) {
+            let waiting: programs::Waiting = abi::decode(&row.value)?;
+            let (_, due, program) = &waiting.place;
+            let landed = *due <= height && !open.contains(program);
+            if landed {
+                ctx.delete(row.key);
+            }
+        }
+        Ok(())
+    }
+
     struct Programs;
 
     impl Program for Programs {
@@ -101,7 +189,12 @@ mod program {
             match ask {
                 abi::kernel::Ask::Programs(told) if from_the_kernel => {
                     ctx.put(told_key(env.height), &told);
-                    Ok(())
+                    let programs::Ask::Landed { refused, waits, .. } = told else {
+                        return Ok(());
+                    };
+                    let refused = refused.into_iter().map(|(program, _)| program);
+                    let open: Vec<ProgramId> = refused.chain(waits).collect();
+                    landed(ctx, env.height, &open)
                 }
                 other => Err(program::kernel_unasked(&other)),
             }
@@ -131,7 +224,10 @@ mod program {
                 ctx.put(LANDS, &(env.height + 1));
             }
             match change {
-                Change::Set(entry) => ctx.set(key(&entry.program), abi::encode(&entry)),
+                Change::Set(entry) => {
+                    asked_for(ctx, env, &entry)?;
+                    ctx.set(key(&entry.program), abi::encode(&entry));
+                }
                 Change::Remove(program) => {
                     ctx.delete(key(&program));
                     refill(ctx, |_, named| *named != program, None)?;
@@ -157,9 +253,31 @@ mod program {
                     height,
                     told,
                 } => ctx.set(leave_key(&program), abi::encode(&(height, told))),
+                Change::Tells(most) => ctx.put(TELLS, &most),
                 Change::HoldRenames => ctx.set(HOLDS_RENAMES, Vec::new()),
             }
             Ok(())
+        }
+
+        fn carrier(ctx: &mut Execute, env: &Env, act: carrier::Act) -> Result<(), Refusal> {
+            match (act, &env.origin) {
+                (
+                    carrier::Act::Programs(carrier::programs::Act::Prepared { code }),
+                    Origin::External(key),
+                ) => {
+                    ctx.set([signed_key(&code), key.clone()].concat(), Vec::new());
+                    Ok(())
+                }
+                (other, _) => Err(program::carrier_unasked(&other)),
+            }
+        }
+
+        fn carrier_access(
+            _ctx: &mut Query,
+            _env: &Env,
+            _act: &carrier::Act,
+        ) -> Result<Vec<Need>, Refusal> {
+            Ok(Vec::new())
         }
 
         fn access(_ctx: &mut Query, _env: &Env, _payload: &[u8]) -> Result<Vec<Need>, Refusal> {
@@ -179,15 +297,8 @@ mod program {
                             .iter()
                             .any(|(program, at, _)| *program == entry.program && *at <= height)
                     };
-                    programs::Reply::Programs(
-                        ctx.scan(Scan::prefix(b"p/"))
-                            .into_iter()
-                            .map(|entry| abi::decode(&entry.value))
-                            .collect::<Result<Vec<programs::Entry>, Refusal>>()?
-                            .into_iter()
-                            .filter(|entry| !left(entry))
-                            .collect(),
-                    )
+                    let named = named(ctx)?.into_iter();
+                    programs::Reply::Programs(named.filter(|entry| !left(entry)).collect())
                 }
                 programs::Read::Lands(height) => programs::Reply::Lands(
                     leaving(ctx)?
@@ -218,6 +329,8 @@ mod program {
                         })
                         .collect(),
                 ),
+                programs::Read::Prepared(codes) => prepared(ctx, codes)?,
+                programs::Read::Waiting(after) => waiting(ctx, after)?,
                 other => return Err(program::kernel_unasked(&other)),
             };
             ctx.respond(abi::encode(&reply));

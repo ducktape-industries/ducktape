@@ -1,9 +1,13 @@
 //! An upgrade is tried before it lands: code that does not load, or that does not answer for the
 //! role its program fills, leaves the running code, its waiting calls and the role as they were on
-//! every node alike, and an epoch whose seats cannot be used keeps the ones before it.
+//! every node alike, and an epoch whose seats cannot be used keeps the ones before it. Code nobody
+//! prepared waits for the validators that do, and no block compiles it.
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
 use abi::kernel::programs::{Ask as Told, Entry};
 use abi::kernel::validators;
-use abi::{BlobId, HashKind, HostOp, HostReply, Message, Outcome, Scan, role};
+use abi::{BlobId, HashKind, HostOp, HostReply, Message, Outcome, Scan, carrier, role};
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
@@ -17,8 +21,8 @@ use fixture_wasm::{
     PROGRAMS, RELAY, VALSET,
 };
 use host::{
-    Applied, Block, BlockId, Founding, Genesis, Host, Layer, Limits, NETWORK, PARKED, Submission,
-    Tip,
+    Applied, Block, BlockId, Founding, Genesis, Host, Layer, Limits, Listed, NETWORK, PARKED,
+    Submission, Tip, Wanted,
 };
 
 const SIGNER: &[u8] = b"signer";
@@ -86,11 +90,15 @@ fn block_id(height: u64) -> BlockId {
 }
 
 fn block(height: u64, sent: Vec<(&str, Vec<u8>)>) -> Block {
+    signed_by(SIGNER, height, sent)
+}
+
+fn signed_by(signer: &[u8], height: u64, sent: Vec<(&str, Vec<u8>)>) -> Block {
     let submissions = sent
         .into_iter()
         .enumerate()
         .map(|(n, (target, payload))| Submission {
-            signer: SIGNER.to_vec(),
+            signer: signer.to_vec(),
             anchor: Tip {
                 height: height - 1,
                 id: block_id(height - 1),
@@ -107,6 +115,11 @@ fn block(height: u64, sent: Vec<(&str, Vec<u8>)>) -> Block {
         time: TIME + height,
         submissions,
     }
+}
+
+fn with(mut block: Block, more: Block) -> Block {
+    block.submissions.extend(more.submissions);
+    block
 }
 
 async fn found(context: Ctx, dir: &std::path::Path) -> Host<Ctx> {
@@ -195,6 +208,13 @@ fn refused(host: &Host<Ctx>, program: &str) -> bool {
         .get(NETWORK, row.as_bytes())
         .unwrap()
         .is_some()
+}
+
+fn unprepared(host: &Host<Ctx>, program: &str) -> Option<BlobId> {
+    let row = format!("unprepared/{program}");
+    let kept = host.view(Layer::Confirmed);
+    let kept = kept.get(NETWORK, row.as_bytes()).unwrap();
+    kept.map(|code| abi::decode(&code).unwrap())
 }
 
 fn told(host: &Host<Ctx>, height: u64) -> Option<Told> {
@@ -306,10 +326,12 @@ fn a_refused_upgrade_is_forgotten_once_the_roster_names_code_that_runs() {
 fn the_code_a_program_stops_running_is_deleted_once_nothing_names_it() {
     deterministic::Runner::default().start(|context| async move {
         let stops = [
-            ("replaced", set("fresh", ORACLE)),
-            ("removed", remove("fresh")),
+            ("replaced", vec![set("fresh", ORACLE), set("fresh", PROBE)]),
+            ("removed", vec![remove("fresh")]),
+            ("removed_after", vec![set("fresh", ORACLE), remove("fresh")]),
         ];
-        for (label, stop) in stops {
+        for (label, mut stops) in stops {
+            let last = stops.pop().unwrap();
             let dir = tempfile::tempdir().unwrap();
             let mut host = found(context.child(label), dir.path()).await;
             let code = code_of(RELAY);
@@ -325,8 +347,16 @@ fn the_code_a_program_stops_running_is_deleted_once_nothing_names_it() {
             host.blobs().retention().swept();
             assert!(host.blobs().has(&code).unwrap(), "{label}: it still runs");
 
-            host.apply(block(4, vec![stop])).await.unwrap();
-            quiet(&mut host, 5).await;
+            for stop in stops {
+                host.apply(block(4, vec![stop])).await.unwrap();
+                quiet(&mut host, 5).await;
+                assert_ne!(runs(&host, "fresh"), Some(code), "{label}");
+                host.blobs().retention().swept();
+                assert!(host.blobs().has(&code).unwrap(), "{label}: it just ran");
+            }
+            let height = host.height().unwrap() + 1;
+            host.apply(block(height, vec![last])).await.unwrap();
+            quiet(&mut host, height + 1).await;
             assert_ne!(runs(&host, "fresh"), Some(code), "{label}");
             host.blobs().retention().swept();
             assert!(!host.blobs().has(&code).unwrap(), "{label}");
@@ -717,6 +747,456 @@ fn new_code_that_cannot_move_its_data_leaves_the_old_code_on_the_old_data() {
     let unbroken = deterministic::Runner::default().start(|context| cannot_move(context, false));
     let restarted = deterministic::Runner::default().start(|context| cannot_move(context, true));
     assert_eq!(unbroken, restarted);
+}
+
+fn tells_of(most: Option<u64>) -> (&'static str, Vec<u8>) {
+    change(Change::Tells(most))
+}
+
+fn tells() -> (&'static str, Vec<u8>) {
+    tells_of(Some(u64::MAX))
+}
+
+fn prepared(height: u64, seed: u64, codes: &[&[u8]]) -> Block {
+    let acts = codes.iter().map(|code| {
+        let code = code_of(code);
+        let act = carrier::Act::Programs(carrier::programs::Act::Prepared { code });
+        (carrier::PROGRAM, abi::encode(&act))
+    });
+    signed_by(&key(seed), height, acts.collect())
+}
+
+/// Code that does as `code` does and is another blob.
+fn another(code: &[u8]) -> Vec<u8> {
+    const NAMELESS_SECTION: [u8; 3] = [0, 1, 0];
+    [code, &NAMELESS_SECTION].concat()
+}
+
+fn told_to_wait(programs: &[&str]) -> Option<Told> {
+    Some(Told::Landed {
+        refused: Vec::new(),
+        roles: Vec::new(),
+        waits: programs.iter().map(|it| (*it).to_owned()).collect(),
+    })
+}
+
+async fn reopened(context: Ctx, dir: &std::path::Path, host: Host<Ctx>) -> Host<Ctx> {
+    drop(host);
+    Host::open(context, "net", dir, TIME).await.unwrap()
+}
+
+async fn waits_for_its_quorum(context: Ctx, restarts: bool) -> Vec<[u8; 32]> {
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = found(context.child("found"), dir.path()).await;
+    let sent = vec![
+        tells(),
+        put(RELAY),
+        wait(),
+        set("awaiter", RELAY),
+        set("fresh", RELAY),
+    ];
+    let mut roots = vec![host.apply(block(1, sent)).await.unwrap().root.0];
+    if restarts {
+        host = reopened(context.child("reopened"), dir.path(), host).await;
+    }
+    for height in 2..4 {
+        let applied = quiet(&mut host, height).await;
+        assert!(applied.admissions.is_empty());
+        roots.push(applied.root.0);
+        assert_eq!(runs(&host, "awaiter"), Some(code_of(AWAITER)));
+        assert_eq!(runs(&host, "fresh"), None);
+        assert_eq!(waiting(&host), 1);
+        for program in ["awaiter", "fresh"] {
+            assert_eq!(unprepared(&host, program), Some(code_of(RELAY)));
+            assert!(!refused(&host, program));
+        }
+    }
+    assert_eq!(told(&host, 2), told_to_wait(&["awaiter", "fresh"]));
+    assert_eq!(told(&host, 3), None, "what waits is told once");
+    let signed = host.apply(prepared(4, 1, &[RELAY])).await.unwrap();
+    roots.push(signed.root.0);
+    assert_eq!(runs(&host, "awaiter"), Some(code_of(AWAITER)));
+    if restarts {
+        host = reopened(context.child("again"), dir.path(), host).await;
+    }
+    roots.push(quiet(&mut host, 5).await.root.0);
+    for program in ["awaiter", "fresh"] {
+        assert_eq!(runs(&host, program), Some(code_of(RELAY)), "{program}");
+        assert_eq!(unprepared(&host, program), None, "{program}");
+    }
+    assert_eq!(told(&host, 5), told_to_wait(&[]));
+    roots
+}
+
+#[test]
+fn code_waits_for_a_quorum_that_prepared_it_and_every_node_waits_alike() {
+    let unbroken =
+        deterministic::Runner::default().start(|context| waits_for_its_quorum(context, false));
+    let restarted =
+        deterministic::Runner::default().start(|context| waits_for_its_quorum(context, true));
+    assert_eq!(unbroken, restarted);
+}
+
+#[test]
+fn a_block_that_lands_code_no_compiler_finishes_ends_and_the_network_goes_on() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), dir.path()).await;
+        let endless = fixture_wasm::endless();
+        let sent = vec![tells(), put(&endless), set("awaiter", &endless)];
+        host.apply(block(1, sent)).await.unwrap();
+        quiet(&mut host, 2).await;
+        assert_eq!(runs(&host, "awaiter"), Some(code_of(AWAITER)));
+        network_goes_on(&mut host, 3).await;
+        host.apply(block(12, vec![set("awaiter", ORACLE)]))
+            .await
+            .unwrap();
+        quiet(&mut host, 13).await;
+        assert_eq!(runs(&host, "awaiter"), Some(code_of(ORACLE)));
+    });
+}
+
+#[test]
+fn a_program_goes_back_at_once_to_the_code_it_ran_just_before_and_to_no_older_one() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), dir.path()).await;
+        let sent = vec![tells(), set("probe", ACCESS)];
+        host.apply(block(1, sent)).await.unwrap();
+        quiet(&mut host, 2).await;
+        assert_eq!(runs(&host, "probe"), Some(code_of(ACCESS)));
+        host = reopened(context.child("reopened"), dir.path(), host).await;
+        host.apply(block(3, vec![set("probe", PROBE)]))
+            .await
+            .unwrap();
+        quiet(&mut host, 4).await;
+        assert_eq!(runs(&host, "probe"), Some(code_of(PROBE)));
+        for (height, code) in [(5, RELAY), (7, AWAITER)] {
+            let sent = block(height, vec![put(code), set("oracle", code)]);
+            let sent = with(sent, prepared(height, 1, &[code]));
+            host.apply(sent).await.unwrap();
+            quiet(&mut host, height + 1).await;
+            assert_eq!(runs(&host, "oracle"), Some(code_of(code)));
+        }
+        host.apply(block(9, vec![set("oracle", ORACLE)]))
+            .await
+            .unwrap();
+        quiet(&mut host, 10).await;
+        assert_eq!(runs(&host, "oracle"), Some(code_of(AWAITER)));
+        assert_eq!(unprepared(&host, "oracle"), Some(code_of(ORACLE)));
+    });
+}
+
+/// Deletes a blob the network still names.
+async fn lose(host: &Host<Ctx>, id: BlobId) {
+    let height = host.height().unwrap();
+    let retention = host.blobs().retention();
+    let names_nothing = |_: &[BlobId]| Ok::<_, String>(BTreeSet::<BlobId>::new());
+    retention.committed(height, Arc::new(names_nothing));
+    retention.keep(&[id], height).unwrap();
+    host.mark_unnamed(&BTreeSet::new(), TIME).await.unwrap();
+    host.blobs().retention().swept();
+    assert!(!host.blobs().has(&id).unwrap());
+}
+
+#[test]
+fn the_code_a_program_ran_just_before_stays_with_every_node_once_no_one_holds_it() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), dir.path()).await;
+        let relay = code_of(RELAY);
+        let sent = block(1, vec![tells(), put(RELAY), set("awaiter", RELAY)]);
+        let sent = with(sent, prepared(1, 1, &[RELAY]));
+        host.apply(sent).await.unwrap();
+        quiet(&mut host, 2).await;
+        assert_eq!(runs(&host, "awaiter"), Some(relay));
+        host.apply(block(3, vec![set("awaiter", ORACLE)]))
+            .await
+            .unwrap();
+        quiet(&mut host, 4).await;
+        assert_eq!(runs(&host, "awaiter"), Some(code_of(ORACLE)));
+        let release = abi::encode(&vec![Step::Op(HostOp::BlobRelease(relay))]);
+        host.apply(block(5, vec![("probe", release)]))
+            .await
+            .unwrap();
+        host.mark_unnamed(&BTreeSet::from([relay]), TIME)
+            .await
+            .unwrap();
+        host.blobs().retention().swept();
+        assert!(host.blobs().has(&relay).unwrap());
+        assert!(host.readable(&relay, TIME).await.unwrap());
+        let framed = host.blobs().framed(&relay).unwrap().unwrap();
+        lose(&host, relay).await;
+        assert_eq!(host.missing_blobs().unwrap(), [relay]);
+        host.blobs().write(&relay, &framed).unwrap();
+        host.apply(block(6, vec![set("awaiter", PROBE)]))
+            .await
+            .unwrap();
+        quiet(&mut host, 7).await;
+        host.blobs().retention().swept();
+        assert!(!host.readable(&relay, TIME).await.unwrap());
+        assert!(!host.blobs().has(&relay).unwrap());
+    });
+}
+
+#[test]
+fn a_programs_build_that_counts_no_preparation_takes_code_in_as_it_did() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), dir.path()).await;
+        let sent = vec![tells_of(None), put(RELAY), set("awaiter", RELAY)];
+        host.apply(block(1, sent)).await.unwrap();
+        quiet(&mut host, 2).await;
+        assert_eq!(runs(&host, "awaiter"), Some(code_of(RELAY)));
+    });
+}
+
+#[test]
+fn a_programs_build_that_does_not_know_who_prepared_a_code_fills_the_role_no_more() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), dir.path()).await;
+        let newer = another(PROGRAMS);
+        let sent = vec![tells_of(None), put(&newer), set("programs", &newer)];
+        host.apply(block(1, sent)).await.unwrap();
+        quiet(&mut host, 2).await;
+        assert_eq!(runs(&host, "programs"), Some(code_of(PROGRAMS)));
+        assert!(refused(&host, "programs"));
+        let newest = another(&newer);
+        let sent = vec![tells(), put(&newest), set("programs", &newest)];
+        host.apply(block(3, sent)).await.unwrap();
+        quiet(&mut host, 4).await;
+        assert_eq!(runs(&host, "programs"), Some(code_of(PROGRAMS)));
+        host.apply(prepared(5, 1, &[&newest])).await.unwrap();
+        quiet(&mut host, 6).await;
+        assert_eq!(runs(&host, "programs"), Some(code_of(&newest)));
+    });
+}
+
+#[test]
+fn a_code_whose_signatures_cannot_be_read_waits_and_no_other_waits_with_it() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), dir.path()).await;
+        let codes = [another(ORACLE), another(RELAY), another(AWAITER)];
+        let programs = ["awaiter", "fresh", "young"];
+        let mut sent = vec![tells_of(Some(0))];
+        for (program, code) in programs.iter().zip(&codes) {
+            sent.extend([put(code), set(program, code)]);
+        }
+        let signed = prepared(1, 1, &[&codes[0], &codes[1]]);
+        host.apply(with(block(1, sent), signed)).await.unwrap();
+        for height in 2..4 {
+            quiet(&mut host, height).await;
+            assert_eq!(runs(&host, "awaiter"), Some(code_of(AWAITER)));
+            assert_eq!(runs(&host, "fresh"), None);
+        }
+        let one_at_a_time = vec![tells_of(Some(1))];
+        host.apply(block(4, one_at_a_time)).await.unwrap();
+        quiet(&mut host, 5).await;
+        assert_eq!(runs(&host, "awaiter"), Some(code_of(&codes[0])));
+        assert_eq!(runs(&host, "fresh"), Some(code_of(&codes[1])));
+        assert_eq!(runs(&host, "young"), None);
+        assert_eq!(unprepared(&host, "young"), Some(code_of(&codes[2])));
+    });
+}
+
+#[test]
+fn the_validators_of_the_epoch_a_code_would_run_in_are_the_ones_counted() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), dir.path()).await;
+        let valset = |op: fixture_valset::Op| ("valset", abi::encode(&op));
+        let vote = |motion| valset(fixture_valset::Op::Vote(motion));
+        let enroll = valset(fixture_valset::Op::Enroll {
+            address: None,
+            halo: "v2:1".into(),
+            invite: None,
+        });
+        let promote = vote(fixture_valset::Motion::Promote { key: key(2) });
+        let remove = vote(fixture_valset::Motion::Remove { key: key(1) });
+        let sent = signed_by(&key(2), 1, vec![enroll, promote, remove]);
+        let sent = with(sent, prepared(1, 2, &[RELAY]));
+        let set = vec![tells(), put(RELAY), set("awaiter", RELAY)];
+        host.apply(with(block(1, set), sent)).await.unwrap();
+        for height in 2..EPOCH {
+            quiet(&mut host, height).await;
+            assert_eq!(runs(&host, "awaiter"), Some(code_of(AWAITER)));
+        }
+        quiet(&mut host, EPOCH).await;
+        assert_eq!(host.epoch_validators(1).unwrap(), Some(vec![key(2)]));
+        assert_eq!(runs(&host, "awaiter"), Some(code_of(RELAY)));
+    });
+}
+
+#[test]
+fn a_role_whose_next_program_waits_stays_with_the_one_that_fills_it_until_the_next_runs() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), dir.path()).await;
+        let guard = another(ACCESS);
+        let sent = vec![
+            tells(),
+            put(&guard),
+            set("guard", &guard),
+            fill(role::ACCESS, "guard"),
+            remove("access"),
+        ];
+        host.apply(block(1, sent)).await.unwrap();
+        for height in 2..4 {
+            quiet(&mut host, height).await;
+            assert_eq!(filling(&host, role::ACCESS), Some("access"));
+            assert_eq!(runs(&host, "access"), Some(code_of(ACCESS)));
+        }
+        assert_eq!(told(&host, 2), told_to_wait(&["guard", "access"]));
+        host.apply(prepared(4, 1, &[&guard])).await.unwrap();
+        quiet(&mut host, 5).await;
+        assert_eq!(filling(&host, role::ACCESS), Some("guard"));
+        assert_eq!(runs(&host, "access"), None);
+        assert_eq!(told(&host, 5), told_to_wait(&[]));
+    });
+}
+
+fn wanted(code: &[u8], first: bool) -> Wanted {
+    Wanted {
+        code: code_of(code),
+        by: Some(1),
+        first,
+    }
+}
+
+#[test]
+fn a_node_is_told_each_code_that_waits_once_and_asks_who_signed_for_one() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), dir.path()).await;
+        let guard = another(ACCESS);
+        let more = [another(ORACLE), another(PROBE)];
+        let sent = vec![
+            tells(),
+            put(RELAY),
+            put(&guard),
+            set("awaiter", RELAY),
+            set("access", &guard),
+        ];
+        let later = vec![
+            put(&more[0]),
+            put(&more[1]),
+            set("fresh", &more[0]),
+            set("young", &more[1]),
+            set("old", ORACLE),
+        ];
+        let me = Some(vec![key(1)]);
+        let unsigned = Some(Vec::new());
+        let told = [
+            (
+                block(1, sent),
+                vec![wanted(&guard, true), wanted(RELAY, false)],
+                unsigned.clone(),
+            ),
+            (block(2, Vec::new()), Vec::new(), unsigned.clone()),
+            (
+                block(3, later),
+                vec![
+                    wanted(&more[0], false),
+                    wanted(ORACLE, false),
+                    wanted(&more[1], false),
+                ],
+                unsigned,
+            ),
+            (prepared(4, 1, &[RELAY]), Vec::new(), me),
+            (block(5, Vec::new()), Vec::new(), None),
+        ];
+        let mut listed = Listed::default();
+        for (block, asked, signed) in told {
+            let height = block.height;
+            host.apply(block).await.unwrap();
+            let source = host.source();
+            let preparing = source.preparing(TIME, &mut listed).await.unwrap();
+            assert_eq!(preparing.asked, asked, "at {height}");
+            assert_eq!(preparing.anew, height == 1, "at {height}");
+            assert!(preparing.moved && preparing.counts, "at {height}");
+            assert_eq!(preparing.validators, [key(1)]);
+            let told = source.signers(&code_of(RELAY), TIME, &listed).await;
+            assert_eq!(told.unwrap(), signed, "at {height}");
+        }
+        let again = host.source().preparing(TIME, &mut listed).await.unwrap();
+        assert!(!again.moved && again.asked.is_empty());
+    });
+}
+
+#[test]
+fn a_node_prepares_code_that_runs_now_since_it_may_run_no_more_when_its_change_lands() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), dir.path()).await;
+        let sent = vec![tells(), set("fresh", ORACLE)];
+        host.apply(block(1, sent)).await.unwrap();
+        assert_eq!(runs(&host, "oracle"), Some(code_of(ORACLE)));
+        let mut listed = Listed::default();
+        let source = host.source();
+        let preparing = source.preparing(TIME, &mut listed).await.unwrap();
+        assert_eq!(preparing.asked, [wanted(ORACLE, false)]);
+        let signed = source.signers(&code_of(ORACLE), TIME, &listed).await;
+        assert_eq!(signed.unwrap(), Some(Vec::new()));
+    });
+}
+
+#[test]
+fn a_node_is_told_again_what_waits_once_another_program_fills_a_role() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), dir.path()).await;
+        let (guard, next) = (another(ACCESS), another(ORACLE));
+        let sent = vec![tells(), put(&guard), put(&next), set("guard", &guard)];
+        let sent = with(block(1, sent), prepared(1, 1, &[&guard]));
+        host.apply(sent).await.unwrap();
+        host.apply(block(2, vec![set("access", &next)]))
+            .await
+            .unwrap();
+        host.apply(block(3, vec![fill(role::ACCESS, "guard")]))
+            .await
+            .unwrap();
+        let mut listed = Listed::default();
+        let source = host.source();
+        let preparing = source.preparing(TIME, &mut listed).await.unwrap();
+        assert_eq!(preparing.asked, [wanted(&next, true)]);
+        quiet(&mut host, 4).await;
+        assert_eq!(filling(&host, role::ACCESS), Some("guard"));
+        let source = host.source();
+        let preparing = source.preparing(TIME, &mut listed).await.unwrap();
+        assert!(preparing.moved);
+        assert_eq!(preparing.asked, [wanted(&next, false)]);
+    });
+}
+
+#[test]
+fn a_node_prepares_what_a_programs_build_that_counts_no_preparation_names() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), dir.path()).await;
+        let sent = vec![put(RELAY), set("awaiter", RELAY)];
+        host.apply(block(1, sent)).await.unwrap();
+        let mut listed = Listed::default();
+        let source = host.source();
+        let preparing = source.preparing(TIME, &mut listed).await.unwrap();
+        let code = code_of(RELAY);
+        let named = Wanted {
+            code,
+            by: None,
+            first: false,
+        };
+        assert_eq!(preparing.asked, [named]);
+        assert!(!preparing.counts);
+        let waits = source.signers(&code, TIME, &listed).await.unwrap();
+        assert_eq!(waits, Some(Vec::new()));
+        quiet(&mut host, 2).await;
+        let source = host.source();
+        let preparing = source.preparing(TIME, &mut listed).await.unwrap();
+        assert!(preparing.asked.is_empty());
+        let waits = source.signers(&code, TIME, &listed).await.unwrap();
+        assert_eq!(waits, None);
+    });
 }
 
 #[test]

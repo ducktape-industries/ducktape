@@ -96,6 +96,7 @@ fn load_config(load: LoadSettings) -> LoadConfig {
         asks_at_once: load.asks_at_once,
         query_fuel: load.query_fuel,
         proven_closes: load.proven_closes.unwrap_or(default.proven_closes),
+        prepares: None,
     }
 }
 

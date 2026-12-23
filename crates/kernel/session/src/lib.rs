@@ -41,6 +41,10 @@ pub fn bounded() -> Runtime {
     Runtime::bounded(INPUT_FUEL, INPUT_MEMORY)
 }
 
+pub fn budgeted(runtime: &Runtime) -> Runtime {
+    runtime.rebounded(INPUT_FUEL, INPUT_MEMORY)
+}
+
 pub fn runtime(version: u64, founded: Limits) -> Runtime {
     match version >= Version::Limits as u64 {
         true => bounded(),

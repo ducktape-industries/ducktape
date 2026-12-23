@@ -179,6 +179,8 @@ pub struct LoadConfig {
     pub asks_at_once: Option<NonZeroUsize>,
     pub query_fuel: Option<NonZeroU64>,
     pub proven_closes: NonZeroUsize,
+    /// The binary whose `prepare` compiles new code; a node with none prepares and signs nothing.
+    pub prepares: Option<PathBuf>,
 }
 
 pub const PROVEN_CLOSES: NonZeroUsize = NonZeroUsize::new(4).unwrap();
@@ -203,6 +205,7 @@ impl Default for LoadConfig {
             asks_at_once: None,
             query_fuel: None,
             proven_closes: PROVEN_CLOSES,
+            prepares: None,
         }
     }
 }
@@ -1270,6 +1273,9 @@ async fn start<E: Context>(
         handle.spawn(crate::speaks::speaking(daemon.clone(), declared));
     }
     let leading = crate::sessions::spawn(daemon.clone(), sessions_heard);
+    let preparing = load
+        .prepares
+        .map(|binary| crate::preparing::spawn(daemon.clone(), binary));
     let dialing = context.child("halo_self").spawn({
         let daemon = daemon.clone();
         move |_| crate::halo_self::dialing(daemon)
@@ -1287,6 +1293,7 @@ async fn start<E: Context>(
         move |_| crate::node_halo::running(daemon, kept)
     });
     let mut tasks = vec![relayed, leading, dialing, node_halo];
+    tasks.extend(preparing);
     if let Some((open, record)) = founding_open {
         let base = halo_node::reachable_base(http);
         let network = descriptor.network.clone();

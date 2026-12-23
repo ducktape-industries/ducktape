@@ -1,6 +1,6 @@
 //! The kernel fixture programs as wasm32 bytes, compiled from crates/kernel/fixtures and packed
 //! with the interface each declares by this crate's build script whenever a test suite that loads
-//! them builds.
+//! them builds, and the code no compiler finishes.
 macro_rules! fixtures {
     ($($name:ident => $file:literal),* $(,)?) => {
         $(pub const $name: &[u8] = include_bytes!(concat!(env!("FIXTURE_WASM"), "/", $file, ".wasm"));)*
@@ -24,4 +24,21 @@ fixtures! {
     SCHEDULER => "fixture_scheduler",
     SESSION => "fixture_session",
     VALSET => "fixture_valset",
+}
+
+/// 1,000 nested loops over 2,000 locals: 31 KB the compiler was still on after two hours.
+pub fn endless() -> Vec<u8> {
+    let (depth, locals) = (1000, 2000);
+    let adds = |n: usize| {
+        let (one, other) = (1 + n, 1 + (n * 7 + 1) % locals);
+        format!("(local.set {one} (i64.add (local.get {one}) (local.get {other})))")
+    };
+    let text = format!(
+        "(module (func (param i32) (local {}) {} {} {}))",
+        "i64 ".repeat(locals),
+        "(loop (br_if 0 (local.get 0)) ".repeat(depth),
+        (0..locals).map(adds).collect::<String>(),
+        "(br_if 0 (local.get 0)))".repeat(depth),
+    );
+    wat::parse_str(text).unwrap()
 }

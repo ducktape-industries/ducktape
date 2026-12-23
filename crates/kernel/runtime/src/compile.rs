@@ -1,6 +1,7 @@
 //! Compiling a module: on an engine of the compile's own, built from the loading engine's config,
-//! so the compiler state wasmtime pools per engine goes when the compile ends, and on named threads
-//! whose stack Cranelift's recursion fits in.
+//! so the compiler state wasmtime pools per engine goes when the compile ends, and on threads whose
+//! stack Cranelift's recursion fits in: the node's named ones, or one alone.
+use std::io;
 use std::sync::OnceLock;
 
 use wasmtime::{Engine, Module};
@@ -16,6 +17,25 @@ pub(crate) fn image(engine: &Engine, wasm: &[u8]) -> wasmtime::Result<Vec<u8>> {
     on_compile_threads(|| {
         let compiler = Engine::new(engine.config()).expect("a fixed wasmtime configuration");
         compiler.precompile_module(wasm)
+    })
+}
+
+pub(crate) fn image_on_one_thread(engine: &Engine, wasm: &[u8]) -> wasmtime::Result<Vec<u8>> {
+    let mut config = engine.config().clone();
+    config.parallel_compilation(false);
+    let compiler = Engine::new(&config).expect("a fixed wasmtime configuration");
+    compiler.precompile_module(wasm)
+}
+
+pub(crate) fn on_one_thread<R: Send>(compile: impl FnOnce() -> R + Send) -> io::Result<R> {
+    std::thread::scope(|scope| {
+        let compiling = std::thread::Builder::new()
+            .name("compile".to_owned())
+            .stack_size(COMPILE_THREAD_STACK)
+            .spawn_scoped(scope, compile)?;
+        Ok(compiling
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
     })
 }
 
@@ -62,6 +82,16 @@ mod tests {
             assert_eq!(name, Some(format!("compile-{index}")));
             assert_eq!(usize::from(walked), 2 * DEFAULT_THREAD_STACK / FRAME);
         }
+    }
+
+    #[test]
+    fn a_compile_alone_walks_as_deep_and_makes_what_the_nodes_threads_make() {
+        let walked = on_one_thread(|| walk_deeper_than(2 * DEFAULT_THREAD_STACK)).unwrap();
+        assert_eq!(usize::from(walked), 2 * DEFAULT_THREAD_STACK / FRAME);
+        let engine = Engine::default();
+        let wasm = wat::parse_str("(module (func) (func (param i32)))").unwrap();
+        let alone = image_on_one_thread(&engine, &wasm).unwrap();
+        assert_eq!(alone, image(&engine, &wasm).unwrap());
     }
 
     #[test]

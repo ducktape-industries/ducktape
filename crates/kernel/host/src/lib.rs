@@ -5,6 +5,7 @@ mod limits;
 mod namespace;
 mod parked;
 mod parking;
+mod preparing;
 pub mod protocol;
 mod reads;
 mod scheduling;
@@ -54,6 +55,7 @@ pub use namespace::{
     epoch_validators, place,
 };
 pub use parking::PAGE_FUEL;
+pub use preparing::{Listed, Preparing, Wanted};
 pub use reads::{ReadSet, Written, written};
 pub use runtime::OUT_OF_FUEL;
 pub use snapshot::{Queried, Reached, Snapshot, Source};
@@ -116,6 +118,16 @@ fn roster_of(bytes: &[u8]) -> std::result::Result<Vec<programs::Entry>, Refusal>
     }
 }
 
+fn before_in(view: &View<'_>) -> Result<BTreeMap<ProgramId, BlobId>> {
+    let rows = view.scan(NETWORK, &Scan::prefix(namespace::BEFORE))?;
+    rows.into_iter()
+        .map(|row| {
+            let program = program_id(row.key[namespace::BEFORE.len()..].to_vec())?;
+            Ok((program, abi::decode(&row.value).map_err(corrupt)?))
+        })
+        .collect()
+}
+
 fn unadmitted_in(view: &View<'_>) -> Result<BTreeMap<ProgramId, namespace::Unadmitted>> {
     view.scan(NETWORK, &Scan::prefix(namespace::UNADMITTED))?
         .into_iter()
@@ -146,6 +158,8 @@ pub enum Error {
     ProtocolHistory,
     #[error("the protocol trust record could not be read or installed: {0}")]
     ProtocolFile(std::io::Error),
+    #[error("the programs role does not tell which code waits: {0}")]
+    Waiting(Refusal),
     #[error("upgrade required: the ledger uses protocol {version} from block {from}")]
     UnsupportedProtocol { version: u64, from: u64 },
     #[error("block {got} is out of sequence; the next block is {expected}")]
@@ -960,7 +974,26 @@ where
         let (blobs, loaded, protocol) = code.map_err(Error::Unloaded)??;
         let mut host = Host::assemble(store, blobs, loaded, protocol)?;
         host.learn_renames(now).await?;
+        Box::pin(host.sweep_images()).await?;
         Ok(host)
+    }
+
+    async fn sweep_images(&self) -> Result<()> {
+        if runnable(&self.loaded).is_err() {
+            return Ok(());
+        }
+        let source = self.source();
+        let codes = match source.waiting(None, 0).await {
+            Err(Error::Waiting(_)) => return Ok(()),
+            Err(error) => return Err(error),
+            Ok(Some(waiting)) => waiting.into_iter().map(|it| it.code).collect(),
+            Ok(None) => {
+                let last = source.once_all_landed(0).await?;
+                last.into_iter().map(|entry| entry.code).collect()
+            }
+        };
+        self.loaded.sweep_images(&codes);
+        Ok(())
     }
 
     pub fn fork_parent(&self, record: protocol::Recovery) -> Result<ForkParent> {
@@ -1036,7 +1069,9 @@ where
         let protocol = protocol::Protocol::recover(&view, height, proof)?;
         protocol.reconcile(&view, height, || Ok(light::roots::root(&store.roots()?).0))?;
         let loaded = loaded(&view, height, &parts.blobs, &parts.images, &protocol)?;
-        Host::assemble(store, parts.blobs, loaded, protocol)
+        let host = Host::assemble(store, parts.blobs, loaded, protocol)?;
+        Box::pin(host.sweep_images()).await?;
+        Ok(host)
     }
 
     pub async fn release(&mut self) -> Result<(Parts, state::Adoption<E>)> {
@@ -2828,7 +2863,22 @@ where
             .await?;
         let read_whole = whole && answered && hooked.is_some();
         self.hooked = hooked.unwrap_or_default();
-        Ok((receipts, lands.filter(|_| read_whole)))
+        let unprepared = unprepared_in(&View::new(self.store.storage(), vec![&*overlay]))?;
+        let until = |lands: Option<u64>| match unprepared.is_empty() {
+            true => Ok(lands),
+            false => self.next_epoch(height).map(|epoch| {
+                let lands = lands.map_or(epoch, |lands| lands.min(epoch));
+                Some(lands)
+            }),
+        };
+        let lands = lands.filter(|_| read_whole).map(until).transpose()?;
+        Ok((receipts, lands))
+    }
+
+    /// The first block another set of validators may count the signatures of.
+    fn next_epoch(&self, height: u64) -> Result<u64> {
+        let length = self.epoch_length()?;
+        Ok((height / length).saturating_add(1).saturating_mul(length))
     }
 
     async fn refresh_roster(
@@ -2841,7 +2891,9 @@ where
     ) -> Result<(Vec<Receipt>, bool)> {
         let tried = self.protocol.schedule.runs(height, Version::Trial);
         let told = self.protocol.schedule.runs(height, Version::Told);
-        let waited = waits_in(&View::new(self.store.storage(), vec![&*overlay]))?;
+        let before = View::new(self.store.storage(), vec![&*overlay]);
+        let waited = waits_in(&before)?;
+        let unsigned_before = unprepared_in(&before)?;
         let tells = told
             && (!waited.is_empty()
                 || self.lands(height, time, overlay, stage).await? == Some(Some(height)));
@@ -2887,6 +2939,7 @@ where
         let since = |program: &str| waited.get(program).copied().unwrap_or(height);
         let mut no_room = BTreeSet::new();
         let mut waits = Vec::new();
+        let mut unsigned = BTreeMap::new();
         let asked = asked.unwrap_or_default();
         let (mut renames, unmade) = match told {
             true => trial::renames_due(asked, &running, &entries, self.loaded.places()),
@@ -2972,6 +3025,7 @@ where
                 }
             }
         }
+        let unprepared = Box::pin(self.unprepared(&entries, height, time, overlay, stage)).await?;
         for entry in entries {
             let admissible = valid_program_id(&entry.program)
                 && !wanted.contains(&entry.program)
@@ -3014,6 +3068,12 @@ where
                 kept.is_some_and(|kept| kept.code == entry.code && kept.roster == decided_by);
             if refused_by_the_same {
                 not_landed.extend(kept.map(|kept| (entry.program.clone(), kept.refusal.clone())));
+                continue;
+            }
+            let waits_for_signatures = readable && unprepared.contains(&entry.code);
+            if waits_for_signatures {
+                waits.push(entry.program.clone());
+                unsigned.insert(entry.program, entry.code);
                 continue;
             }
             if !self.meter.room() {
@@ -3068,6 +3128,7 @@ where
         }
         whole = whole && no_room.is_empty();
         keep_waits(&waited, &no_room, height, overlay);
+        keep_unprepared(&unsigned_before, &unsigned, overlay);
         let (roles, stayed) = match tried {
             true => {
                 let taken = trial::Taken {
@@ -3109,12 +3170,14 @@ where
                 if self.loaded.placed(program) {
                     overlay.delete(NETWORK, namespace::place(program));
                 }
+                if self.loaded.before(program).is_some() {
+                    overlay.delete(NETWORK, namespace::before(program));
+                }
                 let parked_as = self.source().parks_as(program, height).to_owned();
                 self.loaded.unload(program);
                 changed.push((program.clone(), parked_as, None));
             }
         }
-        self.prepare_scheduled(height, time, overlay, stage).await?;
         self.fill_roles(roles, overlay)?;
         if metered {
             let parked = View::new(self.store.storage(), vec![&*overlay]);
@@ -3138,6 +3201,8 @@ where
                 }
             }
         }
+        let a_wait_ended = told && unsigned != unsigned_before;
+        let tells = tells || a_wait_ended;
         if tells {
             let landed = programs::Ask::Landed {
                 refused: not_landed,
@@ -3187,35 +3252,6 @@ where
             overlay.delete(NETWORK, row.key);
         }
         Ok(receipts)
-    }
-
-    async fn prepare_scheduled(
-        &self,
-        height: u64,
-        time: u64,
-        overlay: &Overlay,
-        stage: &Stage,
-    ) -> Result<()> {
-        let reply = unit::kernel_read(
-            self.world(height, time),
-            vec![overlay],
-            stage,
-            abi::kernel::Read::Programs(abi::kernel::programs::Read::At(u64::MAX - 1)),
-            &mut self.unmetered().allowance(),
-        )
-        .await?;
-        let Ok(Ok(kernel::programs::Reply::Programs(entries))) =
-            reply.map(|bytes| abi::decode::<kernel::programs::Reply>(&bytes))
-        else {
-            return Ok(());
-        };
-        let scheduled = entries
-            .into_iter()
-            .filter(|entry| self.loaded.code(&entry.program) != Some(entry.code))
-            .map(|entry| entry.code)
-            .collect();
-        self.loaded.prepare(&scheduled, height, &self.blobs);
-        Ok(())
     }
 
     fn fill_roles(&mut self, roles: Roles, overlay: &mut Overlay) -> Result<()> {
@@ -3311,6 +3347,10 @@ where
         }
         if self.loaded.placed(from) {
             overlay.delete(NETWORK, namespace::place(from));
+        }
+        if let Some(before) = self.loaded.before(from) {
+            overlay.delete(NETWORK, namespace::before(from));
+            overlay.set(NETWORK, namespace::before(to), abi::encode(&before));
         }
         overlay.set(NETWORK, namespace::place(to), place.clone().into_bytes());
         self.loaded.rename(from, to.to_owned(), place);
@@ -3623,7 +3663,9 @@ where
         };
         let stat = layered.stat(&entry.code)?;
         let code = stat.ok_or(Error::BlobUnavailable(entry.code))?;
-        self.meter.spend(price::compiled(code.len));
+        if !self.prepares(height) {
+            self.meter.spend(price::compiled(code.len));
+        }
         let loaded = self.loaded.load(&layered, &entry.code, height)?;
         Ok(loaded
             .ok_or(Error::BlobUnavailable(entry.code))?
@@ -3753,14 +3795,21 @@ where
         retention.committed(applied.height, Arc::new(names));
     }
 
-    /// The code whose program this block replaces, renames or drops. The row a block writes no longer
-    /// says which code it named before, so it is read from the state the block began at.
+    /// The code a program ran, or ran just before, that this block replaces, renames or drops. The
+    /// row a block writes no longer says which code it named before, so it is read from the state the
+    /// block began at.
     fn code_stopped(&self, overlay: &Overlay) -> Result<Vec<BlobId>> {
-        let before = self.store.view(Vec::new());
+        let began = self.store.view(Vec::new());
+        let ran = overlay.range(PROGRAMS, b"", None, false);
+        let ran = ran.map(|(program, _)| (PROGRAMS, program));
+        let before = overlay
+            .range(NETWORK, namespace::BEFORE, None, false)
+            .map(|(row, _)| (NETWORK, row))
+            .take_while(|(_, row)| row.starts_with(namespace::BEFORE));
         let mut stopped = Vec::new();
-        for (program, _) in overlay.range(PROGRAMS, b"", None, false) {
-            let ran = before.get(PROGRAMS, program)?;
-            stopped.extend(ran.and_then(|code| abi::decode::<BlobId>(&code).ok()));
+        for (space, row) in ran.chain(before) {
+            let named = began.get(space, row)?;
+            stopped.extend(named.and_then(|code| abi::decode::<BlobId>(&code).ok()));
         }
         Ok(stopped)
     }
@@ -3864,10 +3913,11 @@ fn rows_in<'w>(
 }
 
 /// Which of the blobs the state behind `reads` names: in the roster, in the index the blobs program
-/// keeps at `claims_at`, or as the code a program runs.
+/// keeps at `claims_at`, or as the code a program runs or ran just before.
 fn named_in(reads: &Reads, claims_at: Option<&str>, ids: &[BlobId]) -> Result<BTreeSet<BlobId>> {
     let view = View::new(reads, Vec::new());
     let mut named: BTreeSet<BlobId> = programs_of(&view)?.into_values().collect();
+    named.extend(before_in(&view)?.into_values());
     for id in ids {
         let rostered = view.get(BLOBS, &namespace::blob(id))?.is_some();
         if rostered {
@@ -4063,6 +4113,31 @@ fn keep_waits(
     }
 }
 
+fn unprepared_in(view: &View<'_>) -> Result<BTreeMap<ProgramId, BlobId>> {
+    view.scan(NETWORK, &Scan::prefix(namespace::UNPREPARED))?
+        .into_iter()
+        .map(|row| {
+            let program = program_id(row.key[namespace::UNPREPARED.len()..].to_vec())?;
+            Ok((program, abi::decode(&row.value).map_err(corrupt)?))
+        })
+        .collect()
+}
+
+fn keep_unprepared(
+    before: &BTreeMap<ProgramId, BlobId>,
+    now: &BTreeMap<ProgramId, BlobId>,
+    overlay: &mut Overlay,
+) {
+    for program in before.keys().filter(|program| !now.contains_key(*program)) {
+        overlay.delete(NETWORK, namespace::unprepared(program));
+    }
+    for (program, code) in now {
+        if before.get(program) != Some(code) {
+            overlay.set(NETWORK, namespace::unprepared(program), abi::encode(code));
+        }
+    }
+}
+
 fn program_id(key: Vec<u8>) -> Result<ProgramId> {
     String::from_utf8(key).map_err(|_| Error::Corrupt("a program key is not a string".into()))
 }
@@ -4147,7 +4222,6 @@ fn loaded(
         images.to_path_buf(),
     );
     sync_code(&mut loaded, view, height.saturating_add(1), blobs)?;
-    loaded.sweep_images();
     Ok(loaded)
 }
 
@@ -4160,7 +4234,7 @@ pub(crate) fn sync_code(
     loaded.set_limits(founded_limits(view)?, limits::recorded(view)?);
     let wanted = programs_of(view)?;
     loaded.set_places(places_of(view)?);
-    loaded.sync(&wanted, next, blobs)
+    loaded.sync(&wanted, &before_in(view)?, next, blobs)
 }
 
 pub(crate) fn runnable(loaded: &Loaded) -> Result<()> {

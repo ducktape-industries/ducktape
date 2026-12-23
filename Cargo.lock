@@ -2859,6 +2859,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.18",
  "wasmparser 0.251.0",
+ "wat",
 ]
 
 [[package]]
@@ -4437,6 +4438,7 @@ dependencies = [
  "commonware-runtime",
  "dialoguer",
  "ducktape-home",
+ "fixture-wasm",
  "futures",
  "halo-node",
  "hex",
@@ -4451,6 +4453,7 @@ dependencies = [
  "program-client",
  "rand 0.10.2",
  "rand_core 0.10.1",
+ "runtime",
  "rustix",
  "sandbox",
  "serde",
@@ -4461,6 +4464,7 @@ dependencies = [
  "tokio",
  "tracing",
  "wasmparser 0.251.0",
+ "wat",
 ]
 
 [[package]]

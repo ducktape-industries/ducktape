@@ -10,7 +10,7 @@ use abi::{
     BlobId, Cause, Env, Origin, Outcome, Principal, ProgramCall, ProgramId, Receipt, Refusal,
     Roles, Scan, reason, role, upgrade,
 };
-use blob::Stage;
+use blob::{Stage, contract::quorum};
 use borsh::BorshDeserialize;
 use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::ed25519::PublicKey;
@@ -103,8 +103,8 @@ fn answers_the_read(read: &carrier::Read, answer: &carrier::Answer) -> bool {
     }
 }
 
-fn another_reply(asked: &str) -> Refusal {
-    let sentence = format!("the validators program answered {asked} with another reply");
+pub(crate) fn another_reply(role: &str, asked: &str) -> Refusal {
+    let sentence = format!("the {role} role answered {asked} with another reply");
     Refusal::new(reason::UNEXPECTED_REPLY, sentence)
 }
 
@@ -166,6 +166,94 @@ where
             .map(|roles| Roster { entries, roles }))
     }
 
+    /// Who signed that they prepared each of `codes`, of those a waiting change brings.
+    async fn signed(
+        &self,
+        roles: &Roles,
+        codes: Vec<BlobId>,
+        height: u64,
+        time: u64,
+        overlay: &Overlay,
+        stage: &Stage,
+    ) -> Answered<Vec<Option<Vec<Vec<u8>>>>> {
+        let asked = codes.len();
+        let asking = kernel::Read::Programs(programs::Read::Prepared(codes));
+        let told = self
+            .asked(roles, asking, height, time, overlay, stage)
+            .await?;
+        let told = told.and_then(|bytes| answer(role::PROGRAMS, &bytes));
+        Ok(told.and_then(|reply| match reply {
+            programs::Reply::Prepared(signed) if signed.len() == asked => Ok(signed),
+            _ => Err(another_reply(role::PROGRAMS, "Prepared")),
+        }))
+    }
+
+    /// The codes `entries` bring that a quorum of the epoch's validators has not signed that they
+    /// prepared. None are, where the programs role knows no such question. Where it does, no
+    /// failure takes code in: what it cannot answer in one question it is asked in two, and a code
+    /// it cannot answer for alone is unprepared.
+    pub(crate) async fn unprepared(
+        &self,
+        entries: &[programs::Entry],
+        height: u64,
+        time: u64,
+        overlay: &Overlay,
+        stage: &Stage,
+    ) -> Result<BTreeSet<BlobId>> {
+        let mut unprepared = BTreeSet::new();
+        let brought = entries
+            .iter()
+            .filter(|entry| !self.loaded.took_in(&entry.program, &entry.code));
+        let brought: BTreeSet<BlobId> = brought.map(|entry| entry.code).collect();
+        if brought.is_empty() || !self.prepares(height) {
+            return Ok(unprepared);
+        }
+        let known = self
+            .signed(&self.roles, Vec::new(), height, time, overlay, stage)
+            .await?;
+        if known.is_err() {
+            return Ok(unprepared);
+        }
+        let seated = self.seated(height)?;
+        let mut questions = vec![Vec::from_iter(brought)];
+        while let Some(mut codes) = questions.pop() {
+            let told = self
+                .signed(&self.roles, codes.clone(), height, time, overlay, stage)
+                .await?;
+            match told {
+                Ok(signed) => {
+                    let answers = codes.into_iter().zip(signed);
+                    let short = answers.filter(|(_, signed)| !is_quorum(&seated, signed));
+                    unprepared.extend(short.map(|(code, _)| code));
+                }
+                Err(refusal) => match codes.len() {
+                    1 => {
+                        log_unread(height, &codes[0], &refusal);
+                        unprepared.extend(codes);
+                    }
+                    several => {
+                        questions.push(codes.split_off(several / 2));
+                        questions.push(codes);
+                    }
+                },
+            }
+        }
+        Ok(unprepared)
+    }
+
+    fn seated(&self, height: u64) -> Result<BTreeSet<Vec<u8>>> {
+        let epoch = height / self.epoch_length()?;
+        let recorded = self.epoch_validators(epoch)?.unwrap_or_default();
+        match recorded.is_empty() {
+            true => Err(Error::Corrupt(format!("epoch {epoch} seats no validator"))),
+            false => Ok(recorded.into_iter().collect()),
+        }
+    }
+
+    pub(crate) fn prepares(&self, height: u64) -> bool {
+        self.protocol.schedule.runs(height, Version::Prepared)
+    }
+
     pub(crate) async fn renames(
         &self,
         roles: &Roles,
@@ -202,7 +290,7 @@ where
             .await?;
         let members = match told.and_then(|bytes| answer(role::VALIDATORS, &bytes)) {
             Ok(validators::Reply::Members(members)) => members,
-            Ok(_) => return Ok(Err(another_reply("Members"))),
+            Ok(_) => return Ok(Err(another_reply(role::VALIDATORS, "Members"))),
             Err(refusal) => return Ok(Err(refusal)),
         };
         if members.len() > validators::MAX_MEMBERS as usize {
@@ -223,7 +311,7 @@ where
                 members,
                 validators,
             }),
-            _ => Err(another_reply("Validators")),
+            _ => Err(another_reply(role::VALIDATORS, "Validators")),
         }))
     }
 
@@ -377,7 +465,13 @@ where
                     return Ok(roster.map(|_| ()));
                 }
                 let renames = self.renames(roles, height, time, overlay, stage).await?;
-                Ok(renames.map(|_| ()))
+                if renames.is_err() || !self.prepares(height) {
+                    return Ok(renames.map(|_| ()));
+                }
+                let known = self
+                    .signed(roles, Vec::new(), height, time, overlay, stage)
+                    .await?;
+                Ok(known.map(|_| ()))
             }
             role::VALIDATORS => {
                 let seats = self.seats(roles, height, time, overlay, stage).await?;
@@ -464,6 +558,11 @@ where
             overlay.restore(mark);
             self.loaded.put_back(&entry.program, replaced);
             return Ok(refused(entry, refusal));
+        }
+        if let Some(replaced) = replaced.filter(|_| self.prepares(height)) {
+            let row = namespace::before(&entry.program);
+            overlay.set(NETWORK, row, abi::encode(&replaced.code()));
+            self.loaded.keep_before(&entry.program, replaced);
         }
         let landed = landed(entry, overlay);
         Ok((vec![told.unwrap_or(landed)], None))
@@ -680,6 +779,23 @@ pub(crate) fn unreadable(entry: &programs::Entry) -> Landing {
         abi::hex(entry.code.digest())
     );
     refused(entry, Refusal::new(reason::NOT_FOUND, sentence))
+}
+
+fn is_quorum(seated: &BTreeSet<Vec<u8>>, signed: &Option<Vec<Vec<u8>>>) -> bool {
+    let signed: BTreeSet<&Vec<u8>> = signed.iter().flatten().collect();
+    let count = seated.iter().filter(|key| signed.contains(key)).count();
+    count >= quorum(seated.len())
+}
+
+fn log_unread(height: u64, code: &BlobId, refusal: &Refusal) {
+    tracing::warn!(
+        target: "ducktape::programs",
+        event = "signatures_unread",
+        height,
+        code = %abi::hex(code.digest()),
+        reason = %refusal.reason,
+        sentence = %refusal.sentence,
+    );
 }
 
 pub(crate) fn landed(entry: &programs::Entry, overlay: &mut Overlay) -> Receipt {

@@ -9,7 +9,7 @@ use crate::role::halo::Capability;
 use crate::session::{Event, Input, Log, Replay, Sent, Session, Tick};
 use crate::{BlobId, CryptoOp, encode};
 
-const TAGS: [(Version, &[&str]); 10] = [
+const TAGS: [(Version, &[&str]); 11] = [
     (
         Version::First,
         &[
@@ -100,6 +100,10 @@ const TAGS: [(Version, &[&str]); 10] = [
     ),
     (Version::Growth, &["sessions::Act 6 Checked"]),
     (Version::Replied, &["reads::Op 5 Reply"]),
+    (
+        Version::Prepared,
+        &["carrier::Act 3 Programs", "programs::Act 0 Prepared"],
+    ),
 ];
 
 const OLD: u64 = Version::First as u64;
@@ -144,12 +148,14 @@ fn reached() -> BTreeSet<(u64, String)> {
         (0, "Halo", &HALO_ACT),
         (1, "Valset", &VALSET_ACT),
         (2, "Sessions", &SESSIONS_ACT),
+        (3, "Programs", &PROGRAMS_ACT),
     ];
     let act_tags = acts
         .iter()
         .map(|(tag, name, _)| (ACT.to_owned(), *tag, (*name).to_owned()));
-    [&HOST_OP, &READS_OP, &HALO_ACT, &VALSET_ACT, &SESSIONS_ACT]
+    [&HOST_OP, &READS_OP]
         .into_iter()
+        .chain(acts.map(|(_, _, root)| root))
         .flat_map(|root| tags_of(root))
         .chain(act_tags)
         .map(|(kind, tag, name)| (began(&kind, tag), format!("{kind} {tag} {name}")))
@@ -256,12 +262,16 @@ fn an_acts_root_is_the_one_its_own_tag_carries() {
         carrier::Act::Halo(carrier::halo::Act::Register { owner: 1 }),
         carrier::Act::Valset(carrier::valset::Act::Declare { speaks: Vec::new() }),
         carrier::Act::Sessions(carrier::sessions::Act::Claim(session)),
+        carrier::Act::Programs(carrier::programs::Act::Prepared {
+            code: BlobId::Sha256([9; 32]),
+        }),
     ];
     for act in acts {
         let name = match &act {
             carrier::Act::Halo(_) => "halo::Act",
             carrier::Act::Valset(_) => "valset::Act",
             carrier::Act::Sessions(_) => "sessions::Act",
+            carrier::Act::Programs(_) => "programs::Act",
         };
         assert_eq!(act_root(encode(&act)[0]).unwrap().name, name);
     }

@@ -34,6 +34,7 @@ mod newest_core;
 mod node_halo;
 mod onboarding;
 mod pool;
+mod preparing;
 mod query;
 mod readers;
 mod reads;

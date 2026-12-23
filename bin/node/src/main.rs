@@ -36,10 +36,15 @@ use noded::{
     ArtifactSettings, Client, ConsensusSettings, CpuList, Endpoint, HaloConfig, LoadConfig,
     LoadSettings, Logs, NodeConfig, Pass, Settings, Source, Upload, Workspace, runtime_config,
 };
+use runtime::heap::Heap;
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[global_allocator]
-static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+static ALLOCATOR: Heap<tikv_jemallocator::Jemalloc> = Heap(tikv_jemallocator::Jemalloc);
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+#[global_allocator]
+static ALLOCATOR: Heap<std::alloc::System> = Heap(std::alloc::System);
 
 const CLIENT: &str = concat!("ducktape-cli/", env!("CARGO_PKG_VERSION"));
 
@@ -111,6 +116,14 @@ enum Verb {
                  confined"
     )]
     Session,
+    #[command(
+        hide = true,
+        about = "compile the code on stdin and keep what comes of it; the node starts it"
+    )]
+    Prepare {
+        #[arg(help = "the folder the node keeps its compiled codes in")]
+        images: PathBuf,
+    },
     #[command(
         about = "found a network in this workspace from a founding file you wrote; `run` on an \
                  empty workspace founds one without it"
@@ -1120,6 +1133,9 @@ fn execute(cli: Cli) -> Result<(), String> {
     if let Verb::Session = cli.verb {
         return serve_session();
     }
+    if let Verb::Prepare { images } = &cli.verb {
+        return runtime::prepare::serve(std::io::stdin(), images).sentence();
+    }
     let workspace = workspace_of(cli.workspace, cli.node_keys)?;
     match cli.verb {
         Verb::Identity { create } => {
@@ -1311,6 +1327,7 @@ fn run(
     if let Some(block) = &config.block_cpus {
         config.load.rpc_cpus = Some(noded::pin_block_threads(block).sentence()?);
     }
+    config.load.prepares = Some(own_binary().sentence()?);
     let runtime = runtime_config(workspace).with_read_write_timeout(noded::LINK_TIMEOUT);
     Runner::new(runtime).start(|context| async move {
         let logs = Logs::install(&config.log)?;
@@ -1380,6 +1397,14 @@ fn founded(workspace: &Workspace) -> Result<(), String> {
     });
     println!("{founded}");
     Ok(())
+}
+
+/// The binary this process runs, even once another one took its place on disk.
+fn own_binary() -> std::io::Result<PathBuf> {
+    match cfg!(target_os = "linux") {
+        true => Ok("/proc/self/exe".into()),
+        false => std::env::current_exe(),
+    }
 }
 
 fn stopped_starting() {
@@ -1813,6 +1838,7 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
         }
         Verb::Version
         | Verb::Session
+        | Verb::Prepare { .. }
         | Verb::Identity { .. }
         | Verb::Init { .. }
         | Verb::Enroll { .. }

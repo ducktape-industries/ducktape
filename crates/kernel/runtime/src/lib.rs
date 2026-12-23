@@ -1,14 +1,17 @@
 mod compile;
 mod depth;
+pub mod heap;
 mod image;
 mod kept;
 mod perf;
+pub mod prepare;
 pub mod price;
 mod stacks;
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::future::Future;
+use std::io;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -148,7 +151,15 @@ impl Ending {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What the code an engine compiles depends on: engines of one recipe load each other's images,
+/// whatever each one's runs may spend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, BorshSerialize, BorshDeserialize)]
+pub struct Recipe {
+    metered: bool,
+    rules: Rules,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, BorshSerialize, BorshDeserialize)]
 enum Rules {
     Native,
     Counted,
@@ -257,6 +268,21 @@ impl Runtime {
         }
     }
 
+    pub fn recipe(&self) -> Recipe {
+        Recipe {
+            metered: self.limits.fuel.is_some(),
+            rules: self.rules,
+        }
+    }
+
+    fn of(recipe: Recipe) -> Runtime {
+        let limits = Limits {
+            fuel: recipe.metered.then_some(u64::MAX),
+            memory_bytes: None,
+        };
+        Runtime::with(limits, recipe.rules, Ending::Never)
+    }
+
     fn with(limits: Limits, rules: Rules, ending: Ending) -> Runtime {
         let mut config = Config::new();
         config
@@ -338,9 +364,27 @@ impl Runtime {
     ) -> Result<Code, Fault> {
         let wasm = self.compiled_wasm(bytes)?;
         let module = kept::module(&self.engine, &self.engine_name, &wasm, root, code)
-            .map_err(load(NOT_A_MODULE))?;
+            .ok_or_else(|| Fault::Load(NOT_A_MODULE.into()))?;
         perf::note(&module, &self.perf_name(code));
         Ok(self.code(module, side))
+    }
+
+    fn keep_image(&self, bytes: &[u8], root: &Path, code: &str) -> io::Result<()> {
+        let Ok(wasm) = self.compiled_wasm(bytes) else {
+            return Ok(());
+        };
+        if kept::held(&self.engine_name, &wasm, root, code).is_some() {
+            return Ok(());
+        }
+        let made = compile::image_on_one_thread(&self.engine, &wasm);
+        kept::keep(&self.engine_name, &wasm, root, code, &made)
+    }
+
+    fn holds_image(&self, bytes: &[u8], root: &Path, code: &str) -> bool {
+        let Ok(wasm) = self.compiled_wasm(bytes) else {
+            return true;
+        };
+        kept::held(&self.engine_name, &wasm, root, code).is_some()
     }
 
     fn perf_name(&self, code: &str) -> String {

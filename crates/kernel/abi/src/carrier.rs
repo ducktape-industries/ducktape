@@ -13,6 +13,7 @@ pub enum Act {
     Halo(halo::Act),
     Valset(valset::Act),
     Sessions(sessions::Act),
+    Programs(programs::Act),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -42,6 +43,7 @@ impl Act {
             Act::Halo(_) => role::HALO,
             Act::Valset(_) => role::VALIDATORS,
             Act::Sessions(_) => role::SESSIONS,
+            Act::Programs(_) => role::PROGRAMS,
         }
     }
 }
@@ -461,9 +463,21 @@ pub mod sessions {
     }
 }
 
+pub mod programs {
+    use crate::{BlobId, BorshDeserialize, BorshSchema, BorshSerialize};
+
+    #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+    #[non_exhaustive]
+    pub enum Act {
+        /// The node finished preparing `code` on every engine it may run it on.
+        Prepared { code: BlobId },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::BlobId;
     use crate::carrier::access::Reader;
     use crate::session::Session;
 
@@ -481,6 +495,14 @@ mod tests {
         assert_eq!(Act::Valset(enroll).role(), role::VALIDATORS);
         let release = sessions::Act::Release(session);
         assert_eq!(Act::Sessions(release).role(), role::SESSIONS);
+        let prepared = programs::Act::Prepared {
+            code: BlobId::Sha256([7; 32]),
+        };
+        assert_eq!(
+            crate::encode(&Act::Programs(prepared.clone()))[..3],
+            [3, 0, 0]
+        );
+        assert_eq!(Act::Programs(prepared).role(), role::PROGRAMS);
         let reads = [
             (Read::Valset(valset::Read::Members), role::VALIDATORS),
             (

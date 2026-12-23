@@ -74,7 +74,10 @@ impl Read {
 
 /// Which code runs at a height.
 pub mod programs {
-    use crate::{BlobId, BorshDeserialize, BorshSchema, BorshSerialize, ProgramId, Refusal, Roles};
+    use crate::{
+        AccountNumber, BlobId, BorshDeserialize, BorshSchema, BorshSerialize, ProgramId, Refusal,
+        Roles,
+    };
 
     /// What the kernel did with the roster it read at this height: the programs `At` names, the
     /// roles, and each rename still to make, a pair of `Renames` not made before whose old id
@@ -106,6 +109,12 @@ pub mod programs {
         Hooks(u64) = 5,
         Renames(u64) = 12,
         Lands(u64) = 16,
+        /// Who signed that they prepared each of these codes. Asked of none, it costs nothing a
+        /// chain's state decides, so a programs build refuses that only for not knowing it.
+        Prepared(Vec<BlobId>) = 19,
+        /// The changes that wait to bring code and were asked for after this one: a page of them,
+        /// empty once there is no more.
+        Waiting(Option<Place>) = 20,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -117,6 +126,23 @@ pub mod programs {
         Hooks(Vec<ProgramId>) = 5,
         Renames(Vec<(ProgramId, ProgramId)>) = 9,
         Lands(Option<u64>) = 13,
+        /// Of each code, in the order asked, or `None` for one that no waiting change brings.
+        Prepared(Vec<Option<Vec<Vec<u8>>>>) = 16,
+        Waiting(Vec<Waiting>) = 17,
+    }
+
+    /// Where a change stands among those that wait: the block it was asked for in, the one it is
+    /// due at, and the program it changes.
+    pub type Place = (u64, u64, ProgramId);
+
+    /// A change that waits to bring code, and the account that asked for it, none for the
+    /// validators' vote. The code runs once a quorum of the validators signed that they prepared
+    /// it, however long after its block that is.
+    #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+    pub struct Waiting {
+        pub place: Place,
+        pub code: BlobId,
+        pub by: Option<AccountNumber>,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -572,6 +598,14 @@ pub mod validators {
     }
 
     pub const LIMITS: &str = "limits";
+
+    /// The bytes one preparation of a code may hold, as a `u64`: a compile that needs more ends on
+    /// every node alike, whatever each has.
+    pub const PREPARATION_MEMORY: &str = "preparation_memory";
+
+    /// What it is until a vote moves it: several times what a large program takes, and little
+    /// enough that a small machine may validate.
+    pub const PREPARATION_BYTES: u64 = 1 << 30;
 
     /// What one frame may burn, the memory one run may hold and what one block may burn in all.
     /// The default is what a founding file that names no limits founds with: a block of it holds a

@@ -200,6 +200,7 @@ fn file_only_settings_reach_the_config() {
             asks_at_once: Some(count(6)),
             query_fuel: NonZeroU64::new(5_000_000),
             proven_closes: count(5),
+            prepares: None,
         }
     );
     assert_eq!(config.block_cpus.unwrap().cpus(), &[0, 1, 2, 3, 4, 5]);

@@ -77,6 +77,18 @@ pub const LATER: &[Later] = &[
         name: "Reply",
         version: Version::Replied,
     },
+    Later {
+        kind: ACT,
+        tag: 3,
+        name: "Programs",
+        version: Version::Prepared,
+    },
+    Later {
+        kind: "programs::Act",
+        tag: 0,
+        name: "Prepared",
+        version: Version::Prepared,
+    },
 ];
 
 pub fn began(kind: &str, tag: u8) -> u64 {
@@ -230,6 +242,8 @@ static HALO_ACT: LazyLock<Root> = LazyLock::new(|| Root::of::<carrier::halo::Act
 static VALSET_ACT: LazyLock<Root> = LazyLock::new(|| Root::of::<carrier::valset::Act>(VALSET));
 static SESSIONS_ACT: LazyLock<Root> =
     LazyLock::new(|| Root::of::<carrier::sessions::Act>("sessions::Act"));
+static PROGRAMS_ACT: LazyLock<Root> =
+    LazyLock::new(|| Root::of::<carrier::programs::Act>("programs::Act"));
 
 const ACT: &str = "carrier::Act";
 
@@ -238,6 +252,7 @@ fn act_root(tag: u8) -> Option<&'static Root> {
         0 => Some(&HALO_ACT),
         1 => Some(&VALSET_ACT),
         2 => Some(&SESSIONS_ACT),
+        3 => Some(&PROGRAMS_ACT),
         _ => None,
     }
 }

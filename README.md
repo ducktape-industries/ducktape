@@ -236,6 +236,37 @@ nothing is tried again; it reads the hooks after it told, as the role answers th
 then. When the role refuses the ask, the kernel logs `landing_unheard` and goes on
 as if it had not asked.
 
+Where the protocol version `abi::version::Version::Prepared` or later governs
+the height, code that the kernel has not taken in for a program lands only once
+a quorum of the seated validators signed that they prepared it. Compiling has no
+bound: a small module can be written that keeps a compiler busy for hours, and a
+block is final before any node compiles what it lands. So a node compiles new
+code beside the chain, and a validator signs once it is done
+(`carrier::programs::Act::Prepared`, which the programs role keeps per code). The
+kernel asks that role who `Prepared` the codes this height would take in, and
+counts the quorum itself, of the validators it recorded for the epoch, since
+those are the ones that go on after the landing. The question names its codes, so
+nothing else that is scheduled makes it larger; one the role cannot answer at
+once is asked again in halves, and a code it cannot answer for alone waits as an
+unsigned one does.
+
+Code short of the quorum is in what `Landed` says waits. The old code runs on,
+its row `unprepared/<program>` in `$network` names it, and it lands in the block
+after the signature that completes the quorum, or at an epoch's first block where
+the new validators' signatures do. The programs role is told again at each block
+that changes those rows. A role given to a program that waits stays with the one
+that fills it, which runs on for that long even where the roster names it no
+more. A code nobody can finish is one nobody signs: it never lands and stops
+nothing. Code some program runs in the block it would land in needs no signature,
+nor does the code its program ran just before. That is settled in that block and no
+earlier, since what runs may have changed by then, so the nodes prepare and sign
+every code a change waits to bring, one that runs already with the rest.
+
+A programs program that refuses the question asked of no code at all does not
+know it, and that alone takes code in with no signature, so a network can still
+Set the build that keeps them. A new build of that role is tried against the
+question before it lands, so none that lacks it follows one that has it.
+
 When an epoch closes and the validators program refuses, or names seats
 that fail that check, the epoch keeps the seats of the one before it and the
 kernel logs `epoch_seats_kept`; the next close asks again. A change to any of
@@ -1357,7 +1388,7 @@ nanosecond each. So a full block of the default limits is seconds of ordinary wo
 the worst a program can be written to do. A run also pays for what an instruction or the host does
 beyond that one, before it is done: bytes copied, filled or
 grown, its instance, each host call by what it reads, writes, verifies or sends, each row a scan
-passes, each piece of a blob, a program's code compiled as it is admitted. The prices are one table,
+passes, each piece of a blob, and below `Version::Prepared` a program's code compiled as it is admitted. The prices are one table,
 `crates/kernel/runtime/src/price.rs`; new work a run can ask for gets its price there. A run that
 cannot pay is refused as a `trap`, "the run spent its fuel", and undoes its own writes. Tables count
 against `memory_bytes`, a length a run names is checked against its memory before a byte of it is
@@ -1376,7 +1407,7 @@ A parked frame resumes on a budget of its own, and each thing the kernel asks th
 takes another: a frame that spends all it has is refused, and its caller is told so. What they burn
 comes off the block.
 
-What a height's roster changes lands one program at a time, each compiled, and tried or first run, on
+What a height's roster changes lands one program at a time, each tried or first run, on
 the step's budget. A program the block has no room for goes on with its old code or under its old
 name, a new one does not run yet, and a role moves only to a program that runs, so a later block goes
 on from there. The programs that fill a role go first, then the longest waiting
@@ -1393,8 +1424,11 @@ limits or without, since its ticks are replayed by others long after the limits 
 Without limits a run is stopped by nothing but `$network/limits`, a frame's fuel and a run's memory
 that a founding below it could name, and a block does all it was given.
 
-No limit covers how long a code takes to compile. A block pays for it by its size once it is done,
-and the compiler takes hours over some small modules built for it, while every node waits.
+No limit can cover how long a code takes to compile, so from `Version::Prepared` no block waits for it: code
+lands once a quorum prepared it (above), and a settled session's log is replayed only with the code its
+program runs or ran just before. A node keeps the blobs of both, and serves them, even when no program
+holds them any more. Below that version a node compiles new code in the block that lands it, which pays
+for it by its size once it is done.
 
 ## Answer calls outside the chain
 
@@ -2360,8 +2394,9 @@ began at `abi::version::Version::RoomFaults`, and a network's own `sessions` may
 any version. So a node sends `Release` where the version is older or the role refuses `Fail`, and
 where the role refuses `Unsigned` it goes on to replay the commit, as before either act was there.
 A node whose claim the role refuses asks again once the role writes the session, or once the node
-is a member anew. Anyone settles a forged tick (`Settle`, which the kernel replays) or an
-unsigned input (`Unsigned`): the node is barred, the commit and those after it are voided, and
+is a member anew. Anyone settles a forged tick (`Settle`, which the kernel replays, from `Version::Prepared`
+only with the code the room's program runs or ran just before, so a forgery stands once that program
+was upgraded twice since) or an unsigned input (`Unsigned`): the node is barred, the commit and those after it are voided, and
 the next leader commits them again first. A node that took one unsigned input is believed for
 none, so its range is committed again with only who joined and left (`abi::session::again`), and
 a leader looks for one in every voided log first, so it takes nobody's made-up input for its own.
@@ -3462,8 +3497,9 @@ caller who means a folder passes its trailing `/`. The roster row keeps only how
 it is a key of its own, so a put rewrites one small row however many paths share
 the blob. Once no program holds it, the row goes, and after that block commits the
 node deletes the blob's file, unless a held bundle names it or a program runs it
-as code. A block that drops a bundle's claim on a blob, or after which a program
-no longer runs a code, has the node check that blob the same way. A bundle's
+as code or ran it just before. A block that drops a bundle's claim on a blob, or after
+which a code is no longer what a program runs or ran just before, has the node check that
+blob the same way. A bundle's
 claim counts whatever its custody, so a blob that a bundle
 still receipting names stays: a blob goes once no program line and no bundle names it. Every node does this, so a read of a released blob that no held bundle
 names answers no blob, the same as a read of an id nobody put.
@@ -3828,10 +3864,34 @@ and the sha256 of the wasm it compiled, with its own sha256 beside it in a
 compiling it again, so only a code the node has not run before compiles. A kept
 module that does not read, or whose bytes are not its digest's, is compiled
 again and replaced, and a folder that takes no file (`module_unkept`) leaves the
-module running from memory. An
+module running from memory. A
+founding compiles all its codes at once, before its first block. After that it
+happens beside the chain, in the node's preparing worker
+(`crates/noded/src/preparing/`): when the programs program moves it asks which
+changes that bring code were asked for since it asked last (`Waiting`), and for
+all that wait once another program fills a role, and it has each of their codes,
+one that runs already too, compiled for every engine the node may
+use, those with limits and those without, by a process of its own (`ducktape prepare`, hidden: one thread, the lowest priority, the wasm
+on its stdin). The process writes the modules here, or the refusal of a code that
+does not load, and where the node is seated the node then signs. The bytes one
+process may hold are the network's `preparation_memory` setting, 1 GiB
+(`abi::kernel::validators::PREPARATION_BYTES`) until the vote sets it: a node with
+more to spare must not sign what the others cannot prepare. One that asks for more
+ends, and the node does not try that code again until the setting or its engines
+change. Nothing stops one for the time it takes. What the validators' vote brings
+and code for a program that fills a role are prepared one at a time apart from
+all others, so no account's code holds up the network's own repair. In each of
+the two lines a code that takes long gives way to one that waits, and the turns
+are shared between the accounts that asked before they are shared between one
+account's codes, so an account with a thousand codes waiting holds another up as
+long as one with a single code does (`turns.rs`). The node signs again when no
+block can carry its signature any longer and none did. A node whose preparation
+has not finished when
+a quorum's has compiles the code in the block, which that quorum showed to end. An
 engine whose configuration or wasmtime version differs names another folder and
 compiles its own. Each open removes the folders of engines it does not run and
-the modules of codes no program runs.
+the modules of codes that no program runs or ran just before and no schedule
+names.
 
 Every engine compiles with `native_unwind_info(false)`. A process keeps the
 native unwind info of all its compiled functions in one table under one lock,
