@@ -3,18 +3,49 @@ use std::path::Path;
 use std::sync::Arc;
 
 use abi::ProgramId;
+use borsh::{BorshDeserialize, BorshSerialize};
 
 use fluent31::{Db, Options, Snapshot, WriteBatch};
+use stored::Stored;
 
 use crate::{Error, LOCAL, Pending, Result, Slot, Writes};
 
 const SEPARATOR: u8 = 0;
 const HEIGHT: &[u8] = b"\xffheight";
 const PENDING: &[u8] = b"\xffpending";
+const TOTALS_AT: &[u8] = b"\xfftotals";
+const TOTALS: &[u8] = b"\xfftotals\0";
+const TOTALS_END: &[u8] = b"\xfftotals\x01";
 const RECORD: u64 = 1 << 30;
 const PUT_COST: u64 = 32;
 const DELETE_COST: u64 = 16;
 pub const RESERVED_PREFIX: char = '$';
+
+/// How many keys a program holds and their bytes, moved by the write that moves its rows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct Totals {
+    pub keys: u64,
+    pub key_bytes: u64,
+    pub value_bytes: u64,
+}
+
+impl Stored for Totals {
+    const RECORD: &'static str = "a namespace's totals";
+}
+
+impl Totals {
+    fn came(&mut self, key: &[u8], value: &[u8]) {
+        self.keys += 1;
+        self.key_bytes += key.len() as u64;
+        self.value_bytes += value.len() as u64;
+    }
+
+    fn went(&mut self, key: &[u8], value: &[u8]) {
+        self.keys -= 1;
+        self.key_bytes -= key.len() as u64;
+        self.value_bytes -= value.len() as u64;
+    }
+}
 
 #[derive(Clone)]
 pub struct Storage {
@@ -53,8 +84,7 @@ impl Reads {
         let Some(bytes) = self.raw(PENDING)? else {
             return Ok(None);
         };
-        let pending: Pending =
-            stored::decode(&bytes).map_err(|unread| Error::Corrupt(unread.to_string()))?;
+        let pending: Pending = record(&bytes)?;
         let height = self.height()?;
         if height != Some(pending.height) {
             return Err(Error::Corrupt(format!(
@@ -94,7 +124,32 @@ impl Reads {
         self.raw(&namespaced(program, key))
     }
 
-    fn raw(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+    pub fn totals(&self, program: &str) -> Result<Totals> {
+        Ok(self.counted(program)?.unwrap_or_default())
+    }
+
+    fn counted(&self, program: &str) -> Result<Option<Totals>> {
+        self.raw(&totals_key(program))?
+            .map(|bytes| record(&bytes))
+            .transpose()
+    }
+
+    fn moved(&self, program: &str, keys: &BTreeMap<Vec<u8>, Slot>) -> Result<Option<Totals>> {
+        let Some(mut totals) = self.counted(program)? else {
+            return Ok(None);
+        };
+        for (key, slot) in keys {
+            if let Some(before) = self.get(program, key)? {
+                totals.went(key, &before);
+            }
+            if let Some(value) = slot {
+                totals.came(key, value);
+            }
+        }
+        Ok(Some(totals))
+    }
+
+    pub(crate) fn raw(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let value = match &self.at {
             At::Latest => self.db.get(key)?,
             At::Pinned(snapshot) => self.db.get_at(key, snapshot)?,
@@ -150,6 +205,12 @@ impl Storage {
     pub fn commit(&self, height: u64, writes: &Writes) -> Result<()> {
         let mut batch = WriteBatch::new();
         stage(&mut batch, writes);
+        for (program, keys) in &writes.programs {
+            if let Some(totals) = self.moved(program, keys)? {
+                batch.put(totals_key(program), stored::encode(&totals));
+            }
+        }
+        batch.put(TOTALS_AT, abi::encode(&height));
         batch.put(HEIGHT, abi::encode(&height));
         batch.put(PENDING, stored::encode(&Pending::of(height, writes)));
         Ok(self.db().write(batch)?)
@@ -159,8 +220,44 @@ impl Storage {
         Ok(self.db().flush()?)
     }
 
-    pub(crate) fn row(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        Ok(self.db().get(key)?)
+    pub(crate) fn forget_stale_totals(&self) -> Result<()> {
+        let height = self.height()?;
+        let at = self
+            .raw(TOTALS_AT)?
+            .map(|bytes| decode(&bytes))
+            .transpose()?;
+        let stand = height.is_some() && height == at;
+        match stand {
+            true => Ok(()),
+            false => self.rewrite_rows(TOTALS_AT, TOTALS_END)?.write(),
+        }
+    }
+
+    pub(crate) fn stamp_totals(&self) -> Result<()> {
+        let Some(height) = self.height()? else {
+            return Ok(());
+        };
+        let stamp = (TOTALS_AT.to_vec(), abi::encode(&height));
+        self.write_rows(vec![stamp], Vec::new())
+    }
+
+    pub(crate) fn count(&self, program: &str) -> Result<()> {
+        match self.counted(program)? {
+            Some(_) => Ok(()),
+            None => self.recount(program),
+        }
+    }
+
+    pub(crate) fn recount(&self, program: &str) -> Result<()> {
+        let mut totals = Totals::default();
+        for entry in self.iter(program, b"", None, false)? {
+            let (key, value) = entry?;
+            totals.came(&key, &value);
+        }
+        self.write_rows(
+            vec![(totals_key(program), stored::encode(&totals))],
+            Vec::new(),
+        )
     }
 
     pub(crate) fn rows(
@@ -213,15 +310,10 @@ impl Storage {
         Ok(self.db().write(batch)?)
     }
 
-    /// Deletes every key under `program`: a dropped program leaves no
-    /// storage for one admitted again under its id to read.
     pub fn clear(&self, program: &str) -> Result<()> {
-        let mut batch = WriteBatch::new();
-        for entry in self.iter(program, b"", None, false)? {
-            let (key, _) = entry?;
-            batch.delete(namespaced(program, &key));
-        }
-        Ok(self.db().write(batch)?)
+        let mut chunks = self.rewrite_rows(&namespaced(program, b""), &namespace_end(program))?;
+        chunks.delete(totals_key(program))?;
+        chunks.write()
     }
 
     pub fn install(&self, height: u64, writes: &Writes) -> Result<()> {
@@ -233,12 +325,16 @@ impl Storage {
             chunks.delete(key)?;
         }
         chunks.stage(writes)?;
+        for (program, keys) in &writes.programs {
+            chunks.total(program, whole(keys))?;
+        }
         chunks.write()?;
         self.mark(height)
     }
 
     pub fn unmark(&self) -> Result<()> {
         let mut batch = WriteBatch::new();
+        batch.delete(TOTALS_AT);
         batch.delete(HEIGHT);
         batch.delete(PENDING);
         Ok(self.db().write(batch)?)
@@ -246,24 +342,14 @@ impl Storage {
 
     fn mark(&self, height: u64) -> Result<()> {
         let mut batch = WriteBatch::new();
+        batch.put(TOTALS_AT, abi::encode(&height));
         batch.put(HEIGHT, abi::encode(&height));
         Ok(self.db().write(batch)?)
     }
 
     pub fn clear_local(&self) -> Result<()> {
-        for first in 0..=u8::MAX {
-            let lo = [first];
-            let hi = first.checked_add(1).map(|next| [next]);
-            let mut batch = WriteBatch::new();
-            for entry in self.iter(LOCAL, &lo, hi.as_ref().map(<[u8; 1]>::as_slice), false)? {
-                let (key, _) = entry?;
-                batch.delete(namespaced(LOCAL, &key));
-            }
-            if !batch.is_empty() {
-                self.db().write(batch)?;
-            }
-        }
-        Ok(())
+        self.rewrite_rows(&namespaced(LOCAL, b""), &namespace_end(LOCAL))?
+            .write()
     }
 
     pub fn write_local(&self, slots: impl IntoIterator<Item = (Vec<u8>, Slot)>) -> Result<()> {
@@ -294,8 +380,18 @@ impl Storage {
                 let (key, _) = entry?;
                 chunks.delete(namespaced(program, &key))?;
             }
+            chunks.delete(totals_key(program))?;
         }
         chunks.stage(writes)?;
+        for (program, keys) in &writes.programs {
+            let totals = match replaced.contains(program) {
+                true => Some(whole(keys)),
+                false => pinned.moved(program, keys)?,
+            };
+            if let Some(totals) = totals {
+                chunks.total(program, totals)?;
+            }
+        }
         chunks.write()?;
         self.mark(height)
     }
@@ -356,6 +452,10 @@ impl<'a> Chunks<'a> {
         }
     }
 
+    fn total(&mut self, program: &str, totals: Totals) -> Result<()> {
+        self.put(totals_key(program), stored::encode(&totals))
+    }
+
     fn stage(&mut self, writes: &Writes) -> Result<()> {
         for (program, keys) in &writes.programs {
             for (key, slot) in keys {
@@ -392,6 +492,24 @@ fn stage(batch: &mut WriteBatch, writes: &Writes) {
             None => batch.delete(namespaced(LOCAL, key)),
         }
     }
+}
+
+fn whole(keys: &BTreeMap<Vec<u8>, Slot>) -> Totals {
+    let mut totals = Totals::default();
+    for (key, slot) in keys {
+        if let Some(value) = slot {
+            totals.came(key, value);
+        }
+    }
+    totals
+}
+
+fn record<T: Stored>(bytes: &[u8]) -> Result<T> {
+    stored::decode(bytes).map_err(|unread| Error::Corrupt(unread.to_string()))
+}
+
+fn totals_key(program: &str) -> Vec<u8> {
+    [TOTALS, program.as_bytes()].concat()
 }
 
 pub fn namespaced(program: &str, key: &[u8]) -> Vec<u8> {

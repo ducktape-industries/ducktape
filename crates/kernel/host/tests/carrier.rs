@@ -1,15 +1,20 @@
 //! `$carrier`: a node's act reaches the role's program with the frame's own signer and account,
 //! a payload that is no act is refused before any program runs, and a carrier read answers in
 //! query mode.
+use std::collections::BTreeSet;
+
 use abi::Origin;
 use abi::carrier::{self, halo::Listed};
 use abi::kernel::validators;
 use abi::role;
 use abi::{Outcome, Receipt, reason};
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
+use fixture_halo as halo;
 use fixture_wasm::{ACCESS, AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, PROGRAMS, VALSET};
-use halo_contract as halo;
-use host::{Applied, Block, BlockId, Founding, Genesis, Host, Layer, Limits, Submission, Tip};
+use host::{
+    Applied, Block, BlockId, Founding, Genesis, Host, Layer, Limits, Submission, Tip, Written,
+    written,
+};
 
 const SIGNER: &[u8] = b"signer";
 const ACCOUNT: u64 = 1;
@@ -31,10 +36,7 @@ fn genesis() -> Genesis {
 }
 
 fn genesis_with(more: Vec<Founding>) -> Genesis {
-    let halo = halo::Genesis {
-        lanes: Vec::new(),
-        grants: Vec::new(),
-    };
+    let halo = halo::Genesis { lanes: Vec::new() };
     Genesis {
         network: b"net".to_vec(),
         validators: vec![validators::Member {
@@ -58,13 +60,13 @@ fn genesis_with(more: Vec<Founding>) -> Genesis {
         .into_iter()
         .chain(more)
         .collect(),
-        views: Vec::new(),
+        blobs: Vec::new(),
         hooks: Vec::new(),
-        limits: Limits::default(),
+        limits: Some(Limits::default()),
         epoch_length: 1_000,
         time: TIME,
         member_cap: 16,
-        namespaces: Vec::new(),
+        founder: None,
         queries: validators::QueryPolicy::Signed,
     }
 }
@@ -258,5 +260,25 @@ fn a_carrier_read_answers_from_the_role_program() {
         }));
         assert_eq!(answer, carrier::Answer::Halo(expected));
         assert!(read(&host, vec![0xff]).await.is_err());
+    });
+}
+
+#[test]
+fn what_a_role_answers_the_node_is_moved_by_the_rows_it_read_and_by_no_other() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), dir.path()).await;
+        let asked = carrier::Read::Halo(carrier::halo::Read::Node {
+            key: SIGNER.to_vec(),
+        });
+        let (answer, reads) = host.source().carried(TIME, asked).await.unwrap();
+        assert!(answer.is_ok());
+        let unread = BTreeSet::from([b"unread".to_vec()]);
+        assert!(!reads.touched(&Written::from([("halo".to_owned(), unread)])));
+        let applied = host
+            .apply(block(1, carrier::PROGRAM, register(ACCOUNT)))
+            .await
+            .unwrap();
+        assert!(reads.touched(&written(&applied.writes)));
     });
 }

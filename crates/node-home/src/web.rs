@@ -1,14 +1,16 @@
 //! The web app a node serves under `/app`, placed beside the node's start from a folder or the archive its build
-//! names, and the artifact loader the node's settings pair with its pages, answered on the artifact origin's host.
+//! names, and the artifact loader the node's settings pair with its pages, answered on the artifact origin's host
+//! under the policy the web app packs beside it: what an artifact may load is the app's to say.
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use axum::Router;
 use axum::extract::{Request, State};
 use axum::http::{HeaderValue, StatusCode, Uri, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json, Redirect, Response};
 use axum::routing::get;
+use axum::{Extension, Router};
 use node_client::wire::{Artifact, route};
 use tokio::sync::watch;
 use tower::ServiceExt as _;
@@ -24,9 +26,8 @@ const PAGE: &str = "index.html";
 const WORKER: &str = "sw.js";
 const APP: &str = "/app";
 const LOADER: &str = "artifact";
-const LOADER_POLICY: &str = "default-src 'self' data: blob: 'unsafe-inline'; script-src 'self' data: blob: \
-                             'unsafe-inline' 'unsafe-eval' https://cdnjs.cloudflare.com; worker-src 'self' data: \
-                             blob:; object-src 'none'";
+const POLICY: &str = "policy";
+const NOTHING_LOADS: HeaderValue = HeaderValue::from_static("default-src 'none'");
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Page {
@@ -199,14 +200,12 @@ impl Web {
 
     fn loader(&self, pairing: Arc<Pairing>) -> Router {
         Router::new()
-            .route("/", get(answer_loader_page).with_state(self.clone()))
-            .route(
-                "/index.html",
-                get(answer_loader_page).with_state(self.clone()),
-            )
-            .route("/sw.js", get(answer_loader_worker).with_state(self.clone()))
+            .route("/", get(answer_loader_page))
+            .route("/index.html", get(answer_loader_page))
+            .route("/sw.js", get(answer_loader_worker))
             .route("/pages", get(answer_pages).with_state(pairing))
             .fallback(unloaded)
+            .layer(middleware::from_fn_with_state(self.clone(), under_policy))
     }
 }
 
@@ -361,27 +360,63 @@ async fn answer_artifact(State(web): State<Web>) -> Vec<u8> {
     abi::encode(&web.artifact().cloned())
 }
 
-async fn answer_loader_page(State(web): State<Web>, request: Request) -> Response {
-    loader_file(web, PAGE, request).await
-}
+/// The placed web app's `artifact` folder, as the loader's answers read it.
+#[derive(Clone)]
+struct Loader(PathBuf);
 
-async fn answer_loader_worker(State(web): State<Web>, request: Request) -> Response {
-    loader_file(web, WORKER, request).await
-}
-
-async fn loader_file(web: Web, file: &str, request: Request) -> Response {
-    let folder = match placed_or_said(web.placement()) {
-        Ok(folder) => folder,
-        Err(said) => return loader(said.into_response()),
+/// Every answer of the artifact origin goes out under the policy packed beside the loader: an artifact shares that
+/// origin, so it could script any answer that carried none. With no policy to send, nothing of the loader is served.
+async fn under_policy(State(web): State<Web>, mut request: Request, next: Next) -> Response {
+    let (answer, policy) = match loader_and_policy(&web).await {
+        Ok((loader, policy)) => {
+            request.extensions_mut().insert(loader);
+            (next.run(request).await, policy)
+        }
+        Err(said) => (said.into_response(), NOTHING_LOADS),
     };
-    let served = ServeFile::new(folder.join(LOADER).join(file))
+    let mut answer = uncached(answer);
+    answer
+        .headers_mut()
+        .insert(header::CONTENT_SECURITY_POLICY, policy);
+    answer
+}
+
+async fn loader_and_policy(web: &Web) -> std::result::Result<(Loader, HeaderValue), Said> {
+    let folder = placed_or_said(web.placement())?.join(LOADER);
+    let unsaid = |why: String| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("this node's web app does not say what an artifact may load: {why}"),
+        )
+    };
+    let policy = tokio::fs::read(folder.join(POLICY))
+        .await
+        .map_err(|error| unsaid(error.to_string()))?;
+    let policy =
+        HeaderValue::from_bytes(policy.trim_ascii()).map_err(|error| unsaid(error.to_string()))?;
+    match policy.is_empty() {
+        true => Err(unsaid("its policy is empty".into())),
+        false => Ok((Loader(folder), policy)),
+    }
+}
+
+async fn answer_loader_page(Extension(loader): Extension<Loader>, request: Request) -> Response {
+    loader_file(loader, PAGE, request).await
+}
+
+async fn answer_loader_worker(Extension(loader): Extension<Loader>, request: Request) -> Response {
+    loader_file(loader, WORKER, request).await
+}
+
+async fn loader_file(Loader(folder): Loader, file: &str, request: Request) -> Response {
+    let served = ServeFile::new(folder.join(file))
         .precompressed_br()
         .precompressed_gzip();
-    loader(answered(served.oneshot(request).await))
+    answered(served.oneshot(request).await)
 }
 
 async fn answer_pages(State(pairing): State<Arc<Pairing>>) -> Response {
-    loader(Json(&pairing.artifact.pages).into_response())
+    Json(&pairing.artifact.pages).into_response()
 }
 
 async fn unloaded() -> Response {
@@ -389,16 +424,7 @@ async fn unloaded() -> Response {
         StatusCode::NOT_FOUND,
         "the artifact origin serves only its loader: /, /index.html, /sw.js and /pages",
     );
-    loader(said.into_response())
-}
-
-fn loader(answer: Response) -> Response {
-    let mut answer = uncached(answer);
-    answer.headers_mut().insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(LOADER_POLICY),
-    );
-    answer
+    said.into_response()
 }
 
 fn uncached(mut answer: Response) -> Response {

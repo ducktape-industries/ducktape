@@ -85,6 +85,7 @@ fn plan(kept: u32, together: bool) -> ProgramCall {
         together,
         kept,
         fail: false,
+        spin: false,
     };
     ProgramCall::Execute(abi::encode(&plan))
 }

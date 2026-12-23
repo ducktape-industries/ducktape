@@ -27,6 +27,8 @@ const ROW_KIND: u8 = b'k';
 const ROW_STREAM: u8 = b'r';
 const ROW_OPEN: u8 = b'x';
 const ROW_LEFT_TO_REMOVE: u8 = b'z';
+pub(in crate::store) const ROW_LACKED: u8 = b'a';
+pub(in crate::store) const ROW_LACKS_LISTED: &[u8] = b"c";
 const ROW_DOOMED: u8 = b'y';
 const ROW_FREED: u8 = b'f';
 const INDEXED: &str = "indexed";
@@ -264,6 +266,10 @@ impl Log {
             appended: 0,
         };
         Ok((log, copier))
+    }
+
+    pub(in crate::store) fn index(&self) -> Shared {
+        self.rows.clone()
     }
 
     fn files(&self) -> MutexGuard<'_, HashMap<u64, Arc<fs::File>>> {

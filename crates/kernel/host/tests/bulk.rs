@@ -6,9 +6,9 @@ use abi::bulk::{self, Bulk, Fill, Step};
 use abi::kernel::validators;
 use abi::{HostOp, Outcome, Receipt, carrier, reason, role};
 use commonware_runtime::{Runner as _, deterministic};
+use fixture_halo as halo;
 use fixture_probe::Step as Script;
 use fixture_wasm::{AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, PROBE, PROGRAMS, VALSET};
-use halo_contract as halo;
 use host::{Applied, Block, BlockId, Founding, Genesis, Host, Layer, Limits, Submission, Tip};
 
 const SIGNER: &[u8] = b"signer";
@@ -27,10 +27,7 @@ fn founding(program: &str, code: &[u8], params: Vec<u8>, roles: &[&str]) -> Foun
 }
 
 fn genesis() -> Genesis {
-    let halo = halo::Genesis {
-        lanes: Vec::new(),
-        grants: Vec::new(),
-    };
+    let halo = halo::Genesis { lanes: Vec::new() };
     Genesis {
         network: b"net".to_vec(),
         validators: vec![validators::Member {
@@ -52,13 +49,13 @@ fn genesis() -> Genesis {
             founding("halo", HALO, abi::encode(&halo), &[role::HALO]),
             founding("probe", PROBE, abi::encode(&Vec::<Script>::new()), &[]),
         ],
-        views: Vec::new(),
+        blobs: Vec::new(),
         hooks: Vec::new(),
-        limits: Limits::default(),
+        limits: Some(Limits::default()),
         epoch_length: 1_000,
         time: TIME,
         member_cap: 16,
-        namespaces: Vec::new(),
+        founder: None,
         queries: validators::QueryPolicy::Signed,
     }
 }

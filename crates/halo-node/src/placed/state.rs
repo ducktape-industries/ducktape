@@ -334,7 +334,7 @@ async fn placed(
     }
 }
 
-fn moved_at(pushed: &Pushed) -> Option<u64> {
+pub(crate) fn moved_at(pushed: &Pushed) -> Option<u64> {
     match pushed {
         Pushed::Seeded { height } => Some(*height),
         Pushed::Block { height, writes, .. } => (!writes.is_empty()).then_some(*height),

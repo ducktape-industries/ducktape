@@ -3,6 +3,8 @@ use sha2::Digest as _;
 
 use super::*;
 
+const PACKED_POLICY: &str = "default-src 'self'; object-src 'none'";
+
 fn pairing() -> Pairing {
     let settings = ArtifactSettings {
         origin: Some("https://artifact.example.org".into()),
@@ -53,6 +55,7 @@ fn built_page() -> tempfile::TempDir {
     std::fs::create_dir(dir.path().join(LOADER)).unwrap();
     std::fs::write(dir.path().join(LOADER).join(PAGE), "the loader").unwrap();
     std::fs::write(dir.path().join(LOADER).join(WORKER), "the loader's worker").unwrap();
+    std::fs::write(dir.path().join(LOADER).join(POLICY), PACKED_POLICY).unwrap();
     dir
 }
 
@@ -158,7 +161,7 @@ async fn the_artifact_host_is_answered_by_its_loader_alone() {
         assert_eq!(answer.text(), body, "{path}");
         assert_eq!(
             answer.headers[header::CONTENT_SECURITY_POLICY],
-            LOADER_POLICY,
+            PACKED_POLICY,
             "{path}"
         );
         assert_eq!(answer.headers[header::CACHE_CONTROL], "no-cache", "{path}");
@@ -174,7 +177,7 @@ async fn the_artifact_host_is_answered_by_its_loader_alone() {
         assert_eq!(answer.status, StatusCode::NOT_FOUND, "{path}");
         assert_eq!(
             answer.headers[header::CONTENT_SECURITY_POLICY],
-            LOADER_POLICY,
+            PACKED_POLICY,
             "{path}"
         );
     }
@@ -185,6 +188,31 @@ async fn the_artifact_host_is_answered_by_its_loader_alone() {
     );
     let page = asked(&served, "pond.example.org", "/app/").await;
     assert_eq!(page.text(), "the page");
+}
+
+#[tokio::test]
+async fn an_artifact_host_with_no_policy_to_send_serves_nothing_of_the_loader() {
+    let unsaid = built_page();
+    std::fs::remove_file(unsaid.path().join(LOADER).join(POLICY)).unwrap();
+    let blank = built_page();
+    std::fs::write(blank.path().join(LOADER).join(POLICY), "\n").unwrap();
+    let placements = [
+        Placement::Unnamed,
+        Placement::Placed(unsaid.path().to_path_buf()),
+        Placement::Placed(blank.path().to_path_buf()),
+    ];
+    for placement in placements {
+        let served = Web::of(placement, Some(pairing())).served(Router::new());
+        for path in ["/", "/sw.js", "/pages", "/else"] {
+            let answer = asked(&served, "artifact.example.org", path).await;
+            assert!(!answer.status.is_success(), "{path}");
+            assert_eq!(
+                answer.headers[header::CONTENT_SECURITY_POLICY],
+                NOTHING_LOADS,
+                "{path}"
+            );
+        }
+    }
 }
 
 #[tokio::test]

@@ -12,6 +12,6 @@ push = ["main"]
 
 [[jobs]]
 id = "targets"
-runs-on = ["pods"]
+runs-on = ["check"]
 image = "rust-1.96.1"
 steps = ["target-used cargo check --locked --workspace --all-targets --keep-going", "target-used sweep"]

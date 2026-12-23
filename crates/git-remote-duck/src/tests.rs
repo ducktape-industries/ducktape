@@ -1,5 +1,12 @@
 use super::*;
 
+pub(crate) fn carried(schema: &str) -> borsh_json::Interface {
+    let of = borsh::schema::BorshSchemaContainer::for_type::<borsh::schema::BorshSchemaContainer>();
+    let written = serde_json::from_str(schema).unwrap();
+    let section = borsh_json::encode(&of, of.declaration(), "schema", &written).unwrap();
+    borsh_json::Interface::read(&section).unwrap()
+}
+
 #[derive(Debug)]
 struct Layer {
     text: &'static str,

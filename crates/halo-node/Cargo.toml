@@ -26,7 +26,6 @@ libc = "0.2"
 http-body = "1"
 http-body-util = "0.1"
 light = { workspace = true }
-model-wire = { workspace = true }
 async-trait = { workspace = true }
 delivery = { path = "../networking/delivery" }
 runtime = { workspace = true }

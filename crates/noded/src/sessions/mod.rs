@@ -1,260 +1,414 @@
-//! The node's sessions worker: after each applied block it reads the sessions role, claims the
-//! open sessions this member's turn reaches, leads the ones the role names it for (`leader.rs`)
-//! and checks the others' commits (`checker.rs`), each in a confined process (`process.rs`).
+//! The node's sessions worker: it follows the sessions role's list by what each applied block wrote
+//! (`listing.rs`), claims the rooms this member's turn reaches, leads the ones the role names it for
+//! (`leader.rs`), checks the others' commits (`checker.rs`) and tells the role why it stopped leading.
+mod arrivals;
+mod chain;
 mod checker;
 mod decide;
 mod leader;
+mod listing;
 mod process;
+mod room;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use abi::carrier::{self, sessions};
+use abi::carrier::sessions;
 use abi::session::{Row, Session};
-use abi::{Origin, role};
+use abi::{BlobId, ProgramId, role};
 use commonware_runtime::Handle;
-use host::Layer;
-use node::{Frame, Preconfirm, Signing as _, Source};
-use tokio::sync::watch;
+use state::Writes;
+use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::{Context, Daemon, Error, Result};
+use chain::{Handed, Telling, listed, speaks, submit};
+use checker::Due;
+use decide::{Doing, Known, Now, Step, leaders};
+use leader::{Ended, Turn};
+use listing::Listing;
 
-pub(crate) use decide::{Reading, Step, steps};
+use crate::{Context, Daemon, Result};
 
 const TARGET: &str = "ducktape::sessions";
-const PAGE: u32 = 64;
 
-pub fn spawn<E: Context>(daemon: Arc<Daemon<E>>) -> Handle<()> {
+/// All the worker hears, in one mailbox.
+pub(crate) struct Heard(Event);
+
+enum Event {
+    /// A block the writer applied, with everything it wrote.
+    Applied { height: u64, writes: Arc<Writes> },
+    /// What this node's own work on a session came to.
+    Of(Session, News),
+}
+
+enum News {
+    Called,
+    Left(BlobId, Ended),
+    Checked(Due),
+}
+
+impl Heard {
+    pub(crate) fn applied(height: u64, writes: Arc<Writes>) -> Heard {
+        Heard(Event::Applied { height, writes })
+    }
+
+    fn of(session: Session, news: News) -> Heard {
+        Heard(Event::Of(session, news))
+    }
+}
+
+pub(crate) fn spawn<E: Context>(
+    daemon: Arc<Daemon<E>>,
+    heard: mpsc::UnboundedReceiver<Heard>,
+) -> Handle<()> {
     daemon
         .context
         .child("sessions")
-        .spawn(move |_| work(daemon))
+        .spawn(move |_| work(daemon, heard))
 }
 
-fn setting<E: Context>(
-    daemon: &Daemon<E>,
-    program: &str,
-) -> Result<(runtime::Limits, session::Setting)> {
-    let view = daemon.view()?;
-    let source = view.source();
-    let setting = session::Setting {
-        network: source.network().to_vec(),
-        program: program.to_owned(),
-        version: source.next_version()?,
+enum Lead {
+    Serving(watch::Sender<Turn>),
+    Leaving(Box<Telling>),
+}
+
+struct Open {
+    known: Known,
+    lead: Option<Lead>,
+    hearing: Option<oneshot::Sender<()>>,
+}
+
+impl Open {
+    fn doing(&self) -> Doing {
+        match &self.lead {
+            None => Doing::Nothing,
+            Some(Lead::Serving(_)) => Doing::Leading,
+            Some(Lead::Leaving(_)) => Doing::Leaving,
+        }
+    }
+}
+
+struct Worker<E: Context> {
+    daemon: Arc<Daemon<E>>,
+    role: Option<ProgramId>,
+    listing: Listing,
+    open: BTreeMap<Session, Open>,
+    checks: BTreeMap<Session, watch::Sender<Due>>,
+    unread: u64,
+}
+
+async fn work<E: Context>(daemon: Arc<Daemon<E>>, mut heard: mpsc::UnboundedReceiver<Heard>) {
+    let mut worker = Worker {
+        daemon,
+        role: None,
+        listing: Listing::new(),
+        open: BTreeMap::new(),
+        checks: BTreeMap::new(),
+        unread: 0,
     };
-    Ok((source.limits(), setting))
+    while let Some(Heard(event)) = heard.recv().await {
+        match event {
+            Event::Applied { height, writes } => worker.applied(height, &writes).await,
+            Event::Of(session, news) => worker.hears(&session, news).await,
+        }
+    }
 }
 
-struct Led {
-    rows: watch::Sender<(u64, Row)>,
+fn left(
+    session: &Session,
+    code: BlobId,
+    ended: Ended,
+    told: impl Fn(&sessions::Act) -> bool,
+) -> sessions::Act {
+    let release = sessions::Act::Release(session.clone());
+    let Ended::Failed { reason, detail } = ended else {
+        return release;
+    };
+    let fail = sessions::Act::Fail {
+        session: session.clone(),
+        code,
+        reason: reason.into(),
+        detail,
+    };
+    match told(&fail) {
+        true => fail,
+        false => release,
+    }
 }
 
-async fn work<E: Context>(daemon: Arc<Daemon<E>>) {
-    let mut tips = daemon.tips.subscribe();
-    let mut led: BTreeMap<Session, Led> = BTreeMap::new();
-    let mut claimed: BTreeMap<Session, u64> = BTreeMap::new();
-    let mut quit: BTreeSet<Session> = BTreeSet::new();
-    let mut checks: BTreeMap<Session, watch::Sender<(u64, Row)>> = BTreeMap::new();
-    let mut unread: u64 = 0;
-    loop {
-        if tips.changed().await.is_err() {
+impl<E: Context> Worker<E> {
+    async fn hears(&mut self, session: &Session, news: News) {
+        let height = match self.daemon.view() {
+            Ok(view) => view.tip().height,
+            Err(_) => return,
+        };
+        match news {
+            News::Called => self.called(session, height),
+            News::Left(code, ended) => self.stopped(session, code, ended, height).await,
+            News::Checked(through) => self.checked(session, &through),
+        }
+    }
+
+    fn called(&mut self, session: &Session, height: u64) {
+        if let Some(open) = self.open.get_mut(session) {
+            open.known.called = Some(height);
+        }
+    }
+
+    async fn stopped(&mut self, session: &Session, code: BlobId, ended: Ended, height: u64) {
+        let Some(open) = self.open.get_mut(session) else {
+            return;
+        };
+        let of_this_lead = match &open.lead {
+            Some(Lead::Serving(turns)) => turns.is_closed(),
+            Some(Lead::Leaving(_)) | None => false,
+        };
+        if !of_this_lead {
             return;
         }
-        let reading = match read(&daemon).await {
-            Ok(Some(reading)) => reading,
-            Ok(None) => {
-                daemon.live.led(BTreeMap::new());
-                continue;
+        if let Ended::Failed { .. } = ended {
+            open.known.stuck = Some(code);
+        }
+        let act = left(session, code, ended, |act| speaks(&self.daemon, act));
+        let release = sessions::Act::Release(session.clone());
+        let telling = Telling::of(act).failing_that(release);
+        open.lead = Some(Lead::Leaving(Box::new(telling)));
+        self.leave(session, height).await;
+    }
+
+    fn checked(&mut self, session: &Session, through: &Due) {
+        let due = match self.checks.get(session) {
+            Some(checking) if checking.is_closed() => checking.borrow().clone(),
+            Some(_) | None => return,
+        };
+        self.checks.remove(session);
+        if due != *through {
+            self.check(session, due);
+        }
+    }
+
+    async fn leave(&mut self, session: &Session, height: u64) {
+        let Some(open) = self.open.get_mut(session) else {
+            return;
+        };
+        let period = open.known.row.declared.commit_every;
+        let Some(Lead::Leaving(telling)) = &mut open.lead else {
+            return;
+        };
+        if telling.due(height, period) {
+            telling.tell(&self.daemon, height).await;
+        }
+    }
+
+    async fn applied(&mut self, height: u64, writes: &Writes) {
+        self.listing.wrote(height, &host::written(writes));
+        let Err(error) = self.block(height).await else {
+            self.unread = 0;
+            return;
+        };
+        self.unread += 1;
+        if self.unread.is_power_of_two() {
+            tracing::warn!(target: TARGET, event = "sessions_unread", attempts = self.unread, reason = "sessions_query_failed", %error, "the sessions worker could not read the sessions role, so this node leads and checks no session");
+        }
+    }
+
+    async fn block(&mut self, height: u64) -> Result<()> {
+        let now = {
+            let view = self.daemon.view()?;
+            let newest = view.tip().height == height;
+            if !newest {
+                return Ok(());
             }
-            Err(error) => {
-                unread += 1;
-                if unread.is_power_of_two() {
-                    tracing::warn!(target: TARGET, event = "sessions_unread", attempts = unread, reason = "sessions_query_failed", %error, "the sessions worker could not read the sessions role");
-                }
-                continue;
+            let source = view.source();
+            let filled = source.roles().get(role::SESSIONS);
+            if self.role.as_ref() != filled {
+                self.role = filled.cloned();
+                self.listing.forget();
+            }
+            if filled.is_none() {
+                self.daemon.live.led(BTreeMap::new());
+                return Ok(());
+            }
+            let epoch = self.daemon.network.epoch_after(height);
+            let members: Vec<Vec<u8>> = source
+                .epoch_members(epoch)?
+                .unwrap_or_default()
+                .into_iter()
+                .map(|member| member.key)
+                .collect();
+            Now {
+                height,
+                me: self.daemon.identity.clone(),
+                members,
+                programs: BTreeMap::new(),
             }
         };
-        unread = 0;
-        daemon.live.led(reading.leaders());
-        let leading = led.keys().chain(&quit).cloned().collect();
-        for step in steps(&reading, &daemon.identity, &leading) {
-            match step {
-                Step::Claim(session) => claim(&daemon, &reading, &mut claimed, session).await,
-                Step::Lead(session, row) => {
-                    let (rows, watching) = watch::channel((reading.height, row));
-                    let daemon = daemon.clone();
-                    let leading = session.clone();
-                    daemon
-                        .context
-                        .child("session")
-                        .spawn(move |_| leader::lead(daemon.clone(), leading, watching));
-                    led.insert(session, Led { rows });
-                }
-                Step::Follow(session, row) => {
-                    let Some(leading) = led.get(&session) else {
-                        continue;
-                    };
-                    if !leading.rows.is_closed() {
-                        leading.rows.send_replace((reading.height, row));
-                        continue;
-                    }
-                    led.remove(&session);
-                    quit.insert(session.clone());
-                    submit(&daemon, sessions::Act::Release(session)).await;
-                }
-                Step::Stop(session) => {
-                    led.remove(&session);
-                    quit.remove(&session);
-                }
+        let member = now.members.contains(&now.me);
+        if !member {
+            self.checks.clear();
+        }
+        self.catch_up(member).await?;
+        if self.open.is_empty() {
+            return Ok(());
+        }
+        if !member {
+            for open in self.open.values_mut() {
+                open.known.refused = false;
             }
         }
-        keep_checks(&daemon, &reading, &mut checks);
-    }
-}
-
-fn keep_checks<E: Context>(
-    daemon: &Arc<Daemon<E>>,
-    reading: &Reading,
-    checks: &mut BTreeMap<Session, watch::Sender<(u64, Row)>>,
-) {
-    let member = reading.members.contains(&daemon.identity);
-    let listed: BTreeMap<&Session, &Row> = reading
-        .sessions
-        .iter()
-        .map(|(session, row)| (session, row))
-        .collect();
-    checks.retain(|session, _| member && listed.contains_key(session));
-    if !member {
-        return;
-    }
-    for (session, row) in listed {
-        let told = (reading.height, row.clone());
-        if let Some(rows) = checks.get(session) {
-            rows.send_replace(told);
-            continue;
+        let now = Now {
+            programs: self.daemon.view()?.source().programs()?,
+            ..now
+        };
+        let sessions: Vec<Session> = self.open.keys().cloned().collect();
+        for session in sessions {
+            let due = self
+                .open
+                .get(&session)
+                .filter(|_| member)
+                .map(|open| Due::of(&open.known.row));
+            if let Some(due) = due {
+                self.keep_checked(&session, due);
+            }
+            self.act(&session, &now).await;
         }
-        let (rows, watching) = watch::channel(told);
-        let daemon = daemon.clone();
-        let checking = session.clone();
-        daemon
+        Ok(())
+    }
+
+    async fn catch_up(&mut self, member: bool) -> Result<()> {
+        if self.listing.unread().is_none() {
+            return Ok(());
+        }
+        while let Some(after) = self.listing.unread() {
+            let answered = listed(&self.daemon, after.clone()).await?;
+            for (session, row) in self.listing.takes(after, answered) {
+                self.takes(session, row, member);
+            }
+        }
+        let rows = self
+            .open
+            .iter()
+            .map(|(session, open)| (session, &open.known.row));
+        self.daemon.live.led(leaders(rows));
+        Ok(())
+    }
+
+    fn takes(&mut self, session: Session, row: Row, member: bool) {
+        if member {
+            self.keep_checked(&session, Due::of(&row));
+        }
+        if row.ended {
+            self.open.remove(&session);
+            return;
+        }
+        match self.open.get_mut(&session) {
+            Some(open) => open.known.takes(row),
+            None => {
+                let open = Open {
+                    known: Known::new(row),
+                    lead: None,
+                    hearing: None,
+                };
+                self.open.insert(session, open);
+            }
+        }
+    }
+
+    fn check(&mut self, session: &Session, due: Due) {
+        let (checking, checked) = watch::channel(due);
+        self.checks.insert(session.clone(), checking);
+        let daemon = self.daemon.clone();
+        let session = session.clone();
+        self.daemon
             .context
             .child("check")
-            .spawn(move |_| checker::check(daemon.clone(), checking, watching));
-        checks.insert(session.clone(), rows);
+            .spawn(move |_| async move {
+                let through = checker::check(daemon.clone(), session.clone(), checked).await;
+                let _ = daemon
+                    .sessions
+                    .send(Heard::of(session, News::Checked(through)));
+            });
     }
-}
 
-async fn claim<E: Context>(
-    daemon: &Daemon<E>,
-    reading: &Reading,
-    claimed: &mut BTreeMap<Session, u64>,
-    session: Session,
-) {
-    let commit_every = reading
-        .sessions
-        .iter()
-        .find(|(each, _)| *each == session)
-        .map_or(1, |(_, row)| row.declared.commit_every);
-    let asked_lately = claimed
-        .get(&session)
-        .is_some_and(|at| reading.height < at.saturating_add(commit_every));
-    if asked_lately {
-        return;
-    }
-    claimed.insert(session.clone(), reading.height);
-    submit(daemon, sessions::Act::Claim(session)).await;
-}
-
-/// Signs `act` for the sessions role with the node's key and hands it to the pool; what the role
-/// made of it the next reading shows.
-pub(crate) async fn submit<E: Context>(daemon: &Daemon<E>, act: sessions::Act) {
-    let frame = match daemon.view() {
-        Ok(view) => Frame::sign(
-            &daemon.key,
-            &daemon.descriptor.id(),
-            view.tip(),
-            None,
-            carrier::PROGRAM,
-            abi::encode(&carrier::Act::Sessions(act)),
-        ),
-        Err(error) => {
-            tracing::debug!(target: TARGET, event = "sessions_unsigned", reason = "node_stopped", %error);
+    fn keep_checked(&mut self, session: &Session, due: Due) {
+        if due.commits == 0 {
             return;
         }
-    };
-    let submitted = daemon
-        .submit(frame.encode(), Source::Client, Preconfirm::Off)
-        .await;
-    let refused = match submitted {
-        Ok(Ok(_)) => return,
-        Ok(Err(refusal)) => refusal.to_string(),
-        Err(error) => error.to_string(),
-    };
-    tracing::debug!(target: TARGET, event = "sessions_unsent", reason = "frame_refused", refused);
-}
-
-pub(crate) async fn ask<E: Context>(
-    daemon: &Daemon<E>,
-    read: sessions::Read,
-) -> Result<sessions::Answer> {
-    let view = daemon.view()?;
-    let answer = view
-        .source()
-        .query(
-            Layer::Confirmed,
-            daemon.now(),
-            Origin::System,
-            carrier::PROGRAM,
-            abi::encode(&carrier::Read::Sessions(read)),
-        )
-        .await?
-        .map_err(Error::Refused)?;
-    match abi::decode(&answer).map_err(Error::Decode)? {
-        carrier::Answer::Sessions(answer) => Ok(answer),
-        _ => Err(Error::Corrupt(
-            "the sessions role answered with another role's answer".into(),
-        )),
-    }
-}
-
-async fn read<E: Context>(daemon: &Daemon<E>) -> Result<Option<Reading>> {
-    let view = daemon.view()?;
-    let source = view.source();
-    if source.roles().get(role::SESSIONS).is_none() {
-        return Ok(None);
-    }
-    let height = view.tip().height;
-    let epoch = daemon.network.epoch_after(height);
-    let members = source
-        .epoch_members(epoch)?
-        .unwrap_or_default()
-        .into_iter()
-        .map(|member| member.key)
-        .collect();
-    let mut sessions = Vec::new();
-    let mut after = None;
-    loop {
-        let read = sessions::Read::Sessions {
-            after: after.clone(),
-            limit: PAGE,
+        let Some(checking) = self.checks.get(session) else {
+            self.check(session, due);
+            return;
         };
-        let sessions::Answer::Sessions(page) = ask(daemon, read).await? else {
-            return Err(Error::Corrupt(
-                "the sessions role answered a listing with something else".into(),
-            ));
+        checking.send_if_modified(|told| {
+            let moved = *told != due;
+            *told = due;
+            moved
+        });
+    }
+
+    async fn act(&mut self, session: &Session, now: &Now) {
+        let Some(open) = self.open.get_mut(session) else {
+            return;
         };
-        let full = page.len() as u32 == PAGE;
-        after = page.last().map(|(session, _)| session.clone());
-        sessions.extend(page);
-        if !full {
-            break;
+        let step = open.known.step(now, session, open.doing());
+        if step != Step::Listen {
+            open.hearing = None;
+        }
+        let turn = |code, row: &Row| Turn {
+            height: now.height,
+            code,
+            row: row.clone(),
+        };
+        match step {
+            Step::Stay => {}
+            Step::Stop => open.lead = None,
+            Step::Leave => self.leave(session, now.height).await,
+            Step::Follow(code) => {
+                if let Some(Lead::Serving(turns)) = &open.lead {
+                    turns.send_replace(turn(code, &open.known.row));
+                }
+            }
+            Step::Lead(code) => {
+                let (turns, told) = watch::channel(turn(code, &open.known.row));
+                open.lead = Some(Lead::Serving(turns));
+                let daemon = self.daemon.clone();
+                let session = session.clone();
+                self.daemon
+                    .context
+                    .child("session")
+                    .spawn(move |_| async move {
+                        let ended = leader::lead(daemon.clone(), session.clone(), told).await;
+                        let _ = daemon
+                            .sessions
+                            .send(Heard::of(session, News::Left(code, ended)));
+                    });
+            }
+            Step::Listen => {
+                let hears = open
+                    .hearing
+                    .as_ref()
+                    .is_some_and(|hearing| !hearing.is_closed());
+                if hears {
+                    return;
+                }
+                let (hearing, unneeded) = oneshot::channel();
+                open.hearing = Some(hearing);
+                let daemon = self.daemon.clone();
+                let session = session.clone();
+                self.daemon
+                    .context
+                    .child("arrivals")
+                    .spawn(move |_| arrivals::hear(daemon, session, unneeded));
+            }
+            Step::Claim => {
+                open.known.claimed = Some(now.height);
+                let claim = sessions::Act::Claim(session.clone());
+                match submit(&self.daemon, claim).await {
+                    Handed::Taken => {}
+                    Handed::Refused(_) => open.known.refused = true,
+                    Handed::Unsent => open.known.claimed = None,
+                }
+            }
         }
     }
-    Ok(Some(Reading {
-        height,
-        members,
-        sessions,
-    }))
 }

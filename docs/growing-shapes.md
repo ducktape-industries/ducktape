@@ -18,6 +18,9 @@ programs and the app uses these and no other.
 - **`Open<T>`** is a `u32` length and then the borsh of `T`. Whoever carries it, compares it or
   proves it against the state does so with its bytes, never with a value encoded again: a row a later
   build grew has bytes an earlier build cannot make.
+- **What is kept for others to read has a limit in bytes**, beside the shape, and whoever keeps it
+  refuses more. What follows the fields a reader knows is not read, so nothing else bounds it, and
+  whoever sent it would decide how much every reader of the list takes. `Runs::told` is one.
 - **`Later<T>`** is only ever last in an `Open`, or in a row a program keeps for itself alone, after
   every field that came before it: those are the bytes read whole and by themselves. A writer that
   does not send it gives the field's default, so its default is what the shape meant before the

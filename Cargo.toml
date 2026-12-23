@@ -34,7 +34,6 @@
 #                        Landlock and seccomp on Linux or Seatbelt on macOS
 #   bin/node           — the `ducktape` binary: the node and its CLI
 #   bin/halo           — the `halo` binary: a halo node, with no consensus and no state
-#   bin/init           — `ducktape-init`, PID 1 of a Ducktape OS image (ops/os/)
 #   bin/target-used    — the compute toolchain's record of the units a run's cargo
 #                        calls used, and its sweep of the run's target dir to them
 
@@ -63,6 +62,10 @@ members = [
     "crates/kernel/fixture-wasm",
     "crates/kernel/session",
     "crates/blob",
+    "crates/borsh-json",
+    "crates/ducklink",
+    "crates/gitcore",
+    "crates/program-client",
     "crates/networking/halo",
     "crates/networking/live-wire",
     "crates/networking/delivery",
@@ -76,10 +79,9 @@ members = [
     "crates/networking/halo-lane",
     "bin/node",
     "bin/halo",
-    "bin/init",
     "bin/target-used",
 ]
-exclude = ["crates/kernel/fixtures"]
+exclude = ["crates/kernel/fixtures", "vendor/fluent31"]
 
 [workspace.package]
 edition = "2024"
@@ -135,9 +137,9 @@ base64 = "0.22"
 tempfile = "3"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 x509-parser = "0.18"
-# user-key v1 at-rest custody (crates/keystore/src/userkey.rs only): BIP39
-# wordlist + entropy checksum (the PBKDF2 `to_seed` path is deliberately
-# unused — see the identity-onboarding design doc's custody model),
+# a wallet at rest (crates/keystore/src/userkey.rs only): BIP39 wordlist +
+# entropy checksum (the PBKDF2 `to_seed` path is deliberately unused, so the
+# words are the seed),
 # argon2id KEK derivation, and XChaCha20-Poly1305 AEAD. zeroize scrubs the
 # derived key on drop.
 bip39 = "2"
@@ -145,8 +147,8 @@ argon2 = "0.5"
 chacha20poly1305 = "0.10"
 zeroize = "1"
 
-# fluent31 — the LSM engine under the state crate's storage.
-fluent31 = { git = "duck://duckpond-725bcad1/forge/fluent31", rev = "aafde42b7fdd612a9688179b892db4b828428e49", default-features = false }
+# fluent31 — the LSM engine under the state crate's storage, carried here (vendor/README.md).
+fluent31 = { path = "vendor/fluent31", default-features = false }
 # borsh — the record codec: the ABI, the wire records and the workspace files
 # share one byte layout with no map ordering games. Its schemas describe a
 # program's ops, queries and replies to a reader with no Rust type for them.
@@ -191,7 +193,8 @@ consensus = { path = "crates/kernel/consensus" }
 statesync = { path = "crates/kernel/statesync" }
 fixture-wasm = { path = "crates/kernel/fixture-wasm" }
 # internal — cross-plane libraries: neither kernel nor service.
-# the device keystore, linked by both the CLI and the desktop app.
+# the keys a person and a device keep, linked by the CLI, git's remote helper
+# and the desktop app.
 keystore = { path = "crates/keystore" }
 # `$DUCKTAPE_HOME` else `~/.ducktape`, resolved once for every reader of it.
 ducktape-home = { path = "crates/ducktape-home" }
@@ -208,33 +211,23 @@ halo-lane = { path = "crates/networking/halo-lane" }
 # publish and subscribe to tracks; a client links this and nothing of the node.
 live-wire = { path = "crates/networking/live-wire" }
 blob = { path = "crates/blob", default-features = false }
-borsh-json = { git = "duck://duckpond-725bcad1/forge/programs", rev = "e2f1f7474b70a3bab27603f10a9d6a66e2a0556e" }
-programs-sdk = { package = "program", git = "duck://duckpond-725bcad1/forge/programs", rev = "e2f1f7474b70a3bab27603f10a9d6a66e2a0556e" }
-ducklink = { git = "duck://duckpond-725bcad1/forge/programs", rev = "e2f1f7474b70a3bab27603f10a9d6a66e2a0556e" }
-gitcore = { git = "duck://duckpond-725bcad1/forge/programs", rev = "e2f1f7474b70a3bab27603f10a9d6a66e2a0556e" }
-store = { git = "duck://duckpond-725bcad1/forge/programs", rev = "e2f1f7474b70a3bab27603f10a9d6a66e2a0556e" }
-valset-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "e2f1f7474b70a3bab27603f10a9d6a66e2a0556e" }
-identity-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "e2f1f7474b70a3bab27603f10a9d6a66e2a0556e" }
-crosspond-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "e2f1f7474b70a3bab27603f10a9d6a66e2a0556e" }
-halo-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "e2f1f7474b70a3bab27603f10a9d6a66e2a0556e" }
-egress-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "e2f1f7474b70a3bab27603f10a9d6a66e2a0556e" }
-model-wire = { git = "duck://duckpond-725bcad1/forge/programs", rev = "e2f1f7474b70a3bab27603f10a9d6a66e2a0556e" }
-files-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "e2f1f7474b70a3bab27603f10a9d6a66e2a0556e" }
-forge-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "e2f1f7474b70a3bab27603f10a9d6a66e2a0556e" }
+# what a reader says to any program: the codec over a code's own interface, the duck:// link, git's
+# objects and wire, and a running node's program asked through its live interface.
+borsh-json = { path = "crates/borsh-json" }
+ducklink = { path = "crates/ducklink" }
+gitcore = { path = "crates/gitcore" }
+program-client = { path = "crates/program-client" }
 
 # the rng bounds commonware-runtime 2026.11.0 depends on (a different
 # semver-major would be a different trait).
 rand_core = "0.10.1"
 
 [patch.crates-io]
+commonware-consensus = { path = "vendor/commonware-consensus" }
 commonware-runtime = { path = "vendor/commonware-runtime" }
 commonware-storage = { path = "vendor/commonware-storage" }
 commonware-p2p = { path = "vendor/commonware-p2p" }
 commonware-resolver = { path = "vendor/commonware-resolver" }
-
-[patch."duck://duckpond-725bcad1/forge/core"]
-abi = { path = "crates/kernel/abi" }
-blob = { path = "crates/blob" }
 
 # dev/test builds compile wasm programs through cranelift (the fixture programs
 # in the kernel tests). unoptimized

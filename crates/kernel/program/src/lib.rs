@@ -27,8 +27,6 @@ pub use context::{Execute, Program, Query, Reads, dispatch};
 #[cfg(target_arch = "wasm32")]
 pub mod awaiting;
 
-pub mod schema;
-
 #[macro_export]
 macro_rules! program {
     ($program:ty) => {

@@ -1,10 +1,14 @@
-//! The build a binary was compiled from: the commit `DUCKTAPE_COMMIT` named at compile time, and
-//! the version `--version` prints with it.
+//! The build a binary was compiled from: the commit `DUCKTAPE_COMMIT` named at compile time and its
+//! time (`DUCKTAPE_COMMIT_TIME`, in seconds), and the version `--version` prints with it.
 
 use std::sync::LazyLock;
 
 pub fn build_commit() -> Option<&'static str> {
     stamped_commit(option_env!("DUCKTAPE_COMMIT"))
+}
+
+pub fn build_time() -> Option<u64> {
+    option_env!("DUCKTAPE_COMMIT_TIME").and_then(|time| time.parse().ok())
 }
 
 pub fn build_version() -> &'static str {

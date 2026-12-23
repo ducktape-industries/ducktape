@@ -3,6 +3,7 @@
 // against their id once, as they are kept or moved in; a record's read checks only its checksums.
 
 mod frames;
+mod lacks;
 mod pack;
 #[cfg(test)]
 mod packing_tests;
@@ -30,6 +31,7 @@ use abi::{Blob, BlobHeader, BlobId, HashKind, Refusal, reason};
 
 use crate::contract::Entry;
 use crate::{Collision, Hasher, frame, header, id_of, is_kind, name_of, parse, parse_header};
+use lacks::Lacks;
 use rows::Writer;
 use segments::{Copier, Flush, Hit, Left, Log, Plan, Round};
 
@@ -131,6 +133,13 @@ pub struct Promoted {
     pub syncing: Duration,
 }
 
+/// Named blobs a store lacks, by id, and the last id it looked at while more may follow.
+#[derive(Debug)]
+pub struct LackedPage {
+    pub ids: Vec<BlobId>,
+    pub next: Option<BlobId>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Usage {
     pub segments: u64,
@@ -196,6 +205,37 @@ pub struct Blobs {
     shared: Arc<Shared>,
 }
 
+/// The blobs kept each in a file of its own: how many, and their bytes, as they come and go.
+#[derive(Clone, Copy, Default)]
+struct FramedFiles {
+    files: u64,
+    bytes: u64,
+}
+
+impl FramedFiles {
+    fn listed(dir: &Path) -> io::Result<FramedFiles> {
+        let mut framed = FramedFiles::default();
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let names_a_blob = entry.file_name().to_str().and_then(named).is_some();
+            if names_a_blob {
+                framed.came(entry.metadata()?.len());
+            }
+        }
+        Ok(framed)
+    }
+
+    fn came(&mut self, bytes: u64) {
+        self.files += 1;
+        self.bytes += bytes;
+    }
+
+    fn went(&mut self, bytes: u64) {
+        self.files -= 1;
+        self.bytes -= bytes;
+    }
+}
+
 struct Shared {
     dir: PathBuf,
     retention: Retention,
@@ -204,6 +244,8 @@ struct Shared {
     /// Whose turn at the log is next.
     turn: Mutex<()>,
     log: RwLock<Log>,
+    lacks: Lacks,
+    framed: Mutex<FramedFiles>,
     copier: Mutex<Copier>,
     moving: Mutex<Moving>,
     /// Large deltas still to rewrite whole, listed by one walk of the log the first time.
@@ -348,7 +390,9 @@ impl Blobs {
             unsettled,
             sizes,
             turn: Mutex::default(),
+            lacks: Lacks::new(log.index()),
             log: RwLock::new(log),
+            framed: Mutex::new(FramedFiles::listed(&dir.join(FRAMED))?),
             copier: Mutex::new(copier),
             moving: Mutex::default(),
             large: Mutex::default(),
@@ -532,28 +576,90 @@ impl Blobs {
         Ok(self.known(id)?.is_some())
     }
 
+    pub fn lacked_among(&self, after: Option<BlobId>, most: u64) -> Result<Option<LackedPage>> {
+        let lacks = &self.shared.lacks;
+        if !lacks.listed()? {
+            return Ok(None);
+        }
+        let most = usize::try_from(most).unwrap_or(usize::MAX);
+        let named = lacks.among(after.as_ref(), most)?;
+        let next = named.last().copied().filter(|_| named.len() == most);
+        let (came, ids) = self.held_among(&named)?;
+        if !came.is_empty() {
+            let turn = lacks.turn();
+            let (kept, _) = self.kept_among(&came)?;
+            turn.move_rows(&[], &kept)?;
+        }
+        Ok(Some(LackedPage { ids, next }))
+    }
+
+    fn held_among(&self, ids: &[BlobId]) -> Result<(Vec<BlobId>, Vec<BlobId>)> {
+        let mut held = Vec::new();
+        let mut lacked = Vec::new();
+        for id in ids {
+            match self.has(id)? {
+                true => held.push(*id),
+                false => lacked.push(*id),
+            }
+        }
+        Ok((held, lacked))
+    }
+
+    fn kept_among(&self, ids: &[BlobId]) -> Result<(Vec<BlobId>, Vec<BlobId>)> {
+        let (held, lacked) = self.held_among(ids)?;
+        if !held.is_empty() {
+            self.sync(Writer::Block)?;
+        }
+        Ok((held, lacked))
+    }
+
+    pub fn list_lacked(&self, lacked: &[BlobId]) -> Result<()> {
+        self.sync(Writer::Block)?;
+        self.shared.lacks.turn().list(lacked)
+    }
+
+    pub fn unlist_lacked(&self) -> Result<()> {
+        self.shared.lacks.turn().unlist()
+    }
+
+    pub fn renamed(&self, named: &[BlobId], unnamed: &[BlobId]) -> Result<()> {
+        let turn = self.shared.lacks.turn();
+        let (_, lacked) = self.kept_among(named)?;
+        let mut forgotten = Vec::new();
+        for id in unnamed {
+            if turn.holds(id)? {
+                forgotten.push(*id);
+            }
+        }
+        turn.move_rows(&lacked, &forgotten)
+    }
+
     pub fn usage(&self) -> Result<Usage> {
         let mut usage = self.reading().usage()?;
-        let framed = match fs::read_dir(self.dir().join(FRAMED)) {
-            Ok(framed) => framed,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(usage),
-            Err(error) => return Err(error.into()),
-        };
-        for entry in framed {
-            let entry = entry?;
-            let Some(id) = entry.file_name().to_str().and_then(named) else {
-                continue;
-            };
-            if !self.has(&id)? {
-                continue;
-            }
-            let Some(len) = size_of(&entry.path())? else {
-                continue;
-            };
-            usage.framed_files += 1;
-            usage.framed_bytes += len;
-        }
+        let framed = *self.framed_files();
+        usage.framed_files = framed.files;
+        usage.framed_bytes = framed.bytes;
         Ok(usage)
+    }
+
+    fn framed_files(&self) -> MutexGuard<'_, FramedFiles> {
+        self.shared
+            .framed
+            .lock()
+            .expect("the framed files' count is never poisoned")
+    }
+
+    fn frame(&self, id: &BlobId, partial: &Path) -> Result<()> {
+        let path = self.framed_path(id);
+        let replaced = size_of(&path)?;
+        let bytes = fs::metadata(partial)?.len();
+        fs::rename(partial, path)?;
+        let mut framed = self.framed_files();
+        if let Some(replaced) = replaced {
+            framed.went(replaced);
+        }
+        framed.came(bytes);
+        Ok(())
     }
 
     pub fn holds_named(&self, name: &str) -> Result<bool> {
@@ -675,7 +781,11 @@ impl Blobs {
     /// is not the file deleted; an open empties the folder it goes to.
     fn set_aside(&self, id: &BlobId) -> Result<PathBuf> {
         let aside = self.partial_path(id);
-        gone(fs::rename(self.framed_path(id), &aside))?;
+        let path = self.framed_path(id);
+        if let Some(bytes) = size_of(&path)? {
+            fs::rename(path, &aside)?;
+            self.framed_files().went(bytes);
+        }
         Ok(aside)
     }
 
@@ -816,7 +926,7 @@ impl Blobs {
             let fresh = legacy.path.is_file() && !log.holds(&legacy.id)?;
             match fresh {
                 true => {
-                    fs::rename(&partial.path, self.framed_path(&legacy.id))?;
+                    self.frame(&legacy.id, &partial.path)?;
                     published.push(legacy.path);
                 }
                 false => {
@@ -917,7 +1027,7 @@ impl Blobs {
         if log.holds(&id)? {
             return log.leave(&partial.path);
         }
-        fs::rename(&partial.path, self.framed_path(&id))?;
+        self.frame(&id, &partial.path)?;
         synced_dir(&self.dir().join(FRAMED))?;
         Ok(())
     }
@@ -2256,6 +2366,13 @@ mod tests {
         assert_eq!(held.dead_bytes, 0);
         assert_eq!(held.framed_files, 1);
         assert!(held.framed_bytes > SEGMENT_BYTES);
+        std::fs::write(framed.join(name_of(&first)), b"written past the store").unwrap();
+        assert_eq!(
+            blobs.usage().unwrap(),
+            held,
+            "the framed files are counted as they come and go, not listed again"
+        );
+        std::fs::remove_file(framed.join(name_of(&first))).unwrap();
         blobs.remove(&first).unwrap();
         blobs.remove(&big).unwrap();
         let removed = blobs.usage().unwrap();
@@ -2269,6 +2386,48 @@ mod tests {
         );
         assert_eq!(removed.framed_files, 0);
         assert_eq!(removed.framed_bytes, 0);
+    }
+
+    #[test]
+    fn a_store_says_which_named_blobs_it_lacks_once_it_was_told_them_and_until_each_comes() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = Blobs::open(dir.path()).unwrap();
+        let put = |stage: &mut Stage, i: u64| {
+            let id = stage.put(HashKind::Sha256, "part", &text(i));
+            id.unwrap()
+        };
+        let mut unkept = Stage::default();
+        let ids: Vec<BlobId> = (0..4).map(|i| put(&mut unkept, i)).collect();
+        blobs.renamed(&ids[..1], &[]).unwrap();
+        let listed = |blobs: &Blobs| {
+            let page = blobs.lacked_among(None, u64::MAX).unwrap();
+            page.map(|page| page.ids)
+        };
+        assert_eq!(listed(&blobs), None, "nobody listed them all yet");
+        blobs.list_lacked(&ids[1..3]).unwrap();
+        let sorted = |ids: &[BlobId]| {
+            let mut ids = ids.to_vec();
+            ids.sort();
+            Some(ids)
+        };
+        assert_eq!(listed(&blobs), sorted(&ids[..3]));
+        let first = blobs.lacked_among(None, 2).unwrap().unwrap();
+        let rest = blobs.lacked_among(first.next, 2).unwrap().unwrap();
+        assert_eq!(first.next, first.ids.last().copied(), "a full page says where the next starts");
+        assert_eq!(rest.next, None);
+        assert_eq!(Some([first.ids, rest.ids].concat()), sorted(&ids[..3]));
+        let mut came = Stage::default();
+        put(&mut came, 0);
+        put(&mut came, 3);
+        blobs.promote(came).unwrap();
+        blobs.renamed(&ids[3..], &ids[1..2]).unwrap();
+        drop(blobs);
+        let blobs = Blobs::open(dir.path()).unwrap();
+        assert_eq!(listed(&blobs), sorted(&ids[2..3]), "one came, one is named no more");
+        blobs.unlist_lacked().unwrap();
+        assert_eq!(listed(&blobs), None);
+        blobs.list_lacked(&[]).unwrap();
+        assert_eq!(listed(&blobs), Some(Vec::new()));
     }
 
     #[test]

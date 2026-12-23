@@ -251,7 +251,7 @@ impl Index {
     }
 }
 
-fn prefix(key: &Digest) -> u64 {
+pub(super) fn prefix(key: &Digest) -> u64 {
     let [a, b, c, d, e, f, g, h, ..] = key.0;
     u64::from_be_bytes([a, b, c, d, e, f, g, h])
 }

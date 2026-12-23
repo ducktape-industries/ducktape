@@ -43,6 +43,8 @@ pub fn status(id: &str) -> Result<String, String> {
 const FIRST_HANDED: RawFd = 3;
 const FIRST_SPARE: RawFd = 10;
 const HANDED_HOLD: &str = "hold";
+const HANDED_NAMES: &str = "http:hold";
+const HANDED_NAMES_C: &CStr = c"http:hold";
 
 pub struct Handed {
     pub http: Option<TcpListener>,
@@ -108,10 +110,30 @@ pub fn hand_over(command: &mut Command, http: &TcpListener, hold: OwnedFd) -> Re
     Ok(())
 }
 
+/// Hands the socket and the hold to the program this process itself is about to turn into.
+pub fn hand_on(command: &mut Command, http: &TcpListener, hold: OwnedFd) -> Result<(), String> {
+    use std::os::unix::process::CommandExt as _;
+    let http = rustix::io::fcntl_dupfd_cloexec(http, FIRST_SPARE).map_err(said)?;
+    let hold = rustix::io::fcntl_dupfd_cloexec(&hold, FIRST_SPARE).map_err(said)?;
+    command
+        .env("LISTEN_PID", std::process::id().to_string())
+        .env("LISTEN_FDS", "2")
+        .env("LISTEN_FDNAMES", HANDED_NAMES);
+    // SAFETY: the closure runs right before exec and calls only dup2, on descriptors made before it
+    unsafe {
+        command.pre_exec(move || both_placed(&http, &hold));
+    }
+    Ok(())
+}
+
+fn both_placed(http: &OwnedFd, hold: &OwnedFd) -> std::io::Result<()> {
+    placed(http, FIRST_HANDED)?;
+    placed(hold, FIRST_HANDED + 1)
+}
+
 fn in_child(http: &OwnedFd, hold: &OwnedFd) -> std::io::Result<()> {
     rustix::process::setsid()?;
-    placed(http, FIRST_HANDED)?;
-    placed(hold, FIRST_HANDED + 1)?;
+    both_placed(http, hold)?;
     let pid = rustix::process::getpid()
         .as_raw_nonzero()
         .get()
@@ -119,7 +141,7 @@ fn in_child(http: &OwnedFd, hold: &OwnedFd) -> std::io::Result<()> {
     let mut digits = [0; 11];
     set_env(c"LISTEN_PID", decimal(pid, &mut digits))?;
     set_env(c"LISTEN_FDS", c"2")?;
-    set_env(c"LISTEN_FDNAMES", c"http:hold")
+    set_env(c"LISTEN_FDNAMES", HANDED_NAMES_C)
 }
 
 fn placed(fd: &OwnedFd, at: RawFd) -> std::io::Result<()> {
@@ -658,6 +680,58 @@ mod tests {
         assert_eq!(past_the_count, Some(Listened { hold: None }));
         assert_eq!(listened(env("41", "2", Some("http:hold")), 40), None);
         assert_eq!(listened(env("40", "0", None), 40), None);
+    }
+
+    const TURN: &str = "NODE_HOME_TEST_TURN";
+    const AT: &str = "NODE_HOME_TEST_AT";
+
+    #[test]
+    fn a_program_this_process_turns_into_is_handed_its_socket_and_its_hold() {
+        let turn = std::env::var(TURN).ok();
+        match turn.as_deref() {
+            Some("first") => return turns(),
+            Some(_) => return says_what_it_was_handed(),
+            None => {}
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let ran = this_test("first").env(AT, dir.path()).output().unwrap();
+        assert!(ran.status.success(), "{ran:?}");
+        let said = |turn: &str| std::fs::read_to_string(dir.path().join(turn)).unwrap();
+        assert_eq!(said("second"), said("first"));
+    }
+
+    fn this_test(turn: &str) -> Command {
+        let name =
+            "service::tests::a_program_this_process_turns_into_is_handed_its_socket_and_its_hold";
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", name]).env(TURN, turn);
+        command
+    }
+
+    fn workspace() -> crate::Workspace {
+        crate::Workspace::at(std::env::var_os(AT).unwrap())
+    }
+
+    fn says(turn: &str, http: &TcpListener) {
+        let said = format!("{} {}", std::process::id(), http.local_addr().unwrap());
+        std::fs::write(workspace().dir().join(turn), said).unwrap();
+    }
+
+    fn turns() {
+        use std::os::unix::process::CommandExt as _;
+        let hold = workspace().hold(crate::Holder::Run).unwrap();
+        let http = TcpListener::bind("127.0.0.1:0").unwrap();
+        says("first", &http);
+        let mut second = this_test("second");
+        hand_on(&mut second, &http, hold.handed().unwrap()).unwrap();
+        panic!("{}", second.exec());
+    }
+
+    fn says_what_it_was_handed() {
+        let handed = handed().unwrap();
+        assert!(workspace().hold(crate::Holder::Run).is_err());
+        workspace().handed_hold(handed.hold.unwrap()).unwrap();
+        says("second", &handed.http.unwrap());
     }
 
     #[test]

@@ -130,7 +130,7 @@ impl<S: HoldSource> Holder<'_, S> {
     }
 }
 
-fn next_epoch(at: u64, epoch: u64) -> u64 {
+pub fn next_epoch(at: u64, epoch: u64) -> u64 {
     let epoch = epoch.max(1);
     (at / epoch + 1) * epoch
 }

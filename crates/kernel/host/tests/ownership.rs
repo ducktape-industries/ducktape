@@ -9,13 +9,13 @@ use abi::role;
 use abi::{HostOp, Message, Origin, Outcome, Principal, Receipt, Refusal, reason};
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 use fixture_awaiter::Plan;
+use fixture_halo as halo;
 use fixture_ownership::{CALLS, LAST, Op, denied};
 use fixture_probe::Step;
 use fixture_wasm::{
     ACCESS, AWAITER, AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, OWNERSHIP, PROBE, PROGRAMS,
     VALSET,
 };
-use halo_contract as halo;
 use host::{Block, BlockId, Founding, Genesis, Host, Layer, Limits, Submission, Tip};
 
 const SIGNER: &[u8] = b"signer";
@@ -88,10 +88,7 @@ fn genesis(init: Vec<u8>) -> Genesis {
             founding(
                 "halo",
                 HALO,
-                abi::encode(&halo::Genesis {
-                    lanes: Vec::new(),
-                    grants: Vec::new(),
-                }),
+                abi::encode(&halo::Genesis { lanes: Vec::new() }),
                 &[role::HALO],
             ),
             founding("access", ACCESS, Vec::new(), &[role::ACCESS]),
@@ -99,13 +96,13 @@ fn genesis(init: Vec<u8>) -> Genesis {
             founding("probe", PROBE, init, &[]),
             founding("awaiter", AWAITER, Vec::new(), &[]),
         ],
-        views: Vec::new(),
+        blobs: Vec::new(),
         hooks: Vec::new(),
-        limits: Limits::default(),
+        limits: Some(Limits::default()),
         epoch_length: 64,
         time: TIME,
         member_cap: 16,
-        namespaces: Vec::new(),
+        founder: None,
         queries: abi::kernel::validators::QueryPolicy::Signed,
     }
 }
@@ -496,6 +493,7 @@ fn a_frame_that_awaits_is_guarded_after_it_resumes() {
             together: false,
             kept: 0,
             fail: false,
+            spin: false,
         };
         applied(&apply(&mut host, 2, vec![signed(2, "awaiter", abi::encode(&plan))]).await[0]);
         assert_eq!(calls(&host), Some(1));
@@ -676,10 +674,10 @@ fn setups(shape: &Shape, salts: std::ops::Range<u64>) -> Vec<Submission> {
 async fn fits(context: &Ctx, attempt: u64, guard: Option<&[u8]>, fuel: u64, shape: &Shape) -> Fit {
     let dir = tempfile::tempdir().unwrap();
     let mut metered = network(guard);
-    metered.limits = Limits {
-        fuel: Some(fuel),
-        memory_bytes: None,
-    };
+    metered.limits = Some(Limits {
+        fuel,
+        ..Limits::default()
+    });
     let name = format!("cost{attempt}");
     let founded = Host::found(
         context.child("cost"),

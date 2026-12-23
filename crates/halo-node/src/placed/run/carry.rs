@@ -1,19 +1,19 @@
-//! The frames placed programs submitted that their node took, each carried until a block the halo
-//! reads holds it: posted again when the head stream comes back, signed again once every block that
-//! could hold it was read without it, and let go, each run that submitted it told its fate.
+//! The frames placed programs submitted that their node took, each looked up by its own hash at a
+//! new head and carried until a block holds it: posted again when the head stream comes back, signed
+//! again once no block that could hold it does, and let go, each run that submitted it told its fate.
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use abi::Refusal;
-use abi::chain::{ANCHOR_WINDOW, Preconfirm, SubmissionId};
+use abi::chain::{Preconfirm, SubmissionId};
 use chain_frame::frame::Frame;
-use node_client::wire::{FactsAsk, Head, MOST_LISTED, TxPlace, TxRange, TxSummary};
+use node_client::wire::Head;
 use tokio::sync::{oneshot, watch};
 
-use super::{Sent, Served, TARGET, sent, unanswered};
+use super::{Placing, Sent, Served, TARGET, sent};
 
 /// What became of an op a run submitted: a block holds it, or why none is known to.
 pub(super) type Fate = Result<(), String>;
@@ -89,113 +89,6 @@ fn joined(
     awaited.runs.extend(runs);
 }
 
-/// The blocks the carrier has read: the heights read without a gap, and where each frame they held
-/// landed, kept one anchor window back from the newest height read.
-#[derive(Default)]
-struct Read {
-    span: Option<Span>,
-    landed: HashMap<SubmissionId, u64>,
-}
-
-/// Heights read without a gap, both included.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Span {
-    from: u64,
-    through: u64,
-}
-
-/// The heights a head lets the carrier read that it has not read yet, both included.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Unread {
-    first: u64,
-    last: u64,
-}
-
-/// What the node answered for a run of heights: the frames they hold, and the lowest height it lists
-/// once they were read.
-struct Listed {
-    txs: Vec<TxSummary>,
-    lowest: Option<u64>,
-}
-
-impl Read {
-    fn unread(&self, head: &Head) -> Option<Unread> {
-        let last = head.height.checked_sub(1)?;
-        let first = match self.span {
-            Some(span) => span.through + 1,
-            None => head.height.saturating_sub(ANCHOR_WINDOW),
-        };
-        let read_already = first > last;
-        if read_already {
-            return None;
-        }
-        Some(Unread { first, last })
-    }
-
-    fn took(&mut self, unread: Unread, listed: Listed) {
-        for tx in &listed.txs {
-            self.landed.insert(tx.hash, tx.height);
-        }
-        let Some(lowest) = listed.lowest else {
-            return;
-        };
-        let read_on_without_a_gap = self.span.filter(|_| lowest <= unread.first);
-        let from = match read_on_without_a_gap {
-            Some(span) => span.from,
-            None => lowest.max(unread.first),
-        };
-        self.span = Some(Span {
-            from,
-            through: unread.last,
-        });
-    }
-
-    fn forget_older_than_a_window(&mut self) {
-        let Some(span) = self.span else {
-            return;
-        };
-        let kept_from = span.through.saturating_sub(ANCHOR_WINDOW);
-        self.landed.retain(|_, height| *height >= kept_from);
-        self.span = Some(Span {
-            from: span.from.max(kept_from),
-            through: span.through,
-        });
-    }
-}
-
-/// What the blocks read say of a carried frame.
-#[derive(Debug, PartialEq, Eq)]
-enum Judged {
-    /// The block at this height holds it.
-    InBlock(u64),
-    /// A block that could still hold it is not read yet.
-    Landable,
-    /// Every block that could hold it was read, and none does.
-    InNoBlock,
-    /// A block that could have held it is one its node no longer lists.
-    Unknown,
-}
-
-fn judged(read: &Read, carried: &Carried) -> Judged {
-    if let Some(height) = read.landed.get(&carried.id()) {
-        return Judged::InBlock(*height);
-    }
-    let Some(span) = read.span else {
-        return Judged::Landable;
-    };
-    let first_that_could_hold_it = carried.anchored() + 1;
-    let last_that_could_hold_it = carried.anchored() + ANCHOR_WINDOW;
-    let unread_yet = span.through < last_that_could_hold_it;
-    if unread_yet {
-        return Judged::Landable;
-    }
-    let read_whole = span.from <= first_that_could_hold_it;
-    match read_whole {
-        true => Judged::InNoBlock,
-        false => Judged::Unknown,
-    }
-}
-
 /// What wakes the carrier.
 enum Woke {
     /// The head stream heard its first head since it was subscribed.
@@ -219,11 +112,10 @@ enum Kept {
 pub(crate) async fn carry_taken(served: &Served) {
     let mut heads = served.newest.subscribe();
     let mut rejoins = served.rejoined.subscribe();
-    let mut read = Read::default();
     loop {
         match woke(&mut heads, &mut rejoins).await {
             Woke::Rejoined => resend(served).await,
-            Woke::Head(head) => settle(served, &mut read, head).await,
+            Woke::Head(head) => settle(served, head).await,
             Woke::Unheaded => continue,
             Woke::Closed => return,
         }
@@ -271,59 +163,37 @@ async fn resend(served: &Served) {
     }
 }
 
-async fn settle(served: &Served, read: &mut Read, head: Head) {
-    if let Some(unread) = read.unread(&head) {
-        match listed(served, unread).await {
-            Ok(listed) => read.took(unread, listed),
-            Err(refusal) => unlisted(unread, &refusal),
-        }
-    }
+async fn settle(served: &Served, head: Head) {
+    let placed = |held: &Carried| {
+        let frame = held.frame.clone();
+        async move { served.placed(&served.client, &frame, head.height).await }
+    };
     let mut unjudged = Vec::new();
-    for held in served.carrying.every() {
-        match judged(read, &held) {
-            Judged::InBlock(height) => in_block(&served.carrying, &held, height),
-            Judged::Landable => {}
-            Judged::InNoBlock => resign(served, held, head).await,
-            Judged::Unknown => unjudged.push(held),
+    for (held, placing) in placed_each(served.carrying.every(), placed).await {
+        match placing {
+            Ok(Placing::InBlock(located)) => in_block(&served.carrying, &held, located.height),
+            Ok(Placing::Landable) => {}
+            Ok(Placing::InNoBlock) => resign(served, held, head).await,
+            Ok(Placing::Unknown(_)) => unjudged.push(held),
+            Err(refusal) => unplaced(&held, &refusal),
         }
     }
     unknown(&served.carrying, &unjudged);
-    read.forget_older_than_a_window();
 }
 
-async fn listed(served: &Served, unread: Unread) -> Result<Listed, Refusal> {
-    let mut range = TxRange {
-        before: Some(TxPlace {
-            height: unread.last + 1,
-            position: 0,
-        }),
-        oldest: unread.first,
-        target: None,
-        limit: MOST_LISTED,
-    };
-    let mut txs = Vec::new();
-    loop {
-        let page = served
-            .asked("txs", || served.client.txs(range.clone()))
-            .await;
-        let page = page.map_err(unanswered)?;
-        txs.extend(page.txs);
-        let Some(next) = page.next else {
-            break;
-        };
-        range.before = Some(next);
+async fn placed_each<P>(
+    carried: Vec<Carried>,
+    placed: impl Fn(&Carried) -> P,
+) -> Vec<(Carried, Result<Placing, Refusal>)>
+where
+    P: Future<Output = Result<Placing, Refusal>>,
+{
+    let mut placings = Vec::with_capacity(carried.len());
+    for held in carried {
+        let placing = placed(&held).await;
+        placings.push((held, placing));
     }
-    let lowest_listed = FactsAsk {
-        before: None,
-        limit: 0,
-    };
-    let facts = served
-        .asked("block_facts", || {
-            served.client.block_facts(lowest_listed.clone())
-        })
-        .await;
-    let lowest = facts.map_err(unanswered)?.listed_from;
-    Ok(Listed { txs, lowest })
+    placings
 }
 
 async fn resign(served: &Served, held: Carried, head: Head) {
@@ -335,15 +205,15 @@ async fn resign(served: &Served, held: Carried, head: Head) {
     }
 }
 
-fn unlisted(unread: Unread, refusal: &Refusal) {
+fn unplaced(held: &Carried, refusal: &Refusal) {
     tracing::debug!(
         target: TARGET,
-        event = "placed_blocks_unread",
-        first = unread.first,
-        last = unread.last,
+        event = "placed_submit_unplaced",
+        to = %held.program,
+        frame = %hex::encode(held.id()),
         reason = %refusal.reason,
         why = %refusal.sentence,
-        "the halo's node did not list the blocks its carrier reads; the next head reads them"
+        "the halo's node did not say whether a block holds a frame the halo carries; the next head asks again"
     );
 }
 
@@ -389,7 +259,7 @@ fn signed_again(carrying: &Carrying, held: Carried, frame: Frame) {
 fn unknown(carrying: &Carrying, unjudged: &[Carried]) {
     for held in unjudged {
         let lost = format!(
-            "the node no longer lists a block that could hold an op for {}, so whether it applied is unknown",
+            "the node cannot say whether a block holds an op for {}, so whether it applied is unknown",
             held.program
         );
         carrying.let_go(&held.id(), &Err(lost));
@@ -399,7 +269,7 @@ fn unknown(carrying: &Carrying, unjudged: &[Carried]) {
             to = %held.program,
             frame = %hex::encode(held.id()),
             anchor = held.anchored(),
-            "the halo let go of a frame unsigned: its node no longer lists a block that could hold it"
+            "the halo let go of a frame unsigned: its node cannot say whether a block holds it"
         );
     }
     let none_let_go = unjudged.is_empty();
@@ -410,7 +280,7 @@ fn unknown(carrying: &Carrying, unjudged: &[Carried]) {
         target: TARGET,
         event = "placed_submits_unknown",
         frames = unjudged.len(),
-        "the halo let go of frames without signing them again: its node no longer lists a block that could hold them, so whether they applied is unknown"
+        "the halo let go of frames without signing them again: its node cannot say whether a block holds them, so whether they applied is unknown"
     );
 }
 

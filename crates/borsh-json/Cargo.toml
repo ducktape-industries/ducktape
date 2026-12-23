@@ -1,0 +1,10 @@
+[package]
+name = "borsh-json"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+abi = { workspace = true }
+borsh = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }

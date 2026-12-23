@@ -67,8 +67,23 @@ pub fn stop(workspace: &Workspace) -> Result<(), String> {
 }
 
 pub fn watch(workspace: &Workspace) -> Result<(), String> {
+    ends_with_its_asker()?;
     let record = workspace.let_go().map_err(said)?;
     print_ended(workspace, record.as_ref())
+}
+
+fn ends_with_its_asker() -> Result<(), String> {
+    let stdin = std::io::stdin();
+    let kind = rustix::fs::fstat(&stdin).map_err(on("stdin"))?.st_mode;
+    let asker_holds_a_pipe =
+        rustix::fs::FileType::from_raw_mode(kind) == rustix::fs::FileType::Fifo;
+    if asker_holds_a_pipe {
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut stdin.lock(), &mut std::io::sink());
+            std::process::exit(0)
+        });
+    }
+    Ok(())
 }
 
 fn launched(workspace: &Workspace, dir: &Path, hold: &Hold) -> Result<(Answer, u32), String> {
@@ -80,11 +95,7 @@ fn launched(workspace: &Workspace, dir: &Path, hold: &Hold) -> Result<(Answer, u
         .open(&log)
         .map_err(on(log.display()))?;
     let errors = output.try_clone().map_err(on(log.display()))?;
-    let adopted = noded::binaries::newest(workspace.dir()).map_err(said)?;
-    let program = match adopted {
-        Some(adopted) => adopted,
-        None => std::env::current_exe().map_err(on("this program's own path"))?,
-    };
+    let program = std::env::current_exe().map_err(on("this program's own path"))?;
     let mut command = Command::new(&program);
     command
         .args(crate::service::run_arguments(workspace, dir)?)
@@ -198,9 +209,9 @@ mod tests {
             crashed,
             json!({ "ended": "crashed", "log": "/w/service.log" })
         );
-        let failed = super::ended(&NodeEnded::Failed("past the roll height".to_owned()), log);
+        let failed = super::ended(&NodeEnded::Failed("the disk is full".to_owned()), log);
         let said =
-            json!({ "ended": "failed", "said": "past the roll height", "log": "/w/service.log" });
+            json!({ "ended": "failed", "said": "the disk is full", "log": "/w/service.log" });
         assert_eq!(failed, said);
         let outdated = super::ended(&NodeEnded::Outdated(3), log);
         let adopted = json!({ "ended": "outdated", "version": 3, "log": "/w/service.log" });

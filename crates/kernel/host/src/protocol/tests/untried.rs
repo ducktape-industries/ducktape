@@ -1,15 +1,17 @@
-//! Below the version that tries an upgrade, a block does what it did when it was first applied: a
-//! validators build that answers nothing lands and stops the epoch's close, and a program that
-//! refuses to follow a rename holds it, the roles naming the new id meanwhile.
+//! Below the version that changed it, a block does what it did when it was first applied: a
+//! validators build that answers nothing lands and stops the epoch's close, a program that refuses
+//! to follow a rename holds it, and a rename ends the frames the program had parked.
 use abi::kernel::programs::Entry;
-use abi::{HashKind, HostOp, role};
+use abi::{HashKind, HostOp, Scan, role};
 use blob::contract as blobs;
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
+use fixture_awaiter::Plan;
+use fixture_oracle::Ask;
 use fixture_probe::{RENAMES, Step};
 use fixture_programs::Change;
 
 use super::upgrade::{Ctx, TIME, block_id, founded, submission};
-use crate::{Applied, Block, Error, Host, Result};
+use crate::{Applied, Block, Error, Host, Layer, PARKED, Result};
 
 async fn apply(host: &mut Host<Ctx>, height: u64, sent: Vec<(&str, Vec<u8>)>) -> Result<Applied> {
     let submissions = sent
@@ -92,6 +94,44 @@ fn a_blob_the_blobs_program_claims_stays_while_the_role_names_the_id_its_rename_
             .await
             .unwrap();
         assert!(host.blobs().has(&id).unwrap());
+    });
+}
+
+#[test]
+fn a_rename_ends_the_frames_the_program_had_parked() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = founded(context.child("founded"), dir.path()).await;
+        let waits = Plan {
+            target: "oracle".into(),
+            acting: None,
+            carried: false,
+            asks: vec![abi::encode(&Ask::Later)],
+            together: false,
+            kept: 0,
+            fail: false,
+            spin: false,
+        };
+        let rename = Change::Rename {
+            from: "awaiter".into(),
+            to: "owner/awaiter".into(),
+        };
+        let parked = |host: &Host<Ctx>| {
+            host.view(Layer::Confirmed)
+                .scan(PARKED, &Scan::prefix(b"frame/"))
+                .unwrap()
+                .len()
+        };
+        apply(&mut host, 1, vec![("awaiter", abi::encode(&waits))])
+            .await
+            .unwrap();
+        assert_eq!(parked(&host), 1);
+        apply(&mut host, 2, vec![("programs", abi::encode(&rename))])
+            .await
+            .unwrap();
+        apply(&mut host, 3, Vec::new()).await.unwrap();
+        assert!(host.programs().unwrap().contains_key("owner/awaiter"));
+        assert_eq!(parked(&host), 0);
     });
 }
 

@@ -28,7 +28,8 @@ fn a_commands_asks_folder_is_in_its_kept_folder_and_opened_to_it_for_writing_the
 
 #[tokio::test]
 async fn an_ask_written_whole_is_heard_and_its_answer_reaches_the_command_that_waits() {
-    let (_dir, at) = mailbox();
+    let (dir, at) = mailbox();
+    let _running = heard_while_running(dir.path()).unwrap();
     let asks = Asks::opened(&at).unwrap();
     let asking = at.clone();
     let command = tokio::task::spawn_blocking(move || {
@@ -54,7 +55,8 @@ async fn an_ask_written_whole_is_heard_and_its_answer_reaches_the_command_that_w
 
 #[tokio::test]
 async fn a_refused_answer_reaches_the_command_as_its_refusal() {
-    let (_dir, at) = mailbox();
+    let (dir, at) = mailbox();
+    let _running = heard_while_running(dir.path()).unwrap();
     let asks = Asks::opened(&at).unwrap();
     let asking = at.clone();
     let command = tokio::task::spawn_blocking(move || {
@@ -69,6 +71,81 @@ async fn a_refused_answer_reaches_the_command_as_its_refusal() {
     };
     answered(&at, &ask, br#"{"refused":"no"}"#).await.unwrap();
     assert_eq!(command.await.unwrap(), Err("no".to_owned()));
+}
+
+fn head_asked(at: &Path) -> tokio::task::JoinHandle<Result<String, String>> {
+    let at = at.to_owned();
+    let asked = Asked::Query {
+        program: "files".to_owned(),
+        query: json!("head"),
+    };
+    tokio::task::spawn_blocking(move || asked_at(&at, &asked))
+}
+
+async fn heard(asks: &Asks) -> (String, Vec<u8>) {
+    let Waited::Asked { ask, body } = asks.next().await.unwrap() else {
+        panic!("no ask was heard");
+    };
+    (ask, body)
+}
+
+#[tokio::test]
+async fn asks_are_heard_in_the_order_they_were_made_by_a_halo_started_since_too() {
+    const ASKS: u8 = 32;
+    let (_dir, at) = mailbox();
+    for place in 0..ASKS {
+        let token = after_every_ask(&at).unwrap();
+        written(&at, &token, &json!(place)).unwrap();
+    }
+    let mut order = Vec::new();
+    for _ in 0..ASKS {
+        let asks = Asks::opened(&at).unwrap();
+        let (ask, body) = heard(&asks).await;
+        assert_eq!(heard(&asks).await.0, ask);
+        answered(&at, &ask, b"{}").await.unwrap();
+        order.push(serde_json::from_slice::<u8>(&body).unwrap());
+    }
+    assert_eq!(order, (0..ASKS).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn an_asker_waits_on_while_its_command_runs_whatever_becomes_of_the_halo() {
+    let (dir, at) = mailbox();
+    let _running = heard_while_running(dir.path()).unwrap();
+    let asks = Asks::opened(&at).unwrap();
+    let asker = head_asked(&at);
+    let (ask, _) = heard(&asks).await;
+    drop(asks);
+    let restarted = Asks::opened(&at).unwrap();
+    assert_eq!(heard(&restarted).await.0, ask);
+    answered(&at, &ask, br#"{"answered":7}"#).await.unwrap();
+    assert_eq!(asker.await.unwrap(), Ok("7".to_owned()));
+}
+
+#[tokio::test]
+async fn an_asker_ends_with_the_command_it_was_asked_in_and_takes_its_ask_with_it() {
+    let (dir, at) = mailbox();
+    let running = heard_while_running(dir.path()).unwrap();
+    let asks = Asks::opened(&at).unwrap();
+    let asker = head_asked(&at);
+    let (ask, _) = heard(&asks).await;
+    drop(running);
+    let ended = asker.await.unwrap().unwrap_err();
+    assert!(ended.contains("has ended"), "{ended}");
+    assert!(!at.join(named(&ask, ASK)).exists());
+    assert!(!at.join(named(&ask, ANSWER)).exists());
+}
+
+#[test]
+fn an_ask_in_a_folder_no_keeper_holds_is_refused_before_it_is_made() {
+    let (_dir, at) = mailbox();
+    let asked = Asked::Query {
+        program: "files".to_owned(),
+        query: json!("head"),
+    };
+    let refused = asked_at(&at, &asked).unwrap_err();
+    assert!(refused.contains("cannot be waited on"), "{refused}");
+    assert_eq!(pending(&at).unwrap(), None);
 }
 
 #[tokio::test]

@@ -35,7 +35,7 @@ impl Drop for Open {
 }
 
 enum Asking {
-    Ask(SessionAsk, Asker),
+    Ask(Waiting, Vec<u8>),
     Release(u64),
 }
 
@@ -79,7 +79,7 @@ impl Session {
             ..WebSocketConfig::default()
         };
         let url = format!("{base}{}", route::SESSION);
-        let socket = client.websocket(url, Some(unbounded)).await?;
+        let socket = client.websocket(url, None, Some(unbounded)).await?;
         let (asks, asking) = mpsc::unbounded_channel();
         let driving = tokio::spawn(driven(socket, asking)).abort_handle();
         *open = Some(Open {
@@ -96,12 +96,13 @@ impl Session {
         pass: Option<String>,
         body: Vec<u8>,
     ) -> Result<(Released, oneshot::Receiver<Result<Heard>>)> {
-        let asks = Box::pin(self.opened(client)).await?;
         let id = self.asked.fetch_add(1, Ordering::Relaxed);
-        let (asker, answer) = oneshot::channel();
         let asked = SessionAsked::Route { route, body };
-        let ask = SessionAsk { id, pass, asked };
-        let sent = asks.send(Asking::Ask(ask, asker));
+        let message = SessionAsk { id, pass, asked }.message();
+        let message = message.map_err(Error::Refused)?;
+        let asks = Box::pin(self.opened(client)).await?;
+        let (asker, answer) = oneshot::channel();
+        let sent = asks.send(Asking::Ask((id, asker), message));
         sent.map_err(|_| Error::Closed)?;
         let pinned_by = id;
         Ok((Released { asks, pinned_by }, answer))
@@ -209,21 +210,20 @@ async fn sent<N: Sink<Message> + Unpin>(
     waiting: mpsc::UnboundedSender<Waiting>,
 ) {
     while let Some(asking) = asks.recv().await {
-        let ask = match asking {
-            Asking::Ask(ask, asker) => {
-                if waiting.send((ask.id, asker)).is_err() {
+        let message = match asking {
+            Asking::Ask(asked, message) => {
+                if waiting.send(asked).is_err() {
                     return;
                 }
-                ask
+                message
             }
-            Asking::Release(pinned_by) => SessionAsk {
+            Asking::Release(pinned_by) => abi::encode(&SessionAsk {
                 id: 0,
                 pass: None,
                 asked: SessionAsked::Release(pinned_by),
-            },
+            }),
         };
-        let ask = Message::Binary(abi::encode(&ask));
-        if node.send(ask).await.is_err() {
+        if node.send(Message::Binary(message)).await.is_err() {
             return;
         }
     }

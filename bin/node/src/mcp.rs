@@ -5,9 +5,8 @@ mod live;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
-
 use abi::{AccountNumber, BlobId, Outcome};
+use borsh_json::Interface;
 use borsh_json::discover::{self, Ask};
 use borsh_json::spoken;
 use futures::StreamExt as _;
@@ -32,7 +31,7 @@ const LATEST: &str = "2025-06-18";
 const AGENTS_ONLY: &str =
     "ducktape mcp signs only as an agent account, so a model never holds a person's key";
 
-const FILES: &str = files_contract::PROGRAM;
+const FILES: &str = "ducktape-industries/files";
 const READ: &str = "files_read";
 const WRITE: &str = "files_write";
 
@@ -91,9 +90,7 @@ pub(crate) trait Network: Codes {
     async fn whom(&self) -> String;
     async fn query(&self, program: &str, request: Vec<u8>) -> Result<Vec<u8>, String>;
     async fn send(&self, program: &str, payload: Vec<u8>) -> Result<Landed, String>;
-    async fn egress(&self) -> Result<Option<String>, String>;
     async fn put(&self, kind: &str, bodies: Vec<Vec<u8>>) -> Result<Vec<BlobId>, String>;
-    async fn landed(&self, _program: &str, _op: &Value, _answer: &Value) {}
 }
 
 pub(crate) async fn serve<N: Network>(
@@ -344,15 +341,9 @@ async fn send<N: Network>(network: &N, arguments: Value) -> Result<Value, String
     let payload = interface
         .encode_op(&spoken(&asked.op))
         .map_err(|fault| fault.to_string())?;
-    let bound = network.egress().await?;
-    let to_egress = bound.is_some_and(|bound| bound == asked.program);
     let landed = network.send(&asked.program, payload.clone()).await?;
     let output = applied(landed.outcome)?;
-    let mut answer = match to_egress && discover::asks_http(&payload) {
-        true => discover::http_answer(&output),
-        false => interface.returned(&asked.program, &payload, &output),
-    };
-    network.landed(&asked.program, &asked.op, &answer).await;
+    let mut answer = interface.returned(&asked.program, &payload, &output);
     if let Value::Object(answer) = &mut answer {
         answer.insert("landed".into(), json!(landed.height));
     }
@@ -368,32 +359,42 @@ fn applied(outcome: Outcome) -> Result<Vec<u8>, String> {
     }
 }
 
-fn snapshot(text: Option<&str>) -> Result<Option<BlobId>, String> {
+fn snapshot(text: Option<&str>) -> Result<Value, String> {
     let Some(text) = text else {
-        return Ok(None);
+        return Ok(Value::Null);
     };
-    let digest: [u8; 32] = hex::decode(text)
-        .ok()
+    let digest: [u8; 32] = abi::unhex(text)
         .and_then(|bytes| bytes.try_into().ok())
         .ok_or("a snapshot is 64 hex digits")?;
-    Ok(Some(BlobId::Sha256(digest)))
+    Ok(named(&BlobId::Sha256(digest)))
 }
 
-fn shown(id: &BlobId) -> Value {
-    json!(abi::hex(id.digest()))
+fn named(id: &BlobId) -> Value {
+    let hash = match id {
+        BlobId::Sha1(_) => "sha1",
+        BlobId::Sha256(_) => "sha256",
+    };
+    json!({ hash: abi::hex(id.digest()) })
 }
 
-async fn ask<N: Network>(
-    network: &N,
-    query: &files_contract::Query,
-) -> Result<files_contract::Reply, String> {
-    let answer = network.query(FILES, abi::encode(query)).await?;
-    abi::decode(&answer)
-        .map_err(|refusal| format!("program {FILES} answered no reply: {}", refusal.sentence))
+fn shown(id: &Value) -> Value {
+    id["sha256"].clone()
 }
 
-fn unexpected(asked: &str) -> String {
-    format!("program {FILES} answered {asked} with something else")
+fn told<'a>(reply: &'a Value, named: &str) -> Result<&'a Value, String> {
+    reply
+        .get(named)
+        .ok_or_else(|| format!("program {FILES} answered {named} with something else"))
+}
+
+async fn ask<N: Network>(network: &N, files: &Interface, query: Value) -> Result<Value, String> {
+    let request = files
+        .encode_query(&query)
+        .map_err(|fault| fault.to_string())?;
+    let answer = network.query(FILES, request).await?;
+    files
+        .decode_reply(&answer)
+        .map_err(|fault| format!("program {FILES} answered no reply: {fault}"))
 }
 
 #[derive(Deserialize)]
@@ -406,22 +407,26 @@ struct ReadArgs {
 
 async fn read<N: Network>(network: &N, arguments: Value) -> Result<Value, String> {
     let asked: ReadArgs = args(READ, arguments)?;
-    let query = files_contract::Query::Read {
-        path: asked.path,
-        at: snapshot(asked.snapshot.as_deref())?,
-        offset: asked.offset.unwrap_or(0),
-        len: asked.length.unwrap_or(u64::MAX),
-    };
-    let files_contract::Reply::Contents(contents) = ask(network, &query).await? else {
-        return Err(unexpected("a read"));
-    };
+    let files = one(network, FILES).await?.interface?;
+    let query = json!({ "read": {
+        "path": asked.path,
+        "at": snapshot(asked.snapshot.as_deref())?,
+        "offset": asked.offset.unwrap_or(0),
+        "len": asked.length.unwrap_or(u64::MAX),
+    }});
+    let reply = ask(network, &files, query).await?;
+    let contents = told(&reply, "contents")?;
+    let bytes = contents["bytes"]
+        .as_str()
+        .and_then(abi::unhex)
+        .ok_or_else(|| format!("program {FILES} answered a read without its bytes"))?;
     let mut value = json!({
-        "snapshot": shown(&contents.snapshot),
-        "size": contents.size,
-        "offset": contents.offset,
-        "eof": contents.eof,
+        "snapshot": shown(&contents["snapshot"]),
+        "size": contents["size"],
+        "offset": contents["offset"],
+        "eof": contents["eof"],
     });
-    match String::from_utf8(contents.bytes) {
+    match String::from_utf8(bytes) {
         Ok(text) => value["text"] = json!(text),
         Err(bytes) => value["binary_bytes"] = json!(bytes.into_bytes().len()),
     }
@@ -439,74 +444,60 @@ struct WriteArgs {
 
 async fn write<N: Network>(network: &N, arguments: Value) -> Result<Value, String> {
     let asked: WriteArgs = args(WRITE, arguments)?;
+    let files = one(network, FILES).await?.interface?;
     let base = match snapshot(asked.base.as_deref())? {
-        Some(base) => Some(base),
-        None => head(network).await?,
+        Value::Null => head(network, &files).await?,
+        base => base,
     };
-    let (exec, meta) = kept(network, &asked.path, base).await?;
+    let (exec, meta) = kept(network, &files, &asked.path, &base).await?;
     let bytes = asked.content.into_bytes();
     let bodies: Vec<Vec<u8>> = bytes
-        .chunks(files_contract::CHUNK_SIZE as usize)
+        .chunks(blob::parts::SIZE as usize)
         .map(<[u8]>::to_vec)
         .collect();
     let chunks = match bodies.is_empty() {
         true => Vec::new(),
-        false => network.put(files_contract::CHUNK, bodies).await?,
+        false => network.put(blob::parts::KIND, bodies).await?,
     };
+    let chunks: Vec<Value> = chunks.iter().map(named).collect();
     let message = asked
         .message
         .unwrap_or_else(|| format!("ducktape mcp writes {}", asked.path));
-    let put = files_contract::Change::Put {
-        path: asked.path,
-        exec: asked.executable.unwrap_or(exec),
-        meta,
-        content: files_contract::Content::Chunks {
-            size: bytes.len() as u64,
-            chunks,
-        },
-    };
-    let commit = files_contract::Op::Commit {
-        base,
-        message,
-        changes: vec![put],
-    };
-    let landed = network.send(FILES, abi::encode(&commit)).await?;
-    let output = applied(landed.outcome)?;
-    let snapshot: BlobId = abi::decode(&output).map_err(|refusal| {
-        format!(
-            "program {FILES}'s commit returned no snapshot: {}",
-            refusal.sentence
-        )
-    })?;
-    Ok(json!({ "snapshot": shown(&snapshot), "landed": landed.height }))
+    let commit = json!({ "commit": {
+        "base": base,
+        "message": message,
+        "changes": [{ "put": {
+            "path": asked.path,
+            "exec": asked.executable.unwrap_or(exec),
+            "meta": meta,
+            "content": { "chunks": { "size": bytes.len(), "chunks": chunks } },
+        }}],
+    }});
+    let payload = files
+        .encode_op(&commit)
+        .map_err(|fault| fault.to_string())?;
+    let landed = network.send(FILES, payload.clone()).await?;
+    let returned = files.returned(FILES, &payload, &applied(landed.outcome)?);
+    let snapshot = shown(told(&returned, "returned")?);
+    Ok(json!({ "snapshot": snapshot, "landed": landed.height }))
 }
 
-async fn head<N: Network>(network: &N) -> Result<Option<BlobId>, String> {
-    let files_contract::Reply::Head(head) = ask(network, &files_contract::Query::Head).await?
-    else {
-        return Err(unexpected("head"));
-    };
-    Ok(head.map(|row| row.id))
+async fn head<N: Network>(network: &N, files: &Interface) -> Result<Value, String> {
+    let reply = ask(network, files, json!("head")).await?;
+    Ok(told(&reply, "head")?["id"].clone())
 }
 
 async fn kept<N: Network>(
     network: &N,
+    files: &Interface,
     path: &str,
-    at: Option<BlobId>,
-) -> Result<(bool, BTreeMap<String, String>), String> {
-    let asked = files_contract::Query::Stat {
-        path: path.to_owned(),
-        at,
-    };
-    let files_contract::Reply::Stat { entry, .. } = ask(network, &asked).await? else {
-        return Err(unexpected("a stat"));
-    };
-    Ok(match entry {
-        Some(files_contract::EntryInfo {
-            node: files_contract::Node::File { exec, .. },
-            meta,
-            ..
-        }) => (exec, meta),
-        _ => (false, BTreeMap::new()),
+    at: &Value,
+) -> Result<(bool, Value), String> {
+    let query = json!({ "stat": { "path": path, "at": at } });
+    let reply = ask(network, files, query).await?;
+    let entry = &told(&reply, "stat")?["entry"];
+    Ok(match entry["node"]["file"]["exec"].as_bool() {
+        Some(exec) => (exec, entry["meta"].clone()),
+        None => (false, json!([])),
     })
 }

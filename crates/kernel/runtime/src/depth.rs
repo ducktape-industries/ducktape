@@ -1,6 +1,6 @@
-//! Counts a run's call depth inside the module: each defined function charges its frame's cost
-//! (params, locals, deepest operand stack) on entry and refunds it on exit; an entry finding too
-//! little left traps as a stack overflow, so the count, never the native stack, decides depth.
+//! Counts a run's call depth inside the module: each defined function charges its frame's cost on
+//! entry, refunds it on exit, and traps as a stack overflow when too little is left. With
+//! `Bulk::Charged` an instruction that moves a length it chose pays for that length first.
 
 use std::convert::Infallible;
 
@@ -18,6 +18,30 @@ use wasmparser::{
 pub const DEPTH_UNITS: u32 = 65_536;
 pub(crate) const EXHAUSTED_MODULE: &str = "ducktape";
 pub(crate) const EXHAUSTED_NAME: &str = "stack_exhausted";
+pub(crate) const MOVED_NAME: &str = "bytes_moved";
+const UNCHARGED_BYTES: i64 = 256;
+const PAGE_BYTES: i64 = 64 << 10;
+const ELEMENT_BYTES: i64 = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Bulk {
+    Free,
+    Charged,
+}
+
+impl Bulk {
+    fn imports(self) -> u32 {
+        match self {
+            Bulk::Free => 1,
+            Bulk::Charged => 2,
+        }
+    }
+}
+
+struct Moved {
+    wide: bool,
+    unit: i64,
+}
 
 pub(crate) struct Unreadable;
 
@@ -45,7 +69,10 @@ struct Survey {
     imported_globals: u32,
     defined_globals: u32,
     defined_types: Vec<u32>,
+    wide_memories: Vec<bool>,
+    wide_tables: Vec<bool>,
     costs: Vec<u32>,
+    moves: Vec<bool>,
 }
 
 impl Survey {
@@ -59,6 +86,16 @@ impl Survey {
                 Payload::TypeSection(reader) => survey.read_types(reader)?,
                 Payload::ImportSection(reader) => survey.read_imports(reader)?,
                 Payload::GlobalSection(reader) => survey.defined_globals = reader.count(),
+                Payload::MemorySection(reader) => {
+                    for memory in reader {
+                        survey.wide_memories.push(memory?.memory64);
+                    }
+                }
+                Payload::TableSection(reader) => {
+                    for table in reader {
+                        survey.wide_tables.push(table?.ty.table64);
+                    }
+                }
                 Payload::FunctionSection(reader) => {
                     survey.defined_types = reader.into_iter().collect::<Result<_, _>>()?
                 }
@@ -71,9 +108,35 @@ impl Survey {
                     .signature_of(at)
                     .map_or(0, |signature| signature.params);
                 survey.costs.push(frame_cost(validator, &body, params)?);
+                let mut moves = false;
+                for operator in body.get_operators_reader()? {
+                    moves |= survey.moved(&operator?).is_some();
+                }
+                survey.moves.push(moves);
             }
         }
         Ok(survey)
+    }
+
+    fn moved(&self, operator: &Operator<'_>) -> Option<Moved> {
+        let memory = |index: u32| self.wide_memories.get(index as usize) == Some(&true);
+        let table = |index: u32| self.wide_tables.get(index as usize) == Some(&true);
+        let (wide, unit) = match operator {
+            Operator::MemoryCopy { dst_mem, src_mem } => (memory(*dst_mem) && memory(*src_mem), 1),
+            Operator::MemoryFill { mem } => (memory(*mem), 1),
+            Operator::MemoryInit { .. } => (false, 1),
+            Operator::MemoryGrow { mem } => (memory(*mem), PAGE_BYTES),
+            Operator::TableCopy {
+                dst_table,
+                src_table,
+            } => (table(*dst_table) && table(*src_table), ELEMENT_BYTES),
+            Operator::TableFill { table: index } | Operator::TableGrow { table: index } => {
+                (table(*index), ELEMENT_BYTES)
+            }
+            Operator::TableInit { .. } => (false, ELEMENT_BYTES),
+            _ => return None,
+        };
+        Some(Moved { wide, unit })
     }
 
     fn read_types(&mut self, reader: wasmparser::TypeSectionReader<'_>) -> Result<(), Unreadable> {
@@ -100,6 +163,8 @@ impl Survey {
             match import?.ty {
                 TypeRef::Func(_) => self.imported_functions += 1,
                 TypeRef::Global(_) => self.imported_globals += 1,
+                TypeRef::Memory(memory) => self.wide_memories.push(memory.memory64),
+                TypeRef::Table(table) => self.wide_tables.push(table.table64),
                 _ => {}
             }
         }
@@ -139,6 +204,7 @@ fn frame_cost(
 
 struct Shift {
     imported_functions: u32,
+    added_imports: u32,
 }
 
 impl Reencode for Shift {
@@ -147,7 +213,7 @@ impl Reencode for Shift {
     fn function_index(&mut self, func: u32) -> Result<u32, reencode::Error<Infallible>> {
         let defined = func >= self.imported_functions;
         Ok(match defined {
-            true => func + 1,
+            true => func + self.added_imports,
             false => func,
         })
     }
@@ -173,6 +239,7 @@ struct Counter {
     shift: Shift,
     survey: Survey,
     module: Module,
+    bulk: Bulk,
     exhausted_type: u32,
     result_types: Vec<(Vec<wasmparser::ValType>, u32)>,
     import_pending: bool,
@@ -181,7 +248,7 @@ struct Counter {
     defined_at: usize,
 }
 
-pub(crate) fn counted(bytes: &[u8]) -> Result<Vec<u8>, Unreadable> {
+pub(crate) fn counted(bytes: &[u8], bulk: Bulk) -> Result<Vec<u8>, Unreadable> {
     let survey = Survey::of(bytes)?;
     let defines_no_function = survey.costs.is_empty();
     if defines_no_function {
@@ -205,9 +272,11 @@ pub(crate) fn counted(bytes: &[u8]) -> Result<Vec<u8>, Unreadable> {
     let mut counter = Counter {
         shift: Shift {
             imported_functions: survey.imported_functions,
+            added_imports: bulk.imports(),
         },
         survey,
         module: Module::new(),
+        bulk,
         exhausted_type,
         result_types,
         import_pending: true,
@@ -228,6 +297,14 @@ impl Counter {
 
     fn exhausted(&self) -> u32 {
         self.survey.imported_functions
+    }
+
+    fn moving(&self) -> u32 {
+        self.exhausted() + 1
+    }
+
+    fn moved_type(&self) -> u32 {
+        self.exhausted_type + 1 + self.result_types.len() as u32
     }
 
     fn payload(&mut self, bytes: &[u8], payload: Payload<'_>) -> Result<(), Unreadable> {
@@ -285,6 +362,10 @@ impl Counter {
             EXHAUSTED_NAME,
             EntityType::Function(self.exhausted_type),
         );
+        if self.bulk == Bulk::Charged {
+            let moved = EntityType::Function(self.moved_type());
+            imports.import(EXHAUSTED_MODULE, MOVED_NAME, moved);
+        }
         self.import_pending = false;
     }
 
@@ -320,6 +401,9 @@ impl Counter {
                 .map(|ty| self.shift.val_type(*ty))
                 .collect::<Result<_, _>>()?;
             types.ty().function(Vec::<ValType>::new(), results);
+        }
+        if self.bulk == Bulk::Charged {
+            types.ty().function([ValType::I64], Vec::<ValType>::new());
         }
         self.module.section(&types);
         Ok(())
@@ -384,7 +468,13 @@ impl Counter {
         self.defined_at += 1;
         let cost = *self.survey.costs.get(defined).ok_or(Unreadable)?;
         let wrapper = self.wrapper_type(defined)?;
-        let function = self.counted_body(&body, cost, wrapper)?;
+        let moves = self.survey.moves.get(defined) == Some(&true);
+        let charged = moves && self.bulk == Bulk::Charged;
+        let params = self
+            .survey
+            .signature_of(defined)
+            .map_or(0, |signature| signature.params);
+        let function = self.counted_body(&body, cost, wrapper, charged.then_some(params))?;
         let (code, count) = self.code.as_mut().ok_or(Unreadable)?;
         code.function(&function);
         let last_body = self.defined_at as u32 == *count;
@@ -420,11 +510,18 @@ impl Counter {
         body: &FunctionBody<'_>,
         cost: u32,
         wrapper: BlockType,
+        charged_past_params: Option<u32>,
     ) -> Result<Function, Unreadable> {
         let mut locals = Vec::new();
+        let mut declared = 0;
         for local in body.get_locals_reader()? {
             let (count, ty) = local?;
+            declared += count;
             locals.push((count, self.shift.val_type(ty)?));
+        }
+        let length = charged_past_params.map(|params| params + declared);
+        if length.is_some() {
+            locals.push((1, ValType::I64));
         }
         let mut function = Function::new(locals);
         let left = self.left();
@@ -448,6 +545,9 @@ impl Counter {
         let mut operators = body.get_operators_reader()?;
         while !operators.eof() {
             let operator = operators.read()?;
+            if let (Some(length), Some(moved)) = (length, self.survey.moved(&operator)) {
+                charge_length(&mut function, &moved, length, self.moving());
+            }
             match operator {
                 Operator::Block { .. }
                 | Operator::Loop { .. }
@@ -475,6 +575,29 @@ impl Counter {
             }
         }
         Ok(function)
+    }
+}
+
+fn charge_length(function: &mut Function, moved: &Moved, length: u32, moving: u32) {
+    if !moved.wide {
+        function.instruction(&Instruction::I64ExtendI32U);
+    }
+    for instruction in [
+        Instruction::LocalTee(length),
+        Instruction::I64Const(UNCHARGED_BYTES / moved.unit),
+        Instruction::I64GtU,
+        Instruction::If(BlockType::Empty),
+        Instruction::LocalGet(length),
+        Instruction::I64Const(moved.unit),
+        Instruction::I64Mul,
+        Instruction::Call(moving),
+        Instruction::End,
+        Instruction::LocalGet(length),
+    ] {
+        function.instruction(&instruction);
+    }
+    if !moved.wide {
+        function.instruction(&Instruction::I32WrapI64);
     }
 }
 

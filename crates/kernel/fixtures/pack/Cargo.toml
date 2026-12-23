@@ -6,5 +6,5 @@ edition.workspace = true
 [dependencies]
 fixture-programs = { path = "../programs" }
 fixture-valset = { path = "../valset" }
-program = { workspace = true }
+abi = { workspace = true }
 wasm-encoder = "0.262"

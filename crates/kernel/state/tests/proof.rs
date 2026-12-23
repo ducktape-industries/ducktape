@@ -61,10 +61,10 @@ fn a_proof_at_a_recorded_size_verifies_after_more_blocks_and_a_prune_finds_it_la
             .unwrap();
         let written = BTreeMap::from([(KEY.to_vec(), Some(VALUE.to_vec()))]);
         commitment.apply(1, &written).await.unwrap();
-        let recorded = commitment.serving().size();
+        let recorded = commitment.log().size();
         let then = commitment.root().unwrap();
         let first = commitment
-            .serving()
+            .log()
             .op_proof(recorded, KEY, VALUE)
             .await
             .unwrap()
@@ -74,7 +74,7 @@ fn a_proof_at_a_recorded_size_verifies_after_more_blocks_and_a_prune_finds_it_la
         for height in 2..=BLOCKS / 4 {
             commitment.apply(height, &churn(height)).await.unwrap();
         }
-        let serving = commitment.serving();
+        let serving = commitment.log();
         let again = serving.op_proof(recorded, KEY, VALUE).await.unwrap();
         assert_eq!(again.as_ref(), Some(&first));
         assert!(held(then, &first, KEY, VALUE));
@@ -86,7 +86,7 @@ fn a_proof_at_a_recorded_size_verifies_after_more_blocks_and_a_prune_finds_it_la
         for height in BLOCKS / 4 + 1..=BLOCKS {
             commitment.apply(height, &churn(height)).await.unwrap();
         }
-        let serving = commitment.serving();
+        let serving = commitment.log();
         let start = commitment.bounds().unwrap().start;
         assert!(
             start > first.location,
@@ -115,13 +115,13 @@ fn a_clients_check_holds_a_proof_exactly_where_the_proof_verifies() {
         commitment.apply(1, &churn(1)).await.unwrap();
         let written = BTreeMap::from([(KEY.to_vec(), Some(VALUE.to_vec()))]);
         commitment.apply(2, &written).await.unwrap();
-        let recorded = commitment.serving().size();
+        let recorded = commitment.log().size();
         let then = commitment.root().unwrap();
         for height in 3..=6 {
             commitment.apply(height, &churn(height)).await.unwrap();
         }
         let proven = commitment
-            .serving()
+            .log()
             .op_proof(recorded, KEY, VALUE)
             .await
             .unwrap()

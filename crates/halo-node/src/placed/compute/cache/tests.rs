@@ -692,22 +692,50 @@ fn a_reopened_cache_leaves_room_for_the_builds_its_held_leases_began() {
     cache.release(held, false).unwrap();
 }
 
+fn kept_by_an_earlier_cache(root: &Path, name: &str, bytes: u64, room: u64) {
+    let dir = root.join(LINES).join(line_of(name).dir_name());
+    put(&dir.join(LAYERS).join(named(0)).join("f"), "old");
+    let earlier = format!(
+        r#"{{"generation":0,"next":1,"line":"{name}","layer":{{"number":0,"bytes":{bytes}}},"room_a_first_run_took":{room}}}"#
+    );
+    fs::write(dir.join(MANIFEST), earlier).unwrap();
+}
+
 #[test]
-fn a_line_an_earlier_cache_kept_opens_with_a_record_no_larger_than_its_layer() {
-    for (room, record) in [(5, 5), (50, 9), (0, 9)] {
+fn a_line_an_earlier_cache_kept_asks_for_itself_no_more_than_its_layer_holds() {
+    for (room, asked) in [(5, 5), (50, 9), (0, 9)] {
         let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join(LINES).join(line_of("7").dir_name());
-        put(&dir.join(LAYERS).join(named(0)).join("f"), "old");
-        let earlier = format!(
-            r#"{{"generation":0,"next":1,"line":"7","layer":{{"number":0,"bytes":9}},"room_a_first_run_took":{room}}}"#
-        );
-        fs::write(dir.join(MANIFEST), earlier).unwrap();
+        kept_by_an_earlier_cache(root.path(), "7", 9, room);
         let cache = cache_of(root.path(), Lending::Bound);
-        let opened = manifest_of(&cache, &line_of("7"));
-        assert_eq!(opened.build_from_nothing, Some(record), "{room} taken");
-        let next = cache.leased_with(&writing("8"), || Ok(record - 1)).unwrap();
-        assert_eq!(next.emptied, 1, "a full disk still makes room");
+        written(&cache, "idle", 1, TOOK, u64::MAX);
+        let failed = |cache: &Cache, free| {
+            let run = cache.leased_with(&writing("7"), || Ok(u64::MAX)).unwrap();
+            cache.released(run, false, || Ok(free)).unwrap().emptied
+        };
+        failed(&cache, u64::MAX);
+        drop(cache);
+        let cache = cache_of(root.path(), Lending::Bound);
+        assert_eq!(failed(&cache, asked), 0, "{room} taken");
+        assert_eq!(failed(&cache, asked - 1), 1, "a full disk makes room");
     }
+}
+
+#[test]
+fn a_line_an_earlier_cache_kept_never_stands_for_a_build_no_run_measured() {
+    let root = tempfile::tempdir().unwrap();
+    kept_by_an_earlier_cache(root.path(), "7", TOOK, TOOK);
+    let cache = cache_of(root.path(), Lending::Bound);
+    let first = cache.leased_with(&writing("8"), || Ok(0)).unwrap();
+    assert_eq!(first.emptied, 0, "no build is measured yet");
+    cache.release(first, false).unwrap();
+    written(&cache, "7", 1, TOOK, u64::MAX);
+    let on_its_layer = manifest_of(&cache, &line_of("7")).build_from_nothing;
+    assert_eq!(on_its_layer, None, "the run built only what was new");
+    let small = TOOK / 4;
+    written(&cache, "9", 2, small, u64::MAX);
+    let next = cache.leased_with(&writing("8"), || Ok(small)).unwrap();
+    assert_eq!(next.emptied, 0, "the largest measured build has room");
+    cache.release(next, false).unwrap();
 }
 
 #[test]

@@ -20,7 +20,9 @@ rand_core = { workspace = true }
 reqwest = { workspace = true }
 rustix = { workspace = true, features = ["thread"] }
 serde = { workspace = true }
+serde_ignored = "0.1"
 sha2 = { workspace = true }
+signal-hook-registry = "1"
 stored = { workspace = true }
 tar = "0.4"
 tempfile = { workspace = true }

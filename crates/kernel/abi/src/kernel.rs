@@ -102,33 +102,30 @@ pub mod programs {
         pub params: Vec<u8>,
     }
 
-    /// A view with no program behind it: its name on the rail and the blob
-    /// that is the view itself.
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-    pub struct View {
-        pub name: ProgramId,
-        pub view: BlobId,
-    }
-
-    #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-    pub struct Namespace {
+    pub struct Stored {
         pub name: String,
-        pub holder: Option<Vec<u8>>,
+        pub blob: BlobId,
     }
 
+    /// The founding params of the program that fills the programs role. The
+    /// kernel reads `programs`, `hooks` and `roles` and stores each of
+    /// `blobs`; what a blob is for, and what `params` (the founding file's own
+    /// for this program) says, is that program's alone.
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
     pub struct Genesis {
         pub programs: Vec<Entry>,
-        pub views: Vec<View>,
+        pub blobs: Vec<Stored>,
         pub hooks: Vec<ProgramId>,
         pub roles: Roles,
-        pub namespaces: Vec<Namespace>,
+        pub founder: Option<super::identity::Founder>,
+        pub params: Vec<u8>,
     }
 }
 
 pub mod identity {
     use crate::AccountNumber;
-    use crate::{BorshDeserialize, BorshSerialize, ProgramId};
+    use crate::{BorshDeserialize, BorshSchema, BorshSerialize, ProgramId, Scheme};
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
     #[borsh(use_discriminant = true)]
@@ -157,6 +154,58 @@ pub mod identity {
     #[repr(u8)]
     pub enum Reply {
         Account(Option<AccountNumber>) = 0,
+    }
+
+    pub const CONSENT_NAMESPACE: &[u8] = b"ducktape:identity:consent";
+
+    #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+    pub struct Consent {
+        pub key: Vec<u8>,
+        pub account: AccountNumber,
+        pub expires_at: u64,
+        pub proof: Vec<u8>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+    pub struct Admission {
+        pub network: Vec<u8>,
+        pub scheme: Scheme,
+        pub key: Vec<u8>,
+        pub generation: u64,
+        pub account: AccountNumber,
+        pub expires_at: u64,
+    }
+
+    impl Admission {
+        pub fn preimage(&self) -> Vec<u8> {
+            crate::encode(self)
+        }
+    }
+
+    #[derive(
+        Clone, Debug, Default, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema,
+    )]
+    pub struct Genesis {
+        pub founder: Founding,
+    }
+
+    #[derive(
+        Clone, Debug, Default, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema,
+    )]
+    pub enum Founding {
+        #[default]
+        Nobody,
+        Key(Founder),
+        Named {
+            founder: Founder,
+            name: String,
+        },
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+    pub struct Founder {
+        pub scheme: Scheme,
+        pub key: Vec<u8>,
     }
 }
 
@@ -472,6 +521,8 @@ pub mod access {
 
 /// The consensus set.
 pub mod validators {
+    use std::collections::BTreeMap;
+
     use crate::{BorshDeserialize, BorshSchema, BorshSerialize};
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -481,6 +532,7 @@ pub mod validators {
     pub enum Read {
         Validators = 0,
         Members = 1,
+        Settings = 13,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -489,6 +541,52 @@ pub mod validators {
     pub enum Reply {
         Validators(Vec<Vec<u8>>) = 0,
         Members(Vec<Member>) = 1,
+        /// What the network runs on from the next epoch, as it was founded or as the vote moved it,
+        /// each by its name with its value's bytes: a reader skips a name it does not know, so a
+        /// setting is a new name and never a new shape.
+        Settings(BTreeMap<String, Vec<u8>>) = 12,
+    }
+
+    pub const LIMITS: &str = "limits";
+
+    /// What one frame may burn, the memory one run may hold and what one block may burn in all.
+    /// The default is what a founding file that names no limits founds with: a block of it holds a
+    /// whole frame in each of its five steps.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+    pub struct Limits {
+        pub fuel: u64,
+        pub memory_bytes: u64,
+        pub block_fuel: u64,
+    }
+
+    impl Default for Limits {
+        fn default() -> Limits {
+            Limits {
+                fuel: 2_000_000_000,
+                memory_bytes: 256 << 20,
+                block_fuel: 10_000_000_000,
+            }
+        }
+    }
+
+    impl Limits {
+        pub const LEAST: Limits = Limits {
+            fuel: 500_000_000,
+            memory_bytes: 64 << 20,
+            block_fuel: 500_000_000,
+        };
+
+        pub fn short(&self) -> Option<(&'static str, u64)> {
+            let least = Limits::LEAST;
+            [
+                ("fuel", self.fuel, least.fuel),
+                ("memory_bytes", self.memory_bytes, least.memory_bytes),
+                ("block_fuel", self.block_fuel, least.block_fuel),
+            ]
+            .into_iter()
+            .find(|(_, named, least)| named < least)
+            .map(|(name, _, least)| (name, least))
+        }
     }
 
     /// The most members a network's cap can name.

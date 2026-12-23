@@ -34,6 +34,7 @@ use halo::{Class, Halo, Lane, Seat};
 use halo_node::{Kept, Reached};
 use host::{Applied, Layer, Source};
 use node::{Block, Frame, Node, Sequenced, Signing as _};
+use node_home::adopted::{self, Due};
 use statesync::Anchors as _;
 use statesync::{Failure, Fault as _};
 use tokio::sync::watch;
@@ -43,6 +44,7 @@ use crate::endpoint::Endpoint;
 use crate::history::History;
 use crate::live;
 use crate::mesh::{Mesh, Outbound, Tracker};
+use crate::newest_core::{self, CoreSource, Named, Now};
 use crate::pool::{self, Pooling};
 use crate::relay::{self, Relay};
 use crate::transport;
@@ -50,6 +52,8 @@ use crate::view::{Current, Facts, View, Views};
 use crate::writer::{Command, Inbox, Writer};
 use crate::{Client, Context, Daemon, Error, Logs, Result};
 use crate::{Descriptor, Founding, Workspace};
+
+const ROLE: adopted::Role = adopted::Role::Node;
 
 type Boxed<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub(crate) type Delivery = (Arc<Block>, Exact);
@@ -458,11 +462,7 @@ pub(crate) async fn founded<E: Context>(
         genesis,
     )
     .await?;
-    let stamp = crate::Stamp {
-        contract: crate::wire::NODE_CONTRACT,
-        from: 1,
-    };
-    Ok(workspace.mark_founded(&descriptor, &stamp, Some(&Anchor::Genesis(block)))?)
+    Ok(workspace.mark_founded(&descriptor, Some(&Anchor::Genesis(block)))?)
 }
 
 async fn adopt<E: Context>(
@@ -522,11 +522,7 @@ pub(crate) async fn adopted<E: Context>(
     workspace.forget_founding()?;
     workspace.write_listed_coordinators(listed)?;
     workspace.write_source(&kept.to_string())?;
-    let stamp = crate::Stamp {
-        contract: crate::wire::NODE_CONTRACT,
-        from: joined.node.tip()?.height + 1,
-    };
-    Ok(workspace.mark_founded(descriptor, &stamp, Some(&joined.anchor))?)
+    Ok(workspace.mark_founded(descriptor, Some(&joined.anchor))?)
 }
 
 async fn enrolled<E: Context>(
@@ -701,7 +697,7 @@ async fn start<E: Context>(
         rpc_cpus,
         solo,
         network,
-        core_awaited,
+        voted,
     } = this;
     let EpochAtTip {
         epoch,
@@ -878,6 +874,7 @@ async fn start<E: Context>(
     let (answered, answers) = tokio::sync::mpsc::unbounded_channel();
     let (queried, queries) = tokio::sync::mpsc::unbounded_channel();
     let (reads, reads_heard) = tokio::sync::mpsc::unbounded_channel();
+    let (sessions, sessions_heard) = tokio::sync::mpsc::unbounded_channel();
     let halo_self = watch::Sender::new(crate::halo_self::first(&halo));
     let founding_open = {
         let mut founding = context.child("founding");
@@ -898,7 +895,6 @@ async fn start<E: Context>(
     };
     let crosspond = crate::crosspond::Closes::load(history.clone(), load.proven_closes)?;
     crosspond.hold_reopened(&node);
-    let (counting, counts) = crate::storage::Counting::new();
     let daemon = Arc::new(Daemon {
         coordinators,
         context: context.child("daemon"),
@@ -923,7 +919,6 @@ async fn start<E: Context>(
         },
         dir: workspace.dir().to_path_buf(),
         web,
-        counting,
         activity,
         logs,
         shutdown,
@@ -942,9 +937,11 @@ async fn start<E: Context>(
         answered,
         queried,
         reads,
+        sessions,
         key: identity.clone(),
         catalog: crate::catalog::online::Online::new(
             crate::catalog::online::published(),
+            crate::catalog::online::release_key(),
             workspace.dir(),
         ),
         founding: founding_open.as_ref().map(|(open, _)| open.clone()),
@@ -1018,9 +1015,16 @@ async fn start<E: Context>(
             Some(reached.map_err(crate::node_halo::halo_failed)?)
         }
     };
-    if let Some(blob) = core_awaited {
-        fetch_core(&daemon, blob);
-    }
+    let (mut core, mut runs_next) = (None, true);
+    awaits(
+        &daemon,
+        &node,
+        workspace,
+        source.as_ref().map(|reached| &reached.client),
+        voted,
+        &mut core,
+        &mut runs_next,
+    )?;
     let (following, filling) = futures::channel::oneshot::channel();
     let pump = context.child("pump").spawn({
         let writing = Writing {
@@ -1036,7 +1040,8 @@ async fn start<E: Context>(
             unmarked: None,
             began: tip.height,
             ended: None,
-            core_awaited,
+            core,
+            runs_next,
             streams: Arc::default(),
             workspace: workspace.clone(),
             closed: None,
@@ -1075,15 +1080,12 @@ async fn start<E: Context>(
         crate::halo::spawn(daemon.clone(), handle);
     }
     if let Some(handle) = rpc.handle() {
-        handle.spawn(crate::storage::counting(counts));
-    }
-    if let Some(handle) = rpc.handle() {
         crate::reads::spawn(daemon.clone(), &handle, reads_heard);
     }
     if let Some(handle) = rpc.handle() {
         handle.spawn(crate::speaks::speaking(daemon.clone(), declared));
     }
-    let leading = crate::sessions::spawn(daemon.clone());
+    let leading = crate::sessions::spawn(daemon.clone(), sessions_heard);
     let dialing = context.child("halo_self").spawn({
         let daemon = daemon.clone();
         move |_| crate::halo_self::dialing(daemon)
@@ -1145,7 +1147,7 @@ struct ThisNode<E: Context> {
     rpc_cpus: Vec<usize>,
     solo: bool,
     network: Network,
-    core_awaited: Option<abi::BlobId>,
+    voted: Voted,
 }
 
 async fn open_this_node<E: Context>(
@@ -1158,17 +1160,15 @@ async fn open_this_node<E: Context>(
     let descriptor = workspace.descriptor()?;
     descriptor.named()?;
     let identity = workspace.identity()?;
-    crate::roll::resynced(context, workspace, &descriptor).await?;
     let rpc_cpus = match &load.rpc_cpus {
         Some(cpus) => cpus.clone(),
-        None => crate::cores::usable()?,
+        None => node_home::cpus::usable()?,
     };
     let history = History::open(&workspace.dir().join(crate::history::DIR))?;
     history.adopt_protocol(&descriptor, workspace.dir())?;
     let mut node = opened(context, workspace, &descriptor, rpc_cpus.clone()).await?;
     node.meter_queries(load.query_fuel.map(NonZeroU64::get));
-    crate::roll::admits(workspace.stamped()?, node.tip()?.height)?;
-    let core_awaited = follows_the_adopted_core(&node, workspace)?;
+    let voted = follows_the_vote(&node, workspace)?;
     let solo = node.host().parent().is_some();
     if solo {
         loopback_only(listeners)?;
@@ -1186,7 +1186,7 @@ async fn open_this_node<E: Context>(
         rpc_cpus,
         solo,
         network,
-        core_awaited,
+        voted,
     })
 }
 
@@ -1649,7 +1649,8 @@ struct Writing<E: Context> {
     unmarked: Option<u64>,
     began: u64,
     ended: Option<Ended>,
-    core_awaited: Option<abi::BlobId>,
+    core: Option<Lacked>,
+    runs_next: bool,
     streams: Arc<crate::fill::Streams>,
     workspace: Workspace,
     closed: Option<Arc<statesync::Published<E>>>,
@@ -1661,8 +1662,43 @@ enum Ended {
     Broke { corrupt: bool, error: Error },
 }
 
+impl Ended {
+    fn of(error: Error) -> Self {
+        let left = matches!(
+            error,
+            Error::Outdated { .. }
+                | Error::Unfollowed { .. }
+                | Error::Unreleased { .. }
+                | Error::Unrunnable { .. }
+        );
+        if left {
+            return Self::Core(error);
+        }
+        let diverged = matches!(error, Error::Diverged { .. });
+        let corrupt = diverged || state::corrupt(&error);
+        Self::Broke { corrupt, error }
+    }
+}
+
 impl<E: Context> Writing<E> {
-    fn ends(&mut self, ended: Ended) {
+    fn ends_by(&mut self, event: &'static str, height: Option<u64>, error: Error) {
+        let ended = Ended::of(error);
+        match &ended {
+            Ended::Core(error) => tracing::info!(
+                target: "ducktape::node",
+                event = "core_adopted",
+                %error,
+                "the node stops for the core its network adopted"
+            ),
+            Ended::Broke { corrupt, error } => tracing::error!(
+                target: "ducktape::node",
+                event,
+                height,
+                corrupt,
+                %error,
+                "the node cannot go on and stops"
+            ),
+        }
         self.ended.get_or_insert(ended);
         self.daemon.shutdown.send_replace(true);
     }
@@ -1956,6 +1992,8 @@ fn slow_of(
 enum Event<D = Delivery, C = Command> {
     Filled,
     Delivered(D),
+    /// The core the vote recorded landed, or the network runs something else by now, named here.
+    CoreLanded(Option<Now>),
     Unfed,
     Asked(Option<C>),
     Housekeeping,
@@ -1983,16 +2021,19 @@ async fn write<E: Context>(
     let mut filling = Some(filling);
     let mut deliveries = Some(deliveries);
     loop {
-        let event = next(
-            &mut filling,
-            &mut deliveries,
-            &mut writing.commands,
-            writing.housekeeping,
-        )
-        .await;
+        let mut feeding = Feeding {
+            filling: &mut filling,
+            deliveries: &mut deliveries,
+            core: writing.core.as_mut().map(|lacked| &mut lacked.landed),
+            held: !writing.runs_next,
+        };
+        let event = feeding
+            .next(&mut writing.commands, writing.housekeeping)
+            .await;
         let flow = match event {
             Event::Filled => filled(&mut filling),
             Event::Delivered(delivery) => delivered(&mut writing, &mut deliveries, delivery).await,
+            Event::CoreLanded(since) => core_landed(&mut writing, &mut deliveries, since),
             Event::Unfed => unfed(&mut deliveries),
             Event::Asked(command) => commanded(&mut writing, command).await,
             Event::Housekeeping => housekept(&mut writing),
@@ -2005,34 +2046,91 @@ async fn write<E: Context>(
     }
 }
 
-async fn next<D, C, S: futures::Stream<Item = C> + Unpin>(
-    filling: &mut Option<futures::channel::oneshot::Receiver<()>>,
-    deliveries: &mut Option<mpsc::UnboundedReceiver<D>>,
-    commands: &mut S,
-    housekeeping: Housekeeping,
-) -> Event<D, C> {
-    if let Some(waiting) = filling {
-        return tokio::select! {
-            _ = waiting => Event::Filled,
-            command = commands.next() => Event::Asked(command),
+struct Feeding<'a, D> {
+    filling: &'a mut Option<futures::channel::oneshot::Receiver<()>>,
+    deliveries: &'a mut Option<mpsc::UnboundedReceiver<D>>,
+    core: Option<&'a mut futures::channel::oneshot::Receiver<Option<Now>>>,
+    /// The next height runs a protocol this binary does not, so it waits for the core that does.
+    held: bool,
+}
+
+impl<D> Feeding<'_, D> {
+    async fn next<C, S: futures::Stream<Item = C> + Unpin>(
+        &mut self,
+        commands: &mut S,
+        housekeeping: Housekeeping,
+    ) -> Event<D, C> {
+        let core = landed(self.core.as_deref_mut());
+        if let Some(waiting) = self.filling {
+            return tokio::select! {
+                _ = waiting => Event::Filled,
+                since = core => Event::CoreLanded(since),
+                command = commands.next() => Event::Asked(command),
+            };
+        }
+        let held = self.held;
+        let Some(fed) = self.deliveries.as_mut().filter(|_| !held) else {
+            return tokio::select! {
+                since = core => Event::CoreLanded(since),
+                command = commands.next() => Event::Asked(command),
+            };
         };
+        if housekeeping == Housekeeping::Owed {
+            return Event::Housekeeping;
+        }
+        let spare = housekeeping == Housekeeping::Spare;
+        tokio::select! {
+            biased;
+            since = core => Event::CoreLanded(since),
+            delivery = fed.next() => delivery.map_or(Event::Unfed, Event::Delivered),
+            command = commands.next() => Event::Asked(command),
+            () = tokio::task::yield_now(), if spare => Event::Housekeeping,
+        }
     }
-    let Some(fed) = deliveries else {
-        return Event::Asked(commands.next().await);
+}
+
+async fn landed(
+    core: Option<&mut futures::channel::oneshot::Receiver<Option<Now>>>,
+) -> Option<Now> {
+    let Some(landing) = core else {
+        return std::future::pending().await;
     };
-    if housekeeping == Housekeeping::Owed {
-        return Event::Housekeeping;
-    }
-    tokio::select! {
-        biased;
-        delivery = fed.next() => delivery.map_or(Event::Unfed, Event::Delivered),
-        command = commands.next() => Event::Asked(command),
-        () = tokio::task::yield_now(), if housekeeping == Housekeeping::Spare => Event::Housekeeping,
+    match landing.await {
+        Ok(since) => since,
+        Err(_) => std::future::pending().await,
     }
 }
 
 fn filled(filling: &mut Option<futures::channel::oneshot::Receiver<()>>) -> Flow {
     *filling = None;
+    Flow::Writing
+}
+
+fn core_landed<E: Context>(
+    writing: &mut Writing<E>,
+    deliveries: &mut Option<mpsc::UnboundedReceiver<Delivery>>,
+    since: Option<Now>,
+) -> Flow {
+    writing.core = None;
+    let voted = match since {
+        None => follows_the_vote(&writing.node, &writing.workspace),
+        Some(now) => follows_the_network(&writing.node, &writing.workspace, now),
+    };
+    let awaited = voted.and_then(|voted| {
+        awaits(
+            &writing.daemon,
+            &writing.node,
+            &writing.workspace,
+            writing.source.as_ref(),
+            voted,
+            &mut writing.core,
+            &mut writing.runs_next,
+        )
+    });
+    if let Err(error) = awaited {
+        writing.ends_by("core_untaken", None, error);
+        *deliveries = None;
+    }
     Flow::Writing
 }
 
@@ -2065,15 +2163,7 @@ fn looked<E: Context>(writing: &mut Writing<E>) -> Option<Looked> {
     match look_at_next_bundle(&writing.node, &writing.daemon.blobs) {
         Ok(looked) => Some(looked),
         Err(error) => {
-            let corrupt = state::corrupt(&error);
-            tracing::error!(
-                target: "ducktape::node",
-                event = "bundle_unread",
-                corrupt,
-                %error,
-                "the node cannot read the next bundle it gathers and stops"
-            );
-            writing.ends(Ended::Broke { corrupt, error });
+            writing.ends_by("bundle_unread", None, error);
             None
         }
     }
@@ -2113,30 +2203,8 @@ async fn delivered<E: Context>(
         }
         Ok(Flow::Closing(closer)) => Flow::Closing(closer),
         Ok(Flow::Unasked) => Flow::Unasked,
-        Err(error @ (Error::Outdated { .. } | Error::Unreleased { .. } | Error::Unheld(_))) => {
-            tracing::info!(
-                target: "ducktape::node",
-                event = "core_adopted",
-                height = block.height,
-                %error,
-                "the node stops for the core its network adopted"
-            );
-            writing.ends(Ended::Core(error));
-            *deliveries = None;
-            Flow::Writing
-        }
         Err(error) => {
-            let diverged = matches!(error, Error::Diverged { .. });
-            let corrupt = diverged || state::corrupt(&error);
-            tracing::error!(
-                target: "ducktape::node",
-                event = "apply_failed",
-                height = block.height,
-                corrupt,
-                %error,
-                "the node cannot apply a finalized block and stops"
-            );
-            writing.ends(Ended::Broke { corrupt, error });
+            writing.ends_by("apply_failed", Some(block.height), error);
             *deliveries = None;
             Flow::Writing
         }
@@ -2170,44 +2238,221 @@ fn stopping(step: &'static str) {
     );
 }
 
-fn follows_the_adopted_core<E: Context>(
-    node: &Node<E>,
-    workspace: &Workspace,
-) -> Result<Option<abi::BlobId>> {
-    let host = node.host();
-    let next = host.source().next_height()?;
-    let (version, supported) = match host.schedule().execution(next) {
-        Ok(host::protocol::Execution::Version(version)) => (version, true),
-        Ok(host::protocol::Execution::Historical) => (host::protocol::CURRENT, true),
-        Err(host::Error::UnsupportedProtocol { version, .. }) => (version, false),
-        Err(error) => return Err(error.into()),
-    };
-    let adopted = host.adopted_core(version)?;
-    let platform = crate::binaries::platform();
-    let taken = crate::binaries::taken(workspace.dir(), version)?;
-    match (
-        crate::binaries::due(adopted.as_ref(), &platform, taken),
-        supported,
-    ) {
-        (crate::binaries::Due::Take(binaries), supported) => {
-            let framed = |id: &abi::BlobId| Ok(host.blobs().framed(id)?);
-            match crate::binaries::take(workspace.dir(), version, binaries, framed) {
-                Ok(()) => Err(Error::Outdated { version }),
-                Err(Error::Unheld(blob)) if supported => Ok(Some(blob)),
-                Err(error) => Err(error),
-            }
-        }
-        (crate::binaries::Due::Taken, false) => Err(Error::Outdated { version }),
-        (crate::binaries::Due::Unreleased, false) => Err(Error::Unreleased { version, platform }),
-        (crate::binaries::Due::Taken | crate::binaries::Due::Unreleased, true) => Ok(None),
+/// What the validators' vote leaves this node to do about the core it runs.
+struct Voted {
+    /// The adopted node's blob this node does not hold yet.
+    lacks: Option<abi::BlobId>,
+    runs_next: bool,
+}
+
+/// The adopted node's blob being fetched, and the end of its fetch.
+struct Lacked {
+    blob: abi::BlobId,
+    /// The next height waits for it.
+    holds: bool,
+    /// Says what the network runs by now, where that is not `blob`.
+    landed: futures::channel::oneshot::Receiver<Option<Now>>,
+}
+
+/// A source a node reads the network's newest core from, and what it checks the proof against: the
+/// validators of the epoch it stopped in.
+#[derive(Clone)]
+struct Proving {
+    light: Arc<halo_node::LightNode>,
+    valset: String,
+    after: u64,
+}
+
+impl Proving {
+    fn from<E: Context>(
+        daemon: &Daemon<E>,
+        node: &Node<E>,
+        workspace: &Workspace,
+        source: &Client,
+    ) -> Result<Proving> {
+        let after = node.tip()?.height;
+        let at_tip = epoch_at_tip(node, &daemon.network, after)?;
+        let trusts = node_home::LightSettings {
+            network: daemon.descriptor.network.clone(),
+            epoch_length: daemon.network.epoch_length,
+            epoch: at_tip.epoch,
+            validators: at_tip.validators.iter().map(hex::encode).collect(),
+            verify: true,
+        };
+        let source = source.clone().asking_as(daemon.key.clone());
+        let light = halo_node::LightNode::open(workspace, &trusts, &source);
+        Ok(Proving {
+            light: Arc::new(light.map_err(Error::Corrupt)?),
+            valset: node.host().role(role::VALIDATORS)?.to_string(),
+            after,
+        })
+    }
+
+    async fn runs_now(self) -> std::result::Result<Now, String> {
+        newest_core::runs_now(&self.light, &self.valset, self.after).await
     }
 }
 
-fn fetch_core<E: Context>(daemon: &Arc<Daemon<E>>, blob: abi::BlobId) {
-    let fetcher = daemon.clone();
-    daemon.context.child("core").spawn(move |_| async move {
-        let _ = fetcher.blobs.fetch(blob, halo::Class::Critical).await;
-    });
+impl Lacked {
+    fn fetched<E: Context>(
+        daemon: &Arc<Daemon<E>>,
+        source: Option<(Client, Option<Proving>)>,
+        blob: abi::BlobId,
+        holds: bool,
+    ) -> Lacked {
+        let (landing, landed) = futures::channel::oneshot::channel();
+        let fetcher = daemon.clone();
+        let source = source.map(|(source, proving)| {
+            let runs_now = proving.map(|proving| move || proving.clone().runs_now());
+            CoreSource::new(crate::exchange::Synced(source), runs_now)
+        });
+        daemon.context.child("core").spawn(move |_| async move {
+            let blobs = &fetcher.blobs;
+            let since = match &source {
+                Some(source) => newest_core::fetched(blobs, blob, source).await,
+                None => {
+                    blobs.fetch(blob, halo::Class::Critical).await;
+                    None
+                }
+            };
+            let _ = landing.send(since);
+        });
+        Lacked {
+            blob,
+            holds,
+            landed,
+        }
+    }
+}
+
+fn awaits<E: Context>(
+    daemon: &Arc<Daemon<E>>,
+    node: &Node<E>,
+    workspace: &Workspace,
+    source: Option<&Client>,
+    voted: Voted,
+    core: &mut Option<Lacked>,
+    runs_next: &mut bool,
+) -> Result<()> {
+    let holds = !voted.runs_next;
+    let fetching = core.as_ref().map(|lacked| (lacked.blob, lacked.holds));
+    let lacks = voted.lacks.map(|blob| (blob, holds));
+    let changed = fetching != lacks;
+    if changed {
+        *core = match voted.lacks {
+            None => None,
+            Some(blob) => {
+                let proving = |source: &Client| {
+                    let proving = holds.then(|| Proving::from(daemon, node, workspace, source));
+                    proving.transpose().map(|proving| (source.clone(), proving))
+                };
+                let source = source.map(proving).transpose()?;
+                Some(Lacked::fetched(daemon, source, blob, holds))
+            }
+        };
+    }
+    *runs_next = voted.runs_next;
+    Ok(())
+}
+
+fn leaves_for_the_core(version: u64) -> Result<Voted> {
+    Err(Error::Outdated { version })
+}
+
+/// Whether the workspace took the core, out of the node's own store.
+fn takes<E: Context>(
+    node: &Node<E>,
+    workspace: &Workspace,
+    Named { version, blob }: Named,
+) -> Result<bool> {
+    let Some(framed) = node.host().blobs().framed(&blob)? else {
+        return Ok(false);
+    };
+    let (_, body) = blob::parse(&framed)
+        .ok_or_else(|| Error::Corrupt(format!("the blob {blob:?} is not framed")))?;
+    adopted::take(workspace.dir(), ROLE, version, &blob, body)?;
+    Ok(true)
+}
+
+/// What the network adopted past the blocks this node can apply: a core it goes on as, or none for
+/// its platform.
+fn follows_the_network<E: Context>(
+    node: &Node<E>,
+    workspace: &Workspace,
+    now: Now,
+) -> Result<Voted> {
+    let named = match now {
+        Now::Named(named) => named,
+        Now::Unreleased { version } => return Err(unreleased(workspace, version)?),
+    };
+    let version = named.version;
+    let is_running = adopted::running() == Some(named.blob);
+    if is_running {
+        return Err(Error::Unrunnable { version });
+    }
+    match takes(node, workspace, named)? {
+        true => leaves_for_the_core(version),
+        false => follows_the_vote(node, workspace),
+    }
+}
+
+/// Kept in the workspace, so that a file a person installs runs from the next start on.
+fn unreleased(workspace: &Workspace, version: u64) -> Result<Error> {
+    adopted::unnamed(workspace.dir(), ROLE, version)?;
+    let platform = adopted::platform();
+    Ok(Error::Unreleased { version, platform })
+}
+
+fn follows_the_vote<E: Context>(node: &Node<E>, workspace: &Workspace) -> Result<Voted> {
+    let host = node.host();
+    let next = host.source().next_height()?;
+    let runs_next = match host.schedule().execution(next) {
+        Ok(_) => true,
+        Err(host::Error::UnsupportedProtocol { .. }) => false,
+        Err(error) => return Err(error.into()),
+    };
+    let Some(host::protocol::Voted { version, core }) = host.voted()? else {
+        return Ok(Voted {
+            lacks: None,
+            runs_next,
+        });
+    };
+    let goes_on_unless = |stuck: Error| match runs_next {
+        true => Ok(Voted {
+            lacks: None,
+            runs_next,
+        }),
+        false => Err(stuck),
+    };
+    let follows = workspace.settings()?.follows_the_core();
+    if !follows {
+        return goes_on_unless(Error::Unfollowed { version });
+    }
+    let newest = adopted::newest(workspace.dir(), ROLE)?;
+    let runs_a_later_one = newest.is_some_and(|newest| newest.version > version);
+    if runs_a_later_one {
+        return goes_on_unless(Error::Unrunnable { version });
+    }
+    let platform = adopted::platform();
+    let taken = adopted::taken(workspace.dir(), ROLE, version)?;
+    let running = adopted::running();
+    let lacks = match adopted::due(core.as_ref(), ROLE, &platform, taken, running) {
+        Due::Take(blob) => match takes(node, workspace, Named { version, blob })? {
+            true => return leaves_for_the_core(version),
+            false => Some(blob),
+        },
+        Due::Taken => return leaves_for_the_core(version),
+        Due::Running if !runs_next => return Err(Error::Unrunnable { version }),
+        Due::Unreleased => {
+            let unreleased = unreleased(workspace, version)?;
+            if !runs_next {
+                return Err(unreleased);
+            }
+            None
+        }
+        Due::Running => None,
+    };
+    Ok(Voted { lacks, runs_next })
 }
 
 async fn closing<E: Context>(writing: Writing<E>, closer: Closer) {
@@ -2657,7 +2902,9 @@ async fn applied<E: Context>(
         consensus,
         tracker,
         closed,
-        core_awaited,
+        core,
+        source,
+        runs_next,
         ..
     } = writing;
     let daemon: &Daemon<E> = daemon;
@@ -2795,14 +3042,18 @@ async fn applied<E: Context>(
     }
     let next = node.host().source().next_height()?;
     let executes_next = node.host().schedule().execution(next).is_ok();
-    let follows = adopts_a_core || !executes_next || core_awaited.is_some();
+    let follows = adopts_a_core || !executes_next;
     if follows {
-        let awaited = follows_the_adopted_core(node, &workspace)?;
-        let newly = awaited.filter(|blob| *core_awaited != Some(*blob));
-        if let Some(blob) = newly {
-            fetch_core(&clock, blob);
-        }
-        *core_awaited = awaited;
+        let voted = follows_the_vote(node, &workspace)?;
+        awaits(
+            &clock,
+            node,
+            &workspace,
+            source.as_ref(),
+            voted,
+            core,
+            runs_next,
+        )?;
     }
     if !opens_an_epoch {
         phases.seating = lap.lap();
@@ -3036,10 +3287,227 @@ mod tests {
     use host::Applied;
 
     use super::{
-        Event, Housekeeping, Phases, Slowest, bundles_put, commit_parts, execute_parts, listing,
-        ms, next, recorded_bundles, rewrites, slow_of, slowest_of,
+        Event, Feeding, Housekeeping, Phases, Slowest, bundles_put, commit_parts, execute_parts,
+        listing, ms, recorded_bundles, rewrites, slow_of, slowest_of,
     };
     use crate::view::tests::hosted;
+
+    async fn fed_next(
+        filling: &mut Option<futures::channel::oneshot::Receiver<()>>,
+        deliveries: &mut Option<mpsc::UnboundedReceiver<u32>>,
+        asked: &mut mpsc::UnboundedReceiver<u32>,
+        housekeeping: Housekeeping,
+    ) -> Event<u32, u32> {
+        let mut feeding = Feeding {
+            filling,
+            deliveries,
+            core: None,
+            held: false,
+        };
+        feeding.next(asked, housekeeping).await
+    }
+
+    async fn next_block(
+        node: &mut node::Node<node::Steady<commonware_runtime::tokio::Context>>,
+        key: &super::PrivateKey,
+        motion: Option<fixture_valset::Motion>,
+    ) {
+        use crate::view::tests::{NETWORK, TIME};
+        use node::Signing as _;
+        let tip = node.tip().unwrap();
+        let frame = motion.map(|motion| {
+            let vote = abi::encode(&fixture_valset::Op::Vote(motion));
+            let frame = node::Frame::sign(key, NETWORK, tip, None, "valset", vote);
+            frame.encode().into()
+        });
+        let block = node::Block::packed(tip, TIME + 1_000 * (tip.height + 1), frame);
+        let node::Sequenced::Applied { applied, .. } = node.apply(&block).await.unwrap() else {
+            panic!("a next block is applied");
+        };
+        for receipt in &applied.submissions {
+            assert!(
+                matches!(receipt.outcome, abi::Outcome::Applied { .. }),
+                "{receipt:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_vote_is_followed_from_its_block_and_a_height_past_this_binary_waits_for_its_core() {
+        use abi::protocol::{
+            Activation, Adoption, Binary, Core, LATEST, Platform, Upgrade, change_key, core_key,
+        };
+        use commonware_runtime::{Runner as _, tokio as runtime};
+        use fixture_valset::Motion;
+        use host::protocol::CURRENT;
+        use node_home::adopted::{self, Role};
+
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = crate::Workspace::at(dir.path());
+        let path = dir.path().to_owned();
+        let config = runtime::Config::new().with_storage_directory(path.join("runtime"));
+        runtime::Runner::new(config).start(|context| async move {
+            let context = node::Steady::new(context);
+            let (mut node, _, key) = crate::view::tests::found_at(&context, &path).await;
+            let quiet = super::follows_the_vote(&node, &workspace).unwrap();
+            assert!(quiet.runs_next);
+            assert_eq!(quiet.lacks, None);
+
+            let framed = blob::frame("program", b"the next node").unwrap();
+            let core = blob::id_of(abi::HashKind::Sha256, &framed).unwrap();
+            let binary = Binary {
+                blob: core,
+                len: framed.len() as u64,
+            };
+            let previous = Activation {
+                version: CURRENT,
+                from: 0,
+            };
+            let next = Activation {
+                version: CURRENT + 1,
+                from: 9,
+            };
+            let adoption = Adoption {
+                at: 1,
+                upgrade: Upgrade { previous, next },
+            };
+            let adopted = Core {
+                version: next.version,
+                platforms: vec![Platform {
+                    name: adopted::platform(),
+                    node: binary,
+                    halo: binary,
+                }],
+            };
+            let unnamed = Core {
+                version: next.version,
+                platforms: Vec::new(),
+            };
+            let votes = |core: &Core| Motion::Write {
+                rows: vec![
+                    (change_key(next.from), abi::encode(&adoption)),
+                    (LATEST.as_bytes().to_vec(), abi::encode(&next.from)),
+                    (core_key(core.version), abi::encode(core)),
+                ],
+            };
+            next_block(&mut node, &key, Some(votes(&unnamed))).await;
+            let voted = super::follows_the_vote(&node, &workspace).unwrap();
+            assert_eq!((voted.lacks, voted.runs_next), (None, true));
+            let marked = path.join("core").join(format!("{:020}", next.version));
+            assert!(marked.join("node.none").exists());
+
+            next_block(&mut node, &key, Some(votes(&adopted))).await;
+            let voted = super::follows_the_vote(&node, &workspace).unwrap();
+            assert_eq!(
+                voted.lacks,
+                Some(core),
+                "the vote's core is fetched before it is due"
+            );
+            assert!(voted.runs_next);
+
+            let away = tempfile::tempdir().unwrap();
+            let away = crate::Workspace::at(away.path());
+            let later = b"the node after it";
+            let framed_later = blob::frame("program", later).unwrap();
+            let later = super::Named {
+                version: next.version + 1,
+                blob: blob::id_of(abi::HashKind::Sha256, &framed_later).unwrap(),
+            };
+            let landed = super::Now::Named(later);
+            let not_landed = super::follows_the_network(&node, &away, landed).unwrap();
+            assert_eq!(not_landed.lacks, Some(core));
+            node.host()
+                .blobs()
+                .write(&later.blob, &framed_later)
+                .unwrap();
+            let passed_on = super::follows_the_network(&node, &away, landed);
+            assert!(
+                matches!(passed_on, Err(crate::Error::Outdated { version }) if version == later.version)
+            );
+            let newest = adopted::newest(away.dir(), Role::Node).unwrap().unwrap();
+            assert_eq!((newest.version, newest.blob), (later.version, later.blob));
+            let none_here = tempfile::tempdir().unwrap();
+            let none_here = crate::Workspace::at(none_here.path());
+            let version = later.version;
+            let dropped = super::Now::Unreleased { version };
+            let ends = super::follows_the_network(&node, &none_here, dropped);
+            let error = ends.err().unwrap();
+            assert!(matches!(error, crate::Error::Unreleased { version: at, .. } if at == version));
+            assert!(matches!(super::Ended::of(error), super::Ended::Core(_)));
+            let marked = none_here.dir().join("core").join(format!("{version:020}"));
+            assert!(marked.join("node.none").exists());
+            let replays = super::follows_the_vote(&node, &away).unwrap();
+            assert_eq!(
+                (replays.lacks, replays.runs_next),
+                (None, true),
+                "a node that runs a later core never goes back to one its old blocks name"
+            );
+
+            while node.tip().unwrap().height + 1 < next.from {
+                next_block(&mut node, &key, None).await;
+            }
+            let cannot = super::follows_the_vote(&node, &away).err().unwrap();
+            assert!(
+                matches!(cannot, crate::Error::Unrunnable { version } if version == next.version)
+            );
+            let due = super::follows_the_vote(&node, &workspace).unwrap();
+            assert_eq!(due.lacks, Some(core));
+            assert!(
+                !due.runs_next,
+                "the height waits, and the node goes on running"
+            );
+
+            node.host().blobs().write(&core, &framed).unwrap();
+            let landed = super::follows_the_vote(&node, &workspace).err().unwrap();
+            assert!(
+                matches!(landed, crate::Error::Outdated { version } if version == next.version)
+            );
+            assert!(matches!(super::Ended::of(landed), super::Ended::Core(_)));
+            let newest = adopted::newest(&path, Role::Node).unwrap().unwrap();
+            assert_eq!(newest.blob, core);
+            assert_eq!(std::fs::read(newest.program).unwrap(), b"the next node");
+
+            std::fs::write(workspace.settings_file(), "follow_core = false\n").unwrap();
+            let stays = super::follows_the_vote(&node, &workspace).err().unwrap();
+            assert!(
+                matches!(stays, crate::Error::Unfollowed { version } if version == next.version)
+            );
+            assert!(matches!(super::Ended::of(stays), super::Ended::Core(_)));
+
+            std::fs::write(workspace.settings_file(), "follow_core = \n").unwrap();
+            let unread = super::follows_the_vote(&node, &workspace).err().unwrap();
+            let broke = super::Ended::of(unread);
+            assert!(
+                matches!(broke, super::Ended::Broke { corrupt: false, .. }),
+                "a landing that fails for the node's own reason never reads as left for the core"
+            );
+        });
+    }
+
+    #[tokio::test]
+    async fn a_height_this_binary_does_not_run_waits_for_its_core_while_commands_are_answered() {
+        let (blocks, fed) = mpsc::unbounded();
+        let (commands, mut asked) = mpsc::unbounded::<u32>();
+        let (landing, mut landed) = futures::channel::oneshot::channel();
+        blocks.unbounded_send(7).unwrap();
+        commands.unbounded_send(0).unwrap();
+        let mut deliveries = Some(fed);
+        let mut feeding = Feeding {
+            filling: &mut None,
+            deliveries: &mut deliveries,
+            core: Some(&mut landed),
+            held: true,
+        };
+        let event = feeding.next(&mut asked, Housekeeping::Done).await;
+        assert!(matches!(event, Event::Asked(Some(0))));
+        landing.send(None).unwrap();
+        let event = feeding.next(&mut asked, Housekeeping::Done).await;
+        assert!(matches!(event, Event::CoreLanded(None)));
+        feeding.core = None;
+        feeding.held = false;
+        let event = feeding.next(&mut asked, Housekeeping::Done).await;
+        assert!(matches!(event, Event::Delivered(7)));
+    }
 
     #[test]
     fn a_store_corruption_under_the_node_and_host_errors_reads_as_corrupt() {
@@ -3049,6 +3517,8 @@ mod tests {
         assert!(state::corrupt(&nested));
         let hosted = crate::Error::from(host::Error::State(stored()));
         assert!(state::corrupt(&hosted));
+        let ended = super::Ended::of(hosted);
+        assert!(matches!(ended, super::Ended::Broke { corrupt: true, .. }));
         let unfloored = crate::Error::Corrupt("epoch 3 has no floor".into());
         assert!(!state::corrupt(&unfloored));
         let failed = state::Error::Storage(fluent31::Error::Background("wal sync failed".into()));
@@ -3092,10 +3562,7 @@ mod tests {
         let unclosed = || Err(crate::Error::Stopped);
         let ends = [(Ok(9), true), (Ok(7), false), (unclosed(), false)];
         for (closed, starts_again) in ends {
-            let broke = super::Ended::Broke {
-                corrupt: false,
-                error: full(),
-            };
+            let broke = super::Ended::of(full());
             let ended = super::outcome(Some(broke), closed, 7).unwrap_err();
             assert!(
                 ended.to_string().contains("no space left on device"),
@@ -3131,6 +3598,7 @@ mod tests {
             height: 1,
             admissions: Vec::new(),
             submissions: Vec::new(),
+            unbegun: Vec::new(),
             records: Vec::new(),
             writes: Arc::new(state::Writes {
                 programs,
@@ -3186,10 +3654,10 @@ mod tests {
         }
         let mut deliveries = Some(fed);
         for turn in 0..turns {
-            let event = next(&mut None, &mut deliveries, &mut asked, Housekeeping::Done).await;
+            let event = fed_next(&mut None, &mut deliveries, &mut asked, Housekeeping::Done).await;
             assert!(matches!(event, Event::Delivered(block) if block == turn));
         }
-        let event = next(&mut None, &mut deliveries, &mut asked, Housekeeping::Done).await;
+        let event = fed_next(&mut None, &mut deliveries, &mut asked, Housekeeping::Done).await;
         assert!(matches!(event, Event::Asked(Some(0))));
     }
 
@@ -3201,14 +3669,14 @@ mod tests {
         commands.unbounded_send(0).unwrap();
         let mut deliveries = Some(fed);
         let owed = Housekeeping::Owed;
-        let event = next(&mut None, &mut deliveries, &mut asked, owed).await;
+        let event = fed_next(&mut None, &mut deliveries, &mut asked, owed).await;
         assert!(matches!(event, Event::Housekeeping));
         let spare = Housekeeping::Spare;
-        let event = next(&mut None, &mut deliveries, &mut asked, spare).await;
+        let event = fed_next(&mut None, &mut deliveries, &mut asked, spare).await;
         assert!(matches!(event, Event::Delivered(7)));
-        let event = next(&mut None, &mut deliveries, &mut asked, spare).await;
+        let event = fed_next(&mut None, &mut deliveries, &mut asked, spare).await;
         assert!(matches!(event, Event::Asked(Some(0))));
-        let event = next(&mut None, &mut deliveries, &mut asked, spare).await;
+        let event = fed_next(&mut None, &mut deliveries, &mut asked, spare).await;
         assert!(matches!(event, Event::Housekeeping));
     }
 
@@ -3221,7 +3689,7 @@ mod tests {
         commands.unbounded_send(0).unwrap();
         let mut deliveries = Some(fed);
         let mut filling = Some(waiting);
-        let event = next(
+        let event = fed_next(
             &mut filling,
             &mut deliveries,
             &mut asked,
@@ -3230,7 +3698,7 @@ mod tests {
         .await;
         assert!(matches!(event, Event::Asked(Some(0))));
         following.send(()).unwrap();
-        let event = next(
+        let event = fed_next(
             &mut filling,
             &mut deliveries,
             &mut asked,
@@ -3239,7 +3707,7 @@ mod tests {
         .await;
         assert!(matches!(event, Event::Filled));
         let mut filled = None;
-        let event = next(&mut filled, &mut deliveries, &mut asked, Housekeeping::Done).await;
+        let event = fed_next(&mut filled, &mut deliveries, &mut asked, Housekeeping::Done).await;
         assert!(matches!(event, Event::Delivered(7)));
     }
 

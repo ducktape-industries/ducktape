@@ -1,6 +1,6 @@
 #!/bin/sh
 # Installs a compute machine's toolchain folder DEST (a toolchain a node's compute offer names): Rust 1.96.1 with rustfmt, clippy and every target core, programs and app's rust-toolchain.toml name, binaryen 132 (wasm-opt), wasm-tools, cargo-deny, zig with cargo-zigbuild, a Debian bookworm sysroot (sysroot.debs), the C compilers, archiver and linkers every run builds with, target-used (bin/target-used, which keeps a run's cargo target dir to the units its build used), and the env file a compute run takes from it.
-# Usage: ops/toolchain/install DEST, as the host's root, e.g. ops/toolchain/install /opt/toolchains/rust-1.96.1; it builds DEST.new, then swaps it in and keeps the folder it replaces as DEST.old.
+# Usage: ops/toolchain/install DEST, as the user who owns DEST's folder, e.g. ops/toolchain/install /opt/toolchains/rust-1.96.1; it builds DEST.new, then swaps it in and keeps the folder it replaces as DEST.old.
 set -eu
 dest=${1:?usage: ops/toolchain/install DEST}
 core=$(cd "$(dirname "$0")/../.." && pwd)

@@ -9,7 +9,7 @@ use crate::role::halo::Capability;
 use crate::session::{Event, Input, Log, Replay, Sent, Session, Tick};
 use crate::{BlobId, CryptoOp, encode};
 
-const TAGS: [(Version, &[&str]); 4] = [
+const TAGS: [(Version, &[&str]); 8] = [
     (
         Version::First,
         &[
@@ -88,6 +88,16 @@ const TAGS: [(Version, &[&str]); 4] = [
     (Version::Bulk, &[]),
     (Version::OpenWords, &["Capability 255 Other"]),
     (Version::Unrunnable, &["halo::Act 3 Unrunnable"]),
+    (Version::Trial, &[]),
+    (Version::Settled, &[]),
+    (
+        Version::Running,
+        &["halo::Act 4 Runs", "valset::Act 2 Runs"],
+    ),
+    (
+        Version::RoomFaults,
+        &["sessions::Act 4 Unsigned", "sessions::Act 5 Fail"],
+    ),
 ];
 
 const OLD: u64 = Version::First as u64;
@@ -216,10 +226,11 @@ fn the_oldest_version_refuses_an_unnamed_word_as_the_last_stable_release_does() 
 fn a_request_is_walked_only_where_it_can_hold_a_tag_its_version_leaves_out() {
     let at = |later, version| Reads { later, version };
     assert!(at(LATER, OLD).whole(&HOST_OP));
-    assert!(at(LATER, OLD).whole(&SESSIONS_ACT));
+    assert!(!at(LATER, OLD).whole(&SESSIONS_ACT));
     assert!(!at(LATER, OLD).whole(&HALO_ACT));
     assert!(!at(LATER, Version::OpenWords as u64).whole(&HALO_ACT));
     assert!(at(LATER, Version::NEWEST as u64).whole(&HALO_ACT));
+    assert!(at(LATER, Version::NEWEST as u64).whole(&SESSIONS_ACT));
     for root in [&HOST_OP, &SESSIONS_ACT] {
         assert!(!at(ONE_LATER, OLD).whole(root));
         assert!(at(ONE_LATER, NEW).whole(root));
@@ -252,6 +263,40 @@ fn an_acts_root_is_the_one_its_own_tag_carries() {
         };
         assert_eq!(act_root(encode(&act)[0]).unwrap().name, name);
     }
+}
+
+#[test]
+fn what_a_process_runs_is_told_and_read_from_the_version_its_act_began_at() {
+    let key = vec![1; 32];
+    let runs = || {
+        crate::open::Open::of(&carrier::Runs {
+            commit: Some(BlobId::Sha1([2; 20])),
+            core: None,
+            protocol: 5,
+        })
+    };
+    let told = [
+        (
+            carrier::Act::Halo(carrier::halo::Act::Runs(runs())),
+            carrier::Read::Halo(carrier::halo::Read::Runs { key: key.clone() }),
+            4,
+        ),
+        (
+            carrier::Act::Valset(carrier::valset::Act::Runs(runs())),
+            carrier::Read::Valset(carrier::valset::Read::Runs { key: key.clone() }),
+            2,
+        ),
+    ];
+    let began = Version::Running as u64;
+    for (act, read, tag) in told {
+        let sent = encode(&act);
+        let refused = decode_at::<carrier::Act>(&sent, began - 1).unwrap_err();
+        assert_eq!(refused, unknown(tag));
+        assert_eq!(decode_at::<carrier::Act>(&sent, began), Ok(act));
+        assert_eq!(read.began(), began);
+    }
+    let listed = carrier::Read::Halo(carrier::halo::Read::Node { key });
+    assert_eq!(listed.began(), FIRST);
 }
 
 #[test]

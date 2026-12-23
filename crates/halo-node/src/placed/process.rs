@@ -17,6 +17,7 @@ use abi::role::halo::{
     Stopped, Waited,
 };
 use abi::{Refusal, reason};
+use node_home::CpuList;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{oneshot, watch};
 
@@ -25,6 +26,7 @@ use super::asks::{self, Asking, Carrying, Hearing};
 use super::compute::Talk;
 use super::compute::backend::{blocking, log_end};
 use super::compute::cache::{Cache, Lease, removed};
+use super::compute::cgroup::{self, Runs};
 use super::compute::decide::{Ending, last_line};
 use super::compute::keep::{self, Keeping, Kept, Within};
 use super::compute::ready::Readiness;
@@ -290,6 +292,7 @@ struct Table {
     placed: tokio::sync::Mutex<Option<BTreeSet<PathBuf>>>,
     numbering: Mutex<()>,
     ready: Readiness,
+    run_cpus: Option<CpuList>,
 }
 
 #[derive(Clone)]
@@ -456,14 +459,18 @@ fn failed(why: String) -> Refusal {
     Refusal::new(reason::WRONG_STATE, why)
 }
 
-async fn ran(mut command: std::process::Command, argv: &[String]) -> Result<Ended, Refusal> {
+async fn ran(
+    mut command: std::process::Command,
+    argv: &[String],
+    cpus: Option<CpuList>,
+) -> Result<Ended, Refusal> {
     super::compute::group::dies_with_parent(&mut command);
     let unrun = |why: String| failed(format!("{} could not run: {why}", argv[0]));
     let Output {
         status,
         stdout,
         stderr,
-    } = keep::apart(move || command.output())
+    } = keep::apart(move || cgroup::onto(cpus.as_ref()).and_then(|()| command.output()))
         .await
         .map_err(|lost| unrun(lost.to_string()))?
         .map_err(|error| unrun(error.to_string()))?;
@@ -523,7 +530,7 @@ fn keeper_of(
     record: &Record,
     image: &Path,
     starting: &Starting<'_>,
-    runs: Option<&Path>,
+    runs: &Runs,
     asking: Option<&Asking>,
 ) -> Result<Launching, Refusal> {
     recorded_as(folder, record)
@@ -533,9 +540,7 @@ fn keeper_of(
         within,
         argv,
     } = starting.made.keeper(image, folder, asking, starting.argv)?;
-    if let Some(procs) = runs {
-        keep::entering(&mut keeper, procs);
-    }
+    keep::entering(&mut keeper, runs);
     let keeping = match &record.log {
         Some(log) => Keeping::Logged(log.clone()),
         None => Keeping::Answered,
@@ -619,7 +624,7 @@ fn unmarked(folder: &Path, mark: &str, name: &str) -> Result<bool, Refusal> {
 }
 
 impl Processes {
-    pub fn new(ready: Readiness) -> Processes {
+    pub fn new(ready: Readiness, run_cpus: Option<CpuList>) -> Processes {
         Processes(Arc::new(Table {
             commands: Mutex::default(),
             confined: Mutex::default(),
@@ -629,6 +634,7 @@ impl Processes {
             placed: tokio::sync::Mutex::default(),
             numbering: Mutex::default(),
             ready,
+            run_cpus,
         }))
     }
 
@@ -662,10 +668,14 @@ impl Processes {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn runs_leaf(&self) -> Option<&Path> {
-        match &self.0.ready {
-            Readiness::Ready { runs, .. } => runs.as_deref(),
+    fn runs(&self) -> Runs {
+        let procs = match &self.0.ready {
+            Readiness::Ready { runs, .. } => runs.clone(),
             Readiness::Refused(_) => None,
+        };
+        Runs {
+            procs,
+            cpus: self.0.run_cpus.clone(),
         }
     }
 
@@ -787,7 +797,7 @@ impl Processes {
         argv: &[String],
     ) -> Result<Ended, Refusal> {
         if let Some(command) = made.command(argv)? {
-            return ran(command, argv).await;
+            return ran(command, argv, self.0.run_cpus.clone()).await;
         }
         let starting = Starting {
             placement,
@@ -858,8 +868,9 @@ impl Processes {
             log,
             asks: asking.as_ref().map(|asking| asking.at().to_owned()),
         };
-        let runs = self.runs_leaf();
-        let launched = match keeper_of(&folder, &record, &image, &starting, runs, asking.as_ref()) {
+        let runs = self.runs();
+        let launched = match keeper_of(&folder, &record, &image, &starting, &runs, asking.as_ref())
+        {
             Ok(launching) => {
                 let at = folder.clone();
                 blocking(move || launching.launched(&at))
@@ -961,12 +972,8 @@ impl Processes {
         talk: Talk,
         steps: Steps,
     ) -> Result<Started, Refusal> {
-        let (xcode, runs, opened) = match &self.0.ready {
-            Readiness::Ready {
-                xcode,
-                runs,
-                opened,
-            } => (xcode.clone(), runs.clone(), opened.clone()),
+        let (xcode, opened) = match &self.0.ready {
+            Readiness::Ready { xcode, opened, .. } => (xcode.clone(), opened.clone()),
             Readiness::Refused(why) => {
                 return Err(failed(format!(
                     "this computer runs no confined work: {why}"
@@ -996,7 +1003,7 @@ impl Processes {
             steps,
             opened,
             xcode,
-            runs,
+            runs: self.runs(),
         };
         tokio::spawn(aside(confined_run::driven(asked, said, stopped)));
         confinement.insert((service.to_owned(), id), run);
@@ -1162,12 +1169,7 @@ impl Processes {
         if let Some(held) = self.held(service, name) {
             return Ok(Some(held));
         }
-        let Readiness::Ready {
-            xcode,
-            runs,
-            opened,
-        } = &self.0.ready
-        else {
+        let Readiness::Ready { xcode, opened, .. } = &self.0.ready else {
             return Ok(None);
         };
         let root = dir.join(COMPUTE);
@@ -1200,7 +1202,7 @@ impl Processes {
                 steps,
                 opened: opened.clone(),
                 xcode: xcode.clone(),
-                runs: runs.clone(),
+                runs: self.runs(),
             };
             let taken_up = confined_run::taken_up(asked, leases, said, stopped);
             tokio::spawn(aside(taken_up));

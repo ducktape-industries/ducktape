@@ -22,11 +22,12 @@ use std::time::Duration;
 
 use abi::ProgramId;
 use abi::live::Grant;
+use abi::session::Session;
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use commonware_runtime::telemetry::metrics::raw::{Counter, Gauge};
 use halo::Halo;
-use host::Applied;
+use host::{Applied, Written};
 use keyscheme::KeyScheme;
 use live_wire::{
     ALPN, Account, CARRIED_NAMESPACE, Challenge, Code, Control, Hello, IDLE, KEEP_ALIVE, LaneMeta,
@@ -36,12 +37,12 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
 pub use grants::{Chain, Leaders};
-use grants::{Grants, Stamp};
-use said::{Borne, Said, proven as proven_speaker};
+use grants::{Found, Grants, Moves, Rows, Stamp, Whose};
+use said::{Borne, Judged, Said, proven as proven_speaker};
 use session::{Carry, Link, Sent};
 pub use session::{Inbound, Local, Out, ws_upgrade};
 use table::{Dirty, Event, Table};
-use tracks::{Ask, GoingAway, SessionId, State};
+use tracks::{Ask, GoingAway, Recheck, SessionId, State};
 
 /// The relay's share of the node's load settings (`LoadConfig`, each a `run` flag): how much
 /// waits where before a client or a peer is held back, and the one clock no event ends.
@@ -104,6 +105,10 @@ impl Network {
     /// hex, which is how a client names a chain.
     pub fn chain_id(network: &str, genesis: &[u8; 32]) -> String {
         format!("{network}#{}", abi::hex(&genesis[..4]))
+    }
+
+    fn name_speakers(&self) -> impl Iterator<Item = &ProgramId> {
+        std::iter::once(&self.identity).chain(&self.crosspond)
     }
 }
 
@@ -193,14 +198,13 @@ impl<E: crate::Context> Relay<E> {
     /// this node the room's leader. It asks and is re-checked against grants as any client is.
     pub fn open_local(self: &Arc<Self>, account: Account) -> Local {
         let (link, local) = Link::local(&self.config);
-        let stamp = self.grants.stamp();
-        tokio::spawn(session(
-            Arc::downgrade(self),
-            link,
+        let acting = Acting {
             account,
-            Some(Speaker::Leader),
-            stamp,
-        ));
+            speaker: Some(Speaker::Leader),
+            rows: None,
+            read: self.grants.stamp(),
+        };
+        tokio::spawn(session(Arc::downgrade(self), link, acting));
         local
     }
 
@@ -256,64 +260,51 @@ impl<E: crate::Context> Relay<E> {
     }
 
     pub fn invalidate(&self, applied: &Applied) {
-        let dirty = moved(&self.network, applied);
-        if dirty.identity {
-            self.grants.identity_moved();
+        let Moved { granted, speakers } = moved(&self.network, applied);
+        if !speakers.is_empty() {
+            let speakers = Arc::new(speakers);
+            self.grants.wrote(speakers.clone());
+            self.send(Event::Wrote(speakers));
         }
-        if dirty.links {
-            self.grants.links_moved();
-        }
-        if !dirty.programs.is_empty() {
+        if !granted.is_empty() {
             self.grants.moved();
-        }
-        if !dirty.is_empty() {
-            self.send(Event::Moved(dirty));
+            self.send(Event::Moved(granted));
         }
     }
 
     pub fn readopted(&self) {
-        self.grants.identity_moved();
-        self.grants.links_moved();
         self.grants.moved();
+        self.grants.tell_all();
         self.send(Event::Readopted);
     }
 
     /// Who leads each session, as the sessions worker read the role: whom a room's leader may
     /// speak through from now on.
     pub fn led(&self, leaders: Leaders) {
-        if self.grants.led(leaders) {
-            self.send(Event::Moved(Dirty {
-                sessions: true,
-                ..Dirty::default()
-            }));
+        let mut moved = Dirty::default();
+        for Session { program, room } in self.grants.led(leaders) {
+            let namespace = format!("{}/{program}/{room}", self.network.id);
+            moved.room(namespace, Whose::Everyone);
+        }
+        if !moved.is_empty() {
+            self.send(Event::Moved(moved));
         }
     }
 
     /// The grant read for one request, with where the chain's counts stood before, so what a
     /// block moved while the request was decided re-reads it.
     async fn decided(&self, account: Account, namespace: &str) -> Decided {
-        let stamp = self.grants.stamp();
-        let Some(place) = self.grants.place(namespace).await else {
-            return Decided {
-                grant: None,
-                program: None,
-                stamp,
-            };
+        let read = self.grants.stamp();
+        let grant = match self.grants.place(namespace).await {
+            Some(place) => self.grants.grant(place.program, place.room, account).await,
+            None => None,
         };
-        let grant = self.grants.grant(place.program, place.room, account).await;
-        Decided {
-            grant,
-            program: Some(place.program.to_owned()),
-            stamp,
-        }
+        Decided { grant, read }
     }
 
-    /// The request, session or word is registered: what blocks moved since it was read is read
-    /// again now that the re-check finds it in the table.
-    fn settled(&self, read: Stamp, program: Option<ProgramId>) {
-        let dirty = self.grants.moved_since(read, program);
-        if !dirty.is_empty() {
-            self.send(Event::Moved(dirty));
+    fn settled(&self, read: Stamp, decided: Dirty) {
+        if self.grants.moved_since(read) {
+            self.send(Event::Moved(decided));
         }
     }
 
@@ -325,41 +316,41 @@ impl<E: crate::Context> Relay<E> {
             tracing::debug!(target: "ducktape::live", %from, member, reason = "bad_proof", "the live lane dropped a word for an account its peer did not prove");
             return;
         }
-        let stamp = self.grants.stamp();
+        let read = self.grants.stamp();
         let admissible = tracks::admissible_track(&self.network.id, &said.topic.track);
-        let (borne, program) = match admissible {
+        let judged = match admissible {
             true => self.borne_out(from, member, &said.voice, &said.topic).await,
-            false => (Borne::No("inadmissible"), None),
+            false => Judged::for_good(Borne::No("inadmissible")),
         };
+        let of_word = Dirty::of_word(from.clone(), said.topic.clone());
         let word = Event::Said {
             from: from.clone(),
             said,
-            borne,
+            judged,
             member,
         };
         self.heard(word).await;
-        self.settled(stamp, program);
+        self.settled(read, of_word);
     }
 
-    /// Whom the chain bears a peer's word out for, and the program whose rows were read.
     async fn borne_out(
         &self,
         from: &PublicKey,
         member: bool,
         voice: &said::Voice,
         topic: &said::Topic,
-    ) -> (Borne, Option<ProgramId>) {
+    ) -> Judged {
         let Some(place) = self.grants.place(&topic.track.namespace).await else {
-            return (Borne::No("inadmissible"), None);
+            return Judged::for_good(Borne::No("inadmissible"));
         };
-        let borne = self
+        let judged = self
             .grants
             .bears_out(from.as_ref(), member, voice, topic, &place)
             .await;
-        if let Borne::No(reason) = borne {
+        if let Borne::No(reason) = judged.borne {
             tracing::debug!(target: "ducktape::live", %from, reason, act = ?topic.act, "a peer's word on the live lane is not borne out");
         }
-        (borne, Some(place.program.to_owned()))
+        judged
     }
 
     /// One control message from a client, after the handshake.
@@ -426,16 +417,17 @@ impl<E: crate::Context> Relay<E> {
             };
             return self.stepped(unread).await;
         }
-        let decided = self.decided(account, ask.namespace()).await;
-        let read = Event::Asked {
+        let Decided { grant, read } = self.decided(account, ask.namespace()).await;
+        let asked = Dirty::of_account(account, ask.namespace().to_owned());
+        let told = Event::Asked {
             id,
             request,
             ask,
-            grant: decided.grant.clone(),
+            grant,
         };
-        let step = self.stepped(read).await;
+        let step = self.stepped(told).await;
         // Settled once the answer is out, so a re-check of the request comes after it.
-        self.settled(decided.stamp, decided.program);
+        self.settled(read, asked);
         step
     }
 
@@ -447,14 +439,15 @@ impl<E: crate::Context> Relay<E> {
     /// A waiting ask asked again, on the grants a block wrote: answered as the client's own
     /// would be, unless the client withdrew it meanwhile.
     async fn asked_again(&self, id: SessionId, account: Account, request: RequestId, ask: Ask) {
-        let decided = self.decided(account, ask.namespace()).await;
+        let Decided { grant, read } = self.decided(account, ask.namespace()).await;
+        let asked = Dirty::of_account(account, ask.namespace().to_owned());
         self.send(Event::Admitted {
             id,
             request,
             ask,
-            grant: decided.grant.clone(),
+            grant,
         });
-        self.settled(decided.stamp, decided.program);
+        self.settled(read, asked);
     }
 }
 
@@ -500,11 +493,10 @@ fn metrics<E: crate::Context>(context: &E) -> tracks::Metrics {
     }
 }
 
-/// A grant read for one request: the grant, the program it is of, and the counts read before.
+/// A grant read for one request, and where the chain's counts stood before.
 struct Decided {
     grant: Option<Grant>,
-    program: Option<ProgramId>,
-    stamp: Stamp,
+    read: Stamp,
 }
 
 /// The QUIC door: the node key's certificate, which a client pins from `/v1/status`, on the live
@@ -587,10 +579,17 @@ async fn serve_quic<E: crate::Context>(
     serve(relay, link).await;
 }
 
+/// Who a session acts as and whose it is, the rows a client's account was read from, and where
+/// the chain's counts stood before.
+struct Acting {
+    account: Account,
+    speaker: Option<Speaker>,
+    rows: Option<Rows>,
+    read: Stamp,
+}
+
 enum Handshake {
-    /// The account the key acts as, the proof, and the counts before the account was read, so a
-    /// block that moved the identity table while the session registered is re-checked.
-    Welcomed(Account, Speaker, Stamp),
+    Welcomed(Acting),
     /// Proved for a linked network's chain: carried there, as the account the key acts as here,
     /// and the key.
     Carried([u8; 32], Account, Vec<u8>),
@@ -602,13 +601,10 @@ enum Handshake {
 
 async fn next_control<E: crate::Context>(
     relay: &Weak<Relay<E>>,
-    held: &Notify,
+    moves: &mut Moves,
     link: &mut Link,
 ) -> Result<Control, Handshake> {
     loop {
-        let moved = held.notified();
-        tokio::pin!(moved);
-        moved.as_mut().enable();
         let Some(strong) = relay.upgrade() else {
             return Err(Handshake::Gone);
         };
@@ -617,7 +613,7 @@ async fn next_control<E: crate::Context>(
         }
         drop(strong);
         tokio::select! {
-            () = &mut moved => {}
+            () = moves.told_all() => {}
             inbound = link.inbound.recv() => match inbound {
                 Some(Inbound::Control(control)) => return Ok(control),
                 Some(Inbound::Later(_)) => {}
@@ -631,10 +627,10 @@ async fn next_control<E: crate::Context>(
 /// and itself. What it proves is what this node shows the others when it speaks for the client.
 async fn proven<E: crate::Context>(
     relay: &Weak<Relay<E>>,
-    held: &Notify,
+    moves: &mut Moves,
     link: &mut Link,
 ) -> Result<([u8; 32], Vec<u8>, Speaker), Handshake> {
-    let Control::Hello(hello) = next_control(relay, held, link).await? else {
+    let Control::Hello(hello) = next_control(relay, moves, link).await? else {
         return Err(Handshake::Gone);
     };
     let Some(strong) = relay.upgrade() else {
@@ -646,7 +642,7 @@ async fn proven<E: crate::Context>(
     let this_chain = hello.chain == strong.network.genesis;
     let linked = match this_chain {
         true => false,
-        false => strong.grants.only_link(hello.chain).await.is_some(),
+        false => strong.grants.only_link(hello.chain).await.value.is_some(),
     };
     let served = this_chain || linked;
     let key_shaped = scheme.is_none_or(|scheme| scheme.pubkey_wellformed(&hello.key));
@@ -659,7 +655,7 @@ async fn proven<E: crate::Context>(
     drop(strong);
     link.outlet
         .send(Out::Control(Control::Challenge(Challenge { nonce })));
-    let Control::Proof(Proof { signature }) = next_control(relay, held, link).await? else {
+    let Control::Proof(Proof { signature }) = next_control(relay, moves, link).await? else {
         return Err(Handshake::Gone);
     };
     let Hello { chain, scheme, key } = hello;
@@ -675,36 +671,33 @@ async fn proven<E: crate::Context>(
     Ok((chain, key, speaker))
 }
 
-/// The proof, then the account the identity role names for the key. A key that holds no
-/// account yet is not yet: the handshake is held, and the block that gives the key an account
-/// welcomes it. The relay is held only while the account is read, so a handshake held for a
-/// key keeps no relay alive, and the node going away wakes it to hear so. The wait is armed
-/// before the read, so a move between the read and the wait is seen; the generation is read
-/// before the account, so a block that moves the identity table during or after the read is
-/// seen once the session is registered. A client that speaks, or goes, while held is let go.
 async fn handshake<E: crate::Context>(relay: &Weak<Relay<E>>, link: &mut Link) -> Handshake {
     let Some(strong) = relay.upgrade() else {
         return Handshake::Gone;
     };
-    let held = strong.grants.held();
+    let mut moves = strong.grants.moves();
     drop(strong);
-    let (chain, key, speaker) = match proven(relay, &held, link).await {
+    let (chain, key, speaker) = match proven(relay, &mut moves, link).await {
         Ok(proven) => proven,
         Err(handshake) => return handshake,
     };
+
     loop {
-        let moved = held.notified();
-        tokio::pin!(moved);
-        moved.as_mut().enable();
         let Some(strong) = relay.upgrade() else {
             return Handshake::Gone;
         };
-        let stamp = strong.grants.stamp();
-        if let Some(account) = strong.grants.account(&key).await {
+        let read = strong.grants.stamp();
+        let Found { value, rows } = strong.grants.account(&key).await;
+        if let Some(account) = value {
             let carried = chain != strong.network.genesis;
             return match carried {
                 true => Handshake::Carried(chain, account, key),
-                false => Handshake::Welcomed(account, speaker, stamp),
+                false => Handshake::Welcomed(Acting {
+                    account,
+                    speaker: Some(speaker),
+                    rows: Some(rows),
+                    read,
+                }),
             };
         }
         if strong.going_away().await {
@@ -712,7 +705,7 @@ async fn handshake<E: crate::Context>(relay: &Weak<Relay<E>>, link: &mut Link) -
         }
         drop(strong);
         tokio::select! {
-            () = &mut moved => {}
+            () = moves.moved(&rows) => {}
             _ = link.inbound.recv() => return Handshake::Gone,
         }
     }
@@ -762,8 +755,8 @@ async fn serve<E: crate::Context>(relay: Weak<Relay<E>>, mut link: Link) {
     if let Some(strong) = relay.upgrade() {
         link.held_open(strong.links.subscribe());
     }
-    let (account, speaker, stamp) = match handshake(&relay, &mut link).await {
-        Handshake::Welcomed(account, speaker, stamp) => (account, speaker, stamp),
+    let acting = match handshake(&relay, &mut link).await {
+        Handshake::Welcomed(acting) => acting,
         Handshake::Carried(chain, account, key) => {
             return carry(&relay, link, chain, account, key).await;
         }
@@ -771,7 +764,7 @@ async fn serve<E: crate::Context>(relay: Weak<Relay<E>>, mut link: Link) {
         Handshake::GoingAway => return going_away(&link),
         Handshake::Gone => return link.outlet.close("no_handshake"),
     };
-    session(relay, link, account, Some(speaker), stamp).await;
+    session(relay, link, acting).await;
 }
 
 /// A session a linked network's validator carries here: taken only from a key the one open link
@@ -795,81 +788,78 @@ pub(super) async fn guest<E: crate::Context>(
         return;
     }
     let carrier = inbound.from.as_ref().to_vec();
-    let Some(over) = strong.grants.carried_over(network, &carrier).await else {
+    let Some(over) = strong.grants.carried_over(network, &carrier).await.value else {
         tracing::debug!(target: "ducktape::live", from = %inbound.from, reason = "untrusted", "the live lane dropped a carried session from a key the one open link to its network does not trust");
         return;
     };
-    let Some(alias) = strong.grants.foreign(over, account).await else {
+    let Some(alias) = strong.grants.foreign(over, account).await.value else {
         tracing::debug!(target: "ducktape::live", from = %inbound.from, reason = "unknown", "the live lane dropped a carried session of a user this network has no account for");
         return;
     };
     let mut link = Link::carried(inbound.stream, &strong.config);
     link.held_open(strong.links.subscribe());
     let outlet = link.outlet.clone();
-    let held = strong.grants.held();
-    let stamp = strong.grants.stamp();
+    let moves = strong.grants.moves();
+    let acting = Acting {
+        account: alias,
+        speaker,
+        rows: None,
+        read: strong.grants.stamp(),
+    };
     drop(strong);
-    let served = session(relay.clone(), link, alias, speaker, stamp);
+    let served = session(relay.clone(), link, acting);
     tokio::pin!(served);
     tokio::select! {
         () = &mut served => return,
-        reason = untrusted(&relay, &held, network, over, &carrier) => outlet.close(reason),
+        reason = untrusted(&relay, moves, network, over, &carrier) => outlet.close(reason),
     }
     served.await;
 }
 
-/// Until `link`, the one a carried session was admitted over, stops being the one open link to
-/// `network` or stops trusting `carrier`, the key the session came from: read again on every
-/// move of the identity table or the links.
 async fn untrusted<E: crate::Context>(
     relay: &Weak<Relay<E>>,
-    held: &Notify,
+    mut moves: Moves,
     network: [u8; 32],
     link: abi::carrier::crosspond::LinkId,
     carrier: &[u8],
 ) -> &'static str {
     loop {
-        let moved = held.notified();
-        tokio::pin!(moved);
-        moved.as_mut().enable();
         let Some(strong) = relay.upgrade() else {
             return "relay_gone";
         };
-        let over = strong.grants.carried_over(network, carrier).await == Some(link);
+        let Found { value, rows } = strong.grants.carried_over(network, carrier).await;
         drop(strong);
+        let over = value == Some(link);
         if !over {
             return "untrusted";
         }
-        moved.await;
+        moves.moved(&rows).await;
     }
 }
 
-/// Until the key a carried session proved stops acting as its account here, or the link it is
-/// carried over closes: read again on every move of the identity table or the links.
 async fn disowned<E: crate::Context>(
     relay: &Weak<Relay<E>>,
-    held: &Notify,
+    mut moves: Moves,
     key: &[u8],
     account: Account,
     chain: [u8; 32],
 ) -> &'static str {
     loop {
-        let moved = held.notified();
-        tokio::pin!(moved);
-        moved.as_mut().enable();
         let Some(strong) = relay.upgrade() else {
             return "relay_gone";
         };
-        let owned = strong.grants.account(key).await == Some(account);
-        let linked = strong.grants.only_link(chain).await.is_some();
+        let acts = strong.grants.account(key).await;
+        let link = strong.grants.only_link(chain).await;
         drop(strong);
+        let owned = acts.value == Some(account);
+        let linked = link.value.is_some();
         if !owned {
             return "no_account";
         }
         if !linked {
             return "unlinked";
         }
-        moved.await;
+        moves.moved(&acts.rows.and(link.rows)).await;
     }
 }
 
@@ -887,7 +877,7 @@ async fn carry<E: crate::Context>(
         return link.outlet.close("relay_gone");
     };
     let network = strong.network.genesis;
-    let validators = match strong.grants.only_link(chain).await {
+    let validators = match strong.grants.only_link(chain).await.value {
         Some((_, row)) => row.validators,
         None => Vec::new(),
     };
@@ -903,7 +893,7 @@ async fn carry<E: crate::Context>(
             (to, [signed, LaneMeta::Guest { network, account }])
         })
         .collect();
-    let (held, plane) = (strong.grants.held(), strong.plane.clone());
+    let (moves, plane) = (strong.grants.moves(), strong.plane.clone());
     drop(strong);
     let opened = tokio::select! {
         opened = plane.carry(asks) => opened,
@@ -954,25 +944,26 @@ async fn carry<E: crate::Context>(
     let reason = tokio::select! {
         () = up => "closed",
         () = down => "closed",
-        reason = disowned(relay, &held, &key, account, chain) => reason,
+        reason = disowned(relay, moves, &key, account, chain) => reason,
     };
     link.outlet.close(reason);
 }
 
 /// A welcomed session, from its registration to its close.
-async fn session<E: crate::Context>(
-    relay: Weak<Relay<E>>,
-    mut link: Link,
-    account: Account,
-    speaker: Option<Speaker>,
-    stamp: Stamp,
-) {
+async fn session<E: crate::Context>(relay: Weak<Relay<E>>, mut link: Link, acting: Acting) {
+    let Acting {
+        account,
+        speaker,
+        rows,
+        read,
+    } = acting;
     let Some(strong) = relay.upgrade() else {
         return link.outlet.close("relay_gone");
     };
     let welcomed = strong.asking(|reply| Event::Welcome {
         account,
         speaker,
+        rows,
         outlet: link.outlet.clone(),
         datagrams: link.datagrams,
         reply,
@@ -988,7 +979,7 @@ async fn session<E: crate::Context>(
     };
     // Now the session is registered, a block that moved the identity table while it proved is
     // re-checked: the re-check reads its account again and closes it if the key moved.
-    strong.settled(stamp, None);
+    strong.settled(read, Dirty::of_session(id));
     tracing::info!(target: "ducktape::live", event = "live_session_opened", account, path = link.path, "a live session opened");
     drop(strong);
     let reason = loop {
@@ -1062,30 +1053,34 @@ async fn session<E: crate::Context>(
     tracing::info!(target: "ducktape::live", event = "live_session_closed", account, path = link.path, reason, "a live session closed");
 }
 
-fn moved(network: &Network, applied: &Applied) -> Dirty {
-    let written = &applied.writes.programs;
-    let wrote =
-        |program: &ProgramId| written.contains_key(program) || applied.wrote(program).is_some();
-    let granted_at = written
-        .iter()
-        .filter(|(_, keys)| keys.keys().any(|key| grants::is_grant_row(key)));
-    let programs = granted_at
-        .flat_map(|(place, _)| applied.places.ids(place))
-        .map(str::to_owned)
-        .collect();
-    Dirty {
-        programs,
-        identity: wrote(&network.identity),
-        links: network.crosspond.as_ref().is_some_and(wrote),
-        sessions: false,
-    }
+/// What a block's writes move in the relay: the rooms whose grants it wrote, under every id their
+/// program goes by, and the rows it wrote where keys and links are named.
+struct Moved {
+    granted: Dirty,
+    speakers: Written,
 }
 
-/// A block moved grants or identities: every request the change could cover is re-read, and
-/// the ones no longer granted end with `GrantRevoked`; a watcher hears through its new
-/// patterns; every ask waiting in the program is asked again, and one a grant now covers is
-/// answered; a session whose key acts as no account any more is closed; and a peer's word is
-/// heard or not as the chain bears it out now.
+fn moved(network: &Network, applied: &Applied) -> Moved {
+    let written = &applied.writes.programs;
+    let mut granted = Dirty::default();
+    for (place, keys) in written {
+        for (room, whose) in grants::rooms_granted(keys) {
+            for program in applied.places.ids(place) {
+                let namespace = format!("{}/{program}/{room}", network.id);
+                granted.room(namespace, whose.clone());
+            }
+        }
+    }
+    let mut speakers = Written::new();
+    for program in network.name_speakers() {
+        let place = applied.places.of(program).unwrap_or(program);
+        if let Some(keys) = written.get(place) {
+            speakers.insert(place.to_owned(), keys.keys().cloned().collect());
+        }
+    }
+    Moved { granted, speakers }
+}
+
 async fn rechecking<E: crate::Context>(relay: Weak<Relay<E>>, rechecks: Arc<Notify>) {
     loop {
         rechecks.notified().await;
@@ -1095,64 +1090,87 @@ async fn rechecking<E: crate::Context>(relay: Weak<Relay<E>>, rechecks: Arc<Noti
         let Ok(dirty) = relay.asking(|reply| Event::Due { reply }).await else {
             return;
         };
-        for program in &dirty.programs {
-            let asked = relay.asking(|reply| Event::RequestsIn {
-                program: program.clone(),
-                reply,
-            });
-            let Ok(requests) = asked.await else {
-                return;
-            };
-            for (id, request, held, account) in requests {
-                let decided = relay.decided(account, held.namespace()).await;
-                // The held thing may have changed under the id while the grant was read; the
-                // step re-reads it and acts only if it still names what the re-check saw.
-                relay.send(Event::Rechecked {
-                    id,
-                    request,
-                    held,
-                    grant: decided.grant,
-                });
-            }
-            let asked = relay.asking(|reply| Event::WaitingIn {
-                program: program.clone(),
-                reply,
-            });
-            let Ok(waiting) = asked.await else {
-                return;
-            };
-            for (id, request, ask, account) in waiting {
-                relay.asked_again(id, account, request, ask).await;
-            }
-        }
-        if dirty.identity {
-            let Ok(sessions) = relay.asking(|reply| Event::Sessions { reply }).await else {
-                return;
-            };
-            for (id, key, account) in sessions {
-                let still = relay.grants.account(&key).await == Some(account);
-                if !still {
-                    relay.send(Event::CloseSession {
-                        id,
-                        reason: "no_account",
-                    });
-                }
-            }
-        }
-        let Ok(standing) = relay.asking(|reply| Event::Standing { dirty, reply }).await else {
+        let rechecked = relay.recheck(dirty).await;
+        if rechecked.is_err() {
             return;
-        };
-        for recheck in standing {
-            let (borne, _) = relay
-                .borne_out(
-                    &recheck.from,
-                    recheck.member,
-                    &recheck.voice,
-                    &recheck.topic,
-                )
-                .await;
-            relay.send(Event::RecheckedWord { recheck, borne });
         }
+    }
+}
+
+impl<E: crate::Context> Relay<E> {
+    async fn recheck(&self, mut dirty: Dirty) -> Result<(), oneshot::error::RecvError> {
+        for (room, whose) in &dirty.rooms {
+            self.recheck_room(room, whose).await?;
+        }
+        let ids = std::mem::take(&mut dirty.sessions);
+        let sessions = self.asking(|reply| Event::Sessions { ids, reply });
+        for (id, key, account) in sessions.await? {
+            self.recheck_session(id, &key, account).await;
+        }
+        let standing = self.asking(|reply| Event::Standing { dirty, reply });
+        for recheck in standing.await? {
+            self.recheck_word(recheck).await;
+        }
+        Ok(())
+    }
+
+    async fn recheck_room(
+        &self,
+        room: &str,
+        whose: &Whose,
+    ) -> Result<(), oneshot::error::RecvError> {
+        let requests = self.asking(|reply| Event::RequestsIn {
+            room: room.to_owned(),
+            whose: whose.clone(),
+            reply,
+        });
+        for (id, request, held, account) in requests.await? {
+            let decided = self.decided(account, held.namespace()).await;
+            self.send(Event::Rechecked {
+                id,
+                request,
+                held,
+                grant: decided.grant,
+            });
+        }
+        let waiting = self.asking(|reply| Event::WaitingIn {
+            room: room.to_owned(),
+            whose: whose.clone(),
+            reply,
+        });
+        for (id, request, ask, account) in waiting.await? {
+            self.asked_again(id, account, request, ask).await;
+        }
+        Ok(())
+    }
+
+    async fn recheck_session(&self, id: SessionId, key: &[u8], account: Account) {
+        let read = self.grants.stamp();
+        let Found { value, rows } = self.grants.account(key).await;
+        let still = value == Some(account);
+        if !still {
+            self.send(Event::CloseSession {
+                id,
+                reason: "no_account",
+            });
+            return;
+        }
+        self.send(Event::SessionActs { id, rows });
+        self.settled(read, Dirty::of_session(id));
+    }
+
+    async fn recheck_word(&self, recheck: Recheck) {
+        let read = self.grants.stamp();
+        let Recheck {
+            from,
+            topic,
+            voice,
+            member,
+        } = &recheck;
+        let judged = self.borne_out(from, *member, voice, topic).await;
+        let word = Dirty::of_word(from.clone(), topic.clone());
+        self.send(Event::RecheckedWord { recheck, judged });
+        self.settled(read, word);
     }
 }
 
@@ -1165,5 +1183,5 @@ async fn closing<E: crate::Context>(relay: Weak<Relay<E>>, mut shutdown: watch::
         return;
     };
     relay.send(Event::GoAway);
-    relay.grants.going_away();
+    relay.grants.tell_all();
 }

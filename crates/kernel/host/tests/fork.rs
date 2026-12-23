@@ -8,12 +8,12 @@ use abi::role;
 use abi::{Entry, Message, Outcome, Scan};
 use commonware_cryptography::Digestible as _;
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
+use fixture_halo as halo;
 use fixture_probe::Step;
 use fixture_relay::Script;
 use fixture_wasm::{
     ACCESS, AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, PROBE, PROGRAMS, RELAY, VALSET,
 };
-use halo_contract as halo;
 use host::protocol::{CURRENT, Recovery};
 use host::{Block, BlockId, Error, Founding, Genesis, Host, Layer, Limits, SPENT, Submission, Tip};
 
@@ -68,20 +68,17 @@ fn genesis(network: &[u8]) -> Genesis {
             founding(
                 "halo",
                 HALO,
-                abi::encode(&halo::Genesis {
-                    lanes: Vec::new(),
-                    grants: Vec::new(),
-                }),
+                abi::encode(&halo::Genesis { lanes: Vec::new() }),
             ),
             founding("access", ACCESS, Vec::new()),
         ],
-        views: Vec::new(),
+        blobs: Vec::new(),
         hooks: Vec::new(),
-        limits: Limits::default(),
+        limits: Some(Limits::default()),
         epoch_length: EPOCH,
         time: TIME,
         member_cap: 16,
-        namespaces: Vec::new(),
+        founder: None,
     }
 }
 

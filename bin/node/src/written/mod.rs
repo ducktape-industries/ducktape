@@ -5,7 +5,6 @@ mod commands;
 
 use std::collections::BTreeSet;
 
-use borsh_json::Interface;
 use clap::error::ErrorKind;
 use clap::{CommandFactory as _, Parser as _};
 use commands::{Place, Written, stands_in};
@@ -56,13 +55,13 @@ fn refused(written: &Written) -> Option<String> {
 }
 
 fn misspoken(verb: Verb) -> Option<String> {
-    let (program, op, query) = match verb {
+    let (program, spoken) = match verb {
         Verb::Op { program, op, .. }
         | Verb::Encode { program, op, .. }
-        | Verb::Fork(ForkVerb::As { program, op, .. }) => (program, Some(op), None),
-        Verb::Query { program, query, .. } => (program, None, query),
-        Verb::Schema { program, .. } => (program?, None, None),
-        Verb::Decode { program, .. } | Verb::Changes { program } => (program, None, None),
+        | Verb::Fork(ForkVerb::As { program, op, .. }) => (program, Some(op)),
+        Verb::Query { program, query, .. } => (program, query),
+        Verb::Schema { program, .. } => (program?, None),
+        Verb::Decode { program, .. } | Verb::Changes { program } => (program, None),
         _ => return None,
     };
     let owned_name = program.contains('/');
@@ -74,57 +73,17 @@ fn misspoken(verb: Verb) -> Option<String> {
     if !runs_on_a_new_network {
         return Some(format!("a new network runs no program named {program}"));
     }
-    let interface = interface(&program);
-    let encoded = |text: String, encode: fn(&Interface, &Value) -> Result<(), String>| {
-        if stands_in(&text) && !text.contains('{') {
-            return None;
-        }
-        let ran = text.split_once("$(").and_then(|(before, rest)| {
-            let (_, after) = rest.split_once(')')?;
-            Some(format!("{before}null{after}"))
-        });
-        let value = match serde_json::from_str(ran.as_ref().unwrap_or(&text)) {
-            Ok(value) => value,
-            Err(fault) => return Some(format!("{text} is no JSON: {fault}")),
-        };
-        if ran.is_some() {
-            return None;
-        }
-        encode(interface.as_ref()?, &value).err()
-    };
-    let op = op.and_then(|op| {
-        encoded(op, |interface, op| {
-            let encoded = interface.encode_op(op).map_err(|fault| fault.to_string());
-            encoded.map(drop)
-        })
-    });
-    let query = query.and_then(|query| {
-        encoded(query, |interface, query| {
-            let encoded = interface.encode_query(query);
-            encoded.map(drop).map_err(|fault| fault.to_string())
-        })
-    });
-    op.or(query)
-}
-
-fn interface(program: &str) -> Option<Interface> {
-    #[derive(borsh::BorshSchema)]
-    #[allow(dead_code)]
-    struct Roots<Op, Query, Reply> {
-        op: Op,
-        query: Query,
-        reply: Reply,
+    let spoken = spoken?;
+    if stands_in(&spoken) && !spoken.contains('{') {
+        return None;
     }
-    let schema = match program {
-        identity_contract::PROGRAM => borsh::schema::BorshSchemaContainer::for_type::<
-            Roots<identity_contract::Op, identity_contract::Query, identity_contract::Reply>,
-        >(),
-        files_contract::PROGRAM => borsh::schema::BorshSchemaContainer::for_type::<
-            Roots<files_contract::Op, files_contract::Query, files_contract::Reply>,
-        >(),
-        _ => return None,
-    };
-    Some(Interface::read(&abi::encode(&schema)).unwrap())
+    let ran = spoken.split_once("$(").and_then(|(before, rest)| {
+        let (_, after) = rest.split_once(')')?;
+        Some(format!("{before}null{after}"))
+    });
+    let read = serde_json::from_str::<Value>(ran.as_ref().unwrap_or(&spoken));
+    read.err()
+        .map(|fault| format!("{spoken} is no JSON: {fault}"))
 }
 
 #[test]
@@ -146,12 +105,19 @@ fn every_ducktape_command_in_the_documents_is_one_this_binary_takes() {
     assert!(refused.is_empty(), "{}", refused.join("\n"));
 }
 
+fn whole(read: &Result<Settings, String>) -> bool {
+    match read {
+        Ok(read) => read.unread.is_empty(),
+        Err(_) => false,
+    }
+}
+
 #[test]
 fn the_documents_founding_file_coordinators_and_node_toml_are_read_whole() {
     assert_eq!(founding_sample().network, "mynet");
     let sample = toml_sample("listen =");
     let read = Settings::parse(&sample.text);
-    assert!(read.is_ok(), "{}: {read:?}", sample.at);
+    assert!(whole(&read), "{}: {read:?}", sample.at);
     let listing = toml_sample("sequence =");
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("coordinators.toml"), &listing.text).unwrap();
@@ -163,7 +129,7 @@ fn the_documents_founding_file_coordinators_and_node_toml_are_read_whole() {
         block.language == "toml" && !read_above
     });
     let unread: Vec<String> = others
-        .filter(|block| Settings::parse(&block.text).is_err())
+        .filter(|block| !whole(&Settings::parse(&block.text)))
         .map(|block| block.at)
         .collect();
     assert!(unread.is_empty(), "no node reads {}", unread.join(", "));
@@ -205,6 +171,19 @@ fn the_documents_node_toml_and_the_stables_show_the_run_flag_beside_each_key_it_
         .collect();
     assert_eq!(flags_beside_keys(&toml_sample("listen =").text), set);
     let taken = include_str!("../../../../crates/node-home/src/config/taken.toml");
-    let refused = &flags_beside_keys(taken) - &set;
-    assert!(refused.is_empty(), "a stable took {refused:?}");
+    assert_eq!(flags_beside_keys(taken), set);
+}
+
+#[test]
+fn what_a_document_downloads_it_downloads_with_curl() {
+    let refused: Vec<String> = commands::blocks()
+        .into_iter()
+        .filter(|block| block.text.contains("urllib"))
+        .map(|block| block.at)
+        .collect();
+    assert!(
+        refused.is_empty(),
+        "the download server refuses Python's urllib: {}",
+        refused.join(", ")
+    );
 }

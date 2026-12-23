@@ -4,7 +4,8 @@ use crate::{
 };
 
 /// The track a session publishes its signed [`Update`]s on: a [`Keyframe`] opening each group,
-/// then one [`Preconf`] for every tick that took inputs.
+/// then one [`Preconf`] for every tick that took inputs, either in pieces ([`Update::Part`])
+/// where it is longer than a relay object.
 pub const STATE_TRACK: &str = "session/state";
 /// The track a player publishes its signed [`Input`]s on, as `session/input/<account>`.
 pub const INPUT_TRACKS: &str = "session/input";
@@ -167,6 +168,8 @@ pub enum Update {
     Keyframe(Signed<Keyframe>),
     /// One tick after it.
     Preconf(Signed<Preconf>),
+    /// A piece of one of the others, whose borsh is the bytes joined in a row up to the `last`.
+    Part { last: bool, bytes: Vec<u8> },
 }
 
 /// A value and the ed25519 node key that signed its borsh bytes in [`PRECONF_NAMESPACE`].
@@ -198,10 +201,10 @@ pub struct Tip {
     pub present: Vec<AccountNumber>,
 }
 
-/// What the sessions role keeps for one session: its declaration, the node key leading it and
-/// the height it last claimed or committed at, how many commits it holds, where the standing
-/// ones end, the voided commits still to be committed again, in order, and whether its program
-/// ended it.
+/// What the sessions role keeps for one session: its declaration, the node key leading it, the
+/// height it was last claimed, committed, failed or, with a failure standing, declared again at,
+/// how many commits it holds, where the standing ones end, the voided commits still to be
+/// committed again, in order, and whether its program ended it.
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
 pub struct Row {
     pub declared: Declared,
@@ -211,6 +214,28 @@ pub struct Row {
     pub tip: Tip,
     pub redo: Vec<u64>,
     pub ended: bool,
+}
+
+/// Why node `by` could not lead a session running `code`, `reason` a word like [`unled`]'s.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+pub struct Failure {
+    pub code: BlobId,
+    pub by: Vec<u8>,
+    pub height: u64,
+    pub reason: String,
+    pub detail: String,
+}
+
+/// The words of a [`Failure`]'s reason.
+pub mod unled {
+    pub const CODE_MISSING: &str = "code_missing";
+    pub const CODE_REFUSED: &str = "code_refused";
+    pub const COMMIT_REFUSED: &str = "commit_refused";
+    pub const HISTORY_MISSING: &str = "history_missing";
+    pub const NO_ACCOUNT: &str = "no_account";
+    pub const NOT_GRANTED: &str = "not_granted";
+    pub const NOT_STARTED: &str = "not_started";
+    pub const TOO_LARGE: &str = "too_large";
 }
 
 /// One commit as the sessions role holds it: what it says, the node key that sent it, the
@@ -232,32 +257,32 @@ pub enum Standing {
     Forged { position: u64, replayed: Root },
     /// The settlement of commit `by`, before it, voided it.
     Voided { by: u64 },
-    /// The input at `input` of its tick at `position` carries a proof its key did not make;
-    /// the range is committed again without it.
+    /// The input at `input` of its tick at `position` carries a proof its key did not make, so
+    /// its node is believed for none; the range is committed again with only who came and left.
     Unsigned { position: u64, input: u64 },
 }
 
 /// The ticks a voided commit is committed again with, each by its number with its inputs: its
-/// log's own, less the one input settlement found [`Standing::Unsigned`], and less a tick that
+/// log's own, or, of one found [`Standing::Unsigned`], only who joined and left, less a tick that
 /// leaves with none.
 pub fn again(log: &Log, standing: &Standing) -> Vec<(u64, Vec<Input>)> {
-    let unsigned = match standing {
-        Standing::Unsigned { position, input } => Some((*position, *input)),
-        Standing::Standing | Standing::Forged { .. } | Standing::Voided { .. } => None,
-    };
-    log.ticks
+    let ticks = log.ticks.iter();
+    match standing {
+        Standing::Standing | Standing::Forged { .. } | Standing::Voided { .. } => ticks
+            .map(|tick| (tick.tick, tick.inputs.clone()))
+            .collect(),
+        Standing::Unsigned { .. } => ticks
+            .map(|tick| (tick.tick, came_and_left(&tick.inputs)))
+            .filter(|(_, inputs)| !inputs.is_empty())
+            .collect(),
+    }
+}
+
+fn came_and_left(inputs: &[Input]) -> Vec<Input> {
+    inputs
         .iter()
-        .enumerate()
-        .filter_map(|(position, tick)| {
-            let inputs: Vec<Input> = tick
-                .inputs
-                .iter()
-                .enumerate()
-                .filter(|(input, _)| unsigned != Some((position as u64, *input as u64)))
-                .map(|(_, input)| input.clone())
-                .collect();
-            (!inputs.is_empty()).then_some((tick.tick, inputs))
-        })
+        .filter(|input| matches!(input.event, Event::Joined | Event::Left))
+        .cloned()
         .collect()
 }
 

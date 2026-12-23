@@ -4,6 +4,7 @@ mod traffic;
 pub(crate) use traffic::HttpLog;
 pub use traffic::HttpTraffic;
 
+use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,19 +27,20 @@ use http_body_util::{BodyExt as _, LengthLimitError, Limited};
 use node::{BLOCK_BYTES, Preconfirm, Taken};
 use statesync::Request as SyncRequest;
 
+use crate::catalog::online::Framed;
 use crate::changes::{self, Fanout, Newest, Published, Subscription, Watched, Writing};
 use crate::ctx::Ctx;
 use crate::readers::{Pass, Read as Reading};
 use crate::standing::{Watching, shared};
 use crate::wire::{
-    Admin, BlockAsk, Blocks, CatalogAsk, CatalogPage, ConsentAsk, Consented, FactsAsk, FactsPage,
-    Finalized, Follow, Located, MissingAsk, MissingPage, Network, Page, PartPut, Play, Query,
-    Submit, Submitted, TxAsk, TxFind, TxFound, TxPage, TxRange, Writes, route,
+    Admin, BlockAsk, Blocks, CORE_KIND, CatalogAsk, CatalogPage, ConsentAsk, Consented, CoreAsk,
+    CoreOffer, FactsAsk, FactsPage, Finalized, Follow, Located, MissingAsk, MissingPage, Network,
+    Page, PartPut, Play, Query, SOCKET_PROTOCOL, SUBMIT_BODY_BYTES, Submit, Submitted, TxAsk,
+    TxFind, TxFound, TxPage, TxRange, Writes, route,
 };
-use crate::{Context, Daemon, cores, offload};
+use crate::{Context, Daemon, offload};
 
 const SUBMIT_BYTES: usize = BLOCK_BYTES;
-pub(crate) const SUBMIT_BODY_BYTES: usize = SUBMIT_BYTES + size_of::<u32>() + size_of::<bool>();
 
 pub(crate) struct Rpc(Option<tokio::runtime::Runtime>);
 
@@ -55,7 +57,7 @@ impl Rpc {
         let pinned = rpc_cpus.is_some();
         let cpus = match rpc_cpus {
             Some(cpus) => cpus,
-            None => cores::usable()?,
+            None => node_home::cpus::usable()?,
         };
         let threads = cpus.len();
         tracing::info!(target: "ducktape::http", event = "rpc_cores", rpc = threads, pinned, "the rpc runtime runs beside the block threads");
@@ -128,7 +130,7 @@ async fn accepting(
 
 fn yielding(cpus: &[usize]) {
     lowest_priority();
-    if let Err(error) = cores::pin(cpus) {
+    if let Err(error) = node_home::cpus::pin(cpus) {
         tracing::debug!(target: "ducktape::http", %error, "an rpc thread runs on every cpu");
     }
 }
@@ -212,7 +214,8 @@ fn api<E: Context>(daemon: &Arc<Daemon<E>>) -> Router<Arc<Daemon<E>>> {
         .route(route::BLOBS_RANGES, post(blobs_ranges::<E>))
         .route(route::BLOBS_ZSTD, post(blobs_zstd::<E>))
         .route(route::BLOBS_HELD, post(blobs_held::<E>))
-        .route(route::BLOBS_MISSING, post(blobs_missing::<E>));
+        .route(route::BLOBS_MISSING, post(blobs_missing::<E>))
+        .route(route::CORE, post(core_offered::<E>));
     let blob_reads = judged_blobs(daemon, blob_reads);
     let chain_reads = Router::new()
         .route(route::BLOCKS, post(blocks::<E>))
@@ -223,7 +226,6 @@ fn api<E: Context>(daemon: &Arc<Daemon<E>>) -> Router<Arc<Daemon<E>>> {
         .route(route::HEALTH, get(health::<E>))
         .route(route::TRAFFIC, post(traffic::<E>))
         .route(route::STORAGE, post(storage::<E>))
-        .route(route::STORAGE_HOLDINGS, post(storage_holdings::<E>))
         .route(route::METRICS, get(metrics::<E>))
         .route(route::PIN, post(pin::<E>))
         .route(route::PIN_CLOSE, post(pin_close::<E>));
@@ -1109,6 +1111,27 @@ async fn catalog<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<Catalog
     }
 }
 
+async fn core_offered<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<CoreOffer> {
+    let asked: CoreAsk = match abi::decode(&body) {
+        Ok(asked) => asked,
+        Err(refusal) => return Reply::Refused(refusal),
+    };
+    let built = node_home::build_time();
+    let held = |blobs| async {
+        let held = held_each(&ctx, blobs).await.and_then(|held| Ok(held?));
+        held.map_err(|error| Refusal::new(reason::CORRUPT, error.to_string()))
+    };
+    match ctx.catalog().core(&asked.take, built, held).await {
+        Ok(offered) => Reply::Answered(CoreOffer {
+            node: ctx.identity().to_vec(),
+            executes: host::protocol::CURRENT,
+            commit: offered.commit,
+            platforms: offered.platforms,
+        }),
+        Err(refusal) => Reply::Refused(refusal),
+    }
+}
+
 async fn catalog_put<E: Context>(ctx: Ctx<E>, request: Request) -> Response {
     let mut upload = Upload::of(request);
     let reply = catalog_upload(&ctx, &mut upload.body).await;
@@ -1123,26 +1146,50 @@ async fn catalog_upload<E: Context>(
         Ok(put) => put,
         Err(unput) => return unput.reply(),
     };
-    let shelf = match ctx.catalog().listed().await {
-        Ok(shelf) => shelf,
-        Err(refusal) => return Reply::Refused(refusal),
+    if let Err(refusal) = names_each_once(&put.entries) {
+        return Reply::Refused(refusal);
+    }
+    let of_a_core = put.entries.iter().all(|entry| entry.kind == CORE_KIND);
+    let framed = match of_a_core {
+        true => Ok(ctx.catalog().framed_core(&put.entries).await),
+        false => framed_apps(ctx, put.entries.clone()).await,
     };
-    let entries = put.entries.clone();
-    let framed = offload(move || shelf.framed_for(&entries)).await;
-    let framed = match framed {
+    let mut framed = match framed {
         Ok(Ok(framed)) => framed,
         Ok(Err(refusal)) => return Reply::Refused(refusal),
         Err(error) => return failed(error),
     };
-    let staged = match ctx
+    let staged = ctx
         .blobs()
-        .stage(&put.entries, &mut framed.as_slice(), put.last_landing)
-        .await
-    {
+        .stage(&put.entries, &mut framed, put.last_landing);
+    let staged = match staged.await {
         Ok(staged) => staged,
         Err(refusal) => return Reply::Refused(refusal),
     };
     submit_staged(ctx, put.frame, staged).await
+}
+
+/// A put from the disk carries no bytes, so one that repeated a blob would cost its sender nothing and
+/// this node the blob each time.
+fn names_each_once(entries: &[blob::contract::Entry]) -> Result<(), Refusal> {
+    let blobs: BTreeSet<BlobId> = entries.iter().map(|entry| entry.id).collect();
+    if blobs.len() < entries.len() {
+        let twice = "a put from this node's catalog names each blob once";
+        return Err(Refusal::new(reason::INVALID_INPUT, twice));
+    }
+    Ok(())
+}
+
+async fn framed_apps<E: Context>(
+    ctx: &Ctx<E>,
+    entries: Vec<blob::contract::Entry>,
+) -> crate::Result<Result<Framed, Refusal>> {
+    let shelf = match ctx.catalog().listed().await {
+        Ok(shelf) => shelf,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let framed = offload(move || shelf.framed_for(&entries)).await?;
+    Ok(framed.map(|framed| -> Framed { Box::new(std::io::Cursor::new(framed)) }))
 }
 
 async fn blob_put_part<E: Context>(ctx: Ctx<E>, request: Request) -> Response {
@@ -1358,18 +1405,23 @@ async fn blobs_held<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<Vec<
         Ok(ids) => ids,
         Err(refusal) => return Reply::Refused(refusal),
     };
+    answered(held_each(&ctx, ids).await)
+}
+
+async fn held_each<E: Context>(
+    ctx: &Ctx<E>,
+    ids: Vec<BlobId>,
+) -> crate::Result<host::Result<Vec<bool>>> {
     let view = ctx.view().clone();
     let now = ctx.now();
-    answered(
-        offload(move || {
-            let source = view.source();
-            let handle = tokio::runtime::Handle::current();
-            ids.iter()
-                .map(|id| handle.block_on(source.readable(id, now)))
-                .collect::<Result<Vec<bool>, _>>()
-        })
-        .await,
-    )
+    offload(move || {
+        let source = view.source();
+        let handle = tokio::runtime::Handle::current();
+        ids.iter()
+            .map(|id| handle.block_on(source.readable(id, now)))
+            .collect()
+    })
+    .await
 }
 
 async fn blobs_missing<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<MissingPage> {
@@ -1417,7 +1469,9 @@ async fn changes<E: Context>(
     }
     let keys = keys_asked(query.as_deref());
     let subscription = ctx.subscribe(program, keys);
-    upgrade.on_upgrade(move |socket| stream(socket, subscription))
+    upgrade
+        .protocols([SOCKET_PROTOCOL])
+        .on_upgrade(move |socket| stream(socket, subscription))
 }
 
 /// `/v1/watch/<program>`: the program's changes and the socket's standing queries, at each block;
@@ -1436,7 +1490,9 @@ async fn watching<E: Context>(
         Err(refusal) => return Reply::<()>::Refused(refusal).into_response(),
     };
     match watched(ctx, Arc::default(), follow, reader).await {
-        Ok(watching) => upgrade.on_upgrade(move |socket| crate::standing::serve(socket, watching)),
+        Ok(watching) => upgrade
+            .protocols([SOCKET_PROTOCOL])
+            .on_upgrade(move |socket| crate::standing::serve(socket, watching)),
         Err(refused) => refused,
     }
 }
@@ -1488,7 +1544,9 @@ fn asked(query: Option<&str>, word: &str) -> bool {
 
 async fn heads<E: Context>(ctx: Ctx<E>, upgrade: WebSocketUpgrade) -> Response {
     let subscription = ctx.subscribe_heads();
-    upgrade.on_upgrade(move |socket| stream(socket, subscription))
+    upgrade
+        .protocols([SOCKET_PROTOCOL])
+        .on_upgrade(move |socket| stream(socket, subscription))
 }
 
 enum Next {
@@ -1781,21 +1839,6 @@ async fn storage<E: Context>(
     }
 }
 
-async fn storage_holdings<E: Context>(
-    ctx: Ctx<E>,
-    Capped(body): Capped,
-) -> Reply<crate::wire::storage::HoldingsPage> {
-    let ask = match abi::decode(&body) {
-        Ok(ask) => ask,
-        Err(refusal) => return Reply::Refused(refusal),
-    };
-    match ctx.blob_holdings(ask).await {
-        Ok(Ok(page)) => Reply::Answered(page),
-        Ok(Err(refusal)) => Reply::Refused(refusal),
-        Err(error) => failed(error),
-    }
-}
-
 async fn health<E: Context>(ctx: Ctx<E>, RawQuery(query): RawQuery) -> Response {
     let since = match crate::health::since(query.as_deref()) {
         Ok(since) => since,
@@ -1865,7 +1908,7 @@ pub(crate) fn consented(
 ) -> Consented {
     use commonware_cryptography::Signer as _;
     let public = key.public_key().as_ref().to_vec();
-    let admission = identity_contract::Admission {
+    let admission = abi::kernel::identity::Admission {
         network: network.as_bytes().to_vec(),
         scheme: abi::Scheme::Ed25519,
         key: public.clone(),
@@ -1873,7 +1916,10 @@ pub(crate) fn consented(
         account: asked.account,
         expires_at: asked.expires_at,
     };
-    let proof = key.sign(identity_contract::CONSENT_NAMESPACE, &admission.preimage());
+    let proof = key.sign(
+        abi::kernel::identity::CONSENT_NAMESPACE,
+        &admission.preimage(),
+    );
     Consented {
         key: public,
         proof: proof.as_ref().to_vec(),
@@ -2154,6 +2200,18 @@ mod tests {
         assert_eq!(reply.status(), StatusCode::NOT_FOUND);
     }
 
+    #[test]
+    fn a_put_from_the_catalog_names_each_blob_once() {
+        let kept = |bytes: &[u8]| {
+            let framed = blob::frame(CORE_KIND, bytes).unwrap();
+            blob::contract::Entry::of(&framed).unwrap()
+        };
+        let (node, halo) = (kept(b"a node"), kept(b"a halo"));
+        assert!(names_each_once(&[node.clone(), halo.clone()]).is_ok());
+        let twice = names_each_once(&[node.clone(), halo, node]).unwrap_err();
+        assert_eq!(twice.reason, reason::INVALID_INPUT);
+    }
+
     async fn read(bytes: usize) -> Result<Capped<CAP>, Reply<()>> {
         let request = Request::new(Body::from(vec![0; bytes]));
         Capped::<CAP>::from_request(request, &()).await
@@ -2328,7 +2386,7 @@ mod tests {
         };
         let consented = super::consented(&key, "net", &asked);
         assert_eq!(consented.key, key.public_key().as_ref());
-        let admission = identity_contract::Admission {
+        let admission = abi::kernel::identity::Admission {
             network: b"net".to_vec(),
             scheme: abi::Scheme::Ed25519,
             key: consented.key.clone(),
@@ -2340,7 +2398,7 @@ mod tests {
             commonware_cryptography::ed25519::Signature::decode(Copying(&consented.proof[..]))
                 .unwrap();
         assert!(key.public_key().verify(
-            identity_contract::CONSENT_NAMESPACE,
+            abi::kernel::identity::CONSENT_NAMESPACE,
             &admission.preimage(),
             &proof
         ));
@@ -2362,6 +2420,7 @@ mod tests {
             crate::wire::capabilities::FOLLOW,
             crate::wire::capabilities::SESSION,
             crate::wire::capabilities::SESSION_FOLLOWS,
+            crate::wire::capabilities::READ_PROTOCOL,
             crate::wire::capabilities::TX_FIND,
         ];
         assert_eq!(names, served.map(str::to_owned));

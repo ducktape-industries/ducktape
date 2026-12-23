@@ -3,6 +3,7 @@
 // halo (feature `node`). The kernel host, noded, the CLI and the blobs program use it.
 
 pub mod contract;
+pub mod parts;
 #[cfg(feature = "node")]
 pub mod service;
 #[cfg(feature = "store")]
@@ -16,9 +17,9 @@ use sha2::Digest as _;
 pub use store::CopyGate;
 #[cfg(feature = "store")]
 pub use store::{
-    Blobs, Decoded, Error, FRAME_BYTES, Layered, Listed, Names, Packed, Packer, Promoted, Reader,
-    Result, Retaining, Retention, SEGMENT_BYTES, Stage, Tidied, Tidier, Unpacked, Unsettled, Usage,
-    file_entry, names, size_of, window,
+    Blobs, Decoded, Error, FRAME_BYTES, LackedPage, Layered, Listed, Names, Packed, Packer,
+    Promoted, Reader, Result, Retaining, Retention, SEGMENT_BYTES, Stage, Tidied, Tidier, Unpacked,
+    Unsettled, Usage, file_entry, names, size_of, window,
 };
 
 pub fn is_kind(kind: &str) -> bool {

@@ -3,6 +3,7 @@ mod depth;
 mod image;
 mod kept;
 mod perf;
+pub mod price;
 mod stacks;
 
 use std::borrow::Cow;
@@ -15,11 +16,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use abi::{HostOp, HostReply, Invocation, ProgramReply};
 use borsh::{BorshDeserialize, BorshSerialize};
+use depth::Bulk;
 use futures::future::{Either, select};
 use tokio::sync::{OnceCell, mpsc, oneshot};
 use wasmtime::{
-    Caller, Config, Engine, InstancePre, Linker, Memory, Module, OptLevel, Store, StoreLimits,
-    StoreLimitsBuilder, WasmBacktraceDetails,
+    AsContextMut, Caller, Config, Engine, InstancePre, Linker, Memory, Module, OptLevel,
+    ResourceLimiter, Store, StoreLimits, StoreLimitsBuilder, WasmBacktraceDetails,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -127,7 +129,7 @@ pub struct Runtime {
     engine: Engine,
     engine_name: Arc<str>,
     limits: Limits,
-    depth: Depth,
+    rules: Rules,
     ending: Ending,
 }
 
@@ -148,9 +150,10 @@ impl Ending {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Depth {
+enum Rules {
     Native,
     Counted,
+    Bounded,
 }
 
 const COUNTED_NATIVE_STACK: usize = 256 << 20;
@@ -165,23 +168,83 @@ type Request = (
 struct Data {
     requests: mpsc::UnboundedSender<Request>,
     pending: Vec<u8>,
-    limiter: StoreLimits,
+    limiter: Held,
     parked: bool,
+    served: bool,
+    rules: Rules,
     version: u64,
+}
+
+struct Held {
+    memories: StoreLimits,
+    tables_most: usize,
+    tables: usize,
+}
+
+impl ResourceLimiter for Held {
+    fn memory_growing(
+        &mut self,
+        current: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        self.memories.memory_growing(current, desired, maximum)
+    }
+
+    fn table_growing(
+        &mut self,
+        current: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        let added = desired
+            .saturating_sub(current)
+            .saturating_mul(size_of::<usize>());
+        let held = self.tables.saturating_add(added);
+        let most = maximum.unwrap_or(usize::MAX);
+        let fits = desired <= most && held <= self.tables_most;
+        if !fits {
+            return Ok(false);
+        }
+        self.tables = held;
+        Ok(true)
+    }
 }
 
 impl Runtime {
     pub fn new(limits: Limits) -> Runtime {
-        Runtime::with(limits, Depth::Native, Ending::Never)
+        Runtime::with(limits, Rules::Native, Ending::Never)
     }
 
     pub fn counted(limits: Limits) -> Runtime {
-        Runtime::with(limits, Depth::Counted, Ending::Never)
+        Runtime::with(limits, Rules::Counted, Ending::Never)
+    }
+
+    pub fn bounded(fuel: u64, memory_bytes: u64) -> Runtime {
+        let limits = Limits {
+            fuel: Some(fuel),
+            memory_bytes: Some(memory_bytes),
+        };
+        Runtime::with(limits, Rules::Bounded, Ending::Never)
+    }
+
+    pub fn is_bounded(&self) -> bool {
+        self.rules == Rules::Bounded
+    }
+
+    pub fn rebounded(&self, fuel: u64, memory_bytes: u64) -> Runtime {
+        Runtime {
+            limits: Limits {
+                fuel: Some(fuel),
+                memory_bytes: Some(memory_bytes),
+            },
+            ..self.clone()
+        }
     }
 
     /// A runtime whose runs [`Runtime::interrupt`] ends, and whose traps keep their frames.
     pub fn interruptible(limits: Limits) -> Runtime {
-        Runtime::with(limits, Depth::Native, Ending::Interruptible(Arc::default()))
+        Runtime::with(limits, Rules::Native, Ending::Interruptible(Arc::default()))
     }
 
     /// Ends every run of an interruptible runtime, a computing one too, and lets none start after.
@@ -195,7 +258,7 @@ impl Runtime {
         }
     }
 
-    fn with(limits: Limits, depth: Depth, ending: Ending) -> Runtime {
+    fn with(limits: Limits, rules: Rules, ending: Ending) -> Runtime {
         let mut config = Config::new();
         config
             .consume_fuel(limits.fuel.is_some())
@@ -230,9 +293,9 @@ impl Runtime {
                 config.epoch_interruption(true);
             }
         }
-        match depth {
-            Depth::Native => {}
-            Depth::Counted => {
+        match rules {
+            Rules::Native => {}
+            Rules::Counted | Rules::Bounded => {
                 config
                     .cranelift_opt_level(OptLevel::None)
                     .max_wasm_stack(COUNTED_NATIVE_STACK)
@@ -240,11 +303,15 @@ impl Runtime {
             }
         }
         let engine = Engine::new(&config).expect("a fixed wasmtime configuration");
+        let engine_name = match rules {
+            Rules::Native | Rules::Counted => kept::engine_name(&engine),
+            Rules::Bounded => format!("{}-bounded", kept::engine_name(&engine)),
+        };
         Runtime {
-            engine_name: kept::engine_name(&engine).into(),
+            engine_name: engine_name.into(),
             engine,
             limits,
-            depth,
+            rules,
             ending,
         }
     }
@@ -282,9 +349,10 @@ impl Runtime {
     }
 
     fn perf_name(&self, code: &str) -> String {
-        match self.depth {
-            Depth::Native => code.to_owned(),
-            Depth::Counted => format!("{code}~counted"),
+        match self.rules {
+            Rules::Native => code.to_owned(),
+            Rules::Counted => format!("{code}~counted"),
+            Rules::Bounded => format!("{code}~bounded"),
         }
     }
 
@@ -301,16 +369,18 @@ impl Runtime {
     }
 
     fn compiled_wasm<'b>(&self, bytes: &'b [u8]) -> Result<Cow<'b, [u8]>, Fault> {
-        match self.depth {
-            Depth::Native => Ok(Cow::Borrowed(bytes)),
-            Depth::Counted => depth::counted(bytes)
-                .map(Cow::Owned)
-                .map_err(|_| Fault::Load(NOT_A_MODULE.into())),
-        }
+        let bulk = match self.rules {
+            Rules::Native => return Ok(Cow::Borrowed(bytes)),
+            Rules::Counted => Bulk::Free,
+            Rules::Bounded => Bulk::Charged,
+        };
+        depth::counted(bytes, bulk)
+            .map(Cow::Owned)
+            .map_err(|_| Fault::Load(NOT_A_MODULE.into()))
     }
 
     fn code(&self, module: Module, side: Side) -> Code {
-        let linked = linker(&self.engine, self.depth)
+        let linked = linker(&self.engine, self.rules)
             .ok()
             .and_then(|linker| linker.instantiate_pre(&module).ok());
         Code {
@@ -382,15 +452,28 @@ impl Runtime {
     ) -> Result<Suspended, Fault> {
         let memory = image.onto(self.fresh(code).await?);
         let mut suspended = self.instantiate(code, fuel).await?;
+        self.charge(fuel, price::moved(memory.len() as u64));
         restore(&mut suspended.store, suspended.memory, &memory)?;
         Ok(suspended)
+    }
+
+    pub fn charge(&self, fuel: &mut Option<u64>, price: u64) -> bool {
+        if self.rules != Rules::Bounded {
+            return true;
+        }
+        *fuel = fuel.map(|left| left.saturating_sub(price));
+        *fuel != Some(0)
     }
 
     async fn fresh<'c>(&self, code: &'c Code) -> Result<&'c [u8], Fault> {
         let fresh = code
             .fresh
             .get_or_try_init(|| async {
-                let suspended = self.instantiate(code, &mut None).await?;
+                let mut unspent = match self.rules {
+                    Rules::Native | Rules::Counted => None,
+                    Rules::Bounded => Some(u64::MAX),
+                };
+                let suspended = self.instantiate(code, &mut unspent).await?;
                 Ok(suspended.memory.data(&suspended.store).to_vec())
             })
             .await?;
@@ -398,6 +481,7 @@ impl Runtime {
     }
 
     async fn instantiate(&self, code: &Code, fuel: &mut Option<u64>) -> Result<Suspended, Fault> {
+        self.charge(fuel, price::INSTANCE);
         if *fuel == Some(0) {
             return Err(Fault::Trap(OUT_OF_FUEL.into()));
         }
@@ -406,13 +490,23 @@ impl Runtime {
         if let Some(bytes) = self.limits.memory_bytes {
             builder = builder.memory_size(bytes as usize);
         }
+        let table_bytes = match self.rules {
+            Rules::Native | Rules::Counted => None,
+            Rules::Bounded => self.limits.memory_bytes,
+        };
         let mut store = Store::new(
             &self.engine,
             Data {
                 requests,
                 pending: Vec::new(),
-                limiter: builder.build(),
+                limiter: Held {
+                    memories: builder.build(),
+                    tables_most: table_bytes.map_or(usize::MAX, |bytes| bytes as usize),
+                    tables: 0,
+                },
                 parked: false,
+                served: false,
+                rules: self.rules,
                 version: abi::began::FIRST,
             },
         );
@@ -429,7 +523,7 @@ impl Runtime {
                 .instantiate_async(&mut store)
                 .await
                 .map_err(instantiation),
-            None => linker(&self.engine, self.depth)?
+            None => linker(&self.engine, self.rules)?
                 .instantiate_async(&mut store, &code.module)
                 .await
                 .map_err(instantiation),
@@ -441,6 +535,8 @@ impl Runtime {
         let memory = instance
             .get_memory(&mut store, "memory")
             .ok_or_else(|| Fault::Load("program exports no memory".into()))?;
+        let held = memory.data_size(&store) + store.data().limiter.tables;
+        self.charge(fuel, price::moved(held as u64));
         Ok(Suspended {
             code: code.clone(),
             store,
@@ -465,6 +561,7 @@ async fn drive(
     }
     let data = suspended.store.data_mut();
     data.parked = false;
+    data.served = true;
     data.version = host.version();
     let Suspended {
         code,
@@ -496,16 +593,16 @@ async fn drive(
     verdict
 }
 
-fn linker(engine: &Engine, counting: Depth) -> Result<Linker<Data>, Fault> {
+fn linker(engine: &Engine, rules: Rules) -> Result<Linker<Data>, Fault> {
     let mut linker = Linker::new(engine);
     linker
         .func_wrap_async("ducktape", "host_call", host_call)
         .and_then(|linker| linker.func_wrap("ducktape", "host_take", host_take))
         .and_then(|linker| linker.func_wrap("ducktape", "host_park", host_park))
         .map_err(load("the kernel's host functions do not link"))?;
-    match counting {
-        Depth::Native => {}
-        Depth::Counted => {
+    match rules {
+        Rules::Native => {}
+        Rules::Counted | Rules::Bounded => {
             linker
                 .func_wrap(
                     depth::EXHAUSTED_MODULE,
@@ -515,7 +612,29 @@ fn linker(engine: &Engine, counting: Depth) -> Result<Linker<Data>, Fault> {
                 .map_err(load("the kernel's host functions do not link"))?;
         }
     }
+    if rules == Rules::Bounded {
+        linker
+            .func_wrap(depth::EXHAUSTED_MODULE, depth::MOVED_NAME, bytes_moved)
+            .map_err(load("the kernel's host functions do not link"))?;
+    }
     Ok(linker)
+}
+
+fn bytes_moved(caller: Caller<'_, Data>, bytes: i64) -> wasmtime::Result<()> {
+    spend(caller, price::moved(bytes as u64))
+}
+
+fn spend(mut run: impl AsContextMut<Data = Data>, price: u64) -> wasmtime::Result<()> {
+    let mut store = run.as_context_mut();
+    if store.data().rules != Rules::Bounded {
+        return Ok(());
+    }
+    let left = store.get_fuel()?.saturating_sub(price);
+    store.set_fuel(left)?;
+    match left {
+        0 => Err(wasmtime::Trap::OutOfFuel.into()),
+        _ => Ok(()),
+    }
 }
 
 fn stack_exhausted(_caller: Caller<'_, Data>) -> wasmtime::Result<()> {
@@ -551,7 +670,9 @@ async fn call(
         .call_async(&mut *store, (ptr, request.len() as u32))
         .await
         .map_err(trap)?;
-    let reply = read(&memory, &*store, (packed >> 32) as u32, packed as u32)
+    let bytes = packed as u32;
+    spend(&mut *store, price::asked(bytes)).map_err(trap)?;
+    let reply = read(&memory, store, (packed >> 32) as u32, bytes)
         .map_err(|_| Fault::Protocol("the reply lies outside the program's memory".into()))?;
     abi::decode::<ProgramReply>(&reply).map_err(|r| Fault::Protocol(r.sentence))
 }
@@ -633,11 +754,18 @@ fn host_call<'a>(
     (ptr, len): (u32, u32),
 ) -> Box<dyn Future<Output = wasmtime::Result<u32>> + Send + 'a> {
     Box::new(async move {
+        if !caller.data().served {
+            return Err(wasmtime::Error::msg(
+                "a program asks the kernel only inside a run",
+            ));
+        }
+        spend(&mut caller, price::asked(len))?;
         let memory = memory_of(&mut caller)?;
         let request = read(&memory, &caller, ptr, len)?;
         let version = caller.data().version;
         let op: HostOp = abi::began::decode_at(&request, version)
             .map_err(|r| wasmtime::Error::msg(r.sentence))?;
+        spend(&mut caller, price::of(&op))?;
         let (reply_to, reply) = oneshot::channel();
         // an unmetered store has no fuel to read: the host sees `None`
         let fuel = caller.get_fuel().ok();
@@ -652,9 +780,11 @@ fn host_call<'a>(
         if let Some(fuel) = fuel {
             caller.set_fuel(fuel)?;
         }
-        let data = caller.data_mut();
-        data.pending = abi::encode(&reply);
-        Ok(data.pending.len() as u32)
+        let answer = abi::encode(&reply);
+        let bytes = answer.len();
+        spend(&mut caller, price::answered(bytes))?;
+        caller.data_mut().pending = answer;
+        Ok(bytes as u32)
     })
 }
 
@@ -674,11 +804,14 @@ fn memory_of(caller: &mut Caller<'_, Data>) -> wasmtime::Result<Memory> {
 
 fn read(
     memory: &Memory,
-    store: impl wasmtime::AsContext,
+    store: &impl wasmtime::AsContext,
     ptr: u32,
     len: u32,
 ) -> wasmtime::Result<Vec<u8>> {
-    let mut bytes = vec![0u8; len as usize];
-    memory.read(store, ptr as usize, &mut bytes)?;
-    Ok(bytes)
+    let start = ptr as usize;
+    memory
+        .data(store.as_context())
+        .get(start..start.saturating_add(len as usize))
+        .map(<[u8]>::to_vec)
+        .ok_or_else(|| wasmtime::Error::msg("the range lies outside the program's memory"))
 }

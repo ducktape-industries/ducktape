@@ -70,9 +70,9 @@ impl Process {
 
     async fn ask(&mut self, ask: &Ask) -> Result<Answer> {
         wire::send(&mut self.stdin, ask).await?;
-        wire::receive(&mut self.stdout)
+        wire::receive(&mut self.stdout, wire::MAX_ANSWER)
             .await?
-            .ok_or_else(|| Error::Session("the session process ended".into()))
+            .ok_or_else(|| Error::Io(std::io::ErrorKind::UnexpectedEof.into()))
     }
 
     pub(crate) async fn start(
@@ -93,7 +93,7 @@ impl Process {
             Answer::Started { root } => Ok(root),
             Answer::Failed(why) => Err(Error::Session(why)),
             Answer::Stepped { .. } | Answer::Replayed(_) => {
-                Err(Error::Session("a start answered as something else".into()))
+                Err(Error::Corrupt("a start answered as something else".into()))
             }
         }
     }
@@ -107,7 +107,7 @@ impl Process {
             Answer::Stepped { writes, root } => Ok((writes, root)),
             Answer::Failed(why) => Err(Error::Session(why)),
             Answer::Started { .. } | Answer::Replayed(_) => {
-                Err(Error::Session("a step answered as something else".into()))
+                Err(Error::Corrupt("a step answered as something else".into()))
             }
         }
     }
@@ -119,7 +119,7 @@ impl Process {
         limits: Limits,
         prev_root: Root,
         log: Log,
-    ) -> Result<Replayed> {
+    ) -> Result<std::result::Result<Replayed, String>> {
         let ask = Ask::Replay {
             code,
             setting,
@@ -129,10 +129,10 @@ impl Process {
             log,
         };
         match self.ask(&ask).await? {
-            Answer::Replayed(replayed) => Ok(replayed),
-            Answer::Failed(why) => Err(Error::Session(why)),
+            Answer::Replayed(replayed) => Ok(Ok(replayed)),
+            Answer::Failed(why) => Ok(Err(why)),
             Answer::Started { .. } | Answer::Stepped { .. } => {
-                Err(Error::Session("a replay answered as something else".into()))
+                Err(Error::Corrupt("a replay answered as something else".into()))
             }
         }
     }

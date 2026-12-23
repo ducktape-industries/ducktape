@@ -6,8 +6,8 @@ use abi::kernel::validators;
 use abi::role;
 use abi::{Outcome, Receipt, Root};
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
+use fixture_halo as halo;
 use fixture_wasm::{AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, PROGRAMS, VALSET};
-use halo_contract as halo;
 use host::{Block, BlockId, Founding, Genesis, Host, Limits, Submission, Tip};
 
 const SIGNER: &[u8] = b"signer";
@@ -26,10 +26,7 @@ fn founding(program: &str, code: &[u8], params: Vec<u8>, roles: &[&str]) -> Foun
 }
 
 fn genesis() -> Genesis {
-    let halo = halo::Genesis {
-        lanes: Vec::new(),
-        grants: Vec::new(),
-    };
+    let halo = halo::Genesis { lanes: Vec::new() };
     Genesis {
         network: b"net".to_vec(),
         validators: vec![validators::Member {
@@ -50,13 +47,13 @@ fn genesis() -> Genesis {
             founding("awaits", AWAITS, Vec::new(), &[role::AWAITS]),
             founding("halo", HALO, abi::encode(&halo), &[role::HALO]),
         ],
-        views: Vec::new(),
+        blobs: Vec::new(),
         hooks: Vec::new(),
-        limits: Limits::default(),
+        limits: Some(Limits::default()),
         epoch_length: 1_000,
         time: TIME,
         member_cap: 16,
-        namespaces: Vec::new(),
+        founder: None,
         queries: validators::QueryPolicy::Signed,
     }
 }

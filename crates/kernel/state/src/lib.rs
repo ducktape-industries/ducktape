@@ -14,13 +14,13 @@ use commonware_runtime::{Clock, Spawner};
 use commonware_storage::Context;
 
 pub use commitment::{
-    Commitment, Family, Files, Location, OpProof, Reopened, RowAt, Rows, Serving, Steps, Tuning,
-    digest, partition_prefix,
+    Commitment, Family, Files, Index, Location, Log, OpProof, Reopened, RowAt, Rows, Serving,
+    Steps, Tuning, digest, partition_prefix,
 };
 pub use overlay::{Checkpoint, Entry, Overlay, Slot};
 pub use receiving::Receiving;
 pub use state_proof::Op;
-pub use storage::{RESERVED_PREFIX, Reads, Storage, reserved, valid_program_id};
+pub use storage::{RESERVED_PREFIX, Reads, Storage, Totals, reserved, valid_program_id};
 pub use sync::{Proof, Source, SyncRequest, SyncResponse, SyncTarget};
 pub use view::View;
 
@@ -166,18 +166,51 @@ impl<E: Context> Adoption<E> {
     }
 }
 
-fn deleted_by_digest(
+/// The index of every program's log, as the store held them at one height.
+#[derive(Clone)]
+pub struct Indexes {
+    reads: Reads,
+    name: String,
+}
+
+impl Indexes {
+    pub fn of(&self, program: &str) -> Index {
+        Index::of(&self.reads, &commitment_name(&self.name, program))
+    }
+}
+
+async fn deleted_by_digest<E>(
     storage: &Storage,
     program: &str,
-    mut unnamed: HashSet<commonware_cryptography::sha256::Digest>,
+    earlier: &Index,
+    end: u64,
+    commitment: &Commitment<E>,
+    unnamed: HashSet<commonware_cryptography::sha256::Digest>,
     keys: &mut BTreeMap<Vec<u8>, Slot>,
-) -> Result<()> {
+) -> Result<()>
+where
+    E: Context + Spawner,
+{
+    let mut unheld = HashSet::new();
+    for name in unnamed {
+        match commitment.named(earlier, end, &name).await? {
+            Some(key) => {
+                keys.entry(key).or_insert(None);
+            }
+            None => {
+                unheld.insert(name);
+            }
+        }
+    }
+    if unheld.is_empty() {
+        return Ok(());
+    }
     for entry in storage.iter(program, b"", None, false)? {
-        if unnamed.is_empty() {
+        if unheld.is_empty() {
             break;
         }
         let (key, _) = entry?;
-        let deleted = unnamed.remove(&digest(&key));
+        let deleted = unheld.remove(&digest(&key));
         if deleted {
             keys.entry(key).or_insert(None);
         }
@@ -214,9 +247,11 @@ where
         // only a founding opens a store with no committed height, and
         // nothing under its name is its own: a failed founding's or join's
         let fresh = store.storage.height()?.is_none();
+        store.storage.forget_stale_totals()?;
         store.commitments = store
             .open_commitments(programs.into_iter().collect(), fresh)
             .await?;
+        store.storage.stamp_totals()?;
         Box::pin(store.reconcile()).await?;
         Ok(store)
     }
@@ -233,8 +268,10 @@ where
                 let name = commitment_name(&self.name, &program);
                 let rows = Rows::of(&self.storage, &name);
                 let id = program.clone();
+                let storage = self.storage.clone();
                 let thread = self.context.child("opening").dedicated();
                 let task = thread.spawn(move |clock| async move {
+                    storage.count(&id)?;
                     open_commitment(&clock, context, &id, &name, rows, fresh).await
                 });
                 (program, task)
@@ -282,14 +319,21 @@ where
         let reads = commitments.iter().map(|(program, commitment)| {
             let end = earlier.remove(program).map(|adopted| adopted.end);
             let storage = &storage;
+            let index = Index::of(storage, &commitment_name(name, program));
             async move {
                 let changed = match end {
-                    Some(end) => commitment.changes(end).await?,
+                    Some(end) => commitment
+                        .changes(end)
+                        .await?
+                        .map(|(keys, unnamed)| (keys, unnamed, end)),
                     None => None,
                 };
                 let (keys, whole) = match changed {
-                    Some((mut keys, unnamed)) => {
-                        deleted_by_digest(storage, program, unnamed, &mut keys)?;
+                    Some((mut keys, unnamed, end)) => {
+                        deleted_by_digest(
+                            storage, program, &index, end, commitment, unnamed, &mut keys,
+                        )
+                        .await?;
                         (keys, false)
                     }
                     None => (commitment.indexed().await?, true),
@@ -341,6 +385,7 @@ where
         adoption.replaced = replaced;
         let mut commitments = commitments;
         for (program, commitment) in commitments.iter_mut() {
+            storage.count(program)?;
             commitment.attach(Rows::of(&storage, &commitment_name(name, program)))?;
         }
         Ok(Store {
@@ -368,6 +413,7 @@ where
             true,
         )
         .await?;
+        self.storage.recount(program)?;
         self.commitments.insert(program.to_owned(), commitment);
         Ok(())
     }
@@ -415,6 +461,13 @@ where
             }
         }
         Ok(())
+    }
+
+    pub fn indexes(&self) -> Indexes {
+        Indexes {
+            reads: self.storage.pinned(),
+            name: self.name.clone(),
+        }
     }
 
     pub fn name(&self) -> &str {

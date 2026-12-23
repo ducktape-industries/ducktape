@@ -1,16 +1,19 @@
-//! The founding file a network starts from: its validators, programs, views and limits.
+//! The founding file a network starts from: its validators, programs, stored blobs and limits.
 
 use std::path::{Path, PathBuf};
 
+use abi::kernel::identity::Founder;
 use abi::kernel::validators::{Member, QueryPolicy};
-use host::{Founding as FoundingProgram, FoundingView, Genesis, Limits};
-use identity_contract::Founder;
-use serde::Deserialize;
+use host::{Founding as FoundingProgram, FoundingBlob, Genesis, Limits};
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{self, MapAccess, Unexpected, Visitor};
+use serde::{Deserialize, Deserializer};
 
 use crate::endpoint::Endpoint;
 use crate::{Descriptor, Error, Result};
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Founding {
     pub network: String,
     pub time: u64,
@@ -23,15 +26,13 @@ pub struct Founding {
     pub validators: Vec<Validator>,
     pub programs: Vec<Program>,
     #[serde(default)]
-    pub views: Vec<View>,
+    pub blobs: Vec<Blob>,
     #[serde(default)]
     pub hooks: Vec<String>,
     #[serde(default)]
     pub limits: Metering,
     #[serde(default)]
     pub queries: Queries,
-    #[serde(default)]
-    pub namespaces: Vec<String>,
     #[serde(default)]
     pub founder: Option<String>,
     #[serde(skip)]
@@ -61,13 +62,74 @@ impl Queries {
     }
 }
 
+/// `limits = "none"`, or a `[limits]` table that names what it does not leave to the default.
+#[derive(Debug)]
+pub enum Metering {
+    Unlimited,
+    Limited(Limited),
+}
+
+impl<'de> Deserialize<'de> for Metering {
+    fn deserialize<D: Deserializer<'de>>(file: D) -> std::result::Result<Metering, D::Error> {
+        file.deserialize_any(NoneOrTable)
+    }
+}
+
+struct NoneOrTable;
+
+impl<'de> Visitor<'de> for NoneOrTable {
+    type Value = Metering;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("\"none\" or a table of limits")
+    }
+
+    fn visit_str<E: de::Error>(self, word: &str) -> std::result::Result<Metering, E> {
+        match word {
+            "none" => Ok(Metering::Unlimited),
+            other => Err(E::invalid_value(Unexpected::Str(other), &self)),
+        }
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, table: A) -> std::result::Result<Metering, A::Error> {
+        Limited::deserialize(MapAccessDeserializer::new(table)).map(Metering::Limited)
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
-pub struct Metering {
+#[serde(deny_unknown_fields)]
+pub struct Limited {
     pub fuel: Option<u64>,
     pub memory_bytes: Option<u64>,
+    pub block_fuel: Option<u64>,
+}
+
+impl Default for Metering {
+    fn default() -> Metering {
+        Metering::Limited(Limited::default())
+    }
+}
+
+impl Metering {
+    fn limits(&self) -> Result<Option<Limits>> {
+        let Metering::Limited(named) = self else {
+            return Ok(None);
+        };
+        let own = Limits::default();
+        let limits = Limits {
+            fuel: named.fuel.unwrap_or(own.fuel),
+            memory_bytes: named.memory_bytes.unwrap_or(own.memory_bytes),
+            block_fuel: named.block_fuel.unwrap_or(own.block_fuel),
+        };
+        match limits.short() {
+            Some((name, least)) => Err(Error::Limits { name, least }),
+            None => Ok(Some(limits)),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Validator {
     pub key: String,
     pub address: Option<String>,
@@ -75,6 +137,7 @@ pub struct Validator {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Program {
     pub id: String,
     pub code: PathBuf,
@@ -83,11 +146,50 @@ pub struct Program {
     pub roles: Vec<String>,
 }
 
-/// A view with no program behind it, listed by the programs role under `name`.
+/// A file the network stores from genesis, handed to the programs role under `name`.
 #[derive(Debug, Deserialize)]
-pub struct View {
+#[serde(deny_unknown_fields)]
+pub struct Blob {
     pub name: String,
     pub code: PathBuf,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Listed {
+    programs: Vec<ListedProgram>,
+    #[serde(default)]
+    blobs: Vec<ListedBlob>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ListedProgram {
+    id: String,
+    #[serde(default)]
+    roles: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ListedBlob {
+    name: String,
+}
+
+impl Listed {
+    pub fn read(path: &Path) -> Result<Listed> {
+        Ok(toml::from_str(&std::fs::read_to_string(path)?)?)
+    }
+
+    pub fn names(&self, id: &str) -> bool {
+        self.programs.iter().any(|program| program.id == id)
+            || self.blobs.iter().any(|blob| blob.name == id)
+    }
+
+    pub fn filling(&self, role: &str) -> Option<&str> {
+        let filling = |program: &&ListedProgram| program.roles.iter().any(|filled| filled == role);
+        self.programs
+            .iter()
+            .find(filling)
+            .map(|program| program.id.as_str())
+    }
 }
 
 impl Founding {
@@ -124,6 +226,7 @@ impl Founding {
     }
 
     pub fn genesis(&self, base: &Path) -> Result<Genesis> {
+        let limits = self.limits.limits()?;
         let validators = self
             .validators
             .iter()
@@ -142,18 +245,22 @@ impl Founding {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let holder = self
+        let key = self
             .founder
             .as_deref()
             .map(hex::decode)
             .transpose()
             .map_err(node_home::Error::from)?;
+        let founder = key.map(|key| Founder {
+            scheme: abi::Scheme::Ed25519,
+            key,
+        });
         let programs = self
             .programs
             .iter()
             .map(|program| {
                 let given = self.params.iter().find(|(id, _)| *id == program.id);
-                let params = match (given, founded(holder.as_deref(), program), &program.params) {
+                let params = match (given, founded(founder.as_ref(), program), &program.params) {
                     (Some((_, given)), _, _) => given.clone(),
                     (None, Some(_), Some(path)) => {
                         return Err(Error::Address(format!(
@@ -179,52 +286,37 @@ impl Founding {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let views = self
-            .views
+        let blobs = self
+            .blobs
             .iter()
-            .map(|view| {
-                Ok(FoundingView {
-                    name: view.name.clone(),
-                    view: std::fs::read(base.join(&view.code))?,
+            .map(|blob| {
+                Ok(FoundingBlob {
+                    name: blob.name.clone(),
+                    bytes: std::fs::read(base.join(&blob.code))?,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let namespaces = self
-            .namespaces
-            .iter()
-            .map(|name| abi::kernel::programs::Namespace {
-                name: name.clone(),
-                holder: holder.clone(),
-            })
-            .collect();
         Ok(Genesis {
             network: self.network.as_bytes().to_vec(),
             validators,
             programs,
-            views,
+            blobs,
             hooks: self.hooks.clone(),
-            limits: Limits {
-                fuel: self.limits.fuel,
-                memory_bytes: self.limits.memory_bytes,
-            },
+            limits,
             epoch_length: self.epoch_length,
             time: self.time,
             member_cap: self.member_cap,
             queries: self.queries.policy(),
-            namespaces,
+            founder,
         })
     }
 }
 
-fn founded(founder: Option<&[u8]>, program: &Program) -> Option<Vec<u8>> {
+fn founded(founder: Option<&Founder>, program: &Program) -> Option<Vec<u8>> {
     let fills = program.roles.iter().any(|role| role == abi::role::IDENTITY);
-    let key = founder.filter(|_| fills)?.to_vec();
-    let founder = Founder {
-        scheme: abi::Scheme::Ed25519,
-        key,
-    };
-    Some(abi::encode(&identity_contract::Genesis {
-        founder: identity_contract::Founding::Key(founder),
+    let founder = founder.filter(|_| fills)?.clone();
+    Some(abi::encode(&abi::kernel::identity::Genesis {
+        founder: abi::kernel::identity::Founding::Key(founder),
     }))
 }
 
@@ -249,7 +341,7 @@ pub(crate) mod tests {
     use std::convert::Infallible;
     use std::sync::Arc;
 
-    use abi::kernel::validators::QueryPolicy;
+    use abi::kernel::validators::{Limits, QueryPolicy};
     use commonware_cryptography::Signer as _;
     use commonware_runtime::tokio::{Config, Runner};
     use commonware_runtime::{Runner as _, Supervisor as _};
@@ -257,7 +349,7 @@ pub(crate) mod tests {
     use futures::lock::Mutex;
     use statesync::{Request, Response};
 
-    use super::{Descriptor, Founding, halo_address, handed};
+    use super::{Descriptor, Founding, Listed, halo_address, handed};
     use crate::{Error, Workspace};
 
     fn genesis_of(text: &str) -> host::Genesis {
@@ -305,6 +397,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_founding_refuses_a_key_it_would_drop_and_a_listing_reads_past_it() {
+        let file = FILE
+            .replace("HOOKS", "")
+            .replace("ROLES", "roles = [\"egress\"]\n");
+        let keyed = [
+            format!("spare = 1\n{file}"),
+            file.replace("halo = ", "spare = 1\nhalo = "),
+            format!("{file}spare = 1\n"),
+            format!("{file}[[blobs]]\nname = \"lens\"\ncode = \"lens.wasm\"\nspare = 1\n"),
+            format!("{file}[limits]\nspare = 1\n"),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("founding.toml");
+        std::fs::write(&path, &file).unwrap();
+        Founding::read(&path).unwrap();
+        for text in keyed {
+            std::fs::write(&path, &text).unwrap();
+            let refused = Founding::read(&path).unwrap_err().to_string();
+            assert!(refused.contains("spare"), "{refused}");
+            let listed = Listed::read(&path).unwrap();
+            assert_eq!(listed.filling("egress"), Some("activity"));
+            assert!(listed.names("activity"));
+            assert_eq!(listed.names("lens"), text.contains("lens"));
+        }
+    }
+
+    #[test]
     fn a_founding_program_declares_the_roles_it_fills_or_none() {
         let filling = genesis_of(
             &FILE
@@ -322,8 +441,8 @@ pub(crate) mod tests {
         let founded =
             |roles: &str| genesis_of(&FILE.replace("HOOKS", &founder).replace("ROLES", roles));
         let identity = founded("roles = [\"identity\"]\n");
-        let expected = identity_contract::Genesis {
-            founder: identity_contract::Founding::Key(identity_contract::Founder {
+        let expected = abi::kernel::identity::Genesis {
+            founder: abi::kernel::identity::Founding::Key(abi::kernel::identity::Founder {
                 scheme: abi::Scheme::Ed25519,
                 key: vec![0x11; 32],
             }),
@@ -369,10 +488,7 @@ pub(crate) mod tests {
             ));
         }
         let mut founding: Founding = toml::from_str(&text).unwrap();
-        let lanes = halo_contract::Genesis {
-            lanes: Vec::new(),
-            grants: Vec::new(),
-        };
+        let lanes = fixture_halo::Genesis { lanes: Vec::new() };
         founding.params = vec![
             (
                 abi::role::IDENTITY.to_owned(),
@@ -390,8 +506,8 @@ pub(crate) mod tests {
         let workspace = Workspace::at(home.path());
         let cuts: [(&str, &[&str]); 3] = [
             ("first", &["network"]),
-            ("second", &["network", "contract"]),
-            ("third", &["network", "contract", "anchor", "protocol"]),
+            ("second", &["network", "anchor"]),
+            ("third", &["network", "anchor", "protocol"]),
         ];
         let runtime = Config::new().with_storage_directory(workspace.runtime_dir());
         Runner::new(runtime).start(|context| async move {
@@ -411,7 +527,6 @@ pub(crate) mod tests {
                 let context = context.child(again);
                 found(context.child("found"), again).await.unwrap();
                 assert_eq!(workspace.descriptor().unwrap().network, again);
-                assert_eq!(workspace.stamped().unwrap().from, 1);
                 assert!(workspace.anchor::<statesync::Anchor>().is_ok());
                 assert_eq!(workspace.source().unwrap(), None);
                 assert_eq!(workspace.identity().unwrap().public_key(), key.public_key());
@@ -534,6 +649,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_founding_hands_over_its_founder_and_blobs_and_refuses_a_key_it_would_drop() {
+        let founder = format!("founder = \"{}\"\n", "11".repeat(32));
+        let file = FILE.replace("HOOKS", &founder).replace("ROLES", "");
+        let stored = format!("{file}\n[[blobs]]\nname = \"lens\"\ncode = \"code.wasm\"\n");
+        let genesis = genesis_of(&stored);
+        assert_eq!(genesis.founder.unwrap().key, vec![0x11; 32]);
+        assert_eq!(genesis.blobs[0].name, "lens");
+        assert_eq!(genesis.blobs[0].bytes, b"code");
+        let earlier = FILE
+            .replace("HOOKS", "namespaces = [\"o\"]\n")
+            .replace("ROLES", "");
+        let refused = toml::from_str::<Founding>(&earlier).unwrap_err();
+        assert!(refused.to_string().contains("namespaces"), "{refused}");
+    }
+
+    #[test]
     fn the_founding_file_names_its_hooks_or_none() {
         let hooked = genesis_of(
             &FILE
@@ -555,6 +686,35 @@ pub(crate) mod tests {
                 .replace("ROLES", ""),
         );
         assert_eq!(open.queries, QueryPolicy::Open);
+    }
+
+    #[test]
+    fn a_founding_takes_the_default_limits_it_leaves_out_and_runs_without_only_where_it_says_so() {
+        let file = FILE.replace("HOOKS", "").replace("ROLES", "");
+        let limited = |limits: &str| file.clone() + "[limits]\n" + limits;
+        assert_eq!(genesis_of(&file).limits, Some(Limits::default()));
+        let unlimited = FILE
+            .replace("HOOKS", "limits = \"none\"\n")
+            .replace("ROLES", "");
+        assert_eq!(genesis_of(&unlimited).limits, None);
+        let misspelled = unlimited.replace("limits = \"none\"", "limits = \"nothing\"");
+        let refused = toml::from_str::<Founding>(&misspelled).unwrap_err();
+        assert!(refused.message().contains("nothing"), "{refused}");
+        let named = genesis_of(&limited("fuel = 3000000000\n"));
+        let expected = Limits {
+            fuel: 3_000_000_000,
+            ..Limits::default()
+        };
+        assert_eq!(named.limits, Some(expected));
+        let least = Limits::LEAST.block_fuel;
+        let under = limited(&format!("block_fuel = {}\n", least - 1));
+        let founding: Founding = toml::from_str(&under).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let refused = founding.genesis(dir.path()).map(|genesis| genesis.limits);
+        assert!(
+            matches!(refused, Err(Error::Limits { name: "block_fuel", least: named }) if named == least),
+            "{refused:?}"
+        );
     }
 
     #[test]

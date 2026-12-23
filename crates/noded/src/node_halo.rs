@@ -279,7 +279,7 @@ async fn apart<T: Send + 'static>(
 }
 
 fn beside_blocks(cpus: &[usize]) {
-    if let Err(error) = crate::cores::pin(cpus) {
+    if let Err(error) = node_home::cpus::pin(cpus) {
         tracing::warn!(
             target: TARGET,
             event = "node_halo_unplaced",
@@ -575,6 +575,7 @@ mod tests {
             owner: 7,
             accepts: None,
             opens: Vec::new(),
+            run_cpus: None,
             light: None,
         }
     }
@@ -734,7 +735,7 @@ mod tests {
 
     #[tokio::test]
     async fn what_an_attempt_left_running_is_gone_once_it_ended() {
-        let cpus = crate::cores::usable().unwrap();
+        let cpus = node_home::cpus::usable().unwrap();
         let (held, mut holding) = tokio::sync::mpsc::channel::<()>(1);
         let ran = apart(cpus, async move {
             tokio::spawn(async move {

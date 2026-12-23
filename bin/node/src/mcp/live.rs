@@ -1,9 +1,10 @@
 //! The node `ducktape mcp` speaks to: each program's live code and the sections it carries, the
 //! active wallet key's signed queries and ops, and chunk blobs put through the node's upload.
-use abi::{AccountNumber, BlobId, Outcome, role};
-use borsh_json::Interface;
-use commonware_cryptography::{Signer as _, ed25519};
+use std::sync::Arc;
+
+use abi::{BlobId, Outcome, role};
 use host::Layer;
+use keyscheme::Signer;
 use node::{Frame, Signing as _};
 use noded::wire::Status;
 use noded::{Client, Workspace};
@@ -17,40 +18,29 @@ use crate::{Sentence as _, salt};
 pub struct Live<'a> {
     workspace: &'a Workspace,
     client: &'a Client,
-    key: ed25519::PrivateKey,
+    key: Arc<dyn Signer>,
     whom: String,
-    number: AccountNumber,
 }
 
 impl<'a> Live<'a> {
     pub async fn seat(
         workspace: &'a Workspace,
         client: &'a Client,
-        key: ed25519::PrivateKey,
+        key: Arc<dyn Signer>,
     ) -> Result<Live<'a>, String> {
         let mut live = Live {
             workspace,
             client,
             key,
             whom: String::new(),
-            number: 0,
         };
-        (live.whom, live.number) = live.account().await?;
+        live.whom = live.account().await?;
         Ok(live)
     }
 }
 
 impl Live<'_> {
-    pub fn number(&self) -> AccountNumber {
-        self.number
-    }
-
-    pub async fn interface(&self, program: &str) -> Result<Interface, String> {
-        let signer = || Ok(self.key.clone());
-        json::followed(self.workspace, self.client, signer, program).await
-    }
-
-    fn node(&self) -> Node<'_, impl Fn() -> Result<ed25519::PrivateKey, String>> {
+    fn node(&self) -> Node<'_, impl Fn() -> Result<Arc<dyn Signer>, String>> {
         Node {
             workspace: self.workspace,
             client: self.client,
@@ -59,7 +49,7 @@ impl Live<'_> {
     }
 
     fn public(&self) -> String {
-        hex::encode(self.key.public_key().as_ref())
+        hex::encode(self.key.public_key())
     }
 
     fn signed(&self, status: &Status, program: &str, payload: Vec<u8>) -> Frame {
@@ -108,7 +98,7 @@ impl Live<'_> {
         json::reply(&identity, program, &answer)
     }
 
-    async fn account(&self) -> Result<(String, AccountNumber), String> {
+    async fn account(&self) -> Result<String, String> {
         let status = self.client.status().await.sentence()?;
         let program = status
             .roles
@@ -142,15 +132,14 @@ impl Live<'_> {
             }
         };
         let (profile, manager) = super::agent(&self.public(), profile)?;
-        let whom = format!(
+        Ok(format!(
             "You act on network {} through the node at {} as agent account {} ({}), managed by account {manager}, with the key {}. Every op you send with network_call and every file you write with files_write is that account's, and each program decides what it may do. network_schema with no program lists the programs that run.",
             status.network,
             self.client.base(),
             profile.number,
             profile.name,
             self.public()
-        );
-        Ok((whom, profile.number))
+        ))
     }
 }
 
@@ -189,11 +178,6 @@ impl Network for Live<'_> {
         let status = self.client.status().await.sentence()?;
         let frame = self.signed(&status, program, payload);
         self.landed(&frame).await
-    }
-
-    async fn egress(&self) -> Result<Option<String>, String> {
-        let status = self.client.status().await.sentence()?;
-        Ok(status.roles.bound(role::EGRESS).ok().cloned())
     }
 
     async fn put(&self, kind: &str, bodies: Vec<Vec<u8>>) -> Result<Vec<BlobId>, String> {

@@ -22,12 +22,17 @@ under `ops/`.
   its variant to `abi::version::Version`, whose place there is its number, and
   every gate names that variant. Two changes that append at once conflict, and
   the one merged second takes the next number.
+- No version needs an app's update. A person may keep an app of their own under
+  any name, so a network that had to update an app before a version could begin
+  would never take the core that brings it. Every program that ran below a
+  version goes on above it as it was; what a newer program adds on top waits for
+  the version, never the other way round.
 - A tag a frame or a program can ask the kernel with (a signature scheme, a
   `HostOp`, a `$reads` or `$carrier` act, anything inside them) names the
   version it began at in `abi::began::LATER`. A block below that version reads
   the tag as a build that never knew it does. A tag a published stable release
-  reads at a version began no later than it: a stable reaches a person's own
-  node by itself, so both builds run one network at one version, and a later
+  reads at a version began no later than it: a computer joins with the stable of
+  that day, so both builds run one network at one version, and a later
   row would split it. The wasm imports
   `host_call`, `host_take` and `host_park` are the whole set, so a new host
   function is a `HostOp`; another import would load on some builds only.
@@ -44,18 +49,25 @@ under `ops/`.
   control messages and the lanes' messages are append-only the same way: a new
   message is a new variant at the end, an existing one keeps its layout, and a
   reader skips a message it does not decode. `docs/growing-shapes.md` has the one
-  form every shape takes that a reader built earlier must still read.
+  form every shape takes that a reader built earlier must still read. A node waits on
+  no client: that our own apps are published first is our release's order
+  (ops/node-roll/README.md), never a check in the node.
 - No core change needs a program's Set, a vote or another node's update to keep
-  what works today working. A stable reaches running nodes by itself, one computer
-  at a time, on networks nobody can tell an order to. What is new between nodes,
+  what works today working. A network's computers come to a newer core one at a
+  time, on networks nobody can tell an order to. What is new between nodes,
   or asked of a program, falls back to what the older side answers: offer the new
   form, and take its refusal for the answer of an older build
-  (`noded::live::lane::after`). A rule that must close on an older computer is
+  (`noded::live::lane::after`). A network's programs may stay older than its nodes for
+  good, so a node asks a role only what every program that fills it answers, and where
+  the role refuses an act that began later, it goes on as it did before that act was
+  there. A voted version says what the kernel carries, never what the network's program
+  knows. A rule that must close on an older computer is
   the program's to switch, by what it writes on the chain, and never waits for
   every node. A change to what crosses the wire is held by a test whose peer is
   the older build (`live/tests/older.rs`).
-- `ducktape roll` stamps a new contract only once every client channel
-  has published a build for it (eddy, duckpond #engineering 8475).
+- Which binary runs a workspace is the workspace's own network's to say: the core its vote
+  adopted (`node_home::adopted`), which `run`, `start`, a service, a container and `halo` all
+  become by themselves. Nothing else, no app, starter or installer, replaces, picks or pins it.
 - A borsh record a node or a halo keeps on its own disk is read by every later release:
   it implements `stored::Stored` (`crates/kernel/stored`), has a type of its own rather
   than a wire message's, and a change to its shape raises its `LAYOUT` and reads the
@@ -73,15 +85,16 @@ under `ops/`.
   (`noded`'s `founder/shown.rs`), so a field a pack gains does not compile until
   someone says what an app is shown. Installed apps cannot be moved, so nothing a
   pack needs may ask them to be.
-- A setting a published stable accepted is not refused by a later one, neither
-  its key nor any value it took. The app and the service managers replace the
-  binary under a `node.toml` and a command line with nobody there to mend them. A key that is no longer read becomes
-  `Retired` in `node-home`'s `config.rs`: taken whatever it holds, and named in
-  no document. A run flag stays. `crates/node-home/src/config/taken.toml` holds
-  every key and the flag beside it; a line is added there with its key and never
-  taken out, and the tests of `node-home` and `bin/node` read it. The values are
-  held where they are judged: the tests of `consensus`'s `cadence.rs` hold every
-  timeout a stable took.
+- A setting one build accepts is not refused by another, earlier or later. A
+  computer moves to its network's core under a `node.toml` and a command line with
+  nobody there to mend them, and the file it is started as stays older than that
+  core. `Settings::parse` in `node-home` reads the keys it has and hands back the
+  names of the rest, which `ducktape run` and `halo` write in their log. A value a
+  key took is taken by every later build, and a run flag stays.
+  `crates/node-home/src/config/taken.toml` holds every key and the flag beside it; a
+  line is added there with its key and never taken out, and the tests of `node-home`
+  and `bin/node` read it. The values are held where they are judged: the tests of
+  `consensus`'s `cadence.rs` hold every timeout a stable took.
 - Other versioning, upgrade gating, or migration machinery still needs an
   explicit user decision, never a side effect of a task.
 
@@ -123,6 +136,26 @@ under `ops/`.
 - A design that seems to need a new restriction is a question for the user
   before it is built.
 
+## One Fact Costs One Read (a network outlives the size a walk was cheap at)
+
+- No code reads every row, blob, member, frame, link or track to learn one
+  fact. What it costs would grow with the network's age, on every node.
+- The owner of the rows keeps the fact beside them, moved by the write that
+  moves them (`state::Totals`, `Blobs::lacked_among`), or keeps where to read it
+  (`state::Index`, the halo's `Carriers`).
+- A fact kept on disk says which write it last followed (a height, or a log's
+  size), in the batch that moved it. An older release moves the rows and not
+  the fact, so one that stands anywhere else is read whole again, never
+  believed.
+- A reader that keeps an answer reads it again only when a block wrote a row it
+  was read from (`host::ReadSet`).
+- A write or a delete with no bound on its size goes to the store through
+  `Chunks`: the store refuses a batch past its record limit, and a block that
+  makes one stops every node.
+- A whole read is left only where nothing that stands is kept: a join, a rebuilt
+  index, or the first start of a release that keeps the fact after one that
+  does not.
+
 ## Assistant Guidance
 
 - Keep assistant-facing repository guidance in this file; `CLAUDE.md` links here so both assistants read the same instructions.
@@ -144,6 +177,9 @@ under `ops/`.
   `bin/node/src/written`, which reads every document. A document shows how to ask a program for its shapes
   (`ducktape schema`), and copies a shape only for a command it has the reader
   run.
+  A sample downloads with `curl`: the server at `dl.ducktape.industries` refuses
+  Python's `urllib`. No test reaches a download, so a change to a sample that has
+  one runs it as written first.
 - A change that alters what a document in this repository says (a path,
   crate, symbol, op, query, field, flag, route, thread, flow or rule) fixes
   that document in the same change (orthory eng 14702/14704). The statement
@@ -163,53 +199,57 @@ under `ops/`.
   cites by path; `docs/README.md` is the index and every document is one hop
   from it. A record nothing cites is deleted, not archived.
 
+## This Repository Stands Alone
+
+- Whoever holds this repository and crates.io builds, tests and founds with
+  it. It links no program's crate and names no network's host, account or
+  machine: gates' `locked` job refuses a crate fetched from a ducktape network,
+  and its `live` job a duckpond address or a privileged command. The release
+  workflows under `.forge/workflows/` are the publisher's own files and name
+  its addresses, runner and signer.
+- What a role promises the kernel is a type in `crates/kernel/abi`, which the
+  program that fills the role compiles against. Everything else the node or a
+  tool says to a program (a forge query, a files commit) goes by the interface
+  that program's live code carries (`crates/program-client`, borsh-json over
+  its `ducktape.schema` section), so a program changes its ops with no change
+  here. Never add a program's contract crate as a dependency. A role finds the
+  program (`abi::role`): what fills it is that network's to name.
+- A crate a program needs from here (`abi`, `blob`, `borsh-json`, `ducklink`,
+  `gitcore`, `keyscheme`) lives here once, and programs and app take it by git
+  at the commit they pin. abi's kernel and carrier asks and `ProgramCall` are
+  `#[non_exhaustive]`, and every reader answers one it does not know with its
+  `kernel_unasked` or `carrier_unasked` refusal, so appending one needs no
+  programs change. `crates/kernel/program` is the small SDK the kernel fixtures
+  build against; the full SDK is programs' own.
+- What one network runs for itself (its alarms, its signer, its host set-up)
+  lives with that network, never under `ops/`. Everything under `ops/` runs as
+  an ordinary user.
+
 ## Branching and Delivery
 
-- This repository lives on duckpond's forge as `core`, and forge's `main` is
-  its one branch of record (`ops/README.md` § Forge); nothing is
-  mirrored to GitHub, and nobody opens a pull request or an issue there.
+- This repository lives on a ducktape forge as `core`, and that forge's `main`
+  is its one branch of record; its CI and releases run from
+  `.forge/workflows/`. Nothing is mirrored to GitHub, and nobody opens a pull
+  request or an issue there.
 - Nobody pushes to forge's `main`. Every piece of work, from anyone,
   lands through a forge change: push the work as a branch, open a change from
   that branch into `main`, and merge the change. The merge's result is ONE
   squash commit on the current `main`, with a single parent; its subject is the
-  change's title followed by `(change N)`, and its body says what changed,
-  why, and the gates run. No merge commits. Forge cannot force-update a
-  branch and keeps every branch pushed to it, so when `main` has moved and the
-  branch no longer merges cleanly, rebase it onto `forge/main`, push it as a
-  new branch and open a new change.
-- Duckpond's agents open changes with their harness tools. Operator
-  workers use `forge-change.sh` in the operator workspace
-  (`/mnt/data/code/qa/.local/duckpond/operator`), run from the worktree:
-  `forge-change.sh open core SLUG TITLE BODY_FILE` pushes HEAD as
-  `operator/SLUG` and opens its change into `main`, the title and body being
-  the squash commit's subject and body; `forge-change.sh merge core N`
-  builds the squash commit on the current `main`, publishes it as
-  `operator/SLUG-merge`, merges change N and waits until forge confirms the
-  merge.
-- Who merges a change: a change from duckpond's agents is reviewed and
-  merged only by chief (account 17), and tech workers never merge one.
-  Operator workers merge their own changes. eddy (account 18) merges his own
-  changes, and the changes brought over from his GitHub pull requests are his
-  to land; chief merges one of them only if eddy agrees.
+  change's title followed by `(change N)`, and its body says what changed and
+  why. No merge commits. Forge cannot force-update a branch, so when `main` has
+  moved and the branch no longer merges cleanly, merge `main` into it.
+- A change's author merges it, once its named reviewer approves the exact head
+  and the merge line's required checks pass.
 - A checkout reaches forge through a remote `forge`, with git-remote-duck on
   `PATH` (a link named `git-remote-duck` to a `ducktape` or `halo` binary, which
-  `make install-node` makes):
-  `git remote add forge duck://duckpond-725bcad1/forge/core` and
-  `git config duck.duckpond-725bcad1.node https://duckpond.ducktape.industries`.
-  `git fetch forge` needs nothing more. A push signs with a git key on a
-  duckpond account: operator workers set
-  `DUCKTAPE_HOME=/mnt/data/code/qa/.local/duckpond/operator DUCKTAPE_DEVICE_KEY_STORE=file`
-  (`forge-change.sh` sets both itself), the workspace holding account 22's
-  "operator git" key.
-- A program reaches a hosted network (duckpond) as a build of a commit on
-  that network's forge, on the repo's `main`, which holds only merged work.
-  A deploy builds that program once from `main` with programs'
-  `make wasm-program P=<program>` and Sets the code it built; programs' merge
-  line checks wasm with the fast profile and keeps no code. A local founding
-  (kit, qa) builds with `make wasm-founding`. Never deploy code of a
-  branch that is not merged, or a build of a working tree with local changes. A role program (programs, identity, valset, blobs, awaits, halo,
-  access, scheduler, egress) changes only by the validators' vote, which the
-  operator sends. Any account schedules an app program.
+  `make install-node` makes): `git remote add forge duck://<network>/forge/core`
+  and `git config duck.<network>.node <a node's URL>`. `git fetch forge` needs
+  nothing more. A push signs with a git key on an account of that network.
+- A program reaches a hosted network as a build of a commit on programs' `main`,
+  which holds only merged work: `make wasm-program P=<program>` builds it once
+  and the network Sets the code it built. Never deploy code of a branch that is
+  not merged, or a build of a working tree with local changes. A role program
+  changes only by the validators' vote. Any account schedules an app program.
 - Default feature/fix/doc work happens in an isolated git worktree rather than
   directly in the primary checkout. Use the current checkout only when the user
   explicitly asks for in-place work or the task is limited to repo-state repair.
@@ -219,7 +259,7 @@ under `ops/`.
   create one as a sibling checkout or under `/tmp`. Keep Cargo targets and
   other large build outputs in the disk-backed worktree too: `/tmp` may be a
   memory-backed filesystem, so building there consumes RAM and swap.
-- A task worktree forks from `forge/dev`. After the change is implemented and
+- A task worktree forks from `forge/main`. After the change is implemented and
   verified, land it through a forge change as above. Do not treat local
   completion as done when the requested flow is delivery.
 - Merge a change only when confidence is high: the change is understood and
@@ -232,8 +272,8 @@ under `ops/`.
 - **Local gates decide when to merge.** When the touched
   crates' gates are green locally and the change is understood, merge the
   forge change at once. Do not wait for a review round, do not open a
-  follow-up "verify" pass. core's CI, `.forge/workflows/gates.toml` (the live-node grep, the locked
-  lock and the workspace's tests) and `lint.toml` (the macOS clippy of what the macOS release
+  follow-up "verify" pass. core's CI, `.forge/workflows/gates.toml` (the grep for one network's
+  addresses, the locked lock, the scripts under `ops/` and the workspace's tests) and `lint.toml` (the macOS clippy of what the macOS release
   builds), runs once in the merge line on the squash a change lands (the merge
   lands only when every job core's required statuses name passes); that squash is the
   commit `main` then holds, so a push to `main` runs only the development
@@ -257,26 +297,8 @@ under `ops/`.
   attached cause may be stale. If it does not reproduce, close the issue with
   the evidence and move on — that is delivery, not a skipped task.
 - **Merged means gone.** Remove the worktree and delete its local branch as
-  soon as the change merges. Then `git grep` your symbol on `forge/dev`: a
+  soon as the change merges. Then `git grep` your symbol on `forge/main`: a
   sibling's merge can revert it.
-- **`abi` lives here alone.** The programs a network founds with live in
-  forge's `programs`, which takes `crates/kernel/abi` from this repository
-  by git at the rev it pins its host to; nothing copies it. This workspace
-  links programs crates too, and its `[patch]` folds their `abi` and `blob`
-  back onto these paths, so a build holds one of each (tools' `one-abi`
-  gate fails a lock that lists either twice). Through that `[patch]` this
-  workspace compiles programs' crates against `crates/kernel/abi`, so an
-  abi change must keep them compiling at the programs pin. Those crates
-  are contracts and the SDK, never a program: the node and
-  git-remote-duck link `files-contract`, `forge-contract` and
-  `identity-contract`. abi's kernel and carrier asks and `ProgramCall`
-  are `#[non_exhaustive]`, and every reader answers one it does not know
-  with its `kernel_unasked` or `carrier_unasked` refusal, so appending
-  one needs no programs change.
-  `crates/kernel/program` here is the small program SDK the kernel
-  fixtures build against; the full SDK its programs build against is
-  programs `crates/sdk/program`. They are two crates, not
-  copies.
 - **Hold only what is really uncertain.** A change stays open only when the
   author can name the risk in one sentence. "Waiting for CI", "waiting for
   review", or "someone else should look" are not risks.

@@ -6,8 +6,17 @@ use std::ops::Bound;
 use std::sync::{Mutex, PoisonError};
 
 use abi::{Entry, ProgramId, Scan};
+use state::Writes;
 
 pub type Written = BTreeMap<ProgramId, BTreeSet<Vec<u8>>>;
+
+pub fn written(writes: &Writes) -> Written {
+    writes
+        .programs
+        .iter()
+        .map(|(program, keys)| (program.clone(), keys.keys().cloned().collect()))
+        .collect()
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReadSet {

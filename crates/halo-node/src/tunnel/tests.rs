@@ -87,7 +87,7 @@ async fn a_client_over_a_unix_socket_reaches_its_node_by_http_and_by_websocket()
         .unwrap();
     assert_eq!(answer, "over unix");
     let url = format!("{}/v1/pushed", client.base().replacen("http", "ws", 1));
-    let mut socket = client.websocket(url, None).await.unwrap();
+    let mut socket = client.websocket(url, None, None).await.unwrap();
     let pushed = socket.next().await.unwrap().unwrap();
     assert_eq!(pushed, tungstenite::Message::Binary(vec![7u8]));
     let _ = std::fs::remove_file(&path);

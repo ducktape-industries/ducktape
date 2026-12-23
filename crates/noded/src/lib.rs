@@ -13,7 +13,6 @@ use node_client::endpoint;
 mod exchange;
 pub use exchange::{Synced, streamed_blobs};
 pub use snapshot::fetch as fetch_snapshot;
-pub mod binaries;
 mod fill;
 mod fork;
 mod founder;
@@ -29,16 +28,15 @@ mod link;
 pub mod live;
 mod mesh;
 mod network;
+mod newest_core;
 mod node_halo;
 mod onboarding;
 mod pool;
-mod published;
 mod query;
 mod readers;
 mod reads;
 mod relay;
 mod retain;
-mod roll;
 mod run;
 mod server;
 mod sessions;
@@ -86,12 +84,10 @@ use node_home::archive;
 pub use node_home::cors;
 pub use node_home::settle_sockets;
 pub use node_home::signalled;
-pub use node_home::{Descriptor, HaloNode, Stamp, Workspace};
+pub use node_home::{Descriptor, HaloNode, Workspace};
 pub use node_home::{Page, Pairing, Placement, Web};
 pub use node_seal::SetupCode;
 pub use node_seal::reach::Pass;
-pub use published::{CLIENTS, PUBLISHER, client_record};
-pub use roll::{Rolled, roll};
 pub use run::{
     HaloConfig, Listen, Listeners, LoadConfig, Running, enroll, init, invite, join, run, run_on,
 };
@@ -119,6 +115,10 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("the founding file does not parse: {0}")]
     Founding(#[from] toml::de::Error),
+    #[error(
+        "the founding file's limits.{name} is under {least}, the least a network runs its vote on"
+    )]
+    Limits { name: &'static str, least: u64 },
     #[error("the node has no p2p socket: pass --listen or set listen in node.toml")]
     NoListen,
     #[error("the node has no halo socket: pass --halo or set halo in node.toml")]
@@ -173,8 +173,6 @@ pub enum Error {
     Offloaded(String),
     #[error("the node's open stopped: {0}")]
     Unopened(commonware_runtime::Error),
-    #[error("{0}")]
-    Unrolled(String),
     #[error("this node runs consensus, and only a fork makes a block by hand")]
     Unforked,
     #[error("session: {0}")]
@@ -185,14 +183,18 @@ pub enum Error {
     HaloEnded(String),
     #[error("the node could not go on: {error}")]
     Broke { again: bool, error: Box<Error> },
-    #[error(
-        "the network runs protocol {version} on the core it adopted, which this workspace now holds"
-    )]
+    #[error("the network adopted a core for protocol {version}, which this workspace now holds")]
     Outdated { version: u64 },
+    #[error(
+        "the network runs protocol {version}, and the core it adopted for it, which this node is, does not run it"
+    )]
+    Unrunnable { version: u64 },
+    #[error(
+        "the network runs protocol {version}, which this program does not, and node.toml says follow_core = false"
+    )]
+    Unfollowed { version: u64 },
     #[error("the network's vote adopted no {platform} binaries for protocol {version}")]
     Unreleased { version: u64, platform: String },
-    #[error("this node holds no blob {0:?} of the core its network adopted")]
-    Unheld(abi::BlobId),
 }
 
 /// A role program's refusal of what this node reads from it to run.
@@ -256,7 +258,6 @@ pub struct Daemon<E: Context> {
     started: health::Started,
     dir: std::path::PathBuf,
     web: node_home::Web,
-    counting: storage::Counting,
     activity: activity::Index,
     pub logs: Logs,
     pub shutdown: watch::Sender<bool>,
@@ -273,6 +274,7 @@ pub struct Daemon<E: Context> {
     answered: tokio::sync::mpsc::UnboundedSender<server::Answered>,
     queried: tokio::sync::mpsc::UnboundedSender<census::Queried>,
     reads: tokio::sync::mpsc::UnboundedSender<reads::Heard>,
+    sessions: tokio::sync::mpsc::UnboundedSender<sessions::Heard>,
     key: commonware_cryptography::ed25519::PrivateKey,
     catalog: catalog::online::Online,
     founding: Option<Arc<founder::Open>>,
@@ -414,6 +416,8 @@ impl<E: Context> Daemon<E> {
             height: applied.height,
             writes: applied.writes.clone(),
         });
+        let heard = sessions::Heard::applied(applied.height, applied.writes.clone());
+        let _ = self.sessions.send(heard);
         self.changes.wrote(Wrote {
             head,
             root: applied.root,

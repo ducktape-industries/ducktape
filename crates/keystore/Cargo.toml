@@ -3,27 +3,42 @@ name = "keystore"
 edition.workspace = true
 version.workspace = true
 
-# The device keystore: `<duck>/keys/<name>.key` + the `active` pointer, and the
-# argon2id/XChaCha20-Poly1305 seal underneath them.
-#
-# NOT a program — no wasm. It was part of
-# node-bin until the desktop app's only way to reach it was to SPAWN `ducktape`
-# and pipe to it — which made "can the app find a binary on disk?" a
-# precondition for a person opening their own key. Both the CLI and the app
-# link it now.
-#
-# The dependency set is the point: argon2 + AEAD + ed25519 + encoding, plus the
-# zero-dependency home resolver every surface shares, and nothing else. A GUI
-# can link this without a validator arriving behind it.
+# No node and no consensus here: a GUI links this without a validator arriving behind it.
 [dependencies]
 argon2 = { workspace = true }
 base64 = "0.22"
-# the 24-word recovery phrase a restore reads and a mint reveals.
+# the words a seed is read from; 12 of them reach it by HKDF-SHA256.
 bip39 = { workspace = true }
 chacha20poly1305 = { workspace = true }
 commonware-codec = { workspace = true }
 commonware-cryptography = { workspace = true }
+hkdf = "0.12"
+keyring-core = { version = "1", optional = true }
+keyscheme = { workspace = true, features = ["signer"] }
+mldsa = { workspace = true, features = ["signer"] }
 rand = "0.8"
+sha2 = { workspace = true }
 tempfile = { workspace = true }
 tracing = { workspace = true }
 zeroize = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1", features = ["keychain"], optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-native-keyring-store = { version = "1", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus-secret-service-keyring-store = { version = "1", features = ["rt-async-io-crypto-rust"], optional = true }
+
+[features]
+# a device's own key in the OS key store (src/device.rs), for a build with an OS around it.
+device = [
+    "dep:keyring-core",
+    "dep:apple-native-keyring-store",
+    "dep:windows-native-keyring-store",
+    "dep:zbus-secret-service-keyring-store",
+]
+
+[dev-dependencies]
+keystore = { path = ".", features = ["device"] }

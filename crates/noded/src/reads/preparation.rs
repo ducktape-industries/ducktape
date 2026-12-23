@@ -5,43 +5,27 @@ use abi::role::reads::{Preparation, PreparationRow, Prepared, Product};
 pub(super) fn ask<E: Context>(
     daemon: &Arc<Daemon<E>>,
     id: u64,
+    bundle: Option<u64>,
     row: PreparationRow,
 ) -> JoinHandle<()> {
     let reader = daemon.clone();
     tokio::spawn(async move {
-        let answered = match reader.view() {
-            Ok(view) => {
-                let at = view.tip().height;
-                match offload(move || prepare(row.preparation)).await {
-                    Ok(Ok((product, framed))) => Some((
-                        Op::PreparedAnswer {
-                            id,
-                            at,
-                            outcome: Ok(product),
-                        },
-                        Some(framed),
-                    )),
-                    Ok(Err(refusal)) => Some((
-                        Op::PreparedAnswer {
-                            id,
-                            at,
-                            outcome: Err(refusal),
-                        },
-                        None,
-                    )),
-                    Err(error) => {
-                        tracing::warn!(target: TARGET, event = "preparation_unrun", id, reason = "node_failed", %error);
-                        None
-                    }
-                }
-            }
-            Err(error) => {
-                tracing::warn!(target: TARGET, event = "preparation_unread", id, reason = "node_failed", %error);
-                None
-            }
-        };
-        let _ = reader.reads.send(Heard::Answered((id, answered)));
+        let said = said(&reader, id, row.preparation).await;
+        let _ = reader.reads.send(Heard::Answered { id, bundle, said });
     })
+}
+
+async fn said<E: Context>(daemon: &Daemon<E>, id: u64, request: Preparation) -> Option<Said> {
+    let at = daemon.view().ok()?.tip().height;
+    let prepared = match offload(move || prepare(request)).await {
+        Ok(prepared) => prepared,
+        Err(error) => Err(unrun(id, &error)),
+    };
+    let (outcome, reply) = match prepared {
+        Ok((product, framed)) => (Ok(product), Some(framed)),
+        Err(refusal) => (Err(refusal), None),
+    };
+    Some((Op::PreparedAnswer { id, at, outcome }, reply))
 }
 
 fn entry(

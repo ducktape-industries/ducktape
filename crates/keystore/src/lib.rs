@@ -1,18 +1,29 @@
-//! The device keystore: named encrypted user keys and the active-wallet
-//! pointer, plus the seal/open primitives underneath them.
-//!
-//! A LIBRARY rather than part of the node binary, because two very different
-//! programs need the same keystore and only one of them is a CLI. The desktop
-//! app used to reach this code by SPAWNING `ducktape` and talking to it over
-//! pipes — which meant the app had to FIND that binary on disk, and a person
-//! whose helper was missing (a fresh checkout, a build still linking, a bundle
-//! without its sibling) was told to check their install while trying to open
-//! their own key. Opening your own key is not an errand to send a subprocess
-//! on; it is the app's own business, and this crate is what lets it be.
-//!
-//! Nothing here knows about consensus, the node, or the network: the whole
-//! dependency set is argon2 + XChaCha20-Poly1305 + ed25519 + encoding. That is
-//! what makes it linkable from a GUI without dragging a validator in behind it.
+//! Every key a person or a device keeps: a wallet's, sealed under a password in the workspace, and
+//! one a device made for itself, in the OS key store or a file. The CLI, git's remote helper and
+//! the desktop app each link this, so a rule about losing a key is written once, here.
 
+#[cfg(feature = "device")]
+pub mod device;
+pub mod kind;
 pub mod userkey;
 pub mod wallet;
+
+pub use kind::Kind;
+
+/// Writes `bytes` to a new file at `path`: born 0600 beside it, synced, then given its name, so a
+/// stop at any moment leaves the whole file or none, and never over one already there.
+fn new_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty());
+    let folder = parent.unwrap_or(std::path::Path::new("."));
+    std::fs::create_dir_all(folder)?;
+    let mut beside = tempfile::NamedTempFile::new_in(folder)?;
+    beside.write_all(bytes)?;
+    beside.as_file().sync_all()?;
+    beside
+        .persist_noclobber(path)
+        .map_err(|error| error.error)?;
+    #[cfg(unix)]
+    std::fs::File::open(folder)?.sync_all()?;
+    Ok(())
+}

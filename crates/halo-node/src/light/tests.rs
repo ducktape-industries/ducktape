@@ -107,7 +107,6 @@ fn settings() -> LightSettings {
         epoch_length: 64,
         epoch: 5,
         validators: vec![hex::encode([7; 32])],
-        sources: node_home::Retired,
         verify: true,
     }
 }

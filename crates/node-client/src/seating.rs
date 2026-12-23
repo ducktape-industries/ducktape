@@ -27,22 +27,40 @@ pub fn roles_the_seating_reads() -> [&'static str; 2] {
     [members.role(), lanes.role()]
 }
 
+/// The lanes a halo serves and the coordinators it asks, as the halo program lists them.
+pub struct Laned {
+    pub lanes: Vec<Lane>,
+    pub coordinators: Option<Vec<Seat>>,
+}
+
 pub async fn seating(client: &Client, key: &PrivateKey, status: &Status) -> Result<Seating> {
-    let ask = |program: &str, query: Vec<u8>| {
-        Frame::sign_query(
-            key,
-            status.network.as_bytes(),
-            status.anchor(),
-            program,
-            query,
-        )
-        .encode()
-    };
+    let seats = seated(client, key, status).await?;
+    let Laned {
+        lanes,
+        coordinators,
+    } = laned(client, key, status).await?;
+    Ok(Seating {
+        seats,
+        lanes,
+        coordinators,
+    })
+}
+
+async fn ask(
+    client: &Client,
+    key: &PrivateKey,
+    status: &Status,
+    read: carrier::Read,
+) -> Result<Vec<u8>> {
+    let network = status.network.as_bytes();
+    let query = abi::encode(&read);
+    let frame = Frame::sign_query(key, network, status.anchor(), carrier::PROGRAM, query);
+    client.query(Layer::Confirmed, frame.encode()).await
+}
+
+pub async fn seated(client: &Client, key: &PrivateKey, status: &Status) -> Result<Vec<Seat>> {
     let read = async |read: valset::Read| {
-        let asked = abi::encode(&carrier::Read::Valset(read));
-        let answer = client
-            .query(Layer::Confirmed, ask(carrier::PROGRAM, asked))
-            .await?;
+        let answer = ask(client, key, status, carrier::Read::Valset(read)).await?;
         valset_answer(&answer)
     };
     let valset::Answer::Members(members) = read(valset::Read::Members).await? else {
@@ -60,10 +78,12 @@ pub async fn seating(client: &Client, key: &PrivateKey, status: &Status) -> Resu
             "the validators program answered HaloCleared with another answer".into(),
         ));
     };
-    let lanes = carrier::Read::Halo(carrier::halo::Read::Lanes);
-    let lanes = client
-        .query(Layer::Confirmed, ask(carrier::PROGRAM, abi::encode(&lanes)))
-        .await?;
+    Ok(seats(&members, &validators, &cleared))
+}
+
+pub async fn laned(client: &Client, key: &PrivateKey, status: &Status) -> Result<Laned> {
+    let read = |read: carrier::halo::Read| ask(client, key, status, carrier::Read::Halo(read));
+    let lanes = read(carrier::halo::Read::Lanes).await?;
     let carrier::Answer::Halo(carrier::halo::Answer::Lanes(lanes)) =
         abi::decode(&lanes).map_err(Error::Decode)?
     else {
@@ -71,9 +91,7 @@ pub async fn seating(client: &Client, key: &PrivateKey, status: &Status) -> Resu
             "the halo program answered Lanes with another reply".into(),
         ));
     };
-    let coordinators = carrier::Read::Halo(carrier::halo::Read::Coordinators);
-    let coordinators = client
-        .query(Layer::Confirmed, ask(carrier::PROGRAM, abi::encode(&coordinators)))
+    let coordinators = read(carrier::halo::Read::Coordinators)
         .await
         .ok()
         .and_then(|answer| abi::decode(&answer).ok())
@@ -83,8 +101,7 @@ pub async fn seating(client: &Client, key: &PrivateKey, status: &Status) -> Resu
             }
             _ => None,
         });
-    Ok(Seating {
-        seats: seats(&members, &validators, &cleared),
+    Ok(Laned {
         lanes,
         coordinators,
     })

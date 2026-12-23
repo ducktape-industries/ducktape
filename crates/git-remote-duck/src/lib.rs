@@ -6,6 +6,7 @@ pub mod chain;
 pub mod duck;
 mod entries;
 pub mod fetch;
+mod forge;
 pub mod keys;
 pub mod link;
 mod listing;
@@ -34,7 +35,7 @@ fn remote_main() -> ExitCode {
     let (Some(_remote), Some(url)) = (args.next(), args.next()) else {
         eprintln!(
             "git-remote-duck: git runs this for a duck:// remote: git clone {}",
-            chain::forge_link("<label>-<salt>", "<repo>")
+            chain::forge_link("<label>-<salt>", None, "<repo>")
         );
         return ExitCode::FAILURE;
     };

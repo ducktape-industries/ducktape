@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use node_client::Client;
-use node_home::{HaloNode, Hold, LightSettings, Retired, Workspace};
+use node_home::{HaloNode, Hold, LightSettings, Workspace};
 
 use crate::mesh::book::{Book, Entry};
 use crate::reach::{self, Meeting, Source};
@@ -127,7 +127,6 @@ async fn join(
         epoch_length: status.epoch_length,
         epoch: status.epoch,
         validators,
-        sources: Retired,
         verify: false,
     };
     let halo_node = HaloNode {
@@ -136,6 +135,7 @@ async fn join(
         owner,
         accepts: None,
         opens: Vec::new(),
+        run_cpus: None,
         light: Some(light),
     };
     halo_node.trusts(workspace.settings()?.light)?;

@@ -1,6 +1,6 @@
-//! The blob store's index as rows of a database of its own. Writes are staged until the segment
-//! bytes they name are synced, then written in the order they were staged, by one thread at a time
-//! and, like lookups, with the rows unlocked. The store's thread leaves no rows to a block.
+//! The blob store's index as rows of a database of its own. Rows a segment says again are staged
+//! until it is synced, then written in that order by one thread at a time, and others at once, with
+//! the rows unlocked as for a lookup. The store's thread leaves no rows to a block.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -203,6 +203,18 @@ impl Shared {
         let mut rows = self.lock();
         let seq = rows.stage_first(by, puts, bumps)?;
         self.write_ready(rows, by, Some(seq))
+    }
+
+    pub(super) fn store(
+        &self,
+        rows: impl IntoIterator<Item = (Vec<u8>, Option<Vec<u8>>)>,
+    ) -> Result<()> {
+        let (db, bound) = {
+            let rows = self.lock();
+            (rows.db.clone(), rows.bound)
+        };
+        index_writing();
+        write_all(&db, bound, rows)
     }
 
     /// The segments of these rows did not sync: stages them again.
@@ -416,21 +428,7 @@ impl Rows {
     pub(super) fn write_now(&mut self) -> Result<()> {
         let staged = std::mem::take(&mut self.staged);
         self.staged_bytes = 0;
-        let mut batch = WriteBatch::new();
-        let mut bytes = 0;
-        for (key, value) in staged {
-            bytes += key.len() + value.as_ref().map_or(0, Vec::len);
-            match value {
-                Some(value) => batch.put(key, value),
-                None => batch.delete(key),
-            }
-            if bytes >= self.bound {
-                self.db
-                    .write(std::mem::replace(&mut batch, WriteBatch::new()))?;
-                bytes = 0;
-            }
-        }
-        Ok(self.db.write(batch)?)
+        write_all(&self.db, self.bound, staged)
     }
 
     pub(super) fn clear(&mut self) -> Result<()> {
@@ -451,6 +449,27 @@ impl Rows {
         }
         Ok(self.db.write(batch)?)
     }
+}
+
+fn write_all(
+    db: &Db,
+    bound: usize,
+    rows: impl IntoIterator<Item = (Vec<u8>, Option<Vec<u8>>)>,
+) -> Result<()> {
+    let mut batch = WriteBatch::new();
+    let mut bytes = 0;
+    for (key, value) in rows {
+        bytes += key.len() + value.as_ref().map_or(0, Vec::len);
+        match value {
+            Some(value) => batch.put(key, value),
+            None => batch.delete(key),
+        }
+        if bytes >= bound {
+            db.write(std::mem::replace(&mut batch, WriteBatch::new()))?;
+            bytes = 0;
+        }
+    }
+    Ok(db.write(batch)?)
 }
 
 fn batch_of(rows: &Batch) -> WriteBatch {

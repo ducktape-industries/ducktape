@@ -1,6 +1,51 @@
-// A halo program for the kernel's tests: the lane table, changed only by a message from the
-// program bound to the validators role. Ids go up from 0 and are never handed out again, and a
-// lane founded pinned is never paused or closed.
+//! A halo program for the kernel's tests: the lane table, changed only by a message from the
+//! program bound to the validators role. Ids go up from 0 and are never handed out again, and a
+//! lane founded pinned is never paused or closed.
+use abi::role::halo::{Class, Lane};
+use borsh::{BorshDeserialize, BorshSerialize};
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct Founded {
+    pub name: String,
+    pub cap: Class,
+    pub pinned: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct Genesis {
+    pub lanes: Vec<Founded>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub enum Op {
+    Open {
+        name: String,
+        cap: Class,
+    },
+    Set {
+        name: String,
+        cap: Class,
+        enabled: bool,
+    },
+    Close {
+        name: String,
+    },
+    Register {
+        owner: u64,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub enum Query {
+    Lanes,
+    Lane { name: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub enum Reply {
+    Lanes(Vec<Lane>),
+    Lane(Option<Lane>),
+}
 
 #[cfg(target_arch = "wasm32")]
 mod program {
@@ -8,8 +53,9 @@ mod program {
     use abi::kernel::access::{Need, Resource};
     use abi::role::halo::{Class, Lane};
     use abi::{Env, Origin, Refusal, Scan, reason};
-    use halo_contract::{Founded, Genesis, Op, Query as Ask, Reply};
     use program::{Execute, Program, Query, Reads};
+
+    use crate::{Founded, Genesis, Op, Query as Ask, Reply};
 
     const LANES: &[u8] = b"l/";
     const NEXT: &[u8] = b"next";
@@ -162,20 +208,7 @@ mod program {
                 Op::Open { name, cap } => open(ctx, name, cap, env.height),
                 Op::Set { name, cap, enabled } => set(ctx, name, cap, enabled),
                 Op::Close { name } => close(ctx, name),
-                Op::Register { .. }
-                | Op::Leave
-                | Op::Unplace { .. }
-                | Op::Claim { .. }
-                | Op::PlaceOn { .. }
-                | Op::Placers { .. }
-                | Op::Terms { .. }
-                | Op::Migrate { .. }
-                | Op::Optional { .. }
-                | Op::Grants { .. }
-                | Op::Allow { .. }
-                | Op::Attach { .. }
-                | Op::PlacersOf { .. }
-                | Op::Unlist { .. } => Err(lanes_only()),
+                Op::Register { .. } => Err(lanes_only()),
             }
         }
 
@@ -191,20 +224,6 @@ mod program {
             let reply = match abi::decode(request)? {
                 Ask::Lanes => Reply::Lanes(lanes(ctx)?),
                 Ask::Lane { name } => Reply::Lane(lane(ctx, &name)?),
-                Ask::Nodes { .. }
-                | Ask::Node { .. }
-                | Ask::Placements { .. }
-                | Ask::Placement { .. }
-                | Ask::NodesOf { .. }
-                | Ask::Terms { .. }
-                | Ask::Machine { .. }
-                | Ask::Optional { .. }
-                | Ask::Grants { .. }
-                | Ask::Hosting { .. }
-                | Ask::PlacersOf { .. }
-                | Ask::GrantsOf { .. }
-                | Ask::SlotsOf { .. }
-                | Ask::SlotOf { .. } => return Err(lanes_only()),
             };
             ctx.respond(abi::encode(&reply));
             Ok(())

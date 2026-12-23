@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Puts the released ducktape of a core commit in the node image, pushes it to the cluster node's registry, and applies a network's node and tunnel.
-# Usage: [CONTEXT=NAME] [CHANNEL=URL] [HOST=IP [HTTP_PORT=8844] [HALO_PORT=9100]] ops/k8s/deploy NETWORK COMMIT [--found]
+# Usage: DEPLOY_NODE=USER@HOST [CONTEXT=NAME] [CHANNEL=URL] [HOST=IP [HTTP_PORT=8844] [HALO_PORT=9100]] ops/k8s/deploy NETWORK COMMIT [--found]
 set -euo pipefail
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-usage="usage: [CONTEXT=NAME] [CHANNEL=URL] [HOST=IP [HTTP_PORT=8844] [HALO_PORT=9100]] ops/k8s/deploy NETWORK COMMIT [--found]"
+usage="usage: DEPLOY_NODE=USER@HOST [CONTEXT=NAME] [CHANNEL=URL] [HOST=IP [HTTP_PORT=8844] [HALO_PORT=9100]] ops/k8s/deploy NETWORK COMMIT [--found]"
 network=${1:?$usage}
 commit=${2:?$usage}
 mode=${3:-}
@@ -12,7 +12,7 @@ if [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then
   exit 1
 fi
 channel=${CHANNEL:-https://dl.ducktape.industries/ducktape}
-node=${DEPLOY_NODE:-fabrics@fabrics-1}
+node=${DEPLOY_NODE:?$usage}
 tunnel_port=35311
 tag=${commit:0:12}
 context=${CONTEXT:-$(kubectl config current-context)}

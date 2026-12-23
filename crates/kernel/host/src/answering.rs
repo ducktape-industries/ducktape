@@ -10,7 +10,7 @@ use std::ops::Bound;
 
 use abi::kernel::awaits::{self, Ticket};
 use abi::kernel::validators;
-use abi::role::reads::{self, Entry, Op, Read, Row, State};
+use abi::role::reads::{self, Entry, Op, PreparationRow, Read, Row, State};
 use abi::version::Version;
 use abi::{BlobId, Cause, Env, Origin, Outcome, ProgramCall, Receipt, Refusal, Scan, reason, role};
 use blob::Stage;
@@ -34,21 +34,25 @@ fn due_key(made: u64, id: Ticket) -> Vec<u8> {
     [namespace::READS_DUE, &due.to_be_bytes(), &id.to_be_bytes()].concat()
 }
 
-fn close(id: Ticket, made: u64, overlay: &mut Overlay) {
-    overlay.delete(PARKED, row_key(id));
-    overlay.delete(PARKED, preparation::key(id));
-    overlay.delete(PARKED, due_key(made, id));
-}
-
 fn row(view: &View<'_>, id: Ticket) -> Result<Option<Row>> {
     view.get(PARKED, &row_key(id))?
         .map(|bytes| abi::decode(&bytes).map_err(corrupt))
         .transpose()
 }
 
+fn open<T: BorshDeserialize>(view: &View<'_>, prefix: &[u8]) -> Result<Vec<(Ticket, T)>> {
+    let mut open = Vec::new();
+    for entry in view.scan(PARKED, &Scan::prefix(prefix))? {
+        let id = ticket(&entry.key, prefix)
+            .ok_or_else(|| Error::Corrupt("a read's row is keyed by no read id".into()))?;
+        open.push((id, abi::decode(&entry.value).map_err(corrupt)?));
+    }
+    Ok(open)
+}
+
 type Slots = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
 
-/// The members an epoch seats and the validators among them, and whether the validators alone
+/// The members an epoch seats and the validators among them, and by which version's rules they
 /// answer the reads open while it lasts.
 struct Seated {
     epoch: u64,
@@ -56,9 +60,10 @@ struct Seated {
     members: Vec<Vec<u8>>,
     validators: Vec<Vec<u8>>,
     validators_answer: bool,
+    until_answered: bool,
 }
 
-/// Who answers the reads and preparations of one epoch: its validators, or the member a pin names.
+/// Who answers the reads and preparations of one epoch: its validators, the one a pin names first.
 pub struct Responders {
     schedule: Schedule,
     seated: Seated,
@@ -69,7 +74,7 @@ pub struct Responders {
 /// The reads and preparations one block opened, moved or closed, and whether it wrote who answers.
 pub struct ReadsMoved {
     pub reads: Vec<(Ticket, Option<Row>)>,
-    pub preparations: Vec<(Ticket, Option<reads::PreparationRow>)>,
+    pub preparations: Vec<(Ticket, Option<PreparationRow>)>,
     pub reseated: bool,
 }
 
@@ -93,6 +98,7 @@ fn seated(view: &View<'_>, schedule: Schedule, height: u64) -> Result<Option<Sea
         members: members.into_iter().map(|member| member.key).collect(),
         validators,
         validators_answer: schedule.runs(height, Version::ValidatorsAnswer),
+        until_answered: schedule.runs(height, Version::UntilAnswered),
     }))
 }
 
@@ -143,7 +149,15 @@ fn reseats(slots: &Slots) -> bool {
 
 impl Seated {
     fn answerers(&self, pin: Option<&namespace::Responder>, id: Ticket, made: u64) -> Vec<&[u8]> {
-        if let Some(pin) = pin.filter(|pin| pin.applies(made)) {
+        let pin = pin.filter(|pin| pin.applies(made));
+        if self.until_answered {
+            let mut turns = turns(id, &self.validators);
+            if let Some(pin) = pin {
+                turns.sort_by_key(|key| *key != pin.key);
+            }
+            return turns;
+        }
+        if let Some(pin) = pin {
             let members = self.members.iter().map(Vec::as_slice);
             return members.filter(|key| *key == pin.key).collect();
         }
@@ -158,8 +172,10 @@ impl Responders {
     pub fn answer_at(&self, height: u64) -> bool {
         let epoch = height.checked_div(self.seated.epoch_length);
         let same_epoch = epoch.unwrap_or_default() == self.seated.epoch;
-        let validators_answer = self.schedule.runs(height, Version::ValidatorsAnswer);
-        same_epoch && validators_answer == self.seated.validators_answer
+        let runs = |version| self.schedule.runs(height, version);
+        let same_rules = runs(Version::ValidatorsAnswer) == self.seated.validators_answer
+            && runs(Version::UntilAnswered) == self.seated.until_answered;
+        same_epoch && same_rules
     }
 
     pub fn readers(&self, id: Ticket, made: u64) -> Vec<&[u8]> {
@@ -231,14 +247,26 @@ where
     E: Context + Spawner,
 {
     pub fn reads(&self) -> Result<Vec<(Ticket, Row)>> {
-        let view = self.committed.view(Vec::new());
-        let mut open = Vec::new();
-        for entry in view.scan(PARKED, &Scan::prefix(namespace::READ_ROWS))? {
-            let id = ticket(&entry.key, namespace::READ_ROWS)
-                .ok_or_else(|| Error::Corrupt("a read's row is keyed by no read id".into()))?;
-            open.push((id, abi::decode(&entry.value).map_err(corrupt)?));
+        open(&self.committed.view(Vec::new()), namespace::READ_ROWS)
+    }
+
+    pub(crate) fn name_requesters_by_place(&self, overlay: &mut Overlay) -> Result<()> {
+        let view = self.committed.view(vec![&*overlay]);
+        let reads = open::<Row>(&view, namespace::READ_ROWS)?;
+        let preparations = open::<PreparationRow>(&view, namespace::PREPARATION_ROWS)?;
+        for (id, mut row) in reads {
+            if self.loaded.placed(&row.requester) {
+                row.requester = self.loaded.place(&row.requester).to_owned();
+                overlay.set(PARKED, row_key(id), abi::encode(&row));
+            }
         }
-        Ok(open)
+        for (id, mut row) in preparations {
+            if self.loaded.placed(&row.requester) {
+                row.requester = self.loaded.place(&row.requester).to_owned();
+                overlay.set(PARKED, preparation::key(id), abi::encode(&row));
+            }
+        }
+        Ok(())
     }
 
     pub fn responders(&self, height: u64) -> Result<Option<Responders>> {
@@ -257,7 +285,7 @@ where
 
     pub async fn holds(&self, blob: &BlobId, time: u64) -> Result<bool> {
         let height = self.height()?;
-        let mut fuel = self.loaded.limits().fuel;
+        let mut fuel = self.allowance();
         unit::held(
             self.world(height, time),
             Vec::new(),
@@ -267,6 +295,28 @@ where
             &mut fuel,
         )
         .await
+    }
+
+    fn opened(&self, id: Ticket, made: u64, overlay: &mut Overlay) {
+        let waits_until_answered = self.schedule.runs(made, Version::UntilAnswered);
+        if !waits_until_answered {
+            overlay.set(PARKED, due_key(made, id), Vec::new());
+        }
+    }
+
+    fn closed(&self, id: Ticket, made: u64, overlay: &mut Overlay) -> Result<()> {
+        let due = due_key(made, id);
+        let expires = self
+            .committed
+            .view(vec![&*overlay])
+            .get(PARKED, &due)?
+            .is_some();
+        if expires {
+            overlay.delete(PARKED, due);
+        }
+        overlay.delete(PARKED, row_key(id));
+        overlay.delete(PARKED, preparation::key(id));
+        Ok(())
     }
 
     pub(crate) fn reads_at(&self, target: &str, height: u64) -> bool {
@@ -312,14 +362,14 @@ where
             return Ok(Run::finished(refused(reads::unserved())));
         }
         let row = Row {
-            requester: program.to_owned(),
+            requester: self.parks_as(program, height).to_owned(),
             target,
             query,
             made: height,
             state: State::Asked,
         };
         overlay.set(PARKED, row_key(ticket), abi::encode(&row));
-        overlay.set(PARKED, due_key(height, ticket), Vec::new());
+        self.opened(ticket, height, overlay);
         Ok(Run {
             receipt: kernel(Outcome::Applied { output: Vec::new() }),
             status: Status::Deferred,
@@ -371,7 +421,23 @@ where
         let Some(mut open) = open else {
             return Ok(refused(not_open(id)));
         };
-        if open.state != State::Asked {
+        let answered = match &open.state {
+            State::Asked => false,
+            State::Putting { .. } if !self.schedule.runs(height, Version::UntilAnswered) => true,
+            State::Putting { read, .. } => {
+                let mut fuel = self.allowance();
+                unit::held(
+                    self.world(height, time),
+                    vec![&*overlay],
+                    &*stage,
+                    &[],
+                    &read.entry.id,
+                    &mut fuel,
+                )
+                .await?
+            }
+        };
+        if answered {
             let answered = format!("read {id} is answered already");
             return Ok(refused(Refusal::new(reason::WRONG_STATE, answered)));
         }
@@ -391,7 +457,7 @@ where
             );
             return Ok(refused(Refusal::new(reason::INVALID_INPUT, stale)));
         }
-        let mut frame = self.open_frame(self.loaded.limits().fuel, None, overlay)?;
+        let mut frame = self.open_frame(None, overlay)?;
         let mut receipt = kernel(Outcome::Applied { output: Vec::new() });
         let awaited = self
             .awaited(id, height, time, overlay, stage, &mut frame)
@@ -415,7 +481,7 @@ where
             (true, Ok(entry)) => Some(entry),
         };
         let Some(entry) = entry else {
-            close(id, open.made, overlay);
+            self.closed(id, open.made, overlay)?;
             self.close_frame(overlay, &frame);
             return Ok(receipt);
         };
@@ -439,7 +505,7 @@ where
                 overlay.set(PARKED, row_key(id), abi::encode(&open));
             }
             Err(refusal) => {
-                close(id, open.made, overlay);
+                self.closed(id, open.made, overlay)?;
                 self.resume_read(
                     id,
                     Err(refusal),
@@ -478,7 +544,7 @@ where
             let early = format!("read {id} is not answered yet");
             return Ok(refused(Refusal::new(reason::WRONG_STATE, early)));
         };
-        let mut frame = self.open_frame(self.loaded.limits().fuel, None, overlay)?;
+        let mut frame = self.open_frame(None, overlay)?;
         let held = unit::held(
             self.world(height, time),
             vec![&*overlay],
@@ -493,12 +559,18 @@ where
             return Ok(refused(Refusal::new(reason::WRONG_STATE, early)));
         }
         let mut receipt = kernel(Outcome::Applied { output: Vec::new() });
-        close(id, open.made, overlay);
+        self.closed(id, open.made, overlay)?;
         let awaited = self
             .awaited(id, height, time, overlay, stage, &mut frame)
             .await?;
         if awaited {
-            self.hold(&open.requester, &read.entry.id, &row_key(id), overlay)?;
+            self.hold(
+                &open.requester,
+                &read.entry.id,
+                &row_key(id),
+                height,
+                overlay,
+            )?;
             let answer = Ok(abi::encode(&read));
             self.resume_read(
                 id,
@@ -526,22 +598,22 @@ where
         if height < self.reads_from {
             return Ok(());
         }
-        let due_now = [namespace::READS_DUE, &height.to_be_bytes()].concat();
         let past = height.saturating_add(1).to_be_bytes();
         let hi = [namespace::READS_DUE, &past].concat();
-        let due = self
-            .committed
-            .view(vec![&*overlay])
-            .scan(PARKED, &Scan::range(due_now, Some(hi)))?;
-        if due.is_empty() {
-            return Ok(());
-        }
-        for entry in due {
+        let oldest_due = Scan::range(namespace::READS_DUE.to_vec(), Some(hi)).limit(1);
+        loop {
+            let due = self
+                .committed
+                .view(vec![&*overlay])
+                .scan(PARKED, &oldest_due)?;
+            let Some(entry) = due.into_iter().next().filter(|_| self.room()) else {
+                return Ok(());
+            };
             let id = due_id(&entry.key)?;
             overlay.delete(PARKED, entry.key);
             overlay.delete(PARKED, row_key(id));
             overlay.delete(PARKED, preparation::key(id));
-            let mut frame = self.open_frame(self.loaded.limits().fuel, None, overlay)?;
+            let mut frame = self.open_frame(None, overlay)?;
             let mut receipt = kernel(Outcome::Applied { output: Vec::new() });
             let awaited = self
                 .awaited(id, height, time, overlay, stage, &mut frame)
@@ -562,7 +634,6 @@ where
             }
             self.close_frame(overlay, &frame);
         }
-        Ok(())
     }
 
     async fn awaited(
@@ -572,17 +643,16 @@ where
         time: u64,
         overlay: &Overlay,
         stage: &Stage,
-        frame: &mut Frame,
+        frame: &mut Frame<'a>,
     ) -> Result<bool> {
         let asked = abi::kernel::Read::Awaits(abi::kernel::awaits::Read::Ticket { ticket: id });
-        let reply = unit::kernel_read(
-            self.world(height, time),
-            vec![overlay],
-            stage,
-            asked,
-            &mut frame.fuel,
-        )
-        .await?;
+        let mut kernels = self.allowance();
+        let fuel = match self.owes_at(height) {
+            true => &mut *kernels,
+            false => &mut *frame.fuel,
+        };
+        let reply =
+            unit::kernel_read(self.world(height, time), vec![overlay], stage, asked, fuel).await?;
         let row = reply.and_then(|bytes| abi::decode::<abi::kernel::awaits::Reply>(&bytes));
         Ok(matches!(
             row,
@@ -599,7 +669,7 @@ where
         time: u64,
         overlay: &mut Overlay,
         stage: &mut Stage,
-        frame: &mut Frame,
+        frame: &mut Frame<'a>,
     ) -> Result<Receipt> {
         self.put_read_entries(
             requester,
@@ -622,9 +692,10 @@ where
         time: u64,
         overlay: &mut Overlay,
         stage: &mut Stage,
-        frame: &mut Frame,
+        frame: &mut Frame<'a>,
     ) -> Result<Receipt> {
         let blobs = self.role(role::BLOBS)?.clone();
+        let requester = self.runs_as(requester, height);
         let sender = match self
             .account_of(requester, height, time, overlay, stage, frame)
             .await?
@@ -655,8 +726,10 @@ where
         requester: &str,
         blob: &BlobId,
         line: &[u8],
+        height: u64,
         overlay: &mut Overlay,
     ) -> Result<()> {
+        let requester = self.runs_as(requester, height);
         let place = self.loaded.place(requester).to_owned();
         let key = namespace::blob(blob);
         let roster = self.committed.view(vec![&*overlay]).get(BLOBS, &key)?;
@@ -680,7 +753,7 @@ where
         receipt: &mut Receipt,
         overlay: &mut Overlay,
         stage: &mut Stage,
-        frame: &mut Frame,
+        frame: &mut Frame<'a>,
     ) -> Result<()> {
         let env = Env {
             network: self.network.to_vec(),

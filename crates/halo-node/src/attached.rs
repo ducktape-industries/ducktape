@@ -10,12 +10,13 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{OriginalUri, Request, State};
-use axum::http::{HeaderName, StatusCode};
+use axum::http::header::SEC_WEBSOCKET_PROTOCOL;
+use axum::http::{HeaderMap, HeaderName, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
 use futures::{SinkExt as _, StreamExt as _};
 use node_client::Client;
-use node_client::wire::route;
+use node_client::wire::{READ_HEADER, SESSION_MESSAGE_BYTES, SOCKET_PROTOCOL, read_pass, route};
 use tokio_tungstenite::tungstenite;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
@@ -42,12 +43,20 @@ async fn proxied(State(attached): State<Arc<Attached>>, request: Request) -> Res
 async fn socket(
     State(attached): State<Arc<Attached>>,
     OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
     let at = uri.path_and_query().map_or(uri.path(), |at| at.as_str());
     let url = format!("{}{at}", attached.source.base().replacen("http", "ws", 1));
     let source = attached.source.clone();
-    upgrade.on_upgrade(move |socket| relayed_socket(socket, source, url))
+    let said = |name: &str| headers.get(name)?.to_str().ok();
+    let protocols = said(SEC_WEBSOCKET_PROTOCOL.as_str());
+    let pass = read_pass(said(READ_HEADER), protocols, uri.query()).map(str::to_owned);
+    upgrade
+        .max_message_size(SESSION_MESSAGE_BYTES)
+        .max_frame_size(SESSION_MESSAGE_BYTES)
+        .protocols([SOCKET_PROTOCOL])
+        .on_upgrade(move |socket| relayed_socket(socket, source, url, pass))
 }
 
 fn unreached(status: StatusCode, said: impl std::fmt::Display) -> Response {
@@ -100,13 +109,15 @@ impl Attached {
     }
 }
 
-async fn relayed_socket(mut socket: WebSocket, source: Client, url: String) {
+async fn relayed_socket(mut socket: WebSocket, source: Client, url: String, pass: Option<String>) {
     let unbounded = WebSocketConfig {
         max_message_size: None,
         max_frame_size: None,
         ..WebSocketConfig::default()
     };
-    let connected = source.websocket(url, Some(unbounded)).await;
+    let connected = source
+        .websocket(url, pass.as_deref(), Some(unbounded))
+        .await;
     let Ok(far) = connected else {
         let _ = socket.close().await;
         return;

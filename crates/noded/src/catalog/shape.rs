@@ -2,9 +2,9 @@
 //! op, its query and its reply reach, cut out of the code's `ducktape.schema` section.
 use std::collections::BTreeMap;
 
+use abi::section::schema::{SECTION, roots};
 use borsh::BorshDeserialize;
 use borsh::schema::{BorshSchemaContainer, Declaration, Definition, Fields};
-use programs_sdk::schema::{SECTION, roots};
 
 use crate::wire::Shape;
 
@@ -77,9 +77,9 @@ fn declared_by(definition: &Definition) -> Vec<Declaration> {
 
 #[cfg(test)]
 mod tests {
+    use abi::section::schema::{SECTION, interface};
     use borsh::schema::BorshSchemaContainer;
     use borsh::{BorshDeserialize, BorshSchema, BorshSerialize};
-    use programs_sdk::schema::{Interface, SECTION};
 
     #[derive(BorshSerialize, BorshDeserialize, BorshSchema)]
     enum Op {
@@ -126,7 +126,7 @@ mod tests {
 
     #[test]
     fn a_programs_shape_is_its_op_its_query_and_its_reply_each_cut_to_what_it_reaches() {
-        let interface = BorshSchemaContainer::for_type::<Interface<Op, Query, Listed, ()>>();
+        let interface = interface::<Op, Query, Listed>("halo", &[], &[]);
         let code = code_carrying(SECTION, &borsh::to_vec(&interface).unwrap());
         let shape = super::shape_of("halo", &code).expect("a shape");
         assert_eq!(shape.id, "halo");

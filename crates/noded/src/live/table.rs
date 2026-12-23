@@ -1,10 +1,10 @@
 //! The relay's table task: the one owner of the session table, the live lane's writers and the
-//! set of programs a block moved. Sessions, lane readers and the re-check send it events in one
-//! order; what reads a client or a peer goes on once the table has handled what it heard.
-use std::collections::BTreeSet;
+//! rooms, sessions and words a block moved. Sessions, lane readers and the re-check send it events in
+//! one order; what reads a client or a peer goes on once the table has handled what it heard.
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use abi::ProgramId;
 use abi::live::Grant;
 use bytes::Bytes;
 use commonware_cryptography::ed25519::PublicKey;
@@ -12,31 +12,60 @@ use commonware_runtime::telemetry::metrics::Counter;
 use live_wire::{Account, Alias, DatagramHeader, Forward, GroupHeader, RequestId, Speaker};
 use tokio::sync::{Notify, mpsc, oneshot};
 
+use super::grants::{Rows, Whose};
 use super::lane::Lanes;
-use super::said::{Borne, Said, Topic, Wording};
+use super::said::{Judged, Said, Topic, Wording};
 use super::session::{Out, Outlet, Sent};
 use super::tracks::{self, Ask, Effect, GoingAway, Held, Recheck, SessionId, State};
 
-/// What blocks moved that a decision here was read from: the programs whose grants did, and
-/// whether the identity, crosspond and sessions roles' states did.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// What a re-check reads again: rooms by namespace, and the sessions and words blocks moved.
+#[derive(Default)]
 pub(super) struct Dirty {
-    pub programs: BTreeSet<ProgramId>,
-    pub identity: bool,
-    pub links: bool,
-    pub sessions: bool,
+    pub rooms: BTreeMap<String, Whose>,
+    pub sessions: BTreeSet<SessionId>,
+    pub words: BTreeSet<(PublicKey, Topic)>,
 }
 
 impl Dirty {
+    pub fn of_account(account: Account, room: String) -> Dirty {
+        let mut dirty = Dirty::default();
+        dirty.room(room, Whose::Accounts([account].into()));
+        dirty
+    }
+
+    pub fn of_session(id: SessionId) -> Dirty {
+        Dirty {
+            sessions: [id].into(),
+            ..Dirty::default()
+        }
+    }
+
+    pub fn of_word(peer: PublicKey, topic: Topic) -> Dirty {
+        Dirty {
+            words: [(peer, topic)].into(),
+            ..Dirty::default()
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
-        *self == Dirty::default()
+        self.rooms.is_empty() && self.sessions.is_empty() && self.words.is_empty()
+    }
+
+    pub fn room(&mut self, room: String, whose: Whose) {
+        match self.rooms.entry(room) {
+            Entry::Occupied(mut held) => held.get_mut().join(whose),
+            Entry::Vacant(free) => {
+                free.insert(whose);
+            }
+        }
     }
 
     fn join(&mut self, more: Dirty) {
-        self.programs.extend(more.programs);
-        self.identity |= more.identity;
-        self.links |= more.links;
-        self.sessions |= more.sessions;
+        for (room, whose) in more.rooms {
+            self.room(room, whose);
+        }
+        self.sessions.extend(more.sessions);
+        self.words.extend(more.words);
     }
 }
 
@@ -49,6 +78,7 @@ pub(super) enum Event {
     Welcome {
         account: Account,
         speaker: Option<Speaker>,
+        rows: Option<Rows>,
         outlet: Outlet,
         datagrams: bool,
         reply: oneshot::Sender<Result<SessionId, GoingAway>>,
@@ -149,19 +179,27 @@ pub(super) enum Event {
         reply: oneshot::Sender<()>,
     },
     Moved(Dirty),
+    Wrote(Arc<host::Written>),
     Readopted,
     Due {
         reply: oneshot::Sender<Dirty>,
     },
     RequestsIn {
-        program: ProgramId,
+        room: String,
+        whose: Whose,
         reply: oneshot::Sender<Requests>,
     },
     WaitingIn {
-        program: ProgramId,
+        room: String,
+        whose: Whose,
         reply: oneshot::Sender<Waiting>,
     },
+    SessionActs {
+        id: SessionId,
+        rows: Rows,
+    },
     Sessions {
+        ids: BTreeSet<SessionId>,
         reply: oneshot::Sender<Sessions>,
     },
     Reconcile,
@@ -177,7 +215,7 @@ pub(super) enum Event {
     Said {
         from: PublicKey,
         said: Said,
-        borne: Borne,
+        judged: Judged,
         member: bool,
     },
     Resync {
@@ -194,7 +232,7 @@ pub(super) enum Event {
     },
     RecheckedWord {
         recheck: Recheck,
-        borne: Borne,
+        judged: Judged,
     },
     #[cfg(test)]
     Writers {
@@ -260,10 +298,11 @@ impl<E: crate::Context> Table<E> {
             Event::Welcome {
                 account,
                 speaker,
+                rows,
                 outlet,
                 datagrams,
                 reply,
-            } => self.welcome(account, speaker, outlet, datagrams, reply),
+            } => self.welcome(account, speaker, rows, outlet, datagrams, reply),
             Event::Asked {
                 id,
                 request,
@@ -323,11 +362,13 @@ impl<E: crate::Context> Table<E> {
             Event::Gone { reply } => self.gone.push(reply),
             Event::Reached { reply } => self.reached(reply),
             Event::Moved(dirty) => self.moved(dirty),
+            Event::Wrote(written) => self.wrote(&written),
             Event::Readopted => self.readopted(),
             Event::Due { reply } => self.due(reply),
-            Event::RequestsIn { program, reply } => self.requests_in(program, reply),
-            Event::WaitingIn { program, reply } => self.waiting_in(program, reply),
-            Event::Sessions { reply } => self.sessions(reply),
+            Event::RequestsIn { room, whose, reply } => self.requests_in(&room, &whose, reply),
+            Event::WaitingIn { room, whose, reply } => self.waiting_in(&room, &whose, reply),
+            Event::SessionActs { id, rows } => self.state.session_acts(id, rows),
+            Event::Sessions { ids, reply } => self.sessions(&ids, reply),
             Event::Reconcile => self.reconcile(),
             Event::PeerFresh { from, wording } => self.peer_fresh(from, wording),
             Event::Heard {
@@ -338,9 +379,9 @@ impl<E: crate::Context> Table<E> {
             Event::Said {
                 from,
                 said,
-                borne,
+                judged,
                 member,
-            } => self.said(from, said, borne, member),
+            } => self.said(from, said, judged, member),
             Event::Resync {
                 peer,
                 wording,
@@ -348,7 +389,7 @@ impl<E: crate::Context> Table<E> {
             } => self.resync(peer, wording, reply),
             Event::PeerGone { from } => self.peer_gone(from),
             Event::Standing { dirty, reply } => self.standing(dirty, reply),
-            Event::RecheckedWord { recheck, borne } => self.rechecked_word(recheck, borne),
+            Event::RecheckedWord { recheck, judged } => self.rechecked_word(recheck, judged),
             #[cfg(test)]
             Event::Writers { reply } => self.writers(reply),
             #[cfg(test)]
@@ -362,12 +403,28 @@ impl<E: crate::Context> Table<E> {
         &mut self,
         account: Account,
         speaker: Option<Speaker>,
+        rows: Option<Rows>,
         outlet: Outlet,
         datagrams: bool,
         reply: oneshot::Sender<Result<SessionId, GoingAway>>,
     ) {
         let welcomed = self.step_to(|state| state.welcome(account, speaker, outlet, datagrams));
+        if let (Ok(id), Some(rows)) = (&welcomed, rows) {
+            self.state.session_acts(*id, rows);
+        }
         let _ = reply.send(welcomed);
+    }
+
+    fn requests_in(&self, room: &str, whose: &Whose, reply: oneshot::Sender<Requests>) {
+        let _ = reply.send(self.state.requests_in(room, whose));
+    }
+
+    fn waiting_in(&self, room: &str, whose: &Whose, reply: oneshot::Sender<Waiting>) {
+        let _ = reply.send(self.state.waiting_in(room, whose));
+    }
+
+    fn sessions(&self, ids: &BTreeSet<SessionId>, reply: oneshot::Sender<Sessions>) {
+        let _ = reply.send(self.state.sessions(ids));
     }
 
     fn reached(&self, reply: oneshot::Sender<()>) {
@@ -448,65 +505,35 @@ impl<E: crate::Context> Table<E> {
         let _ = reply.send(self.state.going_away());
     }
 
-    fn moved(&mut self, dirty: Dirty) {
-        let was = self.dirty.clone();
-        self.dirty.join(dirty);
-        let grew = self.dirty != was;
-        if grew {
-            self.rechecks.notify_one();
+    fn moved(&mut self, mut dirty: Dirty) {
+        dirty.rooms.retain(|room, _| self.state.uses(room));
+        if dirty.is_empty() {
+            return;
         }
+        self.dirty.join(dirty);
+        self.rechecks.notify_one();
+    }
+
+    fn wrote(&mut self, written: &host::Written) {
+        let moved = |rows: &Rows| rows.moved_by(written);
+        self.moved(Dirty {
+            rooms: BTreeMap::new(),
+            sessions: self.state.sessions_reading(moved),
+            words: self.state.words_reading(moved),
+        });
     }
 
     fn readopted(&mut self) {
-        let programs = self.state.requested_programs();
+        let rooms = self.state.rooms().into_iter();
         self.moved(Dirty {
-            programs,
-            identity: true,
-            links: true,
-            sessions: true,
+            rooms: rooms.map(|room| (room, Whose::Everyone)).collect(),
+            sessions: self.state.sessions_reading(|_| true),
+            words: self.state.words_reading(|_| true),
         });
     }
 
     fn due(&mut self, reply: oneshot::Sender<Dirty>) {
         let _ = reply.send(std::mem::take(&mut self.dirty));
-    }
-
-    fn requests_in(&mut self, program: ProgramId, reply: oneshot::Sender<Requests>) {
-        let requests = self
-            .state
-            .requests_in(&program)
-            .into_iter()
-            .filter_map(|(id, request, held)| {
-                let account = self.state.session(id)?.account;
-                Some((id, request, held, account))
-            })
-            .collect();
-        let _ = reply.send(requests);
-    }
-
-    fn waiting_in(&mut self, program: ProgramId, reply: oneshot::Sender<Waiting>) {
-        let waiting = self
-            .state
-            .waiting_in(&program)
-            .into_iter()
-            .filter_map(|(id, request, ask)| {
-                let account = self.state.session(id)?.account;
-                Some((id, request, ask, account))
-            })
-            .collect();
-        let _ = reply.send(waiting);
-    }
-
-    fn sessions(&mut self, reply: oneshot::Sender<Sessions>) {
-        let sessions = self
-            .state
-            .sessions()
-            .filter_map(|(id, session)| match &session.speaker {
-                Some(Speaker::Client { key, .. }) => Some((id, key.clone(), session.account)),
-                Some(Speaker::Guest { .. } | Speaker::Leader) | None => None,
-            })
-            .collect();
-        let _ = reply.send(sessions);
     }
 
     fn reconcile(&mut self) {
@@ -552,9 +579,9 @@ impl<E: crate::Context> Table<E> {
         !member
     }
 
-    fn said(&mut self, from: PublicKey, said: Said, borne: Borne, member: bool) {
+    fn said(&mut self, from: PublicKey, said: Said, judged: Judged, member: bool) {
         if self.present(&from, member) {
-            self.step(|state| state.said(from, said, borne, member));
+            self.step(|state| state.said(from, said, judged, member));
         }
     }
 
@@ -562,8 +589,8 @@ impl<E: crate::Context> Table<E> {
         let _ = reply.send(self.state.standing(&dirty));
     }
 
-    fn rechecked_word(&mut self, recheck: Recheck, borne: Borne) {
-        self.step(|state| state.rechecked_word(recheck, borne));
+    fn rechecked_word(&mut self, recheck: Recheck, judged: Judged) {
+        self.step(|state| state.rechecked_word(recheck, judged));
     }
 
     fn heard(&mut self, from: PublicKey, forward: Forward, member: bool) {

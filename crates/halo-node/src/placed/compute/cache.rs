@@ -84,11 +84,15 @@ struct Manifest {
     line: Option<String>,
     #[serde(default)]
     build_from_nothing: Option<u64>,
-    #[serde(default, skip_serializing)]
+    #[serde(default)]
     room_a_first_run_took: u64,
 }
 
 impl Manifest {
+    fn own_record(&self) -> Option<u64> {
+        (self.build_from_nothing).or_else(|| self.earlier_record())
+    }
+
     fn earlier_record(&self) -> Option<u64> {
         let bytes = self.layer?.bytes;
         Some(match self.room_a_first_run_took {
@@ -304,8 +308,6 @@ impl Line {
         };
         let seated = lending == Lending::Lent;
         manifest.layer = manifest.layer.filter(|layer| layer.seated == seated);
-        let record = (manifest.build_from_nothing).or_else(|| manifest.earlier_record());
-        manifest.build_from_nothing = record;
         let line = Line {
             manifest,
             ..Line::empty(dir)
@@ -608,7 +610,7 @@ impl Cache {
         };
         held.unleased();
         let to_build_again = match held.leases {
-            0 => (held.manifest.build_from_nothing)
+            0 => (held.manifest.own_record())
                 .map(|record| record.saturating_add(self.copied_first(&held))),
             _ => None,
         };
@@ -648,7 +650,7 @@ impl Cache {
         let largest = largest_build(&lines);
         let left = going.iter().map(|(folder, key)| {
             let line = lines.iter().find(|line| line.key == *key);
-            let record = line.and_then(|line| line.manifest.build_from_nothing);
+            let record = line.and_then(|line| line.manifest.own_record());
             let written = written_so_far(folder, &mut BTreeSet::new());
             record.unwrap_or(largest).saturating_sub(written)
         });
@@ -743,7 +745,7 @@ fn added(
     fs::rename(cache, &layer).map_err(said(&layer))?;
     let mut manifest = held.manifest.clone();
     manifest.next = number + 1;
-    if from_nothing || manifest.build_from_nothing.is_none() {
+    if from_nothing {
         manifest.build_from_nothing = Some(bytes);
     }
     let laid = Layer {

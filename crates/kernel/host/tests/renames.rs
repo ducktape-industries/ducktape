@@ -9,15 +9,15 @@ use abi::role;
 use abi::{HashKind, HostOp, HostReply, Origin, Outcome, Receipt};
 use blob::contract as blobs;
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
+use fixture_halo as halo;
 use fixture_probe::{RENAMED_AS, RENAMES, Reply, Step};
 use fixture_programs::Change;
 use fixture_wasm::{
     ACCESS, AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, PROBE, PROGRAMS, VALSET,
 };
-use halo_contract as halo;
 use host::{
-    Applied, Block, BlockId, Founding, Genesis, Host, Layer, Limits, NETWORK, Places, Submission,
-    Tip,
+    Applied, Block, BlockId, Founding, Genesis, Host, Layer, Limits, NETWORK, OUT_OF_FUEL, Places,
+    Submission, Tip,
 };
 
 const SIGNER: &[u8] = b"signer";
@@ -79,20 +79,17 @@ fn genesis() -> Genesis {
             founding(
                 "halo",
                 HALO,
-                abi::encode(&halo::Genesis {
-                    lanes: Vec::new(),
-                    grants: Vec::new(),
-                }),
+                abi::encode(&halo::Genesis { lanes: Vec::new() }),
             ),
             founding("access", ACCESS, Vec::new()),
         ],
-        views: Vec::new(),
+        blobs: Vec::new(),
         hooks: Vec::new(),
-        limits: Limits::default(),
+        limits: Some(Limits::default()),
         epoch_length: 1_000,
         time: TIME,
         member_cap: 16,
-        namespaces: Vec::new(),
+        founder: None,
         queries: validators::QueryPolicy::Signed,
     }
 }
@@ -657,6 +654,44 @@ fn a_program_that_fills_a_role_holds_a_rename_it_refuses_and_one_that_fills_none
             let programs = host.programs().unwrap();
             assert!(programs.contains_key(VALSET_RENAMED), "{label}");
         }
+    });
+}
+
+#[test]
+fn a_follower_that_never_ends_spends_neither_the_block_nor_what_another_follows_on() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut genesis = genesis();
+        genesis
+            .programs
+            .push(founding("other", PROBE, abi::encode(&Vec::<Step>::new())));
+        let mut host = Host::found(context, "net", dir.path(), block_id(0), genesis)
+            .await
+            .unwrap()
+            .0;
+        let (_, spins) = follow(vec![Step::Spin]);
+
+        host.apply(block(
+            1,
+            vec![("other", spins), follow(Vec::new()), rename()],
+        ))
+        .await
+        .unwrap();
+        let applied = host.apply(block(2, Vec::new())).await.unwrap();
+
+        let told: Vec<_> = ["other", "probe"]
+            .iter()
+            .flat_map(|name| applied.admissions.iter().filter(|told| told.program == *name))
+            .collect();
+        assert!(
+            matches!(&told[0].outcome, Outcome::Rejected(refusal) if refusal.sentence == OUT_OF_FUEL),
+            "{told:?}"
+        );
+        assert!(matches!(told[1].outcome, Outcome::Applied { .. }), "{told:?}");
+        assert_eq!(
+            value(&ask(&host, RENAMED, vec![get(RENAMED_AS)]).await.unwrap()),
+            Some(abi::encode(&("probe".to_owned(), RENAMED.to_owned())))
+        );
     });
 }
 

@@ -5,11 +5,11 @@ use abi::kernel::validators;
 use abi::role;
 use abi::{Outcome, Principal};
 use commonware_runtime::{Runner as _, deterministic};
+use fixture_halo as halo;
 use fixture_probe::{Reply, Step};
 use fixture_wasm::{
     ACCESS, AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, PROBE, PROGRAMS, VALSET,
 };
-use halo_contract as halo;
 use host::{Block, BlockId, Founding, Genesis, Host, Limits, Submission, Tip};
 
 const SIGNER: &[u8] = b"signer";
@@ -59,20 +59,17 @@ fn genesis() -> Genesis {
             founding(
                 "halo",
                 HALO,
-                abi::encode(&halo::Genesis {
-                    lanes: Vec::new(),
-                    grants: Vec::new(),
-                }),
+                abi::encode(&halo::Genesis { lanes: Vec::new() }),
             ),
             founding("access", ACCESS, Vec::new()),
         ],
-        views: Vec::new(),
+        blobs: Vec::new(),
         hooks: Vec::new(),
-        limits: Limits::default(),
+        limits: Some(Limits::default()),
         epoch_length: 1_000,
         time: TIME,
         member_cap: 16,
-        namespaces: Vec::new(),
+        founder: None,
         queries: validators::QueryPolicy::Signed,
     }
 }

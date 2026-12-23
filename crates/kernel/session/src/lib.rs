@@ -5,15 +5,18 @@
 mod tests;
 pub mod wire;
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::ops::Bound;
 
 use abi::session::{Call, Input, Log, Tick, Write};
+use abi::version::Version;
 use abi::{
     Cause, CryptoOp, Entry, Env, HostOp, HostReply, Invocation, Origin, Principal, ProgramCall,
     ProgramId, Refusal, Roles, Root, Scan, reason,
 };
 use borsh::{BorshDeserialize, BorshSerialize};
-use runtime::{Code, Host, Runtime};
+use runtime::{Code, Host, Limits, Runtime, price};
 use sha2::{Digest as _, Sha256};
 
 pub type State = BTreeMap<Vec<u8>, Vec<u8>>;
@@ -29,6 +32,20 @@ pub fn sha256(bytes: &[u8]) -> [u8; 32] {
 
 pub fn state_root(state: &State) -> Root {
     abi::session::state_root(state.iter(), &mut sha256)
+}
+
+const INPUT_FUEL: u64 = 200_000_000;
+const INPUT_MEMORY: u64 = 256 << 20;
+
+pub fn bounded() -> Runtime {
+    Runtime::bounded(INPUT_FUEL, INPUT_MEMORY)
+}
+
+pub fn runtime(version: u64, founded: Limits) -> Runtime {
+    match version >= Version::Limits as u64 {
+        true => bounded(),
+        false => Runtime::counted(founded),
+    }
 }
 
 /// What a session's program runs under.
@@ -144,6 +161,7 @@ impl Engine {
             base: &self.state,
             writes: BTreeMap::new(),
             crypto: self.crypto,
+            runtime: &self.runtime,
             version: self.setting.version,
         };
         let invocation = Invocation {
@@ -230,6 +248,7 @@ struct Overlay<'s> {
     base: &'s State,
     writes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     crypto: Crypto,
+    runtime: &'s Runtime,
     version: u64,
 }
 
@@ -241,39 +260,73 @@ impl Overlay<'_> {
         }
     }
 
-    fn scan(&self, scan: &Scan) -> Vec<Entry> {
-        let mut merged = admitted(self.base, scan);
-        for (key, written) in self.writes.iter().filter(|(key, _)| scan.admits(key)) {
-            match written {
-                Some(value) => merged.insert(key, value),
-                None => merged.remove(key.as_slice()),
+    fn scan(&self, scan: &Scan, fuel: &mut Option<u64>) -> HostReply {
+        let mut base = ranged(self.base, scan).peekable();
+        let mut writes = ranged(&self.writes, scan).peekable();
+        let merged = std::iter::from_fn(|| {
+            let order = match (base.peek(), writes.peek()) {
+                (None, None) => return None,
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (Some((kept, _)), Some((written, _))) => match scan.reverse {
+                    false => kept.cmp(written),
+                    true => written.cmp(kept),
+                },
             };
+            match order {
+                Ordering::Less => base.next().map(|(key, value)| (key, Some(value))),
+                Ordering::Equal => {
+                    base.next();
+                    writes.next().map(|(key, value)| (key, value.as_ref()))
+                }
+                Ordering::Greater => writes.next().map(|(key, value)| (key, value.as_ref())),
+            }
+        });
+        self.passed(merged, scan, fuel)
+    }
+
+    fn committed_scan(&self, scan: &Scan, fuel: &mut Option<u64>) -> HostReply {
+        let rows = ranged(self.base, scan).map(|(key, value)| (key, Some(value)));
+        self.passed(rows, scan, fuel)
+    }
+
+    fn passed<'r>(
+        &self,
+        rows: impl Iterator<Item = (&'r Vec<u8>, Option<&'r Vec<u8>>)>,
+        scan: &Scan,
+        fuel: &mut Option<u64>,
+    ) -> HostReply {
+        let limit = scan.limit.map_or(usize::MAX, |limit| limit as usize);
+        let mut entries = Vec::new();
+        for (key, value) in rows {
+            if entries.len() == limit {
+                break;
+            }
+            let price = price::scanned(key, value.map(Vec::as_slice).unwrap_or_default());
+            if !self.runtime.charge(fuel, price) {
+                return HostReply::Refused(Refusal::new(reason::CAPACITY, runtime::OUT_OF_FUEL));
+            }
+            entries.extend(value.map(|value| Entry {
+                key: key.clone(),
+                value: value.clone(),
+            }));
         }
-        entries(merged, scan)
-    }
-
-    fn committed_scan(&self, scan: &Scan) -> Vec<Entry> {
-        entries(admitted(self.base, scan), scan)
+        HostReply::Entries(entries)
     }
 }
 
-fn admitted<'s>(state: &'s State, scan: &Scan) -> BTreeMap<&'s [u8], &'s [u8]> {
-    state
-        .iter()
-        .filter(|(key, _)| scan.admits(key))
-        .map(|(key, value)| (key.as_slice(), value.as_slice()))
-        .collect()
-}
+type Rows<'r, V> = Box<dyn Iterator<Item = (&'r Vec<u8>, &'r V)> + 'r>;
 
-fn entries(range: BTreeMap<&[u8], &[u8]>, scan: &Scan) -> Vec<Entry> {
-    let limit = scan.limit.map_or(usize::MAX, |limit| limit as usize);
-    let entry = |(key, value): (&[u8], &[u8])| Entry {
-        key: key.to_vec(),
-        value: value.to_vec(),
+fn ranged<'r, V>(rows: &'r BTreeMap<Vec<u8>, V>, scan: &Scan) -> Rows<'r, V> {
+    let lo = scan.lo.as_slice();
+    let hi = match &scan.hi {
+        Some(hi) => Bound::Excluded(hi.as_slice().max(lo)),
+        None => Bound::Unbounded,
     };
+    let range = rows.range::<[u8], _>((Bound::Included(lo), hi));
     match scan.reverse {
-        false => range.into_iter().take(limit).map(entry).collect(),
-        true => range.into_iter().rev().take(limit).map(entry).collect(),
+        false => Box::new(range),
+        true => Box::new(range.rev()),
     }
 }
 
@@ -285,7 +338,7 @@ impl Host for Overlay<'_> {
         self.version
     }
 
-    async fn call(&mut self, op: HostOp, _fuel: &mut Option<u64>) -> HostReply {
+    async fn call(&mut self, op: HostOp, fuel: &mut Option<u64>) -> HostReply {
         match op {
             HostOp::Get(key) => HostReply::Value(self.get(&key)),
             HostOp::Set { key, value } => {
@@ -296,9 +349,9 @@ impl Host for Overlay<'_> {
                 self.writes.insert(key, None);
                 HostReply::Done
             }
-            HostOp::Scan(scan) => HostReply::Entries(self.scan(&scan)),
+            HostOp::Scan(scan) => self.scan(&scan, fuel),
             HostOp::CommittedGet(key) => HostReply::Value(self.base.get(&key).cloned()),
-            HostOp::CommittedScan(scan) => HostReply::Entries(self.committed_scan(&scan)),
+            HostOp::CommittedScan(scan) => self.committed_scan(&scan, fuel),
             HostOp::Crypto(op) => (self.crypto)(op),
             HostOp::Event(_) | HostOp::Output(_) | HostOp::Respond(_) => HostReply::Done,
             HostOp::BlobPutAlone { .. }

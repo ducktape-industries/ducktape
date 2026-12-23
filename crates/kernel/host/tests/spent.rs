@@ -9,14 +9,14 @@ use abi::kernel::validators;
 use abi::role;
 use abi::{Entry, HostOp, HostReply, Outcome, Refusal, Scan, reason};
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic, tokio};
+use fixture_halo as halo;
 use fixture_probe::{Reply, Step};
 use fixture_wasm::{
     ACCESS, AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, PROBE, PROGRAMS, VALSET,
 };
-use halo_contract as halo;
 use host::{
-    ANCHOR_WINDOW, Block, BlockId, Founding, Genesis, Host, INDEXED_AT, LOCAL, Layer, Limits,
-    SPENT, Submission, Tip,
+    ANCHOR_WINDOW, Block, BlockId, Founding, Genesis, Host, INDEXED_AT, LACKED_AT, LOCAL, Layer,
+    Limits, SPENT, Submission, Tip,
 };
 use state::Storage;
 
@@ -79,20 +79,17 @@ fn genesis(network: &[u8]) -> Genesis {
             founding(
                 "halo",
                 HALO,
-                abi::encode(&halo::Genesis {
-                    lanes: Vec::new(),
-                    grants: Vec::new(),
-                }),
+                abi::encode(&halo::Genesis { lanes: Vec::new() }),
             ),
             founding("access", ACCESS, Vec::new()),
         ],
-        views: Vec::new(),
+        blobs: Vec::new(),
         hooks: Vec::new(),
-        limits: Limits::default(),
+        limits: Some(Limits::default()),
         epoch_length: 1_000,
         time: TIME,
         member_cap: 16,
-        namespaces: Vec::new(),
+        founder: None,
     }
 }
 
@@ -187,7 +184,7 @@ fn indexed(host: &Host<Ctx>) -> BTreeSet<Vec<u8>> {
         .unwrap()
         .into_iter()
         .map(|entry| entry.key)
-        .filter(|key| key != INDEXED_AT)
+        .filter(|key| ![INDEXED_AT, LACKED_AT].contains(&key.as_slice()))
         .collect()
 }
 
@@ -515,7 +512,7 @@ fn bench_spent_commit_forget_and_rebuild() {
                 .scan(LOCAL, &Scan::prefix(b""))
                 .unwrap()
                 .len()
-                - 1;
+                - 2;
             assert_eq!(host.height().unwrap(), height);
             drop(host);
             let started = Instant::now();

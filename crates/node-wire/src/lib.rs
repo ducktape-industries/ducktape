@@ -8,13 +8,13 @@ pub mod storage;
 pub mod traffic;
 
 pub use setup::{
-    Join, OnboardingAsk, OnboardingFile, OnboardingPage, Setup, SetupAnswer, SetupAsk, Shape,
-    ShapesAsk, Signed, Waiting, Watching,
+    Join, OnboardingAsk, OnboardingFile, OnboardingPage, Said, Setup, SetupAnswer, SetupAsk, Shape,
+    ShapesAsk, Waiting, Watching,
 };
 
 use abi::Receipt;
 use abi::chain::{Body, Layer, Preconfirm, Tip};
-use abi::{ProgramId, Refusal, Root};
+use abi::{ProgramId, Refusal, Root, reason};
 use borsh::{BorshDeserialize, BorshSerialize};
 
 pub const NODE_CONTRACT: u32 = 13;
@@ -23,9 +23,38 @@ pub const CONSENT: &str = "$consent";
 pub const HOLD_HEADER: &str = "ducktape-hold";
 pub const OUTCOMES_HEADER: &str = "ducktape-blob-outcomes";
 pub const READ_HEADER: &str = "ducktape-read";
-pub const READ_PARAM: &str = "read";
+pub const SOCKET_PROTOCOL: &str = "ducktape";
+const SOCKET_READ: &str = "ducktape-read.";
+const EARLIER_READ: &str = "read=";
 pub const HISTORY_WINDOW: u64 = 1024;
 pub const MOST_LISTED: u32 = HISTORY_WINDOW as u32 + 1;
+pub const SUBMIT_BODY_BYTES: usize = abi::BLOCK_BYTES + size_of::<u32>() + size_of::<bool>();
+const REQUEST_HEAD_BYTES: usize = 16 << 10;
+pub const SESSION_MESSAGE_BYTES: usize = SUBMIT_BODY_BYTES + REQUEST_HEAD_BYTES;
+
+/// The subprotocols a browser offers a socket to carry its read pass, since it can set no header.
+/// The node takes `SOCKET_PROTOCOL` of them, and never a pass in the URL, which is logged.
+pub fn socket_protocols(pass: &str) -> [String; 2] {
+    [SOCKET_PROTOCOL.to_owned(), format!("{SOCKET_READ}{pass}")]
+}
+
+/// The read pass a request carries, of its `READ_HEADER`, its `Sec-WebSocket-Protocol` and its URL's
+/// query, where an app from before `capabilities::READ_PROTOCOL` puts it and no client here does.
+pub fn read_pass<'a>(
+    header: Option<&'a str>,
+    protocols: Option<&'a str>,
+    query: Option<&'a str>,
+) -> Option<&'a str> {
+    let offered = || {
+        let mut offered = protocols?.split(',').map(str::trim);
+        offered.find_map(|protocol| protocol.strip_prefix(SOCKET_READ))
+    };
+    let earlier = || {
+        let mut pairs = query?.split('&');
+        pairs.find_map(|pair| pair.strip_prefix(EARLIER_READ))
+    };
+    header.or_else(offered).or_else(earlier)
+}
 
 pub mod route {
     pub const STATUS: &str = "/v1/status";
@@ -33,7 +62,6 @@ pub mod route {
     pub const CAPABILITIES: &str = "/v1/capabilities";
     pub const TRAFFIC: &str = "/v1/traffic";
     pub const STORAGE: &str = "/v1/storage";
-    pub const STORAGE_HOLDINGS: &str = "/v1/storage/holdings";
     pub const SUBMIT: &str = "/v1/submit";
     pub const QUERY: &str = "/v1/query";
     pub const SCAN: &str = "/v1/scan";
@@ -52,6 +80,7 @@ pub mod route {
     pub const PROGRAMS: &str = "/v1/programs";
     pub const CATALOG: &str = "/v1/catalog";
     pub const CATALOG_PUT: &str = "/v1/catalog/put";
+    pub const CORE: &str = "/v1/core";
     pub const CONSENT: &str = "/v1/consent";
     /// `/v1/changes/<program>[?keys]`: a websocket of each block's writes
     /// to the program (`?keys`: the keys alone), a ping carrying the block's
@@ -75,7 +104,9 @@ pub mod route {
     pub const PROVE_CHANGES: &str = "/v1/prove/changes";
     pub const SESSION: &str = "/v1/session";
     pub const ADMIN: &str = "/v1/admin";
+    /// What an app before the setup channel took each ask once spoke, answered 426 alone.
     pub const SETUP: &str = "/v1/setup";
+    pub const SETUP_ASK: &str = "/v1/setup/ask";
     pub const ACCESS: &str = "/v1/access";
     pub const SYNC: &str = "/v1/sync";
     pub const SYNC_HOLD: &str = "/v1/sync/hold";
@@ -324,6 +355,21 @@ pub struct SessionAsk {
     pub asked: SessionAsked,
 }
 
+impl SessionAsk {
+    pub fn message(&self) -> Result<Vec<u8>, Refusal> {
+        let message = abi::encode(self);
+        let bytes = message.len();
+        let too_long = bytes > SESSION_MESSAGE_BYTES;
+        if too_long {
+            let why = format!(
+                "the ask is {bytes} bytes and a session takes at most {SESSION_MESSAGE_BYTES} in one"
+            );
+            return Err(Refusal::new(reason::CAPACITY, why));
+        }
+        Ok(message)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub enum SessionAsked {
     Route { route: SessionRoute, body: Vec<u8> },
@@ -492,6 +538,42 @@ pub use abi::role::halo::CatalogAsk;
 pub struct CatalogPage {
     pub offered: Vec<Offered>,
     pub next: Option<String>,
+}
+
+/// The kind of the blob a network keeps a node or a halo binary as.
+pub const CORE_KIND: &str = "core";
+
+/// Asks for the core the node's release channel offers, once each binary of it named here is on the
+/// node's disk, where `/v1/catalog/put` puts it from.
+#[derive(Clone, Debug, Default, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct CoreAsk {
+    pub take: Vec<abi::BlobId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct CoreOffer {
+    /// The key of the node that answers.
+    pub node: Vec<u8>,
+    /// The newest protocol version that node itself executes.
+    pub executes: u64,
+    /// The commit the offered core was built from, as a node that runs it tells it (`Runs`).
+    pub commit: Option<abi::BlobId>,
+    /// Empty where the channel's core is older than the node's own: no network goes back to it.
+    pub platforms: Vec<CorePlatform>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct CorePlatform {
+    pub name: String,
+    pub node: CoreBinary,
+    pub halo: CoreBinary,
+}
+
+/// A binary as the blob of kind `core` a network keeps it as, and the binary's own length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct CoreBinary {
+    pub blob: abi::BlobId,
+    pub len: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]

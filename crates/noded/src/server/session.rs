@@ -23,12 +23,12 @@ use http_body_util::BodyExt as _;
 use tokio::sync::{mpsc, watch};
 use tower::ServiceExt as _;
 
-use super::{Reply, SUBMIT_BODY_BYTES, closing};
+use super::{Reply, closing};
 use crate::changes::{Newest, Writing};
 use crate::standing::{Over, Shared};
 use crate::wire::{
-    Follow, Head, OUTCOMES_HEADER, READ_HEADER, SessionAsk, SessionAsked, SessionRoute,
-    SessionTold, Told, Watch, route,
+    Follow, Head, OUTCOMES_HEADER, READ_HEADER, SESSION_MESSAGE_BYTES, SessionAsk, SessionAsked,
+    SessionRoute, SessionTold, Told, Watch, route,
 };
 
 /// What a session's follows are answered by.
@@ -80,8 +80,6 @@ fn why(over: Over) -> String {
 }
 
 const AT_ONCE: usize = 200;
-const HEAD_BYTES: usize = 16 << 10;
-const ASK_BYTES: usize = SUBMIT_BODY_BYTES + HEAD_BYTES;
 
 pub(crate) fn sessioned(routes: Router, following: impl Followed) -> Router {
     let session = session(routes.clone(), following);
@@ -92,7 +90,9 @@ fn session(asked: Router, following: impl Followed) -> MethodRouter {
     let session = move |upgrade: WebSocketUpgrade| {
         let asked = asked.clone();
         let following = following.clone();
-        let upgrade = upgrade.max_message_size(ASK_BYTES).max_frame_size(ASK_BYTES);
+        let upgrade = upgrade
+            .max_message_size(SESSION_MESSAGE_BYTES)
+            .max_frame_size(SESSION_MESSAGE_BYTES);
         async move {
             upgrade.on_upgrade(move |socket| async move {
                 let (client, asks) = socket.split();

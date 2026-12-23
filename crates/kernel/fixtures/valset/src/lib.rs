@@ -6,10 +6,11 @@ pub const VALIDATORS: &[u8] = b"validators";
 pub const RESIDENTS: &[u8] = b"residents";
 pub const QUERIES: &[u8] = b"queries";
 pub const HALOLESS: &[u8] = b"haloless";
+pub const SETTINGS: &[u8] = b"settings";
 
-use ::program::schema;
 use abi::carrier::valset::Invite;
 use abi::kernel::validators::{QueryPolicy, Read, Reply};
+use abi::section::schema;
 use borsh::{BorshDeserialize, BorshSchema, BorshSerialize};
 
 #[derive(BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -45,7 +46,12 @@ pub enum Voted {
 }
 
 pub fn interface() -> std::io::Result<Vec<u8>> {
-    schema::interface::<Op, Read, Reply>(&[schema::returns::<Voted>("Vote")])
+    let returning = [schema::returns::<Voted>("Vote")];
+    borsh::to_vec(&schema::interface::<Op, Read, Reply>(
+        "valset",
+        &returning,
+        &[],
+    ))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -55,7 +61,7 @@ mod program {
     use abi::{Env, Origin, Refusal, reason};
     use program::{Execute, Program, Query, Reads};
 
-    use crate::{HALOLESS, Motion, Op, QUERIES, RESIDENTS, VALIDATORS, Voted};
+    use crate::{HALOLESS, Motion, Op, QUERIES, RESIDENTS, SETTINGS, VALIDATORS, Voted};
 
     struct Valset;
 
@@ -174,7 +180,15 @@ mod program {
         }
 
         fn init(ctx: &mut Execute, _env: &Env, params: &[u8]) -> Result<(), Refusal> {
-            let (genesis, founding): (Genesis, ([u8; 32], u64, u64)) = abi::decode(params)?;
+            type Founding = ([u8; 32], u64, u64);
+            type Settings = std::collections::BTreeMap<String, Vec<u8>>;
+            let (genesis, founding) = match abi::decode::<(Genesis, Founding, Settings)>(params) {
+                Ok((genesis, founding, settings)) => {
+                    ctx.set(SETTINGS, abi::encode(&settings));
+                    (genesis, founding)
+                }
+                Err(_) => abi::decode::<(Genesis, Founding)>(params)?,
+            };
             ctx.set(b"protocol/start", abi::encode(&(0u8, founding)));
             ctx.set(VALIDATORS, abi::encode(&genesis.validators));
             ctx.set(QUERIES, abi::encode(&genesis.queries));
@@ -307,6 +321,10 @@ mod program {
                         .collect(),
                 ),
                 Ask::Members => Reply::Members([roster.validators, roster.residents].concat()),
+                Ask::Settings => match ctx.get(SETTINGS) {
+                    Some(voted) => Reply::Settings(abi::decode(&voted)?),
+                    None => return Err(program::kernel_unasked(&Ask::Settings)),
+                },
                 other => return Err(program::kernel_unasked(&other)),
             };
             ctx.respond(abi::encode(&reply));

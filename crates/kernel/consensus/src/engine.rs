@@ -1,6 +1,7 @@
 use std::num::{NonZeroU16, NonZeroU64, NonZeroUsize};
 
 use commonware_consensus::marshal::standard::Inline;
+use commonware_consensus::simplex::Listening;
 use commonware_consensus::simplex::config::{Config, Floor, ForwardPolicy, SkipBudget, SkipPolicy};
 use commonware_consensus::simplex::elector::{Config as ElectorConfig, Elector as _};
 use commonware_consensus::simplex::scheme::ed25519::Scheme;
@@ -43,6 +44,7 @@ pub(crate) struct Epoch {
     pub votes: Votes,
     pub opening: Opening,
     pub pace: Pace,
+    pub listening: Listening<PublicKey>,
 }
 
 pub(crate) struct Engine {
@@ -130,6 +132,7 @@ impl Engine {
                 },
             );
             let _ = engine
+                .listening(epoch.listening)
                 .start(lanes.vote, lanes.certificate, lanes.resolver)
                 .await;
         });
@@ -188,12 +191,8 @@ fn anchored_in(anchor: &Anchor, epoch: u64) -> Option<EngineFloor> {
     in_the_epoch.then(|| Floor::Finalized(certificate.clone()))
 }
 
-pub fn journals(partition: &str) -> String {
-    format!("{partition}-simplex-")
-}
-
 pub(crate) fn journal(partition: &str, epoch: u64) -> String {
-    format!("{}{epoch}", journals(partition))
+    format!("{partition}-simplex-{epoch}")
 }
 
 const SWEPT: u8 = 0;

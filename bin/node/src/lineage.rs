@@ -1,15 +1,13 @@
 //! A programs vote's Set held, before the node signs it, to the source live under its name: the
 //! candidate's stamp descends from live Sources (an ancestor only in a rollback vote); unstamped
-//! live code takes any stamp, and a repository this network's forge doesn't hold is the vote's.
-use abi::role;
+//! live code takes any stamp, and what no program in the forge role holds is left to the vote.
+use abi::section::source::{SECTION, Source};
+use abi::{ProgramId, Roles, role};
 use host::Layer;
 use noded::{Client, Workspace};
-use programs_sdk::source::{SECTION, Source};
 use serde_json::{Value, json};
 
 use crate::{Sentence as _, json as spoken};
-
-const FORGE: &str = forge_contract::PROGRAM;
 
 pub async fn checked(
     workspace: &Workspace,
@@ -81,47 +79,105 @@ pub async fn checked(
             stamped.repo, live_source.repo
         )));
     }
-    let forge = spoken::followed(workspace, client, || Ok(key.clone()), FORGE).await?;
-    let repository = forge
-        .encode_query(&json!({"repo": {"repo": live_source.repo}}))
-        .sentence()?;
-    let asked_repository = spoken::asked(
-        client,
-        &key,
-        &status,
-        FORGE,
-        repository,
-        Layer::Preconfirmed,
-    )
-    .await;
-    if !forge_holds(&candidate.program, asked_repository)? {
+    let ask = async |forge: &ProgramId, query: Value| {
+        let interface = spoken::of_role(workspace, client, &status, role::FORGE)
+            .await
+            .map_err(Unanswered::Unread)?;
+        let request = interface
+            .encode_query(&query)
+            .map_err(|fault| Unanswered::Unread(fault.to_string()))?;
+        let answer = spoken::asked(client, &key, &status, forge, request, Layer::Preconfirmed)
+            .await
+            .map_err(Unanswered::Asked)?;
+        spoken::reply(&interface, forge, &answer).map_err(Unanswered::Unread)
+    };
+    let set = Set {
+        program: &candidate.program,
+        live: &live_source,
+        stamped: &stamped,
+        rollback,
+    };
+    if let Lineage::LeftToTheVote(why) = lineage(&status.roles, &set, ask).await? {
         eprintln!(
-            "Set {}: this network's forge holds no repository {}, so its source lineage is left to the vote",
-            candidate.program, live_source.repo
+            "Set {}: {why}, so its source lineage is left to the vote",
+            candidate.program
         );
-        return Ok(());
     }
-    let request = forge
-        .encode_query(&json!({"compare": {
-            "repo": live_source.repo,
-            "from": {"oid": live_source.commit},
-            "into": {"oid": stamped.commit},
-        }}))
-        .sentence()?;
-    let answer = spoken::ask(client, &key, &status, FORGE, request, Layer::Preconfirmed).await?;
-    let compared = spoken::reply(&forge, FORGE, &answer)?;
+    Ok(())
+}
+
+struct Set<'a> {
+    program: &'a str,
+    live: &'a Source,
+    stamped: &'a Source,
+    rollback: bool,
+}
+
+#[derive(Debug, PartialEq)]
+enum Lineage {
+    Held,
+    LeftToTheVote(String),
+}
+
+#[derive(Debug)]
+enum Unanswered {
+    Asked(node_client::Error),
+    Unread(String),
+}
+
+impl std::fmt::Display for Unanswered {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Unanswered::Asked(failed) => failed.fmt(out),
+            Unanswered::Unread(why) => out.write_str(why),
+        }
+    }
+}
+
+async fn lineage(
+    roles: &Roles,
+    set: &Set<'_>,
+    ask: impl AsyncFn(&ProgramId, Value) -> Result<Value, Unanswered>,
+) -> Result<Lineage, String> {
+    let Some(forge) = roles.get(role::FORGE) else {
+        return Ok(Lineage::LeftToTheVote(format!(
+            "this network binds no program to the {} role",
+            role::FORGE
+        )));
+    };
+    let refused = |why: String| format!("Set {} refused: {why}", set.program);
+    match ask(forge, json!({"repo": {"repo": set.live.repo}})).await {
+        Ok(_) => {}
+        Err(Unanswered::Asked(node_client::Error::Refused(refusal)))
+            if refusal.reason == abi::reason::NOT_FOUND =>
+        {
+            return Ok(Lineage::LeftToTheVote(format!(
+                "this network's forge holds no repository {}",
+                set.live.repo
+            )));
+        }
+        Err(failed) => {
+            return Err(refused(format!(
+                "forge does not say whether it holds the source: {failed}"
+            )));
+        }
+    }
+    let compare = json!({"compare": {
+        "repo": set.live.repo,
+        "from": {"oid": set.live.commit},
+        "into": {"oid": set.stamped.commit},
+    }});
+    let compared = ask(forge, compare)
+        .await
+        .map_err(|failed| refused(format!("forge does not compare the two: {failed}")))?;
     let comparison = &compared["compare"]["comparison"];
     let text = |field: &str| comparison[field].as_str().map(str::to_owned);
     let (Some(from), Some(into)) = (text("from"), text("into")) else {
-        return Err(refused(&format!("forge answered Compare as {compared}")));
+        return Err(refused(format!("forge answered Compare as {compared}")));
     };
-    verdict(
-        &candidate.program,
-        &from,
-        &into,
-        text("base").as_deref(),
-        rollback,
-    )
+    let base = text("base");
+    verdict(set.program, &from, &into, base.as_deref(), set.rollback)?;
+    Ok(Lineage::Held)
 }
 
 #[derive(Debug, PartialEq)]
@@ -134,18 +190,6 @@ fn programs_op(voted: Option<&(String, Vec<u8>)>) -> Option<&[u8]> {
     match voted {
         Some((voted, op)) if voted == role::PROGRAMS => Some(op),
         _ => None,
-    }
-}
-
-fn forge_holds(program: &str, asked: node_client::Result<Vec<u8>>) -> Result<bool, String> {
-    match asked {
-        Ok(_) => Ok(true),
-        Err(node_client::Error::Refused(refusal)) if refusal.reason == abi::reason::NOT_FOUND => {
-            Ok(false)
-        }
-        Err(failed) => Err(format!(
-            "Set {program} refused: forge does not say whether it holds the source: {failed}"
-        )),
     }
 }
 
@@ -215,11 +259,16 @@ fn verdict(
 
 #[cfg(test)]
 mod tests {
-    use clap::Parser as _;
-    use programs_sdk::source::Source;
-    use serde_json::json;
+    use std::cell::RefCell;
 
-    use super::{Candidate, forge_holds, live_source, programs_op, set, verdict};
+    use abi::section::source::Source;
+    use abi::{ProgramId, Refusal, Roles, reason, role};
+    use clap::Parser as _;
+    use serde_json::{Value, json};
+
+    use super::{
+        Candidate, Lineage, Set, Unanswered, lineage, live_source, programs_op, set, verdict,
+    };
     use crate::{Cli, Verb};
 
     fn entry() -> serde_json::Value {
@@ -273,17 +322,85 @@ mod tests {
         assert!(live_source("chat", &json!({"commit": {}})).is_err());
     }
 
+    fn held_to(
+        roles: &Roles,
+        forge: impl Fn(&Value) -> Result<Value, Unanswered>,
+    ) -> (Result<Lineage, String>, Vec<ProgramId>) {
+        let source = |commit: &str| Source {
+            repo: "programs".into(),
+            commit: commit.into(),
+        };
+        let (live, stamped) = (source("a1"), source("b2"));
+        let set = Set {
+            program: "chat",
+            live: &live,
+            stamped: &stamped,
+            rollback: false,
+        };
+        let asked = RefCell::new(Vec::new());
+        let ask = async |program: &ProgramId, query: Value| {
+            asked.borrow_mut().push(program.clone());
+            forge(&query)
+        };
+        let found = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(lineage(roles, &set, ask));
+        (found, asked.into_inner())
+    }
+
+    fn compares(query: &Value, base: &str) -> Value {
+        match query.get("compare") {
+            Some(compare) => json!({"compare": {"comparison": {
+                "from": compare["from"]["oid"], "into": compare["into"]["oid"], "base": base,
+            }}}),
+            None => json!({"repo": {}}),
+        }
+    }
+
+    fn refuses(reason: &str, sentence: &str) -> Unanswered {
+        Unanswered::Asked(node_client::Error::Refused(Refusal::new(reason, sentence)))
+    }
+
+    #[test]
+    fn the_program_in_the_forge_role_tells_the_lineage_whatever_its_name() {
+        for name in ["forge", "ducktape-industries/forge", "someone/git"] {
+            let roles = Roles::from_iter([(role::FORGE, name)]);
+            let (held, asked) = held_to(&roles, |query| Ok(compares(query, "a1")));
+            assert_eq!(held, Ok(Lineage::Held));
+            assert_eq!(asked, [name, name]);
+            let (divergent, _) = held_to(&roles, |query| Ok(compares(query, "c3")));
+            assert!(divergent.unwrap_err().contains("does not descend"));
+        }
+    }
+
+    #[test]
+    fn a_network_that_binds_no_forge_leaves_the_lineage_to_the_vote_and_asks_no_program() {
+        let named = Roles::from_iter([("chat", "ducktape-industries/forge")]);
+        for roles in [Roles::default(), named] {
+            let (left, asked) = held_to(&roles, |_| panic!("no program fills the forge role"));
+            let Ok(Lineage::LeftToTheVote(why)) = left else {
+                panic!("{left:?}");
+            };
+            assert!(why.contains("forge role"), "{why}");
+            assert!(asked.is_empty());
+        }
+    }
+
     #[test]
     fn source_in_a_repository_this_forge_does_not_hold_is_left_to_the_vote() {
-        assert_eq!(forge_holds("chat", Ok(Vec::new())), Ok(true));
-        let unheld = abi::Refusal::new(abi::reason::NOT_FOUND, "no repository named programs");
-        assert_eq!(
-            forge_holds("chat", Err(node_client::Error::Refused(unheld))),
-            Ok(false)
-        );
-        let other = abi::Refusal::new(abi::reason::STALE, "behind");
-        let refused = forge_holds("chat", Err(node_client::Error::Refused(other))).unwrap_err();
-        assert!(refused.contains("behind"), "{refused}");
+        let roles = Roles::from_iter([(role::FORGE, "forge")]);
+        let unheld = |_: &Value| Err(refuses(reason::NOT_FOUND, "no repository named programs"));
+        let (left, asked) = held_to(&roles, unheld);
+        assert!(matches!(left, Ok(Lineage::LeftToTheVote(why)) if why.contains("programs")));
+        assert_eq!(asked, ["forge"]);
+        let (behind, _) = held_to(&roles, |_| Err(refuses(reason::STALE, "behind")));
+        assert!(behind.unwrap_err().contains("behind"));
+        let (unknown, _) = held_to(&roles, |query| match query.get("compare") {
+            Some(_) => Err(refuses(reason::NOT_FOUND, "no commit b2")),
+            None => Ok(compares(query, "a1")),
+        });
+        assert!(unknown.unwrap_err().contains("no commit b2"));
     }
 
     #[test]

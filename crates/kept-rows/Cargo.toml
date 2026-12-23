@@ -11,7 +11,6 @@ borsh-json = { workspace = true }
 hex = "0.4"
 node-client = { path = "../node-client" }
 node-home = { path = "../node-home" }
-programs-sdk = { workspace = true }
 sha2 = { workspace = true }
 tokio = { workspace = true }
 wasmparser = "0.251"

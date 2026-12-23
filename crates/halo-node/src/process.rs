@@ -9,6 +9,7 @@ use commonware_runtime::Runner as _;
 use commonware_runtime::tokio::{Config, Runner};
 use futures::channel::oneshot;
 use futures::future::BoxFuture;
+use node_home::adopted::{self, Role, Stayed};
 use node_home::{End, HaloNode, Hold, Holder, Logs, Page, Settings, Workspace};
 
 use crate::reach::Source;
@@ -41,6 +42,7 @@ impl Bootstrap {
             .as_ref()
             .map(|kept| kept.opens.clone())
             .unwrap_or_default();
+        let run_cpus = kept.as_ref().and_then(|kept| kept.run_cpus.clone());
         let light = kept.as_ref().and_then(|kept| kept.light.clone());
         let peers = self
             .peers
@@ -53,6 +55,7 @@ impl Bootstrap {
             owner,
             accepts,
             opens,
+            run_cpus,
             light,
         })
     }
@@ -131,6 +134,15 @@ impl RunBy {
             RunBy::Host { stop, .. } => Some(stop),
         };
         joining(workspace, bootstrap, Held::Run(hold), stop)
+    }
+
+    fn off_the_run_cpus(&self, service: &crate::Service) -> Result<(), Ended> {
+        match (self, &service.run_cpus) {
+            (RunBy::Process, Some(runs)) => {
+                crate::cpus::leave_to(runs).map_err(|error| Ended::Failed(said(error)))
+            }
+            (RunBy::Process, None) | (RunBy::Host { .. }, _) => Ok(()),
+        }
     }
 
     fn reach(&self) -> crate::Reaching {
@@ -259,7 +271,8 @@ fn served(
     hold: &Hold,
 ) -> Result<(), Ended> {
     let joined = bootstrap.over(workspace.halo_node().map_err(said)?)?;
-    let service = crate::Service::try_from(joined)?;
+    let mut service = crate::Service::try_from(joined)?;
+    runner.off_the_run_cpus(&service)?;
     let (at, halo) = node_home::settle_sockets(workspace, flags).map_err(said)?;
     let http = match http {
         Some(http) => http,
@@ -268,18 +281,22 @@ fn served(
     let udp = UdpSocket::bind(halo).map_err(said)?;
     let relay = relay.map(TcpListener::bind).transpose().map_err(said)?;
     let address = format!("http://{}", http.local_addr().map_err(said)?);
-    let log = flags
-        .log
-        .clone()
-        .or(workspace.settings().map_err(said)?.log);
+    let settings = workspace.settings().map_err(said)?;
+    let log = flags.log.clone().or(settings.log.clone());
     let log = log.unwrap_or_else(|| node_home::DEFAULT_LOG.to_string());
     let pairing = node_home::Pairing::settled(workspace, flags).map_err(said)?;
     let workspace = workspace.clone();
     let runtime = Config::new().with_storage_directory(workspace.runtime_dir());
     Runner::new(runtime).start(|context| async move {
         let key = workspace.identity().map_err(said)?;
+        service.moves = settings.follows_the_core() && matches!(runner, RunBy::Process);
+        let kept = http.try_clone().map_err(said)?;
+        let home = workspace.clone();
         let reach = runner.reach();
         let stopped = runner.started(&log, abi::hex(key.public_key().as_ref()), address)?;
+        for setting in &settings.unread {
+            tracing::warn!(target: "ducktape::halo", event = "setting_unread", setting, "node.toml names a setting this build does not have");
+        }
         let web = node_home::Web::start(&workspace, page, pairing);
         hold.serving().map_err(said)?;
         let running = crate::serve(
@@ -297,7 +314,15 @@ fn served(
             crate::Doors::default(),
         );
         tokio::select! {
-            ran = running => ran.map_err(Ended::from),
+            ran = running => match ran {
+                Err(crate::Error::Outdated) => {
+                    match adopted::become_in_place(&home, Role::Halo, &kept, hold, node_home::was_asked) {
+                        Stayed::Asked => Ok(()),
+                        Stayed::Failed(why) => Err(Ended::Failed(why)),
+                    }
+                }
+                ran => ran.map_err(Ended::from),
+            },
             () = stopped => Ok(()),
         }
     })

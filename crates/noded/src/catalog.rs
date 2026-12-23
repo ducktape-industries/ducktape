@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use abi::Refusal;
 use serde::Deserialize;
 
-use crate::founding::{Founding, Program, View};
+use crate::founding::{Blob, Founding, Listed, Program};
 use crate::wire::{
     CatalogAsk, CatalogPage, Offered, OnboardingAsk, OnboardingFile, OnboardingPage, Shape,
     ShapesAsk,
@@ -88,8 +88,8 @@ pub struct Shelf {
 
 impl Shelf {
     pub fn read(folder: &Path) -> Result<Shelf> {
-        let (founding, _) = Founding::read(&manifest(folder)?)?;
-        let shelved = Catalog::read(folder)?.shelved(&founding)?;
+        let listed = Listed::read(&manifest(folder)?)?;
+        let shelved = Catalog::read(folder)?.shelved(&listed)?;
         let (offered, mut codes): (Vec<Offered>, Vec<_>) = shelved.into_iter().unzip();
         codes.extend(guests(folder)?);
         let onboarding = crate::onboarding::read(folder)?;
@@ -234,10 +234,7 @@ impl Catalog {
         needed
     }
 
-    fn shelved(
-        &self,
-        founding: &Founding,
-    ) -> Result<Vec<(Offered, (blob::contract::Entry, PathBuf))>> {
+    fn shelved(&self, listed: &Listed) -> Result<Vec<(Offered, (blob::contract::Entry, PathBuf))>> {
         self.programs
             .iter()
             .map(|entry| {
@@ -264,8 +261,7 @@ impl Catalog {
                     summary: entry.summary.clone(),
                     roles: entry.roles.clone(),
                     view: entry.view,
-                    founded: founding.programs.iter().any(|p| p.id == entry.id)
-                        || founding.views.iter().any(|v| v.name == entry.id),
+                    founded: listed.names(&entry.id),
                     required: entry.required(),
                     needs: self.needs_of(&entry.id).into_iter().collect(),
                     needed_by,
@@ -290,13 +286,13 @@ impl Catalog {
         chosen.extend(needed);
         let kept = |id: &String| chosen.contains(id) || self.entry(id).is_none();
         founding.programs.retain(|program| kept(&program.id));
-        founding.views.retain(|view| kept(&view.name));
+        founding.blobs.retain(|blob| kept(&blob.name));
         founding.hooks.retain(kept);
         let founded: BTreeSet<String> = founding
             .programs
             .iter()
             .map(|p| p.id.clone())
-            .chain(founding.views.iter().map(|v| v.name.clone()))
+            .chain(founding.blobs.iter().map(|b| b.name.clone()))
             .collect();
         let added = self
             .programs
@@ -304,7 +300,7 @@ impl Catalog {
             .filter(|entry| chosen.contains(&entry.id) && !founded.contains(&entry.id));
         for entry in added {
             if entry.view {
-                founding.views.push(View {
+                founding.blobs.push(Blob {
                     name: entry.id.clone(),
                     code: entry.code.clone(),
                 });

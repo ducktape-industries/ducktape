@@ -1,11 +1,11 @@
 //! The protocol that executes a block. A founding or an import supplies the first version;
 //! a later vote names the successor without changing the interpretation of older blocks.
+use abi::protocol::{Adoption, START, Start, after_opening};
 use abi::version::Version;
-use valset_contract::protocol::{Adoption, START, Start, after_opening};
 
 use crate::{Error, Result, corrupt};
 
-pub use valset_contract::protocol::{Activation, Assignment, Founding, History};
+pub use abi::protocol::{Activation, Assignment, Founding, History};
 
 mod evidence;
 mod fork;
@@ -13,7 +13,8 @@ mod ledger;
 mod recovery;
 pub use evidence::{Checkpoint, Origin, RulesBundle, Settlement, Verified};
 pub use fork::Fork;
-pub(crate) use ledger::{Protocol, adopted_core, adopts_core};
+pub use ledger::Voted;
+pub(crate) use ledger::{Protocol, adopts_core};
 pub use recovery::{Authority, Recovery};
 
 pub const OLDEST: u64 = Version::First as u64;
@@ -93,6 +94,17 @@ impl Schedule {
         }
     }
 
+    pub fn first(self, version: Version) -> u64 {
+        if self.frozen.is_some() {
+            return u64::MAX;
+        }
+        [self.active, Some(self.next)]
+            .into_iter()
+            .flatten()
+            .find(|activation| activation.version >= version as u64)
+            .map_or(u64::MAX, |activation| activation.from)
+    }
+
     pub fn version(self, height: u64) -> u64 {
         match self.execution(height) {
             Ok(Execution::Version(version)) => version,
@@ -103,6 +115,10 @@ impl Schedule {
 
     pub fn runs(self, height: u64, version: Version) -> bool {
         matches!(self.execution(height), Ok(Execution::Version(running)) if running >= version as u64)
+    }
+
+    pub fn opens(self, height: u64, version: Version) -> bool {
+        self.runs(height, version) && !self.runs(height.saturating_sub(1), version)
     }
 }
 

@@ -140,6 +140,23 @@ fn a_blob_gone_from_the_store_holds_its_bundle_open_again() {
     assert_eq!(state.awaiting[&blobs[0].id], BTreeSet::from([1]));
 }
 
+#[test]
+fn a_blob_is_found_in_every_open_bundle_that_names_it_and_in_no_closed_one() {
+    let blobs = entries(2);
+    let named = |state: &State, blob: usize| -> usize { state.naming(&blobs[blob].id).count() };
+    let mut state = State::default();
+    state.track(1, bundle(&blobs, unheld()), BTreeSet::new());
+    state.track(2, bundle(&blobs[1..], unheld()), BTreeSet::new());
+    assert_eq!((named(&state, 0), named(&state, 1)), (1, 2));
+    state.track(1, bundle(&blobs[1..], unheld()), BTreeSet::new());
+    assert_eq!((named(&state, 0), named(&state, 1)), (0, 2));
+    state.track(2, bundle(&blobs, Custody::Held { since: 1 }), BTreeSet::new());
+    assert_eq!(owed(&mut state), vec![1]);
+    assert_eq!((named(&state, 0), named(&state, 1)), (0, 1));
+    state.keep_only(&BTreeSet::new());
+    assert!(state.naming.is_empty());
+}
+
 fn ids(entries: &[Entry]) -> BTreeSet<abi::BlobId> {
     entries.iter().map(|entry| entry.id).collect()
 }

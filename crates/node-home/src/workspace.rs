@@ -6,11 +6,11 @@ use borsh::{BorshDeserialize, BorshSerialize};
 use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::ed25519;
 use rand_core::CryptoRng;
-use serde::{Deserialize, Deserializer};
+use serde::Deserialize;
 use stored::Stored;
 
-use crate::config::{LightSettings, Retired, Settings};
-use crate::{Error, On as _, Result, whole};
+use crate::config::{LightSettings, Settings, cpu_list};
+use crate::{CpuList, Error, On as _, Result, whole};
 
 const IDENTITY: &str = "identity.key";
 const SETUP_CODE: &str = "setup-code";
@@ -24,9 +24,7 @@ const OWNER: &str = "owner";
 const NODE: &str = "node.toml";
 const COORDINATORS: &str = "coordinators.toml";
 const LISTED: &str = "coordinators";
-const STAMP: &str = "contract";
 const FOUNDING: &str = "open-founding";
-const APPLIED_FILES: [&str; 3] = [STAMP, ANCHOR, HTTP];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HaloOwner {
@@ -53,21 +51,11 @@ impl HaloOwner {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct Stamp {
-    pub contract: u32,
-    pub from: u64,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct Descriptor {
     pub network: String,
     pub time: u64,
     pub block_time_ms: u64,
-}
-
-impl Stored for Stamp {
-    const RECORD: &'static str = "the workspace's stamp";
 }
 
 impl Stored for Descriptor {
@@ -138,31 +126,10 @@ pub struct HaloNode {
     pub accepts: Option<Vec<String>>,
     #[serde(default)]
     pub opens: Vec<String>,
-    #[serde(default, deserialize_with = "light_of_any_build")]
+    #[serde(default, deserialize_with = "cpu_list")]
+    pub run_cpus: Option<CpuList>,
+    #[serde(default)]
     pub light: Option<LightSettings>,
-}
-
-fn light_of_any_build<'de, D: Deserializer<'de>>(
-    kept: D,
-) -> std::result::Result<Option<LightSettings>, D::Error> {
-    #[derive(Deserialize)]
-    struct Kept {
-        network: String,
-        epoch_length: u64,
-        epoch: u64,
-        validators: Vec<String>,
-        #[serde(default)]
-        verify: bool,
-    }
-    let kept = Kept::deserialize(kept)?;
-    Ok(Some(LightSettings {
-        network: kept.network,
-        epoch_length: kept.epoch_length,
-        epoch: kept.epoch,
-        validators: kept.validators,
-        sources: Retired,
-        verify: kept.verify,
-    }))
 }
 
 impl HaloNode {
@@ -217,10 +184,14 @@ impl HaloNode {
                 format!("opens = {}\n", toml::Value::Array(named))
             }
         };
+        let run_cpus = match &self.run_cpus {
+            Some(cpus) => format!("run_cpus = {}\n", toml::Value::String(cpus.to_string())),
+            None => String::new(),
+        };
         let light = self.light.as_ref().map(LightSettings::text);
         let light = light.unwrap_or_default();
         format!(
-            "chain_id = {}\npeers = {}\nowner = {}\n{accepts}{opens}{light}",
+            "chain_id = {}\npeers = {}\nowner = {}\n{accepts}{opens}{run_cpus}{light}",
             toml::Value::String(self.chain_id.clone()),
             toml::Value::Array(peers),
             self.owner,
@@ -444,13 +415,11 @@ impl Workspace {
     pub fn mark_founded<T: Stored>(
         &self,
         descriptor: &Descriptor,
-        stamp: &Stamp,
         anchor: Option<&T>,
     ) -> Result<()> {
         if let Some(anchor) = anchor {
             self.write_anchor(anchor)?;
         }
-        self.write_stamp(stamp)?;
         self.write_record(DESCRIPTOR, descriptor)
     }
 
@@ -462,29 +431,11 @@ impl Workspace {
         self.write_record(ANCHOR, anchor)
     }
 
-    pub fn stamped(&self) -> Result<Stamp> {
-        self.stamp()?
-            .ok_or_else(|| Error::Unfinished(self.dir.clone()))
-    }
-
-    pub fn stamp(&self) -> Result<Option<Stamp>> {
-        let path = self.dir.join(STAMP);
-        match std::fs::read(&path) {
-            Ok(bytes) => read(&bytes).map(Some),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(Error::io(path.display(), error)),
-        }
-    }
-
-    pub fn write_stamp(&self, stamp: &Stamp) -> Result<()> {
-        self.write_record(STAMP, stamp)
-    }
-
     pub fn clear_unfounded(&self, left: &[&str]) -> Result<()> {
         if self.joined() {
             return Ok(());
         }
-        let left = left.iter().copied().chain([ANCHOR, STAMP, SOURCE, LISTED]);
+        let left = left.iter().copied().chain([ANCHOR, SOURCE, LISTED]);
         for path in left.map(|name| self.dir.join(name)) {
             let removed = match path.is_dir() {
                 true => std::fs::remove_dir_all(&path),
@@ -495,39 +446,6 @@ impl Workspace {
                     return Err(Error::io(path.display(), error));
                 }
                 Err(_) | Ok(()) => {}
-            }
-        }
-        Ok(())
-    }
-
-    pub fn set_aside(&self, name: &str, stores: &[&str], journals: &str) -> Result<PathBuf> {
-        let aside = self.dir.join(name);
-        std::fs::create_dir(&aside).on(aside.display())?;
-        let applied = APPLIED_FILES.into_iter().chain(stores.iter().copied());
-        for applied in applied.filter(|applied| *applied != RUNTIME) {
-            let path = self.dir.join(applied);
-            if path.exists() {
-                std::fs::rename(&path, aside.join(applied)).on(path.display())?;
-            }
-        }
-        self.runtime_aside(&aside.join(RUNTIME), journals)?;
-        Ok(aside)
-    }
-
-    fn runtime_aside(&self, to: &Path, journals: &str) -> Result<()> {
-        let runtime = self.runtime_dir();
-        let listed = match std::fs::read_dir(&runtime) {
-            Ok(listed) => listed,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(Error::io(runtime.display(), error)),
-        };
-        std::fs::create_dir(to).on(to.display())?;
-        for entry in listed {
-            let entry = entry.on(runtime.display())?;
-            let journal = entry.file_name().to_string_lossy().starts_with(journals);
-            if !journal {
-                let from = entry.path();
-                std::fs::rename(&from, to.join(entry.file_name())).on(from.display())?;
             }
         }
         Ok(())
@@ -631,11 +549,8 @@ mod tests {
     use commonware_cryptography::Signer as _;
     use commonware_runtime::Runner as _;
 
-    use super::{
-        Coordinator, Coordinators, Descriptor, HALO_NODE, HaloNode, LISTED, Retired, Stamp,
-        Workspace,
-    };
-    use crate::{Error, LightSettings};
+    use super::{Coordinator, Coordinators, Descriptor, HALO_NODE, HaloNode, LISTED, Workspace};
+    use crate::{CpuList, Error, LightSettings};
 
     fn light(network: &str) -> LightSettings {
         LightSettings {
@@ -643,7 +558,6 @@ mod tests {
             epoch_length: 600,
             epoch: 7,
             validators: vec!["aa".repeat(32), "bb".repeat(32)],
-            sources: Retired,
             verify: true,
         }
     }
@@ -662,10 +576,11 @@ mod tests {
         let workspace = Workspace::at(dir.path());
         let written = HaloNode {
             chain_id: "duckpond".to_owned(),
-            peers: vec!["duckpond.ducktape.industries:9100".to_owned()],
+            peers: vec!["node.example.org:9100".to_owned()],
             owner: 15,
             accepts: Some(vec!["http".to_owned(), "submit".to_owned()]),
             opens: vec!["/private/var/folders/ab/cdef".to_owned()],
+            run_cpus: Some(CpuList::parse("0").unwrap()),
             light: Some(light("duckpond")),
         };
         workspace.join_as_halo_node(&written).unwrap();
@@ -694,6 +609,7 @@ mod tests {
             owner: 15,
             accepts: None,
             opens: Vec::new(),
+            run_cpus: None,
             light: Some(light("duckpond")),
         };
         assert_eq!(joined.trusts(None).unwrap(), joined.light);
@@ -720,28 +636,18 @@ mod tests {
             time: 1,
             block_time_ms: 1000,
         };
-        let stamp = Stamp {
-            contract: 3,
-            from: 1,
-        };
-        for unwritable in ["anchor", "contract"] {
-            let dir = tempfile::tempdir().unwrap();
-            let workspace = Workspace::at(dir.path());
-            let in_the_way = dir.path().join(unwritable);
-            std::fs::create_dir(&in_the_way).unwrap();
-            let marked = workspace.mark_founded(&descriptor, &stamp, Some(&stamp));
-            assert!(marked.is_err() && !workspace.joined(), "{unwritable}");
-            std::fs::remove_dir(&in_the_way).unwrap();
-            workspace
-                .mark_founded(&descriptor, &stamp, Some(&stamp))
-                .unwrap();
-            assert_eq!(workspace.descriptor().unwrap(), descriptor);
-            assert_eq!(workspace.stamped().unwrap(), stamp);
-            std::fs::remove_file(dir.path().join("contract")).unwrap();
-            assert_eq!(workspace.stamp().unwrap(), None);
-            assert!(matches!(workspace.stamped(), Err(Error::Unfinished(at)) if at == dir.path()));
-            assert_eq!(workspace.anchor::<Stamp>().unwrap(), stamp);
-        }
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::at(dir.path());
+        let in_the_way = dir.path().join("anchor");
+        std::fs::create_dir(&in_the_way).unwrap();
+        let marked = workspace.mark_founded(&descriptor, Some(&descriptor));
+        assert!(marked.is_err() && !workspace.joined());
+        std::fs::remove_dir(&in_the_way).unwrap();
+        workspace
+            .mark_founded(&descriptor, Some(&descriptor))
+            .unwrap();
+        assert_eq!(workspace.descriptor().unwrap(), descriptor);
+        assert_eq!(workspace.anchor::<Descriptor>().unwrap(), descriptor);
     }
 
     #[test]
@@ -749,7 +655,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let workspace = Workspace::at(dir.path());
         let kept = ["identity.key", "node.toml", "open-founding"];
-        let left = ["anchor", "contract", "source", "coordinators"];
+        let left = ["anchor", "source", "coordinators"];
         let fill = || {
             std::fs::create_dir_all(dir.path().join("state/log")).unwrap();
             for name in kept.iter().chain(&left) {
@@ -765,21 +671,6 @@ mod tests {
         std::fs::write(dir.path().join("network"), b"").unwrap();
         workspace.clear_unfounded(&["state", "blobs"]).unwrap();
         assert!(holds("state") && left.iter().all(|name| holds(name)));
-    }
-
-    #[test]
-    fn a_workspace_whose_setting_aside_is_cut_off_holds_no_stamp() {
-        let dir = tempfile::tempdir().unwrap();
-        let workspace = Workspace::at(dir.path());
-        let stamp = Stamp {
-            contract: 9,
-            from: 1,
-        };
-        workspace.write_stamp(&stamp).unwrap();
-        std::fs::create_dir_all(dir.path().join("state/log")).unwrap();
-        let cut_off = workspace.set_aside("aside", &["state/log"], "journals");
-        assert!(cut_off.is_err());
-        assert_eq!(workspace.stamp().unwrap(), None);
     }
 
     #[test]

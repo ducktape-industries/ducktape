@@ -23,10 +23,9 @@ pub enum Holder {
     Start,
     /// A halo joining a network.
     Join,
-    /// `ducktape roll`.
-    Roll,
-    /// `ducktape restore-archives`, a verb of older builds, whose record still reads.
-    RestoreArchives,
+    /// A holder this build does not know, as a build older or newer than this one named it.
+    #[serde(other)]
+    Unknown,
 }
 
 /// How far the process keeping the hold came.
@@ -37,6 +36,9 @@ pub enum Phase {
     Starting,
     /// Serving its HTTP.
     Serving,
+    /// A phase this build does not know.
+    #[serde(other)]
+    Unknown,
 }
 
 /// How the process keeping the hold said it ended.
@@ -49,8 +51,11 @@ pub enum End {
     Failed { said: String },
     /// It lost what it serves on, or broke after it got on, so its keeper starts it again.
     Lost { said: String },
-    /// It stopped to run the core binaries its network adopted for this protocol version.
+    /// It stopped for a core its network adopted, as builds before nodes moved to it in place did.
     Outdated { version: u64 },
+    /// An end this build does not know.
+    #[serde(other)]
+    Unknown,
 }
 
 /// The record of the hold's keeper.
@@ -97,8 +102,7 @@ impl Holder {
             Holder::Run => "run",
             Holder::Start => "start",
             Holder::Join => "join",
-            Holder::Roll => "roll",
-            Holder::RestoreArchives => "restore-archives",
+            Holder::Unknown => "a process of another build",
         }
     }
 }
@@ -111,7 +115,7 @@ impl NodeEnded {
         match record.holder {
             Holder::Run => NodeEnded::of_node(record),
             Holder::Start => NodeEnded::of_start(record),
-            Holder::Join | Holder::Roll | Holder::RestoreArchives => {
+            Holder::Join | Holder::Unknown => {
                 let holder = record.holder.name();
                 NodeEnded::Failed(format!("{holder} kept this workspace last"))
             }
@@ -124,8 +128,11 @@ impl NodeEnded {
             (Some(End::Failed { said }), _) => NodeEnded::Failed(said.clone()),
             (Some(End::Lost { .. }), _) => NodeEnded::Crashed,
             (Some(End::Outdated { version }), _) => NodeEnded::Outdated(*version),
+            (Some(End::Unknown), _) => {
+                NodeEnded::Failed("a newer build ended it; its log says why".to_owned())
+            }
             (None, Phase::Serving) => NodeEnded::Crashed,
-            (None, Phase::Starting) => {
+            (None, Phase::Starting | Phase::Unknown) => {
                 NodeEnded::Failed("it ended before it began serving; its log says why".to_owned())
             }
         }
@@ -137,6 +144,7 @@ impl NodeEnded {
             Some(End::Asked)
             | Some(End::Lost { .. })
             | Some(End::Outdated { .. })
+            | Some(End::Unknown)
             | None => NodeEnded::Failed(
                 "the node ended before it took the workspace; its log says why".to_owned(),
             ),
@@ -275,9 +283,9 @@ mod tests {
         let (dir, home) = home();
         let held = home.hold(Holder::Run).unwrap();
         let path = dir.path().join("home").join("hold");
-        assert!(matches!(home.hold(Holder::Roll), Err(Error::Held(refused)) if refused == path));
+        assert!(matches!(home.hold(Holder::Join), Err(Error::Held(refused)) if refused == path));
         drop(held);
-        home.hold(Holder::Roll).unwrap();
+        home.hold(Holder::Join).unwrap();
     }
 
     #[test]
@@ -296,15 +304,15 @@ mod tests {
         };
         assert_eq!(home.keeping().unwrap(), Keeping::Free(Some(asked.clone())));
         assert_eq!(home.let_go().unwrap(), Some(asked));
-        let rolling = home.hold(Holder::Roll).unwrap();
+        let joining = home.hold(Holder::Join).unwrap();
         let fresh = Record {
-            holder: Holder::Roll,
+            holder: Holder::Join,
             pid,
             phase: Phase::Starting,
             end: None,
         };
         assert_eq!(home.keeping().unwrap(), Keeping::Kept(Some(fresh)));
-        drop(rolling);
+        drop(joining);
     }
 
     #[test]
@@ -334,7 +342,7 @@ mod tests {
             let home = home.clone();
             std::thread::spawn(move || home.let_go().unwrap())
         };
-        let said = "past the roll height".to_owned();
+        let said = "the disk is full".to_owned();
         held.ended(End::Failed { said: said.clone() }).unwrap();
         drop(held);
         let record = watching.join().unwrap();
@@ -391,9 +399,29 @@ mod tests {
             NodeEnded::of(Some(&untaken)),
             NodeEnded::Failed(_)
         ));
-        let rolled = record(Holder::Roll, Phase::Starting, Some(End::Asked));
-        assert!(matches!(NodeEnded::of(Some(&rolled)), NodeEnded::Failed(_)));
+        let joined = record(Holder::Join, Phase::Starting, Some(End::Asked));
+        assert!(matches!(NodeEnded::of(Some(&joined)), NodeEnded::Failed(_)));
         assert!(matches!(NodeEnded::of(None), NodeEnded::Failed(_)));
+    }
+
+    #[test]
+    fn a_record_of_another_build_reads_past_the_words_this_one_does_not_know() {
+        let (dir, home) = home();
+        let recorded = |text: &str| {
+            std::fs::create_dir_all(dir.path().join("home")).unwrap();
+            std::fs::write(dir.path().join("home").join("hold.toml"), text).unwrap();
+            NodeEnded::of(home.let_go().unwrap().as_ref())
+        };
+        let ended = recorded(
+            "holder = \"run\"\npid = 1\nphase = \"serving\"\nsince = 9\n\n[end]\nas = \"moved\"\nto = 4\n",
+        );
+        assert!(matches!(ended, NodeEnded::Failed(_)), "{ended:?}");
+        for holder in ["roll", "restore-archives", "mend"] {
+            let kept = recorded(&format!(
+                "holder = \"{holder}\"\npid = 1\nphase = \"mending\"\n"
+            ));
+            assert!(matches!(kept, NodeEnded::Failed(_)), "{kept:?}");
+        }
     }
 
     #[test]

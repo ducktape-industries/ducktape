@@ -1,53 +1,116 @@
-//! A one-validator network founded at the oldest version applies every block through the vote
-//! that adopts the current version and past later epoch closes, restarted or not. Before that
-//! version it reads every scheme the last stable does, and is given code that does not load.
+//! A network founded at the oldest version applies every block through the vote that adopts the
+//! current one and past later epoch closes, restarted or not. Before it, every scheme the last stable
+//! reads, code that does not load and a waiter renamed; after it, limits voted and taken off.
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use abi::bulk::{self, Bulk};
+use abi::kernel::awaits::Answer;
 use abi::kernel::programs::Entry;
 use abi::kernel::validators;
+use abi::protocol::{Adoption, LATEST, Upgrade, change_key};
+use abi::role::reads::{self, Row};
 use abi::session::{Event, Input, Log, Sent, Session, Tick};
-use abi::{BlobId, CryptoOp, HashKind, HostOp, Outcome, Scheme, carrier, reason, role};
+use abi::{BlobId, CryptoOp, HashKind, HostOp, Outcome, Scan, Scheme, carrier, reason, role};
 use commonware_cryptography::Digestible as _;
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
+use fixture_awaiter::{ANSWERS, Plan};
+use fixture_halo as halo;
+use fixture_oracle::{Ask, Op as Oracle};
 use fixture_probe::Step;
 use fixture_programs::Change;
-use fixture_wasm::{AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, PROBE, PROGRAMS, VALSET};
-use halo_contract as halo;
-use valset_contract::protocol::{Adoption, CHANGES, LATEST, Upgrade};
+use fixture_wasm::{
+    AWAITER, AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, ORACLE, PROBE, PROGRAMS, VALSET,
+};
 
+use crate::namespace::BOUNDS;
 use crate::protocol::{
     self, Activation, CURRENT, Execution, OLDEST, Recovery, RulesBundle, governing,
 };
 use crate::{
-    Block, BlockId, CODE_KIND, Founding, Genesis, Host, Layer, Limits, Submission, Tip, namespace,
+    Block, BlockId, CODE_KIND, Founding, Genesis, Host, Layer, Limits, PARKED, Submission, Tip,
+    namespace,
 };
 
-const NETWORK: &str = "net";
+pub(super) const NETWORK: &str = "net";
 const SIGNER: &[u8] = b"signer";
 pub(super) const TIME: u64 = 1_700_000_000;
 const EPOCH: u64 = 4;
-const VOTED: u64 = 1;
+pub(super) const VOTED: u64 = 1;
 const UNLOADABLE_SET: u64 = 3;
-const ACTIVE: u64 = 5;
+pub(super) const ACTIVE: u64 = 5;
+const LIMITS_VOTED: u64 = 6;
+const LIMITED: u64 = 8;
+const LIMITS_TAKEN_OFF: u64 = 10;
+const UNLIMITED: u64 = 12;
 const LAST: u64 = 13;
+const MEMORY_BYTES: u64 = Limits::LEAST.memory_bytes;
+const PAGES_PAST_IT: u32 = 1_024;
 const PLAIN: &[u8] = b"plain";
 const BULKED: &[u8] = b"bulked";
-const NO_WASM: &[u8] = b"no wasm";
 const VERIFIED: &[u8] = b"verified";
+const NO_WASM: &[u8] = b"no wasm";
+const CHAINED: u64 = 10;
+const STRANDED: usize = 4;
+const MOVER_ASKS: u64 = ACTIVE - 1;
+const MOVER_TICKET: u64 = CHAINED + 1;
+const MOVER_HEARS: u64 = ACTIVE + 2;
+const MOVES: [(u64, &str, &str); 2] = [
+    (VOTED, "mover", "owner/mover"),
+    (ACTIVE, "owner/mover", "owner/moved"),
+];
 
-const RESTARTS: [(u64, &str); 6] = [
+struct Chain {
+    parked: u64,
+    last_ticket: u64,
+}
+
+const CHAINS: [Chain; 2] = [
+    Chain {
+        parked: 2,
+        last_ticket: CHAINED,
+    },
+    Chain {
+        parked: ACTIVE,
+        last_ticket: 2 * CHAINED + 2,
+    },
+];
+
+struct AloneAcrossLimits {
+    parked: u64,
+    ticket: u64,
+    answered: u64,
+    told: &'static [u8],
+}
+
+const WAITS: [AloneAcrossLimits; 2] = [
+    AloneAcrossLimits {
+        parked: 2,
+        ticket: 0,
+        answered: 9,
+        told: b"limited",
+    },
+    AloneAcrossLimits {
+        parked: 10,
+        ticket: 2 * CHAINED + 3,
+        answered: 13,
+        told: b"unlimited",
+    },
+];
+
+const RESTARTS: [(u64, &str); 7] = [
     (VOTED, "voted"),
     (3, "epoch_closed"),
     (4, "epoch_opened"),
     (ACTIVE, "active"),
-    (7, "active_epoch_closed"),
+    (7, "limits_voted"),
+    (11, "limits_taken_off"),
     (12, "later_epoch_opened"),
 ];
 
 pub(super) type Ctx = deterministic::Context;
 
-fn founding(program: &str, code: &[u8], params: Vec<u8>, roles: &[&str]) -> Founding {
+pub(super) fn founding(program: &str, code: &[u8], params: Vec<u8>, roles: &[&str]) -> Founding {
     Founding {
         program: program.to_owned(),
         code: code.to_vec(),
@@ -56,11 +119,8 @@ fn founding(program: &str, code: &[u8], params: Vec<u8>, roles: &[&str]) -> Foun
     }
 }
 
-fn genesis() -> Genesis {
-    let halo = halo::Genesis {
-        lanes: Vec::new(),
-        grants: Vec::new(),
-    };
+pub(super) fn genesis() -> Genesis {
+    let halo = halo::Genesis { lanes: Vec::new() };
     Genesis {
         network: NETWORK.as_bytes().to_vec(),
         validators: vec![validators::Member {
@@ -81,20 +141,23 @@ fn genesis() -> Genesis {
             founding("awaits", AWAITS, Vec::new(), &[role::AWAITS]),
             founding("halo", HALO, abi::encode(&halo), &[role::HALO]),
             founding("probe", PROBE, abi::encode(&Vec::<Step>::new()), &[]),
+            founding("awaiter", AWAITER, Vec::new(), &[]),
+            founding("mover", AWAITER, Vec::new(), &[]),
+            founding("oracle", ORACLE, Vec::new(), &[]),
             founding("spare", PROBE, abi::encode(&Vec::<Step>::new()), &[]),
         ],
-        views: Vec::new(),
+        blobs: Vec::new(),
         hooks: Vec::new(),
-        limits: Limits::default(),
+        limits: None,
         epoch_length: EPOCH,
         time: TIME,
         member_cap: 16,
-        namespaces: Vec::new(),
+        founder: None,
         queries: validators::QueryPolicy::Signed,
     }
 }
 
-fn genesis_id() -> BlockId {
+pub(super) fn genesis_id() -> BlockId {
     chain_frame::block::Block::founded(NETWORK.as_bytes(), TIME, OLDEST, EPOCH)
         .digest()
         .0
@@ -187,12 +250,12 @@ fn commit_with_slh_dsa() -> Vec<u8> {
     abi::encode(&carrier::Act::Sessions(carrier::sessions::Act::Commit(log)))
 }
 
-fn upgrade() -> Vec<u8> {
+pub(super) fn upgrade(from: u64) -> Vec<u8> {
     let adoption = Adoption {
         at: VOTED,
         upgrade: Upgrade {
             previous: Activation {
-                version: OLDEST,
+                version: from,
                 from: 0,
             },
             next: Activation {
@@ -203,11 +266,60 @@ fn upgrade() -> Vec<u8> {
     };
     let motion = fixture_valset::Motion::Write {
         rows: vec![
-            (CHANGES.key(&ACTIVE), abi::encode(&adoption)),
-            (LATEST.key(), abi::encode(&ACTIVE)),
+            (change_key(ACTIVE), abi::encode(&adoption)),
+            (LATEST.as_bytes().to_vec(), abi::encode(&ACTIVE)),
         ],
     };
     abi::encode(&fixture_valset::Op::Vote(motion))
+}
+
+fn limits() -> Option<Limits> {
+    Some(Limits {
+        memory_bytes: MEMORY_BYTES,
+        ..Limits::default()
+    })
+}
+
+fn vote(limits: Option<Limits>) -> Vec<u8> {
+    let settings = BTreeMap::from([(validators::LIMITS.to_owned(), abi::encode(&limits))]);
+    let motion = fixture_valset::Motion::Write {
+        rows: vec![(fixture_valset::SETTINGS.to_vec(), abi::encode(&settings))],
+    };
+    abi::encode(&fixture_valset::Op::Vote(motion))
+}
+
+fn asking(target: &str, ask: Vec<u8>) -> Vec<u8> {
+    abi::encode(&Plan {
+        target: target.to_owned(),
+        acting: None,
+        carried: false,
+        asks: vec![ask],
+        together: false,
+        kept: 1_000,
+        fail: false,
+        spin: false,
+    })
+}
+
+fn asks_to_read() -> Vec<u8> {
+    let read = reads::Op::Read {
+        target: "oracle".into(),
+        query: Vec::new(),
+    };
+    asking(reads::PROGRAM, abi::encode(&read))
+}
+
+fn parks() -> Vec<u8> {
+    asking("oracle", abi::encode(&Ask::Later))
+}
+
+fn waits_in_a_chain() -> Vec<u8> {
+    (1..CHAINED).fold(parks(), |inner, _| asking("awaiter", inner))
+}
+
+fn answers(ticket: u64, told: &[u8]) -> Vec<u8> {
+    let answer = Ok(told.to_vec());
+    abi::encode(&Oracle::Answer { ticket, answer })
 }
 
 fn code_of(body: &[u8]) -> BlobId {
@@ -231,6 +343,22 @@ fn set_unloadable() -> Vec<u8> {
     }))
 }
 
+fn left_waiting(height: u64) -> usize {
+    let alone = WAITS
+        .iter()
+        .filter(|wait| (wait.parked..wait.answered).contains(&height));
+    let stranded = CHAINS
+        .iter()
+        .filter(|chain| chain.parked < ACTIVE && height > chain.parked);
+    let whole = CHAINS.iter().filter(|chain| chain.parked == height);
+    let moving = match height {
+        0..MOVER_ASKS => 0,
+        MOVER_ASKS..MOVER_HEARS => 2,
+        _ => 1,
+    };
+    moving + alone.count() + STRANDED * stranded.count() + CHAINED as usize * whole.count()
+}
+
 fn block(height: u64) -> Block {
     let bulk = Bulk {
         steps: vec![bulk::Step {
@@ -242,15 +370,58 @@ fn block(height: u64) -> Block {
     let mut submissions = vec![
         submission(height, "probe", set(PLAIN, height)),
         submission(height, bulk::PROGRAM, abi::encode(&bulk)),
+        submission(
+            height,
+            "probe",
+            abi::encode(&vec![Step::Grow(PAGES_PAST_IT)]),
+        ),
         submission(height, "probe", verify_slh_dsa(height)),
         submission(height, carrier::PROGRAM, commit_with_slh_dsa()),
     ];
-    if height == VOTED {
-        submissions.push(submission(height, "valset", upgrade()));
-        submissions.push(submission(height, "probe", put_unloadable()));
+    match height {
+        VOTED => {
+            submissions.push(submission(height, "valset", upgrade(OLDEST)));
+            submissions.push(submission(height, "probe", put_unloadable()));
+        }
+        UNLOADABLE_SET => submissions.push(submission(height, "programs", set_unloadable())),
+        LIMITS_VOTED => submissions.push(submission(height, "valset", vote(limits()))),
+        LIMITS_TAKEN_OFF => submissions.push(submission(height, "valset", vote(None))),
+        _ => {}
     }
-    if height == UNLOADABLE_SET {
-        submissions.push(submission(height, "programs", set_unloadable()));
+    for wait in WAITS {
+        if height == wait.parked {
+            submissions.push(submission(height, "awaiter", parks()));
+        }
+        if height == wait.answered {
+            let answer = answers(wait.ticket, wait.told);
+            submissions.push(submission(height, "oracle", answer));
+        }
+    }
+    for chain in CHAINS {
+        if height == chain.parked {
+            submissions.push(submission(height, "awaiter", waits_in_a_chain()));
+        }
+        if height == chain.parked + 1 {
+            let answer = answers(chain.last_ticket, b"A");
+            submissions.push(submission(height, "oracle", answer));
+        }
+    }
+    if height == MOVER_ASKS {
+        submissions.push(submission(height, "owner/mover", parks()));
+        submissions.push(submission(height, "owner/mover", asks_to_read()));
+    }
+    if height == MOVER_HEARS {
+        let answer = answers(MOVER_TICKET, b"A");
+        submissions.push(submission(height, "oracle", answer));
+    }
+    for (moves, from, to) in MOVES {
+        if height == moves {
+            let rename = Change::Rename {
+                from: from.to_owned(),
+                to: to.to_owned(),
+            };
+            submissions.push(submission(height, "programs", abi::encode(&rename)));
+        }
     }
     Block {
         height,
@@ -283,7 +454,8 @@ fn runs_every_height_its_decisions_govern(host: &Host<Ctx>) {
 
 async fn applied(host: &mut Host<Ctx>, height: u64) -> [u8; 32] {
     let applied = host.apply(block(height)).await.unwrap();
-    let [plain, bulked, verified, committed, others @ ..] = applied.submissions.as_slice() else {
+    let [plain, bulked, grown, verified, committed, others @ ..] = applied.submissions.as_slice()
+    else {
         panic!("block {height} dropped a submission");
     };
     for receipt in others.iter().chain([plain, verified]) {
@@ -292,6 +464,11 @@ async fn applied(host: &mut Host<Ctx>, height: u64) -> [u8; 32] {
     }
     assert_eq!(stored(host, PLAIN), Some(height));
     assert_eq!(stored(host, VERIFIED), Some(height));
+    let parked = host
+        .view(Layer::Confirmed)
+        .scan(PARKED, &Scan::prefix(b"frame/"))
+        .unwrap();
+    assert_eq!(parked.len(), left_waiting(height), "block {height}");
     match &bulked.outcome {
         Outcome::Rejected(refusal) => {
             assert!(height < ACTIVE, "block {height}: {refusal}");
@@ -302,6 +479,22 @@ async fn applied(host: &mut Host<Ctx>, height: u64) -> [u8; 32] {
             assert!(height >= ACTIVE, "block {height} ran a bulk");
             assert_eq!(stored(host, BULKED), Some(height));
         }
+    }
+    let limited = (LIMITED..UNLIMITED).contains(&height);
+    let fits = matches!(grown.outcome, Outcome::Applied { .. });
+    assert_eq!(fits, !limited, "block {height}: {grown:?}");
+    let next = height + 1;
+    let recorded = match next {
+        ..LIMITED => None,
+        LIMITED..UNLIMITED => Some(abi::encode(&limits())),
+        _ => Some(abi::encode(&None::<Limits>)),
+    };
+    let bounds = host.view(Layer::Confirmed).get(crate::NETWORK, BOUNDS);
+    assert_eq!(bounds.unwrap(), recorded, "block {height}");
+    if let Some(wait) = WAITS.iter().find(|wait| wait.answered == height) {
+        let resumed = host.view(Layer::Confirmed).get("awaiter", ANSWERS);
+        let answered: Vec<Answer> = abi::decode(&resumed.unwrap().unwrap()).unwrap();
+        assert_eq!(answered, [Ok(wait.told.to_vec())]);
     }
     let Outcome::Rejected(refusal) = &committed.outcome else {
         panic!("block {height} committed a session no program holds");
@@ -345,6 +538,15 @@ async fn chain(context: Ctx, restarts: &[(u64, &'static str)]) -> Vec<[u8; 32]> 
         .get(crate::NETWORK, &namespace::unadmitted("spare"))
         .unwrap();
     assert!(kept.is_some());
+    assert!(host.programs().unwrap().contains_key("owner/moved"));
+    let view = host.view(Layer::Confirmed);
+    let heard = view.get("mover", ANSWERS).unwrap();
+    assert_eq!(heard, Some(abi::encode(&vec![Answer::Ok(b"A".to_vec())])));
+    let waiting = view.scan(PARKED, &Scan::prefix(b"of/mover/")).unwrap();
+    assert_eq!(waiting.len(), 1);
+    let read = view.scan(PARKED, &Scan::prefix(b"read/")).unwrap();
+    let read: Row = abi::decode(&read[0].value).unwrap();
+    assert_eq!(read.requester, "mover");
     let seated = host.epoch_validators(LAST / EPOCH).unwrap();
     assert_eq!(seated, Some(vec![b"v1".to_vec()]));
     roots

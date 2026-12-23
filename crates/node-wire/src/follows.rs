@@ -8,16 +8,19 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 
+use abi::Refusal;
+
 use crate::{Follow, Head, Outcome, Pushed, SessionAsk, SessionAsked, SessionTold, Told, Watch};
 
 type Writes = Vec<(Vec<u8>, Option<Vec<u8>>)>;
 type Answers = Vec<(u32, Outcome)>;
 
 const SERVED: u16 = 200;
+const REFUSED: u16 = 400;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ended {
-    /// The node refused the follow, as the route it stands for refuses a request.
+    /// The follow was refused, as the route it stands for refuses a request.
     Refused { status: u16, body: Vec<u8> },
     /// The node ended this follow alone.
     Cut(String),
@@ -31,7 +34,7 @@ pub struct Follows(Arc<Mutex<State>>);
 #[derive(Default)]
 struct State {
     ids: u64,
-    asks: VecDeque<SessionAsk>,
+    asks: VecDeque<Vec<u8>>,
     sender: Option<Waker>,
     over: bool,
     heads_asked: Option<u64>,
@@ -85,7 +88,6 @@ impl Follows {
         }
         state.hears_heads();
         let id = state.next_id();
-        state.ask(id, pass, SessionAsked::Follow(follow));
         let standing = Standing {
             stage: Stage::Asked,
             owed: VecDeque::new(),
@@ -93,6 +95,7 @@ impl Follows {
             reader: None,
         };
         state.follows.insert(id, standing);
+        state.ask(id, pass, SessionAsked::Follow(follow));
         Some(Following {
             follows: self.clone(),
             id,
@@ -127,11 +130,11 @@ impl Follows {
             state.over = true;
             return Poll::Ready(None);
         }
-        let Some(ask) = state.asks.pop_front() else {
+        let Some(message) = state.asks.pop_front() else {
             state.sender = Some(cx.waker().clone());
             return Poll::Pending;
         };
-        Poll::Ready(Some(abi::encode(&ask)))
+        Poll::Ready(Some(message))
     }
 
     pub fn heard(&self, message: &[u8]) {
@@ -169,8 +172,50 @@ impl State {
     }
 
     fn ask(&mut self, id: u64, pass: Option<String>, asked: SessionAsked) {
-        self.asks.push_back(SessionAsk { id, pass, asked });
-        woken(&mut self.sender);
+        let ask = SessionAsk { id, pass, asked };
+        match ask.message() {
+            Ok(message) => {
+                self.asks.push_back(message);
+                woken(&mut self.sender);
+            }
+            Err(refusal) => self.refused(ask, refusal),
+        }
+    }
+
+    fn refused(&mut self, ask: SessionAsk, refusal: Refusal) {
+        match ask.asked {
+            SessionAsked::Follow(_) => {
+                self.follow_told(ask.id, Told::Status(REFUSED));
+                self.follow_told(ask.id, Told::Body(abi::encode(&refusal)));
+                self.follow_told(ask.id, Told::Ended);
+            }
+            SessionAsked::Watch {
+                follow,
+                watch: Watch::Ask { id, .. },
+            } => self.query_refused(follow, id, refusal),
+            SessionAsked::Watch {
+                watch: Watch::Drop { .. },
+                ..
+            }
+            | SessionAsked::Route { .. }
+            | SessionAsked::Release(_)
+            | SessionAsked::Heads => self.lost(&refusal.sentence),
+        }
+    }
+
+    fn query_refused(&mut self, follow: u64, id: u32, refusal: Refusal) {
+        let answer = Pushed::Answer {
+            id,
+            height: self.newest.map_or(0, |head| head.height),
+            outcome: Outcome::Refused(refusal),
+        };
+        if let Some(standing) = self.follows.get_mut(&follow) {
+            owe(&mut standing.owed, answer);
+            woken(&mut standing.reader);
+        }
+        let dropping = self.next_id();
+        let watch = Watch::Drop { id };
+        self.ask(dropping, None, SessionAsked::Watch { follow, watch });
     }
 
     fn heads_told(&mut self, told: Told) {

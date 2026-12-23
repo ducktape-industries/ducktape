@@ -2,7 +2,8 @@
 //! Each names its role by its variant, and that role's program answers it as
 //! `ProgramCall::Carrier` or `ProgramCall::Read`.
 
-use crate::{BorshDeserialize, BorshSchema, BorshSerialize, role};
+use crate::open::Open;
+use crate::{BlobId, BorshDeserialize, BorshSchema, BorshSerialize, role};
 
 pub const PROGRAM: &str = "$carrier";
 
@@ -58,7 +59,41 @@ impl Read {
     }
 }
 
+/// What a node's or a halo's own process runs, as it tells its role program each time that changes.
+/// The program keeps the bytes it was told, so a field a later build adds is told once too.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+pub struct Runs {
+    /// The commit it was built from, or none where the build names none.
+    pub commit: Option<BlobId>,
+    /// The voted core it became, or none for a binary a person put there.
+    pub core: Option<BlobId>,
+    /// The highest protocol version it executes.
+    pub protocol: u64,
+}
+
+impl Runs {
+    /// The most bytes a role program keeps of it: as many as a node may declare it speaks.
+    pub const BYTES: usize = role::halo::MAX_PAGE as usize * role::halo::MAX_NAME;
+
+    /// Whether a role program keeps what it was `told`, a later build's fields with it.
+    pub fn told(told: &Open<Runs>) -> Result<(), crate::Refusal> {
+        let refused = |why: String| Err(crate::Refusal::new(crate::reason::INVALID_INPUT, why));
+        let length = told.bytes().len();
+        if length > Runs::BYTES {
+            return refused(format!(
+                "what a node runs is told in at most {} bytes, not {length}",
+                Runs::BYTES
+            ));
+        }
+        if told.read().is_none() {
+            return refused("what a node runs reads as no Runs".to_owned());
+        }
+        Ok(())
+    }
+}
+
 pub mod halo {
+    use super::Runs;
     use crate::AccountNumber;
     use crate::open::Open;
     use crate::role::halo::{Capability, Coordinators, Grants, Lane, Placement, PlacementId, Slot};
@@ -84,6 +119,7 @@ pub mod halo {
             code: crate::BlobId,
             why: String,
         },
+        Runs(Open<Runs>),
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -112,6 +148,10 @@ pub mod halo {
             after: Option<PlacementId>,
             limit: Option<u32>,
         } = 6,
+        /// What one node's halo last told it runs.
+        Runs {
+            key: Vec<u8>,
+        } = 7,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -133,6 +173,7 @@ pub mod halo {
             slots: Vec<Held>,
             next: Option<PlacementId>,
         } = 6,
+        Runs(Option<Open<Runs>>) = 7,
     }
 
     /// A slot's row and its program's grants row. A reader proves each by its bytes as told and
@@ -168,7 +209,9 @@ pub mod halo {
 }
 
 pub mod valset {
+    use super::Runs;
     use crate::kernel::validators::{Member, QueryPolicy};
+    use crate::open::Open;
     use crate::{BorshDeserialize, BorshSchema, BorshSerialize};
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -182,6 +225,7 @@ pub mod valset {
         Declare {
             speaks: Vec<String>,
         },
+        Runs(Open<Runs>),
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -192,6 +236,10 @@ pub mod valset {
         QueryPolicy,
         HaloCleared,
         Speaking,
+        /// What one member's node last told it runs.
+        Runs {
+            key: Vec<u8>,
+        },
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -201,6 +249,7 @@ pub mod valset {
         QueryPolicy(QueryPolicy),
         HaloCleared(Vec<Vec<u8>>),
         Speaking(Vec<(Vec<u8>, Vec<String>)>),
+        Runs(Option<Open<Runs>>),
     }
 
     pub const INVITE_NAMESPACE: &[u8] = b"ducktape:invite";
@@ -356,7 +405,7 @@ pub mod crosspond {
 
 pub mod sessions {
     use crate::session::{Committed, Log, Row, Session};
-    use crate::{BorshDeserialize, BorshSchema, BorshSerialize};
+    use crate::{BlobId, BorshDeserialize, BorshSchema, BorshSerialize};
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
     #[non_exhaustive]
@@ -370,6 +419,18 @@ pub mod sessions {
             position: u64,
             state: Vec<(Vec<u8>, Vec<u8>)>,
         },
+        Unsigned {
+            session: Session,
+            commit: u64,
+            position: u64,
+            input: u64,
+        },
+        Fail {
+            session: Session,
+            code: BlobId,
+            reason: String,
+            detail: String,
+        },
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -380,6 +441,7 @@ pub mod sessions {
             after: Option<u64>,
             limit: u32,
         },
+        /// Up to `limit` sessions with their rows, from the one after `after`, in a [`Session`]'s order.
         Sessions {
             after: Option<Session>,
             limit: u32,
@@ -448,6 +510,27 @@ mod tests {
         assert_eq!(read, [3, 1, 0, 0, 0, 7]);
         let answer = crate::encode(&identity::Answer::Invited(Some(21)));
         assert_eq!(answer[..2], [1, 1]);
+    }
+
+    #[test]
+    fn what_a_node_runs_is_kept_with_a_later_builds_fields_up_to_its_limit() {
+        let runs = Runs {
+            commit: Some(BlobId::Sha256([1; 32])),
+            core: Some(BlobId::Sha256([2; 32])),
+            protocol: 9,
+        };
+        let told = |length: usize| {
+            let mut bytes = crate::encode(&runs);
+            bytes.resize(length, 7);
+            Open::carried(bytes)
+        };
+        assert_eq!(Runs::told(&Open::of(&runs)), Ok(()));
+        assert_eq!(Runs::told(&told(Runs::BYTES)), Ok(()));
+        assert_eq!(told(Runs::BYTES).read(), Some(runs.clone()));
+        for refused in [told(Runs::BYTES + 1), Open::carried(vec![7])] {
+            let refusal = Runs::told(&refused).unwrap_err();
+            assert_eq!(refusal.reason, crate::reason::INVALID_INPUT);
+        }
     }
 
     #[test]

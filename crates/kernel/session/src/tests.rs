@@ -1,7 +1,10 @@
-use abi::session::{Event, Input, Log, Sent, Session, Tick, merkle};
-use abi::{BlobId, CryptoOp, HostReply, Refusal, Root, Scheme, reason};
-use runtime::{Limits, Runtime};
+use std::collections::BTreeMap;
 
+use abi::session::{Event, Input, Log, Sent, Session, Tick, merkle};
+use abi::{BlobId, CryptoOp, Entry, HostReply, Refusal, Root, Scan, Scheme, reason};
+use runtime::{Limits, Runtime, price};
+
+use crate::wire::{self, Answer, Ask};
 use crate::{Engine, Replayed, Setting, State, sha256, state_root};
 
 fn no_crypto(_op: CryptoOp) -> HostReply {
@@ -192,6 +195,64 @@ async fn a_replay_refuses_a_snapshot_that_is_not_the_range_start() {
     );
 }
 
+async fn one_tick_over(map: usize) -> Ask {
+    let state = State::from([(b"map".to_vec(), vec![0; map])]);
+    let mut leader = engine(state.clone());
+    let prev_root = leader.root();
+    let inputs = vec![joined(7)];
+    let root = leader.step(1, &inputs).await.root;
+    let (_, empty) = log_of(&[]).await;
+    Ask::Replay {
+        code: fixture_wasm::SESSION.to_vec(),
+        setting: setting(),
+        fuel: Some(50_000_000),
+        memory_bytes: None,
+        prev_root,
+        log: Log {
+            to: 1,
+            snapshot: state.into_iter().collect(),
+            ticks: vec![Tick {
+                tick: 1,
+                inputs,
+                root,
+            }],
+            ..empty
+        },
+    }
+}
+
+async fn served(ask: &Ask) -> Answer {
+    let mut asked = Vec::new();
+    wire::send(&mut asked, ask).await.expect("the ask is sent");
+    let mut answered = Vec::new();
+    wire::serve(&mut asked.as_slice(), &mut answered, no_crypto)
+        .await
+        .expect("the process goes on");
+    wire::receive(&mut answered.as_slice(), wire::MAX_ANSWER)
+        .await
+        .expect("the node takes the answer")
+        .expect("one answer an ask")
+}
+
+#[tokio::test]
+async fn a_log_as_long_as_a_block_is_replayed_beside_its_code() {
+    let ask = one_tick_over(abi::BLOCK_BYTES - 1024).await;
+    let answer = served(&ask).await;
+    assert!(
+        matches!(answer, Answer::Replayed(Replayed::Matched { .. })),
+        "the process answered something else"
+    );
+}
+
+#[tokio::test]
+async fn an_answer_longer_than_a_block_goes_back_as_why() {
+    let mut ask = one_tick_over(abi::BLOCK_BYTES).await;
+    if let Ask::Replay { log, .. } = &mut ask {
+        log.ticks[0].root = Root([9; 32]);
+    }
+    assert!(matches!(served(&ask).await, Answer::Failed(_)));
+}
+
 fn leaves(count: u8) -> Vec<[u8; 32]> {
     (0..count).map(|leaf| sha256(&[leaf])).collect()
 }
@@ -253,4 +314,116 @@ async fn a_tick_within_fuel_spends_what_it_burned_and_one_cut_short_is_none() {
     assert_eq!(bounded, Some(stepped.clone()));
     let mut short = bounded_engine(50_000_000);
     assert_eq!(short.step_within(1, &inputs, stepped.spent / 2).await, None);
+}
+
+fn named(n: usize) -> Vec<u8> {
+    format!("{n:02}").into_bytes()
+}
+
+fn whole(rows: &BTreeMap<Vec<u8>, Vec<u8>>, scan: &Scan) -> Vec<Entry> {
+    let mut entries: Vec<Entry> = rows
+        .iter()
+        .filter(|(key, _)| scan.admits(key))
+        .map(|(key, value)| Entry {
+            key: key.clone(),
+            value: value.clone(),
+        })
+        .collect();
+    if scan.reverse {
+        entries.reverse();
+    }
+    entries.truncate(scan.limit.map_or(usize::MAX, |limit| limit as usize));
+    entries
+}
+
+#[test]
+fn a_scan_of_any_range_either_way_answers_what_a_read_of_every_row_answers() {
+    let base: State = (0..30)
+        .filter(|n| n % 3 != 0)
+        .map(|n| (named(n), b"kept".to_vec()))
+        .collect();
+    let writes: BTreeMap<Vec<u8>, Option<Vec<u8>>> = (0..30)
+        .filter(|n| n % 4 == 0)
+        .map(|n| (named(n), (n % 8 == 0).then(|| b"written".to_vec())))
+        .collect();
+    let mut merged = base.clone();
+    for (key, value) in &writes {
+        match value {
+            Some(value) => merged.insert(key.clone(), value.clone()),
+            None => merged.remove(key),
+        };
+    }
+    let runtime = Runtime::counted(Limits::default());
+    let overlay = crate::Overlay {
+        base: &base,
+        writes,
+        crypto: no_crypto,
+        runtime: &runtime,
+        version: abi::began::FIRST,
+    };
+    let ends = [
+        None,
+        Some(named(0)),
+        Some(named(4)),
+        Some(named(17)),
+        Some(named(40)),
+    ];
+    for lo in [
+        Vec::new(),
+        named(4),
+        named(8),
+        named(9),
+        named(29),
+        named(50),
+    ] {
+        for hi in &ends {
+            for reverse in [false, true] {
+                for limit in [None, Some(0), Some(1), Some(7)] {
+                    let scan = Scan {
+                        lo: lo.clone(),
+                        hi: hi.clone(),
+                        reverse,
+                        limit,
+                    };
+                    assert_eq!(
+                        overlay.scan(&scan, &mut None),
+                        HostReply::Entries(whole(&merged, &scan)),
+                        "{scan:?}"
+                    );
+                    assert_eq!(
+                        overlay.committed_scan(&scan, &mut None),
+                        HostReply::Entries(whole(&base, &scan)),
+                        "{scan:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_scan_pays_for_the_rows_it_passes_alone_and_is_refused_where_its_fuel_ends() {
+    let base: State = (0..30).map(|n| (named(n), b"kept".to_vec())).collect();
+    let bounded = crate::bounded();
+    let overlay = crate::Overlay {
+        base: &base,
+        writes: BTreeMap::from([(named(3), None)]),
+        crypto: no_crypto,
+        runtime: &bounded,
+        version: abi::began::FIRST,
+    };
+    let narrow = Scan::range(named(2), Some(named(5)));
+    let passed = [(named(2), "kept"), (named(3), ""), (named(4), "kept")];
+    let paid: u64 = passed
+        .iter()
+        .map(|(key, value)| price::scanned(key, value.as_bytes()))
+        .sum();
+    let mut fuel = Some(paid + 1);
+    let HostReply::Entries(rows) = overlay.scan(&narrow, &mut fuel) else {
+        panic!("a scan with the fuel for its rows is refused");
+    };
+    let keys: Vec<Vec<u8>> = rows.into_iter().map(|row| row.key).collect();
+    assert_eq!((keys, fuel), (vec![named(2), named(4)], Some(1)));
+    let refused = HostReply::Refused(Refusal::new(reason::CAPACITY, runtime::OUT_OF_FUEL));
+    assert_eq!(overlay.scan(&narrow, &mut Some(paid)), refused);
 }

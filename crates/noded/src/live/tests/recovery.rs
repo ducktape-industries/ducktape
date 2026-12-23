@@ -1,3 +1,4 @@
+use super::super::grants::Whose;
 use super::*;
 
 #[test]
@@ -74,22 +75,26 @@ fn readoption_rechecks_active_and_waiting_requests_of_a_removed_program() {
         let (accounts_reached, finish_accounts) = ledger.park_account();
         node.relay.readopted();
         accounts_reached.await.unwrap();
+        let rooms = [
+            namespace("room"),
+            namespace("watched"),
+            namespace("waiting"),
+            format!("{chain}/lookout/room"),
+        ];
+        let control_room = format!("{chain}/remaining/room");
         let held = node
             .relay
-            .inspect(|state| {
-                let mut held = state.requests_in(PROGRAM);
-                held.extend(state.requests_in("lookout"));
-                held
-            })
+            .inspect(move |state| rooms.map(|room| state.requests_in(&room, &Whose::Everyone)))
             .await
-            .unwrap();
+            .unwrap()
+            .concat();
         let controls = node
             .relay
-            .inspect(|state| {
+            .inspect(move |state| {
                 let mut requests: Vec<_> = state
-                    .requests_in("remaining")
+                    .requests_in(&control_room, &Whose::Everyone)
                     .into_iter()
-                    .map(|(_, request, _)| request)
+                    .map(|(_, request, _, _)| request)
                     .collect();
                 requests.sort();
                 requests

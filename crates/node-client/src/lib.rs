@@ -6,7 +6,7 @@ pub mod wire;
 use abi::{BlobId, Refusal};
 
 pub use client::{Client, Heights, Keepalive, Leaf, PinnedHead, Pooled, Upload, known};
-pub use hold::{HoldSource, Holder, Holding, Wanted};
+pub use hold::{HoldSource, Holder, Holding, Wanted, next_epoch};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -54,5 +54,6 @@ pub mod endpoint;
 mod seating;
 
 pub use seating::{
-    Seating, coordinator_seats, roles_the_seating_reads, seating, seats, valset_answer,
+    Laned, Seating, coordinator_seats, laned, roles_the_seating_reads, seated, seating, seats,
+    valset_answer,
 };

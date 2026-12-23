@@ -8,6 +8,7 @@ use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 use fixture_awaiter::Plan;
+use fixture_halo as halo;
 use fixture_oracle::Ask;
 use fixture_probe::Step;
 use fixture_programs::Change;
@@ -15,7 +16,6 @@ use fixture_wasm::{
     ACCESS, AWAITER, AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, ORACLE, PROBE, PROGRAMS,
     RELAY, VALSET,
 };
-use halo_contract as halo;
 use host::{
     Applied, Block, BlockId, Founding, Genesis, Host, Layer, Limits, NETWORK, PARKED, Submission,
     Tip,
@@ -42,10 +42,7 @@ fn founding(program: &str, code: &[u8], params: Vec<u8>, roles: &[&str]) -> Foun
 }
 
 fn no_lanes() -> Vec<u8> {
-    abi::encode(&halo::Genesis {
-        lanes: Vec::new(),
-        grants: Vec::new(),
-    })
+    abi::encode(&halo::Genesis { lanes: Vec::new() })
 }
 
 fn genesis() -> Genesis {
@@ -70,13 +67,13 @@ fn genesis() -> Genesis {
             founding("oracle", ORACLE, Vec::new(), &[]),
             founding("probe", PROBE, idle, &[]),
         ],
-        views: Vec::new(),
+        blobs: Vec::new(),
         hooks: Vec::new(),
-        limits: Limits::default(),
+        limits: Some(Limits::default()),
         epoch_length: EPOCH,
         time: TIME,
         member_cap: 2,
-        namespaces: Vec::new(),
+        founder: None,
         queries: validators::QueryPolicy::Signed,
     }
 }
@@ -172,6 +169,7 @@ fn wait() -> (&'static str, Vec<u8>) {
         together: false,
         kept: 0,
         fail: false,
+        spin: false,
     };
     ("awaiter", abi::encode(&plan))
 }
@@ -285,6 +283,38 @@ fn a_refused_upgrade_is_forgotten_once_the_roster_names_code_that_runs() {
             quiet(&mut host, height + 1).await;
             assert!(!refused(&host, "awaiter"), "height {height}");
             assert_eq!(runs(&host, "awaiter"), Some(code_of(code)));
+        }
+    });
+}
+
+#[test]
+fn the_code_a_program_stops_running_is_deleted_once_nothing_names_it() {
+    deterministic::Runner::default().start(|context| async move {
+        let stops = [
+            ("replaced", set("fresh", ORACLE)),
+            ("removed", remove("fresh")),
+        ];
+        for (label, stop) in stops {
+            let dir = tempfile::tempdir().unwrap();
+            let mut host = found(context.child(label), dir.path()).await;
+            let code = code_of(RELAY);
+            host.apply(block(1, vec![put(RELAY), set("fresh", RELAY)]))
+                .await
+                .unwrap();
+            quiet(&mut host, 2).await;
+            assert_eq!(runs(&host, "fresh"), Some(code), "{label}");
+            let let_go = Step::Op(HostOp::BlobRelease(code));
+            host.apply(block(3, vec![("probe", abi::encode(&vec![let_go]))]))
+                .await
+                .unwrap();
+            host.blobs().retention().swept();
+            assert!(host.blobs().has(&code).unwrap(), "{label}: it still runs");
+
+            host.apply(block(4, vec![stop])).await.unwrap();
+            quiet(&mut host, 5).await;
+            assert_ne!(runs(&host, "fresh"), Some(code), "{label}");
+            host.blobs().retention().swept();
+            assert!(!host.blobs().has(&code).unwrap(), "{label}");
         }
     });
 }

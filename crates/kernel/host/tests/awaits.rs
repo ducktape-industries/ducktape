@@ -12,6 +12,7 @@ use abi::{
 };
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 use fixture_awaiter::{ANSWERS, Finished, Plan};
+use fixture_halo as halo;
 use fixture_oracle::{Ask, Op, owed_key};
 use fixture_probe::{Reply, Step};
 use fixture_programs::Change;
@@ -20,15 +21,18 @@ use fixture_wasm::{
     ACCESS, AWAITER, AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, ORACLE, PROBE, PROGRAMS,
     RELAY, VALSET,
 };
-use halo_contract as halo;
 use host::{
-    Applied, BLOBS, Block, BlockId, Founding, Genesis, Host, Layer, Limits, PARKED, Submission, Tip,
+    Applied, BLOBS, Block, BlockId, Founding, Genesis, Host, Layer, Limits, MAX_DEPTH, PARKED,
+    Submission, Tip,
 };
 use state::{Commitment, SyncTarget, commitment_name};
 
 const SIGNER: &[u8] = b"signer";
 const AGENT: u64 = 77;
 const TIME: u64 = 1_700_000_000;
+const RENAMED: &str = "owner/awaiter";
+
+const ONE_PIECE_A_STEP: u64 = 0;
 
 type Ctx = deterministic::Context;
 
@@ -85,20 +89,17 @@ fn genesis() -> Genesis {
             founding(
                 "halo",
                 HALO,
-                abi::encode(&halo::Genesis {
-                    lanes: Vec::new(),
-                    grants: Vec::new(),
-                }),
+                abi::encode(&halo::Genesis { lanes: Vec::new() }),
             ),
             founding("access", ACCESS, Vec::new()),
         ],
-        views: Vec::new(),
+        blobs: Vec::new(),
         hooks: Vec::new(),
-        limits: Limits::default(),
+        limits: Some(Limits::default()),
         epoch_length: 1_000,
         time: TIME,
         member_cap: 16,
-        namespaces: Vec::new(),
+        founder: None,
         queries: abi::kernel::validators::QueryPolicy::Signed,
     }
 }
@@ -108,7 +109,11 @@ async fn found(context: Ctx, dir: &Path) -> Host<Ctx> {
 }
 
 async fn found_as(context: Ctx, name: &str, dir: &Path) -> Host<Ctx> {
-    Host::found(context, name, dir, block_id(0), genesis())
+    found_from(context, name, dir, genesis()).await
+}
+
+async fn found_from(context: Ctx, name: &str, dir: &Path, genesis: Genesis) -> Host<Ctx> {
+    Host::found(context, name, dir, block_id(0), genesis)
         .await
         .unwrap()
         .0
@@ -153,6 +158,7 @@ fn plan(target: &str, asks: Vec<Vec<u8>>, together: bool, fail: bool) -> Vec<u8>
         together,
         kept: 0,
         fail,
+        spin: false,
     })
 }
 
@@ -173,6 +179,42 @@ fn output(receipt: &Receipt) -> &[u8] {
     match &receipt.outcome {
         Outcome::Applied { output } => output,
         Outcome::Rejected(refusal) => panic!("{} was rejected: {refusal}", receipt.program),
+    }
+}
+
+fn sending(messages: Vec<(&str, Vec<u8>, bool)>) -> Vec<u8> {
+    let messages = messages
+        .into_iter()
+        .map(|(target, payload, reply)| Message {
+            target: target.into(),
+            payload,
+            reply,
+            acting: None,
+        })
+        .collect();
+    abi::encode(&Script::Send(messages))
+}
+
+fn answering(ticket: Ticket, bytes: &[u8]) -> Vec<u8> {
+    abi::encode(&Op::Answer {
+        ticket,
+        answer: Ok(bytes.to_vec()),
+    })
+}
+
+fn waits_in_a_chain(frames: u64) -> Vec<u8> {
+    let last = plan("oracle", vec![later()], false, false);
+    (1..frames).fold(last, |inner, _| plan("awaiter", vec![inner], false, false))
+}
+
+fn first_given(answer: &Answer) -> Answer {
+    let finished = answer
+        .as_ref()
+        .ok()
+        .and_then(|output| abi::decode::<Finished>(output).ok());
+    match finished {
+        Some(finished) => first_given(&finished.answers[0]),
+        None => answer.clone(),
     }
 }
 
@@ -265,6 +307,7 @@ fn a_call_acts_as_an_account_only_when_identity_says_its_program_runs_it() {
                 together: false,
                 kept: 0,
                 fail: false,
+                spin: false,
             };
             submit("awaiter", abi::encode(&plan))
         };
@@ -304,6 +347,7 @@ fn a_carried_call_acts_as_the_account_and_shows_its_target_no_program() {
                 together: false,
                 kept: 0,
                 fail: false,
+                spin: false,
             };
             submit("awaiter", abi::encode(&plan))
         };
@@ -675,6 +719,309 @@ fn a_program_that_changes_code_cancels_its_parked_frames() {
     });
 }
 
+fn tight() -> Genesis {
+    Genesis {
+        limits: Some(Limits {
+            block_fuel: ONE_PIECE_A_STEP,
+            ..Limits::default()
+        }),
+        ..genesis()
+    }
+}
+
+async fn park(host: &mut Host<Ctx>, height: u64) {
+    let parks = Submission {
+        salt: Some(height),
+        ..submit("awaiter", plan("oracle", vec![later()], false, false))
+    };
+    apply(host, height, vec![parks]).await;
+}
+
+#[test]
+fn a_resumed_frame_that_spends_all_it_has_still_answers_its_caller() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), dir.path()).await;
+        let spins = Plan {
+            target: "oracle".into(),
+            acting: None,
+            carried: false,
+            asks: vec![later()],
+            together: false,
+            kept: 0,
+            fail: false,
+            spin: true,
+        };
+        let outer = plan("awaiter", vec![abi::encode(&spins)], false, false);
+        apply(&mut host, 1, vec![submit("outer", outer)]).await;
+        assert_eq!(frames(&host), 2);
+        let applied = apply(&mut host, 2, vec![answer(1, b"A")]).await;
+        output(&applied.submissions[0]);
+        let spent = refusal(find(&applied.submissions[0], "awaiter")[0]).clone();
+        assert_eq!(spent.reason, reason::TRAP);
+        let outer = finished_in(&applied.submissions[0], "outer");
+        assert_eq!(outer.answers, vec![Err(spent)]);
+        assert_eq!(frames(&host), 0);
+        for closed in 0..2 {
+            assert_eq!(ticket(&host, closed).await, None);
+        }
+    });
+}
+
+#[test]
+fn a_changed_programs_frames_are_cancelled_a_block_at_a_time_where_a_block_has_no_room() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let founding = Host::found(
+            context.child("found"),
+            "net",
+            dir.path(),
+            block_id(0),
+            tight(),
+        );
+        let (mut host, _) = founding.await.unwrap();
+        for height in 1..=3 {
+            park(&mut host, height).await;
+        }
+        assert_eq!(frames(&host), 3);
+        let relay: BlobId = host.programs().unwrap()["echo"];
+        apply(&mut host, 4, vec![setting("awaiter", relay)]).await;
+        let mut left = Vec::new();
+        for height in 5..=9 {
+            apply(&mut host, height, Vec::new()).await;
+            left.push(frames(&host));
+        }
+        assert_eq!(left, [3, 2, 1, 0, 0]);
+        assert_eq!(cancelling(&host), 0);
+        for cancelled in 0..3 {
+            assert_eq!(ticket(&host, cancelled).await, None);
+        }
+    });
+}
+
+fn cancelling(host: &Host<Ctx>) -> usize {
+    let rows = host
+        .view(Layer::Confirmed)
+        .scan(host::NETWORK, &Scan::prefix(b"cancelling/"));
+    rows.unwrap().len()
+}
+
+#[test]
+fn a_rename_that_lands_while_frames_are_still_being_cancelled_leaves_no_caller_waiting() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found_from(context.child("found"), "net", dir.path(), tight()).await;
+        let waits = || ("awaiter", plan("oracle", vec![later()], false, false), true);
+        let send = sending((0..4).map(|_| waits()).collect());
+        let applied = apply(&mut host, 1, vec![submit("ping", send)]).await;
+        let sent: Vec<ItemRef> = abi::decode(output(&applied.submissions[0])).unwrap();
+        assert_eq!(frames(&host), sent.len());
+        let relay: BlobId = host.programs().unwrap()["echo"];
+        apply(&mut host, 2, vec![setting("awaiter", relay)]).await;
+        apply(&mut host, 3, vec![renaming("awaiter", RENAMED)]).await;
+        apply(&mut host, 4, Vec::new()).await;
+        assert!(host.programs().unwrap().contains_key(RENAMED));
+        assert_eq!(cancelling(&host), 1);
+        assert!(frames(&host) > 0);
+
+        for height in 5..=16 {
+            apply(&mut host, height, Vec::new()).await;
+        }
+        assert_eq!((frames(&host), cancelling(&host)), (0, 0));
+        for (cancelled, item) in (0..).zip(&sent) {
+            assert_eq!(ticket(&host, cancelled).await, None);
+            let done = stored(&host, "ping", &fixture_relay::done(item)).expect("ping is told");
+            let outcome: Outcome = abi::decode(&done).unwrap();
+            assert!(matches!(outcome, Outcome::Rejected(_)), "{outcome:?}");
+        }
+    });
+}
+
+#[test]
+fn a_frame_still_to_be_cancelled_takes_no_answer_though_its_code_came_back() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found_from(context.child("found"), "net", dir.path(), tight()).await;
+        let waits = || ("awaiter", plan("oracle", vec![later()], false, false), true);
+        let send = sending((0..6).map(|_| waits()).collect());
+        let applied = apply(&mut host, 1, vec![submit("ping", send)]).await;
+        let sent: Vec<ItemRef> = abi::decode(output(&applied.submissions[0])).unwrap();
+        let awaiter: BlobId = host.programs().unwrap()["awaiter"];
+        let relay: BlobId = host.programs().unwrap()["echo"];
+        apply(&mut host, 2, vec![setting("awaiter", relay)]).await;
+        apply(&mut host, 3, vec![setting("awaiter", awaiter)]).await;
+        apply(&mut host, 4, Vec::new()).await;
+        assert_eq!(host.programs().unwrap()["awaiter"], awaiter);
+        let last = sent.len() as Ticket - 1;
+        assert!(ticket(&host, last).await.is_some());
+
+        apply(&mut host, 5, vec![answer(last, b"late")]).await;
+        for height in 6..=20 {
+            apply(&mut host, height, Vec::new()).await;
+        }
+        assert_eq!((frames(&host), cancelling(&host)), (0, 0));
+        assert_eq!(stored(&host, "awaiter", ANSWERS), None);
+        let cancelled = abi::encode(&Outcome::Rejected(awaits::cancelled("awaiter")));
+        for item in &sent {
+            let done = stored(&host, "ping", &fixture_relay::done(item));
+            assert_eq!(done.as_ref(), Some(&cancelled));
+        }
+    });
+}
+
+#[test]
+fn a_reply_left_to_a_later_block_reaches_its_emitter_though_who_replied_was_renamed() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found_from(context.child("found"), "net", dir.path(), tight()).await;
+        let waits = || ("awaiter", plan("oracle", vec![later()], false, false), true);
+        let send = sending(vec![waits(), waits()]);
+        let applied = apply(&mut host, 1, vec![submit("ping", send)]).await;
+        let sent: Vec<ItemRef> = abi::decode(output(&applied.submissions[0])).unwrap();
+        let both = sending(vec![
+            ("oracle", answering(0, b"A"), false),
+            ("oracle", answering(1, b"B"), false),
+        ]);
+        apply(&mut host, 2, vec![submit("ping", both)]).await;
+        apply(&mut host, 3, vec![renaming("awaiter", RENAMED)]).await;
+        assert_eq!(frames(&host), 0);
+        for item in &sent {
+            assert_eq!(stored(&host, "ping", &fixture_relay::done(item)), None);
+        }
+        for height in 4..=5 {
+            apply(&mut host, height, Vec::new()).await;
+        }
+        assert!(host.programs().unwrap().contains_key(RENAMED));
+        for (item, given) in sent.iter().zip([b"A", b"B"]) {
+            let done = stored(&host, "ping", &fixture_relay::done(item)).expect("ping is told");
+            let Outcome::Applied { output } = abi::decode(&done).unwrap() else {
+                panic!("the awaiter finished");
+            };
+            let finished: Finished = abi::decode(&output).unwrap();
+            assert_eq!(finished.answers, vec![Ok(given.to_vec())]);
+        }
+    });
+}
+
+fn renaming(from: &str, to: &str) -> Submission {
+    let rename = Change::Rename {
+        from: from.into(),
+        to: to.into(),
+    };
+    submit("programs", abi::encode(&rename))
+}
+
+fn setting(program: &str, code: BlobId) -> Submission {
+    let set = Change::Set(programs::Entry {
+        program: program.into(),
+        code,
+        params: Vec::new(),
+    });
+    submit("programs", abi::encode(&set))
+}
+
+#[test]
+fn a_renamed_programs_frames_go_on_waiting_and_answer_whoever_waits_on_them() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), dir.path()).await;
+        let waits = || plan("oracle", vec![later()], false, false);
+        let asked = vec![
+            submit("outer", plan("awaiter", vec![waits()], false, false)),
+            submit("ping", sending(vec![("awaiter", waits(), true)])),
+        ];
+        let applied = apply(&mut host, 1, asked).await;
+        let sent: Vec<ItemRef> = abi::decode(output(&applied.submissions[1])).unwrap();
+        assert_eq!(frames(&host), 3);
+
+        let renames = vec![renaming("awaiter", RENAMED), renaming("ping", "owner/ping")];
+        apply(&mut host, 2, renames).await;
+        apply(&mut host, 3, Vec::new()).await;
+        for renamed in [RENAMED, "owner/ping"] {
+            assert!(host.programs().unwrap().contains_key(renamed));
+        }
+        assert_eq!(frames(&host), 3);
+
+        let given = vec![answer(1, b"A"), answer(2, b"B")];
+        let applied = apply(&mut host, 4, given).await;
+        let inner = finished_in(&applied.submissions[0], RENAMED);
+        let outer = finished_in(&applied.submissions[0], "outer");
+        assert_eq!(inner.answers, vec![Ok(b"A".to_vec())]);
+        assert_eq!(outer.answers, vec![Ok(abi::encode(&inner))]);
+        let replied = finished_in(&applied.submissions[1], RENAMED);
+        assert_eq!(replied.answers, vec![Ok(b"B".to_vec())]);
+        let done = stored(&host, "ping", &fixture_relay::done(&sent[0])).expect("ping's reply");
+        let output = abi::encode(&replied);
+        assert_eq!(done, abi::encode(&Outcome::Applied { output }));
+        assert_eq!(frames(&host), 0);
+    });
+}
+
+#[test]
+fn a_program_that_takes_a_renamed_programs_old_id_takes_none_of_its_frames() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), dir.path()).await;
+        let waits = plan("oracle", vec![later()], false, false);
+        apply(&mut host, 1, vec![submit("awaiter", waits)]).await;
+        apply(&mut host, 2, vec![renaming("awaiter", RENAMED)]).await;
+        let relay: BlobId = host.programs().unwrap()["echo"];
+        apply(&mut host, 3, vec![setting("awaiter", relay)]).await;
+        apply(&mut host, 4, Vec::new()).await;
+        assert_eq!(host.programs().unwrap()["awaiter"], relay);
+        let remove = abi::encode(&Change::Remove("awaiter".into()));
+        apply(&mut host, 5, vec![submit("programs", remove)]).await;
+        apply(&mut host, 6, Vec::new()).await;
+        assert!(!host.programs().unwrap().contains_key("awaiter"));
+        assert_eq!(frames(&host), 1);
+
+        let applied = apply(&mut host, 7, vec![answer(0, b"A")]).await;
+        let finished = finished_in(&applied.submissions[0], RENAMED);
+        assert_eq!(finished.answers, vec![Ok(b"A".to_vec())]);
+        assert_eq!(frames(&host), 0);
+    });
+}
+
+#[test]
+fn a_renamed_program_loses_its_frames_when_its_code_changes_or_it_is_removed() {
+    enum End {
+        CodeWithTheRename,
+        CodeLater,
+        Removed,
+    }
+
+    for end in [End::CodeWithTheRename, End::CodeLater, End::Removed] {
+        deterministic::Runner::default().start(|context| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let mut host = found(context.child("found"), dir.path()).await;
+            let waits = plan("oracle", vec![later()], false, false);
+            let send = submit("ping", sending(vec![("awaiter", waits, true)]));
+            let applied = apply(&mut host, 1, vec![send]).await;
+            let sent: Vec<ItemRef> = abi::decode(output(&applied.submissions[0])).unwrap();
+            let relay: BlobId = host.programs().unwrap()["echo"];
+            let (with_it, later) = match end {
+                End::CodeWithTheRename => (Some(setting(RENAMED, relay)), None),
+                End::CodeLater => (None, Some(setting(RENAMED, relay))),
+                End::Removed => {
+                    let remove = Change::Remove(RENAMED.into());
+                    (None, Some(submit("programs", abi::encode(&remove))))
+                }
+            };
+            let renames = std::iter::once(renaming("awaiter", RENAMED)).chain(with_it);
+            apply(&mut host, 2, renames.collect()).await;
+            apply(&mut host, 3, Vec::new()).await;
+            apply(&mut host, 4, later.into_iter().collect()).await;
+            apply(&mut host, 5, Vec::new()).await;
+            assert_eq!(frames(&host), 0);
+            assert_eq!(ticket(&host, 0).await, None);
+            let done = stored(&host, "ping", &fixture_relay::done(&sent[0]))
+                .expect("ping got its refusal");
+            let cancelled = Outcome::Rejected(awaits::cancelled(RENAMED));
+            assert_eq!(done, abi::encode(&cancelled));
+        });
+    }
+}
+
 #[test]
 fn a_joiner_that_syncs_while_a_frame_waits_resumes_it_as_the_network_does() {
     deterministic::Runner::default().start(|context| async move {
@@ -817,4 +1164,260 @@ fn a_call_by_a_renamed_programs_old_id_follows_it_from_the_calls_activation() {
         assert_eq!(finished.answers, vec![Ok(b"A".to_vec())]);
         assert_eq!(frames(&host), 0);
     });
+}
+
+#[test]
+fn a_chain_of_waits_longer_than_the_nesting_limit_ends_whole_on_one_answer() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), dir.path()).await;
+        let waiting = u64::from(MAX_DEPTH) - 1;
+        let applied = apply(
+            &mut host,
+            1,
+            vec![submit("awaiter", waits_in_a_chain(waiting))],
+        )
+        .await;
+        output(&applied.submissions[0]);
+        assert_eq!(frames(&host) as u64, waiting);
+        let applied = apply(&mut host, 2, vec![answer(waiting - 1, b"A")]).await;
+        output(&applied.submissions[0]);
+        assert_eq!(frames(&host), 0);
+        for asked in 0..waiting {
+            assert_eq!(ticket(&host, asked).await, None);
+        }
+        let last = answers(&host, "awaiter");
+        assert_eq!(first_given(&last[0]), Ok(b"A".to_vec()));
+    });
+}
+
+#[test]
+fn an_answerer_that_spends_its_fuel_leaves_no_caller_and_no_emitter_waiting() {
+    const FUEL: u64 = 200_000_000;
+    const MORE_THAN_THE_FUEL_NOTES: usize = 1 << 23;
+
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let metered = Genesis {
+            limits: Some(Limits {
+                fuel: FUEL,
+                ..Limits::default()
+            }),
+            ..genesis()
+        };
+        let mut host = found_from(context.child("found"), "net", dir.path(), metered).await;
+        let salted = |height, target, payload| Submission {
+            salt: Some(height),
+            ..submit(target, payload)
+        };
+        let mut answered_after = 0;
+        let mut refused_after = MORE_THAN_THE_FUEL_NOTES;
+        let mut height = 0;
+        let mut asked = 0;
+        let mut noted = MORE_THAN_THE_FUEL_NOTES;
+        while refused_after - answered_after > 1 {
+            height += 1;
+            let waits = sending(vec![(
+                "outer",
+                plan("awaiter", vec![waits_in_a_chain(1)], false, false),
+                true,
+            )]);
+            let parked = apply(&mut host, height, vec![salted(height, "ping", waits)]).await;
+            let sent: Vec<ItemRef> = abi::decode(output(&parked.submissions[0])).unwrap();
+            assert_eq!(frames(&host), 2);
+            let ticket = asked + 1;
+            asked += 2;
+
+            height += 1;
+            let spends = sending(vec![
+                ("echo", note(&vec![0; noted]), false),
+                ("oracle", answering(ticket, b"A"), false),
+            ]);
+            let applied = apply(&mut host, height, vec![salted(height, "ping", spends)]).await;
+            let refused = matches!(applied.submissions[0].outcome, Outcome::Rejected(_));
+            if refused {
+                refused_after = noted;
+                height += 1;
+                let alone = salted(height, "oracle", answering(ticket, b"A"));
+                let applied = apply(&mut host, height, vec![alone]).await;
+                output(&applied.submissions[0]);
+            } else {
+                answered_after = noted;
+            }
+            assert_eq!(
+                frames(&host),
+                0,
+                "an answer sent after noting {noted} bytes left a frame parked"
+            );
+            assert!(
+                stored(&host, "ping", &fixture_relay::done(&sent[0])).is_some(),
+                "an answer sent after noting {noted} bytes left ping without its reply"
+            );
+            noted = answered_after + (refused_after - answered_after) / 2;
+        }
+        assert!(answered_after > 0);
+        assert!(refused_after < MORE_THAN_THE_FUEL_NOTES);
+    });
+}
+
+#[test]
+fn two_answers_in_one_submission_both_reach_the_frame_that_waits_on_them() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), dir.path()).await;
+        let asks = vec![later(), later()];
+        apply(
+            &mut host,
+            1,
+            vec![submit("awaiter", plan("oracle", asks, true, false))],
+        )
+        .await;
+        let both = sending(vec![
+            ("oracle", answering(0, b"A"), false),
+            ("oracle", answering(1, b"B"), false),
+        ]);
+        let applied = apply(&mut host, 2, vec![submit("ping", both)]).await;
+        output(&applied.submissions[0]);
+        assert_eq!(
+            answers(&host, "awaiter"),
+            vec![Ok(b"A".to_vec()), Ok(b"B".to_vec())]
+        );
+        assert_eq!(frames(&host), 0);
+    });
+}
+
+#[test]
+fn an_answer_whose_submission_is_refused_is_never_given() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), dir.path()).await;
+        apply(&mut host, 1, vec![submit("awaiter", waits_in_a_chain(1))]).await;
+        let fails = Script::Fail {
+            sentence: "no".into(),
+            loud: false,
+        };
+        let undone = sending(vec![
+            ("oracle", answering(0, b"undone"), false),
+            ("echo", abi::encode(&fails), false),
+        ]);
+        let applied = apply(&mut host, 2, vec![submit("ping", undone)]).await;
+        assert_eq!(
+            refusal(&applied.submissions[0]).reason,
+            reason::INVALID_INPUT
+        );
+        assert_eq!(frames(&host), 1);
+        assert!(ticket(&host, 0).await.is_some());
+        apply(&mut host, 3, vec![answer(0, b"A")]).await;
+        assert_eq!(answers(&host, "awaiter"), vec![Ok(b"A".to_vec())]);
+        assert_eq!(frames(&host), 0);
+    });
+}
+
+#[test]
+fn a_frame_answered_again_while_answers_are_settled_moves_again_at_the_blocks_end() {
+    const FIRST_OF_OUTER: Ticket = 0;
+    const HELD_BY_THE_ANSWERER: Ticket = 2;
+    const SECOND_OF_OUTER: Ticket = 3;
+
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), dir.path()).await;
+        let outer = plan("oracle", vec![later(), later()], false, false);
+        let answers_outer = sending(vec![("oracle", answering(SECOND_OF_OUTER, b"B"), false)]);
+        let answerer = plan(
+            "awaiter",
+            vec![
+                waits_in_a_chain(1),
+                plan("ping", vec![answers_outer], false, false),
+            ],
+            false,
+            false,
+        );
+        apply(
+            &mut host,
+            1,
+            vec![submit("outer", outer), submit("awaiter", answerer)],
+        )
+        .await;
+        assert_eq!(frames(&host), 3);
+        let both = sending(vec![
+            ("oracle", answering(FIRST_OF_OUTER, b"A"), false),
+            ("oracle", answering(HELD_BY_THE_ANSWERER, b"go"), false),
+        ]);
+        let applied = apply(&mut host, 2, vec![submit("ping", both)]).await;
+        output(&applied.submissions[0]);
+        assert_eq!(find(&applied.submissions[0], "outer").len(), 1);
+        assert_eq!(
+            answers(&host, "outer"),
+            vec![Ok(b"A".to_vec()), Ok(b"B".to_vec())]
+        );
+        assert_eq!(frames(&host), 0);
+        let owed = host
+            .view(Layer::Confirmed)
+            .scan(PARKED, &Scan::prefix(b"owed/"))
+            .unwrap();
+        assert!(owed.is_empty());
+    });
+}
+
+fn given_block_by_block(limits: Option<Limits>) -> Vec<(usize, Vec<Answer>)> {
+    const GIVEN: [(Ticket, &[u8]); 3] = [(1, b"first"), (0, b"second"), (2, b"third")];
+
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let genesis = Genesis {
+            limits,
+            ..genesis()
+        };
+        let mut host = found_from(context.child("found"), "net", dir.path(), genesis).await;
+        for height in 1..=3 {
+            let parks = Submission {
+                salt: Some(height),
+                ..submit("awaiter", waits_in_a_chain(1))
+            };
+            apply(&mut host, height, vec![parks]).await;
+        }
+        assert_eq!(frames(&host), GIVEN.len());
+        let all = GIVEN.map(|(ticket, bytes)| ("oracle", answering(ticket, bytes), false));
+        let mut seen = Vec::new();
+        for height in 4..=7 {
+            let submissions = match height {
+                4 => vec![submit("ping", sending(all.to_vec()))],
+                _ => Vec::new(),
+            };
+            for receipt in apply(&mut host, height, submissions).await.submissions {
+                output(&receipt);
+            }
+            seen.push((frames(&host), answers(&host, "awaiter")));
+        }
+        for kept in [b"owed/".as_slice(), b"answer/"] {
+            let left = host
+                .view(Layer::Confirmed)
+                .scan(PARKED, &Scan::prefix(kept));
+            assert!(left.unwrap().is_empty());
+        }
+        seen
+    })
+}
+
+#[test]
+fn answers_a_block_has_no_room_to_give_are_given_in_order_in_the_next_ones() {
+    let given = |bytes: &[u8]| -> Vec<Answer> { vec![Ok(bytes.to_vec())] };
+    assert_eq!(
+        given_block_by_block(tight().limits),
+        [
+            (2, given(b"first")),
+            (1, given(b"second")),
+            (0, given(b"third")),
+            (0, given(b"third")),
+        ]
+    );
+}
+
+#[test]
+fn answers_are_all_given_in_the_block_that_has_room_or_no_limit() {
+    for limits in [Some(Limits::default()), None] {
+        let given = given_block_by_block(limits);
+        assert_eq!(given[0], (0, vec![Ok(b"third".to_vec())]), "{limits:?}");
+    }
 }

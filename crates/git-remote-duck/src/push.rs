@@ -6,16 +6,16 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, Read as _, Write};
 use std::process::Command;
 
-use crate::Failure;
 use abi::BlobId;
-use forge_contract::{Op, Service};
 use gitcore::wire::pktline;
 use gitcore::wire::receive::{PushRequest, RefStatus, parse_request, report_status};
 use gitcore::wire::sideband::{self, Band};
 use gitcore::{Hash, Oid};
 use tokio::runtime::Runtime;
 
+use crate::Failure;
 use crate::chain::Remote;
+use crate::forge::{Blob, Op, PACK_KIND, Service};
 use crate::node::Node;
 use crate::remote::{advertisement, hash_of, io, read_request, repository, say};
 use crate::split::{Split, split};
@@ -265,19 +265,18 @@ impl Push<'_> {
     }
 
     fn put(&self, pack: &[u8]) -> Result<BlobId, Failure> {
-        self.runtime
-            .block_on(self.node.put(forge_contract::PACK_KIND, pack))
+        self.runtime.block_on(self.node.put(PACK_KIND, pack))
     }
 
     fn land(&self, op: &Op) -> Result<(u64, Vec<u8>), Failure> {
-        let landed = self.node.land(&self.remote.program, abi::encode(op));
+        let landed = self.node.land(&self.remote.program, op);
         self.runtime.block_on(landed)
     }
 
     fn stage(&self, pack: &[u8]) -> Result<u64, Failure> {
         let stage = Op::Stage {
             repo: self.remote.repo.clone(),
-            pack: self.put(pack)?,
+            pack: self.put(pack)?.into(),
         };
         let (height, _) = self.land(&stage)?;
         Ok(height)
@@ -285,7 +284,7 @@ impl Push<'_> {
 
     fn land_push(&self, request: &[u8], pack: Option<&[u8]>) -> Result<Vec<u8>, String> {
         let pack = pack
-            .map(|pack| self.put(pack))
+            .map(|pack| self.put(pack).map(Blob::from))
             .transpose()
             .map_err(|failure| failure.to_string())?;
         let op = Op::Push {

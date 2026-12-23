@@ -1,8 +1,9 @@
+use abi::Scheme;
 use abi::chain::{FRAME_ENVELOPE, Tip};
 use bytes::Bytes;
 use commonware_cryptography::{Hasher as _, Sha256, Signer as _, ed25519};
 
-use super::{Frame, Scheme, Signing as _, check, verify};
+use super::{Frame, Signing as _, check, verify};
 
 const NETWORK: &[u8] = b"net";
 const ANCHOR: Tip = Tip {

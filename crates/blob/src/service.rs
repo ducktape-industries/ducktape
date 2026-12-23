@@ -107,6 +107,7 @@ struct State {
     open: BTreeMap<u64, Open>,
     /// The open bundles each blob this node lacks holds open.
     awaiting: HashMap<BlobId, BTreeSet<u64>>,
+    naming: HashMap<BlobId, BTreeSet<u64>>,
     /// Blobs that landed since the block before, for due to look at.
     arrived: BTreeSet<BlobId>,
     wanted: Wants,
@@ -218,6 +219,15 @@ pub trait Source {
         &self,
         id: BlobId,
     ) -> impl Future<Output = Result<Option<Vec<u8>>, &'static str>> + Send;
+}
+
+/// No place but the members: a blob none of them gives is unheld.
+struct MembersAlone;
+
+impl Source for MembersAlone {
+    async fn blob(&self, _: BlobId) -> Result<Option<Vec<u8>>, &'static str> {
+        Ok(None)
+    }
 }
 
 enum Nowhere {}
@@ -440,10 +450,8 @@ impl Service {
         let named: BTreeSet<BlobId> = self
             .inner
             .state()
-            .open
-            .values()
-            .filter(|open| open.bundle.blobs.iter().any(|entry| entry.id == *id))
-            .flat_map(|open| open.bundle.blobs.iter().map(|entry| entry.id))
+            .naming(id)
+            .flat_map(|(open, _)| open.bundle.blobs.iter().map(|entry| entry.id))
             .collect();
         let mut lacking = Vec::new();
         for id in named {
@@ -458,16 +466,16 @@ impl Service {
         self.inner.fetch(id, class, Some(source)).await
     }
 
+    pub async fn fetch_held(&self, id: BlobId, class: Class) -> Fetched {
+        self.fetch_or(id, class, &MembersAlone).await
+    }
+
     pub async fn seek(&self, id: BlobId) -> bool {
         self.inner.seek(id).await
     }
 
     pub fn opened(&self, id: &BlobId) -> bool {
-        self.inner
-            .state()
-            .open
-            .values()
-            .any(|open| open.bundle.blobs.iter().any(|entry| entry.id == *id))
+        self.inner.state().naming.contains_key(id)
     }
 
     pub async fn keep(&self, id: BlobId, framed: Vec<u8>) -> Result<Kept, &'static str> {
@@ -1231,19 +1239,13 @@ impl Inner {
 
     fn declared(&self, id: &BlobId) -> Option<Entry> {
         let state = self.state();
-        state.open.values().find_map(|open| {
-            open.bundle
-                .blobs
-                .iter()
-                .find(|entry| entry.id == *id)
-                .cloned()
-        })
+        let (_, entry) = state.naming(id).next()?;
+        Some(entry.clone())
     }
 
     fn unheld(&self, id: &BlobId) -> bool {
-        self.state().open.values().any(|open| {
-            !open.bundle.held() && open.bundle.blobs.iter().any(|entry| entry.id == *id)
-        })
+        let state = self.state();
+        state.naming(id).any(|(open, _)| !open.bundle.held())
     }
 
     /// Asks each candidate member in turn until one gives the blob; failing that, the reason

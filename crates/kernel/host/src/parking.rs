@@ -1,20 +1,24 @@
 //! Frames that await: the host follows a run that parked on calls, keeps the frame in `$parked`
-//! when no answer is ready, and resumes it when the awaits role hands an answer back.
-use std::collections::VecDeque;
+//! when no answer is ready, and once the awaits role hands an answer back owes the frame a run of
+//! its own, which `settle` gives it after the submission that answered.
+use std::collections::{BTreeSet, VecDeque};
 
 use abi::kernel::awaits::{self, Answer, Call, FrameId, Ticket};
-use abi::{Cause, Env, Origin, Outcome, Principal, ProgramCall, Receipt, Refusal, reason, role};
+use abi::version::Version;
+use abi::{
+    Cause, Env, Origin, Outcome, Principal, ProgramCall, ProgramId, Receipt, Refusal, reason, role,
+};
 use blob::{Layered, Stage};
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
-use runtime::{Image, OUT_OF_FUEL, Suspended};
+use runtime::{Image, OUT_OF_FUEL, PAGE_BYTES, Suspended, price};
 use state::{Checkpoint, Overlay};
 
 use crate::Source;
 use crate::clock::{Owner, Wait};
-use crate::parked::{self, Parked, Waiter};
+use crate::parked::{self, Owed, Parked, Waiter};
 use crate::unit::{self, Called, Frame, Resumed, refusal_of};
-use crate::{Result, deepest_nesting, rejected};
+use crate::{NETWORK, Result, corrupt, deepest_nesting, namespace, rejected};
 
 pub const PAGE_FUEL: u64 = 4_096;
 
@@ -75,13 +79,12 @@ fn answer_of(outcome: Outcome) -> Answer {
     }
 }
 
-fn charge(frame: &mut Frame, image: &Image) -> std::result::Result<(), Refusal> {
-    let cost = image.pages.len() as u64 * PAGE_FUEL;
-    let Some(left) = frame.fuel else {
+fn charge(frame: &mut Frame<'_>, cost: u64) -> std::result::Result<(), Refusal> {
+    let Some(left) = *frame.fuel else {
         return Ok(());
     };
     let affordable = left > cost;
-    frame.fuel = Some(left.saturating_sub(cost));
+    *frame.fuel = Some(left.saturating_sub(cost));
     match affordable {
         true => Ok(()),
         false => Err(Refusal::new(reason::TRAP, OUT_OF_FUEL)),
@@ -92,6 +95,14 @@ impl<'a, E> Source<'a, E>
 where
     E: Context + Spawner,
 {
+    fn price_of(&self, image: &Image) -> u64 {
+        let pages = image.pages.len() as u64;
+        match self.loaded.limits() {
+            Some(_) => price::kept(pages * PAGE_BYTES as u64) + price::moved(image.length),
+            None => pages * PAGE_FUEL,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn follow(
         &self,
@@ -101,7 +112,7 @@ where
         segment: Segment,
         overlay: &mut Overlay,
         stage: &mut Stage,
-        frame: &mut Frame,
+        frame: &mut Frame<'a>,
         depth: u32,
     ) -> Result<Run> {
         let Segment {
@@ -130,7 +141,11 @@ where
                 depth,
             ))
             .await?;
-            let Some((ticket, answer)) = placed.ready.pop_front() else {
+            let answered = match placed.ready.pop_front() {
+                Some(ready) => Some(ready),
+                None => self.answer_kept_for(start.frame, overlay)?,
+            };
+            let Some((ticket, answer)) = answered else {
                 return Box::pin(self.park(
                     program,
                     &env,
@@ -169,6 +184,17 @@ where
         }
     }
 
+    fn answer_kept_for(
+        &self,
+        frame: Option<FrameId>,
+        overlay: &mut Overlay,
+    ) -> Result<Option<(Ticket, Answer)>> {
+        match frame {
+            Some(id) => parked::take_answer(self.committed.reads(), overlay, id),
+            None => Ok(None),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn place(
         &self,
@@ -179,7 +205,7 @@ where
         placed: &mut Placed,
         overlay: &mut Overlay,
         stage: &mut Stage,
-        frame: &mut Frame,
+        frame: &mut Frame<'a>,
         depth: u32,
     ) -> Result<()> {
         if calls.is_empty() {
@@ -250,7 +276,7 @@ where
         calls: Vec<Call>,
         overlay: &mut Overlay,
         stage: &mut Stage,
-        frame: &mut Frame,
+        frame: &mut Frame<'a>,
         depth: u32,
     ) -> Result<Run> {
         let parking = self.entered(Owner::Wait(Wait::Parking));
@@ -274,7 +300,7 @@ where
                     .await;
             }
         };
-        if let Err(refusal) = charge(frame, &image) {
+        if let Err(refusal) = charge(frame, self.price_of(&image)) {
             return self
                 .fail(
                     program, env, start, receipt, refusal, overlay, stage, frame, depth,
@@ -311,7 +337,7 @@ where
                 .await;
         };
         let record = Parked {
-            program: program.to_owned(),
+            program: self.parks_as(program, env.height).to_owned(),
             code,
             origin: env.origin.clone(),
             sender: env.sender.clone(),
@@ -345,7 +371,7 @@ where
         refusal: Refusal,
         overlay: &mut Overlay,
         stage: &mut Stage,
-        frame: &mut Frame,
+        frame: &mut Frame<'a>,
         depth: u32,
     ) -> Result<Run> {
         overlay.restore(start.checkpoint);
@@ -366,7 +392,7 @@ where
         deferred: bool,
         overlay: &mut Overlay,
         stage: &mut Stage,
-        frame: &mut Frame,
+        frame: &mut Frame<'a>,
         depth: u32,
     ) -> Result<Run> {
         let Some(id) = start.frame else {
@@ -376,7 +402,7 @@ where
             };
             return Ok(Run { receipt, status });
         };
-        parked::remove(self.committed.reads(), overlay, id, program)?;
+        parked::remove(self.committed.reads(), overlay, id)?;
         let close = abi::kernel::awaits::Ask::Close { frame: id };
         let closed = Box::pin(self.tell_awaits(
             Origin::System,
@@ -417,12 +443,23 @@ where
         receipt: &mut Receipt,
         overlay: &mut Overlay,
         stage: &mut Stage,
-        frame: &mut Frame,
+        frame: &mut Frame<'a>,
         depth: u32,
     ) -> Result<()> {
-        let answered = match waiter {
-            Waiter::Nobody => return Ok(()),
-            Waiter::Reply { emitter, item } => {
+        let owes = self.owes_at(env.height);
+        let answered = match (waiter, owes) {
+            (Waiter::Nobody, _) => return Ok(()),
+            (Waiter::Reply { emitter, item }, true) => {
+                let owed = Owed::Reply {
+                    emitter,
+                    by: program.to_owned(),
+                    item,
+                    outcome,
+                    client: frame.client.clone(),
+                };
+                return parked::owe(self.committed.reads(), overlay, &owed);
+            }
+            (Waiter::Reply { emitter, item }, false) => {
                 Box::pin(self.complete(
                     &emitter,
                     program,
@@ -437,7 +474,7 @@ where
                 ))
                 .await?
             }
-            Waiter::Call { ticket } => {
+            (Waiter::Call { ticket }, _) => {
                 let answer = answer_of(outcome);
                 let resolve = abi::kernel::awaits::Ask::Resolve { ticket, answer };
                 let origin = Origin::Program(program.to_owned());
@@ -449,6 +486,119 @@ where
         Ok(())
     }
 
+    pub(crate) fn parks_as<'p>(&'p self, program: &'p str, height: u64) -> &'p str {
+        match self.owes_at(height) {
+            true => self.loaded.place(program),
+            false => program,
+        }
+    }
+
+    pub fn runs_as<'p>(&'p self, parked: &'p str, height: u64) -> &'p str {
+        match self.owes_at(height) {
+            true => self.loaded.runs_at(parked),
+            false => self.loaded.current(parked, height),
+        }
+    }
+
+    pub(crate) fn name_by_place(&self, overlay: &mut Overlay) -> Result<()> {
+        parked::name_by_place(self.committed.reads(), overlay, self.loaded)?;
+        self.name_requesters_by_place(overlay)
+    }
+
+    pub(crate) fn owes_at(&self, height: u64) -> bool {
+        self.schedule.runs(height, Version::Settled)
+    }
+
+    pub(crate) fn next_owed(&self, overlay: &Overlay) -> Result<u64> {
+        parked::next_owed(&self.committed.view(vec![overlay]))
+    }
+
+    pub(crate) fn keep_answer(&self, resumed: &Resumed, overlay: &mut Overlay) -> Result<()> {
+        let Resumed {
+            frame,
+            ticket,
+            answer,
+        } = resumed;
+        parked::keep_answer(self.committed.reads(), overlay, *frame, *ticket, answer)
+    }
+
+    pub(crate) async fn settle(
+        &self,
+        first: u64,
+        height: u64,
+        time: u64,
+        overlay: &mut Overlay,
+        stage: &mut Stage,
+    ) -> Result<Vec<Receipt>> {
+        let parked_from_now = parked::next_frame(&self.committed.view(vec![&*overlay]))?;
+        let mut resumed = BTreeSet::new();
+        let mut receipts = Vec::new();
+        let mut from = first;
+        loop {
+            let view = self.committed.view(vec![&*overlay]);
+            let Some((id, owed)) = parked::oldest_owed(&view, from)? else {
+                return Ok(receipts);
+            };
+            from = id + 1;
+            if let Owed::Answer { frame } = &owed {
+                let moved_in_this_pass = *frame >= parked_from_now || !resumed.insert(*frame);
+                let waits_for_the_next = moved_in_this_pass && parked::has_answer(&view, *frame)?;
+                if waits_for_the_next {
+                    continue;
+                }
+            }
+            if !self.room() {
+                return Ok(receipts);
+            }
+            parked::settled(overlay, id);
+            let ran = self.run_owed(owed, height, time, overlay, stage).await?;
+            receipts.extend(ran);
+        }
+    }
+
+    async fn run_owed(
+        &self,
+        owed: Owed,
+        height: u64,
+        time: u64,
+        overlay: &mut Overlay,
+        stage: &mut Stage,
+    ) -> Result<Option<Receipt>> {
+        let mut run = self.open_frame(None, overlay)?;
+        let ran = match owed {
+            Owed::Answer { frame } => {
+                let kept = parked::take_answer(self.committed.reads(), overlay, frame)?;
+                let Some((ticket, answer)) = kept else {
+                    return Ok(None);
+                };
+                let answered = Resumed {
+                    frame,
+                    ticket,
+                    answer,
+                };
+                Box::pin(self.resume_parked(answered, height, time, overlay, stage, &mut run, 0))
+                    .await?
+            }
+            Owed::Reply {
+                emitter,
+                by,
+                item,
+                outcome,
+                client,
+            } => {
+                run.client = client;
+                let emitter = self.loaded.current(&emitter, height).to_owned();
+                let by = self.loaded.current(&by, height).to_owned();
+                Box::pin(self.complete(
+                    &emitter, &by, item, outcome, height, time, overlay, stage, &mut run, 0,
+                ))
+                .await?
+            }
+        };
+        self.close_frame(overlay, &run);
+        Ok(Some(ran))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn tell_awaits(
         &self,
@@ -457,7 +607,31 @@ where
         env: &Env,
         overlay: &mut Overlay,
         stage: &mut Stage,
-        frame: &mut Frame,
+        frame: &mut Frame<'a>,
+        depth: u32,
+    ) -> Result<Receipt> {
+        if !self.owes_at(env.height) {
+            return self
+                .ask_awaits(origin, op, env, overlay, stage, frame, depth)
+                .await;
+        }
+        let callers = std::mem::replace(&mut frame.fuel, self.allowance());
+        let told = self
+            .ask_awaits(origin, op, env, overlay, stage, frame, 0)
+            .await;
+        frame.fuel = callers;
+        told
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn ask_awaits(
+        &self,
+        origin: Origin,
+        op: abi::kernel::awaits::Ask,
+        env: &Env,
+        overlay: &mut Overlay,
+        stage: &mut Stage,
+        frame: &mut Frame<'a>,
         depth: u32,
     ) -> Result<Receipt> {
         let role = self.role(role::AWAITS)?.clone();
@@ -506,7 +680,7 @@ where
         time: u64,
         overlay: &mut Overlay,
         stage: &mut Stage,
-        frame: &mut Frame,
+        frame: &mut Frame<'a>,
         depth: u32,
     ) -> Result<Receipt> {
         let client = parked::client(&self.committed.view(vec![&*overlay]), resumed.frame)?;
@@ -526,7 +700,7 @@ where
         time: u64,
         overlay: &mut Overlay,
         stage: &mut Stage,
-        frame: &mut Frame,
+        frame: &mut Frame<'a>,
         depth: u32,
     ) -> Result<Receipt> {
         let Resumed {
@@ -543,7 +717,9 @@ where
             let gone = Refusal::new(reason::NOT_FOUND, format!("frame {id} is not parked"));
             return Ok(rejected(self.role(role::AWAITS)?, gone));
         };
-        let program = self.loaded.current(&record.program, height).to_owned();
+        let cut_off = self.cut_off(&record.program, id, height, overlay)?;
+        let waits_on = cut_off.is_none();
+        let program = cut_off.unwrap_or_else(|| self.runs_as(&record.program, height).to_owned());
         let env = Env {
             network: self.network.to_vec(),
             height,
@@ -580,7 +756,7 @@ where
             return Ok(ran.receipt);
         }
         let running = self.loaded.code(&program);
-        let same_code = running == Some(record.code);
+        let same_code = waits_on && running == Some(record.code);
         let loading = self.entered(Owner::Wait(Wait::Loading));
         let module = self
             .loaded
@@ -596,7 +772,7 @@ where
                 .await?;
             return Ok(ran.receipt);
         };
-        if let Err(refusal) = charge(frame, &image) {
+        if let Err(refusal) = charge(frame, self.price_of(&image)) {
             let ran = self
                 .fail(
                     &program, &env, start, receipt, refusal, overlay, stage, frame, depth,
@@ -641,44 +817,72 @@ where
         Ok(ran.receipt)
     }
 
+    pub(crate) fn parked_frames(&self, program: &str, overlay: &Overlay) -> Result<Vec<FrameId>> {
+        parked::of(&self.committed.view(vec![overlay]), program)
+    }
+
+    fn cut_off(
+        &self,
+        parked_as: &str,
+        id: FrameId,
+        height: u64,
+        overlay: &Overlay,
+    ) -> Result<Option<ProgramId>> {
+        if !self.loaded.metered_at(height) {
+            return Ok(None);
+        }
+        let view = self.committed.view(vec![overlay]);
+        let Some(row) = view.get(NETWORK, &namespace::cancelling(parked_as))? else {
+            return Ok(None);
+        };
+        let ends: namespace::Cancelling = abi::decode(&row).map_err(corrupt)?;
+        let program = self.loaded.current(&ends.program, height);
+        Ok((id < ends.below).then(|| program.to_owned()))
+    }
+
+    pub(crate) fn oldest_parked(
+        &self,
+        program: &str,
+        from: FrameId,
+        overlay: &Overlay,
+    ) -> Result<Option<FrameId>> {
+        parked::oldest(&self.committed.view(vec![overlay]), program, from)
+    }
+
     pub(crate) async fn cancel_parked(
         &self,
         program: &str,
+        id: FrameId,
         height: u64,
         time: u64,
         overlay: &mut Overlay,
         stage: &mut Stage,
-    ) -> Result<Vec<Receipt>> {
-        let frames = parked::of(&self.committed.view(vec![&*overlay]), program)?;
-        let mut receipts = Vec::new();
-        for id in frames {
-            let Some(record) = parked::record(&self.committed.view(vec![&*overlay]), id)? else {
-                continue;
-            };
-            let env = Env {
-                network: self.network.to_vec(),
-                height,
-                time,
-                me: program.to_owned(),
-                origin: record.origin,
-                sender: record.sender,
-                roles: self.roles.clone(),
-                cause: record.cause,
-            };
-            let start = Start {
-                frame: Some(id),
-                waiter: record.waiter,
-                checkpoint: overlay.checkpoint(),
-            };
-            let receipt = rejected(program, awaits::cancelled(program));
-            let mut frame = self.open_frame(self.loaded.limits().fuel, None, overlay)?;
-            let ran = Box::pin(self.finish(
-                program, &env, start, receipt, false, overlay, stage, &mut frame, 0,
-            ))
-            .await?;
-            self.close_frame(overlay, &frame);
-            receipts.push(ran.receipt);
-        }
-        Ok(receipts)
+    ) -> Result<Option<Receipt>> {
+        let Some(record) = parked::record(&self.committed.view(vec![&*overlay]), id)? else {
+            return Ok(None);
+        };
+        let env = Env {
+            network: self.network.to_vec(),
+            height,
+            time,
+            me: program.to_owned(),
+            origin: record.origin,
+            sender: record.sender,
+            roles: self.roles.clone(),
+            cause: record.cause,
+        };
+        let start = Start {
+            frame: Some(id),
+            waiter: record.waiter,
+            checkpoint: overlay.checkpoint(),
+        };
+        let receipt = rejected(program, awaits::cancelled(program));
+        let mut frame = self.open_frame(None, overlay)?;
+        let ran = Box::pin(self.finish(
+            program, &env, start, receipt, false, overlay, stage, &mut frame, 0,
+        ))
+        .await?;
+        self.close_frame(overlay, &frame);
+        Ok(Some(ran.receipt))
     }
 }

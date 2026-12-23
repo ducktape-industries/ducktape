@@ -1,6 +1,6 @@
 //! A program whose execute awaits: it calls `target` with each ask, as itself, as an account it
-//! runs or carrying that account's op, one after another or all together, keeps each answer, and
-//! outputs them with the height it finished at, the client it read then and the heap it kept.
+//! runs or with that account's op, in turn or together, and keeps each answer. It outputs them with
+//! its last height, the client it read then and the heap it kept, unless it is to fail or to spin.
 use abi::AccountNumber;
 use abi::kernel::awaits::Answer;
 use borsh::{BorshDeserialize, BorshSerialize};
@@ -16,6 +16,7 @@ pub struct Plan {
     pub together: bool,
     pub kept: u32,
     pub fail: bool,
+    pub spin: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -96,6 +97,11 @@ mod program {
             }
         };
         ctx.put(ANSWERS, &answers);
+        if plan.spin {
+            loop {
+                core::hint::spin_loop();
+            }
+        }
         if plan.fail {
             return Err(Refusal::new(reason::INVALID_INPUT, "asked to fail"));
         }

@@ -20,12 +20,12 @@ use commonware_parallel::Sequential;
 use commonware_runtime::{Clock as _, Runner as _, Storage as _, Supervisor as _, deterministic};
 use commonware_utils::iter::NonEmpty;
 use consensus::{Certificate, validators_of};
+use fixture_halo as halo;
 use fixture_probe::Step;
 use fixture_programs::Change;
 use fixture_wasm::{ACCESS, AWAITS, BLOBS, HALO, IDENTITY, PROBE, PROGRAMS, RELAY, VALSET};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use futures::{Stream, StreamExt as _};
-use halo_contract as halo;
 use host::{Founding, Genesis, Layer, Limits, Tip};
 use node::{Block, Frame, Node, Sequenced, Signing as _};
 use state::{Storage, Store};
@@ -118,10 +118,7 @@ fn genesis(members: &[validators::Member]) -> Genesis {
                 program: "halo".into(),
                 roles: roles_of("halo"),
                 code: HALO.to_vec(),
-                params: abi::encode(&halo::Genesis {
-                    lanes: Vec::new(),
-                    grants: Vec::new(),
-                }),
+                params: abi::encode(&halo::Genesis { lanes: Vec::new() }),
             },
             Founding {
                 program: "access".into(),
@@ -130,13 +127,13 @@ fn genesis(members: &[validators::Member]) -> Genesis {
                 params: Vec::new(),
             },
         ],
-        views: Vec::new(),
+        blobs: Vec::new(),
         hooks: Vec::new(),
-        limits: Limits::default(),
+        limits: Some(Limits::default()),
         epoch_length: EPOCH_LENGTH,
         time: TIME,
         member_cap: 16,
-        namespaces: Vec::new(),
+        founder: None,
         queries: abi::kernel::validators::QueryPolicy::Signed,
     }
 }

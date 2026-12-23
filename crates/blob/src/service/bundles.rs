@@ -1,7 +1,8 @@
-// Which open bundles each blob this node lacks holds open, so a block looks in the store only
-// for the blobs that landed since the block before, not for every blob of every open bundle.
+// Which open bundles name each blob and which of them each blob this node lacks holds open, so a
+// block looks in the store only for the blobs that landed since the block before, and whether an
+// open bundle names a blob is one lookup.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use abi::BlobId;
 
@@ -38,6 +39,9 @@ impl State {
             .unwrap_or_default();
         for id in &missing {
             self.awaiting.entry(*id).or_default().insert(n);
+        }
+        for entry in &bundle.blobs {
+            self.naming.entry(entry.id).or_default().insert(n);
         }
         let open = Open {
             bundle,
@@ -83,17 +87,23 @@ impl State {
         for id in &open.missing {
             self.unawait(id, n);
         }
+        for entry in &open.bundle.blobs {
+            let_go(&mut self.naming, &entry.id, n);
+        }
         Some(open)
     }
 
+    pub(super) fn naming(&self, id: &BlobId) -> impl Iterator<Item = (&Open, &Entry)> {
+        let bundles = self.naming.get(id).into_iter().flatten();
+        bundles.filter_map(move |n| {
+            let open = self.open.get(n)?;
+            let entry = open.bundle.blobs.iter().find(|entry| entry.id == *id)?;
+            Some((open, entry))
+        })
+    }
+
     fn unawait(&mut self, id: &BlobId, n: u64) {
-        let Some(bundles) = self.awaiting.get_mut(id) else {
-            return;
-        };
-        bundles.remove(&n);
-        if bundles.is_empty() {
-            self.awaiting.remove(id);
-        }
+        let_go(&mut self.awaiting, id, n);
     }
 
     /// Notes that blob id landed, for the next block to look at.
@@ -170,8 +180,7 @@ impl State {
             owed.push((due, blobs));
         }
         for n in settled {
-            self.open.remove(&n);
-            self.touched.insert(n);
+            self.close(n);
         }
         owed
     }
@@ -191,6 +200,16 @@ impl State {
             unheld: lacking().filter(|open| !open.bundle.held()).count(),
             blobs: self.awaiting.len(),
         }
+    }
+}
+
+fn let_go(bundles_of: &mut HashMap<BlobId, BTreeSet<u64>>, id: &BlobId, n: u64) {
+    let Some(bundles) = bundles_of.get_mut(id) else {
+        return;
+    };
+    bundles.remove(&n);
+    if bundles.is_empty() {
+        bundles_of.remove(id);
     }
 }
 

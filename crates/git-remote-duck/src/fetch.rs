@@ -7,7 +7,6 @@ use std::io::{BufRead, Write};
 use crate::Failure;
 use crate::listing::{listed, packed, stored};
 use abi::BlobId;
-use forge_contract::Query;
 use gitcore::Hash;
 use gitcore::wire::upload::{Command, Fetch, parse_command};
 use gitcore::wire::{pktline, sideband};
@@ -15,6 +14,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 
 use crate::chain::Remote;
+use crate::forge::{Query, Reply};
 use crate::node::Node;
 use crate::remote::{ask, hash_of, io, read_request, repository, say};
 
@@ -52,16 +52,16 @@ pub fn upload_pack(
                     }
                 };
                 let mut progress = Progress::of(&command, std::io::stderr());
-                let asked = |request: Vec<u8>| {
+                let asked = |query: Query| -> Result<Reply, Failure> {
                     progress.listed();
-                    runtime.block_on(node.ask(&remote.program, request))
+                    runtime.block_on(node.told(&remote.program, &query))
                 };
                 let trees = |ids: &[BlobId]| runtime.block_on(node.read_all(ids));
-                let served =
-                    listed(&remote.repo, repo.hash, &command, asked, trees).and_then(|fetched| {
+                let served = listed(&remote.repo, repo.hash.into(), &command, asked, trees)
+                    .and_then(|fetched| {
                         let ask =
-                            |request: Vec<u8>| runtime.block_on(node.ask(&remote.program, request));
-                        let planned = stored(&remote.repo, repo.hash, &fetched, ask)?;
+                            |query: Query| runtime.block_on(node.told(&remote.program, &query));
+                        let planned = stored(&remote.repo, repo.hash.into(), &fetched, ask)?;
                         let loose = planned.blob_ids();
                         progress.counted(loose.len());
                         let mut answer = runtime.block_on(node.read(&loose))?;
@@ -75,7 +75,14 @@ pub fn upload_pack(
                         });
                         let framed = std::iter::from_fn(|| arrived.blocking_recv())
                             .inspect(|read| progress.read(read));
-                        packed(repo.hash, &command, &fetched, planned, framed, &mut sink)
+                        packed(
+                            repo.hash.into(),
+                            &command,
+                            &fetched,
+                            planned,
+                            framed,
+                            &mut sink,
+                        )
                     });
                 progress.done();
                 written.map_err(io)?;

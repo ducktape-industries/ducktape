@@ -6,12 +6,11 @@ use crate::{BlobId, BorshDeserialize, BorshSchema, BorshSerialize, Outcome, Refu
 /// The file a pack's founding folder holds the procedure in.
 pub const FILE: &str = "founding.wasm";
 /// The contract this module defines. A node runs a founding.wasm whose LEVEL is at most its own and
-/// refuses a higher one before the first request; each change to these shapes raises it by one. No
-/// app is asked for it: the setup channel an app speaks has shapes and a level of its own
+/// refuses a higher one before the first request; each change to these shapes, to the pack's founding
+/// file or to the `kernel::programs::Genesis` its programs program is founded with raises it by one.
+/// No app is asked for it: the setup channel an app speaks has shapes and a level of its own
 /// (`node_wire::setup`), and the node turns one into the other.
-pub const LEVEL: u32 = 6;
-/// The first level whose founding the app hands over as one Build.
-pub const BUNDLE_LEVEL: u32 = 4;
+pub const LEVEL: u32 = 7;
 /// The first level whose Step says what it makes and each part it has started; a node reads an
 /// earlier pack's steps in their earlier shape.
 pub const PARTS_LEVEL: u32 = 5;
@@ -20,6 +19,10 @@ pub const PARTS_LEVEL: u32 = 5;
 /// procedure signs its first model account in itself with the generic `Open` and `Secret` inputs,
 /// `Random` bytes and a node's halo `Lane`, so the client holds no fact of any program.
 pub const NAMED_LEVEL: u32 = 6;
+/// The first level whose founding file names the blobs a network stores (`[[blobs]]`) and whose
+/// programs program is founded with them, the founder and params of its own. A node makes no new
+/// genesis from an earlier pack.
+pub const GENESIS_LEVEL: u32 = 7;
 /// `founding_level() -> u32`: the LEVEL the wasm was built against.
 pub const LEVEL_EXPORT: &str = "founding_level";
 /// `founding_alloc(len: u32) -> u32`: a buffer of len bytes in MEMORY, owned by the wasm, which the

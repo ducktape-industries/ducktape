@@ -1,8 +1,10 @@
 //! What each program's live code tells of itself: its ops, queries, shapes, examples and guide, in
 //! programs' own words (borsh-json's discover), for `ducktape schema` and `ducktape mcp` alike.
+use std::sync::Arc;
+
 use abi::BlobId;
 use borsh_json::discover::{self, Ask, Refusal, Side};
-use commonware_cryptography::ed25519;
+use keyscheme::Signer;
 use noded::{Client, Workspace};
 use serde_json::Value;
 
@@ -23,13 +25,13 @@ pub(crate) struct Node<'a, S> {
     pub signer: S,
 }
 
-impl<S: Fn() -> Result<ed25519::PrivateKey, String>> Node<'_, S> {
+impl<S: Fn() -> Result<Arc<dyn Signer>, String>> Node<'_, S> {
     async fn code(&self, program: &str) -> Result<BlobId, String> {
         json::running(self.workspace, self.client, &self.signer, program).await
     }
 }
 
-impl<S: Fn() -> Result<ed25519::PrivateKey, String>> Codes for Node<'_, S> {
+impl<S: Fn() -> Result<Arc<dyn Signer>, String>> Codes for Node<'_, S> {
     async fn running(
         &self,
         only: Option<&str>,

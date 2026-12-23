@@ -1,4 +1,4 @@
-use ::program::schema;
+use abi::section::schema;
 use abi::{ProgramId, kernel::programs};
 use borsh::{BorshDeserialize, BorshSchema, BorshSerialize};
 
@@ -24,6 +24,7 @@ pub enum Change {
 }
 
 pub const ROLES: &[u8] = b"roles";
+pub const FOUNDING: &[u8] = b"founding";
 
 pub fn key(program: &str) -> Vec<u8> {
     format!("p/{program}").into_bytes()
@@ -42,7 +43,9 @@ pub fn leave_key(program: &str) -> Vec<u8> {
 }
 
 pub fn interface() -> std::io::Result<Vec<u8>> {
-    schema::interface::<Change, programs::Read, programs::Reply>(&[])
+    borsh::to_vec(
+        &schema::interface::<Change, programs::Read, programs::Reply>("programs", &[], &[]),
+    )
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -51,7 +54,7 @@ mod program {
     use abi::{Env, ProgramId, Refusal, Roles, Scan, kernel::programs, reason};
     use program::{Execute, Program, Query, Reads};
 
-    use crate::{Change, ROLES, hook_key, key, leave_key, rename_key};
+    use crate::{Change, FOUNDING, ROLES, hook_key, key, leave_key, rename_key};
 
     fn refill(
         ctx: &mut Execute,
@@ -96,6 +99,7 @@ mod program {
                 ctx.set(hook_key(&hook), Vec::new());
             }
             ctx.put(ROLES, &genesis.roles);
+            ctx.put(FOUNDING, &(genesis.blobs, genesis.founder, genesis.params));
             Ok(())
         }
 

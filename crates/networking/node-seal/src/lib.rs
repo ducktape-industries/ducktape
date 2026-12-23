@@ -1,24 +1,21 @@
-//! The setup channel a client speaks to a node before it is founded, each ask and answer closed
-//! under a key derived from the code the node prints; and, in `reach`, what a client holds to reach
-//! a node from anywhere and the proof its device key carries for the node to admit it.
+//! The code a node prints before it is founded and, in `channel`, the setup channel it keys, where an
+//! ask is taken once and an answer opens only over its ask; and, in `reach`, what a client holds to
+//! reach a node from anywhere and the proof its device key carries for the node to admit it.
 use std::fmt;
 
-use chacha20poly1305::aead::{Aead, KeyInit};
-use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+#[cfg(feature = "reach")]
 use sha2::{Digest, Sha256};
 
+#[cfg(feature = "reach")]
 const SETUP: &[u8] = b"ducktape setup";
 #[cfg(feature = "reach")]
 const PROVES: &[u8] = b"ducktape setup proves a device";
 const LETTERS: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 const CODE_BYTES: usize = 20;
 const GROUP: usize = 4;
-const NONCE: usize = 12;
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Unsealed {
-    #[error("it was not closed under this code, or it changed on the way")]
-    Mismatched,
     #[error("a setup code is 32 of the letters A to Z and digits 2 to 7")]
     Code,
 }
@@ -64,21 +61,7 @@ impl SetupCode {
         hashed.finalize().into()
     }
 
-    pub fn close(&self, plain: &[u8]) -> Result<Vec<u8>, Unsealed> {
-        let nonce: [u8; NONCE] = rand::random();
-        let text = cipher(self.key()).encrypt(Nonce::from_slice(&nonce), plain);
-        let text = text.map_err(|_| Unsealed::Mismatched)?;
-        Ok([nonce.as_slice(), &text].concat())
-    }
-
-    pub fn open(&self, closed: &[u8]) -> Result<Vec<u8>, Unsealed> {
-        let Some((nonce, text)) = closed.split_at_checked(NONCE) else {
-            return Err(Unsealed::Mismatched);
-        };
-        let opened = cipher(self.key()).decrypt(Nonce::from_slice(nonce), text);
-        opened.map_err(|_| Unsealed::Mismatched)
-    }
-
+    #[cfg(feature = "reach")]
     fn key(&self) -> [u8; 32] {
         let hashed = Sha256::new().chain_update(SETUP).chain_update(self.0);
         hashed.finalize().into()
@@ -137,10 +120,7 @@ pub(crate) fn read_letters(text: &str) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn cipher(key: [u8; 32]) -> ChaCha20Poly1305 {
-    ChaCha20Poly1305::new(&key.into())
-}
-
+pub mod channel;
 #[cfg(feature = "reach")]
 pub mod reach;
 

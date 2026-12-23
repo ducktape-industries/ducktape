@@ -69,13 +69,121 @@ fn code() -> Code {
     }
 }
 
-fn read_back() -> files_contract::Contents {
-    files_contract::Contents {
-        snapshot: BlobId::Sha256([3; 32]),
-        size: 5,
-        offset: 0,
-        bytes: b"hello".to_vec(),
-        eof: true,
+mod files {
+    use std::collections::BTreeMap;
+
+    use abi::BlobId;
+    use abi::section::schema::{interface, returns};
+    use borsh::{BorshDeserialize, BorshSchema, BorshSerialize};
+    use borsh_json::Interface;
+    use borsh_json::tools::Described;
+
+    use crate::json::Code;
+
+    pub const PROGRAM: &str = "ducktape-industries/files";
+
+    #[derive(Debug, PartialEq, BorshSerialize, BorshDeserialize, BorshSchema)]
+    pub enum Op {
+        Commit {
+            base: Option<BlobId>,
+            message: String,
+            changes: Vec<Change>,
+        },
+    }
+
+    #[derive(Debug, PartialEq, BorshSerialize, BorshDeserialize, BorshSchema)]
+    pub enum Change {
+        Put {
+            path: String,
+            exec: bool,
+            meta: BTreeMap<String, String>,
+            content: Content,
+        },
+    }
+
+    #[derive(Debug, PartialEq, BorshSerialize, BorshDeserialize, BorshSchema)]
+    pub enum Content {
+        Chunks { size: u64, chunks: Vec<BlobId> },
+    }
+
+    #[derive(Debug, BorshSerialize, BorshDeserialize, BorshSchema)]
+    pub enum Query {
+        Head,
+        Stat {
+            path: String,
+            at: Option<BlobId>,
+        },
+        Read {
+            path: String,
+            at: Option<BlobId>,
+            offset: u64,
+            len: u64,
+        },
+    }
+
+    #[derive(BorshSerialize, BorshSchema)]
+    pub struct Head {
+        pub id: BlobId,
+    }
+
+    #[derive(BorshSerialize, BorshSchema)]
+    pub struct Entry {
+        pub node: Node,
+        pub meta: BTreeMap<String, String>,
+    }
+
+    #[derive(BorshSerialize, BorshSchema)]
+    pub enum Node {
+        File { file: BlobId, size: u64, exec: bool },
+    }
+
+    #[derive(BorshSerialize, BorshSchema)]
+    pub enum Reply {
+        Head(Option<Head>),
+        Stat {
+            snapshot: Option<BlobId>,
+            entry: Option<Entry>,
+        },
+        Contents {
+            snapshot: BlobId,
+            size: u64,
+            offset: u64,
+            bytes: Vec<u8>,
+            eof: bool,
+        },
+    }
+
+    pub fn code() -> Code {
+        let returning = [returns::<BlobId>("Commit")];
+        let schema = interface::<Op, Query, Reply>(PROGRAM, &returning, &[]);
+        Code {
+            interface: Interface::read(&abi::encode(&schema)).map_err(|fault| fault.to_string()),
+            told: Ok(Described::default()),
+        }
+    }
+
+    pub fn answered(query: Query) -> Reply {
+        match query {
+            Query::Head => Reply::Head(None),
+            Query::Stat { at, path } => Reply::Stat {
+                snapshot: at,
+                entry: (path == "/shared/kept").then(|| Entry {
+                    node: Node::File {
+                        file: BlobId::Sha256([4; 32]),
+                        size: 1,
+                        exec: true,
+                    },
+                    meta: BTreeMap::from([("by".to_owned(), "hand".to_owned())]),
+                }),
+            },
+            Query::Read { .. } => Reply::Contents {
+                snapshot: BlobId::Sha256([3; 32]),
+                size: 5,
+                offset: 0,
+                bytes: b"hello".to_vec(),
+                eof: true,
+            },
+        }
     }
 }
 
@@ -85,25 +193,14 @@ struct Fake {
     put: RefCell<Vec<(String, Vec<Vec<u8>>)>>,
 }
 
-impl Fake {
-    fn answered(&self, query: files_contract::Query) -> files_contract::Reply {
-        match query {
-            files_contract::Query::Head => files_contract::Reply::Head(None),
-            files_contract::Query::Stat { at, .. } => files_contract::Reply::Stat {
-                snapshot: at,
-                entry: None,
-            },
-            files_contract::Query::Read { .. } => files_contract::Reply::Contents(read_back()),
-            other => panic!("files was asked {other:?}"),
-        }
-    }
-}
-
 impl Codes for Fake {
     async fn running(
         &self,
         only: Option<&str>,
     ) -> Result<Vec<(String, Result<Code, String>)>, String> {
+        if only == Some(files::PROGRAM) {
+            return Ok(vec![(files::PROGRAM.to_owned(), Ok(files::code()))]);
+        }
         let all = vec![
             ("counter".to_owned(), Ok(code())),
             (
@@ -134,7 +231,9 @@ impl Network for Fake {
     async fn query(&self, program: &str, request: Vec<u8>) -> Result<Vec<u8>, String> {
         match program {
             "counter" => Ok(abi::encode(&Answer::Total(7))),
-            files_contract::PROGRAM => Ok(abi::encode(&self.answered(abi::decode(&request).unwrap()))),
+            files::PROGRAM => Ok(abi::encode(&files::answered(
+                abi::decode(&request).unwrap(),
+            ))),
             other => panic!("{other} was asked"),
         }
     }
@@ -146,7 +245,7 @@ impl Network for Fake {
         let refused = payload == abi::encode(&Op::Reset);
         let outcome = match (program, refused) {
             (_, true) => Outcome::Rejected(Refusal::new("unauthorized", "not yours")),
-            (files_contract::PROGRAM, false) => Outcome::Applied {
+            (files::PROGRAM, false) => Outcome::Applied {
                 output: abi::encode(&BlobId::Sha256([9; 32])),
             },
             (_, false) => Outcome::Applied {
@@ -154,10 +253,6 @@ impl Network for Fake {
             },
         };
         Ok(Landed { height: 4, outcome })
-    }
-
-    async fn egress(&self) -> Result<Option<String>, String> {
-        Ok(None)
     }
 
     async fn put(&self, kind: &str, bodies: Vec<Vec<u8>>) -> Result<Vec<BlobId>, String> {
@@ -425,7 +520,7 @@ fn a_refused_encode_or_a_rejected_op_is_a_tool_error_and_a_bad_message_a_protoco
 #[test]
 fn a_file_is_written_as_its_chunks_then_one_commit_and_read_back_as_text() {
     let fake = Fake::default();
-    let big = "a".repeat(files_contract::CHUNK_SIZE as usize + 1);
+    let big = "a".repeat(blob::parts::SIZE as usize + 1);
     let answers = session(
         &fake,
         &[
@@ -446,14 +541,14 @@ fn a_file_is_written_as_its_chunks_then_one_commit_and_read_back_as_text() {
         *fake.put.borrow(),
         vec![("chunk".to_owned(), vec![b"hello".to_vec()])]
     );
-    let commit = files_contract::Op::Commit {
+    let commit = files::Op::Commit {
         base: None,
         message: "a note".into(),
-        changes: vec![files_contract::Change::Put {
+        changes: vec![files::Change::Put {
             path: "/shared/a.md".into(),
             exec: false,
             meta: BTreeMap::new(),
-            content: files_contract::Content::Chunks {
+            content: files::Content::Chunks {
                 size: 5,
                 chunks: vec![BlobId::Sha256([1; 32])],
             },
@@ -461,7 +556,7 @@ fn a_file_is_written_as_its_chunks_then_one_commit_and_read_back_as_text() {
     };
     assert_eq!(
         *fake.sent.borrow(),
-        vec![(files_contract::PROGRAM.to_owned(), abi::encode(&commit))]
+        vec![(files::PROGRAM.to_owned(), abi::encode(&commit))]
     );
     assert_eq!(
         told(&answers, 2),
@@ -489,7 +584,21 @@ fn a_file_is_written_as_its_chunks_then_one_commit_and_read_back_as_text() {
     let put = fake.put.borrow();
     assert_eq!(put.len(), 1, "an empty file puts no chunk");
     let sizes: Vec<usize> = put[0].1.iter().map(Vec::len).collect();
-    assert_eq!(sizes, [files_contract::CHUNK_SIZE as usize, 1]);
+    assert_eq!(sizes, [blob::parts::SIZE as usize, 1]);
+}
+
+#[test]
+fn a_file_written_over_keeps_its_mode_and_what_is_said_of_it() {
+    let fake = Fake::default();
+    let write = json!({ "path": "/shared/kept", "content": "" });
+    told(&session(&fake, &[calling(1, "files_write", write)]), 1);
+    let sent = fake.sent.borrow();
+    let files::Op::Commit { changes, .. } = abi::decode(&sent[0].1).unwrap();
+    let [files::Change::Put { exec, meta, .. }] = changes.as_slice() else {
+        panic!("one put: {changes:?}");
+    };
+    assert!(*exec);
+    assert_eq!(meta["by"], "hand");
 }
 
 fn profile(kind: Value) -> Value {

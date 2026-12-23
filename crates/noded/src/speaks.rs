@@ -1,8 +1,9 @@
-// What this node's links speak: it declares in its own valset member record that it reads stated
-// frames, and names to the mesh every member that declares the same, at start and at each epoch.
+// What this node tells of itself in its own valset member record, at start and at each epoch: that
+// it reads stated frames, naming to the mesh every member that says the same, and what it runs.
 
 use std::sync::Arc;
 
+use abi::carrier::valset::{Act, Answer, Read};
 use abi::{Origin, Refusal, carrier, reason};
 use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::ed25519::PublicKey;
@@ -51,6 +52,7 @@ pub(crate) async fn speaking<E: Context>(daemon: Arc<Daemon<E>>, declared: Decla
         if epoch != Some(now) {
             epoch = Some(now);
             hear(&daemon, &declared).await;
+            says_what_it_runs(&daemon).await;
         }
         if tips.changed().await.is_err() {
             return;
@@ -59,18 +61,10 @@ pub(crate) async fn speaking<E: Context>(daemon: Arc<Daemon<E>>, declared: Decla
 }
 
 async fn hear<E: Context>(daemon: &Daemon<E>, declared: &Declared<PublicKey>) {
-    let speaking = match read(daemon).await {
-        Ok(Ok(speaking)) => speaking,
-        Ok(Err(refusal)) => {
-            tracing::info!(
-                target: TARGET,
-                event = "speaking_unanswered",
-                reason = %refusal.reason,
-                sentence = %refusal.sentence,
-                "the validators program does not say which members read stated frames; every link stays unstated"
-            );
-            return;
-        }
+    let speaking = match read(daemon, Read::Speaking).await {
+        Ok(Ok(Answer::Speaking(speaking))) => Ok(speaking),
+        Ok(Ok(_)) => Err(mismatched("Speaking")),
+        Ok(Err(refusal)) => Err(refusal),
         Err(error) => {
             tracing::warn!(
                 target: TARGET,
@@ -81,17 +75,69 @@ async fn hear<E: Context>(daemon: &Daemon<E>, declared: &Declared<PublicKey>) {
             return;
         }
     };
+    let speaking = match speaking {
+        Ok(speaking) => speaking,
+        Err(refusal) => {
+            tracing::info!(
+                target: TARGET,
+                event = "speaking_unanswered",
+                reason = %refusal.reason,
+                sentence = %refusal.sentence,
+                "the validators program does not say which members read stated frames; every link stays unstated"
+            );
+            return;
+        }
+    };
     let Heard { speakers, declares } = heard(&speaking, &daemon.identity);
     declared.declare(speakers);
     if declares {
-        declare(daemon).await;
+        tell(
+            daemon,
+            Act::Declare {
+                speaks: vec![STATED.to_owned()],
+            },
+        )
+        .await;
     }
 }
 
-async fn read<E: Context>(daemon: &Daemon<E>) -> Result<std::result::Result<Speaking, Refusal>> {
+async fn says_what_it_runs<E: Context>(daemon: &Daemon<E>) {
+    let runs = node_home::adopted::runs(host::protocol::CURRENT);
+    let key = daemon.identity.to_vec();
+    let why = match read(daemon, Read::Runs { key }).await {
+        Ok(Ok(Answer::Runs(told))) => {
+            if told.as_ref() != Some(&runs) {
+                tell(daemon, Act::Runs(runs)).await;
+            }
+            return;
+        }
+        Ok(Ok(_)) => mismatched("Runs").sentence,
+        Ok(Err(refusal)) => refusal.sentence,
+        Err(error) => error.to_string(),
+    };
+    tracing::info!(
+        target: TARGET,
+        event = "version_untold",
+        version = node_home::build_version(),
+        %why,
+        "the network keeps no record of what this node runs; the node tells it again at the next epoch"
+    );
+}
+
+fn mismatched(read: &str) -> Refusal {
+    Refusal::new(
+        reason::INVALID_INPUT,
+        format!("the validators program answered {read} with another answer"),
+    )
+}
+
+async fn read<E: Context>(
+    daemon: &Daemon<E>,
+    read: Read,
+) -> Result<std::result::Result<Answer, Refusal>> {
     let view = daemon.view()?;
     let time = daemon.now();
-    let asked = abi::encode(&carrier::Read::Valset(carrier::valset::Read::Speaking));
+    let asked = abi::encode(&carrier::Read::Valset(read));
     let answer = offload(move || {
         let source = view.source();
         tokio::runtime::Handle::current().block_on(source.query(
@@ -104,16 +150,17 @@ async fn read<E: Context>(daemon: &Daemon<E>) -> Result<std::result::Result<Spea
     })
     .await??;
     Ok(answer.and_then(|bytes| match abi::decode(&bytes)? {
-        carrier::Answer::Valset(carrier::valset::Answer::Speaking(speaking)) => Ok(speaking),
-        _ => Err(Refusal::new(
+        carrier::Answer::Valset(answer) => Ok(answer),
+        other => Err(Refusal::new(
             reason::INVALID_INPUT,
-            "the validators program answered Speaking with another answer",
+            format!("a read of the validators program was answered {other:?}"),
         )),
     }))
 }
 
-async fn declare<E: Context>(daemon: &Daemon<E>) {
-    let frame = match declaration(daemon) {
+async fn tell<E: Context>(daemon: &Daemon<E>, act: Act) {
+    let told = format!("{act:?}");
+    let frame = match declaration(daemon, act) {
         Ok(frame) => frame,
         Err(error) => {
             tracing::warn!(
@@ -130,8 +177,8 @@ async fn declare<E: Context>(daemon: &Daemon<E>) {
             tracing::info!(
                 target: TARGET,
                 event = "declared",
-                speaks = STATED,
-                "the node declared in its member record that it reads stated frames"
+                told,
+                "the node told of itself in its member record"
             );
         }
         Ok(Ok(Taken::Held(_) | Taken::Unanchored)) => {}
@@ -151,18 +198,15 @@ async fn declare<E: Context>(daemon: &Daemon<E>) {
     }
 }
 
-fn declaration<E: Context>(daemon: &Daemon<E>) -> Result<Vec<u8>> {
+fn declaration<E: Context>(daemon: &Daemon<E>, act: Act) -> Result<Vec<u8>> {
     let view = daemon.view()?;
-    let act = carrier::Act::Valset(carrier::valset::Act::Declare {
-        speaks: vec![STATED.to_owned()],
-    });
     Ok(Frame::sign(
         &daemon.key,
         &daemon.descriptor.id(),
         view.tip(),
         None,
         carrier::PROGRAM,
-        abi::encode(&act),
+        abi::encode(&carrier::Act::Valset(act)),
     )
     .encode())
 }

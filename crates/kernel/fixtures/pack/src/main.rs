@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use program::schema::SECTION;
+use abi::section::schema::SECTION;
 use wasm_encoder::{CustomSection, Encode as _, Section as _};
 
 type Interface = fn() -> io::Result<Vec<u8>>;

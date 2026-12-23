@@ -1,10 +1,13 @@
 //! The halo and its runs in sibling cgroups of one delegated to it, by its service or by a scope
-//! of the user's systemd: the halo's leaf keeps all it uses out of reclaim, the runs' leaf has no
-//! limit, and a run enters its leaf marked the first the kernel takes when memory runs out.
+//! of the user's systemd: the halo's leaf keeps all it uses out of reclaim, the runs' has no limit and
+//! what enters it goes first when memory runs out; and, with a cgroup or without, a run's `run_cpus`.
 use std::ffi::OsString;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+use node_home::CpuList;
+use node_home::cpus::pin;
 
 use crate::verb::LEAD;
 
@@ -26,6 +29,12 @@ const DELEGATED_SCOPE: [&str; 6] = [
     "-p",
     "Delegate=yes",
 ];
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Runs {
+    pub procs: Option<PathBuf>,
+    pub cpus: Option<CpuList>,
+}
 
 pub(crate) fn own(listed: &str) -> Result<PathBuf, String> {
     let path = listed
@@ -152,7 +161,14 @@ pub fn lead(command: Vec<OsString>) -> Result<(), String> {
     ))
 }
 
-pub(crate) fn entered(procs: &Path, oom: &Path) -> Result<(), String> {
+pub(crate) fn onto(cpus: Option<&CpuList>) -> std::io::Result<()> {
+    match cpus {
+        Some(cpus) => pin(cpus.cpus()),
+        None => Ok(()),
+    }
+}
+
+fn in_the_runs_leaf(procs: &Path, oom: &Path) -> Result<(), String> {
     written(procs, &std::process::id().to_string())?;
     std::fs::write(oom, OOM_SCORE_ADJ_MAX).map_err(|error| {
         format!(
@@ -162,9 +178,21 @@ pub(crate) fn entered(procs: &Path, oom: &Path) -> Result<(), String> {
     })
 }
 
-pub fn enter(procs: PathBuf, oom: PathBuf, command: Vec<OsString>) -> Result<(), String> {
+fn entered(leaf: Option<(&Path, &Path)>, cpus: Option<&CpuList>) -> Result<(), String> {
+    if let Some((procs, oom)) = leaf {
+        in_the_runs_leaf(procs, oom)?;
+    }
+    onto(cpus).map_err(|error| format!("the run does not move onto the run_cpus: {error}"))
+}
+
+pub fn enter(
+    leaf: Option<(PathBuf, PathBuf)>,
+    cpus: Option<CpuList>,
+    command: Vec<OsString>,
+) -> Result<(), String> {
     let (program, args) = command.split_first().ok_or("enter names no command")?;
-    entered(&procs, &oom)?;
+    let leaf = leaf.as_ref().map(|(procs, oom)| (&**procs, &**oom));
+    entered(leaf, cpus.as_ref())?;
     let error = Command::new(program).args(args).exec();
     Err(format!(
         "{} does not start: {error}",
@@ -280,11 +308,31 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let procs = dir.path().join(PROCS);
         let oom = dir.path().join("oom_score_adj");
-        entered(&procs, &oom).unwrap();
+        entered(Some((&procs, &oom)), None).unwrap();
         assert_eq!(read(&procs), std::process::id().to_string());
         assert_eq!(read(&oom), OOM_SCORE_ADJ_MAX);
         let nowhere = dir.path().join("gone").join(PROCS);
-        let refused = entered(&nowhere, &oom).unwrap_err();
+        let refused = entered(Some((&nowhere, &oom)), None).unwrap_err();
         assert!(refused.contains(DELEGATE), "{refused}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_run_enters_onto_its_cpus_with_a_leaf_or_none_though_its_halo_is_kept_off_them() {
+        use node_home::cpus::usable;
+        let dir = tempfile::tempdir().unwrap();
+        let (procs, oom) = (dir.path().join(PROCS), dir.path().join("oom_score_adj"));
+        let first = usable().unwrap()[0];
+        let runs = CpuList::of(vec![first]);
+        for leaf in [None, Some((&*procs, &*oom))] {
+            let entering = || {
+                pin(&runs.others().unwrap()).unwrap();
+                entered(leaf, Some(&runs)).unwrap();
+                usable().unwrap()
+            };
+            let on = std::thread::scope(|scope| scope.spawn(entering).join().unwrap());
+            assert_eq!(on, [first]);
+        }
+        assert_eq!(read(&procs), std::process::id().to_string());
     }
 }

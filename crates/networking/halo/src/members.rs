@@ -208,6 +208,13 @@ impl Members {
         self.seated(key) || self.peered(key) || self.coordinating(key)
     }
 
+    pub(crate) fn kept_keys(&self) -> BTreeSet<PublicKey> {
+        let mut keys: BTreeSet<PublicKey> = self.read().keys().cloned().collect();
+        keys.extend(self.peers().keys().cloned());
+        keys.extend(self.coordinator_keys());
+        keys
+    }
+
     pub fn link(&self, key: &PublicKey) -> bool {
         !self.kept(key) && self.linked().insert(key.clone())
     }

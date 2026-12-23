@@ -18,8 +18,8 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use crate::wire::{
     self, Ask, BlockAsk, BlockRef, Blocks, Change, FactsAsk, FactsPage, Finalized, Follow,
     HaloSelf, Head, Located, MissingAsk, MissingPage, Network, Page, PartPut, Pinned, PinnedScan,
-    Play, Pushed, Query, READ_HEADER, READ_PARAM, SessionRoute, Status, Submit, Submitted, TxAsk,
-    TxFind, TxFound, TxPage, TxRange, TxRef, activity, route,
+    Play, Pushed, Query, READ_HEADER, SessionRoute, Status, Submit, Submitted, TxAsk, TxFind,
+    TxFound, TxPage, TxRange, TxRef, activity, route,
 };
 use crate::{Error, Result};
 
@@ -633,12 +633,7 @@ impl Client {
         answered(response).await
     }
 
-    pub async fn held(
-        &self,
-        role: &str,
-        bundle: u64,
-        key: &commonware_cryptography::ed25519::PrivateKey,
-    ) -> Result<u64> {
+    pub async fn held(&self, role: &str, bundle: u64, key: &dyn keyscheme::Signer) -> Result<u64> {
         let mut changes = self.changes(role).await?;
         loop {
             let status = self.status().await?;
@@ -703,13 +698,6 @@ impl Client {
 
     pub async fn blobs_missing(&self, ask: &MissingAsk) -> Result<MissingPage> {
         self.post(route::BLOBS_MISSING, ask).await
-    }
-
-    pub async fn blob_holdings(
-        &self,
-        ask: &crate::wire::storage::HoldingsAsk,
-    ) -> Result<crate::wire::storage::HoldingsPage> {
-        self.post(route::STORAGE_HOLDINGS, ask).await
     }
 
     pub async fn programs(&self) -> Result<BTreeMap<ProgramId, BlobId>> {
@@ -817,23 +805,41 @@ impl Client {
 
     pub async fn set_up(
         &self,
-        code: &node_seal::SetupCode,
+        asking: &node_seal::channel::Asking,
         ask: &crate::wire::SetupAsk,
     ) -> Result<crate::wire::SetupAnswer> {
-        let unsealed = |unsealed: node_seal::Unsealed| crate::Error::Setup(unsealed.to_string());
-        let closed = code.close(&abi::encode(ask)).map_err(unsealed)?;
-        let asked = self.http.post(self.url(route::SETUP)).body(closed);
-        let response = asked.send().await?;
-        let status = response.status();
-        let bytes = response.bytes().await?;
+        let unasked =
+            |unasked: node_seal::channel::Unanswered| crate::Error::Setup(unasked.to_string());
+        let plain = abi::encode(ask);
+        let first = asking.ask(&plain).map_err(unasked)?;
+        let (status, bytes) = self.set_up_asked(&first).await?;
+        let closed_for_another_start = status == StatusCode::CONFLICT;
+        let (asked, status, bytes) = match closed_for_another_start {
+            true => {
+                asking.heard_run(&bytes).map_err(unasked)?;
+                let again = asking.ask(&plain).map_err(unasked)?;
+                let (status, bytes) = self.set_up_asked(&again).await?;
+                (again, status, bytes)
+            }
+            false => (first, status, bytes),
+        };
         if !status.is_success() {
             return Err(crate::Error::Failed {
                 status: status.as_u16(),
                 sentence: String::from_utf8_lossy(&bytes).into_owned(),
             });
         }
-        let opened = code.open(&bytes).map_err(unsealed)?;
+        let opened = asked.open(&bytes).map_err(unasked)?;
         abi::decode(&opened).map_err(crate::Error::Decode)
+    }
+
+    async fn set_up_asked(
+        &self,
+        asked: &node_seal::channel::Asked,
+    ) -> Result<(StatusCode, bytes::Bytes)> {
+        let sent = self.http.post(self.url(route::SETUP_ASK));
+        let response = sent.body(asked.closed().to_vec()).send().await?;
+        Ok((response.status(), response.bytes().await?))
     }
 
     pub async fn metrics(&self) -> Result<String> {
@@ -924,26 +930,18 @@ impl Client {
         &self,
         path: String,
     ) -> Result<impl Stream<Item = Result<T>> + Unpin + use<T>> {
-        let base = format!("{}{path}", self.base.replacen("http", "ws", 1));
-        let asks_already = path.contains('?');
-        let joint = match asks_already {
-            true => '&',
-            false => '?',
-        };
+        let url = format!("{}{path}", self.base.replacen("http", "ws", 1));
         let socket = self
             .answering(|used| {
-                let base = base.clone();
+                let url = url.clone();
                 async move {
-                    let url = match self.passed(&used).await? {
-                        Some(pass) => format!("{base}{joint}{READ_PARAM}={pass}"),
-                        None => base,
-                    };
+                    let pass = self.passed(&used).await?;
                     let unbounded = WebSocketConfig {
                         max_message_size: None,
                         max_frame_size: None,
                         ..WebSocketConfig::default()
                     };
-                    self.websocket(url, Some(unbounded))
+                    self.websocket(url, pass.as_deref(), Some(unbounded))
                         .await
                         .map_err(handshake_refused)
                 }
@@ -955,16 +953,20 @@ impl Client {
     pub async fn websocket(
         &self,
         url: String,
+        pass: Option<&str>,
         config: Option<WebSocketConfig>,
     ) -> std::result::Result<Socket, tokio_tungstenite::tungstenite::Error> {
+        let mut request = url.into_client_request()?;
+        if let Some(pass) = pass {
+            request.headers_mut().insert(READ_HEADER, pass.parse()?);
+        }
         #[cfg(unix)]
         if let Some(path) = &self.unix {
             let local = tokio::net::UnixStream::connect(path.as_path()).await?;
             let (socket, _) =
-                tokio_tungstenite::client_async_with_config(url, local, config).await?;
+                tokio_tungstenite::client_async_with_config(request, local, config).await?;
             return Ok(Box::new(socket));
         }
-        let request = url.into_client_request()?;
         let stream = self.tcp(&request).await?;
         let (socket, _) =
             tokio_tungstenite::client_async_tls_with_config(request, stream, config, None).await?;

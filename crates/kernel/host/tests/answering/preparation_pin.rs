@@ -34,7 +34,7 @@ impl Answering for host::Source<'_, Ctx> {
 }
 
 #[test]
-fn preparation_pin_replaces_both_nonworker_mappings_but_not_ordinary_reads() {
+fn preparation_pin_names_who_prepares_first_but_not_who_reads() {
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();
         let members = [V1.to_vec(), V2.to_vec(), b"v3".to_vec()];
@@ -70,27 +70,10 @@ fn preparation_pin_replaces_both_nonworker_mappings_but_not_ordinary_reads() {
                 host.source().preparer(id, row.made, height).unwrap(),
                 Some(V1.to_vec())
             );
-            let ordinary = reads::assigned(id, &members).unwrap();
-            let wrong = if ordinary == V1 { V2 } else { ordinary };
-            let rejected = apply(
-                &mut host,
-                height + 1,
-                vec![prepared(
-                    wrong,
-                    id,
-                    height,
-                    Err(Refusal::new(reason::INVALID_INPUT, "wrong responder")),
-                )],
-            )
-            .await;
-            assert_eq!(
-                refusal(&rejected.submissions[0]).reason,
-                reason::UNAUTHORIZED
-            );
             let failure = Refusal::new(reason::INVALID_INPUT, "pinned responder");
             let answered = apply(
                 &mut host,
-                height + 2,
+                height + 1,
                 vec![prepared(V1, id, height, Err(failure.clone()))],
             )
             .await;
@@ -99,7 +82,7 @@ fn preparation_pin_replaces_both_nonworker_mappings_but_not_ordinary_reads() {
                 finished(&answered.submissions[0]).answers,
                 vec![Err(failure)]
             );
-            height += 3;
+            height += 2;
         }
     });
 }
@@ -158,18 +141,28 @@ fn preparation_pin_keeps_pre_cutover_asked_and_putting_rows_completable() {
 }
 
 #[test]
-fn missing_preparation_pin_refuses_without_an_epoch_fallback_or_parked_frame() {
+fn a_pin_that_names_no_validator_leaves_who_answers_as_it_was() {
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();
+        let members = [V1.to_vec(), V2.to_vec()];
         let mut host = found(context, dir.path(), &[V1, V2]).await;
         pin(&mut host, 1, b"absent");
-        let refused = apply(&mut host, 1, vec![prepare(b"not served", 4)]).await;
-        let nested = find(&refused.submissions[0], reads::PROGRAM);
-        assert_eq!(refusal(nested[0]).reason, reads::unserved().reason);
-        assert!(host.source().preparations().unwrap().is_empty());
+        host.set_read_responder(Some(Responder {
+            from: 1,
+            key: b"absent".to_vec(),
+        }));
+        for id in 0..members.len() as u64 {
+            let ordinary = reads::assigned(id, &members).map(<[u8]>::to_vec);
+            assert_eq!(host.source().preparer(id, 1, 1).unwrap(), ordinary);
+            assert_eq!(host.source().reader(id, 1, 1).unwrap(), ordinary);
+        }
+        apply(&mut host, 1, vec![prepare(b"served all the same", 4)]).await;
+        let (id, _) = one_preparation(&host);
+        let failure = Refusal::new(reason::INVALID_INPUT, "answered");
+        let answers = vec![prepared(V2, id, 1, Err(failure.clone()))];
+        let block = apply(&mut host, 2, answers).await;
+        assert_eq!(finished(&block.submissions[0]).answers, vec![Err(failure)]);
         assert_eq!(frames(&host), 0);
-        assert_eq!(host.source().preparer(1, 1, 1).unwrap(), None);
-        assert_eq!(host.source().reader(1, 1, 1).unwrap(), Some(V2.to_vec()));
     });
 }
 
@@ -232,60 +225,26 @@ fn preparation_pin_does_not_change_pre_cutover_replay_roots() {
 }
 
 #[test]
-fn an_unavailable_pinned_worker_expires_without_another_member_answering() {
+fn a_pinned_validator_that_does_not_answer_leaves_it_to_the_others() {
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();
         let mut host = found(context, dir.path(), &[V1, V2]).await;
         pin(&mut host, 1, V1);
-        apply(&mut host, 1, vec![prepare(b"worker stays unavailable", 4)]).await;
-        let (id, _) = one_preparation(&host);
-        let rejected = apply(
-            &mut host,
-            2,
-            vec![prepared(
-                V2,
-                id,
-                1,
-                Err(Refusal::new(reason::INVALID_INPUT, "not a fallback")),
-            )],
-        )
-        .await;
-        assert_eq!(
-            refusal(&rejected.submissions[0]).reason,
-            reason::UNAUTHORIZED
-        );
-        let due = 1 + reads::WAIT;
-        for height in 3..due {
-            apply(&mut host, height, Vec::new()).await;
-        }
-        assert_eq!(frames(&host), 1);
-        apply(&mut host, due, Vec::new()).await;
-        assert_eq!(frames(&host), 0);
+        apply(&mut host, 1, vec![prepare(b"its first worker stopped", 4)]).await;
+        let (id, row) = one_preparation(&host);
+        let responders = host.source().responders(2).unwrap().unwrap();
+        assert_eq!(responders.preparers(id, row.made), vec![V1, V2]);
+        let failure = Refusal::new(reason::INVALID_INPUT, "answered by the next");
+        let answers = vec![prepared(V2, id, 1, Err(failure.clone()))];
+        let block = apply(&mut host, 2, answers).await;
+        assert_eq!(finished(&block.submissions[0]).answers, vec![Err(failure)]);
         assert!(host.source().preparations().unwrap().is_empty());
-        let kept = host
-            .view(Layer::Confirmed)
-            .get("awaiter", fixture_awaiter::ANSWERS)
-            .unwrap()
-            .unwrap();
-        let kept: Vec<Result<Vec<u8>, Refusal>> = abi::decode(&kept).unwrap();
-        assert_eq!(kept, vec![Err(reads::expired(id))]);
-        let late = apply(
-            &mut host,
-            due + 1,
-            vec![prepared(
-                V1,
-                id,
-                1,
-                Err(Refusal::new(reason::INVALID_INPUT, "late")),
-            )],
-        )
-        .await;
-        assert_eq!(refusal(&late.submissions[0]).reason, reason::NOT_FOUND);
+        assert_eq!(frames(&host), 0);
     });
 }
 
 #[test]
-fn read_pin_sends_reads_made_from_its_height_to_the_pinned_member_and_keeps_earlier_rows_elected() {
+fn read_pin_names_who_answers_first_the_reads_made_from_its_height() {
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();
         let members = [V1.to_vec(), V2.to_vec(), b"v3".to_vec()];
@@ -330,44 +289,15 @@ fn read_pin_sends_reads_made_from_its_height_to_the_pinned_member_and_keeps_earl
             let (id, row) = one_read(&host);
             assert_eq!(row.made, height);
             remaining.remove(&(id % members.len() as u64));
-            let ordinary = reads::assigned(id, &members).unwrap();
-            let wrong = if ordinary == V1 { V2 } else { ordinary };
-            let rejected = apply(
-                &mut host,
-                height + 1,
-                vec![answer_at(wrong, id, height, Err(failure.clone()))],
-            )
-            .await;
-            assert_eq!(
-                refusal(&rejected.submissions[0]).reason,
-                reason::UNAUTHORIZED
-            );
             let accepted = apply(
                 &mut host,
-                height + 2,
+                height + 1,
                 vec![answer_at(V1, id, height, Err(failure.clone()))],
             )
             .await;
             applied(&accepted.submissions[0]);
             assert!(open_reads(&host).is_empty());
-            height += 3;
+            height += 2;
         }
-    });
-}
-
-#[test]
-fn a_read_pinned_to_a_key_outside_the_epoch_is_refused_at_once() {
-    deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
-        let mut host = found(context, dir.path(), &[V1, V2]).await;
-        host.set_read_responder(Some(Responder {
-            from: 1,
-            key: b"missing".to_vec(),
-        }));
-        let block = apply(&mut host, 1, vec![read(b"nobody serves this")]).await;
-        let done = finished(&block.submissions[0]);
-        assert_eq!(done.answers, vec![Err(reads::unserved())]);
-        assert!(open_reads(&host).is_empty());
-        assert_eq!(host.source().reader(0, 1, 1).unwrap(), None);
     });
 }

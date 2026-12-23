@@ -1,0 +1,18 @@
+{
+  "manifest": "{\"pack\": \"p\"}\n",
+  "signature": "56a52841940e66e890e8d08d9a38da33f8b616d727476c208e20e25922f6fc7000b4e4b83b6fdec2deb49b8954e51303b253330de94dbf2c3d53be81eb971e02",
+  "handovers": [
+    {
+      "from": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+      "to": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+      "from_sequence": 110,
+      "signature": "d2acadf50b2ce1f5536ecb35c410805ea225c73d8de8ee8af65f843b6ae552394e01daa905b2bfb50639f49c2051fd0bf8f3f6ae149f01e483661c2e0c6b5701"
+    },
+    {
+      "from": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+      "to": "ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1",
+      "from_sequence": 18446744073709551615,
+      "signature": "e1448bf93cc9f9ddd2d1dbc9893422215e86056057da6f88c4f2b22c66286bb6ad3e5ed3d58ff2f1ae96f26dcbae941ab112f43f350ba4cd13deff4b5710ce01"
+    }
+  ]
+}

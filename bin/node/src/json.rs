@@ -1,24 +1,29 @@
-//! A program spoken to in JSON: the interface its live code's `ducktape.schema` section carries and
-//! what its `ducktape.tools` section tells, read through programs' borsh-json as harness reads them
-//! and kept in the workspace by code id, and an AddKey consent signed over identity's own admission.
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-
+//! A program spoken to in JSON for the command line and `ducktape mcp`: program-client under this
+//! binary's own name and workspace, what each op's outcome says, and an AddKey consent signed over
+//! identity's own admission.
 use abi::{BlobId, Outcome, Receipt, Scheme, role};
 use borsh_json::Interface;
 use borsh_json::tools::Described;
-use commonware_cryptography::{Signer as _, ed25519};
 use host::Layer;
-use node::{Frame, Preconfirm, Signing as _};
+use keyscheme::Signer;
+use node::{Frame, Preconfirm};
 use noded::wire::{Status, Submitted};
 use noded::{Client, Workspace};
+use program_client::{Caller, absent, keep, kept, schemas};
+pub use program_client::{guide, reply, section, unknown};
 use serde_json::{Map, Value, json};
 
-use crate::{Sentence as _, blob_text};
+use crate::Sentence as _;
 
-const SCHEMAS: &str = "schemas";
 const TOOLS: &str = "tools";
 const UNTOLD: &[u8] = b"{}";
+
+fn caller(key: &dyn Signer) -> Caller<'_> {
+    Caller {
+        name: crate::CLIENT,
+        key,
+    }
+}
 
 pub async fn of_role(
     workspace: &Workspace,
@@ -26,180 +31,47 @@ pub async fn of_role(
     status: &Status,
     role: &str,
 ) -> Result<Interface, String> {
-    let program = status
-        .roles
-        .bound(role)
-        .map_err(|refusal| refusal.sentence)?;
-    interface(workspace, client, program).await
+    program_client::of_role(workspace.dir(), client, status, role).await
 }
 
-async fn interface(
+pub async fn followed<K: Signer>(
     workspace: &Workspace,
     client: &Client,
+    signer: impl Fn() -> Result<K, String>,
     program: &str,
 ) -> Result<Interface, String> {
-    let programs = client.programs().await.sentence()?;
-    let code = programs.get(program).ok_or_else(|| unknown(program))?;
-    interface_of(workspace, client, program, code).await
+    program_client::followed(workspace.dir(), client, crate::CLIENT, signer, program).await
 }
 
-pub async fn followed(
+pub async fn running<K: Signer>(
     workspace: &Workspace,
     client: &Client,
-    signer: impl Fn() -> Result<ed25519::PrivateKey, String>,
-    program: &str,
-) -> Result<Interface, String> {
-    let code = running(workspace, client, signer, program).await?;
-    interface_of(workspace, client, program, &code).await
-}
-
-pub async fn running(
-    workspace: &Workspace,
-    client: &Client,
-    signer: impl Fn() -> Result<ed25519::PrivateKey, String>,
+    signer: impl Fn() -> Result<K, String>,
     program: &str,
 ) -> Result<BlobId, String> {
-    let programs = client.programs().await.sentence()?;
-    if let Some(code) = programs.get(program) {
-        return Ok(*code);
-    }
-    let key = signer().map_err(|why| {
-        let missing = unknown(program);
-        format!("{missing}; whether it was renamed takes a signed query: {why}")
-    })?;
-    let renames = renames(workspace, client, &key).await?;
-    successor(&programs, &renames, program)
-        .copied()
-        .ok_or_else(|| unknown(program))
+    program_client::running(workspace.dir(), client, crate::CLIENT, signer, program).await
 }
 
-async fn renames(
-    workspace: &Workspace,
+pub async fn ask(
     client: &Client,
-    key: &ed25519::PrivateKey,
-) -> Result<Vec<(String, String)>, String> {
-    let status = client.status().await.sentence()?;
-    let programs = status
-        .roles
-        .bound(role::PROGRAMS)
-        .map_err(|refusal| refusal.sentence)?;
-    let interface = interface(workspace, client, programs).await?;
-    let request = interface
-        .encode_query(&json!({ "renames": status.height }))
-        .sentence()?;
-    let answer = ask(client, key, &status, programs, request, Layer::Preconfirmed).await?;
-    let told = reply(&interface, programs, &answer)?;
-    serde_json::from_value(told["renames"].clone())
-        .map_err(|fault| format!("program {programs}'s renames do not read: {fault}"))
-}
-
-fn successor<'a>(
-    programs: &'a BTreeMap<String, BlobId>,
-    renames: &[(String, String)],
+    key: &dyn Signer,
+    status: &Status,
     program: &str,
-) -> Option<&'a BlobId> {
-    renames
-        .iter()
-        .rfind(|(from, _)| from == program)
-        .and_then(|(_, to)| programs.get(to))
+    request: Vec<u8>,
+    layer: Layer,
+) -> Result<Vec<u8>, String> {
+    program_client::ask(client, caller(key), status, program, request, layer).await
 }
 
-pub(crate) fn unknown(program: &str) -> String {
-    format!("no program named {program} runs on this network")
-}
-
-async fn interface_of(
-    workspace: &Workspace,
+pub async fn asked(
     client: &Client,
+    key: &dyn Signer,
+    status: &Status,
     program: &str,
-    code: &BlobId,
-) -> Result<Interface, String> {
-    let folder = schemas(workspace.dir());
-    if let Some(interface) = kept(&folder, code).and_then(|kept| Interface::read(&kept).ok()) {
-        return Ok(interface);
-    }
-    let section = fetched(client, program, code).await?;
-    let interface = Interface::read(&section).map_err(|unreadable| {
-        format!(
-            "program {program}'s {} section {unreadable}",
-            borsh_json::SECTION
-        )
-    })?;
-    let _ = keep(&folder, code, &section);
-    Ok(interface)
-}
-
-pub async fn guide(
-    client: &Client,
-    program: &str,
-    code: &BlobId,
-) -> Result<Option<Vec<u8>>, String> {
-    let framed = held(client, program, code).await?;
-    let (_, module) = blob::parse(&framed).ok_or_else(|| absent(program, code))?;
-    Ok(section(module, programs_sdk::tools::GUIDE_SECTION)
-        .sentence()?
-        .map(<[u8]>::to_vec))
-}
-
-async fn held(client: &Client, program: &str, code: &BlobId) -> Result<Vec<u8>, String> {
-    client
-        .blob(*code)
-        .await
-        .sentence()?
-        .ok_or_else(|| absent(program, code))
-}
-
-async fn fetched(client: &Client, program: &str, code: &BlobId) -> Result<Vec<u8>, String> {
-    let framed = held(client, program, code).await?;
-    let (_, module) = blob::parse(&framed).ok_or_else(|| absent(program, code))?;
-    match section(module, borsh_json::SECTION).sentence()? {
-        Some(section) => Ok(section.to_vec()),
-        None => Err(format!(
-            "program {program}'s code carries no {} section, so it has no schema",
-            borsh_json::SECTION
-        )),
-    }
-}
-
-fn schemas(dir: &Path) -> PathBuf {
-    dir.join(SCHEMAS)
-}
-
-fn schema_name(code: &BlobId) -> String {
-    blob_text(code).replace(':', "-")
-}
-
-fn kept(folder: &Path, code: &BlobId) -> Option<Vec<u8>> {
-    std::fs::read(folder.join(schema_name(code))).ok()
-}
-
-fn keep(folder: &Path, code: &BlobId, section: &[u8]) -> std::io::Result<()> {
-    std::fs::create_dir_all(folder)?;
-    let name = schema_name(code);
-    let fresh = folder.join(format!("{name}.{}", std::process::id()));
-    std::fs::write(&fresh, section)?;
-    std::fs::rename(fresh, folder.join(name))
-}
-
-fn absent(program: &str, code: &BlobId) -> String {
-    format!(
-        "the node holds no code {} for program {program}",
-        blob_text(code)
-    )
-}
-
-pub fn section<'a>(
-    module: &'a [u8],
-    name: &str,
-) -> Result<Option<&'a [u8]>, wasmparser::BinaryReaderError> {
-    for payload in wasmparser::Parser::new(0).parse_all(module) {
-        if let wasmparser::Payload::CustomSection(custom) = payload?
-            && custom.name() == name
-        {
-            return Ok(Some(custom.data()));
-        }
-    }
-    Ok(None)
+    request: Vec<u8>,
+    layer: Layer,
+) -> node_client::Result<Vec<u8>> {
+    program_client::asked(client, caller(key), status, program, request, layer).await
 }
 
 pub struct Code {
@@ -288,7 +160,7 @@ fn sections_in(program: &str, code: &BlobId, framed: Option<Vec<u8>>) -> Result<
                 borsh_json::SECTION
             )
         })?;
-    let tools = section(module, programs_sdk::tools::SECTION)
+    let tools = section(module, abi::section::tools::SECTION)
         .sentence()?
         .unwrap_or(UNTOLD);
     Ok(Sections {
@@ -303,47 +175,6 @@ pub fn parse(text: &str, what: &str) -> Result<Value, String> {
 
 pub fn print(value: &Value) {
     println!("{value}");
-}
-
-pub async fn ask(
-    client: &Client,
-    key: &ed25519::PrivateKey,
-    status: &Status,
-    program: &str,
-    request: Vec<u8>,
-    layer: Layer,
-) -> Result<Vec<u8>, String> {
-    asked(client, key, status, program, request, layer)
-        .await
-        .sentence()
-}
-
-pub async fn asked(
-    client: &Client,
-    key: &ed25519::PrivateKey,
-    status: &Status,
-    program: &str,
-    request: Vec<u8>,
-    layer: Layer,
-) -> node_client::Result<Vec<u8>> {
-    let frame = Frame::sign_query_as(
-        crate::CLIENT,
-        key,
-        status.network.as_bytes(),
-        status.anchor(),
-        program,
-        request,
-    );
-    client.query(layer, frame.encode()).await
-}
-
-pub fn reply(interface: &Interface, program: &str, answer: &[u8]) -> Result<Value, String> {
-    interface.decode_reply(answer).map_err(|fault| {
-        format!(
-            "the answer does not read as program {program}'s reply: {fault}; its bytes: {}",
-            hex::encode(answer)
-        )
-    })
 }
 
 pub struct Sent<'a> {
@@ -465,7 +296,7 @@ impl Sent<'_> {
 pub struct Consenting {
     pub account: u64,
     pub key: Option<Vec<u8>>,
-    pub scheme: Scheme,
+    pub scheme: Option<Scheme>,
     pub network: Option<String>,
     pub expires: Option<u64>,
 }
@@ -473,7 +304,7 @@ pub struct Consenting {
 pub async fn consent(
     workspace: &Workspace,
     client: &Client,
-    signer: &ed25519::PrivateKey,
+    signer: &dyn Signer,
     asked: Consenting,
 ) -> Result<Value, String> {
     let status = client.status().await.sentence()?;
@@ -485,15 +316,16 @@ pub async fn consent(
             status.network
         ));
     }
-    let key = asked
-        .key
-        .unwrap_or_else(|| signer.public_key().as_ref().to_vec());
+    let own = signer.scheme().scheme();
+    let unsaid = asked.key.as_ref().map_or(own, |_| Scheme::Ed25519);
+    let scheme = asked.scheme.unwrap_or(unsaid);
+    let key = asked.key.unwrap_or_else(|| signer.public_key());
     let program = status
         .roles
         .bound(role::IDENTITY)
         .map_err(|refusal| refusal.sentence)?
         .to_owned();
-    let identity = interface(workspace, client, &program).await?;
+    let identity = program_client::interface(workspace.dir(), client, &program).await?;
     let request = identity
         .encode_query(&json!({"generation": {"key": hex::encode(&key)}}))
         .sentence()?;
@@ -513,9 +345,9 @@ pub async fn consent(
         ));
     };
     let expires_at = asked.expires.unwrap_or(u64::MAX);
-    let admission = identity_contract::Admission {
+    let admission = abi::kernel::identity::Admission {
         network: status.network.into_bytes(),
-        scheme: asked.scheme,
+        scheme,
         key,
         generation,
         account: asked.account,
@@ -524,13 +356,16 @@ pub async fn consent(
     Ok(signed(signer, &admission))
 }
 
-pub fn signed(signer: &ed25519::PrivateKey, admission: &identity_contract::Admission) -> Value {
-    let proof = signer.sign(identity_contract::CONSENT_NAMESPACE, &admission.preimage());
+pub fn signed(signer: &dyn Signer, admission: &abi::kernel::identity::Admission) -> Value {
+    let proof = signer.sign(
+        abi::kernel::identity::CONSENT_NAMESPACE,
+        &admission.preimage(),
+    );
     json!({
-        "key": hex::encode(signer.public_key().as_ref()),
+        "key": hex::encode(signer.public_key()),
         "account": admission.account,
         "expires_at": admission.expires_at,
-        "proof": hex::encode(proof.as_ref()),
+        "proof": hex::encode(proof),
     })
 }
 
@@ -541,20 +376,7 @@ mod tests {
     use commonware_cryptography::{Signer as _, ed25519};
     use serde_json::{Value, json};
 
-    use super::{Sent, keep, kept, schemas, section, signed, successor};
-
-    fn module(customs: &[(&str, &[u8])]) -> Vec<u8> {
-        let mut out = b"\0asm\x01\0\0\0".to_vec();
-        for (name, payload) in customs {
-            let mut body = vec![name.len() as u8];
-            body.extend(name.as_bytes());
-            body.extend(*payload);
-            out.push(0);
-            out.push(body.len() as u8);
-            out.extend(body);
-        }
-        out
-    }
+    use super::{Sent, signed};
 
     fn ops() -> Interface {
         let schema = borsh::schema::BorshSchemaContainer::for_type::<Roots>();
@@ -581,62 +403,6 @@ mod tests {
     #[allow(dead_code, non_snake_case)]
     struct Returns {
         Count: u64,
-    }
-
-    #[test]
-    fn a_renamed_program_is_found_under_its_new_name_while_that_one_runs() {
-        let code = abi::BlobId::Sha256([1; 32]);
-        let programs =
-            std::collections::BTreeMap::from([("ducktape-industries/arcade".to_owned(), code)]);
-        let renames = vec![
-            ("arcade".to_owned(), "ducktape-industries/arcade".to_owned()),
-            ("board".to_owned(), "ducktape-industries/board".to_owned()),
-        ];
-        assert!(successor(&programs, &renames, "arcade") == Some(&code));
-        assert!(successor(&programs, &renames, "board").is_none());
-        assert!(successor(&programs, &renames, "chat").is_none());
-        assert!(successor(&programs, &[], "arcade").is_none());
-        let later = abi::BlobId::Sha256([2; 32]);
-        let both =
-            std::collections::BTreeMap::from([("b".to_owned(), code), ("c".to_owned(), later)]);
-        let reused = [
-            ("a".to_owned(), "b".to_owned()),
-            ("a".to_owned(), "c".to_owned()),
-        ];
-        assert!(successor(&both, &reused, "a") == Some(&later));
-    }
-
-    #[test]
-    fn a_kept_schema_reads_back_under_its_own_code_id_alone() {
-        let dir = tempfile::tempdir().unwrap();
-        let folder = schemas(dir.path());
-        let code = abi::BlobId::Sha256([1; 32]);
-        let other = abi::BlobId::Sha256([2; 32]);
-        assert_eq!(kept(&folder, &code), None);
-        keep(&folder, &code, b"schema").unwrap();
-        assert_eq!(kept(&folder, &code), Some(b"schema".to_vec()));
-        assert_eq!(kept(&folder, &other), None);
-        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
-    }
-
-    #[test]
-    fn each_section_is_found_by_its_name_among_a_codes_custom_sections() {
-        let code = module(&[
-            ("ducktape.view", b"view"),
-            (borsh_json::SECTION, b"schema"),
-            (programs_sdk::tools::SECTION, b"{}"),
-        ]);
-        assert_eq!(
-            section(&code, borsh_json::SECTION).unwrap(),
-            Some(&b"schema"[..])
-        );
-        assert_eq!(
-            section(&code, programs_sdk::tools::SECTION).unwrap(),
-            Some(&b"{}"[..])
-        );
-        let viewed = module(&[("ducktape.view", b"view")]);
-        assert_eq!(section(&viewed, borsh_json::SECTION).unwrap(), None);
-        assert!(section(b"not a module", borsh_json::SECTION).is_err());
     }
 
     #[test]
@@ -707,7 +473,7 @@ mod tests {
     #[test]
     fn a_consent_verifies_over_identitys_admission_as_the_network_checks_it() {
         let signer = ed25519::PrivateKey::from_seed(7);
-        let admission = identity_contract::Admission {
+        let admission = abi::kernel::identity::Admission {
             network: b"sealpond".to_vec(),
             scheme: Scheme::Ed25519,
             key: signer.public_key().as_ref().to_vec(),
@@ -724,13 +490,13 @@ mod tests {
         let verifies = |preimage: &[u8]| {
             keyscheme::KeyScheme::Ed25519.verify(
                 &key,
-                identity_contract::CONSENT_NAMESPACE,
+                abi::kernel::identity::CONSENT_NAMESPACE,
                 preimage,
                 &proof,
             )
         };
         assert!(verifies(&admission.preimage()));
-        let elsewhere = identity_contract::Admission {
+        let elsewhere = abi::kernel::identity::Admission {
             network: b"duckpond".to_vec(),
             ..admission
         };

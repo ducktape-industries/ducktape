@@ -39,7 +39,7 @@ pub use engine::Files;
 use engine::Reader;
 pub(crate) use joined::Joined;
 use rows::Header;
-pub use rows::Rows;
+pub use rows::{Index, Rows};
 
 pub type Family = merkle::mmr::Family;
 pub type Location = merkle::Location<Family>;
@@ -144,6 +144,47 @@ impl<E: Context> Serving<E> {
         Ok(verification::historical_range_proof(&hasher, tree, size, range, inactive).await?)
     }
 
+    async fn op(&self, location: u64) -> Result<Op> {
+        let ops = self.read(location..location + 1).await?;
+        ops.into_iter().next().ok_or_else(|| {
+            Error::Corrupt(format!(
+                "the op log is empty at {location} inside its bounds"
+            ))
+        })
+    }
+}
+
+/// A program's op log as it is served, with the index naming where each key was last written.
+pub struct Log<E: Context> {
+    serving: Arc<Serving<E>>,
+    index: Option<Index>,
+}
+
+/// What the index says of a key's newest write below a size.
+enum Newest {
+    At(u64, Op),
+    Nowhere,
+    Unsaid,
+}
+
+impl<E: Context> Clone for Log<E> {
+    fn clone(&self) -> Log<E> {
+        Log {
+            serving: self.serving.clone(),
+            index: self.index.clone(),
+        }
+    }
+}
+
+impl<E: Context> Log<E> {
+    pub fn new(serving: Arc<Serving<E>>, index: Option<Index>) -> Log<E> {
+        Log { serving, index }
+    }
+
+    pub fn size(&self) -> u64 {
+        self.serving.size()
+    }
+
     pub async fn op_proof(&self, size: u64, key: &[u8], value: &[u8]) -> Result<Option<OpProof>> {
         match self.row_at(size, key, Some(value), None, None).await? {
             RowAt::Written { proof, .. } => Ok(Some(proof)),
@@ -183,13 +224,26 @@ impl<E: Context> Serving<E> {
         before: Option<u64>,
         pages: Option<NonZeroU64>,
     ) -> Result<RowAt> {
-        let bounds = self.bounds();
+        let bounds = self.serving.bounds();
         let held = bounds.start < size && size <= bounds.end;
         if !held {
             return Ok(RowAt::Unheld);
         }
         let hashed = digest(key);
-        let end = before.map_or(size, |before| before.min(size));
+        let asked = before.map_or(size, |before| before.min(size));
+        let end = match self.newest(size, &hashed).await? {
+            Newest::At(location, op) => match touched(&op, &hashed, key, wanted).flatten() {
+                Some(value) => {
+                    return Ok(RowAt::Written {
+                        value,
+                        proof: self.proven(size, location).await?,
+                    });
+                }
+                None => asked.min(location),
+            },
+            Newest::Nowhere if matches!(wanted, Wanted::Latest) => return Ok(RowAt::Absent),
+            Newest::Nowhere | Newest::Unsaid => asked,
+        };
         let scanned = self
             .scan(bounds.start, end, pages, |op| {
                 touched(op, &hashed, key, wanted)
@@ -203,6 +257,36 @@ impl<E: Context> Serving<E> {
             Scanned::Found(_, None) | Scanned::Exhausted => Ok(RowAt::Absent),
             Scanned::Before(end) => Ok(RowAt::Before(end)),
         }
+    }
+
+    async fn newest(&self, size: u64, hashed: &Digest) -> Result<Newest> {
+        let Some(index) = &self.index else {
+            return Ok(Newest::Unsaid);
+        };
+        let Some(header) = index.header()? else {
+            return Ok(Newest::Unsaid);
+        };
+        let locations = index.chain(active::prefix(hashed))?;
+        let behind = header.size < size;
+        let moved_past = locations.iter().any(|location| *location >= size);
+        let says_nothing_of_it = behind || moved_past;
+        if says_nothing_of_it {
+            return Ok(Newest::Unsaid);
+        }
+        let start = self.serving.bounds().start;
+        let pruned = locations.iter().any(|location| *location < start);
+        for location in locations.into_iter().filter(|location| *location >= start) {
+            let op = self.serving.op(location).await?;
+            let names_it = matches!(&op, Op::Update(name, _) if name == hashed);
+            if names_it {
+                return Ok(Newest::At(location, op));
+            }
+        }
+        let says_every_key = header.size == size && !pruned;
+        Ok(match says_every_key {
+            true => Newest::Nowhere,
+            false => Newest::Unsaid,
+        })
     }
 
     async fn scan(
@@ -219,7 +303,7 @@ impl<E: Context> Serving<E> {
                 return Ok(Scanned::Before(end));
             }
             let start = end.saturating_sub(page).max(from);
-            let ops = self.read(start..end).await?;
+            let ops = self.serving.read(start..end).await?;
             let found = (start..end)
                 .rev()
                 .zip(ops.iter().rev())
@@ -235,7 +319,10 @@ impl<E: Context> Serving<E> {
 
     async fn proven(&self, size: u64, location: u64) -> Result<OpProof> {
         let start = Location::new(location);
-        let proof = self.prove(Location::new(size), start..start + 1).await?;
+        let proof = self
+            .serving
+            .prove(Location::new(size), start..start + 1)
+            .await?;
         Ok(OpProof {
             location,
             proof: proof.encode().to_vec(),
@@ -612,6 +699,11 @@ where
         self.serving.clone()
     }
 
+    pub fn log(&self) -> Log<E> {
+        let index = self.rows.as_ref().map(|(rows, _)| rows.index().pinned());
+        Log::new(self.serving(), index)
+    }
+
     pub async fn apply(&mut self, height: u64, writes: &BTreeMap<Vec<u8>, Slot>) -> Result<Steps> {
         let began = Instant::now();
         let writes = writes.iter().map(|(key, slot)| {
@@ -711,6 +803,34 @@ where
             return Ok(None);
         }
         self.replay(from).await.map(Some)
+    }
+
+    pub(crate) async fn named(
+        &self,
+        index: &Index,
+        end: u64,
+        name: &Digest,
+    ) -> Result<Option<Vec<u8>>> {
+        let of_that_size = index.header()?.is_some_and(|header| header.size == end);
+        if !of_that_size {
+            return Ok(None);
+        }
+        let start = self.bounds()?.start;
+        for location in index.chain(active::prefix(name))? {
+            let held = start <= location && location < end;
+            if !held {
+                continue;
+            }
+            let Op::Update(digest, leaf) = self.serving.op(location).await? else {
+                continue;
+            };
+            if digest == *name {
+                let entry: Entry =
+                    abi::decode(&leaf).map_err(|refusal| Error::Corrupt(refusal.sentence))?;
+                return Ok(Some(entry.key));
+            }
+        }
+        Ok(None)
     }
 
     async fn replay(&self, from: u64) -> Result<(BTreeMap<Vec<u8>, Slot>, HashSet<Digest>)> {

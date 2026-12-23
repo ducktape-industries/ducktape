@@ -257,7 +257,7 @@ fn a_member_that_answered_at_loopback_and_then_moved_is_dialed_at_its_new_addres
     assert!(restarted.on_this_host().is_empty());
 }
 
-async fn a_settled_round_is_woken_by_a_block_that_writes(program_written: &'static str) {
+async fn a_settled_round_woken_by_a_block_that_writes(program_written: &'static str) -> Following {
     use axum::extract::ws::{Message, WebSocketUpgrade};
     use axum::routing::get;
 
@@ -302,33 +302,62 @@ async fn a_settled_round_is_woken_by_a_block_that_writes(program_written: &'stat
         (abi::role::HALO, "halo"),
     ];
     let roles = Roles::declared(bound).unwrap();
-    let mut written = Written::new();
-    seating_written(&client, &roles, &mut written).await.unwrap();
+    let mut following = Following::nothing();
+    following.follow(&client, &roles).await.unwrap();
+    following.took(Part::Members);
+    following.took(Part::Lanes);
+    assert!(!following.has_unread());
     let (_moving, mut ways) = watch::channel(Vec::new());
-    let mut next = std::pin::pin!(next_round(&mut written, None, None, &mut ways));
-    assert!(
-        futures::poll!(next.as_mut()).is_pending(),
-        "no block wrote what the seating reads, so no round comes"
-    );
-    write.send(()).unwrap();
-    next.await;
+    {
+        let mut next = std::pin::pin!(next_round(&mut following, None, None, &mut ways));
+        assert!(
+            futures::poll!(next.as_mut()).is_pending(),
+            "no block wrote what the seating reads, so no round comes"
+        );
+        write.send(()).unwrap();
+        next.await;
+    }
+    following
 }
 
 #[tokio::test]
-async fn a_settled_round_waits_for_a_block_that_writes_a_program_the_seating_reads() {
-    a_settled_round_is_woken_by_a_block_that_writes("valset").await;
+async fn a_write_of_the_halo_program_has_the_lanes_read_again_and_no_member() {
+    let following = a_settled_round_woken_by_a_block_that_writes("halo").await;
+    assert_eq!(following.unread(), [Part::Lanes]);
+    assert!(!following.unread_roles);
 }
 
 #[tokio::test]
-async fn a_settled_round_waits_for_a_block_that_writes_the_program_binding_the_roles() {
-    a_settled_round_is_woken_by_a_block_that_writes("programs").await;
+async fn a_write_of_the_validators_program_has_the_members_read_again_and_no_lane() {
+    let following = a_settled_round_woken_by_a_block_that_writes("valset").await;
+    assert_eq!(following.unread(), [Part::Members]);
+    assert!(!following.unread_roles);
+}
+
+#[tokio::test]
+async fn a_write_of_the_programs_program_has_the_roles_read_again_alone() {
+    let following = a_settled_round_woken_by_a_block_that_writes("programs").await;
+    assert!(following.unread().is_empty());
+    assert!(following.unread_roles);
+}
+
+#[tokio::test]
+async fn a_followed_program_whose_stream_ends_has_everything_read_again() {
+    let mut following = a_settled_round_woken_by_a_block_that_writes("halo").await;
+    following.took(Part::Lanes);
+    following.heard(Wrote::Part(Part::Lanes), None);
+    assert_eq!(following.unread(), [Part::Members, Part::Lanes]);
+    assert!(following.unread_roles);
+    assert!(following.written.is_empty());
 }
 
 #[tokio::test]
 async fn a_network_that_binds_no_program_the_seating_reads_fails_the_round() {
     let path = std::env::temp_dir().join(format!("halo-mesh-{}-unbound.sock", std::process::id()));
     let client = Client::over_unix(path).unwrap();
-    let unbound = seating_written(&client, &Roles::default(), &mut Written::new()).await;
+    let unbound = Following::nothing()
+        .follow(&client, &Roles::default())
+        .await;
     assert!(matches!(unbound, Err(Error::Unrelayed(_))));
 }
 
@@ -402,7 +431,7 @@ fn a_kept_table_gives_way_to_the_lanes_the_linked_member_tells_before_any_reques
 async fn a_round_that_read_nothing_waits_for_its_way_to_move_or_its_lanes_to_be_told() {
     let (moving, mut ways) = watch::channel(Vec::new());
     let (telling, mut heard) = watch::channel(None);
-    let mut written = Written::new();
+    let mut written = Following::nothing();
     {
         let mut next =
             std::pin::pin!(next_round(&mut written, None, Some(&mut heard), &mut ways));
@@ -432,7 +461,7 @@ async fn a_round_that_read_nothing_waits_for_its_way_to_move_or_its_lanes_to_be_
 async fn a_way_nothing_moves_any_more_brings_no_round() {
     let (moving, mut ways) = watch::channel(Vec::<Way>::new());
     drop(moving);
-    let mut written = Written::new();
+    let mut written = Following::nothing();
     let mut next = std::pin::pin!(next_round(&mut written, None, None, &mut ways));
     assert!(futures::poll!(next.as_mut()).is_pending());
 }
@@ -441,7 +470,7 @@ async fn a_way_nothing_moves_any_more_brings_no_round() {
 async fn a_failed_round_that_read_nothing_tries_again_on_the_next_head() {
     let (_moving, mut ways) = watch::channel(Vec::new());
     let (heading, mut heads) = watch::channel(None);
-    let mut written = Written::new();
+    let mut written = Following::nothing();
     let mut next = std::pin::pin!(next_round(&mut written, Some(&mut heads), None, &mut ways));
     assert!(
         futures::poll!(next.as_mut()).is_pending(),

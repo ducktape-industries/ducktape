@@ -1,10 +1,18 @@
 //! Reconcile the authenticated start with a particular ledger. Recovery follows only links
 //! back to the trusted decision. A running node already checked the previous link.
+use abi::protocol::{Adoption, CORES, Core, LATEST, START, Start, change_key, core_key};
 use state::{View, Writes};
-use valset_contract::protocol::{Adoption, CHANGES, CORES, Core, LATEST, START, Start};
 
 use super::{Activation, Error, Founding, Result, Schedule, Settlement, Verified};
 use crate::{NETWORK, RECENT, bound, corrupt, namespace, network_of, program_id, roles_of};
+
+/// The newest protocol version the validators' vote decided, from the block that recorded it, and
+/// the core the vote adopted for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Voted {
+    pub version: u64,
+    pub core: Option<Core>,
+}
 
 pub(crate) struct Protocol {
     pub(crate) genesis: [u8; 32],
@@ -32,7 +40,7 @@ impl Protocol {
         verified: Option<&Verified>,
     ) -> Result<Self> {
         let place = place(view)?;
-        let row = view.get(&place, &START.key())?;
+        let row = view.get(&place, START.as_bytes())?;
         let (start, point, pin) = match verified {
             Some(proof) => {
                 let origin = proof.origin();
@@ -140,7 +148,7 @@ impl Protocol {
             return Ok(());
         }
         let place = place(view)?;
-        self.check_start(view.get(&place, &START.key())?.as_deref(), height)?;
+        self.check_start(view.get(&place, START.as_bytes())?.as_deref(), height)?;
         if closes {
             let first = self.start.first().ok_or(Error::ProtocolHistory)?;
             let head = latest(view, &place)?;
@@ -157,6 +165,22 @@ impl Protocol {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn voted(&self, view: &View<'_>) -> Result<Option<Voted>> {
+        if self.schedule.frozen.is_some() {
+            return Ok(None);
+        }
+        let place = place(view)?;
+        let version = match latest(view, &place)? {
+            Some(from) => change(view, &place, from)?.upgrade.next.version,
+            None => self.start.first().ok_or(Error::ProtocolHistory)?.version,
+        };
+        let core = view
+            .get(&place, &core_key(version))?
+            .map(|value| abi::decode(&value).map_err(corrupt))
+            .transpose()?;
+        Ok(Some(Voted { version, core }))
     }
 
     pub(crate) fn activations(&self) -> Result<namespace::Activations> {
@@ -182,14 +206,7 @@ fn place(view: &View<'_>) -> Result<String> {
 }
 
 fn latest(view: &View<'_>, place: &str) -> Result<Option<u64>> {
-    view.get(place, &LATEST.key())?
-        .map(|value| abi::decode(&value).map_err(corrupt))
-        .transpose()
-}
-
-pub(crate) fn adopted_core(view: &View<'_>, version: u64) -> Result<Option<Core>> {
-    let place = place(view)?;
-    view.get(&place, &CORES.key(&version))?
+    view.get(place, LATEST.as_bytes())?
         .map(|value| abi::decode(&value).map_err(corrupt))
         .transpose()
 }
@@ -199,13 +216,13 @@ pub(crate) fn adopts_core(view: &View<'_>, writes: &Writes) -> Result<bool> {
     let Some(written) = writes.programs.get(&place) else {
         return Ok(false);
     };
-    let cores = CORES.prefix().as_bytes();
+    let cores = CORES.as_bytes();
     Ok(written.keys().any(|key| key.starts_with(cores)))
 }
 
 fn change(view: &View<'_>, place: &str, from: u64) -> Result<Adoption> {
     let bytes = view
-        .get(place, &CHANGES.key(&from))?
+        .get(place, &change_key(from))?
         .ok_or(Error::ProtocolHistory)?;
     abi::decode(&bytes).map_err(corrupt)
 }
@@ -251,12 +268,12 @@ fn linked(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use valset_contract::protocol::Upgrade;
+    use abi::protocol::Upgrade;
 
     #[test]
     fn inherited_history_changes_at_the_decision_not_the_network_name() {
         use crate::protocol::{CURRENT, Execution, History};
-        use valset_contract::protocol::Import;
+        use abi::protocol::Import;
 
         let start = Start::Imported {
             at: 2,

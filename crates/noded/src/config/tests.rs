@@ -35,6 +35,7 @@ const EVERY_KEY: &str = "listen = \"127.0.0.1:9000\"\n\
                          live = \"127.0.0.1:9300\"\n\
                          log = \"debug\"\n\
                          block_cpus = \"0-5\"\n\
+                         follow_core = false\n\
                          [load]\n\
                          halo_egress = 1000000\n\
                          halo_inbound_streams = 32\n\
@@ -71,7 +72,9 @@ fn every_key() -> Settings {
         log: Some("debug".into()),
         block_cpus: Some(CpuList::parse("0-5").unwrap()),
         own_halo: None,
+        follow_core: Some(false),
         halo_owner: None,
+        unread: Vec::new(),
         load: LoadSettings {
             halo_egress: Some(1_000_000),
             halo_inbound_streams: Some(count(32)),
@@ -115,25 +118,19 @@ fn an_empty_file_is_every_default() {
 }
 
 #[test]
-fn an_unknown_key_is_refused_at_its_line() {
-    let refusal = Settings::parse("listen = \"127.0.0.1:9000\"\nlisten_on = 1\n").unwrap_err();
-    assert!(
-        refusal.starts_with("line 2: unknown field `listen_on`"),
-        "{refusal}"
-    );
-}
-
-#[test]
-fn an_unknown_key_in_a_table_is_refused() {
-    let consensus = Settings::parse("[consensus]\nskip_timeout_ms = 9\n").unwrap_err();
-    assert!(
-        consensus.starts_with("line 2: unknown field `skip_timeout_ms`"),
-        "{consensus}"
-    );
-    let load = Settings::parse("[load]\nwrites_in_flight = 9\n").unwrap_err();
-    assert!(
-        load.starts_with("line 2: unknown field `writes_in_flight`"),
-        "{load}"
+fn a_setting_this_build_does_not_have_leaves_the_rest_read_and_is_named() {
+    let text = "listen = \"127.0.0.1:9000\"\nlisten_on = 1\n[consensus]\nskip_timeout_ms = 9\n\
+                [load]\negress_lane_backlog = 9\n[machine]\nnice = 10\n";
+    let read = Settings::parse(text).unwrap();
+    assert_eq!(read.listen, Some(socket(9000)));
+    assert_eq!(
+        read.unread,
+        [
+            "listen_on",
+            "consensus.skip_timeout_ms",
+            "load.egress_lane_backlog",
+            "machine"
+        ]
     );
 }
 
@@ -394,28 +391,21 @@ fn a_missing_file_is_every_default_and_a_bad_one_names_its_path() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = Workspace::at(dir.path());
     assert_eq!(workspace.settings().unwrap(), Settings::default());
-    std::fs::write(workspace.settings_file(), "lisen = \"127.0.0.1:9000\"\n").unwrap();
+    std::fs::write(workspace.settings_file(), "listen = \"nowhere\"\n").unwrap();
     let refusal = workspace.settings().unwrap_err();
     let node_home::Error::Settings { path, reason } = refusal else {
         panic!("{refusal}");
     };
     assert_eq!(path, workspace.settings_file());
-    assert!(
-        reason.starts_with("line 1: unknown field `lisen`"),
-        "{reason}"
-    );
+    assert!(reason.starts_with("line 1: "), "{reason}");
 }
 
 #[test]
 fn load_reads_the_file_under_the_flags() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = Workspace::at(dir.path());
-    let stamp = crate::Stamp {
-        contract: crate::wire::NODE_CONTRACT,
-        from: 1,
-    };
     workspace
-        .mark_founded(&descriptor(), &stamp, None::<&statesync::Anchor>)
+        .mark_founded(&descriptor(), None::<&statesync::Anchor>)
         .unwrap();
     std::fs::write(workspace.settings_file(), EVERY_KEY).unwrap();
     let flags = Settings {
@@ -436,7 +426,7 @@ fn load_reads_the_file_under_the_flags() {
 }
 
 #[test]
-fn a_light_table_parses_and_a_machine_table_is_refused() {
+fn a_light_table_parses() {
     let light = "[light]\nnetwork = \"duckpond\"\nepoch_length = 64\nepoch = 7\n\
                  validators = [\"75bf\"]\nsources = [\"http://127.0.0.1:8845\"]\n";
     assert_eq!(
@@ -446,10 +436,7 @@ fn a_light_table_parses_and_a_machine_table_is_refused() {
             epoch_length: 64,
             epoch: 7,
             validators: vec!["75bf".into()],
-            sources: node_home::Retired,
             verify: false,
         })
     );
-    let machine = Settings::parse("[machine]\nnice = 10\n").unwrap_err();
-    assert!(machine.contains("unknown field `machine`"), "{machine}");
 }

@@ -2,6 +2,7 @@
 //! what it is told against the chain, serves its computer's programs the node API, and runs the
 //! approved code the network placed on it, within the grants its computer accepts and its owner allows.
 mod attached;
+mod cpus;
 mod join;
 mod light;
 mod mesh;
@@ -17,7 +18,7 @@ use std::sync::Arc;
 use abi::role::halo::Capability;
 use axum::Router;
 use commonware_cryptography::Signer as _;
-use node_home::{HaloNode, Workspace};
+use node_home::{CpuList, HaloNode, Workspace};
 
 pub use join::LocalMember;
 pub use light::{LightNode, Seek, Sought};
@@ -25,9 +26,11 @@ pub use reach::{Kept, Reached, Source, reached, reached_again, through};
 
 pub const LISTED: &str = node_client::wire::route::LISTED;
 pub const TAKEN_OFF: &str = "the network took this halo off its list: start it again to ask once more, under a new identity.key if its owner had claimed it";
+/// The newest protocol version this halo's light node executes.
+pub const EXECUTES: u64 = host::protocol::CURRENT;
 pub use placed::{
-    Captured, Desktop, Doors, FILE_CHILD, KEEP, Registration, answer_confined, confine, delegated,
-    door_routes, enter, keep, lead,
+    Captured, Desktop, Doors, FILE_CHILD, KEEP, Registration, adopted_last, answer_confined,
+    confine, delegated, door_routes, enter, keep, lead,
 };
 pub use tunnel::Tunnel;
 pub use verb::{CHILD_VERBS, child_verb};
@@ -50,6 +53,8 @@ pub enum Error {
     Unrelayed(String),
     #[error("the halo's QUIC endpoint stopped taking links")]
     EndpointLost,
+    #[error("the network adopted a core, which this workspace now holds")]
+    Outdated,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -99,7 +104,11 @@ pub struct Service {
     joined: HaloNode,
     accepts: Vec<Capability>,
     opens: Vec<std::path::PathBuf>,
+    run_cpus: Option<CpuList>,
     local: Option<mesh::LocalRoute>,
+    /// Whether this process is a halo program of its own, which moves to the core its network
+    /// adopts, not a part of a program that moves itself.
+    moves: bool,
 }
 
 impl TryFrom<HaloNode> for Service {
@@ -109,8 +118,10 @@ impl TryFrom<HaloNode> for Service {
         Ok(Self {
             accepts: accepted(joined.accepts.as_deref())?,
             opens: opened(&joined.opens)?,
+            run_cpus: joined.run_cpus.clone().map(cpus::permitted).transpose()?,
             joined,
             local: None,
+            moves: false,
         })
     }
 }
@@ -137,7 +148,9 @@ pub async fn serve<E: commonware_runtime::Metrics>(
         joined: halo_node,
         accepts,
         opens,
+        run_cpus,
         local,
+        moves,
     } = service;
     let light = halo_node
         .trusts(workspace.settings()?.light)?
@@ -203,11 +216,13 @@ pub async fn serve<E: commonware_runtime::Metrics>(
             workspace.dir().to_path_buf(),
             &mesh.halo,
             ready,
+            run_cpus,
             registration,
             accepts,
             desktop,
             way_moves,
             doors,
+            moves,
         )
     });
     let heads = host.as_ref().map(placed::Host::heads);

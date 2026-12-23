@@ -1,0 +1,397 @@
+{
+ "declaration": "Interface<Op, Query, Reply, Returns<Op>>",
+ "definitions": [
+  [
+   "()",
+   {
+    "primitive": 0
+   }
+  ],
+  [
+   "Consent",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "key",
+        "Vec<u8>"
+       ],
+       [
+        "account",
+        "u64"
+       ],
+       [
+        "expires_at",
+        "u64"
+       ],
+       [
+        "proof",
+        "Vec<u8>"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Interface<Op, Query, Reply, Returns<Op>>",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "op",
+        "Op"
+       ],
+       [
+        "query",
+        "Query"
+       ],
+       [
+        "reply",
+        "Reply"
+       ],
+       [
+        "returns",
+        "Returns<Op>"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Op",
+   {
+    "enum": {
+     "tag_width": 1,
+     "variants": [
+      [
+       3,
+       "AddKey",
+       "Op__AddKey"
+      ],
+      [
+       4,
+       "RemoveKey",
+       "Op__RemoveKey"
+      ]
+     ]
+    }
+   }
+  ],
+  [
+   "Op__AddKey",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "scheme",
+        "Scheme"
+       ],
+       [
+        "label",
+        "Option<String>"
+       ],
+       [
+        "consent",
+        "Consent"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Op__RemoveKey",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "account",
+        "u64"
+       ],
+       [
+        "key",
+        "Vec<u8>"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Option<String>",
+   {
+    "enum": {
+     "tag_width": 1,
+     "variants": [
+      [
+       0,
+       "None",
+       "()"
+      ],
+      [
+       1,
+       "Some",
+       "String"
+      ]
+     ]
+    }
+   }
+  ],
+  [
+   "Option<u64>",
+   {
+    "enum": {
+     "tag_width": 1,
+     "variants": [
+      [
+       0,
+       "None",
+       "()"
+      ],
+      [
+       1,
+       "Some",
+       "u64"
+      ]
+     ]
+    }
+   }
+  ],
+  [
+   "Query",
+   {
+    "enum": {
+     "tag_width": 1,
+     "variants": [
+      [
+       0,
+       "OfKey",
+       "Query__OfKey"
+      ],
+      [
+       6,
+       "Generation",
+       "Query__Generation"
+      ]
+     ]
+    }
+   }
+  ],
+  [
+   "Query__Generation",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "key",
+        "Vec<u8>"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Query__OfKey",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "key",
+        "Vec<u8>"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Reply",
+   {
+    "enum": {
+     "tag_width": 1,
+     "variants": [
+      [
+       0,
+       "Number",
+       "Reply__Number"
+      ],
+      [
+       4,
+       "Generation",
+       "Reply__Generation"
+      ]
+     ]
+    }
+   }
+  ],
+  [
+   "Reply__Generation",
+   {
+    "struct": {
+     "fields": {
+      "unnamed_fields": [
+       "u64"
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Reply__Number",
+   {
+    "struct": {
+     "fields": {
+      "unnamed_fields": [
+       "Option<u64>"
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Returns<Op>",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": []
+     }
+    }
+   }
+  ],
+  [
+   "Scheme",
+   {
+    "enum": {
+     "tag_width": 1,
+     "variants": [
+      [
+       0,
+       "Ed25519",
+       "Scheme__Ed25519"
+      ],
+      [
+       1,
+       "Secp256k1",
+       "Scheme__Secp256k1"
+      ],
+      [
+       2,
+       "Secp256r1",
+       "Scheme__Secp256r1"
+      ],
+      [
+       3,
+       "Bls12381",
+       "Scheme__Bls12381"
+      ],
+      [
+       5,
+       "MlDsa65",
+       "Scheme__MlDsa65"
+      ],
+      [
+       6,
+       "SlhDsaSha2_192s",
+       "Scheme__SlhDsaSha2_192s"
+      ]
+     ]
+    }
+   }
+  ],
+  [
+   "Scheme__Bls12381",
+   {
+    "struct": {
+     "fields": "empty"
+    }
+   }
+  ],
+  [
+   "Scheme__Ed25519",
+   {
+    "struct": {
+     "fields": "empty"
+    }
+   }
+  ],
+  [
+   "Scheme__MlDsa65",
+   {
+    "struct": {
+     "fields": "empty"
+    }
+   }
+  ],
+  [
+   "Scheme__Secp256k1",
+   {
+    "struct": {
+     "fields": "empty"
+    }
+   }
+  ],
+  [
+   "Scheme__Secp256r1",
+   {
+    "struct": {
+     "fields": "empty"
+    }
+   }
+  ],
+  [
+   "Scheme__SlhDsaSha2_192s",
+   {
+    "struct": {
+     "fields": "empty"
+    }
+   }
+  ],
+  [
+   "String",
+   {
+    "sequence": {
+     "elements": "u8",
+     "length_range": {
+      "end": 4294967295,
+      "start": 0
+     },
+     "length_width": 4
+    }
+   }
+  ],
+  [
+   "Vec<u8>",
+   {
+    "sequence": {
+     "elements": "u8",
+     "length_range": {
+      "end": 4294967295,
+      "start": 0
+     },
+     "length_width": 4
+    }
+   }
+  ],
+  [
+   "u64",
+   {
+    "primitive": 8
+   }
+  ],
+  [
+   "u8",
+   {
+    "primitive": 1
+   }
+  ]
+ ]
+}

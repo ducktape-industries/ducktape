@@ -1,5 +1,6 @@
 //! The protocol versions, oldest first. A change that alters how a block executes appends one
-//! variant named for what it adds: its number is its place here, so no two changes share one.
+//! variant named for what it adds: its number is its place here, so no two changes share one. No
+//! version needs an app's update: a program that ran below it goes on above it as it was.
 
 macro_rules! versions {
     ($(#[$oldest:meta])* $first:ident = $number:literal, $($(#[$doc:meta])* $later:ident,)*) => {
@@ -30,6 +31,17 @@ versions! {
     Unrunnable,
     /// New code is tried before a role rests on it.
     Trial,
+    /// What a waiting program is owed runs after what answered it, on a run of its own, and a rename
+    /// leaves the program waiting.
+    Settled,
+    /// What a member's node and a listed halo run, told to their role programs.
+    Running,
+    /// `Fail` and `Unsigned`, the faults a node finds in a live room.
+    RoomFaults,
+    /// What a frame, a run and a block may spend, by the validators' vote.
+    Limits,
+    /// A read of `$reads` waits for its answer, however many blocks pass.
+    UntilAnswered,
 }
 
 impl Version {
@@ -53,6 +65,11 @@ mod tests {
             (5, "OpenWords"),
             (6, "Unrunnable"),
             (7, "Trial"),
+            (8, "Settled"),
+            (9, "Running"),
+            (10, "RoomFaults"),
+            (11, "Limits"),
+            (12, "UntilAnswered"),
         ]
         .map(|(number, name)| (number, name.to_owned()));
         assert_eq!(numbered, given);

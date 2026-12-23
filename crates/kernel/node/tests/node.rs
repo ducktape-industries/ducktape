@@ -5,9 +5,9 @@ use abi::{HostOp, HostReply, Message, Outcome, Scheme, kernel::validators, reaso
 use commonware_codec::{DecodeExt as _, Encode as _};
 use commonware_cryptography::{Digestible as _, Signer as _, ed25519};
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
+use fixture_halo as halo;
 use fixture_probe::{Reply, Step};
 use fixture_wasm::{ACCESS, AWAITS, BLOBS, HALO, IDENTITY, PROBE, PROGRAMS, RELAY, VALSET};
-use halo_contract as halo;
 use host::{ANCHOR_WINDOW, Founding, Genesis, Layer, Limits, Tip};
 use node::{
     BLOCK_BYTES, Block, Body, Error, FRAME_NAMESPACE, Frame, Mempool, Node, Preconfirm, Sequenced,
@@ -145,20 +145,17 @@ fn genesis(validators: Vec<validators::Member>) -> Genesis {
             founding(
                 "halo",
                 HALO,
-                abi::encode(&halo::Genesis {
-                    lanes: Vec::new(),
-                    grants: Vec::new(),
-                }),
+                abi::encode(&halo::Genesis { lanes: Vec::new() }),
             ),
             founding("access", ACCESS, Vec::new()),
         ],
-        views: Vec::new(),
+        blobs: Vec::new(),
         hooks: Vec::new(),
-        limits: Limits::default(),
+        limits: Some(Limits::default()),
         epoch_length: EPOCH_LENGTH,
         time: TIME,
         member_cap: 16,
-        namespaces: Vec::new(),
+        founder: None,
         queries: abi::kernel::validators::QueryPolicy::Signed,
     }
 }
@@ -412,10 +409,10 @@ fn a_heavy_frame_not_preconfirmed_waits_in_the_pool_unrun() {
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();
         let mut metered = genesis(vec![member(&key(1), "v1:1")]);
-        metered.limits = Limits {
-            fuel: Some(10_000_000),
-            memory_bytes: None,
-        };
+        metered.limits = Some(Limits {
+            fuel: 50_000_000,
+            ..Limits::default()
+        });
         let (node, _, _) = Node::found(context.child("node"), "net", dir.path(), metered)
             .await
             .unwrap();

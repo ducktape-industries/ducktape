@@ -13,7 +13,6 @@ fixtures! {
     AWAITER => "fixture_awaiter",
     AWAITS => "fixture_awaits",
     BLOBS => "fixture_blobs",
-    CROSSPOND => "fixture_crosspond",
     HALO => "fixture_halo",
     IDENTITY => "fixture_identity",
     ORACLE => "fixture_oracle",

@@ -1,10 +1,11 @@
 //! A node's home folder without the node: its keys, settings, logs and web app.
 //! noded and halo-node open a home through it.
 
+pub mod adopted;
 pub mod archive;
 mod built;
 mod config;
-mod cpus;
+pub mod cpus;
 mod hold;
 mod logout;
 mod logs;
@@ -18,20 +19,22 @@ mod workspace;
 
 use abi::Refusal;
 
-pub use built::{build_commit, build_version};
+pub use built::{build_commit, build_time, build_version};
 pub use config::{
     ArtifactSettings, ConsensusSettings, DEFAULT_HTTP, DEFAULT_LOG, LightSettings, LoadSettings,
-    Retired, Settings, permits,
+    Settings, permits,
 };
 pub use cpus::CpuList;
 pub use hold::{End, Hold, Holder, Keeping, NodeEnded, Phase, Record};
 pub use logout::stops_at_logout;
 pub use logs::{Logs, RING};
 pub use open_files::raise_open_file_limit;
-pub use signal::signalled;
+pub use signal::{signalled, stop_asked, was_asked};
 pub use sockets::settle_sockets;
 pub use web::{Page, Pairing, Placement, Web};
-pub use workspace::{Descriptor, HaloNode, HaloOwner, RUNTIME, Stamp, Workspace, coordinators_in};
+pub use workspace::{Descriptor, HaloNode, HaloOwner, RUNTIME, Workspace, coordinators_in};
+
+const PREFLIGHT_KEPT: std::time::Duration = std::time::Duration::from_secs(2 * 60 * 60);
 
 pub fn cors() -> tower_http::cors::CorsLayer {
     use tower_http::cors::{Any, CorsLayer};
@@ -40,6 +43,7 @@ pub fn cors() -> tower_http::cors::CorsLayer {
         .allow_methods(Any)
         .allow_headers(Any)
         .allow_private_network(true)
+        .max_age(PREFLIGHT_KEPT)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -83,13 +87,6 @@ pub enum Error {
     ForeignForkKeys(std::path::PathBuf),
     #[error("setup: {0}")]
     Setup(String),
-    #[error(
-        "{} names a network and holds no `contract` stamp and no source to sync from: what founded \
-         or rolled it was stopped before it finished; move every file but identity.key, halo/ and \
-         runtime/*-simplex-* aside, then found or join again",
-        .0.display()
-    )]
-    Unfinished(std::path::PathBuf),
     #[error("another process holds {}", .0.display())]
     Held(std::path::PathBuf),
     #[error("the artifact pairing is refused: {0}")]

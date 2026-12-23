@@ -2,8 +2,7 @@
 #
 # `make node` builds the release `ducktape` binary and `make install-node`
 # installs it. `make test` is the full local verification gate — run it before
-# every push. The desktop app lives in ducktape-industries/ducktape-app;
-# `make install` delegates to its pinned install target.
+# every push. The desktop app is a repository of its own, with its own install.
 
 CARGO ?= cargo
 # every build/test recipe resolves against the COMMITTED lock: two operators
@@ -12,7 +11,7 @@ LOCKED ?= --locked
 BIN_DEST ?= $(HOME)/.cargo/bin
 UNAME_S := $(shell uname -s)
 
-.PHONY: all node install install-node test clean audit
+.PHONY: all node install-node test ops-test clean audit
 
 ## what a build needs and cargo cannot install: rustup (the pinned toolchain and
 ## its wasm32 target install themselves through it) and a C compiler. The desktop
@@ -44,16 +43,6 @@ install-node: prereqs
 	ln -sf ducktape "$(BIN_DEST)/git-remote-duck"
 	ln -sf ducktape "$(BIN_DEST)/git-duck"
 
-## install the node and the desktop app at the commit forge's app `main` names
-## when it runs, the one a release's web check builds. The app checkout and its destination are owned by the app's
-## own make install contract; ops/app/install.sh reports that output.
-install: install-node
-	@$(MAKE) --no-print-directory install-app
-
-.PHONY: install-app
-install-app:
-	@bash ops/app/install.sh
-
 ## the full LOCAL verification gate: the rust workspace (the daemon suites in
 ## crates/noded spawn real nodes over localhost TCP; the consensus suites run
 ## a simulated network), the ops/ script tests, and a build of the `ducktape`
@@ -68,25 +57,19 @@ test:
 	-rm -rf "$(TEST_TMPDIR)" 2>/dev/null
 	mkdir -p "$(TEST_TMPDIR)"
 	TMPDIR="$(TEST_TMPDIR)" $(CARGO) test $(LOCKED) --workspace
-# the ops/ scripts' own tests, offline. `worktree-clean.sh`'s refusal to remove a worktree that is
-# dirty, unmerged or in use is precisely what its test covers.
-# PYTHONDONTWRITEBYTECODE because `__pycache__` beside a tracked script is
-# untracked litter the gate would leave in everyone's `git status`.
-	@if python3 -c 'import tomllib' >/dev/null 2>&1; then \
-	  PYTHONDONTWRITEBYTECODE=1 python3 ops/worktree-clean-test.py && \
-	  PYTHONDONTWRITEBYTECODE=1 python3 ops/bridge/bridge-test.py && \
-	  PYTHONDONTWRITEBYTECODE=1 python3 ops/host/watch/watch-test.py && \
-	  PYTHONDONTWRITEBYTECODE=1 python3 ops/k8s/registry-gc/gc-test.py && \
-	  PYTHONDONTWRITEBYTECODE=1 python3 ops/signer/signer-test.py; \
-	else echo "[test] skipped the ops/ script tests — they need python 3.11 (tomllib)" >&2; fi
-# the unified install contract: `make install` delegates to the App at the
-# commit its `main` names, and the checkout it takes lives under target/ where this
-# script owns it.
-	bash ops/app/install-test.sh
+	$(MAKE) --no-print-directory ops-test
 # `cargo test` builds the TEST target, which links dev-dependencies, so a
 # product path reaching for a dev-only crate compiles under every test lane
 # and breaks only the BINARY.
 	$(CARGO) build $(LOCKED) -p node-bin
+
+## the scripts under ops/: each one parses, and each test beside one passes, offline.
+# PYTHONDONTWRITEBYTECODE because `__pycache__` beside a tracked script is
+# untracked litter the gate would leave in everyone's `git status`.
+ops-test:
+	@for script in $$(git grep -lE '^\#!.*(bash|sh)$$' -- ops); do bash -n "$$script" || exit 1; done
+	@for test in $$(git ls-files 'ops/*-test.py'); do \
+	  echo "$$test"; PYTHONDONTWRITEBYTECODE=1 python3 "$$test" || exit 1; done
 
 ## the supply-chain tripwire: RustSec advisories and yanked crates against the
 ## committed Cargo.lock, under `deny.toml` — where every carried advisory is

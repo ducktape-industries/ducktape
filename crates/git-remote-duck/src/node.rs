@@ -1,19 +1,24 @@
 // A running node as this tool talks to it over its /v1 HTTP surface: reads signed by a key, and
 // ops signed at the node's tip and waited for until a block carries them.
 
+use std::collections::BTreeMap;
 use std::io::Write as _;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::Failure;
 use abi::chain::{Layer, Tip};
-use abi::{BlobId, Outcome, reason};
+use abi::{BlobId, Outcome, Refusal, reason};
+use borsh_json::Interface;
 use chain_frame::frame::{Frame, Signing as _};
-use commonware_cryptography::{Signer as _, ed25519};
 use futures::stream::BoxStream;
 use futures::{Stream, StreamExt as _};
+use keyscheme::Signer;
 use node_client::wire::{Change, Head, Served};
 use node_client::{Client, Keepalive, Upload};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 
 const CLIENT: &str = concat!("git-remote-duck/", env!("CARGO_PKG_VERSION"));
 
@@ -25,16 +30,19 @@ const KEEPALIVE: Keepalive = Keepalive {
 #[derive(Clone)]
 pub struct Node {
     client: Client,
-    key: ed25519::PrivateKey,
+    key: Arc<dyn Signer>,
     network: String,
 
     identity: String,
     blobs: String,
+    forge: Option<String>,
     anchor: Arc<Mutex<Tip>>,
+    schemas: PathBuf,
+    interfaces: Arc<Mutex<BTreeMap<String, Arc<Interface>>>>,
 }
 
 impl Node {
-    pub async fn connect(url: &str, key: ed25519::PrivateKey) -> Result<Node, String> {
+    pub async fn connect(url: &str, key: Arc<dyn Signer>) -> Result<Node, String> {
         let client = client(url.trim_end_matches('/'))?;
         let status = client
             .status()
@@ -43,7 +51,7 @@ impl Node {
         Node::at(client, status, key)
     }
 
-    pub async fn of(chain: &ducklink::ChainId, key: ed25519::PrivateKey) -> Result<Node, String> {
+    pub async fn of(chain: &ducklink::ChainId, key: Arc<dyn Signer>) -> Result<Node, String> {
         let (client, status) = crate::chain::node_of(chain).await?;
         Node::at(client, status, key)
     }
@@ -51,7 +59,7 @@ impl Node {
     fn at(
         client: Client,
         status: node_client::wire::Status,
-        key: ed25519::PrivateKey,
+        key: Arc<dyn Signer>,
     ) -> Result<Node, String> {
         let role = |role| {
             status
@@ -63,10 +71,13 @@ impl Node {
         Ok(Node {
             identity: role(abi::role::IDENTITY)?,
             blobs: role(abi::role::BLOBS)?,
+            forge: status.roles.get(abi::role::FORGE).cloned(),
             client,
             key,
             anchor: Arc::new(Mutex::new(status.anchor())),
             network: status.network,
+            schemas: ducktape_home::root().map_err(|error| error.to_string())?,
+            interfaces: Arc::default(),
         })
     }
 
@@ -80,6 +91,10 @@ impl Node {
 
     pub fn identity(&self) -> &str {
         &self.identity
+    }
+
+    pub fn forge(&self) -> Option<&str> {
+        self.forge.as_deref()
     }
 
     pub fn http(&self) -> &reqwest::Client {
@@ -100,10 +115,56 @@ impl Node {
     }
 
     pub fn key(&self) -> Vec<u8> {
-        self.key.public_key().as_ref().to_vec()
+        self.key.public_key()
     }
 
-    pub async fn ask(&self, program: &str, request: Vec<u8>) -> Result<Vec<u8>, Failure> {
+    pub fn signer(&self) -> &dyn Signer {
+        &*self.key
+    }
+
+    pub async fn interface(&self, program: &str) -> Result<Arc<Interface>, Failure> {
+        let known = |interfaces: &Mutex<BTreeMap<String, Arc<Interface>>>| {
+            let known = interfaces.lock().unwrap_or_else(PoisonError::into_inner);
+            known.get(program).cloned()
+        };
+        if let Some(interface) = known(&self.interfaces) {
+            return Ok(interface);
+        }
+        let signer = || Ok(self.key.clone());
+        let read = program_client::followed(&self.schemas, &self.client, CLIENT, signer, program)
+            .await
+            .map_err(Failure::Host)?;
+        let read = Arc::new(read);
+        self.interfaces
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(program.to_owned(), Arc::clone(&read));
+        Ok(read)
+    }
+
+    pub async fn ask(&self, program: &str, query: &impl Serialize) -> Result<Vec<u8>, Failure> {
+        let interface = self.interface(program).await?;
+        let request = interface.encode_query(&spoken(query)?).map_err(unknown)?;
+        self.send(program, request).await
+    }
+
+    pub async fn told<R>(&self, program: &str, query: &impl Serialize) -> Result<R, Failure>
+    where
+        R: DeserializeOwned,
+    {
+        let answer = self.ask(program, query).await?;
+        let interface = self.interface(program).await?;
+        let reply = program_client::reply(&interface, program, &answer).map_err(Failure::Host)?;
+        serde_json::from_value(reply)
+            .map_err(|error| Failure::Host(format!("program {program}'s reply: {error}")))
+    }
+
+    pub async fn encoded(&self, program: &str, op: &impl Serialize) -> Result<Vec<u8>, Failure> {
+        let interface = self.interface(program).await?;
+        interface.encode_op(&spoken(op)?).map_err(unknown)
+    }
+
+    async fn send(&self, program: &str, request: Vec<u8>) -> Result<Vec<u8>, Failure> {
         let anchor = *self.anchor.lock().unwrap_or_else(PoisonError::into_inner);
         match self.ask_at(anchor, program, request.clone()).await {
             Err(Failure::Refused(refusal)) if refusal.reason == reason::ANCHOR => {
@@ -194,7 +255,12 @@ impl Node {
         ))
     }
 
-    pub async fn land(&self, program: &str, payload: Vec<u8>) -> Result<(u64, Vec<u8>), Failure> {
+    pub async fn land(
+        &self,
+        program: &str,
+        op: &impl Serialize,
+    ) -> Result<(u64, Vec<u8>), Failure> {
+        let payload = self.encoded(program, op).await?;
         let frame = self.frame(program, payload).await?;
         let (height, receipt) = self.client.land(&frame).await.map_err(failure)?;
         Ok((height, applied(receipt.outcome)?))
@@ -228,6 +294,14 @@ pub fn client(base: impl Into<String>) -> Result<Client, String> {
     Client::using(http, base, KEEPALIVE).map_err(|error| format!("an HTTP client: {error}"))
 }
 
+fn spoken(value: &impl Serialize) -> Result<serde_json::Value, Failure> {
+    serde_json::to_value(value).map_err(|error| Failure::Host(error.to_string()))
+}
+
+fn unknown(fault: borsh_json::Fault) -> Failure {
+    Failure::Refused(Refusal::new(reason::INVALID_INPUT, fault.to_string()))
+}
+
 fn applied(outcome: Outcome) -> Result<Vec<u8>, Failure> {
     match outcome {
         Outcome::Applied { output } => Ok(output),
@@ -246,7 +320,7 @@ fn failure(error: node_client::Error) -> Failure {
     }
 }
 
-pub fn git_key(chain: &ducklink::ChainId) -> Result<ed25519::PrivateKey, String> {
+pub fn git_key(chain: &ducklink::ChainId) -> Result<Arc<dyn Signer>, String> {
     crate::keys::open(chain)?.ok_or_else(|| {
         format!(
             "this machine has no git key for {chain}: `git duck login <node-url>` makes one and puts it on your account"
@@ -254,16 +328,13 @@ pub fn git_key(chain: &ducklink::ChainId) -> Result<ed25519::PrivateKey, String>
     })
 }
 
-pub fn reader_key() -> ed25519::PrivateKey {
-    use commonware_codec::{Copying, DecodeExt as _};
-    let seed: [u8; 32] = rand::random();
-    ed25519::PrivateKey::decode(Copying(seed.as_slice())).expect("any 32 bytes are an ed25519 seed")
+pub fn reader_key() -> Arc<dyn Signer> {
+    keystore::Kind::Ed25519.signer(&keystore::kind::new_seed())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use abi::Refusal;
     use reqwest::header::{ACCEPT_ENCODING, CONTENT_ENCODING};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -449,6 +520,9 @@ mod tests {
             network: "network".into(),
             identity: "identity".into(),
             blobs: "blobs".into(),
+            forge: None,
+            schemas: ducktape_home::root().unwrap(),
+            interfaces: Arc::default(),
             anchor: Arc::new(Mutex::new(Tip {
                 height: 0,
                 id: [0; 32],

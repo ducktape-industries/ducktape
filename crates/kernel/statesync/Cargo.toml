@@ -22,7 +22,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-halo-contract = { workspace = true }
+fixture-halo = { path = "../fixtures/halo" }
 blob = { workspace = true, features = ["testkit"] }
 commonware-utils = { workspace = true }
 fixture-programs = { path = "../fixtures/programs" }

@@ -6,6 +6,7 @@ use std::process::{Command, ExitCode};
 use abi::HashKind;
 use clap::{Args, Parser, Subcommand};
 use ducklink::ChainId;
+use keystore::Kind;
 
 use crate::chain::{Remote, config_key, forge_link, recorded, serves};
 use crate::keys;
@@ -62,6 +63,12 @@ enum Verb {
             help = "put the key on your agent NUMBER (a bot, CI) instead: paste the key request it shows in the app's Settings, Agents"
         )]
         agent: Option<u64>,
+        #[arg(
+            long,
+            conflicts_with = "read_only",
+            help = "the scheme of a key made now, ed25519 or ml_dsa65 [default: ed25519]; an app from before ml_dsa65 cannot approve one"
+        )]
+        scheme: Option<Kind>,
         #[arg(long, env = "DUCKTAPE_AUTH_PAGE", default_value = link::AUTH_PAGE, hide = true)]
         auth_page: String,
     },
@@ -108,8 +115,9 @@ async fn run(cli: Cli) -> Result<(), String> {
             scope,
             read_only,
             agent,
+            scheme,
             auth_page,
-        } => login(&node_url, &scope, read_only, agent, &auth_page).await,
+        } => login(&node_url, &scope, read_only, agent, scheme, &auth_page).await,
         Verb::Status => status().await,
         Verb::Logout {
             chain,
@@ -125,6 +133,7 @@ async fn login(
     scope: &Scope,
     read_only: bool,
     agent: Option<u64>,
+    scheme: Option<Kind>,
     auth_page: &str,
 ) -> Result<(), String> {
     let base = url.trim_end_matches('/');
@@ -147,12 +156,15 @@ async fn login(
     if read_only {
         println!(
             "clone and fetch need no key: git clone {}",
-            forge_link(chain.authority(), "<repo>")
+            forge_link(
+                chain.authority(),
+                status.roles.get(abi::role::FORGE).map(String::as_str),
+                "<repo>"
+            )
         );
         return Ok(());
     }
-    let key = keys::open_or_make(&chain)?;
-    let node = Node::of(&chain, key.clone()).await?;
+    let node = Node::of(&chain, keys::open_or_make(&chain, scheme)?).await?;
     let fingerprint = link::fingerprint(&node.key());
     if let Some(account) = link::account_of(&node, node.key()).await? {
         println!("this machine's git key ({fingerprint}) is on account {account} already");
@@ -160,7 +172,7 @@ async fn login(
     }
     if let Some(agent) = agent {
         let label = link::label();
-        let request = link::agent_request(&node, &key, agent, &label).await?;
+        let request = link::agent_request(&node, agent, &label).await?;
         println!("In the app, Settings, Agents, paste this key request for agent {agent}:");
         println!();
         println!("{}", request.line);
@@ -205,11 +217,7 @@ async fn status() -> Result<(), String> {
         let key = keys::open(&chain);
         match &key {
             Ok(Some(key)) => {
-                use commonware_cryptography::Signer as _;
-                println!(
-                    "  key      {}",
-                    link::fingerprint(key.public_key().as_ref())
-                )
+                println!("  key      {}", link::fingerprint(&key.public_key()))
             }
             Ok(None) => println!("  key      none here (read only): git duck login {base}"),
             Err(sentence) => println!("  key      {sentence}"),
@@ -243,11 +251,8 @@ async fn logout(chain: &str, scope: &Scope, remove: bool) -> Result<(), String> 
             Ok(node) => {
                 account = link::account_of(&node, node.key()).await?;
                 if remove && let Some(number) = account {
-                    let removal = identity_contract::Op::RemoveKey {
-                        account: number,
-                        key: node.key(),
-                    };
-                    node.land(node.identity(), abi::encode(&removal))
+                    let removal = link::remove_key(number, &node.key());
+                    node.land(node.identity(), &removal)
                         .await
                         .map_err(|failure| {
                             format!("identity kept the key on account {number}: {failure}")
@@ -271,21 +276,23 @@ async fn logout(chain: &str, scope: &Scope, remove: bool) -> Result<(), String> 
         println!("forgot this machine's git key for {chain}");
     }
     if let (Some(key), Some(number)) = (key, account) {
-        use commonware_cryptography::Signer as _;
         println!(
             "The key ({}) stays on account {number} until a key on the account removes it \
              (identity's RemoveKey: a key removes itself or one added after it); the app has \
              no control for that yet, so `git duck logout --remove` takes a key off before \
              forgetting it.",
-            link::fingerprint(key.public_key().as_ref())
+            link::fingerprint(&key.public_key())
         );
     }
     Ok(())
 }
 
 async fn create(repo: &str) -> Result<(), String> {
-    let remote = match repo.starts_with("duck://") {
-        true => Remote::parse(repo)?,
+    let (chain, linked) = match repo.starts_with("duck://") {
+        true => {
+            let remote = Remote::parse(repo)?;
+            (remote.chain.clone(), Some(remote))
+        }
         false => {
             let chains = recorded_chains()?;
             let [(chain, _)] = chains.as_slice() else {
@@ -295,13 +302,26 @@ async fn create(repo: &str) -> Result<(), String> {
                     "git knows a node of {} chains ({}): name the repository by its link, git duck create {}",
                     known.len(),
                     known.join(", "),
-                    forge_link("<label>-<salt>", repo)
+                    forge_link("<label>-<salt>", None, repo)
                 ));
             };
-            Remote::forge(chain, repo)?
+            (chain.clone(), None)
         }
     };
-    let node = Node::of(&remote.chain, git_key(&remote.chain)?).await?;
+    let node = Node::of(&chain, git_key(&chain)?).await?;
+    let remote = match linked {
+        Some(remote) => remote,
+        None => match node.forge() {
+            Some(forge) => Remote::of(&chain, forge, repo)?,
+            None => {
+                return Err(format!(
+                    "{chain} binds no program to the {} role: name the repository by its link, git duck create {}",
+                    abi::role::FORGE,
+                    forge_link(chain.authority(), None, repo)
+                ));
+            }
+        },
+    };
     if link::account_of(&node, node.key()).await?.is_none() {
         return Err(format!(
             "this machine's git key is on no account of {}: git duck login {}",
@@ -405,17 +425,17 @@ fn git_config(args: &[&str]) -> Result<(), String> {
 }
 
 async fn created(node: &Node, remote: &Remote, hash: abi::HashKind) -> Result<bool, String> {
-    let query = forge_contract::Query::Repo {
+    let query = crate::forge::Query::Repo {
         repo: remote.repo.clone(),
     };
-    match node.ask(&remote.program, abi::encode(&query)).await {
+    match node.ask(&remote.program, &query).await {
         Ok(_) => Ok(false),
         Err(crate::Failure::Refused(refusal)) if refusal.reason == abi::reason::NOT_FOUND => {
-            let create = forge_contract::Op::Create {
+            let create = crate::forge::Op::Create {
                 repo: remote.repo.clone(),
-                hash,
+                hash: hash.into(),
             };
-            node.land(&remote.program, abi::encode(&create))
+            node.land(&remote.program, &create)
                 .await
                 .map_err(|failure| format!("create {}: {failure}", remote.repo))?;
             Ok(true)

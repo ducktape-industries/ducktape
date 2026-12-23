@@ -284,7 +284,7 @@ where
                 tip: tip.height,
             });
         }
-        let (carried, submissions): (Vec<Carried>, Vec<Submission>) = self
+        let (mut carried, submissions): (Vec<Carried>, Vec<Submission>) = self
             .carried(block)
             .into_iter()
             .map(|(frame, submission)| {
@@ -301,6 +301,9 @@ where
                 submissions,
             })
             .await?;
+        for unbegun in applied.unbegun.iter().rev() {
+            carried.remove(*unbegun);
+        }
         Ok(Sequenced::Applied { applied, carried })
     }
 }

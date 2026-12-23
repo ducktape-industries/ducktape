@@ -19,7 +19,7 @@ pub use anchor::Anchor;
 pub use cadence::{Cadence, CadenceError, Timeouts};
 pub use chain::{App, Chain, unapplied};
 pub use commonware_consensus::marshal::ancestry::Ancestry;
-pub use engine::{journals, proposer};
+pub use engine::proposer;
 pub use lanes::{EngineChannels, EngineMux, MarshalLanes, channel};
 pub use marshal::{Certificate, Marshal, MarshalError, MarshalMailbox, Transport};
 pub use membership::{Error as MembershipError, Membership, Standing};

@@ -5,12 +5,22 @@ use abi::kernel::scheduler::{Entry, EntryId};
 use abi::role;
 use abi::{Cause, Env, Origin, Outcome, Principal, ProgramCall, Receipt, Refusal, reason};
 use blob::Stage;
+use borsh::{BorshDeserialize, BorshSerialize};
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
 use state::Overlay;
 
-use crate::{Host, Result, STREAK_LOG_EVERY, rejected, unit};
+use crate::{Host, NETWORK, Result, STREAK_LOG_EVERY, corrupt, namespace, rejected, unit};
 
+/// How far the kernel has run what was scheduled: every entry due below `height`, and at it the
+/// ones up to `after`.
+#[derive(Clone, Copy, BorshSerialize, BorshDeserialize)]
+struct Reached {
+    height: u64,
+    after: Option<EntryId>,
+}
+
+#[derive(Default)]
 struct Page {
     entries: Vec<Entry>,
     next: Option<EntryId>,
@@ -37,9 +47,17 @@ where
         let Some(scheduler) = self.roles.get(role::SCHEDULER).cloned() else {
             return Ok(ran);
         };
+        if self.loaded.metered_at(height) {
+            self.run_due(&scheduler, height, time, overlay, stage, &mut ran)
+                .await?;
+            return Ok(ran);
+        }
         let mut after = None;
         loop {
-            let page = match self.due(height, after, time, overlay, stage).await? {
+            let page = match self
+                .due(height, after, None, height, time, overlay, stage)
+                .await?
+            {
                 Ok(page) => page,
                 Err(refusal) => {
                     ran.refusals.push(refusal);
@@ -57,6 +75,55 @@ where
             };
             after = Some(next);
         }
+    }
+
+    async fn run_due(
+        &self,
+        scheduler: &str,
+        height: u64,
+        time: u64,
+        overlay: &mut Overlay,
+        stage: &mut Stage,
+        ran: &mut Ran,
+    ) -> Result<()> {
+        let left_at = self
+            .store
+            .view(Vec::new())
+            .get(NETWORK, namespace::SCHEDULED)?;
+        let mut at: Reached = match &left_at {
+            Some(row) => abi::decode(row).map_err(corrupt)?,
+            None => Reached {
+                height,
+                after: None,
+            },
+        };
+        while at.height <= height {
+            let due = self
+                .due(at.height, at.after, Some(1), height, time, overlay, stage)
+                .await?;
+            let page = due.unwrap_or_else(|refusal| {
+                ran.refusals.push(refusal);
+                Page::default()
+            });
+            let Some(entry) = page.entries.into_iter().next() else {
+                at = Reached {
+                    height: at.height + 1,
+                    after: None,
+                };
+                continue;
+            };
+            if !self.meter.room() {
+                overlay.set(NETWORK, namespace::SCHEDULED.to_vec(), abi::encode(&at));
+                return Ok(());
+            }
+            at.after = Some(entry.id);
+            self.run_listed(scheduler, entry.id, height, time, overlay, stage, ran)
+                .await?;
+        }
+        if left_at.is_some() {
+            overlay.delete(NETWORK, namespace::SCHEDULED.to_vec());
+        }
+        Ok(())
     }
 
     pub(crate) fn log_scheduler(&mut self, height: u64, refusals: Vec<Refusal>) {
@@ -152,10 +219,9 @@ where
         stage: &mut Stage,
     ) -> Result<Receipt> {
         let asked = abi::kernel::identity::Read::OfProgram(entry.scheduler.clone());
-        let fuel = &mut self.loaded.limits().fuel;
         let sender = match self
             .source()
-            .account(asked, height, time, overlay, stage, fuel)
+            .account(asked, height, time, overlay, stage, &mut self.allowance())
             .await?
         {
             Ok(account) => account.map(Principal::Account),
@@ -209,18 +275,21 @@ where
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn due(
         &self,
-        height: u64,
+        at: u64,
         after: Option<EntryId>,
+        limit: Option<u32>,
+        height: u64,
         time: u64,
         overlay: &Overlay,
         stage: &Stage,
     ) -> Result<std::result::Result<Page, Refusal>> {
         let query = Read::Due {
-            height,
+            height: at,
             after,
-            limit: None,
+            limit,
         };
         let reply = self
             .ask_scheduler(&query, height, time, overlay, stage)
@@ -262,7 +331,7 @@ where
             vec![overlay],
             stage,
             abi::kernel::Read::Scheduler(query.clone()),
-            &mut self.loaded.limits().fuel,
+            &mut self.allowance(),
         )
         .await?;
         Ok(reply.and_then(|bytes| {

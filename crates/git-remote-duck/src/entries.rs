@@ -6,13 +6,12 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Seek, Write};
 
 use abi::{BlobId, HashKind, reason};
-use forge_contract::{ObjectEntry, Query, Reply, StoredEntry};
 use gitcore::pack::Stored;
 use gitcore::walk::Listed;
 use gitcore::{Kind, MemoryObjects, Objects, Oid};
 
 use crate::Failure;
-use crate::listing::git_hash;
+use crate::forge::{ObjectEntry, Query, Reply, StoredEntry, blob_id_of, git_hash};
 
 pub enum Entry {
     Loose,
@@ -39,7 +38,7 @@ pub struct Storage<'a, A> {
 
 impl<'a, A> Storage<'a, A>
 where
-    A: FnMut(Vec<u8>) -> Result<Vec<u8>, Failure>,
+    A: FnMut(Query) -> Result<Reply, Failure>,
 {
     pub fn new(repo: &'a str, hash: HashKind, ask: &'a mut A) -> Self {
         Storage {
@@ -62,9 +61,8 @@ where
         if let Some(paged) = self.paged {
             return Ok(paged);
         }
-        let reply: Reply =
-            abi::decode(&(self.ask)(abi::encode(&Query::Bounds))?).map_err(Failure::Refused)?;
-        let Reply::Bounds { bounds, .. } = reply else {
+        let reply = (self.ask)(Query::Bounds)?;
+        let Reply::Bounds { bounds } = reply else {
             return Err(Failure::Host(format!(
                 "forge answered its bounds with {reply:?}"
             )));
@@ -87,18 +85,14 @@ where
                 repo: self.repo.to_owned(),
                 oids: asked.iter().map(Oid::to_hex).collect(),
             };
-            let answer = match (self.ask)(abi::encode(&query)) {
-                Ok(answer) => answer,
+            let reply = match (self.ask)(query) {
+                Ok(reply) => reply,
                 Err(Failure::Refused(refusal)) if refusal.reason == reason::INVALID_INPUT => {
                     return Ok(BTreeSet::new());
                 }
                 Err(failure) => return Err(failure),
             };
-            let reply: Reply = abi::decode(&answer).map_err(Failure::Refused)?;
-            let Reply::Boundaries {
-                boundaries: named, ..
-            } = reply
-            else {
+            let Reply::Boundaries { boundaries: named } = reply else {
                 return Err(Failure::Host(format!(
                     "forge answered boundaries with {reply:?}"
                 )));
@@ -131,9 +125,8 @@ where
                     .collect(),
                 first_entry_from: cut.len() as u64,
             };
-            let answer = (self.ask)(abi::encode(&query))?;
-            let reply: Reply = abi::decode(&answer).map_err(Failure::Refused)?;
-            let Reply::Entries { entries, .. } = reply else {
+            let reply = (self.ask)(query)?;
+            let Reply::Entries { entries } = reply else {
                 return Err(Failure::Host(format!(
                     "forge answered entries with {reply:?}"
                 )));
@@ -158,7 +151,6 @@ where
                         entry_len,
                         from,
                         bytes,
-                        ..
                     } => {
                         if from != cut.len() as u64 {
                             return Err(Failure::Host(format!(
@@ -211,7 +203,7 @@ pub fn held<A, R>(
     read: &mut R,
 ) -> Result<(), Failure>
 where
-    A: FnMut(Vec<u8>) -> Result<Vec<u8>, Failure>,
+    A: FnMut(Query) -> Result<Reply, Failure>,
     R: FnMut(&[BlobId]) -> Result<Vec<Option<Vec<u8>>>, Failure>,
 {
     let mut asked = BTreeSet::new();
@@ -311,7 +303,7 @@ where
     if ids.is_empty() {
         return Ok(());
     }
-    let asked: Vec<BlobId> = ids.iter().map(forge_contract::blob_id_of).collect();
+    let asked: Vec<BlobId> = ids.iter().map(blob_id_of).collect();
     let answered = read(&asked)?;
     if answered.len() != ids.len() {
         return Err(Failure::Host(format!(
@@ -343,10 +335,7 @@ pub struct Planned {
 
 impl Planned {
     pub fn blob_ids(&self) -> Vec<BlobId> {
-        self.loose
-            .iter()
-            .map(|(id, _)| forge_contract::blob_id_of(id))
-            .collect()
+        self.loose.iter().map(|(id, _)| blob_id_of(id)).collect()
     }
 }
 
@@ -356,7 +345,7 @@ fn spooled(error: std::io::Error) -> Failure {
 
 pub fn planned<A>(storage: &mut Storage<A>, listed: &[Listed]) -> Result<Planned, Failure>
 where
-    A: FnMut(Vec<u8>) -> Result<Vec<u8>, Failure>,
+    A: FnMut(Query) -> Result<Reply, Failure>,
 {
     let hash = git_hash(storage.hash());
     let named: BTreeMap<Oid, Kind> = listed.iter().map(|item| (item.id, item.kind)).collect();

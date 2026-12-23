@@ -16,9 +16,8 @@ use tokio::sync::{mpsc, oneshot};
 use crate::home::runtime_config;
 use crate::pool::Pooling;
 use crate::run::Delivery;
-use crate::wire::NODE_CONTRACT;
 use crate::{Context, Error, Result};
-use crate::{Descriptor, Stamp, Workspace};
+use crate::{Descriptor, Workspace};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Forked {
@@ -72,11 +71,7 @@ async fn branched<E: Context>(
         time: descriptor.time,
         block_time_ms: descriptor.block_time_ms,
     };
-    let stamp = Stamp {
-        contract: NODE_CONTRACT,
-        from: height + 1,
-    };
-    to.mark_founded(&forked, &stamp, None::<&statesync::Anchor>)?;
+    to.mark_founded(&forked, None::<&statesync::Anchor>)?;
     Ok(Forked { network, height })
 }
 

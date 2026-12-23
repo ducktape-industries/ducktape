@@ -131,7 +131,7 @@ impl LightNode {
             .await
     }
 
-    async fn verified(
+    pub(crate) async fn verified(
         &self,
         program: &str,
         rows: &[Seek],

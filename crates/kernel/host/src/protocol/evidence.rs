@@ -190,7 +190,7 @@ fn decision(rows: &[Proven]) -> Result<Start> {
     else {
         return Err(Error::ProtocolHistory);
     };
-    if *key != START.key() {
+    if key.as_slice() != START.as_bytes() {
         return Err(Error::ProtocolHistory);
     }
     abi::decode(value).map_err(super::corrupt)

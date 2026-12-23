@@ -1,6 +1,6 @@
 //! A workspace that has neither founded nor joined a network: the node prints a setup code and
-//! answers only setup asks, each sealed under that code, until a founding makes the genesis with an
-//! app's key as the founder.
+//! answers only setup asks, each taken once under that code, until a founding makes the genesis with
+//! an app's key as the founder.
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::{SocketAddr, TcpListener as Bound};
@@ -10,17 +10,16 @@ use std::sync::Arc;
 
 use ::halo::{Class, Halo, Lane};
 use abi::Refusal;
-use abi::founding::{Opened, Start};
+use abi::founding::Opened;
 use abi::role::halo::Coordinators;
 
 use axum::Router;
-use axum::body::Bytes;
 use axum::extract::{RawQuery, State};
+use axum::http::HeaderValue;
 use axum::http::header::CONNECTION;
-use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::map_response;
 use axum::response::Response;
-use axum::routing::{get, post};
+use axum::routing::get;
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 use node_seal::SetupCode;
@@ -31,7 +30,7 @@ use tokio::task::JoinHandle;
 use crate::Workspace;
 use crate::catalog::Shelf;
 use crate::catalog::online::{Fetch, Online};
-use crate::founder::{Ended, EntryMode, Founder, Host, Node, Opening, Procedure as _};
+use crate::founder::{Ended, Founder, Host, Node, Opening, Procedure as _};
 use crate::founding::{Founding, Validator};
 use crate::wire::{SetupAnswer, SetupAsk, route};
 use crate::{Context, Error, LoadConfig, Result};
@@ -56,18 +55,13 @@ pub enum SetUp {
 
 type Asked = (SetupAsk, oneshot::Sender<SetupAnswer>);
 
-struct Running<'a> {
-    mode: EntryMode,
-    drive: Pin<Box<dyn Future<Output = std::result::Result<SetUp, String>> + 'a>>,
-}
+type Running<'a> = Pin<Box<dyn Future<Output = std::result::Result<SetUp, String>> + 'a>>;
 
 const CHAIN: &str = "setup";
 const JOIN_REFUSED: &str = "a node runs its own halo; a computer that runs only a halo joins with `halo --join <member> --owner <account>`";
 
 #[derive(Clone)]
-struct Channel {
-    code: SetupCode,
-    asks: mpsc::Sender<Asked>,
+struct Reached {
     node: PrivateKey,
     coordinators: watch::Receiver<Coordinators>,
 }
@@ -97,16 +91,22 @@ pub async fn set_up<E: Context>(
     let listed = workspace.coordinators()?.unwrap_or_default();
     let reach = reaching(&context, &identity, &code, &listed)?;
     let (held, coordinators) = watch::channel(listed);
-    let channel = Channel {
-        code,
-        asks,
+    let reached = Reached {
         node: identity.clone(),
         coordinators,
     };
+    let answer = move |ask| {
+        let asks = asks.clone();
+        async move {
+            let (reply, replied) = oneshot::channel();
+            asks.send((ask, reply)).await.ok()?;
+            replied.await.ok()
+        }
+    };
     let routes = Router::new()
-        .route(route::SETUP, post(answer))
         .route(route::ACCESS, get(access))
-        .with_state(channel);
+        .with_state(reached)
+        .merge(crate::founder::channel::routes(code, answer));
     let lane = crate::halo::bind(&reach, LoadConfig::default().halo_lane_backlog)?;
     let lane = tokio::spawn(crate::halo::served(lane, routes.clone()));
     let routes = routes.layer(map_response(last_on_its_connection));
@@ -114,6 +114,7 @@ pub async fn set_up<E: Context>(
     let published = crate::founding::published(halo);
     let online = Arc::new(Online::new(
         crate::catalog::online::published(),
+        crate::catalog::online::release_key(),
         workspace.dir(),
     ));
     workspace.forget_founding()?;
@@ -141,10 +142,7 @@ pub async fn set_up<E: Context>(
                 continue;
             }
         };
-        let interview = founding
-            .as_ref()
-            .is_none_or(|run| run.mode == EntryMode::Interview);
-        if let Some(refusal) = crate::founder::watch_refusal(&ask, interview) {
+        if let Some(refusal) = crate::founder::watch_refusal(&ask) {
             reply.send(refusal).ok();
             continue;
         }
@@ -181,41 +179,21 @@ pub async fn set_up<E: Context>(
                 });
                 continue;
             }
-            SetupAsk::Watch(_)
-            | SetupAsk::WatchAt { .. }
-            | SetupAsk::Begin(_)
-            | SetupAsk::AddModel(_)
-            | SetupAsk::Name(_)
-            | SetupAsk::OpenDesk
-            | SetupAsk::Answer(_)
-            | SetupAsk::Keyed(_)
-            | SetupAsk::Signed(_)
-            | SetupAsk::Restart => {
-                if let Some(mode) = EntryMode::requested(&ask) {
-                    match &founding {
-                        Some(active) if active.mode != mode => {
-                            reply.send(SetupAnswer::Refused("An interview is already in progress. Finish it in the app that started it.".into())).ok();
-                            continue;
-                        }
-                        None if !founder.follows(&ask) => {
-                            founder = Arc::new(Founder::new(ids.next_u64(), PROGRAMS_STEP));
-                            let drive = run_founding(
-                                founder.clone(),
-                                &context,
-                                workspace,
-                                programs,
-                                &online,
-                                identity.clone(),
-                                published.clone(),
-                                mode,
-                            );
-                            founding = Some(Running {
-                                mode,
-                                drive: Box::pin(drive),
-                            });
-                        }
-                        _ => {}
-                    }
+            SetupAsk::Watch { .. } | SetupAsk::Say { .. } => {
+                let starts = matches!(ask, SetupAsk::Watch { .. })
+                    && founding.is_none()
+                    && !founder.follows(&ask);
+                if starts {
+                    founder = Arc::new(Founder::new(ids.next_u64(), PROGRAMS_STEP));
+                    founding = Some(Box::pin(run_founding(
+                        founder.clone(),
+                        &context,
+                        workspace,
+                        programs,
+                        &online,
+                        identity.clone(),
+                        published.clone(),
+                    )));
                 }
                 let founder = founder.clone();
                 tokio::spawn(async move {
@@ -228,16 +206,13 @@ pub async fn set_up<E: Context>(
         };
         reply.send(answer).ok();
     }
-    let interview = founding
-        .as_ref()
-        .is_none_or(|run| run.mode == EntryMode::Interview);
     let serving = server.shut().await;
     founder.close();
     drop(founding);
     drop(held);
     lane.abort();
     drop(reach);
-    drained(&founder, interview, asked, serving).await?;
+    drained(&founder, asked, serving).await?;
     set_up.ok_or_else(|| {
         Error::Setup("setup ended before a network was founded or joined".to_owned())
     })
@@ -310,7 +285,6 @@ async fn last_on_its_connection(mut answer: Response) -> Response {
 /// request is served: the server waits for each one, and each waits for its answer.
 async fn drained(
     founder: &Founder,
-    interview: bool,
     mut asked: mpsc::Receiver<Asked>,
     mut serving: JoinHandle<std::io::Result<()>>,
 ) -> Result<()> {
@@ -322,7 +296,7 @@ async fn drained(
             }
             Some(asked) = asked.recv() => asked,
         };
-        let answer = match crate::founder::watch_refusal(&ask, interview) {
+        let answer = match crate::founder::watch_refusal(&ask) {
             Some(refusal) => Some(refusal),
             None => founder.answer(ask).await,
         };
@@ -333,7 +307,7 @@ async fn drained(
 
 async fn founded(founding: &mut Option<Running<'_>>) -> std::result::Result<SetUp, String> {
     match founding.as_mut() {
-        Some(founding) => founding.drive.as_mut().await,
+        Some(founding) => founding.as_mut().await,
         None => std::future::pending().await,
     }
 }
@@ -371,7 +345,6 @@ async fn run_founding<E: Context>(
     online: &Online,
     key: PrivateKey,
     halo: Option<String>,
-    mode: EntryMode,
 ) -> std::result::Result<SetUp, String> {
     let mut named = None;
     loop {
@@ -406,24 +379,15 @@ async fn run_founding<E: Context>(
                 continue;
             }
         };
-        mode.check(procedure.level())?;
-        let opening = match mode {
-            EntryMode::Interview => Opening::Interview(Start {
-                halo: halo.iter().cloned().collect(),
-                founded: None,
-            }),
-            EntryMode::Bundle => {
-                if named.is_none() {
-                    let recipient =
-                        model_node(context, workspace).map_err(|error| error.to_string())?;
-                    named = Some(founder.named(recipient).await?);
-                }
-                Opening::Opened(Opened {
-                    named: named.clone().ok_or("the founding has no names")?,
-                    created: None,
-                })
-            }
-        };
+        crate::founder::starts(procedure.level())?;
+        if named.is_none() {
+            let recipient = model_node(context, workspace).map_err(|error| error.to_string())?;
+            named = Some(founder.named(recipient).await?);
+        }
+        let opening = Opening::Opened(Opened {
+            named: named.clone().ok_or("the founding has no names")?,
+            created: None,
+        });
         match crate::founder::run_with(&founder, &node, opening, procedure).await {
             Ok(Ended::Found { network, halo }) => return Ok(SetUp::Founded { network, halo }),
             Ok(Ended::Done | Ended::Recover(_)) => {
@@ -469,37 +433,9 @@ fn reaching<E: Context>(
     Ok(Arc::new(halo))
 }
 
-async fn access(State(channel): State<Channel>, RawQuery(query): RawQuery) -> String {
+async fn access(State(reached): State<Reached>, RawQuery(query): RawQuery) -> String {
     let after = crate::access::after(query.as_deref());
-    crate::access::answered(&channel.node, CHAIN, channel.coordinators, after).await
-}
-
-async fn answer(State(channel): State<Channel>, body: Bytes) -> (StatusCode, Vec<u8>) {
-    let said = |status, sentence: &str| (status, sentence.as_bytes().to_vec());
-    let Ok(opened) = channel.code.open(&body) else {
-        return said(
-            StatusCode::FORBIDDEN,
-            "the setup code does not open this ask",
-        );
-    };
-    let Ok(ask) = abi::decode::<SetupAsk>(&opened) else {
-        return said(StatusCode::BAD_REQUEST, "the ask is not a setup ask");
-    };
-    let (reply, replied) = oneshot::channel();
-    let founded_already = channel.asks.send((ask, reply)).await.is_err();
-    if founded_already {
-        return said(StatusCode::GONE, "this node is founded");
-    }
-    let Ok(answered) = replied.await else {
-        return said(StatusCode::GONE, "this node is founded");
-    };
-    match channel.code.close(&abi::encode(&answered)) {
-        Ok(closed) => (StatusCode::OK, closed),
-        Err(unsealed) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            unsealed.to_string().into_bytes(),
-        ),
-    }
+    crate::access::answered(&reached.node, CHAIN, reached.coordinators, after).await
 }
 
 pub(crate) fn founding_of(
@@ -655,8 +591,8 @@ mod tests {
             founding: FOUNDING,
             seen: 0,
         };
-        let ask = SetupAsk::WatchAt {
-            level: abi::founding::LEVEL,
+        let ask = SetupAsk::Watch {
+            level: crate::wire::setup::LEVEL,
             watching,
         };
         asks.send((ask, reply)).await.unwrap();
@@ -666,9 +602,7 @@ mod tests {
             heard.send(replied.await).ok();
             Ok(())
         });
-        super::drained(&founder, true, asked, serving)
-            .await
-            .unwrap();
+        super::drained(&founder, asked, serving).await.unwrap();
         let answered = hearing.await.unwrap();
         assert!(matches!(answered, Ok(SetupAnswer::State(setup)) if setup.founding == FOUNDING));
     }

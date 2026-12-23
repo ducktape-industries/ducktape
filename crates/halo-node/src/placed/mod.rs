@@ -3,10 +3,12 @@
 mod aside;
 mod asks;
 mod compute;
+mod core;
 mod follow;
 mod heads;
 mod state;
 
+pub use self::core::adopted_last;
 pub(crate) use asks::ducktape;
 pub use compute::cgroup::{delegated, enter, lead};
 pub use compute::keep::{VERB as KEEP, keep};
@@ -85,7 +87,10 @@ pub(crate) struct Host {
     accepts: Vec<Capability>,
     lacked: lacks::Lacked,
     description: Description,
+    /// The height from which the halo tells the network what it runs, until it has.
+    tells_from: Option<u64>,
     way_moves: watch::Receiver<u64>,
+    moves: bool,
 }
 
 enum Woke {
@@ -226,11 +231,13 @@ impl Host {
         home: PathBuf,
         halo: &halo::Halo,
         ready: compute::ready::Readiness,
+        run_cpus: Option<node_home::CpuList>,
         registration: watch::Sender<Registration>,
         accepts: Vec<Capability>,
         desktop: desktop::Shown,
         way_moves: watch::Receiver<u64>,
         doors: Doors,
+        moves: bool,
     ) -> Host {
         let me = key.public_key().as_ref().to_vec();
         let (accepts, lacked) = grants_served(accepts, &ready, &desktop);
@@ -238,7 +245,7 @@ impl Host {
             client: api.client,
             key,
             network,
-            processes: process::Processes::new(ready),
+            processes: process::Processes::new(ready, run_cpus),
             logs: home.join(LOGS),
             plane: halo.plane().clone(),
             peering: halo.peering(),
@@ -264,7 +271,9 @@ impl Host {
             accepts,
             lacked,
             description: Description::Owed,
+            tells_from: Some(0),
             way_moves,
+            moves,
         }
     }
 
@@ -280,6 +289,13 @@ impl Host {
         let (moved, mut placements) = mpsc::unbounded_channel();
         let state = state::followed(served.clone(), self.me.clone(), moved);
         let mut way_moves = self.way_moves.clone();
+        let (moves, home) = (self.moves, self.home.clone());
+        let core = async {
+            match moves {
+                true => core::followed(served.clone(), home).await,
+                false => std::future::pending().await,
+            }
+        };
         tokio::select! {
             ended = follow(
                 || served.client.heads(),
@@ -290,6 +306,7 @@ impl Host {
             () = run::carry_taken(&served) => Err(Error::Client(node_client::Error::Closed)),
             () = retain::held(&served) => Err(Error::Client(node_client::Error::Closed)),
             why = state => Err(Error::Setup(why)),
+            ended = core => Err(ended),
             ended = tracked(
                 self.track(&mut newest, &mut placements),
                 &mut heads,
@@ -361,6 +378,11 @@ impl Host {
         if describes {
             self.describe().await;
         }
+        let tells = *self.registration.borrow() == Registration::Held
+            && self.tells_from.is_some_and(|from| head.height >= from);
+        if tells {
+            self.says_what_it_runs(head.height).await;
+        }
         if self.reconciled == Reconciled::Owed {
             self.reconciliation(&head).await;
         }
@@ -413,6 +435,7 @@ impl Host {
             return;
         }
         self.description = Description::Owed;
+        self.tells_from = Some(0);
         if was != now {
             tracing::warn!(
                 target: TARGET,
@@ -446,6 +469,48 @@ impl Host {
                 self.description = Description::Refused;
             }
         }
+    }
+
+    async fn says_what_it_runs(&mut self, height: u64) {
+        let runs = node_home::adopted::runs(host::protocol::CURRENT);
+        let Err(why) = self.told(&runs).await else {
+            self.tells_from = None;
+            return;
+        };
+        let status = self.served.client.status().await;
+        let epoch = status.map_or(0, |status| status.epoch_length);
+        self.tells_from = Some(node_client::next_epoch(height, epoch));
+        tracing::info!(
+            target: TARGET,
+            event = "halo_version_untold",
+            version = node_home::build_version(),
+            %why,
+            "the network keeps no record of what this halo runs; the halo tells it again in the next epoch"
+        );
+    }
+
+    async fn told(&self, runs: &Open<carrier::Runs>) -> std::result::Result<(), String> {
+        let read = carrier::halo::Read::Runs {
+            key: self.me.clone(),
+        };
+        let asked = abi::encode(&carrier::Read::Halo(read));
+        let client = &self.served.client;
+        let answer = client
+            .ask(Layer::Confirmed, carrier::PROGRAM, asked)
+            .await
+            .map_err(|error| error.to_string())?;
+        let carrier::Answer::Halo(carrier::halo::Answer::Runs(told)) =
+            abi::decode(&answer).map_err(|refusal| refusal.sentence)?
+        else {
+            return Err("halo answered Runs with something else".to_owned());
+        };
+        if told.as_ref() == Some(runs) {
+            return Ok(());
+        }
+        let op = abi::encode(&carrier::Act::Halo(carrier::halo::Act::Runs(runs.clone())));
+        let node = client.sessioned();
+        let landed = self.served.land(&node, carrier::PROGRAM, op).await;
+        landed.map(|_| ()).map_err(|refusal| refusal.sentence)
     }
 
     async fn say_lacked(&self) {

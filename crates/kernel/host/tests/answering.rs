@@ -1,5 +1,5 @@
-//! Reads a program asks the kernel for: the call parks its frame, the member the epoch assigns
-//! answers with the reply's blob entry, and the frame resumes once the blobs role holds that blob.
+//! Reads a program asks the kernel for: the call parks its frame until a validator answers with the
+//! reply's blob entry, and the frame resumes once the blobs role holds that blob.
 #[path = "answering/preparation.rs"]
 mod preparation;
 #[path = "answering/preparation_pin.rs"]
@@ -9,18 +9,20 @@ use std::path::Path;
 
 use abi::kernel::validators;
 use abi::role;
-use abi::role::reads::{self, Entry, Op, Read, Row, State};
+use abi::role::reads::{self, Entry, Op, Product, Read, Row, State};
 use abi::{BlobId, Outcome, Receipt, Refusal, Scan, reason};
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 use fixture_awaiter::{Finished, Plan};
+use fixture_halo as halo;
+use fixture_programs::Change;
 use fixture_wasm::{AWAITER, AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, PROGRAMS, VALSET};
-use halo_contract as halo;
 use host::{
-    Applied, BLOBS, Block, BlockId, Founding, Genesis, Host, Layer, Limits, NETWORK, PAGE_FUEL,
-    PARKED, ReadsMoved, Submission, Tip,
+    Applied, BLOBS, Block, BlockId, Founding, Genesis, Host, Layer, Limits, NETWORK, PARKED,
+    ReadsMoved, Submission, Tip,
 };
+use preparation::{one_preparation, prepare, prepared};
 
 const TIME: u64 = 1_700_000_000;
 const SIGNER: &[u8] = b"signer";
@@ -48,15 +50,11 @@ fn member(key: &[u8]) -> validators::Member {
 }
 
 fn genesis(members: &[&[u8]]) -> Genesis {
-    genesis_with(members, Limits::default(), 0)
+    genesis_with(members, Limits::default())
 }
 
-fn caller(index: usize) -> String {
-    format!("awaiter-{index}")
-}
-
-fn genesis_with(members: &[&[u8]], limits: Limits, callers: usize) -> Genesis {
-    let mut genesis = Genesis {
+fn genesis_with(members: &[&[u8]], limits: Limits) -> Genesis {
+    Genesis {
         network: b"net".to_vec(),
         validators: members.iter().map(|key| member(key)).collect(),
         programs: vec![
@@ -73,28 +71,20 @@ fn genesis_with(members: &[&[u8]], limits: Limits, callers: usize) -> Genesis {
             founding(
                 "halo",
                 HALO,
-                abi::encode(&halo::Genesis {
-                    lanes: Vec::new(),
-                    grants: Vec::new(),
-                }),
+                abi::encode(&halo::Genesis { lanes: Vec::new() }),
                 &[role::HALO],
             ),
             founding("awaiter", AWAITER, Vec::new(), &[]),
         ],
-        views: Vec::new(),
+        blobs: Vec::new(),
         hooks: Vec::new(),
-        limits,
+        limits: Some(limits),
         epoch_length: 1_000,
         time: TIME,
         member_cap: 16,
-        namespaces: Vec::new(),
+        founder: None,
         queries: validators::QueryPolicy::Signed,
-    };
-    for index in 0..callers {
-        let code = founding(&caller(index), AWAITER, Vec::new(), &[]);
-        genesis.programs.push(code);
     }
-    genesis
 }
 
 async fn found(context: Ctx, dir: &Path, members: &[&[u8]]) -> Host<Ctx> {
@@ -135,10 +125,6 @@ async fn apply(host: &mut Host<Ctx>, height: u64, submissions: Vec<Submission>) 
 }
 
 fn read(query: &[u8]) -> Submission {
-    read_by("awaiter", query)
-}
-
-fn read_by(program: &str, query: &[u8]) -> Submission {
     let asked = Op::Read {
         target: "oracle".into(),
         query: query.to_vec(),
@@ -151,8 +137,9 @@ fn read_by(program: &str, query: &[u8]) -> Submission {
         together: false,
         kept: 0,
         fail: false,
+        spin: false,
     };
-    signed(SIGNER, program, abi::encode(&plan))
+    signed(SIGNER, "awaiter", abi::encode(&plan))
 }
 
 const ASKED_AT: u64 = 1;
@@ -208,7 +195,11 @@ fn find<'r>(receipt: &'r Receipt, program: &str) -> Vec<&'r Receipt> {
 }
 
 fn finished(receipt: &Receipt) -> Finished {
-    let runs = find(receipt, "awaiter");
+    finished_by(receipt, "awaiter")
+}
+
+fn finished_by(receipt: &Receipt, program: &str) -> Finished {
+    let runs = find(receipt, program);
     let last = runs.last().expect("the awaiter ran");
     match &last.outcome {
         Outcome::Applied { output } => abi::decode(output).unwrap(),
@@ -336,6 +327,63 @@ async fn answered_and_resumed(context: Ctx, dir: &Path, asked: Entry) -> (Applie
 }
 
 #[test]
+fn a_renamed_program_gets_the_read_and_the_preparation_it_asked_under_its_old_id() {
+    const RENAMED: &str = "owner/awaiter";
+
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), dir.path(), &[V1]).await;
+        let asked = vec![read(b"grep /shared"), prepare(b"captured bytes", 4)];
+        apply(&mut host, ASKED_AT, asked).await;
+        let rename = Change::Rename {
+            from: "awaiter".into(),
+            to: RENAMED.into(),
+        };
+        let renaming = signed(SIGNER, "programs", abi::encode(&rename));
+        apply(&mut host, 2, vec![renaming]).await;
+        apply(&mut host, 3, Vec::new()).await;
+        assert_eq!(frames(&host), 2);
+        let (read_id, read_row) = one_read(&host);
+        let (prepare_id, prepare_row) = one_preparation(&host);
+        assert_eq!(
+            read_row.requester, "awaiter",
+            "a row names its asker's place"
+        );
+        assert_eq!(prepare_row.requester, "awaiter");
+
+        let product = Product {
+            reply: entry(8, 30),
+            produced: vec![entry(9, 20)],
+        };
+        let answers = vec![
+            answer(V1, read_id, Ok(entry(7, 10))),
+            prepared(V1, prepare_id, ASKED_AT, Ok(product.clone())),
+        ];
+        let answering = apply(&mut host, 4, answers).await;
+        answering.submissions.iter().for_each(applied);
+        let held = apply(&mut host, 5, vec![receipt(V1, 0), receipt(V1, 1)]).await;
+        held.submissions.iter().for_each(applied);
+        let readied = vec![ready(b"anyone", read_id), ready(b"anyone", prepare_id)];
+        let resuming = apply(&mut host, 6, readied).await;
+        for (receipt, entry) in resuming
+            .submissions
+            .iter()
+            .zip([entry(7, 10), product.reply])
+        {
+            applied(receipt);
+            let read = Read {
+                entry: entry.clone(),
+                at: ASKED_AT,
+            };
+            let done = finished_by(receipt, RENAMED);
+            assert_eq!(done.answers, vec![Ok(abi::encode(&read))]);
+            assert!(rostered(&host, &entry.id));
+        }
+        assert_eq!(frames(&host), 0);
+    });
+}
+
+#[test]
 fn the_answer_and_its_resume_write_the_same_for_ten_kilobytes_and_ten_megabytes() {
     deterministic::Runner::default().start(|context| async move {
         let small_dir = tempfile::tempdir().unwrap();
@@ -365,7 +413,7 @@ fn with_no_member_seated_a_read_is_refused_at_once() {
 }
 
 #[test]
-fn any_validator_answers_a_read_and_the_first_answer_ends_it() {
+fn any_validator_answers_a_read_and_nobody_else_does() {
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();
         let mut host = found(context.child("found"), dir.path(), &[V1, V2]).await;
@@ -379,13 +427,10 @@ fn any_validator_answers_a_read_and_the_first_answer_ends_it() {
         let answers = vec![
             answer(b"stranger", id, Ok(entry(1, 1))),
             answer(other, id, Ok(entry(1, 1))),
-            answer(&first, id, Ok(entry(2, 1))),
         ];
         let block = apply(&mut host, 2, answers).await;
-        let refused = |index: usize| refusal(&block.submissions[index]).reason.clone();
-        assert_eq!(refused(0), reason::UNAUTHORIZED);
+        assert_eq!(refusal(&block.submissions[0]).reason, reason::UNAUTHORIZED);
         applied(&block.submissions[1]);
-        assert_eq!(refused(2), reason::WRONG_STATE);
         let late = apply(&mut host, 3, vec![answer(other, id + 1, Ok(entry(1, 1)))]).await;
         assert_eq!(refusal(&late.submissions[0]).reason, reason::NOT_FOUND);
     });
@@ -451,109 +496,58 @@ fn an_answer_read_before_its_ask_or_after_its_own_block_is_refused() {
 }
 
 #[test]
-fn a_read_no_member_answers_within_the_wait_is_refused_to_its_caller() {
+fn a_read_waits_for_its_answer_however_many_blocks_pass() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), dir.path(), &[V1]).await;
+        apply(&mut host, ASKED_AT, vec![read(b"grep /shared")]).await;
+        let (id, row) = one_read(&host);
+        let long_past = ASKED_AT + 2 * reads::WAIT;
+        for height in ASKED_AT + 1..long_past {
+            apply(&mut host, height, Vec::new()).await;
+        }
+        assert_eq!(one_read(&host), (id, row));
+        let failed = Refusal::new(reason::CORRUPT, "the validator failed");
+        let answers = vec![answer(V1, id, Err(failed.clone()))];
+        let block = apply(&mut host, long_past, answers).await;
+        assert_eq!(finished(&block.submissions[0]).answers, vec![Err(failed)]);
+        assert_eq!(frames(&host), 0);
+        assert!(open_reads(&host).is_empty());
+    });
+}
+
+#[test]
+fn an_answer_whose_bytes_nobody_holds_is_given_again_until_the_validators_hold_one() {
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();
         let mut host = found(context.child("found"), dir.path(), &[V1]).await;
         apply(&mut host, ASKED_AT, vec![read(b"grep /shared")]).await;
         let (id, _) = one_read(&host);
-        let due = ASKED_AT + reads::WAIT;
-        for height in ASKED_AT + 1..due {
-            apply(&mut host, height, Vec::new()).await;
-        }
-        assert_eq!(frames(&host), 1, "the read waits until its due height");
-        assert_eq!(open_reads(&host).len(), 1);
-        let block = apply(&mut host, due, Vec::new()).await;
-        assert!(block.submissions.is_empty());
-        assert_eq!(frames(&host), 0, "the caller resumed");
-        assert!(open_reads(&host).is_empty());
-        let kept = host
-            .view(Layer::Confirmed)
-            .get("awaiter", fixture_awaiter::ANSWERS)
-            .unwrap()
-            .expect("the awaiter kept its answer");
-        let kept: Vec<Result<Vec<u8>, Refusal>> = abi::decode(&kept).unwrap();
-        assert_eq!(kept, vec![Err(reads::expired(id))]);
-        let late = apply(&mut host, due + 1, vec![answer(V1, id, Ok(entry(1, 1)))]).await;
-        assert_eq!(refusal(&late.submissions[0]).reason, reason::NOT_FOUND);
+        apply(&mut host, 2, vec![answer(V1, id, Ok(entry(1, 1)))]).await;
+        let again = vec![answer(V1, id, Ok(entry(2, 1)))];
+        let again = apply(&mut host, 3, again).await;
+        applied(&again.submissions[0]);
+        let (_, row) = one_read(&host);
+        let second = Read {
+            entry: entry(2, 1),
+            at: ASKED_AT,
+        };
+        let put = State::Putting {
+            bundle: 1,
+            read: second.clone(),
+        };
+        assert_eq!(row.state, put);
+        let first_arrives = vec![receipt(V1, 0), ready(b"anyone", id)];
+        let block = apply(&mut host, 4, first_arrives).await;
+        assert_eq!(refusal(&block.submissions[1]).reason, reason::WRONG_STATE);
+        let second_arrives = vec![receipt(V1, 1), answer(V1, id, Ok(entry(3, 1)))];
+        let block = apply(&mut host, 5, second_arrives).await;
+        assert_eq!(refusal(&block.submissions[1]).reason, reason::WRONG_STATE);
+        let block = apply(&mut host, 6, vec![ready(b"after custody", id)]).await;
+        let done = finished(&block.submissions[0]);
+        assert_eq!(done.answers, vec![Ok(abi::encode(&second))]);
+        assert_eq!(frames(&host), 0);
     });
-}
-
-type Kept = Option<Vec<Result<Vec<u8>, Refusal>>>;
-
-fn expired_together(fuel: u64, callers: usize) -> Vec<(u64, Kept)> {
-    deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
-        let limits = Limits {
-            fuel: Some(fuel),
-            ..Limits::default()
-        };
-        let genesis = genesis_with(&[V1], limits, callers);
-        let founded = Host::found(
-            context.child("found"),
-            "net",
-            dir.path(),
-            block_id(0),
-            genesis,
-        )
-        .await;
-        let Ok((mut host, _)) = founded else {
-            return Vec::new();
-        };
-        let reads = (0..callers)
-            .map(|index| read_by(&caller(index), b"grep /shared"))
-            .collect();
-        apply(&mut host, ASKED_AT, reads).await;
-        let open = open_reads(&host);
-        if open.len() < callers {
-            return Vec::new();
-        }
-        let due = ASKED_AT + reads::WAIT;
-        for height in ASKED_AT + 1..=due {
-            apply(&mut host, height, Vec::new()).await;
-        }
-        open.into_iter()
-            .map(|(id, row)| {
-                let kept = host
-                    .view(Layer::Confirmed)
-                    .get(&row.requester, fixture_awaiter::ANSWERS)
-                    .unwrap()
-                    .map(|bytes| abi::decode(&bytes).unwrap());
-                (id, kept)
-            })
-            .collect()
-    })
-}
-
-fn fits(kept: &[(u64, Kept)]) -> bool {
-    !kept.is_empty()
-        && kept
-            .iter()
-            .all(|(id, kept)| *kept == Some(vec![Err(reads::expired(*id))]))
-}
-
-#[test]
-fn reads_that_expire_in_one_block_each_resume_on_a_frame_budget_of_their_own() {
-    let mut fuel = PAGE_FUEL;
-    while !fits(&expired_together(fuel, 1)) {
-        fuel = fuel
-            .checked_mul(2)
-            .expect("some budget fits one read and its resume");
-    }
-    let callers = 8;
-    let kept = expired_together(fuel, callers);
-    assert_eq!(
-        kept.len(),
-        callers,
-        "every caller parked on its read at {fuel}"
-    );
-    for (id, kept) in &kept {
-        assert_eq!(
-            kept.as_ref(),
-            Some(&vec![Err(reads::expired(*id))]),
-            "read {id} resumed its caller on a budget of {fuel}"
-        );
-    }
 }
 
 #[test]
@@ -596,6 +590,7 @@ fn a_program_cannot_answer_or_ready_a_read_and_a_frame_cannot_ask_one() {
             together: false,
             kept: 0,
             fail: false,
+            spin: false,
         };
         let block = apply(
             &mut host,

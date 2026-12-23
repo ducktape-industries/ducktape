@@ -7,6 +7,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use halo_node::process::{Bootstrap, Ended, RunBy};
+use node_home::adopted::{self, Role};
 use node_home::service::{self, LOG, Unit};
 use node_home::{Holder, Page, Settings, Workspace};
 
@@ -144,11 +145,12 @@ fn execute(cli: Cli) -> Result<(), Ended> {
         Some(dir) => dir,
         None => ducktape_home::root().map_err(said)?,
     };
+    let workspace = Workspace::at(dir);
     let serves = cli.verb.is_none();
     if serves {
+        adopted::become_at_start(&workspace, Role::Halo, halo_node::EXECUTES)?;
         halo_node::delegated()?;
     }
-    let workspace = Workspace::at(dir);
     let flags = Settings {
         http: cli.http,
         halo: cli.halo,

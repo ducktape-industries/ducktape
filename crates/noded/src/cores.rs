@@ -3,25 +3,19 @@
 //! stores blocks runs there, and the node's open and the RPC runtime take every other CPU.
 
 use node_home::CpuList;
+use node_home::cpus::pin;
 
 #[cfg(target_os = "linux")]
 pub fn pin_block_threads(block: &CpuList) -> std::io::Result<Vec<usize>> {
-    let usable = usable()?;
+    let usable = node_home::cpus::usable()?;
     let unusable = block.cpus().iter().find(|cpu| !usable.contains(cpu));
     if let Some(cpu) = unusable {
         let sentence = format!("block_cpus names CPU {cpu}, which this process may not run on");
         return Err(std::io::Error::other(sentence));
     }
-    pin(block.cpus())?;
-    let rpc: Vec<usize> = usable
-        .iter()
-        .copied()
-        .filter(|cpu| !block.cpus().contains(cpu))
-        .collect();
-    match rpc.is_empty() {
-        true => Ok(usable),
-        false => Ok(rpc),
-    }
+    let rpc = block.others()?;
+    node_home::cpus::pin_first(block.cpus())?;
+    Ok(rpc)
 }
 
 pub(crate) fn beside_blocks<T: Send + 'static>(
@@ -73,25 +67,6 @@ pub(crate) fn onto_the_rpc_cpus(rpc: Vec<usize>) -> impl FnOnce() + Send + 'stat
     }
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) fn usable() -> std::io::Result<Vec<usize>> {
-    use rustix::thread::{CpuSet, sched_getaffinity};
-    let allowed = sched_getaffinity(None)?;
-    Ok((0..CpuSet::MAX_CPU)
-        .filter(|cpu| allowed.is_set(*cpu))
-        .collect())
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn pin(cpus: &[usize]) -> std::io::Result<()> {
-    use rustix::thread::{CpuSet, sched_setaffinity};
-    let mut set = CpuSet::new();
-    for cpu in cpus {
-        set.set(*cpu);
-    }
-    Ok(sched_setaffinity(None, &set)?)
-}
-
 #[cfg(not(target_os = "linux"))]
 pub fn pin_block_threads(_: &CpuList) -> std::io::Result<Vec<usize>> {
     Err(std::io::Error::new(
@@ -100,19 +75,11 @@ pub fn pin_block_threads(_: &CpuList) -> std::io::Result<Vec<usize>> {
     ))
 }
 
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn usable() -> std::io::Result<Vec<usize>> {
-    Ok((0..std::thread::available_parallelism()?.get()).collect())
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn pin(_: &[usize]) -> std::io::Result<()> {
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    use node_home::cpus::usable;
 
     #[cfg(target_os = "linux")]
     #[test]

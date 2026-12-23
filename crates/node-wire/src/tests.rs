@@ -2,9 +2,7 @@
 use abi::Root;
 use abi::chain::Tip;
 
-use super::setup::{
-    Choice, Details, Input, InputKind, ModelAccount, Named, Part, Progress, Reply, Step,
-};
+use super::setup::{Choice, Input, InputKind, ModelAccount, Named, Part, Progress, Reply, Step};
 use super::*;
 
 #[test]
@@ -431,38 +429,56 @@ fn the_details_name_the_level_the_app_and_the_node_both_speak() {
 
 #[test]
 fn a_setup_ask_and_its_answer_keep_the_bytes_an_installed_app_speaks() {
-    let watch = SetupAsk::WatchAt {
-        level: 6,
-        watching: Watching {
-            founding: 7,
-            seen: 2,
-        },
+    let at = Watching {
+        founding: 7,
+        seen: 2,
     };
-    let mut bytes = vec![14, 6, 0, 0, 0];
-    bytes.extend(7u64.to_le_bytes());
-    bytes.extend(2u64.to_le_bytes());
-    assert_eq!(abi::encode(&watch), bytes);
-    let name = SetupAsk::Name(Named {
-        level: 6,
+    let standing = [7u64.to_le_bytes(), 2u64.to_le_bytes()].concat();
+    let say = |said| abi::encode(&SetupAsk::Say { at, said });
+    let bytes = |tag: u8, said: &[u8]| [&[tag][..], &standing, said].concat();
+    let watch = SetupAsk::Watch {
+        level: 7,
+        watching: at,
+    };
+    assert_eq!(
+        abi::encode(&watch),
+        [&[14, 7, 0, 0, 0][..], &standing].concat()
+    );
+    let reply = Reply::Text("a".to_owned());
+    let mut replied = vec![0];
+    replied.extend(abi::encode(&reply));
+    assert_eq!(say(Said::Reply(reply)), bytes(16, &replied));
+    let keyed = Said::Keyed {
+        scheme: abi::Scheme::MlDsa65,
+        key: vec![1],
+    };
+    assert_eq!(say(keyed), bytes(16, &[1, 5, 1, 0, 0, 0, 1]));
+    assert_eq!(say(Said::Signed(vec![2])), bytes(16, &[2, 1, 0, 0, 0, 2]));
+    assert_eq!(say(Said::Restart), bytes(16, &[3]));
+    assert_eq!(say(Said::OpenDesk), bytes(16, &[4]));
+    let name = Said::Name(Named {
+        level: 7,
         network: "pond".to_owned(),
         name: "Ada".to_owned(),
     });
     let named = [
-        &[15, 6, 0, 0, 0, 4, 0, 0, 0][..],
+        &[5, 7, 0, 0, 0, 4, 0, 0, 0][..],
         b"pond",
         &[3, 0, 0, 0],
         b"Ada",
     ]
     .concat();
-    assert_eq!(abi::encode(&name), named);
+    assert_eq!(say(name), bytes(16, &named));
+    assert_eq!(abi::encode(&SetupAsk::Catalog), [3]);
+    assert_eq!(abi::encode(&SetupAnswer::Refused("a".into()))[0], 2);
     let answer = SetupAnswer::State(state(Waiting::Details {
-        level: 6,
+        level: 7,
         node: vec![9],
     }));
     let mut told = vec![7];
     told.extend(4u64.to_le_bytes());
     told.extend(2u64.to_le_bytes());
-    told.extend([0, 0, 0, 0, 6, 6, 0, 0, 0, 1, 0, 0, 0, 9]);
+    told.extend([0, 0, 0, 0, 6, 7, 0, 0, 0, 1, 0, 0, 0, 9]);
     assert_eq!(abi::decode::<SetupAnswer>(&told).unwrap(), answer);
     assert_eq!(abi::encode(&answer), told);
 }
@@ -491,6 +507,29 @@ fn a_sessions_asks_for_the_heads_and_a_follow_come_after_the_two_it_always_had()
     let watch = Watch::Drop { id: 5 };
     let watched = [4, 9, 0, 0, 0, 0, 0, 0, 0, 1, 5, 0, 0, 0];
     assert_eq!(ask(SessionAsked::Watch { follow: 9, watch }), watched);
+}
+
+#[test]
+fn a_session_takes_the_longest_submit_and_refuses_an_ask_past_its_message() {
+    let submit = Submit {
+        frame: vec![0; abi::BLOCK_BYTES],
+        preconfirm: Preconfirm::Off,
+    };
+    assert_eq!(abi::encode(&submit).len(), SUBMIT_BODY_BYTES);
+    let ask = |body: usize| SessionAsk {
+        id: 1,
+        pass: None,
+        asked: SessionAsked::Route {
+            route: SessionRoute::Submit,
+            body: vec![0; body],
+        },
+    };
+    let room = SESSION_MESSAGE_BYTES - abi::encode(&ask(0)).len();
+    assert!(room > SUBMIT_BODY_BYTES);
+    let longest = ask(room).message().map(|message| message.len());
+    assert_eq!(longest, Ok(SESSION_MESSAGE_BYTES));
+    let refused = ask(room + 1).message().unwrap_err();
+    assert_eq!(refused.reason, reason::CAPACITY);
 }
 
 #[test]
@@ -586,7 +625,7 @@ fn a_step_and_each_question_and_answer_keep_the_bytes_an_installed_app_speaks() 
     for (kind, bytes) in kinds {
         assert_eq!(abi::encode(&kind), bytes);
     }
-    let account = || ModelAccount {
+    let account = ModelAccount {
         provider: "p".into(),
         name: "a".into(),
         base: "b".into(),
@@ -607,33 +646,12 @@ fn a_step_and_each_question_and_answer_keep_the_bytes_an_installed_app_speaks() 
             Reply::Chosen(vec!["1".into()]),
             [vec![1, 1, 0, 0, 0], text("1")].concat(),
         ),
-        (
-            Reply::ModelAccount(account()),
-            [vec![2], sealed.clone()].concat(),
-        ),
+        (Reply::ModelAccount(account), [vec![2], sealed].concat()),
     ];
     for (reply, bytes) in replies {
-        let answer = SetupAsk::Answer(reply);
-        assert_eq!(abi::encode(&answer), [vec![7], bytes].concat());
+        let said = Said::Reply(reply);
+        assert_eq!(abi::encode(&said), [vec![0], bytes].concat());
     }
-    let begin = SetupAsk::Begin(Details {
-        level: 5,
-        network: "pond".into(),
-        name: "Ada".into(),
-        model: "m".into(),
-        account: account(),
-        others: vec![account()],
-    });
-    let begun = [
-        vec![11, 5, 0, 0, 0],
-        text("pond"),
-        text("Ada"),
-        text("m"),
-        sealed.clone(),
-        vec![1, 0, 0, 0],
-        sealed,
-    ];
-    assert_eq!(abi::encode(&begin), begun.concat());
 }
 
 #[test]
@@ -714,4 +732,47 @@ fn health_answers_the_names_installed_apps_read() {
     read("/slow/0", &slow);
     read("/slow/0/slowest", &["ms", "program", "position", "tx"]);
     read("/slow/0/commit_step", &["step", "program", "ms"]);
+}
+
+#[test]
+fn the_core_a_node_offers_follows_the_nodes_field_order() {
+    let blob = |n: u8| abi::BlobId::Sha256([n; 32]);
+    let mut ask = vec![1, 0, 0, 0, 0];
+    ask.extend([7; 32]);
+    assert_eq!(
+        abi::decode::<CoreAsk>(&ask).unwrap(),
+        CoreAsk {
+            take: vec![blob(7)]
+        }
+    );
+    let mut offer = vec![1, 0, 0, 0, 6];
+    offer.extend(5u64.to_le_bytes());
+    offer.extend([1, 0]);
+    offer.extend([9; 32]);
+    offer.extend([1, 0, 0, 0, 1, 0, 0, 0, b'l', 0]);
+    offer.extend([7; 32]);
+    offer.extend(3u64.to_le_bytes());
+    offer.push(0);
+    offer.extend([8; 32]);
+    offer.extend(4u64.to_le_bytes());
+    let platform = CorePlatform {
+        name: "l".into(),
+        node: CoreBinary {
+            blob: blob(7),
+            len: 3,
+        },
+        halo: CoreBinary {
+            blob: blob(8),
+            len: 4,
+        },
+    };
+    assert_eq!(
+        abi::decode::<CoreOffer>(&offer).unwrap(),
+        CoreOffer {
+            node: vec![6],
+            executes: 5,
+            commit: Some(blob(9)),
+            platforms: vec![platform]
+        }
+    );
 }

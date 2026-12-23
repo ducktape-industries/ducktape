@@ -98,7 +98,12 @@ async fn line(
         .iter()
         .find_map(|(key, slot)| Some((key, slot.as_ref()?)));
     if let Some((key, value)) = written {
-        let proof = serving.op_proof(size, key, value).await.unwrap().unwrap();
+        let proof = commitment
+            .log()
+            .op_proof(size, key, value)
+            .await
+            .unwrap()
+            .unwrap();
         row = proof.location.to_be_bytes().to_vec();
         row.extend_from_slice(&proof.proof);
     }

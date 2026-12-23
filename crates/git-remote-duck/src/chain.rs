@@ -19,7 +19,7 @@ pub struct Remote {
 impl Remote {
     pub fn parse(url: &str) -> Result<Remote, String> {
         let link = Link::parse(url).map_err(|refused| refused.sentence)?;
-        match forge_contract::repo_in(&link.tail) {
+        match crate::forge::repo_in(&link.tail) {
             Some((repo, [])) => Ok(Remote {
                 chain: link.chain,
                 program: link.program,
@@ -27,17 +27,17 @@ impl Remote {
             }),
             _ => Err(format!(
                 "{url} is no forge repository: a git remote is {}",
-                forge_link("<label>-<salt>", "<repo>")
+                forge_link("<label>-<salt>", None, "<repo>")
             )),
         }
     }
 
-    pub fn forge(chain: &ChainId, repo: &str) -> Result<Remote, String> {
-        Remote::parse(&forge_link(chain.authority(), repo))
+    pub fn of(chain: &ChainId, forge: &str, repo: &str) -> Result<Remote, String> {
+        Remote::parse(&forge_link(chain.authority(), Some(forge), repo))
     }
 
     pub fn link(&self) -> String {
-        let segments = forge_contract::repo_segments(&self.repo);
+        let segments = crate::forge::repo_segments(&self.repo);
         let segments = segments.into_iter().map(str::to_owned).collect();
         Link::new(self.chain.clone(), &self.program, segments)
             .expect("a parsed remote prints")
@@ -45,8 +45,10 @@ impl Remote {
     }
 }
 
-pub fn forge_link(authority: impl std::fmt::Display, repo: &str) -> String {
-    forge_contract::repo_link(&authority.to_string(), repo).expect("forge's id is a link segment")
+pub fn forge_link(authority: impl std::fmt::Display, forge: Option<&str>, repo: &str) -> String {
+    let forge = forge.and_then(|program| ducklink::path(program, &[]));
+    let forge = forge.as_deref().unwrap_or("<forge>");
+    format!("duck://{authority}/{forge}/{repo}")
 }
 
 pub async fn node_of(chain: &ChainId) -> Result<(Client, node_client::wire::Status), String> {
@@ -145,9 +147,19 @@ mod tests {
         let remote = Remote::parse(named).unwrap();
         assert_eq!(remote.program, "ducktape-industries/forge");
         assert_eq!(remote.link(), named);
-        let minted = Remote::forge(&remote.chain, "app").unwrap();
-        assert_eq!((minted.program.as_str(), minted.repo.as_str()), (forge_contract::PROGRAM, "app"));
-        assert_eq!(minted.link(), forge_link("dognet-b5b6ea90", "app"));
+        for (forge, link) in [
+            ("forge", "duck://dognet-b5b6ea90/forge/app"),
+            ("ducktape-industries/forge", named),
+        ] {
+            let minted = Remote::of(&remote.chain, forge, "app").unwrap();
+            assert_eq!(
+                (minted.program.as_str(), minted.repo.as_str()),
+                (forge, "app")
+            );
+            assert_eq!(minted.link(), link);
+        }
+        let unknown = forge_link("dognet-b5b6ea90", None, "app");
+        assert_eq!(unknown, "duck://dognet-b5b6ea90/<forge>/app");
         for url in [
             "duck://dognet-b5b6ea90/forge",
             "duck://dognet-b5b6ea90/forge/app/7",
@@ -168,7 +180,7 @@ mod tests {
         let remote = Remote::parse(spaced).unwrap();
         assert_eq!(remote.repo, "~21/notes");
         assert_eq!(remote.link(), spaced);
-        let minted = Remote::forge(&remote.chain, "~21/notes").unwrap();
+        let minted = Remote::of(&remote.chain, "forge", "~21/notes").unwrap();
         assert_eq!(minted.repo, "~21/notes");
     }
 

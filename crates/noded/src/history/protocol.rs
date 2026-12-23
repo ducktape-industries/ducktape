@@ -1,8 +1,8 @@
 //! The first imported protocol is a single decision outside the rolling history window.
 //! Prove its immutable row at the close, then seal it with exactly the next block.
 use std::path::Path;
-use std::sync::Arc;
 
+use abi::protocol::{START, Start, opening};
 use abi::{ProgramId, role};
 use borsh::{BorshDeserialize, BorshSerialize};
 use commonware_codec::Encode as _;
@@ -13,8 +13,7 @@ use fluent31::WriteBatch;
 use host::Layer;
 use host::protocol::{Authority, Origin, Recovery, RulesBundle};
 use node::{Block, Node};
-use state::Serving;
-use valset_contract::protocol::{START, Start, after_opening};
+use state::Log;
 
 use super::History;
 use crate::crosspond::{self, Closed, Closes, Witness};
@@ -86,8 +85,8 @@ struct Capture<E: Context> {
     place: ProgramId,
     value: Vec<u8>,
     closed: Closed,
-    network: Arc<Serving<E>>,
-    validators: Arc<Serving<E>>,
+    network: Log<E>,
+    validators: Log<E>,
 }
 
 fn target(start: &Start, epoch_length: u64) -> Option<At> {
@@ -97,7 +96,7 @@ fn target(start: &Start, epoch_length: u64) -> Option<At> {
     if proposal.founding.epoch_length != epoch_length {
         return None;
     }
-    let opening = after_opening(*at, epoch_length)?.checked_sub(1)?;
+    let opening = opening(*at, epoch_length)?;
     Some(At {
         network: String::from_utf8(proposal.network.clone()).ok()?,
         genesis: proposal.founding.genesis,
@@ -119,7 +118,7 @@ impl<E: Context> Capture<E> {
         };
         let Some(value) = source
             .view(Layer::Confirmed)
-            .get(&place, &START.key())
+            .get(&place, START.as_bytes())
             .map_err(host::Error::from)?
         else {
             return Ok(None);
@@ -141,7 +140,7 @@ impl<E: Context> Capture<E> {
             node.host()
                 .store()
                 .commitment(name)
-                .map(|log| log.serving())
+                .map(|commitment| commitment.log())
                 .ok_or_else(|| Error::Corrupt(format!("the protocol close lacks {name}'s log")))
         };
         Ok(Some(Self {
@@ -158,17 +157,17 @@ impl<E: Context> Capture<E> {
     }
 
     async fn prove(self) -> Result<Waiting> {
-        let serving = |program: &str| match program {
+        let log = |program: &str| match program {
             host::NETWORK => Some(self.network.clone()),
             name if name == self.place => Some(self.validators.clone()),
             _ => None,
         };
-        let key = START.key();
-        let witness = crosspond::witness(&serving, &self.closed, &self.place)
+        let key = START.as_bytes().to_vec();
+        let witness = crosspond::witness(&log, &self.closed, &self.place)
             .await
             .map_err(unbuilt)?;
         let state::OpProof { location, proof } =
-            crosspond::prove(&serving, &self.closed, &self.place, &key, &self.value)
+            crosspond::prove(&log, &self.closed, &self.place, &key, &self.value)
                 .await
                 .map_err(unbuilt)?;
         let found = light::Found::Written {

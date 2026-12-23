@@ -6,6 +6,7 @@ use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 use fixture_awaiter::Plan;
 use fixture_wasm::{AWAITER, AWAITS, BLOBS, HALO, IDENTITY, PROGRAMS, VALSET};
 use host::{Applied, Block, BlockId, Founding, Genesis, Host, Limits, Submission, Tip};
+use tokio::sync::oneshot;
 
 use super::*;
 
@@ -36,10 +37,7 @@ fn member(key: &[u8]) -> validators::Member {
 }
 
 fn genesis(members: &[&[u8]]) -> Genesis {
-    let halo = halo_contract::Genesis {
-        lanes: Vec::new(),
-        grants: Vec::new(),
-    };
+    let halo = fixture_halo::Genesis { lanes: Vec::new() };
     let identity = abi::encode(&vec![(SIGNER.to_vec(), 1u64)]);
     Genesis {
         network: b"net".to_vec(),
@@ -53,13 +51,13 @@ fn genesis(members: &[&[u8]]) -> Genesis {
             founding("halo", HALO, abi::encode(&halo), &[role::HALO]),
             founding("awaiter", AWAITER, Vec::new(), &[]),
         ],
-        views: Vec::new(),
+        blobs: Vec::new(),
         hooks: Vec::new(),
-        limits: Limits::default(),
+        limits: Some(Limits::default()),
         epoch_length: EPOCH_LENGTH,
         time: TIME,
         member_cap: 16,
-        namespaces: Vec::new(),
+        founder: None,
         queries: validators::QueryPolicy::Signed,
     }
 }
@@ -104,6 +102,7 @@ fn read(query: &[u8]) -> Submission {
         together: false,
         kept: 0,
         fail: false,
+        spin: false,
     };
     signed(SIGNER, "awaiter", abi::encode(&plan))
 }
@@ -301,4 +300,101 @@ fn a_read_passes_to_the_next_validator_once_a_block_shows_the_one_before_it_stop
         );
         assert_eq!(mine(second_reading), open(second_reading));
     });
+}
+
+fn running(slot: &mut Slot) -> oneshot::Receiver<()> {
+    let (alive, ended) = oneshot::channel::<()>();
+    slot.work = Work::Running(tokio::spawn(async move {
+        let _alive = alive;
+        std::future::pending::<()>().await;
+    }));
+    ended
+}
+
+fn answer(id: u64) -> Op {
+    let entry = Entry {
+        id: BlobId::Sha256([1; 32]),
+        len: 1,
+        kind: reads::KIND.into(),
+    };
+    Op::Answer {
+        id,
+        at: 1,
+        outcome: Ok(entry),
+    }
+}
+
+#[tokio::test]
+async fn an_answer_whose_bytes_no_member_holds_makes_the_worker_run_the_read_again() {
+    let mut slot = Slot::default();
+    slot.waits_on(Some(3));
+    let _looking = running(&mut slot);
+    slot.sought(2, false);
+    assert!(
+        matches!(slot.work, Work::Running(_)),
+        "bytes of another answer say nothing of this one"
+    );
+    slot.sought(3, true);
+    assert!(
+        matches!(slot.work, Work::Held),
+        "the blobs role is waited on"
+    );
+    let _looking = running(&mut slot);
+    slot.sought(3, false);
+    assert!(matches!(slot.work, Work::Lost));
+    let _asking = running(&mut slot);
+    slot.answered(Some(3), Some((answer(7), None)));
+    assert!(matches!(&slot.work, Work::Saying(saying) if saying.op == answer(7)));
+}
+
+#[tokio::test]
+async fn work_begun_for_a_row_that_moved_on_ends_and_what_it_found_is_not_said() {
+    let mut slot = Slot::default();
+    let asking = running(&mut slot);
+    slot.waits_on(Some(3));
+    asking.await.unwrap_err();
+    slot.answered(None, Some((answer(7), None)));
+    assert!(matches!(slot.work, Work::Unbegun));
+    let looking = running(&mut slot);
+    slot.waits_on(Some(3));
+    assert!(
+        matches!(slot.work, Work::Running(_)),
+        "the row did not move"
+    );
+    slot.waits_on(Some(4));
+    looking.await.unwrap_err();
+    slot.sought(3, false);
+    assert!(matches!(slot.work, Work::Unbegun));
+}
+
+#[tokio::test]
+async fn a_read_the_stopping_node_gave_up_begins_again_at_the_next_block() {
+    let mut slot = Slot::default();
+    let _asking = running(&mut slot);
+    slot.answered(None, None);
+    assert!(matches!(slot.work, Work::Unbegun));
+}
+
+#[test]
+fn what_the_node_refuses_of_an_answer_is_the_answer_its_asker_hears() {
+    let mut saying = Saying {
+        op: answer(7),
+        reply: Some(Framed {
+            entries: Vec::new(),
+            framed: Vec::new(),
+        }),
+        frame: None,
+    };
+    untaken(7, &mut saying, Refusal::new(reason::ANCHOR, "too late"));
+    assert_eq!(saying.op, answer(7), "signed at a newer block, it may land");
+    assert!(saying.reply.is_some());
+    let too_big = Refusal::new(reason::CAPACITY, "a frame larger than a block");
+    untaken(7, &mut saying, too_big.clone());
+    let told = Op::Answer {
+        id: 7,
+        at: 1,
+        outcome: Err(too_big),
+    };
+    assert_eq!(saying.op, told);
+    assert!(saying.reply.is_none());
 }

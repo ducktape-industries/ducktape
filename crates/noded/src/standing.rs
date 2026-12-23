@@ -17,9 +17,8 @@ use host::{Layer, ReadSet, Submission, Written};
 
 use crate::changes::{Merged, Pull, Told, Watched, Writing};
 use crate::readers::Read;
-use crate::server::SUBMIT_BODY_BYTES;
 use crate::view::{Reading, View};
-use crate::wire::{self, MOST_LISTED, Outcome, Pushed, Watch, Writes};
+use crate::wire::{self, MOST_LISTED, Outcome, Pushed, SUBMIT_BODY_BYTES, Watch, Writes};
 use crate::{Context, Daemon, offload};
 
 pub(crate) struct Watching<E: Context> {

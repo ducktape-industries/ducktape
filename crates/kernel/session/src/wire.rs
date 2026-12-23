@@ -4,7 +4,7 @@
 use abi::session::{Input, Log, Write};
 use abi::{CryptoOp, HostReply, Root};
 use borsh::{BorshDeserialize, BorshSerialize};
-use runtime::{Limits, Runtime};
+use runtime::Limits;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 use crate::{Engine, Replayed, Setting, State};
@@ -50,29 +50,46 @@ pub enum Answer {
     Failed(String),
 }
 
-/// The most one message carries: a session's whole state rides a start.
-pub const MAX_MESSAGE: u32 = abi::BLOCK_BYTES as u32;
+/// The most one answer carries, a longer one going back as [`Answer::Failed`]: no block takes the
+/// tick or the state it holds. An ask has no bound of its own, since the node reads all of it from
+/// the chain, whose blocks bound it.
+pub const MAX_ANSWER: u32 = abi::BLOCK_BYTES as u32;
 
 pub async fn send<W: AsyncWrite + Unpin, T: BorshSerialize>(
     writer: &mut W,
     message: &T,
 ) -> std::io::Result<()> {
-    let bytes = abi::encode(message);
-    writer.write_u32_le(bytes.len() as u32).await?;
-    writer.write_all(&bytes).await?;
+    written(writer, &abi::encode(message)).await
+}
+
+async fn written<W: AsyncWrite + Unpin>(writer: &mut W, message: &[u8]) -> std::io::Result<()> {
+    writer.write_u32_le(message.len() as u32).await?;
+    writer.write_all(message).await?;
     writer.flush().await
 }
 
-/// The next message, or `None` once the other side closed.
+fn answer(answer: &Answer) -> Vec<u8> {
+    let whole = abi::encode(answer);
+    match whole.len() <= MAX_ANSWER as usize {
+        true => whole,
+        false => abi::encode(&Answer::Failed(format!(
+            "the answer is {} bytes, longer than a block",
+            whole.len()
+        ))),
+    }
+}
+
+/// The next message, no longer than `most`, or `None` once the other side closed.
 pub async fn receive<R: AsyncRead + Unpin, T: BorshDeserialize>(
     reader: &mut R,
+    most: u32,
 ) -> std::io::Result<Option<T>> {
     let len = match reader.read_u32_le().await {
         Ok(len) => len,
         Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
         Err(error) => return Err(error),
     };
-    if len > MAX_MESSAGE {
+    if len > most {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "a session message over its bound",
@@ -96,8 +113,8 @@ where
     W: AsyncWrite + Unpin,
 {
     let mut engine: Option<Engine> = None;
-    while let Some(ask) = receive::<_, Ask>(reader).await? {
-        let answer = match ask {
+    while let Some(ask) = receive::<_, Ask>(reader, u32::MAX).await? {
+        let served = match ask {
             Ask::Start {
                 code,
                 setting,
@@ -140,7 +157,7 @@ where
                 }
             }
         };
-        send(writer, &answer).await?;
+        written(writer, &answer(&served)).await?;
     }
     Ok(())
 }
@@ -170,7 +187,7 @@ fn loaded(
     state: State,
     crypto: fn(CryptoOp) -> HostReply,
 ) -> Result<Engine, String> {
-    let runtime = Runtime::counted(limits);
+    let runtime = crate::runtime(setting.version, limits);
     let code = runtime.load(code).map_err(|fault| fault.to_string())?;
     Ok(Engine::new(runtime, code, setting, crypto, state))
 }

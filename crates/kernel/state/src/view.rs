@@ -31,6 +31,16 @@ impl<'a> View<'a> {
     }
 
     pub fn scan(&self, program: &str, scan: &Scan) -> Result<Vec<Entry>> {
+        let every = self.scan_while(program, scan, |_, _| true)?;
+        Ok(every.unwrap_or_default())
+    }
+
+    pub fn scan_while(
+        &self,
+        program: &str,
+        scan: &Scan,
+        mut goes_on: impl FnMut(&[u8], &[u8]) -> bool,
+    ) -> Result<Option<Vec<Entry>>> {
         let hi = scan.hi.as_deref();
         let mut layers: Vec<Layer<'_>> = Vec::with_capacity(self.layers.len() + 1);
         let bottom: Box<dyn Iterator<Item = Item>> = Box::new(
@@ -53,6 +63,9 @@ impl<'a> View<'a> {
         };
         let mut entries = Vec::new();
         while let Some((key, slot)) = merged.next()? {
+            if !goes_on(&key, slot.as_deref().unwrap_or_default()) {
+                return Ok(None);
+            }
             let Some(value) = slot else { continue };
             entries.push(Entry { key, value });
             let limit_reached = scan
@@ -62,7 +75,7 @@ impl<'a> View<'a> {
                 break;
             }
         }
-        Ok(entries)
+        Ok(Some(entries))
     }
 }
 

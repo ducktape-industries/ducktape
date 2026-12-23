@@ -189,7 +189,7 @@ fn a_picked_view_is_founded_as_a_view() {
     let mut picked = founding(&dir);
     catalog.pick(&mut picked, &["lens".to_owned()]).unwrap();
     assert_eq!(ids(&picked), ["programs"]);
-    let views: Vec<&str> = picked.views.iter().map(|v| v.name.as_str()).collect();
+    let views: Vec<&str> = picked.blobs.iter().map(|v| v.name.as_str()).collect();
     assert_eq!(views, ["lens"]);
     let offered = super::offered_in(dir.path()).unwrap();
     let lens = offered.iter().find(|o| o.id == "lens").unwrap();

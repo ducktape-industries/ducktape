@@ -10,7 +10,7 @@ use node::Block;
 use super::*;
 use crate::crosspond::{Closed, Closes, Opened};
 use crate::wire::{Finalized, Tx};
-use crate::{Descriptor, Stamp, Workspace};
+use crate::{Descriptor, Workspace};
 
 pub(super) const HISTORY: &str = include_str!("layout_1/history.rows");
 const WORKSPACE: &str = include_str!("layout_1/workspace.rows");
@@ -128,11 +128,6 @@ fn an_old_workspace_s_records_read() {
         block_time_ms: 1000,
     };
     assert_eq!(workspace.descriptor().unwrap(), descriptor);
-    let stamp = Stamp {
-        contract: 3,
-        from: 4,
-    };
-    assert_eq!(workspace.stamped().unwrap(), stamp);
     let genesis = Anchor::Genesis(Block::genesis(b"sample", 5));
     assert_eq!(workspace.anchor::<Anchor>().unwrap(), genesis);
 }

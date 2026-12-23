@@ -7,13 +7,14 @@ use abi::carrier;
 use abi::carrier::access::{Readable, Reader};
 use abi::{Origin, ProgramId, Refusal, reason, role};
 use axum::extract::FromRequestParts;
+use axum::http::header::SEC_WEBSOCKET_PROTOCOL;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use host::{Layer, Source, Submission};
 
 use crate::server::Reply as Answer;
 use crate::view::View;
-use crate::wire::{READ_HEADER, READ_PARAM};
+use crate::wire::{READ_HEADER, read_pass};
 use crate::{Context, Daemon, offload};
 
 pub(crate) enum Read<'a> {
@@ -218,20 +219,9 @@ impl Pass {
 }
 
 fn carried(parts: &Parts) -> Option<String> {
-    let header = parts
-        .headers
-        .get(READ_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
-    header.or_else(|| param(parts.uri.query()?, READ_PARAM))
-}
-
-fn param(query: &str, name: &str) -> Option<String> {
-    query
-        .split('&')
-        .filter_map(|pair| pair.split_once('='))
-        .find(|(key, _)| *key == name)
-        .map(|(_, value)| value.to_owned())
+    let said = |name: &str| parts.headers.get(name)?.to_str().ok();
+    let protocols = said(SEC_WEBSOCKET_PROTOCOL.as_str());
+    read_pass(said(READ_HEADER), protocols, parts.uri.query()).map(str::to_owned)
 }
 
 fn passed(carried: &str, network: &[u8]) -> Result<Submission, Refusal> {

@@ -74,6 +74,8 @@ if [[ "$what" == *-linux-gnu ]]; then
 fi
 commit=$(git -C "$repo" rev-parse HEAD)
 export DUCKTAPE_COMMIT="$commit"
+DUCKTAPE_COMMIT_TIME=$(git -C "$repo" show -s --format=%ct HEAD)
+export DUCKTAPE_COMMIT_TIME
 cd "$repo"
 source "$repo/ops/neutral-paths.sh"
 neutral_paths_map "$app" /app

@@ -164,7 +164,7 @@ fn stamped(signed: Signed<'static>, height: u64, settles: u64) -> Proved {
             height: settles,
             root: roots::root(&programs).0,
         });
-        let seated_log = network.serving();
+        let seated_log = network.log();
         let validators_read =
             seated_log.row_at(seated_log.size(), &validators_key, None, None, None);
         let Found::Written {
@@ -174,7 +174,7 @@ fn stamped(signed: Signed<'static>, height: u64, settles: u64) -> Proved {
         else {
             unreachable!()
         };
-        let egress_log = egress.serving();
+        let egress_log = egress.log();
         let read = egress_log
             .row_at(egress_log.size(), KEY, None, None, None)
             .await

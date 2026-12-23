@@ -1,17 +1,22 @@
 use std::convert::Infallible;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::body::Bytes;
 use axum::http::HeaderMap;
 use axum::routing::post;
+use axum::serve::ListenerExt as _;
 use futures::channel::mpsc;
 use futures::executor::LocalPool;
 use futures::task::LocalSpawnExt as _;
+use node::{BLOCK_BYTES, Preconfirm};
 use tokio::sync::oneshot;
 use tokio_tungstenite::tungstenite;
 
+use super::super::Capped;
 use super::*;
 use crate::changes::{Changes, Follows, Published, Subscription, Wrote, fan};
+use crate::wire::Submitted;
 
 type Asked = Result<Message, Infallible>;
 
@@ -403,11 +408,37 @@ async fn a_message_as_long_as_a_request_is_answered_and_a_longer_one_ends_the_se
             asked: SessionAsked::Route { route, body },
         })
     };
-    let room = ASK_BYTES - message(0).len();
-    assert!(room > SUBMIT_BODY_BYTES);
+    let room = SESSION_MESSAGE_BYTES - message(0).len();
     let longest = first_told(at, message(room)).await;
     assert_eq!(longest, Some(Told::Status(404)));
     assert_eq!(first_told(at, message(room + 1)).await, None);
+}
+
+#[tokio::test]
+async fn a_submit_too_long_is_refused_alone_and_its_session_answers_the_next() {
+    let pooled = |_: Capped| async { Reply::Answered(Submitted::Pooled) };
+    let routes = Router::new().route(route::SUBMIT, post(pooled));
+    let routes = sessioned(routes, Unfollowed);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    let sessions = Arc::new(AtomicUsize::new(0));
+    let opened = sessions.clone();
+    let listener = listener.tap_io(move |_| {
+        opened.fetch_add(1, Ordering::SeqCst);
+    });
+    tokio::spawn(async move { axum::serve(listener, routes).await });
+    let client = node_client::Client::new(format!("http://{at}")).sessioned();
+    let submit = |frame: usize| client.submit(vec![0; frame], Preconfirm::Off);
+    assert!(submit(BLOCK_BYTES).await.is_ok());
+    for past in [1, BLOCK_BYTES] {
+        let sent = submit(BLOCK_BYTES + past).await;
+        let Err(node_client::Error::Refused(refusal)) = sent else {
+            panic!("a submit longer than its route takes is refused");
+        };
+        assert_eq!(refusal.reason, reason::CAPACITY);
+    }
+    assert!(submit(0).await.is_ok());
+    assert_eq!(sessions.load(Ordering::SeqCst), 1);
 }
 
 type E = node::Steady<commonware_runtime::tokio::Context>;

@@ -11,6 +11,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::Kind;
 use crate::userkey;
 
 /// the active-pointer file inside `keys/` — one line, the wallet's name.
@@ -83,6 +84,7 @@ pub struct WalletRow {
     pub name: String,
     pub path: PathBuf,
     pub pubkey: String,
+    pub kind: Option<Kind>,
     pub state: &'static str,
     pub active: bool,
 }
@@ -105,15 +107,24 @@ pub fn list(workspace: &Path) -> Result<Vec<WalletRow>, String> {
         let Some(name) = path.file_stem().and_then(|s| s.to_str()).map(String::from) else {
             continue;
         };
-        let (pubkey, state) = match userkey::read_user_key_file(&path) {
-            Ok(enc) => (hex(&enc.pubkey), userkey::KeyFileState::Encrypted.as_str()),
-            Err(_) => (String::new(), userkey::KeyFileState::Unreadable.as_str()),
+        let (pubkey, kind, state) = match userkey::read_user_key_file(&path) {
+            Ok(enc) => (
+                hex(&enc.pubkey),
+                Some(enc.kind),
+                userkey::KeyFileState::Encrypted.as_str(),
+            ),
+            Err(_) => (
+                String::new(),
+                None,
+                userkey::KeyFileState::Unreadable.as_str(),
+            ),
         };
         rows.push(WalletRow {
             active: active.as_deref() == Some(name.as_str()),
             name,
             path,
             pubkey,
+            kind,
             state,
         });
     }
@@ -198,10 +209,11 @@ pub fn active_user_key(workspace: &Path) -> Result<PathBuf, String> {
 pub fn create(
     workspace: &Path,
     name: &str,
+    kind: Kind,
     password: &str,
 ) -> Result<(String, String, bool), String> {
     let path = new_wallet_path(workspace, name)?;
-    let (words, key) = userkey::mint_user_key(&path, password)?;
+    let (words, key) = userkey::mint_user_key(&path, kind, password)?;
     // The doc comment above is the contract: once the key file is on disk, its
     // only recovery path is `words`, so a pointer-write failure here must
     // never swallow them by propagating an `Err` — the caller (and the
@@ -223,23 +235,23 @@ pub fn create(
             false
         }
     };
-    use commonware_cryptography::Signer as _;
-    Ok((words, hex(key.public_key().as_ref()), activated))
+    Ok((words, hex(&key.public_key()), activated))
 }
 
-/// Restore a named wallet from its 24 words, sealed under a fresh `password`.
-/// Returns the pubkey-hex — the same identity the words were minted as.
+/// Restore a named wallet from its words, sealed under a fresh `password`.
+/// Returns the pubkey-hex — the same identity the words were minted as, when `kind` is the one
+/// they were minted under: words carry the seed alone, so another kind is another key.
 pub fn import(
     workspace: &Path,
     name: &str,
+    kind: Kind,
     mnemonic: &str,
     password: &str,
 ) -> Result<String, String> {
     let path = new_wallet_path(workspace, name)?;
-    let key = userkey::restore_user_key_at(&path, mnemonic, password)?;
+    let key = userkey::restore_user_key_at(&path, kind, mnemonic, password)?;
     activate_first_wallet(workspace, name)?;
-    use commonware_cryptography::Signer as _;
-    Ok(hex(key.public_key().as_ref()))
+    Ok(hex(&key.public_key()))
 }
 
 /// The active-pointer write — what `ducktape wallet use <name>` and the launch
@@ -282,7 +294,7 @@ mod tests {
     fn seed_wallet(workspace: &std::path::Path, name: &str) -> String {
         let mut seed = [0u8; 32];
         seed[0] = name.len() as u8; // distinct per name
-        let line = crate::userkey::seal_user_key(&seed, "password-123").unwrap();
+        let line = crate::userkey::seal_user_key(Kind::Ed25519, &seed, "password-123").unwrap();
         let path = key_file(workspace, name);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         crate::userkey::write_user_key_new(&path, &line).unwrap();
@@ -320,6 +332,7 @@ mod tests {
         assert!(rows[0].active && !rows[1].active);
         assert_eq!(rows[0].pubkey, alpha_pub);
         assert_eq!(rows[0].state, "encrypted");
+        assert_eq!(rows[0].kind, Some(Kind::Ed25519));
     }
 
     /// The ceremonies, driven the way the desktop app drives them — a name and
@@ -331,22 +344,23 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let workspace = dir.path();
 
-        let (words, pubkey, activated) = create(workspace, "alice", "password-123").unwrap();
+        let (words, pubkey, activated) =
+            create(workspace, "alice", Kind::Ed25519, "password-123").unwrap();
         assert_eq!(words.split_whitespace().count(), 24);
         assert_eq!(pubkey.len(), 64);
         assert!(activated);
         assert_eq!(active_name(workspace).as_deref(), Some("alice"));
 
-        create(workspace, "bob", "password-123").unwrap();
+        create(workspace, "bob", Kind::Ed25519, "password-123").unwrap();
         assert_eq!(active_name(workspace).as_deref(), Some("alice"));
 
-        assert!(create(workspace, "alice", "password-123").is_err());
-        assert!(create(workspace, "Alice", "password-123").is_err());
+        assert!(create(workspace, "alice", Kind::Ed25519, "password-123").is_err());
+        assert!(create(workspace, "Alice", Kind::Ed25519, "password-123").is_err());
 
         activate(workspace, "bob").unwrap();
         assert_eq!(active_name(workspace).as_deref(), Some("bob"));
 
-        let imported = import(workspace, "alice2", &words, "password-456").unwrap();
+        let imported = import(workspace, "alice2", Kind::Ed25519, &words, "password-456").unwrap();
         assert_eq!(imported, pubkey);
         assert_eq!(
             list(workspace)
@@ -371,7 +385,8 @@ mod tests {
         std::fs::create_dir_all(&keys).unwrap();
         std::fs::create_dir_all(keys.join(ACTIVE_FILE)).unwrap();
 
-        let (words, pubkey, activated) = create(workspace, "alice", "password-123").unwrap();
+        let (words, pubkey, activated) =
+            create(workspace, "alice", Kind::Ed25519, "password-123").unwrap();
         assert_eq!(words.split_whitespace().count(), 24);
         assert_eq!(pubkey.len(), 64);
         assert!(
@@ -402,8 +417,8 @@ mod tests {
     fn keystores_are_per_workspace() {
         let home = tempfile::tempdir().unwrap();
         let (first, second) = (home.path().join("a"), home.path().join("b"));
-        create(&first, "alice", "password-123").unwrap();
-        create(&second, "bob", "password-123").unwrap();
+        create(&first, "alice", Kind::Ed25519, "password-123").unwrap();
+        create(&second, "bob", Kind::Ed25519, "password-123").unwrap();
         assert_eq!(active_name(&first).as_deref(), Some("alice"));
         assert_eq!(active_name(&second).as_deref(), Some("bob"));
         assert_eq!(list(&first).unwrap().len(), 1);

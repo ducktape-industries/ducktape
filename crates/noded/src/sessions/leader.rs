@@ -1,26 +1,29 @@
-//! One session this node leads: it rebuilds the state its commits end at, commits any voided
-//! range again, then serves the room on the relay, running each input as the next tick and
-//! committing each period, until the room's code moves and the next lead runs the new code.
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+//! One session this node leads: it rebuilds the state its commits end at, commits any voided range
+//! again, then serves the room on the relay, running each input as the next tick and committing each
+//! period. It ends interrupted (anyone may lead at once) or failed (with why this code cannot be led).
+use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use abi::carrier::{self, sessions};
+use abi::carrier::sessions;
 use abi::session::{
-    Commit, Committed, Declared, Event, INPUT_TRACKS, Input, Keyframe, Log, PRECONF_NAMESPACE,
-    Preconf, Row, STATE_TRACK, Sent, Session, Signed, Standing, Tick, Update, Write, again,
-    input_statement,
+    Event, INPUT_TRACKS, Input, Log, Row, STATE_TRACK, Sent, Session, Standing, Tick, Write, again,
+    unled,
 };
-use abi::{BlobId, Origin, ProgramId, Root};
-use bytes::Bytes;
-use commonware_cryptography::Signer as _;
-use host::Layer;
-use keyscheme::KeyScheme;
-use live_wire::{Alias, Control, GroupHeader, Mode, RequestId, Start, Track};
-use tokio::sync::watch;
+use abi::version::Version;
+use abi::{BlobId, Root};
+use live_wire::{Alias, Code, Control, Mode, RequestId, Start, Track};
+use tokio::sync::{oneshot, watch};
 
+use super::TARGET;
+use super::chain::{
+    Handed, Telling, a_block_carries, blob_body, commit_at, commit_overhead, key_account, log_of,
+    room_relay, setting, submit,
+};
+use super::checker::{proven, unsigned_in};
 use super::process::Process;
-use super::{TARGET, ask, submit};
+use super::room::{Room, State, TooLarge};
 use crate::live::{Inbound, Local, Out};
 use crate::{Context, Daemon, Error, Result};
 
@@ -28,16 +31,306 @@ const STATE: RequestId = 1;
 const WATCH: RequestId = 2;
 const FIRST_SUBSCRIBE: RequestId = 3;
 
-type State = BTreeMap<Vec<u8>, Vec<u8>>;
-type Rows = watch::Receiver<(u64, Row)>;
+#[derive(Clone, Debug)]
+pub(super) struct Turn {
+    pub height: u64,
+    pub code: BlobId,
+    pub row: Row,
+}
 
-pub(crate) async fn lead<E: Context>(daemon: Arc<Daemon<E>>, session: Session, mut rows: Rows) {
-    tracing::info!(target: TARGET, event = "session_leading", program = %session.program, room = %session.room, "this node leads a session");
-    let ended = match Leader::start(daemon, session.clone(), &mut rows).await {
-        Ok(leader) => leader.serve(rows).await,
-        Err(error) => error,
+pub(super) type Turns = watch::Receiver<Turn>;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Ended {
+    Interrupted(String),
+    Failed {
+        reason: &'static str,
+        detail: String,
+    },
+}
+
+type Led<T> = std::result::Result<T, Ended>;
+
+impl From<Error> for Ended {
+    fn from(error: Error) -> Ended {
+        Ended::Interrupted(error.to_string())
+    }
+}
+
+impl From<TooLarge> for Ended {
+    fn from(TooLarge(why): TooLarge) -> Ended {
+        failed(unled::TOO_LARGE)(why)
+    }
+}
+
+fn failed<T: ToString>(reason: &'static str) -> impl Fn(T) -> Ended {
+    move |why| Ended::Failed {
+        reason,
+        detail: why.to_string(),
+    }
+}
+
+pub(super) fn unloaded(error: Error) -> Ended {
+    match error {
+        Error::Session(why) => failed(unled::CODE_REFUSED)(why),
+        other => failed(unled::NOT_STARTED)(other),
+    }
+}
+
+pub(super) fn unstepped(error: Error) -> Ended {
+    match error {
+        Error::Session(why) => failed(unled::TOO_LARGE)(why),
+        other => other.into(),
+    }
+}
+
+pub(super) fn untracked(code: Code) -> Ended {
+    let reason = match code {
+        Code::NotGranted => unled::NOT_GRANTED,
+        Code::TooLarge => unled::TOO_LARGE,
+        Code::BadProof
+        | Code::Unknown
+        | Code::Duplicate
+        | Code::Malformed
+        | Code::Unsupported
+        | Code::Other(_) => unled::NOT_STARTED,
     };
-    tracing::info!(target: TARGET, event = "session_left", program = %session.program, room = %session.room, %ended, "this node stopped leading a session");
+    failed(reason)(format!(
+        "the relay refused the room's own tracks: {}",
+        code.as_str()
+    ))
+}
+
+pub(super) async fn lead<E: Context>(
+    daemon: Arc<Daemon<E>>,
+    session: Session,
+    turns: Turns,
+) -> Ended {
+    tracing::info!(target: TARGET, event = "session_leading", program = %session.program, room = %session.room, "this node leads a session");
+    let ended = match Leader::start(daemon, session.clone(), turns).await {
+        Ok(leader) => leader.serve().await,
+        Err(ended) => ended,
+    };
+    tracing::info!(target: TARGET, event = "session_left", program = %session.program, room = %session.room, ?ended, "this node stopped leading a session");
+    ended
+}
+
+/// What became of a voided commit while its leader told the role about it.
+enum Moved {
+    CommittedAgain,
+    Judged,
+    Refused(String),
+}
+
+struct Seat<E: Context> {
+    daemon: Arc<Daemon<E>>,
+    code: BlobId,
+    version: u64,
+    dir: PathBuf,
+    process: Option<Process>,
+    session: Session,
+    room: Room,
+}
+
+async fn loaded<E: Context>(
+    daemon: &Daemon<E>,
+    process: &mut Process,
+    program: &str,
+    code: Vec<u8>,
+    state: State,
+) -> Result<Root> {
+    let (limits, setting) = setting(daemon, program)?;
+    process
+        .start(code, setting, limits, state.into_iter().collect())
+        .await
+}
+
+async fn rebuilt<E: Context>(
+    daemon: &Daemon<E>,
+    session: &Session,
+    row: &Row,
+    process: &mut Process,
+) -> Result<State> {
+    let Some(log) = last_log(daemon, session, row).await? else {
+        return Ok(State::new());
+    };
+    let code = blob_body(daemon, &log.code).await?;
+    let mut state: State = log.snapshot.into_iter().collect();
+    loaded(daemon, process, &session.program, code, state.clone()).await?;
+    for Tick { tick, inputs, .. } in log.ticks {
+        let (writes, _) = process.step(tick, inputs).await?;
+        super::room::applied(&mut state, &writes);
+    }
+    Ok(state)
+}
+
+impl<E: Context> Seat<E> {
+    async fn take(daemon: Arc<Daemon<E>>, session: Session, turn: Turn) -> Led<Seat<E>> {
+        let Turn { code, row, .. } = turn;
+        let (_, session::Setting { version, .. }) = setting(&daemon, &session.program)?;
+        let place = abi::hex(&super::decide::place(&session, &[]));
+        let dir = daemon.dir.join("sessions").join(place);
+        let body = blob_body(&daemon, &code)
+            .await
+            .map_err(failed(unled::CODE_MISSING))?;
+        let mut process = Process::spawn(&dir).map_err(failed(unled::NOT_STARTED))?;
+        let state = rebuilt(&daemon, &session, &row, &mut process)
+            .await
+            .map_err(failed(unled::HISTORY_MISSING))?;
+        let root = loaded(&daemon, &mut process, &session.program, body, state.clone())
+            .await
+            .map_err(unloaded)?;
+        if root != row.tip.root {
+            return Err(failed(unled::HISTORY_MISSING)(
+                "the state rebuilt from the commits is not the one they end at",
+            ));
+        }
+        let room = Room::new(session.clone(), daemon.key.clone(), state, &row.tip);
+        Ok(Seat {
+            daemon,
+            code,
+            version,
+            dir,
+            process: Some(process),
+            session,
+            room,
+        })
+    }
+
+    async fn run(&mut self, tick: u64, inputs: Vec<Input>) -> Led<(Vec<Write>, Root)> {
+        let process = match self.process.take() {
+            Some(process) => process,
+            None => {
+                let body = blob_body(&self.daemon, &self.code)
+                    .await
+                    .map_err(failed(unled::CODE_MISSING))?;
+                let mut process = Process::spawn(&self.dir).map_err(failed(unled::NOT_STARTED))?;
+                let state = self.room.state().clone();
+                loaded(
+                    &self.daemon,
+                    &mut process,
+                    &self.session.program,
+                    body,
+                    state,
+                )
+                .await
+                .map_err(unloaded)?;
+                process
+            }
+        };
+        self.process
+            .insert(process)
+            .step(tick, inputs)
+            .await
+            .map_err(unstepped)
+    }
+
+    fn rest(&mut self) {
+        let nobody_plays = self.room.present().is_empty() && self.room.all_committed();
+        if nobody_plays {
+            self.process = None;
+        }
+    }
+
+    async fn recommit(&mut self, turns: &mut Turns) -> Led<u64> {
+        loop {
+            let row = turns.borrow_and_update().row.clone();
+            let Some(&voided) = row.redo.first() else {
+                return Ok(row.tip.next);
+            };
+            let committed = commit_at(&self.daemon, &self.session, voided)
+                .await
+                .map_err(failed(unled::HISTORY_MISSING))?;
+            let log = log_of(&self.daemon, &committed.commit)
+                .await
+                .map_err(failed(unled::HISTORY_MISSING))?;
+            let (log, unsigned) = self.unsigned(voided, &committed.standing, log).await?;
+            if let Some(unsigned) = unsigned {
+                let told = self
+                    .tells(turns, voided, &committed.standing, unsigned)
+                    .await?;
+                let unheard = matches!(told, Moved::Refused(_));
+                if !unheard {
+                    continue;
+                }
+            }
+            let mut ticks = Vec::with_capacity(log.ticks.len());
+            for (tick, inputs) in again(&log, &committed.standing) {
+                let (writes, root) = self.run(tick, inputs.clone()).await?;
+                self.room.took(&inputs, &writes, root);
+                ticks.push(Tick { tick, inputs, root });
+            }
+            let again = self.room.again(self.code, log.from, log.to, ticks);
+            let bytes = abi::encode(&again).len();
+            if !a_block_carries(commit_overhead(&self.daemon)?, bytes) {
+                return Err(failed(unled::TOO_LARGE)(
+                    "the room's state and a voided range are more than one block holds",
+                ));
+            }
+            let commit = sessions::Act::Commit(again);
+            let moved = self
+                .tells(turns, voided, &committed.standing, commit)
+                .await?;
+            match moved {
+                Moved::CommittedAgain => self.room.committed_again(log.to + 1),
+                Moved::Judged => {
+                    return Err(Ended::Interrupted(
+                        "a voided range was judged anew while it was committed again".into(),
+                    ));
+                }
+                Moved::Refused(why) => return Err(failed(unled::COMMIT_REFUSED)(why)),
+            }
+        }
+    }
+
+    async fn unsigned(
+        &self,
+        voided: u64,
+        standing: &Standing,
+        log: Log,
+    ) -> Led<(Log, Option<sessions::Act>)> {
+        let found_already = matches!(standing, Standing::Unsigned { .. });
+        let judged = self.version >= Version::RoomFaults as u64;
+        match judged && !found_already {
+            true => Ok(unsigned_in(&self.session, voided, self.version, log).await?),
+            false => Ok((log, None)),
+        }
+    }
+
+    async fn tells(
+        &self,
+        turns: &mut Turns,
+        voided: u64,
+        standing: &Standing,
+        act: sessions::Act,
+    ) -> Led<Moved> {
+        let mut telling = Telling::of(act);
+        loop {
+            let (height, period, first) = {
+                let turn = turns.borrow_and_update();
+                let first = turn.row.redo.first().copied();
+                (turn.height, turn.row.declared.commit_every, first)
+            };
+            if first != Some(voided) {
+                return Ok(Moved::CommittedAgain);
+            }
+            let now = commit_at(&self.daemon, &self.session, voided).await?;
+            if now.standing != *standing {
+                return Ok(Moved::Judged);
+            }
+            let refused = match telling.due(height, period) {
+                true => telling.tell(&self.daemon, height).await,
+                false => None,
+            };
+            if let Some(why) = refused {
+                return Ok(Moved::Refused(why));
+            }
+            turns
+                .changed()
+                .await
+                .map_err(|_| Ended::Interrupted("released while committing again".into()))?;
+        }
+    }
 }
 
 struct InFlight {
@@ -46,26 +339,15 @@ struct InFlight {
 }
 
 struct Leader<E: Context> {
-    daemon: Arc<Daemon<E>>,
-    session: Session,
-    declared: Declared,
-    code: BlobId,
-    process: Process,
-    version: u64,
+    seat: Seat<E>,
+    turns: Turns,
     local: Local,
     namespace: String,
+    tick_micros: u64,
+    overhead: usize,
     origin_tick: u64,
     origin: Instant,
     last_tick: Option<u64>,
-    base: State,
-    base_present: BTreeSet<u64>,
-    state: State,
-    present: BTreeSet<u64>,
-    ran: Vec<(Tick, Vec<Write>)>,
-    root: Root,
-    state_alias: Option<Alias>,
-    group: u64,
-    object: u32,
     subscribers: u32,
     inputs: HashMap<Alias, u64>,
     holders: HashMap<(u64, Vec<u8>), bool>,
@@ -74,114 +356,50 @@ struct Leader<E: Context> {
     up: BTreeSet<u64>,
     watched: bool,
     in_flight: Option<InFlight>,
+    answer: Option<oneshot::Receiver<Handed>>,
+    refused: bool,
 }
 
-fn applied(state: &mut State, writes: &[Write]) {
-    for (key, value) in writes {
-        match value {
-            Some(value) => state.insert(key.clone(), value.clone()),
-            None => state.remove(key),
-        };
-    }
-}
-
-fn present_after(present: &mut BTreeSet<u64>, inputs: &[Input]) {
-    for input in inputs {
-        match input.event {
-            Event::Joined => {
-                present.insert(input.account);
-            }
-            Event::Left => {
-                present.remove(&input.account);
-            }
-            Event::Sent(_) => {}
-        }
-    }
-}
-
-fn input_account(name: &str) -> Option<u64> {
+pub(super) fn input_account(name: &str) -> Option<u64> {
     name.strip_prefix(INPUT_TRACKS)?
         .strip_prefix('/')?
         .parse()
         .ok()
 }
 
+fn relay_closed() -> Ended {
+    Ended::Interrupted("the relay closed the session".into())
+}
+
+async fn answered(answer: &mut Option<oneshot::Receiver<Handed>>) -> Handed {
+    let handed = match answer {
+        Some(answer) => answer.await.unwrap_or(Handed::Unsent),
+        None => std::future::pending().await,
+    };
+    *answer = None;
+    handed
+}
+
 impl<E: Context> Leader<E> {
-    async fn start(
-        daemon: Arc<Daemon<E>>,
-        session: Session,
-        rows: &mut Rows,
-    ) -> std::result::Result<Leader<E>, Error> {
-        let row = rows.borrow().1.clone();
-        let account = program_account(&daemon, &session.program).await?;
-        let code = live_code(&daemon, &session.program)?;
-        let (limits, setting) = super::setting(&daemon, &session.program)?;
-        let version = setting.version;
-        let dir = daemon
-            .dir
-            .join("sessions")
-            .join(abi::hex(&super::decide::place(&session, &[])));
-        let mut process = Process::spawn(&dir)?;
-        let rebuilt = rebuilt(&daemon, &session, &row).await?;
-        let snapshot = rebuilt
-            .as_ref()
-            .map_or_else(Vec::new, |log| log.snapshot.clone());
-        let mut state: State = snapshot.iter().cloned().collect();
-        let ran = rebuilt.as_ref().map_or(code, |log| log.code);
-        let mut root = process
-            .start(
-                blob_body(&daemon, &ran).await?,
-                setting.clone(),
-                limits,
-                snapshot,
-            )
-            .await?;
-        for tick in rebuilt.iter().flat_map(|log| &log.ticks) {
-            let (writes, ran) = process.step(tick.tick, tick.inputs.clone()).await?;
-            applied(&mut state, &writes);
-            root = ran;
-        }
-        if root != row.tip.root {
-            return Err(Error::Session(
-                "the state rebuilt from the commits is not the one they end at".into(),
-            ));
-        }
-        if ran != code {
-            let rebuilt_state = state.clone().into_iter().collect();
-            process
-                .start(
-                    blob_body(&daemon, &code).await?,
-                    setting,
-                    limits,
-                    rebuilt_state,
-                )
-                .await?;
-        }
-        let mut leader = Leader {
-            local: daemon.live.open_local(account),
-            namespace: format!(
-                "{}/{}/{}",
-                daemon.live.chain_id(),
-                session.program,
-                session.room
-            ),
-            daemon,
-            declared: row.declared,
-            code,
-            process,
-            version,
-            origin_tick: row.tip.next,
+    async fn start(daemon: Arc<Daemon<E>>, session: Session, mut turns: Turns) -> Led<Leader<E>> {
+        let overhead = commit_overhead(&daemon)?;
+        let turn = turns.borrow().clone();
+        let tick_micros = turn.row.declared.tick_micros;
+        let mut seat = Seat::take(daemon, session, turn).await?;
+        let origin_tick = seat.recommit(&mut turns).await?;
+        let (local, namespace) = room_relay(&seat.daemon, &seat.session)
+            .await
+            .map_err(failed(unled::NO_ACCOUNT))?;
+        let leader = Leader {
+            seat,
+            turns,
+            local,
+            namespace,
+            tick_micros,
+            overhead,
+            origin_tick,
             origin: Instant::now(),
             last_tick: None,
-            base: state.clone(),
-            base_present: row.tip.present.iter().copied().collect(),
-            present: row.tip.present.iter().copied().collect(),
-            state,
-            ran: Vec::new(),
-            root,
-            state_alias: None,
-            group: 0,
-            object: 0,
             subscribers: 0,
             inputs: HashMap::new(),
             holders: HashMap::new(),
@@ -190,57 +408,14 @@ impl<E: Context> Leader<E> {
             up: BTreeSet::new(),
             watched: false,
             in_flight: None,
-            session,
+            answer: None,
+            refused: false,
         };
-        leader.recommit(rows).await?;
         leader.open().await?;
         Ok(leader)
     }
 
-    /// Commits each voided range again, in order, running its same inputs from the state the
-    /// commits before it end at.
-    async fn recommit(&mut self, rows: &mut Rows) -> Result<()> {
-        loop {
-            let row = rows.borrow().1.clone();
-            let Some(&voided) = row.redo.first() else {
-                self.origin_tick = row.tip.next;
-                return Ok(());
-            };
-            let committed = commit_at(&self.daemon, &self.session, voided).await?;
-            let log = log_of(&self.daemon, &committed.commit).await?;
-            let snapshot: Vec<(Vec<u8>, Vec<u8>)> = self.state.clone().into_iter().collect();
-            let mut ticks = Vec::with_capacity(log.ticks.len());
-            for (tick, inputs) in again(&log, &committed.standing) {
-                let (writes, root) = self.process.step(tick, inputs.clone()).await?;
-                applied(&mut self.state, &writes);
-                present_after(&mut self.present, &inputs);
-                self.root = root;
-                ticks.push(Tick { tick, inputs, root });
-            }
-            let again = Log {
-                session: self.session.clone(),
-                code: self.code,
-                from: log.from,
-                to: log.to,
-                snapshot,
-                present: self.base_present.iter().copied().collect(),
-                ticks,
-            };
-            submit(&self.daemon, sessions::Act::Commit(again)).await;
-            let taken = rows
-                .wait_for(|(_, row)| row.redo.first() != Some(&voided))
-                .await;
-            if taken.is_err() {
-                return Err(Error::Session(
-                    "released while committing a voided range".into(),
-                ));
-            }
-            self.base = self.state.clone();
-            self.base_present = self.present.clone();
-        }
-    }
-
-    async fn open(&mut self) -> Result<()> {
+    async fn open(&self) -> Led<()> {
         let publish = Control::Publish {
             request: STATE,
             track: Track {
@@ -254,41 +429,61 @@ impl<E: Context> Leader<E> {
             request: WATCH,
             namespace: self.namespace.clone(),
         };
-        self.control(publish).await?;
-        self.control(watch).await
+        let asks = [publish, watch].map(Inbound::Control);
+        self.say(asks).await
     }
 
-    async fn control(&self, control: Control) -> Result<()> {
-        self.local
-            .inbound
-            .send(Inbound::Control(control))
-            .await
-            .map_err(|_| Error::Session("the relay closed the session".into()))
+    async fn say(&self, said: impl IntoIterator<Item = Inbound>) -> Led<()> {
+        for said in said {
+            self.local
+                .inbound
+                .send(said)
+                .await
+                .map_err(|_| relay_closed())?;
+        }
+        Ok(())
     }
 
-    async fn serve(mut self, mut rows: Rows) -> Error {
+    async fn serve(mut self) -> Ended {
         loop {
             let served = tokio::select! {
                 biased;
+                handed = answered(&mut self.answer) => self.handed(handed),
                 outs = self.local.next() => match outs {
                     Some(outs) => self.on_outs(outs).await,
-                    None => Err(Error::Session("the relay closed the session".into())),
+                    None => Err(relay_closed()),
                 },
-                changed = rows.changed() => match changed {
+                changed = self.turns.changed() => match changed {
                     Ok(()) => {
-                        let (height, row) = rows.borrow_and_update().clone();
-                        self.on_block(height, row).await
+                        let turn = self.turns.borrow_and_update().clone();
+                        self.on_block(turn).await
                     }
-                    Err(_) => Err(Error::Session("released".into())),
+                    Err(_) => Err(Ended::Interrupted("released".into())),
                 },
             };
-            if let Err(error) = served {
-                return error;
+            if let Err(ended) = served {
+                return ended;
             }
         }
     }
 
-    async fn on_outs(&mut self, outs: Vec<Out>) -> Result<()> {
+    fn handed(&mut self, handed: Handed) -> Led<()> {
+        match handed {
+            Handed::Taken => Ok(()),
+            Handed::Unsent => {
+                self.in_flight = None;
+                Ok(())
+            }
+            Handed::Refused(why) if self.refused => Err(failed(unled::COMMIT_REFUSED)(why)),
+            Handed::Refused(_) => {
+                self.refused = true;
+                self.in_flight = None;
+                Ok(())
+            }
+        }
+    }
+
+    async fn on_outs(&mut self, outs: Vec<Out>) -> Led<()> {
         for out in outs {
             match out {
                 Out::Control(control) => self.on_control(control).await?,
@@ -306,7 +501,7 @@ impl<E: Context> Leader<E> {
         Ok(())
     }
 
-    async fn on_control(&mut self, control: Control) -> Result<()> {
+    async fn on_control(&mut self, control: Control) -> Led<()> {
         match control {
             Control::Published { request, alias } => self.published(request, alias).await,
             Control::Subscribers { request, count } => self.counted(request, count).await,
@@ -317,9 +512,12 @@ impl<E: Context> Leader<E> {
                 self.subscribed(request, alias, by);
                 Ok(())
             }
-            Control::Ended { request, .. } => self.ended(request),
-            Control::Refused { request, code } => self.refused(request, code.as_str()),
-            Control::Waiting { request, code } => self.refused(request, code.as_str()),
+            Control::Ended { request, .. } if request == STATE => {
+                Err(Ended::Interrupted("the session's state track ended".into()))
+            }
+            Control::Refused { request, code } | Control::Waiting { request, code } => {
+                self.refused(request, code)
+            }
             Control::Watching { request } if request == WATCH => {
                 self.watched = true;
                 Ok(())
@@ -335,42 +533,41 @@ impl<E: Context> Leader<E> {
             | Control::Watch { .. }
             | Control::Unwatch { .. }
             | Control::Watching { .. }
+            | Control::Ended { .. }
             | Control::GoAway { .. } => Ok(()),
         }
     }
 
-    async fn published(&mut self, request: RequestId, alias: Alias) -> Result<()> {
+    async fn published(&mut self, request: RequestId, alias: Alias) -> Led<()> {
         if request != STATE {
             return Ok(());
         }
-        self.state_alias = Some(alias);
-        self.keyframe().await
+        let said = self.seat.room.published(alias)?;
+        self.say(said).await
     }
 
-    async fn counted(&mut self, request: RequestId, count: u32) -> Result<()> {
+    async fn counted(&mut self, request: RequestId, count: u32) -> Led<()> {
         let newcomer = request == STATE && count > self.subscribers;
         self.subscribers = count;
-        match newcomer {
-            true => self.keyframe().await,
-            false => Ok(()),
+        if !newcomer {
+            return Ok(());
         }
+        let said = self.seat.room.keyframe()?;
+        self.say(said).await
     }
 
-    async fn announced(&mut self, track: &Track, by: u64, up: bool) -> Result<()> {
-        let Some(account) = input_account(&track.name) else {
+    async fn announced(&mut self, track: &Track, by: u64, up: bool) -> Led<()> {
+        let its_own = input_account(&track.name).filter(|account| *account == by);
+        let Some(account) = its_own else {
             return Ok(());
         };
-        let its_own = account == by;
-        if !its_own {
-            return Ok(());
-        }
         match up {
             true => self.joined(track.clone(), account).await,
             false => self.left(account).await,
         }
     }
 
-    async fn joined(&mut self, track: Track, account: u64) -> Result<()> {
+    async fn joined(&mut self, track: Track, account: u64) -> Led<()> {
         self.up.insert(account);
         let request = self.next_request;
         self.next_request += 1;
@@ -380,8 +577,8 @@ impl<E: Context> Leader<E> {
             track,
             from: Start::Next,
         };
-        self.control(subscribe).await?;
-        if self.present.contains(&account) {
+        self.say([Inbound::Control(subscribe)]).await?;
+        if self.seat.room.present().contains(&account) {
             return Ok(());
         }
         self.step(vec![Input {
@@ -391,9 +588,9 @@ impl<E: Context> Leader<E> {
         .await
     }
 
-    async fn left(&mut self, account: u64) -> Result<()> {
+    async fn left(&mut self, account: u64) -> Led<()> {
         self.up.remove(&account);
-        if !self.present.contains(&account) {
+        if !self.seat.room.present().contains(&account) {
             return Ok(());
         }
         self.step(vec![Input {
@@ -412,24 +609,15 @@ impl<E: Context> Leader<E> {
         }
     }
 
-    fn ended(&mut self, request: RequestId) -> Result<()> {
-        if request == STATE {
-            return Err(Error::Session("the session's state track ended".into()));
-        }
-        Ok(())
-    }
-
-    fn refused(&mut self, request: RequestId, code: &str) -> Result<()> {
+    fn refused(&mut self, request: RequestId, code: Code) -> Led<()> {
         let ours = request == STATE || request == WATCH;
-        if ours {
-            return Err(Error::Session(format!(
-                "the relay refused the session's own track: {code}; the room's program declares its session with program::session::declare"
-            )));
+        match ours {
+            true => Err(untracked(code)),
+            false => Ok(()),
         }
-        Ok(())
     }
 
-    async fn on_input(&mut self, alias: Alias, body: &[u8]) -> Result<()> {
+    async fn on_input(&mut self, alias: Alias, body: &[u8]) -> Led<()> {
         let Some(&account) = self.inputs.get(&alias) else {
             return Ok(());
         };
@@ -437,7 +625,8 @@ impl<E: Context> Leader<E> {
             return Ok(());
         };
         if !self.signed_by(account, &sent).await {
-            tracing::debug!(target: TARGET, event = "session_input_dropped", program = %self.session.program, room = %self.session.room, account, reason = "unsigned");
+            let session = &self.seat.session;
+            tracing::debug!(target: TARGET, event = "session_input_dropped", program = %session.program, room = %session.room, account, reason = "unsigned");
             return Ok(());
         }
         self.step(vec![Input {
@@ -447,129 +636,48 @@ impl<E: Context> Leader<E> {
         .await
     }
 
-    /// Whether `sent`'s proof is its key's over the input's statement, and the key the
-    /// account's: what the role checks again at the block that takes the commit, so an input
-    /// this fails would void the commit holding it.
     async fn signed_by(&mut self, account: u64, sent: &Sent) -> bool {
-        let statement = input_statement(&self.session, sent.seq, &sent.body);
-        let begun = sent.scheme.began() <= self.version;
-        let scheme = KeyScheme::from_scheme(sent.scheme).filter(|_| begun);
-        let proven = scheme.is_some_and(|scheme| {
-            scheme.verify(
-                &sent.key,
-                abi::view_sign::VIEW_SIGN.as_bytes(),
-                &statement,
-                &sent.proof,
-            )
-        });
-        if !proven {
+        if !proven(&self.seat.session, sent, self.seat.version) {
             return false;
         }
         let pair = (account, sent.key.clone());
         if let Some(&held) = self.holders.get(&pair) {
             return held;
         }
-        let held = key_account(&self.daemon, &sent.key).await.ok() == Some(Some(account));
+        let held = key_account(&self.seat.daemon, &sent.key).await.ok() == Some(Some(account));
         self.holders.insert(pair, held);
         held
     }
 
     fn now_tick(&self) -> u64 {
         let elapsed = self.origin.elapsed().as_micros() as u64;
-        self.origin_tick + elapsed / self.declared.tick_micros
+        self.origin_tick + elapsed / self.tick_micros
     }
 
-    async fn step(&mut self, inputs: Vec<Input>) -> Result<()> {
+    async fn step(&mut self, inputs: Vec<Input>) -> Led<()> {
         let tick = match self.last_tick {
             Some(last) => self.now_tick().max(last + 1),
             None => self.now_tick(),
         };
-        let (writes, root) = self.process.step(tick, inputs.clone()).await?;
-        applied(&mut self.state, &writes);
-        present_after(&mut self.present, &inputs);
-        self.root = root;
+        let (writes, root) = self.seat.run(tick, inputs.clone()).await?;
         self.last_tick = Some(tick);
-        let preconf = Preconf {
-            session: self.session.clone(),
-            tick,
-            root,
-            inputs: inputs.clone(),
-            writes: writes.clone(),
-        };
-        self.ran.push((Tick { tick, inputs, root }, writes));
-        let update = Update::Preconf(self.signed(preconf));
-        self.publish(&update).await
+        let said = self.seat.room.ran(tick, inputs, writes, root)?;
+        self.say(said).await
     }
 
-    fn signed<T: borsh::BorshSerialize>(&self, body: T) -> Signed<T> {
-        let signature = self
-            .daemon
-            .key
-            .sign(PRECONF_NAMESPACE, &abi::encode(&body))
-            .as_ref()
-            .to_vec();
-        Signed {
-            body,
-            key: self.daemon.identity.clone(),
-            signature,
-        }
-    }
-
-    async fn keyframe(&mut self) -> Result<()> {
-        let Some(alias) = self.state_alias else {
-            return Ok(());
-        };
-        let started = self.object > 0;
-        if started {
-            let end = Inbound::GroupEnd {
-                alias,
-                group: self.group,
-                complete: true,
-            };
-            self.local
-                .inbound
-                .send(end)
-                .await
-                .map_err(|_| Error::Session("the relay closed the session".into()))?;
-            self.group += 1;
-            self.object = 0;
-        }
-        let keyframe = Keyframe {
-            session: self.session.clone(),
-            tick: self.last_tick.unwrap_or(self.origin_tick),
-            root: self.root,
-            state: self.state.clone().into_iter().collect(),
-        };
-        let update = Update::Keyframe(self.signed(keyframe));
-        self.publish(&update).await
-    }
-
-    async fn publish(&mut self, update: &Update) -> Result<()> {
-        let Some(alias) = self.state_alias else {
-            return Ok(());
-        };
-        let object = Inbound::Object {
-            header: GroupHeader {
-                alias,
-                group: self.group,
-            },
-            object: self.object,
-            body: Bytes::from(abi::encode(update)),
-        };
-        self.object += 1;
-        self.local
-            .inbound
-            .send(object)
-            .await
-            .map_err(|_| Error::Session("the relay closed the session".into()))
-    }
-
-    async fn on_block(&mut self, height: u64, row: Row) -> Result<()> {
-        if live_code(&self.daemon, &self.session.program)? != self.code {
-            return Err(Error::Session("the room's code moved".into()));
+    async fn on_block(&mut self, turn: Turn) -> Led<()> {
+        let Turn { height, code, row } = turn;
+        if code != self.seat.code {
+            return Err(Ended::Interrupted("the room's code moved".into()));
         }
         let gone: Vec<u64> = match self.watched {
-            true => self.present.difference(&self.up).copied().collect(),
+            true => self
+                .seat
+                .room
+                .present()
+                .difference(&self.up)
+                .copied()
+                .collect(),
             false => Vec::new(),
         };
         for account in gone {
@@ -577,79 +685,69 @@ impl<E: Context> Leader<E> {
         }
         self.holders.clear();
         self.settled(height, &row);
-        let due = height >= row.since.saturating_add(self.declared.commit_every);
-        let waiting = self.in_flight.is_some();
-        match due && !waiting {
+        self.seat.rest();
+        let period_over = height >= row.since.saturating_add(row.declared.commit_every);
+        let due = period_over || self.seat.room.behind();
+        match due && self.in_flight.is_none() {
             true => self.commit(height, &row).await,
             false => Ok(()),
         }
     }
 
-    /// A commit or claim this node sent took (the row's `since` moved), or went unanswered for a
-    /// commit period, so the next is sent afresh.
     fn settled(&mut self, height: u64, row: &Row) {
         let Some(flight) = &self.in_flight else {
             return;
         };
         let took = row.since != flight.since;
-        let unanswered = height >= flight.at.saturating_add(self.declared.commit_every);
+        let unanswered = height >= flight.at.saturating_add(row.declared.commit_every);
         if took {
-            self.fold(row);
+            self.seat.room.committed(&row.tip);
+            self.refused = false;
         }
         if took || unanswered {
             self.in_flight = None;
         }
     }
 
-    fn fold(&mut self, row: &Row) {
-        let committed = self
-            .ran
-            .iter()
-            .take_while(|(tick, _)| tick.tick < row.tip.next)
-            .count();
-        for (_, writes) in self.ran.drain(..committed) {
-            applied(&mut self.base, &writes);
-        }
-        self.base_present = row.tip.present.iter().copied().collect();
-    }
-
-    /// Commits the ticks run before now, or claims again when there are none. A key that left
-    /// its account since it signed an input here would have the role refuse the commit, so the
-    /// node stops leading instead and the session goes on from its commits.
-    async fn commit(&mut self, height: u64, row: &Row) -> Result<()> {
+    async fn commit(&mut self, height: u64, row: &Row) -> Led<()> {
         let to = self.now_tick().saturating_sub(1);
-        let ticks: Vec<Tick> = self
-            .ran
-            .iter()
-            .take_while(|(tick, _)| tick.tick <= to)
-            .map(|(tick, _)| tick.clone())
-            .collect();
-        for (account, key) in signers(&ticks) {
-            let held = key_account(&self.daemon, &key).await? == Some(account);
-            if !held {
-                return Err(Error::Session(format!(
-                    "a key of account {account} left it before its inputs were committed"
-                )));
+        let overhead = self.overhead;
+        let log = self
+            .seat
+            .room
+            .log(self.seat.code, row.tip.next, to, |bytes| {
+                a_block_carries(overhead, bytes)
+            })?;
+        let act = match log {
+            Some(log) => {
+                self.keys_held(&log.ticks).await?;
+                sessions::Act::Commit(log)
             }
-        }
-        let nothing_to_commit = ticks.is_empty() || to < row.tip.next;
-        let act = match nothing_to_commit {
-            true => sessions::Act::Claim(self.session.clone()),
-            false => sessions::Act::Commit(Log {
-                session: self.session.clone(),
-                code: self.code,
-                from: row.tip.next,
-                to,
-                snapshot: self.base.clone().into_iter().collect(),
-                present: self.base_present.iter().copied().collect(),
-                ticks,
-            }),
+            None if self.seat.room.present().is_empty() => return Ok(()),
+            None => sessions::Act::Claim(self.seat.session.clone()),
         };
-        submit(&self.daemon, act).await;
+        let (tell, answer) = oneshot::channel();
+        let daemon = self.seat.daemon.clone();
+        tokio::spawn(async move {
+            let _ = tell.send(submit(&daemon, act).await);
+        });
+        self.answer = Some(answer);
         self.in_flight = Some(InFlight {
             since: row.since,
             at: height,
         });
+        Ok(())
+    }
+
+    async fn keys_held(&self, ticks: &[Tick]) -> Led<()> {
+        for (account, key) in signers(ticks) {
+            let held = key_account(&self.seat.daemon, &key).await? == Some(account);
+            if !held {
+                return Err(Ended::Interrupted(format!(
+                    "a key of account {account} left it before its inputs were committed"
+                )));
+            }
+        }
         Ok(())
     }
 }
@@ -665,93 +763,7 @@ fn signers(ticks: &[Tick]) -> BTreeSet<(u64, Vec<u8>)> {
         .collect()
 }
 
-async fn key_account<E: Context>(daemon: &Daemon<E>, key: &[u8]) -> Result<Option<u64>> {
-    identity_account(daemon, carrier::identity::Read::Account(key.to_vec())).await
-}
-
-async fn program_account<E: Context>(daemon: &Daemon<E>, program: &str) -> Result<u64> {
-    let asked = carrier::identity::Read::OfProgram(program.to_owned());
-    identity_account(daemon, asked)
-        .await?
-        .ok_or_else(|| Error::Session(format!("{program} holds no account to lead its session as")))
-}
-
-async fn identity_account<E: Context>(
-    daemon: &Daemon<E>,
-    read: carrier::identity::Read,
-) -> Result<Option<u64>> {
-    let view = daemon.view()?;
-    let source = view.source();
-    let asked = abi::encode(&carrier::Read::Identity(read));
-    let answer = source
-        .query(
-            Layer::Confirmed,
-            daemon.now(),
-            Origin::System,
-            carrier::PROGRAM,
-            asked,
-        )
-        .await?
-        .map_err(Error::Refused)?;
-    match abi::decode(&answer).map_err(Error::Decode)? {
-        carrier::Answer::Identity(carrier::identity::Answer::Account(account)) => Ok(account),
-        _ => Err(Error::Session(
-            "the identity role answered with something else".into(),
-        )),
-    }
-}
-
-fn live_code<E: Context>(daemon: &Daemon<E>, program: &ProgramId) -> Result<BlobId> {
-    daemon
-        .view()?
-        .source()
-        .programs()?
-        .get(program)
-        .copied()
-        .ok_or_else(|| Error::Session(format!("{program} does not run")))
-}
-
-pub(super) async fn blob_body<E: Context>(daemon: &Daemon<E>, id: &BlobId) -> Result<Vec<u8>> {
-    let view = daemon.view()?;
-    let framed = view
-        .source()
-        .blob(id, daemon.now())
-        .await?
-        .ok_or_else(|| Error::Session(format!("this network names no blob {id:?}")))?;
-    let (_, body) = blob::parse(&framed)
-        .ok_or_else(|| Error::Session(format!("blob {id:?} does not parse")))?;
-    Ok(body.to_vec())
-}
-
-pub(super) async fn log_of<E: Context>(daemon: &Daemon<E>, commit: &Commit) -> Result<Log> {
-    abi::decode(&blob_body(daemon, &commit.log).await?).map_err(Error::Decode)
-}
-
-pub(super) async fn commit_at<E: Context>(
-    daemon: &Daemon<E>,
-    session: &Session,
-    index: u64,
-) -> Result<Committed> {
-    let read = sessions::Read::Commits {
-        session: session.clone(),
-        after: index.checked_sub(1),
-        limit: 1,
-    };
-    match ask(daemon, read).await? {
-        sessions::Answer::Commits(page) => page
-            .into_iter()
-            .find(|(at, _)| *at == index)
-            .map(|(_, committed)| committed)
-            .ok_or_else(|| Error::Session(format!("commit {index} is not kept"))),
-        _ => Err(Error::Session(
-            "the sessions role answered commits with something else".into(),
-        )),
-    }
-}
-
-/// The log of the newest standing commit that ends where the session's commits end, which the
-/// state there is rebuilt from; none when the session's commits end at its start.
-async fn rebuilt<E: Context>(
+async fn last_log<E: Context>(
     daemon: &Daemon<E>,
     session: &Session,
     row: &Row,

@@ -1,7 +1,7 @@
 //! A commitment's snapshot index in its store's database: a row per translated key's chain, a row
 //! per activity chunk, and a header naming the log size they stand at, written as each commit lands.
 
-use crate::{Error, Result, Storage};
+use crate::{Error, Result, Storage, storage::Reads};
 
 const LAYOUT: u8 = 1;
 const HEADER: u8 = b'h';
@@ -25,20 +25,28 @@ pub struct Taken {
     pub chunks: Vec<(u64, Chunk)>,
 }
 
+/// Where in a commitment's log each key it holds was last written, at the size its header names.
 #[derive(Clone)]
-pub struct Rows {
-    storage: Storage,
+pub struct Index {
+    reads: Reads,
     prefix: Vec<u8>,
 }
 
-impl Rows {
-    pub fn of(storage: &Storage, name: &str) -> Rows {
+impl Index {
+    pub fn of(reads: &Reads, name: &str) -> Index {
         let mut prefix = b"\xffindex\0".to_vec();
         prefix.extend_from_slice(name.as_bytes());
         prefix.push(0);
-        Rows {
-            storage: storage.clone(),
+        Index {
+            reads: reads.clone(),
             prefix,
+        }
+    }
+
+    pub(crate) fn pinned(&self) -> Index {
+        Index {
+            reads: self.reads.pinned(),
+            prefix: self.prefix.clone(),
         }
     }
 
@@ -50,7 +58,7 @@ impl Rows {
     }
 
     pub fn header(&self) -> Result<Option<Header>> {
-        let Some(row) = self.storage.row(&self.key(HEADER, 0))? else {
+        let Some(row) = self.reads.raw(&self.key(HEADER, 0))? else {
             return Ok(None);
         };
         let [LAYOUT, rest @ ..] = row.as_slice() else {
@@ -68,15 +76,46 @@ impl Rows {
     }
 
     pub fn chain(&self, key: u64) -> Result<Vec<u64>> {
-        let row = self.storage.row(&self.key(CHAIN, key))?;
+        let row = self.reads.raw(&self.key(CHAIN, key))?;
         let row = row.unwrap_or_default();
         Ok((0..row.len() / 8).map(|at| u64_at(&row, at * 8)).collect())
     }
+}
+
+#[derive(Clone)]
+pub struct Rows {
+    storage: Storage,
+    index: Index,
+}
+
+impl Rows {
+    pub fn of(storage: &Storage, name: &str) -> Rows {
+        Rows {
+            storage: storage.clone(),
+            index: Index::of(storage, name),
+        }
+    }
+
+    pub(crate) fn index(&self) -> &Index {
+        &self.index
+    }
+
+    fn key(&self, kind: u8, n: u64) -> Vec<u8> {
+        self.index.key(kind, n)
+    }
+
+    pub fn header(&self) -> Result<Option<Header>> {
+        self.index.header()
+    }
+
+    pub fn chain(&self, key: u64) -> Result<Vec<u64>> {
+        self.index.chain(key)
+    }
 
     pub fn chunks(&self, header: Header) -> Result<Vec<(u64, Chunk)>> {
-        let mut end = self.prefix.clone();
+        let mut end = self.index.prefix.clone();
         end.push(CHUNK + 1);
-        let at = self.prefix.len() + 1;
+        let at = self.index.prefix.len() + 1;
         self.storage
             .rows(&self.key(CHUNK, header.pruned_chunks), &end)?
             .map(|row| {
@@ -120,7 +159,7 @@ impl Rows {
         chains: impl Iterator<Item = (u64, Vec<u64>)>,
     ) -> Result<()> {
         self.forget()?;
-        let mut rows = self.storage.rewrite_rows(&self.prefix, &self.end())?;
+        let mut rows = self.storage.rewrite_rows(&self.index.prefix, &self.end())?;
         for (n, chunk) in chunks {
             rows.put(self.key(CHUNK, n), chunk.to_vec())?;
         }
@@ -139,12 +178,12 @@ impl Rows {
     pub fn clear(&self) -> Result<()> {
         self.forget()?;
         self.storage
-            .rewrite_rows(&self.prefix, &self.end())?
+            .rewrite_rows(&self.index.prefix, &self.end())?
             .write()
     }
 
     fn end(&self) -> Vec<u8> {
-        let mut end = self.prefix.clone();
+        let mut end = self.index.prefix.clone();
         let last = end.len() - 1;
         end[last] = 1;
         end

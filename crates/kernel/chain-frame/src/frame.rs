@@ -1,10 +1,9 @@
 use std::sync::Arc;
 
 use abi::chain::{BORSH_LENGTH, Submission, Tip};
-use abi::{Refusal, Scheme, reason};
+use abi::{Refusal, reason};
 use bytes::Bytes;
-use commonware_cryptography::{Signer as _, ed25519};
-use keyscheme::KeyScheme;
+use keyscheme::{KeyScheme, Signer};
 
 pub use abi::chain::{
     Body, EGRESS_READ_NAMESPACE, FORWARD_NAMESPACE, FRAME_NAMESPACE, Frame, HOLD_NAMESPACE,
@@ -22,7 +21,7 @@ const NODE_NAMESPACES: [&[u8]; 6] = [
 
 pub trait Signing: Sized {
     fn sign(
-        key: &ed25519::PrivateKey,
+        key: &dyn Signer,
         network: &[u8],
         anchor: Tip,
         salt: Option<u64>,
@@ -32,7 +31,7 @@ pub trait Signing: Sized {
 
     fn sign_as(
         client: &str,
-        key: &ed25519::PrivateKey,
+        key: &dyn Signer,
         network: &[u8],
         anchor: Tip,
         salt: Option<u64>,
@@ -41,7 +40,7 @@ pub trait Signing: Sized {
     ) -> Self;
 
     fn sign_query(
-        key: &ed25519::PrivateKey,
+        key: &dyn Signer,
         network: &[u8],
         anchor: Tip,
         target: &str,
@@ -50,7 +49,7 @@ pub trait Signing: Sized {
 
     fn sign_query_as(
         client: &str,
-        key: &ed25519::PrivateKey,
+        key: &dyn Signer,
         network: &[u8],
         anchor: Tip,
         target: &str,
@@ -58,7 +57,7 @@ pub trait Signing: Sized {
     ) -> Self;
 
     fn sign_forward(
-        key: &ed25519::PrivateKey,
+        key: &dyn Signer,
         network: &[u8],
         anchor: Tip,
         target: &str,
@@ -66,18 +65,18 @@ pub trait Signing: Sized {
     ) -> Self;
 
     fn sign_egress_read(
-        key: &ed25519::PrivateKey,
+        key: &dyn Signer,
         network: &[u8],
         anchor: Tip,
         service: &str,
         payload: Vec<u8>,
     ) -> Self;
 
-    fn sign_read(key: &ed25519::PrivateKey, network: &[u8], anchor: Tip) -> Self;
+    fn sign_read(key: &dyn Signer, network: &[u8], anchor: Tip) -> Self;
 
     fn sign_in(
         namespace: &[u8],
-        key: &ed25519::PrivateKey,
+        key: &dyn Signer,
         network: &[u8],
         anchor: Tip,
         salt: Option<u64>,
@@ -85,12 +84,12 @@ pub trait Signing: Sized {
         payload: Vec<u8>,
     ) -> Option<Self>;
 
-    fn sign_hold(key: &ed25519::PrivateKey, network: &[u8], anchor: Tip, payload: Vec<u8>) -> Self;
+    fn sign_hold(key: &dyn Signer, network: &[u8], anchor: Tip, payload: Vec<u8>) -> Self;
 }
 
 impl Signing for Frame {
     fn sign(
-        key: &ed25519::PrivateKey,
+        key: &dyn Signer,
         network: &[u8],
         anchor: Tip,
         salt: Option<u64>,
@@ -111,7 +110,7 @@ impl Signing for Frame {
 
     fn sign_as(
         client: &str,
-        key: &ed25519::PrivateKey,
+        key: &dyn Signer,
         network: &[u8],
         anchor: Tip,
         salt: Option<u64>,
@@ -132,7 +131,7 @@ impl Signing for Frame {
     }
 
     fn sign_query(
-        key: &ed25519::PrivateKey,
+        key: &dyn Signer,
         network: &[u8],
         anchor: Tip,
         target: &str,
@@ -152,7 +151,7 @@ impl Signing for Frame {
 
     fn sign_query_as(
         client: &str,
-        key: &ed25519::PrivateKey,
+        key: &dyn Signer,
         network: &[u8],
         anchor: Tip,
         target: &str,
@@ -172,7 +171,7 @@ impl Signing for Frame {
     }
 
     fn sign_forward(
-        key: &ed25519::PrivateKey,
+        key: &dyn Signer,
         network: &[u8],
         anchor: Tip,
         target: &str,
@@ -191,7 +190,7 @@ impl Signing for Frame {
     }
 
     fn sign_egress_read(
-        key: &ed25519::PrivateKey,
+        key: &dyn Signer,
         network: &[u8],
         anchor: Tip,
         service: &str,
@@ -209,7 +208,7 @@ impl Signing for Frame {
         )
     }
 
-    fn sign_read(key: &ed25519::PrivateKey, network: &[u8], anchor: Tip) -> Frame {
+    fn sign_read(key: &dyn Signer, network: &[u8], anchor: Tip) -> Frame {
         signed(
             READ_NAMESPACE,
             None,
@@ -224,7 +223,7 @@ impl Signing for Frame {
 
     fn sign_in(
         namespace: &[u8],
-        key: &ed25519::PrivateKey,
+        key: &dyn Signer,
         network: &[u8],
         anchor: Tip,
         salt: Option<u64>,
@@ -240,12 +239,7 @@ impl Signing for Frame {
         ))
     }
 
-    fn sign_hold(
-        key: &ed25519::PrivateKey,
-        network: &[u8],
-        anchor: Tip,
-        payload: Vec<u8>,
-    ) -> Frame {
+    fn sign_hold(key: &dyn Signer, network: &[u8], anchor: Tip, payload: Vec<u8>) -> Frame {
         signed(
             HOLD_NAMESPACE,
             None,
@@ -263,7 +257,7 @@ impl Signing for Frame {
 fn signed(
     namespace: &[u8],
     client: Option<&str>,
-    key: &ed25519::PrivateKey,
+    key: &dyn Signer,
     network: &[u8],
     anchor: Tip,
     salt: Option<u64>,
@@ -271,8 +265,8 @@ fn signed(
     payload: Vec<u8>,
 ) -> Frame {
     let body = Body {
-        scheme: Scheme::Ed25519,
-        signer: key.public_key().as_ref().to_vec(),
+        scheme: key.scheme().scheme(),
+        signer: key.public_key(),
         network: network.to_vec(),
         anchor,
         salt,
@@ -280,7 +274,7 @@ fn signed(
         payload,
         client: client.map(str::to_owned),
     };
-    let proof = key.sign(namespace, &body.preimage()).as_ref().to_vec();
+    let proof = key.sign(namespace, &body.preimage());
     Frame { body, proof }
 }
 

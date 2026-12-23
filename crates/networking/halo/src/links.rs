@@ -3,7 +3,7 @@
 //! key with no direct link. A coordinator passes introductions on at the address it saw the asker at,
 //! or tells the asker it holds no link to the asked key.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -260,10 +260,48 @@ impl Outbox {
         self.introduce.insert(to, answer);
     }
 
-    fn forget(&mut self, key: &PublicKey) {
-        self.introduce.remove(key);
-        self.introduced.remove(key);
-        self.answers.remove(key);
+    fn forget(&mut self, key: &PublicKey) -> bool {
+        let introduce = self.introduce.remove(key).is_some();
+        let introduced = self.introduced.remove(key).is_some();
+        let answered = self.answers.remove(key).is_some();
+        [introduce, introduced, answered].contains(&true)
+    }
+
+    fn about(&self) -> HashSet<PublicKey> {
+        self.introduce
+            .keys()
+            .chain(self.introduced.keys())
+            .chain(self.answers.keys())
+            .cloned()
+            .collect()
+    }
+}
+
+/// Where to answer each key that asked for a peer, by the link it asked over.
+type Askers = HashMap<PublicKey, HashMap<usize, mpsc::Sender<Said>>>;
+
+/// The peers whose outbox holds a word about a key, or that the key asked for, by that key.
+#[derive(Default)]
+struct Carriers(HashMap<PublicKey, HashSet<PublicKey>>);
+
+impl Carriers {
+    fn hold(&mut self, about: &PublicKey, carrier: &PublicKey) {
+        self.0
+            .entry(about.clone())
+            .or_default()
+            .insert(carrier.clone());
+    }
+
+    fn drop_carrier(&mut self, carrier: &PublicKey, about: HashSet<PublicKey>) {
+        for key in about {
+            let Some(carriers) = self.0.get_mut(&key) else {
+                continue;
+            };
+            carriers.remove(carrier);
+            if carriers.is_empty() {
+                self.0.remove(&key);
+            }
+        }
     }
 }
 
@@ -290,7 +328,7 @@ struct Peer {
     told: watch::Sender<Told>,
     ended: watch::Sender<Option<Told>>,
     outbox: Mutex<Outbox>,
-    askers: Mutex<HashMap<usize, mpsc::Sender<Said>>>,
+    askers: Mutex<Askers>,
     posted: watch::Sender<()>,
     theirs: watch::Sender<Option<HashMap<String, LaneId>>>,
 }
@@ -372,20 +410,28 @@ impl Peer {
         }
     }
 
-    fn askers(&self) -> std::sync::MutexGuard<'_, HashMap<usize, mpsc::Sender<Said>>> {
+    fn askers(&self) -> std::sync::MutexGuard<'_, Askers> {
         self.askers
             .lock()
             .expect("the askers lock is never poisoned")
     }
 
     fn answer_askers(&self, said: &Said) {
-        for (_, answers) in self.askers().drain() {
+        let askers = std::mem::take(&mut *self.askers());
+        for answers in askers.into_values().flat_map(HashMap::into_values) {
             let said = said.clone();
             tokio::spawn(async move { answers.send(said).await });
         }
     }
 
+    fn unask_over(&self, asker: &PublicKey, link: usize) {
+        if let Some(links) = self.askers().get_mut(asker) {
+            links.remove(&link);
+        }
+    }
+
     fn unask(&self, asker: &PublicKey) {
+        self.askers().remove(asker);
         let held = self
             .outbox
             .lock()
@@ -437,8 +483,30 @@ impl Peer {
             link.connection.close(0u32.into(), b"unseated");
         }
         self.told.send_replace(Told::default());
-        self.post(|outbox| *outbox = Outbox::default());
         self.changed.send_replace(());
+    }
+
+    fn emptied(&self) -> HashSet<PublicKey> {
+        let held = std::mem::take(
+            &mut *self
+                .outbox
+                .lock()
+                .expect("the outbox lock is never poisoned"),
+        );
+        self.posted.send_replace(());
+        held.about()
+    }
+
+    fn forget_word(&self, key: &PublicKey) {
+        self.askers().remove(key);
+        let held = self
+            .outbox
+            .lock()
+            .expect("the outbox lock is never poisoned")
+            .forget(key);
+        if held {
+            self.posted.send_replace(());
+        }
     }
 
     fn told(&self, addrs: Vec<SocketAddr>) -> bool {
@@ -547,6 +615,7 @@ pub struct Links {
     quic: Quic,
     reach: Arc<dyn Reach>,
     peers: Mutex<HashMap<PublicKey, Arc<Peer>>>,
+    carriers: Mutex<Carriers>,
     mine: watch::Sender<Vec<SocketAddr>>,
     seen: Mutex<Seeing>,
     lanes: watch::Sender<Vec<(String, LaneId)>>,
@@ -621,6 +690,7 @@ impl Links {
             quic,
             reach,
             peers: Mutex::default(),
+            carriers: Mutex::default(),
             mine: watch::channel(Vec::new()).0,
             seen: Mutex::default(),
             lanes: watch::channel(Vec::new()).0,
@@ -984,15 +1054,37 @@ impl Links {
     }
 
     fn hears(&self) -> bool {
-        self.all().iter().any(|(_, peer)| peer.live().is_some())
+        self.peers
+            .lock()
+            .expect("the peers lock is never poisoned")
+            .values()
+            .any(|peer| peer.live().is_some())
+    }
+
+    fn carriers(&self) -> std::sync::MutexGuard<'_, Carriers> {
+        self.carriers
+            .lock()
+            .expect("the carriers lock is never poisoned")
     }
 
     fn stir(&self) {
         for (key, peer) in self.all() {
+            if peer.direct() {
+                continue;
+            }
             if key != self.me {
                 self.introduce(&key, &peer);
             }
             peer.changed.send_replace(());
+        }
+    }
+
+    fn forgotten_by_carriers(&self, key: &PublicKey) {
+        let held = self.carriers().0.remove(key);
+        for carrier in held.into_iter().flatten() {
+            if let Some(carrying) = self.known(&carrier) {
+                carrying.forget_word(key);
+            }
         }
     }
 
@@ -1118,10 +1210,15 @@ impl Links {
         let kept = self.members.kept(key);
         let unlinked = kept && peer.live().is_none() && self.members.https(key).is_none();
         let proof = self.proof(key);
-        for (carrier, carrying) in self.all() {
-            let carries =
-                self.members.coordinating(&carrier) || (unlinked && self.members.kept(&carrier));
-            let Some(connection) = carrying.live().filter(|_| carrier != *key && carries) else {
+        let carriers = match unlinked {
+            true => self.members.kept_keys().into_iter().collect(),
+            false => self.members.coordinator_keys(),
+        };
+        for carrier in carriers.into_iter().filter(|carrier| carrier != key) {
+            let Some(carrying) = self.known(&carrier) else {
+                continue;
+            };
+            let Some(connection) = carrying.live() else {
                 continue;
             };
             let addrs = self.told_through(&carrier, Some(&connection));
@@ -1130,6 +1227,8 @@ impl Links {
                 addrs,
                 proof: proof.clone(),
             };
+            let mut carriers = self.carriers();
+            carriers.hold(key, &carrier);
             carrying.ask(key, &introduction);
         }
     }
@@ -1219,14 +1318,20 @@ impl Links {
         let Some(carried) = carried else {
             return answer;
         };
-        if self.coordinator {
-            carried.askers().insert(link, answers);
-        }
         let introduction = Introduction {
             addrs,
             reply,
             proof,
         };
+        let mut carriers = self.carriers();
+        carriers.hold(from, &to);
+        if self.coordinator {
+            let mut askers = carried.askers();
+            askers
+                .entry(from.clone())
+                .or_default()
+                .insert(link, answers);
+        }
         carried.post(|outbox| {
             outbox.introduced.insert(from.clone(), introduction);
         });
@@ -1304,6 +1409,8 @@ impl Links {
         let carrier = self.peer(from);
         let told = self.told_through(from, carrier.live().as_ref());
         if reply && !told.is_empty() && !introduced.direct() {
+            let mut carriers = self.carriers();
+            carriers.hold(&who, from);
             carrier.post(|outbox| outbox.answer(who.clone(), told));
         }
         let stranded = withdrawn
@@ -1354,7 +1461,7 @@ impl Links {
             return;
         }
         let moved = self.publish(|seeing| {
-            seeing.seen.insert(link, at);
+            seeing.saw(link, at);
         });
         drop(held);
         if moved {
@@ -1365,7 +1472,7 @@ impl Links {
 
     fn outside(&self) -> Vec<IpAddr> {
         let seeing = self.seen.lock().expect("the seen lock is never poisoned");
-        seeing.seen.values().map(SocketAddr::ip).collect()
+        seeing.ports.keys().copied().collect()
     }
 
     fn reckon(&self, change: impl FnOnce(&mut Seeing)) {
@@ -1420,7 +1527,8 @@ impl Links {
             self.members.link(key);
         }
         let called = !self.members.kept(key);
-        peers.entry(key.clone()).or_default().adopt(link);
+        let peer = peers.entry(key.clone()).or_default().clone();
+        peer.adopt(link);
         drop(peers);
         if called {
             self.tend(key);
@@ -1438,16 +1546,15 @@ impl Links {
         if path == Path::Relayed && unlearned {
             self.relearn.notify_one();
         }
-        self.stir();
+        let introduces = self.members.kept(key);
+        match introduces {
+            true => self.stir(),
+            false => self.introduce(key, &peer),
+        }
     }
 
     fn release(&self, key: &PublicKey, connection: Option<&quinn::Connection>) {
         let mut peers = self.peers.lock().expect("the peers lock is never poisoned");
-        if let Some(connection) = connection {
-            for carrying in peers.values() {
-                carrying.askers().remove(&connection.stable_id());
-            }
-        }
         let unlinked = peers.get(key).is_some_and(|peer| {
             if let Some(connection) = connection {
                 peer.forget(connection);
@@ -1456,14 +1563,22 @@ impl Links {
         });
         if unlinked {
             self.members.unlink(key);
-            for carrying in peers.values() {
-                carrying.unask(key);
+        }
+        let carriers = self.carriers();
+        let carrying = carriers.0.get(key).into_iter().flatten();
+        for carrying in carrying.filter_map(|carrier| peers.get(carrier)) {
+            match connection {
+                Some(connection) if !unlinked => {
+                    carrying.unask_over(key, connection.stable_id());
+                }
+                _ => carrying.unask(key),
             }
-            if let Some(asked) = peers.get(key) {
-                asked.answer_askers(&Said::Unlinked {
-                    to: key.as_ref().to_vec(),
-                });
-            }
+        }
+        drop(carriers);
+        if let Some(asked) = peers.get(key).filter(|_| unlinked) {
+            asked.answer_askers(&Said::Unlinked {
+                to: key.as_ref().to_vec(),
+            });
         }
         let gone = unlinked && !self.members.dialable(key);
         let forgotten = gone.then(|| peers.remove(key)).flatten();
@@ -1471,7 +1586,7 @@ impl Links {
         if let Some(connection) = connection {
             let link = connection.stable_id();
             self.reckon(|seeing| {
-                seeing.seen.remove(&link);
+                seeing.closed(link);
             });
         }
         if let Some(forgotten) = forgotten {
@@ -1479,19 +1594,17 @@ impl Links {
                 forget(key);
             }
             forgotten.changed.send_replace(());
-            for (_, carrying) in self.all() {
-                carrying.post(|outbox| outbox.forget(key));
-            }
+            self.carriers().drop_carrier(key, forgotten.emptied());
+            self.forgotten_by_carriers(key);
         }
     }
 
     fn let_go(&self, key: &PublicKey) {
         if let Some(peer) = self.known(key) {
             peer.unseat();
+            self.carriers().drop_carrier(key, peer.emptied());
         }
-        for (_, carrying) in self.all() {
-            carrying.post(|outbox| outbox.forget(key));
-        }
+        self.forgotten_by_carriers(key);
         self.release(key, None);
     }
 
@@ -1833,25 +1946,44 @@ fn canonical(at: SocketAddr) -> SocketAddr {
 struct Seeing {
     guessed: Option<SocketAddr>,
     seen: HashMap<usize, SocketAddr>,
+    ports: BTreeMap<IpAddr, BTreeMap<u16, usize>>,
 }
 
 impl Seeing {
+    fn saw(&mut self, link: usize, at: SocketAddr) {
+        self.closed(link);
+        self.seen.insert(link, at);
+        let links = self.ports.entry(at.ip()).or_default().entry(at.port());
+        *links.or_default() += 1;
+    }
+
+    fn closed(&mut self, link: usize) {
+        let Some(at) = self.seen.remove(&link) else {
+            return;
+        };
+        let Some(ports) = self.ports.get_mut(&at.ip()) else {
+            return;
+        };
+        if let Some(links) = ports.get_mut(&at.port()) {
+            *links -= 1;
+        }
+        ports.retain(|_, links| *links > 0);
+        if ports.is_empty() {
+            self.ports.remove(&at.ip());
+        }
+    }
+
     fn reached(&self) -> Vec<SocketAddr> {
-        if self.seen.is_empty() {
+        if self.ports.is_empty() {
             return self.guessed.into_iter().collect();
         }
-        let mut ports: BTreeMap<IpAddr, BTreeSet<u16>> = BTreeMap::new();
-        for at in self.seen.values() {
-            ports.entry(at.ip()).or_default().insert(at.port());
-        }
-        ports
-            .into_iter()
-            .filter_map(|(ip, ports)| {
-                let mut ports = ports.into_iter();
-                let port = ports.next()?;
-                ports.next().is_none().then(|| SocketAddr::new(ip, port))
-            })
-            .collect()
+        let at_one_port = |(ip, ports): (&IpAddr, &BTreeMap<u16, usize>)| {
+            let mut ports = ports.keys();
+            let port = ports.next()?;
+            let only = ports.next().is_none();
+            only.then(|| SocketAddr::new(*ip, *port))
+        };
+        self.ports.iter().filter_map(at_one_port).collect()
     }
 }
 
@@ -2669,15 +2801,20 @@ mod tests {
             ..Seeing::default()
         };
         assert_eq!(seeing.reached(), [guessed]);
-        seeing.seen.insert(1, seen);
-        seeing.seen.insert(2, seen);
+        seeing.saw(1, seen);
+        seeing.saw(2, seen);
         assert_eq!(seeing.reached(), [seen]);
-        seeing.seen.insert(3, other);
+        seeing.saw(3, other);
         assert!(seeing.reached().is_empty());
-        seeing.seen.remove(&3);
+        seeing.closed(3);
         assert_eq!(seeing.reached(), [seen]);
-        seeing.seen.remove(&1);
-        seeing.seen.remove(&2);
+        seeing.closed(1);
+        assert_eq!(
+            seeing.reached(),
+            [seen],
+            "one of the two links still sees it"
+        );
+        seeing.closed(2);
         assert_eq!(seeing.reached(), [guessed]);
     }
 
@@ -3085,7 +3222,8 @@ mod tests {
             let unmet = async |outside: &str, asker: &Arc<Links>| {
                 let mine: SocketAddr = outside.parse().unwrap();
                 asker.publish(|seeing| {
-                    seeing.seen = HashMap::from([(0, mine)]);
+                    *seeing = Seeing::default();
+                    seeing.saw(0, mine);
                 });
                 let at = ["203.0.113.7:9100", "192.168.0.7:9100"];
                 peer.introduced(&key, at.map(|at| at.parse().unwrap()).to_vec());
@@ -3450,6 +3588,54 @@ mod tests {
             while !carried.said().is_empty() {
                 posted.changed().await.unwrap();
             }
+        });
+    }
+
+    #[test]
+    fn a_link_that_comes_or_goes_wakes_only_the_peers_that_carry_a_word_about_its_key() {
+        runtime::Runner::default().start(|context| async move {
+            let asking = PrivateKey::from_seed(1).public_key();
+            let asked = PrivateKey::from_seed(2).public_key();
+            let bystander = PrivateKey::from_seed(3).public_key();
+            let (coordinator, key, meeting) = coordinated(&context);
+            coordinator.served(vec![("ducktape/blobs".into(), 7)]);
+            let carrying = started(&context.child("asked"), 2, Vec::new());
+            meeting(&carrying);
+            coordinator.linked(&asked).await;
+            let beside = started(&context.child("bystander"), 3, Vec::new());
+            meeting(&beside);
+            let mut lanes = beside.told_lanes(&key);
+            lanes.wait_for(Option::is_some).await.unwrap();
+            let bystander = coordinator.known(&bystander).unwrap();
+            let carried = coordinator.known(&asked).unwrap();
+            let changed = bystander.changed.subscribe();
+            let posted = bystander.posted.subscribe();
+            let mut told = carried.posted.subscribe();
+
+            let asker = started(&context.child("asker"), 1, Vec::new());
+            meeting(&asker);
+            coordinator.linked(&asking).await;
+            let written: Vec<SocketAddr> = vec!["203.0.113.7:9100".parse().unwrap()];
+            let ask = Said::Introduce {
+                to: asked.as_ref().to_vec(),
+                addrs: control::written(&written),
+                reply: true,
+            };
+            let link = coordinator.known(&asking).unwrap().live().unwrap();
+            coordinator.heard(&asking, link.stable_id(), ask);
+            assert_eq!(carried.said().len(), 1);
+            assert_eq!(carried.askers().len(), 1);
+            coordinator.unlink(&asking);
+            while !carried.said().is_empty() {
+                told.changed().await.unwrap();
+            }
+            assert!(
+                carried.askers().is_empty(),
+                "an asker that left is answered no more"
+            );
+            coordinator.unpeered(vec![asking]);
+            assert!(!changed.has_changed().unwrap(), "no one asked about it");
+            assert!(!posted.has_changed().unwrap(), "it holds no word of it");
         });
     }
 

@@ -1,63 +1,16 @@
-//! Node storage reads: physical bytes from the filesystem, the blob log's own accounting and
-//! logical state counted from the confirmed view, all off the executor, one count at a time.
+//! Node storage reads: physical bytes from the filesystem, the blob log's own accounting and what
+//! each namespace of the confirmed state holds, as the state store keeps it, off the executor.
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use abi::{ProgramId, Refusal, Scan, reason};
-use host::Layer;
-use tokio::sync::{mpsc, oneshot};
+use abi::ProgramId;
 
 use crate::home::STORE_DIRS;
 use crate::view::View;
 use crate::wire::MOST_LISTED;
-use crate::wire::storage::{
-    Ask, BlobLog, Disk, Holding, HoldingKey, HoldingsAsk, HoldingsPage, Namespace, NamespacePage,
-    Page, WorkspaceEntry,
-};
-use crate::{Context, Daemon, Error, Result};
-
-const STATE_ROWS_PER_READ: u64 = 4096;
-
-pub(crate) type Count = Box<dyn FnOnce() + Send>;
-
-pub(crate) struct Counting(mpsc::UnboundedSender<Count>);
-
-impl Counting {
-    pub(crate) fn new() -> (Counting, mpsc::UnboundedReceiver<Count>) {
-        let (asks, counts) = mpsc::unbounded_channel();
-        (Counting(asks), counts)
-    }
-
-    async fn count<T: Send + 'static>(
-        &self,
-        work: impl FnOnce() -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        let (answer, answered) = oneshot::channel();
-        let count: Count = Box::new(move || {
-            if !answer.is_closed() {
-                let _ = answer.send(work());
-            }
-        });
-        self.0.send(count).map_err(|_| Error::Stopped)?;
-        answered
-            .await
-            .map_err(|_| Error::Offloaded("the count ended without an answer".to_owned()))?
-    }
-}
-
-pub(crate) async fn counting(mut counts: mpsc::UnboundedReceiver<Count>) {
-    while let Some(count) = counts.recv().await {
-        if let Err(error) = crate::offload(count).await {
-            tracing::warn!(
-                target: "ducktape::http",
-                event = "count_failed",
-                %error,
-                "a storage count ended without its answer"
-            );
-        }
-    }
-}
+use crate::wire::storage::{Ask, BlobLog, Disk, Namespace, NamespacePage, Page, WorkspaceEntry};
+use crate::{Context, Daemon, Result};
 
 struct Measured {
     disk: Option<Disk>,
@@ -86,12 +39,7 @@ impl<E: Context> Daemon<E> {
         let node_key = self.halo.me().as_ref().to_vec();
         let observed_at_ms = self.now();
         let tip_height = view.tip().height;
-        let counts_rows = ask.namespace_limit > 0;
-        let measure = move || measured(&dir, &blobs, &view, &ask);
-        let measured = match counts_rows {
-            true => self.counting.count(measure).await?,
-            false => crate::offload(measure).await??,
-        };
+        let measured = crate::offload(move || measured(&dir, &blobs, &view, &ask)).await??;
         Ok(Page {
             node_key,
             observed_at_ms,
@@ -101,65 +49,6 @@ impl<E: Context> Daemon<E> {
             blobs: measured.blobs,
             namespaces: measured.namespaces,
         })
-    }
-}
-
-impl<E: Context> Daemon<E> {
-    pub async fn blob_holdings(
-        &self,
-        ask: HoldingsAsk,
-    ) -> Result<std::result::Result<HoldingsPage, Refusal>> {
-        if ask.limit == 0 {
-            return Ok(Err(Refusal::new(
-                reason::INVALID_INPUT,
-                "a holdings page lists at least one group: limit is 1 or more",
-            )));
-        }
-        let view = self.view()?;
-        let blobs = self.blobs.store().clone();
-        let node_key = self.halo.me().as_ref().to_vec();
-        let observed_at_ms = self.now();
-        let tip_height = view.tip().height;
-        let holdings = self
-            .counting
-            .count(move || {
-                let source = view.source();
-                Ok(host::holdings(&source.view(Layer::Confirmed), &blobs)?)
-            })
-            .await?;
-        let mut page = HoldingsPage {
-            node_key,
-            observed_at_ms,
-            tip_height,
-            named_blobs: holdings.named_blobs,
-            named_bytes: holdings.named_bytes,
-            absent_blobs: holdings.absent_blobs,
-            groups: holdings.groups.len() as u64,
-            rows: Vec::new(),
-            next: None,
-        };
-        let mut rows = holdings
-            .groups
-            .into_iter()
-            .map(|(key, counted)| Holding {
-                key: HoldingKey {
-                    holder: key.holder,
-                    kind: key.kind,
-                    alone: key.alone,
-                    on_lines: key.on_lines,
-                },
-                blobs: counted.blobs,
-                bytes: counted.bytes,
-                sole_blobs: counted.sole_blobs,
-                sole_bytes: counted.sole_bytes,
-            })
-            .filter(|row| ask.after.as_ref().is_none_or(|after| row.key > *after));
-        let limit = ask.limit.min(MOST_LISTED) as usize;
-        page.rows.extend(rows.by_ref().take(limit));
-        if rows.next().is_some() {
-            page.next = page.rows.last().map(|row| row.key.clone());
-        }
-        Ok(Ok(page))
     }
 }
 
@@ -259,58 +148,24 @@ fn namespaces<E: Context>(view: &Arc<View<E>>, ask: &Ask) -> Result<NamespacePag
         return Ok(page);
     }
     let after = ask.namespace_after.as_deref();
-    let state = source.view(Layer::Confirmed);
     let mut rows = held
         .into_iter()
         .filter(|(namespace, _)| after.is_none_or(|after| namespace.as_str() > after));
     let limit = ask.namespace_limit.min(MOST_LISTED) as usize;
     for (namespace, programs) in rows.by_ref().take(limit) {
-        page.rows.push(counted(&state, namespace, programs)?);
+        let held = source.totals(&namespace)?;
+        page.rows.push(Namespace {
+            namespace,
+            programs,
+            keys: held.keys,
+            key_bytes: held.key_bytes,
+            value_bytes: held.value_bytes,
+        });
     }
     if rows.next().is_some() {
         page.next = page.rows.last().map(|row| row.namespace.clone());
     }
     Ok(page)
-}
-
-fn counted(
-    state: &state::View<'_>,
-    namespace: String,
-    programs: Vec<ProgramId>,
-) -> Result<Namespace> {
-    let mut row = Namespace {
-        namespace,
-        programs,
-        keys: 0,
-        key_bytes: 0,
-        value_bytes: 0,
-    };
-    let mut lo = Vec::new();
-    loop {
-        let scan = Scan {
-            lo,
-            hi: None,
-            reverse: false,
-            limit: Some(STATE_ROWS_PER_READ),
-        };
-        let entries = state
-            .scan(&row.namespace, &scan)
-            .map_err(host::Error::from)?;
-        for entry in &entries {
-            row.keys += 1;
-            row.key_bytes += entry.key.len() as u64;
-            row.value_bytes += entry.value.len() as u64;
-        }
-        let read_the_rest = (entries.len() as u64) < STATE_ROWS_PER_READ;
-        let Some(last) = entries.into_iter().next_back() else {
-            return Ok(row);
-        };
-        if read_the_rest {
-            return Ok(row);
-        }
-        lo = last.key;
-        lo.push(0);
-    }
 }
 
 #[cfg(test)]

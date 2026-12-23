@@ -49,20 +49,33 @@ fn blobs_are_read_by_a_member_or_by_a_reader_that_holds_an_account() {
 }
 
 #[test]
-fn a_pass_rides_in_its_header_or_its_query_parameter() {
-    let request = |uri: &str, header: Option<&str>| {
+fn a_pass_is_read_of_its_header_a_sockets_protocols_and_an_earlier_apps_url() {
+    let request = |uri: &str, header: Option<(&str, &str)>| {
         let mut request = axum::http::Request::builder().uri(uri);
-        if let Some(header) = header {
-            request = request.header(READ_HEADER, header);
+        if let Some((name, value)) = header {
+            request = request.header(name, value);
         }
-        request.body(()).unwrap().into_parts().0
+        carried(&request.body(()).unwrap().into_parts().0)
     };
-    let none = request("/v1/blocks", None);
-    assert_eq!(carried(&none), None);
-    let headed = request("/v1/blocks", Some("ab"));
-    assert_eq!(carried(&headed).as_deref(), Some("ab"));
-    let socket = request("/v1/watch/chat?keys&read=cd", None);
-    assert_eq!(carried(&socket).as_deref(), Some("cd"));
+    assert_eq!(request("/v1/blocks", None), None);
+    let headed = request("/v1/blocks", Some((READ_HEADER, "ab")));
+    assert_eq!(headed.as_deref(), Some("ab"));
+    let offered = crate::wire::socket_protocols("cd").join(", ");
+    let socket = request(
+        "/v1/watch/chat?keys",
+        Some(("sec-websocket-protocol", &offered)),
+    );
+    assert_eq!(socket.as_deref(), Some("cd"));
+    let bare = request(
+        "/v1/watch/chat?keys",
+        Some(("sec-websocket-protocol", crate::wire::SOCKET_PROTOCOL)),
+    );
+    assert_eq!(bare, None);
+    let earlier = request("/v1/watch/chat?keys&read=ef", None);
+    assert_eq!(earlier.as_deref(), Some("ef"));
+    let both = request("/v1/watch/chat?read=ef", Some((READ_HEADER, "ab")));
+    assert_eq!(both.as_deref(), Some("ab"));
+    assert_eq!(request("/v1/watch/chat?spread=ef", None), None);
 }
 
 #[test]

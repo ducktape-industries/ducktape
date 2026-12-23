@@ -1,4 +1,5 @@
 use abi::Root;
+use commonware_consensus::simplex::Listening;
 use commonware_cryptography::certificate::Scheme as _;
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_p2p::{Blocker, Receiver, Sender};
@@ -49,6 +50,7 @@ pub struct Membership<E: Context, S: Sender, R: Receiver, B, C> {
     chain: C,
     votes: Votes,
     pace: Pace,
+    listening: Listening<PublicKey>,
     engine: Option<Engine>,
     swept: Option<Swept<E>>,
     seats: mpsc::UnboundedSender<Signal>,
@@ -101,6 +103,7 @@ where
             chain,
             votes: Votes::default(),
             pace,
+            listening: Listening::default(),
             engine: None,
             swept: None,
             seats,
@@ -180,6 +183,7 @@ where
                 votes: self.votes.clone(),
                 opening,
                 pace: self.pace.clone(),
+                listening: self.listening.clone(),
             },
             lanes,
             &self.marshal,

@@ -13,7 +13,7 @@ use consensus::MarshalMailbox;
 use futures::TryStreamExt as _;
 use host::Tip;
 use node::Node;
-use state::{Serving, Source as _, SyncRequest, SyncResponse, SyncTarget};
+use state::{Indexes, Log, Serving, Source as _, SyncRequest, SyncResponse, SyncTarget};
 
 use crate::wire::{Head, Manifest, Request, Response};
 use crate::{Anchor, Context};
@@ -38,6 +38,7 @@ pub struct Published<E: Context> {
     tip: Tip,
     anchor: Option<Anchor>,
     programs: BTreeMap<ProgramId, Arc<Serving<E>>>,
+    indexes: Indexes,
     rules: Vec<u8>,
 }
 
@@ -60,6 +61,7 @@ impl<E: Context> Published<E> {
             tip: node.tip()?,
             anchor,
             programs,
+            indexes: node.host().store().indexes(),
             rules: abi::encode(node.recovery()),
         })
     }
@@ -70,6 +72,11 @@ impl<E: Context> Published<E> {
 
     pub fn serving(&self, program: &str) -> Option<&Arc<Serving<E>>> {
         self.programs.get(program)
+    }
+
+    pub fn log(&self, program: &str, closed: &Published<E>) -> Option<Log<E>> {
+        let serving = self.programs.get(program)?.clone();
+        Some(Log::new(serving, Some(closed.indexes.of(program))))
     }
 }
 

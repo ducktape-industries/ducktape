@@ -9,7 +9,7 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code};
 use bytes::Bytes;
-use futures::{SinkExt as _, StreamExt as _};
+use futures::{Sink, SinkExt as _, Stream, StreamExt as _};
 use halo::{Class, Pacer};
 use live_wire::{
     Alias, Control, DatagramHeader, Ending, GroupHeader, Heard, IDLE, KEEP_ALIVE,
@@ -18,7 +18,7 @@ use live_wire::{
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::futures::Notified;
 use tokio::sync::{Notify, mpsc, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 use super::Config;
 use super::backlog::{Backlog, Taken};
@@ -698,11 +698,22 @@ impl Link {
 
     pub fn ws(socket: WebSocket, config: &Config) -> Link {
         let (sink, stream) = socket.split();
+        Link::websocket(sink, stream, config)
+    }
+
+    fn websocket<W, R, Failed>(sink: W, stream: R, config: &Config) -> Link
+    where
+        W: Sink<Message> + Send + Unpin + 'static,
+        R: Stream<Item = Result<Message, Failed>> + Send + Unpin + 'static,
+        Failed: Send + 'static,
+    {
         let (inbound, receiving) = mpsc::channel(config.session_inbound.get());
         let (outlet, egress) = outlet(config);
         let closing = egress.closing.clone();
-        let readers = vec![tokio::spawn(ws_reading(stream, inbound))];
-        let writer = tokio::spawn(ws_writing(sink, egress, *config));
+        let mut halves = JoinSet::new();
+        halves.spawn(ws_reading(stream, inbound));
+        halves.spawn(ws_writing(sink, egress, *config));
+        let ended = async move { while halves.join_next().await.is_some() {} };
         Link {
             inbound: receiving,
             outlet,
@@ -710,33 +721,37 @@ impl Link {
             path: "ws",
             closing,
             linger: config.linger,
-            readers,
-            writer: Some(writer),
+            readers: Vec::new(),
+            writer: Some(tokio::spawn(ended)),
             connection: None,
             open: None,
         }
     }
 }
 
-type WsStream = futures::stream::SplitStream<WebSocket>;
-type WsSink = futures::stream::SplitSink<WebSocket, Message>;
-
 /// Reads the socket until it closes, fails, or is silent for `IDLE`: the websocket's idle limit
-/// is the QUIC transport's, and a client pings within it (the pong is the socket's own).
-async fn ws_reading(mut stream: WsStream, inbound: mpsc::Sender<Inbound>) {
+/// is the QUIC transport's, and a client pings within it (the pong is the socket's own). What
+/// comes once the session takes no more is dropped, not left unread: a socket let go with bytes
+/// unread is reset, and a reset takes the last message from a client that has not read it yet.
+async fn ws_reading<R, Failed>(mut stream: R, inbound: mpsc::Sender<Inbound>)
+where
+    R: Stream<Item = Result<Message, Failed>> + Unpin,
+{
     let mut counting: HashMap<(Alias, u64), u32> = HashMap::new();
+    let mut takes = true;
     while let Ok(Some(message)) = tokio::time::timeout(IDLE, stream.next()).await {
         let events = match message {
-            Ok(Message::Binary(bytes)) => ws_arrived(bytes, &mut counting),
-            Ok(Message::Ping(_) | Message::Pong(_)) => continue,
-            Ok(Message::Text(_)) => vec![Inbound::Garbled],
-            Ok(Message::Close(_)) | Err(_) => vec![Inbound::Closed],
+            Ok(Message::Close(_)) | Err(_) => break,
+            Ok(Message::Binary(bytes)) if takes => ws_arrived(bytes, &mut counting),
+            Ok(Message::Text(_)) if takes => vec![Inbound::Garbled],
+            Ok(_) => continue,
         };
         for event in events {
-            let ends = matches!(event, Inbound::Closed | Inbound::Garbled);
+            let garbled = matches!(event, Inbound::Garbled);
             let delivered = inbound.send(event).await.is_ok();
-            if ends || !delivered {
-                return;
+            takes = delivered && !garbled;
+            if !takes {
+                break;
             }
         }
     }
@@ -857,7 +872,10 @@ pub(super) fn ws_group_frames(
     frames
 }
 
-async fn ws_writing(mut sink: WsSink, mut egress: Egress, config: Config) {
+async fn ws_writing<W>(mut sink: W, mut egress: Egress, config: Config)
+where
+    W: Sink<Message> + Unpin,
+{
     let mut ping = tokio::time::interval(KEEP_ALIVE);
     let mut backlog = serial_backlog(config);
     loop {
@@ -1102,6 +1120,60 @@ mod tests {
         finish.send(()).unwrap();
         ended.await.unwrap();
         assert!(futures::FutureExt::now_or_never(links.closed()).is_some());
+    }
+
+    type FromClient = Result<Message, std::convert::Infallible>;
+
+    /// A websocket session whose last message is `last`, dropped by the relay: what holds the
+    /// relay open, and the client's two ends.
+    fn let_go(
+        last: Control,
+    ) -> (
+        watch::Sender<()>,
+        futures::channel::mpsc::Sender<FromClient>,
+        futures::channel::mpsc::Receiver<Message>,
+    ) {
+        let (to_node, stream) = futures::channel::mpsc::channel(0);
+        let (sink, from_node) = futures::channel::mpsc::channel(8);
+        let mut link = Link::websocket(sink, stream, &Config::default());
+        let (links, open) = watch::channel(());
+        link.held_open(open);
+        link.outlet.send(Out::Control(last));
+        (links, to_node, from_node)
+    }
+
+    #[tokio::test]
+    async fn a_websocket_is_let_go_once_its_client_answered_the_close_and_not_before() {
+        let last = Control::GoAway { in_ms: 1 };
+        let (links, mut to_node, mut from_node) = let_go(last.clone());
+        let mut heard = Vec::new();
+        loop {
+            match from_node.next().await.unwrap() {
+                Message::Ping(_) => {}
+                Message::Binary(bytes) => heard.push(abi::decode::<WsFrame>(&bytes).unwrap()),
+                Message::Close(_) => break,
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(heard, [WsFrame::Control(last)]);
+        for on_its_way in [Message::Pong(Bytes::new()), Message::Text("late".into())] {
+            to_node.send(Ok(on_its_way)).await.unwrap();
+        }
+        assert!(futures::FutureExt::now_or_never(links.closed()).is_none());
+        to_node.send(Ok(Message::Close(None))).await.unwrap();
+        links.closed().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_websocket_whose_client_never_answers_the_close_is_let_go_at_linger() {
+        let began = tokio::time::Instant::now();
+        let (links, to_node, _from_node) = let_go(Control::GoAway { in_ms: 1 });
+        links.closed().await;
+        let took = began.elapsed();
+        assert!(took >= Config::default().linger && took < KEEP_ALIVE);
+        while !to_node.is_closed() {
+            tokio::task::yield_now().await;
+        }
     }
 
     #[test]

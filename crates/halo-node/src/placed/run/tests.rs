@@ -327,7 +327,6 @@ async fn an_unverified_placement_reads_its_rows_as_its_node_lists_them_without_w
         epoch_length: 64,
         epoch: 5,
         validators: vec![hex::encode([7; 32])],
-        sources: node_home::Retired,
         verify: false,
     };
     let unreachable = Client::new("http://127.0.0.1:9");
@@ -453,6 +452,21 @@ fn unfound(from: u64, through: u64) -> node_client::Result<TxFound> {
     })
 }
 
+async fn located_in<F>(
+    newest: &mut watch::Receiver<Option<Head>>,
+    anchored: u64,
+    find: impl Fn() -> F,
+) -> Result<Option<Located>, Refusal>
+where
+    F: std::future::Future<Output = node_client::Result<TxFound>>,
+{
+    let placed = |at| {
+        let found = find();
+        async move { Ok(placed_by(at, anchored, found.await.map_err(unanswered)?)) }
+    };
+    located_by(newest, placed).await
+}
+
 #[tokio::test]
 async fn a_frame_a_block_holds_is_found_at_the_next_head_and_nothing_is_asked_before_one() {
     let (newest, mut heads) = watch::channel(at(1));
@@ -462,7 +476,7 @@ async fn a_frame_a_block_holds_is_found_at_the_next_head_and_nothing_is_asked_be
         let held = located(Some(kept(Outcome::Applied { output: vec![7] })));
         async move { found(held) }
     };
-    let mut locating = Box::pin(located_by(&mut heads, 1, find));
+    let mut locating = Box::pin(located_in(&mut heads, 1, find));
     assert!(futures::poll!(&mut locating).is_pending());
     assert_eq!(finds.load(Ordering::SeqCst), 0);
     newest.send_replace(at(2));
@@ -490,7 +504,7 @@ async fn a_landing_its_restarted_node_lost_is_posted_again_once_the_heads_come_b
         pooled.fetch_add(1, Ordering::SeqCst);
         async { Ok(()) }
     };
-    let locating = located_by(&mut heads, 3, find);
+    let locating = located_in(&mut heads, 3, find);
     let mut landing = Box::pin(posted_until(locating, &mut rejoins, post));
     assert!(futures::poll!(&mut landing).is_pending());
 
@@ -540,7 +554,7 @@ async fn a_frame_no_block_holds_is_looked_up_at_each_head_and_given_up_only_past
         let through = through.load(Ordering::SeqCst);
         async move { unfound(4, through) }
     };
-    let mut locating = Box::pin(located_by(&mut heads, 3, find));
+    let mut locating = Box::pin(located_in(&mut heads, 3, find));
     newest.send_replace(at(last - 1));
     assert!(futures::poll!(&mut locating).is_pending());
     through.store(last, Ordering::SeqCst);
@@ -563,7 +577,7 @@ async fn a_frame_is_never_given_up_when_its_node_let_go_of_a_block_that_could_ho
     for answer in answers {
         let (newest, mut heads) = watch::channel(at(3));
         let find = || async move { answer() };
-        let mut locating = Box::pin(located_by(&mut heads, 3, find));
+        let mut locating = Box::pin(located_in(&mut heads, 3, find));
         newest.send_replace(at(last - 1));
         assert!(futures::poll!(&mut locating).is_pending());
         newest.send_replace(at(last));
@@ -588,7 +602,7 @@ async fn a_frame_is_not_given_up_while_the_node_looked_in_is_behind_the_end_of_i
             }
         }
     };
-    let mut locating = Box::pin(located_by(&mut heads, 3, find));
+    let mut locating = Box::pin(located_in(&mut heads, 3, find));
     newest.send_replace(at(last + 1));
     assert!(futures::poll!(&mut locating).is_pending());
     caught_up.store(1, Ordering::SeqCst);
@@ -787,7 +801,6 @@ async fn an_unverified_placement_reads_a_pinned_row_through_the_scan_it_is_given
         epoch_length: 64,
         epoch: 5,
         validators: vec![hex::encode([7; 32])],
-        sources: node_home::Retired,
         verify: false,
     };
     let unreachable = Client::new("http://127.0.0.1:9");

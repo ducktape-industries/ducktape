@@ -15,12 +15,11 @@ use live_wire::{
     RequestId, Speaker, Start, Track, Welcome, well_named,
 };
 
-use abi::ProgramId;
 use abi::live::{Grant, pattern_covers};
 
-use super::grants::{Act, watch_patterns};
+use super::grants::{Act, Rows, Whose, watch_patterns};
 use super::lane::ToPeer;
-use super::said::{Borne, Said, Topic, Voice, Word, Wording, Words};
+use super::said::{Borne, Judged, Said, Standing, Standings, Topic, Voice, Word, Wording, Words};
 use super::session::{Out, Outlet};
 use super::table::Dirty;
 
@@ -183,15 +182,6 @@ impl Published {
     }
 }
 
-/// A peer's word as it stands, whether or not the chain bears it out now.
-#[derive(Clone, Debug)]
-struct Standing {
-    word: Word,
-    voice: Arc<Voice>,
-    /// Said as a member: it falls with the membership.
-    member: bool,
-}
-
 /// A standing word to read again on the chain.
 #[derive(Clone, Debug)]
 pub struct Recheck {
@@ -302,6 +292,7 @@ pub struct Session {
     pub watching: HashMap<RequestId, String>,
     /// The asks refused for want of a grant alone, held until a block's grant covers them.
     pub waiting: HashMap<RequestId, Ask>,
+    acts: Option<Rows>,
 }
 
 #[derive(Clone)]
@@ -342,16 +333,17 @@ pub struct State {
     chain: String,
     /// Subscriptions held across the sessions, moved only where a session's `subscribed` is.
     subscriptions: usize,
-    tracks: HashMap<Track, Published>,
+    tracks: BTreeMap<Track, Published>,
     aliases: HashMap<Alias, Track>,
     next_alias: Alias,
     watches: HashMap<String, Vec<Watcher>>,
+    waits: HashMap<String, BTreeSet<(SessionId, RequestId)>>,
     sessions: HashMap<SessionId, Session>,
     next_session: SessionId,
     going_away: bool,
     /// What each peer says over the live lane. A remote track, and a peer's place among a local
     /// track's subscribers, are each here because a word in this table is borne out.
-    said: HashMap<PublicKey, BTreeMap<Topic, Standing>>,
+    standings: Standings,
     /// Per peer whose control stream just reopened, what it said before that its resync has not
     /// yet repeated: whatever is left when its end marker arrives is stale and ended.
     resyncing: HashMap<PublicKey, BTreeSet<Topic>>,
@@ -405,14 +397,15 @@ impl State {
     pub fn new(chain: String, metrics: Metrics) -> State {
         State {
             chain,
-            tracks: HashMap::new(),
+            tracks: BTreeMap::new(),
             aliases: HashMap::new(),
             next_alias: 1,
             watches: HashMap::new(),
+            waits: HashMap::new(),
             sessions: HashMap::new(),
             next_session: 1,
             going_away: false,
-            said: HashMap::new(),
+            standings: Standings::default(),
             resyncing: HashMap::new(),
             subscriptions: 0,
             metrics,
@@ -427,6 +420,7 @@ impl State {
         self.metrics.subscriptions.set(self.subscriptions as i64);
     }
 
+    #[cfg(test)]
     pub fn session(&self, id: SessionId) -> Option<&Session> {
         self.sessions.get(&id)
     }
@@ -439,8 +433,62 @@ impl State {
         self.going_away && self.sessions.is_empty()
     }
 
-    pub fn sessions(&self) -> impl Iterator<Item = (SessionId, &Session)> {
-        self.sessions.iter().map(|(id, session)| (*id, session))
+    pub fn sessions(&self, ids: &BTreeSet<SessionId>) -> Vec<(SessionId, Vec<u8>, Account)> {
+        ids.iter()
+            .filter_map(|id| {
+                let session = self.sessions.get(id)?;
+                match &session.speaker {
+                    Some(Speaker::Client { key, .. }) => Some((*id, key.clone(), session.account)),
+                    Some(Speaker::Guest { .. } | Speaker::Leader) | None => None,
+                }
+            })
+            .collect()
+    }
+
+    pub fn session_acts(&mut self, id: SessionId, rows: Rows) {
+        if let Some(session) = self.sessions.get_mut(&id) {
+            session.acts = Some(rows);
+        }
+    }
+
+    pub fn sessions_reading(&self, moved: impl Fn(&Rows) -> bool) -> BTreeSet<SessionId> {
+        self.sessions
+            .iter()
+            .filter(|(_, session)| session.acts.as_ref().is_some_and(&moved))
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    pub fn words_reading(&self, moved: impl Fn(&Rows) -> bool) -> BTreeSet<(PublicKey, Topic)> {
+        self.standings.reading(moved)
+    }
+
+    fn in_room<'a>(&'a self, room: &'a str) -> impl Iterator<Item = (&'a Track, &'a Published)> {
+        let first = Track {
+            namespace: room.to_owned(),
+            name: String::new(),
+        };
+        self.tracks
+            .range(first..)
+            .take_while(move |(track, _)| track.namespace == room)
+    }
+
+    pub fn uses(&self, room: &str) -> bool {
+        let published = self.in_room(room).next().is_some();
+        let spoken_of = self.standings.in_room(room).next().is_some();
+        let asked_of = self.watches.contains_key(room) || self.waits.contains_key(room);
+        published || spoken_of || asked_of
+    }
+
+    pub fn rooms(&self) -> BTreeSet<String> {
+        self.tracks
+            .keys()
+            .map(|track| &track.namespace)
+            .chain(self.standings.rooms())
+            .chain(self.watches.keys())
+            .chain(self.waits.keys())
+            .cloned()
+            .collect()
     }
 
     #[cfg(test)]
@@ -506,6 +554,7 @@ impl State {
                 subscribed: HashMap::new(),
                 watching: HashMap::new(),
                 waiting: HashMap::new(),
+                acts: None,
             },
         );
         let welcome = Effect::Send(
@@ -555,6 +604,9 @@ impl State {
         }
         for namespace in session.watching.values() {
             self.drop_watcher(namespace, id);
+        }
+        for (request, ask) in &session.waiting {
+            self.waits_no_more(ask.namespace(), id, *request);
         }
         effects
     }
@@ -714,7 +766,9 @@ impl State {
         if told {
             return;
         }
+        let room = ask.namespace().to_owned();
         session.waiting.insert(request, ask);
+        self.waits.entry(room).or_default().insert((id, request));
         self.tell(
             id,
             Control::Waiting {
@@ -733,23 +787,32 @@ impl State {
         let this_ask = session.waiting.get(&request) == Some(ask);
         if this_ask {
             session.waiting.remove(&request);
+            self.waits_no_more(ask.namespace(), id, request);
+        }
+    }
+
+    fn waits_no_more(&mut self, room: &str, id: SessionId, request: RequestId) {
+        let Some(waits) = self.waits.get_mut(room) else {
+            return;
+        };
+        waits.remove(&(id, request));
+        if waits.is_empty() {
+            self.waits.remove(room);
         }
     }
 
     /// The client withdrew a waiting ask of `act`'s kind (`Unpublish`, `Unsubscribe`,
     /// `Unwatch`): it is forgotten, and nothing is said. Whether one waited.
     fn withdrawn(&mut self, id: SessionId, request: RequestId, act: Act) -> bool {
-        let Some(session) = self.sessions.get_mut(&id) else {
+        let Some(session) = self.sessions.get(&id) else {
             return false;
         };
-        let waits = session
-            .waiting
-            .get(&request)
-            .is_some_and(|ask| ask.act() == act);
-        if waits {
-            session.waiting.remove(&request);
-        }
-        waits
+        let waiting = session.waiting.get(&request).cloned();
+        let Some(ask) = waiting.filter(|ask| ask.act() == act) else {
+            return false;
+        };
+        self.unwait(id, request, &ask);
+        true
     }
 
     /// `granted` is the grant check's answer, read before the lock was taken.
@@ -890,10 +953,14 @@ impl State {
 
     // ---- said by a peer ----
 
-    /// A peer's word over the live lane, read on the chain. A member's word nothing bears out stands
-    /// unheard, and is heard on the block that bears it out; a key that is no member has no
-    /// word stand unheard, and asks for no track, since nothing is sent to it.
-    pub fn said(&mut self, peer: PublicKey, said: Said, borne: Borne, member: bool) -> Vec<Effect> {
+    pub fn said(
+        &mut self,
+        peer: PublicKey,
+        said: Said,
+        judged: Judged,
+        member: bool,
+    ) -> Vec<Effect> {
+        let borne = judged.borne;
         let Said { topic, word, voice } = said;
         let track = &topic.track;
         let taken = match word {
@@ -937,11 +1004,9 @@ impl State {
             word,
             voice,
             member,
+            judged,
         };
-        self.said
-            .entry(peer.clone())
-            .or_default()
-            .insert(topic.clone(), standing);
+        self.standings.stand(peer.clone(), topic.clone(), standing);
         effects.extend(match (word, borne) {
             (Word::Announce { mode, priority }, Borne::By(by)) => {
                 self.remote_published(peer, topic.track, by, mode, priority)
@@ -959,18 +1024,17 @@ impl State {
     /// A node asks for a track by its own alias of it, for every listener alike: under another
     /// one it holds the track anew, and nothing of it by the alias it had.
     fn asks_as(&mut self, peer: &PublicKey, track: &Track, ask: Word, effects: &mut Vec<Effect>) {
-        let Some(said) = self.said.get(peer) else {
-            return;
-        };
-        let same = said
-            .range(Topic::asks(track))
+        let same = self
+            .standings
+            .asks_of(peer, track)
             .next()
             .is_none_or(|(_, standing)| standing.word == ask);
         if same {
             return;
         }
-        let former: Vec<Topic> = said
-            .range(Topic::asks(track))
+        let former: Vec<Topic> = self
+            .standings
+            .asks_of(peer, track)
             .map(|(topic, _)| topic.clone())
             .collect();
         effects.extend(self.sweep(peer, former));
@@ -978,16 +1042,18 @@ impl State {
 
     /// A word that stands, read again on the chain: heard once it is borne out, and unheard
     /// once it is not. One said again meanwhile in another voice was read for itself.
-    pub fn rechecked_word(&mut self, recheck: Recheck, borne: Borne) -> Vec<Effect> {
+    pub fn rechecked_word(&mut self, recheck: Recheck, judged: Judged) -> Vec<Effect> {
         let Recheck {
             from, topic, voice, ..
         } = recheck;
-        let Some(standing) = self.said.get(&from).and_then(|said| said.get(&topic)) else {
+        let Some(standing) = self.standings.get_mut(&from, &topic) else {
             return Vec::new();
         };
         if standing.voice != voice {
             return Vec::new();
         }
+        let borne = judged.borne;
+        standing.judged = judged;
         let (word, member) = (standing.word, standing.member);
         match (word, borne) {
             (Word::Announce { mode, priority }, Borne::By(by)) => {
@@ -1014,7 +1080,7 @@ impl State {
             (Word::Announce { .. }, Borne::Unnamed) | (_, Borne::No(_)) => {
                 let effects = self.unheard(&from, &topic);
                 if !member {
-                    self.forget(&from, &topic);
+                    self.standings.forget(&from, &topic);
                 }
                 effects
             }
@@ -1023,34 +1089,26 @@ impl State {
 
     /// The words standing that what a block moved could bear out or not any more.
     pub fn standing(&self, dirty: &Dirty) -> Vec<Recheck> {
-        let mut found = Vec::new();
-        for (from, said) in &self.said {
-            for (topic, standing) in said {
-                let regranted = dirty
-                    .programs
-                    .iter()
-                    .any(|program| of_program(&topic.track.namespace, program));
-                if regranted || standing.voice.moved_by(dirty) {
-                    found.push(Recheck {
-                        from: from.clone(),
-                        topic: topic.clone(),
-                        voice: standing.voice.clone(),
-                        member: standing.member,
-                    });
-                }
-            }
+        let mut found: BTreeSet<(&PublicKey, &Topic)> = BTreeSet::new();
+        for (room, whose) in &dirty.rooms {
+            found.extend(self.standings.in_room(room).filter(|(peer, topic)| {
+                let standing = self.standings.get(peer, topic);
+                standing.is_some_and(|standing| whose.meets(&standing.judged.decides))
+            }));
         }
+        found.extend(dirty.words.iter().map(|(peer, topic)| (peer, topic)));
         found
-    }
-
-    fn forget(&mut self, peer: &PublicKey, topic: &Topic) {
-        let Some(said) = self.said.get_mut(peer) else {
-            return;
-        };
-        said.remove(topic);
-        if said.is_empty() {
-            self.said.remove(peer);
-        }
+            .into_iter()
+            .filter_map(|(peer, topic)| {
+                let standing = self.standings.get(peer, topic)?;
+                Some(Recheck {
+                    from: peer.clone(),
+                    topic: topic.clone(),
+                    voice: standing.voice.clone(),
+                    member: standing.member,
+                })
+            })
+            .collect()
     }
 
     /// What a peer's word held here is let go: its track ends for our subscribers, its ask is
@@ -1138,7 +1196,7 @@ impl State {
 
     /// The peer takes a word back: its track is down, or a listener of its gone.
     pub fn unsaid(&mut self, peer: &PublicKey, topic: &Topic) -> Vec<Effect> {
-        self.forget(peer, topic);
+        self.standings.forget(peer, topic);
         let track = self.tracks.get_mut(&topic.track);
         if let (Act::Subscribe, None, Some(held)) = (topic.act, topic.listener, track) {
             held.behind.remove(peer);
@@ -1173,11 +1231,9 @@ impl State {
         self.aliases.remove(&held.alias);
         if let Origin::Local(publisher) = held.origin {
             // Every peer hears the track go down, whether its ask was heard or stood unheard.
-            for said in self.said.values_mut() {
-                said.extract_if(Topic::asks(track), |_, _| true)
-                    .for_each(drop);
+            for (peer, topic) in self.standings.asked(track) {
+                self.standings.forget(&peer, &topic);
             }
-            self.said.retain(|_, said| !said.is_empty());
             if let Some(session) = self.sessions.get_mut(&publisher) {
                 session.published.remove(&held.request);
             }
@@ -1544,7 +1600,7 @@ impl State {
         let mut effects = Vec::new();
         if let Some(track) = self.remote_request(peer, request) {
             self.end_track(&track, reason, &mut effects);
-            self.forget(peer, &Topic::announce(track));
+            self.standings.forget(peer, &Topic::announce(track));
         }
         effects
     }
@@ -1675,10 +1731,8 @@ impl State {
 
     /// A node takes back an ask it made in the plain words.
     pub fn node_unsubscribed(&mut self, peer: &PublicKey, request: RequestId) -> Vec<Effect> {
-        let Some(topic) = self.plainly_asked(peer, request) else {
-            return Vec::new();
-        };
-        self.unsaid(peer, &topic)
+        let own = self.standings.own_ask(peer, request);
+        own.map_or_else(Vec::new, |topic| self.unsaid(peer, &topic))
     }
 
     /// How many subscribers a node's ask in the plain words stands for moved.
@@ -1689,7 +1743,7 @@ impl State {
         count: u32,
     ) -> Vec<Effect> {
         let mut effects = Vec::new();
-        let Some(topic) = self.plainly_asked(peer, request) else {
+        let Some(topic) = self.standings.own_ask(peer, request) else {
             return effects;
         };
         if let Some(held) = self.tracks.get_mut(&topic.track) {
@@ -1697,15 +1751,6 @@ impl State {
         }
         self.count_moved(&topic.track, &mut effects);
         effects
-    }
-
-    fn plainly_asked(&self, peer: &PublicKey, request: RequestId) -> Option<Topic> {
-        let asked = Word::Ask { request };
-        let (topic, _) = self.said.get(peer)?.iter().find(|(topic, standing)| {
-            let plain = topic.listener.is_none();
-            plain && standing.word == asked
-        })?;
-        Some(topic.clone())
     }
 
     fn drop_subscriber(
@@ -1813,15 +1858,13 @@ impl State {
         if let Some(session) = self.sessions.get_mut(&id) {
             session.watching.insert(request, namespace.clone());
         }
-        let mut up: Vec<(Track, Account, Mode)> = self
-            .tracks
-            .iter()
-            .filter(|(track, _)| track.namespace == namespace && watcher.hears(&track.name))
+        let up: Vec<(Track, Account, Mode)> = self
+            .in_room(&namespace)
+            .filter(|(track, _)| watcher.hears(&track.name))
             .map(|(track, held)| (track.clone(), held.by, held.mode))
             .collect();
         self.watches.entry(namespace).or_default().push(watcher);
         self.tell(id, Control::Watching { request }, &mut effects);
-        up.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
         for (track, by, mode) in up {
             self.tell(
                 id,
@@ -1866,17 +1909,14 @@ impl State {
         };
         let was = watcher.patterns.clone();
         let mut effects = Vec::new();
-        let mut moved: Vec<(Track, Account, Mode, bool)> = self
-            .tracks
-            .iter()
-            .filter(|(track, _)| track.namespace == *namespace)
+        let moved: Vec<(Track, Account, Mode, bool)> = self
+            .in_room(namespace)
             .filter_map(|(track, held)| {
                 let before = covered(&was, &track.name);
                 let now = covered(&patterns, &track.name);
                 (before != now).then(|| (track.clone(), held.by, held.mode, now))
             })
             .collect();
-        moved.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
         for (track, by, mode, up) in moved {
             self.tell(
                 id,
@@ -2363,79 +2403,64 @@ impl State {
         });
     }
 
-    pub fn requested_programs(&self) -> BTreeSet<ProgramId> {
-        let mut programs = BTreeSet::new();
-        for session in self.sessions.values() {
-            let namespaces = session
-                .published
-                .values()
-                .chain(session.subscribed.values())
-                .map(|track| track.namespace.as_str())
-                .chain(session.watching.values().map(String::as_str))
-                .chain(session.waiting.values().map(Ask::namespace));
-            for namespace in namespaces {
-                for place in super::grants::places(namespace) {
-                    programs.insert(place.program.to_owned());
+    pub fn requests_in(
+        &self,
+        room: &str,
+        whose: &Whose,
+    ) -> Vec<(SessionId, RequestId, Held, Account)> {
+        let mut requests: Vec<(SessionId, RequestId, Held)> = Vec::new();
+        for (track, published) in self.in_room(room) {
+            if let Origin::Local(id) = published.origin {
+                requests.push((id, published.request, Held::Published(track.clone())));
+            }
+            for subscriber in &published.subscribers {
+                if let Subscriber::Local { session, request } = subscriber {
+                    requests.push((*session, *request, Held::Subscribed(track.clone())));
                 }
             }
         }
-        programs
-    }
-
-    /// Every request that lives in `program`'s rooms, as the thing it holds, in the order a
-    /// grant re-check takes them (`Held::rank`), then by session and request, so one block's
-    /// re-check reads the same way every time.
-    pub fn requests_in(&self, program: &str) -> Vec<(SessionId, RequestId, Held)> {
-        let in_program = |namespace: &str| of_program(namespace, program);
-        let mut found = Vec::new();
-        for (id, session) in &self.sessions {
-            for (request, track) in &session.published {
-                if in_program(&track.namespace) {
-                    found.push((*id, *request, Held::Published(track.clone())));
-                }
-            }
-            for (request, track) in &session.subscribed {
-                if in_program(&track.namespace) {
-                    found.push((*id, *request, Held::Subscribed(track.clone())));
-                }
-            }
-            for (request, namespace) in &session.watching {
-                if in_program(namespace) {
-                    found.push((*id, *request, Held::Watching(namespace.clone())));
-                }
-            }
+        for watcher in self.watches.get(room).into_iter().flatten() {
+            let held = Held::Watching(room.to_owned());
+            requests.push((watcher.session, watcher.request, held));
         }
-        found.sort_by_key(|(id, request, held)| (held.rank(), *id, *request));
-        found
+        requests.sort_by_key(|(id, request, held)| (held.rank(), *id, *request));
+        requests
+            .into_iter()
+            .filter_map(|(id, request, held)| {
+                let account = self.account_of(id, whose)?;
+                Some((id, request, held, account))
+            })
+            .collect()
     }
 
-    /// Every ask waiting in `program`'s rooms, the publications first, then by session and
-    /// request: a re-check asks them again in this order, so a waiting subscription to a waiting
-    /// publication finds it up, the same way every time.
-    pub fn waiting_in(&self, program: &str) -> Vec<(SessionId, RequestId, Ask)> {
-        let mut found: Vec<(SessionId, RequestId, Ask)> = self
-            .sessions
-            .iter()
-            .flat_map(|(id, session)| {
-                session
-                    .waiting
-                    .iter()
-                    .filter(|(_, ask)| of_program(ask.namespace(), program))
-                    .map(|(request, ask)| (*id, *request, ask.clone()))
+    pub fn waiting_in(
+        &self,
+        room: &str,
+        whose: &Whose,
+    ) -> Vec<(SessionId, RequestId, Ask, Account)> {
+        let waits = self.waits.get(room).into_iter().flatten();
+        let mut found: Vec<(SessionId, RequestId, Ask, Account)> = waits
+            .filter_map(|(id, request)| {
+                let account = self.account_of(*id, whose)?;
+                let ask = self.sessions.get(id)?.waiting.get(request)?.clone();
+                Some((*id, *request, ask, account))
             })
             .collect();
-        found.sort_by_key(|(id, request, ask)| (ask.act() != Act::Publish, *id, *request));
+        found.sort_by_key(|(id, request, ask, _)| (ask.act() != Act::Publish, *id, *request));
         found
+    }
+
+    fn account_of(&self, id: SessionId, whose: &Whose) -> Option<Account> {
+        let account = self.sessions.get(&id)?.account;
+        whose.holds(account).then_some(account)
     }
 
     /// What a peer whose control stream just opened must hear to be in step: every local track
     /// up, and our asks for its tracks that local subscribers wait on. An ask out when the
     /// stream died is asked again here, and its answer is the one the waiting subscribers hear.
     pub fn resync(&self, peer: &PublicKey, wording: Wording) -> Vec<Forward> {
-        let mut tracks: Vec<(&Track, &Published)> = self.tracks.iter().collect();
-        tracks.sort_by(|a, b| a.0.cmp(b.0));
         let mut forwards = Vec::new();
-        for (track, held) in tracks {
+        for (track, held) in &self.tracks {
             match &held.origin {
                 Origin::Local(_) => {
                     forwards.extend_from_slice(self.announcing(track, held).read(wording));
@@ -2497,8 +2522,8 @@ impl State {
     /// this node keeps no peer at all.
     pub fn peers_gone(&mut self, mut seated: impl FnMut(&PublicKey) -> bool) -> Vec<Effect> {
         let gone: Vec<PublicKey> = self
-            .said
-            .keys()
+            .standings
+            .peers()
             .filter(|peer| !seated(peer))
             .cloned()
             .collect();
@@ -2513,10 +2538,10 @@ impl State {
 
     /// The peers with a word standing that they said as members.
     pub fn members_told(&self) -> Vec<PublicKey> {
-        self.said
-            .iter()
-            .filter(|(_, said)| said.values().any(|standing| standing.member))
-            .map(|(peer, _)| peer.clone())
+        self.standings
+            .peers()
+            .filter(|peer| self.standings.of(peer).any(|(_, standing)| standing.member))
+            .cloned()
             .collect()
     }
 
@@ -2541,8 +2566,9 @@ impl State {
     }
 
     fn told_by(&self, peer: &PublicKey, which: impl Fn(&Standing) -> bool) -> BTreeSet<Topic> {
-        let said = self.said.get(peer).into_iter().flatten();
-        said.filter(|(_, standing)| which(standing))
+        self.standings
+            .of(peer)
+            .filter(|(_, standing)| which(standing))
             .map(|(topic, _)| topic.clone())
             .collect()
     }
@@ -2650,13 +2676,6 @@ fn skipped(held: &Published, subscriber: &Subscriber, group: u64) -> bool {
     held.skip
         .get(subscriber)
         .is_some_and(|groups| groups.contains(&group))
-}
-
-/// Whether `namespace` is one of `program`'s rooms.
-fn of_program(namespace: &str, program: &str) -> bool {
-    super::grants::places(namespace)
-        .iter()
-        .any(|place| place.program == program)
 }
 
 /// What one stream object is to the cached group.
@@ -2789,6 +2808,31 @@ mod tests {
         }
     }
 
+    fn judged(borne: Borne, account: Account) -> Judged {
+        let mut reads = host::ReadSet::default();
+        reads.point("identity", format!("accounts/{account}").as_bytes());
+        Judged {
+            borne,
+            decides: Whose::Accounts([account].into()),
+            rows: Rows::read(reads),
+        }
+    }
+
+    fn granted(room: &str, whose: Whose) -> Dirty {
+        let mut dirty = Dirty::default();
+        dirty.room(room.to_owned(), whose);
+        dirty
+    }
+
+    fn identity_wrote(state: &State, account: Account) -> Dirty {
+        let row = format!("accounts/{account}").into_bytes();
+        let written = [("identity".to_owned(), [row].into())].into();
+        Dirty {
+            words: state.words_reading(|rows| rows.moved_by(&written)),
+            ..Dirty::default()
+        }
+    }
+
     /// `peer` announces `track`, which the chain bears out as `by`'s.
     fn announced(
         state: &mut State,
@@ -2803,7 +2847,7 @@ mod tests {
             Topic::announce(track.clone()),
             Word::Announce { mode, priority },
         );
-        state.said(peer.clone(), said, Borne::By(by), member)
+        state.said(peer.clone(), said, judged(Borne::By(by), by), member)
     }
 
     /// `peer` asks for `track` for a listener that may hear it.
@@ -2814,7 +2858,7 @@ mod tests {
         track: &Track,
     ) -> Vec<Effect> {
         let said = said(Topic::ask(track.clone(), Some(1)), Word::Ask { request });
-        state.said(peer.clone(), said, Borne::By(43), true)
+        state.said(peer.clone(), said, judged(Borne::By(43), 43), true)
     }
 
     fn state() -> State {
@@ -3068,7 +3112,7 @@ mod tests {
         state.subscribe(bob, 1, doc.clone(), Start::Latest, true);
 
         let mut heard = Vec::new();
-        for (id, request, held) in state.requests_in("chat") {
+        for (id, request, held, _) in state.requests_in(&doc.namespace, &Whose::Everyone) {
             heard.extend(told(state.rechecked(id, request, &held, None)));
         }
         let bobs: Vec<&Control> = heard
@@ -3989,18 +4033,16 @@ mod tests {
             (Topic::ask(ours.clone(), Some(2)), ask),
         ];
         for (topic, word) in words {
-            let effects = state.said(peer.clone(), said(topic, word), Borne::No(""), true);
+            let refused = judged(Borne::No(""), 43);
+            let effects = state.said(peer.clone(), said(topic, word), refused, true);
             assert!(effects.is_empty(), "no one hears of it: {effects:?}");
         }
         assert!(state.track(&theirs).is_none());
         assert_eq!(node_asks(&state, &ours), 0);
 
-        let regranted = Dirty {
-            programs: ["chat".to_owned()].into(),
-            ..Dirty::default()
-        };
+        let regranted = granted(&ours.namespace, Whose::Accounts([43].into()));
         for recheck in state.standing(&regranted) {
-            state.rechecked_word(recheck, Borne::By(43));
+            state.rechecked_word(recheck, judged(Borne::By(43), 43));
         }
         assert_eq!(state.track(&theirs).map(|held| held.by), Some(43));
         assert_eq!(node_asks(&state, &ours), 1);
@@ -4010,12 +4052,9 @@ mod tests {
             "the publisher hears of each listener the block lets hear"
         );
 
-        let moved = Dirty {
-            identity: true,
-            ..Dirty::default()
-        };
+        let moved = identity_wrote(&state, 43);
         for recheck in state.standing(&moved) {
-            state.rechecked_word(recheck, Borne::No(""));
+            state.rechecked_word(recheck, judged(Borne::No(""), 43));
         }
         assert!(state.track(&theirs).is_none());
         assert_eq!(node_asks(&state, &ours), 0);
@@ -4029,10 +4068,7 @@ mod tests {
         let peer = PrivateKey::from_seed(9).public_key();
         let doc = room("doc");
         announced(&mut state, &peer, &doc, 42, 128, true);
-        let moved = Dirty {
-            identity: true,
-            ..Dirty::default()
-        };
+        let moved = identity_wrote(&state, 42);
         let read = state.standing(&moved).remove(0);
         let again = Said {
             topic: Topic::announce(doc.clone()),
@@ -4042,9 +4078,116 @@ mod tests {
             },
             voice: Arc::new(Voice::For(client(8))),
         };
-        state.said(peer, again, Borne::By(42), true);
-        state.rechecked_word(read, Borne::No(""));
+        state.said(peer, again, judged(Borne::By(42), 42), true);
+        state.rechecked_word(read, judged(Borne::No(""), 42));
         assert!(state.track(&doc).is_some());
+    }
+
+    #[test]
+    fn a_room_answers_for_its_own_requests_of_the_accounts_asked_about() {
+        let mut state = state();
+        let elsewhere = Track {
+            namespace: "net#00000000/chat/room2".into(),
+            name: "doc".into(),
+        };
+        let doc = room("doc");
+        let alice = open(&mut state, 42, 1);
+        let bob = open(&mut state, 43, 2);
+        state.publish(alice, 1, doc.clone(), Mode::Stream, 128, true);
+        state.publish(alice, 2, elsewhere.clone(), Mode::Stream, 128, true);
+        state.subscribe(bob, 1, doc.clone(), Start::Next, true);
+        state.watch(bob, 2, doc.namespace.clone(), Some(vec!["*".into()]));
+        state.subscribe(bob, 3, room("later"), Start::Next, false);
+        state.subscribe(bob, 4, elsewhere, Start::Next, false);
+
+        let only = |account: Account| Whose::Accounts([account].into());
+        let ids = |state: &State, whose: &Whose| -> Vec<(SessionId, RequestId)> {
+            let held = state.requests_in(&doc.namespace, whose).into_iter();
+            let waiting = state.waiting_in(&doc.namespace, whose).into_iter();
+            held.map(|(id, request, _, _)| (id, request))
+                .chain(waiting.map(|(id, request, _, _)| (id, request)))
+                .collect()
+        };
+        assert_eq!(ids(&state, &only(42)), [(alice, 1)]);
+        assert_eq!(ids(&state, &only(43)), [(bob, 1), (bob, 2), (bob, 3)]);
+        assert_eq!(ids(&state, &only(44)), []);
+        assert_eq!(ids(&state, &Whose::Everyone).len(), 4);
+
+        state.unsubscribe(bob, 3);
+        assert_eq!(ids(&state, &only(43)), [(bob, 1), (bob, 2)]);
+        state.closed(bob);
+        assert!(state.waits.is_empty(), "a closed session waits for nothing");
+        state.closed(alice);
+        assert!(!state.uses(&doc.namespace), "the room holds nothing");
+    }
+
+    #[test]
+    fn a_block_has_only_the_words_its_rows_decide_read_again() {
+        let mut state = state();
+        let peer = PrivateKey::from_seed(9).public_key();
+        let other = PrivateKey::from_seed(8).public_key();
+        let publisher = open(&mut state, 42, 1);
+        let (ours, theirs) = (room("ours"), room("theirs"));
+        let elsewhere = Track {
+            namespace: "net#00000000/chat/room2".into(),
+            name: "theirs".into(),
+        };
+        state.publish(publisher, 1, ours.clone(), Mode::Stream, 128, true);
+        announced(&mut state, &peer, &theirs, 42, 128, true);
+        announced(&mut state, &peer, &elsewhere, 42, 128, true);
+        asked(&mut state, &peer, 7, &ours);
+        asked(&mut state, &other, 7, &ours);
+
+        let read = |state: &State, dirty: &Dirty| -> Vec<(PublicKey, Track)> {
+            let standing = state.standing(dirty).into_iter();
+            standing
+                .map(|recheck| (recheck.from, recheck.topic.track))
+                .collect()
+        };
+        let only = |account: Account| Whose::Accounts([account].into());
+        let of_42 = granted(&ours.namespace, only(42));
+        assert_eq!(read(&state, &of_42), [(peer.clone(), theirs.clone())]);
+        assert_eq!(read(&state, &granted(&ours.namespace, only(44))), []);
+        assert_eq!(
+            read(&state, &granted(&ours.namespace, Whose::Everyone)).len(),
+            3
+        );
+        assert_eq!(read(&state, &identity_wrote(&state, 42)).len(), 2);
+        assert_eq!(read(&state, &identity_wrote(&state, 43)).len(), 2);
+        assert_eq!(read(&state, &identity_wrote(&state, 44)), []);
+
+        state.unpublish(publisher, 1);
+        assert_eq!(
+            read(&state, &granted(&ours.namespace, Whose::Everyone)),
+            [(peer.clone(), theirs)],
+            "an ended track takes every node's ask for it along"
+        );
+        state.peers_gone(|_| false);
+        assert!(!state.uses(&ours.namespace));
+        assert!(!state.uses(&elsewhere.namespace));
+    }
+
+    #[test]
+    fn a_nodes_own_ask_is_taken_back_by_its_request_alone() {
+        let mut state = state();
+        let peer = PrivateKey::from_seed(9).public_key();
+        let publisher = open(&mut state, 42, 1);
+        let (doc, notes) = (room("doc"), room("notes"));
+        state.publish(publisher, 1, doc.clone(), Mode::Stream, 128, true);
+        state.publish(publisher, 2, notes.clone(), Mode::Stream, 128, true);
+        for (request, track) in [(7, &doc), (8, &notes)] {
+            let own = said(Topic::ask(track.clone(), None), Word::Ask { request });
+            state.said(peer.clone(), own, judged(Borne::By(43), 43), true);
+        }
+        asked(&mut state, &peer, 7, &doc);
+
+        state.node_unsubscribed(&peer, 7);
+        assert_eq!(state.track(&doc).unwrap().count(), 1, "its listener stays");
+        assert_eq!(state.track(&notes).unwrap().count(), 1);
+        state.node_unsubscribed(&peer, 8);
+        assert_eq!(state.track(&notes).unwrap().count(), 0);
+        state.node_unsubscribed(&peer, 8);
+        assert_eq!(state.track(&doc).unwrap().count(), 1);
     }
 
     #[test]
@@ -4161,7 +4304,7 @@ mod tests {
             voice: Arc::new(Voice::Plain(None)),
         };
         let counted = |count| Control::Subscribers { request: 1, count };
-        let asked = state.said(peer.clone(), ask(), Borne::Unnamed, true);
+        let asked = state.said(peer.clone(), ask(), judged(Borne::Unnamed, 43), true);
         assert_eq!(told(asked), [counted(1)]);
         assert_eq!(told(state.node_counted(&peer, 7, 3)), [counted(3)]);
         assert_eq!(
@@ -4170,12 +4313,12 @@ mod tests {
             "of no ask of its"
         );
         assert_eq!(told(state.node_unsubscribed(&peer, 7)), [counted(0)]);
-        let again = state.said(peer.clone(), ask(), Borne::Unnamed, true);
+        let again = state.said(peer.clone(), ask(), judged(Borne::Unnamed, 43), true);
         assert_eq!(told(again), [counted(1)]);
         state.node_counted(&peer, 7, 3);
         state.peer_fresh(peer.clone(), Wording::Plain);
         assert_eq!(told(state.peer_resynced(&peer)), [counted(0)]);
-        let again = state.said(peer.clone(), ask(), Borne::Unnamed, true);
+        let again = state.said(peer.clone(), ask(), judged(Borne::Unnamed, 43), true);
         assert_eq!(
             told(again),
             [counted(1)],
@@ -4193,13 +4336,7 @@ mod tests {
         asked(&mut state, &peer, 7, &doc);
         state.unpublish(publisher, 1);
         state.publish(publisher, 2, doc.clone(), Mode::Stream, 128, true);
-        let everything = Dirty {
-            programs: ["chat".to_owned()].into(),
-            identity: true,
-            links: true,
-            sessions: true,
-        };
-        assert!(state.standing(&everything).is_empty());
+        assert!(state.words_reading(|_| true).is_empty());
         assert_eq!(node_asks(&state, &doc), 0);
     }
 }

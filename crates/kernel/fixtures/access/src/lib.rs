@@ -57,12 +57,22 @@ mod program {
     }
 
     fn allowed(ctx: &Execute, program: &str, key: &str, actor: &[Party]) -> Result<bool, Refusal> {
-        let writers = access_contract::writers(
-            key,
-            |at| ctx.record::<Ownership>(list_key(program, at)),
-            |at| ctx.resource(program, at),
-        )?;
-        Ok(writers.allows(actor))
+        for at in ancestors(key) {
+            let set = ctx.record::<Ownership>(list_key(program, at))?;
+            let Resource { owner, default } = ctx.resource(program, at)?;
+            let Some(list) = set.or(default) else {
+                continue;
+            };
+            return Ok(list.allows(owner.as_ref(), actor));
+        }
+        Ok(true)
+    }
+
+    fn ancestors(key: &str) -> impl Iterator<Item = &str> {
+        let cuts = key.match_indices('/').map(|(at, _)| at).collect::<Vec<_>>();
+        std::iter::once(key)
+            .chain(cuts.into_iter().rev().map(|at| &key[..at]))
+            .filter(|at| !at.is_empty() && !at.ends_with('/'))
     }
 
     fn check(ctx: &mut Execute, program: &str, actor: &[Party], need: Need) -> Result<(), Refusal> {

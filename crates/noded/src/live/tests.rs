@@ -29,10 +29,9 @@ use tokio::io::AsyncReadExt as _;
 use tokio::sync::{oneshot, watch};
 use tokio_tungstenite::tungstenite::Message;
 
-use super::grants::{Answered, Chain, Leaders, Named};
+use super::grants::{Answered, Chain, Found, Leaders, Links, Named, Rows, Whose};
 use super::lane::{Lanes, ToPeer};
 use super::said::Wording;
-use super::table::Dirty;
 use super::{Config, GOAWAY, Network, Relay, ws_upgrade};
 
 mod older;
@@ -54,6 +53,7 @@ struct Ledger {
     accounts: Mutex<HashMap<Vec<u8>, Account>>,
     grants: Mutex<HashMap<Row, Grant>>,
     grant_reads: Mutex<Vec<Row>>,
+    account_reads: Mutex<Vec<Vec<u8>>>,
     parked: Mutex<Option<Parked>>,
     parked_account: Mutex<Option<Parked>>,
     links: Mutex<BTreeMap<LinkId, abi::carrier::crosspond::Link>>,
@@ -184,15 +184,27 @@ impl Ledger {
 }
 
 impl Chain for Ledger {
-    fn account(&self, key: &[u8]) -> Answered<'_, Option<Account>> {
+    fn account(&self, key: &[u8]) -> Answered<'_, Found<Option<Account>>> {
+        self.account_reads.lock().unwrap().push(key.to_vec());
         let account = self.accounts.lock().unwrap().get(key).copied();
+        let rows = match account {
+            Some(account) => {
+                let mut reads = host::ReadSet::default();
+                reads.point("identity", &account_row(account));
+                Rows::read(reads)
+            }
+            None => Rows::unread(),
+        };
         let parked = self.parked_account.lock().unwrap().take();
         Box::pin(async move {
             if let Some(parked) = parked {
                 let _ = parked.read.send(());
                 let _ = parked.answer.await;
             }
-            account
+            Found {
+                value: account,
+                rows,
+            }
         })
     }
 
@@ -249,11 +261,8 @@ impl Chain for Ledger {
         })
     }
 
-    fn links(
-        &self,
-        network: [u8; 32],
-    ) -> Answered<'_, Option<Vec<(LinkId, abi::carrier::crosspond::Link)>>> {
-        let rows = self
+    fn links(&self, network: [u8; 32]) -> Answered<'_, Found<Option<Links>>> {
+        let links = self
             .links
             .lock()
             .unwrap()
@@ -261,15 +270,30 @@ impl Chain for Ledger {
             .filter(|(_, row)| row.network == network)
             .map(|(link, row)| (*link, row.clone()))
             .collect();
-        Box::pin(async move { Some(rows) })
+        Box::pin(async move {
+            Found {
+                value: Some(links),
+                rows: Rows::unread(),
+            }
+        })
     }
 
-    fn foreign(&self, link: LinkId, account: Account) -> Answered<'_, Option<Account>> {
-        Box::pin(async move { Some(alias(link, account)) })
+    fn foreign(&self, link: LinkId, account: Account) -> Answered<'_, Found<Option<Account>>> {
+        Box::pin(async move {
+            Found {
+                value: Some(alias(link, account)),
+                rows: Rows::read(host::ReadSet::default()),
+            }
+        })
     }
 
-    fn of_program(&self, _: &str) -> Answered<'_, Option<Account>> {
-        Box::pin(async { Some(PROGRAM_ACCOUNT) })
+    fn of_program(&self, _: &str) -> Answered<'_, Found<Option<Account>>> {
+        Box::pin(async {
+            Found {
+                value: Some(PROGRAM_ACCOUNT),
+                rows: Rows::read(host::ReadSet::default()),
+            }
+        })
     }
 }
 
@@ -283,6 +307,7 @@ fn wrote(place: &str, key: Vec<u8>) -> Applied {
         height: 1,
         admissions: Vec::new(),
         submissions: Vec::new(),
+        unbegun: Vec::new(),
         records: Vec::new(),
         writes: Arc::new(writes),
         root: abi::Root([0; 32]),
@@ -291,11 +316,19 @@ fn wrote(place: &str, key: Vec<u8>) -> Applied {
 }
 
 fn wrote_grants() -> Applied {
-    wrote(PROGRAM, abi::live::key("room", None))
+    wrote_grants_in("room")
 }
 
-fn wrote_identity() -> Applied {
-    wrote("identity", b"accounts/42".to_vec())
+fn wrote_grants_in(room: &str) -> Applied {
+    wrote(PROGRAM, abi::live::key(room, None))
+}
+
+fn account_row(account: Account) -> Vec<u8> {
+    format!("accounts/{account}").into_bytes()
+}
+
+fn wrote_identity(account: Account) -> Applied {
+    wrote("identity", account_row(account))
 }
 
 struct Node {
@@ -588,6 +621,13 @@ impl Client {
     async fn watch(&mut self, request: u64, namespace: String) {
         self.send(Control::Watch { request, namespace }).await;
         assert_eq!(self.recv().await, Control::Watching { request });
+    }
+
+    async fn asks_are_settled(&mut self, request: u64) {
+        let namespace = "no chain's".to_owned();
+        self.send(Control::Watch { request, namespace }).await;
+        let code = Code::Malformed;
+        assert_eq!(self.recv().await, Control::Refused { request, code });
     }
 
     async fn subscribe(
@@ -1307,23 +1347,23 @@ fn a_renamed_programs_writes_move_what_sessions_opened_under_either_id_hold() {
         };
         super::moved(&network, &applied)
     };
-    let both = Dirty {
-        programs: ["owner/talk", "talk"].map(str::to_owned).into(),
-        ..Dirty::default()
+    let rooms = |whose: Whose| {
+        let named = ["owner/talk", "talk"].map(|program| format!("{}/{program}/room", network.id));
+        BTreeMap::from(named.map(|room| (room, whose.clone())))
     };
-    assert_eq!(moved("talk", &abi::live::key("room", None)), both);
-    assert_eq!(moved("talk", &abi::live::nodes_key("room", 42)), both);
-    assert!(moved("talk", b"row").is_empty());
-    let identity = Dirty {
-        identity: true,
-        ..Dirty::default()
-    };
-    assert_eq!(moved("identity", b"row"), identity);
-    let links = Dirty {
-        links: true,
-        ..Dirty::default()
-    };
-    assert_eq!(moved("crosspond", b"row"), links);
+    let opened = moved("talk", &abi::live::key("room", None));
+    assert_eq!(opened.granted.rooms, rooms(Whose::Everyone));
+    assert!(opened.speakers.is_empty());
+    let named = moved("talk", &abi::live::nodes_key("room", 42));
+    assert_eq!(named.granted.rooms, rooms(Whose::Accounts([42].into())));
+    let neither = moved("talk", b"row");
+    assert!(neither.granted.is_empty());
+    assert!(neither.speakers.is_empty());
+    for place in ["identity", "crosspond"] {
+        let speakers = moved(place, b"row").speakers;
+        let row = [b"row".to_vec()].into();
+        assert_eq!(speakers, BTreeMap::from([(place.to_owned(), row)]));
+    }
 }
 
 #[test]
@@ -1542,8 +1582,12 @@ fn a_waiting_ask_a_block_does_not_cover_is_told_nothing_more() {
         .await;
         assert_eq!(bob.recv().await, waits(1));
 
-        // a block opens `room` alone; the re-check asks the publications again first, so
-        // alice's is asked again, and still not covered, before bob's subscription is answered
+        let notes_alone = Grant {
+            publish: vec!["notes".into()],
+            subscribe: Vec::new(),
+        };
+        ledger.grant("other", None, notes_alone);
+        node.relay.invalidate(&wrote_grants_in("other"));
         ledger.grant("room", None, Grant::all());
         node.relay.invalidate(&wrote_grants());
         assert_eq!(
@@ -1554,7 +1598,7 @@ fn a_waiting_ask_a_block_does_not_cover_is_told_nothing_more() {
             }
         );
         ledger.grant("other", None, Grant::all());
-        node.relay.invalidate(&wrote_grants());
+        node.relay.invalidate(&wrote_grants_in("other"));
         assert!(
             matches!(alice.recv().await, Control::Published { request: 1, .. }),
             "the re-check that left the ask waiting said nothing"
@@ -1731,6 +1775,57 @@ fn a_websocket_message_over_the_cap_closes_the_socket_and_a_control_over_its_cap
 }
 
 #[test]
+fn a_block_reads_again_only_the_requests_and_keys_whose_rows_it_wrote() {
+    runtime::Runner::default().start(|context| async move {
+        let ledger = Arc::new(Ledger::default());
+        let alice = seated(&ledger, 11, 42);
+        let bob = seated(&ledger, 12, 43);
+        ledger.grant("room", Some(42), Grant::all());
+        ledger.grant("room", Some(43), Grant::all());
+        ledger.grant("other", None, Grant::all());
+        let node = node(context, 1, ledger.clone());
+        let (mut alice_session, _) = Client::open(&node, &alice).await;
+        let (mut bob_session, _) = Client::open(&node, &bob).await;
+        bob_session.watch(1, namespace("room")).await;
+        bob_session.watch(2, namespace("other")).await;
+        alice_session
+            .publish(1, track("room", "doc"), Mode::Stream)
+            .await;
+        assert_eq!(
+            bob_session.recv().await,
+            heard(track("room", "doc"), 42, true)
+        );
+        alice_session.asks_are_settled(2).await;
+        bob_session.asks_are_settled(3).await;
+
+        ledger.grant_reads.lock().unwrap().clear();
+        ledger.account_reads.lock().unwrap().clear();
+        ledger.revoke("room", Some(42));
+        node.relay
+            .invalidate(&wrote(PROGRAM, abi::live::key("room", Some(42))));
+        assert_eq!(
+            bob_session.recv().await,
+            heard(track("room", "doc"), 42, false)
+        );
+        assert_eq!(
+            ledger.grant_reads.lock().unwrap().clone(),
+            [(PROGRAM.to_owned(), "room".to_owned(), Some(42))],
+            "bob's watch of the room and the other room are not read again"
+        );
+
+        ledger.unseat(&alice);
+        node.relay.invalidate(&wrote_identity(44));
+        node.relay.invalidate(&wrote_identity(42));
+        alice_session.connection.closed().await;
+        assert_eq!(
+            ledger.account_reads.lock().unwrap().clone(),
+            [alice.public_key().as_ref().to_vec()],
+            "neither a stranger's row nor alice's has bob's key read again"
+        );
+    });
+}
+
+#[test]
 fn a_session_closed_by_a_recheck_leaves_the_table_without_the_client_saying_anything() {
     runtime::Runner::default().start(|context| async move {
         let ledger = Arc::new(Ledger::default());
@@ -1749,7 +1844,7 @@ fn a_session_closed_by_a_recheck_leaves_the_table_without_the_client_saying_anyt
         // alice's key acts as no account any more: her session is closed from the re-check,
         // and her track with it, while she sends nothing.
         ledger.unseat(&alice);
-        node.relay.invalidate(&wrote_identity());
+        node.relay.invalidate(&wrote_identity(42));
         assert_eq!(
             bob.recv().await,
             Control::Ended {
@@ -1788,7 +1883,7 @@ fn a_key_with_no_account_yet_is_held_at_the_handshake_until_a_block_gives_it_one
             read.await.unwrap();
             answer.send(()).unwrap();
             ledger.holds(&stranger, 77);
-            node.relay.invalidate(&wrote_identity());
+            node.relay.invalidate(&wrote_identity(42));
         };
         let (welcomed, ()) = tokio::join!(handshake, block);
         assert_eq!(
@@ -1839,7 +1934,7 @@ fn a_websocket_closes_with_the_reason_the_node_had() {
         let at = ws_door(node.relay.clone()).await;
         let (mut client, _) = WsClient::open(at, &node.key, &alice).await;
         ledger.unseat(&alice);
-        node.relay.invalidate(&wrote_identity());
+        node.relay.invalidate(&wrote_identity(42));
         let close = loop {
             match client.socket.next().await {
                 Some(Ok(Message::Ping(_))) => {}
@@ -1898,7 +1993,7 @@ fn a_key_that_moves_account_while_its_session_proves_is_closed_once_registered()
         let block = async {
             read.await.unwrap();
             ledger.unseat(&alice);
-            node.relay.invalidate(&wrote_identity());
+            node.relay.invalidate(&wrote_identity(42));
             answer.send(()).unwrap();
         };
         let (welcomed, ()) = tokio::join!(handshake, block);
@@ -2695,7 +2790,7 @@ fn a_key_that_is_no_member_loses_its_tracks_when_it_leaves_its_account_and_when_
         assert_eq!(bob.recv().await, heard(track("room", "first"), 50, true));
 
         ledger.unseat(&key);
-        node.relay.invalidate(&wrote_identity());
+        node.relay.invalidate(&wrote_identity(50));
         assert_eq!(
             bob.recv().await,
             heard(track("room", "first"), 50, false),
@@ -2703,7 +2798,7 @@ fn a_key_that_is_no_member_loses_its_tracks_when_it_leaves_its_account_and_when_
         );
         announced(&mut control, track("room", "unowned"), 50).await;
         ledger.holds(&key, 51);
-        node.relay.invalidate(&wrote_identity());
+        node.relay.invalidate(&wrote_identity(50));
         announced(&mut control, track("room", "again"), 51).await;
         assert_eq!(
             bob.recv().await,
@@ -2825,7 +2920,7 @@ fn an_announce_whose_key_left_its_account_while_it_was_read_is_checked_again() {
         announced(&mut control, track("room", "moved"), 50).await;
         was_read.await.unwrap();
         ledger.unseat(&key);
-        node.relay.grants.identity_moved();
+        node.relay.grants.tell_all();
         answers.send(()).unwrap();
         assert_eq!(bob.recv().await, heard(track("room", "moved"), 50, true));
         assert_eq!(
@@ -2995,7 +3090,7 @@ fn a_carried_session_ends_once_its_link_closes_or_its_key_leaves_its_account_at_
             .await;
         assert!(matches!(welcomed, Control::Welcome(_)), "{welcomed:?}");
         ledger.unlinks(GENESIS);
-        host.relay.grants.links_moved();
+        host.relay.grants.tell_all();
         ended(&mut unlinked).await;
 
         ledger.links_to(GENESIS, &carrier.key);
@@ -3005,7 +3100,7 @@ fn a_carried_session_ends_once_its_link_closes_or_its_key_leaves_its_account_at_
             .await;
         assert!(matches!(welcomed, Control::Welcome(_)), "{welcomed:?}");
         ledger.unseat(&alice);
-        carrier.relay.grants.identity_moved();
+        carrier.relay.invalidate(&wrote_identity(42));
         ended(&mut disowned).await;
         host.shutdown.send_replace(true);
         carrier.shutdown.send_replace(true);

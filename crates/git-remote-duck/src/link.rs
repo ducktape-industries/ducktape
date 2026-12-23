@@ -3,11 +3,13 @@
 
 use std::time::Duration;
 
+use abi::kernel::identity::{Admission, CONSENT_NAMESPACE, Consent};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use futures::{Stream, StreamExt as _};
-use identity_contract::{Consent, Op, Query, Reply};
+use keyscheme::KeyScheme;
 use node_client::wire::{Change, Head};
+use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use crate::node::Node;
@@ -94,13 +96,13 @@ fn url_encode(value: &str) -> String {
 }
 
 pub async fn account_of(node: &Node, key: Vec<u8>) -> Result<Option<u64>, String> {
-    let asked = node
-        .ask(node.identity(), abi::encode(&Query::OfKey { key }))
+    let reply: Value = node
+        .told(node.identity(), &of_key(&key))
         .await
         .map_err(|failure| failure.to_string())?;
-    match abi::decode(&asked).map_err(|refusal| refusal.sentence)? {
-        Reply::Number(account) => Ok(account),
-        other => Err(format!("identity answered {other:?}")),
+    match reply.get("number") {
+        Some(account) => Ok(account.as_u64()),
+        None => Err(format!("identity answered {reply}")),
     }
 }
 
@@ -122,6 +124,7 @@ pub async fn join(node: &Node, page: &str, code: &str, label: &str) -> Result<u6
         "v": 1,
         "network": node.network(),
         "key": hex::encode(node.key()),
+        "scheme": node.signer().scheme(),
     });
     post(http, &slot(page, code, "request")?, &request.to_string()).await?;
     let answer = slot(page, code, "consent")?;
@@ -137,14 +140,12 @@ pub async fn join(node: &Node, page: &str, code: &str, label: &str) -> Result<u6
     };
     let consent = parse_consent(&json)?;
     let account = consent.account;
-    let add = Op::AddKey {
-        scheme: abi::Scheme::Ed25519,
-        label: Some(label.into()),
-        consent,
-    };
-    node.land(node.identity(), abi::encode(&add))
-        .await
-        .map_err(|failure| format!("identity refused the key: {failure}"))?;
+    node.land(
+        node.identity(),
+        &add_key(label, node.signer().scheme(), &consent),
+    )
+    .await
+    .map_err(|failure| format!("identity refused the key: {failure}"))?;
     Ok(account)
 }
 
@@ -154,64 +155,87 @@ pub struct KeyRequest {
     expires_at: u64,
 }
 
-pub async fn agent_request(
-    node: &Node,
-    key: &commonware_cryptography::ed25519::PrivateKey,
-    agent: u64,
-    label: &str,
-) -> Result<KeyRequest, String> {
+pub async fn agent_request(node: &Node, agent: u64, label: &str) -> Result<KeyRequest, String> {
     let public = node.key();
-    let asked = node
-        .ask(
-            node.identity(),
-            abi::encode(&Query::Generation {
-                key: public.clone(),
-            }),
-        )
+    let reply: Value = node
+        .told(node.identity(), &generation_of(&public))
         .await
         .map_err(|failure| failure.to_string())?;
-    let Reply::Generation(generation) = abi::decode(&asked).map_err(|refusal| refusal.sentence)?
-    else {
-        return Err("identity answered no generation".into());
-    };
+    let generation = reply["generation"]
+        .as_u64()
+        .ok_or("identity answered no generation")?;
     let heads = node.heads().await;
     let mut heads = heads.map_err(|error| crate::with_causes(&error))?;
     let chain_time = heard(heads.next().await)?.time;
     let expires_at = chain_time + APPROVAL_WAIT.as_millis() as u64;
-    let line = key_request(node.network(), key, generation, agent, label, expires_at);
-    Ok(KeyRequest { line, expires_at })
+    let add = key_request(
+        node.network(),
+        node.signer(),
+        generation,
+        agent,
+        label,
+        expires_at,
+    );
+    let add = node
+        .encoded(node.identity(), &add)
+        .await
+        .map_err(|failure| failure.to_string())?;
+    Ok(KeyRequest {
+        line: hex::encode(add),
+        expires_at,
+    })
 }
 
 fn key_request(
     network: &str,
-    key: &commonware_cryptography::ed25519::PrivateKey,
+    key: &dyn keyscheme::Signer,
     generation: u64,
     agent: u64,
     label: &str,
     expires_at: u64,
-) -> String {
-    use commonware_cryptography::Signer as _;
-    let public = key.public_key().as_ref().to_vec();
-    let admission = identity_contract::Admission {
+) -> Value {
+    let (scheme, public) = (key.scheme(), key.public_key());
+    let admission = Admission {
         network: network.as_bytes().to_vec(),
-        scheme: abi::Scheme::Ed25519,
+        scheme: scheme.scheme(),
         key: public.clone(),
         generation,
         account: agent,
         expires_at,
     };
-    let proof = key.sign(identity_contract::CONSENT_NAMESPACE, &admission.preimage());
-    let add = Op::AddKey {
-        scheme: abi::Scheme::Ed25519,
-        label: Some(label.into()),
-        consent: Consent {
-            key: public,
-            account: agent,
-            expires_at,
-            proof: proof.as_ref().to_vec(),
-        },
+    let proof = key.sign(CONSENT_NAMESPACE, &admission.preimage());
+    let consent = Consent {
+        key: public,
+        account: agent,
+        expires_at,
+        proof,
     };
-    hex::encode(abi::encode(&add))
+    add_key(label, scheme, &consent)
+}
+
+fn of_key(key: &[u8]) -> Value {
+    json!({ "of_key": { "key": abi::hex(key) } })
+}
+
+fn generation_of(key: &[u8]) -> Value {
+    json!({ "generation": { "key": abi::hex(key) } })
+}
+
+pub fn remove_key(account: u64, key: &[u8]) -> Value {
+    json!({ "remove_key": { "account": account, "key": abi::hex(key) } })
+}
+
+fn add_key(label: &str, scheme: KeyScheme, consent: &Consent) -> Value {
+    json!({ "add_key": {
+        "scheme": scheme,
+        "label": label,
+        "consent": {
+            "key": abi::hex(&consent.key),
+            "account": consent.account,
+            "expires_at": consent.expires_at,
+            "proof": abi::hex(&consent.proof),
+        },
+    }})
 }
 
 pub async fn await_account(node: &Node, account: u64, request: &KeyRequest) -> Result<(), String> {
@@ -370,12 +394,9 @@ mod tests {
         use commonware_cryptography::{Signer as _, ed25519};
         let key = ed25519::PrivateKey::from_seed(3);
         let request = key_request("loopback", &key, 5, AGENT, "git", 300);
-        let Op::AddKey { consent, .. } = abi::decode(&hex::decode(request).unwrap()).unwrap()
-        else {
-            panic!("a key request adds a key");
-        };
+        let consent = parse_consent(&request["add_key"]["consent"].to_string()).unwrap();
         assert_eq!(consent.expires_at, 300);
-        let admission = identity_contract::Admission {
+        let admission = Admission {
             network: b"loopback".to_vec(),
             scheme: abi::Scheme::Ed25519,
             key: consent.key,
@@ -383,7 +404,7 @@ mod tests {
             account: AGENT,
             expires_at: 300,
         };
-        let proof = key.sign(identity_contract::CONSENT_NAMESPACE, &admission.preimage());
+        let proof = key.sign(CONSENT_NAMESPACE, &admission.preimage());
         assert_eq!(consent.proof, proof.as_ref().to_vec());
     }
 
@@ -422,5 +443,34 @@ mod tests {
         assert_eq!((consent.key, consent.proof), (vec![1, 2], vec![3]));
         assert!(parse_consent("{}").is_err());
         assert_eq!(url_encode("{\"a\": 1}"), "%7B%22a%22%3A%201%7D");
+    }
+
+    #[test]
+    fn identity_takes_the_key_this_machine_adds_and_answers_its_account() {
+        let identity = crate::tests::carried(include_str!("link/identity.schema"));
+        let consent = parse_consent(
+            &json!({ "account": 17, "key": "0102", "expires_at": u64::MAX, "proof": "03" })
+                .to_string(),
+        )
+        .unwrap();
+        for scheme in [KeyScheme::Ed25519, KeyScheme::MlDsa65] {
+            let add = add_key("git", scheme, &consent);
+            let encoded = identity.encode_op(&add).unwrap();
+            assert_eq!(identity.decode_op(&encoded).unwrap(), add);
+        }
+        for query in [of_key(&[1]), generation_of(&[1])] {
+            identity.encode_query(&query).unwrap();
+        }
+        let remove = remove_key(17, &[1]);
+        identity.encode_op(&remove).unwrap();
+        for reply in [
+            json!({ "number": null }),
+            json!({ "number": 17 }),
+            json!({ "generation": 2 }),
+        ] {
+            let bytes =
+                borsh_json::encode(&identity.schema, &identity.reply, "reply", &reply).unwrap();
+            assert_eq!(identity.decode_reply(&bytes).unwrap(), reply);
+        }
     }
 }

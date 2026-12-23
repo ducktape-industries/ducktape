@@ -23,6 +23,7 @@ pub struct NodeConfig {
     pub load: LoadConfig,
     pub cadence: Cadence,
     pub block_cpus: Option<CpuList>,
+    pub unread: Vec<String>,
 }
 
 pub trait Resolve {
@@ -47,6 +48,7 @@ impl Resolve for Settings {
             load: load_config(self.load),
             cadence,
             block_cpus: self.block_cpus,
+            unread: self.unread,
         })
     }
 }

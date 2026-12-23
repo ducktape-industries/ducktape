@@ -446,6 +446,48 @@ fn the_node_the_sessions_role_names_speaks_for_the_rooms_program_and_no_other_do
 }
 
 #[test]
+fn a_new_leader_has_its_own_room_read_again_and_no_other() {
+    runtime::Runner::default().start(|context| async move {
+        let ledger = Arc::new(Ledger::default());
+        let bob = seated(&ledger, 12, 43);
+        let own = PrivateKey::from_seed(CHANGED);
+        ledger.holds(&own, 50);
+        ledger.grant("room", None, Grant::all());
+        ledger.grant("other", None, Grant::all());
+        let node = node(context.child("node"), 1, ledger.clone());
+        let mut changed = Changed::member(&context, &node).await;
+        let (mut bob, _) = Client::open(&node, &bob).await;
+        bob.watch(1, namespace("room")).await;
+        bob.watch(2, namespace("other")).await;
+        changed.says(announce_for("state", Speaker::Leader)).await;
+        for (request, room) in [(1, "room"), (2, "other")] {
+            announced(&mut changed.control, track(room, "own"), 50).await;
+            let own = Control::Announce {
+                request,
+                track: track(room, "own"),
+                by: 50,
+                mode: Mode::Stream,
+                up: true,
+            };
+            assert_eq!(bob.recv().await, own);
+        }
+        ledger.grant_reads.lock().unwrap().clear();
+
+        let session = Session {
+            program: PROGRAM.into(),
+            room: "room".into(),
+        };
+        let leader = own.public_key().as_ref().to_vec();
+        node.relay.led([(session, leader)].into());
+        let state = heard(track("room", "state"), PROGRAM_ACCOUNT, true);
+        assert_eq!(bob.recv().await, state);
+        let reads = ledger.grant_reads.lock().unwrap().clone();
+        assert!(reads.iter().all(|(_, room, _)| room == "room"), "{reads:?}");
+        node.shutdown.send_replace(true);
+    });
+}
+
+#[test]
 fn a_member_speaks_for_a_linked_networks_user_only_by_the_word_of_a_validator_the_link_trusts() {
     runtime::Runner::default().start(|context| async move {
         let ledger = Arc::new(Ledger::default());

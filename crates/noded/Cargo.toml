@@ -28,11 +28,9 @@ futures = { workspace = true }
 governor = { workspace = true }
 halo = { workspace = true, features = ["http"] }
 hex = "0.4"
-# the identity Admission the node's key signs to consent to an account
-identity-contract = { workspace = true }
 keyscheme = { workspace = true }
 light = { workspace = true }
-valset-contract = { workspace = true }
+ed25519-dalek = { workspace = true }
 live-wire = { workspace = true }
 http-body = "1"
 http-body-util = "0.1"
@@ -65,13 +63,8 @@ tower = { version = "0.5", features = ["util"] }
 tower-http = { workspace = true, features = ["cors", "fs"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
-# the model accounts a service with `gateway = true` is served from
-# the harness wire a gateway service answers in, and each provider's adapter steps
-model-wire = { workspace = true }
 # the setup channel a client speaks to the node before it is founded
 node-seal = { path = "../networking/node-seal", features = ["reach"] }
-# a pack program's interface, as its code's schema section declares it, for setup's Shapes
-programs-sdk = { workspace = true }
 wasmparser = { workspace = true }
 # a pack's founding.wasm, run off chain
 wasmtime = { workspace = true }
@@ -82,16 +75,15 @@ rustix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
 commonware-actor = { workspace = true }
-halo-contract = { workspace = true }
+fixture-halo = { path = "../kernel/fixtures/halo" }
 delivery = { path = "../networking/delivery" }
 fixture-awaiter = { path = "../kernel/fixtures/awaiter" }
-egress-contract = { workspace = true }
 fixture-programs = { path = "../kernel/fixtures/programs" }
+fixture-valset = { path = "../kernel/fixtures/valset" }
 fixture-probe = { path = "../kernel/fixtures/probe" }
 fixture-wasm = { workspace = true }
 mldsa = { workspace = true, features = ["signer"] }
 noded = { path = ".", features = ["testkit"] }
-store = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 

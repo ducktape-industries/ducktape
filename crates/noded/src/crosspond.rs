@@ -11,7 +11,7 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use borsh::{BorshDeserialize, BorshSerialize};
 use consensus::Network;
 use node::Node;
-use state::{OpProof, RowAt, Serving};
+use state::{Log, OpProof, RowAt};
 
 use crate::history::History;
 use crate::{Context, Error, Result};
@@ -357,22 +357,22 @@ impl Witness {
 }
 
 pub async fn header_of<E: Context>(
-    serving: &impl Fn(&str) -> Option<Arc<Serving<E>>>,
+    log: &impl Fn(&str) -> Option<Log<E>>,
     closed: &Closed,
     opened: &Opened,
     program: &str,
 ) -> std::result::Result<Header, Unbuilt> {
-    let witness = witness(serving, closed, program).await?;
+    let witness = witness(log, closed, program).await?;
     Ok(witness.header(opened.block.clone(), opened.certificate.clone()))
 }
 
 pub(crate) async fn witness<E: Context>(
-    serving: &impl Fn(&str) -> Option<Arc<Serving<E>>>,
+    log: &impl Fn(&str) -> Option<Log<E>>,
     closed: &Closed,
     program: &str,
 ) -> std::result::Result<Witness, Unbuilt> {
     let (roots, roots_proof) = opened_for(closed, program)?;
-    let validators_proof = seated(serving, closed).await?;
+    let validators_proof = seated(log, closed).await?;
     Ok(Witness {
         roots,
         roots_proof,
@@ -389,46 +389,46 @@ pub(crate) fn opened_for(closed: &Closed, program: &str) -> std::result::Result<
 }
 
 pub(crate) async fn seated<E: Context>(
-    serving: &impl Fn(&str) -> Option<Arc<Serving<E>>>,
+    log: &impl Fn(&str) -> Option<Log<E>>,
     closed: &Closed,
 ) -> std::result::Result<StateProof, Unbuilt> {
     let key = host::epoch_validators(closed.epoch);
     let value = abi::encode(&closed.validators);
-    let OpProof { location, proof } = prove(serving, closed, host::NETWORK, &key, &value).await?;
+    let OpProof { location, proof } = prove(log, closed, host::NETWORK, &key, &value).await?;
     Ok(StateProof { location, proof })
 }
 
 pub async fn rows<E: Context, V>(
     closes: &Closes<V>,
-    serving: &impl Fn(&str) -> Option<Arc<Serving<E>>>,
+    log: &impl Fn(&str) -> Option<Log<E>>,
     place_of: &impl Fn(&str) -> Option<String>,
     asked: light::Prove,
 ) -> std::result::Result<light::Proved, Unbuilt> {
     let (closed, opened) = closes.newest_opened().ok_or(Unbuilt::Unopened)?;
-    rows_at(&closed, &opened, serving, place_of, asked).await
+    rows_at(&closed, &opened, log, place_of, asked).await
 }
 
 pub async fn rows_at<E: Context>(
     closed: &Closed,
     opened: &Opened,
-    serving: &impl Fn(&str) -> Option<Arc<Serving<E>>>,
+    log: &impl Fn(&str) -> Option<Log<E>>,
     place_of: &impl Fn(&str) -> Option<String>,
     asked: light::Prove,
 ) -> std::result::Result<light::Proved, Unbuilt> {
     let light::Prove { program, rows } = asked;
     let (place, size) = logged_as(closed, place_of, &program)?;
-    let header = header_of(serving, closed, opened, &place).await?;
-    let log = serving(&place).ok_or_else(|| Unbuilt::Unserved(place.clone()))?;
+    let header = header_of(log, closed, opened, &place).await?;
+    let read = log(&place).ok_or_else(|| Unbuilt::Unserved(place.clone()))?;
     let pages = Some(NonZeroU64::MIN);
     let mut proven = Vec::with_capacity(rows.len());
     for light::Asked { key, value, before } in rows {
-        let read = match &value {
-            Some(prefix) => log.row_starting(size, &key, prefix, before, pages).await?,
-            None => log.row_at(size, &key, None, before, pages).await?,
+        let row = match &value {
+            Some(prefix) => read.row_starting(size, &key, prefix, before, pages).await?,
+            None => read.row_at(size, &key, None, before, pages).await?,
         };
         proven.push(light::Proven {
             key,
-            found: found(read),
+            found: found(row),
         });
     }
     Ok(light::Proved {
@@ -467,7 +467,7 @@ fn found(read: RowAt) -> light::Found {
 }
 
 pub(crate) async fn prove<E: Context>(
-    serving: &impl Fn(&str) -> Option<Arc<Serving<E>>>,
+    log: &impl Fn(&str) -> Option<Log<E>>,
     closed: &Closed,
     program: &str,
     key: &[u8],
@@ -477,8 +477,8 @@ pub(crate) async fn prove<E: Context>(
         .sizes
         .get(program)
         .ok_or_else(|| Unbuilt::Unsized(closed.height, program.to_owned()))?;
-    let log = serving(program).ok_or_else(|| Unbuilt::Unserved(program.to_owned()))?;
-    log.op_proof(size, key, value)
+    let read = log(program).ok_or_else(|| Unbuilt::Unserved(program.to_owned()))?;
+    read.op_proof(size, key, value)
         .await?
         .ok_or_else(|| Unbuilt::Unproven {
             program: program.to_owned(),

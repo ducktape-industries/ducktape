@@ -13,3 +13,8 @@ ducktape-home = { workspace = true }
 halo-node = { workspace = true }
 node-home = { workspace = true }
 serde_json = { workspace = true }
+
+[dev-dependencies]
+abi = { workspace = true }
+hex = "0.4"
+tempfile = { workspace = true }

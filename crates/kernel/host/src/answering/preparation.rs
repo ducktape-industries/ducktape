@@ -1,5 +1,5 @@
 use super::*;
-use reads::{Preparation, PreparationRow, PreparationState, Product};
+use reads::{Preparation, PreparationState, Product};
 
 pub(super) fn key(id: Ticket) -> Vec<u8> {
     [namespace::PREPARATION_ROWS, &id.to_be_bytes()].concat()
@@ -16,19 +16,15 @@ where
     E: Context + Spawner,
 {
     pub fn preparations(&self) -> Result<Vec<(Ticket, PreparationRow)>> {
-        let view = self.committed.view(Vec::new());
-        let mut open = Vec::new();
-        for entry in view.scan(PARKED, &Scan::prefix(namespace::PREPARATION_ROWS))? {
-            let id = ticket(&entry.key, namespace::PREPARATION_ROWS)
-                .ok_or_else(|| Error::Corrupt("a preparation has no ticket key".into()))?;
-            open.push((id, abi::decode(&entry.value).map_err(corrupt)?));
-        }
-        Ok(open)
+        open(
+            &self.committed.view(Vec::new()),
+            namespace::PREPARATION_ROWS,
+        )
     }
 
     pub async fn preparation_held(&self, bundle: u64, time: u64) -> Result<bool> {
         let height = self.height()?;
-        let mut fuel = self.loaded.limits().fuel;
+        let mut fuel = self.allowance();
         self.preparation_bundle_held(
             bundle,
             height,
@@ -93,13 +89,13 @@ where
             return Ok(Run::finished(refused(reads::unserved())));
         }
         let row = PreparationRow {
-            requester: requester.to_owned(),
+            requester: self.parks_as(requester, height).to_owned(),
             preparation,
             made: height,
             state: PreparationState::Asked,
         };
         overlay.set(PARKED, key(id), abi::encode(&row));
-        overlay.set(PARKED, due_key(height, id), Vec::new());
+        self.opened(id, height, overlay);
         Ok(Run {
             receipt: kernel(Outcome::Applied { output: Vec::new() }),
             status: Status::Deferred,
@@ -125,7 +121,20 @@ where
         let Some(mut open) = open else {
             return Ok(refused(not_open(id)));
         };
-        if open.state != PreparationState::Asked {
+        let answered = match &open.state {
+            PreparationState::Asked => false,
+            PreparationState::Putting { .. }
+                if !self.schedule.runs(height, Version::UntilAnswered) =>
+            {
+                true
+            }
+            PreparationState::Putting { bundle, .. } => {
+                let mut fuel = self.allowance();
+                self.preparation_bundle_held(*bundle, height, time, overlay, stage, &mut fuel)
+                    .await?
+            }
+        };
+        if answered {
             return Ok(refused(Refusal::new(
                 reason::WRONG_STATE,
                 "preparation is answered already",
@@ -146,7 +155,7 @@ where
                 "preparation answer is outside its asked and current heights",
             )));
         }
-        let mut frame = self.open_frame(self.loaded.limits().fuel, None, overlay)?;
+        let mut frame = self.open_frame(None, overlay)?;
         let mut receipt = kernel(Outcome::Applied { output: Vec::new() });
         let awaited = self
             .awaited(id, height, time, overlay, stage, &mut frame)
@@ -170,7 +179,7 @@ where
             (true, Ok(product)) => Some(product),
         };
         let Some(product) = product else {
-            close(id, open.made, overlay);
+            self.closed(id, open.made, overlay)?;
             self.close_frame(overlay, &frame);
             return Ok(receipt);
         };
@@ -203,7 +212,7 @@ where
                 overlay.set(PARKED, key(id), abi::encode(&open));
             }
             Err(refusal) => {
-                close(id, open.made, overlay);
+                self.closed(id, open.made, overlay)?;
                 self.resume_read(
                     id,
                     Err(refusal),
@@ -239,7 +248,7 @@ where
                 "preparation is not answered yet",
             )));
         };
-        let mut frame = self.open_frame(self.loaded.limits().fuel, None, overlay)?;
+        let mut frame = self.open_frame(None, overlay)?;
         let held = self
             .preparation_bundle_held(bundle, height, time, overlay, stage, &mut frame.fuel)
             .await?;
@@ -251,12 +260,18 @@ where
             )));
         }
         let mut receipt = kernel(Outcome::Applied { output: Vec::new() });
-        close(id, open.made, overlay);
+        self.closed(id, open.made, overlay)?;
         let awaited = self
             .awaited(id, height, time, overlay, stage, &mut frame)
             .await?;
         if awaited {
-            self.hold(&open.requester, &read.entry.id, &row_key(id), overlay)?;
+            self.hold(
+                &open.requester,
+                &read.entry.id,
+                &row_key(id),
+                height,
+                overlay,
+            )?;
             self.resume_read(
                 id,
                 Ok(abi::encode(&read)),

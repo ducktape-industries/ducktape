@@ -8,16 +8,16 @@ mod companion;
 mod tests;
 pub(crate) mod vouched;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::pin::Pin;
 use std::sync::Arc;
 
-use abi::Roles;
+use abi::{ProgramId, Roles};
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
-use futures::{Stream, StreamExt};
+use futures::{FutureExt as _, Stream, StreamExt};
 use halo::{Class, Halo, Seat};
-use node_client::wire::{Head, Pushed};
-use node_client::{Client, roles_the_seating_reads, seating};
+use node_client::wire::{Head, Pushed, Status};
+use node_client::{Client, laned, roles_the_seating_reads, seated};
 use tokio::sync::watch;
 
 use crate::tunnel::{Tunnel, Way, ways};
@@ -44,6 +44,7 @@ pub(crate) struct Mesh {
     linked: watch::Receiver<Vec<Way>>,
     chain: Option<Vec<halo::Lane>>,
     seated: Option<Vec<Seat>>,
+    vouched: Vec<Vec<u8>>,
     moving: Arc<watch::Sender<u64>>,
 }
 
@@ -113,6 +114,7 @@ impl Mesh {
             linked,
             chain: None,
             seated: None,
+            vouched: Vec::new(),
             moving,
         };
         mesh.halo.coordinate(mesh.book.coordinators());
@@ -137,6 +139,7 @@ impl Mesh {
         mut heads: Option<watch::Receiver<Option<Head>>>,
     ) -> Result<()> {
         let mut failed_rounds: u64 = 0;
+        let mut following = Following::nothing();
         loop {
             let way = way_of(&self.linked.borrow_and_update());
             let mut told = way.as_ref().map(|way| self.halo.told_lanes(way));
@@ -144,19 +147,15 @@ impl Mesh {
             if let Some(heads) = heads.as_mut() {
                 heads.borrow_and_update();
             }
-            let Round {
-                mut written,
-                failed,
-            } = self.round(&client).await;
-            let next_head = match failed {
-                None => {
+            let next_head = match self.refresh(&client, &mut following).await {
+                Ok(()) => {
                     if failed_rounds > 0 {
                         self.moving.send_modify(|moves| *moves += 1);
                     }
                     failed_rounds = 0;
                     None
                 }
-                Some(error) => {
+                Err(error) => {
                     failed_rounds += 1;
                     if failed_rounds.is_power_of_two() {
                         tracing::info!(
@@ -170,41 +169,16 @@ impl Mesh {
                     heads.as_mut()
                 }
             };
-            next_round(&mut written, next_head, told.as_mut(), &mut self.linked).await;
+            next_round(&mut following, next_head, told.as_mut(), &mut self.linked).await;
         }
     }
 
-    async fn round(&mut self, client: &Client) -> Round {
-        let mut written = Written::new();
-        let refreshed = self.refresh(client, &mut written).await;
-        Round {
-            written,
-            failed: refreshed.err(),
+    async fn refresh(&mut self, client: &Client, following: &mut Following) -> Result<()> {
+        if following.has_unread() {
+            let status = client.status().await?;
+            following.follow(client, &status.roles).await?;
+            self.read(client, &status, following).await;
         }
-    }
-
-    async fn refresh(&mut self, client: &Client, written: &mut Written) -> Result<()> {
-        let status = client.status().await?;
-        seating_written(client, &status.roles, written).await?;
-        match seating(client, &self.key, &status).await {
-            Ok(seating) => {
-                if let Some(coordinators) = seating.coordinators {
-                    self.book.keep_coordinators(&coordinators);
-                    self.halo.coordinate(coordinators);
-                }
-                self.book.add(seating.seats.clone());
-                self.seated = Some(seating.seats);
-                self.chain = Some(seating.lanes);
-            }
-            Err(error) => {
-                tracing::debug!(
-                    target: TARGET,
-                    event = "halo_seating_unread",
-                    %error,
-                    "the halo could not read the chain's members or lanes; it dials the relays it knows"
-                );
-            }
-        };
         let seats = self.seats();
         let seated: Vec<PublicKey> = seats.iter().map(|seat| seat.key.clone()).collect();
         let proven = self.proven_members(&seated).await?;
@@ -231,6 +205,44 @@ impl Mesh {
         Ok(())
     }
 
+    async fn read(&mut self, client: &Client, status: &Status, following: &mut Following) {
+        for part in following.unread() {
+            let read = match part {
+                Part::Members => self.read_members(client, status).await,
+                Part::Lanes => self.read_lanes(client, status).await,
+            };
+            match read {
+                Ok(()) => following.took(part),
+                Err(error) => tracing::debug!(
+                    target: TARGET,
+                    event = "halo_seating_unread",
+                    ?part,
+                    %error,
+                    "the halo could not read the chain's members or lanes; it dials the relays it knows"
+                ),
+            }
+        }
+    }
+
+    async fn read_members(&mut self, client: &Client, status: &Status) -> node_client::Result<()> {
+        let seats = seated(client, &self.key, status).await?;
+        self.vouched
+            .retain(|key| seats.iter().any(|seat| seat.key.as_ref() == key.as_slice()));
+        self.book.add(seats.clone());
+        self.seated = Some(seats);
+        Ok(())
+    }
+
+    async fn read_lanes(&mut self, client: &Client, status: &Status) -> node_client::Result<()> {
+        let laned = laned(client, &self.key, status).await?;
+        if let Some(coordinators) = laned.coordinators {
+            self.book.keep_coordinators(&coordinators);
+            self.halo.coordinate(coordinators);
+        }
+        self.chain = Some(laned.lanes);
+        Ok(())
+    }
+
     fn serve(&mut self) {
         let chain = self.chain.clone().or_else(|| self.book.lanes());
         let lanes = {
@@ -252,18 +264,18 @@ impl Mesh {
         seats_dialed(self.seated.as_deref(), &self.book, self.local.as_ref())
     }
 
-    async fn proven_members(&self, seated: &[PublicKey]) -> Result<Option<Vec<Vec<u8>>>> {
+    async fn proven_members(&mut self, seated: &[PublicKey]) -> Result<Option<Vec<Vec<u8>>>> {
         let Some(light) = &self.light else {
             return Ok(None);
         };
-        let mut proven = light.trusted().map_err(Error::Setup)?.validators;
-        let unproven: Vec<PublicKey> = seated
-            .iter()
-            .filter(|key| !proven.iter().any(|known| known.as_slice() == key.as_ref()))
-            .cloned()
-            .collect();
+        let trusted = light.trusted().map_err(Error::Setup)?.validators;
+        let known = |key: &PublicKey| {
+            let is_key = |proven: &Vec<u8>| proven.as_slice() == key.as_ref();
+            trusted.iter().any(is_key) || self.vouched.iter().any(is_key)
+        };
+        let unproven: Vec<PublicKey> = seated.iter().filter(|key| !known(key)).cloned().collect();
         match vouched::members(light, &unproven).await {
-            Ok(members) => proven.extend(members),
+            Ok(members) => self.vouched.extend(members),
             Err(why) => tracing::info!(
                 target: TARGET,
                 event = "halo_members_unproven",
@@ -271,7 +283,7 @@ impl Mesh {
                 "the halo relays through the validators it proved alone"
             ),
         }
-        Ok(Some(proven))
+        Ok(Some([trusted, self.vouched.clone()].concat()))
     }
 
     pub(crate) fn ways(&self) -> watch::Receiver<Vec<Way>> {
@@ -552,52 +564,143 @@ async fn ways_linked(
 
 type Writes = Pin<Box<dyn Stream<Item = node_client::Result<Pushed>> + Send>>;
 
-type Written = Vec<Writes>;
-
-/// What a round read of the chain, and why it did not refresh the relays if it did not.
-struct Round {
-    written: Written,
-    failed: Option<Error>,
+/// What the seating is made of, each part held by one program and read again when it writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Part {
+    /// Who is a member, from the validators program.
+    Members,
+    /// The lanes and coordinators, from the halo program.
+    Lanes,
 }
 
-async fn seating_written(client: &Client, roles: &Roles, written: &mut Written) -> Result<()> {
-    let [validators, halo] = roles_the_seating_reads();
-    for role in [abi::role::PROGRAMS, validators, halo] {
-        written.push(writes(client, roles, role).await?);
+/// What a followed program's write leaves to be read again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wrote {
+    /// Which programs are bound to the roles, from the node's status.
+    Roles,
+    /// One part of the seating.
+    Part(Part),
+}
+
+/// The programs the seating comes from, followed between rounds, and what each wrote since read.
+struct Following {
+    bound: Vec<ProgramId>,
+    written: Vec<(Wrote, Writes)>,
+    unread_roles: bool,
+    unread: BTreeSet<Part>,
+}
+
+impl Following {
+    fn nothing() -> Following {
+        Following {
+            bound: Vec::new(),
+            written: Vec::new(),
+            unread_roles: true,
+            unread: BTreeSet::from([Part::Members, Part::Lanes]),
+        }
     }
-    Ok(())
+
+    fn has_unread(&self) -> bool {
+        self.unread_roles || !self.unread.is_empty()
+    }
+
+    fn unread(&self) -> Vec<Part> {
+        self.unread.iter().copied().collect()
+    }
+
+    fn took(&mut self, part: Part) {
+        self.unread.remove(&part);
+    }
+
+    async fn follow(&mut self, client: &Client, roles: &Roles) -> Result<()> {
+        let [validators, halo] = roles_the_seating_reads();
+        let sources = [
+            (Wrote::Roles, abi::role::PROGRAMS),
+            (Wrote::Part(Part::Members), validators),
+            (Wrote::Part(Part::Lanes), halo),
+        ];
+        let bound = sources
+            .iter()
+            .map(|(_, role)| bound_to(roles, role))
+            .collect::<Result<Vec<ProgramId>>>()?;
+        if bound != self.bound {
+            *self = Following::nothing();
+            let mut written = Vec::with_capacity(sources.len());
+            for ((wrote, _), program) in sources.iter().zip(&bound) {
+                written.push((*wrote, writes(client, program).await?));
+            }
+            self.written = written;
+            self.bound = bound;
+        }
+        self.unread_roles = false;
+        Ok(())
+    }
+
+    async fn wrote(&mut self) {
+        if self.written.is_empty() {
+            return std::future::pending().await;
+        }
+        let nexts = self.written.iter_mut().map(|(wrote, writes)| {
+            let wrote = *wrote;
+            writes.next().map(move |change| (wrote, change)).boxed()
+        });
+        let ((wrote, change), _, _) = futures::future::select_all(nexts).await;
+        self.heard(wrote, change);
+        self.drain();
+    }
+
+    fn drain(&mut self) {
+        let mut ready = Vec::new();
+        for (wrote, writes) in &mut self.written {
+            while let Some(change) = writes.next().now_or_never() {
+                let ended = !matches!(change, Some(Ok(_)));
+                ready.push((*wrote, change));
+                if ended {
+                    break;
+                }
+            }
+        }
+        for (wrote, change) in ready {
+            self.heard(wrote, change);
+        }
+    }
+
+    fn heard(&mut self, wrote: Wrote, change: Option<node_client::Result<Pushed>>) {
+        match (change, wrote) {
+            (Some(Ok(_)), Wrote::Roles) => self.unread_roles = true,
+            (Some(Ok(_)), Wrote::Part(part)) => {
+                self.unread.insert(part);
+            }
+            (Some(Err(_)) | None, _) => *self = Following::nothing(),
+        }
+    }
 }
 
-async fn writes(client: &Client, roles: &Roles, role: &str) -> Result<Writes> {
-    let Some(program) = roles.get(role) else {
-        return Err(Error::Unrelayed(format!(
+fn bound_to(roles: &Roles, role: &str) -> Result<ProgramId> {
+    roles.get(role).cloned().ok_or_else(|| {
+        Error::Unrelayed(format!(
             "the network binds no program to the {role} role the seating reads"
-        )));
-    };
+        ))
+    })
+}
+
+async fn writes(client: &Client, program: &str) -> Result<Writes> {
     let writes: Writes = Box::pin(client.written(program).await?);
     Ok(writes)
 }
 
 async fn next_round(
-    written: &mut Written,
+    following: &mut Following,
     next_head: Option<&mut watch::Receiver<Option<Head>>>,
     told: Option<&mut watch::Receiver<Option<HashMap<String, halo::LaneId>>>>,
     ways: &mut watch::Receiver<Vec<Way>>,
 ) {
     tokio::select! {
-        () = chain_written(written) => {}
+        () = following.wrote() => {}
         () = changed(next_head) => {}
         () = changed(told) => {}
         () = changed(Some(ways)) => {}
     }
-}
-
-async fn chain_written(written: &mut Written) {
-    let nothing_read = written.is_empty();
-    if nothing_read {
-        return std::future::pending().await;
-    }
-    let _ = futures::future::select_all(written.iter_mut().map(StreamExt::next)).await;
 }
 
 async fn changed<T>(watched: Option<&mut watch::Receiver<T>>) {

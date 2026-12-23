@@ -1,9 +1,10 @@
+use abi::reason;
 use tokio::io::DuplexStream;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::protocol::Role;
 
 use super::*;
-use crate::wire::{CatalogAsk, CatalogPage, Head, Pinned};
+use crate::wire::{CatalogAsk, CatalogPage, Head, Pinned, SESSION_MESSAGE_BYTES};
 
 type Node = WebSocketStream<DuplexStream>;
 
@@ -56,7 +57,7 @@ fn asking(id: u64) -> (Asking, oneshot::Receiver<Result<Heard>>) {
         pass: None,
         asked,
     };
-    (Asking::Ask(ask, asker), answer)
+    (Asking::Ask((id, asker), ask.message().unwrap()), answer)
 }
 
 async fn heard(node: &mut Node) -> SessionAsk {
@@ -144,6 +145,30 @@ async fn a_pin_is_read_from_the_session_and_let_go_when_its_handle_drops() {
     drop(held);
     let let_go = heard(&mut node).await;
     assert_eq!(let_go.asked, SessionAsked::Release(pinned_by));
+}
+
+#[tokio::test]
+async fn an_ask_no_session_takes_is_refused_alone_and_never_sent() {
+    let (session, mut node) = opened().await;
+    let client = Client::new("http://unasked");
+    let asked = |body: Vec<u8>| session.asked(&client, SessionRoute::Submit, None, body);
+    let Err(Error::Refused(refusal)) = asked(vec![0; SESSION_MESSAGE_BYTES]).await else {
+        panic!("an ask no session takes is refused");
+    };
+    assert_eq!(refusal.reason, reason::CAPACITY);
+    let node_tells = async {
+        let sent = heard(&mut node).await;
+        tell(&mut node, sent.id, Told::Status(200)).await;
+        tell(&mut node, sent.id, Told::Ended).await;
+        sent.asked
+    };
+    let (answer, first_sent) = tokio::join!(asked(vec![7]), node_tells);
+    assert_eq!(answer.unwrap().status, StatusCode::OK);
+    let carried = SessionAsked::Route {
+        route: SessionRoute::Submit,
+        body: vec![7],
+    };
+    assert_eq!(first_sent, carried);
 }
 
 #[tokio::test]

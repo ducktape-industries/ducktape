@@ -401,9 +401,9 @@ pub(crate) mod tests {
     use commonware_cryptography::{Signer as _, ed25519};
     use commonware_runtime::{Runner as _, Supervisor as _, tokio as runtime};
     use consensus::{Network, Timeouts};
+    use fixture_halo as halo;
     use fixture_probe::Step;
     use fixture_wasm::{ACCESS, AWAITS, BLOBS, HALO, IDENTITY, PROBE, PROGRAMS, VALSET};
-    use halo_contract as halo;
     use host::{Founding, Genesis, Limits};
     use node::{Mempool, Node, Steady};
     use tokio::sync::watch;
@@ -436,10 +436,7 @@ pub(crate) mod tests {
     }
 
     fn genesis(key: &ed25519::PrivateKey) -> Genesis {
-        let lanes = halo::Genesis {
-            lanes: Vec::new(),
-            grants: Vec::new(),
-        };
+        let lanes = halo::Genesis { lanes: Vec::new() };
         let validator = validators::Member {
             key: key.public_key().as_ref().to_vec(),
             address: Some("v1:1".to_owned()),
@@ -463,15 +460,29 @@ pub(crate) mod tests {
                 founding("access", ACCESS, Vec::new(), &[role::ACCESS]),
                 founding("probe", PROBE, abi::encode(&Vec::<Step>::new()), &[]),
             ],
-            views: Vec::new(),
+            blobs: Vec::new(),
             hooks: Vec::new(),
-            limits: Limits::default(),
+            limits: Some(Limits::default()),
             epoch_length: EPOCH_LENGTH,
             time: TIME,
             member_cap: 1,
             queries: validators::QueryPolicy::Signed,
-            namespaces: Vec::new(),
+            founder: None,
         }
+    }
+
+    pub(crate) async fn found_at(
+        context: &Steady<runtime::Context>,
+        dir: &std::path::Path,
+    ) -> (
+        Node<Steady<runtime::Context>>,
+        node::Block,
+        ed25519::PrivateKey,
+    ) {
+        let key = ed25519::PrivateKey::from_seed(1);
+        let found = Node::found(context.child("node"), NAME, dir, genesis(&key)).await;
+        let (node, origin, _) = found.unwrap();
+        (node, origin, key)
     }
 
     pub(crate) struct Hosted {
@@ -544,9 +555,7 @@ pub(crate) mod tests {
         let config = runtime::Config::new().with_storage_directory(path.join("runtime"));
         runtime::Runner::new(config).start(|context| async move {
             let context = Steady::new(context);
-            let key = ed25519::PrivateKey::from_seed(1);
-            let found = Node::found(context.child("node"), NAME, &path, genesis(&key)).await;
-            let (mut node, origin, _) = found.unwrap();
+            let (mut node, origin, key) = found_at(&context, &path).await;
             let descriptor = Descriptor {
                 network: NAME.to_owned(),
                 time: TIME,

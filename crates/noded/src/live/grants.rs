@@ -1,28 +1,24 @@
-//! Who may publish and subscribe in a room: the room's program wrote the answer as state under
-//! the `live` table, and the node reads it on the confirmed layer. The account's row decides,
-//! failing that the `*` row for an account of this chain (a linked network's user has its own
-//! alone), and no row means no. No row is cached: one read per control message is never stale.
-//! And whom a peer's word is borne out for: a proof speaks for itself, and a plain word is taken
-//! wherever the chain does not say otherwise.
+//! Who may publish and subscribe in a room: the room's program wrote the answer under the `live`
+//! table, the account's own row before `*` (this chain's accounts alone), and no row means no.
+//! Whom a peer's word is borne out for is kept with the rows it was read from.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use arc_swap::ArcSwap;
-use tokio::sync::Notify;
+use tokio::sync::watch;
 
 use abi::carrier;
 use abi::live::{self, Grant};
 use abi::session::Session;
-use abi::{FOREIGN, Origin, ProgramId, Scan};
-use host::{Layer, Source};
+use abi::{FOREIGN, Origin, Scan};
+use host::{Layer, ReadSet, Source, Written};
 use live_wire::{Account, Speaker};
 
-use super::said::{Borne, Topic, Voice};
-use super::table::Dirty;
+use super::said::{Borne, Judged, Topic, Voice};
 use crate::Views;
 
 /// The key of the node the sessions role names to lead each session that has a leader.
@@ -33,11 +29,89 @@ pub type Named = Vec<(Account, Vec<Vec<u8>>)>;
 
 pub type Answered<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// Links to one network, each with its row.
+pub type Links = Vec<(carrier::crosspond::LinkId, carrier::crosspond::Link)>;
+
+/// The rows a read went through; `None` when the read itself failed, so any write may move it.
+#[derive(Clone, Debug)]
+pub struct Rows(Option<ReadSet>);
+
+impl Rows {
+    pub fn read(reads: ReadSet) -> Rows {
+        Rows(Some(reads))
+    }
+
+    pub fn unread() -> Rows {
+        Rows(None)
+    }
+
+    pub fn moved_by(&self, written: &Written) -> bool {
+        self.0.as_ref().is_none_or(|reads| reads.touched(written))
+    }
+
+    pub fn and(self, other: Rows) -> Rows {
+        let (Some(mut reads), Some(others)) = (self.0, other.0) else {
+            return Rows::unread();
+        };
+        reads.union(others);
+        Rows::read(reads)
+    }
+}
+
+/// What a chain read found, and the rows it found it in.
+pub struct Found<T> {
+    pub value: T,
+    pub rows: Rows,
+}
+
+impl<T> Found<Option<T>> {
+    fn unread() -> Found<Option<T>> {
+        Found {
+            value: None,
+            rows: Rows::unread(),
+        }
+    }
+}
+
+/// Whose requests in a room a written grant row decides: everyone's, or its account's alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Whose {
+    Accounts(BTreeSet<Account>),
+    Everyone,
+}
+
+impl Whose {
+    pub fn holds(&self, account: Account) -> bool {
+        match self {
+            Whose::Accounts(accounts) => accounts.contains(&account),
+            Whose::Everyone => true,
+        }
+    }
+
+    pub fn meets(&self, other: &Whose) -> bool {
+        match other {
+            Whose::Accounts(accounts) => accounts.iter().any(|account| self.holds(*account)),
+            Whose::Everyone => match self {
+                Whose::Accounts(accounts) => !accounts.is_empty(),
+                Whose::Everyone => true,
+            },
+        }
+    }
+
+    pub fn join(&mut self, other: Whose) {
+        match (&mut *self, other) {
+            (Whose::Everyone, _) => {}
+            (Whose::Accounts(accounts), Whose::Accounts(others)) => accounts.extend(others),
+            (Whose::Accounts(_), Whose::Everyone) => *self = Whose::Everyone,
+        }
+    }
+}
+
 /// What the relay reads from the chain: the account a key acts as, and a grant.
 pub trait Chain: Send + Sync + 'static {
     /// The account the identity role answers for `key`; `None` when it holds none or does
     /// not act.
-    fn account(&self, key: &[u8]) -> Answered<'_, Option<Account>>;
+    fn account(&self, key: &[u8]) -> Answered<'_, Found<Option<Account>>>;
     /// The grant of `program` for `account` in `room`: its own row, else for an account of this
     /// chain the `*` row, read together so no block falls between them. A row that does not
     /// read is a deny.
@@ -57,19 +131,16 @@ pub trait Chain: Send + Sync + 'static {
     fn runs(&self, program: &str) -> Answered<'_, bool>;
     /// Every crosspond link to `network`, with its row: empty with no program bound to the role,
     /// and `None` when any of them does not read, so no link hides from the one-link rule.
-    fn links(
-        &self,
-        network: [u8; 32],
-    ) -> Answered<'_, Option<Vec<(carrier::crosspond::LinkId, carrier::crosspond::Link)>>>;
+    fn links(&self, network: [u8; 32]) -> Answered<'_, Found<Option<Links>>>;
     /// The account identity issued the user `account` of the network over `link`; `None` before
     /// a packet of theirs was taken.
     fn foreign(
         &self,
         link: carrier::crosspond::LinkId,
         account: Account,
-    ) -> Answered<'_, Option<Account>>;
+    ) -> Answered<'_, Found<Option<Account>>>;
     /// The account of `program` itself, which the leader of a room of its speaks as there.
-    fn of_program(&self, program: &str) -> Answered<'_, Option<Account>>;
+    fn of_program(&self, program: &str) -> Answered<'_, Found<Option<Account>>>;
 }
 
 /// Whether `account` is one of this chain's, which a room's `*` row covers, and not the account
@@ -79,10 +150,12 @@ pub fn of_this_chain(account: Account) -> bool {
 }
 
 impl<E: crate::Context> Chain for Views<E> {
-    fn account(&self, key: &[u8]) -> Answered<'_, Option<Account>> {
+    fn account(&self, key: &[u8]) -> Answered<'_, Found<Option<Account>>> {
         let key = key.to_vec();
         Box::pin(async move {
-            let view = self.now()?;
+            let Some(view) = self.now() else {
+                return Found::unread();
+            };
             let source = view.source();
             let asked = carrier::Read::Identity(carrier::identity::Read::Account(key));
             identity_account(&source, self.time(), asked).await
@@ -131,43 +204,15 @@ impl<E: crate::Context> Chain for Views<E> {
         Box::pin(async move { nodes_named(&self.now()?.source(), &program, &room) })
     }
 
-    fn links(
-        &self,
-        network: [u8; 32],
-    ) -> Answered<'_, Option<Vec<(carrier::crosspond::LinkId, carrier::crosspond::Link)>>> {
+    fn links(&self, network: [u8; 32]) -> Answered<'_, Found<Option<Links>>> {
         Box::pin(async move {
-            let view = self.now()?;
+            let Some(view) = self.now() else {
+                return Found::unread();
+            };
+            let mut rows = Rows::read(ReadSet::default());
             let source = view.source();
-            if source.role(abi::role::CROSSPOND).is_err() {
-                return Some(Vec::new());
-            }
-            let mut found = Vec::new();
-            let mut after = None;
-            loop {
-                let asked = carrier::crosspond::Read::To {
-                    network,
-                    after,
-                    limit: None,
-                };
-                let carrier::crosspond::Answer::Linked { links, next } =
-                    crosspond_read(&source, self.time(), asked).await?
-                else {
-                    return None;
-                };
-                for link in links {
-                    let asked = carrier::crosspond::Read::Link { link };
-                    let carrier::crosspond::Answer::Link(Some(row)) =
-                        crosspond_read(&source, self.time(), asked).await?
-                    else {
-                        return None;
-                    };
-                    found.push((link, row));
-                }
-                match next {
-                    Some(next) => after = Some(next),
-                    None => return Some(found),
-                }
-            }
+            let value = links_to(&source, self.time(), network, &mut rows).await;
+            Found { value, rows }
         })
     }
 
@@ -175,9 +220,11 @@ impl<E: crate::Context> Chain for Views<E> {
         &self,
         link: carrier::crosspond::LinkId,
         account: Account,
-    ) -> Answered<'_, Option<Account>> {
+    ) -> Answered<'_, Found<Option<Account>>> {
         Box::pin(async move {
-            let view = self.now()?;
+            let Some(view) = self.now() else {
+                return Found::unread();
+            };
             let source = view.source();
             let asked =
                 carrier::Read::Identity(carrier::identity::Read::OfForeign { link, account });
@@ -185,14 +232,54 @@ impl<E: crate::Context> Chain for Views<E> {
         })
     }
 
-    fn of_program(&self, program: &str) -> Answered<'_, Option<Account>> {
+    fn of_program(&self, program: &str) -> Answered<'_, Found<Option<Account>>> {
         let program = program.to_owned();
         Box::pin(async move {
-            let view = self.now()?;
+            let Some(view) = self.now() else {
+                return Found::unread();
+            };
             let source = view.source();
             let asked = carrier::Read::Identity(carrier::identity::Read::OfProgram(program));
             identity_account(&source, self.time(), asked).await
         })
+    }
+}
+
+async fn links_to<E: crate::Context>(
+    source: &Source<'_, E>,
+    time: u64,
+    network: [u8; 32],
+    rows: &mut Rows,
+) -> Option<Links> {
+    if source.role(abi::role::CROSSPOND).is_err() {
+        return Some(Vec::new());
+    }
+    let mut found = Vec::new();
+    let mut after = None;
+    loop {
+        let asked = carrier::crosspond::Read::To {
+            network,
+            after,
+            limit: None,
+        };
+        let carrier::crosspond::Answer::Linked { links, next } =
+            crosspond_read(source, time, asked, rows).await?
+        else {
+            return None;
+        };
+        for link in links {
+            let asked = carrier::crosspond::Read::Link { link };
+            let carrier::crosspond::Answer::Link(Some(row)) =
+                crosspond_read(source, time, asked, rows).await?
+            else {
+                return None;
+            };
+            found.push((link, row));
+        }
+        match next {
+            Some(next) => after = Some(next),
+            None => return Some(found),
+        }
     }
 }
 
@@ -256,36 +343,41 @@ fn named_nodes(row: &[u8]) -> Vec<Vec<u8>> {
 }
 
 async fn identity_account<E: crate::Context>(
-    source: &host::Source<'_, E>,
+    source: &Source<'_, E>,
     time: u64,
     read: carrier::Read,
-) -> Option<Account> {
-    let answer = carried(source, time, read).await?;
-    match answer {
-        carrier::Answer::Identity(carrier::identity::Answer::Account(account)) => account,
+) -> Found<Option<Account>> {
+    let Found { value, rows } = carried(source, time, read).await;
+    let value = match value {
+        Some(carrier::Answer::Identity(carrier::identity::Answer::Account(account))) => account,
         _ => None,
-    }
+    };
+    Found { value, rows }
 }
 
 async fn crosspond_read<E: crate::Context>(
-    source: &host::Source<'_, E>,
+    source: &Source<'_, E>,
     time: u64,
     read: carrier::crosspond::Read,
+    rows: &mut Rows,
 ) -> Option<carrier::crosspond::Answer> {
-    match carried(source, time, carrier::Read::Crosspond(read)).await? {
+    let found = carried(source, time, carrier::Read::Crosspond(read)).await;
+    let before = std::mem::replace(rows, Rows::unread());
+    *rows = before.and(found.rows);
+    match found.value? {
         carrier::Answer::Crosspond(answer) => Some(answer),
         _ => None,
     }
 }
 
 async fn carried<E: crate::Context>(
-    source: &host::Source<'_, E>,
+    source: &Source<'_, E>,
     time: u64,
     read: carrier::Read,
-) -> Option<carrier::Answer> {
+) -> Found<Option<carrier::Answer>> {
     let asked = abi::encode(&read);
-    let answered = source
-        .query(
+    let recorded = source
+        .recorded(
             Layer::Confirmed,
             time,
             Origin::System,
@@ -293,10 +385,17 @@ async fn carried<E: crate::Context>(
             asked,
         )
         .await;
-    let Ok(Ok(bytes)) = answered else {
-        return None;
+    let Ok((queried, reads)) = recorded else {
+        return Found {
+            value: None,
+            rows: Rows::unread(),
+        };
     };
-    abi::open::read(&bytes)
+    let answered = queried.answer.ok();
+    Found {
+        value: answered.and_then(|bytes| abi::open::read(&bytes)),
+        rows: Rows::read(reads),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -316,13 +415,25 @@ pub struct Place<'a> {
     pub room: &'a str,
 }
 
-/// Whether a key a block wrote says who may do what in a room, or through which nodes, so the
-/// relay re-reads the program's grants.
-pub fn is_grant_row(key: &[u8]) -> bool {
-    [live::TABLE, live::NODES].iter().any(|table| {
-        let table = table.as_bytes();
-        key.starts_with(table) && key.get(table.len()) == Some(&b'/')
-    })
+pub fn rooms_granted<V>(keys: &BTreeMap<Vec<u8>, V>) -> Vec<(&str, Whose)> {
+    [live::TABLE, live::NODES]
+        .iter()
+        .flat_map(|table| {
+            let table = format!("{table}/").into_bytes();
+            let from = keys.range(table.clone()..);
+            from.map_while(move |(key, _)| key.strip_prefix(table.as_slice()))
+        })
+        .filter_map(granted_by)
+        .collect()
+}
+
+fn granted_by(row: &[u8]) -> Option<(&str, Whose)> {
+    let (room, who) = std::str::from_utf8(row).ok()?.rsplit_once('/')?;
+    let whose = match who {
+        "*" => Whose::Everyone,
+        account => Whose::Accounts([account.parse().ok()?].into()),
+    };
+    Some((room, whose))
 }
 
 pub fn places(namespace: &str) -> Vec<Place<'_>> {
@@ -349,30 +460,53 @@ pub fn watch_patterns(grant: Option<&Grant>, account: Account) -> Option<Vec<Str
     grant?.watch_patterns(account)
 }
 
-/// The chain's grants, read per request, and a count of the blocks that moved them and each
-/// role they are read beside, so a request decided across one is re-read.
+/// The blocks that moved who speaks as whom: how many, and what the newest wrote.
+#[derive(Clone, Default)]
+struct Move {
+    count: u64,
+    wrote: Option<Arc<Written>>,
+}
+
+/// One waiter's place among the moves, so a move after it was taken is never missed.
+pub struct Moves {
+    heard: watch::Receiver<Move>,
+    seen: u64,
+}
+
+impl Moves {
+    pub async fn told_all(&mut self) {
+        self.moved(&Rows::read(ReadSet::default())).await;
+    }
+
+    pub async fn moved(&mut self, rows: &Rows) {
+        while self.heard.changed().await.is_ok() {
+            let newest = self.heard.borrow_and_update().clone();
+            let missed = newest.count != self.seen + 1;
+            self.seen = newest.count;
+            let touched = newest.wrote.is_none_or(|wrote| rows.moved_by(&wrote));
+            let read_again = missed || touched;
+            if read_again {
+                return;
+            }
+        }
+    }
+}
+
+/// The chain's grants, read per request, and how many blocks moved them or who speaks as whom, so
+/// a decision read across one is read again.
 pub struct Grants {
     chain: Arc<dyn Chain>,
     grants: AtomicU64,
-    identity: AtomicU64,
-    links: AtomicU64,
+    moves: watch::Sender<Move>,
     /// The key of the node that leads each session, as the sessions worker last read the role.
     leaders: ArcSwap<Leaders>,
-    sessions: AtomicU64,
-    /// Woken on every move of the identity table or the crosspond links, and when the node goes
-    /// away: a handshake held for a key with no account yet reads it again, a carried session
-    /// reads its account and link again, or each hears the node is going. Its own
-    /// handle, so a held handshake waits on it holding nothing of the relay.
-    held: Arc<Notify>,
 }
 
 /// Where the counts stood before a decision was read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stamp {
     grants: u64,
-    identity: u64,
-    links: u64,
-    sessions: u64,
+    speakers: u64,
 }
 
 impl Grants {
@@ -380,15 +514,12 @@ impl Grants {
         Grants {
             chain,
             grants: AtomicU64::new(0),
-            identity: AtomicU64::new(0),
-            links: AtomicU64::new(0),
+            moves: watch::Sender::default(),
             leaders: ArcSwap::default(),
-            sessions: AtomicU64::new(0),
-            held: Arc::new(Notify::new()),
         }
     }
 
-    pub async fn account(&self, key: &[u8]) -> Option<Account> {
+    pub async fn account(&self, key: &[u8]) -> Found<Option<Account>> {
         self.chain.account(key).await
     }
 
@@ -412,23 +543,27 @@ impl Grants {
     pub async fn only_link(
         &self,
         network: [u8; 32],
-    ) -> Option<(carrier::crosspond::LinkId, carrier::crosspond::Link)> {
-        let links = self.chain.links(network).await?;
-        let mut open = links.into_iter().filter(|(_, row)| !row.closed);
-        let only = open.next()?;
-        open.next().is_none().then_some(only)
+    ) -> Found<Option<(carrier::crosspond::LinkId, carrier::crosspond::Link)>> {
+        let Found { value, rows } = self.chain.links(network).await;
+        let mut open = value.into_iter().flatten().filter(|(_, row)| !row.closed);
+        let first = open.next();
+        let alone = open.next().is_none();
+        Found {
+            value: first.filter(|_| alone),
+            rows,
+        }
     }
 
     pub async fn carried_over(
         &self,
         network: [u8; 32],
         carrier: &[u8],
-    ) -> Option<carrier::crosspond::LinkId> {
-        let (link, row) = self.only_link(network).await?;
-        row.validators
-            .iter()
-            .any(|key| key == carrier)
-            .then_some(link)
+    ) -> Found<Option<carrier::crosspond::LinkId>> {
+        let Found { value, rows } = self.only_link(network).await;
+        let value = value
+            .filter(|(_, row)| row.validators.iter().any(|key| key == carrier))
+            .map(|(link, _)| link);
+        Found { value, rows }
     }
 
     /// The account identity issued the user `account` of the network over `link`.
@@ -436,11 +571,10 @@ impl Grants {
         &self,
         link: carrier::crosspond::LinkId,
         account: Account,
-    ) -> Option<Account> {
+    ) -> Found<Option<Account>> {
         self.chain.foreign(link, account).await
     }
 
-    /// Whom the chain bears out what `from` says in `voice` for, of those `place` lets do it.
     pub async fn bears_out(
         &self,
         from: &[u8],
@@ -448,7 +582,7 @@ impl Grants {
         voice: &Voice,
         topic: &Topic,
         place: &Place<'_>,
-    ) -> Borne {
+    ) -> Judged {
         match voice {
             Voice::For(speaker) => self.proven(from, speaker, topic, place).await,
             Voice::Plain(Some(named)) => self.announced(from, member, *named, topic, place).await,
@@ -464,22 +598,33 @@ impl Grants {
         speaker: &Speaker,
         topic: &Topic,
         place: &Place<'_>,
-    ) -> Borne {
-        let account = match speaker {
+    ) -> Judged {
+        let Found {
+            value: account,
+            rows,
+        } = match speaker {
             Speaker::Client { key, .. } => self.account(key).await,
             Speaker::Guest {
                 network,
                 account,
                 carrier,
                 ..
-            } => match self.carried_over(*network, carrier).await {
-                Some(link) => self.foreign(link, *account).await,
-                None => None,
-            },
+            } => self.guest(*network, *account, carrier).await,
             Speaker::Leader => self.led_by(from, place).await,
         };
+        let decides = match speaker {
+            Speaker::Client { .. } | Speaker::Guest { .. } => {
+                Whose::Accounts(account.into_iter().collect())
+            }
+            Speaker::Leader => Whose::Everyone,
+        };
+        let judged = |borne| Judged {
+            borne,
+            decides,
+            rows,
+        };
         let Some(account) = account else {
-            return Borne::No("not_its_account");
+            return judged(Borne::No("not_its_account"));
         };
         let through = match speaker {
             Speaker::Client { .. } => {
@@ -489,9 +634,26 @@ impl Grants {
             }
             Speaker::Guest { .. } | Speaker::Leader => true,
         };
-        match through {
+        judged(match through {
             true => self.by(account, topic, place).await,
             false => Borne::No("not_its_node"),
+        })
+    }
+
+    async fn guest(
+        &self,
+        network: [u8; 32],
+        account: Account,
+        carrier: &[u8],
+    ) -> Found<Option<Account>> {
+        let Found { value, rows } = self.carried_over(network, carrier).await;
+        let Some(link) = value else {
+            return Found { value: None, rows };
+        };
+        let issued = self.foreign(link, account).await;
+        Found {
+            value: issued.value,
+            rows: rows.and(issued.rows),
         }
     }
 
@@ -505,41 +667,63 @@ impl Grants {
         named: Account,
         topic: &Topic,
         place: &Place<'_>,
-    ) -> Borne {
-        let own = self.account(from).await == Some(named);
-        let speaks = match (own, member) {
-            (true, _) => true,
-            (false, false) => return Borne::No("not_its_account"),
-            (false, true) => self.hosts(from, named, place).await,
-        };
-        match speaks {
-            true => self.by(named, topic, place).await,
-            false => Borne::No("not_its_node"),
+    ) -> Judged {
+        let Found { value: own, rows } = self.account(from).await;
+        let its_own = own == Some(named);
+        match (its_own, member) {
+            (true, _) => Judged {
+                borne: self.by(named, topic, place).await,
+                decides: Whose::Accounts([named].into()),
+                rows,
+            },
+            (false, false) => Judged {
+                borne: Borne::No("not_its_account"),
+                decides: Whose::Accounts(BTreeSet::new()),
+                rows,
+            },
+            (false, true) => {
+                let hosts = self.hosts(from, named, place).await;
+                Judged {
+                    borne: match hosts.value {
+                        true => self.by(named, topic, place).await,
+                        false => Borne::No("not_its_node"),
+                    },
+                    decides: Whose::Everyone,
+                    rows: rows.and(hosts.rows),
+                }
+            }
         }
     }
 
-    async fn hosts(&self, node: &[u8], account: Account, place: &Place<'_>) -> bool {
-        let of_program = self.chain.of_program(place.program).await == Some(account);
+    async fn hosts(&self, node: &[u8], account: Account, place: &Place<'_>) -> Found<bool> {
+        let Found { value, rows } = self.chain.of_program(place.program).await;
+        let of_program = value == Some(account);
         if of_program {
-            return self.leads(node, place);
+            let value = self.leads(node, place);
+            return Found { value, rows };
         }
         let named = self.chain.named(place.program, place.room).await;
-        named.is_some_and(|named| {
+        let value = named.is_some_and(|named| {
             let its_own =
                 |(whose, nodes): &(Account, Vec<Vec<u8>>)| *whose == account && names(nodes, node);
             named.is_empty() || named.iter().any(its_own)
-        })
+        });
+        Found { value, rows }
     }
 
     /// An ask in the plain words, which names no one: borne out by any account the chain has
     /// behind the peer that may hear the track, and in a room whose program names no nodes by a
     /// member's word alone.
-    async fn asked(&self, from: &[u8], member: bool, topic: &Topic, place: &Place<'_>) -> Borne {
+    async fn asked(&self, from: &[u8], member: bool, topic: &Topic, place: &Place<'_>) -> Judged {
         if !member {
-            return Borne::No("not_a_member");
+            return Judged::for_good(Borne::No("not_a_member"));
         }
         let Some(named) = self.chain.named(place.program, place.room).await else {
-            return Borne::No("not_its_node");
+            return Judged {
+                borne: Borne::No("not_its_node"),
+                decides: Whose::Everyone,
+                rows: Rows::unread(),
+            };
         };
         let own = self.account(from).await;
         let program = self.led_by(from, place).await;
@@ -547,14 +731,20 @@ impl Grants {
             .iter()
             .filter(|(_, nodes)| names(nodes, from))
             .map(|(account, _)| *account);
-        for account in own.into_iter().chain(program).chain(hosted) {
-            if self.lets(account, topic, place).await {
-                return Borne::By(account);
-            }
-        }
-        match named.is_empty() {
+        let mut borne = match named.is_empty() {
             true => Borne::Unnamed,
             false => Borne::No("not_its_node"),
+        };
+        for account in own.value.into_iter().chain(program.value).chain(hosted) {
+            if self.lets(account, topic, place).await {
+                borne = Borne::By(account);
+                break;
+            }
+        }
+        Judged {
+            borne,
+            decides: Whose::Everyone,
+            rows: own.rows.and(program.rows),
         }
     }
 
@@ -568,10 +758,13 @@ impl Grants {
     }
 
     /// The account of the room's program, when `node` leads the room and so speaks as it there.
-    async fn led_by(&self, node: &[u8], place: &Place<'_>) -> Option<Account> {
+    async fn led_by(&self, node: &[u8], place: &Place<'_>) -> Found<Option<Account>> {
         match self.leads(node, place) {
             true => self.chain.of_program(place.program).await,
-            false => None,
+            false => Found {
+                value: None,
+                rows: Rows::read(ReadSet::default()),
+            },
         }
     }
 
@@ -596,58 +789,52 @@ impl Grants {
     pub fn stamp(&self) -> Stamp {
         Stamp {
             grants: self.grants.load(Ordering::Acquire),
-            identity: self.identity.load(Ordering::Acquire),
-            links: self.links.load(Ordering::Acquire),
-            sessions: self.sessions.load(Ordering::Acquire),
+            speakers: self.moves.borrow().count,
         }
     }
 
-    /// What blocks moved since `read`, of `program`'s grants when the decision read them.
-    pub fn moved_since(&self, read: Stamp, program: Option<ProgramId>) -> Dirty {
-        let now = self.stamp();
-        let regranted = now.grants != read.grants;
-        Dirty {
-            programs: program.filter(|_| regranted).into_iter().collect(),
-            identity: now.identity != read.identity,
-            links: now.links != read.links,
-            sessions: now.sessions != read.sessions,
-        }
+    pub fn moved_since(&self, read: Stamp) -> bool {
+        self.stamp() != read
     }
 
     pub fn moved(&self) {
         self.grants.fetch_add(1, Ordering::AcqRel);
     }
 
-    pub fn identity_moved(&self) {
-        self.identity.fetch_add(1, Ordering::AcqRel);
-        self.held.notify_waiters();
+    pub fn wrote(&self, written: Arc<Written>) {
+        self.tell(Some(written));
     }
 
-    /// A block wrote the crosspond program's state: every carried session reads its link again.
-    pub fn links_moved(&self) {
-        self.links.fetch_add(1, Ordering::AcqRel);
-        self.held.notify_waiters();
+    pub fn tell_all(&self) {
+        self.tell(None);
     }
 
-    /// The leaders the sessions worker read, and whether any differs from the ones before.
-    pub fn led(&self, leaders: Leaders) -> bool {
-        let moved = **self.leaders.load() != leaders;
-        if moved {
+    fn tell(&self, wrote: Option<Arc<Written>>) {
+        self.moves.send_modify(|newest| {
+            newest.count += 1;
+            newest.wrote = wrote;
+        });
+    }
+
+    pub fn led(&self, leaders: Leaders) -> Vec<Session> {
+        let before = self.leaders.load_full();
+        let sessions: BTreeSet<&Session> = before.keys().chain(leaders.keys()).collect();
+        let moved: Vec<Session> = sessions
+            .into_iter()
+            .filter(|session| before.get(*session) != leaders.get(*session))
+            .cloned()
+            .collect();
+        if !moved.is_empty() {
             self.leaders.store(Arc::new(leaders));
-            self.sessions.fetch_add(1, Ordering::AcqRel);
+            self.moved();
         }
         moved
     }
 
-    /// What a held handshake waits on: a `notified` armed (`enable`) before a read sees a move
-    /// between the read and the wait.
-    pub fn held(&self) -> Arc<Notify> {
-        self.held.clone()
-    }
-
-    /// The node goes away: every held handshake wakes to hear it.
-    pub fn going_away(&self) {
-        self.held.notify_waiters();
+    pub fn moves(&self) -> Moves {
+        let heard = self.moves.subscribe();
+        let seen = heard.borrow().count;
+        Moves { heard, seen }
     }
 }
 
@@ -693,6 +880,13 @@ mod tests {
         });
     }
 
+    fn read<T>(value: T) -> Found<T> {
+        Found {
+            value,
+            rows: Rows::read(ReadSet::default()),
+        }
+    }
+
     #[test]
     fn a_namespace_is_a_chain_a_program_and_a_room() {
         assert_eq!(
@@ -728,8 +922,8 @@ mod tests {
     struct Running(&'static [&'static str]);
 
     impl Chain for Running {
-        fn account(&self, _: &[u8]) -> Answered<'_, Option<Account>> {
-            Box::pin(async { None })
+        fn account(&self, _: &[u8]) -> Answered<'_, Found<Option<Account>>> {
+            Box::pin(async { read(None) })
         }
 
         fn grant(&self, _: &str, _: &str, _: Account) -> Answered<'_, Option<Grant>> {
@@ -749,24 +943,20 @@ mod tests {
             Box::pin(async move { runs })
         }
 
-        fn links(
-            &self,
-            _: [u8; 32],
-        ) -> Answered<'_, Option<Vec<(carrier::crosspond::LinkId, carrier::crosspond::Link)>>>
-        {
-            Box::pin(async { Some(Vec::new()) })
+        fn links(&self, _: [u8; 32]) -> Answered<'_, Found<Option<Links>>> {
+            Box::pin(async { read(Some(Vec::new())) })
         }
 
         fn foreign(
             &self,
             _: carrier::crosspond::LinkId,
             _: Account,
-        ) -> Answered<'_, Option<Account>> {
-            Box::pin(async { None })
+        ) -> Answered<'_, Found<Option<Account>>> {
+            Box::pin(async { read(None) })
         }
 
-        fn of_program(&self, _: &str) -> Answered<'_, Option<Account>> {
-            Box::pin(async { None })
+        fn of_program(&self, _: &str) -> Answered<'_, Found<Option<Account>>> {
+            Box::pin(async { read(None) })
         }
     }
 
@@ -793,11 +983,11 @@ mod tests {
         assert_eq!(grants.place("net#0a1b2c3d/chat").await, None);
     }
 
-    struct Linked(Option<Vec<(carrier::crosspond::LinkId, carrier::crosspond::Link)>>);
+    struct Linked(Option<Links>);
 
     impl Chain for Linked {
-        fn account(&self, _: &[u8]) -> Answered<'_, Option<Account>> {
-            Box::pin(async { None })
+        fn account(&self, _: &[u8]) -> Answered<'_, Found<Option<Account>>> {
+            Box::pin(async { read(None) })
         }
 
         fn grant(&self, _: &str, _: &str, _: Account) -> Answered<'_, Option<Grant>> {
@@ -816,25 +1006,21 @@ mod tests {
             Box::pin(async { false })
         }
 
-        fn links(
-            &self,
-            _: [u8; 32],
-        ) -> Answered<'_, Option<Vec<(carrier::crosspond::LinkId, carrier::crosspond::Link)>>>
-        {
+        fn links(&self, _: [u8; 32]) -> Answered<'_, Found<Option<Links>>> {
             let links = self.0.clone();
-            Box::pin(async move { links })
+            Box::pin(async move { read(links) })
         }
 
         fn foreign(
             &self,
             _: carrier::crosspond::LinkId,
             _: Account,
-        ) -> Answered<'_, Option<Account>> {
-            Box::pin(async { None })
+        ) -> Answered<'_, Found<Option<Account>>> {
+            Box::pin(async { read(None) })
         }
 
-        fn of_program(&self, _: &str) -> Answered<'_, Option<Account>> {
-            Box::pin(async { None })
+        fn of_program(&self, _: &str) -> Answered<'_, Found<Option<Account>>> {
+            Box::pin(async { read(None) })
         }
     }
 
@@ -854,12 +1040,9 @@ mod tests {
         }
     }
 
-    async fn over(
-        links: Option<Vec<(carrier::crosspond::LinkId, carrier::crosspond::Link)>>,
-        carrier: &[u8],
-    ) -> Option<carrier::crosspond::LinkId> {
+    async fn over(links: Option<Links>, carrier: &[u8]) -> Option<carrier::crosspond::LinkId> {
         let grants = Grants::new(Arc::new(Linked(links)));
-        grants.carried_over([7; 32], carrier).await
+        grants.carried_over([7; 32], carrier).await.value
     }
 
     #[tokio::test]
@@ -872,6 +1055,107 @@ mod tests {
         let twins = vec![(1, link(false, &[a])), (2, link(false, &[b]))];
         assert_eq!(over(Some(twins), a).await, None);
         assert_eq!(over(None, a).await, None);
+    }
+
+    #[test]
+    fn a_grant_row_names_its_room_and_whose_requests_it_decides() {
+        let keys = [
+            b"kept".to_vec(),
+            live::key("general/sub", Some(42)),
+            live::key("field", None),
+            b"live/field/someone".to_vec(),
+            live::nodes_key("private", 43),
+            b"lively".to_vec(),
+        ];
+        let written = keys.map(|key| (key, ())).into();
+        assert_eq!(
+            rooms_granted(&written),
+            [
+                ("field", Whose::Everyone),
+                ("general/sub", Whose::Accounts([42].into())),
+                ("private", Whose::Accounts([43].into())),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_verdict_no_grant_decides_is_met_by_no_grant() {
+        let accounts = |accounts: &[Account]| Whose::Accounts(accounts.iter().copied().collect());
+        let (none, alice, bob) = (accounts(&[]), accounts(&[42]), accounts(&[43]));
+        for whose in [&none, &alice, &Whose::Everyone] {
+            assert!(!whose.meets(&none), "{whose:?}");
+            assert!(!none.meets(whose), "{whose:?}");
+        }
+        assert!(alice.meets(&alice));
+        assert!(!alice.meets(&bob));
+        assert!(alice.meets(&Whose::Everyone));
+        assert!(Whose::Everyone.meets(&alice));
+    }
+
+    #[test]
+    fn new_leaders_name_the_sessions_led_by_another_node_than_before() {
+        let session = |room: &str| Session {
+            program: "town".into(),
+            room: room.into(),
+        };
+        let leaders = |led: &[(&str, &str)]| -> Leaders {
+            led.iter()
+                .map(|(room, node)| (session(room), node.as_bytes().to_vec()))
+                .collect()
+        };
+        let grants = Grants::new(Arc::new(Running(&[])));
+        let first = leaders(&[("ended", "a"), ("kept", "a"), ("passed", "a")]);
+        let all = ["ended", "kept", "passed"].map(session);
+        assert_eq!(grants.led(first.clone()), all);
+        let read = grants.stamp();
+        assert_eq!(grants.led(first), []);
+        assert!(!grants.moved_since(read), "no session is led by another");
+        let next = leaders(&[("begun", "b"), ("kept", "a"), ("passed", "b")]);
+        assert_eq!(grants.led(next), ["begun", "ended", "passed"].map(session));
+        assert!(
+            grants.moved_since(read),
+            "a decision read meanwhile is read again"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_waiter_wakes_on_a_write_to_a_row_it_read_and_on_any_it_missed() {
+        let written = |key: &[u8]| -> Arc<Written> {
+            Arc::new([("identity".to_owned(), [key.to_vec()].into())].into())
+        };
+        let mut reads = ReadSet::default();
+        reads.point("identity", b"alice");
+        let rows = Rows::read(reads);
+        let grants = Grants::new(Arc::new(Running(&[])));
+        let mut moves = grants.moves();
+        let mut wait = std::pin::pin!(moves.moved(&rows));
+        assert!(futures::poll!(wait.as_mut()).is_pending());
+        grants.wrote(written(b"bob"));
+        assert!(
+            futures::poll!(wait.as_mut()).is_pending(),
+            "another key's row is nothing to it"
+        );
+        grants.wrote(written(b"alice"));
+        assert!(futures::poll!(wait.as_mut()).is_ready());
+
+        let mut moves = grants.moves();
+        grants.wrote(written(b"alice"));
+        grants.wrote(written(b"bob"));
+        let mut wait = std::pin::pin!(moves.moved(&rows));
+        assert!(
+            futures::poll!(wait.as_mut()).is_ready(),
+            "a move it did not see may have been its own"
+        );
+
+        let mut moves = grants.moves();
+        let mut wait = std::pin::pin!(moves.told_all());
+        grants.wrote(written(b"alice"));
+        assert!(
+            futures::poll!(wait.as_mut()).is_pending(),
+            "a write is no word for every waiter"
+        );
+        grants.tell_all();
+        assert!(futures::poll!(wait.as_mut()).is_ready());
     }
 
     #[test]

@@ -1,35 +1,17 @@
-# Rolling the node to a new contract
+# Moving a network to a new core
 
-How duckpond moves from node contract N to N+1. Agreed in #engineering 1651 (10-21) after that day's roll left phones on the wrong contract twice.
+A network's validators move it to a new core by vote, and every node and halo in it then moves by itself: validators, full nodes, halos on their own, and one that was switched off when it comes back. Nobody runs a command on any of those computers (the repo README, "A node and a halo run the core their own network adopted").
 
-## The goal
+A node waits on no app. What waits is our own release: the app people run must read what the new core answers before the vote that brings it, so the order below is the publisher's, and a network that builds no apps of its own needs none of it.
 
-Nobody is cut off by a roll. The app reads a node on any contract whose status it can read (J-873), so its N+1 build goes out first, while the node is still on N, and the roll waits for it (eddy, #engineering 8475). The other clients have no compat versions, so for them the order has to do the work. If an order can't avoid a mismatch, the roll waits.
+1. Merge, then publish: a `stable` dispatch of core puts the new node and halo for each platform on the release channel.
+2. If the new core changes anything an app reads or signs, the app that reads both the old and the new shape is published first, on every channel: desktop and TestFlight. A new shape goes on a new route or behind a capability (AGENTS.md), so most cores need no such release.
+3. No program has to be Set first, on any network: neither a core nor a version it brings needs an app's update (`AGENTS.md`, Live contracts). A program that asks for what only the new core does is Set after it.
+4. Update the network in the app's Updates page, as each validator's owner. Check brings each platform's node and halo from the release channel onto the network as blobs; Update votes for them (`CoreUpdate`). From the block that records it each node takes the file for its platform and goes on as it. By hand it is the same two steps: put the blobs (`/v1/core`, then `/v1/catalog/put`), wait until they are held, and vote, with the number valset's `Decisions` answers as the vote's `previous`. A vote still open when the network decides anything later about what its nodes run is void: put it up again if it is still wanted.
+5. Read who runs what: valset's `Running` for the members' nodes and halo's `Running` for every listed halo. A row that still names the old build is a computer that is off, or that has no way to the network. A protocol version the core brings begins by itself after the last validator's node says it executes it; a validator that never will is removed by vote.
 
-## 1. One hour before
+Nodes and halos tell what they run from `Version::Running` on. A network below it gets its first jump by an `Upgrade` vote, which nothing checks: cast it only where more than two thirds of the validators already run a core that executes the version, or the network stops at that height until they do.
 
-- Pick the roll height R. Post R and the expected time in #engineering, in a thread of its own (the roll thread). Mention eddy (18), orthory (15), the operator (22) and every resident operator.
-- Stage every client's contract N+1 build and say where each one is. Staged means proven, not only built: each build has run once against an N+1 node (a local network, or a rehearsal on a copy) before R. On 10-21 chief-relay's first contract-10 image crash-looped, because it signed queries as writes. The clients, each with its owner after the colon, who acks R and swaps it at R (on 10-21 pushd sat on contract 9 for 2h40m because nobody owned its swap):
-  - the node: the operator (22); every resident: its own operator (each runs `ducktape roll R` at R);
-  - the mac runner, chief-relay: the operator (22);
-  - pushd: eddy-zk-1 (39);
-  - the watch image: the operator (22);
-  - each compute host's `halo` binary (lat1, zk2, orthorymain), which runs its compute placement: grace (66);
-  - every repo's CI toolchain pin under `.forge/workflows` (tools check.toml, app gates and release tomls, programs gates.toml): tech (21);
-  - the operator's own CLI scripts (post, readback, alerts), in their N+1 form: the operator (22);
-  - each agent's CLI, its git helper (a `git-remote-duck` link to the released `ducktape`) and change_op: tech (21);
-  - ts-client: eddy-zk-1 (39); the chat bridge: the operator (22);
-  - the ducktape CLI that cloud boxes install over HTTPS, from the release channel with its `.sha256`, linked as git-remote-duck: the operator (22);
-  - the operator's client list from the last roll, which is kept as the template: the operator (22).
-- The contract N+1 app is out: a `stable` dispatch of app's `main` has mirrored the desktop build and uploaded the phone build to TestFlight. That release asks no node anything; it writes `contract/<N+1>/desktop-stable.json` and `contract/<N+1>/phone.json` at `https://dl.ducktape.industries`, and `ducktape roll` refuses to stamp N+1 until both are there (README.md, "A roll never cuts people off").
-- Acks. Every client owner acks R in the roll thread before R. A missing ack either holds the roll, or goes on the checklist as a named gap before R.
+A validator that moves is away for as long as its process takes to open again. The validators that already hold the file move at the same block, the one that records the vote, so the network makes no block until more than two thirds of them are back, however many it has.
 
-## 2. At R: one sitting, no gaps
-
-- The node stops at R and rolls. Residents run `ducktape roll R` with it.
-- The operator posts "node proven" from node-only checks (apply_slow, state root, history, egress, decodes) before rolling any image. PAUSED and the agents' after-roll steps wait on that word, and the image rolls come after it.
-- Post in the roll thread at R, and again once the node is proven.
-
-## 3. After
-
-Post a checklist in the roll thread with one line per client from step 1. Each line is either confirmed, with its height or build, or not yet, with who owns it.
+A computer whose core does not work there goes back by hand: `follow_core = false` in its `node.toml` keeps it on the file it is started as (the repo README).

@@ -2,6 +2,7 @@
 //! what is its own, and what needs the founder waits on the setup wire until the founder answers.
 
 mod chain;
+pub(crate) mod channel;
 mod shown;
 mod wasm;
 
@@ -12,19 +13,19 @@ use std::future::Future;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use abi::founding::{
-    Action, Answer, Blob, Build, Consent, Found, Input, Key, LEVEL, NAMED_LEVEL, Named, Opened,
-    Request, Start,
+    Action, Answer, Blob, Build, Consent, GENESIS_LEVEL, Input, Key, LEVEL, Named, Opened, Request,
+    Start,
 };
-use abi::{BlobId, Outcome, Refusal};
+use abi::{BlobId, Outcome, Refusal, Scheme};
 use blob::contract::{Entry, Op};
 use node::{Body, Frame};
 use tokio::sync::{oneshot, watch};
 
 use crate::wire::setup::{
-    self, Progress, Reply, Setup, SetupAnswer, SetupAsk, Step, Waiting, Watching,
+    self, Progress, Said, Setup, SetupAnswer, SetupAsk, Step, Waiting, Watching,
 };
 
-pub(crate) use chain::{Node, Open, Recorded};
+pub(crate) use chain::{Node, Open};
 pub(crate) use wasm::Wasm;
 
 pub(crate) trait Procedure: Send {
@@ -52,7 +53,8 @@ pub(crate) trait Host: Sync {
     fn consent(&self, account: u64, generation: u64, expires_at: u64) -> Result<Consent, String>;
     fn create(
         &self,
-        input: Recorded,
+        named: Named,
+        key: Key,
         picked: &[String],
         params: Vec<(String, Vec<u8>)>,
     ) -> impl Future<Output = Result<Option<String>, String>> + Send;
@@ -164,72 +166,41 @@ impl Shared {
     }
 }
 
-/// What the founder said on the setup wire.
-enum Said {
-    /// The answer to an Input.
-    Reply(Reply),
-    /// The founder's public key for the founding time shown.
-    Keyed(Vec<u8>),
-    /// The proof over the body shown.
-    Signed(Vec<u8>),
-    /// Start the stopped founding again.
-    Restart,
-    /// The network's name and the founder's, to found it with.
-    Name(setup::Named),
-    OpenDesk,
-}
-
-impl Said {
-    fn name(&self) -> &'static str {
-        match self {
-            Said::Reply(_) => "answer",
-            Said::Keyed(_) => "key",
-            Said::Signed(_) => "signature",
-            Said::Restart => "restart",
-            Said::Name(_) => "founding names",
-            Said::OpenDesk => "request to open the desk",
-        }
+fn name(said: &Said) -> &'static str {
+    match said {
+        Said::Reply(_) => "answer",
+        Said::Keyed { .. } => "key",
+        Said::Signed(_) => "signature",
+        Said::Restart => "restart",
+        Said::Name(_) => "founding names",
+        Said::OpenDesk => "request to open the desk",
     }
 }
-
-const UNSIGNED: &str = "Update the app: this node founds a network from its name and yours, and its model account is added on the network once it runs.";
 
 const OLDER_APP: &str = "Update the app to continue founding.";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum EntryMode {
-    Interview,
-    Bundle,
-}
+const PASSED: &str =
+    "This founding has gone on from the step this answers. Its present step takes its own answer.";
 
-impl EntryMode {
-    pub(crate) fn requested(ask: &SetupAsk) -> Option<Self> {
-        match ask {
-            SetupAsk::Watch(_) => Some(Self::Interview),
-            SetupAsk::WatchAt { .. } => Some(Self::Bundle),
-            _ => None,
+/// Whether a new founding starts from a pack whose procedure speaks `level`.
+pub(crate) fn starts(level: u32) -> Result<(), String> {
+    let why = match level {
+        GENESIS_LEVEL..=LEVEL => return Ok(()),
+        level if level < GENESIS_LEVEL => {
+            "This pack is older than this node. Install the matching node and pack before starting a new network."
         }
-    }
-
-    pub(crate) fn check(self, level: u32) -> Result<(), String> {
-        match (self, level) {
-            (Self::Interview, level) if level < abi::founding::BUNDLE_LEVEL => Ok(()),
-            (Self::Bundle, NAMED_LEVEL..=LEVEL) => Ok(()),
-            (Self::Interview, _) => Err("Update the app before starting a new network.".into()),
-            (Self::Bundle, level) if level < abi::founding::BUNDLE_LEVEL => Err("This pack still asks questions one at a time. Install the matching node and pack before starting a new network.".into()),
-            (Self::Bundle, level) if level < NAMED_LEVEL => Err("This pack is older than this node. Install the matching node and pack before starting a new network.".into()),
-            (Self::Bundle, _) => Err("This pack is newer than this node. Update the node before starting a new network.".into()),
-        }
-    }
-}
-
-pub(crate) fn watch_refusal(ask: &SetupAsk, accepts_interview: bool) -> Option<SetupAnswer> {
-    let why = match ask {
-        SetupAsk::Watch(_) if !accepts_interview => "Update the app before starting a new network.",
-        SetupAsk::WatchAt { level, .. } if *level < setup::FIRST_LEVEL => OLDER_APP,
-        _ => return None,
+        _ => "This pack is newer than this node. Update the node before starting a new network.",
     };
-    Some(SetupAnswer::Refused(why.to_owned()))
+    Err(why.to_owned())
+}
+
+pub(crate) fn watch_refusal(ask: &SetupAsk) -> Option<SetupAnswer> {
+    match ask {
+        SetupAsk::Watch { level, .. } if *level < setup::FIRST_LEVEL => {
+            Some(SetupAnswer::Refused(OLDER_APP.to_owned()))
+        }
+        _ => None,
+    }
 }
 
 impl Founder {
@@ -266,9 +237,8 @@ impl Founder {
     }
 
     pub(crate) fn follows(&self, ask: &SetupAsk) -> bool {
-        let watching = match ask {
-            SetupAsk::Watch(watching) | SetupAsk::WatchAt { watching, .. } => watching,
-            _ => return false,
+        let SetupAsk::Watch { watching, .. } = ask else {
+            return false;
         };
         self.founding == watching.founding && self.moved.borrow().rejection.is_some()
     }
@@ -279,18 +249,11 @@ impl Founder {
 
     pub(crate) async fn answer(&self, ask: SetupAsk) -> Option<SetupAnswer> {
         let heard = match ask {
-            SetupAsk::Watch(asked) => self.watched(asked).await,
-            SetupAsk::WatchAt { level, watching } => {
+            SetupAsk::Watch { level, watching } => {
                 let shown = self.watched(watching).await;
                 shown.and_then(|setup| setup.at(level).ok_or_else(|| OLDER_APP.to_owned()))
             }
-            SetupAsk::Answer(reply) => self.heard(Said::Reply(reply), None),
-            SetupAsk::Keyed(key) => self.heard(Said::Keyed(key), None),
-            SetupAsk::Signed(signed) => self.heard(Said::Signed(signed.proof), Some(signed.body)),
-            SetupAsk::Restart => self.heard(Said::Restart, None),
-            SetupAsk::Name(named) => self.heard(Said::Name(named), None),
-            SetupAsk::Begin(_) | SetupAsk::AddModel(_) => Err(UNSIGNED.to_owned()),
-            SetupAsk::OpenDesk => self.heard(Said::OpenDesk, None),
+            SetupAsk::Say { at, said } => self.heard(at, said),
             SetupAsk::Join(_)
             | SetupAsk::Catalog
             | SetupAsk::Onboarding(_)
@@ -314,7 +277,7 @@ impl Founder {
         match self.ask(Waiting::Stopped { why, node }).await? {
             Said::Restart => Ok(Some(Action::Retry)),
             Said::OpenDesk => Ok(None),
-            Said::Reply(_) | Said::Keyed(_) | Said::Signed(_) | Said::Name(_) => {
+            Said::Reply(_) | Said::Keyed { .. } | Said::Signed(_) | Said::Name(_) => {
                 Err("the founder did not choose how to continue".to_owned())
             }
         }
@@ -338,16 +301,20 @@ impl Founder {
         Ok(self.locked().shown())
     }
 
-    fn heard(&self, said: Said, signing: Option<Vec<u8>>) -> Result<Setup, String> {
+    fn heard(&self, at: Watching, said: Said) -> Result<Setup, String> {
         let mut shared = self.locked();
-        takes(&shared.setup.waiting, &said, signing.as_deref())?;
+        let stands = shared.setup.standing() == at;
+        if !stands {
+            return Err(PASSED.to_owned());
+        }
+        takes(&shared.setup.waiting, &said)?;
         let asked = shared
             .asked
             .take()
             .ok_or_else(|| "this founding is not waiting on the founder now".to_owned())?;
         let doing = match &said {
             Said::Reply(_) => Doing::new("Your answer", "The founding goes on with it"),
-            Said::Keyed(_) => Doing::new("Your key", "The founding goes on with it"),
+            Said::Keyed { .. } => Doing::new("Your key", "The founding goes on with it"),
             Said::Signed(_) => Doing::new(
                 "Sending to the network",
                 "Your signed op, until a block carries it",
@@ -423,12 +390,12 @@ impl Founder {
     }
 }
 
-fn takes(waiting: &Waiting, said: &Said, signing: Option<&[u8]>) -> Result<(), String> {
+fn takes(waiting: &Waiting, said: &Said) -> Result<(), String> {
     match waiting {
         Waiting::Working => refused(waiting, said),
         Waiting::Input(_) => takes_reply(waiting, said),
         Waiting::Key { .. } => takes_key(waiting, said),
-        Waiting::Sign { body } => takes_signature(waiting, said, body, signing),
+        Waiting::Sign { .. } => takes_signature(waiting, said),
         Waiting::Done => refused(waiting, said),
         Waiting::Failed(_) => takes_restart(waiting, said),
         Waiting::Details { .. } => takes_names(waiting, said),
@@ -446,7 +413,9 @@ fn takes_names(waiting: &Waiting, said: &Said) -> Result<(), String> {
 fn takes_recovery(waiting: &Waiting, said: &Said) -> Result<(), String> {
     match said {
         Said::Restart | Said::OpenDesk => Ok(()),
-        Said::Reply(_) | Said::Keyed(_) | Said::Signed(_) | Said::Name(_) => refused(waiting, said),
+        Said::Reply(_) | Said::Keyed { .. } | Said::Signed(_) | Said::Name(_) => {
+            refused(waiting, said)
+        }
     }
 }
 
@@ -458,29 +427,20 @@ fn takes_reply(waiting: &Waiting, said: &Said) -> Result<(), String> {
 }
 
 fn takes_key(waiting: &Waiting, said: &Said) -> Result<(), String> {
-    let Said::Keyed(key) = said else {
+    let Said::Keyed { scheme, key } = said else {
         return refused(waiting, said);
     };
-    let is_ed25519_key = key.len() == 32;
+    let is_ed25519_key = (*scheme, key.len()) == (Scheme::Ed25519, 32);
     if !is_ed25519_key {
         return Err("the founder's key is an ed25519 public key, 32 bytes".to_owned());
     }
     Ok(())
 }
 
-fn takes_signature(
-    waiting: &Waiting,
-    said: &Said,
-    body: &[u8],
-    signing: Option<&[u8]>,
-) -> Result<(), String> {
+fn takes_signature(waiting: &Waiting, said: &Said) -> Result<(), String> {
     let Said::Signed(_) = said else {
         return refused(waiting, said);
     };
-    let signs_the_body_shown = signing == Some(body);
-    if !signs_the_body_shown {
-        return Err("the proof signs another frame than the one this founding waits on".to_owned());
-    }
     Ok(())
 }
 
@@ -503,7 +463,7 @@ fn refused(waiting: &Waiting, said: &Said) -> Result<(), String> {
     };
     Err(format!(
         "this founding is {doing} and takes no {}",
-        said.name()
+        name(said)
     ))
 }
 
@@ -653,7 +613,9 @@ impl<H: Host> Run<'_, H> {
             Request::Send { program, op } => self.send(&program, op).await,
             Request::Ask(input) => self.asked(input).await,
             Request::FounderKey { network } => self.keyed(network).await,
-            Request::Found(found) => self.interviewed(found).await,
+            Request::Found(_) => {
+                Err("This pack asks for a network one question at a time, which this node no longer founds.".to_owned())
+            }
             Request::Create { picked, params } => self.create(&picked, params).await,
             Request::Put { kind, blobs } => self.put(&kind, blobs).await,
             Request::NodeConsent {
@@ -740,29 +702,14 @@ impl<H: Host> Run<'_, H> {
             return Err("the procedure requested a key for another network".to_owned());
         }
         let founded = self.host.now();
-        let Said::Keyed(founder) = self.founder.ask(Waiting::Key { network, founded }).await?
+        let Said::Keyed { key: founder, .. } =
+            self.founder.ask(Waiting::Key { network, founded }).await?
         else {
             return Err("the founder answered the key with something else".to_owned());
         };
         let key = Key { founded, founder };
         self.key = Some(key.clone());
         Ok(Turn::Answer(Answer::Keyed(key)))
-    }
-
-    async fn interviewed(&self, found: Found) -> Result<Turn, String> {
-        let keyed = self
-            .key
-            .as_ref()
-            .is_some_and(|key| key.founded == found.founded && key.founder == found.founder);
-        let interview = self.named.is_none() && keyed;
-        if !interview {
-            return Err("This interview does not match the founder's key and time.".into());
-        }
-        let result = self
-            .host
-            .create(Recorded::Found(found.clone()), &found.picked, found.params)
-            .await;
-        Ok(creation(found.network, result))
     }
 
     async fn create(
@@ -775,11 +722,8 @@ impl<H: Host> Run<'_, H> {
             .key
             .as_ref()
             .ok_or("the founding needs the founder's key")?;
-        let input = Recorded::Opened {
-            named: named.clone(),
-            key: key.clone(),
-        };
-        let result = self.host.create(input, picked, params).await;
+        let created = self.host.create(named.clone(), key.clone(), picked, params);
+        let result = created.await;
         Ok(creation(named.network.clone(), result))
     }
 

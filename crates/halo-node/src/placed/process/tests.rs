@@ -85,11 +85,50 @@ fn command_kept(
     })
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_command_runs_on_the_run_cpus_though_its_halo_is_kept_off_them_and_confines_no_run() {
+    use node_home::cpus::{pin, usable};
+    let first = usable().unwrap()[0];
+    let runs = CpuList::of(vec![first]);
+    let unconfined = Readiness::Refused("bwrap is not on this computer's PATH".to_owned());
+    let processes = Processes::new(unconfined, Some(runs.clone()));
+    let kept = Runs {
+        procs: None,
+        cpus: Some(runs.clone()),
+    };
+    assert_eq!(processes.runs(), kept, "a kept command's keeper enters so");
+    let dir = tempfile::tempdir().unwrap();
+    let slot = Slot {
+        service: "workspace",
+        placement: 1,
+        dir: dir.path(),
+        logs: dir.path(),
+    };
+    let argv = ["/bin/cat", "/proc/self/status"].map(str::to_owned).into();
+    let answer = std::thread::scope(|scope| {
+        let halo = scope.spawn(|| {
+            pin(&runs.others().unwrap()).unwrap();
+            let halo = tokio::runtime::Builder::new_multi_thread().build().unwrap();
+            let told = Told::default();
+            let asked = ProcessAsk::Run { argv };
+            halo.block_on(async { processes.asked(slot, talk(), asked, &told).await })
+        });
+        halo.join().unwrap()
+    });
+    let ended: Ended = abi::decode(&answer.unwrap()).unwrap();
+    let status = String::from_utf8(ended.stdout).unwrap();
+    let allowed = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Cpus_allowed_list:"));
+    assert_eq!(allowed.map(str::trim), Some(first.to_string().as_str()));
+}
+
 #[tokio::test]
 async fn a_command_kept_here_is_found_again_by_a_halo_started_since_and_stopped_by_it() {
     let dir = tempfile::tempdir().unwrap();
     let keeper = command_kept(dir.path(), 7, Some("9-1"), &["/bin/sleep", "100000"]);
-    let processes = Processes::new(ready());
+    let processes = Processes::new(ready(), None);
     processes
         .commands_found("workspace", 1, dir.path())
         .await
@@ -124,7 +163,7 @@ async fn an_unnamed_command_that_ends_answers_its_output_and_errors_apart_and_le
     let dir = tempfile::tempdir().unwrap();
     let speaks = ["/bin/sh", "-c", "echo out; echo err >&2; exit 3"];
     let keeper = command_kept(dir.path(), 3, None, &speaks);
-    let processes = Processes::new(ready());
+    let processes = Processes::new(ready(), None);
     processes
         .commands_found("workspace", 1, dir.path())
         .await
@@ -155,7 +194,7 @@ async fn a_halo_keeps_every_running_command_and_clears_an_end_no_one_read_since_
     let new_end = command_folder(dir.path(), 6, Some("8-1"));
     let unread = dir.path().join(KEPT).join("8");
     std::fs::create_dir_all(&unread).unwrap();
-    let processes = Processes::new(ready());
+    let processes = Processes::new(ready(), None);
     processes
         .commands_found("workspace", 1, dir.path())
         .await
@@ -204,7 +243,7 @@ fn a_kept_name_is_one_plain_folder_name() {
 
 #[test]
 fn letting_a_placement_go_drops_the_confined_runs_it_started_and_keeps_the_others() {
-    let processes = Processes::new(ready());
+    let processes = Processes::new(ready(), None);
     let (gone, gone_driving) = confining(1);
     let (kept, kept_driving) = confining(2);
     processes.confining().insert(("compute".into(), 1), gone);
@@ -223,7 +262,7 @@ fn letting_a_placement_go_drops_the_confined_runs_it_started_and_keeps_the_other
 
 #[test]
 fn a_confined_run_outlives_its_slots_code_and_is_found_again_by_its_name() {
-    let processes = Processes::new(ready());
+    let processes = Processes::new(ready(), None);
     let (run, driving) = confining(1);
     processes.confining().insert(("compute".into(), 7), run);
     processes.let_go(&BTreeSet::from([1]));
@@ -236,7 +275,7 @@ fn a_confined_run_outlives_its_slots_code_and_is_found_again_by_its_name() {
 
 #[test]
 fn a_run_let_go_or_ended_is_held_by_its_name_no_more() {
-    let processes = Processes::new(ready());
+    let processes = Processes::new(ready(), None);
     let (gone, _gone_stop) = confining(1);
     let (ended, _ended_stop) = confining(2);
     processes.confining().insert(("compute".into(), 1), gone);
@@ -263,7 +302,7 @@ fn a_run_asked_to_stop_is_stopped_once_and_not_after_it_is_over() {
 
 #[test]
 fn a_name_already_confined_is_refused_to_a_second_run_of_the_same_program() {
-    let processes = Processes::new(ready());
+    let processes = Processes::new(ready(), None);
     let (run, _stop) = confining(1);
     processes.confining().insert(("compute".into(), 7), run);
     let refused = processes.confining().free("compute", "run-1");
@@ -275,7 +314,7 @@ fn a_name_already_confined_is_refused_to_a_second_run_of_the_same_program() {
 
 #[tokio::test]
 async fn a_name_whose_end_was_told_starts_again_and_the_told_one_is_let_go_alone() {
-    let processes = Processes::new(ready());
+    let processes = Processes::new(ready(), None);
     let (run, driving) = confining(1);
     processes.confining().insert(("compute".into(), 7), run);
     driving.said.send_replace(Heard::Kept(kept_files("first")));
@@ -298,7 +337,7 @@ async fn a_confined_runs_end_is_told_to_each_that_asks_until_one_that_ended_well
     let folder = run_kept_at(&root.join("runs"), "7-1");
     confined_run::end_recorded(&folder, &kept_files("exit code 0")).unwrap();
     for halo in ["the one that ran it", "one started since"] {
-        let processes = Processes::new(ready());
+        let processes = Processes::new(ready(), None);
         let opened = processes
             .cache_with_kept_runs("compute", &root, Cache::copying)
             .await;
@@ -326,7 +365,7 @@ fn a_run_over_as_its_placement_goes_takes_its_folder_with_it() {
     let dir = tempfile::tempdir().unwrap();
     let folder = dir.path().join("runs").join("7-1");
     confined_run::end_recorded(&folder, &kept_files("exit code 0")).unwrap();
-    let processes = Processes::new(ready());
+    let processes = Processes::new(ready(), None);
     let first = Heard::Kept(kept_files("exit code 0"));
     let (run, _) = Confining::began(1, "7-1".to_owned(), folder.join("log"), first);
     processes.confining().insert(("compute".into(), 7), run);
@@ -349,7 +388,7 @@ async fn a_named_commands_end_is_told_to_each_that_asks_and_outlives_a_start_onc
     });
     let folder = dir.path().join(KEPT).join("3");
     for last in [false, false, true] {
-        let processes = Processes::new(ready());
+        let processes = Processes::new(ready(), None);
         processes
             .commands_found("workspace", 1, dir.path())
             .await
@@ -374,7 +413,7 @@ async fn a_named_commands_end_is_told_to_each_that_asks_and_outlives_a_start_onc
 
 #[tokio::test]
 async fn a_halo_finds_the_runs_kept_in_their_folders_once_and_clears_what_no_one_claimed() {
-    let processes = Processes::new(ready());
+    let processes = Processes::new(ready(), None);
     let root = tempfile::tempdir().unwrap();
     let runs = root.path().join("runs");
     let kept = run_kept_at(&runs, "7-1");
@@ -411,7 +450,7 @@ async fn a_command_outlives_the_thread_its_run_was_polled_on() {
     let argv = ["/bin/cat".to_owned()];
     let mut command = std::process::Command::new(&argv[0]);
     command.stdin(input);
-    let mut running = Box::pin(async move { ran(command, &argv).await });
+    let mut running = Box::pin(async move { ran(command, &argv, None).await });
     let halo = tokio::runtime::Handle::current();
     let polled = std::thread::spawn(move || {
         let _halo = halo.enter();
@@ -429,7 +468,7 @@ async fn a_command_outlives_the_thread_its_run_was_polled_on() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_kept_in_its_folder_is_taken_up_by_its_name_once_and_held_from_then_on() {
-    let processes = Processes::new(ready());
+    let processes = Processes::new(ready(), None);
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join(COMPUTE);
     let folder = run_kept_at(&root.join("runs"), "7-1");
@@ -474,7 +513,7 @@ async fn status_answered() -> String {
 
 #[tokio::test]
 async fn status_answers_while_a_burst_of_runs_waits_on_the_cache_one_of_them_opens() {
-    let processes = Processes::new(ready());
+    let processes = Processes::new(ready(), None);
     let root = tempfile::tempdir().unwrap();
     let (entered, mut opening) = tokio::sync::mpsc::unbounded_channel();
     let (release, released) = std::sync::mpsc::channel();
@@ -507,9 +546,15 @@ async fn status_answers_while_a_burst_of_runs_waits_on_the_cache_one_of_them_ope
 fn ids_count_on_from_the_last_one_given_in_the_folder_whatever_halo_gave_it() {
     let dir = tempfile::tempdir().unwrap();
     command_folder(dir.path(), 4, None);
-    assert_eq!(Processes::new(ready()).numbered(dir.path()).unwrap(), 5);
+    assert_eq!(
+        Processes::new(ready(), None).numbered(dir.path()).unwrap(),
+        5
+    );
     std::fs::remove_dir_all(dir.path().join(KEPT)).unwrap();
-    assert_eq!(Processes::new(ready()).numbered(dir.path()).unwrap(), 6);
+    assert_eq!(
+        Processes::new(ready(), None).numbered(dir.path()).unwrap(),
+        6
+    );
 }
 
 #[tokio::test]
@@ -517,7 +562,7 @@ async fn letting_a_placement_go_stops_and_clears_the_commands_it_started_and_kee
     let (dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let gone = command_kept(dir.path(), 1, None, &["/bin/sleep", "100000"]);
     let stays = command_kept(other.path(), 2, None, &["/bin/sleep", "100000"]);
-    let processes = Processes::new(ready());
+    let processes = Processes::new(ready(), None);
     processes
         .commands_found("workspace", 1, dir.path())
         .await
@@ -551,7 +596,7 @@ async fn a_halo_stops_and_clears_what_unplaced_folders_kept_first_then_what_leav
     for folder in [&old, &own] {
         std::fs::create_dir_all(folder).unwrap();
     }
-    let processes = Processes::new(ready());
+    let processes = Processes::new(ready(), None);
     let placed = BTreeSet::from([stays.clone()]);
     let first = processes.unplaced_cleared(root.path(), logs.path(), placed);
     for clearing in first.await.unwrap() {
@@ -594,7 +639,7 @@ async fn a_command_found_again_hears_the_ask_left_in_its_asks_folder() {
     let keeper = std::thread::spawn(move || {
         let _ = keep::kept(&kept_at, &Keeping::Answered, vec![run], handed, None);
     });
-    let processes = Processes::new(ready());
+    let processes = Processes::new(ready(), None);
     processes
         .commands_found("workspace", 1, dir.path())
         .await

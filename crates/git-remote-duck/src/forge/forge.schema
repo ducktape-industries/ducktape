@@ -1,0 +1,1502 @@
+{
+ "declaration": "Interface<Op, Query, Reply, Returns<Op>>",
+ "definitions": [
+  [
+   "()",
+   {
+    "primitive": 0
+   }
+  ],
+  [
+   "(String, u32)",
+   {
+    "tuple": {
+     "elements": [
+      "String",
+      "u32"
+     ]
+    }
+   }
+  ],
+  [
+   "BlobId",
+   {
+    "enum": {
+     "tag_width": 1,
+     "variants": [
+      [
+       0,
+       "Sha256",
+       "BlobId__Sha256"
+      ],
+      [
+       1,
+       "Sha1",
+       "BlobId__Sha1"
+      ]
+     ]
+    }
+   }
+  ],
+  [
+   "BlobId__Sha1",
+   {
+    "struct": {
+     "fields": {
+      "unnamed_fields": [
+       "[u8; 20]"
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "BlobId__Sha256",
+   {
+    "struct": {
+     "fields": {
+      "unnamed_fields": [
+       "[u8; 32]"
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Bounds",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "max_objects",
+        "u64"
+       ],
+       [
+        "max_delta_depth",
+        "u64"
+       ],
+       [
+        "max_object_size",
+        "u64"
+       ],
+       [
+        "push_walk",
+        "u64"
+       ],
+       [
+        "fetch_walk",
+        "u64"
+       ],
+       [
+        "merge_cost",
+        "u64"
+       ],
+       [
+        "page_size",
+        "u32"
+       ],
+       [
+        "log_walk",
+        "u64"
+       ],
+       [
+        "tree_walk",
+        "u64"
+       ],
+       [
+        "diff_bytes",
+        "u64"
+       ],
+       [
+        "blob_bytes",
+        "u64"
+       ],
+       [
+        "record_bytes",
+        "u64"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "DeepWalk",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "walk",
+        "Walk"
+       ],
+       [
+        "deepen",
+        "Option<u32>"
+       ],
+       [
+        "client_shallows",
+        "Vec<String>"
+       ],
+       [
+        "depths",
+        "Vec<(String, u32)>"
+       ],
+       [
+        "frontier",
+        "Vec<(String, u32)>"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "HashKind",
+   {
+    "enum": {
+     "tag_width": 1,
+     "variants": [
+      [
+       0,
+       "Sha256",
+       "HashKind__Sha256"
+      ],
+      [
+       1,
+       "Sha1",
+       "HashKind__Sha1"
+      ]
+     ]
+    }
+   }
+  ],
+  [
+   "HashKind__Sha1",
+   {
+    "struct": {
+     "fields": "empty"
+    }
+   }
+  ],
+  [
+   "HashKind__Sha256",
+   {
+    "struct": {
+     "fields": "empty"
+    }
+   }
+  ],
+  [
+   "Interface<Op, Query, Reply, Returns<Op>>",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "op",
+        "Op"
+       ],
+       [
+        "query",
+        "Query"
+       ],
+       [
+        "reply",
+        "Reply"
+       ],
+       [
+        "returns",
+        "Returns<Op>"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Listed",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "oid",
+        "String"
+       ],
+       [
+        "kind",
+        "ObjectKind"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "ObjectEntry",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "oid",
+        "String"
+       ],
+       [
+        "stored",
+        "StoredEntry"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "ObjectKind",
+   {
+    "enum": {
+     "tag_width": 1,
+     "variants": [
+      [
+       0,
+       "Commit",
+       "ObjectKind__Commit"
+      ],
+      [
+       1,
+       "Tree",
+       "ObjectKind__Tree"
+      ],
+      [
+       2,
+       "Blob",
+       "ObjectKind__Blob"
+      ],
+      [
+       3,
+       "Tag",
+       "ObjectKind__Tag"
+      ]
+     ]
+    }
+   }
+  ],
+  [
+   "ObjectKind__Blob",
+   {
+    "struct": {
+     "fields": "empty"
+    }
+   }
+  ],
+  [
+   "ObjectKind__Commit",
+   {
+    "struct": {
+     "fields": "empty"
+    }
+   }
+  ],
+  [
+   "ObjectKind__Tag",
+   {
+    "struct": {
+     "fields": "empty"
+    }
+   }
+  ],
+  [
+   "ObjectKind__Tree",
+   {
+    "struct": {
+     "fields": "empty"
+    }
+   }
+  ],
+  [
+   "On",
+   {
+    "enum": {
+     "tag_width": 1,
+     "variants": [
+      [
+       0,
+       "Account",
+       "On__Account"
+      ],
+      [
+       1,
+       "Words",
+       "On__Words"
+      ]
+     ]
+    }
+   }
+  ],
+  [
+   "On__Account",
+   {
+    "struct": {
+     "fields": {
+      "unnamed_fields": [
+       "u64"
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "On__Words",
+   {
+    "struct": {
+     "fields": {
+      "unnamed_fields": [
+       "String"
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Op",
+   {
+    "enum": {
+     "tag_width": 1,
+     "variants": [
+      [
+       0,
+       "Create",
+       "Op__Create"
+      ],
+      [
+       4,
+       "Push",
+       "Op__Push"
+      ],
+      [
+       10,
+       "Stage",
+       "Op__Stage"
+      ]
+     ]
+    }
+   }
+  ],
+  [
+   "Op__Create",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "repo",
+        "String"
+       ],
+       [
+        "hash",
+        "HashKind"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Op__Push",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "repo",
+        "String"
+       ],
+       [
+        "request",
+        "Vec<u8>"
+       ],
+       [
+        "pack",
+        "Option<BlobId>"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Op__Stage",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "repo",
+        "String"
+       ],
+       [
+        "pack",
+        "BlobId"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Option<BlobId>",
+   {
+    "enum": {
+     "tag_width": 1,
+     "variants": [
+      [
+       0,
+       "None",
+       "()"
+      ],
+      [
+       1,
+       "Some",
+       "BlobId"
+      ]
+     ]
+    }
+   }
+  ],
+  [
+   "Option<String>",
+   {
+    "enum": {
+     "tag_width": 1,
+     "variants": [
+      [
+       0,
+       "None",
+       "()"
+      ],
+      [
+       1,
+       "Some",
+       "String"
+      ]
+     ]
+    }
+   }
+  ],
+  [
+   "Option<u32>",
+   {
+    "enum": {
+     "tag_width": 1,
+     "variants": [
+      [
+       0,
+       "None",
+       "()"
+      ],
+      [
+       1,
+       "Some",
+       "u32"
+      ]
+     ]
+    }
+   }
+  ],
+  [
+   "PendingTree",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "tree",
+        "String"
+       ],
+       [
+        "against",
+        "Vec<String>"
+       ],
+       [
+        "from",
+        "u64"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Principal",
+   {
+    "enum": {
+     "tag_width": 1,
+     "variants": [
+      [
+       0,
+       "Account",
+       "Principal__Account"
+      ],
+      [
+       1,
+       "Root",
+       "Principal__Root"
+      ]
+     ]
+    }
+   }
+  ],
+  [
+   "Principal__Account",
+   {
+    "struct": {
+     "fields": {
+      "unnamed_fields": [
+       "u64"
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Principal__Root",
+   {
+    "struct": {
+     "fields": "empty"
+    }
+   }
+  ],
+  [
+   "Query",
+   {
+    "enum": {
+     "tag_width": 1,
+     "variants": [
+      [
+       1,
+       "Repo",
+       "Query__Repo"
+      ],
+      [
+       3,
+       "Advertise",
+       "Query__Advertise"
+      ],
+      [
+       4,
+       "Upload",
+       "Query__Upload"
+      ],
+      [
+       14,
+       "Closure",
+       "Query__Closure"
+      ],
+      [
+       24,
+       "History",
+       "Query__History"
+      ],
+      [
+       25,
+       "Shallow",
+       "Query__Shallow"
+      ],
+      [
+       29,
+       "Bounds",
+       "Query__Bounds"
+      ],
+      [
+       32,
+       "Entries",
+       "Query__Entries"
+      ],
+      [
+       40,
+       "Boundaries",
+       "Query__Boundaries"
+      ]
+     ]
+    }
+   }
+  ],
+  [
+   "Query__Advertise",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "repo",
+        "String"
+       ],
+       [
+        "service",
+        "Service"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Query__Boundaries",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "repo",
+        "String"
+       ],
+       [
+        "oids",
+        "Vec<String>"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Query__Bounds",
+   {
+    "struct": {
+     "fields": "empty"
+    }
+   }
+  ],
+  [
+   "Query__Closure",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "repo",
+        "String"
+       ],
+       [
+        "walk",
+        "Walk"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Query__Entries",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "repo",
+        "String"
+       ],
+       [
+        "oids",
+        "Vec<String>"
+       ],
+       [
+        "first_entry_from",
+        "u64"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Query__History",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "repo",
+        "String"
+       ],
+       [
+        "walk",
+        "Walk"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Query__Repo",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "repo",
+        "String"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Query__Shallow",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "repo",
+        "String"
+       ],
+       [
+        "walk",
+        "DeepWalk"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Query__Upload",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "repo",
+        "String"
+       ],
+       [
+        "request",
+        "Vec<u8>"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "QueuedCommit",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "oid",
+        "String"
+       ],
+       [
+        "time",
+        "i64"
+       ],
+       [
+        "uninteresting",
+        "bool"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Reply",
+   {
+    "enum": {
+     "tag_width": 1,
+     "variants": [
+      [
+       1,
+       "Repo",
+       "Reply__Repo"
+      ],
+      [
+       12,
+       "Closure",
+       "Reply__Closure"
+      ],
+      [
+       22,
+       "Shallow",
+       "Reply__Shallow"
+      ],
+      [
+       26,
+       "Bounds",
+       "Reply__Bounds"
+      ],
+      [
+       29,
+       "Entries",
+       "Reply__Entries"
+      ],
+      [
+       37,
+       "Boundaries",
+       "Reply__Boundaries"
+      ]
+     ]
+    }
+   }
+  ],
+  [
+   "Reply__Boundaries",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "height",
+        "u64"
+       ],
+       [
+        "boundaries",
+        "Vec<String>"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Reply__Bounds",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "height",
+        "u64"
+       ],
+       [
+        "bounds",
+        "Bounds"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Reply__Closure",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "height",
+        "u64"
+       ],
+       [
+        "listed",
+        "Vec<Listed>"
+       ],
+       [
+        "next",
+        "Walk"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Reply__Entries",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "height",
+        "u64"
+       ],
+       [
+        "entries",
+        "Vec<ObjectEntry>"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Reply__Repo",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "height",
+        "u64"
+       ],
+       [
+        "repo",
+        "RepoInfo"
+       ],
+       [
+        "bounds",
+        "Bounds"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Reply__Shallow",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "height",
+        "u64"
+       ],
+       [
+        "listed",
+        "Vec<Listed>"
+       ],
+       [
+        "next",
+        "DeepWalk"
+       ],
+       [
+        "shallow",
+        "Vec<String>"
+       ],
+       [
+        "unshallow",
+        "Vec<String>"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Repo",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "hash",
+        "HashKind"
+       ],
+       [
+        "owner",
+        "Principal"
+       ],
+       [
+        "settings",
+        "Settings"
+       ],
+       [
+        "refs_count",
+        "u64"
+       ],
+       [
+        "last_activity",
+        "u64"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "RepoInfo",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "name",
+        "String"
+       ],
+       [
+        "repo",
+        "Repo"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Returns<Op>",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": []
+     }
+    }
+   }
+  ],
+  [
+   "Service",
+   {
+    "enum": {
+     "tag_width": 1,
+     "variants": [
+      [
+       0,
+       "ReceivePack",
+       "Service__ReceivePack"
+      ],
+      [
+       1,
+       "UploadPack",
+       "Service__UploadPack"
+      ]
+     ]
+    }
+   }
+  ],
+  [
+   "Service__ReceivePack",
+   {
+    "struct": {
+     "fields": "empty"
+    }
+   }
+  ],
+  [
+   "Service__UploadPack",
+   {
+    "struct": {
+     "fields": "empty"
+    }
+   }
+  ],
+  [
+   "Settings",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "head",
+        "Vec<u8>"
+       ],
+       [
+        "allow_force",
+        "bool"
+       ],
+       [
+        "allow_delete",
+        "bool"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Stage",
+   {
+    "enum": {
+     "tag_width": 1,
+     "variants": [
+      [
+       0,
+       "Unstarted",
+       "Stage__Unstarted"
+      ],
+      [
+       1,
+       "UnderWay",
+       "Stage__UnderWay"
+      ],
+      [
+       2,
+       "Waiting",
+       "Stage__Waiting"
+      ],
+      [
+       3,
+       "Over",
+       "Stage__Over"
+      ]
+     ]
+    }
+   }
+  ],
+  [
+   "Stage__Over",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "word",
+        "String"
+       ],
+       [
+        "tone",
+        "Tone"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Stage__UnderWay",
+   {
+    "struct": {
+     "fields": "empty"
+    }
+   }
+  ],
+  [
+   "Stage__Unstarted",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "word",
+        "String"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Stage__Waiting",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "on",
+        "On"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "StoredEntry",
+   {
+    "enum": {
+     "tag_width": 1,
+     "variants": [
+      [
+       0,
+       "Loose",
+       "StoredEntry__Loose"
+      ],
+      [
+       1,
+       "Packed",
+       "StoredEntry__Packed"
+      ]
+     ]
+    }
+   }
+  ],
+  [
+   "StoredEntry__Loose",
+   {
+    "struct": {
+     "fields": "empty"
+    }
+   }
+  ],
+  [
+   "StoredEntry__Packed",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "kind",
+        "ObjectKind"
+       ],
+       [
+        "len",
+        "u64"
+       ],
+       [
+        "base",
+        "Option<String>"
+       ],
+       [
+        "entry_len",
+        "u64"
+       ],
+       [
+        "from",
+        "u64"
+       ],
+       [
+        "bytes",
+        "Vec<u8>"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "String",
+   {
+    "sequence": {
+     "elements": "u8",
+     "length_range": {
+      "end": 4294967295,
+      "start": 0
+     },
+     "length_width": 4
+    }
+   }
+  ],
+  [
+   "Tone",
+   {
+    "enum": {
+     "tag_width": 1,
+     "variants": [
+      [
+       0,
+       "Quiet",
+       "Tone__Quiet"
+      ],
+      [
+       1,
+       "Good",
+       "Tone__Good"
+      ],
+      [
+       2,
+       "Warning",
+       "Tone__Warning"
+      ],
+      [
+       3,
+       "Danger",
+       "Tone__Danger"
+      ]
+     ]
+    }
+   }
+  ],
+  [
+   "Tone__Danger",
+   {
+    "struct": {
+     "fields": "empty"
+    }
+   }
+  ],
+  [
+   "Tone__Good",
+   {
+    "struct": {
+     "fields": "empty"
+    }
+   }
+  ],
+  [
+   "Tone__Quiet",
+   {
+    "struct": {
+     "fields": "empty"
+    }
+   }
+  ],
+  [
+   "Tone__Warning",
+   {
+    "struct": {
+     "fields": "empty"
+    }
+   }
+  ],
+  [
+   "Vec<(String, u32)>",
+   {
+    "sequence": {
+     "elements": "(String, u32)",
+     "length_range": {
+      "end": 4294967295,
+      "start": 0
+     },
+     "length_width": 4
+    }
+   }
+  ],
+  [
+   "Vec<Listed>",
+   {
+    "sequence": {
+     "elements": "Listed",
+     "length_range": {
+      "end": 4294967295,
+      "start": 0
+     },
+     "length_width": 4
+    }
+   }
+  ],
+  [
+   "Vec<ObjectEntry>",
+   {
+    "sequence": {
+     "elements": "ObjectEntry",
+     "length_range": {
+      "end": 4294967295,
+      "start": 0
+     },
+     "length_width": 4
+    }
+   }
+  ],
+  [
+   "Vec<PendingTree>",
+   {
+    "sequence": {
+     "elements": "PendingTree",
+     "length_range": {
+      "end": 4294967295,
+      "start": 0
+     },
+     "length_width": 4
+    }
+   }
+  ],
+  [
+   "Vec<QueuedCommit>",
+   {
+    "sequence": {
+     "elements": "QueuedCommit",
+     "length_range": {
+      "end": 4294967295,
+      "start": 0
+     },
+     "length_width": 4
+    }
+   }
+  ],
+  [
+   "Vec<String>",
+   {
+    "sequence": {
+     "elements": "String",
+     "length_range": {
+      "end": 4294967295,
+      "start": 0
+     },
+     "length_width": 4
+    }
+   }
+  ],
+  [
+   "Vec<u8>",
+   {
+    "sequence": {
+     "elements": "u8",
+     "length_range": {
+      "end": 4294967295,
+      "start": 0
+     },
+     "length_width": 4
+    }
+   }
+  ],
+  [
+   "Walk",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "haves",
+        "Vec<String>"
+       ],
+       [
+        "commits",
+        "Vec<QueuedCommit>"
+       ],
+       [
+        "objects",
+        "Vec<String>"
+       ],
+       [
+        "trees",
+        "Vec<PendingTree>"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "[u8; 20]",
+   {
+    "sequence": {
+     "elements": "u8",
+     "length_range": {
+      "end": 20,
+      "start": 20
+     },
+     "length_width": 0
+    }
+   }
+  ],
+  [
+   "[u8; 32]",
+   {
+    "sequence": {
+     "elements": "u8",
+     "length_range": {
+      "end": 32,
+      "start": 32
+     },
+     "length_width": 0
+    }
+   }
+  ],
+  [
+   "bool",
+   {
+    "primitive": 1
+   }
+  ],
+  [
+   "i64",
+   {
+    "primitive": 8
+   }
+  ],
+  [
+   "u32",
+   {
+    "primitive": 4
+   }
+  ],
+  [
+   "u64",
+   {
+    "primitive": 8
+   }
+  ],
+  [
+   "u8",
+   {
+    "primitive": 1
+   }
+  ]
+ ]
+}

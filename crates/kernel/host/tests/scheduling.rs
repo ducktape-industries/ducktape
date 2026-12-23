@@ -9,17 +9,19 @@ use abi::role;
 use abi::{Cause, HostOp, HostReply, Message, Origin, Outcome, Principal, Receipt, Scan, reason};
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 use fixture_awaiter::{ANSWERS, Plan};
+use fixture_halo as halo;
 use fixture_oracle::Ask;
 use fixture_probe::{Reply, Step};
 use fixture_wasm::{
     ACCESS, AWAITER, AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, ORACLE, PROBE, PROGRAMS,
     SCHEDULER, VALSET,
 };
-use halo_contract as halo;
 use host::{Applied, Block, BlockId, Founding, Genesis, Host, Layer, Limits, Submission, Tip};
 
 const SIGNER: &[u8] = b"signer";
 const TIME: u64 = 1_700_000_000;
+
+const ONE_PIECE_A_STEP: u64 = 0;
 
 type Ctx = deterministic::Context;
 
@@ -72,20 +74,17 @@ fn genesis(bound: bool) -> Genesis {
             founding(
                 "halo",
                 HALO,
-                abi::encode(&halo::Genesis {
-                    lanes: Vec::new(),
-                    grants: Vec::new(),
-                }),
+                abi::encode(&halo::Genesis { lanes: Vec::new() }),
             ),
             founding("access", ACCESS, Vec::new()),
         ],
-        views: Vec::new(),
+        blobs: Vec::new(),
         hooks: Vec::new(),
-        limits: Limits::default(),
+        limits: Some(Limits::default()),
         epoch_length: 1_000,
         time: TIME,
         member_cap: 16,
-        namespaces: Vec::new(),
+        founder: None,
         queries: abi::kernel::validators::QueryPolicy::Signed,
     }
 }
@@ -150,6 +149,7 @@ fn asks(caller: &str, asks: Vec<Vec<u8>>) -> Submission {
         together: false,
         kept: 0,
         fail: false,
+        spin: false,
     };
     submit(caller, abi::encode(&plan))
 }
@@ -483,6 +483,7 @@ fn a_scheduled_run_parks_on_a_call_and_resumes_when_it_is_answered() {
             together: false,
             kept: 0,
             fail: false,
+            spin: false,
         };
         let later = abi::encode(&fixture_scheduler::Op::Schedule {
             height: 3,
@@ -591,5 +592,46 @@ fn an_entry_an_earlier_run_of_its_block_cancels_does_not_run() {
         replies(&receipt(&host, 1).await);
         assert_eq!(entry(&host, 2).await, None);
         assert_eq!(stored(&host, "probe", b"cancelled"), None);
+    });
+}
+
+#[test]
+fn entries_a_block_has_no_room_for_run_in_the_next_ones_and_none_runs_twice() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tight = genesis(true);
+        tight.limits = Some(Limits {
+            block_fuel: ONE_PIECE_A_STEP,
+            ..Limits::default()
+        });
+        let founding = Host::found(
+            context.child("found"),
+            "net",
+            dir.path(),
+            block_id(0),
+            tight,
+        );
+        let (mut host, _) = founding.await.unwrap();
+        let entry = |height| schedule(height, "probe", vec![Step::Env]);
+        let asked = vec![entry(3), entry(3), entry(4), entry(9)];
+        apply(&mut host, 1, vec![asks("awaiter", asked)]).await;
+        let ids = scheduled(&host, "awaiter");
+        until(&mut host, 2, 3).await;
+        drop(host);
+        let mut host = Host::open(context.child("reopened"), "net", dir.path(), TIME)
+            .await
+            .unwrap();
+        until(&mut host, 4, 9).await;
+        let mut ran_at = Vec::new();
+        for id in ids {
+            let replies = replies(&receipt(&host, id).await);
+            let [Reply::Env(env)] = replies.as_slice() else {
+                panic!("{replies:?}");
+            };
+            ran_at.push(env.height);
+        }
+        assert_eq!(ran_at, [3, 4, 5, 9]);
+        let behind = host.view(Layer::Confirmed).get(host::NETWORK, b"scheduled");
+        assert_eq!(behind.unwrap(), None);
     });
 }

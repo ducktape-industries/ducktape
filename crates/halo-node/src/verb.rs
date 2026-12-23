@@ -6,6 +6,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
+#[cfg(target_os = "linux")]
+use node_home::CpuList;
 
 #[derive(Parser)]
 #[command(name = "halo confine")]
@@ -38,10 +40,12 @@ struct Lead {
 #[derive(Parser)]
 #[command(name = "halo enter")]
 struct Enter {
-    #[arg(long)]
-    procs: PathBuf,
-    #[arg(long)]
-    oom: PathBuf,
+    #[arg(long, requires = "oom")]
+    procs: Option<PathBuf>,
+    #[arg(long, requires = "procs")]
+    oom: Option<PathBuf>,
+    #[arg(long, value_parser = CpuList::parse)]
+    cpus: Option<CpuList>,
     #[arg(last = true, required = true)]
     command: Vec<OsString>,
 }
@@ -101,9 +105,10 @@ fn entered(asked: Enter) -> Result<(), String> {
     let Enter {
         procs,
         oom,
+        cpus,
         command,
     } = asked;
-    crate::enter(procs, oom, command)
+    crate::enter(procs.zip(oom), cpus, command)
 }
 
 #[cfg(test)]
@@ -117,6 +122,8 @@ mod tests {
             "enter",
             "--procs",
             "/c/runs/cgroup.procs",
+            "--cpus",
+            "6,7,8",
             "--oom",
             "/proc/self/oom_score_adj",
             "--",
@@ -134,8 +141,14 @@ mod tests {
             .iter()
             .filter_map(|word| word.to_str())
             .collect();
-        assert_eq!(words, line[6..]);
-        assert_eq!(asked.procs, PathBuf::from("/c/runs/cgroup.procs"));
+        assert_eq!(words, line[8..]);
+        assert_eq!(asked.procs, Some(PathBuf::from("/c/runs/cgroup.procs")));
+        assert_eq!(asked.cpus, Some(CpuList::of(vec![6, 7, 8])));
+        let onto_cpus = ["enter", "--cpus", "6", "--", "/proc/self/exe", "keep"];
+        let asked = Enter::parse_from(onto_cpus);
+        assert_eq!((asked.procs, asked.oom), (None, None));
+        let halved = ["enter", "--procs", "/c", "--", "/proc/self/exe", "keep"];
+        assert!(Enter::try_parse_from(halved).is_err());
     }
 
     #[cfg(target_os = "linux")]

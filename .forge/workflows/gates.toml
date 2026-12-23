@@ -1,6 +1,8 @@
 # Gates, each run once by forge's merge line on the squash commit a change lands, each a required
-# status; that squash is the commit main then holds, so a push runs none of them. live fails a test
-# file that names the live node, locked resolves Cargo.lock under --locked, and tests runs every
+# status; that squash is the commit main then holds, so a push runs none of them. live fails a
+# file that names one network's address or machine or a privileged command, ops runs the scripts'
+# own tests, locked refuses a crate fetched
+# from a ducktape network and resolves Cargo.lock under --locked, and tests runs every
 # unit and boundary test of the workspace on a slot whose sandbox gives a run UDP and Unix sockets
 # of its own. tests builds through the rust toolchain's target-used and ends with its sweep, so its
 # cache line keeps only the units that build used (ops/README.md). The macOS clippy is
@@ -13,18 +15,27 @@ name = "gates"
 
 [[jobs]]
 id = "live"
-runs-on = ["pods"]
+runs-on = ["check"]
 image = "rust-1.96.1"
 steps = ["""
-hits=$(git grep -nI -e 'duckpond[.]ducktape[.]industries' -- '*tests/*' '*tests.rs' '*_test.rs' '*/e2e/*' '*test*.sh' '*test*.py' '*.test.*' '*.spec.*' || true)
-if [ -n "$hits" ]; then printf '%s\\n' "$hits"; echo 'a test names the live node: tests found a local network and never run on duckpond'; exit 1; fi
+hits=$(git grep -nIE 'duckpond[.]ducktape[.]industries|duckpond-725bcad1|fabrics-1|/mnt/data/|(^|[^a-z])sudo ' -- ':!.forge/workflows' ':!vendor' || true)
+if [ -n "$hits" ]; then printf '%s\\n' "$hits"; echo 'core names no one network, no machine of ours and no privileged command: AGENTS.md § This Repository Stands Alone'; exit 1; fi
 """]
 
 [[jobs]]
 id = "locked"
+runs-on = ["check"]
+image = "rust-1.96.1"
+steps = ["""
+sources=$(git grep -nE 'git = "duck://|git\\+duck://|^\\[patch[.]"duck://' -- '*Cargo.toml' '*Cargo.lock' || true)
+if [ -n "$sources" ]; then printf '%s\\n' "$sources"; echo 'core builds with no network of ours reachable: a crate it needs lives in it or on crates.io'; exit 1; fi
+""", "cargo metadata --format-version 1 --locked > /dev/null"]
+
+[[jobs]]
+id = "ops"
 runs-on = ["pods"]
 image = "rust-1.96.1"
-steps = ["cargo metadata --format-version 1 --locked > /dev/null"]
+steps = ["git config --global --add safe.directory '*'", "make ops-test"]
 
 [[jobs]]
 id = "tests"

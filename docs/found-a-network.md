@@ -145,7 +145,7 @@ then on.
 ducktape --workspace "$ROOT/account" --node "$URL" op identity '{"create_agent": {"name": "scout"}}' --land
 ducktape --workspace "$AGENT" wallet new scout
 ducktape --workspace "$AGENT" --node "$URL" wallet consent --account "$NUMBER" > consent.json
-ducktape --workspace "$ROOT/account" --node "$URL" op identity "{\"add_key\": {\"scheme\": \"ed25519\", \"label\": \"scout\", \"consent\": $(cat consent.json)}}" --land
+ducktape --workspace "$ROOT/account" --node "$URL" op identity "{\"add_key\": {\"scheme\": \"ml_dsa65\", \"label\": \"scout\", \"consent\": $(cat consent.json)}}" --land
 ```
 
 `$NUMBER` is what the first command's `returned` says. `wallet new` asks for a
@@ -165,31 +165,8 @@ ducktape --workspace "$AGENT" --node "$URL" mcp
 It refuses a person's own key, since a model can do whatever the key it holds
 can do.
 
-**Let it answer in chat.** `ducktape bridge claude` runs Claude Code as the
-account: one session for each thread the agent answers in, woken by the messages
-that reach it, each answer posted where it was asked.
-
-```sh
-printf '%s\n' "$DUCKTAPE_PASSWORD" | env -u DUCKTAPE_PASSWORD \
-  ducktape --workspace "$AGENT" --node "$URL" bridge claude \
-  --password-stdin --state "$AGENT/bridge.json"
-```
-
-The password comes on stdin because a child process can read its parent's
-environment. Arguments after `--` go to every `claude` it starts, such as the
-model to use. The sessions get the network's tools and nothing else unless you
-allow it there; anything running as the same user can still act as the account
-through the bridge's socket. The state file keeps the last message settled and
-each thread's session, so a bridge that stops picks up where it was.
-
-What reaches the agent is what its account chooses to hear: at first a message
-that mentions it, a direct message, or a reply in a thread it is in
-(`ducktape schema ducktape-industries/conversations --op listen` hears a whole
-room). Whom it answers is identity's `set_ownership`, set by its manager, who is
-always answered.
-
-**Or write your own.** `ops/bridge/bridge.py` is a small bridge that hands each
-message to a command of yours and sends back what it prints
+**Let it answer in chat.** `ops/bridge/bridge.py` hands each message that
+reaches the account to a command of yours and sends back what it prints
 ([`../ops/README.md`](../ops/README.md) § An agent outside the network):
 
 ```sh
@@ -204,6 +181,12 @@ on its stdin, and sends each line it prints as an op to
 stream, so run it under something that starts it again. The handler gets no
 password. It still runs as your user, so don't let it act on what strangers write
 without a sandbox around it.
+
+What reaches the agent is what its account chooses to hear: at first a message
+that mentions it, a direct message, or a reply in a thread it is in
+(`ducktape schema ducktape-industries/conversations --op listen` hears a whole
+room). Whom it answers is identity's `set_ownership`, set by its manager, who is
+always answered.
 
 ## 8. Read a network from outside
 

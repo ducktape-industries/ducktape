@@ -16,7 +16,6 @@ use commonware_storage::Context;
 use sha2::{Digest as _, Sha256};
 use state::Overlay;
 
-use crate::protocol::Schedule;
 use crate::unit::{self, World, refusal_of};
 use crate::{Error, Host, PROGRAMS, Result, member_cap_of, rejected, roster_of};
 
@@ -126,7 +125,7 @@ where
         stage: &Stage,
     ) -> Answered<Vec<u8>> {
         let world = self.world_under(roles, height, time);
-        let fuel = &mut self.loaded.limits().fuel;
+        let fuel = &mut self.unmetered().allowance();
         unit::kernel_read(world, vec![overlay], stage, read, fuel).await
     }
 
@@ -253,7 +252,7 @@ where
         ] {
             let its_own = matches!(asked, identity::Read::OfProgram(_));
             let world = self.world_under(roles, height, time);
-            let fuel = &mut self.loaded.limits().fuel;
+            let fuel = &mut self.unmetered().allowance();
             let account = self
                 .source()
                 .account_in(asked, world, overlay, stage, fuel)
@@ -283,7 +282,7 @@ where
         let reads = READ_AS_A_NODE_STARTS.into_iter();
         for read in reads.filter(|read| read.role() == role) {
             let world = self.world_under(roles, height, time);
-            let fuel = &mut self.loaded.limits().fuel;
+            let fuel = &mut self.unmetered().allowance();
             let layers = vec![overlay];
             let (system, program) = (Origin::System, program.to_owned());
             let told =
@@ -357,7 +356,7 @@ where
             }
             role::BLOBS => {
                 let world = self.world_under(roles, height, time);
-                let fuel = &mut self.loaded.limits().fuel;
+                let fuel = &mut self.unmetered().allowance();
                 let held = unit::custody(world, vec![overlay], stage, &[], &code, fuel).await?;
                 Ok(held.map(|_| ()))
             }
@@ -403,7 +402,7 @@ where
         overlay: &mut Overlay,
         stage: &Stage,
     ) -> Result<Landing> {
-        let module = match self.load(entry, stage)? {
+        let module = match self.load(entry, height, stage)? {
             Ok(module) => module,
             Err(refusal) => return Ok(refused(entry, refusal)),
         };
@@ -504,11 +503,6 @@ pub(crate) fn landed(entry: &programs::Entry, overlay: &mut Overlay) -> Receipt 
 
 pub(crate) fn fills_a_role(roles: &Roles, program: &str) -> bool {
     roles.iter().any(|(_, filling)| filling == program)
-}
-
-pub(crate) fn opens(schedule: Schedule, height: u64) -> bool {
-    let ran_before = schedule.runs(height.saturating_sub(1), Version::Trial);
-    schedule.runs(height, Version::Trial) && !ran_before
 }
 
 pub(crate) fn decided_by(roster: [u8; 32], named: &Roles, filled: &Roles, held: bool) -> [u8; 32] {

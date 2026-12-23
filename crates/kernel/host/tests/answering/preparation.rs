@@ -16,6 +16,7 @@ pub(super) fn prepare(body: &[u8], chunk_bytes: u64) -> Submission {
         together: false,
         kept: 0,
         fail: false,
+        spin: false,
     };
     signed(SIGNER, "awaiter", abi::encode(&plan))
 }
@@ -142,7 +143,7 @@ fn a_preheld_reply_does_not_bypass_the_new_preparation_bundle_custody() {
 }
 
 #[test]
-fn preparation_refuses_zero_chunks_and_expires_on_the_existing_ticket_lifecycle() {
+fn preparation_refuses_zero_chunks_and_waits_for_its_answer_however_many_blocks_pass() {
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();
         let mut host = found(context, dir.path(), &[V1]).await;
@@ -151,27 +152,81 @@ fn preparation_refuses_zero_chunks_and_expires_on_the_existing_ticket_lifecycle(
         assert_eq!(refusal(nested[0]).reason, reason::INVALID_INPUT);
         apply(&mut host, 2, vec![prepare(b"captured", 3)]).await;
         let (id, _) = one_preparation(&host);
-        for height in 3..=2 + reads::WAIT {
+        let long_past = 2 + 2 * reads::WAIT;
+        for height in 3..long_past {
             apply(&mut host, height, Vec::new()).await;
         }
-        assert!(
-            host.view(Layer::Confirmed)
-                .scan(PARKED, &Scan::prefix(b"prepare/"))
-                .unwrap()
-                .is_empty()
-        );
+        assert_eq!(one_preparation(&host).0, id);
+        let failed = Refusal::new(reason::CORRUPT, "the validator failed");
+        let answers = vec![prepared(V1, id, 2, Err(failed.clone()))];
+        let block = apply(&mut host, long_past, answers).await;
+        assert_eq!(finished(&block.submissions[0]).answers, vec![Err(failed)]);
         assert_eq!(frames(&host), 0);
-        let late = apply(
-            &mut host,
-            3 + reads::WAIT,
-            vec![prepared(
-                V1,
-                id,
-                2,
-                Err(Refusal::new(reason::INVALID_INPUT, "late")),
-            )],
-        )
-        .await;
-        assert_eq!(refusal(&late.submissions[0]).reason, reason::NOT_FOUND);
+        assert!(host.source().preparations().unwrap().is_empty());
+    });
+}
+
+#[test]
+fn a_product_whose_bytes_nobody_holds_is_given_again_until_the_validators_hold_one() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context, dir.path(), &[V1, V2]).await;
+        apply(&mut host, 1, vec![prepare(b"captured bytes", 4)]).await;
+        let (id, _) = one_preparation(&host);
+        let product = Product {
+            reply: entry(8, 30),
+            produced: vec![entry(9, 20)],
+        };
+        apply(&mut host, 2, vec![prepared(V1, id, 1, Ok(product.clone()))]).await;
+        let again = apply(&mut host, 3, vec![prepared(V2, id, 2, Ok(product.clone()))]).await;
+        applied(&again.submissions[0]);
+        let PreparationState::Putting { bundle, read, .. } = one_preparation(&host).1.state else {
+            panic!("awaiting custody");
+        };
+        assert_eq!((bundle, read.at), (1, 2));
+        let held = vec![receipt(V1, 1), receipt(V2, 1)];
+        apply(&mut host, 4, held).await;
+        let late = apply(&mut host, 5, vec![prepared(V1, id, 2, Ok(product))]).await;
+        assert_eq!(refusal(&late.submissions[0]).reason, reason::WRONG_STATE);
+        let resumed = apply(&mut host, 6, vec![ready(b"anyone", id)]).await;
+        let done = finished(&resumed.submissions[0]);
+        assert_eq!(done.answers, vec![Ok(abi::encode(&read))]);
+        assert_eq!(frames(&host), 0);
+    });
+}
+
+#[test]
+fn an_answer_whose_chunks_spend_the_frame_that_records_them_still_reaches_who_waits() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = Limits {
+            fuel: Limits::LEAST.fuel,
+            ..Limits::default()
+        };
+        let founding = genesis_with(&[V1], limits);
+        let founded = Host::found(context, "net", dir.path(), block_id(0), founding);
+        let (mut host, _) = founded.await.unwrap();
+        apply(&mut host, 1, vec![prepare(b"captured bytes", 1)]).await;
+        let (id, _) = one_preparation(&host);
+        let more_than_a_frame_records = limits.fuel / runtime::price::ROW_WRITTEN + 1;
+        let chunk = |n: u64| {
+            let mut digest = [0u8; 32];
+            digest[..8].copy_from_slice(&n.to_be_bytes());
+            Entry {
+                id: BlobId::Sha256(digest),
+                ..entry(0, 1)
+            }
+        };
+        let product = Product {
+            reply: entry(8, 30),
+            produced: (0..more_than_a_frame_records).map(chunk).collect(),
+        };
+        let answering = apply(&mut host, 2, vec![prepared(V1, id, 1, Ok(product))]).await;
+        let answering = &answering.submissions[0];
+        applied(answering);
+        let spent = refusal(find(answering, "blobs")[0]).clone();
+        assert_eq!(spent.reason, reason::TRAP);
+        assert_eq!(finished(answering).answers, vec![Err(spent)]);
+        assert_eq!(frames(&host), 0);
     });
 }

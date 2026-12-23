@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use abi::chain::{Layer, RECENT};
 use abi::role::halo::{Keep, KeptAs, KeptFile, Output};
 use abi::{Outcome, role};
+use blob::parts::{KIND as CHUNK, SIZE as CHUNK_SIZE};
 use chain_frame::frame::{Frame, Signing as _};
 use futures::StreamExt as _;
 use node_client::Upload;
@@ -15,9 +16,6 @@ use node_client::Upload;
 use super::backend::{self, blocking};
 use super::decide::{self, Unsaid};
 use super::{Sentence as _, Talk};
-
-const CHUNK: &str = "chunk";
-pub const CHUNK_SIZE: u64 = 1 << 20;
 
 /// Files read from a run's tree once, to be put as often as the node takes to hear them, and what
 /// each is kept as.

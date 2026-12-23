@@ -39,7 +39,7 @@ impl Shared {
         };
         let url = format!("{base}{}", route::SESSION);
         let socket = client
-            .websocket(url, Some(unbounded))
+            .websocket(url, None, Some(unbounded))
             .await
             .map_err(handshake_refused)?;
         let follows = Follows::default();

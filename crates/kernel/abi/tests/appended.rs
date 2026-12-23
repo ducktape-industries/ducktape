@@ -289,6 +289,42 @@ fn the_halo_carrier_holds_rows_a_later_build_grew_at_tag_six() {
 }
 
 #[test]
+fn what_a_process_runs_is_carried_whole_when_a_later_build_grew_it() {
+    use abi::carrier::{Runs, halo, valset};
+    use abi::open::Open;
+
+    let earlier = [&[1, 1][..], &[2; 20], &[0], &number(5)].concat();
+    let grown = [&earlier[..], &[1]].concat();
+    for bytes in [earlier, grown] {
+        let told = Open::carried(bytes.clone());
+        let runs = Runs {
+            commit: Some(BlobId::Sha1([2; 20])),
+            core: None,
+            protocol: 5,
+        };
+        assert_eq!(told.read(), Some(runs));
+        let sent = framed(&bytes);
+        let answered = [&[1][..], &sent].concat();
+        assert_eq!(
+            abi::encode(&halo::Act::Runs(told.clone())),
+            tagged(4, &[&sent])
+        );
+        assert_eq!(
+            abi::encode(&valset::Act::Runs(told.clone())),
+            tagged(2, &[&sent])
+        );
+        assert_eq!(
+            abi::encode(&halo::Answer::Runs(Some(told.clone()))),
+            tagged(7, &[&answered])
+        );
+        assert_eq!(
+            abi::encode(&valset::Answer::Runs(Some(told))),
+            tagged(5, &[&answered])
+        );
+    }
+}
+
+#[test]
 fn the_halo_carrier_reads_the_coordinators_at_tag_five() {
     use abi::carrier::halo::{Answer, Read};
     use abi::role::halo::{Coordinator, Coordinators};

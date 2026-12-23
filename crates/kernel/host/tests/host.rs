@@ -2,9 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use abi::Receipt;
+use abi::role::halo::{Class, Lane, LaneId};
 use abi::{
     Blob, BlobHeader, BlobId, Cause, CryptoOp, CryptoReply, Entry, Env, HashKind, HostOp,
-    HostReply, ItemRef, Message, Origin, Outcome, Principal, Refusal, Scan, Scheme, hook,
+    HostReply, ItemRef, Message, Origin, Outcome, Principal, Refusal, Scan, Scheme, bulk, hook,
     kernel::{identity, programs, validators},
     reason, role,
 };
@@ -16,6 +17,7 @@ use commonware_cryptography::bls12381::primitives::variant::MinPk;
 use commonware_cryptography::{Signer as _, ed25519};
 use commonware_runtime::{Metrics as _, Runner as _, Storage as _, Supervisor as _, deterministic};
 use commonware_utils::probability;
+use fixture_halo as halo;
 use fixture_probe::{Reply, Step};
 use fixture_programs::Change;
 use fixture_relay::Script;
@@ -23,9 +25,8 @@ use fixture_wasm::{
     ACCESS, AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, PROBE, PROBE_BATCH, PROGRAMS, RELAY,
     VALSET,
 };
-use halo_contract as halo;
 use host::{
-    ANCHOR_WINDOW, BLOBS, Block, BlockId, Error, Flush, Founding, FoundingView, Genesis, Host,
+    ANCHOR_WINDOW, BLOBS, Block, BlockId, Error, Flush, Founding, FoundingBlob, Genesis, Host,
     Layer, Limits, MAX_DEPTH, NETWORK, Predicted, Queried, RECENT, Roles, SPENT, Snapshot,
     Submission, Tip,
 };
@@ -35,7 +36,7 @@ use state::{Commitment, SyncTarget, commitment_name};
 
 const SIGNER: &[u8] = b"signer";
 /// Fuel that runs one relay handler and a message of it, not a chain of eight.
-const FRAME_FUEL: u64 = 150_000;
+const FRAME_FUEL: u64 = 20_000_000;
 const EPOCH_LENGTH: u64 = 4;
 const TIME: u64 = 1_700_000_000;
 const MERGE_NOTICE_TO_MODEL_CALL_DEPTH: u32 = 10;
@@ -90,10 +91,9 @@ fn lanes() -> Vec<u8> {
     };
     abi::encode(&halo::Genesis {
         lanes: vec![
-            founded("first", halo::Class::Critical, true),
-            founded("second", halo::Class::Client, false),
+            founded("first", Class::Critical, true),
+            founded("second", Class::Client, false),
         ],
-        grants: Vec::new(),
     })
 }
 
@@ -125,13 +125,13 @@ fn genesis(programs: Vec<Founding>) -> Genesis {
                 filling(role::ACCESS, founding("access", ACCESS, Vec::new())),
             ])
             .collect(),
-        views: Vec::new(),
+        blobs: Vec::new(),
         hooks: Vec::new(),
-        limits: Limits::default(),
+        limits: Some(Limits::default()),
         epoch_length: EPOCH_LENGTH,
         time: TIME,
         member_cap: 16,
-        namespaces: Vec::new(),
+        founder: None,
         queries: abi::kernel::validators::QueryPolicy::Signed,
     }
 }
@@ -418,11 +418,21 @@ fn founding_admits_every_program_and_the_host_reopens() {
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();
         let mut founded = standard();
-        // a view has no program behind it: it is listed, never admitted
-        founded.views.push(FoundingView {
+        // a blob has no program behind it: it is stored, never admitted
+        founded.blobs.push(FoundingBlob {
             name: "explorer".into(),
-            view: b"view".to_vec(),
+            bytes: b"view".to_vec(),
         });
+        let founder = abi::kernel::identity::Founder {
+            scheme: abi::Scheme::Ed25519,
+            key: vec![1; 32],
+        };
+        founded.founder = Some(founder.clone());
+        let programs = founded
+            .programs
+            .iter_mut()
+            .find(|p| p.program == "programs");
+        programs.unwrap().params = b"its own".to_vec();
         let (host, applied) = Host::found(
             context.child("found"),
             "net",
@@ -485,9 +495,16 @@ fn founding_admits_every_program_and_the_host_reopens() {
         assert_eq!(host.height().unwrap(), 0);
         assert_eq!(host.root().unwrap(), applied.root);
         assert!(host.missing_blobs().unwrap().is_empty());
+        let handed = stored(&host, "programs", fixture_programs::FOUNDING).unwrap();
+        let (blobs, by, params): (Vec<programs::Stored>, Option<_>, Vec<u8>) =
+            abi::decode(&handed).unwrap();
+        assert_eq!(blobs[0].name, "explorer");
+        assert!(stored(&host, BLOBS, &abi::encode(&blobs[0].blob)).is_some());
+        assert_eq!(by, Some(founder));
+        assert_eq!(params, b"its own");
         assert_eq!(
-            host.view(Layer::Confirmed).get(NETWORK, b"limits").unwrap(),
-            Some(abi::encode(&Limits::default()))
+            host.view(Layer::Confirmed).get(NETWORK, b"bounds").unwrap(),
+            Some(abi::encode(&Some(Limits::default())))
         );
         let host_tip = host.tip().unwrap();
         drop(host);
@@ -651,7 +668,7 @@ fn founding_keeps_a_role_row_the_kernel_never_calls() {
 }
 
 /// The halo role's lanes, as the kernel reads them.
-async fn lanes_of(host: &Host<Ctx>) -> Vec<halo::Lane> {
+async fn lanes_of(host: &Host<Ctx>) -> Vec<Lane> {
     let reply = host
         .query(
             Layer::Confirmed,
@@ -669,8 +686,8 @@ async fn lanes_of(host: &Host<Ctx>) -> Vec<halo::Lane> {
     }
 }
 
-fn lane(name: &str, id: halo::LaneId, cap: halo::Class, since: u64) -> halo::Lane {
-    halo::Lane {
+fn lane(name: &str, id: LaneId, cap: Class, since: u64) -> Lane {
+    Lane {
         name: name.into(),
         id,
         cap,
@@ -680,8 +697,8 @@ fn lane(name: &str, id: halo::LaneId, cap: halo::Class, since: u64) -> halo::Lan
     }
 }
 
-fn pinned(lane: halo::Lane) -> halo::Lane {
-    halo::Lane {
+fn pinned(lane: Lane) -> Lane {
+    Lane {
         pinned: true,
         ..lane
     }
@@ -693,14 +710,14 @@ fn the_halo_role_opens_a_lane_on_the_validators_vote_alone() {
         let dir = tempfile::tempdir().unwrap();
         let mut host = found(context, "net", dir.path(), standard()).await;
         let founded = vec![
-            pinned(lane("first", 0, halo::Class::Critical, 0)),
-            lane("second", 1, halo::Class::Client, 0),
+            pinned(lane("first", 0, Class::Critical, 0)),
+            lane("second", 1, Class::Client, 0),
         ];
         assert_eq!(lanes_of(&host).await, founded);
 
         let open = abi::encode(&halo::Op::Open {
             name: "third".into(),
-            cap: halo::Class::Member,
+            cap: Class::Member,
         });
         let motion = fixture_valset::Motion::Role {
             role: role::HALO.into(),
@@ -717,7 +734,7 @@ fn the_halo_role_opens_a_lane_on_the_validators_vote_alone() {
             "a signed frame changes no lane"
         );
         output(&applied.submissions[1]);
-        let opened = lane("third", 2, halo::Class::Member, 1);
+        let opened = lane("third", 2, Class::Member, 1);
         assert_eq!(lanes_of(&host).await, [founded, vec![opened]].concat());
     });
 }
@@ -909,8 +926,8 @@ fn a_pinned_lane_is_never_paused_or_closed_and_an_unpinned_one_is() {
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();
         let mut host = found(context, "net", dir.path(), standard()).await;
-        let first = pinned(lane("first", 0, halo::Class::Critical, 0));
-        let second = lane("second", 1, halo::Class::Client, 0);
+        let first = pinned(lane("first", 0, Class::Critical, 0));
+        let second = lane("second", 1, Class::Client, 0);
         let set = |name: &str, cap, enabled| halo::Op::Set {
             name: name.into(),
             cap,
@@ -918,22 +935,22 @@ fn a_pinned_lane_is_never_paused_or_closed_and_an_unpinned_one_is() {
         };
         let close = |name: &str| halo::Op::Close { name: name.into() };
 
-        let paused = halo_vote(&mut host, 1, &set("first", halo::Class::Critical, false)).await;
+        let paused = halo_vote(&mut host, 1, &set("first", Class::Critical, false)).await;
         assert_eq!(rejected(&paused).reason, reason::INVALID_INPUT);
         let closed = halo_vote(&mut host, 2, &close("first")).await;
         assert_eq!(rejected(&closed).reason, reason::INVALID_INPUT);
         assert_eq!(lanes_of(&host).await, [first.clone(), second.clone()]);
 
-        let capped = halo_vote(&mut host, 3, &set("first", halo::Class::Member, true)).await;
+        let capped = halo_vote(&mut host, 3, &set("first", Class::Member, true)).await;
         output(&capped);
-        let first = halo::Lane {
-            cap: halo::Class::Member,
+        let first = Lane {
+            cap: Class::Member,
             ..first
         };
         assert_eq!(lanes_of(&host).await, [first.clone(), second.clone()]);
 
-        output(&halo_vote(&mut host, 4, &set("second", halo::Class::Client, false)).await);
-        let second = halo::Lane {
+        output(&halo_vote(&mut host, 4, &set("second", Class::Client, false)).await);
+        let second = Lane {
             enabled: false,
             ..second
         };
@@ -1166,28 +1183,6 @@ fn founding_refuses_a_program_that_does_not_admit() {
             Host::found(context.child("twice"), "b", dir.path(), block_id(0), twice).await
         else {
             panic!("a duplicate founder was admitted");
-        };
-        assert_eq!(program, "ping");
-        assert_eq!(refusal.reason, reason::INVALID_INPUT);
-        assert!(!dir.path().join("state").exists());
-        assert!(!dir.path().join("blobs").exists());
-
-        let dir = tempfile::tempdir().unwrap();
-        let mut shadowed = genesis(vec![founding("ping", RELAY, Vec::new())]);
-        shadowed.views.push(FoundingView {
-            name: "ping".into(),
-            view: b"view".to_vec(),
-        });
-        let Err(Error::Genesis { program, refusal }) = Host::found(
-            context.child("shadowed"),
-            "b2",
-            dir.path(),
-            block_id(0),
-            shadowed,
-        )
-        .await
-        else {
-            panic!("a view took a program's name");
         };
         assert_eq!(program, "ping");
         assert_eq!(refusal.reason, reason::INVALID_INPUT);
@@ -1795,7 +1790,10 @@ fn budget_label(fuel: u64) -> &'static str {
 
 async fn one_round_trip_applies_on(context: Ctx, fuel: u64) -> bool {
     let dir = tempfile::tempdir().unwrap();
-    let mut host = found(context, "net", dir.path(), metered_on(fuel)).await;
+    let founded = Host::found(context, "net", dir.path(), block_id(0), metered_on(fuel)).await;
+    let Ok((mut host, _)) = founded else {
+        return false;
+    };
     let applied = host
         .apply(block(1, vec![submit("ping", abi::encode(&chain(1)))]))
         .await
@@ -1859,10 +1857,10 @@ fn metered() -> Genesis {
 
 fn metered_on(fuel: u64) -> Genesis {
     let mut metered = standard();
-    metered.limits = Limits {
-        fuel: Some(fuel),
-        memory_bytes: None,
-    };
+    metered.limits = Some(Limits {
+        fuel,
+        ..Limits::default()
+    });
     metered
 }
 
@@ -3048,6 +3046,67 @@ fn a_query_burns_the_node_s_query_fuel_and_a_frame_never_does() {
 }
 
 #[test]
+fn a_query_pays_for_each_row_it_scans_and_each_piece_of_a_blob_it_reads() {
+    const ROWS: u64 = 100;
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context, "net", dir.path(), standard()).await;
+        let body = b"body".to_vec();
+        let id = blob::id_of(HashKind::Sha256, &blob::frame("page", &body).unwrap()).unwrap();
+        let mut steps: Vec<Step> = (0..ROWS).map(|row| set(&row.to_be_bytes(), b"v")).collect();
+        steps.push(op(HostOp::BlobPutAlone {
+            hash: HashKind::Sha256,
+            kind: "page".into(),
+            body,
+        }));
+        let applied = host
+            .apply(block(1, vec![submit("probe", script(steps))]))
+            .await
+            .unwrap();
+        output(&applied.submissions[0]);
+        let scan = |lo: u64| op(HostOp::Scan(Scan::range(lo.to_be_bytes().to_vec(), None)));
+        let none = queried(&host, vec![scan(ROWS)]).await.fuel;
+        let all = queried(&host, vec![scan(0)]).await.fuel;
+        let row = runtime::price::scanned(&0u64.to_be_bytes(), b"v");
+        assert!(all - none >= ROWS * row, "{all} {none}");
+        let read = || {
+            op(HostOp::BlobRead {
+                id,
+                offset: 0,
+                len: 4,
+            })
+        };
+        let once = queried(&host, vec![read()]).await.fuel;
+        let twice = queried(&host, vec![read(), read()]).await.fuel;
+        let piece = runtime::price::BLOB_FRAME_READ;
+        assert!(once >= piece, "{once}");
+        assert!(twice - once < piece, "{twice} {once}");
+        host.meter_queries(Some(all - row));
+        let cut = queried(&host, vec![scan(0)]).await;
+        assert_eq!(cut.answer, Err(spent()));
+    });
+}
+
+#[test]
+fn frames_a_block_has_no_room_for_are_not_begun_and_run_whole_in_a_later_one() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), "net", dir.path(), tight()).await;
+        let writes = |key: &[u8]| submit("probe", script(vec![set(key, b"v")]));
+        let mut waiting = vec![writes(b"a"), writes(b"b"), writes(b"c")];
+        for (height, key) in [(1, b"a"), (2, b"b"), (3, b"c")] {
+            let applied = host.apply(block(height, waiting.clone())).await.unwrap();
+            assert_eq!(applied.submissions.len(), 1);
+            output(&applied.submissions[0]);
+            assert_eq!(applied.unbegun, (1..waiting.len()).collect::<Vec<_>>());
+            assert_eq!(stored(&host, "probe", key), Some(b"v".to_vec()));
+            waiting.remove(0);
+        }
+        restart(context.child("restart"), dir.path(), host).await;
+    });
+}
+
+#[test]
 fn a_query_runs_in_the_block_after_its_program_s_code_is_set() {
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();
@@ -3092,10 +3151,10 @@ fn fuel_is_a_network_parameter() {
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();
         let mut metered = standard();
-        metered.limits = Limits {
-            fuel: Some(10),
-            memory_bytes: None,
-        };
+        metered.limits = Some(Limits {
+            fuel: 10,
+            ..Limits::default()
+        });
         let Err(Error::Genesis { program, refusal }) = Host::found(
             context.child("starved"),
             "starved",
@@ -3111,15 +3170,16 @@ fn fuel_is_a_network_parameter() {
         assert_eq!(refusal.reason, reason::TRAP);
 
         let dir = tempfile::tempdir().unwrap();
-        let limits = Limits {
-            fuel: Some(50_000_000),
-            memory_bytes: Some(64 << 20),
-        };
+        let limits = Some(Limits {
+            fuel: 50_000_000,
+            memory_bytes: 64 << 20,
+            ..Limits::default()
+        });
         let mut roomy = standard();
         roomy.limits = limits;
         let mut host = found(context.child("roomy"), "roomy", dir.path(), roomy).await;
         assert_eq!(
-            host.view(Layer::Confirmed).get(NETWORK, b"limits").unwrap(),
+            host.view(Layer::Confirmed).get(NETWORK, b"bounds").unwrap(),
             Some(abi::encode(&limits))
         );
         let applied = host
@@ -3663,6 +3723,117 @@ fn an_epoch_seating_more_members_than_the_cap_keeps_the_seats_before_it() {
             host.epoch_members(1).unwrap(),
             Some(vec![member(b"v1", "v1:1")])
         );
+    });
+}
+
+fn limits_of(host: &Host<Ctx>) -> Option<Limits> {
+    let row = host.view(Layer::Confirmed).get(NETWORK, b"bounds").unwrap();
+    row.and_then(|row| abi::decode(&row).unwrap())
+}
+
+fn settings(voted: &[(&str, Vec<u8>)]) -> Submission {
+    let named: BTreeMap<String, Vec<u8>> = voted
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), value.clone()))
+        .collect();
+    let motion = fixture_valset::Motion::Write {
+        rows: vec![(fixture_valset::SETTINGS.to_vec(), abi::encode(&named))],
+    };
+    submit("valset", abi::encode(&fixture_valset::Op::Vote(motion)))
+}
+
+#[test]
+fn a_vote_on_the_limits_holds_from_the_next_epoch_on_and_after_a_restart() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), "net", dir.path(), standard()).await;
+        let tight = Some(Limits {
+            memory_bytes: Limits::LEAST.memory_bytes,
+            ..Limits::default()
+        });
+        let votes = [(1, tight), (EPOCH_LENGTH, None)];
+        let mut fits = Vec::new();
+        for height in 1..=2 * EPOCH_LENGTH {
+            let opened = votes
+                .iter()
+                .find(|(at, _)| at / EPOCH_LENGTH + 1 == height / EPOCH_LENGTH);
+            if let (Some((_, voted)), true) = (opened, height.is_multiple_of(EPOCH_LENGTH)) {
+                let label = if voted.is_some() {
+                    "limited"
+                } else {
+                    "unlimited"
+                };
+                host = restart(context.child(label), dir.path(), host).await;
+                assert_eq!(limits_of(&host), *voted);
+            }
+            let cast = votes.iter().filter(|(at, _)| *at == height);
+            let mut frames: Vec<Submission> = cast
+                .map(|(_, voted)| settings(&[(validators::LIMITS, abi::encode(voted))]))
+                .collect();
+            frames.push(Submission {
+                salt: Some(height),
+                ..submit("probe", script(vec![Step::Grow(1_024)]))
+            });
+            let applied = host.apply(block(height, frames)).await.unwrap();
+            let grown = &applied.submissions.last().unwrap().outcome;
+            fits.push(matches!(grown, Outcome::Applied { .. }));
+        }
+        assert_eq!(fits, [true, true, true, false, false, false, false, true]);
+    });
+}
+
+#[test]
+fn a_network_founded_without_limits_runs_what_the_default_ones_refuse() {
+    deterministic::Runner::default().start(|context| async move {
+        for (limits, label) in [(Some(Limits::default()), "limited"), (None, "unlimited")] {
+            let dir = tempfile::tempdir().unwrap();
+            let genesis = Genesis {
+                limits,
+                ..standard()
+            };
+            let mut host = found(context.child(label), label, dir.path(), genesis).await;
+            let past = Limits::default().memory_bytes / (64 << 10);
+            let grow = submit("probe", script(vec![Step::Grow(past as u32)]));
+            let applied = host.apply(block(1, vec![grow])).await.unwrap();
+            let fits = matches!(applied.submissions[0].outcome, Outcome::Applied { .. });
+            assert_eq!((fits, limits_of(&host)), (limits.is_none(), limits));
+            let told = BTreeMap::from([(validators::LIMITS.to_owned(), abi::encode(&limits))]);
+            let view = host.view(Layer::Confirmed);
+            let kept = view.get("valset", fixture_valset::SETTINGS).unwrap();
+            assert_eq!(kept, Some(abi::encode(&told)));
+        }
+    });
+}
+
+#[test]
+fn a_setting_the_kernel_does_not_know_or_cannot_run_a_vote_on_leaves_the_rest_in_force() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context, "net", dir.path(), standard()).await;
+        let founded = Some(Limits::default());
+        let short = Some(Limits {
+            fuel: Limits::LEAST.fuel - 1,
+            ..Limits::default()
+        });
+        let voted = Some(Limits::LEAST);
+        let votes = [
+            (vec![9; 3], founded),
+            (abi::encode(&short), founded),
+            (abi::encode(&voted), voted),
+        ];
+        for (epoch, (limits, in_force)) in (0..).zip(votes) {
+            let first = epoch * EPOCH_LENGTH;
+            let cast = settings(&[
+                ("a_later_setting", vec![9; 40]),
+                (validators::LIMITS, limits),
+            ]);
+            for height in first.max(1)..first + EPOCH_LENGTH {
+                let votes_here = height == first.max(1);
+                let frames = votes_here.then(|| cast.clone()).into_iter().collect();
+                host.apply(block(height, frames)).await.unwrap();
+            }
+            assert_eq!(limits_of(&host), in_force, "voted in epoch {epoch}");
+        }
     });
 }
 
@@ -4382,6 +4553,50 @@ fn a_put_holds_its_blob_on_its_line_until_a_newer_put_there_lets_it_go() {
 }
 
 #[test]
+fn a_list_of_lacked_blobs_an_older_release_wrote_past_is_read_from_the_roster_again() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), "net", dir.path(), standard()).await;
+        assert!(host.missing_blobs().unwrap().is_empty());
+        let entry = blobs::Entry::of(&blob::frame("file", b"held, never gathered").unwrap());
+        let entry = entry.unwrap();
+        let named = entry.id;
+        let put = blobs::Op::Put { blobs: vec![entry] };
+        let receipt = Submission {
+            signer: b"v1".to_vec(),
+            ..submit("blobs", abi::encode(&blobs::Op::Receipt { bundle: 0 }))
+        };
+        let hold = op(HostOp::BlobHold {
+            id: named,
+            line: b"file/y".to_vec(),
+        });
+        let blocks = [
+            submit("blobs", abi::encode(&put)),
+            receipt,
+            submit("probe", script(vec![hold])),
+        ];
+        for (height, run) in (1..).zip(blocks) {
+            let applied = host.apply(block(height, vec![run])).await.unwrap();
+            let outcome = &applied.submissions[0].outcome;
+            assert!(matches!(outcome, Outcome::Applied { .. }), "{outcome:?}");
+        }
+        assert_eq!(host.missing_blobs().unwrap(), [named]);
+        host.blobs().renamed(&[], &[named]).unwrap();
+
+        let host = restart(context.child("listed"), dir.path(), host).await;
+        let believed = host.missing_blobs().unwrap();
+        assert!(believed.is_empty(), "a list at the store's height is read");
+
+        let listed_at = (host::LACKED_AT.to_vec(), Some(0u64.to_be_bytes().to_vec()));
+        host.store().storage().write_local([listed_at]).unwrap();
+        let host = restart(context.child("written_past"), dir.path(), host).await;
+        assert_eq!(host.missing_blobs().unwrap(), [named]);
+        let host = restart(context.child("listed_again"), dir.path(), host).await;
+        assert_eq!(host.missing_blobs().unwrap(), [named]);
+    });
+}
+
+#[test]
 fn a_blob_held_for_several_reasons_stays_until_the_last_one_goes_or_a_release() {
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();
@@ -4799,10 +5014,34 @@ fn a_watched_query_records_each_key_it_read_each_range_its_scans_covered_and_the
 }
 
 #[test]
-fn a_node_that_caps_no_query_fuel_refuses_to_watch_a_query() {
+fn a_query_is_not_watched_where_neither_the_node_nor_the_network_caps_its_fuel() {
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();
-        let host = found(context, "net", dir.path(), standard()).await;
+        let unlimited = Genesis {
+            limits: None,
+            ..standard()
+        };
+        let mut host = found(context, "net", dir.path(), unlimited).await;
+        for (query_fuel, refused) in [(None, true), (Some(FRAME_FUEL), false)] {
+            host.meter_queries(query_fuel);
+            let snapshot = host.snapshot().unwrap();
+            let origin = Origin::External(SIGNER.to_vec());
+            let source = snapshot.source();
+            let asked = script(vec![get(b"a")]);
+            let watching = source.watch(Layer::Confirmed, TIME, origin, "probe", asked);
+            let (answer, reads) = watching.await.unwrap();
+            let unsupported = matches!(&answer, Err(no) if no.reason == reason::UNSUPPORTED);
+            assert_eq!(unsupported, refused, "{answer:?}");
+            assert_eq!(reads == host::ReadSet::default(), refused);
+        }
+    });
+}
+
+#[test]
+fn a_watched_query_that_never_ends_is_spent_where_the_node_names_no_budget() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let host = found(context, "net", dir.path(), metered()).await;
         let snapshot = host.snapshot().unwrap();
         let origin = Origin::External(SIGNER.to_vec());
         let (answer, reads) = snapshot
@@ -4812,13 +5051,12 @@ fn a_node_that_caps_no_query_fuel_refuses_to_watch_a_query() {
                 TIME,
                 origin,
                 "probe",
-                script(vec![get(b"a")]),
+                script(vec![get(b"a"), Step::Spin]),
             )
             .await
             .unwrap();
-        let refusal = answer.unwrap_err();
-        assert_eq!(refusal.reason, reason::UNSUPPORTED);
-        assert_eq!(reads, host::ReadSet::default());
+        assert_eq!(answer, Err(spent()));
+        assert!(reads.touched(&wrote_one("probe", "a")));
     });
 }
 
@@ -4933,5 +5171,190 @@ fn a_blob_a_snapshot_names_keeps_its_bytes_until_the_snapshot_drops() {
             !swept(&host).has(&id).unwrap(),
             "once no snapshot names it, the sweep the next block wakes deletes its bytes"
         );
+    });
+}
+
+fn recoded(code: &[u8]) -> (Step, BlobId) {
+    let id = blob::id_of(HashKind::Sha1, &blob::frame("program", code).unwrap()).unwrap();
+    let put = op(HostOp::BlobPutAlone {
+        hash: HashKind::Sha1,
+        kind: "program".into(),
+        body: code.to_vec(),
+    });
+    (put, id)
+}
+
+fn endless(program: &str, name: &str) -> Vec<Submission> {
+    let (put, code) = recoded(PROBE);
+    vec![
+        submit(program, script(vec![put])),
+        submit("programs", change(name, code, script(vec![Step::Spin]))),
+    ]
+}
+
+fn at_once(steps: Vec<Submission>) -> Submission {
+    let steps = steps
+        .into_iter()
+        .map(|step| bulk::Step {
+            target: step.target,
+            payload: step.payload,
+            fills: Vec::new(),
+        })
+        .collect();
+    submit(bulk::PROGRAM, abi::encode(&bulk::Bulk { steps }))
+}
+
+fn tight() -> Genesis {
+    Genesis {
+        limits: Some(Limits {
+            block_fuel: 0,
+            ..Limits::default()
+        }),
+        ..standard()
+    }
+}
+
+const FRAMES_PAST_A_BLOCK: u64 = 400;
+
+fn restarted(height: u64) -> &'static str {
+    Box::leak(format!("restarted_{height}").into_boxed_str())
+}
+
+fn kept_rows(host: &Host<Ctx>, prefix: &[u8]) -> usize {
+    let view = host.view(Layer::Confirmed);
+    view.scan(NETWORK, &Scan::prefix(prefix)).unwrap().len()
+}
+
+#[test]
+fn a_role_waits_for_its_program_and_no_later_change_goes_before_the_ones_that_wait() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), "net", dir.path(), tight()).await;
+        let (put_probe, probe) = recoded(PROBE);
+        let (put_relay, relay) = recoded(RELAY);
+        let puts = submit("probe", script(vec![put_probe, put_relay]));
+        host.apply(block(1, vec![puts])).await.unwrap();
+        let asked = at_once(vec![
+            submit("programs", change("probe", probe, Vec::new())),
+            submit("programs", change("courier", relay, Vec::new())),
+            submit("programs", change("tracer", relay, Vec::new())),
+            fill(role::EGRESS, Some("courier")),
+            fill(role::APPROVALS, Some("tracer")),
+        ]);
+        host.apply(block(2, vec![asked])).await.unwrap();
+        let later = submit("programs", change("a-later-one", relay, Vec::new()));
+        let mut sent = vec![Vec::new(), vec![later]];
+        let mut landed = Vec::new();
+        for height in 3..=6 {
+            let frames = sent.pop().unwrap_or_default();
+            host.apply(block(height, frames)).await.unwrap();
+            let programs = host.programs().unwrap();
+            let filled = |role: &str| host.roles().get(role).is_some();
+            landed.push([
+                programs.contains_key("courier") && filled(role::EGRESS),
+                programs.contains_key("tracer") && filled(role::APPROVALS),
+                programs["probe"] == probe,
+                programs.contains_key("a-later-one"),
+            ]);
+            for (role, program) in [(role::EGRESS, "courier"), (role::APPROVALS, "tracer")] {
+                assert_eq!(
+                    filled(role),
+                    programs.contains_key(program),
+                    "block {height}"
+                );
+            }
+            host = restart(context.child(restarted(height)), dir.path(), host).await;
+        }
+        let expected = [
+            [true, false, false, false],
+            [true, true, false, false],
+            [true, true, true, false],
+            [true, true, true, true],
+        ];
+        assert_eq!(landed, expected);
+        assert_eq!(kept_rows(&host, b"waiting/"), 0);
+    });
+}
+
+#[test]
+fn what_a_block_has_no_room_for_lands_in_the_order_it_came_renames_included() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context, "net", dir.path(), tight()).await;
+        let relay = host.programs().unwrap()["ping"];
+        let listed = |name: &str| submit("programs", change(name, relay, Vec::new()));
+        let rename = Change::Rename {
+            from: "probe".into(),
+            to: "owner/probe".into(),
+        };
+        let sent = [
+            vec![at_once(vec![listed("last"), listed("middle")])],
+            vec![submit("programs", abi::encode(&rename))],
+            vec![listed("first")],
+            Vec::new(),
+            Vec::new(),
+        ];
+        let mut landed = Vec::new();
+        for (height, frames) in (1..).zip(sent) {
+            host.apply(block(height, frames)).await.unwrap();
+            let programs = host.programs().unwrap();
+            let names = ["last", "middle", "owner/probe", "first"];
+            landed.push(names.map(|name| programs.contains_key(name)));
+        }
+        let expected = [
+            [false, false, false, false],
+            [true, false, false, false],
+            [true, true, false, false],
+            [true, true, true, false],
+            [true, true, true, true],
+        ];
+        assert_eq!(landed, expected);
+        assert_eq!(kept_rows(&host, b"waiting/"), 0);
+    });
+}
+
+async fn unbegun(context: Ctx, restarts: bool) -> (Vec<usize>, [u8; 32]) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut genesis = standard();
+    genesis.limits = Some(Limits {
+        block_fuel: 200_000_000,
+        ..Limits::default()
+    });
+    let mut host = found(context.child("found"), "net", dir.path(), genesis).await;
+    host.apply(block(1, Vec::new())).await.unwrap();
+    if restarts {
+        host = restart(context.child("restarted"), dir.path(), host).await;
+    }
+    let frames = (0..FRAMES_PAST_A_BLOCK)
+        .map(|salt| Submission {
+            salt: Some(salt),
+            ..submit("probe", script(vec![Step::Env]))
+        })
+        .collect();
+    let applied = host.apply(block(2, frames)).await.unwrap();
+    (applied.unbegun, applied.root.0)
+}
+
+#[test]
+fn a_node_that_restarted_finds_the_room_in_a_block_the_others_find() {
+    let unbroken = deterministic::Runner::default().start(|context| unbegun(context, false));
+    let restarted = deterministic::Runner::default().start(|context| unbegun(context, true));
+    assert!((1..FRAMES_PAST_A_BLOCK as usize).contains(&unbroken.0.len()));
+    assert_eq!(unbroken, restarted);
+}
+
+#[test]
+fn a_program_whose_first_run_never_ends_does_not_stop_the_network() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context, "net", dir.path(), standard()).await;
+        host.apply(block(1, endless("probe", "endless")))
+            .await
+            .unwrap();
+        host.apply(block(2, Vec::new())).await.unwrap();
+        assert!(!host.programs().unwrap().contains_key("endless"));
+        host.apply(block(3, vec![submit("probe", script(vec![Step::Env]))]))
+            .await
+            .unwrap();
     });
 }

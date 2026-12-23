@@ -1,9 +1,10 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Wake;
 
-use abi::Root;
+use abi::{Root, reason};
 
 use super::*;
+use crate::SESSION_MESSAGE_BYTES;
 
 #[derive(Default)]
 struct Woken(AtomicUsize);
@@ -230,6 +231,50 @@ fn a_follow_the_node_refuses_or_ends_leaves_the_others_standing() {
     assert_eq!(next(&mut cut), Some(Some(Err(ended))));
     push(&follows, other.id, &wrote(1, &["a"], &[]));
     assert_eq!(next(&mut other), Some(Some(Ok(wrote(1, &["a"], &[])))));
+}
+
+#[test]
+fn an_ask_no_session_takes_is_refused_to_its_own_reader_and_never_sent() {
+    let follows = Follows::default();
+    let mut other = stands(&follows, "other");
+    let mut watched = stands(&follows, "watched");
+    asks(&follows);
+    let long = vec![0; SESSION_MESSAGE_BYTES];
+    let watch = Watch::Ask {
+        id: 1,
+        frame: long.clone(),
+    };
+    assert!(watched.watching().send(watch));
+    let answer = next(&mut watched);
+    let Some(Some(Ok(Pushed::Answer { id: 1, outcome, .. }))) = answer else {
+        panic!("a query too long to ask is answered on its follow");
+    };
+    let Outcome::Refused(refusal) = outcome else {
+        panic!("a query too long to ask is refused");
+    };
+    assert_eq!(refusal.reason, reason::CAPACITY);
+    let dropped = SessionAsked::Watch {
+        follow: watched.id,
+        watch: Watch::Drop { id: 1 },
+    };
+    let asked = |follows: &Follows| -> Vec<SessionAsked> {
+        asks(follows).into_iter().map(|ask| ask.asked).collect()
+    };
+    assert_eq!(asked(&follows), [dropped]);
+    let seeded = Follow::seeded("long", &[long]);
+    let mut refused = follows.follow(None, seeded).unwrap();
+    assert!(asked(&follows).is_empty());
+    let Some(Some(Err(Ended::Refused { status, body }))) = next(&mut refused) else {
+        panic!("a follow too long to ask is refused as a node refuses one");
+    };
+    assert_eq!(status, 400);
+    let refusal = abi::decode::<Refusal>(&body).unwrap();
+    assert_eq!(refusal.reason, reason::CAPACITY);
+    assert_eq!(asked(&follows), [SessionAsked::Release(refused.id)]);
+    for standing in [&mut watched, &mut other] {
+        push(&follows, standing.id, &wrote(1, &["a"], &[]));
+        assert_eq!(next(standing), Some(Some(Ok(wrote(1, &["a"], &[])))));
+    }
 }
 
 #[test]

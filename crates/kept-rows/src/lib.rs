@@ -4,15 +4,13 @@ use std::fmt;
 
 use abi::chain::Layer;
 use abi::role::halo::MAX_PAGE;
+use abi::section::schema::{LONGER, SECTION, returned, roots};
 use abi::{BlobId, Scan};
 use borsh::BorshDeserialize;
 use borsh::schema::{BorshSchemaContainer, Definition, Fields};
 use node_client::Client;
 
 pub type Result<T> = std::result::Result<T, String>;
-
-const SCHEMA_SECTION: &str = "ducktape.schema";
-const LONGER: &str = "ReadsALongerRow<";
 
 pub struct Table<'s> {
     pub prefix: String,
@@ -114,19 +112,18 @@ fn schema_section(code: &[u8]) -> Result<Vec<u8>> {
         let wasmparser::Payload::CustomSection(section) = payload else {
             continue;
         };
-        if section.name() == SCHEMA_SECTION {
+        if section.name() == SECTION {
             return Ok(section.data().to_vec());
         }
     }
-    Err(format!("the code carries no {SCHEMA_SECTION} section"))
+    Err(format!("the code carries no {SECTION} section"))
 }
 
 pub fn tables<'s>(schema: &'s BorshSchemaContainer, asked: &[String]) -> Result<Vec<Table<'s>>> {
-    let roots =
-        programs_sdk::schema::roots(schema).ok_or("the schema names no op, query and reply")?;
+    let roots = roots(schema).ok_or("the schema names no op, query and reply")?;
     let declared = roots
         .tables
-        .and_then(|tables| programs_sdk::schema::returned(schema, tables))
+        .and_then(|tables| returned(schema, tables))
         .ok_or("the schema declares no tables")?;
     asked
         .iter()

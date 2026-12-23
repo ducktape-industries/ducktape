@@ -665,6 +665,57 @@ async fn deepest_descent(runtime: &Runtime, code: &runtime::Code) -> usize {
     low
 }
 
+const MOVES: [(&str, &str); 9] = [
+    ("nothing", ""),
+    (
+        "a fill of 256 bytes",
+        "(memory.fill (i32.const 65536) (i32.const 1) (i32.const 256))",
+    ),
+    (
+        "a fill of 1 MiB",
+        "(memory.fill (i32.const 65536) (i32.const 1) (i32.const 1048576))",
+    ),
+    (
+        "a copy of 1 MiB",
+        "(memory.copy (i32.const 65536) (i32.const 65537) (i32.const 1048576))",
+    ),
+    (
+        "an init of 1024 bytes",
+        "(memory.init $passive (i32.const 65536) (i32.const 0) (i32.const 1024))",
+    ),
+    ("a grown page", "(drop (memory.grow (i32.const 1)))"),
+    (
+        "a table grown by 65536",
+        "(drop (table.grow $refs (ref.null func) (i32.const 65536)))",
+    ),
+    (
+        "a table filled by 1024",
+        "(table.fill $refs (i32.const 0) (ref.null func) (i32.const 1024))",
+    ),
+    (
+        "a table copied by 1024",
+        "(table.copy $refs $refs (i32.const 0) (i32.const 1) (i32.const 1023))",
+    ),
+];
+
+fn does(body: &str) -> Vec<u8> {
+    let passive = "x".repeat(1024);
+    wat::parse_str(format!(
+        r#"
+(module
+  (memory (export "memory") 32)
+  (table $refs 1024 funcref)
+  (data (i32.const 32768) "\01")
+  (data $passive "{passive}")
+  (func (export "alloc") (param i32) (result i32) i32.const 0)
+  (func (export "call") (param i32 i32) (result i64)
+    {body}
+    (i64.const 140737488355329)))
+"#
+    ))
+    .unwrap()
+}
+
 async fn ledger() -> String {
     let limits = Limits {
         fuel: Some(LEDGER_FUEL),
@@ -765,6 +816,19 @@ async fn ledger() -> String {
             let (_, line) = ledger_run(&counted, &code, call, LEDGER_FUEL).await;
             lines.push(format!("counted {name} {kind}: {line}"));
         }
+    }
+    let bounded = Runtime::bounded(LEDGER_FUEL, 64 << 20);
+    let probe = bounded.load(PROBE).unwrap();
+    for (name, steps) in ledger_scripts() {
+        let call = ProgramCall::Execute(script(steps));
+        let (_, line) = ledger_run(&bounded, &probe, call, LEDGER_FUEL).await;
+        lines.push(format!("bounded probe {name}: {line}"));
+    }
+    for (name, moves) in MOVES {
+        let code = bounded.load(&does(moves)).unwrap();
+        let call = ProgramCall::Execute(Vec::new());
+        let (_, line) = ledger_run(&bounded, &code, call, LEDGER_FUEL).await;
+        lines.push(format!("bounded {name}: {line}"));
     }
     let descends = wat::parse_str(DESCENDS).unwrap();
     let native_descends = runtime.load(&descends).unwrap();
@@ -937,6 +1001,7 @@ fn no_runtime_compiles_a_module_whose_functions_enter_the_process_wide_unwind_ta
     let runtimes = [
         ("native", Runtime::new(Limits::default())),
         ("counted", Runtime::counted(Limits::default())),
+        ("bounded", Runtime::bounded(u64::MAX, u64::MAX)),
         ("interruptible", Runtime::interruptible(Limits::default())),
     ];
     for (name, runtime) in runtimes {
@@ -985,4 +1050,175 @@ async fn a_function_that_returns_or_branches_out_refunds_its_frame() {
         .await;
     let trapped = matches!(verdict, Err(Fault::Trap(_)));
     assert!(!trapped, "{verdict:?}");
+}
+
+async fn bounded_run(
+    wasm: &[u8],
+    call: ProgramCall,
+) -> (Option<u64>, Bench, Result<abi::ProgramReply, Fault>) {
+    let runtime = Runtime::bounded(LEDGER_FUEL, 64 << 20);
+    let code = runtime.load(wasm).unwrap();
+    let mut bench = Bench::default();
+    let mut left = Some(LEDGER_FUEL);
+    let verdict = runtime
+        .run(&code, invocation(call), &mut bench, &mut left)
+        .await;
+    (left, bench, verdict)
+}
+
+fn spent_out() -> Result<abi::ProgramReply, Fault> {
+    Err(Fault::Trap(runtime::OUT_OF_FUEL.into()))
+}
+
+#[tokio::test]
+async fn a_bounded_run_that_would_not_end_ends_as_spent() {
+    let endless = [
+        ("instructions", does("(loop $again (br $again))")),
+        (
+            "fills",
+            does(
+                "(loop $again (memory.fill (i32.const 65536) (i32.const 1) (i32.const 1966080)) (br $again))",
+            ),
+        ),
+        (
+            "copies",
+            does(
+                "(loop $again (memory.copy (i32.const 65536) (i32.const 65537) (i32.const 1966079)) (br $again))",
+            ),
+        ),
+        (
+            "table fills",
+            does(
+                "(loop $again (table.fill $refs (i32.const 0) (ref.null func) (i32.const 1024)) (br $again))",
+            ),
+        ),
+        (
+            "refused grows",
+            does("(loop $again (drop (memory.grow (i32.const 65535))) (br $again))"),
+        ),
+    ];
+    for (name, wasm) in endless {
+        let (left, _, verdict) = bounded_run(&wasm, ProgramCall::Init(Vec::new())).await;
+        assert_eq!((verdict, left), (spent_out(), Some(0)), "endless {name}");
+    }
+    let (left, _, verdict) =
+        bounded_run(PROBE, ProgramCall::Execute(script(vec![Step::Spin]))).await;
+    assert_eq!((verdict, left), (spent_out(), Some(0)));
+}
+
+#[tokio::test]
+async fn a_bounded_run_pays_for_a_length_it_moves_before_it_is_moved() {
+    let short = Runtime::bounded(LEDGER_FUEL, 64 << 20);
+    let code = short
+        .load(&does(
+            "(memory.fill (i32.const 65536) (i32.const 1) (i32.const 1966080)) (unreachable)",
+        ))
+        .unwrap();
+    let nothing = short.load(&does("(unreachable)")).unwrap();
+    let mut outcomes = Vec::new();
+    for (code, budget) in [(&nothing, 400_000), (&code, 400_000)] {
+        let verdict = short
+            .run(
+                code,
+                invocation(ProgramCall::Execute(Vec::new())),
+                &mut Bench::default(),
+                &mut Some(budget),
+            )
+            .await;
+        outcomes.push(verdict);
+    }
+    let reached_its_end = Err(Fault::Trap("the run trapped: unreachable".into()));
+    assert_eq!(outcomes, [reached_its_end, spent_out()]);
+}
+
+#[tokio::test]
+async fn the_tables_of_a_bounded_run_count_against_its_memory() {
+    let grows = |elements: u32| {
+        does(&format!(
+            "(if (i32.eq (table.grow $refs (ref.null func) (i32.const {elements})) (i32.const -1)) (then (unreachable)))"
+        ))
+    };
+    let held = (64 << 20) / 8;
+    let (_, _, within) = bounded_run(&grows(held - 1024), ProgramCall::Init(Vec::new())).await;
+    let (_, _, past) = bounded_run(&grows(held - 1023), ProgramCall::Init(Vec::new())).await;
+    assert_eq!(
+        (within, past),
+        (
+            Ok(Ok(())),
+            Err(Fault::Trap("the run trapped: unreachable".into()))
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_program_asks_the_kernel_only_inside_a_run() {
+    let wasm = wat::parse_str(
+        r#"
+(module
+  (import "ducktape" "host_call" (func $host_call (param i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (func $start (drop (call $host_call (i32.const 0) (i32.const 1))))
+  (start $start)
+  (func (export "alloc") (param i32) (result i32) i32.const 0)
+  (func (export "call") (param i32 i32) (result i64) i64.const 0))
+"#,
+    )
+    .unwrap();
+    let (_, bench, verdict) = bounded_run(&wasm, ProgramCall::Init(Vec::new())).await;
+    assert!(matches!(verdict, Err(Fault::Load(_))), "{verdict:?}");
+    assert!(bench.seen.is_empty());
+}
+
+#[tokio::test]
+async fn a_length_no_memory_holds_is_refused_before_it_is_read() {
+    let asks = |bytes: i64| {
+        wat::parse_str(format!(
+            r#"
+(module
+  (import "ducktape" "host_call" (func $host_call (param i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (func (export "alloc") (param i32) (result i32) i32.const 0)
+  (func (export "call") (param i32 i32) (result i64)
+    (drop (call $host_call (i32.const 0) (i32.const {bytes})))
+    (i64.const 0)))
+"#
+        ))
+        .unwrap()
+    };
+    let runtime = Runtime::new(Limits::default());
+    let code = runtime.load(&asks(-1)).unwrap();
+    let mut bench = Bench::default();
+    let verdict = runtime
+        .run(
+            &code,
+            invocation(ProgramCall::Init(Vec::new())),
+            &mut bench,
+            &mut None,
+        )
+        .await;
+    assert_eq!(verdict, Err(Fault::Trap("the run trapped".into())));
+    assert!(bench.seen.is_empty());
+    let (left, _, verdict) = bounded_run(&asks(-1), ProgramCall::Init(Vec::new())).await;
+    assert_eq!((verdict, left), (spent_out(), Some(0)));
+}
+
+#[tokio::test]
+async fn another_budget_runs_the_code_compiled_before_it() {
+    let wide = Runtime::bounded(LEDGER_FUEL, 64 << 20);
+    let code = wide.load(PROBE).unwrap();
+    let narrow = wide.rebounded(LEDGER_FUEL, 2 << 20);
+    let grows = || invocation(ProgramCall::Execute(script(vec![Step::Grow(64)])));
+    let mut fits = Vec::new();
+    for runtime in [&wide, &narrow] {
+        let verdict = runtime
+            .run(
+                &code,
+                grows(),
+                &mut Bench::default(),
+                &mut Some(LEDGER_FUEL),
+            )
+            .await;
+        fits.push(verdict.is_ok());
+    }
+    assert_eq!(fits, [true, false]);
 }

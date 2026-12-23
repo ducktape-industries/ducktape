@@ -3,6 +3,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
+use commonware_cryptography::ed25519::PrivateKey;
+
 async fn scripted(answers: Vec<(u16, Vec<u8>)>) -> (String, Arc<AtomicUsize>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -289,6 +291,33 @@ fn a_part_ends_at_the_last_entry_it_holds_whole_or_at_the_slice_when_an_entry_ou
     assert_eq!(part_end(&entry_ends, slice / 4, total), slice + 10);
 }
 
+#[tokio::test]
+async fn a_socket_carries_its_read_pass_in_its_handshake_header_and_never_in_its_url() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer = listener.local_addr().unwrap();
+    let (asked, handshake) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut read = Vec::new();
+        while !read.windows(4).any(|end| end == b"\r\n\r\n") {
+            let mut chunk = [0; 1024];
+            let n = socket.read(&mut chunk).await.unwrap();
+            read.extend_from_slice(&chunk[..n]);
+        }
+        asked.send(String::from_utf8(read).unwrap()).unwrap();
+    });
+    let client = Client::new(format!("http://{peer}"));
+    *client.held_pass() = Some("abcd".to_owned());
+    let key = <PrivateKey as commonware_cryptography::Signer>::from_seed(1);
+    let client = client.asking_as(key);
+    let refused = client.changes("chat").await;
+    assert!(refused.is_err());
+    let handshake = handshake.await.unwrap();
+    let (line, headers) = handshake.split_once("\r\n").unwrap();
+    assert_eq!(line, "GET /v1/changes/chat HTTP/1.1");
+    assert!(headers.contains("ducktape-read: abcd\r\n"));
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_kept_alive_client_has_the_os_probe_both_its_http_and_its_websocket_sockets() {
@@ -328,7 +357,7 @@ async fn a_kept_alive_client_has_the_os_probe_both_its_http_and_its_websocket_so
         .unwrap();
     assert_eq!(answered.status(), StatusCode::OK);
     let socket = client
-        .websocket(format!("ws://{peer}/"), None)
+        .websocket(format!("ws://{peer}/"), None, None)
         .await
         .unwrap();
     let probed = (true, keepalive.idle, keepalive.interval);

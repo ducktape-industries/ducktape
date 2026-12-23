@@ -19,8 +19,9 @@ use rustix::fs::{FlockOperation, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{oneshot, watch};
 
-use super::cgroup::OOM_SCORE_ADJ;
+use super::cgroup::{OOM_SCORE_ADJ, Runs};
 use super::decide::{self, End, Ending};
+use crate::placed::asks;
 
 pub const VERB: &str = "keep";
 pub const IMAGE: &str = "image";
@@ -157,15 +158,13 @@ fn removed_if_there(at: &Path) -> io::Result<()> {
     }
 }
 
-pub fn launched(folder: &Path, steps: &[Command], runs: Option<&Path>) -> Result<(), String> {
+pub fn launched(folder: &Path, steps: &[Command], runs: &Runs) -> Result<(), String> {
     let image =
         own_image().map_err(|error| format!("this halo's own program is not found: {error}"))?;
     stepped_into(folder, steps)?;
     let mut keeper = Command::new(&image);
     keeper.env_clear();
-    if let Some(procs) = runs {
-        entering(&mut keeper, procs);
-    }
+    entering(&mut keeper, runs);
     let handed = handed(folder)
         .map_err(|error| format!("the run's folder hands its keeper nothing: {error}"))?;
     told(&mut keeper, folder, &Keeping::Run, None, &[]);
@@ -249,13 +248,20 @@ pub fn kept_launched(
     }
 }
 
-pub fn entering(keeper: &mut Command, procs: &Path) {
-    keeper.arg("enter").arg("--procs").arg(procs);
-    keeper
-        .arg("--oom")
-        .arg(OOM_SCORE_ADJ)
-        .arg("--")
-        .arg(SELF_IMAGE);
+pub fn entering(keeper: &mut Command, runs: &Runs) {
+    let Runs { procs, cpus } = runs;
+    if procs.is_none() && cpus.is_none() {
+        return;
+    }
+    keeper.arg("enter");
+    if let Some(procs) = procs {
+        keeper.arg("--procs").arg(procs);
+        keeper.arg("--oom").arg(OOM_SCORE_ADJ);
+    }
+    if let Some(cpus) = cpus {
+        keeper.arg("--cpus").arg(cpus.to_string());
+    }
+    keeper.arg("--").arg(SELF_IMAGE);
 }
 
 fn told(
@@ -423,7 +429,10 @@ pub fn kept(
     let Handed { lock, stop } = handed;
     rustix::io::fcntl_setfd(&lock, rustix::io::FdFlags::CLOEXEC)?;
     rustix::io::fcntl_setfd(&stop, rustix::io::FdFlags::CLOEXEC)?;
-    let kept = ran(folder, keeping, runs, stop, report).unwrap_or_else(Kept::Unstarted);
+    let kept = asks::heard_while_running(folder)
+        .map_err(|error| format!("the command's asks folder is not kept open: {error}"))
+        .and_then(|_running| ran(folder, keeping, runs, stop, report))
+        .unwrap_or_else(Kept::Unstarted);
     let written = written(folder, &kept);
     drop(lock);
     written
@@ -704,7 +713,7 @@ pub fn answered(folder: &Path) -> io::Result<(Vec<u8>, Vec<u8>)> {
     Ok((read(OUT)?, read(ERR)?))
 }
 
-fn gone(lock: &File) -> io::Result<()> {
+pub fn gone(lock: &File) -> io::Result<()> {
     loop {
         match rustix::fs::flock(lock, FlockOperation::LockShared) {
             Err(rustix::io::Errno::INTR) => continue,
@@ -845,6 +854,23 @@ mod tests {
         let end = ended(dir.path()).unwrap();
         keeper.join().unwrap();
         assert!(matches!(end, Kept::Exited { stopped: true, .. }), "{end:?}");
+    }
+
+    #[test]
+    fn a_commands_asks_folder_is_held_for_as_long_as_the_command_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().join("asks");
+        asks::folder_made(&at).unwrap();
+        let up = at.join("asks").to_str().unwrap().to_owned();
+        let runs = ["/bin/sh", "-c", "echo up > \"$0\"; exec sleep 100000", &up];
+        let keeper = kept_in_turn(dir.path(), Keeping::Answered, &runs);
+        assert_eq!(std::fs::read_to_string(&up).unwrap(), "up\n");
+        let held = File::open(at.join("running")).unwrap();
+        let taken = rustix::fs::flock(&held, FlockOperation::NonBlockingLockShared);
+        assert_eq!(taken, Err(rustix::io::Errno::WOULDBLOCK));
+        stop(dir.path()).unwrap();
+        gone(&held).unwrap();
+        keeper.join().unwrap();
     }
 
     #[test]
@@ -1055,30 +1081,41 @@ mod tests {
     }
 
     #[test]
-    fn a_runs_keeper_enters_the_runs_cgroup_then_keeps_the_run_as_the_program_it_entered() {
-        let mut keeper = Command::new("/proc/7/exe");
-        entering(&mut keeper, Path::new("/c/runs/cgroup.procs"));
-        told(
-            &mut keeper,
-            Path::new("/w/runs/r"),
-            &Keeping::Run,
-            None,
-            &[],
+    fn a_runs_keeper_enters_what_is_set_apart_then_keeps_the_run_as_the_program_it_entered() {
+        let line = |procs: Option<&str>, cpus: Option<Vec<usize>>| {
+            let mut keeper = Command::new("/proc/7/exe");
+            let runs = Runs {
+                procs: procs.map(PathBuf::from),
+                cpus: cpus.map(node_home::CpuList::of),
+            };
+            entering(&mut keeper, &runs);
+            told(
+                &mut keeper,
+                Path::new("/w/runs/r"),
+                &Keeping::Run,
+                None,
+                &[],
+            );
+            let line = keeper.get_args().map(|arg| arg.to_string_lossy());
+            line.collect::<Vec<_>>().join(" ")
+        };
+        let procs = Some("/c/runs/cgroup.procs");
+        let cpus = Some(vec![6, 7, 8]);
+        let keeps = format!("{VERB} /w/runs/r {RUN} --");
+        let leaf = format!("--procs /c/runs/cgroup.procs --oom {OOM_SCORE_ADJ}");
+        assert_eq!(line(None, None), keeps);
+        assert_eq!(
+            line(procs, None),
+            format!("enter {leaf} -- {SELF_IMAGE} {keeps}")
         );
-        let line: Vec<String> = (keeper.get_args())
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect();
-        let entered = [
-            "enter",
-            "--procs",
-            "/c/runs/cgroup.procs",
-            "--oom",
-            OOM_SCORE_ADJ,
-            "--",
-            SELF_IMAGE,
-        ];
-        assert_eq!(line[..entered.len()], entered);
-        assert_eq!(line[entered.len()..], [VERB, "/w/runs/r", RUN, "--"]);
+        assert_eq!(
+            line(None, cpus.clone()),
+            format!("enter --cpus 6,7,8 -- {SELF_IMAGE} {keeps}")
+        );
+        assert_eq!(
+            line(procs, cpus),
+            format!("enter {leaf} --cpus 6,7,8 -- {SELF_IMAGE} {keeps}")
+        );
     }
 
     #[test]

@@ -1,36 +1,7 @@
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 
-use programs_sdk::{Env, ExecCtx, MockHost};
-use store::Map;
-
 use super::*;
-
-const PROGRAM_FRAMES: Map<(u64, u32), Frame> = Map::new("f/");
-const PROGRAM_SIGNED: Map<(Vec<u8>, u64, u32), Frame> = Map::new("k/");
-const PROGRAM_ACTED: Map<(AccountNumber, u64, u32), Frame> = Map::new("a/");
-const PROGRAM_USED: Map<(AccountNumber, String), u64> = Map::new("u/");
-
-fn keep(ctx: &ExecCtx, record: Record) {
-    let frame = Frame {
-        height: record.height,
-        position: record.position,
-        time: ctx.env().time,
-        signer: record.signer,
-        target: record.target,
-        applied: record.applied,
-    };
-    let (height, position) = (u64::MAX - frame.height, u32::MAX - frame.position);
-    PROGRAM_FRAMES.put(ctx, &(height, position), &frame);
-    PROGRAM_SIGNED.put(ctx, &(frame.signer.clone(), height, position), &frame);
-    let Some(account) = record.account else {
-        return;
-    };
-    PROGRAM_ACTED.put(ctx, &(account, height, position), &frame);
-    let used = (account, frame.target);
-    let frames = PROGRAM_USED.get(ctx, &used).unwrap().unwrap_or(0);
-    PROGRAM_USED.put(ctx, &used, &(frames + 1));
-}
 
 fn record(height: u64, position: u32, signer: u8, account: Option<u64>, target: &str) -> Record {
     Record {
@@ -72,19 +43,6 @@ fn chain() -> Vec<Block> {
         block(3, Vec::new()),
         block(4, vec![record(4, 5, 2, Some(1), "chat")]),
     ]
-}
-
-fn kept_by_the_program(host: &MockHost, blocks: &[Block]) {
-    for block in blocks {
-        let ctx = host.exec(Env {
-            height: block.height,
-            time: block.time,
-            ..MockHost::env(PROGRAM)
-        });
-        for record in &block.records {
-            keep(&ctx, record.clone());
-        }
-    }
 }
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -173,53 +131,6 @@ fn resumed_with(query: &Query, after: Option<Vec<u8>>) -> Query {
     }
 }
 
-fn the_programs(host: &MockHost, height: u64, query: &Query) -> (Vec<u8>, Option<Vec<u8>>) {
-    let ctx = host.query(Env {
-        height,
-        ..MockHost::env(PROGRAM)
-    });
-    let sdk = |page: &PageRequest| store::PageRequest {
-        after: page.after.clone(),
-        limit: page.limit,
-    };
-    let frames = |page: store::PageResponse<Frame>| {
-        let next = page.next.clone();
-        ([vec![0], abi::encode(&page)].concat(), next)
-    };
-    match query {
-        Query::Frames { page } => frames(
-            PROGRAM_FRAMES
-                .range(&ctx, &sdk(page))
-                .unwrap()
-                .map(|(_, frame)| frame),
-        ),
-        Query::Signed { key, page } => frames(
-            PROGRAM_SIGNED
-                .range_of(&ctx, key, &sdk(page))
-                .unwrap()
-                .map(|(_, frame)| frame),
-        ),
-        Query::Acted { account, page } => frames(
-            PROGRAM_ACTED
-                .range_of(&ctx, account, &sdk(page))
-                .unwrap()
-                .map(|(_, frame)| frame),
-        ),
-        Query::Used { page } => {
-            let used = PROGRAM_USED.range(&ctx, &sdk(page)).unwrap().map(
-                |((account, program), frames)| Used {
-                    account,
-                    program,
-                    frames,
-                },
-            );
-            let next = used.next.clone();
-            ([vec![1], abi::encode(&used)].concat(), next)
-        }
-        Query::Indexed | Query::Refusal { .. } => panic!("the program answers neither"),
-    }
-}
-
 fn next_of(reply: &Reply) -> Option<Vec<u8>> {
     match reply {
         Reply::Frames(page) => page.next.clone(),
@@ -228,40 +139,63 @@ fn next_of(reply: &Reply) -> Option<Vec<u8>> {
     }
 }
 
-fn every_page(index: &Index, query: &Query) -> Vec<Vec<u8>> {
+fn every_page(index: &Index, query: &Query) -> Vec<Reply> {
     let mut pages = Vec::new();
     let mut next = None;
     loop {
         let reply = asked(index, resumed_with(query, next)).unwrap();
-        pages.push(abi::encode(&reply));
         next = next_of(&reply);
+        pages.push(reply);
         if next.is_none() {
             return pages;
         }
     }
 }
 
+fn frames_of(pages: Vec<Reply>, limit: Option<u64>) -> Vec<Frame> {
+    let last = pages.len() - 1;
+    let mut frames = Vec::new();
+    for (at, page) in pages.into_iter().enumerate() {
+        let Reply::Frames(page) = page else {
+            panic!("Acted answers frames");
+        };
+        let short = limit.is_some_and(|limit| page.items.len() < limit as usize);
+        assert!(!short || at == last, "only the last page is short");
+        frames.extend(page.items);
+    }
+    frames
+}
+
 #[test]
-fn every_page_is_the_programs_page_byte_for_byte() {
+fn an_accounts_frames_come_newest_first_a_page_at_a_time_and_the_counts_by_program() {
     let dir = tempfile::tempdir().unwrap();
     let index = fed(dir.path(), chain());
-    let host = MockHost::default();
-    kept_by_the_program(&host, &chain());
+    let mut acted: Vec<Frame> = chain()
+        .into_iter()
+        .flat_map(|block| {
+            let time = block.time;
+            block.records.into_iter().map(move |record| (time, record))
+        })
+        .filter(|(_, record)| record.account == Some(1))
+        .map(|(time, record)| Frame {
+            height: record.height,
+            position: record.position,
+            time,
+            signer: record.signer,
+            target: record.target,
+            applied: record.applied,
+        })
+        .collect();
+    acted.reverse();
     for limit in [None, Some(1), Some(2), Some(3)] {
-        for query in queries(PageRequest { after: None, limit }) {
-            let mut ours = None;
-            let mut theirs = None;
-            loop {
-                let reply = asked(&index, resumed_with(&query, ours.clone())).unwrap();
-                let (bytes, next) = the_programs(&host, 4, &resumed_with(&query, theirs));
-                assert_eq!(abi::encode(&reply), bytes, "{query:?}");
-                ours = next_of(&reply);
-                theirs = next;
-                if ours.is_none() {
-                    break;
-                }
-            }
-        }
+        let page = PageRequest { after: None, limit };
+        let one = Query::Acted {
+            account: 1,
+            page: page.clone(),
+        };
+        assert_eq!(frames_of(every_page(&index, &one), limit), acted);
+        let none = Query::Acted { account: 3, page };
+        assert_eq!(frames_of(every_page(&index, &none), limit), []);
     }
     let Reply::Used(used) = asked(
         &index,

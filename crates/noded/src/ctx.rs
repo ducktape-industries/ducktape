@@ -228,13 +228,6 @@ impl<E: Context> Ctx<E> {
         self.daemon.storage(ask).await
     }
 
-    pub(crate) async fn blob_holdings(
-        &self,
-        ask: crate::wire::storage::HoldingsAsk,
-    ) -> Result<std::result::Result<crate::wire::storage::HoldingsPage, Refusal>> {
-        self.daemon.blob_holdings(ask).await
-    }
-
     pub(crate) async fn blocks(&self, page: Blocks) -> Result<Page> {
         self.daemon.blocks(page).await
     }
@@ -282,9 +275,12 @@ impl<E: Context> Ctx<E> {
         &self,
         asked: light::Prove,
     ) -> std::result::Result<light::Proved, crate::crosspond::Unbuilt> {
-        let serving = |program: &str| self.view.sync().serving(program).cloned();
+        let served = self.view.sync();
+        let close = self.daemon.crosspond.newest();
+        let closed = close.as_ref().map_or(served, |close| close.view.sync());
+        let log = |program: &str| served.log(program, closed);
         let place_of = |program: &str| self.view.source().place_of(program);
-        crate::crosspond::rows(&self.daemon.crosspond, &serving, &place_of, asked).await
+        crate::crosspond::rows(&self.daemon.crosspond, &log, &place_of, asked).await
     }
 
     pub(crate) async fn prove_protocol(
@@ -314,10 +310,10 @@ impl<E: Context> Ctx<E> {
 
     pub(crate) async fn prove_pinned(&self, asked: crate::wire::PinnedProve) -> PinnedProof {
         let close = self.daemon.current.pins.close(asked.pin)?;
-        let serving = |program: &str| self.view.sync().serving(program).cloned();
+        let log = |program: &str| self.view.sync().log(program, close.view.sync());
         let place_of = |program: &str| close.view.source().place_of(program);
         let (closed, opened) = (&close.closed, &close.opened);
-        let proved = crate::crosspond::rows_at(closed, opened, &serving, &place_of, asked.prove);
+        let proved = crate::crosspond::rows_at(closed, opened, &log, &place_of, asked.prove);
         Ok(proved.await)
     }
 
@@ -337,6 +333,7 @@ impl<E: Context> Ctx<E> {
     }
 
     pub(crate) fn shut_down(&self) {
+        node_home::stop_asked();
         self.daemon.shutdown.send_replace(true);
     }
 

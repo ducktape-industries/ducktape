@@ -1,6 +1,13 @@
-//! A CPU list as node.toml names one, such as `0-3,8`: the CPUs a setting pins threads to.
+//! A CPU list as node.toml or halo-node.toml names one, such as `0-3,8`: the CPUs a setting pins
+//! threads to; and the calling thread's own, read and set. A process that pins its first thread keeps
+//! the CPUs it started with for the program it becomes.
 
 use std::collections::BTreeSet;
+use std::fmt;
+use std::io;
+use std::sync::OnceLock;
+
+static STARTED_WITH: OnceLock<Vec<usize>> = OnceLock::new();
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CpuList(Vec<usize>);
@@ -38,6 +45,68 @@ impl CpuList {
     pub fn cpus(&self) -> &[usize] {
         &self.0
     }
+
+    pub fn others(&self) -> io::Result<Vec<usize>> {
+        let usable = usable()?;
+        let others: Vec<usize> = usable
+            .iter()
+            .copied()
+            .filter(|cpu| !self.0.contains(cpu))
+            .collect();
+        match others.is_empty() {
+            true => Ok(usable),
+            false => Ok(others),
+        }
+    }
+}
+
+impl fmt::Display for CpuList {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let named: Vec<String> = self.0.iter().map(usize::to_string).collect();
+        write!(f, "{}", named.join(","))
+    }
+}
+
+/// Pins this process's first thread to `cpus`, and with it every thread it starts.
+pub fn pin_first(cpus: &[usize]) -> io::Result<()> {
+    let started_with = usable()?;
+    STARTED_WITH.get_or_init(|| started_with);
+    pin(cpus)
+}
+
+/// Gives this thread back the CPUs the process started with, since a program it becomes starts with
+/// the thread's own.
+pub(crate) fn unpin_first() -> io::Result<()> {
+    STARTED_WITH.get().map_or(Ok(()), |cpus| pin(cpus))
+}
+
+#[cfg(target_os = "linux")]
+pub fn usable() -> io::Result<Vec<usize>> {
+    use rustix::thread::{CpuSet, sched_getaffinity};
+    let allowed = sched_getaffinity(None)?;
+    Ok((0..CpuSet::MAX_CPU)
+        .filter(|cpu| allowed.is_set(*cpu))
+        .collect())
+}
+
+#[cfg(target_os = "linux")]
+pub fn pin(cpus: &[usize]) -> io::Result<()> {
+    use rustix::thread::{CpuSet, sched_setaffinity};
+    let mut set = CpuSet::new();
+    for cpu in cpus {
+        set.set(*cpu);
+    }
+    Ok(sched_setaffinity(None, &set)?)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn usable() -> io::Result<Vec<usize>> {
+    Ok((0..std::thread::available_parallelism()?.get()).collect())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn pin(_: &[usize]) -> io::Result<()> {
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -63,6 +132,16 @@ mod tests {
         for refused in ["", "a", "3-1", "0-", "-2", "1,,2"] {
             assert!(CpuList::parse(refused).is_err(), "{refused:?}");
         }
+        assert_eq!(CpuList::parse(&list.to_string()).unwrap(), list);
+    }
+
+    #[test]
+    fn the_others_are_every_cpu_a_list_leaves_or_all_where_it_leaves_none() {
+        let all = usable().unwrap();
+        assert_eq!(CpuList::of(all.clone()).others().unwrap(), all);
+        let rest: Vec<usize> = all[1..].to_vec();
+        let left = if rest.is_empty() { all.clone() } else { rest };
+        assert_eq!(CpuList::of(vec![all[0]]).others().unwrap(), left);
     }
 
     #[test]

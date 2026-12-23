@@ -15,9 +15,6 @@ use abi::founding::{
 };
 use abi::{Outcome, Refusal, reason};
 use axum::Router;
-use axum::body::Bytes;
-use axum::http::StatusCode;
-use axum::routing::post;
 use blob::contract::Entry;
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
@@ -31,8 +28,8 @@ use tokio::task::JoinHandle;
 use self::kept::KeptFounding;
 use super::{Founder, Host, Landed, Wasm};
 use crate::catalog::Shelf;
-use crate::founding::Founding;
-use crate::wire::{Change, ConsentAsk, SetupAnswer, SetupAsk, route};
+use crate::founding::Listed;
+use crate::wire::{Change, ConsentAsk, SetupAnswer};
 use crate::{Context, Workspace};
 
 mod kept;
@@ -173,14 +170,9 @@ impl<E: Context> Node<E> {
 
 fn blobs_of(folder: &Path) -> Result<String, String> {
     let manifest = crate::catalog::manifest(folder).map_err(|error| error.to_string())?;
-    let (founding, _) = Founding::read(&manifest).map_err(|error| error.to_string())?;
-    let bound = founding
-        .programs
-        .into_iter()
-        .find(|program| program.roles.iter().any(|role| role == abi::role::BLOBS));
-    bound
-        .map(|program| program.id)
-        .ok_or_else(|| "the pack's founding names no program for the blobs role".to_owned())
+    let listed = Listed::read(&manifest).map_err(|error| error.to_string())?;
+    let bound = listed.filling(abi::role::BLOBS).map(str::to_owned);
+    bound.ok_or_else(|| "the pack's founding names no program for the blobs role".to_owned())
 }
 
 impl<E: Context> Host for Node<E> {
@@ -256,7 +248,8 @@ impl<E: Context> Host for Node<E> {
 
     async fn create(
         &self,
-        input: Recorded,
+        named: Named,
+        key: Key,
         picked: &[String],
         params: Vec<(String, Vec<u8>)>,
     ) -> Result<Option<String>, String> {
@@ -266,31 +259,12 @@ impl<E: Context> Host for Node<E> {
         }
         let said = |error: crate::Error| error.to_string();
         let node = self.key.public_key().as_ref().to_vec();
-        let (network, founded, founder, halo) = match &input {
-            Recorded::Found(found) => (
-                &found.network,
-                found.founded,
-                &found.founder,
-                Some(found.halo.clone()),
-            ),
-            Recorded::Build { details, key } => (
-                &details.network,
-                key.founded,
-                &key.founder,
-                self.published.clone(),
-            ),
-            Recorded::Opened { named, key } => (
-                &named.network,
-                key.founded,
-                &key.founder,
-                self.published.clone(),
-            ),
-        };
+        let halo = self.published.clone();
         let (mut founding, base) = crate::setup::founding_of(
             &self.folder,
-            network.clone(),
-            founded,
-            founder,
+            named.network.clone(),
+            key.founded,
+            &key.founder,
             picked,
             &node,
         )
@@ -299,7 +273,7 @@ impl<E: Context> Host for Node<E> {
         founding.coordinators =
             crate::setup::meeting(&self.workspace, &self.folder).map_err(said)?;
         let record = Record {
-            input,
+            input: Recorded::Opened { named, key },
             folder: self.folder.display().to_string(),
         };
         self.workspace
@@ -551,10 +525,11 @@ const NETWORK_STEP: (&str, &str) = (
     "Starting it again on this node to go on with the founding",
 );
 
-/// A founding the running node goes on with: its founder's state and the setup code that seals
-/// the founder's asks.
+const FOUNDED: &str = "this node is founded";
+
+/// A founding the running node goes on with: its founder's state and the setup code the founder's
+/// asks are taken under.
 pub(crate) struct Open {
-    stored_interview: bool,
     founder: Founder,
     code: SetupCode,
 }
@@ -579,7 +554,6 @@ impl Open {
             crate::setup::model_node(context, workspace)?;
         }
         let open = Open {
-            stored_interview,
             founder: Founder::new(founding, NETWORK_STEP),
             code: workspace.setup_code()?,
         };
@@ -588,38 +562,17 @@ impl Open {
 
     pub(crate) fn route<S: Clone + Send + Sync + 'static>(self: &Arc<Open>) -> Router<S> {
         let open = self.clone();
-        Router::new().route(
-            route::SETUP,
-            post(move |body: Bytes| async move { open.answered(&body).await }),
-        )
-    }
-
-    async fn answered(&self, body: &[u8]) -> (StatusCode, Vec<u8>) {
-        let said = |status, sentence: &str| (status, sentence.as_bytes().to_vec());
-        let Ok(opened) = self.code.open(body) else {
-            return said(
-                StatusCode::FORBIDDEN,
-                "the setup code does not open this ask",
-            );
+        let answer = move |ask| {
+            let open = open.clone();
+            async move {
+                let answer = match super::watch_refusal(&ask) {
+                    Some(refused) => Some(refused),
+                    None => open.founder.answer(ask).await,
+                };
+                Some(answer.unwrap_or_else(|| SetupAnswer::Refused(FOUNDED.to_owned())))
+            }
         };
-        let Ok(ask) = abi::decode::<SetupAsk>(&opened) else {
-            return said(StatusCode::BAD_REQUEST, "the ask is not a setup ask");
-        };
-        let answer = match super::watch_refusal(&ask, self.stored_interview) {
-            Some(refused) => refused,
-            None => self
-                .founder
-                .answer(ask)
-                .await
-                .unwrap_or_else(|| SetupAnswer::Refused("this node is founded".to_owned())),
-        };
-        match self.code.close(&abi::encode(&answer)) {
-            Ok(closed) => (StatusCode::OK, closed),
-            Err(unsealed) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                unsealed.to_string().into_bytes(),
-            ),
-        }
+        super::channel::routes(self.code.clone(), answer)
     }
 
     pub(crate) async fn run<E: Context>(

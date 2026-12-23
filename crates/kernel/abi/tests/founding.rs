@@ -306,8 +306,9 @@ fn a_next_is_its_progress_then_its_request() {
 
 #[test]
 fn the_contract_names_its_level_and_exports() {
-    assert_eq!(abi::founding::LEVEL, 6);
+    assert_eq!(abi::founding::LEVEL, 7);
     assert_eq!(abi::founding::NAMED_LEVEL, 6);
+    assert_eq!(abi::founding::GENESIS_LEVEL, 7);
     assert_eq!(abi::founding::FILE, "founding.wasm");
     assert_eq!(abi::founding::LEVEL_EXPORT, "founding_level");
     assert_eq!(abi::founding::ALLOC, "founding_alloc");

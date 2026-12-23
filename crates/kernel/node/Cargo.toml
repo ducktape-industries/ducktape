@@ -22,7 +22,7 @@ thiserror = { workspace = true }
 wasmparser = { workspace = true }
 
 [dev-dependencies]
-halo-contract = { workspace = true }
+fixture-halo = { path = "../fixtures/halo" }
 wasm-encoder = "0.262"
 commonware-utils = { workspace = true }
 fixture-programs = { path = "../fixtures/programs" }

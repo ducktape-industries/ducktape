@@ -1,6 +1,6 @@
 //! A kept command's asks, both ends: `ducktape` in the command writes an ask into its asks folder,
-//! wakes the halo through the folder's FIFO and waits on a FIFO of its own; the halo hears each
-//! whole ask, answers it there and takes a file the ask copied in as a blob.
+//! wakes the halo through the folder's FIFO and waits on a FIFO of its own until the command ends;
+//! the halo answers the whole asks there, first asked first, and takes a file one copied in as a blob.
 #[cfg(test)]
 mod tests;
 
@@ -11,10 +11,12 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::mpsc;
 
 use abi::role::halo::{AskedPut, Waited};
 use abi::{Refusal, reason};
 use node_client::Upload;
+use rustix::fs::FlockOperation;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt as _;
@@ -31,7 +33,9 @@ const ANSWER: &str = "answer";
 const PUT: &str = "put";
 const WRITING: &str = "new";
 const FOLDER: &str = "asks";
+const RUNNING: &str = "running";
 const BLOBS: &str = "blobs";
+const PLACE_DIGITS: usize = 16;
 const USAGE: &str = "ducktape call <program> <op as JSON> | ducktape query <program> <query as JSON> | ducktape blob put <kind> <path>";
 
 #[derive(Debug, Deserialize)]
@@ -71,6 +75,11 @@ enum Asked {
 
 struct Waiting(File);
 
+enum Over {
+    Answered(io::Result<Vec<u8>>),
+    CommandEnded(io::Result<()>),
+}
+
 fn plain(token: &str) -> bool {
     let hex = token.bytes().all(|byte| byte.is_ascii_hexdigit());
     !token.is_empty() && hex
@@ -101,6 +110,20 @@ fn fifo(path: &Path) -> io::Result<()> {
 pub(crate) fn folder_made(at: &Path) -> io::Result<()> {
     std::fs::create_dir(at)?;
     fifo(&at.join(WAKE))
+}
+
+pub(crate) fn heard_while_running(folder: &Path) -> io::Result<Option<File>> {
+    let at = folder.join(FOLDER);
+    if !at.is_dir() {
+        return Ok(None);
+    }
+    let running = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(at.join(RUNNING))?;
+    rustix::fs::flock(&running, FlockOperation::NonBlockingLockExclusive)?;
+    Ok(Some(running))
 }
 
 impl Asking {
@@ -370,16 +393,33 @@ fn asked_here(asked: &Asked) -> Result<String, String> {
 }
 
 fn asked_at(at: &Path, asked: &Asked) -> Result<String, String> {
-    let token = format!("{:032x}", rand::random::<u128>());
+    let running = File::open(at.join(RUNNING))
+        .map_err(|error| format!("the command's end cannot be waited on: {error}"))?;
+    let token = after_every_ask(at).map_err(|error| format!("the ask has no place: {error}"))?;
     let waiting = Waiting::opened(&at.join(named(&token, ANSWER)))
         .map_err(|error| format!("the answer cannot be waited on: {error}"))?;
     (asked.staged(at, &token)).map_err(|error| format!("the file was not copied in: {error}"))?;
     (written(at, &token, &asked.body()))
         .map_err(|error| format!("the ask was not written: {error}"))?;
     woke(at, &token).map_err(|error| format!("the halo was not woken: {error}"))?;
-    let answer = waiting.answer();
+    let answer = waiting.answer_while(running);
     let _ = std::fs::remove_file(at.join(named(&token, ANSWER)));
-    said(&answer.map_err(|error| format!("the answer was not read: {error}"))?)
+    if answer.is_err() {
+        forgotten(at, &token);
+    }
+    said(&answer?)
+}
+
+fn after_every_ask(at: &Path) -> io::Result<String> {
+    let mut last = 0;
+    for entry in std::fs::read_dir(at)? {
+        let name = entry?.file_name();
+        let digits = name.to_str().and_then(|name| name.get(..PLACE_DIGITS));
+        let place = digits.and_then(|digits| u64::from_str_radix(digits, 16).ok());
+        last = last.max(place.unwrap_or_default());
+    }
+    let place = last.saturating_add(1);
+    Ok(format!("{place:016x}{:016x}", rand::random::<u64>()))
 }
 
 impl Asked {
@@ -440,6 +480,25 @@ impl Waiting {
         fifo(path)?;
         let waiting = OpenOptions::new().read(true).write(true).open(path)?;
         Ok(Waiting(waiting))
+    }
+
+    fn answer_while(self, running: File) -> Result<Vec<u8>, String> {
+        let (over, heard) = mpsc::channel();
+        let ended = over.clone();
+        std::thread::spawn(move || over.send(Over::Answered(self.answer())));
+        std::thread::spawn(move || ended.send(Over::CommandEnded(keep::gone(&running))));
+        match heard.recv() {
+            Ok(Over::Answered(answer)) => {
+                answer.map_err(|error| format!("the answer was not read: {error}"))
+            }
+            Ok(Over::CommandEnded(Ok(()))) => {
+                Err("the command this was asked in has ended, so nobody answers it".to_owned())
+            }
+            Ok(Over::CommandEnded(Err(error))) => {
+                Err(format!("the command's end cannot be waited on: {error}"))
+            }
+            Err(error) => Err(format!("the answer cannot be waited on: {error}")),
+        }
     }
 
     fn answer(mut self) -> io::Result<Vec<u8>> {

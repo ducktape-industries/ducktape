@@ -1,44 +1,74 @@
-use super::{Settings, coordinators};
+use super::{
+    ArtifactSettings, ConsensusSettings, LightSettings, LoadSettings, Settings, coordinators,
+};
 
 const TAKEN: &str = include_str!("taken.toml");
 
-fn keys_of(table: &str) -> Vec<String> {
-    let refused = Settings::parse(&format!("{table}no_such_key = 1\n")).unwrap_err();
-    let (_, keys) = refused.split_once(", expected ").unwrap();
-    let keys = keys.split('`').skip(1).step_by(2);
-    keys.map(str::to_owned).collect()
-}
-
 #[test]
-fn a_node_toml_a_published_stable_took_is_read() {
-    let light = Settings::parse(TAKEN).unwrap().light.unwrap();
+fn a_node_toml_a_published_stable_took_is_read_but_for_what_no_build_reads_now() {
+    let read = Settings::parse(TAKEN).unwrap();
+    let light = read.light.unwrap();
     assert_eq!((light.epoch, light.verify), (7, true));
+    assert_eq!(read.unread, ["light.sources"]);
 }
 
 #[test]
 fn every_key_this_build_takes_is_written_where_no_key_is_taken_out() {
-    let taken: toml::Table = toml::from_str(TAKEN).unwrap();
-    let mut unwritten = Vec::new();
-    let mut tables = vec![(String::new(), &taken)];
-    while let Some((at, table)) = tables.pop() {
-        for key in keys_of(&at) {
-            match table.get(&key) {
-                Some(toml::Value::Table(inner)) => tables.push((format!("[{key}]\n"), inner)),
-                Some(_) => {}
-                None => unwritten.push(format!("{at}{key}")),
-            }
-        }
-    }
-    assert!(unwritten.is_empty(), "taken.toml lacks {unwritten:?}");
-}
-
-#[test]
-fn a_key_no_stable_took_is_refused_beside_one_no_longer_read() {
-    let refused = Settings::parse("[light]\nsources = []\nverfy = true\n").unwrap_err();
-    assert!(
-        refused.starts_with("line 3: unknown field `verfy`"),
-        "{refused}"
-    );
+    let Settings {
+        listen: Some(_),
+        http: Some(_),
+        tls: Some(_),
+        halo: Some(_),
+        own_halo: Some(_),
+        follow_core: Some(_),
+        halo_owner: Some(_),
+        live: Some(_),
+        log: Some(_),
+        block_cpus: Some(_),
+        load:
+            LoadSettings {
+                halo_egress: Some(_),
+                halo_inbound_streams: Some(_),
+                halo_datagrams: Some(_),
+                blob_serves_in_flight: Some(_),
+                blob_backlog: Some(_),
+                blob_gatherers: Some(_),
+                live_session_inbound: Some(_),
+                live_session_outbound: Some(_),
+                live_group_queue: Some(_),
+                live_peer_queue: Some(_),
+                live_lane_backlog: Some(_),
+                live_lane_per_sender: Some(_),
+                live_linger_ms: Some(_),
+                halo_lane_backlog: Some(_),
+                state_lane_backlog: Some(_),
+                query_fuel: Some(_),
+                proven_closes: Some(_),
+            },
+        consensus:
+            ConsensusSettings {
+                leader_timeout_ms: Some(_),
+                certification_timeout_ms: Some(_),
+                timeout_retry_ms: Some(_),
+            },
+        light:
+            Some(LightSettings {
+                network: _,
+                epoch_length: _,
+                epoch: _,
+                validators: _,
+                verify: true,
+            }),
+        artifact: ArtifactSettings {
+            origin: Some(_),
+            pages,
+        },
+        unread: _,
+    } = Settings::parse(TAKEN).unwrap()
+    else {
+        panic!("taken.toml lacks a key this build takes");
+    };
+    assert!(!pages.is_empty());
 }
 
 #[test]
@@ -56,5 +86,17 @@ fn a_workspace_lists_its_coordinators_by_hex_key_and_address_with_their_sequence
         abi::role::halo::Coordinators::default()
     );
     assert!(coordinators("[[list]]\nkey = \"zz\"\nat = \"x:1\"\n").is_err());
-    assert!(coordinators("sequence = 1\nseq = 2\n").is_err());
+    assert_eq!(coordinators("sequence = 1\nseq = 2\n").unwrap().sequence, 1);
+}
+
+#[test]
+fn a_setting_this_build_does_not_have_is_named_and_the_rest_reads() {
+    let text =
+        "log = \"debug\"\nretired = 1\n[load]\negress_lane_backlog = 64\nstate_lane_backlog = 9\n";
+    let read = Settings::parse(text).unwrap();
+    assert_eq!(read.log.as_deref(), Some("debug"));
+    assert_eq!(read.load.state_lane_backlog.unwrap().get(), 9);
+    assert_eq!(read.unread, ["retired", "load.egress_lane_backlog"]);
+    let refused = Settings::parse("\nhttp = \"nowhere\"\n").unwrap_err();
+    assert!(refused.starts_with("line 2: "), "{refused}");
 }

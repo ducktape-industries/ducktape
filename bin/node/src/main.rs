@@ -1,5 +1,3 @@
-#[cfg(unix)]
-mod bridge;
 mod json;
 #[cfg(unix)]
 mod lifetime;
@@ -15,17 +13,22 @@ use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use abi::carrier::valset::{Grant, Invite};
+use abi::carrier::{
+    self,
+    valset::{Grant, Invite},
+};
 use abi::{BlobId, HashKind, Outcome, Receipt, role};
 use borsh_json::discover::Ask;
 use clap::{Args, Parser, Subcommand};
-use commonware_cryptography::{Signer as _, ed25519};
 use commonware_runtime::Runner as _;
 use commonware_runtime::tokio::Runner;
 use futures::StreamExt as _;
 use host::Layer;
+use keyscheme::Signer;
 use node::{Frame, Preconfirm, Signing as _, Steady};
+use node_home::adopted::{self, Role, Stayed};
 use node_home::{End, Hold, Holder};
 use noded::signalled;
 use noded::wire::{Admin, Submitted};
@@ -147,22 +150,6 @@ enum Verb {
     #[command(about = "run the node; a flag overrides the workspace's node.toml")]
     Run(Box<RunArgs>),
     #[command(
-        about = "carry this stopped workspace across a contract bump that changes how blocks \
-                 decode: at the announced roll height it is stamped for this binary's contract; \
-                 behind it, it state-syncs from its source first; past it, it is refused. It \
-                 stamps only once every client channel has published a build for this contract"
-    )]
-    Roll {
-        height: u64,
-        #[arg(
-            long,
-            default_value = noded::PUBLISHER,
-            help = "where each client channel publishes contract/<contract>/<client>.json, the \
-                    record of its build for a contract"
-        )]
-        clients: String,
-    },
-    #[command(
         subcommand,
         about = "a throwaway fork of a stopped network's state, run alone with no consensus: it takes any signer's ops with no proof, and makes blocks on its parent's block time or by hand"
     )]
@@ -266,18 +253,16 @@ enum Verb {
     #[cfg(unix)]
     #[command(
         subcommand,
-        about = "answer as an agent account from an agent product: hear what attribution tells \
-                 the account, run one product session per chat thread it answers in, and draft \
-                 and post each answer, signed by the active wallet key"
-    )]
-    Bridge(BridgeVerb),
-    #[cfg(unix)]
-    #[command(
-        subcommand,
         about = "this workspace's node kept running by the OS's service manager (launchd on \
                  macOS, systemd --user elsewhere), across terminals, app restarts and logins"
     )]
     Service(service::ServiceVerb),
+    #[command(
+        about = "print the network this workspace holds as JSON, whether or not its node runs: \
+                 network and time (when it was founded, in ms), null where none is founded or \
+                 joined yet"
+    )]
+    Founded,
     #[cfg(unix)]
     #[command(
         about = "start this workspace's node in a session of its own, apart from whoever asks, \
@@ -296,7 +281,8 @@ enum Verb {
     #[cfg(unix)]
     #[command(
         about = "wait until no process keeps this workspace, then print how its node ended as \
-                 JSON: ended (asked, crashed or failed), said (why it failed) and log"
+                 JSON: ended (asked, crashed or failed), said (why it failed) and log. With a pipe \
+                 as its stdin it ends when that pipe closes, so it never outlives who asked"
     )]
     Watch,
     #[command(subcommand, about = "the content-addressed blobs the node holds")]
@@ -748,6 +734,7 @@ impl RunArgs {
             tls: self.tls,
             halo: self.halo,
             own_halo: None,
+            follow_core: None,
             halo_owner: self.owner,
             live: self.live,
             log: self.log,
@@ -781,6 +768,7 @@ impl RunArgs {
                 origin: self.artifact_origin,
                 pages: self.artifact_pages,
             },
+            unread: Vec::new(),
         }
     }
 }
@@ -825,55 +813,10 @@ enum BlobVerb {
     #[command(about = "list the blob ids the state names and the node lacks")]
     Missing,
     #[command(
-        about = "the blobs the state names, by holder, kind and how it holds them (alone, on \
-                 lines): blobs and body bytes, then those no other holder shares"
-    )]
-    Holders,
-    #[command(
         about = "with the node stopped, write every blob in this workspace's store back as one \
                  framed file per blob, the layout builds before segments read"
     )]
     Unpack,
-}
-
-async fn print_holdings(client: &Client) -> Result<(), String> {
-    let mut ask = noded::wire::storage::HoldingsAsk {
-        after: None,
-        limit: noded::wire::MOST_LISTED,
-    };
-    let mut first_page = true;
-    loop {
-        let page = client.blob_holdings(&ask).await.sentence()?;
-        if first_page {
-            println!(
-                "tip {}\tnamed {} blobs, {} bytes\tabsent {}\tgroups {}",
-                page.tip_height, page.named_blobs, page.named_bytes, page.absent_blobs, page.groups
-            );
-            println!("holder\tkind\theld\tblobs\tbytes\tsole_blobs\tsole_bytes");
-            first_page = false;
-        }
-        for row in &page.rows {
-            let held = match (row.key.alone, row.key.on_lines) {
-                (true, true) => "alone+lines",
-                (true, false) => "alone",
-                (false, true) => "lines",
-                (false, false) => "unknown",
-            };
-            println!(
-                "{}\t{}\t{held}\t{}\t{}\t{}\t{}",
-                row.key.holder.as_deref().unwrap_or("-"),
-                row.key.kind,
-                row.blobs,
-                row.bytes,
-                row.sole_blobs,
-                row.sole_bytes
-            );
-        }
-        match page.next {
-            Some(next) => ask.after = Some(next),
-            None => return Ok(()),
-        }
-    }
 }
 
 #[derive(Subcommand)]
@@ -1038,45 +981,33 @@ impl ScheduledSet {
     }
 }
 
-#[cfg(unix)]
-#[derive(Subcommand)]
-enum BridgeVerb {
-    #[command(
-        about = "run Claude Code (claude -p, stream-json) for each chat thread the account answers \
-                 in, its ducktape tools this bridge's own MCP; arguments after -- go to every \
-                 claude it starts"
-    )]
-    Claude {
-        #[arg(
-            long,
-            help = "the bridge's state file: the last change it settled, each thread's session \
-                    and open input"
-        )]
-        state: PathBuf,
-        #[arg(long, default_value = "claude", help = "the claude program to run")]
-        claude: PathBuf,
-        #[arg(
-            long,
-            help = "read the wallet password as one line on stdin, never from DUCKTAPE_PASSWORD, \
-                    whose value a child can read in /proc of its parent"
-        )]
-        password_stdin: bool,
-        #[arg(last = true)]
-        args: Vec<String>,
-    },
-    #[command(
-        about = "carry one MCP session between stdin and stdout and a running bridge's socket, \
-                 for the product sessions the bridge starts"
-    )]
-    Relay { socket: PathBuf, place: String },
-}
-
 #[derive(Subcommand)]
 enum WalletVerb {
     #[command(about = "mint a key; prints its public key and its mnemonic")]
-    New { name: String },
-    #[command(about = "restore a key from its mnemonic")]
-    Import { name: String, mnemonic: String },
+    New {
+        name: String,
+        #[arg(
+            long,
+            default_value_t = keystore::Kind::MlDsa65,
+            help = "ml_dsa65, or ed25519 for a network too old to check the other"
+        )]
+        scheme: keystore::Kind,
+    },
+    #[command(
+        about = "restore a key from its mnemonic, asked for unseen on a terminal and else read \
+                 from stdin, never an argument: a shell keeps those in its history and the \
+                 process list shows them"
+    )]
+    Import {
+        name: String,
+        #[arg(
+            long,
+            help = "the scheme `wallet new` made the key under, ml_dsa65 or ed25519; every key \
+                    made before the choice is ed25519. The words are the same for either and \
+                    each gives another key"
+        )]
+        scheme: keystore::Kind,
+    },
     #[command(about = "list the keys; the active one is starred")]
     List,
     #[command(about = "make a key the one that signs")]
@@ -1096,8 +1027,12 @@ enum WalletVerb {
             help = "sign with the node's identity.key in place of the active wallet key"
         )]
         node_key: bool,
-        #[arg(long, value_parser = key_scheme, default_value = "ed25519", help = "the joining key's scheme")]
-        scheme: keyscheme::KeyScheme,
+        #[arg(
+            long,
+            value_parser = key_scheme,
+            help = "the joining key's scheme [default: the signing key's, or ed25519 for --key]"
+        )]
+        scheme: Option<keyscheme::KeyScheme>,
         #[arg(
             long,
             help = "the network it is for; refused unless the node runs it [default: the node's]"
@@ -1188,7 +1123,7 @@ fn execute(cli: Cli) -> Result<(), String> {
                 ),
                 error => error.to_string(),
             })?;
-            println!("{}", hex::encode(key.public_key().as_ref()));
+            println!("{}", hex::encode(key.public_key()));
             Ok(())
         }
         Verb::Init { founding, halo } => {
@@ -1212,6 +1147,7 @@ fn execute(cli: Cli) -> Result<(), String> {
             })
         }
         Verb::Run(args) => {
+            adopted::become_at_start(&workspace, Role::Node, host::protocol::CURRENT)?;
             halo_node::delegated()?;
             let handed = handed_sockets()?;
             let hold = match handed.hold {
@@ -1219,7 +1155,8 @@ fn execute(cli: Cli) -> Result<(), String> {
                 None => workspace.hold(Holder::Run),
             }
             .sentence()?;
-            ended(&hold, run(&workspace, *args, handed.http, &hold))
+            let ran = run(&workspace, *args, handed.http, &hold);
+            ended(&workspace, &hold, ran)
         }
         #[cfg(unix)]
         Verb::Service(verb) => service::execute(&workspace, verb),
@@ -1229,40 +1166,7 @@ fn execute(cli: Cli) -> Result<(), String> {
         Verb::Stop => lifetime::stop(&workspace),
         #[cfg(unix)]
         Verb::Watch => lifetime::watch(&workspace),
-        #[cfg(unix)]
-        Verb::Bridge(BridgeVerb::Relay { socket, place }) => {
-            client_runtime()?.block_on(bridge::relay(socket, place))
-        }
-        Verb::Roll { height, clients } => {
-            let _hold = workspace.hold(Holder::Roll).sentence()?;
-            let log = workspace.settings().sentence()?.log;
-            let log = log.unwrap_or_else(|| noded::DEFAULT_LOG.to_string());
-            Runner::new(runtime_config(&workspace)).start(|context| async move {
-                Logs::install(&log)?;
-                let rolled = noded::roll(Steady::new(context), &workspace, height, &clients)
-                    .await
-                    .sentence()?;
-                match rolled {
-                    noded::Rolled::Already(stamp) => println!(
-                        "already on contract {} from height {}",
-                        stamp.contract, stamp.from
-                    ),
-                    noded::Rolled::Stamped(stamp) => println!(
-                        "stamped contract {} from height {}",
-                        stamp.contract, stamp.from
-                    ),
-                    noded::Rolled::Synced { stamp, aside } => println!(
-                        "synced to height {} and stamped contract {} from height {}; the state \
-                         from before the roll is in {}",
-                        stamp.from - 1,
-                        stamp.contract,
-                        stamp.from,
-                        aside.display()
-                    ),
-                }
-                Ok(())
-            })
-        }
+        Verb::Founded => founded(&workspace),
         Verb::Fork(ForkVerb::New { from }) => {
             let log = workspace.settings().sentence()?.log;
             let log = log.unwrap_or_else(|| noded::DEFAULT_LOG.to_string());
@@ -1299,7 +1203,7 @@ fn execute(cli: Cli) -> Result<(), String> {
 enum Stopped {
     Failed(String),
     Lost(String),
-    Outdated(u64),
+    Outdated(std::net::TcpListener),
 }
 
 impl From<String> for Stopped {
@@ -1309,37 +1213,39 @@ impl From<String> for Stopped {
 }
 
 impl Stopped {
-    fn of_node(error: noded::Error) -> Stopped {
+    fn of_node(error: noded::Error, http: std::net::TcpListener) -> Stopped {
         match error {
             noded::Error::HaloEnded(why) => Stopped::Lost(why),
             error @ noded::Error::Broke { again: true, .. } => Stopped::Lost(error.to_string()),
-            noded::Error::Outdated { version } => Stopped::Outdated(version),
+            noded::Error::Outdated { .. } => Stopped::Outdated(http),
             error => Stopped::Failed(error.to_string()),
         }
     }
+}
 
-    fn said(self) -> String {
-        match self {
-            Stopped::Failed(said) | Stopped::Lost(said) => said,
-            Stopped::Outdated(version) => {
-                format!("the network runs protocol {version} on the core it adopted")
+fn end_of(
+    workspace: &Workspace,
+    hold: &Hold,
+    ran: Result<(), Stopped>,
+) -> (End, Result<(), String>) {
+    match ran {
+        Ok(()) => (End::Asked, Ok(())),
+        Err(Stopped::Lost(said)) => (End::Lost { said: said.clone() }, Err(said)),
+        Err(Stopped::Failed(said)) => (End::Failed { said: said.clone() }, Err(said)),
+        Err(Stopped::Outdated(http)) => {
+            match adopted::become_in_place(workspace, Role::Node, &http, hold, node_home::was_asked)
+            {
+                Stayed::Asked => (End::Asked, Ok(())),
+                Stayed::Failed(said) => (End::Failed { said: said.clone() }, Err(said)),
             }
         }
     }
 }
 
-fn end_of(ran: &Result<(), Stopped>) -> End {
-    match ran {
-        Ok(()) => End::Asked,
-        Err(Stopped::Failed(said)) => End::Failed { said: said.clone() },
-        Err(Stopped::Lost(said)) => End::Lost { said: said.clone() },
-        Err(Stopped::Outdated(version)) => End::Outdated { version: *version },
-    }
-}
-
-fn ended(hold: &Hold, ran: Result<(), Stopped>) -> Result<(), String> {
-    let recorded = hold.ended(end_of(&ran)).sentence();
-    let Err(stopped) = ran else {
+fn ended(workspace: &Workspace, hold: &Hold, ran: Result<(), Stopped>) -> Result<(), String> {
+    let (end, ran) = end_of(workspace, hold, ran);
+    let recorded = hold.ended(end).sentence();
+    let Err(said) = ran else {
         return recorded;
     };
     if let Err(unrecorded) = recorded {
@@ -1350,7 +1256,7 @@ fn ended(hold: &Hold, ran: Result<(), Stopped>) -> Result<(), String> {
             "the workspace's record does not say how the node ended"
         );
     }
-    Err(stopped.said())
+    Err(said)
 }
 
 fn run(
@@ -1399,7 +1305,11 @@ fn run(
         let logs = Logs::install(&config.log)?;
         let mut signalled = Box::pin(signalled().sentence()?);
         let web = noded::Web::start(workspace, page.as_ref(), pairing);
+        for setting in &config.unread {
+            tracing::warn!(target: "ducktape::node", event = "setting_unread", setting, "node.toml names a setting this build does not have");
+        }
         let listeners = config.listen.bind_over(set_up_http).sentence()?;
+        let http = listeners.http.try_clone().sentence()?;
         let starting = noded::run_on(
             Steady::new(context),
             workspace,
@@ -1411,7 +1321,10 @@ fn run(
             config.cadence,
         );
         let running = tokio::select! {
-            running = starting => running.map_err(Stopped::of_node)?,
+            running = starting => match running {
+                Ok(running) => running,
+                Err(error) => return Err(Stopped::of_node(error, http)),
+            },
             () = &mut signalled => {
                 stopped_starting();
                 return Ok(());
@@ -1429,7 +1342,10 @@ fn run(
                 register_halo(workspace, &local, halo).await
             };
             tokio::select! {
-                stopped = &mut stop => exit(ended(hold, stopped.map_err(Stopped::of_node))),
+                stopped = &mut stop => {
+                    let ran = stopped.map_err(|error| Stopped::of_node(error, http));
+                    exit(ended(workspace, hold, ran))
+                }
                 result = publish => {
                     if let Err(why) = result {
                         tracing::warn!(target: "ducktape::halo", event = "halo_unpublished", %why, "the first direct halo address was not registered");
@@ -1437,8 +1353,22 @@ fn run(
                 }
             }
         }
-        exit(ended(hold, stop.await.map_err(Stopped::of_node)))
+        let ran = stop.await.map_err(|error| Stopped::of_node(error, http));
+        exit(ended(workspace, hold, ran))
     })
+}
+
+fn founded(workspace: &Workspace) -> Result<(), String> {
+    let descriptor = match workspace.joined() {
+        true => Some(workspace.descriptor().sentence()?),
+        false => None,
+    };
+    let founded = serde_json::json!({
+        "network": descriptor.as_ref().map(|descriptor| &descriptor.network),
+        "time": descriptor.as_ref().map(|descriptor| descriptor.time),
+    });
+    println!("{founded}");
+    Ok(())
 }
 
 fn stopped_starting() {
@@ -1667,25 +1597,6 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
                 .sentence()
         }
         #[cfg(unix)]
-        Verb::Bridge(BridgeVerb::Claude {
-            state,
-            claude,
-            password_stdin,
-            args,
-        }) => {
-            let key = bridge::key(workspace, password_stdin)?;
-            let asked = bridge::Asked {
-                state,
-                claude,
-                args,
-            };
-            bridge::claude(workspace, client, key, asked).await
-        }
-        #[cfg(unix)]
-        Verb::Bridge(BridgeVerb::Relay { .. }) => {
-            unreachable!("handled before the client is built")
-        }
-        #[cfg(unix)]
         Verb::Service(_) => unreachable!("handled before the client is built"),
         #[cfg(unix)]
         Verb::Start | Verb::Stop | Verb::Watch => {
@@ -1717,7 +1628,6 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
                 ask.after = page.next;
             }
         }
-        Verb::Blob(BlobVerb::Holders) => print_holdings(client).await,
         Verb::Changes { program } => {
             let mut changes = client.changes(&program).await.sentence()?;
             while let Some(change) = changes.next().await {
@@ -1756,6 +1666,7 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
         Verb::Invite { hours } => {
             let status = client.status().await.sentence()?;
             let identity = workspace.identity().sentence()?;
+            seated_validator(client, &identity).await?;
             let grant = Grant {
                 network: status.network.into_bytes(),
                 nonce: nonce(),
@@ -1854,14 +1765,14 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
             node_key,
         }) => {
             let key = key.map(hex::decode).transpose().sentence()?;
-            let signer = match node_key {
-                true => workspace.identity().sentence()?,
+            let signer: Arc<dyn Signer> = match node_key {
+                true => Arc::new(workspace.identity().sentence()?),
                 false => signer(workspace)?,
             };
             let asked = json::Consenting {
                 account,
                 key,
-                scheme: scheme.scheme(),
+                scheme: scheme.map(keyscheme::KeyScheme::scheme),
                 network,
                 expires,
             };
@@ -1895,8 +1806,8 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
         | Verb::Init { .. }
         | Verb::Enroll { .. }
         | Verb::Run(_)
+        | Verb::Founded
         | Verb::Blob(BlobVerb::Unpack)
-        | Verb::Roll { .. }
         | Verb::Fork(ForkVerb::New { .. })
         | Verb::Wallet(_) => unreachable!("handled before the client is built"),
     }
@@ -1925,12 +1836,12 @@ async fn read_file(
     let Some(body) = client.blob_body(id).await.sentence()? else {
         return Err("absent".into());
     };
-    let object: files_contract::FileObj = abi::decode(&body).map_err(|refusal| refusal.sentence)?;
-    let chunks_its_size_takes = object.size.div_ceil(files_contract::CHUNK_SIZE);
-    let laid_as_files_lays_it = object.chunks.len() as u64 == chunks_its_size_takes;
-    if !laid_as_files_lays_it {
+    let object: blob::parts::Object = abi::decode(&body).map_err(|refusal| refusal.sentence)?;
+    let chunks_its_size_takes = object.size.div_ceil(blob::parts::SIZE);
+    let laid_as_parts = object.chunks.len() as u64 == chunks_its_size_takes;
+    if !laid_as_parts {
         return Err(format!(
-            "{} lists {} chunks for {} bytes, which files lays out as {chunks_its_size_takes}",
+            "{} lists {} chunks for {} bytes, which take {chunks_its_size_takes}",
             blob_text(&id),
             object.chunks.len(),
             object.size
@@ -1941,14 +1852,11 @@ async fn read_file(
         .iter()
         .enumerate()
         .map(|(index, chunk)| {
-            let offset = index as u64 * files_contract::CHUNK_SIZE;
+            let offset = index as u64 * blob::parts::SIZE;
             node_client::Leaf {
                 id: *chunk,
                 offset,
-                len: object
-                    .size
-                    .saturating_sub(offset)
-                    .min(files_contract::CHUNK_SIZE),
+                len: object.size.saturating_sub(offset).min(blob::parts::SIZE),
             }
         })
         .collect();
@@ -2070,6 +1978,33 @@ async fn register_halo(workspace: &Workspace, client: &Client, halo: String) -> 
     let (height, _) = membership(workspace, client, set_halo).await?;
     println!("halo address registered at block {height}");
     Ok(())
+}
+
+/// An invite is read as one of a seated validator's grants, so no other node prints one.
+async fn seated_validator(client: &Client, identity: &dyn Signer) -> Result<(), String> {
+    let asked = abi::encode(&carrier::Read::Valset(carrier::valset::Read::Validators));
+    let status = client.status().await.sentence()?;
+    let answer = json::ask(
+        client,
+        identity,
+        &status,
+        carrier::PROGRAM,
+        asked,
+        Layer::Confirmed,
+    )
+    .await?;
+    let carrier::Answer::Valset(carrier::valset::Answer::Validators(validators)) =
+        abi::decode(&answer).map_err(|refusal| refusal.sentence)?
+    else {
+        return Err("the validators program answered Validators with something else".to_owned());
+    };
+    let key = identity.public_key();
+    match validators.contains(&key) {
+        true => Ok(()),
+        false => {
+            Err("only a validator's node signs invites, and this node is a resident".to_owned())
+        }
+    }
 }
 
 async fn membership(
@@ -2489,25 +2424,33 @@ async fn admin(workspace: &Workspace, client: &Client, verb: Admin) -> Result<Ve
 
 fn wallet(workspace: &Workspace, verb: WalletVerb) -> Result<(), String> {
     match verb {
-        WalletVerb::New { name } => {
+        WalletVerb::New { name, scheme } => {
             let (words, pubkey, activated) =
-                keystore::wallet::create(workspace.dir(), &name, &password()?)?;
+                keystore::wallet::create(workspace.dir(), &name, scheme, &new_password()?)?;
             println!("{pubkey}");
             println!("{words}");
+            eprintln!(
+                "these words are the key: keep them with this command, which asks for them and \
+                 restores it: ducktape wallet import {name} --scheme {scheme}"
+            );
             if !activated {
                 println!("not active: run `ducktape wallet use {name}`");
             }
             Ok(())
         }
-        WalletVerb::Import { name, mnemonic } => {
-            let pubkey = keystore::wallet::import(workspace.dir(), &name, &mnemonic, &password()?)?;
+        WalletVerb::Import { name, scheme } => {
+            let words = words()?;
+            let password = new_password()?;
+            let pubkey =
+                keystore::wallet::import(workspace.dir(), &name, scheme, &words, &password)?;
             println!("{pubkey}");
             Ok(())
         }
         WalletVerb::List => {
             for row in keystore::wallet::list(workspace.dir())? {
                 let mark = if row.active { "*" } else { " " };
-                println!("{mark} {}\t{}\t{}", row.name, row.pubkey, row.state);
+                let kind = row.kind.map(|kind| kind.to_string()).unwrap_or_default();
+                println!("{mark} {}\t{}\t{}\t{kind}", row.name, row.pubkey, row.state);
             }
             Ok(())
         }
@@ -2516,23 +2459,48 @@ fn wallet(workspace: &Workspace, verb: WalletVerb) -> Result<(), String> {
     }
 }
 
-fn signer(workspace: &Workspace) -> Result<ed25519::PrivateKey, String> {
+fn signer(workspace: &Workspace) -> Result<Arc<dyn Signer>, String> {
     let path = keystore::wallet::active_user_key(workspace.dir())?;
     keystore::userkey::open_user_key_at(&path, &password()?)
 }
 
-fn reader(workspace: &Workspace) -> Result<ed25519::PrivateKey, String> {
-    workspace.identity().or_else(|_| signer(workspace))
+fn reader(workspace: &Workspace) -> Result<Arc<dyn Signer>, String> {
+    match workspace.identity() {
+        Ok(identity) => Ok(Arc::new(identity)),
+        Err(_) => signer(workspace),
+    }
 }
 
 fn password() -> Result<String, String> {
-    if let Ok(password) = std::env::var("DUCKTAPE_PASSWORD") {
-        return Ok(password);
+    match std::env::var("DUCKTAPE_PASSWORD") {
+        Ok(password) => Ok(password),
+        Err(_) => unseen("wallet password").interact().sentence(),
     }
-    dialoguer::Password::new()
-        .with_prompt("wallet password")
-        .interact()
-        .map_err(|error| error.to_string())
+}
+
+fn new_password() -> Result<String, String> {
+    match std::env::var("DUCKTAPE_PASSWORD") {
+        Ok(password) => Ok(password),
+        Err(_) => unseen("new wallet password")
+            .with_confirmation("the same again", "the two are not the same; both again")
+            .interact()
+            .sentence(),
+    }
+}
+
+fn words() -> Result<String, String> {
+    use std::io::IsTerminal as _;
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        return unseen("the key's words").interact().sentence();
+    }
+    let mut words = String::new();
+    stdin.lock().read_to_string(&mut words).sentence()?;
+    Ok(words)
+}
+
+fn unseen(prompt: &str) -> dialoguer::Password<'_> {
+    dialoguer::Password::new().with_prompt(prompt)
 }
 
 fn layer(confirmed: bool) -> Layer {
@@ -2678,10 +2646,15 @@ mod tests {
 
     #[test]
     fn a_node_that_broke_ends_with_its_reason_and_starts_again_only_if_it_had_got_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = super::Workspace::at(dir.path());
+        let hold = workspace.hold(super::Holder::Run).unwrap();
         let broke = |again| {
             let full = noded::Error::Address("the disk is full".to_owned());
             let error = Box::new(full);
-            super::end_of(&Err(super::Stopped::of_node(noded::Error::Broke { again, error })))
+            let http = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let stopped = super::Stopped::of_node(noded::Error::Broke { again, error }, http);
+            super::end_of(&workspace, &hold, Err(stopped)).0
         };
         let node_home::End::Lost { said } = broke(true) else {
             panic!("a node that had got on is started again")
@@ -2703,10 +2676,10 @@ mod tests {
         std::fs::create_dir(&record).unwrap();
         let broke = super::Stopped::Failed("the disk is full".to_owned());
         assert_eq!(
-            super::ended(&hold, Err(broke)),
+            super::ended(&workspace, &hold, Err(broke)),
             Err("the disk is full".to_owned())
         );
-        let unrecorded = super::ended(&hold, Ok(())).unwrap_err();
+        let unrecorded = super::ended(&workspace, &hold, Ok(())).unwrap_err();
         assert!(unrecorded.contains("hold.toml"), "{unrecorded}");
     }
 
@@ -2999,6 +2972,33 @@ mod tests {
     }
 
     #[test]
+    fn a_wallet_takes_no_words_as_an_argument_and_restores_under_a_named_scheme() {
+        let read = |args: &[&str]| {
+            let asked = ["ducktape", "wallet"]
+                .into_iter()
+                .chain(args.iter().copied());
+            Cli::try_parse_from(asked).map(|cli| cli.verb)
+        };
+        let words = "abandon ability able";
+        assert!(read(&["import", "alice", words]).is_err());
+        assert!(read(&["import", "alice", "--scheme", "ed25519", words]).is_err());
+        assert!(read(&["import", "alice"]).is_err());
+        for kind in keystore::Kind::ALL {
+            let named = kind.to_string();
+            let Ok(Verb::Wallet(WalletVerb::Import { scheme, .. })) =
+                read(&["import", "alice", "--scheme", &named])
+            else {
+                panic!("not an import");
+            };
+            assert_eq!(scheme, kind);
+        }
+        let Ok(Verb::Wallet(WalletVerb::New { scheme, .. })) = read(&["new", "alice"]) else {
+            panic!("not a new wallet");
+        };
+        assert_eq!(scheme, keystore::Kind::MlDsa65);
+    }
+
+    #[test]
     fn a_consent_never_expires_and_is_for_the_active_key_unless_told() {
         let parsed = Cli::try_parse_from(["ducktape", "wallet", "consent", "--account", "18"]);
         let Verb::Wallet(WalletVerb::Consent {
@@ -3016,7 +3016,7 @@ mod tests {
             (account, key, network, expires, node_key),
             (18, None, None, None, false)
         );
-        assert_eq!(scheme, keyscheme::KeyScheme::Ed25519);
+        assert_eq!(scheme, None);
         let passkey = [
             "ducktape",
             "wallet",
@@ -3041,7 +3041,7 @@ mod tests {
         else {
             panic!("not a consent");
         };
-        assert_eq!(scheme, keyscheme::KeyScheme::MlDsa65);
+        assert_eq!(scheme, Some(keyscheme::KeyScheme::MlDsa65));
         let slhdsa = [
             "ducktape",
             "wallet",
@@ -3056,7 +3056,7 @@ mod tests {
         else {
             panic!("not a consent");
         };
-        assert_eq!(scheme, keyscheme::KeyScheme::SlhDsaSha2_192s);
+        assert_eq!(scheme, Some(keyscheme::KeyScheme::SlhDsaSha2_192s));
         let unknown = [
             "ducktape",
             "wallet",
@@ -3201,6 +3201,7 @@ mod tests {
                 log: Some("debug".into()),
                 block_cpus: Some(CpuList::parse("0-5").unwrap()),
                 own_halo: None,
+                follow_core: None,
                 halo_owner: None,
                 load: LoadSettings {
                     halo_egress: Some(1_000_000),
@@ -3234,6 +3235,7 @@ mod tests {
                         "https://pond.example.org".into()
                     ],
                 },
+                unread: Vec::new(),
             }
         );
     }

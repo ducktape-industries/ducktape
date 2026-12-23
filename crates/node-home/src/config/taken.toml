@@ -1,5 +1,5 @@
 # Every key of node.toml a published stable has taken since a7d171dd, and the run flag that sets it. A
-# line is added with its key and never taken out: a node starts on what it had before an update.
+# line is added with its key and never taken out: a node starts on what it had before it moved.
 
 listen = "127.0.0.1:9000"  # --listen
 http = "127.0.0.1:8844"  # --http
@@ -9,6 +9,7 @@ live = "0.0.0.0:9200"  # --live
 log = "info"  # --log
 block_cpus = "0-5"  # --block-cpus
 own_halo = true
+follow_core = true
 halo_owner = 7  # --owner
 
 [load]

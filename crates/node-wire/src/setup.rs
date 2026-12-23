@@ -1,15 +1,16 @@
-//! What a node that founds a network and the app founding it say to each other on `/v1/setup`. The
-//! shapes and their LEVEL are this channel's alone: what the node and a pack's founding.wasm say is
-//! `abi::founding`, and the node turns one into the other, so a pack can move without the apps.
+//! What a node that founds a network and the app founding it say to each other on `/v1/setup/ask`.
+//! The shapes and their LEVEL are this channel's alone: what the node and a pack's founding.wasm say
+//! is `abi::founding`, and the node turns one into the other, so a pack can move without the apps.
+use abi::Scheme;
 use borsh::{BorshDeserialize, BorshSerialize};
 
 use crate::Offered;
 
 /// The newest level of this channel. A shape here keeps its bytes and only ever gains a variant at its
 /// end, and one gained in what an app is shown (`Setup`) takes the next level in its `level`.
-pub const LEVEL: u32 = 6;
-/// The level of the first app that founds from the network's and the founder's names alone.
-pub const FIRST_LEVEL: u32 = 6;
+pub const LEVEL: u32 = 7;
+/// The level of the first app that names the state it speaks to.
+pub const FIRST_LEVEL: u32 = 7;
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct Join {
@@ -58,28 +59,31 @@ pub enum SetupAsk {
     Catalog = 3,
     Onboarding(OnboardingAsk) = 4,
     Shapes(ShapesAsk) = 5,
-    Watch(Watching) = 6,
-    Answer(Reply) = 7,
-    Keyed(Vec<u8>) = 8,
-    Signed(Signed) = 9,
-    Restart = 10,
-    Begin(Details) = 11,
-    AddModel(ModelAccount) = 12,
-    OpenDesk = 13,
-    WatchAt { level: u32, watching: Watching } = 14,
-    Name(Named) = 15,
+    Watch { level: u32, watching: Watching } = 14,
+    Say { at: Watching, said: Said } = 16,
 }
 
+/// What the founder says to the state named beside it, which the node takes only while that state
+/// stands.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub enum Said {
+    Reply(Reply),
+    Keyed {
+        scheme: Scheme,
+        key: Vec<u8>,
+    },
+    /// The proof over the body the state shows.
+    Signed(Vec<u8>),
+    Restart,
+    OpenDesk,
+    Name(Named),
+}
+
+/// One state of one founding: the last one seen, or the one spoken to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct Watching {
     pub founding: u64,
     pub seen: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct Signed {
-    pub body: Vec<u8>,
-    pub proof: Vec<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -192,17 +196,6 @@ pub struct Named {
     pub name: String,
 }
 
-/// What an app before `FIRST_LEVEL` sends in place of `Named`.
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct Details {
-    pub level: u32,
-    pub network: String,
-    pub name: String,
-    pub model: String,
-    pub account: ModelAccount,
-    pub others: Vec<ModelAccount>,
-}
-
 impl Progress {
     pub fn level(self) -> u32 {
         match self {
@@ -241,6 +234,14 @@ impl Waiting {
 }
 
 impl Setup {
+    /// The name of this state, which what the founder says to it carries.
+    pub fn standing(&self) -> Watching {
+        Watching {
+            founding: self.founding,
+            seen: self.seen,
+        }
+    }
+
     /// The lowest level whose app reads this state.
     pub fn level(&self) -> u32 {
         let parts = self.progress.iter().flat_map(|step| &step.parts);

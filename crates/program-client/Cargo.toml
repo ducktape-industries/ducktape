@@ -1,0 +1,17 @@
+[package]
+name = "program-client"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+abi = { workspace = true }
+blob = { workspace = true }
+borsh-json = { workspace = true }
+chain-frame = { workspace = true }
+keyscheme = { workspace = true }
+node-client = { workspace = true }
+serde_json = { workspace = true }
+wasmparser = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

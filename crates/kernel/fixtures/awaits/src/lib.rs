@@ -107,7 +107,27 @@ mod program {
         Ok(())
     }
 
+    fn followed(id: ProgramId, from: &str, to: &str) -> ProgramId {
+        match id == from {
+            true => to.to_owned(),
+            false => id,
+        }
+    }
+
     impl Program for Awaits {
+        fn renamed(ctx: &mut Execute, _env: &Env, from: &str, to: &str) -> Result<(), Refusal> {
+            for entry in ctx.scan(Scan::prefix(b"ticket/")) {
+                let row: TicketRow = abi::decode(&entry.value)?;
+                let moved = TicketRow {
+                    caller: followed(row.caller, from, to),
+                    target: followed(row.target, from, to),
+                    ..row
+                };
+                ctx.put(entry.key, &moved);
+            }
+            Ok(())
+        }
+
         fn kernel(ctx: &mut Execute, env: &Env, ask: abi::kernel::Ask) -> Result<(), Refusal> {
             Self::execute(ctx, env, &ask.inner())
         }
@@ -149,4 +169,6 @@ mod program {
     }
 
     program::program!(Awaits);
+
+    program::renamed!();
 }

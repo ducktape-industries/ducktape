@@ -1539,15 +1539,20 @@ impl Served {
         newest: &mut watch::Receiver<Option<Head>>,
         rejoins: &mut watch::Receiver<u64>,
     ) -> Result<Option<Located>, Refusal> {
+        let locating = located_by(newest, |at| self.placed(node, frame, at));
+        let post = || self.asked("submit", || node.submit(frame.encode(), Preconfirm::Off));
+        posted_until(locating, rejoins, post).await
+    }
+
+    async fn placed(&self, node: &Client, frame: &Frame, at: u64) -> Result<Placing, Refusal> {
         let submission = frame.body.submission();
         let ask = TxFind {
             hash: submission.id(),
             most: 0,
         };
-        let find = || self.asked("tx_find", || node.tx_find(ask.clone()));
-        let locating = located_by(newest, submission.anchor.height, find);
-        let post = || self.asked("submit", || node.submit(frame.encode(), Preconfirm::Off));
-        posted_until(locating, rejoins, post).await
+        let find = || node.tx_find(ask.clone());
+        let found = self.asked("tx_find", find).await.map_err(unanswered)?;
+        Ok(placed_by(at, submission.anchor.height, found))
     }
 
     pub(crate) async fn pinned(&self, node: &Client, floor: u64) -> Result<Pinning, Refusal> {
@@ -1733,6 +1738,19 @@ fn verdict(located: Located) -> Result<Vec<u8>, Refusal> {
     }
 }
 
+/// Where a node places a frame at one head.
+#[derive(Debug)]
+enum Placing {
+    /// This block holds it.
+    InBlock(Box<Located>),
+    /// A block the node does not show yet could still hold it.
+    Landable,
+    /// The node shows every block that could hold it, and none does.
+    InNoBlock,
+    /// The node cannot show whether a block holds it.
+    Unknown(Refusal),
+}
+
 async fn posted_until<T, P>(
     locating: impl std::future::Future<Output = Result<Option<Located>, Refusal>>,
     rejoins: &mut watch::Receiver<u64>,
@@ -1769,29 +1787,36 @@ fn headless() -> Refusal {
     )
 }
 
-async fn located_by<F>(
+async fn located_by<P>(
     newest: &mut watch::Receiver<Option<Head>>,
-    anchored: u64,
-    find: impl Fn() -> F,
+    placed: impl Fn(u64) -> P,
 ) -> Result<Option<Located>, Refusal>
 where
-    F: std::future::Future<Output = node_client::Result<TxFound>>,
+    P: std::future::Future<Output = Result<Placing, Refusal>>,
 {
-    let (first, last) = (anchored + 1, anchored + ANCHOR_WINDOW);
     loop {
         let at = newer(newest).await?;
-        let found = find().await.map_err(unanswered)?;
-        if found.located.is_some() {
-            return Ok(found.located);
+        match placed(at).await? {
+            Placing::InBlock(located) => return Ok(Some(*located)),
+            Placing::Landable => {}
+            Placing::InNoBlock => return Ok(None),
+            Placing::Unknown(refusal) => return Err(refusal),
         }
-        if at < last {
-            continue;
-        }
-        match found.covers {
-            Some(covers) if covers.through < last => continue,
-            Some(covers) if covers.from <= first => return Ok(None),
-            Some(_) | None => return Err(unknown_landing(anchored)),
-        }
+    }
+}
+
+fn placed_by(at: u64, anchored: u64, found: TxFound) -> Placing {
+    if let Some(located) = found.located {
+        return Placing::InBlock(Box::new(located));
+    }
+    let (first, last) = (anchored + 1, anchored + ANCHOR_WINDOW);
+    if at < last {
+        return Placing::Landable;
+    }
+    match found.covers {
+        Some(covers) if covers.through < last => Placing::Landable,
+        Some(covers) if covers.from <= first => Placing::InNoBlock,
+        Some(_) | None => Placing::Unknown(unknown_landing(anchored)),
     }
 }
 

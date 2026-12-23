@@ -8,12 +8,13 @@ use std::sync::Arc;
 
 use abi::kernel::validators;
 use abi::{BlobId, Origin, ProgramId, Refusal, Roles, Root, Scan, reason};
-use blob::{Blobs, Retaining, Stage};
+use blob::{Blobs, LackedPage, Retaining, Stage};
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
-use state::{Committed, Overlay, Pinned, View};
+use state::{Committed, Overlay, Pinned, Totals, View};
 
 use crate::clock::{Clock, Entered, Owner};
+use crate::limits::{Limits, Meter};
 use crate::reads::{ReadSet, Recorder};
 use crate::unit::{self, Loaded, Runs, World};
 use crate::{
@@ -28,6 +29,7 @@ where
 {
     pub(crate) committed: Committed<'a, E>,
     pub(crate) clock: Option<&'a Clock>,
+    pub(crate) meter: Option<&'a Meter>,
     pub(crate) blobs: &'a Blobs,
     pub(crate) loaded: &'a Loaded,
     pub(crate) network: &'a [u8],
@@ -62,6 +64,10 @@ where
 
     pub fn next_version(&self) -> Result<u64> {
         Ok(self.schedule.version(self.next_height()?))
+    }
+
+    pub fn runs(&self, height: u64, version: abi::version::Version) -> bool {
+        self.schedule.runs(height, version)
     }
 
     pub(crate) fn asked<T: abi::began::Asked>(
@@ -120,8 +126,12 @@ where
         self.network
     }
 
-    pub fn limits(&self) -> runtime::Limits {
+    pub fn limits(&self) -> Option<Limits> {
         self.loaded.limits()
+    }
+
+    pub fn founded_limits(&self) -> runtime::Limits {
+        self.loaded.founded_limits()
     }
 
     pub fn role(&self, role: &str) -> Result<&'a ProgramId> {
@@ -218,6 +228,10 @@ where
         Ok(blob::parse(&framed).map(|(_, module)| module.to_vec()))
     }
 
+    pub fn totals(&self, place: &str) -> Result<Totals> {
+        Ok(self.committed.reads().totals(place)?)
+    }
+
     pub fn programs(&self) -> Result<BTreeMap<ProgramId, BlobId>> {
         programs_of(&self.committed.view(Vec::new()))
     }
@@ -232,30 +246,52 @@ where
         most: u64,
     ) -> Result<(Vec<BlobId>, Option<BlobId>)> {
         let view = self.committed.view(Vec::new());
-        let ids = Scan::range(Vec::new(), Some(namespace::LINES.to_vec())).limit(most);
-        let ids = match &after {
-            Some(after) => ids.after(namespace::blob(after)),
-            None => ids,
-        };
-        let mut named = BTreeSet::new();
-        for entry in view.scan(BLOBS, &ids)? {
-            named.insert(abi::decode::<BlobId>(&entry.key).map_err(corrupt)?);
-        }
-        let more = named.len() as u64 == most;
-        let next = named.last().copied().filter(|_| more);
-        let running = programs_of(&view)?.into_values().filter(|code| {
-            let unread = after.is_none_or(|after| *code > after);
-            let here = next.is_none_or(|next| *code <= next);
-            unread && here
-        });
-        named.extend(running);
-        let mut lacking = Vec::new();
-        for id in named {
-            if !self.blobs.has(&id)? {
-                lacking.push(id);
+        let LackedPage { ids, next } = self.lacked_among(&view, after, most)?;
+        let mut missing = BTreeSet::new();
+        for id in ids {
+            let named = view.get(BLOBS, &namespace::blob(&id))?.is_some();
+            if named {
+                missing.insert(id);
             }
         }
-        Ok((lacking, next))
+        for code in programs_of(&view)?.into_values() {
+            let unread = after.is_none_or(|after| code > after);
+            let here = next.is_none_or(|next| code <= next);
+            let paged = unread && here;
+            let lacked = paged && !self.blobs.has(&code)?;
+            if lacked {
+                missing.insert(code);
+            }
+        }
+        Ok((missing.into_iter().collect(), next))
+    }
+
+    fn lacked_among(
+        &self,
+        view: &View<'_>,
+        after: Option<BlobId>,
+        most: u64,
+    ) -> Result<LackedPage> {
+        loop {
+            if let Some(page) = self.blobs.lacked_among(after, most)? {
+                return Ok(page);
+            }
+            self.blobs.list_lacked(&self.lacked_in_the_roster(view)?)?;
+        }
+    }
+
+    fn lacked_in_the_roster(&self, view: &View<'_>) -> Result<Vec<BlobId>> {
+        let mut lacked = Vec::new();
+        for entry in view.scan(BLOBS, &Scan::prefix(b""))? {
+            if namespace::is_index(&entry.key) {
+                continue;
+            }
+            let id = abi::decode::<BlobId>(&entry.key).map_err(corrupt)?;
+            if !self.blobs.has(&id)? {
+                lacked.push(id);
+            }
+        }
+        Ok(lacked)
     }
 
     pub async fn readable(&self, id: &BlobId, time: u64) -> Result<bool> {
@@ -304,7 +340,7 @@ where
             stage,
             &[],
             id,
-            &mut self.loaded.limits().fuel,
+            &mut self.allowance(),
         )
         .await
     }
@@ -348,14 +384,13 @@ where
         program: &str,
         request: Vec<u8>,
     ) -> Result<(std::result::Result<Vec<u8>, Refusal>, ReadSet)> {
-        let unmetered = self.query_fuel().is_none();
-        if unmetered {
+        let Some(budget) = self.loaded.query_budget() else {
             let refused = Refusal::new(
                 reason::UNSUPPORTED,
-                "this node caps no query's fuel (`load.query_fuel`), so a standing query could run forever",
+                "neither this node (`load.query_fuel`) nor its network's limits cap a query's fuel, so a standing query could run forever",
             );
             return Ok((Err(refused), ReadSet::default()));
-        }
+        };
         if let Some(code) = self.loaded.awaiting(program) {
             return Err(Error::BlobUnavailable(code));
         }
@@ -374,14 +409,40 @@ where
             origin,
             program.to_owned(),
             request,
-            &mut self.query_fuel(),
+            &mut Some(budget),
         )
         .await?;
         Ok((answer, recorder.into_reads()))
     }
 
-    fn query_fuel(&self) -> Option<u64> {
-        self.loaded.query_fuel()
+    pub async fn carried(
+        &self,
+        time: u64,
+        read: abi::carrier::Read,
+    ) -> Result<(std::result::Result<Vec<u8>, Refusal>, ReadSet)> {
+        let program = self.role(read.role())?.clone();
+        if let Some(code) = self.loaded.awaiting(&program) {
+            return Err(Error::BlobUnavailable(code));
+        }
+        let recorder = Recorder::default();
+        let world = World {
+            recorder: Some(&recorder),
+            runs: Runs::Query,
+            ..self.world(self.height()?, time)
+        };
+        let unstaged = Stage::default();
+        let mut fuel = Some(self.loaded.query_budget().unwrap_or(u64::MAX));
+        let answer = unit::carried(
+            world,
+            Vec::new(),
+            &unstaged,
+            Origin::System,
+            program,
+            read,
+            &mut fuel,
+        )
+        .await?;
+        Ok((answer, recorder.into_reads()))
     }
 
     pub async fn query(
@@ -406,19 +467,50 @@ where
         program: &str,
         request: Vec<u8>,
     ) -> Result<Queried> {
+        self.queried_into(layer, time, origin, program, request, self.recorder)
+            .await
+    }
+
+    pub async fn recorded(
+        &self,
+        layer: Layer,
+        time: u64,
+        origin: Origin,
+        program: &str,
+        request: Vec<u8>,
+    ) -> Result<(Queried, ReadSet)> {
+        let recorder = Recorder::default();
+        let queried = self
+            .queried_into(layer, time, origin, program, request, Some(&recorder))
+            .await?;
+        Ok((queried, recorder.into_reads()))
+    }
+
+    async fn queried_into(
+        &self,
+        layer: Layer,
+        time: u64,
+        origin: Origin,
+        program: &str,
+        request: Vec<u8>,
+        recorder: Option<&Recorder>,
+    ) -> Result<Queried> {
         if let Some(code) = self.loaded.awaiting(program) {
             return Err(Error::BlobUnavailable(code));
         }
         let height = self.height_of(layer)?;
         let unstaged = Stage::default();
         let stage = self.staged(layer).unwrap_or(&unstaged);
-        let budget = self.loaded.query_budget();
+        let budget = self.loaded.query_budget().unwrap_or(u64::MAX);
         let mut fuel = Some(budget);
         let world = World {
+            recorder,
             runs: Runs::Query,
             ..self.world(height, time)
         };
-        let answer = match self.reached(program, &request) {
+        let version = self.schedule.version(height.saturating_add(1));
+        let reached = self.reached(program, &request);
+        let answer = match reached.and_then(|reached| reached.begun(version)) {
             Ok(Reached::Carried { program, read }) => {
                 let layers = self.layers(layer);
                 unit::carried(world, layers, stage, origin, program, read, &mut fuel).await?
@@ -460,6 +552,23 @@ impl Reached {
     pub fn program(&self) -> &str {
         match self {
             Reached::Program(program) | Reached::Carried { program, .. } => program,
+        }
+    }
+
+    /// A read is answered from the version its act began at, so nobody sends the act before it.
+    fn begun(self, version: u64) -> std::result::Result<Reached, Refusal> {
+        let began = match &self {
+            Reached::Program(_) => abi::began::FIRST,
+            Reached::Carried { read, .. } => read.began(),
+        };
+        match began <= version {
+            true => Ok(self),
+            false => Err(Refusal::new(
+                reason::UNSUPPORTED,
+                format!(
+                    "a network takes this from protocol version {began}, and this one runs {version}"
+                ),
+            )),
         }
     }
 }
@@ -520,6 +629,7 @@ where
         Source {
             committed: Committed::Pinned(&self.pinned),
             clock: None,
+            meter: None,
             blobs: &self.blobs,
             loaded: &self.loaded,
             network: &self.network,
@@ -564,8 +674,9 @@ where
     }
 
     fn ready(&mut self) -> Result<()> {
+        let next = self.source().next_height()?;
         let view = Committed::<E>::Pinned(&self.pinned).view(Vec::new());
-        sync_code(&mut self.loaded, &view, &self.blobs)?;
+        sync_code(&mut self.loaded, &view, next, &self.blobs)?;
         runnable(&self.loaded)
     }
 }
@@ -602,5 +713,39 @@ where
             });
         }
         Ok(predicted)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use abi::carrier::{Read, halo, valset};
+    use abi::version::Version;
+
+    use super::Reached;
+
+    #[test]
+    fn what_a_process_runs_is_read_only_where_the_network_takes_it() {
+        let began = Version::Running as u64;
+        let key = vec![1; 32];
+        let runs = [
+            Read::Halo(halo::Read::Runs { key: key.clone() }),
+            Read::Valset(valset::Read::Runs { key: key.clone() }),
+        ];
+        let reached = |read| Reached::Carried {
+            program: "role".into(),
+            read,
+        };
+        for read in runs {
+            let early = reached(read.clone()).begun(began - 1).err();
+            assert_eq!(early.unwrap().reason, abi::reason::UNSUPPORTED);
+            assert!(reached(read).begun(began).is_ok());
+        }
+        let older = Read::Halo(halo::Read::Node { key });
+        assert!(reached(older).begun(abi::began::FIRST).is_ok());
+        assert!(
+            Reached::Program("chat".into())
+                .begun(abi::began::FIRST)
+                .is_ok()
+        );
     }
 }

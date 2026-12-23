@@ -45,7 +45,7 @@ pub(crate) struct Asked {
     pub(crate) steps: Steps,
     pub(crate) opened: Vec<PathBuf>,
     pub(crate) xcode: Option<super::ready::Xcode>,
-    pub(crate) runs: Option<PathBuf>,
+    pub(crate) runs: super::cgroup::Runs,
 }
 
 /// What a run's folder says of it to the halo that finds it.
@@ -251,10 +251,10 @@ pub(crate) async fn members(talk: &Talk) -> Result<(Vec<String>, Option<String>)
         .status()
         .await
         .map_err(|error| error.to_string())?;
-    let seated = node_client::seating(&talk.client, &talk.key, &status)
+    let seats = node_client::seated(&talk.client, &talk.key, &status)
         .await
         .map_err(|error| error.to_string())?;
-    let members: Vec<String> = (seated.seats.into_iter())
+    let members: Vec<String> = (seats.into_iter())
         .filter_map(|seat| seat.https)
         .collect();
     let chain = ducklink::ChainId::of(&status.network, &status.genesis);
@@ -412,14 +412,14 @@ fn cached(line: &str, released: Result<Ended, String>) -> String {
 fn wrapping<'a>(
     bwrap: Option<&'a Path>,
     net: Option<(&'a Path, &'a str)>,
-    runs: Option<&'a Path>,
+    runs: &super::cgroup::Runs,
 ) -> Result<Wrapping<'a>, String> {
     match super::System::THIS {
         super::System::Linux => {
             let bwrap = bwrap.ok_or(
                 "bwrap is not on this computer's PATH: a confined run starts only inside it",
             )?;
-            runs.ok_or("the halo made no cgroup for its runs to enter")?;
+            (runs.procs.as_ref()).ok_or("the halo made no cgroup for its runs to enter")?;
             Ok(Wrapping::Bubblewrap { bwrap, net })
         }
         super::System::Mac | super::System::Other => Ok(Wrapping::Bare),
@@ -583,7 +583,7 @@ async fn finished(
                 node: reached.node.as_deref(),
                 network: reached.network.as_deref(),
             };
-            let wrapping = wrapping(bwrap.as_deref(), net, asked.runs.as_deref());
+            let wrapping = wrapping(bwrap.as_deref(), net, &asked.runs);
             started(asked, launching, wrapping, stop).await
         }
         Err(error) => Err(error.clone()),
@@ -595,7 +595,7 @@ async fn finished(
         Ok(commands)
     });
     let first_closed = log.closed().await;
-    let runs = asked.runs.as_deref();
+    let runs = &asked.runs;
     let launch = |commands: Vec<std::process::Command>| keep::launched(&dir, &commands, runs);
     let waited = match launched.and_then(launch) {
         Ok(()) => {
@@ -828,7 +828,7 @@ mod tests {
             },
             opened: Vec::new(),
             xcode: None,
-            runs: None,
+            runs: Default::default(),
         }
     }
 

@@ -3,13 +3,13 @@
 
 use std::io::{BufRead, Write};
 
-use crate::Failure;
 use abi::reason;
-use forge_contract::{Bounds, Query, Reply, Repo, Service};
 use gitcore::Hash;
 use tokio::runtime::Runtime;
 
+use crate::Failure;
 use crate::chain::Remote;
+use crate::forge::{Bounds, Query, Reply, Repo, Service};
 use crate::node::{Node, git_key, reader_key};
 
 pub fn run(url: &str) -> Result<(), String> {
@@ -117,7 +117,7 @@ pub(crate) fn ask(
     remote: &Remote,
     query: &Query,
 ) -> Result<Vec<u8>, Failure> {
-    runtime.block_on(node.ask(&remote.program, abi::encode(query)))
+    runtime.block_on(node.ask(&remote.program, query))
 }
 
 pub(crate) fn reply(
@@ -126,7 +126,7 @@ pub(crate) fn reply(
     remote: &Remote,
     query: &Query,
 ) -> Result<Reply, Failure> {
-    abi::decode(&ask(runtime, node, remote, query)?).map_err(Failure::Refused)
+    runtime.block_on(node.told(&remote.program, query))
 }
 
 pub(crate) fn repository(
@@ -138,7 +138,7 @@ pub(crate) fn repository(
         repo: remote.repo.clone(),
     };
     match reply(runtime, node, remote, &query) {
-        Ok(Reply::Repo { repo, bounds, .. }) => Ok((repo.repo, bounds)),
+        Ok(Reply::Repo { repo, bounds }) => Ok((repo.repo, bounds)),
         Ok(other) => Err(format!("forge answered {other:?}")),
         Err(Failure::Refused(refusal)) if refusal.reason == reason::NOT_FOUND => Err(format!(
             "forge on {} holds no repository {}: create it with `git duck create {}`",
@@ -151,10 +151,7 @@ pub(crate) fn repository(
 }
 
 pub(crate) fn hash_of(repo: &Repo) -> Hash {
-    match repo.hash {
-        abi::HashKind::Sha1 => Hash::Sha1,
-        abi::HashKind::Sha256 => Hash::Sha256,
-    }
+    crate::forge::git_hash(repo.hash.into())
 }
 
 pub(crate) fn advertisement(

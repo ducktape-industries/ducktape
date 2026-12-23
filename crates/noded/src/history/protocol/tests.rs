@@ -1,6 +1,7 @@
 mod reader;
 
 use super::*;
+use abi::protocol::{Founding, Import};
 use commonware_consensus::simplex::scheme::ed25519::Scheme;
 use commonware_consensus::simplex::types::{Finalization, Finalize, Proposal};
 use commonware_consensus::types::{Epoch, Round, View};
@@ -9,7 +10,6 @@ use commonware_cryptography::{Signer as _, ed25519};
 use commonware_runtime::{Runner as _, Supervisor as _, tokio as runtime};
 use commonware_utils::ordered::Set;
 use state::Commitment;
-use valset_contract::protocol::{Founding, Import};
 
 const NETWORK: &str = "sample";
 const PLACE: &str = "original-validators-log";
@@ -106,9 +106,12 @@ fn only_the_signed_child_releases_the_written_proof_and_pruning_cannot_replace_i
             )
             .await
             .unwrap();
-        log.apply(at.close, &[(START.key(), Some(value.clone()))].into())
-            .await
-            .unwrap();
+        log.apply(
+            at.close,
+            &[(START.as_bytes().to_vec(), Some(value.clone()))].into(),
+        )
+        .await
+        .unwrap();
         let roots = [
             abi::ProgramRoot {
                 program: host::NETWORK.into(),
@@ -141,8 +144,8 @@ fn only_the_signed_child_releases_the_written_proof_and_pruning_cannot_replace_i
             root,
             value: value.clone(),
             closed,
-            network: network.serving(),
-            validators: log.serving(),
+            network: network.log(),
+            validators: log.log(),
         };
         let kept = History::open(&file).unwrap();
         let waiting = capture.prove().await.unwrap();
@@ -207,7 +210,7 @@ fn only_the_signed_child_releases_the_written_proof_and_pruning_cannot_replace_i
         let [row] = answer.proved.rows.as_slice() else {
             panic!()
         };
-        assert_eq!(row.key, START.key());
+        assert_eq!(row.key, START.as_bytes().to_vec());
         assert!(matches!(&row.found, light::Found::Written { value: held, .. } if held == &value));
         for other in [
             ProtocolAt {

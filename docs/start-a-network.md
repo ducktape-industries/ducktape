@@ -10,7 +10,7 @@ A person with the desktop app needs none of the steps below. Put `ducktape` on t
 
 ## 1. Download the release
 
-Choose a new absolute folder for this installation as `ROOT`. The script below reads the channel's `release.json`, downloads this platform's `ducktape` and `ducktape-found`, and refuses either one whose sha256 differs from what `release.json` names. It needs curl and Python 3. Linux x86_64, Linux arm64 and macOS on Apple silicon have builds.
+Choose a new absolute folder for this installation as `ROOT`. The script below reads the channel's `release.json`, downloads this platform's `ducktape` and `ducktape-found`, and refuses either one whose sha256 differs from what `release.json` names. It needs curl and Python 3, and downloads with curl alone, because the download server refuses Python's own client. Linux x86_64, Linux arm64 and macOS on Apple silicon have builds.
 
 ```sh
 set -eu
@@ -24,13 +24,13 @@ case "$(uname -s)-$(uname -m)" in
 esac
 curl -fsSL https://dl.ducktape.industries/ducktape/release.json -o release.json
 python3 - "$PLATFORM" <<'PY'
-import hashlib, json, sys, urllib.request
+import hashlib, json, subprocess, sys
 platform = sys.argv[1]
 release = json.load(open('release.json'))
 for kind, name in (('binaries', 'ducktape'), ('found', 'ducktape-found')):
     entry = release[kind][platform]
-    with urllib.request.urlopen(entry['url']) as response:
-        data = response.read()
+    download = subprocess.run(['curl', '-fsSL', entry['url']], check=True, stdout=subprocess.PIPE)
+    data = download.stdout
     if hashlib.sha256(data).hexdigest() != entry['sha256']:
         raise SystemExit(f'{name} does not match the sha256 release.json names')
     with open(name, 'wb') as output:
@@ -43,7 +43,7 @@ export PATH="$ROOT/bin:$PATH"
 ducktape --version
 ```
 
-`ducktape --version` names the core commit it was built from, which is `release.json`'s `commit`. Keep `release.json` with the installation: it records which release this network was founded from. `git-remote-duck` and `git-duck` are the same binary: git calls the first for `duck://` links, and the second is `git duck`, which tells git where a network answers.
+`ducktape --version` names the core commit this file was built from, which is `release.json`'s `commit`. It is what the node starts on, not what it runs for good: once the network's validators adopt a newer core, the node keeps that one in its workspace, becomes it by itself and starts on it from then on, whatever file it was started from. valset's `Running` query answers what each member's node runs now. Keep `release.json` with the installation: it records which release this network was founded from. `git-remote-duck` and `git-duck` are the same binary: git calls the first for `duck://` links, and the second is `git duck`, which tells git where a network answers.
 
 ## 2. Start the node
 

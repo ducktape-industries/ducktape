@@ -23,6 +23,11 @@ pub struct Later {
     pub version: Version,
 }
 
+const HALO: &str = "halo::Act";
+const VALSET: &str = "valset::Act";
+const SESSIONS: &str = "sessions::Act";
+const RUNS: &str = "Runs";
+
 pub const LATER: &[Later] = &[
     Later {
         kind: "Capability",
@@ -31,10 +36,34 @@ pub const LATER: &[Later] = &[
         version: Version::OpenWords,
     },
     Later {
-        kind: "halo::Act",
+        kind: HALO,
         tag: 3,
         name: "Unrunnable",
         version: Version::Unrunnable,
+    },
+    Later {
+        kind: HALO,
+        tag: 4,
+        name: RUNS,
+        version: Version::Running,
+    },
+    Later {
+        kind: VALSET,
+        tag: 2,
+        name: RUNS,
+        version: Version::Running,
+    },
+    Later {
+        kind: SESSIONS,
+        tag: 4,
+        name: "Unsigned",
+        version: Version::RoomFaults,
+    },
+    Later {
+        kind: SESSIONS,
+        tag: 5,
+        name: "Fail",
+        version: Version::RoomFaults,
     },
 ];
 
@@ -84,6 +113,18 @@ const fn same(one: &str, other: &str) -> bool {
 impl Scheme {
     pub fn began(self) -> u64 {
         began(SCHEME, self as u8)
+    }
+}
+
+impl carrier::Read {
+    /// The version the act this reads back began at: below it a network holds none, and whoever
+    /// would send one hears so here.
+    pub fn began(&self) -> u64 {
+        match self {
+            carrier::Read::Halo(carrier::halo::Read::Runs { .. }) => began_named(HALO, RUNS),
+            carrier::Read::Valset(carrier::valset::Read::Runs { .. }) => began_named(VALSET, RUNS),
+            _ => FIRST,
+        }
     }
 }
 
@@ -173,9 +214,8 @@ impl Root {
 
 static HOST_OP: LazyLock<Root> = LazyLock::new(|| Root::of::<HostOp>("HostOp"));
 static READS_OP: LazyLock<Root> = LazyLock::new(|| Root::of::<reads::Op>("reads::Op"));
-static HALO_ACT: LazyLock<Root> = LazyLock::new(|| Root::of::<carrier::halo::Act>("halo::Act"));
-static VALSET_ACT: LazyLock<Root> =
-    LazyLock::new(|| Root::of::<carrier::valset::Act>("valset::Act"));
+static HALO_ACT: LazyLock<Root> = LazyLock::new(|| Root::of::<carrier::halo::Act>(HALO));
+static VALSET_ACT: LazyLock<Root> = LazyLock::new(|| Root::of::<carrier::valset::Act>(VALSET));
 static SESSIONS_ACT: LazyLock<Root> =
     LazyLock::new(|| Root::of::<carrier::sessions::Act>("sessions::Act"));
 

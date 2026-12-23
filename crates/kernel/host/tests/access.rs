@@ -8,11 +8,11 @@ use abi::kernel::validators;
 use abi::role;
 use abi::{HostOp, Message, Outcome, Receipt, Refusal, reason};
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
+use fixture_halo as halo;
 use fixture_probe::{NEEDS, Step, resource_key};
 use fixture_wasm::{
     ACCESS, AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, PROBE, PROGRAMS, RELAY, VALSET,
 };
-use halo_contract as halo;
 use host::{Block, BlockId, Founding, Genesis, Host, Layer, Limits, Submission, Tip};
 
 const OWNER: &[u8] = b"owner";
@@ -74,23 +74,20 @@ fn genesis(probed: Vec<u8>) -> Genesis {
             founding(
                 "halo",
                 HALO,
-                abi::encode(&halo::Genesis {
-                    lanes: Vec::new(),
-                    grants: Vec::new(),
-                }),
+                abi::encode(&halo::Genesis { lanes: Vec::new() }),
                 &[role::HALO],
             ),
             founding("access", ACCESS, Vec::new(), &[role::ACCESS]),
             founding("probe", PROBE, probed, &[]),
             founding("relay", RELAY, Vec::new(), &[]),
         ],
-        views: Vec::new(),
+        blobs: Vec::new(),
         hooks: Vec::new(),
-        limits: Limits::default(),
+        limits: Some(Limits::default()),
         epoch_length: 64,
         time: TIME,
         member_cap: 16,
-        namespaces: Vec::new(),
+        founder: None,
         queries: abi::kernel::validators::QueryPolicy::Signed,
     }
 }

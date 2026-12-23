@@ -413,6 +413,101 @@ fn a_block_lands_while_the_sweep_writes_the_index() {
     all_read(&blobs, &kept);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_blob_a_block_names_and_the_store_lacks_stays_listed_after_a_stop_in_the_sweeps_write() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let roomy = Sizes {
+        segment: 64 << 10,
+        frame: 512,
+    };
+    let (blobs, _) = released(dir.path(), roomy, 800);
+    blobs.list_lacked(&[]).unwrap();
+    let (reached, at_the_write) = mpsc::sync_channel(0);
+    let (go, going) = mpsc::sync_channel::<()>(0);
+    let sweeping = std::thread::spawn({
+        let blobs = blobs.clone();
+        move || {
+            let mut once = Some(());
+            on_disk(move |file| {
+                let first = file.is_none() && once.take().is_some();
+                if first {
+                    reached.send(()).unwrap();
+                    going.recv().unwrap();
+                }
+            });
+            rounds(&blobs)
+        }
+    });
+    at_the_write.recv().unwrap();
+    let framed = frame("part", &bytes(1000)).unwrap();
+    let lacked = id_of(HashKind::Sha256, &framed).unwrap();
+    blobs.renamed(&[lacked], &[]).unwrap();
+    let mut synced = HashMap::new();
+    for segment in fs::read_dir(dir.path().join(SEGMENTS)).unwrap() {
+        let segment = segment.unwrap().metadata().unwrap();
+        synced.insert(segment.ino(), segment.len());
+    }
+    let left = stopped(dir.path(), &synced);
+    go.send(()).unwrap();
+    sweeping.join().unwrap();
+    let blobs = Blobs::sized(left.path(), roomy).unwrap();
+    let listed = blobs.lacked_among(None, u64::MAX).unwrap().unwrap();
+    assert_eq!(listed.ids, [lacked]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_blob_left_off_the_list_as_held_is_held_after_a_stop_whoever_was_still_to_sync_it() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    type Step = fn(&Blobs, BlobId);
+    let nothing: Step = |_, _| {};
+    let listed_empty: Step = |blobs, _| blobs.list_lacked(&[]).unwrap();
+    let listed_as_lacked: Step = |blobs, id| blobs.list_lacked(&[id]).unwrap();
+    let a_block_names_it: Step = |blobs, id| blobs.renamed(&[id], &[]).unwrap();
+    let a_page_takes_it_off: Step = |blobs, _| {
+        let page = blobs.lacked_among(None, u64::MAX).unwrap().unwrap();
+        assert!(page.ids.is_empty());
+    };
+    let cases = [
+        ("a block names it", listed_empty, a_block_names_it),
+        ("a page takes it off", listed_as_lacked, a_page_takes_it_off),
+        ("the first listing passes it over", nothing, listed_empty),
+    ];
+    for (case, before, passes_it_over) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = Blobs::sized(dir.path(), SMALL).unwrap();
+        let framed = frame("part", &bytes(1)).unwrap();
+        let id = id_of(HashKind::Sha256, &framed).unwrap();
+        before(&blobs, id);
+        let length = |metadata: fs::Metadata| (metadata.ino(), metadata.len());
+        let segments = fs::read_dir(dir.path().join(SEGMENTS)).unwrap();
+        let synced: HashMap<u64, u64> = segments
+            .map(|entry| length(entry.unwrap().metadata().unwrap()))
+            .collect();
+        let synced = Rc::new(RefCell::new(synced));
+        let record = segments::record(id, &framed, SMALL.frame).unwrap();
+        blobs.log().log(&record).unwrap();
+        on_disk({
+            let synced = synced.clone();
+            move |file| {
+                let file = file.map(|file| length(file.metadata().unwrap()));
+                synced.borrow_mut().extend(file);
+            }
+        });
+        passes_it_over(&blobs, id);
+        on_disk(|_| {});
+        let left = stopped(dir.path(), &synced.borrow());
+        let blobs = Blobs::sized(left.path(), SMALL).unwrap();
+        let listed = blobs.lacked_among(None, u64::MAX).unwrap().unwrap();
+        assert!(listed.ids.is_empty(), "{case}");
+        assert!(blobs.has(&id).unwrap(), "{case}: it is lost and unlisted");
+    }
+}
+
 #[test]
 fn a_flush_syncs_what_another_thread_is_still_syncing() {
     let dir = tempfile::tempdir().unwrap();

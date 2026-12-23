@@ -30,12 +30,14 @@ use borsh::{BorshDeserialize, BorshSerialize};
 use serde::{Deserialize, Serialize};
 
 mod eth;
+mod signer;
 pub mod sshsig;
 #[cfg(feature = "testkit")]
 pub mod testkit;
 mod webauthn;
 
 pub use eth::{eip191_digest, personal_message, recover_personal_sign};
+pub use signer::Signer;
 pub use webauthn::{webauthn_challenge, webauthn_proof};
 
 /// the closed scheme set. borsh rides along for stored records (identity's
@@ -356,10 +358,9 @@ mod tests {
     #[test]
     fn ed25519_verifies_and_is_namespace_and_preimage_bound() {
         let signer = commonware_cryptography::ed25519::PrivateKey::from_seed(7);
-        let pk = signer.public_key();
-        let pk = pk.as_ref();
+        let pk = &Signer::public_key(&signer);
         let preimage = b"chain|scheme|newkey|gen";
-        let proof = signer.sign(NS, preimage).as_ref().to_vec();
+        let proof = Signer::sign(&signer, NS, preimage);
 
         assert!(KeyScheme::Ed25519.verify(pk, NS, preimage, &proof));
         assert!(!KeyScheme::Ed25519.verify(pk, OTHER_NS, preimage, &proof));

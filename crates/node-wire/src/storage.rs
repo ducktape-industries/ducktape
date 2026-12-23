@@ -58,39 +58,3 @@ pub struct NamespacePage {
     pub rows: Vec<Namespace>,
     pub next: Option<String>,
 }
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct HoldingsAsk {
-    pub after: Option<HoldingKey>,
-    pub limit: u32,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, BorshSerialize, BorshDeserialize)]
-pub struct HoldingKey {
-    pub holder: Option<String>,
-    pub kind: String,
-    pub alone: bool,
-    pub on_lines: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct Holding {
-    pub key: HoldingKey,
-    pub blobs: u64,
-    pub bytes: u64,
-    pub sole_blobs: u64,
-    pub sole_bytes: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct HoldingsPage {
-    pub node_key: Vec<u8>,
-    pub observed_at_ms: u64,
-    pub tip_height: u64,
-    pub named_blobs: u64,
-    pub named_bytes: u64,
-    pub absent_blobs: u64,
-    pub groups: u64,
-    pub rows: Vec<Holding>,
-    pub next: Option<HoldingKey>,
-}

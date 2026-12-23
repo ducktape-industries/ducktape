@@ -11,17 +11,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "access-contract"
-version = "0.1.0"
-source = "git+duck://duckpond-725bcad1/forge/programs?rev=18f67842e553325424dfb0b1f904951d2f161fd8#18f67842e553325424dfb0b1f904951d2f161fd8"
-dependencies = [
- "abi",
- "borsh",
- "program 0.1.0 (git+duck://duckpond-725bcad1/forge/programs?rev=18f67842e553325424dfb0b1f904951d2f161fd8)",
- "store",
-]
-
-[[package]]
 name = "archery"
 version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -42,18 +31,6 @@ checksum = "a1d084b0137aaa901caf9f1e8b21daa6aa24d41cd806e111335541eff9683bd6"
 [[package]]
 name = "blob"
 version = "0.1.0"
-dependencies = [
- "abi",
- "borsh",
- "imbl",
- "sha1-checked",
- "sha2",
-]
-
-[[package]]
-name = "blob"
-version = "0.1.0"
-source = "git+duck://duckpond-725bcad1/forge/core?rev=b4176debb72eef269ce8b60c969f40dc7b92a01e#b4176debb72eef269ce8b60c969f40dc7b92a01e"
 dependencies = [
  "abi",
  "borsh",
@@ -92,7 +69,7 @@ dependencies = [
  "proc-macro-crate",
  "proc-macro2",
  "quote",
- "syn 3.0.6",
+ "syn",
 ]
 
 [[package]]
@@ -123,16 +100,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "crosspond-contract"
-version = "0.1.0"
-source = "git+duck://duckpond-725bcad1/forge/programs?rev=18f67842e553325424dfb0b1f904951d2f161fd8#18f67842e553325424dfb0b1f904951d2f161fd8"
-dependencies = [
- "abi",
- "borsh",
- "program 0.1.0 (git+duck://duckpond-725bcad1/forge/programs?rev=18f67842e553325424dfb0b1f904951d2f161fd8)",
-]
-
-[[package]]
 name = "crypto-common"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -159,21 +126,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "877a4ace8713b0bcf2a4e7eec82529c029f1d0619886d18145fea96c3ffe5c0f"
 
 [[package]]
-name = "error"
-version = "0.1.0"
-source = "git+duck://duckpond-725bcad1/forge/programs?rev=18f67842e553325424dfb0b1f904951d2f161fd8#18f67842e553325424dfb0b1f904951d2f161fd8"
-dependencies = [
- "borsh",
-]
-
-[[package]]
 name = "fixture-access"
 version = "0.1.0"
 dependencies = [
  "abi",
- "access-contract",
  "borsh",
- "program 0.1.0",
+ "program",
 ]
 
 [[package]]
@@ -182,7 +140,7 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "borsh",
- "program 0.1.0",
+ "program",
 ]
 
 [[package]]
@@ -190,7 +148,7 @@ name = "fixture-awaits"
 version = "0.1.0"
 dependencies = [
  "abi",
- "program 0.1.0",
+ "program",
 ]
 
 [[package]]
@@ -198,18 +156,8 @@ name = "fixture-blobs"
 version = "0.1.0"
 dependencies = [
  "abi",
- "blob 0.1.0",
- "program 0.1.0",
-]
-
-[[package]]
-name = "fixture-crosspond"
-version = "0.1.0"
-dependencies = [
- "abi",
- "borsh",
- "crosspond-contract",
- "program 0.1.0",
+ "blob",
+ "program",
 ]
 
 [[package]]
@@ -217,8 +165,8 @@ name = "fixture-halo"
 version = "0.1.0"
 dependencies = [
  "abi",
- "halo-contract",
- "program 0.1.0",
+ "borsh",
+ "program",
 ]
 
 [[package]]
@@ -226,7 +174,7 @@ name = "fixture-identity"
 version = "0.1.0"
 dependencies = [
  "abi",
- "program 0.1.0",
+ "program",
 ]
 
 [[package]]
@@ -235,7 +183,7 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "borsh",
- "program 0.1.0",
+ "program",
 ]
 
 [[package]]
@@ -244,16 +192,16 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "borsh",
- "program 0.1.0",
+ "program",
 ]
 
 [[package]]
 name = "fixture-pack"
 version = "0.1.0"
 dependencies = [
+ "abi",
  "fixture-programs",
  "fixture-valset",
- "program 0.1.0",
  "wasm-encoder",
 ]
 
@@ -263,7 +211,7 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "borsh",
- "program 0.1.0",
+ "program",
 ]
 
 [[package]]
@@ -272,7 +220,7 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "borsh",
- "program 0.1.0",
+ "program",
 ]
 
 [[package]]
@@ -281,7 +229,7 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "borsh",
- "program 0.1.0",
+ "program",
 ]
 
 [[package]]
@@ -290,7 +238,7 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "borsh",
- "program 0.1.0",
+ "program",
 ]
 
 [[package]]
@@ -299,7 +247,7 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "borsh",
- "program 0.1.0",
+ "program",
 ]
 
 [[package]]
@@ -307,7 +255,7 @@ name = "fixture-session"
 version = "0.1.0"
 dependencies = [
  "abi",
- "program 0.1.0",
+ "program",
 ]
 
 [[package]]
@@ -316,7 +264,7 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "borsh",
- "program 0.1.0",
+ "program",
 ]
 
 [[package]]
@@ -327,17 +275,6 @@ checksum = "85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a"
 dependencies = [
  "typenum",
  "version_check",
-]
-
-[[package]]
-name = "halo-contract"
-version = "0.1.0"
-source = "git+duck://duckpond-725bcad1/forge/programs?rev=18f67842e553325424dfb0b1f904951d2f161fd8#18f67842e553325424dfb0b1f904951d2f161fd8"
-dependencies = [
- "abi",
- "borsh",
- "program 0.1.0 (git+duck://duckpond-725bcad1/forge/programs?rev=18f67842e553325424dfb0b1f904951d2f161fd8)",
- "store",
 ]
 
 [[package]]
@@ -430,29 +367,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "program"
-version = "0.1.0"
-source = "git+duck://duckpond-725bcad1/forge/programs?rev=18f67842e553325424dfb0b1f904951d2f161fd8#18f67842e553325424dfb0b1f904951d2f161fd8"
-dependencies = [
- "abi",
- "blob 0.1.0 (git+duck://duckpond-725bcad1/forge/core?rev=b4176debb72eef269ce8b60c969f40dc7b92a01e)",
- "borsh",
- "error",
- "program-derive",
- "sha2",
-]
-
-[[package]]
-name = "program-derive"
-version = "0.1.0"
-source = "git+duck://duckpond-725bcad1/forge/programs?rev=18f67842e553325424dfb0b1f904951d2f161fd8#18f67842e553325424dfb0b1f904951d2f161fd8"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -483,16 +397,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
-name = "serde"
-version = "1.0.229"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
-dependencies = [
- "serde_core",
- "serde_derive",
-]
-
-[[package]]
 name = "serde_core"
 version = "1.0.229"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -509,7 +413,7 @@ checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.6",
+ "syn",
 ]
 
 [[package]]
@@ -542,28 +446,6 @@ dependencies = [
  "cfg-if",
  "cpufeatures",
  "digest",
-]
-
-[[package]]
-name = "store"
-version = "0.1.0"
-source = "git+duck://duckpond-725bcad1/forge/programs?rev=18f67842e553325424dfb0b1f904951d2f161fd8#18f67842e553325424dfb0b1f904951d2f161fd8"
-dependencies = [
- "abi",
- "borsh",
- "program 0.1.0 (git+duck://duckpond-725bcad1/forge/programs?rev=18f67842e553325424dfb0b1f904951d2f161fd8)",
- "serde",
-]
-
-[[package]]
-name = "syn"
-version = "2.0.119"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "872831b642d1a07999a962a351ed35b955ea2cfc8f3862091e2a240a84f17297"
-dependencies = [
- "proc-macro2",
- "quote",
- "unicode-ident",
 ]
 
 [[package]]

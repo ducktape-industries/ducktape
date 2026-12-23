@@ -1,19 +1,26 @@
-//! The kernel's record of parked frames, in `$parked`: what each frame runs as and for whom, who
-//! waits on it, its packed memory image as a blob held on the frame's line, and the counters.
-use abi::kernel::awaits::{FrameId, Ticket};
-use abi::{BlobId, Cause, HashKind, ItemRef, Origin, Principal, ProgramId, Scan};
+//! The kernel's record of parked frames, in `$parked`: whose each frame is, by its program's place
+//! (by its id below `Version::Settled`), who waits on it, its packed memory image as a blob held on
+//! the frame's line, the answers and replies the kernel still owes, and the counters.
+use abi::kernel::awaits::{Answer, FrameId, Ticket};
+use abi::{BlobId, Cause, HashKind, ItemRef, Origin, Outcome, Principal, ProgramId, Scan};
 use blob::{Layered, Stage};
 use borsh::{BorshDeserialize, BorshSerialize};
 use runtime::{Image, Packed, Page};
 use state::{Overlay, Reads, View};
 
 use crate::namespace::{self, BLOBS, PARKED};
+use crate::unit::Loaded;
 use crate::{Result, corrupt};
 
 const KIND: &str = "parked";
 
+const FRAMES: &[u8] = b"frame/";
+
 const NEXT_FRAME: &[u8] = b"next/frame";
 const NEXT_TICKET: &[u8] = b"next/ticket";
+const NEXT_OWED: &[u8] = b"next/owed";
+const OWED: &[u8] = b"owed/";
+const ANSWERS: &[u8] = b"answer/";
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub enum Waiter {
@@ -38,8 +45,23 @@ struct Shape {
     pages: Vec<u32>,
 }
 
+/// A run the kernel owes: a parked frame's, on an answer kept for it, or an emitter's, on its reply.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub enum Owed {
+    Answer {
+        frame: FrameId,
+    },
+    Reply {
+        emitter: ProgramId,
+        by: ProgramId,
+        item: ItemRef,
+        outcome: Outcome,
+        client: Option<String>,
+    },
+}
+
 fn frame_key(id: FrameId) -> Vec<u8> {
-    [b"frame/".as_slice(), &id.to_be_bytes()].concat()
+    [FRAMES, &id.to_be_bytes()].concat()
 }
 
 fn shape_key(id: FrameId) -> Vec<u8> {
@@ -70,6 +92,25 @@ fn of_key(program: &str, id: FrameId) -> Vec<u8> {
     [of_program(program), id.to_be_bytes().to_vec()].concat()
 }
 
+fn owed_key(id: u64) -> Vec<u8> {
+    [OWED, &id.to_be_bytes()].concat()
+}
+
+fn answers_to(id: FrameId) -> Vec<u8> {
+    [ANSWERS, &id.to_be_bytes()].concat()
+}
+
+fn answer_key(id: FrameId, ticket: Ticket) -> Vec<u8> {
+    [answers_to(id), ticket.to_be_bytes().to_vec()].concat()
+}
+
+fn number_after(prefix: usize, key: &[u8]) -> Result<u64> {
+    key.get(prefix..)
+        .and_then(|number| number.try_into().ok())
+        .map(u64::from_be_bytes)
+        .ok_or_else(|| crate::Error::Corrupt(format!("{} names no number", abi::hex(key))))
+}
+
 pub fn counter(view: &View<'_>, space: &str, key: &[u8]) -> Result<u64> {
     let value = view.get(space, key)?;
     Ok(value
@@ -90,6 +131,75 @@ pub fn take_ticket(storage: &Reads, overlay: &mut Overlay) -> Result<Ticket> {
 
 pub fn take_frame(storage: &Reads, overlay: &mut Overlay) -> Result<FrameId> {
     take(storage, overlay, NEXT_FRAME)
+}
+
+pub fn next_frame(view: &View<'_>) -> Result<FrameId> {
+    counter(view, PARKED, NEXT_FRAME)
+}
+
+pub fn next_owed(view: &View<'_>) -> Result<u64> {
+    counter(view, PARKED, NEXT_OWED)
+}
+
+pub fn owe(storage: &Reads, overlay: &mut Overlay, owed: &Owed) -> Result<()> {
+    let id = take(storage, overlay, NEXT_OWED)?;
+    overlay.set(PARKED, owed_key(id), abi::encode(owed));
+    Ok(())
+}
+
+pub fn oldest_owed(view: &View<'_>, from: u64) -> Result<Option<(u64, Owed)>> {
+    let mut scan = Scan::prefix(OWED).limit(1);
+    scan.lo = owed_key(from);
+    let Some(entry) = view.scan(PARKED, &scan)?.pop() else {
+        return Ok(None);
+    };
+    let id = number_after(OWED.len(), &entry.key)?;
+    Ok(Some((id, abi::decode(&entry.value).map_err(corrupt)?)))
+}
+
+pub fn settled(overlay: &mut Overlay, id: u64) {
+    overlay.delete(PARKED, owed_key(id));
+}
+
+pub fn keep_answer(
+    storage: &Reads,
+    overlay: &mut Overlay,
+    id: FrameId,
+    ticket: Ticket,
+    answer: &Answer,
+) -> Result<()> {
+    overlay.set(PARKED, answer_key(id, ticket), abi::encode(answer));
+    owe(storage, overlay, &Owed::Answer { frame: id })
+}
+
+pub fn has_answer(view: &View<'_>, id: FrameId) -> Result<bool> {
+    let first = Scan::prefix(answers_to(id)).limit(1);
+    Ok(!view.scan(PARKED, &first)?.is_empty())
+}
+
+pub fn take_answer(
+    storage: &Reads,
+    overlay: &mut Overlay,
+    id: FrameId,
+) -> Result<Option<(Ticket, Answer)>> {
+    let prefix = answers_to(id);
+    let first = Scan::prefix(&prefix).limit(1);
+    let view = View::new(storage, vec![&*overlay]);
+    let Some(entry) = view.scan(PARKED, &first)?.pop() else {
+        return Ok(None);
+    };
+    let ticket = number_after(prefix.len(), &entry.key)?;
+    let answer = abi::decode(&entry.value).map_err(corrupt)?;
+    overlay.delete(PARKED, entry.key);
+    Ok(Some((ticket, answer)))
+}
+
+fn drop_answers(storage: &Reads, overlay: &mut Overlay, id: FrameId) -> Result<()> {
+    let kept = View::new(storage, vec![&*overlay]).scan(PARKED, &Scan::prefix(answers_to(id)))?;
+    for entry in kept {
+        overlay.delete(PARKED, entry.key);
+    }
+    Ok(())
 }
 
 pub fn record(view: &View<'_>, id: FrameId) -> Result<Option<Parked>> {
@@ -191,11 +301,35 @@ fn drop_client(storage: &Reads, overlay: &mut Overlay, id: FrameId) -> Result<()
     Ok(())
 }
 
-pub fn remove(storage: &Reads, overlay: &mut Overlay, id: FrameId, program: &str) -> Result<()> {
+pub fn remove(storage: &Reads, overlay: &mut Overlay, id: FrameId) -> Result<()> {
     drop_image(storage, overlay, id)?;
     drop_client(storage, overlay, id)?;
-    overlay.delete(PARKED, of_key(program, id));
+    drop_answers(storage, overlay, id)?;
+    let parked = record(&View::new(storage, vec![&*overlay]), id)?;
+    if let Some(parked) = parked {
+        overlay.delete(PARKED, of_key(&parked.program, id));
+    }
     overlay.delete(PARKED, frame_key(id));
+    Ok(())
+}
+
+pub fn name_by_place(storage: &Reads, overlay: &mut Overlay, loaded: &Loaded) -> Result<()> {
+    let frames = View::new(storage, vec![&*overlay]).scan(PARKED, &Scan::prefix(FRAMES))?;
+    for entry in frames {
+        let parked: Parked = abi::decode(&entry.value).map_err(corrupt)?;
+        if !loaded.placed(&parked.program) {
+            continue;
+        }
+        let id = number_after(FRAMES.len(), &entry.key)?;
+        let place = loaded.place(&parked.program).to_owned();
+        overlay.delete(PARKED, of_key(&parked.program, id));
+        overlay.set(PARKED, of_key(&place, id), Vec::new());
+        let named = Parked {
+            program: place,
+            ..parked
+        };
+        overlay.set(PARKED, entry.key, abi::encode(&named));
+    }
     Ok(())
 }
 
@@ -207,6 +341,19 @@ pub fn of(view: &View<'_>, program: &str) -> Result<Vec<FrameId>> {
         .filter_map(|entry| entry.key[prefix.len()..].try_into().ok())
         .map(u64::from_be_bytes)
         .collect())
+}
+
+pub fn oldest(view: &View<'_>, program: &str, from: FrameId) -> Result<Option<FrameId>> {
+    let prefix = of_program(program);
+    let since = Scan {
+        lo: of_key(program, from),
+        ..Scan::prefix(&prefix)
+    };
+    let entries = view.scan(PARKED, &since.limit(1))?;
+    Ok(entries
+        .first()
+        .and_then(|entry| entry.key[prefix.len()..].try_into().ok())
+        .map(u64::from_be_bytes))
 }
 
 fn roster(
@@ -339,7 +486,7 @@ mod tests {
         assert_eq!(view.get(PARKED, &shape_key(7)).unwrap(), None);
         assert_eq!(view.get(PARKED, &page_key(7, 2)).unwrap(), None);
         assert_eq!(loaded(&view, 7), Some((record.clone(), image())));
-        remove(&storage, &mut overlay, 7, &record.program).unwrap();
+        remove(&storage, &mut overlay, 7).unwrap();
         let view = View::new(&storage, vec![&overlay]);
         assert_eq!(view.get(PARKED, &image_key(7)).unwrap(), None);
         assert_eq!(loaded(&view, 7), None);
@@ -384,7 +531,7 @@ mod tests {
         assert!(view.get(PARKED, &image_key(7)).unwrap().is_some());
         assert_eq!(loaded(&view, 7), Some((record.clone(), image())));
         keep_page_by_page(&mut overlay, 8, &record, image());
-        remove(&storage, &mut overlay, 8, &record.program).unwrap();
+        remove(&storage, &mut overlay, 8).unwrap();
         let view = View::new(&storage, vec![&overlay]);
         assert_eq!(view.get(PARKED, &page_key(8, 2)).unwrap(), None);
         assert_eq!(loaded(&view, 8), None);
@@ -444,7 +591,7 @@ mod tests {
             Some(namespace::blob(&held))
         );
         assert!(view.get(BLOBS, &namespace::blob(&held)).unwrap().is_some());
-        remove(&storage, &mut overlay, 7, &record.program).unwrap();
+        remove(&storage, &mut overlay, 7).unwrap();
         let view = View::new(&storage, vec![&overlay]);
         assert_eq!(view.get(PARKED, &blob_key(7)).unwrap(), None);
         assert_eq!(view.get(BLOBS, &line).unwrap(), None);

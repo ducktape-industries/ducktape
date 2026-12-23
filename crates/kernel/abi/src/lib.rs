@@ -9,7 +9,9 @@ pub mod chain;
 pub mod founding;
 pub mod kernel;
 pub mod open;
+pub mod protocol;
 pub mod prove;
+pub mod section;
 pub mod session;
 pub mod version;
 pub mod view_sign;
@@ -23,6 +25,28 @@ pub fn program_id_shaped(id: &str) -> bool {
     match id.split_once('/') {
         None => !id.is_empty(),
         Some((owner, name)) => !owner.is_empty() && !name.is_empty() && !name.contains('/'),
+    }
+}
+
+pub const fn is_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        if !matches!(bytes[i], b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_') {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub fn is_id(id: &str) -> bool {
+    match id.split_once('/') {
+        Some((owner, name)) => is_name(owner) && is_name(name),
+        None => is_name(id),
     }
 }
 
@@ -134,6 +158,17 @@ pub struct Blob {
 pub struct BlobHeader {
     pub kind: String,
     pub len: u64,
+}
+
+pub fn unhex(text: &str) -> Option<Vec<u8>> {
+    let digit = |byte: u8| (byte as char).to_digit(16).map(|d| d as u8);
+    let text = text.as_bytes();
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    text.chunks(2)
+        .map(|pair| Some(digit(pair[0])? << 4 | digit(pair[1])?))
+        .collect()
 }
 
 pub fn hex(bytes: &[u8]) -> String {
@@ -728,6 +763,7 @@ pub mod role {
     pub const CROSSPOND: &str = "crosspond";
     pub const SESSIONS: &str = "sessions";
     pub const APPROVALS: &str = "approvals";
+    pub const FORGE: &str = "forge";
     pub const REQUIRED: &[&str] = &[PROGRAMS, VALIDATORS, IDENTITY, BLOBS, AWAITS, HALO];
 
     /// The lanes halo carries between members: each named lane's wire id, the

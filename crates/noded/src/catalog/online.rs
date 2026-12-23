@@ -1,5 +1,7 @@
-//! The app catalog of the release channel this node was built from: the channel's `release.json`
-//! names a programs pack by its sha256, which the node downloads once into its workspace and offers.
+//! The app catalog of the release channel this node was built from: the channel's
+//! `release.signed.json`, which the publisher's release key signs, names a programs pack by its
+//! sha256, which the node downloads once into its workspace and offers, and the core a network may
+//! move to.
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -11,10 +13,17 @@ use tokio::sync::watch;
 
 use super::Shelf;
 
+mod offer;
+mod signed;
+
+pub use offer::Framed;
+
+const PUBLISHER: &str = "https://dl.ducktape.industries";
 const FOLDER: &str = "apps";
 const CURRENT: &str = "current";
 const PART: &str = ".part";
-const RELEASE: &str = "release.json";
+const RELEASE: &str = "release.signed.json";
+const RELEASE_KEY: &str = "3721171804411e59328178ff23468bd7573b9c15c8dbaf6312b546112773da87";
 const PACK_PREFIX: &str = "programs-";
 const PACK_SUFFIX: &str = ".tar.zst";
 const MB: u64 = 1_000_000;
@@ -22,13 +31,19 @@ const MB: u64 = 1_000_000;
 pub fn published() -> String {
     match option_env!("DUCKTAPE_PUBLISHED") {
         Some(published) => published.to_owned(),
-        None => format!("{}/ducktape", crate::published::PUBLISHER),
+        None => format!("{}/ducktape", PUBLISHER),
     }
+}
+
+pub fn release_key() -> &'static str {
+    option_env!("DUCKTAPE_RELEASE_KEY").unwrap_or(RELEASE_KEY)
 }
 
 #[derive(Deserialize)]
 struct Release {
     pack: String,
+    #[serde(flatten)]
+    core: offer::Binaries,
 }
 
 struct Kept {
@@ -43,27 +58,32 @@ pub enum Fetch {
     Unpacking,
 }
 
+#[derive(Clone)]
 pub struct Online(Arc<Inner>);
 
 struct Inner {
     published: String,
+    release_key: String,
     dir: PathBuf,
     kept: ArcSwapOption<Kept>,
     named: Mutex<Option<String>>,
     attempts: AtomicU64,
+    taking: tokio::sync::Mutex<()>,
     fetch: watch::Sender<Fetch>,
 }
 
 impl Online {
-    pub fn new(published: String, workspace: &Path) -> Online {
+    pub fn new(published: String, release_key: &str, workspace: &Path) -> Online {
         let dir = workspace.join(FOLDER);
         sweep_parts(&dir);
         Online(Arc::new(Inner {
             published: published.trim_end_matches('/').to_owned(),
+            release_key: release_key.to_owned(),
             dir,
             kept: ArcSwapOption::empty(),
             named: Mutex::new(None),
             attempts: AtomicU64::new(0),
+            taking: tokio::sync::Mutex::new(()),
             fetch: watch::channel(Fetch::Reading).0,
         }))
     }
@@ -256,6 +276,13 @@ impl Inner {
     }
 
     async fn released(&self) -> Result<String, Refusal> {
+        let pack = self.read().await?.pack;
+        let mut named = self.named.lock().unwrap_or_else(PoisonError::into_inner);
+        *named = Some(pack.clone());
+        Ok(pack)
+    }
+
+    async fn read(&self) -> Result<Release, Refusal> {
         let url = format!("{}/{RELEASE}", self.published);
         let unread = |what: &str, error: &dyn std::fmt::Display| {
             refused(format!("the release channel's {url}: {what}: {error}"))
@@ -270,11 +297,9 @@ impl Inner {
             .bytes()
             .await
             .map_err(|error| unread("cut short", &error))?;
-        let release: Release =
-            serde_json::from_slice(&body).map_err(|error| unread("does not read", &error))?;
-        let mut named = self.named.lock().unwrap_or_else(PoisonError::into_inner);
-        *named = Some(release.pack.clone());
-        Ok(release.pack)
+        let text = signed::opened(&body, &self.release_key)
+            .map_err(|error| unread("does not read", &error))?;
+        serde_json::from_str(&text).map_err(|error| unread("does not read", &error))
     }
 }
 

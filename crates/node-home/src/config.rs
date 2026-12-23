@@ -1,10 +1,9 @@
-//! The settings a node home keeps in `node.toml`, overridden by run flags. A key a published stable
-//! took is taken by every later build: one that is no longer read stays here as `Retired`.
+//! The settings a node home keeps in `node.toml`, overridden by run flags. A build reads the keys it
+//! has and names the rest: the file may be of an earlier build, or of the core the network voted.
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::num::{NonZeroU64, NonZeroUsize};
 
-use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer};
 
 use crate::cpus::CpuList;
@@ -14,13 +13,13 @@ pub const DEFAULT_HTTP: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::
 pub const DEFAULT_LOG: &str = "info";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Settings {
     pub listen: Option<SocketAddr>,
     pub http: Option<SocketAddr>,
     pub tls: Option<SocketAddr>,
     pub halo: Option<SocketAddr>,
     pub own_halo: Option<bool>,
+    pub follow_core: Option<bool>,
     pub halo_owner: Option<u64>,
     pub live: Option<SocketAddr>,
     pub log: Option<String>,
@@ -33,10 +32,12 @@ pub struct Settings {
     pub light: Option<LightSettings>,
     #[serde(default)]
     pub artifact: ArtifactSettings,
+    /// The settings `node.toml` names that this build does not have.
+    #[serde(skip)]
+    pub unread: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct LoadSettings {
     pub halo_egress: Option<u64>,
     #[serde(default, deserialize_with = "held_permits")]
@@ -70,7 +71,6 @@ pub struct LoadSettings {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ConsensusSettings {
     pub leader_timeout_ms: Option<u64>,
     pub certification_timeout_ms: Option<u64>,
@@ -78,25 +78,13 @@ pub struct ConsensusSettings {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct LightSettings {
     pub network: String,
     pub epoch_length: u64,
     pub epoch: u64,
     pub validators: Vec<String>,
     #[serde(default)]
-    pub sources: Retired,
-    #[serde(default)]
     pub verify: bool,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Retired;
-
-impl<'de> Deserialize<'de> for Retired {
-    fn deserialize<D: Deserializer<'de>>(held: D) -> std::result::Result<Retired, D::Error> {
-        IgnoredAny::deserialize(held).map(|IgnoredAny| Retired)
-    }
 }
 
 impl LightSettings {
@@ -117,7 +105,6 @@ impl LightSettings {
 
 /// The artifact origin whose loader the node serves and the page origins that loader takes messages from.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ArtifactSettings {
     pub origin: Option<String>,
     #[serde(default)]
@@ -140,7 +127,7 @@ fn held_permits<'de, D: Deserializer<'de>>(
     permits(count).map(Some).map_err(serde::de::Error::custom)
 }
 
-fn cpu_list<'de, D: Deserializer<'de>>(
+pub(crate) fn cpu_list<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<CpuList>, D::Error> {
     let text = String::deserialize(deserializer)?;
@@ -151,7 +138,17 @@ fn cpu_list<'de, D: Deserializer<'de>>(
 
 impl Settings {
     pub fn parse(text: &str) -> std::result::Result<Settings, String> {
-        toml::from_str(text).map_err(|error| refusal(text, &error))
+        let mut unread = Vec::new();
+        let read = serde_ignored::deserialize(toml::Deserializer::new(text), |path| {
+            unread.push(path.to_string().replace("?.", ""));
+        });
+        let settings: Settings = read.map_err(|error| refusal(text, &error))?;
+        Ok(Settings { unread, ..settings })
+    }
+
+    /// Whether what runs here becomes the core its network's vote names, or stays the file it was started as.
+    pub fn follows_the_core(&self) -> bool {
+        self.follow_core.unwrap_or(true)
     }
 
     pub fn over(self, under: Settings) -> Settings {
@@ -161,6 +158,7 @@ impl Settings {
             tls: self.tls.or(under.tls),
             halo: self.halo.or(under.halo),
             own_halo: self.own_halo.or(under.own_halo),
+            follow_core: self.follow_core.or(under.follow_core),
             halo_owner: self.halo_owner.or(under.halo_owner),
             live: self.live.or(under.live),
             log: self.log.or(under.log),
@@ -169,6 +167,7 @@ impl Settings {
             consensus: self.consensus.over(under.consensus),
             light: self.light.or(under.light),
             artifact: self.artifact.over(under.artifact),
+            unread: [self.unread, under.unread].concat(),
         }
     }
 }
@@ -223,7 +222,6 @@ impl ConsensusSettings {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct CoordinatorsFile {
     #[serde(default)]
     sequence: u64,
@@ -232,7 +230,6 @@ struct CoordinatorsFile {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct CoordinatorEntry {
     key: String,
     at: String,

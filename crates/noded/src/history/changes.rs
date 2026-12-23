@@ -176,21 +176,19 @@ impl History {
         closed: &Closed,
         opened: &Opened,
     ) -> Result<()> {
-        let serving = |program: &str| {
+        let log = |program: &str| {
             let network = program == host::NETWORK;
             network
                 .then(|| node.host().store().commitment(program))
                 .flatten()
-                .map(|log| log.serving())
+                .map(|commitment| commitment.log())
         };
-        let validators_proof = crosspond::seated(&serving, closed)
-            .await
-            .map_err(|unbuilt| {
-                Error::Corrupt(format!(
-                    "the validators of epoch {} prove no longer: {unbuilt}",
-                    closed.epoch
-                ))
-            })?;
+        let validators_proof = crosspond::seated(&log, closed).await.map_err(|unbuilt| {
+            Error::Corrupt(format!(
+                "the validators of epoch {} prove no longer: {unbuilt}",
+                closed.epoch
+            ))
+        })?;
         let kept = Kept {
             linked: taken.linked,
             closed: closed.clone(),

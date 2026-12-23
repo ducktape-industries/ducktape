@@ -1,14 +1,16 @@
 //! The node's reads worker: it keeps the open `$reads` rows from what each applied block wrote and
 //! answers the ones that are this node's turn on the rpc runtime, each reply put as a blob, with
-//! `Answer`, then `Ready` once the blobs role holds that blob. A read's turn passes to the next
-//! validator when a block shows the one before it no longer signs. Spawned by `run.rs`.
+//! `Answer`, then `Ready` once the blobs role holds that blob; an answer whose bytes no member holds
+//! is answered again. A read's turn passes to the next validator when a block shows the one before
+//! it no longer signs. Spawned by `run.rs`.
 mod preparation;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use abi::role::reads::{self, Entry, Op, PreparationRow, PreparationState, Row, State};
 use abi::{BlobId, Origin, Refusal, reason};
+use blob::service::Fetched;
 use host::{ANCHOR_WINDOW, Layer, ReadsMoved, Responders};
 use node::{Frame, Preconfirm, Signing as _, Source};
 use state::Writes;
@@ -19,13 +21,19 @@ use crate::{Context, Daemon, Error, Result, offload};
 
 const TARGET: &str = "ducktape::reads";
 
-type Answered = (u64, Option<(Op, Option<Framed>)>);
+type Said = (Op, Option<Framed>);
 
 pub(crate) enum Heard {
     /// A block the writer applied, with everything it wrote.
     Applied { height: u64, writes: Arc<Writes> },
-    /// One of this node's asks ended, with the op that answers it.
-    Answered(Answered),
+    /// One of this node's asks ended, with the op that answers it, or none as the node stops.
+    Answered {
+        id: u64,
+        bundle: Option<u64>,
+        said: Option<Said>,
+    },
+    /// A look for the bytes of an answer ended: whether a member gave them.
+    Sought { id: u64, bundle: u64, held: bool },
 }
 
 pub(crate) struct Framed {
@@ -33,13 +41,31 @@ pub(crate) struct Framed {
     framed: Vec<u8>,
 }
 
-#[derive(Default)]
-struct Slot {
-    asking: Option<JoinHandle<()>>,
-    op: Option<Op>,
+struct Saying {
+    op: Op,
     reply: Option<Framed>,
     frame: Option<Vec<u8>>,
-    refused: bool,
+}
+
+#[derive(Default)]
+enum Work {
+    #[default]
+    Unbegun,
+    /// A task runs the read, or looks for the bytes of its answer.
+    Running(JoinHandle<()>),
+    /// The answer's bytes are here, and the blobs role does not hold them yet.
+    Held,
+    /// No member holds the answer's bytes, so the read is run again.
+    Lost,
+    /// An op is on its way into a block.
+    Saying(Saying),
+}
+
+/// This node's work on one open row, for as long as the row waits on the same bundle, or on none.
+#[derive(Default)]
+struct Slot {
+    bundle: Option<u64>,
+    work: Work,
 }
 
 enum Open {
@@ -82,7 +108,19 @@ async fn work<E: Context>(daemon: Arc<Daemon<E>>, mut heard: mpsc::UnboundedRece
             Heard::Applied { height, writes } => {
                 applied(&daemon, &mut reading, height, &writes).await
             }
-            Heard::Answered(answered) => took(&daemon, &mut reading.slots, answered).await,
+            Heard::Answered { id, bundle, said } => {
+                if let Some(slot) = reading.slots.get_mut(&id) {
+                    slot.answered(bundle, said);
+                    send(&daemon, id, slot).await;
+                }
+            }
+            Heard::Sought { id, bundle, held } => {
+                let open = reading.open.get(&id);
+                if let Some((open, slot)) = open.zip(reading.slots.get_mut(&id)) {
+                    slot.sought(bundle, held);
+                    begin(&daemon, id, open, slot);
+                }
+            }
         }
     }
 }
@@ -110,19 +148,6 @@ async fn applied<E: Context>(
     }
 }
 
-async fn took<E: Context>(daemon: &Daemon<E>, slots: &mut BTreeMap<u64, Slot>, heard: Answered) {
-    let (id, answer) = heard;
-    let Some(slot) = slots.get_mut(&id) else {
-        return;
-    };
-    slot.asking = None;
-    let (op, reply) = answer.unzip();
-    slot.op = op;
-    slot.reply = reply.flatten();
-    slot.frame = None;
-    send(daemon, id, slot).await;
-}
-
 async fn pass<E: Context>(
     daemon: &Arc<Daemon<E>>,
     reading: &mut Reading,
@@ -139,36 +164,34 @@ async fn pass<E: Context>(
         let Some(open) = reading.open.get(id) else {
             continue;
         };
-        let Some(put) = open.put() else {
-            asked(daemon, *id, open, slot);
-            send(daemon, *id, slot).await;
-            continue;
-        };
-        let readied = matches!(slot.op, Some(Op::Ready { .. }));
-        if !readied {
+        slot.waits_on(open.bundle());
+        if let Some(put) = open.put()
+            && !slot.readying()
+        {
             let held = match put {
                 Put::Blob(blob) => source.holds(blob, now).await?,
                 Put::Bundle(bundle) => source.preparation_held(bundle, now).await?,
             };
-            if !held {
-                continue;
+            if held {
+                slot.say(Op::Ready { id: *id }, None);
             }
-            slot.ready(*id);
         }
+        begin(daemon, *id, open, slot);
         send(daemon, *id, slot).await;
     }
     Ok(())
 }
 
-fn asked<E: Context>(daemon: &Arc<Daemon<E>>, id: u64, open: &Open, slot: &mut Slot) {
-    let idle = slot.asking.is_none() && slot.op.is_none();
-    if !idle {
-        return;
-    }
-    slot.asking = Some(match open {
-        Open::Read(row) => ask(daemon, id, row.clone()),
-        Open::Preparation(row) => preparation::ask(daemon, id, row.clone()),
-    });
+fn begin<E: Context>(daemon: &Arc<Daemon<E>>, id: u64, open: &Open, slot: &mut Slot) {
+    let task = match (&slot.work, slot.bundle) {
+        (Work::Unbegun, Some(bundle)) => seek(daemon, id, bundle, open.blobs()),
+        (Work::Unbegun, None) | (Work::Lost, _) => match open {
+            Open::Read(row) => ask(daemon, id, slot.bundle, row.clone()),
+            Open::Preparation(row) => preparation::ask(daemon, id, slot.bundle, row.clone()),
+        },
+        (Work::Running(_) | Work::Held | Work::Saying(_), _) => return,
+    };
+    slot.work = Work::Running(task);
 }
 
 impl Open {
@@ -191,14 +214,96 @@ impl Open {
             },
         }
     }
+
+    fn bundle(&self) -> Option<u64> {
+        match self {
+            Open::Read(Row {
+                state: State::Putting { bundle, .. },
+                ..
+            })
+            | Open::Preparation(PreparationRow {
+                state: PreparationState::Putting { bundle, .. },
+                ..
+            }) => Some(*bundle),
+            Open::Read(_) | Open::Preparation(_) => None,
+        }
+    }
+
+    fn blobs(&self) -> Vec<BlobId> {
+        match self {
+            Open::Read(Row {
+                state: State::Putting { read, .. },
+                ..
+            }) => vec![read.entry.id],
+            Open::Preparation(PreparationRow {
+                state: PreparationState::Putting { read, produced, .. },
+                ..
+            }) => {
+                let reply = std::iter::once(&read.entry);
+                produced.iter().chain(reply).map(|entry| entry.id).collect()
+            }
+            Open::Read(_) | Open::Preparation(_) => Vec::new(),
+        }
+    }
 }
 
 impl Slot {
-    fn ready(&mut self, id: u64) {
-        self.op = Some(Op::Ready { id });
+    fn waits_on(&mut self, bundle: Option<u64>) {
+        if self.bundle != bundle {
+            self.leave();
+            self.bundle = bundle;
+        }
+    }
+
+    fn say(&mut self, op: Op, reply: Option<Framed>) {
+        self.leave();
+        self.work = Work::Saying(Saying {
+            op,
+            reply,
+            frame: None,
+        });
+    }
+
+    fn readying(&self) -> bool {
+        matches!(&self.work, Work::Saying(saying) if matches!(saying.op, Op::Ready { .. }))
+    }
+
+    fn answered(&mut self, bundle: Option<u64>, said: Option<Said>) {
+        let asked = matches!(self.work, Work::Running(_)) && self.bundle == bundle;
+        if !asked {
+            return;
+        }
+        match said {
+            Some((op, reply)) => self.say(op, reply),
+            None => self.work = Work::Unbegun,
+        }
+    }
+
+    fn sought(&mut self, bundle: u64, held: bool) {
+        let asked = matches!(self.work, Work::Running(_)) && self.bundle == Some(bundle);
+        if asked {
+            self.work = match held {
+                true => Work::Held,
+                false => Work::Lost,
+            };
+        }
+    }
+
+    fn leave(&mut self) {
+        if let Work::Running(task) = std::mem::take(&mut self.work) {
+            task.abort();
+        }
+    }
+}
+
+impl Saying {
+    fn refused(&mut self, refusal: Refusal) {
         self.reply = None;
-        self.frame = None;
-        self.refused = false;
+        match &mut self.op {
+            Op::Answer { outcome, .. } => *outcome = Err(refusal),
+            Op::PreparedAnswer { outcome, .. } => *outcome = Err(refusal),
+            Op::Read { .. } | Op::Ready { .. } | Op::Prepare { .. } => {}
+        }
     }
 }
 
@@ -314,11 +419,8 @@ impl Reading {
     }
 
     fn release(&mut self, id: u64) {
-        let Some(slot) = self.slots.remove(&id) else {
-            return;
-        };
-        if let Some(asking) = slot.asking {
-            asking.abort();
+        if let Some(mut slot) = self.slots.remove(&id) {
+            slot.leave();
         }
     }
 }
@@ -327,26 +429,72 @@ fn fell_silent(signed: Option<&u64>, at: u64) -> bool {
     signed.is_none_or(|signed| signed.saturating_add(1) < at)
 }
 
-fn ask<E: Context>(daemon: &Arc<Daemon<E>>, id: u64, row: Row) -> JoinHandle<()> {
+fn seek<E: Context>(
+    daemon: &Arc<Daemon<E>>,
+    id: u64,
+    bundle: u64,
+    blobs: Vec<BlobId>,
+) -> JoinHandle<()> {
+    let seeker = daemon.clone();
+    tokio::spawn(async move {
+        let mut held = true;
+        for blob in blobs {
+            held = held && here(&seeker, blob).await;
+        }
+        let _ = seeker.reads.send(Heard::Sought { id, bundle, held });
+    })
+}
+
+async fn here<E: Context>(daemon: &Daemon<E>, blob: BlobId) -> bool {
+    let fetched = daemon.blobs.fetch_held(blob, halo::Class::Client).await;
+    fetched == Fetched::Landed
+}
+
+fn ask<E: Context>(
+    daemon: &Arc<Daemon<E>>,
+    id: u64,
+    bundle: Option<u64>,
+    row: Row,
+) -> JoinHandle<()> {
     tracing::debug!(target: TARGET, event = "read_asked", id, program = %row.target);
     let reader = daemon.clone();
     tokio::spawn(async move {
-        let answered = match answer(&reader, row).await {
-            Ok((at, outcome, reply)) => Some((Op::Answer { id, at, outcome }, reply)),
-            Err(error) => {
-                tracing::warn!(
-                    target: TARGET,
-                    event = "read_unrun",
-                    id,
-                    reason = "node_failed",
-                    %error,
-                    "the node could not run a read; it asks again next block"
-                );
-                None
-            }
-        };
-        let _ = reader.reads.send(Heard::Answered((id, answered)));
+        let said = said(&reader, id, row).await;
+        let _ = reader.reads.send(Heard::Answered { id, bundle, said });
     })
+}
+
+async fn said<E: Context>(daemon: &Daemon<E>, id: u64, row: Row) -> Option<Said> {
+    let at = daemon.view().ok()?.tip().height;
+    let mut brought = BTreeSet::new();
+    loop {
+        let error = match answer(daemon, row.clone()).await {
+            Ok((at, outcome, reply)) => return Some((Op::Answer { id, at, outcome }, reply)),
+            Err(Error::Stopped) => return None,
+            Err(error) => error,
+        };
+        if let Error::Host(host::Error::BlobUnavailable(blob)) = &error
+            && brought.insert(*blob)
+            && here(daemon, *blob).await
+        {
+            continue;
+        }
+        let outcome = Err(unrun(id, &error));
+        return Some((Op::Answer { id, at, outcome }, None));
+    }
+}
+
+fn unrun(id: u64, error: &Error) -> Refusal {
+    tracing::warn!(
+        target: TARGET,
+        event = "read_unrun",
+        id,
+        reason = "node_failed",
+        %error,
+        "the node could not run a read, and answers with why"
+    );
+    let failed = format!("the validator that ran the read failed: {error}");
+    Refusal::new(reason::CORRUPT, failed)
 }
 
 async fn answer<E: Context>(
@@ -365,7 +513,7 @@ async fn answer<E: Context>(
     let program = target.clone();
     let queried = offload(move || {
         let source = view.source();
-        let origin = Origin::Program(requester);
+        let origin = Origin::Program(source.runs_as(&requester, at).to_owned());
         tokio::runtime::Handle::current().block_on(source.queried(
             Layer::Confirmed,
             time,
@@ -442,16 +590,13 @@ fn unstage(staged: Option<blob::service::Staged>) {
 }
 
 async fn send<E: Context>(daemon: &Daemon<E>, id: u64, slot: &mut Slot) {
-    let Some(op) = &slot.op else {
+    let Work::Saying(saying) = &mut slot.work else {
         return;
     };
-    if slot.refused {
-        return;
-    }
-    let (frame, staged) = match slot.frame.take() {
+    let (frame, staged) = match saying.frame.take() {
         Some(frame) => (frame, None),
         None => {
-            let (frame, last_landing) = match sign(daemon, op) {
+            let (frame, last_landing) = match sign(daemon, &saying.op) {
                 Ok(signed) => signed,
                 Err(error) => {
                     tracing::debug!(
@@ -465,19 +610,10 @@ async fn send<E: Context>(daemon: &Daemon<E>, id: u64, slot: &mut Slot) {
                     return;
                 }
             };
-            match staged(daemon, slot.reply.as_ref(), last_landing).await {
+            match staged(daemon, saying.reply.as_ref(), last_landing).await {
                 Ok(staged) => (frame, staged),
                 Err(refusal) => {
-                    tracing::warn!(
-                        target: TARGET,
-                        event = "read_unstaged",
-                        id,
-                        reason = %refusal.reason,
-                        sentence = %refusal.sentence,
-                        "the node could not stage a read's reply; it asks again next block"
-                    );
-                    slot.op = None;
-                    slot.reply = None;
+                    untaken(id, saying, refusal);
                     return;
                 }
             }
@@ -486,40 +622,37 @@ async fn send<E: Context>(daemon: &Daemon<E>, id: u64, slot: &mut Slot) {
     let taken = daemon
         .submit(frame.clone(), Source::Client, Preconfirm::Off)
         .await;
-    slot.frame = match taken {
-        Ok(Ok(_)) => Some(frame),
-        Ok(Err(refusal)) => match refusal.reason.as_str() {
-            reason::ANCHOR => {
-                unstage(staged);
-                None
-            }
-            reason::DUPLICATE => Some(frame),
-            _ => {
-                tracing::warn!(
-                    target: TARGET,
-                    event = "read_refused",
-                    id,
-                    reason = %refusal.reason,
-                    sentence = %refusal.sentence,
-                    "the node refused a reads frame of its own"
-                );
-                unstage(staged);
-                slot.refused = true;
-                None
-            }
-        },
-        Err(error) => {
-            tracing::warn!(
-                target: TARGET,
-                event = "read_untaken",
-                id,
-                reason = "node_failed",
-                %error,
-                "the node failed to take a reads frame; it is sent again next block"
-            );
-            None
+    match taken {
+        Ok(Ok(_)) => saying.frame = Some(frame),
+        Ok(Err(refusal)) if refusal.reason == reason::DUPLICATE => saying.frame = Some(frame),
+        Ok(Err(refusal)) => {
+            unstage(staged);
+            untaken(id, saying, refusal);
         }
-    };
+        Err(error) => tracing::warn!(
+            target: TARGET,
+            event = "read_untaken",
+            id,
+            reason = "node_failed",
+            %error,
+            "the node failed to take a reads frame; it is sent again next block"
+        ),
+    }
+}
+
+fn untaken(id: u64, saying: &mut Saying, refusal: Refusal) {
+    if refusal.reason == reason::ANCHOR {
+        return;
+    }
+    tracing::warn!(
+        target: TARGET,
+        event = "read_refused",
+        id,
+        reason = %refusal.reason,
+        sentence = %refusal.sentence,
+        "the node refused a reads frame of its own, and says so in the next one"
+    );
+    saying.refused(refusal);
 }
 
 #[cfg(test)]

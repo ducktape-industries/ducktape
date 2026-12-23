@@ -20,6 +20,10 @@ pub const RESERVED: [&str; 6] = [BLOBS, PROGRAMS, NETWORK, RECENT, SPENT, PARKED
 
 pub const ID: &[u8] = b"id";
 pub const LIMITS: &[u8] = b"limits";
+pub const BOUNDS: &[u8] = b"bounds";
+pub const CANCELLING: &[u8] = b"cancelling/";
+pub const WAITING: &[u8] = b"waiting/";
+pub const SCHEDULED: &[u8] = b"scheduled";
 pub const EPOCH_LENGTH: &[u8] = b"epoch_length";
 pub const MEMBER_CAP: &[u8] = b"member_cap";
 pub const ROLES: &[u8] = b"roles";
@@ -27,6 +31,7 @@ pub const NEXT_ITEM: &[u8] = b"next_item";
 pub const LINES: &[u8] = b"line/";
 pub const ON: &[u8] = b"on/";
 pub const INDEXED_AT: &[u8] = b"indexed_at";
+pub const LACKED_AT: &[u8] = b"lacked_at";
 pub const PLACES: &[u8] = b"place/";
 pub const PARENT: &[u8] = b"parent";
 pub const FORK: &[u8] = b"protocol/fork";
@@ -97,8 +102,35 @@ pub struct Unadmitted {
     pub refusal: Refusal,
 }
 
+/// A program whose code changed or went, and the first frame it parked after that: every older one is
+/// cancelled, over as many blocks as it takes.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct Cancelling {
+    pub program: ProgramId,
+    pub below: u64,
+}
+
+pub fn cancelling(parked_as: &str) -> Vec<u8> {
+    [CANCELLING, parked_as.as_bytes()].concat()
+}
+
+pub fn waiting(program: &str) -> Vec<u8> {
+    [WAITING, program.as_bytes()].concat()
+}
+
 pub fn unadmitted(program: &str) -> Vec<u8> {
     [UNADMITTED, program.as_bytes()].concat()
+}
+
+pub fn setting(name: &str, value: &[u8]) -> Option<&'static [u8]> {
+    match name {
+        abi::kernel::validators::LIMITS => {
+            let limits = abi::decode::<Option<crate::Limits>>(value).ok()?;
+            let runs_a_vote = limits.is_none_or(|limits| limits.short().is_none());
+            runs_a_vote.then_some(BOUNDS)
+        }
+        _ => None,
+    }
 }
 
 pub fn place(program: &str) -> Vec<u8> {
@@ -182,7 +214,7 @@ impl Held {
         }
     }
 
-    pub(crate) fn parts(self) -> (bool, u32) {
+    fn parts(self) -> (bool, u32) {
         match self {
             Held::Alone => (true, 0),
             Held::Lines { alone, lines } => (alone, lines.get()),
@@ -205,7 +237,7 @@ pub enum Roster {
 
 type Holders = BTreeMap<ProgramId, Held>;
 
-pub(crate) fn holders(value: &[u8]) -> Result<Option<Holders>> {
+fn holders(value: &[u8]) -> Result<Option<Holders>> {
     let unknown = value.is_empty();
     if unknown {
         return Ok(None);

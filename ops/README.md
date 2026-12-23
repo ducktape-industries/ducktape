@@ -1,17 +1,8 @@
 # Operator scripts
 
 Repo-side helpers for building, installing and maintaining ducktape. Most
-scripts back a `make` target; see the repository `Makefile`.
-
-## Desktop app
-
-- `app/` — `install.sh` (`make install-app`) installs the desktop app at the
-  commit forge's `app` `main` names when it runs, the app commit a release's
-  `web` check builds, from its own repository
-  (forge's `app`, `duck://duckpond-725bcad1/forge/app`, with git-remote-duck
-  on `PATH`);
-  `install-test.sh` holds that contract.
-- `macos-icon.swift` — rasterizes the app's SVG icon into the `.icns` sizes.
+scripts back a `make` target; see the repository `Makefile`. What one network
+runs for itself (its alarms, its signer, its hosts) lives with that network.
 
 ## A ducktape release
 
@@ -27,7 +18,7 @@ from the pack starts with, and the checkout's `tools/release-pack.sh` packs that
 folder's contents as a zstd tar named by its sha256,
 `programs-<sha256>.tar.zst`, taking cargo's sources from `CARGO_HOME`. Each
 platform's check builds `ducktape` with `DUCKTAPE_PUBLISHED`
-(`https://dl.ducktape.industries/ducktape`) naming the channel it founds from, and stamps `ducktape` and `halo` with `DUCKTAPE_COMMIT`,
+(`https://dl.ducktape.industries/ducktape`) naming the channel it founds from, and stamps `ducktape` and `halo` with `DUCKTAPE_COMMIT` and `DUCKTAPE_COMMIT_TIME`,
 the core commit it builds, which their `--version` and the node's `/v1/health`
 name. The `web` check packs the web app as a zstd tar named by
 its sha256, `web-<sha256>.tar.zst`, and each build names it in `DUCKTAPE_WEB_URL`
@@ -59,11 +50,11 @@ changing what is built.
 | `linux-x86_64` | a compute machine, linked by the toolchain's zig against glibc 2.28 (`<toolchain>/bin/x86_64-linux-gnu.2.28-cc`, `toolchain/install`), so it runs on any glibc from 2.28 on | `ducktape-linux-x86_64` and `halo-linux-x86_64` (the halo binary, `halo-bin`), each with its `.sha256`, either of which runs as git-remote-duck when called by that name; `ducktape-found-linux-x86_64` (the founding CLI, app `crates/found`) with its `.sha256` |
 | `linux-aarch64` | a compute machine, built the same way against glibc 2.28 (`<toolchain>/bin/aarch64-linux-gnu.2.28-cc`) | `ducktape-linux-aarch64`, `halo-linux-aarch64` and `ducktape-found-linux-aarch64`, each with its `.sha256` |
 | `macos-aarch64` | the Mac release slot: a compute run wanting `mac-release`, which only the mac-ci VM's reserved slot 101 carries, confined by Seatbelt | `ducktape-macos-aarch64`, `halo-macos-aarch64` and `ducktape-found-macos-aarch64`, each with its `.sha256` |
-| `mirror` | the signer (63), app `ops/signer/ducktape-mirror.sh` | uploads to R2 under `ducktape/`: both packs, each binary and its `.sha256`, then `release.json` |
+| `mirror` | the signer (63), app `ops/signer/ducktape-mirror.sh` | uploads to R2 under `ducktape/`: both packs, each binary and its `.sha256`, `release.signed.json`, then `release.json` |
 
 The four Linux checks name no label: forge asks compute for a run with an empty want, which compute hands to the next compute slot in turn that is not reserved. A compute slot takes another account's run only once the placement ACL or the validators' vote placed it (a slot a node's owner places takes the owner's runs alone), so what validators and every downloader run is built on a machine the network admitted.
 
-A compute run reads none of its machine user's home, so a host's `git duck login` is invisible to it. Each of those four checks names duckpond's node in its own env instead (`GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_0` `duck.duckpond-725bcad1.node`, `GIT_CONFIG_VALUE_0` `https://duckpond.ducktape.industries`), which git-remote-duck reads for cargo's `duck://` dependencies, so any compute machine builds a release with no git config of its own.
+A compute run reads none of its machine user's home, so a host's `git duck login` is invisible to it. Each of those four checks names, in its own env instead (`GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_0`, `GIT_CONFIG_VALUE_0`), the node app's and programs' `duck://` dependencies come from, which git-remote-duck reads for cargo, so any compute machine builds a release with no git config of its own.
 
 `mirror` records core (`commit`, `time`), app (`app`, `app_time`) and what the
 pack was made from: programs (`programs`, `programs_time`) and the networks it
@@ -73,8 +64,10 @@ together, and an advance of either programs or the repository that names those n
 each binary at `DUCKTAPE_PUBLISHED` by those names.
 
 The stable release's `mirror` runs with `CHANNEL` `stable` and uploads under
-`ducktape/`. Each mirror writes the binaries' urls, sha256s and sizes into the
-`release.json` it publishes, and the download page
+`ducktape/`. Each mirror writes the binaries' urls, sha256s and sizes, and the blob a network keeps
+each node and halo as (`/v1/core`), into the
+`release.json` it publishes, puts that text under the release key in `release.signed.json`,
+which is all a node reads a pack from, and the download page
 (`https://dl.ducktape.industries/app/index.html`) lists the stable and
 development releases beside the app's channels. Nothing publishes under
 `ducktape/nightly/` any more: the nightly became the stable release (spec page
@@ -91,7 +84,7 @@ keeps the newer of each, so a node build never puts back an older pack.
 
 ## A network's node on Kubernetes
 
-A roll to a new node contract follows `node-roll/README.md`: who is told, what is staged, and the order that cuts nobody off: the app goes out first, and the roll waits for it.
+A network's move to a new core follows `node-roll/README.md`: what is published, voted and read back, in order.
 
 - `k8s/deploy NETWORK COMMIT [--found]` runs a release on the cluster: it
   reads the `release.json` of the release channel `CHANNEL`
@@ -102,8 +95,8 @@ A roll to a new node contract follows `node-roll/README.md`: who is told, what i
   downloader of the release runs, and the web app archive its build names
   (`DUCKTAPE_WEB_URL`) is the one it serves, so a core commit reaches the
   cluster only once a release of it is published. It pushes the image to
-  the registry on the cluster node (`DEPLOY_NODE`, default
-  `fabrics@fabrics-1`, at its `127.0.0.1:5000`), and applies
+  the registry on the cluster node (`DEPLOY_NODE`, the `user@host` ssh
+  reaches it at, whose registry listens at its `127.0.0.1:5000`), and applies
   `k8s/network.yaml`: the namespace `NETWORK` and the claim `home`, whose
   volume is kept when the claim is deleted. Every `kubectl` call names the context
   `CONTEXT`, the current context unless set. It applies `k8s/storage.yaml`,
@@ -131,12 +124,7 @@ A roll to a new node contract follows `node-roll/README.md`: who is told, what i
 - With `HOST=IP`, `deploy` binds the node's HTTP port at `IP:HTTP_PORT`
   (TCP) and its halo port at `IP:HALO_PORT` (UDP) on the machine that runs
   the pod, 8844 and 9100 unless set: a network reached only on a host
-  address, such as a Tailscale IP, needs no tunnel. duckpond deploys with
-  `HOST=100.65.253.102`; its `node.toml` holds its `block_cpus` and the
-  `[artifact]` origin `https://artifact.ducktape.industries` with the pages
-  `https://duckpond.ducktape.industries` and `https://ducktape.industries`,
-  and its `tunnel-ingress` sends both page hosts and the artifact host to
-  `node-http`.
+  address, such as a private network's, needs no tunnel.
 - `tunnel.yaml`
   is the deployment `tunnel`: cloudflared, which carries each host through a
   Cloudflare tunnel by the ingress rules in the ConfigMap `tunnel-ingress`
@@ -153,49 +141,6 @@ A roll to a new node contract follows `node-roll/README.md`: who is told, what i
   cloudflared tunnel create NETWORK
   cloudflared tunnel route dns NETWORK HOSTNAME
   kubectl -n NETWORK create secret generic tunnel --from-literal=token="$(cloudflared tunnel token NETWORK)"
-  ```
-
-- `k8s/memory-low/` holds BYTES of the node pod's memory against reclaim
-  on the host that runs it. `node-memory-low.sh install NETWORK BYTES
-  KUBECONFIG`, run as root on that host, finds the network's running node
-  pod with the kubeconfig at KUBECONFIG and does three things. It writes a
-  drop-in `50-memory-low.conf` setting `MemoryLow` on `kubepods.slice` and
-  on the pod's QoS-class slice, so both keep it across a host restart. It
-  sets `MemoryLow` at once on those two slices and on the pod's own slice.
-  It installs, enables and starts `node-memory-low.service`. The unit
-  (bound to `k3s.service`, where the kubelet runs, so it starts and stops
-  with k3s) sets the same three again for each node pod that turns
-  Running, since the pod's slice is named by its uid, and on each
-  `NodeAllocatableEnforced` event, which the kubelet records once its
-  cgroups are set up as it starts. Each write is read back against BYTES
-  rounded down to whole pages, as the kernel holds it. A slice that reads
-  otherwise is logged in the unit's journal and the watch goes on, so a
-  mismatch can't restart the unit in a loop. k3s.service is `Type=notify`,
-  so the unit starts only once k3s says it is ready, apiserver included. A
-  watch that ends while k3s runs (the apiserver closes a watch after its
-  request timeout) ends the unit, and systemd starts it again, which lists
-  the pods afresh. Restarts that come faster than systemd's default start
-  limit mean the apiserver refuses while k3s runs, a real fault: the unit
-  then stays failed until k3s starts again. Its health check, on the host
-  with the operator's other host reads and at every node roll, is
-  `systemctl is-active node-memory-low` and
-  `/usr/local/libexec/node-memory-low.sh check NETWORK BYTES KUBECONFIG`,
-  which reads the three slices' `memory.low` back without setting anything
-  and exits nonzero unless each holds BYTES in whole pages: a hold the
-  unit could not make is only a journal line, and the unit stays active.
-  The pod's own slice needs the value: under `memory_recursiveprot`, a
-  child with no `memory.low` of its own gets its parent's unclaimed
-  protection only in proportion to its share of its siblings' usage, and
-  the node pod's siblings are every agents pod. duckpond runs it with
-  BYTES 6992134144 and KUBECONFIG `/etc/rancher/k3s/k3s.yaml`, k3s's own.
-  The unit runs as root on the host, which already holds everything that
-  file grants, so a narrower token would only add a Secret to keep. Root
-  on fabrics-1 is a throwaway privileged pod (hostPID, user 0, pinned to
-  the host), so the install goes through it:
-
-  ```sh
-  tar -C ops/k8s/memory-low -c . | kubectl exec -i root -- nsenter -t 1 -m -u -i -n -p -- \
-    bash -c 'd=$(mktemp -d) && tar -x -C "$d" && "$d/node-memory-low.sh" install "$@"' install NETWORK BYTES KUBECONFIG
   ```
 
 - The node's pod is the only writer of `home`: the deployment replaces it,
@@ -240,8 +185,8 @@ A roll to a new node contract follows `node-roll/README.md`: who is told, what i
 
 ## Build hosts' tools
 
-- `toolchain/install DEST`, run as root on a build host, installs the
-  toolchain folder a compute offer names in its `toolchains` (core
+- `toolchain/install DEST`, run by the user who owns DEST's folder on a build
+  host, installs the toolchain folder a compute offer names in its `toolchains` (core
   README "Run compute work"): Rust 1.96.1 with rustfmt, clippy and every
   target core's, programs' and app's `rust-toolchain.toml` name (a run
   can't add one, since the folder is read-only to it), binaryen 132 and
@@ -274,16 +219,13 @@ A roll to a new node contract follows `node-roll/README.md`: who is told, what i
   `target-used sweep`, which removes from the target dir every unit no kept call used, so a
   passed run leaves its cache line exactly the units its build used. It builds `DEST.new` and swaps
   it in, keeping the folder it replaced as `DEST.old`, so a run already
-  started keeps its own. lat1 and zk2 hold it at
-  `/opt/toolchains/rust-1.96.1`. A run can't install a package, so the
+  started keeps its own. A run can't install a package, so the
   host holds what release-ducktape's jobs call outside the folder:
   `brotli` (the web check).
-- `toolchain/install-node DEST`, run as root on a build host, installs a
+- `toolchain/install-node DEST`, run by that same user, installs a
   Node.js toolchain folder the same way: Node.js v26.13.0 (node, npm, npx)
   from nodejs.org's linux-x64 tarball, checked against its pinned sha256,
-  and an `env` that keeps npm's cache in the run's `$CACHE`. lat1 and zk2
-  hold it at `/opt/toolchains/node-26` (toolchain `node-26`), for
-  landing's `check*.mjs` and other node scripts.
+  and an `env` that keeps npm's cache in the run's `$CACHE`.
 - `toolchain/install-macos DEST`, run as the user a Mac's halo runs as
   (no root), installs a Mac compute machine's `rust-1.96.1` folder the same
   way: Rust 1.96.1's standalone installers for aarch64-apple-darwin (rustc,
@@ -294,409 +236,6 @@ A roll to a new node contract follows `node-roll/README.md`: who is told, what i
   `CARGO_INCREMENTAL=0`. A Mac folder made any other way still needs that
   `env`: the halo reads a folder with none as empty, so a run's cargo
   writes outside `$CACHE` and every run on the line builds from nothing.
-- `k8s/released-ducktape DEST` is how an image's build stage gets
-  git-remote-duck to fetch ducktape's `duck://` dependencies with: it fetches
-  the x86_64 Linux ducktape the script pins, by blob id from duckpond's node
-  (`DUCK_NODE` overrides it), checks it against the sha256 the script commits
-  and writes it to `DEST`, which the image names `git-remote-duck`. The pinned
-  blob is a compute build held in a blobs bundle of tech's; a new pin is a
-  compute build put through blobs and committed here by its id and sha256. `ducktape` and
-  `halo` run as git's remote helper when called by that name
-  (crates/git-remote-duck), so a release carries no separate helper.
-
-## A Ducktape OS image
-
-`os/build.sh <out> <state size>` builds a Ducktape OS image without root, from this
-tree: `<out>/ducktape-os.raw`, a UEFI x86_64 GPT disk of three partitions.
-- The ESP holds one UKI at `EFI/BOOT/BOOTX64.EFI`: systemd-boot's stub carrying Ubuntu
-  noble's kernel, the cmdline `console=tty0 console=ttyS0 panic=-1` and an initramfs of
-  `ducktape-init` (`bin/init`, static) alone. It is twice the UKI, room for a second one.
-- `ducktape-system` is a read-only squashfs root: udev, cage, Mesa's DRI drivers, the
-  DMZ cursor theme and DejaVu fonts with all they depend on, the kernel's modules,
-  `ducktape` (`bin/node`), the ducktape app's published Linux archive at `/opt/ducktape`
-  (the stable channel's at `APP_PUBLISHED`, default `https://dl.ducktape.industries/app`;
-  `APP_SHA` picks another), and the packages of every library those binaries need.
-- `ducktape-state` is ext4 of `<state size>`, the machine's only writable disk.
-
-`os/packages.sh` resolves Ubuntu packages, their dependencies and the package of each
-soname from noble's indexes on `UBUNTU_MIRROR` (default
-`https://archive.ubuntu.com/ubuntu`) and checks each sha256; `<out>/manifest` and
-`<out>/packages` name what went in.
-
-`ducktape-init` mounts the kernel's filesystems and `/dev/shm`, finds both partitions by
-GPT name, mounts `ducktape-system` as `/` and `ducktape-state` at `/state`, starts udevd and
-settles devices, then keeps the first ethernet link configured over DHCP (renewing at T1,
-rebinding at T2, dropping the address when the lease ends, starting again 10 s after any
-error). It reads the node key from `/state/ducktape` with `ducktape identity`, minting it
-with `--create` on the first boot, and prints `node key <hex> minted` (or `kept`).
-`/state/mode` holds `server`, the default when it is absent, or `desktop`, which adds a
-session: cage, a kiosk Wayland compositor, showing the app on the whole display, with
-`/state/home` as its home and its log on the console. Until the workspace holds
-`node.toml` the machine stands by (`standby: waiting for /state/ducktape/node.toml`);
-once it does, it runs `ducktape run` on that workspace. Every service that exits starts
-again after 100 ms, doubling for each failure in a row up to 64 s. SIGTERM, SIGINT
-(Ctrl-Alt-Del) or SIGPWR stop every service and then every other process, killing what
-remains after 90 s, close `/state` and power off.
-
-`os/qemu-check.sh <image> <out>` boots the image three times in QEMU (TCG, OVMF, user
-networking) from Ubuntu's packages, without root or KVM: in server mode to standby with a
-new key, then Ctrl-Alt-Del to power-off; in desktop mode to standby with the same key and
-the app drawing, kept as `<out>/desktop.png`; and with `node.toml` written, running the
-node and stopping it. Between boots it edits the state partition with debugfs, and refuses
-one left unclean. Each boot's console is `<out>/boot-N.log` and `<out>/result` sums them
-up; `BOOT_BOUND` (seconds) bounds a boot that hangs. On a compute machine:
-`ops/os/build.sh $WORK/image 1G && ops/os/qemu-check.sh $WORK/image/ducktape-os.raw $OUT`.
-
-## Host daemons
-
-- `host/install KIND NAME DUCKTAPE ENV` installs one daemon of `host/`
-  (`watch`) as the systemd unit NAME: `KIND.py` and the
-  ducktape CLI DUCKTAPE in LIB, ENV (a copy of one of KIND's `*.env` with
-  every `@…@` but `@NAME@`, `@LIB@`, `@CONFIG@` and `@STATE@` filled in) at
-  `CONFIG/env`, the account's key and password in
-  `CONFIG/keys/{key,password}`, a Kubernetes API's `token` and `ca.crt` in
-  `CONFIG/kube` when ENV names one, and its state in STATE. Run as root, it
-  is a system unit of system user NAME, with LIB `/usr/local/lib/NAME`,
-  CONFIG `/etc/NAME` and STATE `/var/lib/NAME`. Run as any other user, it
-  is that user's own unit (`systemctl --user`), with LIB
-  `~/.local/lib/NAME`, CONFIG `~/.config/NAME` and STATE
-  `~/.local/state/NAME`; it needs no root, and refuses a user without
-  linger, whose unit would stop at logout. `host/unit.service` is the unit;
-  a user unit drops its user, group and namespace hardening. Run it again with a new `KIND.py`, CLI or
-  ENV to restart the unit on them. It doesn't run on Kubernetes or need an
-  image.
-
-## duckpond's alarms
-
-- `host/watch/watch.py` is watch, a read-only daemon off the chain. It
-  samples every 10 s and posts to chat channel `alerts` (or a rule's own
-  `channel`) once when a check turns bad and once when it is good again,
-  never while a check stays as it was. The public `/v1/status` and every
-  rule but `conversation_hit_rate` (unless it names its own
-  `after`) turn either way
-  only on their second sample in a row that
-  differs from what was posted: a first logs `turn_held`, and an unread
-  sample or one that agrees with what was posted ends the row, which its
-  claim `state` keeps across a restart. The other checks turn on their
-  first. Its checks:
-  - every alert rule: a metric, one line (`under` or `at`), an optional
-    `clear` line past it on the good side (once bad, good again only past
-    `clear`), `after` and `channel`. Rules come from the deploy
-    (`WATCH_RULES` in its env file) and from the files document
-    `WATCH_RULES_FILE` names (`/shared/ops/alerts/rules.json`), a JSON list
-    anyone may edit; watch reads it again when its file changes, and an edit
-    that does not parse, or names a rule twice, posts as `alert rules` while
-    the rules read before stay. The metrics:
-    - `block_rate`, over the last 40 s, from the height in the node's
-      `/v1/status` at `WATCH_NODE`; a sample the node does
-      not answer starts the window again. The deploy's rule: bad under 0.7
-      blocks/s;
-    - `disk_free_bytes`, `disk_free_percent` and `disk_used_percent` of the
-      disk mounted at the rule's `path` (the rows below);
-    - `conversation_hit_rate`: the percent of each conversation's prompt
-      read from cache this UTC hour, cache_read ÷ (cache_read + cache_write
-      + input), from harness's `Meter` for this hour. Judged `under` a line,
-      and only once the conversation's uncached tokens (cache_write + input)
-      this hour reach the rule's `floor` (0 by default). An alert names the
-      agent and the conversation's place. It is never good again: it posts
-      once a UTC day for each conversation under its line, and again that
-      day only at 10 points or more under the rate it last posted; an hour
-      with nothing read or written is no reading. Such a rule names no
-      `clear` and no `after`;
-    - `overdue_wakes`: how many open height wakes are more than the rule's
-      `blocks` (0 by default) past their block, from wake's `Overdue`, which
-      reads only the wakes still booked. Such a wake's scheduler entry ran,
-      or went elsewhere, without ending it. An alert names the oldest
-      one, its account and how late it is;
-  - the node's `/v1/status`, and the public one at
-    `duckpond.ducktape.industries` while the node's answers;
-  - harness's `BudgetFacts`: bad while any account or window has an Anthropic
-    status other than `allowed`;
-  - ccs, when `WATCH_CCS` names it: bad when `/ccs/status` gets no answer
-    or answers 500 or more;
-  - when `WATCH_KUBE` names a Kubernetes API, its `/readyz` and, while it
-    is ready, the `Available` condition of each Deployment
-    `WATCH_DEPLOYMENTS` names (`duckpond/node`, `duckpond/ccs` and
-    `duckpond/tunnel` on fabrics-1);
-  - the node volume's free bytes as `df` counts them (`f_bavail`), in two
-    rows: bad under 10 GB and under 6 GB, the node-volume plan's heads-up
-    and fallback lines; fabrics-1's root disk, which holds the kubelet's
-    nodefs, bad when its free share falls under the kubelet's
-    `evictionHard` `nodefs.available`; and `rlm-home`, the kubelet's image
-    filesystem, bad at its `imageGCHighThresholdPercent` as the kubelet
-    counts usage. Each is read with `statvfs` on an empty host directory
-    on that filesystem, so watch reads no file there.
-    A disk rule's `clear` line keeps a disk sitting on its line to one post. The 10 GB node-volume row
-    clears at 10.5 GB, twice the 0.2–0.3 GB it swings while it sits on
-    the line; the other rows have none.
-- A check it cannot read changes nothing, and logs `check_unread` once as
-  it turns unread: with the node down, the rate and the public URL are
-  unread. It saves what it decided to its claim `state` before it posts,
-  and posts with `ducktape op ducktape-industries/chat …` as its own agent account, which
-  orthory (15) manages, without waiting for a block: every CLI call ends
-  within one sample period or counts as unread, so a chain that stalls
-  while its RPC answers never holds up a sample. Each post is read back by
-  its message id in the confirmed state before it is sent, so a post that
-  landed, or landed before the pod stopped, is never sent again; one that
-  no block carries is sent again each sample under the same id. An alert
-  that no block carries by the next sample, or that cannot be sent, is
-  also handed once, as its text on stdin (after the first chat call in a
-  flush fails, the rest of that flush is paged without calling chat), to
-  the
-  command `WATCH_PAGER` names (again only after that command fails, with
-  `page_failed` logged at the first failed page and every tenth); with
-  none named it logs `page_unsent`. An alert that cannot be posted logs
-  `alert_unposted` at its first attempt and every tenth. The account's key
-  and password are in `CONFIG/keys`.
-- It runs as the unit `watch` of `host/install` on fabrics-1, the node's
-  own box, as user `fabrics`'s own unit (CONFIG `~/.config/watch`), with `host/watch/watch.env`: it reads and posts through the
-  node's own address (`WATCH_NODE`, never the public URL, so an outage of
-  the tunnel or the edge reads as `public` bad and still posts), reads
-  that box's disks, and reads the Deployments it runs through the API at
-  `127.0.0.1:6443`. Each DIR in `watch.env` is an empty directory made
-  beforehand on that filesystem, and its two percents are the kubelet's
-  `imageGCHighThresholdPercent` and `evictionHard` `nodefs.available` from
-  its `configz`. `host/watch/rbac.yaml` is its read access: service
-  account `watch`, a Role in `duckpond` that may get only those
-  Deployments, and the Secret `token` whose `token` and `ca.crt` go to
-  `CONFIG/kube`. Deployments named with no API are refused at start.
-  ccs's NetworkPolicy `duckpond/ccs-node-only` admits only the node, so
-  `WATCH_CCS` stays unset.
-- `watch.py once` prints one sample's readings and posts nothing.
-  `host/watch/watch-test.py` covers it. Stop it with `systemctl --user stop watch`, run
-  as `fabrics` in a login of its own (`sudo -u` and `su` reach no user
-  manager).
-
-## The registry's garbage collection
-
-- `k8s/registry-gc/gc.sh` is one run of the CronJob `registry-gc` in
-  namespace `registry`, every 5 minutes, the kubelet's image-GC period. It
-  reads `rlm-home`'s usage with `statvfs` on the registry's claim, which
-  lives there, and counts it as the kubelet does. Under the kubelet's
-  `imageGCHighThresholdPercent` it stops. At or over it, it runs
-  `registry garbage-collect --dry-run`, and stops when no blob is eligible
-  for deletion. Otherwise it adds `REGISTRY_STORAGE_MAINTENANCE_READONLY`
-  (`{"enabled":true}`) to Deployment `registry` and waits for the rollout,
-  so a push is refused while it collects. Then it runs
-  `registry garbage-collect` and removes the variable again, which also
-  restarts the registry and drops its cached blob metadata. It never passes
-  `--delete-untagged`: it deletes only blobs that no manifest in the store
-  references, so every image the store still holds, tagged or not, stays
-  whole.
-- One run acts at a time: each run first takes an `flock` on the claim's
-  directory, and a run that finds it held logs `another_run` and stops, so
-  a run by hand never meets a scheduled one. Once read-only is on, any
-  failure or a stop still removes the variable, after a running collection
-  ends. A run that finds the variable still set removes it before anything
-  else. A failed run is not retried; the next period runs again.
-- Each step logs one `registry-gc: event=<name>` line: `another_run`,
-  `read_only_left_on`, `under_line`, `nothing_to_collect`, `collecting`
-  (with the dry run's blob count and bytes), `read_only_on`,
-  `read_only_off` and `collected` (with the blobs deleted and the bytes
-  the store shrank by while read-only). `line_unread` and `dry_run_unread`
-  end a run whose line or dry run does not read.
-  `k8s/registry-gc/gc-test.py` covers it.
-- `k8s/registry-gc/deploy` reads the registry pod's image digest, the
-  cluster's version and node architecture and `imageGCHighThresholdPercent`
-  from the kubelet's `configz`. It builds `k8s/registry-gc/Containerfile`,
-  the registry's own image with the matching kubectl and `gc.sh`, pushes it
-  to the cluster node's registry, and applies `k8s/registry-gc/registry-gc.yaml`
-  after a server-side dry run: service account `registry-gc`, a Role that
-  may get, list, watch and patch only Deployment `registry`, and the
-  CronJob, which mounts the claim `registry`. It changes neither the
-  Deployment nor the claim.
-- Run it once by hand, at the line it uses, with
-  `kubectl -n registry create job --from=cronjob/registry-gc registry-gc-by-hand`.
-  Stop it with
-  `kubectl -n registry patch cronjob registry-gc -p '{"spec":{"suspend":true}}'`.
-
-## Signing on a Mac
-
-- `signer/signer.py` is the signer: a forge CI runner of its own account
-  (`signer-eddy` on eddy's Mac) whose labels are signing capabilities,
-  `sign:<identity>` (`sign:dev.ducktape.app`). Build and sign are separate
-  (eddy, #engineering 1230/1232): the keys stay in that Mac's keychain with
-  the signer's own tools, and the signer never runs a check's commands or
-  its commit's code. It follows `ducktape changes ducktape-industries/forge` (once per height
-  it prints, again at once after a follow that heard something, else after
-  `FOLLOW_PAUSE`), reads forge `Query::Queued` for its own account (the
-  checks whose job names it among its `runners`), and claims the oldest
-  one its labels cover. No clock ends a check: a signer that stops while it holds one
-  reports it errored when it starts again. A node that answers 5xx or cannot be reached while the
-  signer reads, puts blobs, commits files or pushes the tag is waited out,
-  asked again after `FOLLOW_PAUSE` and logged once (`signer_unsteady`), as
-  the follow is; a push that went through before the failure is found by
-  reading the tag back. Any other refusal still errs the check.
-- A signing check's `steps` is one operation's name from the config's
-  `tools`: `developer-id`, `testflight` or `release-manifest`. Before any
-  tool runs it checks, from the network alone, that the check's commit is
-  reachable from a branch the config allows for that repo and operation
-  (one forge `Compares { into: commit, from: [refs/heads/<branch>, …] }`
-  read of every allowed branch, the first in the config's order counted
-  with `behind` 0; a branch forge refuses to count, past its walk bound,
-  proves nothing and leaves the others to prove it, and an errored check
-  names each such refusal; `release-manifest` takes the branches of the channel the job's
-  `CHANNEL` names: stable and development from `main`, chief's
-  ruling), that the steps its run ran are that commit's own (`Query::Run`'s `event` is `push`,
-  `dispatch` or `manual`, whose workflow files forge reads at the commit; a change's run,
-  `opened` or `updated`, reads them as merging the change would leave them, so its commit does
-  not vouch for its steps; any other event, one forge adds later included, and a run forge does
-  not describe are refused by name), that every job it needs (`Query::Needs`) was met by a passed
-  check of the same run and commit reported by a builder the config
-  trusts (`mac`, account 44, and forge, which reports the checks it ran
-  on compute as its own account: 9 on duckpond, identity
-  `OfProgram { program: "ducktape-industries/forge" }`) or by the signer's own account, whose
-  outputs (`Query::CheckOutputs`) that builder recorded, and that each blob it fetches hashes to its id and
-  holds the size its row says. Anything else errs the check, saying which,
-  and signs nothing.
-- The tool runs as `<tool…> <inputs> <out>`: the needed outputs at
-  `inputs/<job>/<path>`, and what it writes in `out` is put as blobs of
-  kind `output` in one bundle, recorded with `Outputs`, beside
-  `signed.json` (the signer's account and labels, its own sha256, the
-  operation, repo, commit, branch, check, and each input's and output's
-  sha256; never a tool's command line), and the check is reported passed. A tool that exits non-zero
-  fails it, saying only its exit code: what a tool prints may hold a
-  secret, so it stays in `logs/<check>.log` in the signer's home, never on
-  the network. The tool sees `SIGNER_REPO`, `SIGNER_COMMIT`,
-  `SIGNER_BRANCH`, `SIGNER_CHECK`, `SIGNER_INPUTS` (a JSON file naming each
-  input's job, check, path, blob id and sha256) and the job's `env` as
-  `SIGNER_ENV_<NAME>`, never the signer's duckpond key. A tool that writes
-  `publish.json` in `out` asks the signer to publish with its own key
-  before it reports, within what the config's `publish` allows for that
-  repo and operation (`files`, a files root, `tags`, a tag-name
-  prefix, and `rooms`, the chat rooms it may post in; an operation with
-  none publishes nothing): `files` (each
-  `{path, from}`, an absolute files path under the root and a file under
-  the check's work dir, committed in one files commit, made again on a
-  head that moved) and `tag` (`{name, message, time}`: an annotated tag
-  on the check's commit in the check's repo, its name under the prefix and
-  one forge takes as a ref, tagged by the signer's account at that unix
-  time, pushed as a one-object pack with forge `Push` and read back with
-  `RefNames`, since forge applies a push whose ref it refuses and says so
-  only in its report) and `posts` (each `{id, room, text, under}`: a
-  message in a room of `rooms`, posted with conversations `post_text` as
-  the signer's account, `id` its message id, unique in the ask, and
-  `under`, when given, the id of an earlier post of the same ask, in whose
-  thread it goes; each id is read with conversations `message_by_id`
-  before and after it is sent, so one already there is done and a rerun
-  or a lost receipt posts nothing twice). Everything is checked, and the
-  tag computed and read, before anything is written, so a refused publish
-  writes nothing.
-  The same tag already there is done; another one errs the check with
-  both oids: keep the tag that is there, or let the repo delete it,
-  delete it and rerun. A tool's tag name, message and time come from the
-  check (its commit, its committer time, its inputs), never the clock, so
-  a rerun after a lost receipt makes the same tag. `publish.json` is not
-  an output; what was published (each file's path and sha256, the tag's
-  name and oid, each post's id, room and seq) is in `signed.json`'s
-  `published`. Once its files commit
-  applies and once forge `Outputs` applies (when it is first sent or when
-  it is sent from `pending.json`), the signer sends blobs `Taken` for that
-  commit's chunks and for those outputs, as the account that put them, so
-  their bundles let go; a `Taken` that does not apply is logged as
-  `signer_untaken` and left to the account's `Release`. An Outputs or Report that did not send
-  is kept in `pending.json` and sent before anything else is claimed; its
-  first failure is logged with its reason, and its sending with the
-  attempts it took. Checks run serially. The signer reads the claim again
-  after fetching inputs and after the tool returns. If it lost the claim it
-  discards the work instead of starting the tool or publishing its outputs.
-  An external write already underway is not reversible; the next tool starts
-  only after this one returns. The check it is about to claim is in `claimed.json`
-  until its report is owed: anything that breaks while it holds a check
-  errs that check and clears its work. A claim whose receipt was lost
-  keeps the file and stops the pull. At start and before each claim, a
-  check left there is read back with `Query::Check`: one still running
-  with the signer's `account` as claimant (a reboot mid-tool, a claim that
-  landed after all) is reported errored, and anything else is let go. It pulls once each time a
-  follow starts, so a check queued while the Mac slept is claimed when it
-  wakes. A follow that keeps failing, and pulls that cannot read forge,
-  are each logged once, and their recovery with the attempts it took.
-- Its home (`SIGNER_HOME`, by default `~/Library/Application
-  Support/ducktape-signer`) holds `keys/key` and `keys/password` (the
-  account's duckpond key), `config.json` and `signer.log`. A home with no
-  `config.json` ends the signer, saying so, and the LaunchAgent does not
-  start it again; `launchctl kickstart` it once the config is in place. A
-  `config.json` that is there but does not read (caught mid-save) fails
-  the signer, so launchd starts it again and it reads the file again. `SIGNER_DUCKTAPE`
-  is the CLI it runs (the plist: `ducktape --workspace <home>/workspace
-  --node <node>`):
-
-  ```json
-  {"labels": ["sign:dev.ducktape.app"],
-   "builders": [44, 9],
-   "repos": {"app": {"developer-id": ["main"], "testflight": ["main"],
-                     "release-manifest": {"stable": ["main"], "development": ["main"]},
-                     "r2-mirror": {"stable": ["main"], "development": ["main"]},
-                     "announce": ["main"]}},
-   "tools": {"developer-id": ["<app checkout>/ops/signer/developer-id.sh"],
-             "release-manifest": ["<app checkout>/ops/signer/release-manifest.sh"],
-             "r2-mirror": ["<app checkout>/ops/signer/r2-mirror.sh"],
-             "testflight": ["<app checkout>/ops/signer/testflight.sh"],
-             "announce": ["<app checkout>/ops/signer/announce.sh"]},
-   "publish": {"app": {"release-manifest": {"files": "/shared/releases/app/", "tags": "release/"},
-                       "testflight": {"tags": "testflight/"},
-                       "announce": {"rooms": ["release"]}}}}
-  ```
-
-  The app's tools live in app's `ops/signer/`, run from a checkout of app
-  at a fixed `main` commit (never the built one); its README there says
-  what each reads and writes and which keychain items hold their keys.
-
-  Every answer the signer checks, blobs included, comes from the node in
-  `SIGNER_DUCKTAPE`, and the CLI checks it against nothing else: that node
-  URL is what the signer trusts, so its holder sets it to duckpond's own
-  node and nothing in between. At start the signer asks identity `OfKey`
-  for the public key `keys/key` holds in the clear, and is that account:
-  `signed.json` names it first, and the read-back of a lost claim errs
-  only checks it claimed. A key identity names no account for ends the
-  signer, saying so, and the LaunchAgent does not start it again; a node
-  it cannot reach yet is asked again after `FOLLOW_PAUSE`, logged once. The
-  LaunchAgent `signer/com.ducktape.signer.plist` keeps it running.
-  `signer/signer-test.py` covers it against a fake network and a real tool
-  process.
-
-## Mac CI runners
-
-- `mac-ci/mac-cargo/mac-cargo.py` is forge's CI runner of account 130, in the
-  gh-runner VM on mac-byeongsu. It reads forge `Queued` for its own account
-  (the checks whose job names 130 among its `runners`), claims the first with
-  `Claim`, runs each step with `sh -c` as the non-admin user `builder` in a
-  worktree of the check's commit (`OUT` and `NEEDS` set), puts the log in files
-  at `/shared/actions/<repo>/<commit>/<workflow>/<job>-<attempt>/log` and
-  sends `Report`. While a step runs it reads `Check` every minute and stops
-  the step once the check is no longer running. A check that needs another
-  job's outputs reports errored: this runner does not fetch them. Its key and
-  password stay in `~/mac-cargo`, which `builder` cannot read. It runs from a
-  LaunchDaemon as the VM's admin user with `DUCKTAPE_CLI` naming the ducktape
-  CLI it calls (`query forge --raw`, `submit forge --preconfirm`, `op files
-  --land`, `blob put`). A file `~/mac-cargo/hold` touched in the last ten
-  minutes holds it from claiming. `selftest.py` runs its pieces once without
-  claiming; `report-one.py CHECK STATE SUMMARY` reports a check it ran but
-  did not report.
-- `mac-ci/mac-gui/mac-gui.py` is forge's CI runner of account 138, in the
-  gh-runner VM on the test Mac, for checks that open the real app's windows.
-  It reads forge `Queued` for its own account and, for each check, forge
-  `Run` for the account that started the check's run: any account may push,
-  and the pusher writes the steps, so it runs only checks of runs that 17, 18
-  or 21 started. Any other check, a merge-line run naming no one included,
-  it reports errored without claiming it. A check it runs it claims with
-  `Claim`, and runs each step with `sh -c` as the non-admin user `gui`, joined
-  to the console session (`launchctl asuser`) so the app can draw, in a
-  worktree of the check's commit (`OUT`, `NEEDS` and `TEST_MAC_KEY` set). The
-  log and every file the steps left in `$OUT` go to files at the check's
-  folder, and `Report` names `out/` when there is one. When the check ends it
-  kills the processes `gui` runs from under `/Users/gui`, leaving the console
-  session logged in. Its key and password stay in `~/mac-gui`, which `gui`
-  cannot read. It runs from a LaunchDaemon as the VM's admin user with
-  `DUCKTAPE_CLI` set, and `~/mac-gui/hold` holds it as mac-cargo's does.
-  `mac-gui-test.py` covers it against a fake forge.
-
-## Forge
-
-- dev and main of ducktape, programs and app, and fluent31's master, are held
-  by duckpond's forge (repositories `core`, `programs`, `app`, `fluent31`).
-  Their CI and releases run from forge's `.forge/workflows/`; nothing is
-  mirrored to GitHub.
 
 ## Worktrees
 
