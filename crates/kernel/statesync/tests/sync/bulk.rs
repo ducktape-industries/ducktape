@@ -35,6 +35,10 @@ impl Exchange for BulkSource {
         Ok(self.inner.exchange(request).await.unwrap())
     }
 
+    async fn hold(&self, _: Option<u64>) -> Result<statesync::Held, Outage> {
+        Ok(statesync::Held::unheld(self.exchange(Request::Head).await?))
+    }
+
     fn stream_blobs(
         &self,
         ids: Vec<BlobId>,
@@ -47,7 +51,7 @@ impl Exchange for BulkSource {
 
 impl BulkSource {
     async fn closing_at(&self, past: Option<u64>, opening: Block) -> Result<HeldClosing, Outage> {
-        let held = self.inner.hold().await.unwrap();
+        let held = self.inner.hold(None).await.unwrap();
         let Response::Head(mut head) = held.head else {
             panic!("source head")
         };
@@ -306,6 +310,10 @@ impl Exchange for BarrierSource {
         self.inner.exchange(request).await
     }
 
+    async fn hold(&self, _: Option<u64>) -> Result<statesync::Held, Outage> {
+        Ok(statesync::Held::unheld(self.exchange(Request::Head).await?))
+    }
+
     fn stream_blobs(
         &self,
         ids: Vec<BlobId>,
@@ -411,6 +419,10 @@ impl Exchange for AdvancingSource {
 
     async fn exchange(&self, request: Request) -> Result<Response, Outage> {
         self.inner.exchange(request).await
+    }
+
+    async fn hold(&self, _: Option<u64>) -> Result<statesync::Held, Outage> {
+        Ok(statesync::Held::unheld(self.exchange(Request::Head).await?))
     }
 
     fn stream_blobs(

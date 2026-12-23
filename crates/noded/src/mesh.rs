@@ -4,38 +4,24 @@ use std::time::Duration;
 
 use abi::kernel::validators::Member;
 use commonware_codec::{Copying, DecodeExt as _};
+use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
-use commonware_cryptography::{ChaCha20Poly1305, Signer as _};
 use commonware_p2p::authenticated::lookup::{Config, Declared, Network, Oracle, Receiver, Sender};
 use commonware_p2p::{Address, AddressableManager as _, AddressableTrackedPeers, Ingress};
 use commonware_runtime::{Handle, Quota};
-use commonware_stream::{SakeCups, cups, sake};
 use commonware_utils::ordered::Map;
 use commonware_utils::{NZU32, NZUsize, hostname};
 use consensus::channel::{BACKFILL, BROADCAST, CERTIFICATE, RELAY, RESOLVER, VOTE};
 use consensus::{Cadence, EngineChannels, MarshalLanes};
 
 use crate::endpoint::Endpoint;
+use crate::handshake;
 use crate::link::Linked;
 use crate::transport::{self, Bridges};
 use crate::{Context, Result};
 
 pub const QUOTA_PER_SECOND: u32 = 1024;
 const MAILBOX: usize = 1_000;
-const SYNCHRONY_BOUND: Duration = Duration::from_secs(5);
-const MAX_HANDSHAKE_AGE: Duration = Duration::from_secs(10);
-
-type Handshake = SakeCups<PrivateKey, ChaCha20Poly1305>;
-
-fn handshake(signer: PrivateKey) -> Handshake {
-    let sake = sake::Sake {
-        signer,
-        synchrony_bound: SYNCHRONY_BOUND,
-        max_handshake_age: MAX_HANDSHAKE_AGE,
-        version: sake::Version::V0,
-    };
-    Handshake::new(sake, cups::Version::V0)
-}
 
 pub fn ping_frequency(cadence: Cadence) -> Duration {
     Duration::from_millis(cadence.block_time_ms()) * 5
@@ -86,7 +72,7 @@ impl<E: Context> Mesh<E> {
         let me = identity.public_key();
         let listen = listener.local_addr()?;
         let mut config = Config::local(
-            handshake(identity),
+            handshake::upgrade(identity, context.child("dates")),
             namespace,
             listen,
             peers,
@@ -111,7 +97,7 @@ impl<E: Context> Mesh<E> {
             certificate: network.register(CERTIFICATE, quota),
             resolver: network.register_stated(RESOLVER, quota),
         };
-        let relay = network.register(RELAY, quota);
+        let relay = network.register_stated(RELAY, quota);
         let declared = network.declared();
         let running = network.start();
         let tracker = Tracker {
@@ -222,6 +208,7 @@ impl Tracker {
 mod tests {
     use commonware_p2p::Provider as _;
     use commonware_runtime::{Runner as _, tokio};
+    use node::Steady;
 
     use super::*;
 
@@ -262,8 +249,15 @@ mod tests {
         tokio::Runner::default().start(|context| async move {
             let listen = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let identity = PrivateKey::from_seed(0);
-            let (_mesh, mut tracker, _, _, _) =
-                Mesh::start(context, identity, b"mesh", listen, 3, cadence()).unwrap();
+            let (_mesh, mut tracker, _, _, _) = Mesh::start(
+                Steady::new(context),
+                identity,
+                b"mesh",
+                listen,
+                3,
+                cadence(),
+            )
+            .unwrap();
             let members: Vec<Member> = (1..=foreign)
                 .map(|seed| Member {
                     key: PrivateKey::from_seed(seed).public_key().as_ref().to_vec(),
@@ -291,7 +285,7 @@ mod tests {
         tokio::Runner::default().start(|context| async move {
             let listen = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let (mesh, mut tracker, _, _, _) = Mesh::start(
-                context,
+                Steady::new(context),
                 PrivateKey::from_seed(0),
                 b"mesh",
                 listen,

@@ -11,6 +11,8 @@ use abi::kernel::validators;
 use abi::role;
 use abi::role::reads::{self, Entry, Op, Read, Row, State};
 use abi::{BlobId, Outcome, Receipt, Refusal, Scan, reason};
+use commonware_cryptography::Signer as _;
+use commonware_cryptography::ed25519::PrivateKey;
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 use fixture_awaiter::{Finished, Plan};
 use fixture_wasm::{AWAITER, AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, PROGRAMS, VALSET};
@@ -393,9 +395,10 @@ fn any_validator_answers_a_read_and_the_first_answer_ends_it() {
 fn a_member_that_joined_by_invite_answers_no_read() {
     const RESIDENT: &[u8] = b"resident";
     const EPOCH: u64 = 4;
+    let seated = PrivateKey::from_seed(1).public_key();
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();
-        let mut founding = genesis(&[V1]);
+        let mut founding = genesis(&[seated.as_ref()]);
         founding.epoch_length = EPOCH;
         let founded = Host::found(context, "net", dir.path(), block_id(0), founding);
         let mut host = founded.await.unwrap().0;
@@ -419,7 +422,7 @@ fn a_member_that_joined_by_invite_answers_no_read() {
             let made_up = Refusal::new(reason::INVALID_INPUT, "made up");
             let answers = vec![
                 answer_at(RESIDENT, id, asked, Err(made_up.clone())),
-                answer_at(V1, id, asked, Err(made_up)),
+                answer_at(seated.as_ref(), id, asked, Err(made_up)),
             ];
             let block = apply(&mut host, asked + 1, answers).await;
             assert_eq!(refusal(&block.submissions[0]).reason, reason::UNAUTHORIZED);

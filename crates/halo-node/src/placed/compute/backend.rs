@@ -8,7 +8,9 @@ use std::path::{Component, Path, PathBuf};
 
 use abi::BlobId;
 use abi::role::halo::{Content, Place, Step, Steps};
+use tokio::sync::watch;
 
+use super::decide::{self, Ending, STOPPED};
 use super::wrap::{self, Seen};
 use super::{Machine, Sentence as _, Talk};
 
@@ -260,18 +262,28 @@ pub async fn opened(dir: &Path) -> Result<super::log::Log, String> {
     super::log::Log::create(&dir.join("log")).sentence()
 }
 
-pub async fn placed(tree: &Path, places: &[Place], talk: &Talk) -> Result<(), String> {
+pub async fn placed(
+    tree: &Path,
+    places: &[Place],
+    talk: &Talk,
+    stop: &mut watch::Receiver<Ending>,
+) -> Result<(), String> {
     for place in places {
         let at = in_tree(tree, &place.path)?;
-        let bytes = match &place.content {
-            Content::Blob(id) => blob_body(*id, talk).await?,
-            Content::Chunks(chunks) => joined_chunks(chunks, talk).await?,
-            Content::Bytes(bytes) => bytes.clone(),
-        };
+        let bytes = decide::unless_ended(stop, Ending::Running, content(&place.content, talk));
+        let bytes = bytes.await.map_err(|_| STOPPED.to_owned())??;
         let exec = place.exec;
         blocking(move || written(&at, &bytes, exec)).await?;
     }
     Ok(())
+}
+
+async fn content(content: &Content, talk: &Talk) -> Result<Vec<u8>, String> {
+    match content {
+        Content::Blob(id) => blob_body(*id, talk).await,
+        Content::Chunks(chunks) => joined_chunks(chunks, talk).await,
+        Content::Bytes(bytes) => Ok(bytes.clone()),
+    }
 }
 
 async fn joined_chunks(chunks: &[BlobId], talk: &Talk) -> Result<Vec<u8>, String> {

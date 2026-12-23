@@ -15,14 +15,17 @@ use std::sync::Arc;
 
 use abi::role::halo::Capability;
 use axum::Router;
+use commonware_cryptography::Signer as _;
 use node_home::{HaloNode, Workspace};
 
 pub use join::LocalMember;
 pub use light::{LightNode, Seek, Sought};
 
 pub const LISTED: &str = node_client::wire::route::LISTED;
+pub const TAKEN_OFF: &str = "the network took this halo off its list: start it again to ask once more, under a new identity.key if its owner had claimed it";
 pub use placed::{
-    Captured, Desktop, FILE_CHILD, KEEP, answer_confined, confine, delegated, enter, keep, lead,
+    Captured, Desktop, Doors, FILE_CHILD, KEEP, Registration, answer_confined, confine, delegated,
+    door_routes, enter, keep, lead,
 };
 pub use tunnel::Tunnel;
 pub use verb::{CHILD_VERBS, child_verb};
@@ -79,17 +82,34 @@ fn opened(named: &[String]) -> Result<Vec<std::path::PathBuf>> {
     named.iter().map(folder).collect()
 }
 
+/// Whether a serving halo reaches its network, told each time it changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// It holds a link to a member.
+    Reached,
+    /// It holds none, and why; it goes on waiting for one.
+    Away(String),
+}
+
+pub type Reaching = Arc<dyn Fn(Reach) + Send + Sync>;
+
 pub struct Service {
     joined: HaloNode,
+    accepts: Vec<Capability>,
+    opens: Vec<std::path::PathBuf>,
     local: Option<mesh::LocalRoute>,
 }
 
-impl From<HaloNode> for Service {
-    fn from(joined: HaloNode) -> Self {
-        Self {
+impl TryFrom<HaloNode> for Service {
+    type Error = Error;
+
+    fn try_from(joined: HaloNode) -> Result<Self> {
+        Ok(Self {
+            accepts: accepted(joined.accepts.as_deref())?,
+            opens: opened(&joined.opens)?,
             joined,
             local: None,
-        }
+        })
     }
 }
 
@@ -97,22 +117,26 @@ impl From<HaloNode> for Service {
 pub async fn serve<E: commonware_runtime::Metrics>(
     context: &E,
     workspace: Workspace,
-    service: impl Into<Service>,
+    service: Service,
     http: std::net::TcpListener,
     relay: Option<std::net::TcpListener>,
     udp: std::net::UdpSocket,
-    listed: tokio::sync::watch::Sender<bool>,
+    registration: tokio::sync::watch::Sender<Registration>,
     _hold: &node_home::Hold,
     desktop: Option<Arc<dyn Desktop>>,
     web: node_home::Web,
+    reach: Reaching,
+    doors: Doors,
 ) -> Result<()> {
     let key = workspace.identity()?;
     let [member, attached] = mesh::tunnels(workspace.dir())?;
     let client = member.client()?.asking_as(key.clone());
     let Service {
         joined: halo_node,
+        accepts,
+        opens,
         local,
-    } = service.into();
+    } = service;
     let light = halo_node
         .trusts(workspace.settings()?.light)?
         .map(|settings| LightNode::open(&workspace, &settings, &client))
@@ -133,15 +157,21 @@ pub async fn serve<E: commonware_runtime::Metrics>(
             }
         });
     }
-    let listing = listed.subscribe();
-    let doors = placed::Doors::default();
+    let listing = registration.subscribe();
     let routes = attached::routes(attached.client()?)
-        .merge(listed_route(listing))
-        .merge(placed::door_routes(doors.clone()));
+        .merge(listed_route(listing, key.public_key().as_ref()))
+        .merge(door_routes(doors.clone()));
     let tunnels = [member, attached];
     let book = mesh::book::Book::open(workspace.dir());
     let network = halo_node.chain_id.clone();
-    let mesh = mesh::Mesh::join(
+    http.set_nonblocking(true)?;
+    let listener = tokio::net::TcpListener::from_std(http)?;
+    let app = web
+        .served(Router::new().merge(routes))
+        .layer(node_home::cors());
+    let serving = axum::serve(listener, app).into_future();
+    tokio::pin!(serving);
+    let joining = mesh::Mesh::join(
         context,
         key.clone(),
         book,
@@ -152,16 +182,13 @@ pub async fn serve<E: commonware_runtime::Metrics>(
         light.clone(),
         tunnels,
         moving,
-    )
-    .await?;
-    http.set_nonblocking(true)?;
-    let listener = tokio::net::TcpListener::from_std(http)?;
-    let app = web
-        .served(Router::new().merge(routes))
-        .layer(node_home::cors());
-    let serving = axum::serve(listener, app).into_future();
-    let accepts = accepted(halo_node.accepts.as_deref())?;
-    let ready = placed::checked(opened(&halo_node.opens)?).await;
+        &reach,
+    );
+    let mesh = tokio::select! {
+        served = &mut serving => return served.map_err(Error::from),
+        joined = joining => joined?,
+    };
+    let ready = placed::checked(opens).await;
     let host = light.map(|light| {
         placed::Host::new(
             placed::NodeApi {
@@ -174,7 +201,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
             workspace.dir().to_path_buf(),
             &mesh.halo,
             ready,
-            listed,
+            registration,
             accepts,
             desktop,
             way_moves,
@@ -184,6 +211,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
     let heads = host.as_ref().map(placed::Host::heads);
     Box::pin(async move {
         let lost = mesh.halo.endpoint_lost();
+        let ways = mesh.ways();
         let relaying = mesh.halo.relaying();
         tokio::select! {
             () = lost => {
@@ -196,6 +224,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
             }
             served = serving => served.map_err(Error::from),
             relayed = relayed(relay, relaying) => relayed,
+            told = mesh::reach_told(ways, reach) => told,
             kept = mesh.keep(client, heads) => kept,
             hosted = placed::hosted(host) => hosted,
         }
@@ -212,22 +241,38 @@ async fn relayed(relay: Option<std::net::TcpListener>, relaying: halo::Relaying)
     relaying.serve(listener).await.map_err(Error::from)
 }
 
-fn listed_route(listing: tokio::sync::watch::Receiver<bool>) -> Router {
+#[derive(Clone)]
+struct Listing {
+    registration: tokio::sync::watch::Receiver<Registration>,
+    halo: String,
+}
+
+fn listed_route(registration: tokio::sync::watch::Receiver<Registration>, halo: &[u8]) -> Router {
+    let listing = Listing {
+        registration,
+        halo: node_client::wire::listed_as(halo),
+    };
     Router::new()
         .route(LISTED, axum::routing::get(answered_listed))
         .with_state(listing)
 }
 
 async fn answered_listed(
-    axum::extract::State(mut listing): axum::extract::State<tokio::sync::watch::Receiver<bool>>,
-) -> (axum::http::StatusCode, &'static str) {
-    match listing.wait_for(|listed| *listed).await {
-        Ok(_) => (axum::http::StatusCode::OK, "listed"),
-        Err(_) => (
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            "this halo hosts no placements, so it never lists itself",
-        ),
-    }
+    axum::extract::State(mut listing): axum::extract::State<Listing>,
+) -> (axum::http::StatusCode, String) {
+    let settled = listing
+        .registration
+        .wait_for(|at| *at != Registration::Unasked);
+    let why = match settled.await.map(|at| *at) {
+        Ok(Registration::Asked | Registration::Held) => {
+            return (axum::http::StatusCode::OK, listing.halo);
+        }
+        Ok(Registration::TakenOff) => TAKEN_OFF,
+        Ok(Registration::Unasked) | Err(_) => {
+            "this halo hosts no placements, so it never lists itself"
+        }
+    };
+    (axum::http::StatusCode::SERVICE_UNAVAILABLE, why.to_owned())
 }
 
 pub fn reachable_base(bound: std::net::SocketAddr) -> String {

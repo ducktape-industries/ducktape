@@ -541,10 +541,9 @@ impl Reads {
                 reason::CORRUPT,
                 format!("the activity index did not open: {why}"),
             ),
-            Standing::Opening | Standing::Open(_) => Refusal::new(
-                reason::NOT_YET,
-                "the activity index is still opening",
-            ),
+            Standing::Opening | Standing::Open(_) => {
+                Refusal::new(reason::NOT_YET, "the activity index is still opening")
+            }
         }
     }
 }

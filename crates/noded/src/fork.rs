@@ -9,7 +9,7 @@ use commonware_utils::Acknowledgement as _;
 use commonware_utils::acknowledgement::Exact;
 use host::protocol::Recovery;
 use host::{ForkParent, Host, Tip};
-use node::Block;
+use node::{Block, Steady};
 use state::Storage;
 use tokio::sync::{mpsc, oneshot};
 
@@ -17,7 +17,7 @@ use crate::home::runtime_config;
 use crate::pool::Pooling;
 use crate::run::Delivery;
 use crate::wire::NODE_CONTRACT;
-use crate::{Context, Error, Result, millis};
+use crate::{Context, Error, Result};
 use crate::{Descriptor, Stamp, Workspace};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,9 +31,12 @@ pub fn fork(from: &Workspace, to: &Workspace) -> Result<Forked> {
     let descriptor = from.descriptor()?;
     let record = Recovery::read(from.dir())?;
     let locked = Storage::open(&from.dir().join(host::STATE_DIR)).map_err(host::Error::from)?;
-    let parent = Runner::new(runtime_config(from))
-        .start(|context| stopped(context, from, &descriptor.network, locked, record))?;
-    Runner::new(runtime_config(to)).start(|context| branched(context, parent, descriptor, to))
+    let parent = Runner::new(runtime_config(from)).start(|context| {
+        let context = Steady::new(context);
+        stopped(context, from, &descriptor.network, locked, record)
+    })?;
+    Runner::new(runtime_config(to))
+        .start(|context| branched(Steady::new(context), parent, descriptor, to))
 }
 
 async fn stopped<E: Context>(
@@ -44,7 +47,8 @@ async fn stopped<E: Context>(
     record: Recovery,
 ) -> host::Result<ForkParent> {
     let proof = record.verify()?;
-    let host = Host::recover_over(context, network, from.dir(), locked, Some(proof)).await?;
+    let now = context.date_ms();
+    let host = Host::recover_over(context, network, from.dir(), locked, Some(proof), now).await?;
     host.fork_parent(record)
 }
 
@@ -60,7 +64,7 @@ async fn branched<E: Context>(
     std::fs::create_dir_all(to.dir())?;
     crate::home::clear_unfounded(to, &[node_home::RUNTIME])?;
     parent
-        .branch(context.child("host"), to.dir(), &network)
+        .branch(context.child("host"), to.dir(), &network, context.date_ms())
         .await?;
     to.identity_or_create(&mut context)?;
     let forked = Descriptor {
@@ -180,7 +184,7 @@ async fn advanced<E: Context>(context: &E, driving: &mut Driving<E>, advance: Ad
 
 async fn built<E: Context>(context: &E, driving: &mut Driving<E>) -> bool {
     let after = driving.last.as_ref().map_or(0, |last| last.time);
-    let time = millis(context).max(after);
+    let time = context.date_ms().max(after);
     let unapplied: Vec<Arc<Block>> = driving.last.iter().cloned().collect();
     let Some(block) = driving.pool.build(driving.parent, unapplied, time).await else {
         return false;
@@ -206,7 +210,7 @@ mod tests {
     use commonware_runtime::tokio::Runner;
     use host::Tip;
     use host::protocol::Recovery;
-    use node::Node;
+    use node::{Node, Steady};
     use state::{Rows, commitment_name};
 
     use super::fork;
@@ -221,16 +225,22 @@ mod tests {
         Runner::new(runtime_config(workspace)).start(|mut context| async move {
             let key = workspace.identity_or_create(&mut context).unwrap();
             let founding = pack(packed.path(), NETWORK, key.public_key().as_ref());
-            crate::run::founded(context, workspace, founding, packed.path(), None)
-                .await
-                .unwrap();
+            crate::run::founded(
+                Steady::new(context),
+                workspace,
+                founding,
+                packed.path(),
+                None,
+            )
+            .await
+            .unwrap();
         });
     }
 
     fn standing(workspace: &Workspace) -> (Tip, [u8; 32]) {
         Runner::new(runtime_config(workspace)).start(|context| async move {
             let network = workspace.descriptor().unwrap().network;
-            let node = Node::open(context, &network, workspace.dir()).await;
+            let node = Node::open(Steady::new(context), &network, workspace.dir()).await;
             let node = node.unwrap();
             (node.tip().unwrap(), node.host().root().unwrap().0)
         })
@@ -238,7 +248,8 @@ mod tests {
 
     fn unindexed(workspace: &Workspace) {
         Runner::new(runtime_config(workspace)).start(|context| async move {
-            let node = Node::open(context, NETWORK, workspace.dir()).await.unwrap();
+            let node = Node::open(Steady::new(context), NETWORK, workspace.dir());
+            let node = node.await.unwrap();
             let store = node.host().store();
             for program in store.programs() {
                 let name = commitment_name(store.name(), program);
@@ -275,7 +286,8 @@ mod tests {
         let child = &Workspace::at(home.path().join("child"));
         founded(parent);
         Runner::new(runtime_config(parent)).start(|context| async move {
-            let running = Node::open(context, NETWORK, parent.dir()).await.unwrap();
+            let running = Node::open(Steady::new(context), NETWORK, parent.dir());
+            let running = running.await.unwrap();
             let refused = fork(parent, child);
             let locked = matches!(
                 refused,

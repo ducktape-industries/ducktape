@@ -32,7 +32,6 @@ async fn opened() -> (Arc<Session>, Node) {
     let session = Session {
         open: tokio::sync::Mutex::new(Some(Open { asks, driving })),
         asked: AtomicU64::new(1),
-        sockets: AtomicU64::new(1),
     };
     (Arc::new(session), node)
 }

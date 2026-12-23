@@ -25,7 +25,10 @@ under `ops/`.
 - A tag a frame or a program can ask the kernel with (a signature scheme, a
   `HostOp`, a `$reads` or `$carrier` act, anything inside them) names the
   version it began at in `abi::began::LATER`. A block below that version reads
-  the tag as a build that never knew it does. The wasm imports
+  the tag as a build that never knew it does. A tag a published stable release
+  reads at a version began no later than it: a stable reaches a person's own
+  node by itself, so both builds run one network at one version, and a later
+  row would split it. The wasm imports
   `host_call`, `host_take` and `host_park` are the whole set, so a new host
   function is a `HostOp`; another import would load on some builds only.
 - Extend live wire contracts. Do not add speculative compatibility paths or
@@ -41,7 +44,17 @@ under `ops/`.
   control messages and the lanes' messages are append-only the same way: a new
   message is a new variant at the end, an existing one keeps its layout, and a
   reader skips a message it does not decode. `docs/growing-shapes.md` has the one
-  form every shape takes that a reader built earlier must still read. `ducktape roll` stamps a new contract only once every client channel
+  form every shape takes that a reader built earlier must still read.
+- No core change needs a program's Set, a vote or another node's update to keep
+  what works today working. A stable reaches running nodes by itself, one computer
+  at a time, on networks nobody can tell an order to. What is new between nodes,
+  or asked of a program, falls back to what the older side answers: offer the new
+  form, and take its refusal for the answer of an older build
+  (`noded::live::lane::after`). A rule that must close on an older computer is
+  the program's to switch, by what it writes on the chain, and never waits for
+  every node. A change to what crosses the wire is held by a test whose peer is
+  the older build (`live/tests/older.rs`).
+- `ducktape roll` stamps a new contract only once every client channel
   has published a build for it (eddy, duckpond #engineering 8475).
 - Every route and message of `/v1` is written once, in `crates/node-wire`, over
   `abi`, borsh and serde alone so a browser app links it. A client that reads a node

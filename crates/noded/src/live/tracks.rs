@@ -20,7 +20,7 @@ use abi::live::{Grant, pattern_covers};
 
 use super::grants::{Act, watch_patterns};
 use super::lane::ToPeer;
-use super::said::{Said, Topic, Voice, Word};
+use super::said::{Borne, Said, Topic, Voice, Word, Wording, Words};
 use super::session::{Out, Outlet};
 use super::table::Dirty;
 
@@ -54,16 +54,14 @@ pub enum Subscriber {
 }
 
 /// What is sent as a step's outcome: to a session here; over the live lane to one node, or an
-/// announce to every member; a session nudged to re-read what it holds (a hand-over took its
-/// publication with no word); or an outlet closed. Closing is an effect like any other, so its
+/// announce to every member; or an outlet closed. Closing is an effect like any other, so its
 /// order against the sends before it is owned by the one executor (a `GoAway` is queued before
 /// the close that follows it).
 #[derive(Debug)]
 pub enum Effect {
     Send(Outlet, Out),
-    Lane(PublicKey, ToPeer),
-    Announce(Forward),
-    Nudge(Outlet),
+    Lane(Box<PublicKey>, ToPeer),
+    Announce(Words),
     Close(Outlet, &'static str),
 }
 
@@ -98,6 +96,11 @@ pub struct Published {
     /// Whom each node among them is sent the track for: the listeners it asks for that the
     /// chain bears out, never none.
     listeners: HashMap<PublicKey, BTreeSet<Option<ListenerId>>>,
+    /// How many a node's ask in the plain words stands for, by its own word.
+    behind: HashMap<PublicKey, u32>,
+    /// The subscribers here of a remote track with no proof to show its publisher's node, which
+    /// asks for them in the plain words.
+    unproven: BTreeSet<SessionId>,
     /// Groups that were in flight when a `Next` subscriber joined: it joined after their object
     /// 0, so it hears nothing of them and gets the next group whole, from its object 0. MoQ's
     /// "the next group".
@@ -134,6 +137,8 @@ impl Published {
             latest: None,
             subscribers: Vec::new(),
             listeners: HashMap::new(),
+            behind: HashMap::new(),
+            unproven: BTreeSet::new(),
             skip: HashMap::new(),
             pending: Vec::new(),
             told: 0,
@@ -144,15 +149,26 @@ impl Published {
 
     /// The track's subscribers, every listener behind a node counted.
     fn count(&self) -> u32 {
-        let count: usize = self
-            .subscribers
-            .iter()
-            .map(|subscriber| match subscriber {
-                Subscriber::Local { .. } => 1,
-                Subscriber::Node { peer, .. } => self.listeners.get(peer).map_or(0, BTreeSet::len),
+        let behind = |peer| {
+            let listeners = self.listeners.get(peer).into_iter().flatten();
+            listeners.fold(0u32, |count, listener| {
+                count.saturating_add(match listener {
+                    Some(_) => 1,
+                    None => self.behind.get(peer).copied().unwrap_or(1),
+                })
             })
-            .sum();
-        count as u32
+        };
+        self.subscribers.iter().fold(0, |count, subscriber| {
+            count.saturating_add(match subscriber {
+                Subscriber::Local { .. } => 1,
+                Subscriber::Node { peer, .. } => behind(peer),
+            })
+        })
+    }
+
+    fn locals(&self) -> u32 {
+        let local = |subscriber: &&Subscriber| matches!(subscriber, Subscriber::Local { .. });
+        self.subscribers.iter().filter(local).count() as u32
     }
 
     /// The cached group a late joiner gets: one complete, or one still being written, which
@@ -182,6 +198,7 @@ pub struct Recheck {
     pub from: PublicKey,
     pub topic: Topic,
     pub voice: Arc<Voice>,
+    pub member: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -276,24 +293,15 @@ impl Ask {
 
 pub struct Session {
     pub account: Account,
-    /// Whose session it is, as this node shows it to the others.
-    pub speaker: Speaker,
+    /// Whose session it is, as this node shows it to the others; `None` for a guest whose
+    /// carrier gave no proof to show.
+    pub speaker: Option<Speaker>,
     pub outlet: Outlet,
     pub published: HashMap<RequestId, Track>,
     pub subscribed: HashMap<RequestId, Track>,
     pub watching: HashMap<RequestId, String>,
     /// The asks refused for want of a grant alone, held until a block's grant covers them.
     pub waiting: HashMap<RequestId, Ask>,
-}
-
-impl Session {
-    /// Nothing held and nothing waiting: a waiting ask keeps its session as a track does.
-    pub fn idle(&self) -> bool {
-        self.published.is_empty()
-            && self.subscribed.is_empty()
-            && self.watching.is_empty()
-            && self.waiting.is_empty()
-    }
 }
 
 #[derive(Clone)]
@@ -340,8 +348,7 @@ pub struct State {
     watches: HashMap<String, Vec<Watcher>>,
     sessions: HashMap<SessionId, Session>,
     next_session: SessionId,
-    /// When to re-open, once the node began to go away.
-    going_away: Option<u32>,
+    going_away: bool,
     /// What each peer says over the live lane. A remote track, and a peer's place among a local
     /// track's subscribers, are each here because a word in this table is borne out.
     said: HashMap<PublicKey, BTreeMap<Topic, Standing>>,
@@ -351,11 +358,9 @@ pub struct State {
     metrics: Metrics,
 }
 
-/// A session proven after the node began to go away: it hears when to re-open.
+/// A session proven after the node began to go away hears so and is closed.
 #[derive(Debug, PartialEq, Eq)]
-pub struct GoingAway {
-    pub in_ms: u32,
-}
+pub struct GoingAway;
 
 /// The first check that fails, in the order the checks are listed, is the refusal.
 fn first_refused(checks: &[(bool, Code)]) -> Option<Code> {
@@ -372,7 +377,10 @@ enum Taken {
 }
 
 pub fn unheard(from: PublicKey, request: RequestId, kind: u8) -> Effect {
-    Effect::Lane(from, ToPeer::Control(Forward::Unheard { request, kind }))
+    Effect::Lane(
+        Box::new(from),
+        ToPeer::Control(Forward::Unheard { request, kind }),
+    )
 }
 
 pub fn admissible_ask(chain: &str, ask: &Ask) -> bool {
@@ -403,7 +411,7 @@ impl State {
             watches: HashMap::new(),
             sessions: HashMap::new(),
             next_session: 1,
-            going_away: None,
+            going_away: false,
             said: HashMap::new(),
             resyncing: HashMap::new(),
             subscriptions: 0,
@@ -423,13 +431,12 @@ impl State {
         self.sessions.get(&id)
     }
 
-    /// When to re-open, once the node began to go away.
-    pub fn going_away(&self) -> Option<GoingAway> {
-        self.going_away.map(|in_ms| GoingAway { in_ms })
+    pub fn going_away(&self) -> bool {
+        self.going_away
     }
 
     pub fn gone(&self) -> bool {
-        self.going_away.is_some() && self.sessions.is_empty()
+        self.going_away && self.sessions.is_empty()
     }
 
     pub fn sessions(&self) -> impl Iterator<Item = (SessionId, &Session)> {
@@ -480,12 +487,12 @@ impl State {
     pub fn welcome(
         &mut self,
         account: Account,
-        speaker: Speaker,
+        speaker: Option<Speaker>,
         outlet: Outlet,
         datagrams: bool,
     ) -> (Result<SessionId, GoingAway>, Vec<Effect>) {
-        if let Some(in_ms) = self.going_away {
-            return (Err(GoingAway { in_ms }), Vec::new());
+        if self.going_away {
+            return (Err(GoingAway), Vec::new());
         }
         let id = self.next_session;
         self.next_session += 1;
@@ -554,16 +561,13 @@ impl State {
 
     /// Every session hears the node is going away, and every one proven from now on, then is
     /// closed. The `GoAway` is queued before the close, so the writer puts it out first.
-    pub fn go_away(&mut self, in_ms: u32) -> Vec<Effect> {
-        self.going_away = Some(in_ms);
+    pub fn go_away(&mut self) -> Vec<Effect> {
+        self.going_away = true;
         self.sessions
             .values()
             .flat_map(|session| {
                 [
-                    Effect::Send(
-                        session.outlet.clone(),
-                        Out::Control(Control::GoAway { in_ms }),
-                    ),
+                    Effect::Send(session.outlet.clone(), Out::Control(super::GOAWAY)),
                     Effect::Close(session.outlet.clone(), "node_closing"),
                 ]
             })
@@ -816,12 +820,11 @@ impl State {
     }
 
     /// The account that publishes a track publishes it again from another session (a reconnect
-    /// inside the old connection's idle time): the subscribers, local and behind nodes, are
+    /// before the old connection is known to be gone): the subscribers, local and behind nodes, are
     /// handed to the new publication and hear no end; the groups the old one left open are cut
     /// short, and the next group comes from the new publication under the track's alias. The
     /// old session is no publisher of it any more and hears nothing (its connection is what
-    /// went), but is nudged, so one still open re-arms its idle timer. The new publisher is told
-    /// the subscriber count as a new publisher is.
+    /// went). The new publisher is told the subscriber count as a new publisher is.
     fn hand_over(
         &mut self,
         track: &Track,
@@ -858,7 +861,6 @@ impl State {
         let alias = held.alias;
         if let Some(session) = self.sessions.get_mut(&old) {
             session.published.remove(&old_request);
-            effects.push(Effect::Nudge(session.outlet.clone()));
         }
         if let Some(session) = self.sessions.get_mut(&id) {
             session.published.insert(request, track.clone());
@@ -888,21 +890,14 @@ impl State {
 
     // ---- said by a peer ----
 
-    /// A peer's word over the live lane, read on the chain: `by` is the account it speaks as,
-    /// when that account may do what the word says. A member's word nothing bears out stands
+    /// A peer's word over the live lane, read on the chain. A member's word nothing bears out stands
     /// unheard, and is heard on the block that bears it out; a key that is no member has no
     /// word stand unheard, and asks for no track, since nothing is sent to it.
-    pub fn said(
-        &mut self,
-        peer: PublicKey,
-        said: Said,
-        by: Option<Account>,
-        member: bool,
-    ) -> Vec<Effect> {
+    pub fn said(&mut self, peer: PublicKey, said: Said, borne: Borne, member: bool) -> Vec<Effect> {
         let Said { topic, word, voice } = said;
         let track = &topic.track;
         let taken = match word {
-            Word::Announce { .. } => member || by.is_some(),
+            Word::Announce { .. } => member || matches!(borne, Borne::By(_)),
             Word::Ask { .. } => member,
         };
         if !taken {
@@ -933,7 +928,7 @@ impl State {
                 };
                 if let Some(code) = code {
                     let refused = ToPeer::Control(Forward::Refused { request, code });
-                    return vec![Effect::Lane(peer, refused)];
+                    return vec![Effect::Lane(Box::new(peer), refused)];
                 }
                 self.asks_as(&peer, track, word, &mut effects);
             }
@@ -947,12 +942,16 @@ impl State {
             .entry(peer.clone())
             .or_default()
             .insert(topic.clone(), standing);
-        effects.extend(match (word, by) {
-            (Word::Announce { mode, priority }, Some(by)) => {
+        effects.extend(match (word, borne) {
+            (Word::Announce { mode, priority }, Borne::By(by)) => {
                 self.remote_published(peer, topic.track, by, mode, priority)
             }
-            (Word::Ask { request }, Some(_)) => self.node_subscribed(peer, request, &topic),
-            (Word::Announce { .. } | Word::Ask { .. }, None) => self.unheard(&peer, &topic),
+            (Word::Ask { request }, Borne::By(_) | Borne::Unnamed) => {
+                self.node_subscribed(peer, request, &topic)
+            }
+            (Word::Announce { .. }, Borne::Unnamed) | (_, Borne::No(_)) => {
+                self.unheard(&peer, &topic)
+            }
         });
         effects
     }
@@ -979,8 +978,10 @@ impl State {
 
     /// A word that stands, read again on the chain: heard once it is borne out, and unheard
     /// once it is not. One said again meanwhile in another voice was read for itself.
-    pub fn rechecked_word(&mut self, recheck: Recheck, by: Option<Account>) -> Vec<Effect> {
-        let Recheck { from, topic, voice } = recheck;
+    pub fn rechecked_word(&mut self, recheck: Recheck, borne: Borne) -> Vec<Effect> {
+        let Recheck {
+            from, topic, voice, ..
+        } = recheck;
         let Some(standing) = self.said.get(&from).and_then(|said| said.get(&topic)) else {
             return Vec::new();
         };
@@ -988,8 +989,8 @@ impl State {
             return Vec::new();
         }
         let (word, member) = (standing.word, standing.member);
-        match (word, by) {
-            (Word::Announce { mode, priority }, Some(by)) => {
+        match (word, borne) {
+            (Word::Announce { mode, priority }, Borne::By(by)) => {
                 let elsewhere = self
                     .tracks
                     .get(&topic.track)
@@ -999,7 +1000,7 @@ impl State {
                     false => self.remote_published(from, topic.track, by, mode, priority),
                 }
             }
-            (Word::Ask { request }, Some(_)) => {
+            (Word::Ask { request }, Borne::By(_) | Borne::Unnamed) => {
                 let heard = self
                     .tracks
                     .get(&topic.track)
@@ -1010,7 +1011,7 @@ impl State {
                     false => self.node_subscribed(from, request, &topic),
                 }
             }
-            (Word::Announce { .. } | Word::Ask { .. }, None) => {
+            (Word::Announce { .. }, Borne::Unnamed) | (_, Borne::No(_)) => {
                 let effects = self.unheard(&from, &topic);
                 if !member {
                     self.forget(&from, &topic);
@@ -1034,6 +1035,7 @@ impl State {
                         from: from.clone(),
                         topic: topic.clone(),
                         voice: standing.voice.clone(),
+                        member: standing.member,
                     });
                 }
             }
@@ -1137,6 +1139,10 @@ impl State {
     /// The peer takes a word back: its track is down, or a listener of its gone.
     pub fn unsaid(&mut self, peer: &PublicKey, topic: &Topic) -> Vec<Effect> {
         self.forget(peer, topic);
+        let track = self.tracks.get_mut(&topic.track);
+        if let (Act::Subscribe, None, Some(held)) = (topic.act, topic.listener, track) {
+            held.behind.remove(peer);
+        }
         self.unheard(peer, topic)
     }
 
@@ -1208,7 +1214,7 @@ impl State {
                     );
                 }
                 Subscriber::Node { peer, request } => effects.push(Effect::Lane(
-                    peer.clone(),
+                    Box::new(peer.clone()),
                     ToPeer::Control(Forward::Ended {
                         request: *request,
                         reason: to_subscribers,
@@ -1252,7 +1258,7 @@ impl State {
                 effects,
             ),
             Subscriber::Node { peer, request } => effects.push(Effect::Lane(
-                peer.clone(),
+                Box::new(peer.clone()),
                 ToPeer::GroupEnd {
                     alias: *request as Alias,
                     group,
@@ -1281,7 +1287,7 @@ impl State {
     /// Watchers of the namespace hear the track came or went; for a local track the members
     /// hear it too, with the priority its groups are served at.
     fn announce(&self, track: &Track, held: &Published, up: bool, effects: &mut Vec<Effect>) {
-        let (by, mode, priority) = (held.by, held.mode, held.priority);
+        let (by, mode) = (held.by, held.mode);
         if let Some(watchers) = self.watches.get(&track.namespace) {
             for watcher in watchers.iter().filter(|watcher| watcher.hears(&track.name)) {
                 self.tell(
@@ -1299,41 +1305,37 @@ impl State {
         }
         // A local track is gossiped to the members; a remote one we only re-announce locally.
         let told = match (&held.origin, up) {
-            (Origin::Local(_), true) => self.announcing(track, held),
-            (Origin::Local(_), false) => Some(Forward::Announce {
-                track: track.clone(),
-                by,
-                mode,
-                priority,
-                up,
-            }),
+            (Origin::Local(_), true) => Some(self.announcing(track, held)),
+            (Origin::Local(_), false) => Some(Words::alike(plainly_announced(track, held, false))),
             (Origin::Remote(_), _) => None,
         };
         effects.extend(told.map(Effect::Announce));
     }
 
-    /// A local track as the members are told it is up: under its publisher's own proof.
-    fn announcing(&self, track: &Track, held: &Published) -> Option<Forward> {
-        let Origin::Local(publisher) = held.origin else {
-            return None;
+    /// A local track as the members are told it is up: under its publisher's own proof, where
+    /// they read one.
+    fn announcing(&self, track: &Track, held: &Published) -> Words {
+        let up = Words::alike(plainly_announced(track, held, true));
+        let speaker = match held.origin {
+            Origin::Local(publisher) => self.proof(publisher),
+            Origin::Remote(_) => None,
         };
-        Some(Forward::AnnounceFor {
-            track: track.clone(),
-            mode: held.mode,
-            priority: held.priority,
-            speaker: self.sessions.get(&publisher)?.speaker.clone(),
-        })
+        let Some(speaker) = speaker else {
+            return up;
+        };
+        Words {
+            proven: vec![Forward::AnnounceFor {
+                track: track.clone(),
+                mode: held.mode,
+                priority: held.priority,
+                speaker,
+            }],
+            ..up
+        }
     }
 
-    /// Our ask to the publisher's node of a remote track for `listener`, a subscriber here,
-    /// under its own proof.
-    fn asking(&self, track: &Track, held: &Published, listener: SessionId) -> Option<Forward> {
-        Some(Forward::SubscribeFor {
-            request: held.request,
-            track: track.clone(),
-            listener,
-            speaker: self.sessions.get(&listener)?.speaker.clone(),
-        })
+    fn proof(&self, session: SessionId) -> Option<Speaker> {
+        self.sessions.get(&session)?.speaker.clone()
     }
 
     // ---- subscribe ----
@@ -1504,7 +1506,7 @@ impl State {
             return effects;
         };
         effects.push(Effect::Lane(
-            peer.clone(),
+            Box::new(peer.clone()),
             ToPeer::Control(Forward::Forwarded {
                 request,
                 latest: held.replayable().map(|cached| cached.group),
@@ -1587,6 +1589,7 @@ impl State {
         first: bool,
         effects: &mut Vec<Effect>,
     ) {
+        let proof = self.proof(listener);
         let Some(held) = self.tracks.get_mut(track) else {
             return;
         };
@@ -1595,14 +1598,27 @@ impl State {
             held.request = RequestId::from(held.alias);
             held.asked = Some(Asked::default());
         }
-        let Some(held) = self.tracks.get(track) else {
-            return;
+        let request = held.request;
+        let proven = match proof {
+            Some(speaker) => vec![Forward::SubscribeFor {
+                request,
+                track: track.clone(),
+                listener,
+                speaker,
+            }],
+            None => {
+                held.unproven.insert(listener);
+                joined_plainly(request, track, held.unproven.len() as u32)
+            }
         };
+        let plain = joined_plainly(request, track, held.locals());
         let Origin::Remote(peer) = &held.origin else {
             return;
         };
-        let ask = self.asking(track, held, listener);
-        effects.extend(ask.map(|ask| Effect::Lane(peer.clone(), ToPeer::Control(ask))));
+        effects.push(Effect::Lane(
+            Box::new(peer.clone()),
+            ToPeer::Said(Words { proven, plain }),
+        ));
     }
 
     /// The cached group, to one session, as the data it would have received live.
@@ -1632,7 +1648,8 @@ impl State {
             return;
         };
         for out in replayed(held, cached) {
-            effects.extend(relayed(alias, out).map(|item| Effect::Lane(peer.clone(), item)));
+            effects
+                .extend(relayed(alias, out).map(|item| Effect::Lane(Box::new(peer.clone()), item)));
         }
     }
 
@@ -1656,18 +1673,39 @@ impl State {
         effects
     }
 
-    /// A node no longer wants a local track for itself.
+    /// A node takes back an ask it made in the plain words.
     pub fn node_unsubscribed(&mut self, peer: &PublicKey, request: RequestId) -> Vec<Effect> {
+        let Some(topic) = self.plainly_asked(peer, request) else {
+            return Vec::new();
+        };
+        self.unsaid(peer, &topic)
+    }
+
+    /// How many subscribers a node's ask in the plain words stands for moved.
+    pub fn node_counted(
+        &mut self,
+        peer: &PublicKey,
+        request: RequestId,
+        count: u32,
+    ) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        let Some(topic) = self.plainly_asked(peer, request) else {
+            return effects;
+        };
+        if let Some(held) = self.tracks.get_mut(&topic.track) {
+            held.behind.insert(peer.clone(), count);
+        }
+        self.count_moved(&topic.track, &mut effects);
+        effects
+    }
+
+    fn plainly_asked(&self, peer: &PublicKey, request: RequestId) -> Option<Topic> {
         let asked = Word::Ask { request };
-        let own = self.said.get(peer).and_then(|said| {
-            said.iter()
-                .find(|(topic, standing)| {
-                    let own = topic.listener.is_none();
-                    own && standing.word == asked
-                })
-                .map(|(topic, _)| topic.clone())
-        });
-        own.map_or_else(Vec::new, |topic| self.unsaid(peer, &topic))
+        let (topic, _) = self.said.get(peer)?.iter().find(|(topic, standing)| {
+            let plain = topic.listener.is_none();
+            plain && standing.word == asked
+        })?;
+        Some(topic.clone())
     }
 
     fn drop_subscriber(
@@ -1699,13 +1737,18 @@ impl State {
         if let (Origin::Remote(peer), Subscriber::Local { session, .. }) =
             (&held.origin, subscriber)
         {
-            effects.push(Effect::Lane(
-                peer.clone(),
-                ToPeer::Control(Forward::UnsubscribeFor {
+            let proven = match held.unproven.remove(session) {
+                true => left_plainly(held.request, held.unproven.len() as u32),
+                false => Forward::UnsubscribeFor {
                     track: track.clone(),
                     listener: *session,
-                }),
-            ));
+                },
+            };
+            let words = Words {
+                proven: vec![proven],
+                plain: vec![left_plainly(held.request, held.locals())],
+            };
+            effects.push(Effect::Lane(Box::new(peer.clone()), ToPeer::Said(words)));
             if held.subscribers.is_empty() {
                 held.latest = None;
             }
@@ -2100,7 +2143,7 @@ impl State {
                     &mut effects,
                 ),
                 Subscriber::Node { peer, request } => effects.push(Effect::Lane(
-                    peer,
+                    Box::new(peer),
                     ToPeer::Object {
                         header: GroupHeader {
                             alias: request as Alias,
@@ -2266,7 +2309,7 @@ impl State {
                     &mut effects,
                 ),
                 Subscriber::Node { peer, request } => effects.push(Effect::Lane(
-                    peer,
+                    Box::new(peer),
                     ToPeer::Datagram {
                         header: DatagramHeader {
                             alias: request as Alias,
@@ -2388,14 +2431,14 @@ impl State {
     /// What a peer whose control stream just opened must hear to be in step: every local track
     /// up, and our asks for its tracks that local subscribers wait on. An ask out when the
     /// stream died is asked again here, and its answer is the one the waiting subscribers hear.
-    pub fn resync(&self, peer: &PublicKey) -> Vec<Forward> {
+    pub fn resync(&self, peer: &PublicKey, wording: Wording) -> Vec<Forward> {
         let mut tracks: Vec<(&Track, &Published)> = self.tracks.iter().collect();
         tracks.sort_by(|a, b| a.0.cmp(b.0));
         let mut forwards = Vec::new();
         for (track, held) in tracks {
             match &held.origin {
                 Origin::Local(_) => {
-                    forwards.extend(self.announcing(track, held));
+                    forwards.extend_from_slice(self.announcing(track, held).read(wording));
                     // An answer lost on a dead stream is state like any other: the peer's
                     // standing asks on this track are answered again, which is quiet on a peer
                     // that heard the answer already.
@@ -2415,16 +2458,37 @@ impl State {
                     }
                 }
                 Origin::Remote(theirs) if theirs == peer => {
-                    let asks = held.subscribers.iter().filter_map(|other| match other {
-                        Subscriber::Local { session, .. } => self.asking(track, held, *session),
-                        Subscriber::Node { .. } => None,
-                    });
-                    forwards.extend(asks);
+                    forwards.extend(self.asks(track, held, wording));
                 }
                 Origin::Remote(_) => {}
             }
         }
         forwards
+    }
+
+    /// Our standing asks to the publisher's node of a remote track.
+    fn asks(&self, track: &Track, held: &Published, wording: Wording) -> Vec<Forward> {
+        let request = held.request;
+        let unnamed = match wording {
+            Wording::Proven => held.unproven.len() as u32,
+            Wording::Plain => held.locals(),
+        };
+        let mut asks = match unnamed {
+            0 => Vec::new(),
+            count => asked_plainly(request, track, count).into(),
+        };
+        if wording == Wording::Proven {
+            asks.extend(held.subscribers.iter().filter_map(|other| match other {
+                Subscriber::Local { session, .. } => Some(Forward::SubscribeFor {
+                    request,
+                    track: track.clone(),
+                    listener: *session,
+                    speaker: self.proof(*session)?,
+                }),
+                Subscriber::Node { .. } => None,
+            }));
+        }
+        asks
     }
 
     /// Every peer `seated` does not keep is gone from the network for us: each track it
@@ -2464,10 +2528,10 @@ impl State {
     /// A peer's control stream reopened: it is new to us, or it restarted and forgot us. Hold
     /// everything it told us before as provisional and resync to it, so it relearns our tracks
     /// and asks; its end marker sweeps whatever it did not repeat.
-    pub fn peer_fresh(&mut self, peer: PublicKey) -> Vec<Effect> {
+    pub fn peer_fresh(&mut self, peer: PublicKey, wording: Wording) -> Vec<Effect> {
         let provisional = self.told_by(&peer, |_| true);
         self.resyncing.insert(peer.clone(), provisional);
-        vec![Effect::Lane(peer, ToPeer::Fresh)]
+        vec![Effect::Lane(Box::new(peer), ToPeer::Fresh(wording))]
     }
 
     /// The peer's resync ended: whatever it did not repeat is gone.
@@ -2489,6 +2553,40 @@ impl State {
             effects.extend(self.unsaid(peer, &topic));
         }
         effects
+    }
+}
+
+fn plainly_announced(track: &Track, held: &Published, up: bool) -> Forward {
+    Forward::Announce {
+        track: track.clone(),
+        by: held.by,
+        mode: held.mode,
+        priority: held.priority,
+        up,
+    }
+}
+
+fn asked_plainly(request: RequestId, track: &Track, count: u32) -> [Forward; 2] {
+    let ask = Forward::Subscribe {
+        request,
+        track: track.clone(),
+    };
+    [ask, Forward::Count { request, count }]
+}
+
+/// One more subscriber a plain ask stands for, `now` in all: the first one's is the ask.
+fn joined_plainly(request: RequestId, track: &Track, now: u32) -> Vec<Forward> {
+    match now {
+        1 => asked_plainly(request, track, now).into(),
+        count => vec![Forward::Count { request, count }],
+    }
+}
+
+/// One subscriber less that a plain ask stands for, `now` left: the last one takes it back.
+fn left_plainly(request: RequestId, now: u32) -> Forward {
+    match now {
+        0 => Forward::Unsubscribe { request },
+        count => Forward::Count { request, count },
     }
 }
 
@@ -2705,7 +2803,7 @@ mod tests {
             Topic::announce(track.clone()),
             Word::Announce { mode, priority },
         );
-        state.said(peer.clone(), said, Some(by), member)
+        state.said(peer.clone(), said, Borne::By(by), member)
     }
 
     /// `peer` asks for `track` for a listener that may hear it.
@@ -2716,7 +2814,7 @@ mod tests {
         track: &Track,
     ) -> Vec<Effect> {
         let said = said(Topic::ask(track.clone(), Some(1)), Word::Ask { request });
-        state.said(peer.clone(), said, Some(43), true)
+        state.said(peer.clone(), said, Borne::By(43), true)
     }
 
     fn state() -> State {
@@ -2725,12 +2823,20 @@ mod tests {
 
     /// What a step sends the nodes over the live lane, without the sessions' sends.
     fn lane(effects: Vec<Effect>) -> Vec<ToPeer> {
+        lane_in(Wording::Proven, effects)
+    }
+
+    fn lane_in(wording: Wording, effects: Vec<Effect>) -> Vec<ToPeer> {
+        let worded = |words: Words| -> Vec<ToPeer> {
+            let read = words.read(wording).iter().cloned();
+            read.map(ToPeer::Control).collect()
+        };
         effects
             .into_iter()
-            .filter_map(|effect| match effect {
-                Effect::Lane(_, item) => Some(item),
-                Effect::Announce(forward) => Some(ToPeer::Control(forward)),
-                Effect::Send(..) | Effect::Nudge(_) | Effect::Close(..) => None,
+            .flat_map(|effect| match effect {
+                Effect::Lane(_, ToPeer::Said(words)) | Effect::Announce(words) => worded(words),
+                Effect::Lane(_, item) => vec![item],
+                Effect::Send(..) | Effect::Close(..) => Vec::new(),
             })
             .collect()
     }
@@ -2741,11 +2847,9 @@ mod tests {
             .into_iter()
             .filter_map(|effect| match effect {
                 Effect::Send(_, Out::Control(control)) => Some(control),
-                Effect::Send(..)
-                | Effect::Lane(..)
-                | Effect::Announce(_)
-                | Effect::Nudge(_)
-                | Effect::Close(..) => None,
+                Effect::Send(..) | Effect::Lane(..) | Effect::Announce(_) | Effect::Close(..) => {
+                    None
+                }
             })
             .collect()
     }
@@ -2754,7 +2858,12 @@ mod tests {
     fn a_re_check_of_an_ask_the_client_withdrew_answers_nothing_under_its_id() {
         let mut state = state();
         let alice = state
-            .welcome(42, client(1), super::super::session::unconnected(), false)
+            .welcome(
+                42,
+                Some(client(1)),
+                super::super::session::unconnected(),
+                false,
+            )
             .0
             .expect("the node is not going away");
         let doc = Track {
@@ -2775,8 +2884,8 @@ mod tests {
             std::slice::from_ref(&waits)
         );
         assert!(
-            !state.session(alice).expect("open").idle(),
-            "a waiting ask keeps its session"
+            !state.session(alice).expect("open").waiting.is_empty(),
+            "the ask waits"
         );
         // the id is taken while it waits, for anything else
         let subscribe = Ask::Subscribe {
@@ -2806,7 +2915,12 @@ mod tests {
     fn an_ask_in_a_room_less_namespace_is_refused_malformed_and_does_not_pin_the_session() {
         let mut state = state();
         let alice = state
-            .welcome(42, client(1), super::super::session::unconnected(), false)
+            .welcome(
+                42,
+                Some(client(1)),
+                super::super::session::unconnected(),
+                false,
+            )
             .0
             .expect("the node is not going away");
         // `<chain>/<program>` with no room, and `<chain>//room` with an empty program: each
@@ -2828,8 +2942,8 @@ mod tests {
                 "{namespace}"
             );
             assert!(
-                state.session(alice).expect("open").idle(),
-                "a malformed ask leaves the session idle, not waiting"
+                state.session(alice).expect("open").waiting.is_empty(),
+                "a malformed ask does not wait"
             );
         }
     }
@@ -2894,7 +3008,12 @@ mod tests {
     fn a_publishers_revoked_grant_ends_it_and_tells_publisher_and_subscriber_apart() {
         let mut state = state();
         let publisher = state
-            .welcome(42, client(1), super::super::session::unconnected(), false)
+            .welcome(
+                42,
+                Some(client(1)),
+                super::super::session::unconnected(),
+                false,
+            )
             .0
             .expect("the node is not going away");
         let doc = Track {
@@ -2903,7 +3022,12 @@ mod tests {
         };
         state.publish(publisher, 1, doc.clone(), Mode::Stream, 128, true);
         let bob = state
-            .welcome(43, client(2), super::super::session::unconnected(), false)
+            .welcome(
+                43,
+                Some(client(2)),
+                super::super::session::unconnected(),
+                false,
+            )
             .0
             .expect("the node is not going away");
         state.subscribe(bob, 1, doc.clone(), Start::Latest, true);
@@ -2973,7 +3097,12 @@ mod tests {
         let mut state = state();
         let namespace = "net#00000000/chat/room".to_string();
         let publisher = state
-            .welcome(42, client(1), super::super::session::unconnected(), false)
+            .welcome(
+                42,
+                Some(client(1)),
+                super::super::session::unconnected(),
+                false,
+            )
             .0
             .expect("the node is not going away");
         let presence = Track {
@@ -2987,7 +3116,12 @@ mod tests {
         state.publish(publisher, 1, presence, Mode::Stream, 128, true);
         state.publish(publisher, 2, doc.clone(), Mode::Stream, 128, true);
         let watcher = state
-            .welcome(43, client(2), super::super::session::unconnected(), false)
+            .welcome(
+                43,
+                Some(client(2)),
+                super::super::session::unconnected(),
+                false,
+            )
             .0
             .expect("the node is not going away");
         // Watching only `presence/*`: `doc` is up but unheard.
@@ -3031,7 +3165,12 @@ mod tests {
         announced(&mut state, &peer, &theirs, 42, 128, true);
         announced(&mut state, &peer, &own, 50, 128, false);
         let publisher = state
-            .welcome(44, client(2), super::super::session::unconnected(), false)
+            .welcome(
+                44,
+                Some(client(2)),
+                super::super::session::unconnected(),
+                false,
+            )
             .0
             .expect("the node is not going away");
         state.publish(publisher, 2, ours.clone(), Mode::Stream, 128, true);
@@ -3070,12 +3209,22 @@ mod tests {
         announced(&mut state, &peer, &kept, 42, 128, true);
         announced(&mut state, &peer, &gone, 42, 128, true);
         let sub = state
-            .welcome(43, client(1), super::super::session::unconnected(), false)
+            .welcome(
+                43,
+                Some(client(1)),
+                super::super::session::unconnected(),
+                false,
+            )
             .0
             .expect("the node is not going away");
         state.subscribe(sub, 1, gone.clone(), Start::Latest, true);
         let publisher = state
-            .welcome(44, client(2), super::super::session::unconnected(), false)
+            .welcome(
+                44,
+                Some(client(2)),
+                super::super::session::unconnected(),
+                false,
+            )
             .0
             .expect("the node is not going away");
         state.publish(publisher, 2, ours_kept.clone(), Mode::Stream, 128, true);
@@ -3093,7 +3242,7 @@ mod tests {
         );
 
         // Its control stream reopens: everything it told us is provisional.
-        state.peer_fresh(peer.clone());
+        state.peer_fresh(peer.clone(), Wording::Proven);
         // Its resync repeats only `kept` and its subscription to `ours_kept`.
         announced(&mut state, &peer, &kept, 42, 128, true);
         asked(&mut state, &peer, 9, &ours_kept);
@@ -3140,7 +3289,7 @@ mod tests {
         state
             .welcome(
                 account,
-                client(key),
+                Some(client(key)),
                 super::super::session::unconnected(),
                 false,
             )
@@ -3161,10 +3310,7 @@ mod tests {
                 .iter()
                 .filter_map(|effect| match effect {
                     Effect::Send(_, out) => Some(out),
-                    Effect::Lane(..)
-                    | Effect::Announce(_)
-                    | Effect::Nudge(_)
-                    | Effect::Close(..) => None,
+                    Effect::Lane(..) | Effect::Announce(_) | Effect::Close(..) => None,
                 })
                 .collect()
         }
@@ -3173,19 +3319,26 @@ mod tests {
                 .iter()
                 .filter_map(|effect| match effect {
                     Effect::Lane(_, item) => Some(item),
-                    Effect::Send(..)
-                    | Effect::Announce(_)
-                    | Effect::Nudge(_)
-                    | Effect::Close(..) => None,
+                    Effect::Send(..) | Effect::Announce(_) | Effect::Close(..) => None,
                 })
                 .collect()
         }
         let old = state
-            .welcome(42, client(1), super::super::session::unconnected(), false)
+            .welcome(
+                42,
+                Some(client(1)),
+                super::super::session::unconnected(),
+                false,
+            )
             .0
             .expect("the node is not going away");
         let sub = state
-            .welcome(43, client(2), super::super::session::unconnected(), false)
+            .welcome(
+                43,
+                Some(client(2)),
+                super::super::session::unconnected(),
+                false,
+            )
             .0
             .expect("the node is not going away");
         let published = state.publish(old, 1, doc.clone(), Mode::Stream, 128, true);
@@ -3207,7 +3360,12 @@ mod tests {
 
         // The same account publishes the track again from a new session.
         let new = state
-            .welcome(42, client(1), super::super::session::unconnected(), false)
+            .welcome(
+                42,
+                Some(client(1)),
+                super::super::session::unconnected(),
+                false,
+            )
             .0
             .expect("the node is not going away");
         let handed = state.publish(new, 5, doc.clone(), Mode::Stream, 128, true);
@@ -3249,7 +3407,7 @@ mod tests {
         assert!(
             handed
                 .iter()
-                .any(|effect| matches!(effect, Effect::Announce(Forward::AnnounceFor { .. }))),
+                .any(|effect| matches!(effect, Effect::Announce(words) if matches!(words.proven[..], [Forward::AnnounceFor { .. }]))),
             "the track is announced up, not down and up"
         );
         assert_eq!(state.track(&doc).unwrap().alias, alias, "the alias stays");
@@ -3258,12 +3416,6 @@ mod tests {
                 .session(old)
                 .is_some_and(|session| session.published.is_empty()),
             "the old session publishes it no more"
-        );
-        assert!(
-            handed
-                .iter()
-                .any(|effect| matches!(effect, Effect::Nudge(_))),
-            "the old session is nudged to re-arm its idle timer: {handed:?}"
         );
 
         // The next group comes from the new publication, to both; the old session is ignored.
@@ -3335,7 +3487,12 @@ mod tests {
         };
         announced(&mut state, &peer, &doc, 42, 128, true);
         let sub = state
-            .welcome(43, client(1), super::super::session::unconnected(), false)
+            .welcome(
+                43,
+                Some(client(1)),
+                super::super::session::unconnected(),
+                false,
+            )
             .0
             .expect("the node is not going away");
         state.subscribe(sub, 1, doc.clone(), Start::Next, true);
@@ -3454,7 +3611,7 @@ mod tests {
         assert!(
             !swept
                 .iter()
-                .any(|effect| matches!(effect, Effect::Lane(to, _) if *to == gone)),
+                .any(|effect| matches!(effect, Effect::Lane(to, _) if **to == gone)),
             "nothing is sent to a member that is gone: its writer is dropped, not re-made"
         );
         assert!(
@@ -3484,7 +3641,7 @@ mod tests {
         let ours = room("ours");
         state.publish(publisher, 1, ours.clone(), Mode::Stream, 128, true);
         asked(&mut state, &peer, 7, &ours);
-        let resync = state.resync(&peer);
+        let resync = state.resync(&peer, Wording::Proven);
         assert!(
             resync.contains(&Forward::Forwarded {
                 request: 7,
@@ -3625,7 +3782,12 @@ mod tests {
     fn a_next_subscriber_that_joins_mid_group_hears_the_next_group_from_its_start() {
         let mut state = state();
         let publisher = state
-            .welcome(42, client(1), super::super::session::unconnected(), false)
+            .welcome(
+                42,
+                Some(client(1)),
+                super::super::session::unconnected(),
+                false,
+            )
             .0
             .expect("the node is not going away");
         let doc = Track {
@@ -3639,7 +3801,12 @@ mod tests {
         state.object(Some(publisher), header(1), 0, Bytes::from_static(b"a"));
 
         let bob = state
-            .welcome(43, client(2), super::super::session::unconnected(), false)
+            .welcome(
+                43,
+                Some(client(2)),
+                super::super::session::unconnected(),
+                false,
+            )
             .0
             .expect("the node is not going away");
         let subscribed = state.subscribe(bob, 1, doc.clone(), Start::Next, true);
@@ -3670,7 +3837,12 @@ mod tests {
     fn a_large_cached_group_replays_as_one_unit_not_one_send_per_object() {
         let mut state = state();
         let publisher = state
-            .welcome(42, client(1), super::super::session::unconnected(), false)
+            .welcome(
+                42,
+                Some(client(1)),
+                super::super::session::unconnected(),
+                false,
+            )
             .0
             .expect("the node is not going away");
         let doc = Track {
@@ -3692,7 +3864,12 @@ mod tests {
         state.group_end(Some(publisher), alias, 1, true);
 
         let bob = state
-            .welcome(43, client(2), super::super::session::unconnected(), false)
+            .welcome(
+                43,
+                Some(client(2)),
+                super::super::session::unconnected(),
+                false,
+            )
             .0
             .expect("the node is not going away");
         let effects = state.subscribe(bob, 1, doc, Start::Latest, true);
@@ -3722,7 +3899,12 @@ mod tests {
     fn a_node_that_asks_again_hears_the_answer_and_a_replay_only_for_a_new_alias() {
         let mut state = state();
         let publisher = state
-            .welcome(42, client(1), super::super::session::unconnected(), false)
+            .welcome(
+                42,
+                Some(client(1)),
+                super::super::session::unconnected(),
+                false,
+            )
             .0
             .expect("the node is not going away");
         let doc = Track {
@@ -3807,7 +3989,7 @@ mod tests {
             (Topic::ask(ours.clone(), Some(2)), ask),
         ];
         for (topic, word) in words {
-            let effects = state.said(peer.clone(), said(topic, word), None, true);
+            let effects = state.said(peer.clone(), said(topic, word), Borne::No(""), true);
             assert!(effects.is_empty(), "no one hears of it: {effects:?}");
         }
         assert!(state.track(&theirs).is_none());
@@ -3818,7 +4000,7 @@ mod tests {
             ..Dirty::default()
         };
         for recheck in state.standing(&regranted) {
-            state.rechecked_word(recheck, Some(43));
+            state.rechecked_word(recheck, Borne::By(43));
         }
         assert_eq!(state.track(&theirs).map(|held| held.by), Some(43));
         assert_eq!(node_asks(&state, &ours), 1);
@@ -3833,7 +4015,7 @@ mod tests {
             ..Dirty::default()
         };
         for recheck in state.standing(&moved) {
-            state.rechecked_word(recheck, None);
+            state.rechecked_word(recheck, Borne::No(""));
         }
         assert!(state.track(&theirs).is_none());
         assert_eq!(node_asks(&state, &ours), 0);
@@ -3860,8 +4042,8 @@ mod tests {
             },
             voice: Arc::new(Voice::For(client(8))),
         };
-        state.said(peer, again, Some(42), true);
-        state.rechecked_word(read, None);
+        state.said(peer, again, Borne::By(42), true);
+        state.rechecked_word(read, Borne::No(""));
         assert!(state.track(&doc).is_some());
     }
 
@@ -3883,7 +4065,7 @@ mod tests {
             let asks = lane(state.subscribe(session, 1, doc.clone(), Start::Next, true));
             assert_eq!(asks, [ToPeer::Control(ask(session, key))]);
         }
-        let resync = state.resync(&peer);
+        let resync = state.resync(&peer, Wording::Proven);
         assert!(resync.contains(&ask(bob, 1)));
         assert!(resync.contains(&ask(carol, 2)));
         for session in [bob, carol] {
@@ -3893,7 +4075,112 @@ mod tests {
             };
             assert_eq!(lane(state.closed(session)), [ToPeer::Control(left)]);
         }
-        assert_eq!(state.resync(&peer), []);
+        assert_eq!(state.resync(&peer, Wording::Proven), []);
+    }
+
+    #[test]
+    fn a_node_that_reads_no_proof_is_asked_once_and_told_how_many_ask_until_the_last_leaves() {
+        let mut state = state();
+        let peer = PrivateKey::from_seed(9).public_key();
+        let doc = room("doc");
+        announced(&mut state, &peer, &doc, 42, 128, true);
+        let (bob, carol) = (open(&mut state, 43, 1), open(&mut state, 44, 2));
+        let request = RequestId::from(state.track(&doc).expect("up").alias);
+        let ask = Forward::Subscribe {
+            request,
+            track: doc.clone(),
+        };
+        let count = |count| ToPeer::Control(Forward::Count { request, count });
+        let plainly = |effects| lane_in(Wording::Plain, effects);
+        let joined = state.subscribe(bob, 1, doc.clone(), Start::Next, true);
+        assert_eq!(plainly(joined), [ToPeer::Control(ask.clone()), count(1)]);
+        let joined = state.subscribe(carol, 1, doc.clone(), Start::Next, true);
+        assert_eq!(plainly(joined), [count(2)]);
+        let resync = state.resync(&peer, Wording::Plain);
+        let resync: Vec<ToPeer> = resync.into_iter().map(ToPeer::Control).collect();
+        assert_eq!(resync, [ToPeer::Control(ask), count(2)]);
+        assert_eq!(plainly(state.closed(bob)), [count(1)]);
+        let left = ToPeer::Control(Forward::Unsubscribe { request });
+        assert_eq!(plainly(state.closed(carol)), [left]);
+        assert_eq!(state.resync(&peer, Wording::Plain), []);
+    }
+
+    #[test]
+    fn a_guest_with_no_proof_to_show_is_told_of_and_asked_for_plainly_beside_the_proven() {
+        let mut state = state();
+        let peer = PrivateKey::from_seed(9).public_key();
+        let (doc, own) = (room("doc"), room("own"));
+        announced(&mut state, &peer, &doc, 42, 128, true);
+        let guest = state
+            .welcome(45, None, super::super::session::unconnected(), false)
+            .0
+            .expect("the node is not going away");
+        let bob = open(&mut state, 43, 1);
+        let request = RequestId::from(state.track(&doc).expect("up").alias);
+        let ask = Forward::Subscribe {
+            request,
+            track: doc.clone(),
+        };
+        let one = Forward::Count { request, count: 1 };
+        let told = |forwards: &[Forward]| -> Vec<ToPeer> {
+            forwards.iter().cloned().map(ToPeer::Control).collect()
+        };
+        let joined = lane(state.subscribe(guest, 1, doc.clone(), Start::Next, true));
+        assert_eq!(joined, told(&[ask.clone(), one.clone()]));
+        lane(state.subscribe(bob, 1, doc.clone(), Start::Next, true));
+        let resync = state.resync(&peer, Wording::Proven);
+        assert_eq!(resync[..2], [ask, one]);
+        assert!(matches!(resync[2..], [Forward::SubscribeFor { listener, .. }] if listener == bob));
+        let up = lane(state.publish(guest, 2, own.clone(), Mode::Stream, 128, true));
+        let plain = Forward::Announce {
+            track: own,
+            by: 45,
+            mode: Mode::Stream,
+            priority: 128,
+            up: true,
+        };
+        assert_eq!(up, told(&[plain]));
+        state.unsubscribe(guest, 1);
+        assert_eq!(
+            state.resync(&peer, Wording::Proven).len(),
+            2,
+            "its track and bob's ask"
+        );
+    }
+
+    #[test]
+    fn a_nodes_plain_ask_counts_for_as_many_as_it_says() {
+        let mut state = state();
+        let peer = PrivateKey::from_seed(9).public_key();
+        let publisher = open(&mut state, 42, 1);
+        let doc = room("doc");
+        state.publish(publisher, 1, doc.clone(), Mode::Stream, 128, true);
+        let ask = || Said {
+            topic: Topic::ask(doc.clone(), None),
+            word: Word::Ask { request: 7 },
+            voice: Arc::new(Voice::Plain(None)),
+        };
+        let counted = |count| Control::Subscribers { request: 1, count };
+        let asked = state.said(peer.clone(), ask(), Borne::Unnamed, true);
+        assert_eq!(told(asked), [counted(1)]);
+        assert_eq!(told(state.node_counted(&peer, 7, 3)), [counted(3)]);
+        assert_eq!(
+            told(state.node_counted(&peer, 8, 5)),
+            [],
+            "of no ask of its"
+        );
+        assert_eq!(told(state.node_unsubscribed(&peer, 7)), [counted(0)]);
+        let again = state.said(peer.clone(), ask(), Borne::Unnamed, true);
+        assert_eq!(told(again), [counted(1)]);
+        state.node_counted(&peer, 7, 3);
+        state.peer_fresh(peer.clone(), Wording::Plain);
+        assert_eq!(told(state.peer_resynced(&peer)), [counted(0)]);
+        let again = state.said(peer.clone(), ask(), Borne::Unnamed, true);
+        assert_eq!(
+            told(again),
+            [counted(1)],
+            "nothing is left of what it unsaid"
+        );
     }
 
     #[test]

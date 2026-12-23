@@ -64,7 +64,8 @@ stability_scope!(BETA {
     /// What happened to stated sends on a channel, and to the links that carry them.
     ///
     /// Every stated send gets exactly one `Queued` or `Refused`. A queued message reaches the
-    /// peer's channel unless its link ends (`Ended`) or the peer refuses it (`Refused`).
+    /// peer's channel unless its link ends (`Ended`) or the peer refuses it (`Refused`). A sender
+    /// that hands a link no more than it was `Credited` leaves nothing waiting on the link.
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum Fate<P: PublicKey> {
         /// The message waits on the link for the peer to take it.
@@ -73,6 +74,9 @@ stability_scope!(BETA {
         Refused { peer: P, token: Token, why: Refusal },
         /// The link ended; what was queued on it and not answered is lost.
         Ended { peer: P, link: Link },
+        /// The peer has room for `amount` more messages on the link: its reader is there, or took
+        /// that many. The first on a link is when the link starts to carry stated delivery.
+        Credited { peer: P, link: Link, amount: u64 },
     }
 
     /// What a channel's receiver hears: a message, with its way back to a stated sender, or the

@@ -8,11 +8,9 @@ use abi::Receipt;
 use bytes::Bytes;
 use host::{Submission, SubmissionId};
 
+use crate::Source;
 use crate::frame::Checked;
 use crate::verified::Verified;
-
-const FIRST_WAIT: u64 = 4;
-const LONGEST_WAIT: u64 = 64;
 
 #[derive(Clone, Debug)]
 pub struct Held {
@@ -20,7 +18,6 @@ pub struct Held {
     checked: Checked,
     pub prediction: Option<Receipt>,
     arrival: u64,
-    offer: Option<Offer>,
 }
 
 impl Held {
@@ -41,25 +38,13 @@ impl Held {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Offer {
-    at: u64,
-    sends: u32,
-}
-
-impl Offer {
-    fn waited_out(&self, height: u64) -> bool {
-        let wait = (FIRST_WAIT << self.sends.saturating_sub(1).min(4)).min(LONGEST_WAIT);
-        height.saturating_sub(self.at) >= wait
-    }
-}
-
 #[derive(Debug)]
 pub struct Pool {
     verified: Verified,
     arrivals: u64,
     held: HashMap<SubmissionId, Held>,
     arrived: BTreeMap<u64, SubmissionId>,
+    given: BTreeMap<u64, SubmissionId>,
 }
 
 impl Pool {
@@ -69,6 +54,7 @@ impl Pool {
             arrivals: 0,
             held: HashMap::new(),
             arrived: BTreeMap::new(),
+            given: BTreeMap::new(),
         }
     }
 
@@ -84,7 +70,7 @@ impl Pool {
         self.held.get(id)
     }
 
-    pub fn admit(&mut self, checked: Checked, prediction: Option<Receipt>, offered: Option<u64>) {
+    pub fn admit(&mut self, checked: Checked, prediction: Option<Receipt>, source: Source) {
         let id = checked.submission().id();
         if self.held.contains_key(&id) {
             return;
@@ -93,12 +79,17 @@ impl Pool {
         let arrival = self.arrivals;
         self.arrivals += 1;
         self.arrived.insert(arrival, id);
+        match source {
+            Source::Client => {
+                self.given.insert(arrival, id);
+            }
+            Source::Peer => {}
+        }
         let held = Held {
             id,
             checked,
             prediction,
             arrival,
-            offer: offered.map(|at| Offer { at, sends: 1 }),
         };
         self.held.insert(id, held);
     }
@@ -117,33 +108,16 @@ impl Pool {
         for id in ids {
             if let Some(held) = self.held.remove(id) {
                 self.arrived.remove(&held.arrival);
+                self.given.remove(&held.arrival);
                 self.verified.remove(held.frame());
             }
         }
     }
 
-    pub fn reoffer(&mut self, height: u64) -> Vec<Bytes> {
-        self.offer_where(height, |offer| offer.waited_out(height))
-    }
-
-    pub fn reoffer_all(&mut self, height: u64) -> Vec<Bytes> {
-        self.offer_where(height, |_| true)
-    }
-
-    fn offer_where(&mut self, height: u64, due: impl Fn(&Offer) -> bool) -> Vec<Bytes> {
-        let mut offered = Vec::new();
-        for id in self.arrived.values() {
-            let held = self.held.get_mut(id).expect("every arrival is held");
-            let Some(offer) = held.offer.filter(&due) else {
-                continue;
-            };
-            held.offer = Some(Offer {
-                at: height,
-                sends: offer.sends + 1,
-            });
-            offered.push(held.shared());
-        }
-        offered
+    pub fn given_by_clients(&self, from: u64) -> impl Iterator<Item = (u64, Bytes)> {
+        self.given
+            .range(from..)
+            .map(|(arrival, id)| (*arrival, self.held[id].shared()))
     }
 }
 

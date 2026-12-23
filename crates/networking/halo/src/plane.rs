@@ -2,7 +2,7 @@
 //! with one byte, taken or why not; a datagram carries its lane's id first. A relayed stream carries no
 //! authority and reaches only a binding that takes relayed streams. Below `Critical` any linked key opens.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -88,6 +88,16 @@ impl std::fmt::Display for Called {
             Called::Name(name) => name.fmt(f),
         }
     }
+}
+
+pub fn tells(table: &[Lane]) -> Vec<(String, LaneId)> {
+    let mut told = HashSet::new();
+    table
+        .iter()
+        .filter(|lane| lane.enabled)
+        .filter(|lane| told.insert(lane.id))
+        .map(|lane| (lane.name.clone(), lane.id))
+        .collect()
 }
 
 struct Hello {
@@ -326,12 +336,7 @@ impl<T: Transport> Plane<T> {
             .filter(|lane| lane.enabled)
             .map(|lane| lane.name.clone())
             .collect();
-        let ids = lanes
-            .iter()
-            .filter(|lane| lane.enabled)
-            .map(|lane| (lane.name.clone(), lane.id))
-            .collect();
-        self.shared.transport.served(ids);
+        self.shared.transport.served(tells(&lanes));
         let before = self
             .shared
             .lanes

@@ -16,7 +16,7 @@ use node::{BLOCK_BYTES, Block, Carried, Frame, Node};
 use crate::history::Row;
 use crate::wire::{
     BlockAsk, BlockRef, Blocks, Facts, FactsAsk, FactsPage, Finalized, Located, MOST_LISTED, Page,
-    Tx, TxAsk, TxPage, TxPlace, TxRange, TxRef, TxSummary,
+    Tx, TxAsk, TxFind, TxFound, TxPage, TxPlace, TxRange, TxRef, TxSummary,
 };
 use crate::{Context, Daemon, Error, Result};
 
@@ -232,6 +232,23 @@ impl<E: Context> Daemon<E> {
             return Ok(None);
         };
         self.recorded(&kept, position, ask.most).await
+    }
+
+    pub async fn tx_find(&self, ask: TxFind) -> Result<TxFound> {
+        let history = self.history.clone();
+        let found = crate::offload(move || history.find(ask.hash)).await??;
+        let Some((height, position)) = found.place else {
+            return Ok(TxFound {
+                located: None,
+                covers: found.covers,
+            });
+        };
+        let located = match self.summary(height).await? {
+            Some(kept) => self.recorded(&kept, position, ask.most).await?,
+            None => None,
+        };
+        let covers = found.covers.filter(|_| located.is_some());
+        Ok(TxFound { located, covers })
     }
 
     async fn placed(&self, hash: [u8; 32]) -> Result<Option<(u64, u32)>> {

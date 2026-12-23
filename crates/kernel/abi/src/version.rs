@@ -20,12 +20,16 @@ macro_rules! versions {
 versions! {
     /// What a network runs until its validators vote another.
     First = 2,
-    /// `$bulk`, the record of code the kernel refused to admit, and SLH-DSA keys.
+    /// `$bulk`, and the record of code the kernel refused to admit.
     Bulk,
     /// The answers to `$reads` from the epoch's validators alone, any of them.
     ValidatorsAnswer,
     /// A word a later build named, read and kept by its byte in what a block brings.
     OpenWords,
+    /// A halo's word that it cannot run the code of a slot placed on it.
+    Unrunnable,
+    /// New code is tried before a role rests on it.
+    Trial,
 }
 
 impl Version {
@@ -47,6 +51,8 @@ mod tests {
             (3, "Bulk"),
             (4, "ValidatorsAnswer"),
             (5, "OpenWords"),
+            (6, "Unrunnable"),
+            (7, "Trial"),
         ]
         .map(|(number, name)| (number, name.to_owned()));
         assert_eq!(numbered, given);

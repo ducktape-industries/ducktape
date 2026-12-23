@@ -24,15 +24,18 @@ use live_wire::{
     Forward, GroupHeader, Hello, LANE, LaneMeta, MAX_STREAM_OBJECT, Mode, NAMESPACE, Proof, ROUTE,
     Scheme, Start, Track, WS_MESSAGE, Welcome, WsFrame, carried_preimage, proof_preimage,
 };
+use node::Steady;
 use tokio::io::AsyncReadExt as _;
 use tokio::sync::{oneshot, watch};
 use tokio_tungstenite::tungstenite::Message;
 
-use super::grants::{Answered, Chain};
+use super::grants::{Answered, Chain, Leaders, Named};
 use super::lane::{Lanes, ToPeer};
+use super::said::Wording;
 use super::table::Dirty;
-use super::{Config, GOAWAY_MS, Network, Relay, ws_upgrade};
+use super::{Config, GOAWAY, Network, Relay, ws_upgrade};
 
+mod older;
 mod proven;
 mod recovery;
 
@@ -41,6 +44,7 @@ type Context = runtime::Context;
 const NETWORK: &str = "live-test";
 const GENESIS: [u8; 32] = [7; 32];
 const PROGRAM: &str = "chat";
+const PROGRAM_ACCOUNT: Account = 60;
 
 type Row = (String, String, Option<Account>);
 
@@ -53,7 +57,6 @@ struct Ledger {
     parked: Mutex<Option<Parked>>,
     parked_account: Mutex<Option<Parked>>,
     links: Mutex<BTreeMap<LinkId, abi::carrier::crosspond::Link>>,
-    leaders: Mutex<HashMap<String, (Vec<u8>, Account)>>,
     nodes: Mutex<HashMap<(String, Account), Vec<PublicKey>>>,
 }
 
@@ -201,6 +204,19 @@ impl Chain for Ledger {
         Box::pin(async move { through })
     }
 
+    fn named(&self, _: &str, room: &str) -> Answered<'_, Option<Named>> {
+        let nodes = self.nodes.lock().unwrap();
+        let named = nodes
+            .iter()
+            .filter(|((there, _), _)| there == room)
+            .map(|((_, account), nodes)| {
+                let keys = nodes.iter().map(|node| node.as_ref().to_vec());
+                (*account, keys.collect())
+            })
+            .collect();
+        Box::pin(async move { Some(named) })
+    }
+
     fn runs(&self, program: &str) -> Answered<'_, bool> {
         let runs = program == PROGRAM
             || self
@@ -252,9 +268,8 @@ impl Chain for Ledger {
         Box::pin(async move { Some(alias(link, account)) })
     }
 
-    fn leads(&self, _: &str, room: &str) -> Answered<'_, Option<(Vec<u8>, Account)>> {
-        let leader = self.leaders.lock().unwrap().get(room).cloned();
-        Box::pin(async move { leader })
+    fn of_program(&self, _: &str) -> Answered<'_, Option<Account>> {
+        Box::pin(async { Some(PROGRAM_ACCOUNT) })
     }
 }
 
@@ -286,7 +301,7 @@ fn wrote_identity() -> Applied {
 struct Node {
     key: PublicKey,
     halo: Arc<Halo>,
-    relay: Arc<Relay<Context>>,
+    relay: Arc<Relay<Steady<Context>>>,
     shutdown: watch::Sender<bool>,
 }
 
@@ -333,14 +348,13 @@ fn node_of(genesis: [u8; 32], context: Context, seed: u64, ledger: Arc<Ledger>) 
     }]);
     let (shutdown, down) = watch::channel(false);
     let relay = Relay::start(
-        context.child("live"),
+        Steady::new(context.child("live")),
         identity.clone(),
         Network {
             id: Network::chain_id(NETWORK, &GENESIS),
             genesis,
             identity: "identity".into(),
             crosspond: Some("crosspond".into()),
-            sessions: Some("sessions".into()),
         },
         ledger,
         halo.clone(),
@@ -489,6 +503,15 @@ impl Client {
         let mut bytes = vec![0u8; len as usize];
         self.recv.read_exact(&mut bytes).await.unwrap();
         abi::decode(&bytes).unwrap()
+    }
+
+    async fn hello(&mut self, key: &PrivateKey) {
+        self.send(Control::Hello(Hello {
+            chain: GENESIS,
+            scheme: Scheme::Ed25519,
+            key: key.public_key().as_ref().to_vec(),
+        }))
+        .await;
     }
 
     /// Hello, challenge, proof as `key`, for chain `chain` and node `node`; the node's last word.
@@ -866,7 +889,7 @@ fn a_post_quantum_key_is_welcomed_over_quic_and_over_the_websocket() {
 }
 
 #[test]
-fn a_session_proven_after_the_node_began_to_go_away_hears_it_too() {
+fn a_client_that_dials_after_the_node_began_to_go_away_hears_it_too() {
     runtime::Runner::default().start(|context| async move {
         let ledger = Arc::new(Ledger::default());
         let alice = seated(&ledger, 11, 42);
@@ -875,13 +898,30 @@ fn a_session_proven_after_the_node_began_to_go_away_hears_it_too() {
 
         let (mut alice, _) = Client::open(&node, &alice).await;
         node.shutdown.send_replace(true);
-        assert_eq!(alice.recv().await, Control::GoAway { in_ms: GOAWAY_MS });
+        assert_eq!(alice.recv().await, GOAWAY);
         let mut late = Client::dial(&node).await;
+        late.hello(&bob).await;
         assert_eq!(
-            late.handshake(&bob, GENESIS, &node.key, &bob).await,
-            Control::GoAway { in_ms: GOAWAY_MS },
+            late.recv().await,
+            GOAWAY,
             "no session is welcomed once the node is going away"
         );
+    });
+}
+
+#[test]
+fn a_client_that_has_not_proved_its_key_hears_the_node_go_away() {
+    runtime::Runner::default().start(|context| async move {
+        let ledger = Arc::new(Ledger::default());
+        let alice = seated(&ledger, 11, 42);
+        let node = node(context, 1, ledger);
+        let mut client = Client::dial(&node).await;
+        client.hello(&alice).await;
+        assert!(matches!(client.recv().await, Control::Challenge(_)));
+
+        node.shutdown.send_replace(true);
+        assert_eq!(client.recv().await, GOAWAY);
+        node.relay.gone().await;
     });
 }
 
@@ -1012,7 +1052,7 @@ fn the_relay_is_gone_once_its_websocket_session_heard_goaway_and_closed() {
         node.shutdown.send_replace(true);
         let relay = node.relay.clone();
         let gone = tokio::spawn(async move { relay.gone().await });
-        assert_eq!(alice.control().await, Control::GoAway { in_ms: GOAWAY_MS });
+        assert_eq!(alice.control().await, GOAWAY);
         while let Some(Ok(_)) = alice.socket.next().await {}
         gone.await.unwrap();
         assert_eq!(node.relay.inspect(|state| state.gone()).await, Some(true));
@@ -1084,9 +1124,9 @@ impl WsClient {
     }
 }
 
-async fn ws_door(relay: Arc<Relay<Context>>) -> std::net::SocketAddr {
+async fn ws_door(relay: Arc<Relay<Steady<Context>>>) -> std::net::SocketAddr {
     async fn upgrade(
-        AxumState(relay): AxumState<Arc<Relay<Context>>>,
+        AxumState(relay): AxumState<Arc<Relay<Steady<Context>>>>,
         upgrade: WebSocketUpgrade,
     ) -> axum::response::Response {
         ws_upgrade(upgrade).on_upgrade(move |socket| relay.serve_ws(socket))
@@ -1254,9 +1294,8 @@ fn a_renamed_programs_writes_move_what_sessions_opened_under_either_id_hold() {
         genesis: GENESIS,
         identity: "owner/identity".into(),
         crosspond: Some("owner/crosspond".into()),
-        sessions: Some("owner/sessions".into()),
     };
-    let placed = ["talk", "identity", "crosspond", "sessions"].map(|place| {
+    let placed = ["talk", "identity", "crosspond"].map(|place| {
         let id = format!("owner/{place}");
         (id, place.to_owned())
     });
@@ -1285,11 +1324,6 @@ fn a_renamed_programs_writes_move_what_sessions_opened_under_either_id_hold() {
         ..Dirty::default()
     };
     assert_eq!(moved("crosspond", b"row"), links);
-    let sessions = Dirty {
-        sessions: true,
-        ..Dirty::default()
-    };
-    assert_eq!(moved("sessions", b"row"), sessions);
 }
 
 #[test]
@@ -1790,8 +1824,7 @@ fn a_handshake_held_for_an_account_hears_the_node_go_away() {
         };
         let (heard, ()) = tokio::join!(handshake, going);
         assert_eq!(
-            heard,
-            Control::GoAway { in_ms: GOAWAY_MS },
+            heard, GOAWAY,
             "a held handshake hears the node go away, not nothing"
         );
     });
@@ -3019,7 +3052,7 @@ fn a_lane_whose_runtime_stopped_keeps_no_writer_and_counts_no_peer_behind() {
         let me = node(context.child("me"), 1, ledger.clone());
         let peer = node(context.child("peer"), 2, ledger);
         me.halo.seat([me.seat(), peer.seat()]);
-        let dropped = super::metrics(&context).dropped_behind;
+        let dropped = super::metrics(&Steady::new(context.child("metered"))).dropped_behind;
         let mut lanes = Lanes::new(
             Arc::downgrade(&me.relay),
             me.halo.clone(),
@@ -3034,7 +3067,7 @@ fn a_lane_whose_runtime_stopped_keeps_no_writer_and_counts_no_peer_behind() {
         let handle = stopped.handle().clone();
         stopped.shutdown_background();
         let _entered = handle.enter();
-        lanes.hand(peer.key.clone(), ToPeer::Fresh);
+        lanes.hand(peer.key.clone(), ToPeer::Fresh(Wording::Plain));
         assert_eq!(lanes.writers(), []);
         assert_eq!(dropped.get(), 0);
     });

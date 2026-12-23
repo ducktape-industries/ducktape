@@ -93,10 +93,7 @@ pub fn newest(workspace: &Path) -> Result<Option<PathBuf>> {
     Ok(node.exists().then_some(node))
 }
 
-fn body(
-    binary: &Binary,
-    framed: &impl Fn(&BlobId) -> Result<Option<Vec<u8>>>,
-) -> Result<Vec<u8>> {
+fn body(binary: &Binary, framed: &impl Fn(&BlobId) -> Result<Option<Vec<u8>>>) -> Result<Vec<u8>> {
     let held = framed(&binary.blob)?.ok_or(Error::Unheld(binary.blob))?;
     let Some((_, body)) = blob::parse(&held) else {
         return Err(Error::Corrupt(format!(
@@ -132,8 +129,14 @@ mod tests {
             version: 3,
             platforms: vec![Platform {
                 name: platform.to_owned(),
-                node: Binary { blob: BlobId::Sha256([node; 32]), len: 1 },
-                halo: Binary { blob: BlobId::Sha256([9; 32]), len: 1 },
+                node: Binary {
+                    blob: BlobId::Sha256([node; 32]),
+                    len: 1,
+                },
+                halo: Binary {
+                    blob: BlobId::Sha256([9; 32]),
+                    len: 1,
+                },
             }],
         }
     }
@@ -150,7 +153,10 @@ mod tests {
         let same = Some(BlobId::Sha256([1; 32]));
         assert_eq!(due(Some(&core), "linux-x86_64", same), Due::Taken);
         let patched = Some(BlobId::Sha256([2; 32]));
-        assert_eq!(due(Some(&core), "linux-x86_64", patched), Due::Take(binaries));
+        assert_eq!(
+            due(Some(&core), "linux-x86_64", patched),
+            Due::Take(binaries)
+        );
         assert_eq!(due(Some(&core), "macos-aarch64", None), Due::Unreleased);
         assert_eq!(due(None, "linux-x86_64", None), Due::Unreleased);
     }
@@ -174,7 +180,9 @@ mod tests {
     fn a_binary_the_node_does_not_hold_is_unheld_and_its_node_is_not_placed() {
         let workspace = tempfile::tempdir().unwrap();
         let dir = workspace.path();
-        let unheld = take(dir, 3, &adopted("linux-x86_64", 1).platforms[0], |_| Ok(None));
+        let unheld = take(dir, 3, &adopted("linux-x86_64", 1).platforms[0], |_| {
+            Ok(None)
+        });
         assert!(matches!(unheld, Err(Error::Unheld(_))));
         assert_eq!(newest(dir).unwrap(), None);
         assert_eq!(taken(dir, 3).unwrap(), None);

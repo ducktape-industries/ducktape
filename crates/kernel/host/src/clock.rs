@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant};
 
 use abi::{HostOp, ProgramId};
 
@@ -118,18 +118,18 @@ pub struct Clock(Mutex<Ticking>);
 
 #[derive(Debug, Default)]
 struct Ticking {
-    mark: Option<SystemTime>,
+    mark: Option<Instant>,
     owners: Vec<Owner>,
     inside: Inside,
 }
 
 impl Ticking {
-    fn charge(&mut self, at: SystemTime) {
+    fn charge(&mut self, at: Instant) {
         let since = self.mark.replace(at);
         let (Some(since), Some(owner)) = (since, self.owners.last()) else {
             return;
         };
-        let spent = at.duration_since(since).unwrap_or_default();
+        let spent = at.duration_since(since);
         let running = self.owners.iter().rev().find_map(|owner| match owner {
             Owner::Program(program) => Some(program),
             Owner::Wait(_) => None,
@@ -146,17 +146,17 @@ pub struct Entered<'a>(&'a Clock);
 
 impl Drop for Entered<'_> {
     fn drop(&mut self) {
-        self.0.leave_at(SystemTime::now());
+        self.0.leave_at(Instant::now());
     }
 }
 
 impl Clock {
     pub fn enter(&self, owner: Owner) -> Entered<'_> {
-        self.enter_at(owner, SystemTime::now());
+        self.enter_at(owner, Instant::now());
         Entered(self)
     }
 
-    pub fn enter_at(&self, owner: Owner, at: SystemTime) {
+    pub fn enter_at(&self, owner: Owner, at: Instant) {
         let mut ticking = self.ticking();
         ticking.charge(at);
         if let Owner::Program(program) = &owner {
@@ -171,7 +171,7 @@ impl Clock {
         ticking.owners.push(owner);
     }
 
-    pub fn leave_at(&self, at: SystemTime) {
+    pub fn leave_at(&self, at: Instant) {
         let mut ticking = self.ticking();
         ticking.charge(at);
         ticking.owners.pop();
@@ -189,14 +189,15 @@ impl Clock {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::time::{Duration, SystemTime};
+    use std::time::{Duration, Instant};
 
     use abi::HostOp;
 
     use super::{Clock, Inside, Owner, Ran, Wait};
 
-    fn at(ms: u64) -> SystemTime {
-        SystemTime::UNIX_EPOCH + Duration::from_millis(ms)
+    fn a_block() -> impl Fn(u64) -> Instant {
+        let began = Instant::now();
+        move |ms| began + Duration::from_millis(ms)
     }
 
     fn program(name: &str) -> Owner {
@@ -205,7 +206,7 @@ mod tests {
 
     #[test]
     fn each_instant_is_charged_to_the_innermost_owner_only() {
-        let clock = Clock::default();
+        let (clock, at) = (Clock::default(), a_block());
         clock.enter_at(program("harness"), at(0));
         clock.enter_at(Owner::Wait(Wait::State), at(10));
         clock.leave_at(at(40));
@@ -255,7 +256,7 @@ mod tests {
 
     #[test]
     fn time_between_runs_is_charged_to_no_one_and_a_take_starts_the_next_block_clean() {
-        let clock = Clock::default();
+        let (clock, at) = (Clock::default(), a_block());
         clock.enter_at(program("chat"), at(0));
         clock.leave_at(at(5));
         clock.enter_at(program("forge"), at(100));
@@ -283,7 +284,7 @@ mod tests {
 
     #[test]
     fn an_entered_owner_leaves_when_it_is_dropped() {
-        let clock = Clock::default();
+        let (clock, at) = (Clock::default(), a_block());
         {
             let _entered = clock.enter(program("files"));
         }

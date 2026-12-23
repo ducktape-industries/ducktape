@@ -12,7 +12,8 @@ use async_compression::tokio::bufread::BrotliDecoder;
 use chain_frame::frame::{Frame, Signing as _};
 use commonware_cryptography::{Signer as _, ed25519};
 use futures::stream::BoxStream;
-use futures::{StreamExt as _, TryStreamExt as _};
+use futures::{Stream, StreamExt as _, TryStreamExt as _};
+use node_client::wire::{Change, Head};
 use node_client::{Client, Keepalive, Upload};
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_ENCODING};
 use tokio_util::bytes::Bytes;
@@ -87,6 +88,19 @@ impl Node {
 
     pub fn http(&self) -> &reqwest::Client {
         self.client.http()
+    }
+
+    pub async fn changes(
+        &self,
+        program: &str,
+    ) -> node_client::Result<impl Stream<Item = node_client::Result<Change>> + Unpin + use<>> {
+        self.client.changes(program).await
+    }
+
+    pub async fn heads(
+        &self,
+    ) -> node_client::Result<impl Stream<Item = node_client::Result<Head>> + Unpin> {
+        self.client.heads().await
     }
 
     pub fn key(&self) -> Vec<u8> {

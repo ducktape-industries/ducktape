@@ -3,7 +3,6 @@ use std::ops::Range;
 use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
-use std::time::{Duration, Instant};
 
 use abi::{ProgramId, Refusal, reason};
 use arc_swap::ArcSwap;
@@ -193,18 +192,16 @@ impl<E: Context> Drop for Hold<E> {
     }
 }
 
-/// What one sync answer reads at most: operations up to `bytes`, for up to `time`.
+/// What one sync answer reads at most: operations up to `bytes`.
 #[derive(Clone, Copy, Debug)]
 pub struct AnswerBounds {
     pub bytes: usize,
-    pub time: Duration,
 }
 
 impl Default for AnswerBounds {
     fn default() -> AnswerBounds {
         AnswerBounds {
             bytes: abi::BLOCK_BYTES,
-            time: Duration::from_secs(10),
         }
     }
 }
@@ -361,7 +358,6 @@ async fn read_within<E: Context>(
     wanted: Range<u64>,
     bounds: AnswerBounds,
 ) -> state::Result<Vec<state::Op>> {
-    let begun = Instant::now();
     let mut replayed = pin!(serving.replay(wanted).await?);
     let mut operations = Vec::new();
     let mut bytes = 0usize;
@@ -369,10 +365,7 @@ async fn read_within<E: Context>(
         for operation in read {
             bytes = bytes.saturating_add(operation.encode_size());
             operations.push(operation);
-            let fills_the_bytes = bytes >= bounds.bytes;
-            let out_of_time = begun.elapsed() >= bounds.time;
-            let answered = fills_the_bytes || out_of_time;
-            if answered {
+            if bytes >= bounds.bytes {
                 return Ok(operations);
             }
         }

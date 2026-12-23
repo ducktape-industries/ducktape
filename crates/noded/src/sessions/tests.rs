@@ -71,6 +71,14 @@ fn the_named_leader_leads_then_follows_then_stops() {
 }
 
 #[test]
+fn a_reading_names_the_leader_of_each_session_that_has_one() {
+    let (led, open) = (session("square"), session("field"));
+    let rows = vec![(led.clone(), row(Some(&[2; 32]), 5)), (open, row(None, 5))];
+    let leaders = reading(6, rows).leaders();
+    assert_eq!(leaders, [(led, vec![2; 32])].into());
+}
+
+#[test]
 fn an_open_session_is_claimed_first_by_the_first_ranked_member_then_by_the_next() {
     let room = session("square");
     let order = ranked(&room);

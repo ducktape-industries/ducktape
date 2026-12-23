@@ -24,6 +24,7 @@ use crate::anchor::Anchor;
 use crate::chain::{App, Chain};
 use crate::lanes::MarshalLanes;
 use crate::lent::{Loan, lend};
+use crate::pace::Pace;
 use crate::roster::Roster;
 use crate::{Context, Network};
 
@@ -189,7 +190,7 @@ impl Marshal {
         )
         .await;
         let fed = Some((buffer.clone(), resolver.1.clone()));
-        let app = App::<E, C>::new(chain, cadence, None);
+        let app = App::<E, C>::new(chain, Pace::new(cadence), None);
         let actor = actor.start(app, buffer, resolver);
         Ok(Marshal {
             mailbox,

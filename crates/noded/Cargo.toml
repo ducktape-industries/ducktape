@@ -80,6 +80,7 @@ zstd = { workspace = true }
 rustix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
+commonware-actor = { workspace = true }
 halo-contract = { workspace = true }
 delivery = { path = "../networking/delivery" }
 fixture-awaiter = { path = "../kernel/fixtures/awaiter" }

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use abi::role::reads::{self, Entry, Op, PreparationRow, PreparationState, Row, State};
 use abi::{BlobId, Origin, Refusal, reason};
 use host::{ANCHOR_WINDOW, Layer, ReadsMoved, Responders};
-use node::{Frame, Preconfirm, Signing as _, Source, Taken};
+use node::{Frame, Preconfirm, Signing as _, Source};
 use state::Writes;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -487,11 +487,7 @@ async fn send<E: Context>(daemon: &Daemon<E>, id: u64, slot: &mut Slot) {
         .submit(frame.clone(), Source::Client, Preconfirm::Off)
         .await;
     slot.frame = match taken {
-        Ok(Ok(Taken::New(_))) => {
-            daemon.relay.send([bytes::Bytes::from(frame.clone())]);
-            Some(frame)
-        }
-        Ok(Ok(Taken::Held(_))) => Some(frame),
+        Ok(Ok(_)) => Some(frame),
         Ok(Err(refusal)) => match refusal.reason.as_str() {
             reason::ANCHOR => {
                 unstage(staged);

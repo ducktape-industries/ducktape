@@ -73,6 +73,7 @@ fn only_the_signed_child_releases_the_written_proof_and_pruning_cannot_replace_i
     let path = dir.path().to_owned();
     let config = runtime::Config::new().with_storage_directory(path.join("runtime"));
     runtime::Runner::new(config).start(|context| async move {
+        let context = node::Steady::new(context);
         let file = path.join("history");
         let key = ed25519::PrivateKey::from_seed(5);
         let validators = vec![key.public_key().encode().to_vec()];

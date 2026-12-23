@@ -1,111 +1,187 @@
-// The frame relay: a node hands each frame a client gives it to the epoch's validators over the
-// mesh, and takes a frame another member relays into its own mempool, telling the blob service
-// which member sent a put. Used by run and server.
+// The frame relay: the pool hands the epoch's validators every frame a client gave this node, each
+// validator from where its link stands: a link that starts takes them all, and one whose reader
+// made room takes the next. Frames members relay here go to this node's own pool.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use arc_swap::ArcSwap;
 use bytes::Bytes;
 
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_p2p::authenticated::lookup::Receiver;
-use commonware_p2p::{Receiver as _, Recipients, Sender as _};
+use commonware_p2p::{Fate, Heard, LimitedSender, Link, Receiver as _, Recipients, Sender as _};
 use host::Submission;
+use node::pool::Pool;
 use node::{Preconfirm, Source, Taken};
 
-use crate::mesh::Outbound;
 use crate::{Context, Daemon};
 
-pub struct Relay<E: Context> {
-    me: PublicKey,
-    sender: Outbound<E>,
-    validators: ArcSwap<Vec<PublicKey>>,
+struct Line {
+    link: Link,
+    room: u64,
+    next: u64,
 }
 
-impl<E: Context> Relay<E> {
-    pub fn new(me: PublicKey, sender: Outbound<E>, validators: &[PublicKey]) -> Relay<E> {
-        let relay = Relay {
+pub struct Relay<S> {
+    me: PublicKey,
+    sender: S,
+    validators: Vec<PublicKey>,
+    lines: HashMap<PublicKey, Line>,
+    next_unstated: u64,
+}
+
+impl<S: LimitedSender<PublicKey = PublicKey>> Relay<S> {
+    pub fn new(me: PublicKey, sender: S, validators: &[PublicKey]) -> Relay<S> {
+        let mut relay = Relay {
             me,
             sender,
-            validators: ArcSwap::from_pointee(Vec::new()),
+            validators: Vec::new(),
+            lines: HashMap::new(),
+            next_unstated: 0,
         };
         relay.seat(validators);
         relay
     }
 
-    pub fn seat(&self, validators: &[PublicKey]) -> bool {
-        let others: Vec<PublicKey> = validators
+    pub fn seat(&mut self, validators: &[PublicKey]) {
+        self.validators = validators
             .iter()
             .filter(|key| **key != self.me)
             .cloned()
             .collect();
-        let changed = **self.validators.load() != others;
-        self.validators.store(Arc::new(others));
-        changed
+        self.next_unstated = 0;
     }
 
-    pub fn send(&self, frames: impl IntoIterator<Item = Bytes>) {
-        let validators = self.validators.load_full();
-        if validators.is_empty() {
+    pub fn hear(&mut self, fate: Fate<PublicKey>) {
+        match fate {
+            Fate::Credited { peer, link, amount } => self.credited(peer, link, amount),
+            Fate::Ended { peer, link } => self.ended(&peer, link),
+            Fate::Queued { .. } | Fate::Refused { .. } => {}
+        }
+    }
+
+    fn credited(&mut self, peer: PublicKey, link: Link, amount: u64) {
+        let line = self.lines.entry(peer).or_insert(Line {
+            link,
+            room: 0,
+            next: 0,
+        });
+        if link < line.link {
             return;
         }
-        let mut sender = self.sender.clone();
-        for frame in frames {
-            let bytes = frame.len();
-            let attempted = sender.send(Recipients::Some(validators.to_vec()), frame, false);
-            tracing::debug!(
-                target: "ducktape::relay",
-                bytes,
-                validators = validators.len(),
-                attempted = attempted.len(),
-                "relayed a frame"
-            );
+        if link > line.link {
+            *line = Line {
+                link,
+                room: 0,
+                next: 0,
+            };
+        }
+        line.room = line.room.saturating_add(amount);
+    }
+
+    fn ended(&mut self, peer: &PublicKey, link: Link) {
+        let current = self.lines.get(peer).is_some_and(|line| line.link == link);
+        if current {
+            self.lines.remove(peer);
+        }
+    }
+
+    pub fn send(&mut self, pool: &Pool) {
+        self.send_unstated(pool);
+        for validator in self.validators.clone() {
+            self.send_stated(validator, pool);
+        }
+    }
+
+    fn send_stated(&mut self, validator: PublicKey, pool: &Pool) {
+        let Some(line) = self.lines.get_mut(&validator) else {
+            return;
+        };
+        for (arrival, frame) in pool.given_by_clients(line.next) {
+            if line.room == 0 {
+                return;
+            }
+            let handed = self
+                .sender
+                .send_stated(validator.clone(), frame, false)
+                .is_ok();
+            if !handed {
+                self.lines.remove(&validator);
+                return;
+            }
+            line.room -= 1;
+            line.next = arrival + 1;
+        }
+    }
+
+    fn send_unstated(&mut self, pool: &Pool) {
+        let unstated: Vec<PublicKey> = self
+            .validators
+            .iter()
+            .filter(|key| !self.lines.contains_key(*key))
+            .cloned()
+            .collect();
+        for (arrival, frame) in pool.given_by_clients(self.next_unstated) {
+            self.next_unstated = arrival + 1;
+            if unstated.is_empty() {
+                continue;
+            }
+            self.sender
+                .send(Recipients::Some(unstated.clone()), frame, false);
         }
     }
 }
 
 pub async fn serve<E: Context>(daemon: Arc<Daemon<E>>, mut receiver: Receiver<PublicKey>) {
-    while let Ok((peer, message)) = receiver.recv().await {
-        let frame = Bytes::from(message);
-        let role = match daemon.view() {
-            Ok(view) => view.source().roles().get(abi::role::BLOBS).cloned(),
-            Err(error) => {
-                tracing::debug!(target: "ducktape::relay", %peer, %error, "dropped a relayed frame");
-                return;
+    while let Ok(heard) = receiver.recv_stated().await {
+        match heard {
+            Heard::Fate(fate) => daemon.pool.relayed(fate),
+            Heard::Message((peer, message), _) => {
+                take(&daemon, peer, Bytes::from(message)).await;
             }
-        };
-        let taken = match daemon.admit(frame).await {
-            Ok(Ok(checked)) => daemon
-                .take(checked.clone(), Source::Peer, Preconfirm::Off)
-                .await
-                .map(|taken| taken.map(|taken| (taken, checked))),
-            Ok(Err(refusal)) => Ok(Err(refusal)),
-            Err(error) => Err(error),
-        };
-        match taken {
-            Ok(Ok((Taken::New(_), checked))) => {
-                tracing::debug!(target: "ducktape::relay", %peer, "took a relayed frame");
-                sent(&daemon, role.as_deref(), checked.submission(), &peer);
-            }
-            Ok(Ok((Taken::Held(_), _))) => tracing::debug!(
-                target: "ducktape::relay",
-                %peer,
-                "already held a relayed frame"
-            ),
-            Ok(Err(refusal)) => tracing::debug!(
-                target: "ducktape::relay",
-                %peer,
-                reason = refusal.reason,
-                "refused a relayed frame"
-            ),
-            Err(error) => tracing::warn!(
-                target: "ducktape::relay",
-                %peer,
-                %error,
-                reason = "node_failed",
-                "the node could not take a relayed frame"
-            ),
         }
+    }
+}
+
+async fn take<E: Context>(daemon: &Daemon<E>, peer: PublicKey, frame: Bytes) {
+    let role = match daemon.view() {
+        Ok(view) => view.source().roles().get(abi::role::BLOBS).cloned(),
+        Err(error) => {
+            tracing::debug!(target: "ducktape::relay", %peer, %error, "dropped a relayed frame");
+            return;
+        }
+    };
+    let taken = match daemon.admit(frame).await {
+        Ok(Ok(checked)) => daemon
+            .take(checked.clone(), Source::Peer, Preconfirm::Off)
+            .await
+            .map(|taken| taken.map(|taken| (taken, checked))),
+        Ok(Err(refusal)) => Ok(Err(refusal)),
+        Err(error) => Err(error),
+    };
+    match taken {
+        Ok(Ok((Taken::New(_) | Taken::Unanchored, checked))) => {
+            tracing::debug!(target: "ducktape::relay", %peer, "took a relayed frame");
+            sent(daemon, role.as_deref(), checked.submission(), &peer);
+        }
+        Ok(Ok((Taken::Held(_), _))) => tracing::debug!(
+            target: "ducktape::relay",
+            %peer,
+            "already held a relayed frame"
+        ),
+        Ok(Err(refusal)) => tracing::debug!(
+            target: "ducktape::relay",
+            %peer,
+            reason = refusal.reason,
+            "refused a relayed frame"
+        ),
+        Err(error) => tracing::warn!(
+            target: "ducktape::relay",
+            %peer,
+            %error,
+            reason = "node_failed",
+            "the node could not take a relayed frame"
+        ),
     }
 }
 
@@ -127,3 +203,6 @@ fn sent<E: Context>(
         .blobs
         .sent(blobs.into_iter().map(|entry| entry.id), peer, carried_until);
 }
+
+#[cfg(test)]
+mod tests;

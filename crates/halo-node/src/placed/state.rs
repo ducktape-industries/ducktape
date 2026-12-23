@@ -1,11 +1,11 @@
 //! What a halo follows of the chain for itself: the network's roles, held once proven when it
-//! verifies, and its own placements, whose every move it is told so it reconciles then. A node
+//! verifies, and its own row and placements, whose every move it is told so it reads them then. A node
 //! that does not serve is away until its next head; one that refuses a follow ends the halo.
 use std::future::Future;
 use std::sync::Arc;
 
 use abi::Roles;
-use abi::role::halo::{GRANTS, OPTIONAL, SLOTS};
+use abi::role::halo::{GRANTS, NODES, OPTIONAL, OWNER_GRANTS, SLOTS};
 use futures::StreamExt as _;
 use node_client::wire::{Pushed, capabilities};
 use tokio::sync::{mpsc, watch};
@@ -301,6 +301,8 @@ fn following(
 
 fn halo_prefixes(me: &[u8]) -> Vec<Vec<u8>> {
     vec![
+        keyed(NODES.as_bytes(), me),
+        keyed(OWNER_GRANTS.as_bytes(), me),
         keyed(SLOTS.as_bytes(), me),
         GRANTS.as_bytes().to_vec(),
         OPTIONAL.as_bytes().to_vec(),

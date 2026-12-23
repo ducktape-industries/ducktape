@@ -410,7 +410,7 @@ async fn a_message_as_long_as_a_request_is_answered_and_a_longer_one_ends_the_se
     assert_eq!(first_told(at, message(room + 1)).await, None);
 }
 
-type E = commonware_runtime::tokio::Context;
+type E = node::Steady<commonware_runtime::tokio::Context>;
 
 /// A node whose heads are its fan-out's, and whose follow of `loud` says each height its test tells it,
 /// of `spent` ends, and of any other program says nothing.

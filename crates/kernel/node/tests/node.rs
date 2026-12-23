@@ -77,14 +77,6 @@ impl TestNode {
         !self.mempool.is_empty()
     }
 
-    fn reoffer(&mut self) -> Vec<bytes::Bytes> {
-        self.mempool.reoffer()
-    }
-
-    fn reoffer_all(&mut self) -> Vec<bytes::Bytes> {
-        self.mempool.reoffer_all()
-    }
-
     fn epoch_length(&self) -> node::Result<u64> {
         self.node.epoch_length()
     }
@@ -614,39 +606,35 @@ fn a_leader_leaves_out_what_the_blocks_it_has_not_applied_already_carry() {
 }
 
 #[test]
-fn a_frame_a_client_gave_is_offered_again_until_it_lands_and_a_relayed_one_never_is() {
+fn a_relayed_frame_anchored_at_a_block_not_applied_here_yet_is_held_once_it_is() {
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();
         let (mut node, _) = found(context, dir.path()).await;
-        let given = frame(&key(7), "probe", script(vec![set(b"a", b"1")]));
-        let relayed = frame(&key(8), "probe", script(vec![set(b"b", b"1")]));
-        new(node
-            .submit(given.clone(), Source::Client, Preconfirm::On)
-            .await
-            .unwrap()
-            .unwrap());
-        new(node
-            .submit(relayed.clone(), Source::Peer, Preconfirm::On)
-            .await
-            .unwrap()
-            .unwrap());
-
-        let mut offered = Vec::new();
-        for _ in 0..12 {
-            let tip = node.tip().unwrap();
-            let empty = Block::next(tip, TIME + tip.height + 1, Vec::new());
-            node.apply(&empty).await.unwrap();
-            for frame in node.reoffer() {
-                offered.push((empty.height, frame.to_vec()));
-            }
+        let tip = node.tip().unwrap();
+        let next = Block::next(tip, TIME + tip.height + 1, Vec::new());
+        let relayed = Frame::sign(
+            &key(8),
+            NETWORK,
+            next.tip(),
+            None,
+            "probe",
+            script(vec![set(b"b", b"1")]),
+        );
+        let astray = Tip {
+            height: next.height,
+            id: [7; 32],
+        };
+        let elsewhere = Frame::sign(&key(8), NETWORK, astray, None, "probe", Vec::new());
+        for frame in [&relayed, &elsewhere] {
+            let taken = node.submit(frame.encode(), Source::Peer, Preconfirm::Off);
+            assert_eq!(taken.await.unwrap(), Ok(Taken::Unanchored));
         }
-        assert_eq!(offered, vec![(4, given.clone()), (12, given.clone())]);
-        assert_eq!(node.reoffer_all(), vec![given]);
-
-        let (block, _) = seal(&mut node).await;
-        assert_eq!(block.frames.len(), 2);
         assert_eq!(node.pending(), 0);
-        assert!(node.reoffer_all().is_empty());
+
+        node.apply(&next).await.unwrap();
+        assert_eq!(node.pending(), 1);
+        let (block, _) = seal(&mut node).await;
+        assert_eq!(block.frames, vec![relayed.encode()]);
     });
 }
 
@@ -1175,7 +1163,7 @@ fn a_branch_reopens_with_its_own_genesis_and_rejects_a_changed_parent_record() {
             .host()
             .fork_parent(record)
             .unwrap()
-            .branch(context.child("copy"), child.path(), "child")
+            .branch(context.child("copy"), child.path(), "child", TIME)
             .await
             .unwrap();
         let node = Node::open(context.child("reopen"), "child", child.path())

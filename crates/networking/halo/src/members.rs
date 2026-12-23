@@ -224,6 +224,13 @@ impl Members {
         self.read().get(key).is_some_and(|seat| seat.validator)
     }
 
+    pub fn validators(&self) -> Vec<PublicKey> {
+        (self.read().iter())
+            .filter(|(_, seat)| seat.validator)
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
     fn address(&self, key: &PublicKey, of: impl Fn(&Seat) -> Option<String>) -> Option<String> {
         if let Some(seat) = self.read().get(key) {
             return of(seat);

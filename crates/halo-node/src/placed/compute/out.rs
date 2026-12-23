@@ -19,29 +19,60 @@ use super::{Sentence as _, Talk};
 const CHUNK: &str = "chunk";
 pub const CHUNK_SIZE: u64 = 1 << 20;
 
-struct Chunked {
+/// Files read from a run's tree once, to be put as often as the node takes to hear them, and what
+/// each is kept as.
+pub struct Gathered<T> {
     entries: Vec<blob::contract::Entry>,
     uploads: Vec<Upload>,
-    changes: Vec<KeptFile>,
+    named: Vec<T>,
 }
 
-pub async fn written(
-    talk: &Talk,
-    dir: &Path,
-    tree: &Path,
-    keeps: &[Keep],
-) -> Result<Vec<KeptFile>, Unsaid> {
-    let root = dir.to_path_buf();
-    let tree = tree.to_path_buf();
-    let keeps = keeps.to_vec();
-    let gather = move || gathered(&root, &tree, &keeps);
-    let chunked = blocking(gather).await.map_err(Unsaid::Refused)?;
-    if !chunked.entries.is_empty() {
-        put(talk, chunked.entries, chunked.uploads).await?;
+impl<T> Gathered<T> {
+    fn nothing() -> Gathered<T> {
+        Gathered {
+            entries: Vec::new(),
+            uploads: Vec::new(),
+            named: Vec::new(),
+        }
     }
-    let made = dir.join("chunks");
-    let _ = blocking(move || std::fs::remove_dir_all(made).sentence()).await;
-    Ok(chunked.changes)
+
+    fn holds(&mut self, entry: blob::contract::Entry, kind: &str, path: PathBuf) {
+        let held = self.entries.iter().any(|held| held.id == entry.id);
+        if held {
+            return;
+        }
+        self.entries.push(entry);
+        self.uploads.push(Upload {
+            kind: kind.to_owned(),
+            path,
+        });
+    }
+
+    pub async fn put(&self, talk: &Talk) -> Result<(), Unsaid> {
+        if self.entries.is_empty() {
+            return Ok(());
+        }
+        let uploads = self.uploads.iter().map(|upload| Upload {
+            kind: upload.kind.clone(),
+            path: upload.path.clone(),
+        });
+        put(talk, self.entries.clone(), uploads.collect()).await?;
+        Ok(())
+    }
+
+    pub fn named(self) -> Vec<T> {
+        self.named
+    }
+}
+
+pub async fn files(dir: &Path, tree: &Path, keeps: &[Keep]) -> Result<Gathered<KeptFile>, String> {
+    let (root, tree, keeps) = (dir.to_path_buf(), tree.to_path_buf(), keeps.to_vec());
+    blocking(move || gathered(&root, &tree, &keeps)).await
+}
+
+pub async fn outputs(tree: &Path, keeps: &[Keep]) -> Result<Gathered<Output>, String> {
+    let (tree, keeps) = (tree.to_path_buf(), keeps.to_vec());
+    blocking(move || put_all(&tree, &keeps)).await
 }
 
 fn kept_folder(tree: &Path, folder: &str) -> Result<(PathBuf, String), String> {
@@ -50,7 +81,7 @@ fn kept_folder(tree: &Path, folder: &str) -> Result<(PathBuf, String), String> {
     Ok((at, format!("{}/", named.to_string_lossy())))
 }
 
-fn gathered(dir: &Path, tree: &Path, keeps: &[Keep]) -> Result<Chunked, String> {
+fn gathered(dir: &Path, tree: &Path, keeps: &[Keep]) -> Result<Gathered<KeptFile>, String> {
     let mut files = vec![(dir.join("log"), "log".to_owned())];
     for keep in keeps.iter().filter(|keep| keep.kept == KeptAs::Files) {
         let (at, under) = kept_folder(tree, &keep.folder)?;
@@ -59,12 +90,8 @@ fn gathered(dir: &Path, tree: &Path, keeps: &[Keep]) -> Result<Chunked, String> 
     chunked(&files, &dir.join("chunks"))
 }
 
-fn chunked(files: &[(PathBuf, String)], pieces: &Path) -> Result<Chunked, String> {
-    let mut chunked = Chunked {
-        entries: Vec::new(),
-        uploads: Vec::new(),
-        changes: Vec::new(),
-    };
+fn chunked(files: &[(PathBuf, String)], pieces: &Path) -> Result<Gathered<KeptFile>, String> {
+    let mut chunked = Gathered::nothing();
     for (path, to) in files {
         let metadata = std::fs::metadata(path).sentence()?;
         let size = metadata.len();
@@ -77,16 +104,9 @@ fn chunked(files: &[(PathBuf, String)], pieces: &Path) -> Result<Chunked, String
         for part in parts {
             let entry = blob::file_entry(CHUNK, &part).map_err(|refusal| refusal.sentence)?;
             chunks.push(entry.id);
-            let fresh = !chunked.entries.iter().any(|held| held.id == entry.id);
-            if fresh {
-                chunked.entries.push(entry);
-                chunked.uploads.push(Upload {
-                    kind: CHUNK.to_owned(),
-                    path: part,
-                });
-            }
+            chunked.holds(entry, CHUNK, part);
         }
-        chunked.changes.push(KeptFile {
+        chunked.named.push(KeptFile {
             path: to.clone(),
             size,
             chunks,
@@ -101,22 +121,8 @@ fn executable_by_its_owner(metadata: &std::fs::Metadata) -> bool {
     metadata.permissions().mode() & 0o100 != 0
 }
 
-pub async fn outputs(talk: &Talk, tree: &Path, keeps: &[Keep]) -> Result<Vec<Output>, Unsaid> {
-    let tree = tree.to_path_buf();
-    let keeps = keeps.to_vec();
-    let (entries, uploads, named) = blocking(move || put_all(&tree, &keeps))
-        .await
-        .map_err(Unsaid::Refused)?;
-    if !entries.is_empty() {
-        put(talk, entries, uploads).await?;
-    }
-    Ok(named)
-}
-
-type PutAs = (Vec<blob::contract::Entry>, Vec<Upload>, Vec<Output>);
-
-fn put_all(tree: &Path, keeps: &[Keep]) -> Result<PutAs, String> {
-    let mut all: PutAs = (Vec::new(), Vec::new(), Vec::new());
+fn put_all(tree: &Path, keeps: &[Keep]) -> Result<Gathered<Output>, String> {
+    let mut all = Gathered::nothing();
     for keep in keeps {
         let KeptAs::Blobs { kind } = &keep.kept else {
             continue;
@@ -127,25 +133,23 @@ fn put_all(tree: &Path, keeps: &[Keep]) -> Result<PutAs, String> {
     Ok(all)
 }
 
-fn put_as(folder: &Path, under: &str, kind: &str, all: &mut PutAs) -> Result<(), String> {
-    let (entries, uploads, named) = all;
+fn put_as(
+    folder: &Path,
+    under: &str,
+    kind: &str,
+    all: &mut Gathered<Output>,
+) -> Result<(), String> {
     let mut files = Vec::new();
     listed(folder, under, &mut files)?;
     for (path, name) in files {
         let entry = blob::file_entry(kind, &path).map_err(|refusal| refusal.sentence)?;
         let size = std::fs::metadata(&path).sentence()?.len();
-        named.push(Output {
+        all.named.push(Output {
             path: name,
             blob: entry.id,
             size,
         });
-        if !entries.iter().any(|held| held.id == entry.id) {
-            entries.push(entry);
-            uploads.push(Upload {
-                kind: kind.to_owned(),
-                path,
-            });
-        }
+        all.holds(entry, kind, path);
     }
     Ok(())
 }
@@ -368,12 +372,12 @@ pub(super) mod tests {
         assert_eq!(made.uploads.len(), 3);
         assert_eq!(made.uploads[0].path, small);
         let counts: Vec<usize> = made
-            .changes
+            .named
             .iter()
             .map(|change| change.chunks.len())
             .collect();
         assert_eq!(counts, [1, 2, 0]);
-        assert_eq!(made.changes[1].path, "/shared/fleet/1/out/large");
+        assert_eq!(made.named[1].path, "/shared/fleet/1/out/large");
     }
 
     #[cfg(unix)]
@@ -428,7 +432,7 @@ pub(super) mod tests {
         moded("out/run.sh", 0o755);
         moded("out/yours.sh", 0o700);
         let chunked = gathered(&run, &run, &[kept("out", KeptAs::Files)]).unwrap();
-        let modes: Vec<(&str, bool)> = (chunked.changes.iter())
+        let modes: Vec<(&str, bool)> = (chunked.named.iter())
             .map(|file| (file.path.as_str(), file.exec))
             .collect();
         let expected = [
@@ -447,7 +451,11 @@ pub(super) mod tests {
         let out = root.path().join("out");
         std::fs::create_dir_all(&out).unwrap();
         std::fs::write(out.join("harness.wasm"), "\0asm").unwrap();
-        let (entries, uploads, named) = put_all(
+        let Gathered {
+            entries,
+            uploads,
+            named,
+        } = put_all(
             root.path(),
             &[kept(
                 "/out/",
@@ -485,7 +493,7 @@ pub(super) mod tests {
         std::fs::write(run.join("work/w"), "w").unwrap();
         let paths = |keeps: &[Keep]| {
             let chunked = gathered(&run, &run, keeps).unwrap();
-            let puts = chunked.changes.iter().map(|change| change.path.clone());
+            let puts = chunked.named.iter().map(|change| change.path.clone());
             puts.collect::<Vec<_>>()
         };
         let files = [kept("out", KeptAs::Files), kept("packs", KeptAs::Files)];

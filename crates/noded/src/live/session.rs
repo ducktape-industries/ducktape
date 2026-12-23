@@ -130,9 +130,6 @@ pub struct Outlet {
     ordered: mpsc::Sender<Out>,
     latest: Arc<Latest>,
     closing: watch::Sender<Option<&'static str>>,
-    /// Woken on every control message delivered: the session's loop re-reads what it holds, so
-    /// one the relay emptied re-arms its idle timer without waiting on the client.
-    told: Arc<Notify>,
 }
 
 impl std::fmt::Debug for Outlet {
@@ -155,9 +152,6 @@ impl Outlet {
         if self.closed().is_some() {
             return Sent::Behind;
         }
-        if let Out::Control(_) = &out {
-            self.nudge();
-        }
         if let Out::Datagram { header, payload } = out {
             return match self.latest.put(header, payload) {
                 true => Sent::Superseded,
@@ -179,18 +173,6 @@ impl Outlet {
 
     pub fn closed(&self) -> Option<&'static str> {
         *self.closing.borrow()
-    }
-
-    /// The session's requests changed with nothing to say about it: its loop re-reads what it
-    /// holds, as it does on a control message.
-    pub fn nudge(&self) {
-        self.told.notify_one();
-    }
-
-    /// Resolves once a control message was delivered, or the session nudged, since it was last
-    /// awaited (a permit is kept, so one delivered while the loop was in a step is not lost).
-    pub async fn told(&self) {
-        self.told.notified().await;
     }
 }
 
@@ -289,7 +271,6 @@ fn outlet(config: &Config) -> (Outlet, Egress) {
         ordered,
         latest: latest.clone(),
         closing: closing.clone(),
-        told: Arc::new(Notify::new()),
     };
     let egress = Egress {
         ordered: receiving,
@@ -1360,34 +1341,6 @@ mod tests {
             ]
         ));
         assert!(counting.is_empty(), "the group is over: its count is gone");
-    }
-
-    #[test]
-    fn every_control_told_wakes_the_session_loop_and_an_object_does_not() {
-        use futures::FutureExt as _;
-        let (outlet, _egress) = outlet(&Config::default());
-        assert!(outlet.told().now_or_never().is_none(), "nothing told yet");
-        // A refusal on the admit path is a control message like any other: it wakes the loop,
-        // which re-reads the session's requests and re-arms its idle timer from them.
-        outlet.send(Out::Control(Control::Refused {
-            request: 1,
-            code: live_wire::Code::Duplicate,
-        }));
-        assert!(
-            outlet.told().now_or_never().is_some(),
-            "a control message wakes the loop"
-        );
-        assert!(outlet.told().now_or_never().is_none(), "once per delivery");
-        outlet.send(Out::Object {
-            header: GroupHeader { alias: 1, group: 1 },
-            object: 0,
-            body: Bytes::from_static(b"a"),
-            priority: 0,
-        });
-        assert!(
-            outlet.told().now_or_never().is_none(),
-            "an object is not a word to the session"
-        );
     }
 
     #[tokio::test]

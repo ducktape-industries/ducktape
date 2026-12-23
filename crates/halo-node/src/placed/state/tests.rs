@@ -164,6 +164,8 @@ fn the_halo_follows_every_row_its_placements_are_read_from() {
     let me = [7u8; 32];
     let followed = super::halo_prefixes(&me);
     let rows = [
+        super::keyed(abi::role::halo::NODES.as_bytes(), &me),
+        super::keyed(abi::role::halo::OWNER_GRANTS.as_bytes(), &me),
         super::super::slot_key(&me, 3),
         super::super::grants_key("workspace"),
         super::super::optional_key("workspace"),

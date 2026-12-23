@@ -402,11 +402,11 @@ const LOADS_PAST_ITS_MEMORY: &str = r#"
 "#;
 
 #[tokio::test]
-async fn a_runtime_that_keeps_trap_frames_names_the_functions_a_run_trapped_in() {
+async fn an_interruptible_runtime_names_the_functions_a_run_trapped_in() {
     let wasm = wat::parse_str(LOADS_PAST_ITS_MEMORY).unwrap();
     let mut sentences = Vec::new();
     for runtime in [
-        Runtime::with_trap_frames(Limits::default()),
+        Runtime::interruptible(Limits::default()),
         Runtime::new(Limits::default()),
     ] {
         let code = runtime.load(&wasm).unwrap();
@@ -430,6 +430,53 @@ async fn a_runtime_that_keeps_trap_frames_names_the_functions_a_run_trapped_in()
     let innermost = "the run trapped: out of bounds memory access in wasm function 1 past at 0x";
     assert!(kept.starts_with(innermost), "{kept}");
     assert!(kept.contains(" < wasm function 2 "), "{kept}");
+}
+
+fn asks_once_and_loops() -> Vec<u8> {
+    let ask = abi::encode(&HostOp::Get(b"asked".to_vec()));
+    let bytes: String = ask.iter().map(|byte| format!("\\{byte:02x}")).collect();
+    let text = format!(
+        r#"(module
+  (import "ducktape" "host_call" (func $ask (param i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 1024) "{bytes}")
+  (func (export "alloc") (param i32) (result i32) i32.const 0)
+  (func (export "call") (param i32 i32) (result i64)
+    (drop (call $ask (i32.const 1024) (i32.const {len})))
+    (loop $on (br $on))
+    unreachable))"#,
+        len = ask.len(),
+    );
+    wat::parse_str(text).unwrap()
+}
+
+struct Interrupts(Runtime);
+
+#[async_trait::async_trait]
+impl Host for Interrupts {
+    fn version(&self) -> u64 {
+        abi::version::Version::NEWEST as u64
+    }
+
+    async fn call(&mut self, _: HostOp, _: &mut Option<u64>) -> HostReply {
+        self.0.interrupt();
+        HostReply::Value(None)
+    }
+}
+
+#[tokio::test]
+async fn an_interrupted_runtime_ends_a_run_that_loops_and_starts_none_after() {
+    let runtime = Runtime::interruptible(Limits::default());
+    let code = runtime.load(&asks_once_and_loops()).unwrap();
+    for _ in 0..2 {
+        let mut host = Interrupts(runtime.clone());
+        let asked = invocation(ProgramCall::Execute(Vec::new()));
+        let verdict = runtime.run(&code, asked, &mut host, &mut None).await;
+        let Err(Fault::Trap(sentence)) = verdict else {
+            panic!("the interrupted run did not trap: {verdict:?}");
+        };
+        assert!(sentence.starts_with(runtime::INTERRUPTED), "{sentence}");
+    }
 }
 
 #[test]
@@ -890,10 +937,7 @@ fn no_runtime_compiles_a_module_whose_functions_enter_the_process_wide_unwind_ta
     let runtimes = [
         ("native", Runtime::new(Limits::default())),
         ("counted", Runtime::counted(Limits::default())),
-        (
-            "with trap frames",
-            Runtime::with_trap_frames(Limits::default()),
-        ),
+        ("interruptible", Runtime::interruptible(Limits::default())),
     ];
     for (name, runtime) in runtimes {
         let images = tempfile::tempdir().unwrap();

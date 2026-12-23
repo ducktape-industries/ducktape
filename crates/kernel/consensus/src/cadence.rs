@@ -24,7 +24,8 @@ pub enum CadenceError {
     #[error("the leader timeout must be above zero")]
     LeaderZero,
     #[error(
-        "the certification timeout ({certification} ms) must exceed the leader timeout ({leader} ms)"
+        "the certification timeout ({certification} ms) must exceed what a view gives its leader, \
+         one block time to rest plus the leader timeout ({leader} ms)"
     )]
     CertificationNotAboveLeader { leader: u128, certification: u128 },
     #[error("the timeout retry must be above zero")]
@@ -40,7 +41,7 @@ impl Cadence {
     pub fn new(block_time: Duration, timeouts: Timeouts) -> Result<Cadence, CadenceError> {
         let cadence = Cadence {
             block_time,
-            leader_timeout: timeouts.leader.unwrap_or(block_time),
+            leader_timeout: block_time + timeouts.leader.unwrap_or(block_time),
             certification_timeout: timeouts.certification.unwrap_or(block_time * 30),
             timeout_retry: timeouts.retry.unwrap_or(block_time * 2),
         };
@@ -52,7 +53,7 @@ impl Cadence {
         if self.block_time == zero {
             return Err(CadenceError::BlockTimeZero);
         }
-        if self.leader_timeout == zero {
+        if self.leader_timeout == self.block_time {
             return Err(CadenceError::LeaderZero);
         }
         let certification_above_leader = self.certification_timeout > self.leader_timeout;

@@ -1,6 +1,6 @@
 //! The frames placed programs submitted that their node took, each carried until a block the halo
 //! reads holds it: posted again when the head stream comes back, signed again once every block that
-//! could hold it was read without it, and let go unsigned once its node no longer lists one of those.
+//! could hold it was read without it, and let go, each run that submitted it told its fate.
 #[cfg(test)]
 mod tests;
 
@@ -11,9 +11,12 @@ use abi::Refusal;
 use abi::chain::{ANCHOR_WINDOW, Preconfirm, SubmissionId};
 use chain_frame::frame::Frame;
 use node_client::wire::{FactsAsk, Head, MOST_LISTED, TxPlace, TxRange, TxSummary};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 use super::{Sent, Served, TARGET, sent, unanswered};
+
+/// What became of an op a run submitted: a block holds it, or why none is known to.
+pub(super) type Fate = Result<(), String>;
 
 /// A frame its node took that no block is known to hold yet, with the op it was signed from.
 #[derive(Clone)]
@@ -21,6 +24,12 @@ pub(super) struct Carried {
     pub(super) frame: Frame,
     pub(super) program: String,
     pub(super) op: Vec<u8>,
+}
+
+/// A carried frame and every run that submitted it, each still to be told its fate.
+struct Awaited {
+    carried: Carried,
+    runs: Vec<oneshot::Sender<Fate>>,
 }
 
 impl Carried {
@@ -36,25 +45,48 @@ impl Carried {
 /// The frames a halo carries, by submission id.
 #[derive(Default)]
 pub(crate) struct Carrying {
-    frames: Mutex<BTreeMap<SubmissionId, Carried>>,
+    frames: Mutex<BTreeMap<SubmissionId, Awaited>>,
 }
 
 impl Carrying {
-    pub(super) fn take(&self, carried: Carried) {
-        self.held().insert(carried.id(), carried);
+    pub(super) fn take(&self, carried: Carried, run: oneshot::Sender<Fate>) {
+        joined(&mut self.held(), carried, vec![run]);
     }
 
-    fn let_go(&self, id: &SubmissionId) {
-        self.held().remove(id);
+    fn let_go(&self, id: &SubmissionId, fate: &Fate) {
+        let awaited = self.held().remove(id);
+        for run in awaited.into_iter().flat_map(|awaited| awaited.runs) {
+            let _run_already_open_again = run.send(fate.clone());
+        }
+    }
+
+    fn signed_again(&self, was: &SubmissionId, again: Carried) {
+        let mut held = self.held();
+        let awaited = held.remove(was);
+        let runs = awaited.map(|awaited| awaited.runs).unwrap_or_default();
+        joined(&mut held, again, runs);
     }
 
     fn every(&self) -> Vec<Carried> {
-        self.held().values().cloned().collect()
+        let held = self.held();
+        held.values().map(|held| held.carried.clone()).collect()
     }
 
-    fn held(&self) -> MutexGuard<'_, BTreeMap<SubmissionId, Carried>> {
+    fn held(&self) -> MutexGuard<'_, BTreeMap<SubmissionId, Awaited>> {
         self.frames.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+fn joined(
+    held: &mut BTreeMap<SubmissionId, Awaited>,
+    carried: Carried,
+    runs: Vec<oneshot::Sender<Fate>>,
+) {
+    let awaited = held.entry(carried.id()).or_insert_with(|| Awaited {
+        carried,
+        runs: Vec::new(),
+    });
+    awaited.runs.extend(runs);
 }
 
 /// The blocks the carrier has read: the heights read without a gap, and where each frame they held
@@ -234,7 +266,7 @@ async fn resend(served: &Served) {
         let send = || served.client.submit(held.frame.encode(), Preconfirm::Off);
         match kept(sent(served.asked("submit", send).await)) {
             Kept::Carrying => resent(&held),
-            Kept::Dropped(refusal) => dropped(served, &held, &refusal),
+            Kept::Dropped(refusal) => dropped(&served.carrying, &held, &refusal),
         }
     }
 }
@@ -249,13 +281,13 @@ async fn settle(served: &Served, read: &mut Read, head: Head) {
     let mut unjudged = Vec::new();
     for held in served.carrying.every() {
         match judged(read, &held) {
-            Judged::InBlock(height) => in_block(served, &held, height),
+            Judged::InBlock(height) => in_block(&served.carrying, &held, height),
             Judged::Landable => {}
             Judged::InNoBlock => resign(served, held, head).await,
             Judged::Unknown => unjudged.push(held),
         }
     }
-    unknown(served, &unjudged);
+    unknown(&served.carrying, &unjudged);
     read.forget_older_than_a_window();
 }
 
@@ -298,8 +330,8 @@ async fn resign(served: &Served, held: Carried, head: Head) {
     let frame = served.signed(head, &held.program, held.op.clone());
     let send = || served.client.submit(frame.encode(), Preconfirm::Off);
     match kept(sent(served.asked("submit", send).await)) {
-        Kept::Carrying => signed_again(served, held, frame),
-        Kept::Dropped(refusal) => dropped(served, &held, &refusal),
+        Kept::Carrying => signed_again(&served.carrying, held, frame),
+        Kept::Dropped(refusal) => dropped(&served.carrying, &held, &refusal),
     }
 }
 
@@ -315,8 +347,8 @@ fn unlisted(unread: Unread, refusal: &Refusal) {
     );
 }
 
-fn in_block(served: &Served, held: &Carried, height: u64) {
-    served.carrying.let_go(&held.id());
+fn in_block(carrying: &Carrying, held: &Carried, height: u64) {
+    carrying.let_go(&held.id(), &Ok(()));
     tracing::debug!(
         target: TARGET,
         event = "placed_submit_carried",
@@ -337,8 +369,7 @@ fn resent(held: &Carried) {
     );
 }
 
-fn signed_again(served: &Served, held: Carried, frame: Frame) {
-    served.carrying.let_go(&held.id());
+fn signed_again(carrying: &Carrying, held: Carried, frame: Frame) {
     let again = Carried {
         frame,
         program: held.program,
@@ -352,12 +383,16 @@ fn signed_again(served: &Served, held: Carried, frame: Frame) {
         frame = %hex::encode(again.id()),
         "no block carried a frame the halo submitted, so it signed its op again"
     );
-    served.carrying.take(again);
+    carrying.signed_again(&held.frame.body.submission().id(), again);
 }
 
-fn unknown(served: &Served, unjudged: &[Carried]) {
+fn unknown(carrying: &Carrying, unjudged: &[Carried]) {
     for held in unjudged {
-        served.carrying.let_go(&held.id());
+        let lost = format!(
+            "the node no longer lists a block that could hold an op for {}, so whether it applied is unknown",
+            held.program
+        );
+        carrying.let_go(&held.id(), &Err(lost));
         tracing::debug!(
             target: TARGET,
             event = "placed_submit_unknown",
@@ -379,8 +414,12 @@ fn unknown(served: &Served, unjudged: &[Carried]) {
     );
 }
 
-fn dropped(served: &Served, held: &Carried, refusal: &Refusal) {
-    served.carrying.let_go(&held.id());
+fn dropped(carrying: &Carrying, held: &Carried, refusal: &Refusal) {
+    let lost = format!(
+        "the node refused an op for {}: {}",
+        held.program, refusal.sentence
+    );
+    carrying.let_go(&held.id(), &Err(lost));
     tracing::warn!(
         target: TARGET,
         event = "placed_submit_dropped",

@@ -146,6 +146,7 @@ mod tests {
     #[test]
     fn the_open_and_every_thread_it_starts_run_beside_the_block_threads() {
         use commonware_runtime::{Runner as _, Spawner as _, Supervisor as _};
+        use node::Steady;
         let all = usable().unwrap();
         if all.len() < 2 {
             return;
@@ -156,8 +157,10 @@ mod tests {
             pin_block_threads(&block).unwrap();
             commonware_runtime::tokio::Runner::default().start(|context| async move {
                 let polled = usable().unwrap();
-                let (opened, started, kept) =
-                    open_beside_blocks(context.child("open"), rest, |context| async move {
+                let (opened, started, kept) = open_beside_blocks(
+                    Steady::new(context.child("open")),
+                    rest,
+                    |context| async move {
                         let opened = usable().unwrap();
                         let started = context
                             .child("commitment")
@@ -166,9 +169,10 @@ mod tests {
                             .await
                             .unwrap();
                         (opened, started, context)
-                    })
-                    .await
-                    .unwrap();
+                    },
+                )
+                .await
+                .unwrap();
                 let later = kept.child("later").spawn(|_| async { 1 }).await;
                 (polled, opened, started, later)
             })

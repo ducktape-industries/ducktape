@@ -276,7 +276,7 @@ fn an_index_at_another_height_is_rebuilt_and_one_at_the_storage_height_is_kept()
         drop(host);
 
         replace_local(dir.path(), Some(1), &[vec![7; 32]]);
-        let mut host = Host::open(context.child("rebuilt"), "net", dir.path())
+        let mut host = Host::open(context.child("rebuilt"), "net", dir.path(), TIME)
             .await
             .unwrap();
         host.set_layout_from(SWITCH);
@@ -289,7 +289,7 @@ fn an_index_at_another_height_is_rebuilt_and_one_at_the_storage_height_is_kept()
         drop(host);
 
         replace_local(dir.path(), Some(height), &[vec![7; 32]]);
-        let host = Host::open(context.child("kept"), "net", dir.path())
+        let host = Host::open(context.child("kept"), "net", dir.path(), TIME)
             .await
             .unwrap();
         assert_eq!(indexed(&host), BTreeSet::from([vec![7; 32]]));
@@ -310,7 +310,7 @@ fn a_rebuild_cut_before_it_marks_its_height_finishes_at_the_next_open() {
         let half: Vec<Vec<u8>> = before.iter().step_by(2).cloned().collect();
         let cut: Vec<Vec<u8>> = half.into_iter().chain([vec![7; 32], vec![9; 32]]).collect();
         replace_local(dir.path(), None, &cut);
-        let mut host = Host::open(context.child("resumed"), "net", dir.path())
+        let mut host = Host::open(context.child("resumed"), "net", dir.path(), TIME)
             .await
             .unwrap();
         host.set_layout_from(SWITCH);
@@ -506,7 +506,7 @@ fn bench_spent_commit_forget_and_rebuild() {
                 .write_local([(INDEXED_AT.to_vec(), Some(0u64.to_be_bytes().to_vec()))])
                 .unwrap();
             let started = Instant::now();
-            let host = Host::open(context.child("rebuilt"), "net", &path)
+            let host = Host::open(context.child("rebuilt"), "net", &path, TIME)
                 .await
                 .unwrap();
             let rebuilt = started.elapsed();
@@ -519,7 +519,7 @@ fn bench_spent_commit_forget_and_rebuild() {
             assert_eq!(host.height().unwrap(), height);
             drop(host);
             let started = Instant::now();
-            let host = Host::open(context.child("kept"), "net", &path)
+            let host = Host::open(context.child("kept"), "net", &path, TIME)
                 .await
                 .unwrap();
             let kept = started.elapsed();

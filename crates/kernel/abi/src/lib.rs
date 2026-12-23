@@ -1019,6 +1019,8 @@ pub mod role {
         }
 
         pub const HTTP: &str = "http";
+        /// Refused as `not_found` or `invalid_input` when no connection to the address opened, so
+        /// nothing was sent; as `wrong_state` when it broke off after.
         pub const HTTP_OPEN: &str = "http.open";
         pub const HTTP_NEXT: &str = "http.next";
         pub const SECRETS: &str = "secrets";
@@ -1027,6 +1029,8 @@ pub mod role {
         /// ascending order; granted to every placement.
         pub const PROCESS_TAKES: &str = "process.takes";
         pub const WORKDIR: &str = "workdir";
+        /// Answered once the node took the frame; if no block is known to hold it, the run's work
+        /// is open again, and what its program answered only `LAND` tells.
         pub const SUBMIT: &str = "submit";
         pub const LAND: &str = "land";
         pub const LANE: &str = "lane";
@@ -1222,6 +1226,8 @@ pub mod role {
             Cut,
         }
 
+        /// The state prefix of each listed node's own row, followed by the halo it lists.
+        pub const NODES: &str = "n/";
         /// The state prefix of a node's slots, proven row by row by the halo they run on.
         pub const SLOTS: &str = "s/";
         /// The state prefix of each program's approved halo code, keyed by its name.
@@ -1247,7 +1253,8 @@ pub mod role {
                 lane: String,
                 arrived: Arrived,
             },
-            /// A run over (`since`, `height`] ended refused with `why`; what it left there is open.
+            /// Blocks (`since`, `height`] no run ended well over yet, `why` from the last that did
+            /// not; handed at each head until one does.
             Unfinished {
                 since: u64,
                 height: u64,
@@ -1266,12 +1273,14 @@ pub mod role {
                 height: u64,
                 writes: Vec<(Vec<u8>, Option<Vec<u8>>)>,
             },
+            /// The follow `id` ended or was refused, with `why`; the halo opens it again itself.
             Cut {
                 id: u32,
                 why: String,
             },
-            /// A follow's run over (`since`, `height`] ended refused with `why`; the writes it was
-            /// handed there are open. A load seed's run was handed every row, so its `since` is 0.
+            /// A follow's writes over (`since`, `height`] no run ended well over yet, `why` from the
+            /// last that did not; handed at each head until one does, by the `id` the slot's code asks
+            /// that follow by now. A load seed was handed every row, so its `since` is 0.
             Unanswered {
                 id: u32,
                 since: u64,
@@ -1483,6 +1492,8 @@ pub mod role {
                 argv: Vec<String>,
                 background: bool,
             } = 1,
+            /// What a command came to; a named one's end is kept until a run told of it ended well.
+            /// `every_ms` serves older callers: ask with none, and follow the row whose write would `Stop` it.
             Next {
                 id: u64,
                 every_ms: Option<u64>,
@@ -1490,6 +1501,7 @@ pub mod role {
             Stop {
                 id: u64,
             } = 3,
+            /// `every_ms` serves older callers: ask with none, and follow the row whose write would `Stop` it.
             NextFiles {
                 id: u64,
                 every_ms: Option<u64>,
@@ -1503,7 +1515,7 @@ pub mod role {
                 argv: Vec<String>,
                 background: bool,
             } = 12,
-            /// A run started within the same scope; any other is not found.
+            /// A run started within the same scope, any other is not found; `every_ms` as in `Next`.
             NextWithin {
                 scope: Scope,
                 id: u64,
@@ -1513,6 +1525,7 @@ pub mod role {
                 scope: Scope,
                 id: u64,
             } = 14,
+            /// The command or run of this name, one that ended too while its end is still kept.
             Held {
                 name: String,
             } = 15,
@@ -1573,7 +1586,7 @@ pub mod role {
                 ask: String,
                 kind: String,
             } = 25,
-            /// The next of a command started in the same env; any other is not found.
+            /// The next of a command started in the same env, any other is not found; `every_ms` as in `Next`.
             NextIn {
                 env: Env,
                 id: u64,
@@ -2157,7 +2170,8 @@ pub mod live {
     /// `live-nodes/<room>/<account>`, value a borsh `Vec` of node keys. With a
     /// row the account's clients speak and hear in the room through the nodes
     /// it names alone; without one, through every node they proved themselves
-    /// to.
+    /// to. In a room with any such row, a node that shows no proof, as an older
+    /// build does, is taken for the accounts whose rows name it alone.
     pub const NODES: &str = "live-nodes";
 
     /// A track name, in bytes: UTF-8, `/`-separated segments, none empty.

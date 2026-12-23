@@ -15,7 +15,7 @@ use halo::{Class, Halo, Inbound, Links, Streams, Transport};
 use node::Block;
 use statesync::lane::{Ask, Closing, Piece};
 use statesync::{
-    Bulk, Exchange, Failure, Fault, HeldClosing, Hold, Holds, Published, Request, Response,
+    Bulk, Exchange, Failure, Fault, Held, HeldClosing, Hold, Holds, Published, Request, Response,
 };
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::watch;
@@ -167,6 +167,15 @@ impl Exchange for Source {
                 "the raw state lane accepts no proof-sync request",
             ))),
         }
+    }
+
+    async fn hold(&self, past: Option<u64>) -> Result<Held> {
+        let HeldClosing { closing, ending } = self.closing(past).await?;
+        Ok(Held {
+            head: Response::Head(closing.head),
+            hold: Some(closing.hold),
+            ending,
+        })
     }
 
     fn stream_blobs(&self, ids: Vec<BlobId>) -> impl Stream<Item = Result<Option<Vec<u8>>>> + Send {

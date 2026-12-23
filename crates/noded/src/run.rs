@@ -42,12 +42,12 @@ use crate::endpoint::Endpoint;
 use crate::history::History;
 use crate::live;
 use crate::mesh::{Mesh, Outbound, Tracker};
-use crate::pool::{self, Offer, Pooling};
+use crate::pool::{self, Pooling};
 use crate::relay::{self, Relay};
 use crate::transport;
 use crate::view::{Current, Facts, View, Views};
 use crate::writer::{Command, Inbox, Writer};
-use crate::{Client, Context, Daemon, Error, Logs, Result, millis};
+use crate::{Client, Context, Daemon, Error, Logs, Result};
 use crate::{Descriptor, Founding, Workspace};
 
 type Boxed<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -707,7 +707,6 @@ async fn start<E: Context>(
             genesis: node.host().genesis(),
             identity: identity_role,
             crosspond: node.host().role(role::CROSSPOND).ok().cloned(),
-            sessions: node.host().role(role::SESSIONS).ok().cloned(),
         },
         Arc::new(Views::new(current.clone(), context.child("views"))),
         halo.clone(),
@@ -736,11 +735,7 @@ async fn start<E: Context>(
 
     let (changes, fanout) = Changes::new(network.clone());
     let (tips, _) = watch::channel(tip.height);
-    let relay = Arc::new(Relay::new(
-        identity.public_key(),
-        relay_sender,
-        voters.as_ref(),
-    ));
+    let relay = Relay::new(identity.public_key(), relay_sender, voters.as_ref());
     let pooling = pool::start(
         context.child("pool"),
         node.verified(),
@@ -749,7 +744,7 @@ async fn start<E: Context>(
             published: current.clone(),
             changes: changes.clone(),
         },
-        relay.clone(),
+        relay,
         blobs.posts(),
         tips.subscribe(),
     )?;
@@ -831,9 +826,9 @@ async fn start<E: Context>(
         let mut founding = context.child("founding");
         crate::founder::Open::read(&context, workspace, rand_core::Rng::next_u64(&mut founding))?
     };
-    let founder = founding_open.as_ref().map(|(_, record)| record.founder());
-    let node_halo_start = crate::node_halo::kept(&context, workspace, own_halo, founder);
-    let node_halo = watch::Sender::new(crate::node_halo::before_starting(&node_halo_start));
+    let founder = founding_open.as_ref().map(|(_, record)| record.founder().to_vec());
+    let halo_cpus = rpc_cpus.clone();
+    let node_halo = watch::Sender::new(crate::node_halo::NodeHalo::Unlisted);
     let state_lane = crate::state_lane::Lane::bind(&halo, load.state_lane_backlog)?;
     let halo_lane = crate::halo::bind(&halo, load.halo_lane_backlog)?;
     let block_time = Duration::from_millis(descriptor.block_time_ms);
@@ -866,7 +861,7 @@ async fn start<E: Context>(
         recent: crate::blocks::Recent::new(),
         slowed: crate::health::Slowed::new(),
         started: crate::health::Started {
-            at_ms: millis(&context),
+            at_ms: context.date_ms(),
             height: tip.height,
         },
         dir: workspace.dir().to_path_buf(),
@@ -882,7 +877,6 @@ async fn start<E: Context>(
             .map_or_else(consensus::Votes::default, |(_, membership, _)| {
                 membership.votes().clone()
             }),
-        relay,
         blobs,
         halo,
         live,
@@ -900,6 +894,7 @@ async fn start<E: Context>(
         mesh: transport::loopback(p2p),
         halo_self,
         node_halo,
+        doors: halo_node::Doors::default(),
         halo_lane,
         state_lane,
         solo: solo_handle,
@@ -1030,16 +1025,23 @@ async fn start<E: Context>(
     });
     let node_halo = context.child("node_halo").spawn({
         let daemon = daemon.clone();
-        let node = halo_node::reachable_base(http);
-        move |_| crate::node_halo::running(daemon, node_halo_start, node, udp)
+        let kept = crate::node_halo::Kept {
+            workspace: workspace.clone(),
+            own: own_halo,
+            founder,
+            cpus: halo_cpus,
+            node: halo_node::reachable_base(http),
+            bound: udp,
+        };
+        move |_| crate::node_halo::running(daemon, kept)
     });
     let mut tasks = vec![relayed, leading, dialing, node_halo];
     if let Some((open, record)) = founding_open {
         let base = halo_node::reachable_base(http);
         let network = descriptor.network.clone();
         let founding = context.child("founding");
-        let listing = daemon.node_halo.subscribe();
-        tokio::spawn(open.run(founding, workspace.clone(), record, base, network, listing));
+        let halo = daemon.node_halo.clone();
+        tokio::spawn(open.run(founding, workspace.clone(), record, base, network, halo));
     }
     if let Some(driving) = driving {
         let driven = context
@@ -2009,7 +2011,7 @@ async fn delivered<E: Context>(
     let daemon = writing.daemon.clone();
     let mut whole = Lap::start(&daemon.context);
     let mut phases = Phases {
-        behind: Duration::from_millis(millis(&daemon.context).saturating_sub(block.time)),
+        behind: Duration::from_millis(daemon.context.date_ms().saturating_sub(block.time)),
         ..Phases::default()
     };
     match applied(writing, &block, &mut phases).await {
@@ -2485,7 +2487,6 @@ async fn readopted<E: Context>(
         recorded_bundles(&node.host().source(), daemon.blobs.open())?,
     )?;
     let Some(consensus) = consensus.as_mut() else {
-        daemon.pool.offer(Offer::Every);
         return Ok(());
     };
     let epoch = daemon.network.epoch_after(tip.height);
@@ -2498,7 +2499,7 @@ async fn readopted<E: Context>(
         let seated = validators_of(&validators).ok_or(Error::Corrupt(format!(
             "epoch {epoch} seats an undecodable key"
         )))?;
-        daemon.relay.seat(seated.as_ref());
+        daemon.pool.seated(seated.as_ref().to_vec());
         tracker.track(epoch, &members);
         consensus.membership.anchored(anchor);
         consensus
@@ -2506,7 +2507,6 @@ async fn readopted<E: Context>(
             .seat(tip, node.host().root()?, &validators)
             .await?;
     }
-    daemon.pool.offer(Offer::Every);
     Ok(())
 }
 
@@ -2729,7 +2729,6 @@ async fn applied<E: Context>(
         *core_awaited = awaited;
     }
     if !opens_an_epoch {
-        daemon.pool.offer(Offer::Due);
         phases.seating = lap.lap();
         return Ok(Flow::Writing);
     }
@@ -2740,12 +2739,7 @@ async fn applied<E: Context>(
     let seated = validators_of(&validators).ok_or(Error::Corrupt(format!(
         "epoch {epoch} seats an undecodable key"
     )))?;
-    let reseated = daemon.relay.seat(seated.as_ref());
-    let offer = match reseated {
-        true => Offer::Every,
-        false => Offer::Due,
-    };
-    daemon.pool.offer(offer);
+    daemon.pool.seated(seated.as_ref().to_vec());
     let Some(Consensus {
         membership,
         snapshots,
@@ -2911,7 +2905,10 @@ mod tests {
             .to_string()
         };
         let older = said(abi::reason::PROTOCOL);
-        assert!(older.contains("reads Valset(Members) from valset"), "{older}");
+        assert!(
+            older.contains("reads Valset(Members) from valset"),
+            "{older}"
+        );
         assert!(older.contains("Set the newer valset"), "{older}");
         assert!(!older.contains("corrupt"), "{older}");
         let refused = said(abi::reason::UNAUTHORIZED);

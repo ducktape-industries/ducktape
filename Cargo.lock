@@ -3001,7 +3001,7 @@ dependencies = [
 [[package]]
 name = "fluent31"
 version = "0.1.0"
-source = "git+duck://duckpond-725bcad1/forge/fluent31?rev=c4f0c5459b78b4a6615e83dbce83e22944f11986#c4f0c5459b78b4a6615e83dbce83e22944f11986"
+source = "git+duck://duckpond-725bcad1/forge/fluent31?rev=aafde42b7fdd612a9688179b892db4b828428e49#aafde42b7fdd612a9688179b892db4b828428e49"
 dependencies = [
  "crc32fast",
  "crossbeam-skiplist",
@@ -4645,9 +4645,11 @@ dependencies = [
  "fixture-relay",
  "fixture-valset",
  "fixture-wasm",
+ "governor",
  "halo-contract",
  "host",
  "keyscheme",
+ "rand_core 0.10.1",
  "state",
  "tempfile",
  "thiserror 2.0.18",
@@ -4799,6 +4801,7 @@ dependencies = [
  "blob",
  "borsh",
  "bytes",
+ "commonware-actor",
  "commonware-codec",
  "commonware-consensus",
  "commonware-cryptography",

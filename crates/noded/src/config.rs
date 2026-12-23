@@ -4,9 +4,9 @@ use std::time::Duration;
 
 use consensus::{Cadence, Timeouts};
 
+use crate::OwnHalo;
 use crate::home::DescriptorChain as _;
 use crate::mesh;
-use crate::OwnHalo;
 use crate::run::{HaloConfig, Listen, LoadConfig};
 use crate::{Descriptor, Error, Result, Workspace};
 

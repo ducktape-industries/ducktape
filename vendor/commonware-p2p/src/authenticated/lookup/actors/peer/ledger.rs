@@ -170,6 +170,14 @@ impl<P: PublicKey> Ledger<P> {
                 link: self.link,
             });
         }
+        steps.push(Step::Tell {
+            channel,
+            fate: Fate::Credited {
+                peer: self.peer.clone(),
+                link: self.link,
+                amount,
+            },
+        });
         lane.credit = lane.credit.saturating_add(amount);
         Self::release(lane, steps);
     }
@@ -287,10 +295,20 @@ mod tests {
         );
         assert!(matches!(
             steps.as_slice(),
-            [Step::Open {
-                channel: 9,
-                link: 4
-            }]
+            [
+                Step::Open {
+                    channel: 9,
+                    link: 4
+                },
+                Step::Tell {
+                    channel: 9,
+                    fate: Fate::Credited {
+                        link: 4,
+                        amount: 1,
+                        ..
+                    }
+                }
+            ]
         ));
 
         steps.clear();
@@ -328,7 +346,14 @@ mod tests {
             },
             &mut steps,
         );
-        assert!(fates(&steps).is_empty());
+        assert!(matches!(
+            fates(&steps).as_slice(),
+            [Fate::Credited {
+                link: 4,
+                amount: 3,
+                ..
+            }]
+        ));
         assert_eq!(data_writes(&steps), 1);
     }
 

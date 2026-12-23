@@ -1,7 +1,6 @@
-//! The protocol version each tag of what a frame or a program asks the kernel began at. A node
-//! decodes under the version its network voted, so a later tag refuses there as it does on a
-//! build that never knew it. A new tag gets its row in [`LATER`], and a new word of an enum that
-//! has `Other` gets `Other`'s version: every build reads its byte from there on.
+//! The protocol version each tag of what a frame or a program asks the kernel began at: a later
+//! one refuses there as on a build that never knew it. A new tag gets its row in [`LATER`], a new
+//! word of an enum that has `Other` gets `Other`'s version. One a published build reads gets none.
 use std::sync::LazyLock;
 
 use borsh::BorshDeserialize;
@@ -26,30 +25,38 @@ pub struct Later {
 
 pub const LATER: &[Later] = &[
     Later {
-        kind: SCHEME,
-        tag: Scheme::SlhDsaSha2_192s as u8,
-        name: "SlhDsaSha2_192s",
-        version: Version::Bulk,
-    },
-    Later {
         kind: "Capability",
         tag: OTHER_TAG,
         name: OTHER,
         version: Version::OpenWords,
     },
+    Later {
+        kind: "halo::Act",
+        tag: 3,
+        name: "Unrunnable",
+        version: Version::Unrunnable,
+    },
 ];
 
 pub fn began(kind: &str, tag: u8) -> u64 {
-    LATER
+    began_in(LATER, kind, tag)
+}
+
+pub const fn began_named(kind: &str, name: &str) -> u64 {
+    named_in(LATER, kind, name)
+}
+
+fn began_in(table: &[Later], kind: &str, tag: u8) -> u64 {
+    table
         .iter()
         .find(|later| later.kind == kind && later.tag == tag)
         .map_or(FIRST, |later| later.version as u64)
 }
 
-pub const fn began_named(kind: &str, name: &str) -> u64 {
+const fn named_in(table: &[Later], kind: &str, name: &str) -> u64 {
     let mut index = 0;
-    while index < LATER.len() {
-        let later = &LATER[index];
+    while index < table.len() {
+        let later = &table[index];
         let named = same(later.kind, kind) && same(later.name, name);
         if named {
             return later.version as u64;
@@ -80,20 +87,42 @@ impl Scheme {
     }
 }
 
+/// What a block of one version reads: every tag but those its table begins later.
+#[derive(Clone, Copy)]
+pub struct Reads<'t> {
+    later: &'t [Later],
+    version: u64,
+}
+
+impl Reads<'_> {
+    fn decode<T: Asked>(self, bytes: &[u8]) -> Result<T, Refusal> {
+        match T::unread_from(bytes, self) {
+            Some(at) => Err(unknown(bytes[at])),
+            None => crate::decode(bytes),
+        }
+    }
+
+    fn unread(self, kind: &str, tag: u8) -> bool {
+        began_in(self.later, kind, tag) > self.version
+    }
+
+    fn whole(self, root: &Root) -> bool {
+        let mut unread = (self.later.iter()).filter(|later| later.version as u64 > self.version);
+        !unread.any(|later| root.holds(later.kind))
+    }
+}
+
 /// A type a block's frames and programs send the kernel.
 pub trait Asked: BorshDeserialize {
-    fn unread_from(bytes: &[u8], version: u64) -> Option<usize>;
+    fn unread_from(bytes: &[u8], reads: Reads<'_>) -> Option<usize>;
 }
 
 pub fn decode_at<T: Asked>(bytes: &[u8], version: u64) -> Result<T, Refusal> {
-    let reads_every_tag = LATER.iter().all(|later| later.version as u64 <= version);
-    if reads_every_tag {
-        return crate::decode(bytes);
-    }
-    match T::unread_from(bytes, version) {
-        Some(at) => Err(unknown(bytes[at])),
-        None => crate::decode(bytes),
-    }
+    let reads = Reads {
+        later: LATER,
+        version,
+    };
+    reads.decode(bytes)
 }
 
 fn unknown(tag: u8) -> Refusal {
@@ -121,12 +150,19 @@ impl Root {
         }
     }
 
-    fn unread_from(&self, bytes: &[u8], version: u64) -> Option<usize> {
+    fn holds(&self, kind: &str) -> bool {
+        self.name == kind || self.schema.get_definition(kind).is_some()
+    }
+
+    fn unread_from(&self, bytes: &[u8], reads: Reads<'_>) -> Option<usize> {
+        if reads.whole(self) {
+            return None;
+        }
         let mut walk = Walk {
             root: self,
             bytes,
             at: 0,
-            version,
+            reads,
         };
         match walk.over(self.schema.declaration()) {
             Ok(()) | Err(Stop::Ended) => None,
@@ -155,24 +191,24 @@ fn act_root(tag: u8) -> Option<&'static Root> {
 }
 
 impl Asked for HostOp {
-    fn unread_from(bytes: &[u8], version: u64) -> Option<usize> {
-        HOST_OP.unread_from(bytes, version)
+    fn unread_from(bytes: &[u8], reads: Reads<'_>) -> Option<usize> {
+        HOST_OP.unread_from(bytes, reads)
     }
 }
 
 impl Asked for reads::Op {
-    fn unread_from(bytes: &[u8], version: u64) -> Option<usize> {
-        READS_OP.unread_from(bytes, version)
+    fn unread_from(bytes: &[u8], reads: Reads<'_>) -> Option<usize> {
+        READS_OP.unread_from(bytes, reads)
     }
 }
 
 impl Asked for carrier::Act {
-    fn unread_from(bytes: &[u8], version: u64) -> Option<usize> {
+    fn unread_from(bytes: &[u8], reads: Reads<'_>) -> Option<usize> {
         let (&tag, act) = bytes.split_first()?;
-        if began(ACT, tag) > version {
+        if reads.unread(ACT, tag) {
             return Some(0);
         }
-        let inside = act_root(tag)?.unread_from(act, version)?;
+        let inside = act_root(tag)?.unread_from(act, reads)?;
         Some(1 + inside)
     }
 }
@@ -186,7 +222,7 @@ struct Walk<'w> {
     root: &'w Root,
     bytes: &'w [u8],
     at: usize,
-    version: u64,
+    reads: Reads<'w>,
 }
 
 impl Walk<'_> {
@@ -223,9 +259,10 @@ impl Walk<'_> {
                         .find(|(discriminant, name, _)| open::other(*discriminant, name))
                 };
                 let (discriminant, _, fields) = named.or_else(other).ok_or(Stop::Ended)?;
-                let begins = u8::try_from(*discriminant)
-                    .map_or(FIRST, |tag| began(self.root.kind(declared), tag));
-                if begins > self.version {
+                let kind = self.root.kind(declared);
+                let unread =
+                    u8::try_from(*discriminant).is_ok_and(|tag| self.reads.unread(kind, tag));
+                if unread {
                     return Err(Stop::Unread(at));
                 }
                 self.over(fields)

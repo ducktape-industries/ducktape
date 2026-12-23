@@ -12,6 +12,7 @@ programs and the app uses these and no other.
 | A kind, in a value with fields | `Open<Enum>`; a list of them is `Vec<Open<Enum>>` | `None` for that one item, whose bytes it still carries whole |
 | A name, in a value that is one word | `words!` | `Other(byte)`, written back as it came |
 | A message on a stream | A variant at the end that leads with its request; the wire's one `heard` | `Heard::Later { kind, request }`, which it skips, or answers when the request is not 0 |
+| A kind of stream on the live lane | A variant at the end of `LaneMeta`, whose writer takes an `Unheard` or silence for a refusal and says it the earlier way | It lets the stream go |
 | An answer that is one value and nothing after it | `open::read` of its bytes | The value without the field |
 
 - **`Open<T>`** is a `u32` length and then the borsh of `T`. Whoever carries it, compares it or

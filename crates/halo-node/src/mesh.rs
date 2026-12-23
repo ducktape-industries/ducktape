@@ -21,10 +21,11 @@ use node_client::{Client, roles_the_seating_reads, seating};
 use tokio::sync::watch;
 
 use crate::tunnel::{Tunnel, Way, ways};
-use crate::{Error, LightNode, Result};
+use crate::{Error, LightNode, Reach, Reaching, Result};
 use book::Book;
 
 pub(crate) const TARGET: &str = "ducktape::halo";
+const UNLINKED: &str = "the halo holds no link to any member of its network";
 
 pub(crate) struct LocalRoute {
     pub(crate) key: PublicKey,
@@ -76,6 +77,7 @@ impl Mesh {
         light: Option<Arc<LightNode>>,
         tunnels: [Tunnel; 2],
         moving: watch::Sender<u64>,
+        reach: &Reaching,
     ) -> Result<Mesh> {
         let config = halo::Config {
             chain: chain_id,
@@ -115,7 +117,7 @@ impl Mesh {
         };
         let relay = match mesh.first_peer().await {
             Ok(relay) => relay,
-            Err(unreached) => mesh.network_back(unreached).await?,
+            Err(unreached) => mesh.network_back(unreached, reach).await?,
         };
         mesh.halo.seat(mesh.seats());
         let lanes = joined_lanes(mesh.halo.told_lanes(&relay), mesh.book.lanes()).await?;
@@ -267,7 +269,11 @@ impl Mesh {
         Ok(Some(proven))
     }
 
-    async fn network_back(&self, unreached: Error) -> Result<PublicKey> {
+    pub(crate) fn ways(&self) -> watch::Receiver<Vec<Way>> {
+        self.linked.clone()
+    }
+
+    async fn network_back(&self, unreached: Error, reach: &Reaching) -> Result<PublicKey> {
         let trusted = match &self.light {
             Some(light) => Some(light.trusted().map_err(Error::Setup)?.validators),
             None => None,
@@ -285,6 +291,7 @@ impl Mesh {
             members = awaited.len(),
             "the halo reached none of its peers; it keeps links to the members its book trusts and goes on through the first that opens"
         );
+        reach(Reach::Away(unreached.to_string()));
         self.halo.seat(seats);
         let halo = &self.halo;
         let linked = |member: PublicKey| async move { halo.linked(&member).await };
@@ -339,6 +346,22 @@ impl Mesh {
             "the halo reached none of its peers [{}]",
             unreached.join("; ")
         )))
+    }
+}
+
+pub(crate) async fn reach_told(
+    mut ways: watch::Receiver<Vec<Way>>,
+    reach: Reaching,
+) -> Result<()> {
+    loop {
+        if ways.wait_for(|ways| !ways.is_empty()).await.is_err() {
+            return std::future::pending().await;
+        }
+        reach(Reach::Reached);
+        if ways.wait_for(|ways| ways.is_empty()).await.is_err() {
+            return std::future::pending().await;
+        }
+        reach(Reach::Away(UNLINKED.to_owned()));
     }
 }
 
@@ -621,18 +644,20 @@ fn lanes_of(told: &HashMap<String, halo::LaneId>) -> Vec<halo::Lane> {
     lanes
 }
 
-fn agrees(told: &HashMap<String, halo::LaneId>, chain: &[halo::Lane]) -> bool {
-    let enabled: Vec<&halo::Lane> = chain.iter().filter(|lane| lane.enabled).collect();
-    let same_count = enabled.len() == told.len();
-    let same_ids = enabled
-        .iter()
-        .all(|lane| told.get(&lane.name) == Some(&lane.id));
-    same_count && same_ids
-}
-
 fn serving(told: &HashMap<String, halo::LaneId>, chain: Option<&[halo::Lane]>) -> Vec<halo::Lane> {
-    let agreed = chain.filter(|chain| agrees(told, chain));
-    agreed.map_or_else(|| lanes_of(told), <[halo::Lane]>::to_vec)
+    let chain = chain.unwrap_or_default();
+    let tells: HashMap<String, halo::LaneId> = halo::tells(chain).into_iter().collect();
+    if *told == tells {
+        return chain.to_vec();
+    }
+    let mut lanes = lanes_of(told);
+    let some_go_by_name = told.values().any(|id| *id == halo::UNNUMBERED);
+    if some_go_by_name {
+        let by_name = chain.iter().filter(|lane| lane.id == halo::UNNUMBERED);
+        let untold = by_name.filter(|lane| !told.contains_key(&lane.name));
+        lanes.extend(untold.cloned());
+    }
+    lanes
 }
 
 pub(crate) fn tunnels(dir: &std::path::Path) -> Result<[Tunnel; 2]> {

@@ -25,7 +25,7 @@ use commonware_runtime::Runner as _;
 use commonware_runtime::tokio::Runner;
 use futures::StreamExt as _;
 use host::Layer;
-use node::{Frame, Preconfirm, Signing as _};
+use node::{Frame, Preconfirm, Signing as _, Steady};
 use node_home::{End, Hold, Holder};
 use noded::signalled;
 use noded::wire::{Admin, Submitted};
@@ -317,6 +317,11 @@ enum Verb {
     Invite {
         #[arg(long, default_value_t = 72)]
         hours: u64,
+    },
+    #[command(about = "take back an invite this node signed and nobody has enrolled with")]
+    WithdrawInvite {
+        #[arg(value_name = "HEX", value_parser = decode_invite, help = "the invite as `invite` printed it")]
+        invite: Invite,
     },
     #[command(subcommand, about = "vote, as a validator, on a motion")]
     Vote(VoteVerb),
@@ -690,9 +695,9 @@ struct RunArgs {
     #[arg(
         long,
         help = defaulted(
-            "how long a view waits for its leader's proposal",
+            "how long a view waits for its leader's proposal, past the block time a leader may rest",
             "consensus.leader_timeout_ms",
-            "one block time"
+            "1 block time"
         )
     )]
     leader_timeout_ms: Option<u64>,
@@ -1178,7 +1183,7 @@ fn execute(cli: Cli) -> Result<(), String> {
         }
         Verb::Init { founding, halo } => {
             Runner::new(runtime_config(&workspace)).start(|context| async move {
-                noded::init(context, &workspace, &founding, &halo)
+                noded::init(Steady::new(context), &workspace, &founding, &halo)
                     .await
                     .sentence()
             })
@@ -1190,9 +1195,15 @@ fn execute(cli: Cli) -> Result<(), String> {
         } => {
             let invite = invite.map(|hex| decode_invite(&hex)).transpose()?;
             Runner::new(runtime_config(&workspace)).start(|context| async move {
-                noded::enroll(context, &workspace, Client::new(source), halo, invite)
-                    .await
-                    .sentence()
+                noded::enroll(
+                    Steady::new(context),
+                    &workspace,
+                    Client::new(source),
+                    halo,
+                    invite,
+                )
+                .await
+                .sentence()
             })
         }
         Verb::Run(args) => {
@@ -1223,7 +1234,7 @@ fn execute(cli: Cli) -> Result<(), String> {
             let log = log.unwrap_or_else(|| noded::DEFAULT_LOG.to_string());
             Runner::new(runtime_config(&workspace)).start(|context| async move {
                 Logs::install(&log)?;
-                let rolled = noded::roll(context, &workspace, height, &clients)
+                let rolled = noded::roll(Steady::new(context), &workspace, height, &clients)
                     .await
                     .sentence()?;
                 match rolled {
@@ -1385,7 +1396,7 @@ fn run(
         let web = noded::Web::start(workspace, page.as_ref(), pairing);
         let listeners = config.listen.bind_over(set_up_http).sentence()?;
         let starting = noded::run_on(
-            context,
+            Steady::new(context),
             workspace,
             logs,
             web,
@@ -1751,6 +1762,13 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
             );
             Ok(())
         }
+        Verb::WithdrawInvite { invite } => {
+            let identity = workspace.identity().sentence()?;
+            let withdraw = withdrawal(&invite, identity.public_key().as_ref())?;
+            let (height, _) = membership(workspace, client, withdraw).await?;
+            println!("invite withdrawn at block {height}");
+            Ok(())
+        }
         Verb::Vote(verb) => {
             let rollback = verb.rollback();
             let print = matches!(
@@ -1764,9 +1782,13 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
             }
             lineage::checked(workspace, client, motion.role.as_ref(), rollback).await?;
             let vote = serde_json::json!({ "vote": motion.json });
-            let (height, answered) = membership(workspace, client, vote).await?;
+            let (height, answered) = membership(workspace, client, vote.clone()).await?;
             let voted = &answered["returned"];
             match (voted.as_str(), voted.get("counted")) {
+                (Some("enacted"), _) if motion.role.is_some() => {
+                    let decision = decision(workspace, client, &vote["vote"]).await?;
+                    println!("{}", became(height, &decision)?);
+                }
                 (Some("enacted"), _) => println!("enacted at block {height}"),
                 (_, Some(counted)) => println!(
                     "counted {} of {} at block {height}",
@@ -2038,34 +2060,56 @@ async fn membership(
         payload.clone(),
     );
     let (height, receipt) = client.land(&frame).await.sentence()?;
-    let role_vote = op["vote"].get("role").is_some();
-    let output = vote_landed(height, role_vote, receipt)?;
+    let output = landed_output(height, receipt)?;
     Ok((height, valset.returned(role, &payload, &output)))
 }
 
-fn vote_landed(height: u64, role_vote: bool, receipt: Receipt) -> Result<Vec<u8>, String> {
-    let output = match receipt.outcome {
-        Outcome::Applied { output } => output,
-        Outcome::Rejected(refusal) => {
-            return Err(format!(
-                "refused at block {height}: {}: {}",
-                refusal.reason, refusal.sentence
-            ));
-        }
+fn landed_output(height: u64, receipt: Receipt) -> Result<Vec<u8>, String> {
+    match receipt.outcome {
+        Outcome::Applied { output } => Ok(output),
+        Outcome::Rejected(refusal) => Err(format!(
+            "refused at block {height}: {}: {}",
+            refusal.reason, refusal.sentence
+        )),
+    }
+}
+
+async fn decision(
+    workspace: &Workspace,
+    client: &Client,
+    motion: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let status = client.status().await.sentence()?;
+    let identity = workspace.identity().sentence()?;
+    let program = status
+        .roles
+        .bound(role::VALIDATORS)
+        .map_err(|refusal| refusal.sentence)?;
+    let valset = json::of_role(workspace, client, &status, role::VALIDATORS).await?;
+    let asked = serde_json::json!({ "decision": { "motion": motion } });
+    let Ok(request) = valset.encode_query(&asked) else {
+        return Ok(serde_json::Value::Null);
     };
-    let enacted = receipt.nested.into_iter().next().filter(|_| role_vote);
-    let Some(Receipt {
-        program,
-        outcome: Outcome::Rejected(refusal),
-        ..
-    }) = enacted
-    else {
-        return Ok(output);
-    };
-    Err(format!(
-        "refused at block {height}: {program}: {}: {}",
-        refusal.reason, refusal.sentence
-    ))
+    let layer = Layer::Preconfirmed;
+    let answer = json::ask(client, &identity, &status, program, request, layer).await?;
+    json::reply(&valset, program, &answer)
+}
+
+fn became(height: u64, decision: &serde_json::Value) -> Result<String, String> {
+    let outcome = &decision["decision"]["outcome"];
+    if let Some(refused) = outcome.get("refused") {
+        let said = |field: &str| refused[field].as_str().unwrap_or_default().to_owned();
+        return Err(format!(
+            "enacted at block {height}, and its op was refused: {}: {}",
+            said("code"),
+            said("why")
+        ));
+    }
+    Ok(match outcome.as_str() {
+        Some("applied") => format!("enacted at block {height}, and its op applied"),
+        Some("sent") => format!("enacted at block {height}; its op is not answered yet"),
+        _ => format!("enacted at block {height}; valset does not say what became of its op"),
+    })
 }
 
 struct Motion {
@@ -2138,7 +2182,7 @@ fn joined_first(
         Logs::install(&log)?;
         let mut signalled = Box::pin(signalled().sentence()?);
         let joining = noded::join(
-            context,
+            Steady::new(context),
             workspace,
             Client::new(source),
             join.address,
@@ -2207,7 +2251,15 @@ fn set_up_first(
             waiting_to_be_set_up(&ink, &address, &code_shown, served)
         );
         hold.serving().sentence()?;
-        let setting_up = noded::set_up(context, workspace, http, halo, &programs, code, web);
+        let setting_up = noded::set_up(
+            Steady::new(context),
+            workspace,
+            http,
+            halo,
+            &programs,
+            code,
+            web,
+        );
         let ended = tokio::select! {
             set_up = setting_up => Some(set_up),
             () = &mut signalled => None,
@@ -2364,6 +2416,17 @@ fn halo_bound(bound: Option<SocketAddr>) -> Result<String, String> {
 fn decode_invite(text: &str) -> Result<Invite, String> {
     let bytes = hex::decode(text).sentence()?;
     abi::decode(&bytes).map_err(|refusal| refusal.sentence)
+}
+
+fn withdrawal(invite: &Invite, node: &[u8]) -> Result<serde_json::Value, String> {
+    if invite.issuer != node {
+        return Err(format!(
+            "node {} signed this invite, and only that node can withdraw it",
+            hex::encode(&invite.issuer)
+        ));
+    }
+    let nonce = hex::encode(invite.grant.nonce);
+    Ok(serde_json::json!({ "withdraw_invite": { "nonce": nonce } }))
 }
 
 fn nonce() -> [u8; 16] {
@@ -2541,7 +2604,7 @@ mod tests {
 
     use super::{
         ArtifactSettings, Cli, ConsensusSettings, CpuList, LoadSettings, ProgramsVote, Settings,
-        Verb, VoteVerb, WalletVerb, halo_bound, op_bytes,
+        Verb, VoteVerb, WalletVerb, halo_bound, op_bytes, withdrawal,
     };
 
     fn receipt(program: &str, outcome: abi::Outcome, nested: Vec<abi::Receipt>) -> abi::Receipt {
@@ -2641,7 +2704,10 @@ mod tests {
         let Verb::Vote(VoteVerb::Protocol(vote)) = Cli::try_parse_from(args).unwrap().verb else {
             panic!("not a protocol vote");
         };
-        assert!(matches!(vote, super::ProtocolVote::Import { history: Some(_) }));
+        assert!(matches!(
+            vote,
+            super::ProtocolVote::Import { history: Some(_) }
+        ));
         let upgrade = super::ProtocolVote::Upgrade {
             previous_version: 1,
             previous_from: 0,
@@ -2658,39 +2724,43 @@ mod tests {
     }
 
     #[test]
-    fn a_role_vote_whose_enacted_op_is_refused_fails_naming_its_block_program_and_refusal() {
-        let enacted = receipt(
-            "valset",
-            applied(),
-            vec![receipt("chat", refused(), vec![])],
-        );
+    fn an_enacted_role_vote_says_what_became_of_its_op_and_fails_where_it_was_refused() {
+        let decision = |outcome: serde_json::Value| serde_json::json!({ "decision": { "height": 12, "outcome": outcome } });
+        let why =
+            serde_json::json!({ "refused": { "code": "not_found", "why": "no such change" } });
         assert_eq!(
-            super::vote_landed(12, true, enacted),
-            Err("refused at block 12: chat: invalid_input: the op does not read".to_owned())
+            super::became(12, &decision(why)),
+            Err(
+                "enacted at block 12, and its op was refused: not_found: no such change".to_owned()
+            )
         );
+        for (outcome, says) in [
+            (
+                decision("applied".into()),
+                "enacted at block 12, and its op applied",
+            ),
+            (
+                decision("sent".into()),
+                "enacted at block 12; its op is not answered yet",
+            ),
+            (
+                serde_json::Value::Null,
+                "enacted at block 12; valset does not say what became of its op",
+            ),
+        ] {
+            assert_eq!(super::became(12, &outcome), Ok(says.to_owned()));
+        }
     }
 
     #[test]
-    fn a_vote_that_applies_answers_its_output_and_a_refused_vote_its_refusal() {
-        let carried = receipt(
-            "valset",
-            applied(),
-            vec![receipt("chat", applied(), vec![])],
-        );
-        assert_eq!(super::vote_landed(12, true, carried), Ok(vec![7]));
-        let member = receipt(
-            "valset",
-            applied(),
-            vec![receipt("chat", refused(), vec![])],
+    fn a_landed_op_answers_its_output_and_a_refused_one_its_refusal_whatever_ran_under_it() {
+        let under = vec![receipt("chat", refused(), vec![])];
+        assert_eq!(
+            super::landed_output(12, receipt("valset", applied(), under)),
+            Ok(vec![7])
         );
         assert_eq!(
-            super::vote_landed(12, false, member),
-            Ok(vec![7]),
-            "a membership vote enacts no role op"
-        );
-        let refused_vote = receipt("valset", refused(), vec![]);
-        assert_eq!(
-            super::vote_landed(12, true, refused_vote),
+            super::landed_output(12, receipt("valset", refused(), vec![])),
             Err("refused at block 12: invalid_input: the op does not read".to_owned())
         );
     }
@@ -2773,12 +2843,43 @@ mod tests {
     }
 
     #[test]
+    fn withdraw_invite_reads_the_printed_invite_and_names_its_nonce_for_its_own_issuer_alone() {
+        let invite = super::Invite {
+            issuer: vec![1; 32],
+            grant: super::Grant {
+                network: b"loopback".to_vec(),
+                nonce: [0xab; 16],
+                expires: 9,
+            },
+            signature: vec![2; 64],
+        };
+        let printed = hex::encode(abi::encode(&invite));
+        let parsed = Cli::try_parse_from(["ducktape", "withdraw-invite", &printed]).unwrap();
+        let Verb::WithdrawInvite { invite: read } = parsed.verb else {
+            panic!("not a withdrawal");
+        };
+        assert_eq!(read, invite);
+        let named = serde_json::json!({ "withdraw_invite": { "nonce": "ab".repeat(16) } });
+        assert_eq!(withdrawal(&read, &[1; 32]), Ok(named));
+        assert!(
+            withdrawal(&read, &[3; 32])
+                .unwrap_err()
+                .contains("only that node")
+        );
+        assert!(Cli::try_parse_from(["ducktape", "withdraw-invite", "0a0b"]).is_err());
+        assert!(Cli::try_parse_from(["ducktape", "withdraw-invite"]).is_err());
+    }
+
+    #[test]
     fn decode_reads_a_programs_op_bytes_given_as_hex() {
         let parsed = Cli::try_parse_from(["ducktape", "decode", "identity", "0a0b"]).unwrap();
         let Verb::Decode { program, hex } = parsed.verb else {
             panic!("not a decode");
         };
-        assert_eq!((program.as_str(), op_bytes(&hex)), ("identity", Ok(vec![10, 11])));
+        assert_eq!(
+            (program.as_str(), op_bytes(&hex)),
+            ("identity", Ok(vec![10, 11]))
+        );
         assert!(op_bytes("not hex").is_err());
         assert!(Cli::try_parse_from(["ducktape", "decode", "identity"]).is_err());
     }

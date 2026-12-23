@@ -1,8 +1,34 @@
-//! The halo's own HTTP address as the base another process on its computer dials, and the folders
-//! its halo-node.toml opens to confined runs.
+//! The halo's own HTTP address as the base another process on its computer dials, what it answers at
+//! /v1/listed, and the folders its halo-node.toml opens to confined runs.
 use std::path::PathBuf;
 
-use crate::{opened, reachable_base};
+use axum::extract::State;
+use axum::http::StatusCode;
+
+use crate::{Listing, Registration, TAKEN_OFF, answered_listed, opened, reachable_base};
+
+#[tokio::test]
+async fn listed_waits_until_the_halo_is_listed_and_names_it_or_says_why_it_is_not() {
+    let registration = tokio::sync::watch::Sender::new(Registration::Unasked);
+    let halo = node_client::wire::listed_as(&[7; 32]);
+    let answer = || {
+        answered_listed(State(Listing {
+            registration: registration.subscribe(),
+            halo: halo.clone(),
+        }))
+    };
+    let waiting = answer();
+    tokio::pin!(waiting);
+    assert!(futures::poll!(&mut waiting).is_pending());
+    for listed in [Registration::Asked, Registration::Held] {
+        registration.send_replace(listed);
+        assert_eq!(answer().await, (StatusCode::OK, halo.clone()));
+    }
+    assert_eq!(waiting.await, (StatusCode::OK, halo.clone()));
+    registration.send_replace(Registration::TakenOff);
+    let taken_off = (StatusCode::SERVICE_UNAVAILABLE, TAKEN_OFF.to_owned());
+    assert_eq!(answer().await, taken_off);
+}
 
 #[test]
 fn the_folders_a_halo_opens_to_confined_runs_are_the_absolute_paths_its_file_names() {

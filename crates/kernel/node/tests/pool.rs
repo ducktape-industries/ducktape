@@ -2,10 +2,10 @@ use abi::Outcome;
 use abi::Receipt;
 use abi::Scheme;
 use commonware_cryptography::{Signer as _, ed25519};
-use host::{ANCHOR_WINDOW, Submission, Tip};
+use host::{Submission, Tip};
 use keyscheme::testkit::{eth_key, eth_proof, eth_pubkey};
 use node::pool::Pool;
-use node::{Body, Checked, FRAME_NAMESPACE, Frame, Signing as _, Verified};
+use node::{Body, Checked, FRAME_NAMESPACE, Frame, Signing as _, Source, Verified};
 
 const NETWORK: &[u8] = b"net";
 const ALICE: u64 = 1;
@@ -41,7 +41,7 @@ fn applied() -> Receipt {
 
 fn admit(pool: &mut Pool, signer: u64, anchor: u64, payload: &[u8]) -> Submission {
     let checked = checked(signer, anchor, payload);
-    pool.admit(checked.clone(), Some(applied()), None);
+    pool.admit(checked.clone(), Some(applied()), Source::Peer);
     checked.submission().clone()
 }
 
@@ -96,8 +96,8 @@ fn one_body_is_held_once_whatever_bytes_carry_it_and_only_its_first_bytes_count_
     let id = first.submission().id();
     assert_eq!(second.submission().id(), id);
 
-    pool.admit(first.clone(), Some(applied()), None);
-    pool.admit(second, Some(applied()), None);
+    pool.admit(first.clone(), Some(applied()), Source::Peer);
+    pool.admit(second, Some(applied()), Source::Peer);
     assert_eq!(pool.len(), 1);
     assert_eq!(
         verified.len(),
@@ -146,29 +146,19 @@ fn a_dropped_pool_leaves_nothing_counted_as_verified() {
 }
 
 #[test]
-fn an_offered_frame_comes_due_after_a_wait_that_doubles_up_to_64_blocks() {
+fn a_frame_a_client_gave_is_told_by_its_arrival_and_a_relayed_one_never_is() {
     let (mut pool, _) = empty();
-    let offered = checked(ALICE, 0, b"a0");
-    pool.admit(offered.clone(), Some(applied()), Some(0));
+    let first = checked(ALICE, 0, b"a0");
+    let last = checked(CAROL, 0, b"c0");
+    pool.admit(first.clone(), Some(applied()), Source::Client);
     admit(&mut pool, BOB, 0, b"b0");
+    pool.admit(last.clone(), Some(applied()), Source::Client);
 
-    let due: Vec<u64> = (1..=200)
-        .filter(|&height| {
-            let sent = pool.reoffer(height);
-            assert!(sent.iter().all(|frame| &frame[..] == offered.frame()));
-            !sent.is_empty()
-        })
-        .collect();
-    assert_eq!(due, vec![4, 12, 28, 60, 124, 188]);
-    assert_eq!(pool.reoffer_all(200), vec![offered.frame().to_vec()]);
-}
+    let given = |pool: &Pool, from| pool.given_by_clients(from).collect::<Vec<_>>();
+    assert_eq!(given(&pool, 0), [(0, first.shared()), (2, last.shared())]);
+    assert_eq!(given(&pool, 1), [(2, last.shared())]);
+    assert!(given(&pool, 3).is_empty());
 
-#[test]
-fn a_removed_frame_is_offered_no_more() {
-    let (mut pool, _) = empty();
-    let given = checked(ALICE, 0, b"a0");
-    pool.admit(given.clone(), Some(applied()), Some(0));
-
-    pool.remove(&[given.submission().id()]);
-    assert!(pool.reoffer_all(ANCHOR_WINDOW + 1).is_empty());
+    pool.remove(&[first.submission().id()]);
+    assert_eq!(given(&pool, 0), [(2, last.shared())]);
 }

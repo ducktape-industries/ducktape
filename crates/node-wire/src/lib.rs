@@ -63,6 +63,7 @@ pub mod route {
     pub const BLOCKS: &str = "/v1/blocks";
     pub const BLOCK: &str = "/v1/block";
     pub const TX: &str = "/v1/tx";
+    pub const TX_FIND: &str = "/v1/tx/find";
     pub const BLOCK_FACTS: &str = "/v1/blocks/facts";
     pub const TXS: &str = "/v1/txs";
     pub const ACTIVITY: &str = "/v1/activity";
@@ -87,6 +88,18 @@ pub mod route {
     pub const FORK_ADVANCE: &str = "/v1/fork/advance";
     pub const P2P: &str = "/v1/p2p";
     pub const METRICS: &str = "/metrics";
+}
+
+pub fn listed_as(halo: &[u8]) -> String {
+    abi::hex(halo)
+}
+
+pub fn listed_halo(body: &[u8]) -> Option<Vec<u8>> {
+    let named = std::str::from_utf8(body)
+        .ok()
+        .filter(|key| !key.is_empty())?;
+    let byte = |at: usize| u8::from_str_radix(named.get(at..at + 2)?, 16).ok();
+    (0..named.len()).step_by(2).map(byte).collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -636,6 +649,27 @@ pub struct Located {
     pub position: u32,
     pub time: u64,
     pub tx: Tx,
+}
+
+/// The transaction of this hash, its payload only when it is at most `most` bytes.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct TxFind {
+    pub hash: [u8; 32],
+    pub most: u32,
+}
+
+/// Where a transaction landed, or, with none, that no block of `covers` carries it.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct TxFound {
+    pub located: Option<Located>,
+    pub covers: Option<Covers>,
+}
+
+/// The unbroken run of blocks a node keeps and read for its answer, both ends in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct Covers {
+    pub from: u64,
+    pub through: u64,
 }
 
 /// A page of block facts, newest first, below `before` when it is given.

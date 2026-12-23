@@ -2,7 +2,8 @@
 //! clients publish; a node with a subscriber of its own asks the publisher's node for the track
 //! once, and the track's groups and datagrams come back on the lane and fan out there as a local
 //! track would. One writer task per peer owns the one control stream to it, so a member that
-//! cannot be reached slows no one else; a group is a stream of its own.
+//! cannot be reached slows no one else, and words what it says as that peer reads it; a group is
+//! a stream of its own.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
@@ -14,15 +15,15 @@ use commonware_runtime::telemetry::metrics::Counter;
 use halo::{Carried, Class, Halo, Inbound, Links, Paced};
 use live_wire::{
     Alias, DatagramHeader, FORWARD_BYTES, Forward, GROUP_COMPLETE, GroupHeader, Heard, LANE,
-    LaneMeta, MAX_STREAM_OBJECT, Speaker,
+    LaneMeta, MAX_STREAM_OBJECT, Speaker, TAKEN,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio::task::{AbortHandle, JoinSet};
 
 use super::groups::{self, GroupOut, Groups, Handed};
-use super::said::Told;
-use super::session::{Latest, framed};
+use super::said::{Told, Wording, Words};
+use super::session::{Latest, Read, framed, read_carried};
 use super::table::Event;
 use super::{Config, Relay};
 
@@ -44,9 +45,11 @@ type Datagrams = halo::Datagrams<Arc<Links>>;
 #[derive(Debug, PartialEq, Eq)]
 pub enum ToPeer {
     Control(Forward),
+    /// A control message worded as the peer reads it.
+    Said(Words),
     /// The peer opened a fresh control stream to us: resync, and know the peer for a live relay
     /// that answers, whose stream is worth reopening when it is lost.
-    Fresh,
+    Fresh(Wording),
     Object {
         header: GroupHeader,
         object: u32,
@@ -74,9 +77,9 @@ pub enum ToPeer {
 /// opened with nothing else to send (the member was seated, or its old writer was dropped); or
 /// the peer's fresh stream to answer.
 enum Queued {
-    Control(Forward),
+    Said(Words),
     Resync,
-    Fresh,
+    Fresh(Wording),
 }
 
 impl Queued {
@@ -85,7 +88,7 @@ impl Queued {
     fn ends_reset(&self) -> bool {
         match self {
             Queued::Resync => false,
-            Queued::Control(_) | Queued::Fresh => true,
+            Queued::Said(_) | Queued::Fresh(_) => true,
         }
     }
 }
@@ -143,24 +146,35 @@ impl Plane {
         Ok(Plane { streams, datagrams })
     }
 
-    /// A stream carrying a guest session to the first of `validators` that takes it, under the
-    /// `meta` written for that one.
-    pub async fn carry(
+    /// A stream carrying a guest session to the first validator that answers one, with its first
+    /// frame. Each is asked in every wording in turn: one that does not know the first lets it go
+    /// unanswered.
+    pub async fn carry<const N: usize>(
         &self,
-        validators: &[Vec<u8>],
-        meta: impl Fn(&PublicKey) -> LaneMeta,
-    ) -> Option<Stream> {
-        for key in validators {
-            let Ok(key) = PublicKey::decode(Copying(key.as_slice())) else {
-                continue;
-            };
-            let meta = abi::encode(&meta(&key));
-            if let Ok(stream) = self.streams.open(&key, Class::Client, &meta).await {
-                return Some(stream);
+        asks: Vec<(PublicKey, [LaneMeta; N])>,
+    ) -> Option<(Stream, Bytes)> {
+        for (key, wordings) in asks {
+            for meta in wordings {
+                let opened = self
+                    .streams
+                    .open(&key, Class::Client, &abi::encode(&meta))
+                    .await;
+                let Ok(mut stream) = opened else {
+                    break;
+                };
+                if let Read::Frame(first) = read_carried(&mut stream).await {
+                    return Some((stream, first));
+                }
             }
         }
         None
     }
+}
+
+/// The node keys among a link's `validators`.
+pub fn members(validators: &[Vec<u8>]) -> impl Iterator<Item = PublicKey> {
+    let read = |key: &Vec<u8>| PublicKey::decode(Copying(key.as_slice())).ok();
+    validators.iter().filter_map(read)
 }
 
 pub struct Lanes<E: crate::Context> {
@@ -207,9 +221,9 @@ impl<E: crate::Context> Lanes<E> {
     }
 
     /// An announce to every member.
-    pub fn announce(&mut self, forward: Forward) {
+    pub fn announce(&mut self, words: Words) {
         for member in self.halo.members().candidates(&self.me, None, false) {
-            self.hand(member, ToPeer::Control(forward.clone()));
+            self.hand(member, ToPeer::Said(words.clone()));
         }
     }
 
@@ -224,8 +238,9 @@ impl<E: crate::Context> Lanes<E> {
             return;
         }
         match item {
-            ToPeer::Control(forward) => self.queue(to, Queued::Control(forward)),
-            ToPeer::Fresh => self.queue(to, Queued::Fresh),
+            ToPeer::Control(forward) => self.queue(to, Queued::Said(Words::alike(forward))),
+            ToPeer::Said(words) => self.queue(to, Queued::Said(words)),
+            ToPeer::Fresh(wording) => self.queue(to, Queued::Fresh(wording)),
             ToPeer::Object {
                 header,
                 object,
@@ -289,6 +304,8 @@ impl<E: crate::Context> Lanes<E> {
                 datagrams: self.datagrams.clone(),
                 to: to.clone(),
                 link: Link::Closed,
+                wording: Wording::Proven,
+                reader: Reader::Unheard,
                 attempts: 0,
             };
             while self.writers.try_join_next().is_some() {}
@@ -369,8 +386,11 @@ impl<E: crate::Context> Lanes<E> {
         let Some(writer) = self.writer(to.clone()) else {
             return;
         };
-        if let Queued::Control(forward) = &queued {
-            writer.forgotten(forward);
+        if let Queued::Said(words) = &queued {
+            words
+                .plain
+                .iter()
+                .for_each(|forward| writer.forgotten(forward));
         }
         let ends_reset = queued.ends_reset();
         match writer.control.try_send(queued) {
@@ -466,6 +486,10 @@ struct PeerLink<E: crate::Context> {
     datagrams: Arc<Datagrams>,
     to: PublicKey,
     link: Link,
+    /// How the control stream is worded, and so opened: proven until a reader lets go of one it
+    /// did not take, and again on every link that comes back, whose peer may run another build.
+    wording: Wording,
+    reader: Reader,
     attempts: u32,
 }
 
@@ -478,44 +502,71 @@ enum Link {
     /// failed any other way (the hello into a dying connection) leaves the link `Closed`, and
     /// waits for the next item or the peer's own fresh stream.
     Unlinked,
-    /// Open, and the peer has not opened a stream back since: lost, it is not reopened on its
-    /// own (a peer whose table has live off takes the stream and drops it, which would loop).
     Open(Stream),
-    /// Open, and the peer opened a control stream back to us since: it is a live relay that
-    /// answers, so this stream lost is reopened and resynced once, and what we wrote into a
-    /// connection already dying reaches it after all.
-    Answered(Stream),
 }
 
-impl Link {
-    fn stream(&mut self) -> Option<&mut Stream> {
-        match self {
-            Link::Open(stream) | Link::Answered(stream) => Some(stream),
-            Link::Closed | Link::Unlinked => None,
-        }
-    }
+/// What the writer knows of the relay that reads its control stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Reader {
+    /// Nothing: a peer whose table has live off takes the stream and drops it.
+    Unheard,
+    /// It opened a control stream to us since the last one it let go: it is a live relay, and
+    /// what we wrote as it let this one go is worth saying again.
+    Answered,
+    /// It reads proven words: it took this stream of them, or opened one to us since.
+    Reads,
+}
 
-    fn unlinked(&self) -> bool {
-        match self {
-            Link::Unlinked => true,
-            Link::Closed | Link::Open(_) | Link::Answered(_) => false,
+/// How a control stream was lost.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lost {
+    /// Its reader let go of it.
+    LetGo,
+    /// The connection under it ended, which says nothing of its reader.
+    Unlinked,
+}
+
+impl Lost {
+    fn of(error: &std::io::Error) -> Lost {
+        match error.kind() {
+            std::io::ErrorKind::NotConnected => Lost::Unlinked,
+            _ => Lost::LetGo,
         }
     }
 }
 
-/// What `ensure_control` found: the stream is ready to write `forward` on, the resync it led
-/// with already carried `forward`, or the stream could not be opened.
-enum Ensured {
-    Ready,
-    Sent,
-    Failed,
+/// What the writer does about a stream it lost.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Then {
+    Reopen,
+    Rest,
+}
+
+/// The wording and the reader a writer goes on with after a stream lost, and whether it opens
+/// the next one now. One lost with its connection is opened again, since what was written into a
+/// dying one is lost. Proven words let go untaken are said plainly. A plain stream let go is
+/// opened again once for a relay that answered us; for one that never did, live is off there and
+/// it would take and drop the stream forever.
+fn after(lost: Lost, wording: Wording, reader: Reader) -> (Wording, Reader, Then) {
+    match (lost, wording, reader) {
+        (Lost::Unlinked, _, _) | (Lost::LetGo, Wording::Proven, Reader::Reads) => {
+            (Wording::Proven, Reader::Unheard, Then::Reopen)
+        }
+        (Lost::LetGo, Wording::Proven, Reader::Unheard | Reader::Answered) => {
+            (Wording::Plain, reader, Then::Reopen)
+        }
+        (Lost::LetGo, Wording::Plain, Reader::Answered | Reader::Reads) => {
+            (Wording::Plain, Reader::Unheard, Then::Reopen)
+        }
+        (Lost::LetGo, Wording::Plain, Reader::Unheard) => {
+            (Wording::Proven, Reader::Unheard, Then::Rest)
+        }
+    }
 }
 
 /// A control stream is reopened by an event: an item to write, a resync for a member seated or
 /// for the peer's fresh stream, the link coming back after a partition, or the loss of a stream
-/// to a peer that had answered us (a write into a connection already dying succeeds and is
-/// lost, so that peer is resynced once). A peer that never answered is not reopened on loss:
-/// its table has live off and it would take and drop the stream forever.
+/// ([`after`]).
 async fn peer_writing<E: crate::Context>(
     mut link: PeerLink<E>,
     mut queued: mpsc::Receiver<Queued>,
@@ -531,17 +582,15 @@ async fn peer_writing<E: crate::Context>(
                 Some(item) => link.send(item).await,
                 None => return,
             },
-            // The peer never writes on our outbound control stream, so a read returns only when
-            // the stream is lost.
-            () = link.control_lost() => match std::mem::replace(&mut link.link, Link::Closed) {
-                Link::Answered(_) => {
-                    let _ = link.ensure_control(None).await;
+            lost = link.control_lost() => match link.lost(lost) {
+                Then::Reopen => {
+                    let _ = link.ensure_control().await;
                 }
-                Link::Open(_) | Link::Closed | Link::Unlinked => {}
+                Then::Rest => {}
             },
-            () = halo.linked(&to), if link.link.unlinked() => {
+            () = halo.linked(&to), if matches!(link.link, Link::Unlinked) => {
                 link.link = Link::Closed;
-                let _ = link.ensure_control(None).await;
+                let _ = link.ensure_control().await;
             }
             () = latest.ready() => link.datagrams(latest.take()).await,
         }
@@ -551,18 +600,28 @@ async fn peer_writing<E: crate::Context>(
 impl<E: crate::Context> PeerLink<E> {
     async fn send(&mut self, item: Queued) {
         match item {
-            Queued::Control(forward) => self.control(&forward).await,
+            Queued::Said(words) => self.say(&words).await,
             Queued::Resync => {
-                let _ = self.ensure_control(None).await;
+                let _ = self.ensure_control().await;
             }
-            Queued::Fresh => {
-                let _ = self.ensure_control(None).await;
-                self.link = match std::mem::replace(&mut self.link, Link::Closed) {
-                    Link::Open(stream) | Link::Answered(stream) => Link::Answered(stream),
-                    Link::Closed => Link::Closed,
-                    Link::Unlinked => Link::Unlinked,
-                };
-            }
+            Queued::Fresh(theirs) => self.answered(theirs).await,
+        }
+    }
+
+    /// The peer opened a control stream to us. One of proven words is by a build that reads them,
+    /// so a peer spoken to plainly until now is told everything again with its proofs.
+    async fn answered(&mut self, theirs: Wording) {
+        let reads_more = theirs == Wording::Proven && self.wording == Wording::Plain;
+        if reads_more {
+            self.wording = Wording::Proven;
+            self.link = Link::Closed;
+        }
+        let reader = match theirs {
+            Wording::Proven => Reader::Reads,
+            Wording::Plain => Reader::Answered,
+        };
+        if self.ensure_control().await.is_some() {
+            self.reader = self.reader.max(reader);
         }
     }
 
@@ -573,115 +632,128 @@ impl<E: crate::Context> PeerLink<E> {
         }
     }
 
-    /// One control message to the peer, over the one control stream kept open to it. A stream
-    /// found dead on the write is reopened and resynced once, and the message is in that resync
-    /// or written after it; unless the reopen fails, and then the peer hears it in the resync
-    /// of the next open.
-    async fn control(&mut self, forward: &Forward) {
-        for _ in 0..2 {
-            match self.ensure_control(Some(forward)).await {
-                Ensured::Sent | Ensured::Failed => return,
-                Ensured::Ready => {
-                    if self.write(forward).await {
-                        return;
-                    }
-                    // The write dropped the dead stream; the next pass reopens and resyncs.
-                }
+    /// One thing told to the peer, over the one control stream kept open to it. A stream found
+    /// lost on the write is reopened and resynced, and the words are in that resync or written
+    /// after it; unless the reopen fails, and then the peer hears them in the resync of the next
+    /// open.
+    async fn say(&mut self, words: &Words) {
+        while let Some(led) = self.ensure_control().await {
+            let unsaid: Vec<Forward> = words
+                .read(self.wording)
+                .iter()
+                .filter(|forward| !led.contains(forward))
+                .cloned()
+                .collect();
+            match self.write(&unsaid).await {
+                Ok(()) | Err(Then::Rest) => return,
+                Err(Then::Reopen) => {}
             }
         }
     }
 
     /// Makes sure the control stream is open and the peer has our resync: a freshly opened
     /// stream leads with our every announce and ask, then a `Resynced` marker so the peer ends
-    /// whatever we no longer hold.
-    async fn ensure_control(&mut self, forward: Option<&Forward>) -> Ensured {
-        if self.link.stream().is_some() {
-            return Ensured::Ready;
+    /// whatever we no longer hold. What it led with; nothing for one open already, and `None`
+    /// when there is none.
+    async fn ensure_control(&mut self) -> Option<Vec<Forward>> {
+        loop {
+            if let Link::Open(_) = self.link {
+                return Some(Vec::new());
+            }
+            self.open().await?;
+            let relay = self.relay.upgrade()?;
+            let asked = relay.asking(|reply| Event::Resync {
+                peer: self.to.clone(),
+                wording: self.wording,
+                reply,
+            });
+            drop(relay);
+            let mut resync = asked.await.ok()?;
+            resync.push(Forward::Resynced);
+            match self.write(&resync).await {
+                Ok(()) => return Some(resync),
+                Err(Then::Reopen) => {}
+                Err(Then::Rest) => return None,
+            }
         }
+    }
+
+    async fn open(&mut self) -> Option<()> {
+        let meta = match self.wording {
+            Wording::Proven => LaneMeta::Proven,
+            Wording::Plain => LaneMeta::Control,
+        };
         let opened = self
             .streams
-            .open(&self.to, Class::Client, &abi::encode(&LaneMeta::Control))
+            .open(&self.to, Class::Client, &abi::encode(&meta))
             .await;
-        match opened {
+        let error = match opened {
             Ok(stream) => {
                 self.link = Link::Open(stream);
                 self.attempts = 0;
+                return Some(());
             }
-            Err(error) => {
-                // Unreachable names a member halo has no connection to, or a key that is no
-                // member: only the member is waited for, so a stale item for an unseated peer
-                // does not wake on a link that resolves at once.
-                let member = self.halo.members().seated(&self.to);
-                self.link = match (&error, member) {
-                    (halo::Error::Unreachable(_), true) => Link::Unlinked,
-                    (halo::Error::Unreachable(_), false)
-                    | (
-                        halo::Error::NoLane(_)
-                        | halo::Error::NoDatagrams(_)
-                        | halo::Error::Oversized(_)
-                        | halo::Error::Refused { .. }
-                        | halo::Error::Untold { .. }
-                        | halo::Error::Closed
-                        | halo::Error::Io(_),
-                        _,
-                    ) => Link::Closed,
-                };
-                self.attempts += 1;
-                if worth_a_line(self.attempts) {
-                    tracing::debug!(target: "ducktape::live", to = %self.to, %error, attempts = self.attempts, reason = "lane_unopened", "the live lane could not reach a member");
-                }
-                return Ensured::Failed;
-            }
-        }
-        let Some(relay) = self.relay.upgrade() else {
-            return Ensured::Failed;
+            Err(error) => error,
         };
-        let asked = relay.asking(|reply| Event::Resync {
-            peer: self.to.clone(),
-            reply,
-        });
-        drop(relay);
-        let Ok(resync) = asked.await else {
-            return Ensured::Failed;
+        // Unreachable names a member halo has no connection to, or a key that is no member:
+        // only the member is waited for, so a stale item for an unseated peer does not wake on
+        // a link that resolves at once.
+        let member = self.halo.members().seated(&self.to);
+        self.link = match (&error, member) {
+            (halo::Error::Unreachable(_), true) => Link::Unlinked,
+            (halo::Error::Unreachable(_), false)
+            | (
+                halo::Error::NoLane(_)
+                | halo::Error::NoDatagrams(_)
+                | halo::Error::Oversized(_)
+                | halo::Error::Refused { .. }
+                | halo::Error::Untold { .. }
+                | halo::Error::Closed
+                | halo::Error::Io(_),
+                _,
+            ) => Link::Closed,
         };
-        for forward in &resync {
-            if !self.write(forward).await {
-                return Ensured::Failed;
-            }
+        (self.wording, self.reader) = (Wording::Proven, Reader::Unheard);
+        self.attempts += 1;
+        if worth_a_line(self.attempts) {
+            tracing::debug!(target: "ducktape::live", to = %self.to, %error, attempts = self.attempts, reason = "lane_unopened", "the live lane could not reach a member");
         }
-        if !self.write(&Forward::Resynced).await {
-            return Ensured::Failed;
-        }
-        // The message that opened the stream is often in the resync: once is enough.
-        match forward.is_some_and(|forward| resync.contains(forward)) {
-            true => Ensured::Sent,
-            false => Ensured::Ready,
-        }
+        None
     }
 
     /// Resolves only when the control stream is lost; pends forever while there is none, so a
-    /// `select!` falls through to the writer's queue.
-    async fn control_lost(&mut self) {
-        match self.link.stream() {
-            None => std::future::pending().await,
-            Some(stream) => {
-                let mut byte = [0u8; 1];
-                let _ = stream.read(&mut byte).await;
+    /// `select!` falls through to the writer's queue. A reader that takes the stream writes back
+    /// `TAKEN`, and one that has no name for it anything else.
+    async fn control_lost(&mut self) -> Lost {
+        loop {
+            let Link::Open(stream) = &mut self.link else {
+                return std::future::pending().await;
+            };
+            match stream.read_u8().await {
+                Ok(TAKEN) => self.reader = Reader::Reads,
+                Ok(_) => return Lost::LetGo,
+                Err(error) => return Lost::of(&error),
             }
         }
     }
 
-    /// A write that fails drops the stream as dead, whatever the peer had answered: the next
-    /// open starts the link over.
-    async fn write(&mut self, forward: &Forward) -> bool {
-        let Some(stream) = self.link.stream() else {
-            return false;
-        };
-        let written = framed(stream, &abi::encode(forward)).await.is_ok();
-        if !written {
-            self.link = Link::Closed;
+    fn lost(&mut self, lost: Lost) -> Then {
+        self.link = Link::Closed;
+        let (wording, reader, then) = after(lost, self.wording, self.reader);
+        (self.wording, self.reader) = (wording, reader);
+        then
+    }
+
+    async fn write(&mut self, forwards: &[Forward]) -> std::result::Result<(), Then> {
+        for forward in forwards {
+            let Link::Open(stream) = &mut self.link else {
+                return Err(Then::Rest);
+            };
+            if let Err(error) = framed(stream, &abi::encode(forward)).await {
+                return Err(self.lost(Lost::of(&error)));
+            }
         }
-        written
+        Ok(())
     }
 }
 
@@ -729,7 +801,12 @@ async fn accepting<E: crate::Context>(relay: Weak<Relay<E>>, streams: Arc<Stream
             }
         };
         match meta {
-            LaneMeta::Control => readers.spawn(control_reading(relay.clone(), inbound)),
+            LaneMeta::Control => {
+                readers.spawn(control_reading(relay.clone(), inbound, Wording::Plain))
+            }
+            LaneMeta::Proven => {
+                readers.spawn(control_reading(relay.clone(), inbound, Wording::Proven))
+            }
             LaneMeta::Group => readers.spawn(group_reading(relay.clone(), inbound)),
             LaneMeta::Carried {
                 network,
@@ -747,12 +824,11 @@ async fn accepting<E: crate::Context>(relay: Weak<Relay<E>>, streams: Arc<Stream
                     inbound,
                     network,
                     account,
-                    speaker,
+                    Some(speaker),
                 ))
             }
-            LaneMeta::Guest { .. } => {
-                tracing::debug!(target: "ducktape::live", from = %inbound.from, reason = "unsigned", "the live lane dropped a carried session its carrier signed nothing for");
-                continue;
+            LaneMeta::Guest { network, account } => {
+                readers.spawn(super::guest(relay.clone(), inbound, network, account, None))
             }
         };
     }
@@ -764,28 +840,45 @@ async fn unheard(mut stream: Stream, kind: u8) {
     let _ = stream.shutdown().await;
 }
 
+/// The next message, of a kind this build knows or of a later one, whose tag and request are read
+/// however long the rest is. One that cannot be read is passed over.
 async fn read_forward(stream: &mut Stream) -> Option<Heard<Forward>> {
-    let len = stream.read_u32_le().await.ok()?;
-    let fits = len <= FORWARD_BYTES;
-    if !fits {
-        return None;
+    loop {
+        let len = stream.read_u32_le().await.ok()?;
+        let read = len.min(FORWARD_BYTES);
+        let mut bytes = vec![0u8; read as usize];
+        stream.read_exact(&mut bytes).await.ok()?;
+        let mut over = stream.take((len - read).into());
+        tokio::io::copy(&mut over, &mut tokio::io::sink())
+            .await
+            .ok()?;
+        if let Some(heard) = Forward::heard(&bytes) {
+            return Some(heard);
+        }
     }
-    let mut bytes = vec![0u8; len as usize];
-    stream.read_exact(&mut bytes).await.ok()?;
-    Forward::heard(&bytes)
 }
 
 /// A peer's control stream: its announces, its asks for our tracks, and its answers to ours.
 /// What it wants back is an answer a step emits, carried over our control stream to it.
-async fn control_reading<E: crate::Context>(relay: Weak<Relay<E>>, inbound: Inbound<Carried>) {
+async fn control_reading<E: crate::Context>(
+    relay: Weak<Relay<E>>,
+    inbound: Inbound<Carried>,
+    wording: Wording,
+) {
     let from = inbound.from;
     let mut stream = inbound.stream;
     let Some(strong) = relay.upgrade() else {
         return;
     };
-    strong.send(Event::PeerFresh { from: from.clone() });
+    strong.send(Event::PeerFresh {
+        from: from.clone(),
+        wording,
+    });
     let halo = strong.halo.clone();
     drop(strong);
+    if wording == Wording::Proven {
+        let _ = stream.write_u8(TAKEN).await;
+    }
     while let Some(heard) = read_forward(&mut stream).await {
         let Some(relay) = relay.upgrade() else {
             return;
@@ -793,13 +886,12 @@ async fn control_reading<E: crate::Context>(relay: Weak<Relay<E>>, inbound: Inbo
         let forward = match heard {
             Heard::Known(forward) => forward,
             Heard::Later { kind, request } => {
-                relay
-                    .heard(Event::PeerUnheard {
-                        from: from.clone(),
-                        request,
-                        kind,
-                    })
-                    .await;
+                let later = Event::PeerUnheard {
+                    from: from.clone(),
+                    request,
+                    kind,
+                };
+                relay.heard(later).await;
                 continue;
             }
         };

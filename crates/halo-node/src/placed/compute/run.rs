@@ -1,12 +1,13 @@
 //! One confined run from its ask to what it kept: its tree in its folder or its first line's seat,
 //! its files placed, its steps handed to its keeper and waited on (by any halo that finds its
-//! folder), each line's cache kept as its layer or cleared, and its log and kept folders put.
+//! folder), each line's cache kept as its layer or cleared, its log and kept folders put, and its
+//! end kept in its folder until a run of its program that was told it ended well.
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use abi::role::halo::{KeptFiles, Phase, RunOutcome, Steps};
+use abi::role::halo::{KeptFile, KeptFiles, Output, Phase, RunOutcome, Steps};
 use node_client::endpoint::{Endpoint, Scheme};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::watch;
 
 use super::backend::{self, Wrapping};
 use super::cache::{Cache, Ended, Lease, Leasing, Released, Unadded, removed};
@@ -20,6 +21,8 @@ use super::{Machine, Talk, out};
 const ASKED: &str = "asked";
 const LEASES: &str = "leases";
 const ASKED_WRITING: &str = "asked.new";
+const ENDED: &str = "ended";
+const ENDED_WRITING: &str = "ended.new";
 const ASKING: &str = "asking the node where its members answer";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,6 +31,10 @@ pub(crate) enum Heard {
     Kept(KeptFiles),
     LetGo,
 }
+
+/// A run whose placement left it: nobody waits for what it kept.
+#[derive(Debug, PartialEq, Eq)]
+struct LetGo;
 
 pub(crate) struct Asked {
     pub(crate) talk: Talk,
@@ -39,21 +46,48 @@ pub(crate) struct Asked {
     pub(crate) runs: Option<PathBuf>,
 }
 
-pub(crate) struct Found {
-    pub(crate) steps: Steps,
-    pub(crate) leases: Vec<Lease>,
+/// What a run's folder says of it to the halo that finds it.
+pub(crate) enum Found {
+    Running { steps: Steps, leases: Vec<Lease> },
+    Ended(KeptFiles),
 }
 
 pub(crate) fn found(dir: &Path) -> Result<Found, String> {
+    if let Some(ended) = read_if_there(&dir.join(ENDED))? {
+        let kept = abi::decode(&ended)
+            .map_err(|_| "the run's end kept in its folder does not read".to_owned())?;
+        return Ok(Found::Ended(kept));
+    }
     let asked = std::fs::read(dir.join(ASKED)).map_err(|error| error.to_string())?;
     let steps = abi::decode::<Steps>(&asked)
         .map_err(|_| "the run's ask kept in its folder does not read".to_owned())?;
-    let leases = match std::fs::read(dir.join(LEASES)) {
-        Ok(text) => serde_json::from_slice(&text).map_err(|error| error.to_string())?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(error) => return Err(error.to_string()),
+    let leases = match read_if_there(&dir.join(LEASES))? {
+        Some(text) => serde_json::from_slice(&text).map_err(|error| error.to_string())?,
+        None => Vec::new(),
     };
-    Ok(Found { steps, leases })
+    Ok(Found::Running { steps, leases })
+}
+
+fn read_if_there(at: &Path) -> Result<Option<Vec<u8>>, String> {
+    match std::fs::read(at) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+pub(crate) fn end_recorded(dir: &Path, kept: &KeptFiles) -> Result<(), String> {
+    let said = |error: std::io::Error| format!("the run's end was not kept: {error}");
+    std::fs::create_dir_all(dir).map_err(said)?;
+    std::fs::write(dir.join(ENDED_WRITING), abi::encode(kept)).map_err(said)?;
+    std::fs::rename(dir.join(ENDED_WRITING), dir.join(ENDED)).map_err(said)?;
+    for entry in std::fs::read_dir(dir).map_err(said)? {
+        let entry = entry.map_err(said)?;
+        if entry.file_name() != ENDED {
+            removed(&entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn recorded(dir: &Path, steps: &Steps, leases: &[Lease]) -> Result<(), String> {
@@ -69,29 +103,29 @@ pub(crate) fn recorded(dir: &Path, steps: &Steps, leases: &[Lease]) -> Result<()
 pub(crate) async fn driven(
     mut asked: Asked,
     heard: watch::Sender<Heard>,
-    stop: oneshot::Receiver<Ending>,
+    mut stop: watch::Receiver<Ending>,
 ) {
     let placing = asked.talk.placing.take();
-    let finished = finished(&asked, &heard, stop, placing).await;
-    cleared_and_told(&asked, &heard, finished).await;
+    let finished = finished(&asked, &heard, &mut stop, placing).await;
+    recorded_and_told(&asked, &heard, &stop, finished).await;
 }
 
 pub(crate) async fn taken_up(
     asked: Asked,
     leases: Vec<Lease>,
     heard: watch::Sender<Heard>,
-    stop: oneshot::Receiver<Ending>,
+    mut stop: watch::Receiver<Ending>,
 ) {
-    let finished = kept_on(&asked, leases, &heard, stop).await;
-    cleared_and_told(&asked, &heard, finished).await;
+    let finished = kept_on(&asked, leases, &heard, &mut stop).await;
+    recorded_and_told(&asked, &heard, &stop, finished).await;
 }
 
 async fn kept_on(
     asked: &Asked,
     leases: Vec<Lease>,
     heard: &watch::Sender<Heard>,
-    stop: oneshot::Receiver<Ending>,
-) -> Heard {
+    stop: &mut watch::Receiver<Ending>,
+) -> Result<KeptFiles, LetGo> {
     let dir = folder(asked);
     let tree = tree_of(&leases, &dir);
     let first = leases.first().zip(asked.cache.as_ref());
@@ -99,23 +133,52 @@ async fn kept_on(
     let waited = keep::waited(&dir, stop).await;
     let _ = heard.send(Heard::Phase(Phase::Running));
     let held = Held { leases, tree };
-    let kept = kept_end(asked, heard, waited, held, Ok(())).await;
+    let kept = kept_end(asked, heard, stop, waited, held, Ok(())).await;
     drop(turn);
     kept
 }
 
-async fn cleared_and_told(asked: &Asked, heard: &watch::Sender<Heard>, finished: Heard) {
+async fn recorded_and_told(
+    asked: &Asked,
+    heard: &watch::Sender<Heard>,
+    stop: &watch::Receiver<Ending>,
+    finished: Result<KeptFiles, LetGo>,
+) {
     let folder = folder(asked);
+    match finished {
+        Ok(kept) => {
+            let (at, end) = (folder.clone(), kept.clone());
+            let recorded = backend::blocking(move || end_recorded(&at, &end)).await;
+            unheard(
+                recorded,
+                "a run's end is told, and a halo started since would not find it",
+            );
+            let _ = heard.send(Heard::Kept(kept));
+            let let_go_meanwhile = *stop.borrow() == Ending::Dropped;
+            if !let_go_meanwhile {
+                return;
+            }
+        }
+        Err(LetGo) => {
+            let _ = heard.send(Heard::LetGo);
+        }
+    }
     let cleared = backend::blocking(move || removed(&folder)).await;
-    if let Err(error) = cleared {
+    unheard(
+        cleared,
+        "a run's folder stayed after its placement let it go",
+    );
+}
+
+fn unheard(done: Result<(), String>, what: &str) {
+    if let Err(error) = done {
         tracing::warn!(
             target: super::TARGET,
-            event = "run_folder_unremoved",
+            event = "run_folder_unkept",
             %error,
-            "a run's folder stayed after its run ended"
+            "{what}"
         );
     }
-    let _ = heard.send(finished);
 }
 
 fn folder(asked: &Asked) -> PathBuf {
@@ -143,23 +206,29 @@ fn outcome_of(outcome: Outcome) -> RunOutcome {
     }
 }
 
-fn errored(line: String) -> Heard {
-    Heard::Kept(KeptFiles {
-        outcome: RunOutcome::Errored,
+fn unrun(outcome: RunOutcome, line: String) -> KeptFiles {
+    KeptFiles {
+        outcome,
         exit_code: None,
         line,
         tail: String::new(),
         files: Vec::new(),
         outputs: Vec::new(),
         unpacked: Vec::new(),
-    })
+    }
 }
 
-fn unkept_summary(summary: String, unkept: &[String]) -> String {
-    if unkept.is_empty() {
-        return summary;
+fn errored(line: String) -> KeptFiles {
+    unrun(RunOutcome::Errored, line)
+}
+
+fn let_be(ending: Ending) -> Result<KeptFiles, LetGo> {
+    match ending {
+        Ending::Dropped => Err(LetGo),
+        Ending::Stopped | Ending::Running => {
+            Ok(unrun(RunOutcome::Cancelled, decide::STOPPED.to_owned()))
+        }
     }
-    format!("{summary}; not kept: {}", unkept.join("; "))
 }
 
 async fn node(talk: &Talk, connect: &[u16], log: &Log) -> Result<Reached, String> {
@@ -248,7 +317,7 @@ async fn first_line_in_turn(
     cache: Option<&Arc<Cache>>,
     steps: &Steps,
     log: &Log,
-    stop: &mut oneshot::Receiver<Ending>,
+    stop: &mut watch::Receiver<Ending>,
 ) -> Result<Option<Turn>, Ending> {
     let first = leasings(steps).into_iter().next();
     let Some((leasing, cache)) = first.zip(cache) else {
@@ -263,10 +332,8 @@ async fn first_line_in_turn(
         "waiting for the run that builds at line {}'s path to end",
         leasing.line
     ));
-    tokio::select! {
-        turn = next => Ok(turn.ok()),
-        ending = stop => Err(ending.unwrap_or(Ending::Dropped)),
-    }
+    let turn = decide::unless_ended(stop, Ending::Running, next).await?;
+    Ok(turn.ok())
 }
 
 async fn leased(cache: Option<&Arc<Cache>>, steps: &Steps) -> Result<Vec<Lease>, String> {
@@ -368,7 +435,7 @@ async fn vacated(seats: Vec<PathBuf>) {
     }
 }
 
-async fn let_go(log: Result<Log, String>, leases: Vec<Lease>, cache: Option<Arc<Cache>>) -> Heard {
+async fn let_go(log: Result<Log, String>, leases: Vec<Lease>, cache: Option<Arc<Cache>>) {
     if let Ok(log) = log {
         let _ = log.closed().await;
     }
@@ -383,7 +450,6 @@ async fn let_go(log: Result<Log, String>, leases: Vec<Lease>, cache: Option<Arc<
         .await;
     }
     vacated(seats).await;
-    Heard::LetGo
 }
 
 struct Launching<'a> {
@@ -399,6 +465,7 @@ async fn started(
     asked: &Asked,
     launching: Launching<'_>,
     wrapping: Result<Wrapping<'_>, String>,
+    stop: &mut watch::Receiver<Ending>,
 ) -> Result<Vec<std::process::Command>, String> {
     let Launching {
         machine,
@@ -420,7 +487,7 @@ async fn started(
         let (root, dir) = (asked.root.clone(), dir.to_path_buf());
         backend::blocking(move || keep::imaged(&root, &dir)).await?;
     }
-    backend::placed(tree, &asked.steps.places, &asked.talk).await?;
+    backend::placed(tree, &asked.steps.places, &asked.talk, stop).await?;
     let run = backend::Run {
         machine,
         dir,
@@ -436,9 +503,9 @@ async fn started(
 async fn finished(
     asked: &Asked,
     heard: &watch::Sender<Heard>,
-    mut stop: oneshot::Receiver<Ending>,
+    stop: &mut watch::Receiver<Ending>,
     placing: Option<super::super::retain::Reading>,
-) -> Heard {
+) -> Result<KeptFiles, LetGo> {
     let Asked {
         talk,
         root,
@@ -447,18 +514,18 @@ async fn finished(
         ..
     } = asked;
     if let Err(error) = super::group::private_root(root) {
-        return errored(format!("the run's folder is not private: {error}"));
+        return Ok(errored(format!("the run's folder is not private: {error}")));
     }
     let machine = machine_of(asked);
     if let Err(why) = backend::checked(steps, &machine) {
-        return errored(format!("the run does not read: {why}"));
+        return Ok(errored(format!("the run does not read: {why}")));
     }
     let dir = folder(asked);
     let log = match backend::opened(&dir).await {
         Ok(log) => log,
-        Err(why) => return errored(format!("the run's log was not opened: {why}")),
+        Err(why) => return Ok(errored(format!("the run's log was not opened: {why}"))),
     };
-    let turn = match first_line_in_turn(cache.as_ref(), steps, &log, &mut stop).await {
+    let turn = match first_line_in_turn(cache.as_ref(), steps, &log, stop).await {
         Ok(turn) => turn,
         Err(ending) => {
             let closed = log.closed().await;
@@ -467,15 +534,20 @@ async fn finished(
                 leases: Vec::new(),
                 tree: tree_of(&[], &dir),
             };
-            return kept_end(asked, heard, (unstarted, ending), held, closed).await;
+            return kept_end(asked, heard, stop, (unstarted, ending), held, closed).await;
         }
     };
     let connect = machine.connect.clone().unwrap_or_default();
-    let reached = match node(talk, &connect, &log).await {
-        Ok(reached) => reached,
-        Err(why) => {
+    let asking = node(talk, &connect, &log);
+    let reached = match decide::unless_ended(stop, Ending::Running, asking).await {
+        Ok(Ok(reached)) => reached,
+        Ok(Err(why)) => {
             let _ = log.closed().await;
-            return errored(format!("the node did not answer: {why}"));
+            return Ok(errored(format!("the node did not answer: {why}")));
+        }
+        Err(ending) => {
+            let _ = log.closed().await;
+            return let_be(ending);
         }
     };
     let leased = leased(cache.as_ref(), steps).await;
@@ -507,7 +579,7 @@ async fn finished(
                 network: reached.network.as_deref(),
             };
             let wrapping = wrapping(bwrap.as_deref(), net, asked.runs.as_deref());
-            started(asked, launching, wrapping).await
+            started(asked, launching, wrapping, stop).await
         }
         Err(error) => Err(error.clone()),
     };
@@ -527,11 +599,11 @@ async fn finished(
         }
         Err(error) => {
             let why = format!("the run did not start: {error}");
-            (End::Unwaited(why), decide::unstarted(stop.try_recv()))
+            (End::Unwaited(why), *stop.borrow())
         }
     };
     let held = Held { leases, tree };
-    let kept = kept_end(asked, heard, waited, held, first_closed).await;
+    let kept = kept_end(asked, heard, stop, waited, held, first_closed).await;
     drop(turn);
     kept
 }
@@ -544,26 +616,27 @@ struct Held {
 async fn kept_end(
     asked: &Asked,
     heard: &watch::Sender<Heard>,
+    stop: &mut watch::Receiver<Ending>,
     (end, ending): (End, Ending),
     held: Held,
     first_closed: Result<(), String>,
-) -> Heard {
-    let Asked {
-        talk, cache, steps, ..
-    } = asked;
+) -> Result<KeptFiles, LetGo> {
+    let Asked { cache, steps, .. } = asked;
     let Held { leases, tree } = held;
-    let dir = folder(asked);
-    let log = Log::appended(&dir.join("log"))
+    let log = Log::appended(&folder(asked).join("log"))
         .map_err(|error| format!("the run's log did not open again: {error}"));
     if let (End::Unwaited(why), Ok(log)) = (&end, &log) {
         let _ = log.line(why);
     }
     match ending {
-        Ending::Dropped => return let_go(log, leases, cache.clone()).await,
+        Ending::Dropped => {
+            let_go(log, leases, cache.clone()).await;
+            return Err(LetGo);
+        }
         Ending::Running | Ending::Stopped => {}
     }
     let _ = heard.send(Heard::Phase(Phase::Keeping));
-    let (mut outcome, exit_code, line) = decide::ended(&end, ending);
+    let (outcome, exit_code, line) = decide::ended(&end, ending);
     let seats = seats_of(&leases);
     if let Some(cache) = cache.clone() {
         let passed = outcome == Outcome::Passed;
@@ -588,15 +661,54 @@ async fn kept_end(
         Ok(()) => line,
         Err(why) => format!("{line}; {why}"),
     };
-    let mut unkept = Vec::new();
-    let outputs = match kept_through(&talk.heads, || out::outputs(talk, &tree, &steps.keep)).await {
-        Ok(named) => named,
-        Err(error) => {
-            unkept.push(format!("the outputs were not put: {}", Unsaid::why(error)));
+    let put = put(asked, &tree, stop, ending).await;
+    vacated(seats).await;
+    match put {
+        Ok(put) => Ok(put.ended(outcome, exit_code, line)),
+        Err(ending) => let_be(ending),
+    }
+}
+
+/// What a run left, put on the network or why it was not, and its log's last lines.
+struct Put {
+    outputs: Result<Vec<Output>, String>,
+    tail: String,
+    files: Result<Vec<KeptFile>, String>,
+}
+
+impl Put {
+    fn ended(self, outcome: Outcome, exit_code: Option<i32>, line: String) -> KeptFiles {
+        let (mut outcome, mut line) = (outcome, line);
+        if let Err(why) = &self.outputs {
             outcome = decide::unkept(outcome);
-            Vec::new()
+            line = format!("{line}; not kept: the outputs were not put: {why}");
         }
-    };
+        if let Err(why) = &self.files {
+            outcome = decide::unkept(outcome);
+            line = format!("{line}; its log and kept folders were not kept: {why}");
+        }
+        KeptFiles {
+            outcome: outcome_of(outcome),
+            exit_code,
+            line,
+            tail: self.tail,
+            files: self.files.unwrap_or_default(),
+            outputs: self.outputs.unwrap_or_default(),
+            unpacked: Vec::new(),
+        }
+    }
+}
+
+async fn put(
+    asked: &Asked,
+    tree: &Path,
+    stop: &mut watch::Receiver<Ending>,
+    ending: Ending,
+) -> Result<Put, Ending> {
+    let Asked { talk, steps, .. } = asked;
+    let dir = folder(asked);
+    let gathered = out::outputs(tree, &steps.keep).await;
+    let outputs = put_unless_ended(talk, gathered, stop, ending).await?;
     let log = dir.join("log");
     let tail = backend::blocking(move || {
         backend::log_end(&log)
@@ -605,31 +717,28 @@ async fn kept_end(
     })
     .await
     .unwrap_or_else(|error| format!("the log's last lines were not read: {error}"));
-    let written = kept_through(&talk.heads, || out::written(talk, &dir, &tree, &steps.keep)).await;
-    vacated(seats).await;
-    match written {
-        Ok(files) => Heard::Kept(KeptFiles {
-            outcome: outcome_of(outcome),
-            exit_code,
-            line: unkept_summary(line, &unkept),
-            tail,
-            files,
-            outputs,
-            unpacked: Vec::new(),
-        }),
-        Err(error) => Heard::Kept(KeptFiles {
-            outcome: outcome_of(decide::unkept(outcome)),
-            exit_code,
-            line: format!(
-                "{line}; its log and kept folders were not kept: {}",
-                Unsaid::why(error)
-            ),
-            tail,
-            files: Vec::new(),
-            outputs,
-            unpacked: Vec::new(),
-        }),
-    }
+    let gathered = out::files(&dir, tree, &steps.keep).await;
+    let files = put_unless_ended(talk, gathered, stop, ending).await?;
+    Ok(Put {
+        outputs,
+        tail,
+        files,
+    })
+}
+
+async fn put_unless_ended<T>(
+    talk: &Talk,
+    gathered: Result<out::Gathered<T>, String>,
+    stop: &mut watch::Receiver<Ending>,
+    ending: Ending,
+) -> Result<Result<Vec<T>, String>, Ending> {
+    let gathered = match gathered {
+        Ok(gathered) => gathered,
+        Err(why) => return Ok(Err(why)),
+    };
+    let putting = kept_through(&talk.heads, || gathered.put(talk));
+    let put = decide::unless_ended(stop, ending, putting).await?;
+    Ok(put.map(|()| gathered.named()).map_err(Unsaid::why))
 }
 
 async fn kept_through<T, H, F>(
@@ -718,8 +827,19 @@ mod tests {
         }
     }
 
+    fn ending() -> (watch::Sender<Ending>, watch::Receiver<Ending>) {
+        watch::channel(Ending::Running)
+    }
+
+    fn outcome(heard: &watch::Receiver<Heard>) -> Option<RunOutcome> {
+        match &*heard.borrow() {
+            Heard::Kept(kept) => Some(kept.outcome),
+            Heard::Phase(_) | Heard::LetGo => None,
+        }
+    }
+
     #[tokio::test]
-    async fn a_run_that_ends_takes_its_folder_with_it_read_only_parts_included() {
+    async fn a_run_that_ends_leaves_its_end_alone_in_its_folder_read_only_parts_cleared() {
         let root = tempfile::tempdir().unwrap();
         let folder = root.path().join("runs").join("run");
         let locked = folder.join("out").join("locked");
@@ -727,15 +847,108 @@ mod tests {
         std::fs::write(locked.join("kept"), "kept").unwrap();
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
         let (said, heard) = watch::channel(Heard::Phase(Phase::Placing));
-        let (_stop, stopped) = oneshot::channel();
-        driven(asked(root.path(), "run"), said, stopped).await;
-        let outcome = match &*heard.borrow() {
-            Heard::Kept(kept) => Some(kept.outcome),
-            Heard::Phase(_) | Heard::LetGo => None,
+        let (_asked, stop) = ending();
+        driven(asked(root.path(), "run"), said, stop).await;
+        assert_eq!(outcome(&heard), Some(RunOutcome::Errored));
+        let left: Vec<_> = (std::fs::read_dir(&folder).unwrap())
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, [ENDED]);
+        let Ok(Found::Ended(kept)) = found(&folder) else {
+            panic!("a halo started since finds the end");
         };
-        assert_eq!(outcome, Some(RunOutcome::Errored));
+        assert_eq!(*heard.borrow(), Heard::Kept(kept));
+    }
+
+    #[tokio::test]
+    async fn a_run_its_placement_let_go_as_it_ended_leaves_no_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let asked = asked(root.path(), "run");
+        let folder = folder(&asked);
+        std::fs::create_dir_all(&folder).unwrap();
+        let (said, heard) = watch::channel(Heard::Phase(Phase::Keeping));
+        let (_dropped, stop) = watch::channel(Ending::Dropped);
+        let kept = errored("the node did not answer".to_owned());
+        recorded_and_told(&asked, &said, &stop, Ok(kept)).await;
+        assert_eq!(outcome(&heard), Some(RunOutcome::Errored));
         assert!(!folder.exists());
-        assert!(root.path().join("runs").exists());
+        std::fs::create_dir_all(&folder).unwrap();
+        recorded_and_told(&asked, &said, &stop, Err(LetGo)).await;
+        assert_eq!(*heard.borrow(), Heard::LetGo);
+        assert!(!folder.exists());
+    }
+
+    fn with_a_step(mut asked: Asked) -> Asked {
+        asked.steps.steps.push(abi::role::halo::Step {
+            argv: vec!["/bin/true".to_owned()],
+            env: Vec::new(),
+            workdir: None,
+            toolchain: None,
+            lines: Vec::new(),
+            lend: Vec::new(),
+        });
+        asked
+    }
+
+    /// A node that takes every connection and answers none.
+    struct Silent {
+        listener: tokio::net::UnixListener,
+        client: node_client::Client,
+    }
+
+    fn silent(root: &Path) -> Silent {
+        let at = root.join("node");
+        Silent {
+            listener: tokio::net::UnixListener::bind(&at).unwrap(),
+            client: node_client::Client::over_unix(at).unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_run_stopped_while_its_node_answers_nothing_ends_cancelled_and_one_dropped_is_let_go()
+    {
+        for (asks, end) in [
+            (Ending::Stopped, Some(RunOutcome::Cancelled)),
+            (Ending::Dropped, None),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let node = silent(root.path());
+            let mut asked = with_a_step(asked(root.path(), "run"));
+            asked.talk.client = node.client;
+            let (said, heard) = watch::channel(Heard::Phase(Phase::Placing));
+            let (ask, stop) = ending();
+            let driving = tokio::spawn(driven(asked, said, stop));
+            let _reached = node.listener.accept().await.unwrap();
+            ask.send_replace(asks);
+            driving.await.unwrap();
+            assert_eq!(outcome(&heard), end, "{asks:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_run_stopped_while_what_it_left_is_put_ends_cancelled_and_keeps_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let node = silent(root.path());
+        let mut asked = asked(root.path(), "run");
+        asked.talk.client = node.client;
+        let dir = folder(&asked);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("log"), "said\n").unwrap();
+        let (said, _heard) = watch::channel(Heard::Phase(Phase::Running));
+        let (ask, mut stop) = ending();
+        let held = Held {
+            leases: Vec::new(),
+            tree: dir.join(backend::TREE),
+        };
+        let waited = (End::Exited(0), Ending::Running);
+        let keeping = kept_end(&asked, &said, &mut stop, waited, held, Ok(()));
+        let stopped_once_putting = async {
+            let _reached = node.listener.accept().await.unwrap();
+            ask.send_replace(Ending::Stopped);
+        };
+        let (kept, ()) = futures::join!(keeping, stopped_once_putting);
+        let cancelled = unrun(RunOutcome::Cancelled, decide::STOPPED.to_owned());
+        assert_eq!(kept, Ok(cancelled));
     }
 
     #[tokio::test]
@@ -765,9 +978,9 @@ mod tests {
             panic!("no run is at the line's path yet");
         };
         let (said, heard) = watch::channel(Heard::Phase(Phase::Placing));
-        let (stop, stopped) = oneshot::channel();
-        stop.send(Ending::Stopped).unwrap();
-        driven(asked, said, stopped).await;
+        let (ask, stop) = ending();
+        ask.send_replace(Ending::Stopped);
+        driven(asked, said, stop).await;
         let outcome = match &*heard.borrow() {
             Heard::Kept(kept) => Some(kept.outcome),
             Heard::Phase(_) | Heard::LetGo => None,
@@ -785,8 +998,8 @@ mod tests {
         asked.talk.placing = Some(reads.begin(9));
         assert_eq!(reads.lowest(), Some(9));
         let (said, _heard) = watch::channel(Heard::Phase(Phase::Placing));
-        let (_stop, stopped) = oneshot::channel();
-        driven(asked, said, stopped).await;
+        let (_asked, stop) = ending();
+        driven(asked, said, stop).await;
         assert_eq!(reads.lowest(), None);
     }
 

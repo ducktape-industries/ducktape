@@ -535,7 +535,7 @@ async fn a_run_whose_peer_only_finished_writing_lives_to_answer_it() {
         write(&held, handed, b"told").await;
     };
 
-    assert_eq!(arrival.life.lived(answered).await, Lived::Ran);
+    assert_eq!(arrival.life.lived(answered).await, Lived::Ran(()));
     let mut answer = [0; 4];
     stream.read_exact(&mut answer).await.unwrap();
     assert_eq!(&answer, b"told");

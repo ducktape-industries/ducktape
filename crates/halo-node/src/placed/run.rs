@@ -7,6 +7,7 @@ mod changes;
 #[cfg(test)]
 mod tests;
 
+use carry::Fate;
 pub(crate) use carry::carry_taken;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -33,16 +34,19 @@ use commonware_cryptography::ed25519::PrivateKey;
 use futures::StreamExt as _;
 use futures::stream::FuturesUnordered;
 use halo::{Links, Plane};
-use node_client::wire::{FactsAsk, FactsPage, Head, Located, Pinned, TxAsk, TxRef};
+use node_client::wire::{Head, Located, Pinned, TxFind, TxFound};
 use node_client::{Client, PinnedHead};
-use runtime::{Code, Host, Ran, Runtime};
-use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore, mpsc, watch};
-use tokio::task::{AbortHandle, JoinSet};
+use runtime::{Code, Host, Ran};
+use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore, mpsc, oneshot, watch};
+use tokio::task::AbortHandle;
 
-use super::aside::{aside, in_turn};
+use super::aside::in_turn;
+use super::follow::Follow;
 use super::lane::{Arrival, Doors, Held, Lanes, Lived};
+use super::query::Reader;
+use super::tenancy::{Begun, Left, Tenancy, Work};
 use super::workdir::Reach;
-use super::{TARGET, http, locks, process, retain, secrets, state, workdir};
+use super::{Slotted, TARGET, http, locks, process, retain, secrets, state, workdir};
 use crate::mesh::vouched;
 use crate::{LightNode, Seek, Sought};
 
@@ -50,7 +54,6 @@ pub(crate) struct Served {
     pub(crate) client: Client,
     pub(crate) key: PrivateKey,
     pub(crate) network: String,
-    pub(crate) runtime: Runtime,
     pub(crate) processes: process::Processes,
     pub(crate) logs: PathBuf,
     pub(crate) plane: Plane<Arc<Links>>,
@@ -60,13 +63,13 @@ pub(crate) struct Served {
     pub(crate) rejoined: watch::Sender<u64>,
     pub(crate) carrying: carry::Carrying,
     pub(crate) roles: watch::Sender<Option<abi::Roles>>,
-    pub(crate) compiled: super::query::Compiled,
     pub(crate) desktop: super::desktop::Shown,
     pub(crate) reads: Arc<retain::Reads>,
     pub(crate) doors: Doors,
 }
 
 pub(crate) struct Placed {
+    pub(crate) tenancy: Arc<Tenancy>,
     pub(crate) placement: Placement,
     pub(crate) targets: Vec<String>,
     pub(crate) earlier: Vec<String>,
@@ -77,23 +80,26 @@ pub(crate) struct Placed {
     lanes: Option<Lanes<Arc<Links>>>,
     locks: locks::Locks,
     http: http::Pool,
-    runs: Runs,
     follows: std::sync::Mutex<BTreeMap<u32, (FollowAsk, AbortHandle)>>,
 }
 
 impl Placed {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
-        placement: Placement,
-        targets: Vec<String>,
-        earlier: Vec<String>,
+        tenancy: Arc<Tenancy>,
+        slotted: Slotted,
         code: Code,
         heads: Heads,
         folder: PathBuf,
         handing: Arc<Handing>,
         lanes: Option<Lanes<Arc<Links>>>,
     ) -> Placed {
+        let Slotted {
+            placement,
+            targets,
+            earlier,
+        } = slotted;
         Placed {
+            tenancy,
             placement,
             targets,
             earlier,
@@ -104,7 +110,6 @@ impl Placed {
             lanes,
             locks: locks::Locks::default(),
             http: http::Pool::default(),
-            runs: Runs::default(),
             follows: std::sync::Mutex::default(),
         }
     }
@@ -113,7 +118,7 @@ impl Placed {
         match unreached(
             &self.placement.program,
             &self.earlier,
-            &self.targets,
+            &self.tenancy.targets(),
             target,
         ) {
             None => Ok(()),
@@ -122,6 +127,9 @@ impl Placed {
     }
 
     fn follow(self: &Arc<Self>, served: &Arc<Served>, ask: FollowAsk) {
+        let Some(_open) = self.handing.open() else {
+            return;
+        };
         let mut follows = self
             .follows
             .lock()
@@ -136,7 +144,7 @@ impl Placed {
             task.abort();
         }
         let task = super::follow::followed(served.clone(), self.clone(), ask.clone());
-        let Some(started) = self.runs.start(task) else {
+        let Some(started) = self.tenancy.runs.start(task) else {
             return;
         };
         follows.insert(ask.id, (ask, started));
@@ -152,9 +160,20 @@ impl Placed {
         let Some(_open) = self.handing.open() else {
             return;
         };
-        if let Some(event) = self.handing.hand(head.height, self.heads) {
-            spawn(served, self, event, head);
+        let asked = self.asked();
+        let handing = &self.handing;
+        for work in handing.hand(&self.tenancy, &asked, self.heads, head.height) {
+            spawn(served, self, work, head);
         }
+    }
+
+    fn asked(&self) -> Vec<(u32, Follow)> {
+        let follows = self
+            .follows
+            .lock()
+            .expect("the follows lock is never poisoned");
+        let asks = follows.iter();
+        asks.map(|(id, (ask, _))| (*id, Follow::of(ask))).collect()
     }
 
     pub(crate) fn hand_followed(
@@ -169,19 +188,18 @@ impl Placed {
             return;
         };
         open.passed(ask, next);
-        spawn(served, self, event, head);
+        spawn(served, self, Work::followed(Follow::of(ask), event), head);
     }
 
-    pub(crate) async fn retire(&self, successor: &Arc<Handing>) {
-        let runs = {
+    pub(crate) async fn retire(&self, successor: &Handing) {
+        {
             let _retired = self.handing.retire(successor);
             let follows = self
                 .follows
                 .lock()
                 .expect("the follows lock is never poisoned");
             follows.values().for_each(|(_, follow)| follow.abort());
-            self.runs.close()
-        };
+        }
         if let Some(lanes) = &self.lanes {
             lanes.release().await;
         }
@@ -190,87 +208,14 @@ impl Placed {
             event = "placement_retired",
             id = self.placement.id,
             program = %self.placement.program,
-            "a replaced placement is handed nothing more; its runs finish on its code"
+            "a replaced placement is handed nothing more; its runs finish on its code, and what they leave open goes to the code after it"
         );
-        let Some(mut runs) = runs else {
-            return;
-        };
-        let (retired, successor) = (self.handing.clone(), successor.clone());
-        let (id, program) = (self.placement.id, self.placement.program.clone());
-        tokio::spawn(async move {
-            drained(&mut runs, &retired, &successor).await;
-            tracing::info!(
-                target: TARGET,
-                event = "placement_drained",
-                id,
-                %program,
-                "a retired placement's last run ended; what it left open goes to its successor"
-            );
-        });
     }
 
     pub(crate) async fn end(&self) {
-        self.runs.end().await;
+        self.tenancy.end().await;
         if let Some(lanes) = &self.lanes {
             lanes.release().await;
-        }
-    }
-}
-
-pub(crate) struct Runs {
-    set: std::sync::Mutex<Option<JoinSet<()>>>,
-    begun: AtomicU64,
-}
-
-impl Default for Runs {
-    fn default() -> Runs {
-        Runs {
-            set: std::sync::Mutex::new(Some(JoinSet::new())),
-            begun: AtomicU64::new(0),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Begun {
-    pub(crate) number: u64,
-    at: Instant,
-}
-
-impl Begun {
-    fn lived_ms(self) -> u64 {
-        u64::try_from(self.at.elapsed().as_millis()).unwrap_or(u64::MAX)
-    }
-}
-
-impl Runs {
-    pub(crate) fn start(
-        &self,
-        run: impl std::future::Future<Output = ()> + Send + 'static,
-    ) -> Option<AbortHandle> {
-        let mut runs = self.set.lock().expect("the runs lock is never poisoned");
-        let runs = runs.as_mut()?;
-        while runs.try_join_next().is_some() {}
-        Some(runs.spawn(aside(run)))
-    }
-
-    pub(crate) fn begin(&self) -> Begun {
-        Begun {
-            number: self.begun.fetch_add(1, Ordering::Relaxed),
-            at: Instant::now(),
-        }
-    }
-
-    fn close(&self) -> Option<JoinSet<()>> {
-        self.set
-            .lock()
-            .expect("the runs lock is never poisoned")
-            .take()
-    }
-
-    pub(crate) async fn end(&self) {
-        if let Some(mut runs) = self.close() {
-            runs.shutdown().await;
         }
     }
 }
@@ -279,7 +224,6 @@ pub(crate) struct Handing {
     loaded: u64,
     handed: AtomicU64,
     hold: Arc<Mutex<()>>,
-    unfinished: std::sync::Mutex<VecDeque<Event>>,
     gate: std::sync::Mutex<Gate>,
 }
 
@@ -289,7 +233,7 @@ pub(crate) struct Window {
     pub(crate) after: Seeding,
 }
 
-type Windows = BTreeMap<(ProgramId, Vec<Vec<u8>>), Window>;
+type Windows = BTreeMap<Follow, Window>;
 
 #[derive(Default)]
 struct Gate {
@@ -301,13 +245,9 @@ struct Gate {
 impl Gate {
     fn passed(&mut self, ask: &FollowAsk, next: Option<Window>) {
         if let Some(next) = next {
-            self.windows.insert(followed(ask), next);
+            self.windows.insert(Follow::of(ask), next);
         }
     }
-}
-
-fn followed(ask: &FollowAsk) -> (ProgramId, Vec<Vec<u8>>) {
-    (ask.program.clone(), ask.prefixes.clone())
 }
 
 pub(crate) type Holding = Mutex<Option<OwnedMutexGuard<()>>>;
@@ -318,28 +258,29 @@ impl Handing {
             loaded,
             handed: AtomicU64::new(loaded),
             hold: Arc::default(),
-            unfinished: std::sync::Mutex::default(),
             gate: std::sync::Mutex::default(),
         }
     }
 
-    pub(crate) fn hand(&self, height: u64, heads: Heads) -> Option<Event> {
+    pub(crate) fn hand(
+        &self,
+        tenancy: &Tenancy,
+        asked: &[(u32, Follow)],
+        heads: Heads,
+        height: u64,
+    ) -> Vec<Work> {
         if self.hold.try_lock().is_err() {
-            return None;
+            return Vec::new();
         }
-        let left = self
-            .unfinished
-            .lock()
-            .expect("the unfinished lock is never poisoned")
-            .pop_front();
-        if left.is_some() {
-            return left;
-        }
+        let mut works = tenancy.reopened(asked);
         if heads == Heads::None {
-            return None;
+            return works;
         }
         let since = self.handed.fetch_max(height, Ordering::AcqRel);
-        (since < height).then_some(Event::Head { height, since })
+        if since < height {
+            works.push(Work::of(Event::Head { height, since }, height));
+        }
+        works
     }
 
     pub(crate) fn window(&self, ask: &FollowAsk) -> Window {
@@ -348,8 +289,9 @@ impl Handing {
             since: self.loaded,
             after: Seeding::Load,
         };
-        let start = gate.inherited.get(&followed(ask)).copied().unwrap_or(load);
-        gate.windows.entry(followed(ask)).or_insert(start);
+        let follow = Follow::of(ask);
+        let start = gate.inherited.get(&follow).copied().unwrap_or(load);
+        gate.windows.entry(follow).or_insert(start);
         start
     }
 
@@ -369,18 +311,13 @@ impl Handing {
             .expect("the gate lock is never poisoned");
         next.inherited = windows;
         drop(next);
+        let handed = self.handed.load(Ordering::Acquire);
+        successor.handed.fetch_min(handed, Ordering::AcqRel);
         gate
     }
 
     pub(crate) async fn free(&self) {
         drop(self.hold.lock().await);
-    }
-
-    fn leave(&self, left: Event) {
-        self.unfinished
-            .lock()
-            .expect("the unfinished lock is never poisoned")
-            .push_back(left);
     }
 
     pub(crate) async fn held(&self, holding: &Holding) {
@@ -391,92 +328,48 @@ impl Handing {
     }
 }
 
-async fn drained(runs: &mut JoinSet<()>, retired: &Handing, successor: &Handing) {
-    while runs.join_next().await.is_some() {}
-    let mut left = retired
-        .unfinished
-        .lock()
-        .expect("the unfinished lock is never poisoned");
-    let mut next = successor
-        .unfinished
-        .lock()
-        .expect("the unfinished lock is never poisoned");
-    next.extend(left.drain(..));
+/// What a run did that is not over with it: each op it submitted, until its fate is told, and each
+/// end it was told, until the run ended well.
+#[derive(Default)]
+struct Acts {
+    submitted: Submitted,
+    told: process::Told,
 }
 
-pub(crate) enum Left {
-    Window {
-        since: u64,
-        height: u64,
-    },
-    Follow {
-        id: u32,
-        since: u64,
-        height: u64,
-        writes: Vec<(Vec<u8>, Option<Vec<u8>>)>,
-    },
-}
+/// The fate still to come of each op a run submitted.
+#[derive(Default)]
+struct Submitted(std::sync::Mutex<Vec<oneshot::Receiver<Fate>>>);
 
-impl Left {
-    fn with(self, why: String) -> Event {
-        match self {
-            Left::Window { since, height } => Event::Unfinished { since, height, why },
-            Left::Follow {
-                id,
-                since,
-                height,
-                writes,
-            } => Event::Unanswered {
-                id,
-                since,
-                height,
-                why,
-                writes,
-            },
+impl Submitted {
+    fn another(&self) -> oneshot::Sender<Fate> {
+        let (tell, fate) = oneshot::channel();
+        let mut fates = self.0.lock().expect("the fates lock is never poisoned");
+        fates.push(fate);
+        tell
+    }
+
+    async fn lost(self) -> Option<String> {
+        let fates = self.0.into_inner();
+        let fates = fates.expect("the fates lock is never poisoned");
+        let mut told: FuturesUnordered<_> = fates.into_iter().collect();
+        while let Some(fate) = told.next().await {
+            match fate {
+                Ok(Ok(())) => {}
+                Ok(Err(why)) => return Some(why),
+                Err(_) => return Some("the halo let go of an op unsaid".to_owned()),
+            }
         }
+        None
     }
 }
 
-pub(crate) fn left(event: &Event, height: u64) -> Option<Left> {
-    match event {
-        Event::Placed { .. } => Some(Left::Window { since: 0, height }),
-        Event::Head { height, since } => Some(Left::Window {
-            since: *since,
-            height: *height,
-        }),
-        Event::Changed {
-            id,
-            since,
-            height,
-            writes,
-        } => Some(Left::Follow {
-            id: *id,
-            since: *since,
-            height: *height,
-            writes: writes.clone(),
-        }),
-        Event::Seeded {
-            id,
-            since,
-            height,
-            entries,
-            after,
-        } => Some(Left::Follow {
-            id: *id,
-            since: match after {
-                Seeding::Load => 0,
-                Seeding::Cut => *since,
-            },
-            height: *height,
-            writes: (entries.iter())
-                .map(|(key, value)| (key.clone(), Some(value.clone())))
-                .collect(),
-        }),
-        Event::Lane { .. }
-        | Event::Unfinished { .. }
-        | Event::Cut { .. }
-        | Event::Unanswered { .. } => None,
-    }
+/// A run its program is done with: how it ended, and what is still to come of it.
+struct Finished {
+    begun: Begun,
+    height: u64,
+    left: Option<Left>,
+    ended: Result<(), String>,
+    acts: Acts,
 }
 
 struct Own<'a, 'h> {
@@ -487,10 +380,11 @@ struct Own<'a, 'h> {
     proving: &'a Proving<Pinning>,
     let_go: &'a LetGo,
     node: &'a Client,
+    acts: &'a Acts,
 }
 
 struct Hosted<'a> {
-    grants: &'a [Capability],
+    tenancy: &'a Tenancy,
     served: &'a Served,
     node: &'a Client,
     awaited: VecDeque<(Ticket, String, Vec<u8>)>,
@@ -771,9 +665,8 @@ fn held(program: &str, rows: Vec<Row>, found: Vec<Sought>) -> Vec<Row> {
 
 impl Hosted<'_> {
     fn granted(&self, any: &[Capability]) -> Result<(), Refusal> {
-        let held = any
-            .iter()
-            .any(|capability| self.grants.contains(capability));
+        let grants = self.tenancy.grants();
+        let held = any.iter().any(|capability| grants.contains(capability));
         if held {
             return Ok(());
         }
@@ -886,33 +779,115 @@ impl Host for Step<'_, '_> {
     }
 }
 
-pub(crate) fn spawn(served: &Arc<Served>, placed: &Arc<Placed>, event: Event, head: Head) {
-    let begun = placed.runs.begin();
-    placed
-        .runs
-        .start(logged(served.clone(), placed.clone(), event, head, begun));
+pub(crate) fn spawn(served: &Arc<Served>, placed: &Arc<Placed>, work: Work, head: Head) {
+    let runs = &placed.tenancy.runs;
+    let begun = runs.begin();
+    let (served, placed) = (served.clone(), placed.clone());
+    let Work { event, left } = work;
+    let acts = Acts::default();
+    runs.start(async move {
+        let is_news = left.as_ref().is_none_or(Left::is_news);
+        let ended = logged(&served, &placed, event, head, begun, is_news, &acts).await;
+        let finished = Finished {
+            begun,
+            height: head.height,
+            left,
+            ended,
+            acts,
+        };
+        settled(&served, &placed, finished).await;
+    });
 }
 
-async fn logged(served: Arc<Served>, placed: Arc<Placed>, event: Event, head: Head, begun: Begun) {
-    started(&placed.placement, &event, head.height, begun);
-    let lifecycle = handed(&event).lifecycle;
-    let left = left(&event, head.height);
-    let Err(why) = run(&served, &placed, event, head, begun).await else {
-        ran(&placed.placement, begun, lifecycle);
+async fn logged(
+    served: &Arc<Served>,
+    placed: &Arc<Placed>,
+    event: Event,
+    head: Head,
+    begun: Begun,
+    is_news: bool,
+    acts: &Acts,
+) -> Result<(), String> {
+    let handed = handed(&event);
+    let handed = Handed {
+        lifecycle: handed.lifecycle && is_news,
+        ..handed
+    };
+    started(&placed.placement, &handed, head.height, begun);
+    let lifecycle = handed.lifecycle;
+    let ended = run(served, placed, event, head, begun, acts).await;
+    match &ended {
+        Ok(()) => ran(&placed.placement, begun, lifecycle),
+        Err(why) => refused(&placed.placement, begun, why, is_news),
+    }
+    ended
+}
+
+async fn settled(served: &Served, placed: &Placed, finished: Finished) {
+    let Finished {
+        begun,
+        height,
+        left,
+        ended,
+        acts: Acts { submitted, told },
+    } = finished;
+    let ended_well = ended.is_ok();
+    let Some((left, why)) = still_open(left, height, ended, submitted).await else {
+        if ended_well {
+            served.processes.let_go_told(told);
+        }
         return;
     };
-    tracing::info!(
-        target: TARGET,
-        event = "placed_run_refused",
-        id = placed.placement.id,
-        program = %placed.placement.program,
-        run = begun.number,
-        lived_ms = begun.lived_ms(),
-        %why,
-        "a placed program's run ended refused"
-    );
-    if let Some(left) = left {
-        placed.handing.leave(left.with(why));
+    if left.is_news() {
+        tracing::info!(
+            target: TARGET,
+            event = "placed_run_left_open",
+            id = placed.placement.id,
+            program = %placed.placement.program,
+            run = begun.number,
+            %why,
+            "a placed program's run left its work open; the slot is handed it again at its next head, a follow's while its code asks that follow"
+        );
+    }
+    placed.tenancy.leave(left, why);
+}
+
+async fn still_open(
+    left: Option<Left>,
+    height: u64,
+    ended: Result<(), String>,
+    submitted: Submitted,
+) -> Option<(Left, String)> {
+    let left = match (left, ended) {
+        (Some(left), Err(why)) => return Some((left, why)),
+        (Some(left), Ok(())) => left,
+        (None, _) => Left::window(height.saturating_sub(1), height),
+    };
+    submitted.lost().await.map(|why| (left, why))
+}
+
+fn refused(placement: &Placement, begun: Begun, why: &str, is_news: bool) {
+    match is_news {
+        true => tracing::info!(
+            target: TARGET,
+            event = "placed_run_refused",
+            id = placement.id,
+            program = %placement.program,
+            run = begun.number,
+            lived_ms = begun.lived_ms(),
+            %why,
+            "a placed program's run ended refused"
+        ),
+        false => tracing::debug!(
+            target: TARGET,
+            event = "placed_run_refused",
+            id = placement.id,
+            program = %placement.program,
+            run = begun.number,
+            lived_ms = begun.lived_ms(),
+            %why,
+            "a placed program's run ended refused"
+        ),
     }
 }
 
@@ -1016,8 +991,7 @@ fn handed(event: &Event) -> Handed {
     }
 }
 
-fn started(placement: &Placement, event: &Event, at: u64, begun: Begun) {
-    let handed = handed(event);
+fn started(placement: &Placement, handed: &Handed, at: u64, begun: Begun) {
     let (kind, since, height) = (handed.kind, handed.since, handed.height);
     match handed.lifecycle {
         true => tracing::info!(
@@ -1053,6 +1027,7 @@ async fn run(
     event: Event,
     head: Head,
     begun: Begun,
+    acts: &Acts,
 ) -> Result<(), String> {
     let roles = held_roles(served).await?;
     let placement = &placed.placement;
@@ -1068,7 +1043,7 @@ async fn run(
     };
     let node = &served.client.sessioned();
     let mut hosted = Hosted {
-        grants: &placement.grants,
+        tenancy: &placed.tenancy,
         served: served.as_ref(),
         node,
         awaited: VecDeque::new(),
@@ -1097,8 +1072,8 @@ async fn run(
             node,
         },
     };
-    let mut ran = served
-        .runtime
+    let runtime = &placed.tenancy.runtime;
+    let mut ran = runtime
         .start(&placed.code, asked, &mut step, &mut fuel)
         .await;
     drop(pinned);
@@ -1114,6 +1089,7 @@ async fn run(
         proving: &proving,
         let_go: &let_go,
         node,
+        acts,
     };
     let (own, at) = (&own, &woken);
     let mut flying = FuturesUnordered::new();
@@ -1162,8 +1138,7 @@ async fn run(
                 node,
             },
         };
-        ran = served
-            .runtime
+        ran = runtime
             .resume(suspended, resumed, &mut step, &mut fuel)
             .await;
         drop(pinned);
@@ -1188,18 +1163,22 @@ async fn answered(
     payload: &[u8],
     placing: Option<retain::Reading>,
 ) -> Result<Vec<u8>, Refusal> {
+    let reader = Reader {
+        served,
+        tenancy: &placed.tenancy,
+    };
     match target {
         HTTP => http::fetched(&placed.http, payload).await,
         HTTP_OPEN => http::opened(&placed.http, payload, own.streams).await,
         HTTP_NEXT => http::next_chunk(payload, own.streams).await,
-        PROCESS => process_asked(served, placed, payload, placing).await,
+        PROCESS => process_asked(served, placed, payload, placing, &own.acts.told).await,
         WORKDIR => workdir_asked(served, placed, payload).await,
         SECRETS => {
             let node =
                 secrets::NodeKey::new(&served.key, &placed.placement.program, &placed.earlier);
             secrets::asked(placed.folder.clone(), node, payload).await
         }
-        SUBMIT => submitted(served, own.node, placed, payload).await,
+        SUBMIT => submitted(served, own, placed, payload).await,
         LAND => landed(served, own.node, placed, payload).await,
         BLOBS => (blobs_put(served, placed, payload).await).map(|(_, ids)| abi::encode(&ids)),
         BLOBS_PUT => (blobs_put(served, placed, payload).await)
@@ -1223,11 +1202,11 @@ async fn answered(
             Ok(abi::encode(&()))
         }
         CATALOG => catalog::asked(served, own.node, payload).await,
-        QUERY => super::query::asked(served, own.node, at, own.let_go, payload).await,
-        QUERY_AT => super::query::asked_at(served, own.node, at, own.let_go, payload).await,
+        QUERY => super::query::asked(reader, own.node, at, own.let_go, payload).await,
+        QUERY_AT => super::query::asked_at(reader, own.node, at, own.let_go, payload).await,
         QUERY_AS => {
             let folder = placed.folder.clone();
-            super::query::asked_as(served, own.node, at, own.let_go, folder, payload).await
+            super::query::asked_as(reader, own.node, at, own.let_go, folder, payload).await
         }
         other => Err(Refusal::new(
             reason::UNSUPPORTED,
@@ -1248,6 +1227,7 @@ async fn process_asked(
     placed: &Placed,
     payload: &[u8],
     placing: Option<retain::Reading>,
+    told: &process::Told,
 ) -> Result<Vec<u8>, Refusal> {
     let ask: ProcessAsk = abi::decode(payload)?;
     let placing = match &ask {
@@ -1285,17 +1265,13 @@ async fn process_asked(
         placing,
         heads: served.newest.subscribe(),
     };
-    served
-        .processes
-        .asked(
-            &placement.program,
-            &placed.folder,
-            &logs,
-            talk,
-            ask,
-            placement.id,
-        )
-        .await
+    let slot = process::Slot {
+        service: &placement.program,
+        placement: placement.id,
+        dir: &placed.folder,
+        logs: &logs,
+    };
+    served.processes.asked(slot, talk, ask, told).await
 }
 
 fn in_flight() -> usize {
@@ -1328,16 +1304,31 @@ pub(crate) fn serve_lanes(
             };
             let served = served.clone();
             let owned = placed.clone();
-            let begun = placed.runs.begin();
+            let runs = &placed.tenancy.runs;
+            let begun = runs.begin();
             let places = places.clone();
-            placed.runs.start(async move {
-                let running = logged(served, owned.clone(), arrival.event, head, begun);
+            runs.start(async move {
+                let acts = Acts::default();
+                let is_news = true;
+                let running = logged(&served, &owned, arrival.event, head, begun, is_news, &acts);
                 let running = in_turn(places, place, running);
-                if let Lived::Outlived = arrival.life.lived(running).await {
-                    outlived(&owned.placement, begun);
-                }
+                let ended = match arrival.life.lived(running).await {
+                    Lived::Ran(ended) => ended,
+                    Lived::Outlived => {
+                        outlived(&owned.placement, begun);
+                        Err("the stream it was handed ended first".to_owned())
+                    }
+                };
                 drop(arrival.custody);
                 drop(arrival.room);
+                let finished = Finished {
+                    begun,
+                    height: head.height,
+                    left: None,
+                    ended,
+                    acts,
+                };
+                settled(&served, &owned, finished).await;
             });
         }
     });
@@ -1394,7 +1385,7 @@ async fn workdir_asked(
     payload: &[u8],
 ) -> Result<Vec<u8>, Refusal> {
     let ask = abi::decode(payload)?;
-    let reach = Reach::of(&placed.placement.grants);
+    let reach = Reach::of(&placed.tenancy.grants());
     let (dir, logs) = (placed.folder.clone(), logs_of(served, placed));
     workdir::asked(dir, logs, reach, placed.placement.id, ask).await
 }
@@ -1418,14 +1409,16 @@ async fn blobs_put(
 
 async fn submitted(
     served: &Served,
-    node: &Client,
+    own: &Own<'_, '_>,
     placed: &Placed,
     payload: &[u8],
 ) -> Result<Vec<u8>, Refusal> {
     let (program, op): (String, Vec<u8>) = abi::decode(payload)?;
     placed.reaches(&program)?;
     let variant = op.first().copied();
-    let submitted = served.submit(node, &program, op).await;
+    let submitted = served
+        .submit(own.node, &program, op, &own.acts.submitted)
+        .await;
     let placement = &placed.placement;
     match &submitted {
         Ok(frame) => tracing::debug!(
@@ -1488,32 +1481,32 @@ fn signable(newest: &mut watch::Receiver<Option<Head>>) -> Result<Head, Refusal>
 
 async fn newer(newest: &mut watch::Receiver<Option<Head>>) -> Result<u64, Refusal> {
     if newest.changed().await.is_err() {
-        return Err(Refusal::new(
-            reason::WRONG_STATE,
-            "this halo hears no more heads to sign at",
-        ));
+        return Err(headless());
     }
     Ok(signable(newest)?.height)
 }
 
 impl Served {
-    pub(crate) async fn submit(
+    async fn submit(
         &self,
         node: &Client,
         program: &str,
         op: Vec<u8>,
+        submitted: &Submitted,
     ) -> Result<SubmissionId, Refusal> {
         let mut newest = self.newest.subscribe();
+        let mut rejoins = self.rejoined.subscribe();
         loop {
             let head = signable(&mut newest)?;
             let frame = self.signed(head, program, op.clone());
             let send = || node.submit(frame.encode(), Preconfirm::Off);
             match sent(self.asked("submit", send).await) {
-                Sent::Landed => return Ok(self.carried_from(frame, program, op)),
+                Sent::Landed => return Ok(self.carried_from(frame, program, op, submitted)),
                 Sent::Refused(refusal) => return Err(refusal),
                 Sent::AgedOut => {}
             }
-            if self.located(node, &frame, &mut newest).await?.is_some() {
+            let located = self.located(node, &frame, &mut newest, &mut rejoins);
+            if located.await?.is_some() {
                 return Ok(frame.body.submission().id());
             }
         }
@@ -1526,12 +1519,14 @@ impl Served {
         op: Vec<u8>,
     ) -> Result<Vec<u8>, Refusal> {
         let mut newest = self.newest.subscribe();
+        let mut rejoins = self.rejoined.subscribe();
         loop {
             let head = signable(&mut newest)?;
             let frame = self.signed(head, program, op.clone());
             let send = || node.submit(frame.encode(), Preconfirm::Off);
             pooled(self.asked("submit", send).await)?;
-            if let Some(located) = self.located(node, &frame, &mut newest).await? {
+            let located = self.located(node, &frame, &mut newest, &mut rejoins);
+            if let Some(located) = located.await? {
                 return verdict(located);
             }
         }
@@ -1542,20 +1537,17 @@ impl Served {
         node: &Client,
         frame: &Frame,
         newest: &mut watch::Receiver<Option<Head>>,
+        rejoins: &mut watch::Receiver<u64>,
     ) -> Result<Option<Located>, Refusal> {
         let submission = frame.body.submission();
-        let ask = TxAsk {
-            tx: TxRef::Hash(submission.id()),
+        let ask = TxFind {
+            hash: submission.id(),
             most: 0,
         };
-        let newest_block = FactsAsk {
-            before: None,
-            limit: 1,
-        };
-        let find = || self.asked("tx", || node.tx(ask.clone()));
-        let listed = || self.asked("block_facts", || node.block_facts(newest_block.clone()));
-        let connection = || node.connection();
-        located_by(newest, submission.anchor.height, find, listed, connection).await
+        let find = || self.asked("tx_find", || node.tx_find(ask.clone()));
+        let locating = located_by(newest, submission.anchor.height, find);
+        let post = || self.asked("submit", || node.submit(frame.encode(), Preconfirm::Off));
+        posted_until(locating, rejoins, post).await
     }
 
     pub(crate) async fn pinned(&self, node: &Client, floor: u64) -> Result<Pinning, Refusal> {
@@ -1650,10 +1642,20 @@ impl Served {
         state::asked(ask, &mut heads, asking).await
     }
 
-    fn carried_from(&self, frame: Frame, program: &str, op: Vec<u8>) -> SubmissionId {
+    fn carried_from(
+        &self,
+        frame: Frame,
+        program: &str,
+        op: Vec<u8>,
+        submitted: &Submitted,
+    ) -> SubmissionId {
         let id = frame.body.submission().id();
-        let program = program.to_owned();
-        self.carrying.take(carry::Carried { frame, program, op });
+        let carried = carry::Carried {
+            frame,
+            program: program.to_owned(),
+            op,
+        };
+        self.carrying.take(carried, submitted.another());
         id
     }
 
@@ -1731,57 +1733,65 @@ fn verdict(located: Located) -> Result<Vec<u8>, Refusal> {
     }
 }
 
-async fn located_by<F, L>(
-    newest: &mut watch::Receiver<Option<Head>>,
-    anchored: u64,
-    find: impl Fn() -> F,
-    newest_listed: impl Fn() -> L,
-    connection: impl Fn() -> Option<u64>,
+async fn posted_until<T, P>(
+    locating: impl std::future::Future<Output = Result<Option<Located>, Refusal>>,
+    rejoins: &mut watch::Receiver<u64>,
+    post: impl Fn() -> P,
 ) -> Result<Option<Located>, Refusal>
 where
-    F: std::future::Future<Output = node_client::Result<Option<Located>>>,
-    L: std::future::Future<Output = node_client::Result<FactsPage>>,
+    P: std::future::Future<Output = node_client::Result<T>>,
 {
-    let last = anchored + ANCHOR_WINDOW;
-    loop {
-        let at = newer(newest).await?;
-        let on = connection();
-        let listed = match at > last {
-            true => Some(newest_listed().await.map_err(unanswered)?),
-            false => None,
-        };
-        if let Some(located) = find().await.map_err(unanswered)? {
-            return Ok(Some(located));
-        }
-        let Some(listed) = listed else {
-            continue;
-        };
-        let Some(on) = on else {
-            return Err(unshown_landing(anchored));
-        };
-        let through = listed.blocks.first().map_or(0, |newest| newest.height);
-        if connection() == Some(on) && through > last {
-            return in_no_block(listed.listed_from, anchored).map(|()| None);
-        }
+    tokio::select! {
+        located = locating => located,
+        refusal = posted_at_each_rejoin(rejoins, post) => Err(refusal),
     }
 }
 
-fn unshown_landing(anchored: u64) -> Refusal {
-    let last = anchored + ANCHOR_WINDOW;
+async fn posted_at_each_rejoin<T, P>(
+    rejoins: &mut watch::Receiver<u64>,
+    post: impl Fn() -> P,
+) -> Refusal
+where
+    P: std::future::Future<Output = node_client::Result<T>>,
+{
+    while rejoins.changed().await.is_ok() {
+        if let Err(refusal) = pooled(post().await) {
+            return refusal;
+        }
+    }
+    headless()
+}
+
+fn headless() -> Refusal {
     Refusal::new(
         reason::WRONG_STATE,
-        format!(
-            "this halo keeps no session with its node, so no one connection shows that no block through {last} holds this frame, and whether it applied is unknown"
-        ),
+        "this halo hears no more heads to sign at",
     )
 }
 
-fn in_no_block(lowest_listed: Option<u64>, anchored: u64) -> Result<(), Refusal> {
-    let lists_the_first_block_that_could_hold_it =
-        lowest_listed.is_some_and(|lowest| lowest <= anchored + 1);
-    match lists_the_first_block_that_could_hold_it {
-        true => Ok(()),
-        false => Err(unknown_landing(anchored)),
+async fn located_by<F>(
+    newest: &mut watch::Receiver<Option<Head>>,
+    anchored: u64,
+    find: impl Fn() -> F,
+) -> Result<Option<Located>, Refusal>
+where
+    F: std::future::Future<Output = node_client::Result<TxFound>>,
+{
+    let (first, last) = (anchored + 1, anchored + ANCHOR_WINDOW);
+    loop {
+        let at = newer(newest).await?;
+        let found = find().await.map_err(unanswered)?;
+        if found.located.is_some() {
+            return Ok(found.located);
+        }
+        if at < last {
+            continue;
+        }
+        match found.covers {
+            Some(covers) if covers.through < last => continue,
+            Some(covers) if covers.from <= first => return Ok(None),
+            Some(_) | None => return Err(unknown_landing(anchored)),
+        }
     }
 }
 
@@ -1790,7 +1800,7 @@ fn unknown_landing(anchored: u64) -> Refusal {
     Refusal::new(
         reason::WRONG_STATE,
         format!(
-            "the node no longer lists block {first}, the first that could hold this frame, so whether it applied is unknown"
+            "the node does not show that no block from {first} on holds this frame, so whether it applied is unknown"
         ),
     )
 }

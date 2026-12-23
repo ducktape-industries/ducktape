@@ -5,7 +5,7 @@ use futures::{FutureExt as _, StreamExt as _};
 
 use super::*;
 
-type E = commonware_runtime::tokio::Context;
+type E = node::Steady<commonware_runtime::tokio::Context>;
 
 fn network() -> Network {
     Network {

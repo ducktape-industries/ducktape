@@ -22,6 +22,7 @@ use crate::chain::{App, Chain, Opening};
 use crate::elector::Continuing;
 use crate::lanes::EngineLanes;
 use crate::marshal::{Certificate, MarshalMailbox};
+use crate::pace::Pace;
 use crate::votes::Votes;
 use crate::{Context, Network};
 
@@ -41,6 +42,7 @@ pub(crate) struct Epoch {
     /// The book the engine counts each finalize vote it hears into.
     pub votes: Votes,
     pub opening: Opening,
+    pub pace: Pace,
 }
 
 pub(crate) struct Engine {
@@ -80,9 +82,10 @@ impl Engine {
         let marshal = marshal.clone();
         let handle = context.spawn(move |context| async move {
             let cadence = network.cadence;
+            let pace = epoch.pace.among(epoch.scheme.participants().len());
             let inline = Inline::new(
                 context.child("inline"),
-                App::<E, C>::new(chain, cadence, Some(epoch.opening)),
+                App::<E, C>::new(chain, pace, Some(epoch.opening)),
                 marshal.clone(),
                 FixedEpocher::new(
                     NonZeroU64::new(network.epoch_length).expect("an epoch spans blocks"),

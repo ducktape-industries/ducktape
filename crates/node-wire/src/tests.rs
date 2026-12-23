@@ -8,6 +8,18 @@ use super::setup::{
 use super::*;
 
 #[test]
+fn a_listed_halo_is_read_back_by_its_key_and_an_older_nodes_answer_names_none() {
+    let halo = [0xa7; 32];
+    assert_eq!(
+        listed_halo(listed_as(&halo).as_bytes()),
+        Some(halo.to_vec())
+    );
+    for unnamed in ["listed", "", "a7a"] {
+        assert_eq!(listed_halo(unnamed.as_bytes()), None);
+    }
+}
+
+#[test]
 fn a_tx_and_its_reads_follow_the_nodes_field_order() {
     let mut bytes = vec![9; 32];
     bytes.extend([1, 0, 0, 0, 1]);
@@ -57,6 +69,28 @@ fn a_tx_and_its_reads_follow_the_nodes_field_order() {
     let mut listed = vec![0, 0, 0, 0, 1];
     listed.extend(3u64.to_le_bytes());
     assert_eq!(abi::decode::<Page>(&listed).unwrap(), page);
+}
+
+#[test]
+fn finding_a_tx_and_the_blocks_read_for_it_follow_the_nodes_field_order() {
+    let mut ask = vec![9; 32];
+    ask.extend(5u32.to_le_bytes());
+    let find = TxFind {
+        hash: [9; 32],
+        most: 5,
+    };
+    assert_eq!(abi::encode(&find), ask);
+    let mut nowhere = vec![0, 1];
+    nowhere.extend(3u64.to_le_bytes());
+    nowhere.extend(7u64.to_le_bytes());
+    let found = TxFound {
+        located: None,
+        covers: Some(Covers {
+            from: 3,
+            through: 7,
+        }),
+    };
+    assert_eq!(abi::decode::<TxFound>(&nowhere).unwrap(), found);
 }
 
 #[test]

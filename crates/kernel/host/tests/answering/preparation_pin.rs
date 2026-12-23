@@ -126,7 +126,7 @@ fn preparation_pin_keeps_pre_cutover_asked_and_putting_rows_completable() {
         apply(&mut host, 2, Vec::new()).await;
         host.close().await.unwrap();
         drop(host);
-        let mut host = Host::open(context.child("asked"), "net", dir.path())
+        let mut host = Host::open(context.child("asked"), "net", dir.path(), TIME)
             .await
             .unwrap();
         pin(&mut host, 3, b"missing");
@@ -143,7 +143,7 @@ fn preparation_pin_keeps_pre_cutover_asked_and_putting_rows_completable() {
         apply(&mut host, 4, vec![receipt(V1, bundle), receipt(V2, bundle)]).await;
         host.close().await.unwrap();
         drop(host);
-        let mut host = Host::open(context.child("putting"), "net", dir.path())
+        let mut host = Host::open(context.child("putting"), "net", dir.path(), TIME)
             .await
             .unwrap();
         pin(&mut host, 3, b"missing");

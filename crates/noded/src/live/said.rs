@@ -1,6 +1,6 @@
-//! What a peer says over the live lane for an account: a track it publishes, or one of ours it
-//! asks for, and the voice saying it. A peer speaks for its own key; for anyone else it shows a
-//! proof this node checks itself.
+//! What nodes say to each other over the live lane for an account: a track published, or one asked
+//! for, and the voice saying it. A voice shows a proof the reader checks itself, or it is plain:
+//! the peer's own word, which the chain alone bears out or not.
 
 use std::ops::RangeInclusive;
 use std::sync::Arc;
@@ -17,9 +17,49 @@ use super::table::Dirty;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Voice {
-    /// The peer's own key, which acts as the account it names, if it names one.
-    Own(Option<Account>),
+    /// The peer's word alone, for the account it names, if it names one.
+    Plain(Option<Account>),
     For(Speaker),
+}
+
+/// Whom the chain bears a peer's word out for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Borne {
+    By(Account),
+    /// Someone behind the peer, whom an ask in the plain words does not name.
+    Unnamed,
+    No(&'static str),
+}
+
+/// How a node says whom it speaks for: with the proof it holds, or as a node that reads none
+/// is told.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wording {
+    Proven,
+    Plain,
+}
+
+/// One thing told to other nodes, in each wording.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Words {
+    pub proven: Vec<Forward>,
+    pub plain: Vec<Forward>,
+}
+
+impl Words {
+    pub fn alike(forward: Forward) -> Words {
+        Words {
+            proven: vec![forward.clone()],
+            plain: vec![forward],
+        }
+    }
+
+    pub fn read(&self, wording: Wording) -> &[Forward] {
+        match wording {
+            Wording::Proven => &self.proven,
+            Wording::Plain => &self.plain,
+        }
+    }
 }
 
 impl Voice {
@@ -27,7 +67,7 @@ impl Voice {
     /// speaks for itself alone.
     pub fn authentic(&self, chain: &[u8; 32], from: &PublicKey, member: bool) -> bool {
         match self {
-            Voice::Own(_) => true,
+            Voice::Plain(_) => true,
             Voice::For(speaker) => member && proven(speaker, chain, from),
         }
     }
@@ -35,9 +75,9 @@ impl Voice {
     /// Whether what a block moved could change the account this voice speaks as.
     pub fn moved_by(&self, dirty: &Dirty) -> bool {
         match self {
-            Voice::Own(_) | Voice::For(Speaker::Client { .. }) => dirty.identity,
+            Voice::For(Speaker::Client { .. }) => dirty.identity,
             Voice::For(Speaker::Guest { .. }) => dirty.identity || dirty.links,
-            Voice::For(Speaker::Leader) => dirty.identity || dirty.sessions,
+            Voice::Plain(_) | Voice::For(Speaker::Leader) => dirty.identity || dirty.sessions,
         }
     }
 }
@@ -154,7 +194,7 @@ impl Told {
             } => (
                 Topic::announce(track),
                 Word::Announce { mode, priority },
-                Voice::Own(Some(by)),
+                Voice::Plain(Some(by)),
             ),
             Forward::AnnounceFor {
                 track,
@@ -169,7 +209,7 @@ impl Told {
             Forward::Subscribe { request, track } => (
                 Topic::ask(track, None),
                 Word::Ask { request },
-                Voice::Own(None),
+                Voice::Plain(None),
             ),
             Forward::SubscribeFor {
                 request,

@@ -1,5 +1,6 @@
 // The versions of every tag a block brings the kernel. A list is closed once its change is on
-// main: a new tag goes under its own change's version, here and in `LATER`.
+// main: a new tag goes under its own change's version, here and in `LATER`. `First` holds every tag
+// the stable release a7d171dd reads, since that build reads them at version 2.
 use std::collections::BTreeSet;
 
 use super::*;
@@ -8,7 +9,7 @@ use crate::role::halo::Capability;
 use crate::session::{Event, Input, Log, Replay, Sent, Session, Tick};
 use crate::{BlobId, CryptoOp, encode};
 
-const TAGS: [(Version, &[&str]); 3] = [
+const TAGS: [(Version, &[&str]); 4] = [
     (
         Version::First,
         &[
@@ -64,6 +65,7 @@ const TAGS: [(Version, &[&str]); 3] = [
             "Scheme 2 Secp256r1",
             "Scheme 3 Bls12381",
             "Scheme 5 MlDsa65",
+            "Scheme 6 SlhDsaSha2_192s",
             "carrier::Act 0 Halo",
             "carrier::Act 1 Valset",
             "carrier::Act 2 Sessions",
@@ -83,12 +85,28 @@ const TAGS: [(Version, &[&str]); 3] = [
             "valset::Act 1 Declare",
         ],
     ),
-    (Version::Bulk, &["Scheme 6 SlhDsaSha2_192s"]),
+    (Version::Bulk, &[]),
     (Version::OpenWords, &["Capability 255 Other"]),
+    (Version::Unrunnable, &["halo::Act 3 Unrunnable"]),
 ];
 
 const OLD: u64 = Version::First as u64;
 const NEW: u64 = Version::Bulk as u64;
+
+const ONE_LATER: &[Later] = &[Later {
+    kind: SCHEME,
+    tag: Scheme::SlhDsaSha2_192s as u8,
+    name: "SlhDsaSha2_192s",
+    version: Version::Bulk,
+}];
+
+fn read_with_one_later<T: Asked>(bytes: &[u8], version: u64) -> Result<T, Refusal> {
+    let reads = Reads {
+        later: ONE_LATER,
+        version,
+    };
+    reads.decode(bytes)
+}
 
 fn tags_of(root: &Root) -> impl Iterator<Item = (String, u8, String)> + '_ {
     root.schema
@@ -144,10 +162,75 @@ fn a_later_tag_reads_the_same_by_its_number_and_by_its_name() {
     for later in LATER {
         let row = format!("{} {} {}", later.kind, later.tag, later.name);
         assert!(reached.contains(&(later.version as u64, row)), "{later:?}");
-        assert_eq!(began_named(later.kind, later.name), later.version as u64);
         assert!(later.version > Version::First);
     }
-    assert_eq!(began_named("HostOp", "Get"), FIRST);
+    for table in [LATER, ONE_LATER] {
+        for later in table {
+            let version = later.version as u64;
+            assert_eq!(began_in(table, later.kind, later.tag), version);
+            assert_eq!(named_in(table, later.kind, later.name), version);
+        }
+        assert_eq!(began_in(table, "HostOp", 0), FIRST);
+        assert_eq!(named_in(table, "HostOp", "Get"), FIRST);
+    }
+}
+
+#[test]
+fn a_block_of_the_oldest_version_reads_each_scheme_as_the_last_stable_release_does() {
+    for scheme in [
+        Scheme::Ed25519,
+        Scheme::Secp256k1,
+        Scheme::Secp256r1,
+        Scheme::Bls12381,
+        Scheme::MlDsa65,
+        Scheme::SlhDsaSha2_192s,
+    ] {
+        for asked in [verify, replay] {
+            let bytes = encode(&asked(scheme));
+            let stable = crate::decode::<HostOp>(&bytes);
+            assert!(stable.is_ok(), "{scheme:?}");
+            assert_eq!(decode_at::<HostOp>(&bytes, OLD), stable);
+        }
+        let bytes = encode(&commit(scheme));
+        let stable = crate::decode::<carrier::Act>(&bytes);
+        assert!(stable.is_ok(), "{scheme:?}");
+        assert_eq!(decode_at::<carrier::Act>(&bytes, OLD), stable);
+    }
+}
+
+#[test]
+fn the_oldest_version_refuses_an_unnamed_word_as_the_last_stable_release_does() {
+    let named = encode(&describe(&[0, 9]));
+    assert_eq!(
+        decode_at::<carrier::Act>(&named, OLD),
+        crate::decode(&named)
+    );
+    for bytes in [[0, 200], [200, 201], [7, 0]] {
+        let first = bytes.into_iter().find(|byte| ![0, 9].contains(byte));
+        let refused = decode_at::<carrier::Act>(&encode(&describe(&bytes)), OLD);
+        assert_eq!(refused, Err(unknown(first.unwrap())));
+    }
+}
+
+#[test]
+fn a_request_is_walked_only_where_it_can_hold_a_tag_its_version_leaves_out() {
+    let at = |later, version| Reads { later, version };
+    assert!(at(LATER, OLD).whole(&HOST_OP));
+    assert!(at(LATER, OLD).whole(&SESSIONS_ACT));
+    assert!(!at(LATER, OLD).whole(&HALO_ACT));
+    assert!(!at(LATER, Version::OpenWords as u64).whole(&HALO_ACT));
+    assert!(at(LATER, Version::NEWEST as u64).whole(&HALO_ACT));
+    for root in [&HOST_OP, &SESSIONS_ACT] {
+        assert!(!at(ONE_LATER, OLD).whole(root));
+        assert!(at(ONE_LATER, NEW).whole(root));
+    }
+    let root = &[Later {
+        kind: "halo::Act",
+        tag: 2,
+        name: "Describe",
+        version: Version::Bulk,
+    }];
+    assert!(!at(root, OLD).whole(&HALO_ACT));
 }
 
 #[test]
@@ -185,12 +268,26 @@ fn a_word_begins_where_the_byte_of_any_word_of_its_enum_does() {
 fn a_word_with_no_name_here_reads_from_the_version_words_opened() {
     let opened = Version::OpenWords as u64;
     let words = Root::of::<Vec<Capability>>("accepts");
-    let listed = |byte| encode(&vec![Capability::Http, Capability::of_byte(byte)]);
-    assert_eq!(words.unread_from(&listed(9), opened - 1), None);
-    assert_eq!(words.unread_from(&listed(200), opened - 1), Some(5));
-    assert_eq!(words.unread_from(&listed(200), opened), None);
-    let read: Vec<Capability> = crate::decode(&listed(200)).unwrap();
-    assert_eq!(read, [Capability::Http, Capability::Other(200)]);
+    let unread_from = |byte, version| {
+        let listed = encode(&vec![Capability::Http, Capability::of_byte(byte)]);
+        let reads = Reads {
+            later: LATER,
+            version,
+        };
+        words.unread_from(&listed, reads)
+    };
+    assert_eq!(unread_from(9, opened - 1), None);
+    assert_eq!(unread_from(200, opened - 1), Some(5));
+    assert_eq!(unread_from(200, opened), None);
+    let act = describe(&[0, 200]);
+    assert_eq!(decode_at::<carrier::Act>(&encode(&act), opened), Ok(act));
+}
+
+fn describe(accepts: &[u8]) -> carrier::Act {
+    let accepts = accepts.iter().map(|byte| Capability::of_byte(*byte));
+    carrier::Act::Halo(carrier::halo::Act::Describe {
+        accepts: accepts.collect(),
+    })
 }
 
 fn verify(scheme: Scheme) -> HostOp {
@@ -238,54 +335,61 @@ fn replay(scheme: Scheme) -> HostOp {
 fn a_request_reads_from_the_version_its_newest_tag_began_at() {
     for asked in [verify, replay] {
         let older = encode(&asked(Scheme::MlDsa65));
-        assert_eq!(decode_at::<HostOp>(&older, OLD), crate::decode(&older));
+        assert_eq!(
+            read_with_one_later::<HostOp>(&older, OLD),
+            crate::decode(&older)
+        );
         let newer = encode(&asked(Scheme::SlhDsaSha2_192s));
-        let refused = decode_at::<HostOp>(&newer, OLD).unwrap_err();
+        let refused = read_with_one_later::<HostOp>(&newer, OLD).unwrap_err();
         assert_eq!(refused, unknown(6));
-        assert_eq!(decode_at::<HostOp>(&newer, NEW), crate::decode(&newer));
+        assert_eq!(
+            read_with_one_later::<HostOp>(&newer, NEW),
+            crate::decode(&newer)
+        );
     }
+}
+
+fn commit(scheme: Scheme) -> carrier::Act {
+    let log = Log {
+        session: Session {
+            program: "town".into(),
+            room: "plaza".into(),
+        },
+        code: BlobId::Sha256([5; 32]),
+        from: 1,
+        to: 2,
+        snapshot: vec![(vec![1], vec![2; 40])],
+        present: vec![7],
+        ticks: vec![
+            Tick {
+                tick: 1,
+                inputs: vec![joined()],
+                root: crate::Root([6; 32]),
+            },
+            Tick {
+                tick: 2,
+                inputs: vec![joined(), sent(scheme)],
+                root: crate::Root([7; 32]),
+            },
+        ],
+    };
+    carrier::Act::Sessions(carrier::sessions::Act::Commit(log))
 }
 
 #[test]
 fn a_carried_act_is_refused_for_a_later_tag_anywhere_inside_it() {
-    let commit = |scheme| {
-        let log = Log {
-            session: Session {
-                program: "town".into(),
-                room: "plaza".into(),
-            },
-            code: BlobId::Sha256([5; 32]),
-            from: 1,
-            to: 2,
-            snapshot: vec![(vec![1], vec![2; 40])],
-            present: vec![7],
-            ticks: vec![
-                Tick {
-                    tick: 1,
-                    inputs: vec![joined()],
-                    root: crate::Root([6; 32]),
-                },
-                Tick {
-                    tick: 2,
-                    inputs: vec![joined(), sent(scheme)],
-                    root: crate::Root([7; 32]),
-                },
-            ],
-        };
-        encode(&carrier::Act::Sessions(carrier::sessions::Act::Commit(log)))
-    };
-    let older = commit(Scheme::Ed25519);
+    let older = encode(&commit(Scheme::Ed25519));
     assert_eq!(
-        decode_at::<carrier::Act>(&older, OLD),
+        read_with_one_later::<carrier::Act>(&older, OLD),
         crate::decode(&older)
     );
-    let newer = commit(Scheme::SlhDsaSha2_192s);
+    let newer = encode(&commit(Scheme::SlhDsaSha2_192s));
     assert_eq!(
-        decode_at::<carrier::Act>(&newer, OLD).unwrap_err(),
+        read_with_one_later::<carrier::Act>(&newer, OLD).unwrap_err(),
         unknown(6)
     );
     assert_eq!(
-        decode_at::<carrier::Act>(&newer, NEW),
+        read_with_one_later::<carrier::Act>(&newer, NEW),
         crate::decode(&newer)
     );
 }
@@ -293,7 +397,7 @@ fn a_carried_act_is_refused_for_a_later_tag_anywhere_inside_it() {
 #[test]
 fn a_later_tag_refuses_as_one_no_version_has_and_a_broken_request_as_it_always_did() {
     let mut newer = encode(&verify(Scheme::SlhDsaSha2_192s));
-    let later = decode_at::<HostOp>(&newer, OLD).unwrap_err();
+    let later = read_with_one_later::<HostOp>(&newer, OLD).unwrap_err();
     newer[2] = 200;
     let never = crate::decode::<HostOp>(&newer).unwrap_err();
     assert_eq!(never, unknown(200));
@@ -306,7 +410,7 @@ fn a_later_tag_refuses_as_one_no_version_has_and_a_broken_request_as_it_always_d
         [encode(&HostOp::Defer), vec![0]].concat(),
         vec![1, 255, 255, 255, 255],
     ] {
-        let refused = decode_at::<HostOp>(&broken, OLD).unwrap_err();
+        let refused = read_with_one_later::<HostOp>(&broken, OLD).unwrap_err();
         assert_eq!(refused, crate::decode::<HostOp>(&broken).unwrap_err());
     }
 }
@@ -336,12 +440,15 @@ fn an_older_version_reads_each_shape_whole() {
         HostOp::Defer,
     ];
     for op in ops {
-        assert_eq!(decode_at::<HostOp>(&encode(&op), OLD), Ok(op));
+        assert_eq!(read_with_one_later::<HostOp>(&encode(&op), OLD), Ok(op));
     }
     let read = reads::Op::Answer {
         id: 1,
         at: 2,
         outcome: Err(reads::unserved()),
     };
-    assert_eq!(decode_at::<reads::Op>(&encode(&read), OLD), Ok(read));
+    assert_eq!(
+        read_with_one_later::<reads::Op>(&encode(&read), OLD),
+        Ok(read)
+    );
 }

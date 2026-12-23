@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use abi::BlobId;
 
 use super::{Due, Open, State};
-use crate::contract::{Bundle, Entry};
+use crate::contract::{Bundle, Custody, Entry, quorum};
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Tally {
@@ -139,10 +139,11 @@ impl State {
         self.awaiting.entry(id).or_default().insert(n);
     }
 
-    /// Closes each bundle this node holds whole that the network holds or `me` receipted,
-    /// and, on a validator, answers each other whole one `me` owes a receipt: with the receipt
+    /// Closes each bundle this node holds whole that the network holds, and, on a validator,
+    /// answers each other whole one `me` owes a receipt, or owes it again: with the receipt
     /// posted for it, or, none posted yet, its blobs to look at once more before it is owed.
-    pub(super) fn settle(&mut self, me: &[u8], validator: bool) -> Vec<(Due, Vec<Entry>)> {
+    pub(super) fn settle(&mut self, me: &[u8], validators: &[Vec<u8>]) -> Vec<(Due, Vec<Entry>)> {
+        let validator = validators.iter().any(|key| key == me);
         let mut settled = Vec::new();
         let mut owed = Vec::new();
         for (n, open) in &self.open {
@@ -150,12 +151,12 @@ impl State {
             if !whole {
                 continue;
             }
-            let done = open.bundle.held() || open.bundle.receipted_by(me);
-            if done {
+            if open.bundle.held() {
                 settled.push(*n);
                 continue;
             }
-            if !validator {
+            let owes = validator && owes_a_receipt(&open.bundle, me, validators);
+            if !owes {
                 continue;
             }
             let blobs = match open.posted {
@@ -191,6 +192,19 @@ impl State {
             blobs: self.awaiting.len(),
         }
     }
+}
+
+/// A receipt already on the chain is owed again once validators left and those who stay sent
+/// enough: the chain counts receipts only as one arrives.
+fn owes_a_receipt(bundle: &Bundle, me: &[u8], validators: &[Vec<u8>]) -> bool {
+    if !bundle.receipted_by(me) {
+        return true;
+    }
+    let Custody::Receipted(keys) = &bundle.custody else {
+        return false;
+    };
+    let counted = keys.iter().filter(|key| validators.contains(key)).count();
+    counted >= quorum(validators.len())
 }
 
 #[cfg(test)]

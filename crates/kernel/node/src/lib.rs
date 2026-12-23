@@ -1,3 +1,4 @@
+mod clock;
 mod flushes;
 mod mempool;
 pub mod pool;
@@ -6,7 +7,6 @@ mod verified;
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::path::Path;
-use std::time::UNIX_EPOCH;
 
 use abi::Receipt;
 use abi::{BlobId, Origin, ProgramId, Refusal, kernel::validators};
@@ -19,6 +19,7 @@ use state::{Commitment, View};
 pub use chain_frame::{admissible, block, frame, played};
 
 pub use block::{BLOCK_BYTES, Block, Digest, MESSAGE_BYTES, Settled};
+pub use clock::{Dates, Steady};
 pub use frame::{
     Body, Checked, EGRESS_READ_NAMESPACE, FORWARD_NAMESPACE, FRAME_NAMESPACE, Frame,
     HOLD_NAMESPACE, QUERY_NAMESPACE, READ_NAMESPACE, Signing, verify, verify_egress_read,
@@ -54,14 +55,6 @@ pub struct Carried {
     pub id: SubmissionId,
 }
 
-fn millis(clock: &impl commonware_runtime::Clock) -> u64 {
-    let since_epoch = clock
-        .current()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    since_epoch.as_millis() as u64
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     Client,
@@ -74,18 +67,21 @@ pub use abi::chain::Preconfirm;
 pub enum Taken {
     New(Option<Receipt>),
     Held(Option<Receipt>),
+    Unanchored,
 }
 
 impl Taken {
     pub fn prediction(&self) -> Option<&Receipt> {
         match self {
             Taken::New(prediction) | Taken::Held(prediction) => prediction.as_ref(),
+            Taken::Unanchored => None,
         }
     }
 
     pub fn into_prediction(self) -> Option<Receipt> {
         match self {
             Taken::New(prediction) | Taken::Held(prediction) => prediction,
+            Taken::Unanchored => None,
         }
     }
 }
@@ -100,7 +96,7 @@ where
 
 pub struct Node<E>
 where
-    E: Context + Spawner,
+    E: Context + Spawner + Dates,
 {
     context: E,
     host: Host<E>,
@@ -111,7 +107,7 @@ where
 
 impl<E> Node<E>
 where
-    E: Context + Spawner,
+    E: Context + Spawner + Dates,
 {
     pub async fn found(
         context: E,
@@ -137,7 +133,8 @@ where
     pub async fn open(context: E, name: &str, dir: &Path) -> Result<Node<E>> {
         let recovery = host::protocol::Recovery::read(dir)?;
         let proof = recovery.verify()?;
-        let host = Host::recover(context.child("host"), name, dir, Some(proof)).await?;
+        let now = context.date_ms();
+        let host = Host::recover(context.child("host"), name, dir, Some(proof), now).await?;
         Node::over(context, host, recovery)
     }
 
@@ -237,7 +234,7 @@ where
     }
 
     pub fn now(&self) -> u64 {
-        millis(&self.context)
+        self.context.date_ms()
     }
 
     pub fn view(&self, layer: Layer) -> View<'_> {
@@ -253,7 +250,8 @@ where
     }
 
     pub async fn learn_renames(&mut self) -> Result<()> {
-        Ok(self.host.learn_renames().await?)
+        let now = self.now();
+        Ok(self.host.learn_renames(now).await?)
     }
 
     pub async fn query(

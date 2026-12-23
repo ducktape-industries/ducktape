@@ -13,7 +13,7 @@ use live_wire::{Account, Alias, DatagramHeader, Forward, GroupHeader, RequestId,
 use tokio::sync::{Notify, mpsc, oneshot};
 
 use super::lane::Lanes;
-use super::said::{Said, Topic};
+use super::said::{Borne, Said, Topic, Wording};
 use super::session::{Out, Outlet, Sent};
 use super::tracks::{self, Ask, Effect, GoingAway, Held, Recheck, SessionId, State};
 
@@ -48,14 +48,10 @@ pub(super) type Sessions = Vec<(SessionId, Vec<u8>, Account)>;
 pub(super) enum Event {
     Welcome {
         account: Account,
-        speaker: Speaker,
+        speaker: Option<Speaker>,
         outlet: Outlet,
         datagrams: bool,
         reply: oneshot::Sender<Result<SessionId, GoingAway>>,
-    },
-    Idle {
-        id: SessionId,
-        reply: oneshot::Sender<bool>,
     },
     Asked {
         id: SessionId,
@@ -142,11 +138,9 @@ pub(super) enum Event {
         id: SessionId,
         reason: &'static str,
     },
-    GoAway {
-        in_ms: u32,
-    },
+    GoAway,
     GoingAway {
-        reply: oneshot::Sender<Option<GoingAway>>,
+        reply: oneshot::Sender<bool>,
     },
     Gone {
         reply: oneshot::Sender<()>,
@@ -173,6 +167,7 @@ pub(super) enum Event {
     Reconcile,
     PeerFresh {
         from: PublicKey,
+        wording: Wording,
     },
     Heard {
         from: PublicKey,
@@ -182,11 +177,12 @@ pub(super) enum Event {
     Said {
         from: PublicKey,
         said: Said,
-        by: Option<Account>,
+        borne: Borne,
         member: bool,
     },
     Resync {
         peer: PublicKey,
+        wording: Wording,
         reply: oneshot::Sender<Vec<Forward>>,
     },
     PeerGone {
@@ -198,7 +194,7 @@ pub(super) enum Event {
     },
     RecheckedWord {
         recheck: Recheck,
-        by: Option<Account>,
+        borne: Borne,
     },
     #[cfg(test)]
     Writers {
@@ -268,7 +264,6 @@ impl<E: crate::Context> Table<E> {
                 datagrams,
                 reply,
             } => self.welcome(account, speaker, outlet, datagrams, reply),
-            Event::Idle { id, reply } => self.idle(id, reply),
             Event::Asked {
                 id,
                 request,
@@ -323,7 +318,7 @@ impl<E: crate::Context> Table<E> {
                 grant,
             } => self.rechecked(id, request, held, grant),
             Event::CloseSession { id, reason } => self.close_session(id, reason),
-            Event::GoAway { in_ms } => self.go_away(in_ms),
+            Event::GoAway => self.go_away(),
             Event::GoingAway { reply } => self.going_away(reply),
             Event::Gone { reply } => self.gone.push(reply),
             Event::Reached { reply } => self.reached(reply),
@@ -334,7 +329,7 @@ impl<E: crate::Context> Table<E> {
             Event::WaitingIn { program, reply } => self.waiting_in(program, reply),
             Event::Sessions { reply } => self.sessions(reply),
             Event::Reconcile => self.reconcile(),
-            Event::PeerFresh { from } => self.peer_fresh(from),
+            Event::PeerFresh { from, wording } => self.peer_fresh(from, wording),
             Event::Heard {
                 from,
                 forward,
@@ -343,13 +338,17 @@ impl<E: crate::Context> Table<E> {
             Event::Said {
                 from,
                 said,
-                by,
+                borne,
                 member,
-            } => self.said(from, said, by, member),
-            Event::Resync { peer, reply } => self.resync(peer, reply),
+            } => self.said(from, said, borne, member),
+            Event::Resync {
+                peer,
+                wording,
+                reply,
+            } => self.resync(peer, wording, reply),
             Event::PeerGone { from } => self.peer_gone(from),
             Event::Standing { dirty, reply } => self.standing(dirty, reply),
-            Event::RecheckedWord { recheck, by } => self.rechecked_word(recheck, by),
+            Event::RecheckedWord { recheck, borne } => self.rechecked_word(recheck, borne),
             #[cfg(test)]
             Event::Writers { reply } => self.writers(reply),
             #[cfg(test)]
@@ -362,7 +361,7 @@ impl<E: crate::Context> Table<E> {
     fn welcome(
         &mut self,
         account: Account,
-        speaker: Speaker,
+        speaker: Option<Speaker>,
         outlet: Outlet,
         datagrams: bool,
         reply: oneshot::Sender<Result<SessionId, GoingAway>>,
@@ -373,11 +372,6 @@ impl<E: crate::Context> Table<E> {
 
     fn reached(&self, reply: oneshot::Sender<()>) {
         let _ = reply.send(());
-    }
-
-    fn idle(&mut self, id: SessionId, reply: oneshot::Sender<bool>) {
-        let idle = self.state.session(id).is_none_or(|session| session.idle());
-        let _ = reply.send(idle);
     }
 
     fn asked(&mut self, id: SessionId, request: RequestId, ask: Ask, grant: Option<Grant>) {
@@ -446,11 +440,11 @@ impl<E: crate::Context> Table<E> {
         self.step(|state| state.close_session(id, reason));
     }
 
-    fn go_away(&mut self, in_ms: u32) {
-        self.step(|state| state.go_away(in_ms));
+    fn go_away(&mut self) {
+        self.step(|state| state.go_away());
     }
 
-    fn going_away(&mut self, reply: oneshot::Sender<Option<GoingAway>>) {
+    fn going_away(&mut self, reply: oneshot::Sender<bool>) {
         let _ = reply.send(self.state.going_away());
     }
 
@@ -508,8 +502,8 @@ impl<E: crate::Context> Table<E> {
             .state
             .sessions()
             .filter_map(|(id, session)| match &session.speaker {
-                Speaker::Client { key, .. } => Some((id, key.clone(), session.account)),
-                Speaker::Guest { .. } | Speaker::Leader => None,
+                Some(Speaker::Client { key, .. }) => Some((id, key.clone(), session.account)),
+                Some(Speaker::Guest { .. } | Speaker::Leader) | None => None,
             })
             .collect();
         let _ = reply.send(sessions);
@@ -541,10 +535,10 @@ impl<E: crate::Context> Table<E> {
         seated
     }
 
-    fn peer_fresh(&mut self, from: PublicKey) {
+    fn peer_fresh(&mut self, from: PublicKey, wording: Wording) {
         self.met(&from);
         self.lanes.watch_unlinked(from.clone());
-        self.step(|state| state.peer_fresh(from));
+        self.step(|state| state.peer_fresh(from, wording));
     }
 
     /// Whether what `from` sent is still to be taken: a member unseated since is not one.
@@ -558,9 +552,9 @@ impl<E: crate::Context> Table<E> {
         !member
     }
 
-    fn said(&mut self, from: PublicKey, said: Said, by: Option<Account>, member: bool) {
+    fn said(&mut self, from: PublicKey, said: Said, borne: Borne, member: bool) {
         if self.present(&from, member) {
-            self.step(|state| state.said(from, said, by, member));
+            self.step(|state| state.said(from, said, borne, member));
         }
     }
 
@@ -568,8 +562,8 @@ impl<E: crate::Context> Table<E> {
         let _ = reply.send(self.state.standing(&dirty));
     }
 
-    fn rechecked_word(&mut self, recheck: Recheck, by: Option<Account>) {
-        self.step(|state| state.rechecked_word(recheck, by));
+    fn rechecked_word(&mut self, recheck: Recheck, borne: Borne) {
+        self.step(|state| state.rechecked_word(recheck, borne));
     }
 
     fn heard(&mut self, from: PublicKey, forward: Forward, member: bool) {
@@ -596,18 +590,20 @@ impl<E: crate::Context> Table<E> {
                 self.step(|state| state.node_refused(&from, request, code))
             }
             Forward::Resynced => self.step(|state| state.peer_resynced(&from)),
+            Forward::Count { request, count } => {
+                self.step(|state| state.node_counted(&from, request, count))
+            }
             Forward::Unheard { request, kind } => {
                 tracing::debug!(target: "ducktape::live", %from, request, kind, reason = "unheard", "a member has no name for a kind of live message this node sent");
             }
-            Forward::Count { .. }
-            | Forward::AnnounceFor { .. }
+            Forward::AnnounceFor { .. }
             | Forward::Subscribe { .. }
             | Forward::SubscribeFor { .. } => {}
         }
     }
 
-    fn resync(&mut self, peer: PublicKey, reply: oneshot::Sender<Vec<Forward>>) {
-        let _ = reply.send(self.state.resync(&peer));
+    fn resync(&mut self, peer: PublicKey, wording: Wording, reply: oneshot::Sender<Vec<Forward>>) {
+        let _ = reply.send(self.state.resync(&peer, wording));
     }
 
     fn peer_gone(&mut self, from: PublicKey) {
@@ -661,9 +657,8 @@ impl<E: crate::Context> Table<E> {
     fn effect(&mut self, effect: Effect) {
         match effect {
             Effect::Send(outlet, out) => self.deliver(&outlet, out),
-            Effect::Lane(to, item) => self.lanes.hand(to, item),
-            Effect::Announce(forward) => self.lanes.announce(forward),
-            Effect::Nudge(outlet) => outlet.nudge(),
+            Effect::Lane(to, item) => self.lanes.hand(*to, item),
+            Effect::Announce(words) => self.lanes.announce(words),
             Effect::Close(outlet, reason) => outlet.close(reason),
         }
     }

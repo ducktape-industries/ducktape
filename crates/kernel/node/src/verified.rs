@@ -173,6 +173,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use abi::Scheme;
+    use abi::began::FIRST;
     use commonware_cryptography::{Signer as _, ed25519};
     use host::{Submission, Tip};
     use keyscheme::testkit::{
@@ -180,7 +181,7 @@ mod tests {
     };
 
     use super::{Admitted, Verified, carried};
-    use crate::frame::{Body, FRAME_NAMESPACE, Frame, Signing as _, verify_at};
+    use crate::frame::{Body, FRAME_NAMESPACE, Frame, Signing as _, verify, verify_at};
     use crate::pool::Pool;
 
     const NETWORK: &[u8] = b"net";
@@ -206,6 +207,13 @@ mod tests {
     fn ed25519_frame(seed: u64, payload: &[u8]) -> Vec<u8> {
         let key = ed25519::PrivateKey::from_seed(seed);
         Frame::sign(&key, NETWORK, ANCHOR, None, "probe", payload.to_vec()).encode()
+    }
+
+    fn slhdsa_frame(seed: u8, payload: &[u8]) -> Vec<u8> {
+        let key = slhdsa_key(seed);
+        let body = body(Scheme::SlhDsaSha2_192s, key.public_key(), payload);
+        let proof = key.sign(FRAME_NAMESPACE, &body.preimage());
+        Frame { body, proof }.encode()
     }
 
     fn eth_frame(seed: u8, payload: &[u8]) -> Vec<u8> {
@@ -244,7 +252,7 @@ mod tests {
 
     fn admitted(pool: &mut Pool, frame: &[u8]) {
         let checked = crate::admissible(frame.to_vec(), NETWORK).unwrap();
-        pool.admit(checked, None, None);
+        pool.admit(checked, None, crate::Source::Peer);
     }
 
     fn counted(
@@ -366,25 +374,40 @@ mod tests {
     }
 
     #[test]
-    fn a_scheme_that_began_later_is_left_out_of_an_older_block_admitted_or_not() {
-        let key = slhdsa_key(7);
-        let body = body(Scheme::SlhDsaSha2_192s, key.public_key(), b"a");
-        let proof = key.sign(FRAME_NAMESPACE, &body.preimage());
-        let frames = [Frame { body, proof }.encode(), ed25519_frame(1, b"b")];
-        let older = Scheme::SlhDsaSha2_192s.began() - 1;
+    fn a_frame_is_left_out_of_a_block_older_than_its_scheme_admitted_or_not() {
+        let frames = [slhdsa_frame(7, b"a"), ed25519_frame(1, b"b")];
         let verified = Verified::new(NETWORK);
         let mut pool = Pool::new(verified.clone());
         for admits in [false, true] {
             if admits {
                 admitted(&mut pool, &frames[0]);
             }
-            let (carried, _) = counted_at(older, &frames, NETWORK, &verified, 2);
-            let indices: Vec<u32> = carried.iter().map(|(index, _)| *index).collect();
-            assert_eq!(indices, [1], "admitted: {admits}");
-            let (carried, _) = counted_at(older + 1, &frames, NETWORK, &verified, 2);
+            let (carried, _) = counted_at(FIRST - 1, &frames, NETWORK, &verified, 2);
+            assert!(carried.is_empty(), "admitted: {admits}");
+            let (carried, _) = counted_at(FIRST, &frames, NETWORK, &verified, 2);
             assert_eq!(carried, serial(&frames), "admitted: {admits}");
             assert_eq!(carried.len(), 2);
         }
+    }
+
+    #[test]
+    fn a_block_of_the_oldest_version_carries_what_the_last_stable_release_carries() {
+        let signed = [
+            ed25519_frame(1, b"a"),
+            ssh_frame(2, b"b"),
+            eth_frame(3, b"c"),
+            slhdsa_frame(4, b"d"),
+        ];
+        let mut frames = signed.to_vec();
+        frames.extend(signed.iter().map(|frame| forged(frame)));
+        let stable: Vec<(u32, Submission)> = (0..)
+            .zip(&frames)
+            .filter_map(|(index, frame)| Some((index, verify(frame, NETWORK).ok()?)))
+            .collect();
+        let (carried, _) = counted_at(FIRST, &frames, NETWORK, &Verified::new(NETWORK), 2);
+        assert_eq!(carried, stable);
+        let indices: Vec<u32> = carried.iter().map(|(index, _)| *index).collect();
+        assert_eq!(indices, [0, 1, 2, 3]);
     }
 
     #[test]

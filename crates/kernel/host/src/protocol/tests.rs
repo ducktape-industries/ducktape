@@ -1,6 +1,7 @@
 use super::*;
 use valset_contract::protocol::Upgrade;
 
+mod untried;
 mod upgrade;
 
 #[test]

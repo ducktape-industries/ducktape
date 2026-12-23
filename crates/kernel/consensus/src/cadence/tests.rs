@@ -9,7 +9,7 @@ fn ms(millis: u64) -> Option<Duration> {
 #[test]
 fn the_defaults_are_multiples_of_the_block_time() {
     let cadence = Cadence::new(BLOCK, Timeouts::default()).unwrap();
-    assert_eq!(cadence.leader_timeout(), Duration::from_millis(250));
+    assert_eq!(cadence.leader_timeout(), Duration::from_millis(500));
     assert_eq!(
         cadence.certification_timeout(),
         Duration::from_millis(7_500)
@@ -27,7 +27,7 @@ fn skip_and_fetch_follow_the_configured_timeouts() {
         retry: ms(1_000),
     };
     let cadence = Cadence::new(BLOCK, timeouts).unwrap();
-    assert_eq!(cadence.leader_timeout(), Duration::from_millis(2_000));
+    assert_eq!(cadence.leader_timeout(), Duration::from_millis(2_250));
     assert_eq!(
         cadence.certification_timeout(),
         Duration::from_millis(3_000)
@@ -44,12 +44,25 @@ fn an_unset_timeout_keeps_its_default() {
         ..Timeouts::default()
     };
     let cadence = Cadence::new(BLOCK, timeouts).unwrap();
-    assert_eq!(cadence.leader_timeout(), Duration::from_millis(400));
+    assert_eq!(cadence.leader_timeout(), Duration::from_millis(650));
     assert_eq!(
         cadence.certification_timeout(),
         Duration::from_millis(7_500)
     );
     assert_eq!(cadence.timeout_retry(), Duration::from_millis(500));
+}
+
+#[test]
+fn a_view_gives_its_leader_the_block_time_it_may_rest_and_then_the_leader_timeout() {
+    for leader in [1, 250, 6_000] {
+        let timeouts = Timeouts {
+            leader: ms(leader),
+            ..Timeouts::default()
+        };
+        let cadence = Cadence::new(BLOCK, timeouts).unwrap();
+        let after_the_rest = cadence.leader_timeout() - BLOCK;
+        assert_eq!(Some(after_the_rest), ms(leader));
+    }
 }
 
 #[test]
@@ -78,7 +91,7 @@ fn invalid_timeouts_are_refused() {
             }
         ),
         Err(CadenceError::CertificationNotAboveLeader {
-            leader: 8_000,
+            leader: 8_250,
             certification: 7_500
         })
     );
@@ -92,7 +105,7 @@ fn invalid_timeouts_are_refused() {
             }
         ),
         Err(CadenceError::CertificationNotAboveLeader {
-            leader: 3_000,
+            leader: 3_250,
             certification: 3_000
         })
     );

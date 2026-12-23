@@ -64,7 +64,10 @@ async fn work<E: Context>(daemon: Arc<Daemon<E>>) {
         }
         let reading = match read(&daemon).await {
             Ok(Some(reading)) => reading,
-            Ok(None) => continue,
+            Ok(None) => {
+                daemon.live.led(BTreeMap::new());
+                continue;
+            }
             Err(error) => {
                 unread += 1;
                 if unread.is_power_of_two() {
@@ -74,6 +77,7 @@ async fn work<E: Context>(daemon: Arc<Daemon<E>>) {
             }
         };
         unread = 0;
+        daemon.live.led(reading.leaders());
         let leading = led.keys().chain(&quit).cloned().collect();
         for step in steps(&reading, &daemon.identity, &leading) {
             match step {

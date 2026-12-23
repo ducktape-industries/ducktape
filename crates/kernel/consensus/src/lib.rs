@@ -8,10 +8,12 @@ mod lanes;
 mod lent;
 mod marshal;
 mod membership;
+mod pace;
 mod roster;
 mod votes;
 
 use commonware_runtime::{Clock, Metrics, Spawner, Storage};
+use node::Dates;
 
 pub use anchor::Anchor;
 pub use cadence::{Cadence, CadenceError, Timeouts};
@@ -21,6 +23,7 @@ pub use engine::{journals, proposer};
 pub use lanes::{EngineChannels, EngineMux, MarshalLanes, channel};
 pub use marshal::{Certificate, Marshal, MarshalError, MarshalMailbox, Transport};
 pub use membership::{Error as MembershipError, Membership, Standing};
+pub use pace::Pace;
 pub use roster::{Roster, validators_of};
 pub use votes::Votes;
 
@@ -52,18 +55,11 @@ impl Network {
 }
 
 pub trait Context:
-    Spawner + Clock + Storage + Metrics + rand_core::CryptoRng + Send + Sync + 'static
+    Spawner + Clock + Dates + Storage + Metrics + rand_core::CryptoRng + Send + Sync + 'static
 {
 }
 
 impl<E> Context for E where
-    E: Spawner
-        + Clock
-        + Storage
-        + Metrics
-        + rand_core::CryptoRng
-        + Send
-        + Sync
-        + 'static
+    E: Spawner + Clock + Dates + Storage + Metrics + rand_core::CryptoRng + Send + Sync + 'static
 {
 }

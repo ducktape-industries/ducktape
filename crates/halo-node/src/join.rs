@@ -37,9 +37,14 @@ impl LocalMember<'_> {
         join(workspace, key, client, owner, hold, Some(self)).await
     }
 
-    pub fn alongside(&self, joined: HaloNode, mut udp: SocketAddr) -> (Service, SocketAddr) {
-        if joined.chain_id != self.network {
-            return (joined.into(), udp);
+    pub fn alongside(
+        &self,
+        joined: HaloNode,
+        mut udp: SocketAddr,
+    ) -> Result<(Service, SocketAddr)> {
+        let mut service = Service::try_from(joined)?;
+        if service.joined.chain_id != self.network {
+            return Ok((service, udp));
         }
         let local = crate::mesh::LocalRoute {
             key: self.key.clone(),
@@ -51,11 +56,8 @@ impl LocalMember<'_> {
                 SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
             });
         }
-        let service = Service {
-            joined,
-            local: Some(local),
-        };
-        (service, udp)
+        service.local = Some(local);
+        Ok((service, udp))
     }
 }
 

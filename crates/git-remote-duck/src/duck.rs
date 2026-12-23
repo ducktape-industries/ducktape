@@ -163,10 +163,10 @@ async fn login(
         let request = link::agent_request(&node, &key, agent, &label).await?;
         println!("In the app, Settings, Agents, paste this key request for agent {agent}:");
         println!();
-        println!("{request}");
+        println!("{}", request.line);
         println!();
-        println!("Waiting up to 5 minutes for it to land…");
-        link::await_account(&node, agent).await?;
+        println!("Waiting up to 5 minutes for the key to be on agent {agent}…");
+        link::await_account(&node, agent, &request).await?;
         println!("this machine's git key ({fingerprint}) is on agent {agent} as \"{label}\"");
         return Ok(());
     }

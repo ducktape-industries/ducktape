@@ -1,5 +1,6 @@
 //! A placement shares one HTTP client across whole and streamed requests to public URLs.
-//! HTTP/2 is negotiated over TLS. Response streams belong to the run that opened them.
+//! HTTP/2 is negotiated over TLS. Response streams belong to the run that opened them. A request no
+//! connection opened for is told apart from one cut after it was sent.
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -41,6 +42,13 @@ impl Streams {
 
 fn refused(error: &dyn std::error::Error) -> Refusal {
     Refusal::new(reason::WRONG_STATE, with_causes(error))
+}
+
+fn unsent(error: &reqwest::Error) -> Refusal {
+    match error.is_connect() {
+        true => Refusal::new(reason::NOT_FOUND, with_causes(error)),
+        false => refused(error),
+    }
 }
 
 fn with_causes(error: &dyn std::error::Error) -> String {
@@ -166,7 +174,7 @@ async fn sent(pool: &Pool, payload: &[u8]) -> Result<reqwest::Response, Refusal>
         request = request.header(name, value);
     }
     let sent = request.body(body).send().await;
-    sent.map_err(|error| refused(&error))
+    sent.map_err(|error| unsent(&error))
 }
 
 fn headers_of(response: &reqwest::Response) -> Vec<(String, String)> {

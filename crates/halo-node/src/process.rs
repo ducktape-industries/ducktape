@@ -102,6 +102,8 @@ pub enum RunBy {
         stop: oneshot::Receiver<()>,
         /// Hears the halo's node key (hex) and the address it serves, once it serves.
         serving: Box<dyn FnOnce(String, String) + Send>,
+        /// Hears, once it serves, each time the halo reaches its network or is away from it.
+        reach: crate::Reaching,
     },
 }
 
@@ -129,6 +131,13 @@ impl RunBy {
         joining(workspace, bootstrap, Held::Run(hold), stop)
     }
 
+    fn reach(&self) -> crate::Reaching {
+        match self {
+            RunBy::Process => Arc::new(|_| {}),
+            RunBy::Host { reach, .. } => reach.clone(),
+        }
+    }
+
     fn started(
         self,
         log: &str,
@@ -143,7 +152,7 @@ impl RunBy {
                 println!("http {http}");
                 Ok(Box::pin(signalled))
             }
-            RunBy::Host { stop, serving } => {
+            RunBy::Host { stop, serving, .. } => {
                 serving(key, http);
                 Ok(Box::pin(async move {
                     let _ = stop.await;
@@ -246,7 +255,8 @@ fn served(
     runner: RunBy,
     hold: &Hold,
 ) -> Result<(), Ended> {
-    let halo_node = bootstrap.over(workspace.halo_node().map_err(said)?)?;
+    let joined = bootstrap.over(workspace.halo_node().map_err(said)?)?;
+    let service = crate::Service::try_from(joined)?;
     let (at, halo) = node_home::settle_sockets(workspace, flags).map_err(said)?;
     let http = match http {
         Some(http) => http,
@@ -265,20 +275,23 @@ fn served(
     let runtime = Config::new().with_storage_directory(workspace.runtime_dir());
     Runner::new(runtime).start(|context| async move {
         let key = workspace.identity().map_err(said)?;
+        let reach = runner.reach();
         let stopped = runner.started(&log, abi::hex(key.public_key().as_ref()), address)?;
         let web = node_home::Web::start(&workspace, page, pairing);
         hold.serving().map_err(said)?;
         let running = crate::serve(
             &context,
             workspace,
-            halo_node,
+            service,
             http,
             relay,
             udp,
-            tokio::sync::watch::Sender::new(false),
+            tokio::sync::watch::Sender::new(crate::Registration::Unasked),
             hold,
             desktop,
             web,
+            reach,
+            crate::Doors::default(),
         );
         tokio::select! {
             ran = running => ran.map_err(Ended::from),
@@ -311,6 +324,7 @@ mod tests {
         let runner = RunBy::Host {
             stop: stopping,
             serving,
+            reach: std::sync::Arc::new(|_| {}),
         };
         let key = "0c6f".to_owned();
         let http = "http://127.0.0.1:1".to_owned();
@@ -337,6 +351,7 @@ mod tests {
         let mut runner = RunBy::Host {
             stop: stopping,
             serving: Box::new(|_, _| panic!("a stopped join serves nothing")),
+            reach: std::sync::Arc::new(|_| panic!("a stopped join reaches nothing")),
         };
         stop.send(()).unwrap();
         let joining = runner.joining(&workspace, &bootstrap, &hold);

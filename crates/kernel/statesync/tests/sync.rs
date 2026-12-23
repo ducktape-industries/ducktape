@@ -20,7 +20,7 @@ use commonware_parallel::Sequential;
 use commonware_runtime::{Clock as _, Runner as _, Storage as _, Supervisor as _, deterministic};
 use commonware_utils::iter::NonEmpty;
 use consensus::{Certificate, validators_of};
-use fixture_probe::{RENAMES, Step};
+use fixture_probe::Step;
 use fixture_programs::Change;
 use fixture_wasm::{ACCESS, AWAITS, BLOBS, HALO, IDENTITY, PROBE, PROGRAMS, RELAY, VALSET};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
@@ -230,6 +230,7 @@ struct Source {
     blocks: Mutex<Vec<Block>>,
     holds: statesync::Holds<Ctx>,
     answers: statesync::AnswerBounds,
+    applied: Mutex<Vec<futures::channel::oneshot::Sender<()>>>,
 }
 
 impl Anchors for Source {
@@ -262,10 +263,18 @@ impl Exchange for Loopback {
         Ok(abi::decode(&abi::encode(&response)).unwrap())
     }
 
-    async fn hold(&self) -> Result<statesync::Held, Infallible> {
-        let node = self.0.node.lock().await;
-        let published = Arc::new(statesync::Published::of(&node, None).unwrap());
-        drop(node);
+    async fn hold(&self, past: Option<u64>) -> Result<statesync::Held, Infallible> {
+        let published = loop {
+            let (told, applied) = futures::channel::oneshot::channel();
+            self.0.applied.lock().unwrap().push(told);
+            let node = self.0.node.lock().await;
+            let published = Arc::new(statesync::Published::of(&node, None).unwrap());
+            drop(node);
+            if past.is_none_or(|past| published.tip().height > past) {
+                break published;
+            }
+            applied.await.unwrap();
+        };
         let (served, hold) = statesync::held(published, &self.0.holds);
         let number = Some(hold.number());
         let response = anchored(served, &*self.0).await;
@@ -308,6 +317,10 @@ impl Exchange for Refusing {
         )))
     }
 
+    async fn hold(&self, _: Option<u64>) -> Result<statesync::Held, Infallible> {
+        Ok(statesync::Held::unheld(self.exchange(Request::Head).await?))
+    }
+
     fn stream_blobs(
         &self,
         _: Vec<BlobId>,
@@ -341,6 +354,10 @@ impl Exchange for Withholding {
         )))
     }
 
+    async fn hold(&self, _: Option<u64>) -> Result<statesync::Held, Infallible> {
+        Ok(statesync::Held::unheld(self.exchange(Request::Head).await?))
+    }
+
     fn stream_blobs(
         &self,
         ids: Vec<BlobId>,
@@ -362,6 +379,7 @@ impl Exchange for Withholding {
 struct Counting {
     source: Loopback,
     asked: Arc<AtomicUsize>,
+    held: Arc<AtomicUsize>,
     serves: usize,
 }
 
@@ -378,6 +396,11 @@ impl Exchange for Counting {
             )));
         }
         self.source.exchange(request).await
+    }
+
+    async fn hold(&self, past: Option<u64>) -> Result<statesync::Held, Infallible> {
+        self.held.fetch_add(1, Ordering::SeqCst);
+        self.source.hold(past).await
     }
 
     fn stream_blobs(
@@ -455,6 +478,9 @@ async fn advance(
         .lock()
         .unwrap()
         .insert(tip.height, certificate);
+    for waiting in source.applied.lock().unwrap().drain(..) {
+        let _ = waiting.send(());
+    }
     tip
 }
 
@@ -501,6 +527,7 @@ async fn found_answering_as(
             blocks: Mutex::new(Vec::new()),
             holds: statesync::Holds::default(),
             answers,
+            applied: Mutex::default(),
         }),
         _dir: dir,
     }
@@ -527,6 +554,7 @@ impl Network {
         Counting {
             source: self.exchange(),
             asked: asked.clone(),
+            held: Arc::default(),
             serves,
         }
     }
@@ -534,6 +562,32 @@ impl Network {
     async fn root(&self) -> abi::Root {
         self.source.node.lock().await.host().root().unwrap()
     }
+}
+
+#[test]
+fn a_node_behind_its_source_asks_once_and_goes_on_when_the_source_applies_a_block() {
+    deterministic::Runner::default().start(|context| async move {
+        let mut network = found(&context).await;
+        let past = network.advance(Vec::new()).await.height;
+        let asked = network.counting(&Arc::default(), usize::MAX);
+        let held = asked.held.clone();
+        let source = network.source.clone();
+        let began = context.current();
+        let pause = Duration::from_secs(3600);
+        let waiting = statesync::ahead(context.child("waiter"), pause, asked, past);
+        let applying = async {
+            while source.applied.lock().unwrap().is_empty() {
+                commonware_runtime::reschedule().await;
+            }
+            network.advance(Vec::new()).await
+        };
+        let (went_on, tip) = futures::join!(waiting, applying);
+        went_on.unwrap();
+        assert_eq!(tip.height, past + 1);
+        assert_eq!(held.load(Ordering::SeqCst), 1);
+        let waited = context.current().duration_since(began).unwrap();
+        assert!(waited < pause, "the node slept through no pause");
+    });
 }
 
 #[test]
@@ -651,9 +705,10 @@ fn a_joined_node_finds_the_rows_of_a_program_whose_rename_is_refused() {
     deterministic::Runner::default().start(|context| async move {
         let mut network = found(&context).await;
         let alice = key(11);
-        let refuse = abi::encode(&vec![Step::Fail("not yet".into())]);
-        let steps = vec![set(b"a", b"1"), set(RENAMES, &refuse)];
-        network.advance(vec![frame(&alice, steps)]).await;
+        let closed = abi::encode(&(b"#closed/probe".to_vec(), 1u64));
+        let closed = Frame::sign(&alice, NETWORK, origin(), None, "identity", closed);
+        let kept = frame(&alice, vec![set(b"a", b"1")]);
+        network.advance(vec![kept, closed.encode()]).await;
         let change = Change::Rename {
             from: "probe".into(),
             to: "owner/probe".into(),
@@ -1146,10 +1201,7 @@ fn a_founding_over_a_joined_dir_is_refused() {
 #[test]
 fn a_join_a_source_refused_mid_sync_resumes_when_retried() {
     deterministic::Runner::default().start(|context| async move {
-        let some_operations = statesync::AnswerBounds {
-            bytes: 4096,
-            ..Default::default()
-        };
+        let some_operations = statesync::AnswerBounds { bytes: 4096 };
         let mut network = found_answering_as(&context, "source", some_operations).await;
         let alice = key(11);
         let section = state::Tuning::default().items_per_section.get() as usize;
@@ -1414,18 +1466,12 @@ impl Exchange for Pruning {
         Ok(response)
     }
 
-    async fn hold(&self) -> Result<statesync::Held, Infallible> {
+    async fn hold(&self, past: Option<u64>) -> Result<statesync::Held, Infallible> {
         if self.hold == Hold::Unheld {
-            let head = self.exchange(Request::Head).await?;
-            let unheld: statesync::Ending = Box::pin(futures::future::pending());
-            return Ok(statesync::Held {
-                head,
-                hold: None,
-                ending: unheld,
-            });
+            return Ok(statesync::Held::unheld(self.exchange(Request::Head).await?));
         }
         self.heads.fetch_add(1, Ordering::SeqCst);
-        let held = self.source.hold().await?;
+        let held = self.source.hold(past).await?;
         if self.hold == Hold::Held {
             return Ok(held);
         }
@@ -1527,6 +1573,10 @@ impl Exchange for Churning {
 
     async fn exchange(&self, request: Request) -> Result<Response, Infallible> {
         self.source.exchange(request).await
+    }
+
+    async fn hold(&self, _: Option<u64>) -> Result<statesync::Held, Infallible> {
+        Ok(statesync::Held::unheld(self.exchange(Request::Head).await?))
     }
 
     fn stream_blobs(
@@ -1755,6 +1805,10 @@ impl Exchange for Cut {
         self.served.fetch_add(1, Ordering::SeqCst);
         let Ok(response) = self.source.exchange(request).await;
         Ok(response)
+    }
+
+    async fn hold(&self, _: Option<u64>) -> Result<statesync::Held, Outage> {
+        Ok(statesync::Held::unheld(self.exchange(Request::Head).await?))
     }
 
     fn stream_blobs(
@@ -2051,8 +2105,8 @@ impl Exchange for Unholding {
         self.source.exchange(request).await
     }
 
-    async fn hold(&self) -> Result<statesync::Held, Infallible> {
-        let held = self.source.hold().await?;
+    async fn hold(&self, past: Option<u64>) -> Result<statesync::Held, Infallible> {
+        let held = self.source.hold(past).await?;
         let ends = self.holds.fetch_add(1, Ordering::SeqCst) < self.ending;
         if !ends {
             return Ok(held);
@@ -2192,8 +2246,8 @@ impl Exchange for Releasing {
         Ok(response)
     }
 
-    async fn hold(&self) -> Result<statesync::Held, Infallible> {
-        self.source.hold().await
+    async fn hold(&self, past: Option<u64>) -> Result<statesync::Held, Infallible> {
+        self.source.hold(past).await
     }
 
     fn stream_blobs(
@@ -2285,8 +2339,8 @@ impl Exchange for Unreleasing {
         }
     }
 
-    async fn hold(&self) -> Result<statesync::Held, Outage> {
-        let Ok(held) = self.source.hold().await;
+    async fn hold(&self, past: Option<u64>) -> Result<statesync::Held, Outage> {
+        let Ok(held) = self.source.hold(past).await;
         let names_its_hold = !matches!(self.unknown, Unknown::NamesNoHold);
         let hold = held.hold.filter(|_| names_its_hold);
         Ok(statesync::Held { hold, ..held })
@@ -2722,8 +2776,7 @@ fn bounded_steps() -> Vec<Step> {
 }
 
 #[test]
-fn a_sync_answer_ends_with_the_operation_that_reaches_its_byte_bound_or_at_its_time_bound_and_holds_one_at_least()
- {
+fn a_sync_answer_ends_with_the_operation_that_reaches_its_byte_bound_and_holds_one_at_least() {
     deterministic::Runner::default().start(|context| async move {
         let mut network = found(&context).await;
         let alice = key(11);
@@ -2734,29 +2787,15 @@ fn a_sync_answer_ends_with_the_operation_that_reaches_its_byte_bound_or_at_its_t
         assert_eq!(whole.len() as u64, wanted);
 
         let one = whole[0].encode_size();
-        let one_operation = statesync::AnswerBounds {
-            bytes: one,
-            ..Default::default()
-        };
+        let one_operation = statesync::AnswerBounds { bytes: one };
         assert_eq!(answered(&network, one_operation).await.0, whole[..1]);
-        let crossed_by_the_second = statesync::AnswerBounds {
-            bytes: one + 1,
-            ..Default::default()
-        };
+        let crossed_by_the_second = statesync::AnswerBounds { bytes: one + 1 };
         assert_eq!(
             answered(&network, crossed_by_the_second).await.0,
             whole[..2]
         );
-        let no_bytes = statesync::AnswerBounds {
-            bytes: 0,
-            ..Default::default()
-        };
+        let no_bytes = statesync::AnswerBounds { bytes: 0 };
         assert_eq!(answered(&network, no_bytes).await.0, whole[..1]);
-        let no_time = statesync::AnswerBounds {
-            time: Duration::ZERO,
-            ..Default::default()
-        };
-        assert_eq!(answered(&network, no_time).await.0, whole[..1]);
     });
 }
 
@@ -2764,10 +2803,7 @@ async fn rules_page(network: &Network, at: u64, bound: usize) -> (Vec<u8>, Optio
     let node = network.source.node.lock().await;
     let published = statesync::Published::of(&node, None).unwrap();
     drop(node);
-    let bounds = statesync::AnswerBounds {
-        bytes: bound,
-        ..Default::default()
-    };
+    let bounds = statesync::AnswerBounds { bytes: bound };
     let served = serve(
         &published,
         &network.source.holds,
@@ -2804,10 +2840,7 @@ fn a_rules_answer_holds_one_byte_at_least_and_names_where_the_rest_begins() {
 fn a_join_from_a_source_answering_one_operation_at_a_time_asks_again_from_where_each_ended_and_adopts_its_state()
  {
     deterministic::Runner::default().start(|context| async move {
-        let one_at_a_time = statesync::AnswerBounds {
-            bytes: 0,
-            ..Default::default()
-        };
+        let one_at_a_time = statesync::AnswerBounds { bytes: 0 };
         let mut network = found_answering_as(&context, "source", one_at_a_time).await;
         let alice = key(11);
         let tip = network.advance(vec![frame(&alice, bounded_steps())]).await;
@@ -2898,10 +2931,7 @@ fn the_protocol_record_pages_by_cursor_to_the_bytes_its_hash_names() {
         let node = network.source.node.lock().await;
         let published = statesync::Published::of(&node, None).unwrap();
         let holds = statesync::Holds::default();
-        let bounds = statesync::AnswerBounds {
-            bytes: 16,
-            time: Duration::from_secs(1),
-        };
+        let bounds = statesync::AnswerBounds { bytes: 16 };
         let mut read = Vec::new();
         let mut hashes = std::collections::BTreeSet::new();
         let mut at = Some(0);

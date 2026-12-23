@@ -20,6 +20,7 @@ mod founder;
 mod founding;
 mod halo;
 mod halo_self;
+mod handshake;
 mod health;
 mod history;
 mod home;
@@ -257,7 +258,6 @@ pub struct Daemon<E: Context> {
     pub shutdown: watch::Sender<bool>,
     pub tips: watch::Sender<u64>,
     finalized: watch::Receiver<u64>,
-    pub relay: Arc<relay::Relay<E>>,
     pub blobs: blob::service::Service,
     halo: Arc<::halo::Halo>,
     coordinators: watch::Sender<abi::role::halo::Coordinators>,
@@ -277,6 +277,7 @@ pub struct Daemon<E: Context> {
     votes: Votes,
     halo_self: watch::Sender<wire::HaloSelf>,
     node_halo: watch::Sender<node_halo::NodeHalo>,
+    doors: halo_node::Doors,
     state_lane: state_lane::Lane<E>,
     solo: Option<fork::Solo>,
 }
@@ -306,7 +307,7 @@ impl<E: Context> Daemon<E> {
     }
 
     pub(crate) fn now(&self) -> u64 {
-        millis(&self.context)
+        self.context.date_ms()
     }
 
     pub async fn submit(
@@ -435,12 +436,4 @@ pub(crate) async fn offload<T: Send + 'static>(
     tokio::task::spawn_blocking(work)
         .await
         .map_err(|error| Error::Offloaded(error.to_string()))
-}
-
-pub(crate) fn millis(clock: &impl commonware_runtime::Clock) -> u64 {
-    let since_epoch = clock
-        .current()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    since_epoch.as_millis() as u64
 }

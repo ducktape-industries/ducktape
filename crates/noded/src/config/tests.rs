@@ -218,7 +218,7 @@ fn file_only_settings_reach_the_config() {
         }
     );
     assert_eq!(config.block_cpus.unwrap().cpus(), &[0, 1, 2, 3, 4, 5]);
-    assert_eq!(config.cadence.leader_timeout(), Duration::from_millis(4000));
+    assert_eq!(config.cadence.leader_timeout(), Duration::from_millis(4250));
     assert_eq!(
         config.cadence.certification_timeout(),
         Duration::from_millis(6000)
@@ -294,7 +294,7 @@ fn a_flag_beats_the_file_and_the_file_beats_the_default() {
             ..LoadConfig::default()
         }
     );
-    assert_eq!(config.cadence.leader_timeout(), Duration::from_millis(3000));
+    assert_eq!(config.cadence.leader_timeout(), Duration::from_millis(3250));
     assert_eq!(
         config.cadence.certification_timeout(),
         Duration::from_millis(6000)
@@ -367,7 +367,7 @@ fn invalid_timeouts_are_refused() {
         matches!(
             refusal,
             Error::Cadence(CadenceError::CertificationNotAboveLeader {
-                leader: 6000,
+                leader: 6250,
                 certification: 6000
             })
         ),
@@ -432,7 +432,7 @@ fn load_reads_the_file_under_the_flags() {
     assert_eq!(config.listen.halo, socket(9200));
     assert_eq!(config.load.blob_gatherers, count(9));
     assert_eq!(config.load.blob_backlog, count(40));
-    assert_eq!(config.cadence.leader_timeout(), Duration::from_millis(4000));
+    assert_eq!(config.cadence.leader_timeout(), Duration::from_millis(4250));
 }
 
 #[test]

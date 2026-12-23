@@ -362,7 +362,10 @@ impl<E: Clock> Clock for Linked<E> {
         self.context.sleep(duration)
     }
 
-    fn sleep_until(&self, deadline: SystemTime) -> impl Future<Output = ()> + Send + 'static + use<E> {
+    fn sleep_until(
+        &self,
+        deadline: SystemTime,
+    ) -> impl Future<Output = ()> + Send + 'static + use<E> {
         self.context.sleep_until(deadline)
     }
 }

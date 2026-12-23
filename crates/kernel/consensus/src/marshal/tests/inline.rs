@@ -1,6 +1,6 @@
 use super::*;
 use crate::chain::Chain;
-use crate::{Ancestry, Cadence, SimMesh, Timeouts, Votes};
+use crate::{Ancestry, Cadence, Pace, SimMesh, Timeouts, Votes};
 use commonware_consensus::marshal::standard::Inline;
 use commonware_consensus::simplex::types::{Activity, Context as Proposing, Finalize, Proposal};
 use commonware_consensus::{Automaton as _, Reporter as _};
@@ -85,7 +85,7 @@ fn a_finalization_the_engine_reports_releases_a_staged_proposal_without_a_broadc
         .unwrap();
         let mut inline = Inline::new(
             context.child("staged"),
-            App::<deterministic::Context, _>::new(chain.clone(), network.cadence, None),
+            App::<deterministic::Context, _>::new(chain.clone(), Pace::new(network.cadence), None),
             marshal.mailbox().clone(),
             FixedEpocher::new(NonZeroU64::new(network.epoch_length).unwrap()),
         );

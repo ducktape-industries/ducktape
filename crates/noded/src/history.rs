@@ -14,6 +14,7 @@ use std::sync::Arc;
 use arc_swap::ArcSwapOption;
 use fluent31::{Compression, Db, Options, SyncMode, WriteBatch};
 
+use crate::wire::Covers;
 use crate::{Error, Result};
 
 pub(crate) const DIR: &str = "history";
@@ -33,6 +34,13 @@ pub(crate) struct Row {
     pub(crate) summary: Vec<u8>,
     pub(crate) txs: Vec<[u8; 32]>,
     pub(crate) payloads: Vec<Vec<u8>>,
+}
+
+/// Where a transaction first landed, and the unbroken run of kept blocks that answer was read from.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Found {
+    pub(crate) place: Option<(u64, u32)>,
+    pub(crate) covers: Option<Covers>,
 }
 
 #[derive(Clone)]
@@ -72,6 +80,10 @@ impl History {
     }
 
     pub(crate) fn keep(&self, row: Row) -> Result<()> {
+        self.keep_with(row, || ())
+    }
+
+    pub(crate) fn keep_with(&self, row: Row, once_written: impl FnOnce()) -> Result<()> {
         let Row {
             height,
             id,
@@ -99,12 +111,19 @@ impl History {
             Some(below) => self.forgetting(&mut batch, below)?.then_some(below),
             None => None,
         };
+        if let Some((forgot, (lowest, newest))) = forgot.zip(self.span()) {
+            let above_the_forgotten = lowest.max(forgot + 1);
+            self.span
+                .store(Some(Arc::new((above_the_forgotten, newest))));
+        }
         self.db.write(batch)?;
+        once_written();
         let (lowest, newest) = match self.span() {
-            Some((lowest, newest)) => (lowest.min(height), newest.max(height)),
-            None => (height, height),
+            Some((lowest, newest)) if adjoins(height, lowest, newest) => {
+                (lowest.min(height), newest.max(height))
+            }
+            Some(_) | None => (height, height),
         };
-        let lowest = forgot.map_or(lowest, |below| lowest.max(below + 1));
         self.span.store(Some(Arc::new((lowest, newest))));
         Ok(())
     }
@@ -149,6 +168,17 @@ impl History {
                 refusal.sentence
             ))
         })
+    }
+
+    pub(crate) fn find(&self, hash: [u8; 32]) -> Result<Found> {
+        let through = self.span().map(|(_, newest)| newest);
+        let place = self.place(hash)?;
+        let from = self.span().map(|(lowest, _)| lowest);
+        let covers = from
+            .zip(through)
+            .filter(|(from, through)| from <= through)
+            .map(|(from, through)| Covers { from, through });
+        Ok(Found { place, covers })
     }
 
     pub(crate) fn payload(&self, height: u64, position: u32) -> Result<Option<Vec<u8>>> {
@@ -223,15 +253,23 @@ fn height_of(bytes: &[u8]) -> Result<u64> {
     Ok(u64::from_be_bytes(bytes))
 }
 
+fn adjoins(height: u64, lowest: u64, newest: u64) -> bool {
+    (lowest.saturating_sub(1)..=newest.saturating_add(1)).contains(&height)
+}
+
 fn spanned(db: &Db) -> Result<Option<(u64, u64)>> {
     let end = abi::prefix_end(SUMMARY);
-    let first = db.iter(Some(SUMMARY), end.as_deref(), false)?.next();
-    let last = db.iter(Some(SUMMARY), end.as_deref(), true)?.next();
-    let (Some(first), Some(last)) = (first.transpose()?, last.transpose()?) else {
-        return Ok(None);
-    };
-    let height = |key: &[u8]| height_of(&key[SUMMARY.len()..]);
-    Ok(Some((height(&first.0)?, height(&last.0)?)))
+    let mut run = None;
+    for entry in db.iter(Some(SUMMARY), end.as_deref(), true)? {
+        let (key, _) = entry?;
+        let height = height_of(&key[SUMMARY.len()..])?;
+        run = match run {
+            None => Some((height, height)),
+            Some((lowest, newest)) if height + 1 == lowest => Some((height, newest)),
+            Some(_) => break,
+        };
+    }
+    Ok(run)
 }
 
 #[cfg(test)]
@@ -270,6 +308,20 @@ mod tests {
         drop(history);
         let reopened = History::open(dir.path()).unwrap();
         assert_eq!(reopened.span(), Some((4, 5)));
+    }
+
+    #[test]
+    fn the_span_never_reaches_over_blocks_the_node_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open(dir.path()).unwrap();
+        for height in [4, 5, 90, 91] {
+            history.keep(row(height, vec![[height as u8; 32]])).unwrap();
+        }
+        assert_eq!(history.span(), Some((90, 91)));
+        history.close().unwrap();
+        drop(history);
+        let reopened = History::open(dir.path()).unwrap();
+        assert_eq!(reopened.span(), Some((90, 91)));
     }
 
     #[test]

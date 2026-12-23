@@ -29,7 +29,8 @@ fn the_current_listener_wins_over_book_hints_and_survives_chain_refresh() {
         network: "local",
         bound: "192.0.2.1:50104".parse().unwrap(),
     };
-    let (service, _) = member.alongside(saved(), "0.0.0.0:9100".parse().unwrap());
+    let udp = "0.0.0.0:9100".parse().unwrap();
+    let (service, _) = member.alongside(saved(), udp).unwrap();
     let local = service.local.as_ref();
     let now = "192.0.2.1:50104";
     record_peer(&mut book, local, &key, now);
@@ -71,7 +72,8 @@ fn a_companion_dials_the_bound_family_and_only_its_own_network() {
         ("[::]:50103", "[::1]:50103", "[::]:9100"),
         ("192.0.2.1:50104", "192.0.2.1:50104", "0.0.0.0:9100"),
     ] {
-        let (running, address) = member(bound.parse().unwrap()).alongside(saved(), udp);
+        let member = member(bound.parse().unwrap());
+        let (running, address) = member.alongside(saved(), udp).unwrap();
         assert_eq!(address.to_string(), bind);
         let route = running.local.unwrap();
         assert_eq!(route.key, key);
@@ -81,7 +83,7 @@ fn a_companion_dials_the_bound_family_and_only_its_own_network() {
     let mut separate = saved();
     separate.chain_id = "other".into();
     let bound = "[::]:50103".parse().unwrap();
-    let (running, address) = member(bound).alongside(separate.clone(), udp);
+    let (running, address) = member(bound).alongside(separate.clone(), udp).unwrap();
     assert_eq!(address, udp);
     assert!(running.local.is_none());
     assert_eq!(running.joined, separate);

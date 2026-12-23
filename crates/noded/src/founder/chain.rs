@@ -651,7 +651,7 @@ impl Open {
         record: Record,
         base: String,
         network: String,
-        listing: watch::Receiver<crate::node_halo::NodeHalo>,
+        node_halo: watch::Sender<crate::node_halo::NodeHalo>,
     ) {
         let folder = PathBuf::from(&record.folder);
         let mut action = Action::Continue;
@@ -659,7 +659,7 @@ impl Open {
             let opening = async {
                 let key = workspace.identity().map_err(|error| error.to_string())?;
                 self.founder.told("Registering this node".into());
-                let genesis = genesis_of(&workspace, &key, listing.clone())
+                let genesis = genesis_of(&workspace, &key, node_halo.subscribe())
                     .await
                     .map_err(|error| error.to_string())?;
                 let node = Node::running(
@@ -677,6 +677,7 @@ impl Open {
                 Ok(opened) => opened,
                 Err(why) => {
                     self.founder.restarted(why).await;
+                    crate::node_halo::start_again(&node_halo);
                     continue;
                 }
             };

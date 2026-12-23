@@ -720,6 +720,7 @@ where
             Fate::Queued { token, link, .. } => self.on_queued(token, link),
             Fate::Refused { peer, token, why } => self.on_refused(&peer, token, why),
             Fate::Ended { peer, link } => self.on_ended(&peer, link),
+            Fate::Credited { .. } => Vec::new(),
         }
     }
 

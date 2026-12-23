@@ -15,6 +15,7 @@ use crate::chain::{Chain, Opening};
 use crate::engine::{Engine, Epoch, Swept, floor, sweep, swept};
 use crate::lanes::{EngineMux, Lanes};
 use crate::marshal::{Marshal, MarshalMailbox};
+use crate::pace::Pace;
 use crate::roster::{Roster, validators_of};
 use crate::votes::Votes;
 use crate::{Context, Network};
@@ -47,6 +48,7 @@ pub struct Membership<E: Context, S: Sender, R: Receiver, B, C> {
     anchor: Anchor,
     chain: C,
     votes: Votes,
+    pace: Pace,
     engine: Option<Engine>,
     swept: Option<Swept<E>>,
     seats: mpsc::UnboundedSender<Signal>,
@@ -87,6 +89,7 @@ where
             let marshal = marshal.mailbox().clone();
             move |_| catchup::run(network, marshal, signals)
         });
+        let pace = Pace::new(network.cadence);
         Membership {
             context,
             partition,
@@ -97,6 +100,7 @@ where
             anchor: marshal.anchor().clone(),
             chain,
             votes: Votes::default(),
+            pace,
             engine: None,
             swept: None,
             seats,
@@ -175,6 +179,7 @@ where
                 floor,
                 votes: self.votes.clone(),
                 opening,
+                pace: self.pace.clone(),
             },
             lanes,
             &self.marshal,

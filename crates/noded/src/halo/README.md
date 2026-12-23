@@ -17,8 +17,11 @@ Each halo stream is one HTTP connection to the route table the node's own door s
   client checks;
 - the access info (`/v1/access`) is the node's own signed word, the same to every asker.
 
-The relay and seen routes need a socket address and stay on the door. A path the door does not
-serve answers 404 naming it (`server::unrouted`). The router is `server::halo_lane_router`.
+Three things stand at the node's HTTP address and not here; `server::router` adds them for itself.
+The relay and seen routes need a socket address. The HTTP doors of its halo's lanes
+(`/v1/lane/<lane>/http/...`) are for a plain HTTP client, which cannot dial halo, so a link shows no
+stranger a door the node's owner gave no address for. A path neither serves answers 404 naming it
+(`server::unrouted`). The lane's router is `server::halo_lane_router`.
 
 Which keys hold a link to open a stream on is halo's, as the root README says: the admission gate
 decides whom a coordinator's introduction reveals this node to, and once founded the node takes a

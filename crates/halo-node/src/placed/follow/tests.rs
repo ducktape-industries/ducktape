@@ -7,8 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use futures::StreamExt as _;
 use tokio::sync::watch;
 
-use super::{Entries, Window, handed_height, passed, told};
-use crate::placed::state::asked;
+use super::{Entries, Window, handed_height, opened, passed, told};
 
 fn block(height: u64, writes: Vec<(Vec<u8>, Option<Vec<u8>>)>) -> Pushed {
     Pushed::Block {
@@ -87,7 +86,7 @@ fn the_node_failed(status: u16) -> node_client::Error {
 }
 
 #[tokio::test]
-async fn a_follow_the_stopping_node_failed_opens_at_its_next_head_and_one_it_refuses_ends() {
+async fn a_follow_the_stopping_node_failed_or_refused_is_asked_at_each_head_until_it_opens() {
     let (newest, mut heads) = watch::channel(Some(1u64));
     let opens = AtomicUsize::new(0);
     let open = || {
@@ -96,21 +95,39 @@ async fn a_follow_the_stopping_node_failed_opens_at_its_next_head_and_one_it_ref
             let seeded = Ok::<Pushed, node_client::Error>(Pushed::Seeded { height: 2 });
             match open {
                 0 => Err(the_node_failed(500)),
+                1 | 2 => Err(the_node_failed(404)),
                 _ => Ok(futures::stream::iter(vec![seeded])),
             }
         }
     };
-    let mut opening = Box::pin(asked(open, &mut heads, "follow"));
+    let refusals = std::sync::Mutex::new(Vec::new());
+    let refused = |why| {
+        refusals.lock().unwrap().push(why);
+        std::future::ready(())
+    };
+    let mut opening = Box::pin(opened(&mut heads, open, refused));
     assert!(futures::poll!(&mut opening).is_pending());
     assert_eq!(
         opens.load(Ordering::SeqCst),
         1,
         "nothing is opened again before a head"
     );
-    newest.send_replace(Some(2));
-    let Ok(mut stream) = opening.await else {
-        panic!("the follow opens once the node is back");
-    };
+    assert!(
+        refusals.lock().unwrap().is_empty(),
+        "a node away is waited for"
+    );
+    for head in [2, 3] {
+        newest.send_replace(Some(head));
+        assert!(futures::poll!(&mut opening).is_pending());
+    }
+    assert_eq!(opens.load(Ordering::SeqCst), 3);
+    newest.send_replace(Some(4));
+    let mut stream = opening
+        .await
+        .expect("the follow opens once the node takes it");
+    let refusals = refusals.into_inner().unwrap();
+    assert_eq!(refusals.len(), 1, "a refusal is told once: {refusals:?}");
+    assert!(refusals[0].contains("404"));
     let pushed = stream.next().await.unwrap().unwrap();
     let mut entries = Entries::new();
     let seeded = Event::Seeded {
@@ -124,9 +141,6 @@ async fn a_follow_the_stopping_node_failed_opens_at_its_next_head_and_one_it_ref
         told(pushed, 0, 1, Seeding::Load, &mut entries),
         Some(seeded)
     );
-    let refuse = || async { Err::<(), _>(the_node_failed(404)) };
-    let refused = asked(refuse, &mut heads, "follow").await;
-    assert!(refused.is_err_and(|why| why.to_string().contains("404")));
 }
 
 #[test]

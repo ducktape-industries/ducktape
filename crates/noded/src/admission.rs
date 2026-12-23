@@ -21,7 +21,7 @@ pub(crate) struct Founded<E: Context> {
 
 impl<E: Context> halo::Admission for Founded<E> {
     fn admits(&self, key: PublicKey, proof: Option<Vec<u8>>) -> BoxFuture<'static, bool> {
-        let time = crate::millis(&self.context);
+        let time = self.context.date_ms();
         let (current, node) = (self.current.clone(), self.node.clone());
         async move {
             let device = key.as_ref().to_vec();

@@ -821,7 +821,7 @@ mod tests {
     };
     use crate::wire::{self, Outcome, Pushed, Watch, Writes};
 
-    type E = commonware_runtime::tokio::Context;
+    type E = node::Steady<commonware_runtime::tokio::Context>;
 
     #[test]
     fn a_follow_owes_nothing_before_its_first_reading_its_seed_at_it_and_each_write_after() {

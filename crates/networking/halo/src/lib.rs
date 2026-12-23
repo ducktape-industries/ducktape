@@ -34,7 +34,7 @@ pub use class::Class;
 pub use links::{Carried, Linked, Links, Path, Queues, Unintroduced, Unmet};
 pub use members::{Members, Seat};
 pub use pacer::{Paced, Pacer};
-pub use plane::{Datagrams, Inbound, Plane, Refusal, Streams, Taken};
+pub use plane::{Datagrams, Inbound, Plane, Refusal, Streams, Taken, tells};
 pub use quic::Udp;
 pub use reach::{Https, RELAY_ROUTE, Reach, Reached, SEEN_ROUTE};
 pub use relay::Pipe;

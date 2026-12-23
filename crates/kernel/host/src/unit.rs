@@ -131,7 +131,7 @@ impl Places {
 }
 
 #[derive(Clone)]
-enum Slot {
+pub enum Slot {
     Running {
         code: BlobId,
         module: Code,
@@ -365,7 +365,7 @@ impl Loaded {
         Ok(Some(compiled.map(Cow::Owned)))
     }
 
-    pub fn admit(&mut self, program: ProgramId, code: BlobId, module: Code) {
+    pub fn admit(&mut self, program: ProgramId, code: BlobId, module: Code) -> Option<Slot> {
         let counted = self
             .prepared
             .take(&code)
@@ -379,7 +379,18 @@ impl Loaded {
                 counted,
                 metered: Compiled::default(),
             },
-        );
+        )
+    }
+
+    pub fn put_back(&mut self, program: &str, replaced: Option<Slot>) {
+        match replaced {
+            Some(slot) => {
+                self.programs.insert(program.to_owned(), slot);
+            }
+            None => {
+                self.programs.remove(program);
+            }
+        }
     }
 
     pub fn unload(&mut self, program: &str) {
@@ -1163,6 +1174,21 @@ pub async fn held<'a, E>(
 where
     E: Context + Spawner,
 {
+    let told = custody(world, layers, stage, stack, id, fuel).await?;
+    Ok(told.unwrap_or(false))
+}
+
+pub(crate) async fn custody<'a, E>(
+    world: World<'a, E>,
+    layers: Vec<&'a Overlay>,
+    stage: &'a Stage,
+    stack: &[ProgramId],
+    id: &BlobId,
+    fuel: &mut Option<u64>,
+) -> Result<std::result::Result<bool, Refusal>>
+where
+    E: Context + Spawner,
+{
     let asked = blob::contract::Query::Held { blob: *id };
     let answer = query(
         world,
@@ -1175,11 +1201,13 @@ where
         fuel,
     )
     .await?;
-    let Ok(bytes) = answer else {
-        return Ok(false);
-    };
-    let reply = abi::decode::<blob::contract::Reply>(&bytes);
-    Ok(matches!(reply, Ok(blob::contract::Reply::Held(Some(_)))))
+    Ok(answer.and_then(|bytes| match abi::decode(&bytes)? {
+        blob::contract::Reply::Held(holding) => Ok(holding.is_some()),
+        _ => Err(Refusal::new(
+            reason::UNEXPECTED_REPLY,
+            "the blobs program answered Held with another reply",
+        )),
+    }))
 }
 
 /// What the frame is charged for each message a run emits, on top of the

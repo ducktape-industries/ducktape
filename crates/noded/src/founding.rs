@@ -394,7 +394,8 @@ pub(crate) mod tests {
             ("third", &["network", "contract", "anchor", "protocol"]),
         ];
         let runtime = Config::new().with_storage_directory(workspace.runtime_dir());
-        Runner::new(runtime).start(|mut context| async move {
+        Runner::new(runtime).start(|context| async move {
+            let mut context = node::Steady::new(context);
             let key = workspace.identity_or_create(&mut context).unwrap();
             let founding = |network| pack(packed.path(), network, key.public_key().as_ref());
             let found = |context, network| {
@@ -423,7 +424,7 @@ pub(crate) mod tests {
         });
     }
 
-    type Ctx = commonware_runtime::tokio::Context;
+    type Ctx = node::Steady<commonware_runtime::tokio::Context>;
 
     #[derive(Clone)]
     struct Source {
@@ -439,6 +440,25 @@ pub(crate) mod tests {
             let bounds = statesync::AnswerBounds::default();
             let served = statesync::serve(&self.published, &self.holds, request, bounds).await;
             Ok(statesync::anchored(served, &*self.published).await)
+        }
+
+        async fn hold(&self, past: Option<u64>) -> Result<statesync::Held, Infallible> {
+            let above = past.is_none_or(|past| self.published.tip().height > past);
+            if !above {
+                return futures::future::pending().await;
+            }
+            let (served, hold) = statesync::held(self.published.clone(), &self.holds);
+            let number = Some(hold.number());
+            let head = statesync::anchored(served, &*self.published).await;
+            let ending: statesync::Ending = Box::pin(async move {
+                let _hold = hold;
+                futures::future::pending::<()>().await
+            });
+            Ok(statesync::Held {
+                head,
+                hold: number,
+                ending,
+            })
         }
 
         fn stream_blobs(
@@ -462,7 +482,8 @@ pub(crate) mod tests {
         let kept = tempfile::tempdir().unwrap();
         let homes = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
         let runtime = Config::new().with_storage_directory(kept.path().join("runtime"));
-        Runner::new(runtime).start(|mut context| async move {
+        Runner::new(runtime).start(|context| async move {
+            let mut context = node::Steady::new(context);
             let validator = commonware_cryptography::ed25519::PrivateKey::from_seed(1);
             let mut running = pack(packed.path(), "pond", validator.public_key().as_ref());
             running.time = 2;

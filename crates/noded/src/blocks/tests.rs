@@ -6,8 +6,8 @@ use host::{ANCHOR_WINDOW, Tip};
 use node::BLOCK_BYTES;
 
 use super::{Kept, Listing, Ranged, Recent, facts_of, listed_limit, row_of};
-use crate::history::{History, Row, WINDOW};
-use crate::wire::{Finalized, MOST_LISTED, Tx, TxPage, TxPlace, TxRange};
+use crate::history::{Found, History, Row, WINDOW};
+use crate::wire::{Covers, Finalized, MOST_LISTED, Tx, TxPage, TxPlace, TxRange};
 
 fn tx(hash: u8, anchor: u64) -> Tx {
     Tx {
@@ -123,6 +123,48 @@ fn history_keeps_its_window_and_lets_go_of_each_block_that_falls_below_it() {
         assert_eq!(history.place(landed(gone).hash).unwrap(), None, "{gone}");
         assert_eq!(history.payload(gone, 0).unwrap(), None, "{gone}");
     }
+}
+
+#[test]
+fn a_tx_not_found_is_answered_with_the_blocks_that_were_read_for_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let history = History::open(dir.path()).unwrap();
+    let nothing_kept = Found {
+        place: None,
+        covers: None,
+    };
+    assert_eq!(history.find(landed(5).hash).unwrap(), nothing_kept);
+    for height in 5..=WINDOW + 6 {
+        history.keep(summarized(height)).unwrap();
+        let covers = Some(Covers {
+            from: height.saturating_sub(WINDOW).max(5),
+            through: height,
+        });
+        let place = (height <= WINDOW + 5).then_some((5, 0));
+        let found = history.find(landed(5).hash).unwrap();
+        assert_eq!(found, Found { place, covers }, "{height}");
+    }
+}
+
+#[test]
+fn a_block_let_go_of_while_a_tx_is_looked_up_is_in_no_answers_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let history = History::open(dir.path()).unwrap();
+    for height in 0..=WINDOW {
+        history.keep(summarized(height)).unwrap();
+    }
+    let mut meanwhile = None;
+    let look = || meanwhile = Some(history.find(landed(0).hash).unwrap());
+    history.keep_with(summarized(WINDOW + 1), look).unwrap();
+    let covers = Some(Covers {
+        from: 1,
+        through: WINDOW,
+    });
+    let not_found_above_it = Found {
+        place: None,
+        covers,
+    };
+    assert_eq!(meanwhile, Some(not_found_above_it));
 }
 
 fn sent(hash: u8, target: &str) -> Tx {

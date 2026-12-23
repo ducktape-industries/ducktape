@@ -125,12 +125,8 @@ async fn declare<E: Context>(daemon: &Daemon<E>) {
             return;
         }
     };
-    match daemon
-        .submit(frame.clone(), Source::Client, Preconfirm::Off)
-        .await
-    {
+    match daemon.submit(frame, Source::Client, Preconfirm::Off).await {
         Ok(Ok(Taken::New(_))) => {
-            daemon.relay.send([bytes::Bytes::from(frame)]);
             tracing::info!(
                 target: TARGET,
                 event = "declared",
@@ -138,7 +134,7 @@ async fn declare<E: Context>(daemon: &Daemon<E>) {
                 "the node declared in its member record that it reads stated frames"
             );
         }
-        Ok(Ok(Taken::Held(_))) => {}
+        Ok(Ok(Taken::Held(_) | Taken::Unanchored)) => {}
         Ok(Err(refusal)) => tracing::warn!(
             target: TARGET,
             event = "declaration_refused",

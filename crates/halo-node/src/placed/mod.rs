@@ -13,8 +13,8 @@ pub use compute::keep::{VERB as KEEP, keep};
 pub(crate) use compute::ready::checked;
 pub use compute::wrap::confine;
 pub use desktop::{Captured, Desktop};
-pub(crate) use door::routes as door_routes;
-pub(crate) use lane::Doors;
+pub use door::routes as door_routes;
+pub use lane::Doors;
 pub use workdir::{FILE_CHILD, answer_confined};
 mod desktop;
 mod door;
@@ -27,6 +27,7 @@ mod query;
 mod retain;
 mod run;
 mod secrets;
+mod tenancy;
 mod workdir;
 
 #[cfg(test)]
@@ -52,13 +53,14 @@ use commonware_cryptography::ed25519::PrivateKey;
 use futures::StreamExt as _;
 use node_client::Client;
 use node_client::wire::Head;
-use runtime::{Limits, Runtime, Side};
+use runtime::Side;
 use tokio::sync::{mpsc, watch};
 
 use crate::mesh::vouched::{joined, keyed};
-use crate::{Error, LightNode, Result, Seek, Sought};
+use crate::{Error, LightNode, Result, Seek, Sought, TAKEN_OFF};
 use lane::{Arrival, Lanes};
 use run::{Handing, Placed, Served};
+use tenancy::{Tenancy, Work};
 
 pub(crate) const TARGET: &str = "ducktape::placed";
 const FOLDERS: &str = "placed";
@@ -72,11 +74,11 @@ pub(crate) struct Host {
     served: Arc<Served>,
     me: Vec<u8>,
     owner: AccountNumber,
-    registration: Registration,
+    registration: watch::Sender<Registration>,
+    own_row: Reconciled,
     home: PathBuf,
     running: Running,
-    unrunnable: BTreeMap<String, BlobId>,
-    listed: tokio::sync::watch::Sender<bool>,
+    unrunnable: BTreeMap<String, Unrunnable>,
     reconciled: Reconciled,
     accepts: Vec<Capability>,
     description: Description,
@@ -124,10 +126,45 @@ enum Reconciled {
     Current,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Registration {
-    Unread,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Registration {
+    Unasked,
+    Asked,
     Held,
+    TakenOff,
+}
+
+struct Unrunnable {
+    code: BlobId,
+    why: String,
+    answered: Option<Answered>,
+}
+
+#[derive(Clone, Copy)]
+enum Answered {
+    Heard(PlacementId),
+    Refused(PlacementId),
+}
+
+impl Unrunnable {
+    fn owed(&self, id: PlacementId, code: BlobId) -> Option<carrier::halo::Act> {
+        let answered = matches!(
+            self.answered,
+            Some(Answered::Heard(at) | Answered::Refused(at)) if at == id
+        );
+        let owed = !answered && self.code == code;
+        owed.then(|| carrier::halo::Act::Unrunnable {
+            id,
+            code,
+            why: self.why.clone(),
+        })
+    }
+
+    fn moved(&mut self) {
+        if let Some(Answered::Refused(_)) = self.answered {
+            self.answered = None;
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -137,21 +174,30 @@ enum Description {
     Refused,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum Listing {
-    Owned,
-    Asked,
-    Unasked,
+fn registration(
+    was: Registration,
+    node: Option<&Listed>,
+    owner: AccountNumber,
+) -> Registration {
+    let Some(node) = node else {
+        return match was {
+            Registration::Unasked => Registration::Unasked,
+            Registration::Asked | Registration::Held | Registration::TakenOff => {
+                Registration::TakenOff
+            }
+        };
+    };
+    let owned = node.owner == Some(owner);
+    let asked = node.asks == Some(owner);
+    match (owned, asked) {
+        (true, _) => Registration::Held,
+        (false, true) => Registration::Asked,
+        (false, false) => Registration::Unasked,
+    }
 }
 
-fn listing(node: Option<&Listed>, owner: AccountNumber) -> Listing {
-    let owned = node.is_some_and(|node| node.owner == Some(owner));
-    let asked = node.is_some_and(|node| node.asks == Some(owner));
-    match (owned, asked) {
-        (true, _) => Listing::Owned,
-        (false, true) => Listing::Asked,
-        (false, false) => Listing::Unasked,
-    }
+fn key_stopped(refusal: &abi::Refusal) -> bool {
+    refusal.reason == abi::reason::UNAUTHORIZED
 }
 
 pub(crate) async fn hosted(host: Option<Host>) -> Result<()> {
@@ -177,7 +223,7 @@ impl Host {
         home: PathBuf,
         halo: &halo::Halo,
         ready: compute::ready::Readiness,
-        listed: tokio::sync::watch::Sender<bool>,
+        registration: watch::Sender<Registration>,
         accepts: Vec<Capability>,
         desktop: desktop::Shown,
         way_moves: watch::Receiver<u64>,
@@ -189,10 +235,6 @@ impl Host {
             client: api.client,
             key,
             network,
-            runtime: Runtime::with_trap_frames(Limits {
-                fuel: None,
-                memory_bytes: None,
-            }),
             processes: process::Processes::new(ready),
             logs: home.join(LOGS),
             plane: halo.plane().clone(),
@@ -202,7 +244,6 @@ impl Host {
             rejoined: tokio::sync::watch::channel(0).0,
             carrying: Default::default(),
             roles: tokio::sync::watch::channel(None).0,
-            compiled: Default::default(),
             desktop,
             reads: Default::default(),
             doors,
@@ -211,11 +252,11 @@ impl Host {
             served: Arc::new(served),
             me,
             owner,
-            registration: Registration::Unread,
+            registration,
+            own_row: Reconciled::Owed,
             home,
             running: Running::default(),
             unrunnable: BTreeMap::new(),
-            listed,
             reconciled: Reconciled::Owed,
             accepts,
             description: Description::Owed,
@@ -269,11 +310,15 @@ impl Host {
 
     async fn moved(&mut self) {
         self.reconciled = Reconciled::Owed;
+        self.own_row = Reconciled::Owed;
+        if self.description == Description::Refused {
+            self.description = Description::Owed;
+        }
+        for unrunnable in self.unrunnable.values_mut() {
+            unrunnable.moved();
+        }
         let head = *self.served.newest.borrow();
-        let Some(head) = head else {
-            return;
-        };
-        self.reconciliation(&head).await;
+        self.headed(head).await;
     }
 
     async fn reconciliation(&mut self, head: &Head) {
@@ -296,7 +341,9 @@ impl Host {
         let Some(head) = head else {
             return;
         };
-        if let Err(why) = self.register().await {
+        if self.own_row == Reconciled::Owed
+            && let Err(why) = self.register().await
+        {
             tracing::warn!(
                 target: TARGET,
                 event = "halo_unregistered",
@@ -306,7 +353,7 @@ impl Host {
             );
         }
         let describes =
-            self.registration == Registration::Held && self.description == Description::Owed;
+            *self.registration.borrow() == Registration::Held && self.description == Description::Owed;
         if describes {
             self.describe().await;
         }
@@ -316,9 +363,6 @@ impl Host {
     }
 
     async fn register(&mut self) -> std::result::Result<(), String> {
-        if self.registration == Registration::Held {
-            return Ok(());
-        }
         let asked = abi::encode(&carrier::Read::Halo(carrier::halo::Read::Node {
             key: self.me.clone(),
         }));
@@ -333,25 +377,45 @@ impl Host {
         else {
             return Err("halo answered Node with something else".to_owned());
         };
-        match listing(node.as_ref(), self.owner) {
-            Listing::Owned => {
-                self.registration = Registration::Held;
-                self.listed.send_replace(true);
-            }
-            Listing::Asked => {
-                self.listed.send_replace(true);
-            }
-            Listing::Unasked => {
-                let register = carrier::halo::Act::Register { owner: self.owner };
-                let op = abi::encode(&carrier::Act::Halo(register));
-                let node = self.served.client.sessioned();
-                self.served
-                    .submit(&node, carrier::PROGRAM, op)
-                    .await
-                    .map_err(|refusal| refusal.sentence)?;
-            }
+        let was = *self.registration.borrow();
+        let now = registration(was, node.as_ref(), self.owner);
+        self.stands(now);
+        match now {
+            Registration::Unasked => self.ask_owner().await,
+            Registration::Asked | Registration::Held | Registration::TakenOff => Ok(()),
         }
-        Ok(())
+    }
+
+    async fn ask_owner(&mut self) -> std::result::Result<(), String> {
+        let register = carrier::halo::Act::Register { owner: self.owner };
+        let op = abi::encode(&carrier::Act::Halo(register));
+        let node = self.served.client.sessioned();
+        match self.served.land(&node, carrier::PROGRAM, op).await {
+            Ok(_) => Ok(()),
+            Err(refusal) if key_stopped(&refusal) => {
+                self.stands(Registration::TakenOff);
+                Ok(())
+            }
+            Err(refusal) => Err(refusal.sentence),
+        }
+    }
+
+    fn stands(&mut self, now: Registration) {
+        let was = self.registration.send_replace(now);
+        if now != Registration::Unasked {
+            self.own_row = Reconciled::Current;
+        }
+        if now != Registration::TakenOff {
+            return;
+        }
+        self.description = Description::Owed;
+        if was != now {
+            tracing::warn!(
+                target: TARGET,
+                event = "halo_taken_off",
+                "{TAKEN_OFF}"
+            );
+        }
     }
 
     async fn describe(&mut self) {
@@ -361,15 +425,44 @@ impl Host {
         let op = abi::encode(&carrier::Act::Halo(describe));
         let node = self.served.client.sessioned();
         match self.served.land(&node, carrier::PROGRAM, op).await {
-            Ok(_) => self.description = Description::Told,
+            Ok(_) => {
+                self.description = Description::Told;
+                for unrunnable in self.unrunnable.values_mut() {
+                    unrunnable.answered = None;
+                }
+            }
             Err(refusal) => {
                 tracing::warn!(
                     target: TARGET,
                     event = "halo_undescribed",
                     why = %refusal.sentence,
-                    "the chain refused the grants this computer accepts; the halo tells them again when it starts"
+                    "the chain refused the grants this computer accepts; the halo tells them again once its row, a placement or a program's code moves"
                 );
                 self.description = Description::Refused;
+            }
+        }
+    }
+
+    async fn tell_unrunnable(&mut self, program: &str, id: PlacementId, code: BlobId) {
+        let Some(unrunnable) = self.unrunnable.get_mut(program) else {
+            return;
+        };
+        let Some(act) = unrunnable.owed(id, code) else {
+            return;
+        };
+        let op = abi::encode(&carrier::Act::Halo(act));
+        let node = self.served.client.sessioned();
+        match self.served.land(&node, carrier::PROGRAM, op).await {
+            Ok(_) => unrunnable.answered = Some(Answered::Heard(id)),
+            Err(refusal) => {
+                tracing::warn!(
+                    target: TARGET,
+                    event = "unrunnable_untold",
+                    id,
+                    why = %refusal.sentence,
+                    "the chain refused to hear that a slot's code cannot run here; the halo tells it again once its row, a placement or a program's code moves"
+                );
+                unrunnable.answered = Some(Answered::Refused(id));
             }
         }
     }
@@ -411,10 +504,14 @@ impl Host {
                 );
                 continue;
             }
-            if self.unrunnable.get(&program) == Some(&placement.code) {
+            let unrunnable = (self.unrunnable.get(&program))
+                .is_some_and(|unrunnable| unrunnable.code == placement.code);
+            if unrunnable {
+                self.tell_unrunnable(&program, placement.id, placement.code)
+                    .await;
                 continue;
             }
-            let runs = self.running.of(&program);
+            let runs = self.kept_running(&program, &placement, &targets).await;
             let held = (runs.as_ref())
                 .filter(|placed| placed.targets == targets && placed.earlier == earlier)
                 .map(|placed| &placed.placement);
@@ -422,9 +519,16 @@ impl Host {
                 continue;
             };
             let (id, code) = (placement.id, placement.code);
-            let loaded = self
-                .load(placement, targets, earlier, handing.clone())
-                .await;
+            let tenancy = match &runs {
+                Some(placed) => placed.tenancy.clone(),
+                None => Arc::new(Tenancy::new(&placement.grants, &targets)),
+            };
+            let slotted = Slotted {
+                placement,
+                targets,
+                earlier,
+            };
+            let loaded = self.load(tenancy, slotted, handing.clone()).await;
             let (placed, arrivals) = match loaded {
                 Ok((placed, arrivals)) => (Arc::new(placed), arrivals),
                 Err(Unloaded::Later(why)) => {
@@ -449,7 +553,13 @@ impl Host {
                     if let Some(replaced) = self.running.left(&program) {
                         replaced.end().await;
                     }
-                    self.unrunnable.insert(program, code);
+                    let unrunnable = Unrunnable {
+                        code,
+                        why,
+                        answered: None,
+                    };
+                    self.unrunnable.insert(program.clone(), unrunnable);
+                    self.tell_unrunnable(&program, id, code).await;
                     continue;
                 }
             };
@@ -460,6 +570,7 @@ impl Host {
             if let Some(arrivals) = arrivals {
                 run::serve_lanes(&self.served, &placed, arrivals);
             }
+            let first = Work::of(first, head.height);
             run::spawn(&self.served, &placed, first, *head);
             self.running.began(program, placed);
         }
@@ -483,6 +594,23 @@ impl Host {
             let _ = processes.let_go(&kept);
         }
         Ok(settled(proven, unloaded))
+    }
+
+    async fn kept_running(
+        &self,
+        program: &str,
+        placement: &Placement,
+        targets: &[String],
+    ) -> Option<Arc<Placed>> {
+        let placed = self.running.of(program)?;
+        let same_slot = placed.placement.id == placement.id;
+        if same_slot {
+            placed.tenancy.allow(&placement.grants, targets);
+            return Some(placed);
+        }
+        self.running.left(program);
+        placed.end().await;
+        None
     }
 
     async fn listed(
@@ -683,11 +811,13 @@ impl Host {
 
     async fn load(
         &self,
-        placement: Placement,
-        targets: Vec<String>,
-        earlier: Vec<String>,
+        tenancy: Arc<Tenancy>,
+        slotted: Slotted,
         handing: Arc<Handing>,
     ) -> std::result::Result<(Placed, Option<tokio::sync::mpsc::UnboundedReceiver<Arrival>>), Unloaded> {
+        let Slotted {
+            placement, earlier, ..
+        } = &slotted;
         let later = |error: String| Unloaded::Later(error);
         let framed = self
             .served
@@ -701,7 +831,7 @@ impl Host {
             .map_err(|refusal| later(refusal.to_string()))?;
         let module = joined(&[placement.code], framed).map_err(later)?;
         let heads = heads::declared(&module);
-        let runtime = self.served.runtime.clone();
+        let runtime = tenancy.runtime.clone();
         let compiling = move || runtime.load_as(&module, Side::Placed);
         let code = tokio::task::spawn_blocking(compiling)
             .await
@@ -724,7 +854,7 @@ impl Host {
                     self.served.plane.clone(),
                     lane::peer_through(&self.served.peering),
                     &placement.program,
-                    &earlier,
+                    earlier,
                     self.served.doors.clone(),
                 );
                 (Some(lanes), Some(arrivals))
@@ -732,9 +862,7 @@ impl Host {
             false => (None, None),
         };
         Ok((
-            Placed::new(
-                placement, targets, earlier, code, heads, folder, handing, lanes,
-            ),
+            Placed::new(tenancy, slotted, code, heads, folder, handing, lanes),
             arrivals,
         ))
     }
@@ -1008,10 +1136,10 @@ fn grants_key(program: &str) -> Vec<u8> {
     keyed(GRANTS.as_bytes(), program.as_bytes())
 }
 
-struct Slotted {
-    placement: Placement,
-    targets: Vec<String>,
-    earlier: Vec<String>,
+pub(crate) struct Slotted {
+    pub(crate) placement: Placement,
+    pub(crate) targets: Vec<String>,
+    pub(crate) earlier: Vec<String>,
 }
 
 enum Unloaded {

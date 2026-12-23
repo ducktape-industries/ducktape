@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use futures::{Stream, StreamExt as _};
 use identity_contract::{Consent, Op, Query, Reply};
+use node_client::wire::{Change, Head};
 use sha2::{Digest as _, Sha256};
 
 use crate::node::Node;
@@ -146,13 +148,18 @@ pub async fn join(node: &Node, page: &str, code: &str, label: &str) -> Result<u6
     Ok(account)
 }
 
+/// What a manager pastes, and the block time identity takes it until, so the login waits as long.
+pub struct KeyRequest {
+    pub line: String,
+    expires_at: u64,
+}
+
 pub async fn agent_request(
     node: &Node,
     key: &commonware_cryptography::ed25519::PrivateKey,
     agent: u64,
     label: &str,
-) -> Result<String, String> {
-    use commonware_cryptography::Signer as _;
+) -> Result<KeyRequest, String> {
     let public = node.key();
     let asked = node
         .ask(
@@ -167,13 +174,26 @@ pub async fn agent_request(
     else {
         return Err("identity answered no generation".into());
     };
-    let expires_at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|error| error.to_string())?
-        .as_millis() as u64
-        + APPROVAL_WAIT.as_millis() as u64;
+    let heads = node.heads().await;
+    let mut heads = heads.map_err(|error| crate::with_causes(&error))?;
+    let chain_time = heard(heads.next().await)?.time;
+    let expires_at = chain_time + APPROVAL_WAIT.as_millis() as u64;
+    let line = key_request(node.network(), key, generation, agent, label, expires_at);
+    Ok(KeyRequest { line, expires_at })
+}
+
+fn key_request(
+    network: &str,
+    key: &commonware_cryptography::ed25519::PrivateKey,
+    generation: u64,
+    agent: u64,
+    label: &str,
+    expires_at: u64,
+) -> String {
+    use commonware_cryptography::Signer as _;
+    let public = key.public_key().as_ref().to_vec();
     let admission = identity_contract::Admission {
-        network: node.network().as_bytes().to_vec(),
+        network: network.as_bytes().to_vec(),
         scheme: abi::Scheme::Ed25519,
         key: public.clone(),
         generation,
@@ -191,23 +211,63 @@ pub async fn agent_request(
             proof: proof.as_ref().to_vec(),
         },
     };
-    Ok(hex::encode(abi::encode(&add)))
+    hex::encode(abi::encode(&add))
 }
 
-pub async fn await_account(node: &Node, account: u64) -> Result<(), String> {
-    let deadline = tokio::time::Instant::now() + APPROVAL_WAIT;
+pub async fn await_account(node: &Node, account: u64, request: &KeyRequest) -> Result<(), String> {
+    let changes = node.changes(node.identity()).await;
+    let changes = changes.map_err(|error| crate::with_causes(&error))?;
+    let heads = node.heads().await;
+    let heads = heads.map_err(|error| crate::with_causes(&error))?;
+    let holder = || account_of(node, node.key());
+    joined(holder, changes, heads, account, request.expires_at).await
+}
+
+async fn joined<Asked>(
+    holder: impl Fn() -> Asked,
+    mut changes: impl Stream<Item = node_client::Result<Change>> + Unpin,
+    mut heads: impl Stream<Item = node_client::Result<Head>> + Unpin,
+    account: u64,
+    expires_at: u64,
+) -> Result<(), String>
+where
+    Asked: Future<Output = Result<Option<u64>, String>>,
+{
+    let mut expired = false;
     loop {
-        match account_of(node, node.key()).await? {
+        match holder().await? {
             Some(held) if held == account => return Ok(()),
             Some(other) => return Err(format!("the key went onto account {other}, not {account}")),
-            None if tokio::time::Instant::now() > deadline => {
+            None if expired => {
                 return Err(
                     "the key request did not land in 300 s; log in again for a new one".into(),
                 );
             }
-            None => tokio::time::sleep(POLL).await,
+            None => expired = passed(&mut changes, &mut heads, expires_at).await?,
         }
     }
+}
+
+async fn passed(
+    changes: &mut (impl Stream<Item = node_client::Result<Change>> + Unpin),
+    heads: &mut (impl Stream<Item = node_client::Result<Head>> + Unpin),
+    expires_at: u64,
+) -> Result<bool, String> {
+    loop {
+        tokio::select! {
+            change = changes.next() => return heard(change).map(|_| false),
+            head = heads.next() => {
+                if heard(head)?.time > expires_at {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+}
+
+fn heard<T>(said: Option<node_client::Result<T>>) -> Result<T, String> {
+    said.ok_or("the node closed the connection; log in again")?
+        .map_err(|error| crate::with_causes(&error))
 }
 
 fn parse_consent(json: &str) -> Result<Consent, String> {
@@ -234,7 +294,98 @@ fn parse_consent(json: &str) -> Result<Consent, String> {
 
 #[cfg(test)]
 mod tests {
+    use futures::{FutureExt as _, stream};
+
     use super::*;
+
+    const AGENT: u64 = 40;
+
+    fn change(height: u64) -> node_client::Result<Change> {
+        Ok(Change {
+            height,
+            root: abi::Root::ZERO,
+            writes: Vec::new(),
+        })
+    }
+
+    async fn unheld() -> Result<Option<u64>, String> {
+        Ok(None)
+    }
+
+    fn head(time: u64) -> node_client::Result<Head> {
+        Ok(Head {
+            height: time,
+            id: [0; 32],
+            time,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_login_ends_on_the_change_that_puts_the_key_on() {
+        let changes = stream::iter([change(7), change(8), change(9)]).chain(stream::pending());
+        let heads = stream::pending();
+        let asks = std::cell::Cell::new(0);
+        let holder = async || {
+            asks.set(asks.get() + 1);
+            Ok((asks.get() > 3).then_some(AGENT))
+        };
+        joined(holder, changes, heads, AGENT, 300).await.unwrap();
+        assert_eq!(asks.get(), 4, "asked once at first, and once a change");
+    }
+
+    #[tokio::test]
+    async fn a_login_gives_up_at_the_first_block_identity_refuses_the_key_in() {
+        let last = stream::iter([head(299), head(300)]).chain(stream::pending());
+        let waiting = joined(unheld, stream::pending(), last, AGENT, 300).now_or_never();
+        assert!(
+            waiting.is_none(),
+            "identity takes the key in this block yet"
+        );
+        let past = stream::iter([head(300), head(301)]).chain(stream::pending());
+        let refused = joined(unheld, stream::pending(), past, AGENT, 300).await;
+        assert!(refused.unwrap_err().contains("did not land"));
+    }
+
+    #[tokio::test]
+    async fn a_key_that_landed_in_time_is_seen_though_the_block_past_its_end_is_heard_first() {
+        let past = stream::iter([head(301)]).chain(stream::pending());
+        let asks = std::cell::Cell::new(0);
+        let holder = async || {
+            asks.set(asks.get() + 1);
+            Ok((asks.get() > 1).then_some(AGENT))
+        };
+        joined(holder, stream::pending(), past, AGENT, 300)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_login_ends_with_its_connection_and_says_so() {
+        let refused = joined(unheld, stream::empty(), stream::pending(), AGENT, 300).await;
+        assert!(refused.unwrap_err().contains("closed the connection"));
+    }
+
+    #[test]
+    fn a_key_requests_proof_covers_its_end() {
+        use commonware_cryptography::{Signer as _, ed25519};
+        let key = ed25519::PrivateKey::from_seed(3);
+        let request = key_request("loopback", &key, 5, AGENT, "git", 300);
+        let Op::AddKey { consent, .. } = abi::decode(&hex::decode(request).unwrap()).unwrap()
+        else {
+            panic!("a key request adds a key");
+        };
+        assert_eq!(consent.expires_at, 300);
+        let admission = identity_contract::Admission {
+            network: b"loopback".to_vec(),
+            scheme: abi::Scheme::Ed25519,
+            key: consent.key,
+            generation: 5,
+            account: AGENT,
+            expires_at: 300,
+        };
+        let proof = key.sign(identity_contract::CONSENT_NAMESPACE, &admission.preimage());
+        assert_eq!(consent.proof, proof.as_ref().to_vec());
+    }
 
     #[test]
     fn codes_and_fingerprints_read_as_the_app_shows_them() {

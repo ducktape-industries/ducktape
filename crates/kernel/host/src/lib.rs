@@ -9,12 +9,13 @@ pub mod protocol;
 mod reads;
 mod scheduling;
 mod snapshot;
+pub mod trial;
 mod unit;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 pub use abi::Roles;
 use abi::{
@@ -89,6 +90,19 @@ fn log_unadmitted(height: u64, entry: &programs::Entry, refusal: &Refusal) {
     );
 }
 
+fn log_unfollowed(height: u64, program: &str, (from, to): (&str, &str), refusal: &Refusal) {
+    tracing::warn!(
+        target: "ducktape::programs",
+        event = "rename_unfollowed",
+        height,
+        program,
+        from,
+        to,
+        reason = %refusal.reason,
+        sentence = %refusal.sentence,
+    );
+}
+
 fn roster_of(bytes: &[u8]) -> std::result::Result<Vec<programs::Entry>, Refusal> {
     match abi::decode::<kernel::programs::Reply>(bytes)? {
         kernel::programs::Reply::Programs(entries) => Ok(entries),
@@ -99,29 +113,17 @@ fn roster_of(bytes: &[u8]) -> std::result::Result<Vec<programs::Entry>, Refusal>
     }
 }
 
-fn unadmitted_at(view: &View<'_>, key: &[u8]) -> Result<Option<namespace::Unadmitted>> {
-    view.get(NETWORK, key)?
-        .map(|row| abi::decode(&row).map_err(corrupt))
-        .transpose()
+fn unadmitted_in(view: &View<'_>) -> Result<BTreeMap<ProgramId, namespace::Unadmitted>> {
+    view.scan(NETWORK, &Scan::prefix(namespace::UNADMITTED))?
+        .into_iter()
+        .map(|row| {
+            let program = program_id(row.key[namespace::UNADMITTED.len()..].to_vec())?;
+            Ok((program, abi::decode(&row.value).map_err(corrupt)?))
+        })
+        .collect()
 }
 
-fn left_the_roster(
-    view: &View<'_>,
-    wanted: &BTreeSet<ProgramId>,
-    held: &BTreeSet<ProgramId>,
-) -> Result<Vec<Vec<u8>>> {
-    let mut gone = Vec::new();
-    for row in view.scan(NETWORK, &Scan::prefix(namespace::UNADMITTED))? {
-        let program = program_id(row.key[namespace::UNADMITTED.len()..].to_vec())?;
-        let listed = wanted.contains(&program) || held.contains(&program);
-        if !listed {
-            gone.push(row.key);
-        }
-    }
-    Ok(gone)
-}
-
-pub(crate) fn deepest_nesting(measured_depth_from: u64, height: u64) -> u32 {
+fn deepest_nesting(measured_depth_from: u64, height: u64) -> u32 {
     let measured = height >= measured_depth_from;
     match measured {
         true => MAX_DEPTH,
@@ -447,7 +449,7 @@ impl ForkParent {
         self.tip
     }
 
-    pub async fn branch<E>(self, context: E, dir: &Path, network: &str) -> Result<()>
+    pub async fn branch<E>(self, context: E, dir: &Path, network: &str, now: u64) -> Result<()>
     where
         E: Context + Spawner,
     {
@@ -465,7 +467,7 @@ impl ForkParent {
         let branch = record.fork.as_ref().ok_or(Error::ProtocolHistory)?;
         self.storage.fork_to(&dir.join(STATE_DIR), network)?;
         self.blobs.link(&dir.join(BLOBS_DIR))?;
-        let host = Host::recover(context, network, dir, Some(proof.copied_rows())).await?;
+        let host = Host::recover(context, network, dir, Some(proof.copied_rows()), now).await?;
         if host.tip()? != branch.tip || host.schedule() != self.schedule {
             return Err(Error::ProtocolHistory);
         }
@@ -872,8 +874,8 @@ where
     /// Opens the store `name` a founding or a join left in `dir`. A store at
     /// no height was never founded here, and is refused before any of its
     /// commitments opens: the commitments under `name` stay as they are.
-    pub async fn open(context: E, name: &str, dir: &Path) -> Result<Host<E>> {
-        Self::recover(context, name, dir, None).await
+    pub async fn open(context: E, name: &str, dir: &Path, now: u64) -> Result<Host<E>> {
+        Self::recover(context, name, dir, None, now).await
     }
 
     pub async fn recover(
@@ -881,9 +883,10 @@ where
         name: &str,
         dir: &Path,
         proof: Option<protocol::Verified>,
+        now: u64,
     ) -> Result<Host<E>> {
         let storage = Storage::open(&dir.join(STATE_DIR))?;
-        Box::pin(Host::recover_over(context, name, dir, storage, proof)).await
+        Box::pin(Host::recover_over(context, name, dir, storage, proof, now)).await
     }
 
     pub async fn recover_over(
@@ -892,6 +895,7 @@ where
         dir: &Path,
         storage: Storage,
         proof: Option<protocol::Verified>,
+        now: u64,
     ) -> Result<Host<E>> {
         let height = storage.height()?.ok_or(Error::Unfounded)?;
         let protocol =
@@ -937,7 +941,7 @@ where
         };
         let (blobs, loaded, protocol) = code.map_err(Error::Unloaded)??;
         let mut host = Host::assemble(store, blobs, loaded, protocol)?;
-        host.learn_renames().await?;
+        host.learn_renames(now).await?;
         Ok(host)
     }
 
@@ -1092,13 +1096,10 @@ where
         Ok(host)
     }
 
-    pub async fn learn_renames(&mut self) -> Result<()> {
+    pub async fn learn_renames(&mut self, now: u64) -> Result<()> {
         let height = self.height()?;
-        let now = self.store.clock().current();
-        let time = now.duration_since(UNIX_EPOCH).unwrap_or_default();
-        let time = time.as_millis() as u64;
         let (overlay, stage) = (Overlay::default(), Stage::default());
-        let asked = match self.renames(height, time, &overlay, &stage).await {
+        let asked = match self.renames(height, now, &overlay, &stage).await {
             Err(Error::BlobUnavailable(_)) => return Ok(()),
             asked => asked?,
         };
@@ -1375,76 +1376,17 @@ where
         overlay: &mut Overlay,
         stage: &Stage,
     ) -> Result<()> {
-        let kernel::validators::Reply::Members(members) = self
-            .ask_validators(
-                abi::kernel::validators::Read::Members,
-                height,
-                time,
-                overlay,
-                stage,
-            )
-            .await?
-        else {
-            return Err(Error::Corrupt(
-                "the validators program answered Members with another reply".into(),
-            ));
-        };
-        // every mesh is sized for the cap, so no node could track such an
-        // epoch: the block that closes the one before is not applied, and
-        // as that block is final the network halts there and is founded again
-        let cap = member_cap_of(&self.store.view(vec![&*overlay]))?;
-        if members.len() > cap as usize {
-            return Err(Error::Corrupt(format!(
-                "the validators program seats {} members for epoch {epoch}, past the network's \
-                 cap of {cap}",
-                members.len()
-            )));
-        }
-        let kernel::validators::Reply::Validators(seated) = self
-            .ask_validators(
-                abi::kernel::validators::Read::Validators,
-                height,
-                time,
-                overlay,
-                stage,
-            )
-            .await?
-        else {
-            return Err(Error::Corrupt(
-                "the validators program answered Validators with another reply".into(),
-            ));
-        };
+        let trial::Seats {
+            members,
+            validators,
+        } = self.seats_for(epoch, height, time, overlay, stage).await?;
         overlay.set(NETWORK, namespace::epoch(epoch), abi::encode(&members));
         overlay.set(
             NETWORK,
             namespace::epoch_validators(epoch),
-            abi::encode(&seated),
+            abi::encode(&validators),
         );
         Ok(())
-    }
-
-    async fn ask_validators(
-        &self,
-        query: abi::kernel::validators::Read,
-        height: u64,
-        time: u64,
-        overlay: &Overlay,
-        stage: &Stage,
-    ) -> Result<kernel::validators::Reply> {
-        let reply = unit::kernel_read(
-            self.world(height, time),
-            vec![overlay],
-            stage,
-            abi::kernel::Read::Validators(query.clone()),
-            &mut self.loaded.limits().fuel,
-        )
-        .await?;
-        let bytes = reply.map_err(|refusal| {
-            Error::Corrupt(format!(
-                "the validators program refused {query:?}: {refusal}"
-            ))
-        })?;
-        abi::decode(&bytes).map_err(corrupt)
     }
 
     pub fn genesis(&self) -> [u8; 32] {
@@ -1482,7 +1424,9 @@ where
         let mut overlay = Overlay::default();
         let mut stage = Stage::default();
         let settled = std::mem::replace(&mut self.settled, Settled::Stale);
-        let (admissions, settled) = if settled.due(block.height) {
+        let refreshes =
+            settled.due(block.height) || trial::opens(self.protocol.schedule, block.height);
+        let (admissions, settled) = if refreshes {
             self.refresh_programs(block.height, block.time, &mut overlay, &mut stage)
                 .await?
         } else {
@@ -2711,42 +2655,32 @@ where
         overlay: &mut Overlay,
         stage: &mut Stage,
     ) -> Result<(Vec<Receipt>, bool)> {
-        let reply = unit::kernel_read(
-            self.world(height, time),
-            vec![&*overlay],
-            &*stage,
-            abi::kernel::Read::Programs(abi::kernel::programs::Read::At(height)),
-            &mut self.loaded.limits().fuel,
-        )
-        .await?;
-        let entries = match reply.and_then(|bytes| roster_of(&bytes)) {
-            Ok(entries) => entries,
-            Err(refusal) => {
-                self.log_roster(height, refusal);
-                return Ok((Vec::new(), false));
-            }
-        };
-        let roles = match self
-            .roster_roles(&entries, height, time, overlay, stage)
+        let trial::Roster {
+            entries,
+            roles: named,
+        } = match self
+            .roster(&self.roles, height, time, overlay, stage)
             .await?
         {
-            Ok(roles) => roles,
+            Ok(roster) => roster,
             Err(refusal) => {
                 self.log_roster(height, refusal);
                 return Ok((Vec::new(), false));
             }
         };
-        self.roster_streak = 0;
         let roster: [u8; 32] = Sha256::digest(abi::encode(&entries)).into();
-        let keeps_refusals = self
-            .protocol
-            .schedule
-            .runs(height, Version::Bulk);
+        let keeps_refusals = self.protocol.schedule.runs(height, Version::Bulk);
+        let tried = self.protocol.schedule.runs(height, Version::Trial);
+        let refused = match keeps_refusals {
+            true => unadmitted_in(&View::new(self.store.storage(), vec![&*overlay]))?,
+            false => BTreeMap::new(),
+        };
         let mut running = programs_of(&View::new(self.store.storage(), vec![&*overlay]))?;
         let mut receipts = Vec::new();
         let mut wanted = BTreeSet::new();
         let mut changed = Vec::new();
         let mut held = BTreeSet::new();
+        let mut waiting = Vec::new();
         let mut accepted = Vec::new();
         let mut whole = true;
         for (from, to) in renaming(asked, &running, &entries) {
@@ -2757,10 +2691,10 @@ where
             let mut refusal = refused_with(&account);
             let mut told = vec![account];
             if refusal.is_none() && height >= self.renamed_from {
-                let followers = self
+                let (followers, held_by) = self
                     .tell_renamed((&from, &to), &running, height, time, overlay, stage)
                     .await?;
-                refusal = followers.iter().find_map(refused_with);
+                refusal = held_by;
                 told.extend(followers);
             }
             match refusal {
@@ -2771,13 +2705,22 @@ where
                 Some(refusal) => {
                     overlay.restore(mark);
                     self.log_rename(height, &from, &to, &refusal);
-                    held.insert(from);
-                    held.insert(to);
+                    held.extend([from.clone(), to.clone()]);
+                    waiting.push((to, from));
                     whole = false;
                 }
             }
             receipts.extend(told);
         }
+        let named = match tried {
+            true => {
+                let followed = trial::renamed(&self.roles, &accepted);
+                self.roles = trial::renamed(&followed, &waiting);
+                trial::renamed(&named, &waiting)
+            }
+            false => named,
+        };
+        let codes = trial::codes_named(&entries, &waiting);
         for (from, to) in accepted {
             self.rename(&from, &to, &mut running, overlay);
             changed.push(from);
@@ -2793,72 +2736,96 @@ where
                 .source()
                 .readable_in(&entry.code, height, time, overlay, stage)
                 .await?;
-            if !readable {
+            let waits_for_its_code = !readable && !tried;
+            if waits_for_its_code {
                 whole = false;
                 continue;
             }
             wanted.insert(entry.program.clone());
-            match running.get(&entry.program) {
-                Some(code) if *code == entry.code => {}
-                Some(_) => {
-                    receipts.push(self.swap(&entry, overlay, stage)?);
-                    changed.push(entry.program.clone());
+            let key = namespace::unadmitted(&entry.program);
+            let kept = refused.get(&entry.program);
+            let replaced = running.get(&entry.program);
+            let already_runs = replaced == Some(&entry.code);
+            if already_runs {
+                let outlived = tried && kept.is_some();
+                if outlived {
+                    overlay.delete(NETWORK, key);
                 }
-                None => {
-                    let key = namespace::unadmitted(&entry.program);
-                    let kept = match keeps_refusals {
-                        true => unadmitted_at(
-                            &View::new(self.store.storage(), vec![&*overlay]),
-                            &key,
-                        )?,
-                        false => None,
+                continue;
+            }
+            let swaps_untried = replaced.is_some() && !tried;
+            if swaps_untried {
+                receipts.push(self.swap(&entry, overlay, stage)?);
+                changed.push(entry.program.clone());
+                continue;
+            }
+            let decided_by = match tried {
+                true => trial::decided_by(roster, &named, &self.roles, readable),
+                false => roster,
+            };
+            let refused_by_the_same =
+                kept.is_some_and(|kept| kept.code == entry.code && kept.roster == decided_by);
+            if refused_by_the_same {
+                continue;
+            }
+            let (told, refusal) = match (readable, replaced) {
+                (false, _) => trial::unreadable(&entry),
+                (true, Some(_)) => {
+                    Box::pin(self.upgrade(&entry, &named, height, time, overlay, stage)).await?
+                }
+                (true, None) => {
+                    Box::pin(self.admission(&entry, height, time, overlay, stage)).await?
+                }
+            };
+            receipts.extend(told);
+            match (refusal, keeps_refusals) {
+                (None, _) => {
+                    self.admission_streaks.remove(&entry.program);
+                    if kept.is_some() {
+                        overlay.delete(NETWORK, key);
+                    }
+                    if replaced.is_some() {
+                        changed.push(entry.program.clone());
+                    }
+                }
+                (Some(refusal), false) => {
+                    self.log_admission_streak(height, &entry, &refusal);
+                    whole = false;
+                }
+                (Some(refusal), true) => {
+                    log_unadmitted(height, &entry, &refusal);
+                    let unadmitted = namespace::Unadmitted {
+                        code: entry.code,
+                        roster: decided_by,
+                        refusal,
                     };
-                    let refused_under_this_roster = kept
-                        .as_ref()
-                        .is_some_and(|kept| kept.code == entry.code && kept.roster == roster);
-                    if refused_under_this_roster {
-                        continue;
-                    }
-                    let (told, refusal) =
-                        Box::pin(self.admission(&entry, height, time, overlay, stage)).await?;
-                    receipts.extend(told);
-                    match (refusal, keeps_refusals) {
-                        (None, _) => {
-                            self.admission_streaks.remove(&entry.program);
-                            if kept.is_some() {
-                                overlay.delete(NETWORK, key);
-                            }
-                        }
-                        (Some(refusal), false) => {
-                            self.log_admission_streak(height, &entry, &refusal);
-                            whole = false;
-                        }
-                        (Some(refusal), true) => {
-                            log_unadmitted(height, &entry, &refusal);
-                            let unadmitted = namespace::Unadmitted {
-                                code: entry.code,
-                                roster,
-                                refusal,
-                            };
-                            overlay.set(NETWORK, key, abi::encode(&unadmitted));
-                        }
-                    }
+                    overlay.set(NETWORK, key, abi::encode(&unadmitted));
                 }
             }
         }
-        let gone = match keeps_refusals {
-            true => left_the_roster(
-                &View::new(self.store.storage(), vec![&*overlay]),
-                &wanted,
-                &held,
-            )?,
-            false => Vec::new(),
+        let (roles, refusal) = match tried {
+            true => {
+                self.roles_that_answer(named, &codes, height, time, overlay, stage)
+                    .await?
+            }
+            false => (named, None),
         };
-        for key in gone {
-            overlay.delete(NETWORK, key);
+        match refusal {
+            None => self.roster_streak = 0,
+            Some(refusal) => {
+                self.log_roster(height, refusal);
+                whole = false;
+            }
+        }
+        for program in refused.keys() {
+            let left = !wanted.contains(program) && !held.contains(program);
+            if left {
+                overlay.delete(NETWORK, namespace::unadmitted(program));
+            }
         }
         for program in running.keys() {
-            let dropped = !wanted.contains(program) && !held.contains(program);
+            let fills_a_role = tried && trial::fills_a_role(&roles, program);
+            let dropped = !wanted.contains(program) && !held.contains(program) && !fills_a_role;
             if dropped {
                 overlay.delete(PROGRAMS, program.clone().into_bytes());
                 if self.loaded.placed(program) {
@@ -2907,46 +2874,6 @@ where
             .collect();
         self.loaded.prepare(&scheduled, &self.blobs);
         Ok(())
-    }
-
-    async fn roster_roles(
-        &self,
-        entries: &[programs::Entry],
-        height: u64,
-        time: u64,
-        overlay: &Overlay,
-        stage: &Stage,
-    ) -> Result<std::result::Result<Roles, Refusal>> {
-        let reply = unit::kernel_read(
-            self.world(height, time),
-            vec![overlay],
-            stage,
-            abi::kernel::Read::Programs(abi::kernel::programs::Read::Roles),
-            &mut self.loaded.limits().fuel,
-        )
-        .await?;
-        Ok(reply.and_then(|bytes| {
-            let roles = match abi::decode::<kernel::programs::Reply>(&bytes) {
-                Ok(kernel::programs::Reply::Roles(roles)) => roles,
-                Ok(_) | Err(_) => {
-                    return Err(Refusal::new(
-                        reason::UNEXPECTED_REPLY,
-                        "the programs role answered Roles with another reply",
-                    ));
-                }
-            };
-            roles.filled()?;
-            let unlisted = roles
-                .iter()
-                .find(|(_, program)| !entries.iter().any(|entry| entry.program == **program));
-            match unlisted {
-                Some((role, program)) => Err(Refusal::new(
-                    reason::INVALID_INPUT,
-                    format!("the {role} role names {program}, which the roster does not run"),
-                )),
-                None => Ok(roles),
-            }
-        }))
     }
 
     fn fill_roles(&mut self, roles: Roles, overlay: &mut Overlay) -> Result<()> {
@@ -3228,7 +3155,8 @@ where
         time: u64,
         overlay: &mut Overlay,
         stage: &mut Stage,
-    ) -> Result<Vec<Receipt>> {
+    ) -> Result<trial::Landing> {
+        let any_refusal_holds = !self.protocol.schedule.runs(height, Version::Trial);
         let mut receipts = Vec::new();
         for program in running.keys() {
             let follows = self
@@ -3252,17 +3180,24 @@ where
                 from: from.to_owned(),
                 to: to.to_owned(),
             };
+            let mark = overlay.checkpoint();
             let receipt = self
                 .source()
                 .run(program, call, env, overlay, stage)
                 .await?;
-            let refused = refused_with(&receipt).is_some();
+            let refusal = refused_with(&receipt);
             receipts.push(receipt);
-            if refused {
-                break;
+            let holds = any_refusal_holds || trial::fills_a_role(&self.roles, program);
+            match (refusal, holds) {
+                (None, _) => {}
+                (Some(refusal), true) => return Ok((receipts, Some(refusal))),
+                (Some(refusal), false) => {
+                    overlay.restore(mark);
+                    log_unfollowed(height, program, (from, to), &refusal);
+                }
             }
         }
-        Ok(receipts)
+        Ok((receipts, None))
     }
 
     async fn tell_identity(
@@ -3309,17 +3244,7 @@ where
             Err(refusal) => return Ok(rejected(&entry.program, refusal)),
         };
         self.loaded.admit(entry.program.clone(), entry.code, module);
-        overlay.set(
-            PROGRAMS,
-            entry.program.clone().into_bytes(),
-            abi::encode(&entry.code),
-        );
-        Ok(Receipt {
-            program: entry.program.clone(),
-            outcome: Outcome::Applied { output: Vec::new() },
-            events: Vec::new(),
-            nested: Vec::new(),
-        })
+        Ok(trial::landed(entry, overlay))
     }
 
     fn load(

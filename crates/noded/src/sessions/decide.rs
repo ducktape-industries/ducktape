@@ -1,7 +1,7 @@
 //! What the sessions worker does after a block, decided from what the role says alone: claim an
 //! open session when this member's turn has come, lead one the role names it for, pass a led
 //! session its new row, and stop leading one the role no longer names it for.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use abi::session::{Row, Session};
 use sha2::{Digest as _, Sha256};
@@ -10,6 +10,16 @@ pub(crate) struct Reading {
     pub height: u64,
     pub members: Vec<Vec<u8>>,
     pub sessions: Vec<(Session, Row)>,
+}
+
+impl Reading {
+    /// The key of the node the role names to lead each session that has a leader.
+    pub fn leaders(&self) -> BTreeMap<Session, Vec<u8>> {
+        self.sessions
+            .iter()
+            .filter_map(|(session, row)| Some((session.clone(), row.leader.clone()?)))
+            .collect()
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]

@@ -96,6 +96,16 @@ pub struct Held {
     pub ending: Ending,
 }
 
+impl Held {
+    pub fn unheld(head: Response) -> Held {
+        Held {
+            head,
+            hold: None,
+            ending: Box::pin(futures::future::pending()),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
     Transient(&'static str),
@@ -120,17 +130,10 @@ pub trait Exchange: Clone + Send + Sync + 'static {
         request: Request,
     ) -> impl Future<Output = std::result::Result<Response, Self::Error>> + Send;
 
-    fn hold(&self) -> impl Future<Output = std::result::Result<Held, Self::Error>> + Send {
-        async move {
-            let head = self.exchange(Request::Head).await?;
-            let unheld: Ending = Box::pin(futures::future::pending());
-            Ok(Held {
-                head,
-                hold: None,
-                ending: unheld,
-            })
-        }
-    }
+    fn hold(
+        &self,
+        past: Option<u64>,
+    ) -> impl Future<Output = std::result::Result<Held, Self::Error>> + Send;
 
     fn stream_blobs(
         &self,
@@ -232,12 +235,7 @@ pub async fn ahead<E: Context, X: Exchange>(
         exchange,
         pause,
     };
-    let mut now = crate::head(&asking).await?;
-    while now.tip.height <= past {
-        asking.context.sleep(asking.pause).await;
-        now = crate::head(&asking).await?;
-    }
-    Ok(())
+    held_head(&asking, Some(past)).await.map(drop)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -549,15 +547,10 @@ async fn adopted_head<E: Context, X: Exchange>(
     let mut retargets: u64 = 0;
     let mut ended: u64 = 0;
     loop {
-        let (head, number, hold) = held_head(asking).await?;
+        let (head, number, hold) = held_head(asking, past).await?;
         let anchor_names_the_tip = head.anchor.names(head.tip);
         if !anchor_names_the_tip {
             return Err(Error::Head);
-        }
-        let behind = past.is_some_and(|past| head.tip.height <= past);
-        if behind {
-            asking.context.sleep(asking.pause).await;
-            continue;
         }
         let synced = synced_to(context, name, asking, &head.targets, number, hold, open).await;
         let error = match synced {
@@ -733,8 +726,9 @@ async fn head<E: Context, X: Exchange>(asking: &Asking<E, X>) -> Result<Head> {
 
 async fn held_head<E: Context, X: Exchange>(
     asking: &Asking<E, X>,
+    past: Option<u64>,
 ) -> Result<(Head, Option<u64>, Ending)> {
-    let held = asking.held().await?;
+    let held = asking.held(past).await?;
     match held.head {
         Response::Head(head) => Ok((head, held.hold, held.ending)),
         Response::Refused(refusal) => Err(Error::Refused(refusal)),
@@ -897,10 +891,10 @@ impl<E: Context, X: Exchange> Asking<E, X> {
         }
     }
 
-    async fn held(&self) -> Result<Held> {
+    async fn held(&self, past: Option<u64>) -> Result<Held> {
         let mut attempts: u64 = 0;
         loop {
-            let error = match self.exchange.hold().await {
+            let error = match self.exchange.hold(past).await {
                 Ok(held) => return Ok(held),
                 Err(error) => error,
             };

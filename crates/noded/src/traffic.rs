@@ -100,15 +100,17 @@ fn peers(
         .take(limit)
         .map(|status| {
             let local = status.key.as_slice() == halo.me().as_ref();
-            let paths = PublicKey::decode(Copying(status.key.as_slice())).ok().map(|key| {
-                halo.paths(&key)
-                    .into_iter()
-                    .map(|path| match path {
-                        halo::Path::Direct => PeerPath::Direct,
-                        halo::Path::Relayed => PeerPath::Relayed,
-                    })
-                    .collect()
-            });
+            let paths = PublicKey::decode(Copying(status.key.as_slice()))
+                .ok()
+                .map(|key| {
+                    halo.paths(&key)
+                        .into_iter()
+                        .map(|path| match path {
+                            halo::Path::Direct => PeerPath::Direct,
+                            halo::Path::Relayed => PeerPath::Relayed,
+                        })
+                        .collect()
+                });
             Peer {
                 status,
                 local,

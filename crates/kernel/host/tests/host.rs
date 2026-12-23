@@ -157,7 +157,7 @@ async fn found(context: Ctx, name: &str, dir: &Path, genesis: Genesis) -> Host<C
 async fn restart(context: Ctx, dir: &Path, host: Host<Ctx>) -> Host<Ctx> {
     let root = host.root().unwrap();
     drop(host);
-    let reopened = Host::open(context, "net", dir).await.unwrap();
+    let reopened = Host::open(context, "net", dir, TIME).await.unwrap();
     assert_eq!(reopened.root().unwrap(), root);
     reopened
 }
@@ -492,7 +492,7 @@ fn founding_admits_every_program_and_the_host_reopens() {
         let host_tip = host.tip().unwrap();
         drop(host);
 
-        let reopened = Host::open(context.child("reopen"), "net", dir.path())
+        let reopened = Host::open(context.child("reopen"), "net", dir.path(), TIME)
             .await
             .unwrap();
         assert_eq!(reopened.root().unwrap(), applied.root);
@@ -527,7 +527,11 @@ fn founding_opens_every_programs_commitment_together_as_a_restart_does() {
         let founded = Host::found(founding, "net", dir.path(), block_id(0), standard()).await;
         drop(founded.unwrap());
         let restarting = context.child("reopen");
-        drop(Host::open(restarting, "net", dir.path()).await.unwrap());
+        drop(
+            Host::open(restarting, "net", dir.path(), TIME)
+                .await
+                .unwrap(),
+        );
         let encoded = context.encode();
         let opened = |host: &str| -> u64 {
             let task = format!("name=\"{host}_opening\"");
@@ -820,7 +824,7 @@ fn the_roster_moves_a_role_at_its_height_and_refuses_a_table_it_cannot_run() {
         assert_eq!(host.roles(), &moved);
 
         drop(host);
-        let reopened = Host::open(context.child("reopen"), "net", dir.path())
+        let reopened = Host::open(context.child("reopen"), "net", dir.path(), TIME)
             .await
             .unwrap();
         assert_eq!(reopened.roles(), &moved);
@@ -1078,14 +1082,14 @@ fn an_unfounded_store_is_refused_before_its_commitments_open() {
         let state = dir.path().join("state");
         std::fs::rename(&state, backup.path().join("state")).unwrap();
 
-        let refused = Host::open(context.child("unfounded"), "net", dir.path())
+        let refused = Host::open(context.child("unfounded"), "net", dir.path(), TIME)
             .await
             .err();
         assert!(matches!(refused, Some(Error::Unfounded)), "{refused:?}");
 
         let _ = std::fs::remove_dir_all(&state);
         std::fs::rename(backup.path().join("state"), &state).unwrap();
-        let restored = Host::open(context.child("restored"), "net", dir.path())
+        let restored = Host::open(context.child("restored"), "net", dir.path(), TIME)
             .await
             .unwrap();
         assert_eq!(restored.root().unwrap(), root);
@@ -1209,7 +1213,7 @@ fn founding_refuses_a_program_that_does_not_admit() {
 
         let dir = tempfile::tempdir().unwrap();
         assert!(matches!(
-            Host::open(context.child("empty"), "d", dir.path()).await,
+            Host::open(context.child("empty"), "d", dir.path(), TIME).await,
             Err(Error::Unfounded)
         ));
     });
@@ -2180,17 +2184,25 @@ fn a_program_reads_a_put_blob_only_once_a_quorum_holds_its_bundle() {
 fn an_epoch_is_recorded_as_the_block_ending_the_one_before_commits() {
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();
-        let mut host = found(context, "net", dir.path(), standard()).await;
-        let founding = vec![member(b"v1", "v1:1")];
+        let [v1, v2, r3] = [1, 2, 3].map(|seed| {
+            let key = ed25519::PrivateKey::from_seed(seed).public_key();
+            key.as_ref().to_vec()
+        });
+        let founding = vec![member(&v1, "v1:1")];
+        let genesis = Genesis {
+            validators: founding.clone(),
+            ..standard()
+        };
+        let mut host = found(context, "net", dir.path(), genesis).await;
         let members = vec![
-            member(b"v1", "v1:1"),
-            member(b"v2", "v2:2"),
-            member(b"r3", "r3:3"),
+            member(&v1, "v1:1"),
+            member(&v2, "v2:2"),
+            member(&r3, "r3:3"),
         ];
-        let keys = vec![b"v1".to_vec(), b"v2".to_vec()];
+        let keys = vec![v1.clone(), v2.clone()];
 
         host.apply(block(1, Vec::new())).await.unwrap();
-        let seating = vec![enroll(b"v2", "v2:2"), enroll(b"r3", "r3:3"), promote(b"v2")];
+        let seating = vec![enroll(&v2, "v2:2"), enroll(&r3, "r3:3"), promote(&v2)];
         let applied = host.apply(block(2, seating)).await.unwrap();
         let outcomes: Vec<Outcome> = applied
             .submissions
@@ -2202,7 +2214,7 @@ fn an_epoch_is_recorded_as_the_block_ending_the_one_before_commits() {
         assert_eq!(host.epoch_members(0).unwrap(), Some(founding.clone()));
         assert_eq!(
             host.epoch_validators(0).unwrap(),
-            Some(vec![b"v1".to_vec()])
+            Some(vec![v1.clone()])
         );
         assert_eq!(host.epoch_members(1).unwrap(), None);
         assert_eq!(host.epoch_validators(1).unwrap(), None);
@@ -2358,6 +2370,14 @@ fn the_roster_admits_swaps_and_drops_programs() {
                 receipt(
                     "bad",
                     Outcome::Rejected(Refusal::new("probe", "no")),
+                    vec![]
+                ),
+                receipt(
+                    "ghost",
+                    Outcome::Rejected(Refusal::new(
+                        reason::NOT_FOUND,
+                        format!("code {} is no blob this network holds", "09".repeat(32))
+                    )),
                     vec![]
                 ),
             ]
@@ -3524,7 +3544,7 @@ fn a_block_that_drops_a_program_and_tears_leaves_it_nothing_once_reopened() {
     });
     deterministic::Runner::from(checkpoint).start(|context| async move {
         *context.storage_fault_config().write() = deterministic::FaultConfig::default();
-        let mut host = Host::open(context.child("reopened"), "net", dir.path())
+        let mut host = Host::open(context.child("reopened"), "net", dir.path(), TIME)
             .await
             .unwrap();
         assert_eq!(host.store().height().unwrap(), Some(4));
@@ -3629,22 +3649,20 @@ fn the_cap_is_recorded_at_founding_and_read_on_open() {
 }
 
 #[test]
-fn an_epoch_seating_more_members_than_the_cap_is_not_applied() {
+fn an_epoch_seating_more_members_than_the_cap_keeps_the_seats_before_it() {
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();
         let mut founding = standard();
         founding.member_cap = 2;
         let mut host = found(context, "net", dir.path(), founding).await;
-        let past_the_cap = vec![enroll(b"v2", "v2:2"), enroll(b"r3", "r3:3"), promote(b"v2")];
+        let past_the_cap = vec![enroll(b"v2", "v2:2"), enroll(b"r3", "r3:3")];
         host.apply(block(1, past_the_cap)).await.unwrap();
         host.apply(block(2, Vec::new())).await.unwrap();
-        let tip = host.tip().unwrap();
-        let closing = host.apply(block(3, Vec::new())).await;
-        assert!(
-            matches!(&closing, Err(Error::Corrupt(why)) if why.contains("seats 3 members for epoch 1")),
-            "{closing:?}"
+        host.apply(block(3, Vec::new())).await.unwrap();
+        assert_eq!(
+            host.epoch_members(1).unwrap(),
+            Some(vec![member(b"v1", "v1:1")])
         );
-        assert_eq!(host.tip().unwrap(), tip);
     });
 }
 
@@ -4831,7 +4849,7 @@ fn a_host_opens_again_while_something_else_still_has_its_blob_store() {
         host.apply(block(1, Vec::new())).await.unwrap();
         let blobs = host.blobs().clone();
         drop(host);
-        let reopened = Host::open(context.child("reopen"), "net", dir.path())
+        let reopened = Host::open(context.child("reopen"), "net", dir.path(), TIME)
             .await
             .unwrap();
         assert_eq!(reopened.height().unwrap(), 1);

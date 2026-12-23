@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use commonware_runtime::mocks::Channel;
@@ -9,6 +10,7 @@ use commonware_runtime::{
 use consensus::{Cadence, Timeouts};
 
 use super::{Linked, Sink, Stream};
+use crate::handshake::tests::started_a_day_ahead;
 use crate::mesh::{link_timeout, ping_frequency};
 
 const IDLE: Duration = Duration::from_secs(20);
@@ -163,5 +165,20 @@ fn at_five_second_blocks_an_idle_link_pinged_every_five_block_times_stays_up() {
         }
 
         assert_eq!(seconds_since(&context, start), 300);
+    });
+}
+
+#[test]
+fn a_redial_the_mesh_waits_for_comes_on_time_when_the_clock_is_set_back_before_it() {
+    deterministic::Runner::timed(Duration::from_secs(60)).start(|context| async move {
+        let (node, ahead) = started_a_day_ahead(&context);
+        let mesh = Linked::new(node, IDLE);
+        let start = context.current();
+        let redial = mesh.current() + Duration::from_secs(2);
+        ahead.store(0, Ordering::Relaxed);
+
+        mesh.sleep_until(redial).await;
+
+        assert_eq!(seconds_since(&context, start), 2);
     });
 }

@@ -1,29 +1,29 @@
 // The frames a node holds for a block, preconfirmed over a snapshot of the applied state rather
 // than over the store a block applies to. The node's pool task drives it; consensus builds from it.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use abi::{Receipt, Refusal};
-use bytes::Bytes;
 use commonware_cryptography::Digestible as _;
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
-use host::{Flushed, Snapshot, Submission, SubmissionId, Tip};
+use host::{ANCHOR_WINDOW, Flushed, Snapshot, Submission, SubmissionId, Tip};
 
 use crate::block::{Block, Digest};
 use crate::flushes::Flushes;
 use crate::frame::{Checked, Frame};
 use crate::pool::Pool;
 use crate::verified::Verified;
-use crate::{Error, Preconfirm, Result, Source, Taken, admissible};
+use crate::{Dates, Error, Preconfirm, Result, Source, Taken, admissible};
 
 pub struct Mempool<E>
 where
-    E: Context + Spawner,
+    E: Context + Spawner + Dates,
 {
     context: E,
     network: Vec<u8>,
     pool: Pool,
+    unanchored: BTreeMap<u64, Vec<Checked>>,
     applied: Tip,
     speculative: Snapshot<E>,
     unreplayed: VecDeque<SubmissionId>,
@@ -34,7 +34,7 @@ where
 
 impl<E> Mempool<E>
 where
-    E: Context + Spawner,
+    E: Context + Spawner + Dates,
 {
     pub fn new(context: E, verified: Verified, applied: Snapshot<E>) -> Result<Mempool<E>> {
         let tip = applied.source().tip()?;
@@ -42,6 +42,7 @@ where
             context,
             network: verified.network().to_vec(),
             pool: Pool::new(verified),
+            unanchored: BTreeMap::new(),
             applied: tip,
             speculative: applied,
             unreplayed: VecDeque::new(),
@@ -61,6 +62,10 @@ where
 
     pub fn is_empty(&self) -> bool {
         self.pool.is_empty()
+    }
+
+    pub fn pool(&self) -> &Pool {
+        &self.pool
     }
 
     pub fn speculative(&self) -> &Snapshot<E> {
@@ -102,6 +107,11 @@ where
         if let Some(prediction) = held {
             return Ok(Ok(Taken::Held(prediction)));
         }
+        if self.awaits_its_anchor(&checked, source) {
+            let anchored = checked.submission().anchor.height;
+            self.unanchored.entry(anchored).or_default().push(checked);
+            return Ok(Ok(Taken::Unanchored));
+        }
         let source_of_next = self.speculative.source();
         if let Err(refusal) = checked.begun(source_of_next.next_version()?) {
             return Ok(Err(refusal));
@@ -113,12 +123,16 @@ where
             Preconfirm::Off => None,
             Preconfirm::On => Some(self.preconfirm(checked.submission().clone()).await?),
         };
-        let offered = match source {
-            Source::Client => Some(self.applied.height),
-            Source::Peer => None,
-        };
-        self.pool.admit(checked, prediction.clone(), offered);
+        self.pool.admit(checked, prediction.clone(), source);
         Ok(Ok(Taken::New(prediction)))
+    }
+
+    fn awaits_its_anchor(&self, checked: &Checked, source: Source) -> bool {
+        let anchored = checked.submission().anchor.height;
+        let applied = self.applied.height;
+        let unapplied = anchored > applied;
+        let within_the_window = anchored <= applied.saturating_add(ANCHOR_WINDOW);
+        source == Source::Peer && unapplied && within_the_window
     }
 
     pub fn rebase(&mut self, applied: Snapshot<E>) -> Result<Vec<SubmissionId>> {
@@ -130,6 +144,17 @@ where
             }
         }
         self.pool.remove(&stale);
+        let still_unanchored = self.unanchored.split_off(&(tip.height + 1));
+        let anchored = std::mem::replace(&mut self.unanchored, still_unanchored);
+        let next_version = applied.source().next_version()?;
+        for checked in anchored.into_values().flatten() {
+            if checked.begun(next_version).is_err() {
+                continue;
+            }
+            if applied.source().fresh(checked.submission())?.is_ok() {
+                self.pool.admit(checked, None, Source::Peer);
+            }
+        }
         self.unreplayed = self
             .pool
             .order()
@@ -176,14 +201,6 @@ where
         Block::packed(parent, time, frames)
     }
 
-    pub fn reoffer(&mut self) -> Vec<Bytes> {
-        self.pool.reoffer(self.applied.height)
-    }
-
-    pub fn reoffer_all(&mut self) -> Vec<Bytes> {
-        self.pool.reoffer_all(self.applied.height)
-    }
-
     async fn preconfirm(&mut self, submission: Submission) -> Result<Receipt> {
         let flush = self.flushes.of(&self.speculative.source(), &submission);
         let time = self.now();
@@ -197,7 +214,7 @@ where
     }
 
     fn now(&self) -> u64 {
-        crate::millis(&self.context)
+        self.context.date_ms()
     }
 }
 

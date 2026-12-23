@@ -5,6 +5,7 @@ use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 use commonware_runtime::{Runner as _, Supervisor as _, tokio as runtime};
 use halo::{Config, Lane, Queues, Seat};
+use node::Steady;
 use std::collections::BTreeMap;
 
 struct Peer {
@@ -12,7 +13,7 @@ struct Peer {
     seat: Seat,
 }
 
-fn peer(context: &runtime::Context, seed: u64) -> Peer {
+fn peer(context: &Steady<runtime::Context>, seed: u64) -> Peer {
     let key = PrivateKey::from_seed(seed);
     let config = Config {
         chain: "test".to_owned(),
@@ -40,7 +41,7 @@ fn peer(context: &runtime::Context, seed: u64) -> Peer {
     Peer { halo, seat }
 }
 
-fn pair(context: &runtime::Context) -> (Peer, Source, Arc<Streams<Arc<Links>>>) {
+fn pair(context: &Steady<runtime::Context>) -> (Peer, Source, Arc<Streams<Arc<Links>>>) {
     let server = peer(&context.child("server"), 1);
     let client = peer(&context.child("client"), 2);
     let seats = vec![server.seat.clone(), client.seat.clone()];
@@ -60,6 +61,7 @@ fn pair(context: &runtime::Context) -> (Peer, Source, Arc<Streams<Arc<Links>>>) 
 #[test]
 fn raw_ops_cross_quic_in_one_request_and_resume_at_the_next_operation() {
     runtime::Runner::default().start(|context| async move {
+        let context = Steady::new(context);
         let (_server, source, inbound) = pair(&context);
         let mut commitment = state::Commitment::open(context.child("state"), "served")
             .await
@@ -158,6 +160,7 @@ fn raw_ops_cross_quic_in_one_request_and_resume_at_the_next_operation() {
 #[test]
 fn a_source_refusal_is_not_a_transient_cut() {
     runtime::Runner::default().start(|context| async move {
+        let context = Steady::new(context);
         let (_server, source, inbound) = pair(&context);
         let task = tokio::spawn(async move {
             let mut inbound = inbound.accept().await.unwrap();
@@ -180,6 +183,7 @@ fn a_source_refusal_is_not_a_transient_cut() {
 #[test]
 fn the_hold_ends_on_the_quic_streams_end_not_a_clock() {
     runtime::Runner::default().start(|context| async move {
+        let context = Steady::new(context);
         let (_server, source, inbound) = pair(&context);
         let (close, closed) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
@@ -203,6 +207,7 @@ fn the_hold_ends_on_the_quic_streams_end_not_a_clock() {
 #[test]
 fn a_blob_request_larger_than_hello_metadata_still_uses_one_stream() {
     runtime::Runner::default().start(|context| async move {
+        let context = Steady::new(context);
         let (_server, source, inbound) = pair(&context);
         let id = BlobId::Sha256([7; 32]);
         let count = usize::from(u16::MAX) / abi::encode(&id).len() + 1;
@@ -228,6 +233,7 @@ fn a_blob_request_larger_than_hello_metadata_still_uses_one_stream() {
 #[test]
 fn an_ask_outside_the_held_range_is_refused_on_the_stream_not_cut() {
     runtime::Runner::default().start(|context| async move {
+        let context = Steady::new(context);
         let (_server, source, inbound) = pair(&context);
         let mut commitment = state::Commitment::open(context.child("state"), "served")
             .await
@@ -262,10 +268,12 @@ fn an_ask_outside_the_held_range_is_refused_on_the_stream_not_cut() {
 #[test]
 fn a_node_serving_no_close_refuses_an_ask_for_any_as_not_yet_and_the_joiner_asks_again() {
     runtime::Runner::default().start(|context| async move {
+        let context = Steady::new(context);
         let (_server, source, inbound) = pair(&context);
         let lone = peer(&context.child("lone"), 3);
-        let lane = super::Lane::<runtime::Context>::bind(&lone.halo, NonZeroUsize::MIN).unwrap();
-        let holds = statesync::Holds::<runtime::Context>::default();
+        let lane =
+            super::Lane::<Steady<runtime::Context>>::bind(&lone.halo, NonZeroUsize::MIN).unwrap();
+        let holds = statesync::Holds::<Steady<runtime::Context>>::default();
         let task = tokio::spawn(async move {
             let mut asked = inbound.accept().await.unwrap();
             let Ask::Head { past } = borsh::from_slice(&asked.meta).unwrap() else {

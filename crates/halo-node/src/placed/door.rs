@@ -1,6 +1,6 @@
-//! A lane's HTTP door: a plain HTTP request to `/v1/lane/<lane>/http/...` is handed to the
-//! placement on this halo that binds `<lane>`, and what it writes streams back; a lane no placement
-//! here binds is refused, never forwarded to another node.
+//! A lane's HTTP door, at the halo's own address and at that of the node that runs it: a plain
+//! request to `/v1/lane/<lane>/http/...` is handed to the placement on this halo that binds `<lane>`,
+//! and what it writes streams back; a lane none here binds is refused, never forwarded.
 #[cfg(test)]
 mod tests;
 
@@ -23,7 +23,7 @@ const LANES: &str = "/v1/lane/";
 
 type Answering = Option<(ReadHalf<DuplexStream>, oneshot::Sender<()>)>;
 
-pub(crate) fn routes(doors: Doors) -> Router {
+pub fn routes<S: Clone + Send + Sync + 'static>(doors: Doors) -> Router<S> {
     Router::new()
         .route(&format!("{LANES}{{*rest}}"), any(entered))
         .with_state(doors)

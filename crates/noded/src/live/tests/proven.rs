@@ -1,6 +1,8 @@
-// What a member says for others over the live lane is taken only with a proof of who it speaks
-// for: a changed computer that is a member speaks and hears as itself alone.
+// What a member says for others over the live lane is taken with a proof of who it speaks for,
+// and without one as far as the chain does not say otherwise: where a room's program names the
+// nodes of its accounts, a changed computer that is a member speaks and hears as itself alone.
 
+use abi::session::Session;
 use live_wire::Speaker;
 
 use super::*;
@@ -46,13 +48,14 @@ impl Changed {
 }
 
 #[test]
-fn a_member_announces_under_no_account_but_its_own() {
+fn a_member_announces_under_no_account_but_its_own_where_the_room_names_nodes() {
     runtime::Runner::default().start(|context| async move {
         let ledger = Arc::new(Ledger::default());
         let bob = seated(&ledger, 12, 43);
         ledger.holds(&PrivateKey::from_seed(CHANGED), 50);
         ledger.grant("room", None, Grant::all());
-        let node = node(context.child("node"), 1, ledger);
+        let node = node(context.child("node"), 1, ledger.clone());
+        ledger.names("room", 43, &[&node.key]);
         let mut changed = Changed::member(&context, &node).await;
         let (mut bob, _) = Client::open(&node, &bob).await;
         bob.watch(1, namespace("room")).await;
@@ -69,14 +72,17 @@ fn a_member_announces_under_no_account_but_its_own() {
 }
 
 #[test]
-fn a_member_is_sent_no_track_its_account_may_not_hear() {
+fn a_member_is_sent_no_track_its_account_may_not_hear_where_the_room_names_nodes() {
     runtime::Runner::default().start(|context| async move {
         let ledger = Arc::new(Ledger::default());
         let alice = seated(&ledger, 11, 42);
         ledger.holds(&PrivateKey::from_seed(CHANGED), 50);
         ledger.grant("private", Some(42), Grant::all());
         ledger.grant("open", None, Grant::all());
-        let node = node(context.child("node"), 1, ledger);
+        let node = node(context.child("node"), 1, ledger.clone());
+        for room in ["private", "open"] {
+            ledger.names(room, 42, &[&node.key]);
+        }
         let mut changed = Changed::member(&context, &node).await;
         let (mut alice, _) = Client::open(&node, &alice).await;
         alice
@@ -398,23 +404,28 @@ fn an_announce_ahead_of_its_grant_is_heard_once_the_block_that_grants_it_lands()
 
 #[test]
 fn the_node_the_sessions_role_names_speaks_for_the_rooms_program_and_no_other_does() {
-    const PROGRAM_ACCOUNT: Account = 60;
     runtime::Runner::default().start(|context| async move {
         let ledger = Arc::new(Ledger::default());
         let bob = seated(&ledger, 12, 43);
         let own = PrivateKey::from_seed(CHANGED);
         ledger.holds(&own, 50);
         ledger.grant("room", None, Grant::all());
-        let leads = |key: &PublicKey| {
-            let leader = (key.as_ref().to_vec(), PROGRAM_ACCOUNT);
-            ledger.leaders.lock().unwrap().insert("room".into(), leader);
-        };
         let node = node(context.child("node"), 1, ledger.clone());
-        leads(&node.key);
+        let led_by = |key: &PublicKey| {
+            let room = Session {
+                program: PROGRAM.into(),
+                room: "room".into(),
+            };
+            node.relay
+                .led(Leaders::from([(room, key.as_ref().to_vec())]));
+        };
+        led_by(&node.key);
         let mut changed = Changed::member(&context, &node).await;
         let (mut bob, _) = Client::open(&node, &bob).await;
         bob.watch(1, namespace("room")).await;
+        let plainly = track("room", "plainly");
         changed.says(announce_for("state", Speaker::Leader)).await;
+        announced(&mut changed.control, plainly.clone(), PROGRAM_ACCOUNT).await;
         announced(&mut changed.control, track("room", "own"), 50).await;
         assert_eq!(
             bob.recv().await,
@@ -422,22 +433,14 @@ fn the_node_the_sessions_role_names_speaks_for_the_rooms_program_and_no_other_do
             "another node leads the room"
         );
 
-        leads(&own.public_key());
-        node.relay
-            .invalidate(&wrote("sessions", b"sessions".to_vec()));
-        assert_eq!(
-            bob.recv().await,
-            heard(track("room", "state"), PROGRAM_ACCOUNT, true)
-        );
-
-        leads(&node.key);
-        node.relay
-            .invalidate(&wrote("sessions", b"sessions".to_vec()));
-        assert_eq!(
-            bob.recv().await,
-            heard(track("room", "state"), PROGRAM_ACCOUNT, false),
-            "the lead passed on, and the track with it"
-        );
+        let state = |up| heard(track("room", "state"), PROGRAM_ACCOUNT, up);
+        let plainly = |up| heard(plainly.clone(), PROGRAM_ACCOUNT, up);
+        for (leader, up) in [(own.public_key(), true), (node.key.clone(), false)] {
+            led_by(&leader);
+            let both = [bob.recv().await, bob.recv().await];
+            assert!(both.contains(&state(up)), "{both:?}");
+            assert!(both.contains(&plainly(up)), "{both:?}");
+        }
         node.shutdown.send_replace(true);
     });
 }
@@ -517,7 +520,7 @@ fn a_linked_networks_user_is_heard_at_every_node_of_the_network_it_is_carried_to
 }
 
 #[test]
-fn a_carried_session_the_carrier_did_not_sign_for_is_dropped_unread() {
+fn a_carried_session_whose_signature_is_for_another_user_is_dropped_unread() {
     runtime::Runner::default().start(|context| async move {
         let ledger = Arc::new(Ledger::default());
         ledger.grant("room", None, Grant::all());
@@ -531,30 +534,22 @@ fn a_carried_session_the_carrier_did_not_sign_for_is_dropped_unread() {
         let lane = carrier.plane().streams(LANE, 1).unwrap();
         let of_another = carried_preimage(&GENESIS, host.key.as_ref(), &GENESIS, 41);
         let signature = key.sign(CARRIED_NAMESPACE, &of_another).as_ref().to_vec();
-        let unproven = [
-            LaneMeta::Guest {
-                network: GENESIS,
-                account: 42,
-            },
-            LaneMeta::Carried {
-                network: GENESIS,
-                account: 42,
-                signature,
-            },
-        ];
-        for meta in unproven {
-            let mut stream = lane
-                .open(&host.key, Class::Client, &abi::encode(&meta))
-                .await
-                .unwrap();
-            let asked = Control::Watch {
-                request: 1,
-                namespace: namespace("room"),
-            };
-            let written =
-                crate::live::session::write_carried(&mut stream, &WsFrame::Control(asked)).await;
-            assert!(written.is_err() || stream.read_u32_le().await.is_err());
-        }
+        let forged = LaneMeta::Carried {
+            network: GENESIS,
+            account: 42,
+            signature,
+        };
+        let mut stream = lane
+            .open(&host.key, Class::Client, &abi::encode(&forged))
+            .await
+            .unwrap();
+        let asked = Control::Watch {
+            request: 1,
+            namespace: namespace("room"),
+        };
+        let written =
+            crate::live::session::write_carried(&mut stream, &WsFrame::Control(asked)).await;
+        assert!(written.is_err() || stream.read_u32_le().await.is_err());
         host.shutdown.send_replace(true);
     });
 }

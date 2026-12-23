@@ -33,7 +33,7 @@ use crate::standing::{Watching, shared};
 use crate::wire::{
     Admin, BlockAsk, Blocks, CatalogAsk, CatalogPage, ConsentAsk, Consented, FactsAsk, FactsPage,
     Finalized, Follow, Located, MissingAsk, MissingPage, Network, Page, PartPut, Play, Query,
-    Submit, Submitted, TxAsk, TxPage, TxRange, Writes, route,
+    Submit, Submitted, TxAsk, TxFind, TxFound, TxPage, TxRange, Writes, route,
 };
 use crate::{Context, Daemon, cores, offload};
 
@@ -192,6 +192,7 @@ fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
     let routes = api(&daemon)
         .route(halo::RELAY_ROUTE, get(halo_relay::<E>))
         .route(halo::SEEN_ROUTE, get(seen))
+        .merge(halo_node::door_routes(daemon.doors.clone()))
         .fallback(unrouted)
         .layer(axum::middleware::from_fn_with_state(
             daemon.clone(),
@@ -311,6 +312,7 @@ fn judged_chain<E: Context>(
     Router::new()
         .route(route::BLOCK, post(block::<E>))
         .route(route::TX, post(tx::<E>))
+        .route(route::TX_FIND, post(tx_find::<E>))
         .route(route::PROVE, post(prove::<E>))
         .route(route::PROVE_PINNED, post(prove_pinned::<E>))
         .route(route::PROVE_PROTOCOL, post(prove_protocol::<E>))
@@ -1632,6 +1634,17 @@ async fn tx<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<Option<Locat
     }
 }
 
+async fn tx_find<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<TxFound> {
+    let ask: TxFind = match abi::decode(&body) {
+        Ok(ask) => ask,
+        Err(refusal) => return Reply::Refused(refusal),
+    };
+    match ctx.tx_find(ask).await {
+        Ok(found) => Reply::Answered(found),
+        Err(error) => failed(error),
+    }
+}
+
 async fn activity<E: Context>(
     ctx: Ctx<E>,
     Capped(body): Capped,
@@ -1953,6 +1966,7 @@ impl Drop for Held {
 
 async fn sync_hold<E: Context>(ctx: Ctx<E>) -> Response {
     let opened = Instant::now();
+    let tips = ctx.tips();
     let (head, held) = match ctx.held_head().await {
         Ok(held) => held,
         Err(error) => return failed::<()>(error).into_response(),
@@ -1960,7 +1974,7 @@ async fn sync_hold<E: Context>(ctx: Ctx<E>) -> Response {
     let head = Bytes::from(length_framed(&abi::encode(&head)));
     let number = held.number.to_string();
     let open = Open {
-        tips: ctx.tips(),
+        tips,
         held: Held::new(held, opened, ctx.holds_ended()),
     };
     let heights = futures::stream::unfold(open, applied);
@@ -2145,7 +2159,7 @@ mod tests {
         Capped::<CAP>::from_request(request, &()).await
     }
 
-    type E = commonware_runtime::tokio::Context;
+    type E = node::Steady<commonware_runtime::tokio::Context>;
 
     struct Stalled(Option<tokio::sync::oneshot::Sender<()>>);
 
@@ -2348,6 +2362,7 @@ mod tests {
             crate::wire::capabilities::FOLLOW,
             crate::wire::capabilities::SESSION,
             crate::wire::capabilities::SESSION_FOLLOWS,
+            crate::wire::capabilities::TX_FIND,
         ];
         assert_eq!(names, served.map(str::to_owned));
     }

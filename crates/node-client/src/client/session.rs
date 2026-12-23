@@ -21,7 +21,6 @@ use crate::{Error, Result};
 pub(super) struct Session {
     open: tokio::sync::Mutex<Option<Open>>,
     asked: AtomicU64,
-    sockets: AtomicU64,
 }
 
 struct Open {
@@ -64,12 +63,7 @@ impl Session {
         Session {
             open: tokio::sync::Mutex::new(None),
             asked: AtomicU64::new(1),
-            sockets: AtomicU64::new(0),
         }
-    }
-
-    pub(super) fn connection(&self) -> u64 {
-        self.sockets.load(Ordering::Relaxed)
     }
 
     async fn opened(&self, client: &Client) -> Result<mpsc::UnboundedSender<Asking>> {
@@ -86,7 +80,6 @@ impl Session {
         };
         let url = format!("{base}{}", route::SESSION);
         let socket = client.websocket(url, Some(unbounded)).await?;
-        self.sockets.fetch_add(1, Ordering::Relaxed);
         let (asks, asking) = mpsc::unbounded_channel();
         let driving = tokio::spawn(driven(socket, asking)).abort_handle();
         *open = Some(Open {

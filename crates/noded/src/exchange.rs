@@ -1,4 +1,7 @@
+use std::pin::Pin;
+
 use abi::{BlobId, Refusal, reason};
+use bytes::Bytes;
 use futures::{Stream, StreamExt as _};
 use node_client::Client;
 use node_client::wire::{HOLD_HEADER, route};
@@ -16,8 +19,14 @@ impl Exchange for Synced {
         self.0.post(route::SYNC, &request).await.map_err(unurled)
     }
 
-    async fn hold(&self) -> Result<Held> {
-        held(&self.0).await
+    async fn hold(&self, past: Option<u64>) -> Result<Held> {
+        loop {
+            let (held, applied) = opened(&self.0).await?;
+            let Some(past) = past.filter(|past| at_or_below(&held.head, *past)) else {
+                return Ok(applied.under(held));
+            };
+            applied.above(past).await?;
+        }
     }
 
     fn stream_blobs(&self, ids: Vec<BlobId>) -> impl Stream<Item = Result<Option<Vec<u8>>>> + Send {
@@ -44,7 +53,52 @@ fn unurled(error: node_client::Error) -> Error {
     Error::Client(error.without_url())
 }
 
-async fn held(client: &Client) -> Result<Held> {
+fn at_or_below(head: &Response, past: u64) -> bool {
+    matches!(head, Response::Head(head) if head.tip.height <= past)
+}
+
+type Body = Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>>;
+
+struct Applied {
+    body: Body,
+    read: Vec<u8>,
+}
+
+impl Applied {
+    async fn framed(&mut self) -> Result<Option<Vec<u8>>> {
+        loop {
+            if let Some(framed) = taken(&mut self.read) {
+                return Ok(Some(framed));
+            }
+            match self.body.next().await {
+                Some(Ok(bytes)) => self.read.extend_from_slice(&bytes),
+                Some(Err(error)) => return Err(unurled(node_client::Error::Http(error))),
+                None => return Ok(None),
+            }
+        }
+    }
+
+    async fn above(mut self, past: u64) -> Result<()> {
+        loop {
+            let line = self.framed().await?;
+            let Some(line) = line else {
+                return Err(Error::Client(node_client::Error::Short));
+            };
+            let height: u64 = abi::decode(&line).map_err(undecoded)?;
+            if height > past {
+                return Ok(());
+            }
+        }
+    }
+
+    fn under(mut self, held: Held) -> Held {
+        let ending: Ending =
+            Box::pin(async move { while let Some(Ok(_)) = self.body.next().await {} });
+        Held { ending, ..held }
+    }
+}
+
+async fn opened(client: &Client) -> Result<(Held, Applied)> {
     let response = client
         .opened(route::SYNC_HOLD, Vec::new())
         .await
@@ -54,36 +108,29 @@ async fn held(client: &Client) -> Result<Held> {
         .get(HOLD_HEADER)
         .and_then(|number| number.to_str().ok())
         .and_then(|number| number.parse().ok());
-    let mut body = Box::pin(response.bytes_stream());
-    let mut read = Vec::new();
-    loop {
-        if let Some(head) = framed_head(&read)? {
-            let ending: Ending =
-                Box::pin(async move { while let Some(Ok(_)) = body.next().await {} });
-            return Ok(Held { head, hold, ending });
-        }
-        match body.next().await {
-            Some(Ok(bytes)) => read.extend_from_slice(&bytes),
-            Some(Err(error)) => return Err(unurled(node_client::Error::Http(error))),
-            None => {
-                return Err(undecoded(Refusal::new(
-                    reason::PROTOCOL,
-                    "the hold's answer ended before its head was whole",
-                )));
-            }
-        }
-    }
+    let mut applied = Applied {
+        body: Box::pin(response.bytes_stream()),
+        read: Vec::new(),
+    };
+    let Some(head) = applied.framed().await? else {
+        return Err(undecoded(Refusal::new(
+            reason::PROTOCOL,
+            "the hold's answer ended before its head was whole",
+        )));
+    };
+    let head = abi::decode(&head).map_err(undecoded)?;
+    let held = Held {
+        hold,
+        ..Held::unheld(head)
+    };
+    Ok((held, applied))
 }
 
-fn framed_head(read: &[u8]) -> Result<Option<Response>> {
-    let Some(len) = read.first_chunk::<4>() else {
-        return Ok(None);
-    };
-    let len = u32::from_le_bytes(*len) as usize;
-    let Some(head) = read[4..].get(..len) else {
-        return Ok(None);
-    };
-    abi::decode(head).map(Some).map_err(undecoded)
+fn taken(read: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let len = u32::from_le_bytes(*read.first_chunk::<4>()?) as usize;
+    let framed = read.get(4..4 + len)?.to_vec();
+    read.drain(..4 + len);
+    Some(framed)
 }
 
 fn undecoded(refusal: Refusal) -> Error {

@@ -219,7 +219,8 @@ mod tests {
             .unwrap();
         std::fs::remove_file(dir.path().join("contract")).unwrap();
         let rolled = |workspace: Workspace| {
-            Runner::default().start(|mut context| async move {
+            Runner::default().start(|context| async move {
+                let mut context = node::Steady::new(context);
                 workspace.identity_or_create(&mut context).unwrap();
                 roll(context, &workspace, 7, "https://publisher.invalid").await
             })

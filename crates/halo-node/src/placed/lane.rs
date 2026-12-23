@@ -114,7 +114,7 @@ pub(crate) struct Knock {
 
 /// The door of each lane a placement on this halo binds, by the lane's name.
 #[derive(Clone, Default)]
-pub(crate) struct Doors(Arc<Mutex<HashMap<String, mpsc::Sender<Knock>>>>);
+pub struct Doors(Arc<Mutex<HashMap<String, mpsc::Sender<Knock>>>>);
 
 const HTTP_SEGMENT: &str = "/http";
 
@@ -143,9 +143,9 @@ impl Doors {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Lived {
+pub(crate) enum Lived<T> {
     /// The run ended on its own.
-    Ran,
+    Ran(T),
     /// What the run was handed ended first, and the run was dropped with all it held.
     Outlived,
 }
@@ -165,10 +165,10 @@ impl Life {
         }))
     }
 
-    pub(crate) async fn lived(self, run: impl Future<Output = ()>) -> Lived {
+    pub(crate) async fn lived<T>(self, run: impl Future<Output = T>) -> Lived<T> {
         match futures::future::select(self.0, std::pin::pin!(run)).await {
             Either::Left(((), _)) => Lived::Outlived,
-            Either::Right(((), _)) => Lived::Ran,
+            Either::Right((ran, _)) => Lived::Ran(ran),
         }
     }
 }

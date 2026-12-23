@@ -89,7 +89,7 @@ impl Activations {
 
 pub const UNADMITTED: &[u8] = b"unadmitted/";
 
-/// A roster entry the kernel refused to admit: its code, the roster it was refused under, and why.
+/// A roster entry whose code the kernel refused: that code, a digest of what decided it, and why.
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct Unadmitted {
     pub code: BlobId,

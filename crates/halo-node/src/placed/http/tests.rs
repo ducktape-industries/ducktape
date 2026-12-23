@@ -83,6 +83,30 @@ fn held(
 }
 
 #[tokio::test]
+async fn a_request_no_connection_opened_for_is_told_apart_from_one_cut_after_it_was_sent() {
+    use tokio::io::AsyncReadExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let pool = resolving(address);
+    let head = http::Head {
+        method: http::Method::Get,
+        target: format!("http://example.test:{}/", address.port()),
+        headers: Vec::new(),
+    };
+    let ask = abi::encode(&(head, Vec::<u8>::new()));
+    let streams = Streams::default();
+    let cut = async {
+        let (mut server, _) = listener.accept().await.unwrap();
+        server.read_u8().await.unwrap();
+    };
+    let (sent, ()) = tokio::join!(opened(&pool, &ask, &streams), cut);
+    assert_eq!(sent.unwrap_err().reason, reason::WRONG_STATE);
+    drop(listener);
+    let refused = opened(&pool, &ask, &streams).await.unwrap_err();
+    assert_eq!(refused.reason, reason::NOT_FOUND, "{}", refused.sentence);
+}
+
+#[tokio::test]
 async fn a_stream_waiting_for_its_next_chunk_holds_up_no_other_stream() {
     let streams = Streams::default();
     let _quiet = held(&streams, 0);

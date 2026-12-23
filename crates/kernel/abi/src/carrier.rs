@@ -77,6 +77,13 @@ pub mod halo {
         Describe {
             accepts: Vec<Capability>,
         },
+        /// This node cannot run the code of a slot it holds, and why, until that code changes or
+        /// the node describes itself again.
+        Unrunnable {
+            id: PlacementId,
+            code: crate::BlobId,
+            why: String,
+        },
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -377,14 +384,12 @@ pub mod sessions {
             after: Option<Session>,
             limit: u32,
         },
-        Session(Session),
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
     pub enum Answer {
         Commits(Vec<(u64, Committed)>),
         Sessions(Vec<(Session, Row)>),
-        Session(Option<Row>),
     }
 }
 

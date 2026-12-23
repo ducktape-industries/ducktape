@@ -155,7 +155,7 @@ fn a_blob_answer_cut_short_is_asked_again() {
 }
 
 async fn hold_failure_of(base: String) -> Failure {
-    match noded::Synced(Client::new(base)).hold().await {
+    match noded::Synced(Client::new(base)).hold(None).await {
         Ok(_) => panic!("the source held a head"),
         Err(error) => error.failure(),
     }
@@ -209,7 +209,7 @@ fn a_hold_whose_head_arrives_in_pieces_takes_it_whole() {
         framed.extend_from_slice(&encoded);
         let chunks = framed.chunks(3).map(<[u8]>::to_vec).collect();
         let base = streaming(chunks).await;
-        let held = noded::Synced(Client::new(base)).hold().await.unwrap();
+        let held = noded::Synced(Client::new(base)).hold(None).await.unwrap();
         assert_eq!(abi::encode(&held.head), encoded);
         assert_eq!(
             held.hold, None,
@@ -232,7 +232,7 @@ fn a_hold_reads_each_line_after_its_head_and_ends_when_its_answer_does() {
             chunks.push(line);
         }
         let base = streaming(chunks).await;
-        let held = noded::Synced(Client::new(base)).hold().await.unwrap();
+        let held = noded::Synced(Client::new(base)).hold(None).await.unwrap();
         held.ending.await;
     });
 }
@@ -251,8 +251,72 @@ fn a_hold_takes_its_number_from_the_answer_header() {
             async move { ([("ducktape-hold", "42")], framed) }
         });
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let held = noded::Synced(Client::new(base)).hold().await.unwrap();
+        let held = noded::Synced(Client::new(base)).hold(None).await.unwrap();
         assert_eq!(abi::encode(&held.head), encoded);
         assert_eq!(held.hold, Some(42));
+    });
+}
+
+fn framed(bytes: &[u8]) -> Vec<u8> {
+    let mut framed = (bytes.len() as u32).to_le_bytes().to_vec();
+    framed.extend_from_slice(bytes);
+    framed
+}
+
+fn head_at(height: u64) -> Vec<u8> {
+    let genesis = node::Block::founded(b"net", 0, host::protocol::CURRENT, 1);
+    let head = statesync::Head {
+        tip: host::Tip {
+            height,
+            id: [height as u8; 32],
+        },
+        anchor: statesync::Anchor::Genesis(genesis),
+        targets: std::collections::BTreeMap::new(),
+    };
+    framed(&abi::encode(&Response::Head(head)))
+}
+
+async fn holding(answers: Vec<Vec<Vec<u8>>>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let answers = Arc::new(std::sync::Mutex::new(answers.into_iter()));
+    let router = axum::Router::new().fallback(move || {
+        let answer = answers.lock().unwrap().next();
+        async move {
+            let chunks = answer.expect("the source is asked no more often than it moves");
+            let parts = futures::stream::iter(chunks.into_iter().map(Ok::<_, std::io::Error>));
+            axum::body::Body::from_stream(parts.chain(futures::stream::pending()))
+        }
+    });
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    base
+}
+
+#[test]
+fn a_hold_past_a_height_waits_for_the_sources_word_of_a_block_above_it() {
+    runtime().block_on(async {
+        let line = |height: u64| framed(&height.to_le_bytes());
+        let behind = vec![head_at(5), line(6), line(7), line(8)];
+        let base = holding(vec![behind, vec![head_at(8)]]).await;
+        let held = noded::Synced(Client::new(base))
+            .hold(Some(7))
+            .await
+            .unwrap();
+        let Response::Head(head) = held.head else {
+            panic!("the source answered no head");
+        };
+        assert_eq!(head.tip.height, 8);
+    });
+}
+
+#[test]
+fn a_hold_whose_answer_ends_before_the_block_it_waits_for_is_asked_again() {
+    runtime().block_on(async {
+        let base = streaming(vec![head_at(5)]).await;
+        let waited = noded::Synced(Client::new(base)).hold(Some(5)).await;
+        let Err(error) = waited else {
+            panic!("the source held a head");
+        };
+        assert_eq!(error.failure(), Failure::Transient("source_dropped"));
     });
 }

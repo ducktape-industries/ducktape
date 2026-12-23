@@ -1,8 +1,10 @@
 // A lane's HTTP door: a request to a bound lane knocks with its head and body and streams back
 // what the placement wrote; an unbound lane, a stopped placement and a missing answer are refused.
 use abi::role::halo::{HttpAnswer, HttpAsked};
+use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use axum::routing::post;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
 use tokio::sync::mpsc;
 use tower::ServiceExt as _;
@@ -60,7 +62,7 @@ async fn a_request_to_a_bound_lane_knocks_with_its_head_and_body_and_streams_bac
         "/v1/lane/connect/mcp/http/mcp?at=1",
         "{\"jsonrpc\":\"2.0\"}",
     );
-    let response = routes(doors).oneshot(request).await.unwrap();
+    let response = routes::<()>(doors).oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::CREATED);
     assert_eq!(response.headers()["content-type"], "application/json");
     let body = axum::body::to_bytes(response.into_body(), usize::MAX)
@@ -80,7 +82,7 @@ async fn a_request_to_a_bound_lane_knocks_with_its_head_and_body_and_streams_bac
 async fn a_path_that_names_no_bound_lane_is_refused_and_nothing_knocks() {
     let (doors, mut knocked) = knocked_at(LANE);
     for uri in ["/v1/lane/other/http/mcp", "/v1/lane/connect/mcp/httpx"] {
-        let response = routes(doors.clone())
+        let response = routes::<()>(doors.clone())
             .oneshot(posted(uri, ""))
             .await
             .unwrap();
@@ -90,22 +92,36 @@ async fn a_path_that_names_no_bound_lane_is_refused_and_nothing_knocks() {
 }
 
 #[tokio::test]
+async fn a_door_beside_a_nodes_own_lane_route_leaves_that_route_its_own() {
+    let (doors, mut knocked) = knocked_at("call");
+    let node = Router::new()
+        .route("/v1/lane/call", post(|| async { "called" }))
+        .merge(routes(doors));
+    let response = node.oneshot(posted("/v1/lane/call", "")).await.unwrap();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(&body[..], b"called");
+    assert!(knocked.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn a_lane_whose_placement_stopped_is_unavailable() {
     let (doors, knocked) = knocked_at(LANE);
     drop(knocked);
     let request = posted("/v1/lane/connect/mcp/http", "");
-    let response = routes(doors).oneshot(request).await.unwrap();
+    let response = routes::<()>(doors).oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
 }
 
 #[tokio::test]
 async fn a_lane_whose_placement_holds_all_it_can_is_unavailable_at_once() {
     let (doors, mut knocked) = knocked_at(LANE);
-    let waiting = routes(doors.clone()).oneshot(posted("/v1/lane/connect/mcp/http", ""));
+    let waiting = routes::<()>(doors.clone()).oneshot(posted("/v1/lane/connect/mcp/http", ""));
     let mut waiting = Box::pin(waiting);
     assert!(futures::poll!(&mut waiting).is_pending());
     let request = posted("/v1/lane/connect/mcp/http", "");
-    let response = routes(doors).oneshot(request).await.unwrap();
+    let response = routes::<()>(doors).oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(knocked.try_recv().is_ok(), "the one that waits still knocks");
 }
@@ -118,6 +134,6 @@ async fn a_placement_that_finishes_without_an_answer_head_is_a_bad_gateway() {
         drop(knock);
     });
     let request = posted("/v1/lane/connect/mcp/http/mcp", "{}");
-    let response = routes(doors).oneshot(request).await.unwrap();
+    let response = routes::<()>(doors).oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
 }

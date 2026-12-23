@@ -1,12 +1,14 @@
 //! The commands a placed program runs through `process`: a whole run in its own process group that
 //! dies with the halo, or a started command or confined run kept by a keeper of its own, found again
-//! by its name after a code change or a halo's restart, and stopped once asked or its slot leaves.
+//! by its name after a code change or a halo's restart, stopped once asked or its slot leaves, and let
+//! go, its end told, once the run it was told to ended well.
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs::File;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Output;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -26,7 +28,7 @@ use super::compute::cache::{Cache, Lease, removed};
 use super::compute::decide::{Ending, last_line};
 use super::compute::keep::{self, Keeping, Kept, Within};
 use super::compute::ready::Readiness;
-use super::compute::run::{self as confined_run, Asked, Heard};
+use super::compute::run::{self as confined_run, Asked, Found, Heard};
 use super::env::{self, Made};
 
 const UNCLAIMED: &str = "unclaimed";
@@ -56,6 +58,7 @@ struct Commanded {
     pid: u32,
     ended: watch::Receiver<Option<Result<Ended, String>>>,
     hearing: Hearing,
+    told: AtomicBool,
 }
 
 impl Commanded {
@@ -71,12 +74,42 @@ impl Commanded {
 struct Confining {
     placement: PlacementId,
     name: String,
-    heard: tokio::sync::Mutex<watch::Receiver<Heard>>,
-    stop: Mutex<Option<oneshot::Sender<Ending>>>,
+    waiting: tokio::sync::Mutex<watch::Receiver<Heard>>,
+    now: watch::Receiver<Heard>,
+    stop: watch::Sender<Ending>,
     log: PathBuf,
+    told: AtomicBool,
+}
+
+/// How a confined run's driver tells what it came to and hears it is asked to end.
+struct Driving {
+    said: watch::Sender<Heard>,
+    stopped: watch::Receiver<Ending>,
 }
 
 impl Confining {
+    fn began(
+        placement: PlacementId,
+        name: String,
+        log: PathBuf,
+        first: Heard,
+    ) -> (Arc<Confining>, Driving) {
+        let (said, now) = watch::channel(first);
+        let mut waiting = now.clone();
+        waiting.mark_changed();
+        let (stop, stopped) = watch::channel(Ending::Running);
+        let run = Confining {
+            placement,
+            name,
+            waiting: tokio::sync::Mutex::new(waiting),
+            now,
+            stop,
+            log,
+            told: AtomicBool::new(false),
+        };
+        (Arc::new(run), Driving { said, stopped })
+    }
+
     fn started(&self, id: u64) -> Started {
         Started {
             id,
@@ -85,29 +118,75 @@ impl Confining {
         }
     }
 
-    fn ended(&self, ending: Ending) -> bool {
-        let stop = self
-            .stop
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        stop.is_some_and(|stop| stop.send(ending).is_ok())
+    fn over(&self) -> bool {
+        match &*self.now.borrow() {
+            Heard::Phase(_) => false,
+            Heard::Kept(_) | Heard::LetGo => true,
+        }
     }
+
+    fn end(&self, ending: Ending) -> bool {
+        self.stop.send_if_modified(|now| {
+            let asked = now.asked(ending);
+            let moved = *now != asked;
+            *now = asked;
+            moved
+        })
+    }
+
+    fn cleared(&self) {
+        if let Some(folder) = self.log.parent() {
+            let _ = removed(folder);
+        }
+    }
+}
+
+/// The ends one run of a placed program was told, each let go of once that run ended well.
+#[derive(Default)]
+pub struct Told(Mutex<Vec<Key>>);
+
+impl Told {
+    fn also(&self, key: Key) {
+        let mut keys = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        keys.push(key);
+    }
+
+    fn keys(self) -> Vec<Key> {
+        self.0.into_inner().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The slot a program asks from: its program, its placement and its folders on this computer.
+#[derive(Clone, Copy)]
+pub struct Slot<'a> {
+    pub service: &'a str,
+    pub placement: PlacementId,
+    pub dir: &'a Path,
+    pub logs: &'a Path,
 }
 
 trait Named {
     fn name(&self) -> Option<&str>;
+    fn told(&self) -> &AtomicBool;
 }
 
 impl Named for Commanded {
     fn name(&self) -> Option<&str> {
         self.record.name.as_deref()
     }
+
+    fn told(&self) -> &AtomicBool {
+        &self.told
+    }
 }
 
 impl Named for Confining {
     fn name(&self) -> Option<&str> {
         Some(&self.name)
+    }
+
+    fn told(&self) -> &AtomicBool {
+        &self.told
     }
 }
 
@@ -151,10 +230,13 @@ impl<T: Named> Held<T> {
         Some((id, self.runs.get(&(service.to_owned(), id))?))
     }
 
-    fn free(&self, service: &str, name: &str) -> Result<(), Refusal> {
-        match self.named(service, name) {
-            Some(_) => Err(failed(format!("{name} is held here already"))),
-            None => Ok(()),
+    fn free(&mut self, service: &str, name: &str) -> Result<Option<Arc<T>>, Refusal> {
+        let Some((id, run)) = self.named(service, name) else {
+            return Ok(None);
+        };
+        match run.told().load(Ordering::Acquire) {
+            true => Ok(self.remove(&(service.to_owned(), id))),
+            false => Err(failed(format!("{name} is held here already"))),
         }
     }
 
@@ -165,13 +247,12 @@ impl<T: Named> Held<T> {
         self.runs.insert(key, run);
     }
 
-    fn remove(&mut self, key: &Key) {
-        let Some(run) = self.runs.remove(key) else {
-            return;
-        };
+    fn remove(&mut self, key: &Key) -> Option<Arc<T>> {
+        let run = self.runs.remove(key)?;
         if let Some(name) = run.name() {
             self.named.remove(&(key.0.clone(), name.to_owned()));
         }
+        Some(run)
     }
 }
 
@@ -181,11 +262,11 @@ impl Held<Confining> {
             .filter(|(_, run)| !kept.contains(&run.placement))
             .map(|(key, _)| key.clone())
             .collect();
-        for key in gone {
-            if let Some(run) = self.runs.get(&key) {
-                run.ended(Ending::Dropped);
+        for run in gone.iter().filter_map(|key| self.remove(key)) {
+            run.end(Ending::Dropped);
+            if run.over() {
+                run.cleared();
             }
-            self.remove(&key);
         }
     }
 }
@@ -196,13 +277,7 @@ impl Held<Commanded> {
             .filter(|(_, run)| !kept.contains(&run.placement))
             .map(|(key, _)| key.clone())
             .collect();
-        let left = (gone.iter())
-            .filter_map(|key| self.runs.get(key).cloned())
-            .collect();
-        for key in &gone {
-            self.remove(key);
-        }
-        left
+        gone.iter().filter_map(|key| self.remove(key)).collect()
     }
 }
 
@@ -518,6 +593,7 @@ fn commanded(folder: PathBuf, record: Record, placement: PlacementId, pid: u32) 
         pid,
         ended,
         hearing,
+        told: AtomicBool::new(false),
     })
 }
 
@@ -534,8 +610,8 @@ async fn beat(every_ms: Option<u64>) {
     }
 }
 
-fn claimed(folder: &Path, name: &str) -> Result<bool, Refusal> {
-    match std::fs::remove_file(folder.join(UNCLAIMED)) {
+fn unmarked(folder: &Path, mark: &str, name: &str) -> Result<bool, Refusal> {
+    match std::fs::remove_file(folder.join(mark)) {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(failed(format!("{name} kept here was not claimed: {error}"))),
@@ -600,36 +676,40 @@ impl Processes {
 
     pub async fn asked(
         &self,
-        service: &str,
-        dir: &Path,
-        logs: &Path,
+        slot: Slot<'_>,
         talk: Talk,
         ask: ProcessAsk,
-        placement: PlacementId,
+        told: &Told,
     ) -> Result<Vec<u8>, Refusal> {
+        let Slot {
+            service,
+            placement,
+            dir,
+            ..
+        } = slot;
         self.commands_found(service, placement, dir).await?;
         match asked_as(ask) {
-            AskedAs::In(asked) => {
-                self.asked_in(service, dir, logs, &talk, placement, asked)
-                    .await
-            }
+            AskedAs::In(asked) => self.asked_in(slot, &talk, asked, told).await,
             AskedAs::Steps(steps) => {
                 let started = self.confined(service, placement, dir, talk, steps).await?;
                 Ok(abi::encode(&started))
             }
             AskedAs::Next { id, every_ms } => {
                 let waited = self
-                    .waited(service, id, every_ms, kept_without_modes)
+                    .waited(service, id, every_ms, kept_without_modes, told)
                     .await?;
                 Ok(abi::encode(&waited))
             }
             AskedAs::NextFiles { id, every_ms } => {
                 let waited = self
-                    .waited(service, id, every_ms, Waited::KeptFiles)
+                    .waited(service, id, every_ms, Waited::KeptFiles, told)
                     .await?;
                 Ok(abi::encode(&waited))
             }
-            AskedAs::Stop { id } => Ok(abi::encode(&self.stopped(service, id).await)),
+            AskedAs::Stop { id } => {
+                let stopped = self.stopped(service, id, told).await;
+                Ok(abi::encode(&stopped))
+            }
             AskedAs::Held { name } => {
                 let held = self
                     .held_named(service, placement, dir, talk, &name)
@@ -641,13 +721,17 @@ impl Processes {
 
     async fn asked_in(
         &self,
-        service: &str,
-        dir: &Path,
-        logs: &Path,
+        slot: Slot<'_>,
         talk: &Talk,
-        placement: PlacementId,
         asked: InEnv,
+        told: &Told,
     ) -> Result<Vec<u8>, Refusal> {
+        let Slot {
+            service,
+            placement,
+            dir,
+            logs,
+        } = slot;
         let InEnv { env, verb } = asked;
         let located = env::located_apart(dir, logs, &env).await?;
         match verb {
@@ -684,11 +768,11 @@ impl Processes {
                 Ok(abi::encode(&put))
             }
             Verb::Next { id, every_ms } => {
-                let waited = self.next(service, id, every_ms, located.kept_as());
+                let waited = self.next(service, id, every_ms, located.kept_as(), told);
                 Ok(abi::encode(&waited.await?))
             }
             Verb::Stop { id } => {
-                let stopped = self.stop(service, id, located.kept_as()).await;
+                let stopped = self.stop(service, id, located.kept_as(), told).await;
                 Ok(abi::encode(&stopped))
             }
         }
@@ -714,7 +798,9 @@ impl Processes {
         };
         let started = self.kept_launched(service, dir, starting, Carrying::Nothing);
         let id = started.await?.id;
-        match self.next(service, id, None, made.kept_as()).await? {
+        let unnamed = Told::default();
+        let ended = self.next(service, id, None, made.kept_as(), &unnamed);
+        match ended.await? {
             Waited::Ended(ended) => Ok(ended),
             _ => Err(failed(format!("command {id} answered no end"))),
         }
@@ -740,7 +826,10 @@ impl Processes {
             .map_err(|error| failed(format!("this halo's own program is not found: {error}")))?;
         let _starting = self.0.starting.lock().await;
         if let Some(name) = &starting.name {
-            self.commands().free(service, name)?;
+            let replaced = self.commands().free(service, name)?;
+            if let Some(run) = replaced {
+                let _ = removed(&run.folder);
+            }
         }
         let id = self.numbered(dir)?;
         let folder = dir.join(KEPT).join(id.to_string());
@@ -828,12 +917,10 @@ impl Processes {
         if let Some(held) = self.held(service, name) {
             return Ok(Some(held));
         }
-        let commanded = self
-            .commands()
-            .named(service, name)
-            .map(|(_, run)| run.started());
-        if commanded.is_some() {
-            return Ok(commanded);
+        let commanded = (self.commands().named(service, name)).map(|(_, run)| run.clone());
+        if let Some(run) = commanded {
+            unmarked(&run.folder, SEEN, name)?;
+            return Ok(Some(run.started()));
         }
         match dir.join(COMPUTE).exists() {
             true => self.taken_up(service, placement, dir, talk, name).await,
@@ -894,12 +981,14 @@ impl Processes {
             .await?;
         let name = steps.name.clone();
         let mut confinement = self.confining();
-        confinement.free(service, &name)?;
+        if let Some(replaced) = confinement.free(service, &name)? {
+            replaced.cleared();
+        }
         let id = self.numbered(dir)?;
         let log = root.join("runs").join(&name).join("log");
-        let (said, mut heard) = watch::channel(Heard::Phase(Phase::Placing));
-        heard.mark_changed();
-        let (stop, stopped) = oneshot::channel();
+        let first = Heard::Phase(Phase::Placing);
+        let (run, Driving { said, stopped }) = Confining::began(placement, name, log, first);
+        let started = run.started(id);
         let asked = Asked {
             talk,
             root,
@@ -910,19 +999,8 @@ impl Processes {
             runs,
         };
         tokio::spawn(aside(confined_run::driven(asked, said, stopped)));
-        let run = Confining {
-            placement,
-            name,
-            heard: tokio::sync::Mutex::new(heard),
-            stop: Mutex::new(Some(stop)),
-            log: log.clone(),
-        };
-        confinement.insert((service.to_owned(), id), Arc::new(run));
-        Ok(Started {
-            id,
-            pid: 0,
-            log: Some(log.display().to_string()),
-        })
+        confinement.insert((service.to_owned(), id), run);
+        Ok(started)
     }
 
     async fn waited(
@@ -931,43 +1009,46 @@ impl Processes {
         id: u64,
         every_ms: Option<u64>,
         answered: fn(KeptFiles) -> Waited,
+        told: &Told,
     ) -> Result<Waited, Refusal> {
         let key = (service.to_owned(), id);
         let confining = self.confining().get(&key).cloned();
         match confining {
-            Some(run) => self.confined_next(&key, &run, every_ms, answered).await,
-            None => self.next(service, id, every_ms, None).await,
+            Some(run) => {
+                self.confined_next(key, &run, every_ms, answered, told)
+                    .await
+            }
+            None => self.next(service, id, every_ms, None, told).await,
         }
     }
 
     async fn confined_next(
         &self,
-        key: &Key,
+        key: Key,
         run: &Confining,
         every_ms: Option<u64>,
         answered: fn(KeptFiles) -> Waited,
+        told: &Told,
     ) -> Result<Waited, Refusal> {
-        let mut heard = run.heard.lock().await;
-        let changed = heard.changed();
-        let moved = match every_ms {
-            Some(every) => {
-                match tokio::time::timeout(Duration::from_millis(every), changed).await {
-                    Ok(moved) => moved,
-                    Err(_) => return Ok(logged(&run.log)),
-                }
-            }
-            None => changed.await,
-        };
-        moved.map_err(|_| failed(format!("run {} was let go before it kept", key.1)))?;
-        let now = heard.borrow_and_update().clone();
+        let mut waiting = run.waiting.lock().await;
+        if !run.over() {
+            let moved = tokio::select! {
+                biased;
+                moved = waiting.changed() => moved,
+                () = beat(every_ms) => return Ok(logged(&run.log)),
+            };
+            moved.map_err(|_| failed(format!("run {} was let go before it kept", key.1)))?;
+        }
+        let now = waiting.borrow_and_update().clone();
         match now {
             Heard::Phase(phase) => Ok(Waited::Phase(phase)),
             Heard::Kept(kept) => {
-                self.confining().remove(key);
+                run.told.store(true, Ordering::Release);
+                told.also(key);
                 Ok(answered(kept))
             }
             Heard::LetGo => {
-                self.confining().remove(key);
+                self.confining().remove(&key);
                 Err(failed(format!(
                     "run {} was let go with its placement",
                     key.1
@@ -982,6 +1063,7 @@ impl Processes {
         id: u64,
         every_ms: Option<u64>,
         scope: Option<&Path>,
+        told: &Told,
     ) -> Result<Waited, Refusal> {
         let run = self.kept_command(service, id, scope)?;
         let mut ended = run.ended.clone();
@@ -996,13 +1078,35 @@ impl Processes {
             .map_err(|_| failed(format!("command {id} was let go before it ended")))?
             .clone();
         let end = said.ok_or_else(|| failed(format!("command {id} ended unread")))?;
-        self.let_go_of(service, id, &run);
+        self.end_told((service.to_owned(), id), &run, told);
         end.map(Waited::Ended).map_err(failed)
     }
 
-    fn let_go_of(&self, service: &str, id: u64, run: &Commanded) {
-        self.commands().remove(&(service.to_owned(), id));
-        let _ = removed(&run.folder);
+    fn end_told(&self, key: Key, run: &Commanded, told: &Told) {
+        match run.name() {
+            Some(_found_again_by_it) => {
+                run.told.store(true, Ordering::Release);
+                told.also(key);
+            }
+            None => self.let_go_of(&key),
+        }
+    }
+
+    fn let_go_of(&self, key: &Key) {
+        let command = self.commands().remove(key);
+        if let Some(run) = command {
+            let _ = removed(&run.folder);
+        }
+        let mut confinement = self.confining();
+        if let Some(run) = confinement.remove(key) {
+            run.cleared();
+        }
+    }
+
+    pub fn let_go_told(&self, told: Told) {
+        for key in told.keys() {
+            self.let_go_of(&key);
+        }
     }
 
     pub fn let_go(&self, kept: &BTreeSet<PlacementId>) -> Vec<oneshot::Receiver<()>> {
@@ -1075,48 +1179,53 @@ impl Processes {
         if let Some((id, run)) = confinement.named(service, name) {
             return Ok(Some(run.started(id)));
         }
-        if !claimed(&folder, name)? {
+        if !unmarked(&folder, UNCLAIMED, name)? {
             return Ok(None);
         }
         let found = confined_run::found(&folder)
             .map_err(|why| failed(format!("run {name} kept here does not read: {why}")))?;
         let id = self.numbered(dir)?;
-        let (said, mut heard) = watch::channel(Heard::Phase(Phase::Running));
-        heard.mark_changed();
-        let (stop, stopped) = oneshot::channel();
-        let asked = Asked {
-            talk,
-            root,
-            cache: Some(cache),
-            steps: found.steps,
-            opened: opened.clone(),
-            xcode: xcode.clone(),
-            runs: runs.clone(),
+        let first = match &found {
+            Found::Running { .. } => Heard::Phase(Phase::Running),
+            Found::Ended(kept) => Heard::Kept(kept.clone()),
         };
-        let taken_up = confined_run::taken_up(asked, found.leases, said, stopped);
-        tokio::spawn(aside(taken_up));
-        let run = Arc::new(Confining {
-            placement,
-            name: name.to_owned(),
-            heard: tokio::sync::Mutex::new(heard),
-            stop: Mutex::new(Some(stop)),
-            log: folder.join("log"),
-        });
+        let log = folder.join("log");
+        let (run, driving) = Confining::began(placement, name.to_owned(), log, first);
+        if let Found::Running { steps, leases } = found {
+            let Driving { said, stopped } = driving;
+            let asked = Asked {
+                talk,
+                root,
+                cache: Some(cache),
+                steps,
+                opened: opened.clone(),
+                xcode: xcode.clone(),
+                runs: runs.clone(),
+            };
+            let taken_up = confined_run::taken_up(asked, leases, said, stopped);
+            tokio::spawn(aside(taken_up));
+        }
         let started = run.started(id);
         confinement.insert((service.to_owned(), id), run);
         Ok(Some(started))
     }
 
-    async fn stopped(&self, service: &str, id: u64) -> Option<Stopped> {
+    async fn stopped(&self, service: &str, id: u64, told: &Told) -> Option<Stopped> {
         let key = (service.to_owned(), id);
         let confining = self.confining().get(&key).cloned();
         if let Some(run) = confining {
             return Some(confined_stop(&run));
         }
-        self.stop(service, id, None).await
+        self.stop(service, id, None, told).await
     }
 
-    async fn stop(&self, service: &str, id: u64, scope: Option<&Path>) -> Option<Stopped> {
+    async fn stop(
+        &self,
+        service: &str,
+        id: u64,
+        scope: Option<&Path>,
+        told: &Told,
+    ) -> Option<Stopped> {
         let run = self.kept_command(service, id, scope).ok()?;
         let running = run.ended.borrow().is_none();
         if running {
@@ -1124,7 +1233,7 @@ impl Processes {
         }
         let mut ended = run.ended.clone();
         let said = ended.wait_for(Option::is_some).await.ok()?.clone()?;
-        self.let_go_of(service, id, &run);
+        self.end_told((service.to_owned(), id), &run, told);
         let (exit_code, signal) = match said {
             Ok(ended) => (ended.exit_code, ended.signal),
             Err(_) => (None, None),
@@ -1261,7 +1370,10 @@ fn runs_kept_and_opened(
     root: &Path,
     open: fn(&Path, &[Lease]) -> Result<Cache, String>,
 ) -> Result<Cache, String> {
-    let read = |folder: &Path| confined_run::found(folder).ok().map(|found| found.leases);
+    let read = |folder: &Path| match confined_run::found(folder).ok()? {
+        Found::Running { leases, .. } => Some(leases),
+        Found::Ended(_) => Some(Vec::new()),
+    };
     let held: Vec<Lease> = kept_folders(&root.join("runs"), read)
         .map_err(|why| format!("the runs kept here were not read: {why}"))?
         .into_iter()
@@ -1275,7 +1387,7 @@ fn runs_kept_and_opened(
 
 fn confined_stop(run: &Confining) -> Stopped {
     Stopped {
-        stopped: run.ended(Ending::Stopped),
+        stopped: !run.over() && run.end(Ending::Stopped),
         exit_code: None,
         signal: None,
     }

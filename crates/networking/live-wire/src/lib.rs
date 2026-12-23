@@ -39,11 +39,6 @@ pub const MAX_GROUP_BYTES: usize = 4 << 20;
 /// A datagram's payload: with its header it fits the path's datagram size (~1200 bytes).
 pub const MAX_DATAGRAM_OBJECT: usize = 1100;
 pub use abi::live::{MAX_NAMESPACE, MAX_TRACK_NAME};
-/// A session with no track, subscription, watch or waiting ask this long is closed by the node.
-pub const IDLE_SESSION: Duration = Duration::from_secs(60);
-/// The handshake's deadline, each step of it: a connection's control stream, its hello and its
-/// proof arrive within it, or the node closes the connection.
-pub const HANDSHAKE_WAIT: Duration = Duration::from_secs(5);
 /// A connection's keep-alive and idle limit, QUIC transport and websocket alike: a client that
 /// is silent for `IDLE` is closed, so it pings every `KEEP_ALIVE`, and reads the node the same
 /// way.
@@ -233,7 +228,7 @@ pub enum Control {
         request: RequestId,
         code: Code,
     },
-    /// The node is going away: re-open after `in_ms`.
+    /// The node is going away: dial again once it answers; `in_ms` is for older clients alone.
     GoAway {
         in_ms: u32,
     },
@@ -411,7 +406,13 @@ pub const LANE: &str = "ducktape/live";
 /// carries to, so that node can show the rest of its network whom it speaks for. The stream
 /// carries the session as a websocket does, each [`WsFrame`] after a `u32` little-endian length,
 /// past the handshake: the session acts here as that foreign account's alias. `Guest` is the
-/// same without the signature, and no node takes it.
+/// same without the signature, so the node that takes it has no proof to show the others.
+///
+/// `Proven` is a control stream that says whom each word is for with a [`Speaker`], wherever the
+/// node that speaks holds one. A reader of it answers [`TAKEN`]; one that knows no such stream
+/// lets it go, unheard or without a word, and is told the same in the plain words on a `Control`
+/// stream: `Announce`, `Subscribe`, `Count` and `Unsubscribe`. So `Carried` is let go by a node
+/// that knows only `Guest`, and asked again as that.
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub enum LaneMeta {
     Control,
@@ -425,7 +426,12 @@ pub enum LaneMeta {
         account: Account,
         signature: Vec<u8>,
     },
+    Proven,
 }
+
+/// What a node writes back on a [`LaneMeta::Proven`] stream it takes. Anything else is one it did
+/// not take: a [`Forward::Unheard`] leads with its length, which is never this.
+pub const TAKEN: u8 = 1;
 
 /// What a linked network's validator signs under [`CARRIED_NAMESPACE`], back to back: the chain
 /// carried to, the node there that takes the session, and the user as its own network names it.
@@ -466,7 +472,7 @@ pub enum Speaker {
 }
 
 impl LaneMeta {
-    const KINDS: u8 = 4;
+    const KINDS: u8 = 5;
 
     pub fn heard(meta: &[u8]) -> Option<Heard<LaneMeta>> {
         heard(meta, LaneMeta::KINDS)
@@ -479,8 +485,8 @@ pub const GROUP_COMPLETE: u32 = u32::MAX;
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub enum Forward {
     /// Who holds which track, and at what priority its groups are served, told to every member.
-    /// `up` it is the sending node's own track, under the account its own key acts as; a track
-    /// of anyone else goes up in an `AnnounceFor`. Either comes down with `up: false`.
+    /// `up` without a proof of `by`: the sending node's own word, in the plain words every node
+    /// reads. A track that went up in an `AnnounceFor` comes down with `up: false` too.
     Announce {
         track: Track,
         by: Account,
@@ -488,9 +494,9 @@ pub enum Forward {
         priority: Priority,
         up: bool,
     },
-    /// A node asks the publisher's node for a track for itself, as the account its own key acts
-    /// as, and takes it back in an `Unsubscribe`; for a subscriber of its it asks in a
-    /// `SubscribeFor`.
+    /// A node asks the publisher's node for a track in the plain words, once for all its
+    /// subscribers that no `SubscribeFor` names, tells how many they are in a `Count`, and takes
+    /// the ask back in an `Unsubscribe`.
     Subscribe {
         request: RequestId,
         track: Track,
@@ -514,8 +520,7 @@ pub enum Forward {
         request: RequestId,
         code: Code,
     },
-    /// How many subscribers the asking node has of the track, by its own word: not taken, as the
-    /// publisher's node counts the listeners it is shown.
+    /// How many subscribers a `Subscribe` stands for, by the asking node's own word.
     Count {
         request: RequestId,
         count: u32,

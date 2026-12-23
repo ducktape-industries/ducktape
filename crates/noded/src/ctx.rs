@@ -13,8 +13,8 @@ use node::{Preconfirm, Source, Taken};
 use crate::changes::{Subscription, Watched};
 use crate::view::View;
 use crate::wire::{
-    BlockAsk, Blocks, FactsAsk, FactsPage, Finalized, Located, Network, Page, TxAsk, TxPage,
-    TxRange, activity,
+    BlockAsk, Blocks, FactsAsk, FactsPage, Finalized, Located, Network, Page, TxAsk, TxFind,
+    TxFound, TxPage, TxRange, activity,
 };
 use crate::{Context, Daemon, Error, Result};
 
@@ -105,12 +105,7 @@ impl<E: Context> Ctx<E> {
                 checked.submission().anchor.height,
             )
             .await?;
-        let relayed = checked.shared();
-        let taken = self.daemon.take(checked, Source::Client, preconfirm).await;
-        if let Ok(Ok(Taken::New(_))) = &taken {
-            self.daemon.relay.send([relayed]);
-        }
-        taken
+        self.daemon.take(checked, Source::Client, preconfirm).await
     }
 
     pub(crate) async fn query(
@@ -258,6 +253,10 @@ impl<E: Context> Ctx<E> {
 
     pub(crate) async fn tx(&self, ask: TxAsk) -> Result<Option<Located>> {
         self.daemon.tx(ask).await
+    }
+
+    pub(crate) async fn tx_find(&self, ask: TxFind) -> Result<TxFound> {
+        self.daemon.tx_find(ask).await
     }
 
     pub(crate) async fn activity(

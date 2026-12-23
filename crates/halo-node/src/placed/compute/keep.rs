@@ -17,10 +17,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use rustix::fs::{FlockOperation, Mode, OFlags};
 use serde::{Deserialize, Serialize};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 use super::cgroup::OOM_SCORE_ADJ;
-use super::decide::{End, Ending};
+use super::decide::{self, End, Ending};
 
 pub const VERB: &str = "keep";
 pub const IMAGE: &str = "image";
@@ -722,24 +722,18 @@ pub fn apart<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> on
     heard
 }
 
-pub async fn waited(folder: &Path, mut asked: oneshot::Receiver<Ending>) -> (End, Ending) {
+pub async fn waited(folder: &Path, stopping: &mut watch::Receiver<Ending>) -> (End, Ending) {
     let at = folder.to_path_buf();
     let mut end = apart(move || ended(&at));
-    let (kept, ending) = tokio::select! {
-        kept = &mut end => (kept, Ending::Running),
-        heard = &mut asked => match heard {
-            Ok(ending) => {
-                let _ = stop(folder);
-                (end.await, ending)
-            }
-            Err(_) => (end.await, Ending::Running),
-        },
+    let kept = tokio::select! {
+        kept = &mut end => kept,
+        _ = decide::moved(stopping, Ending::Running) => {
+            let _ = stop(folder);
+            end.await
+        }
     };
-    read(
-        kept.map_err(|error| error.to_string())
-            .and_then(|kept| kept),
-        ending,
-    )
+    let kept = kept.map_err(|error| error.to_string());
+    read(kept.and_then(|kept| kept), *stopping.borrow())
 }
 
 fn read(kept: Result<Kept, String>, ending: Ending) -> (End, Ending) {
@@ -1123,8 +1117,8 @@ mod tests {
             .unwrap();
         let folder = dir.path().to_path_buf();
         runtime.block_on(async move {
-            let (_asked, stop) = oneshot::channel();
-            let waiting = tokio::spawn(async move { waited(&folder, stop).await });
+            let (_asked, mut stop) = watch::channel(Ending::Running);
+            let waiting = tokio::spawn(async move { waited(&folder, &mut stop).await });
             tokio::task::yield_now().await;
             assert!(!waiting.is_finished());
         });

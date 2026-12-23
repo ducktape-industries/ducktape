@@ -387,7 +387,7 @@ impl<E: Context> Views<E> {
     }
 
     pub(crate) fn time(&self) -> u64 {
-        crate::millis(&self.clock)
+        self.clock.date_ms()
     }
 }
 
@@ -405,7 +405,7 @@ pub(crate) mod tests {
     use fixture_wasm::{ACCESS, AWAITS, BLOBS, HALO, IDENTITY, PROBE, PROGRAMS, VALSET};
     use halo_contract as halo;
     use host::{Founding, Genesis, Limits};
-    use node::{Mempool, Node};
+    use node::{Mempool, Node, Steady};
     use tokio::sync::watch;
 
     use super::{Facts, View};
@@ -419,9 +419,9 @@ pub(crate) mod tests {
     const BLOCK_TIME_MS: u64 = 1_000;
 
     pub(crate) struct Founded {
-        pub(crate) first: Arc<View<runtime::Context>>,
-        pub(crate) next: Arc<View<runtime::Context>>,
-        pub(crate) mempool: Mempool<runtime::Context>,
+        pub(crate) first: Arc<View<Steady<runtime::Context>>>,
+        pub(crate) next: Arc<View<Steady<runtime::Context>>>,
+        pub(crate) mempool: Mempool<Steady<runtime::Context>>,
         pub(crate) key: ed25519::PrivateKey,
         pub(crate) spent: host::Spent,
     }
@@ -475,7 +475,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) struct Hosted {
-        pub(crate) host: host::Host<runtime::Context>,
+        pub(crate) host: host::Host<node::Steady<runtime::Context>>,
         signer: Vec<u8>,
     }
 
@@ -518,6 +518,7 @@ pub(crate) mod tests {
         let path = dir.path().to_owned();
         let config = runtime::Config::new().with_storage_directory(path.join("runtime"));
         runtime::Runner::new(config).start(|context| async move {
+            let context = node::Steady::new(context);
             let key = ed25519::PrivateKey::from_seed(1);
             let signer = key.public_key().as_ref().to_vec();
             let mut founded = genesis(&key);
@@ -542,6 +543,7 @@ pub(crate) mod tests {
         let path = dir.path().to_owned();
         let config = runtime::Config::new().with_storage_directory(path.join("runtime"));
         runtime::Runner::new(config).start(|context| async move {
+            let context = Steady::new(context);
             let key = ed25519::PrivateKey::from_seed(1);
             let found = Node::found(context.child("node"), NAME, &path, genesis(&key)).await;
             let (mut node, origin, _) = found.unwrap();

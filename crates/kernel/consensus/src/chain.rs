@@ -1,7 +1,6 @@
 use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::Arc;
-use std::time::{Duration, UNIX_EPOCH};
 
 use commonware_actor::Feedback;
 use commonware_consensus::marshal::Update;
@@ -15,10 +14,10 @@ use commonware_parallel::Sequential;
 use commonware_runtime::{Clock, Metrics, Spawner};
 use commonware_utils::acknowledgement::Exact;
 use futures::StreamExt as _;
-use node::{Block, Digest, Settled};
+use node::{Block, Dates, Digest, Settled};
 use rand_core::Rng;
 
-use crate::Cadence;
+use crate::pace::{Dated, Pace};
 
 pub trait Chain: Clone + Send + Sync + 'static {
     fn supports(&self, height: u64) -> impl Future<Output = bool> + Send;
@@ -159,7 +158,7 @@ impl Opening {
 
 pub struct App<E, C> {
     chain: C,
-    cadence: Cadence,
+    pace: Pace,
     opening: Option<Opening>,
     _runtime: PhantomData<fn() -> E>,
 }
@@ -168,7 +167,7 @@ impl<E, C: Clone> Clone for App<E, C> {
     fn clone(&self) -> Self {
         App {
             chain: self.chain.clone(),
-            cadence: self.cadence,
+            pace: self.pace.clone(),
             opening: self.opening,
             _runtime: PhantomData,
         }
@@ -176,10 +175,10 @@ impl<E, C: Clone> Clone for App<E, C> {
 }
 
 impl<E, C: Chain> App<E, C> {
-    pub fn new(chain: C, cadence: Cadence, opening: Option<Opening>) -> App<E, C> {
+    pub fn new(chain: C, pace: Pace, opening: Option<Opening>) -> App<E, C> {
         App {
             chain,
-            cadence,
+            pace,
             opening,
             _runtime: PhantomData,
         }
@@ -216,19 +215,33 @@ impl<E, C: Chain> App<E, C> {
         );
         false
     }
-}
 
-fn now(clock: &impl Clock) -> u64 {
-    clock
-        .current()
-        .duration_since(UNIX_EPOCH)
-        .expect("the clock reads after the unix epoch")
-        .as_millis() as u64
+    async fn takes(&self, clock: &impl Clock, block: &Block, parent: &Block, arrived: u64) -> bool {
+        match self.pace.takes(block, parent, arrived) {
+            Dated::Taken { after } => {
+                if !after.is_zero() {
+                    clock.sleep(after).await;
+                }
+                true
+            }
+            Dated::Ahead(ahead) => {
+                tracing::warn!(
+                    target: "ducktape::consensus",
+                    event = "block_time_refused",
+                    height = block.height,
+                    reason = "ahead_of_the_clock",
+                    ahead_ms = ahead.as_millis() as u64,
+                    "the node refused a proposal dated past what its own clock reaches in a view"
+                );
+                false
+            }
+        }
+    }
 }
 
 impl<E, C> Application<E> for App<E, C>
 where
-    E: Rng + Spawner + Metrics + Clock,
+    E: Rng + Spawner + Metrics + Clock + Dates,
     C: Chain,
 {
     type SigningScheme = Scheme;
@@ -247,12 +260,11 @@ where
         if !supported {
             return None;
         }
-        let due = parent.time + self.cadence.block_time_ms();
-        let wait = due.saturating_sub(now(&context));
-        if wait > 0 {
-            context.sleep(Duration::from_millis(wait)).await;
+        let rest = self.pace.rest(&parent, context.date_ms());
+        if !rest.is_zero() {
+            context.sleep(rest).await;
         }
-        let time = now(&context).max(parent.time);
+        let time = self.pace.writes(&parent, context.date_ms());
         let mut block = self.chain.propose(parent, ancestry, time).await?;
         let sealing = self.opening.and_then(|opening| {
             let opens = opening.sealing(block.height);
@@ -264,19 +276,25 @@ where
         Some(Digested::compute(block, &Sequential).await)
     }
 
-    async fn verify(&mut self, _: (E, Self::Context), mut ancestry: impl Ancestry<Block>) -> bool {
+    async fn verify(
+        &mut self,
+        (context, _): (E, Self::Context),
+        mut ancestry: impl Ancestry<Block>,
+    ) -> bool {
         let Some(block) = ancestry.next().await else {
             return false;
         };
         let Some(parent) = ancestry.next().await else {
             return false;
         };
-        if !self.chain.supports(block.inner().height).await {
+        let arrived = context.date_ms();
+        let (block, parent) = (block.inner(), parent.inner());
+        if !self.chain.supports(block.height).await {
             return false;
         }
-        let follows = block.inner().follows(parent.inner());
-        let opened = self.opened(block.inner()).await;
-        follows && opened
+        let follows = block.follows(parent);
+        let opened = self.opened(block).await;
+        follows && opened && self.takes(&context, block, parent, arrived).await
     }
 }
 

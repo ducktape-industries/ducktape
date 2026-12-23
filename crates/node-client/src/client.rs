@@ -19,7 +19,7 @@ use crate::wire::{
     self, Ask, BlockAsk, BlockRef, Blocks, Change, FactsAsk, FactsPage, Finalized, Follow,
     HaloSelf, Head, Located, MissingAsk, MissingPage, Network, Page, PartPut, Pinned, PinnedScan,
     Play, Pushed, Query, READ_HEADER, READ_PARAM, SessionRoute, Status, Submit, Submitted, TxAsk,
-    TxPage, TxRange, activity, route,
+    TxFind, TxFound, TxPage, TxRange, TxRef, activity, route,
 };
 use crate::{Error, Result};
 
@@ -121,10 +121,6 @@ impl Client {
             session: Some(Arc::new(Session::new())),
             ..self.clone()
         }
-    }
-
-    pub fn connection(&self) -> Option<u64> {
-        self.session.as_deref().map(Session::connection)
     }
 
     fn session_for(&self, route: &str) -> Option<(&Session, SessionRoute)> {
@@ -295,12 +291,12 @@ impl Client {
         self.fetch(route::HALO_SELF).await
     }
 
-    pub async fn listed(&self) -> Result<()> {
+    pub async fn listed(&self) -> Result<Option<Vec<u8>>> {
         let response = self.http.get(self.url(route::LISTED)).send().await?;
         let status = response.status();
         let body = response.bytes().await?;
         match status {
-            StatusCode::OK => Ok(()),
+            StatusCode::OK => Ok(crate::wire::listed_halo(&body)),
             status => Err(unanswered(status, &body)),
         }
     }
@@ -786,6 +782,24 @@ impl Client {
 
     pub async fn tx(&self, ask: TxAsk) -> Result<Option<Located>> {
         self.post(route::TX, &ask).await
+    }
+
+    pub async fn tx_find(&self, ask: TxFind) -> Result<TxFound> {
+        let a_node_from_before_the_route = |error: &Error| match error {
+            Error::Failed { status, .. } => *status == 404,
+            _ => false,
+        };
+        match self.post(route::TX_FIND, &ask).await {
+            Err(error) if a_node_from_before_the_route(&error) => {
+                let tx = TxRef::Hash(ask.hash);
+                let located = self.tx(TxAsk { tx, most: ask.most }).await?;
+                Ok(TxFound {
+                    located,
+                    covers: None,
+                })
+            }
+            answered => answered,
+        }
     }
 
     pub async fn block_facts(&self, ask: FactsAsk) -> Result<FactsPage> {

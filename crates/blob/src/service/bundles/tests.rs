@@ -31,9 +31,13 @@ fn unheld() -> Custody {
     Custody::Receipted(Vec::new())
 }
 
+fn four_validators() -> Vec<Vec<u8>> {
+    [ME, b"b", b"c", b"d"].map(<[u8]>::to_vec).to_vec()
+}
+
 fn owed(state: &mut State) -> Vec<u64> {
     state
-        .settle(ME, true)
+        .settle(ME, &four_validators())
         .into_iter()
         .map(|(due, _)| due.bundle)
         .collect()
@@ -73,7 +77,7 @@ fn a_bundle_recorded_again_keeps_what_it_lacks_and_its_posted_receipt() {
 }
 
 #[test]
-fn a_whole_bundle_closes_once_held_or_receipted_and_is_owed_until_then() {
+fn a_whole_bundle_closes_once_held_and_is_owed_until_this_node_receipted_it() {
     let blobs = entries(1);
     let held = || Custody::Held { since: 1 };
     let mut state = State::default();
@@ -82,7 +86,7 @@ fn a_whole_bundle_closes_once_held_or_receipted_and_is_owed_until_then() {
     state.track(2, bundle(&blobs, mine), BTreeSet::new());
     state.track(3, bundle(&blobs, held()), BTreeSet::new());
     state.track(4, bundle(&blobs, held()), BTreeSet::from([blobs[0].id]));
-    let owed = state.settle(ME, true);
+    let owed = state.settle(ME, &four_validators());
     let first = Due {
         bundle: 1,
         posted: None,
@@ -93,9 +97,9 @@ fn a_whole_bundle_closes_once_held_or_receipted_and_is_owed_until_then() {
         "an unposted receipt looks once more"
     );
     let open: Vec<u64> = state.open.keys().copied().collect();
-    assert_eq!(open, vec![1, 4]);
+    assert_eq!(open, vec![1, 2, 4]);
     assert!(
-        state.settle(ME, false).is_empty(),
+        state.settle(ME, &[b"b".to_vec()]).is_empty(),
         "a node that does not validate owes none"
     );
     state.open.get_mut(&1).unwrap().posted = Some(b"receipt".to_vec());
@@ -103,7 +107,27 @@ fn a_whole_bundle_closes_once_held_or_receipted_and_is_owed_until_then() {
         bundle: 1,
         posted: Some(b"receipt".to_vec()),
     };
-    assert_eq!(state.settle(ME, true), vec![(posted, Vec::new())]);
+    let owed = state.settle(ME, &four_validators());
+    assert_eq!(owed, vec![(posted, Vec::new())]);
+}
+
+#[test]
+fn a_receipt_is_owed_again_once_validators_left_and_those_who_stay_sent_enough() {
+    let blobs = entries(1);
+    let receipted = Custody::Receipted(vec![ME.to_vec(), b"b".to_vec()]);
+    let mut state = State::default();
+    state.track(1, bundle(&blobs, receipted), BTreeSet::new());
+    assert!(owed(&mut state).is_empty(), "two of four are not enough");
+    let who_stay = [ME.to_vec(), b"b".to_vec()];
+    let again = Due {
+        bundle: 1,
+        posted: None,
+    };
+    assert_eq!(state.settle(ME, &who_stay), vec![(again, blobs.clone())]);
+    let held = Custody::Held { since: 9 };
+    state.track(1, bundle(&blobs, held), BTreeSet::new());
+    assert!(state.settle(ME, &who_stay).is_empty());
+    assert!(state.open.is_empty());
 }
 
 #[test]

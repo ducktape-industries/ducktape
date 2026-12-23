@@ -1,11 +1,43 @@
 //! What a confined run decides apart from doing it: how its end reads as an outcome, the tail
-//! of its log, whether its chunks are held, and whether a node error means try again.
+//! of its log, whether its chunks are held, whether a node error means try again, and that what it
+//! waits on is let go once it is asked to end.
+use tokio::sync::watch;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ending {
     Running,
     Stopped,
     Dropped,
+}
+
+impl Ending {
+    pub fn asked(self, ending: Ending) -> Ending {
+        match (self, ending) {
+            (Ending::Running, asked) => asked,
+            (Ending::Stopped, Ending::Dropped) => Ending::Dropped,
+            (held, _) => held,
+        }
+    }
+}
+
+pub async fn moved(stop: &mut watch::Receiver<Ending>, from: Ending) -> Ending {
+    let ending = stop.wait_for(|now| *now != from).await.map(|now| *now);
+    match ending {
+        Ok(ending) => ending,
+        Err(_) => std::future::pending().await,
+    }
+}
+
+pub async fn unless_ended<T>(
+    stop: &mut watch::Receiver<Ending>,
+    from: Ending,
+    work: impl Future<Output = T>,
+) -> Result<T, Ending> {
+    tokio::select! {
+        biased;
+        ending = moved(stop, from) => Err(ending),
+        done = work => Ok(done),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,6 +55,7 @@ pub enum Outcome {
     Cancelled,
 }
 
+pub const STOPPED: &str = "stopped";
 pub const TAIL_LINES: usize = 80;
 pub const TAIL_BYTES: u64 = 2048;
 
@@ -48,20 +81,11 @@ pub fn last_line(end: &[u8]) -> String {
 
 pub fn ended(end: &End, ending: Ending) -> (Outcome, Option<i32>, String) {
     match (ending, end) {
-        (Ending::Stopped, _) => (Outcome::Cancelled, None, "stopped".to_owned()),
+        (Ending::Stopped, _) => (Outcome::Cancelled, None, STOPPED.to_owned()),
         (_, End::Exited(0)) => (Outcome::Passed, Some(0), "exit code 0".to_owned()),
         (_, End::Exited(code)) => (Outcome::Failed, Some(*code), format!("exit code {code}")),
         (_, End::Signalled) => (Outcome::Failed, None, "ended by a signal".to_owned()),
         (_, End::Unwaited(why)) => (Outcome::Errored, None, why.clone()),
-    }
-}
-
-pub fn unstarted(stop: Result<Ending, tokio::sync::oneshot::error::TryRecvError>) -> Ending {
-    use tokio::sync::oneshot::error::TryRecvError;
-    match stop {
-        Ok(ending) => ending,
-        Err(TryRecvError::Closed) => Ending::Dropped,
-        Err(TryRecvError::Empty) => Ending::Running,
     }
 }
 
@@ -137,15 +161,30 @@ mod tests {
     }
 
     #[test]
-    fn a_run_that_did_not_start_ends_as_its_stop_says_and_one_let_go_ends_dropped() {
-        use tokio::sync::oneshot;
-        let (sent, mut asked) = oneshot::channel::<Ending>();
-        assert_eq!(unstarted(asked.try_recv()), Ending::Running);
-        sent.send(Ending::Stopped).unwrap();
-        assert_eq!(unstarted(asked.try_recv()), Ending::Stopped);
-        let (dropped, mut closed) = oneshot::channel::<Ending>();
-        drop(dropped);
-        assert_eq!(unstarted(closed.try_recv()), Ending::Dropped);
+    fn a_run_asked_to_end_twice_is_dropped_if_either_ask_dropped_it() {
+        assert_eq!(Ending::Running.asked(Ending::Stopped), Ending::Stopped);
+        assert_eq!(Ending::Stopped.asked(Ending::Dropped), Ending::Dropped);
+        assert_eq!(Ending::Dropped.asked(Ending::Stopped), Ending::Dropped);
+    }
+
+    #[tokio::test]
+    async fn what_a_run_waits_on_is_let_go_once_its_ending_moves_and_not_for_an_ask_it_began_under()
+    {
+        let (asked, mut stop) = watch::channel(Ending::Stopped);
+        let never = std::future::pending::<()>();
+        let mut waiting = Box::pin(unless_ended(&mut stop, Ending::Stopped, never));
+        assert!(futures::poll!(&mut waiting).is_pending());
+        asked.send_replace(Ending::Dropped);
+        assert_eq!(waiting.await, Err(Ending::Dropped));
+        let kept = unless_ended(&mut stop, Ending::Dropped, async { 7 });
+        assert_eq!(kept.await, Ok(7));
+        let never = std::future::pending::<()>();
+        let early = unless_ended(&mut stop, Ending::Running, never);
+        assert_eq!(
+            early.await,
+            Err(Ending::Dropped),
+            "an ask before the wait is heard too"
+        );
     }
 
     #[test]

@@ -147,7 +147,7 @@ async fn founded(context: Ctx, network: &str, dir: &Path) -> Host<Ctx> {
 
 async fn reopened(context: Ctx, network: &str, dir: &Path) -> Host<Ctx> {
     let proof = Recovery::read(dir).unwrap().verify().unwrap();
-    Host::recover(context, network, dir, Some(proof))
+    Host::recover(context, network, dir, Some(proof), TIME)
         .await
         .unwrap()
 }
@@ -204,7 +204,7 @@ fn a_fork_keeps_the_rows_and_the_tip_under_its_own_id_with_every_commitment_empt
     assert!(!identity.is_empty());
     deterministic::Runner::default().start(|context| async move {
         parent
-            .branch(context.child("branch"), child.path(), "net-fork-3-a")
+            .branch(context.child("branch"), child.path(), "net-fork-3-a", TIME)
             .await
             .unwrap();
 
@@ -235,7 +235,12 @@ fn the_parent_name_cannot_override_the_inherited_layout() {
         assert_eq!(spent_shapes(&host), BTreeSet::from([8]));
         host.fork_parent(record("duckpond"))
             .unwrap()
-            .branch(context.child("branch"), child.path(), "duckpond-fork-3-a")
+            .branch(
+                context.child("branch"),
+                child.path(),
+                "duckpond-fork-3-a",
+                TIME,
+            )
             .await
             .unwrap();
         drop(host);
@@ -256,7 +261,7 @@ fn a_fork_of_a_fork_names_the_first_parent_and_a_fork_under_its_own_id_is_refuse
         let host = founded(context.child("found"), "net", dir.path()).await;
         host.fork_parent(record("net"))
             .unwrap()
-            .branch(context.child("first"), first.path(), "net-fork-3-a")
+            .branch(context.child("first"), first.path(), "net-fork-3-a", TIME)
             .await
             .unwrap();
         drop(host);
@@ -265,7 +270,7 @@ fn a_fork_of_a_fork_names_the_first_parent_and_a_fork_under_its_own_id_is_refuse
         forked
             .fork_parent(parent)
             .unwrap()
-            .branch(context.child("second"), second.path(), "net-fork-3-b")
+            .branch(context.child("second"), second.path(), "net-fork-3-b", TIME)
             .await
             .unwrap();
         drop(forked);
@@ -277,7 +282,7 @@ fn a_fork_of_a_fork_names_the_first_parent_and_a_fork_under_its_own_id_is_refuse
         let refused = twice
             .fork_parent(own)
             .unwrap()
-            .branch(context.child("again"), again.path(), "net-fork-3-b")
+            .branch(context.child("again"), again.path(), "net-fork-3-b", TIME)
             .await;
         let unrenamed = matches!(refused, Err(Error::Unrenamed(ref id)) if id == "net-fork-3-b");
         assert!(unrenamed);
@@ -292,7 +297,12 @@ fn a_fork_inherits_the_new_foundings_measured_depth() {
         let host = founded(context.child("found"), "duckpond", dir.path()).await;
         host.fork_parent(record("duckpond"))
             .unwrap()
-            .branch(context.child("branch"), child.path(), "duckpond-fork-3-a")
+            .branch(
+                context.child("branch"),
+                child.path(),
+                "duckpond-fork-3-a",
+                TIME,
+            )
             .await
             .unwrap();
         drop(host);

@@ -53,6 +53,28 @@ fn with_no_chain_table_the_relays_is_served() {
     assert_eq!(serving(&relay, None), lanes_of(&relay));
 }
 
+#[test]
+fn a_relay_tells_one_lane_that_goes_by_name_and_the_chains_others_stay_served() {
+    let by_name = halo::UNNUMBERED;
+    let chain = vec![
+        lane("ducktape/blobs", 1, Class::Critical, true),
+        lane("late/a", by_name, Class::Member, true),
+        lane("late/b", by_name, Class::Client, true),
+    ];
+    let relay = told(&[("ducktape/blobs", 1), ("late/a", by_name)]);
+    assert_eq!(serving(&relay, Some(chain.as_slice())), chain);
+
+    let renumbered = told(&[("ducktape/blobs", 2), ("late/a", by_name)]);
+    let mut kept = lanes_of(&renumbered);
+    kept.push(chain[2].clone());
+    assert_eq!(serving(&renumbered, Some(chain.as_slice())), kept);
+    assert_eq!(serving(&renumbered, Some(kept.as_slice())), kept);
+
+    let none_by_name = told(&[("ducktape/blobs", 1)]);
+    let served = serving(&none_by_name, Some(chain.as_slice()));
+    assert_eq!(served, lanes_of(&none_by_name));
+}
+
 fn key(seed: u64) -> PublicKey {
     PrivateKey::from_seed(seed).public_key()
 }
@@ -437,4 +459,35 @@ async fn a_halo_node_admits_every_key_a_coordinator_introduces_as_it_takes_any_d
     assert!(admission.strangers());
     assert!(admission.admits(stranger.clone(), None).await);
     assert!(admission.admits(stranger, Some(b"any proof".to_vec())).await);
+}
+
+#[tokio::test]
+async fn a_halo_says_it_is_away_when_its_last_link_goes_and_reached_when_one_opens() {
+    let told = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let reach: crate::Reaching = {
+        let told = told.clone();
+        Arc::new(move |reach| told.lock().unwrap().push(reach))
+    };
+    let heard = || std::mem::take(&mut *told.lock().unwrap());
+    let way = |n| Way {
+        member: key(n),
+        since_ms: 1,
+    };
+    let (linking, linked) = watch::channel(Vec::new());
+    let telling = reach_told(linked, reach);
+    tokio::pin!(telling);
+    assert!(futures::poll!(&mut telling).is_pending());
+    assert_eq!(heard(), []);
+    linking.send_replace(vec![way(1), way(2)]);
+    assert!(futures::poll!(&mut telling).is_pending());
+    assert_eq!(heard(), [crate::Reach::Reached]);
+    linking.send_replace(vec![way(2)]);
+    assert!(futures::poll!(&mut telling).is_pending());
+    assert_eq!(heard(), []);
+    linking.send_replace(Vec::new());
+    assert!(futures::poll!(&mut telling).is_pending());
+    assert_eq!(heard(), [crate::Reach::Away(UNLINKED.to_owned())]);
+    linking.send_replace(vec![way(1)]);
+    assert!(futures::poll!(&mut telling).is_pending());
+    assert_eq!(heard(), [crate::Reach::Reached]);
 }

@@ -1,34 +1,78 @@
 //! A placement's follows: the writes under a program's key prefixes, seeded first from where the
 //! placement it replaced was last handed them, then in block order, each block once; a cut stream
-//! is handed as Cut and opened again at the node's next head, and an open it refuses ends it.
+//! is handed as Cut and opened again, and an open the node refuses is told once and asked again at
+//! each head.
 use std::sync::Arc;
 
+use abi::ProgramId;
 use abi::role::halo::{Event, FollowAsk, Seeding};
 use futures::{Stream, StreamExt as _};
 use node_client::wire::Pushed;
+use tokio::sync::watch;
 
 use super::run::{Placed, Served, Window};
+use super::state;
 
 #[cfg(test)]
 mod tests;
 
 type Entries = Vec<(Vec<u8>, Vec<u8>)>;
 
+/// The rows a follow hands, the same whichever code asks it and under whatever number.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Follow {
+    program: ProgramId,
+    prefixes: Vec<Vec<u8>>,
+}
+
+impl Follow {
+    pub(crate) fn of(ask: &FollowAsk) -> Follow {
+        Follow {
+            program: ask.program.clone(),
+            prefixes: ask.prefixes.clone(),
+        }
+    }
+}
+
 pub(crate) async fn followed(served: Arc<Served>, placed: Arc<Placed>, ask: FollowAsk) {
     let start = placed.handing.window(&ask);
     let (mut since, mut after) = (start.since, start.after);
     loop {
+        let mut heads = served.newest.subscribe();
         let open = || served.client.follow(&ask.program, &ask.prefixes);
-        let stream = match served.asked("follow", open).await {
-            Ok(stream) => stream,
-            Err(error) => {
-                let why = format!("the node refused the follow: {error}");
-                return hand(&served, &placed, &ask, Event::Cut { id: ask.id, why }).await;
-            }
+        let refused = |why| hand(&served, &placed, &ask, Event::Cut { id: ask.id, why });
+        let Some(stream) = opened(&mut heads, open, refused).await else {
+            return;
         };
         let why = carried(&served, &placed, &ask, stream, &mut since, after).await;
         hand(&served, &placed, &ask, Event::Cut { id: ask.id, why }).await;
         after = Seeding::Cut;
+    }
+}
+
+async fn opened<T, H, F, G>(
+    heads: &mut watch::Receiver<H>,
+    open: impl Fn() -> F,
+    refused: impl Fn(String) -> G,
+) -> Option<T>
+where
+    F: Future<Output = node_client::Result<T>>,
+    G: Future<Output = ()>,
+{
+    let mut told = false;
+    loop {
+        heads.borrow_and_update();
+        let error = match state::asked(&open, heads, "follow").await {
+            Ok(stream) => return Some(stream),
+            Err(error) => error,
+        };
+        if !told {
+            refused(format!("the node refused the follow: {error}")).await;
+            told = true;
+        }
+        if heads.changed().await.is_err() {
+            return None;
+        }
     }
 }
 

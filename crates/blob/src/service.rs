@@ -1140,7 +1140,9 @@ impl Inner {
 
     fn due(&self) -> Vec<Due> {
         let me = self.halo.me().clone();
-        let validator = self.halo.members().validator(&me);
+        let validators: Vec<Vec<u8>> = (self.halo.members().validators().iter())
+            .map(|key| key.as_ref().to_vec())
+            .collect();
         // The store is asked only for the blobs that landed since the block before, each for
         // the open bundles that lack it: a bundle lacking a blob no one gives costs a block
         // nothing.
@@ -1155,7 +1157,7 @@ impl Inner {
             for (n, id) in &held {
                 state.holds(*n, id);
             }
-            state.settle(me.as_ref(), validator)
+            state.settle(me.as_ref(), &validators)
         };
         let mut due = Vec::new();
         let mut gone = Vec::new();

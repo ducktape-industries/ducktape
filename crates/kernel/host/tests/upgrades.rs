@@ -1,0 +1,549 @@
+//! An upgrade is tried before it lands: code that does not load, or that does not answer for the
+//! role its program fills, leaves the running code, its waiting calls and the role as they were on
+//! every node alike, and an epoch whose seats cannot be used keeps the ones before it.
+use abi::kernel::programs::Entry;
+use abi::kernel::validators;
+use abi::{BlobId, HashKind, HostOp, Outcome, Scan, role};
+use commonware_cryptography::Signer as _;
+use commonware_cryptography::ed25519::PrivateKey;
+use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
+use fixture_awaiter::Plan;
+use fixture_oracle::Ask;
+use fixture_probe::Step;
+use fixture_programs::Change;
+use fixture_wasm::{
+    ACCESS, AWAITER, AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, ORACLE, PROBE, PROGRAMS,
+    RELAY, VALSET,
+};
+use halo_contract as halo;
+use host::{
+    Applied, Block, BlockId, Founding, Genesis, Host, Layer, Limits, NETWORK, PARKED, Submission,
+    Tip,
+};
+
+const SIGNER: &[u8] = b"signer";
+const TIME: u64 = 1_700_000_000;
+const EPOCH: u64 = 4;
+const NO_WASM: &[u8] = b"no wasm";
+
+type Ctx = deterministic::Context;
+
+fn key(seed: u64) -> Vec<u8> {
+    PrivateKey::from_seed(seed).public_key().as_ref().to_vec()
+}
+
+fn founding(program: &str, code: &[u8], params: Vec<u8>, roles: &[&str]) -> Founding {
+    Founding {
+        program: program.to_owned(),
+        code: code.to_vec(),
+        params,
+        roles: roles.iter().map(|role| (*role).to_owned()).collect(),
+    }
+}
+
+fn no_lanes() -> Vec<u8> {
+    abi::encode(&halo::Genesis {
+        lanes: Vec::new(),
+        grants: Vec::new(),
+    })
+}
+
+fn genesis() -> Genesis {
+    let held = vec![(SIGNER.to_vec(), 1u64)];
+    let idle = abi::encode(&Vec::<Step>::new());
+    Genesis {
+        network: b"net".to_vec(),
+        validators: vec![validators::Member {
+            key: key(1),
+            address: Some("v1:1".into()),
+            halo: "v1:1".into(),
+        }],
+        programs: vec![
+            founding("programs", PROGRAMS, Vec::new(), &[role::PROGRAMS]),
+            founding("valset", VALSET, Vec::new(), &[role::VALIDATORS]),
+            founding("identity", IDENTITY, abi::encode(&held), &[role::IDENTITY]),
+            founding("blobs", BLOBS_PROGRAM, Vec::new(), &[role::BLOBS]),
+            founding("awaits", AWAITS, Vec::new(), &[role::AWAITS]),
+            founding("halo", HALO, no_lanes(), &[role::HALO]),
+            founding("access", ACCESS, Vec::new(), &[role::ACCESS]),
+            founding("awaiter", AWAITER, Vec::new(), &[]),
+            founding("oracle", ORACLE, Vec::new(), &[]),
+            founding("probe", PROBE, idle, &[]),
+        ],
+        views: Vec::new(),
+        hooks: Vec::new(),
+        limits: Limits::default(),
+        epoch_length: EPOCH,
+        time: TIME,
+        member_cap: 2,
+        namespaces: Vec::new(),
+        queries: validators::QueryPolicy::Signed,
+    }
+}
+
+fn block_id(height: u64) -> BlockId {
+    let mut id = [0u8; 32];
+    id[..8].copy_from_slice(&height.to_be_bytes());
+    id
+}
+
+fn block(height: u64, sent: Vec<(&str, Vec<u8>)>) -> Block {
+    let submissions = sent
+        .into_iter()
+        .enumerate()
+        .map(|(n, (target, payload))| Submission {
+            signer: SIGNER.to_vec(),
+            anchor: Tip {
+                height: height - 1,
+                id: block_id(height - 1),
+            },
+            salt: Some(height * 64 + n as u64),
+            target: target.to_owned(),
+            payload,
+            client: None,
+        })
+        .collect();
+    Block {
+        height,
+        id: block_id(height),
+        time: TIME + height,
+        submissions,
+    }
+}
+
+async fn found(context: Ctx, dir: &std::path::Path) -> Host<Ctx> {
+    Host::found(context, "net", dir, block_id(0), genesis())
+        .await
+        .unwrap()
+        .0
+}
+
+async fn quiet(host: &mut Host<Ctx>, height: u64) -> Applied {
+    host.apply(block(height, Vec::new())).await.unwrap()
+}
+
+fn code_of(body: &[u8]) -> BlobId {
+    let framed = blob::frame(host::CODE_KIND, body).unwrap();
+    blob::id_of(HashKind::Sha256, &framed).unwrap()
+}
+
+fn put(body: &[u8]) -> (&'static str, Vec<u8>) {
+    let put = Step::Op(HostOp::BlobPutAlone {
+        hash: HashKind::Sha256,
+        kind: host::CODE_KIND.to_owned(),
+        body: body.to_vec(),
+    });
+    ("probe", abi::encode(&vec![put]))
+}
+
+fn change(change: Change) -> (&'static str, Vec<u8>) {
+    ("programs", abi::encode(&change))
+}
+
+fn set(program: &str, code: &[u8]) -> (&'static str, Vec<u8>) {
+    set_with(program, code, Vec::new())
+}
+
+fn set_with(program: &str, code: &[u8], params: Vec<u8>) -> (&'static str, Vec<u8>) {
+    change(Change::Set(Entry {
+        program: program.into(),
+        code: code_of(code),
+        params,
+    }))
+}
+
+fn remove(program: &str) -> (&'static str, Vec<u8>) {
+    change(Change::Remove(program.to_owned()))
+}
+
+fn fill(role: &str, program: &str) -> (&'static str, Vec<u8>) {
+    change(Change::Fill {
+        role: role.into(),
+        program: Some(program.into()),
+    })
+}
+
+fn wait() -> (&'static str, Vec<u8>) {
+    let plan = Plan {
+        target: "oracle".into(),
+        acting: None,
+        carried: false,
+        asks: vec![abi::encode(&Ask::Later)],
+        together: false,
+        kept: 0,
+        fail: false,
+    };
+    ("awaiter", abi::encode(&plan))
+}
+
+fn waiting(host: &Host<Ctx>) -> usize {
+    host.view(Layer::Confirmed)
+        .scan(PARKED, &Scan::prefix(b"frame/"))
+        .unwrap()
+        .len()
+}
+
+fn refused(host: &Host<Ctx>, program: &str) -> bool {
+    let row = format!("unadmitted/{program}");
+    host.view(Layer::Confirmed)
+        .get(NETWORK, row.as_bytes())
+        .unwrap()
+        .is_some()
+}
+
+fn runs(host: &Host<Ctx>, program: &str) -> Option<BlobId> {
+    host.programs().unwrap().get(program).copied()
+}
+
+fn filling<'a>(host: &'a Host<Ctx>, role: &str) -> Option<&'a str> {
+    host.roles().get(role).map(String::as_str)
+}
+
+#[test]
+fn an_upgrade_whose_code_the_network_does_not_hold_leaves_the_running_program_and_its_calls() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), dir.path()).await;
+        host.apply(block(1, vec![wait(), set("awaiter", b"held by nobody")]))
+            .await
+            .unwrap();
+        for height in 2..4 {
+            quiet(&mut host, height).await;
+            assert_eq!(runs(&host, "awaiter"), Some(code_of(AWAITER)));
+            assert_eq!(waiting(&host), 1);
+            assert!(refused(&host, "awaiter"));
+        }
+    });
+}
+
+struct Unloadable {
+    roots: Vec<[u8; 32]>,
+    waiting: usize,
+    refused: bool,
+    code: Option<BlobId>,
+}
+
+async fn unloadable(context: Ctx, restarts: bool) -> Unloadable {
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = found(context.child("found"), dir.path()).await;
+    host.apply(block(1, vec![put(NO_WASM), wait()]))
+        .await
+        .unwrap();
+    host.apply(block(2, vec![set("awaiter", NO_WASM)]))
+        .await
+        .unwrap();
+    quiet(&mut host, 3).await;
+    host.apply(block(4, vec![wait()])).await.unwrap();
+    if restarts {
+        drop(host);
+        host = Host::open(context.child("reopened"), "net", dir.path(), TIME)
+            .await
+            .unwrap();
+    }
+    let mut roots = Vec::new();
+    for height in 5..=6 {
+        roots.push(quiet(&mut host, height).await.root.0);
+    }
+    Unloadable {
+        roots,
+        waiting: waiting(&host),
+        refused: refused(&host, "awaiter"),
+        code: runs(&host, "awaiter"),
+    }
+}
+
+#[test]
+fn an_upgrade_whose_code_does_not_load_leaves_a_restarted_node_where_the_others_are() {
+    let unbroken = deterministic::Runner::default().start(|context| unloadable(context, false));
+    let restarted = deterministic::Runner::default().start(|context| unloadable(context, true));
+    assert_eq!(unbroken.roots, restarted.roots);
+}
+
+#[test]
+fn an_upgrade_whose_code_does_not_load_cancels_no_waiting_call_and_says_so_in_state() {
+    let kept = deterministic::Runner::default().start(|context| unloadable(context, false));
+    assert_eq!(kept.waiting, 2);
+    assert_eq!(kept.code, Some(code_of(AWAITER)));
+    assert!(kept.refused);
+}
+
+#[test]
+fn a_refused_upgrade_is_forgotten_once_the_roster_names_code_that_runs() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), dir.path()).await;
+        for (height, code) in [(2, AWAITER), (5, ORACLE)] {
+            host.apply(block(
+                height - 1,
+                vec![put(NO_WASM), set("awaiter", NO_WASM)],
+            ))
+            .await
+            .unwrap();
+            let named = host.apply(block(height, vec![set("awaiter", code)])).await;
+            named.unwrap();
+            assert!(refused(&host, "awaiter"), "height {height}");
+            quiet(&mut host, height + 1).await;
+            assert!(!refused(&host, "awaiter"), "height {height}");
+            assert_eq!(runs(&host, "awaiter"), Some(code_of(code)));
+        }
+    });
+}
+
+async fn network_goes_on(host: &mut Host<Ctx>, height: u64) {
+    host.apply(block(height, vec![set("fresh", ORACLE)]))
+        .await
+        .unwrap();
+    for height in height + 1..=height + 2 * EPOCH {
+        quiet(host, height).await;
+    }
+    assert_eq!(runs(host, "fresh"), Some(code_of(ORACLE)));
+    let epoch = host.height().unwrap() / EPOCH;
+    assert_eq!(host.epoch_validators(epoch).unwrap(), Some(vec![key(1)]));
+}
+
+async fn holds_its_code(context: Ctx, program: &str, code: &[u8]) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = found(context.child("found"), dir.path()).await;
+    let running = runs(&host, program);
+    host.apply(block(1, vec![set(program, code)]))
+        .await
+        .unwrap();
+    quiet(&mut host, 2).await;
+    assert_eq!(runs(&host, program), running);
+    assert!(refused(&host, program));
+    network_goes_on(&mut host, 3).await;
+}
+
+#[test]
+fn a_validators_build_that_does_not_answer_does_not_land() {
+    deterministic::Runner::default()
+        .start(|context| async move { holds_its_code(context, "valset", PROBE).await });
+}
+
+#[test]
+fn an_identity_build_that_does_not_answer_does_not_land() {
+    deterministic::Runner::default()
+        .start(|context| async move { holds_its_code(context, "identity", PROBE).await });
+}
+
+#[test]
+fn a_programs_build_that_does_not_answer_does_not_land() {
+    deterministic::Runner::default()
+        .start(|context| async move { holds_its_code(context, "programs", PROBE).await });
+}
+
+#[test]
+fn an_awaits_build_that_does_not_answer_does_not_land() {
+    deterministic::Runner::default()
+        .start(|context| async move { holds_its_code(context, "awaits", PROBE).await });
+}
+
+#[test]
+fn a_blobs_build_that_does_not_answer_does_not_land() {
+    deterministic::Runner::default()
+        .start(|context| async move { holds_its_code(context, "blobs", PROBE).await });
+}
+
+#[test]
+fn a_halo_build_that_does_not_answer_does_not_land() {
+    deterministic::Runner::default()
+        .start(|context| async move { holds_its_code(context, "halo", PROBE).await });
+}
+
+#[test]
+fn code_held_after_its_landing_height_lands_with_no_other_change() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), dir.path()).await;
+        host.apply(block(1, vec![set("awaiter", RELAY), set("fresh", RELAY)]))
+            .await
+            .unwrap();
+        quiet(&mut host, 2).await;
+        assert_eq!(runs(&host, "awaiter"), Some(code_of(AWAITER)));
+        assert_eq!(runs(&host, "fresh"), None);
+        assert!(refused(&host, "awaiter") && refused(&host, "fresh"));
+        host.apply(block(3, vec![put(RELAY)])).await.unwrap();
+        quiet(&mut host, 4).await;
+        for program in ["awaiter", "fresh"] {
+            assert_eq!(runs(&host, program), Some(code_of(RELAY)), "{program}");
+            assert!(!refused(&host, program), "{program}");
+        }
+    });
+}
+
+#[test]
+fn a_build_refused_for_a_role_lands_once_the_role_has_moved() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), dir.path()).await;
+        let moves = vec![
+            set("awaits", PROBE),
+            set("tickets", AWAITS),
+            fill(role::AWAITS, "tickets"),
+        ];
+        host.apply(block(1, moves)).await.unwrap();
+        quiet(&mut host, 2).await;
+        assert_eq!(runs(&host, "awaits"), Some(code_of(AWAITS)));
+        assert!(refused(&host, "awaits"));
+        assert_eq!(filling(&host, role::AWAITS), Some("tickets"));
+        quiet(&mut host, 3).await;
+        assert_eq!(runs(&host, "awaits"), Some(code_of(PROBE)));
+        assert!(!refused(&host, "awaits"));
+    });
+}
+
+#[test]
+fn a_role_stays_with_the_program_that_answers_for_it() {
+    deterministic::Runner::default().start(|context| async move {
+        for (label, role, program) in [
+            ("validators", role::VALIDATORS, "valset"),
+            ("identity", role::IDENTITY, "identity"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut host = found(context.child(label), dir.path()).await;
+            let roles = host.roles().clone();
+            let moved = vec![fill(role, "probe"), remove(program)];
+            host.apply(block(1, moved)).await.unwrap();
+            quiet(&mut host, 2).await;
+            assert_eq!(host.roles(), &roles, "{role}");
+            assert!(runs(&host, program).is_some(), "{role}");
+            network_goes_on(&mut host, 3).await;
+        }
+    });
+}
+
+#[test]
+fn a_role_moves_to_a_program_that_runs_and_answers_for_it() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), dir.path()).await;
+        let moves = vec![
+            set("custody", BLOBS_PROGRAM),
+            fill(role::BLOBS, "custody"),
+            set_with("lanes", HALO, no_lanes()),
+            fill(role::HALO, "lanes"),
+        ];
+        host.apply(block(1, moves)).await.unwrap();
+        quiet(&mut host, 2).await;
+        assert_eq!(filling(&host, role::BLOBS), Some("custody"));
+        assert_eq!(filling(&host, role::HALO), Some("lanes"));
+        network_goes_on(&mut host, 3).await;
+    });
+}
+
+#[test]
+fn a_role_given_to_a_program_that_does_not_run_stays_with_the_one_that_does() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), dir.path()).await;
+        let moves = vec![
+            put(NO_WASM),
+            set("guard", NO_WASM),
+            fill(role::ACCESS, "guard"),
+            remove("access"),
+            set("clock", NO_WASM),
+            fill(role::SCHEDULER, "clock"),
+        ];
+        host.apply(block(1, moves)).await.unwrap();
+        for height in 2..=3 {
+            quiet(&mut host, height).await;
+            assert_eq!(filling(&host, role::ACCESS), Some("access"));
+            assert!(runs(&host, "access").is_some());
+            assert_eq!(filling(&host, role::SCHEDULER), None);
+        }
+        host.apply(block(4, vec![set("guard", ACCESS)]))
+            .await
+            .unwrap();
+        quiet(&mut host, 5).await;
+        assert_eq!(filling(&host, role::ACCESS), Some("guard"));
+        assert_eq!(runs(&host, "access"), None);
+        assert_eq!(filling(&host, role::SCHEDULER), None);
+    });
+}
+
+#[test]
+fn a_program_takes_a_role_only_with_the_code_named_for_it() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), dir.path()).await;
+        let moves = vec![
+            put(NO_WASM),
+            set("awaiter", NO_WASM),
+            fill(role::ACCESS, "awaiter"),
+        ];
+        host.apply(block(1, moves)).await.unwrap();
+        quiet(&mut host, 2).await;
+        assert_eq!(runs(&host, "awaiter"), Some(code_of(AWAITER)));
+        assert_eq!(filling(&host, role::ACCESS), Some("access"));
+        host.apply(block(3, vec![set("awaiter", ACCESS)]))
+            .await
+            .unwrap();
+        quiet(&mut host, 4).await;
+        assert_eq!(runs(&host, "awaiter"), Some(code_of(ACCESS)));
+        assert_eq!(filling(&host, role::ACCESS), Some("awaiter"));
+    });
+}
+
+#[test]
+fn a_program_takes_the_roles_newly_given_to_it_together_or_not_at_all() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), dir.path()).await;
+        let roles = host.roles().clone();
+        let moves = vec![fill(role::ACCESS, "probe"), fill(role::VALIDATORS, "probe")];
+        host.apply(block(1, moves)).await.unwrap();
+        quiet(&mut host, 2).await;
+        assert_eq!(host.roles(), &roles);
+    });
+}
+
+#[test]
+fn a_role_that_stays_keeps_no_other_program_from_taking_its_own() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), dir.path()).await;
+        let moves = vec![
+            fill(role::VALIDATORS, "probe"),
+            set("guard", ACCESS),
+            fill(role::ACCESS, "guard"),
+        ];
+        host.apply(block(1, moves)).await.unwrap();
+        quiet(&mut host, 2).await;
+        assert_eq!(filling(&host, role::VALIDATORS), Some("valset"));
+        assert_eq!(filling(&host, role::ACCESS), Some("guard"));
+    });
+}
+
+#[test]
+fn an_epoch_whose_seats_cannot_be_used_keeps_the_ones_before_it() {
+    let enroll = |halo: &str| fixture_valset::Op::Enroll {
+        address: None,
+        halo: halo.into(),
+        invite: None,
+    };
+    let promote = |key: Vec<u8>| fixture_valset::Op::Vote(fixture_valset::Motion::Promote { key });
+    let remove = |key: Vec<u8>| fixture_valset::Op::Vote(fixture_valset::Motion::Remove { key });
+    let undecodable = vec![enroll("signer:1"), promote(SIGNER.to_vec())];
+    let nobody = vec![remove(key(1))];
+    deterministic::Runner::default().start(|context| async move {
+        for (label, ops) in [("undecodable", undecodable), ("nobody", nobody)] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut host = found(context.child(label), dir.path()).await;
+            let ops = ops.iter().map(|op| ("valset", abi::encode(op))).collect();
+            let voted = host.apply(block(1, ops)).await.unwrap();
+            let enacted =
+                |receipt: &abi::Receipt| matches!(receipt.outcome, Outcome::Applied { .. });
+            assert!(voted.submissions.iter().all(enacted), "{label}");
+            for height in 2..EPOCH {
+                quiet(&mut host, height).await;
+            }
+            let seated = host.epoch_validators(1).unwrap();
+            assert_eq!(seated, Some(vec![key(1)]), "{label}");
+            assert_eq!(
+                host.epoch_members(1).unwrap(),
+                host.epoch_members(0).unwrap(),
+                "{label}"
+            );
+        }
+    });
+}

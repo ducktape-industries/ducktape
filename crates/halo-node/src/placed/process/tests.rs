@@ -12,17 +12,22 @@ fn ready() -> Readiness {
     }
 }
 
-fn confining(placement: PlacementId) -> (Arc<Confining>, oneshot::Receiver<Ending>) {
-    let (_, heard) = watch::channel(Heard::Phase(Phase::Placing));
-    let (stop, stopped) = oneshot::channel();
-    let run = Confining {
-        placement,
-        name: format!("run-{placement}"),
-        heard: tokio::sync::Mutex::new(heard),
-        stop: Mutex::new(Some(stop)),
-        log: PathBuf::from("log"),
-    };
-    (Arc::new(run), stopped)
+fn confining(placement: PlacementId) -> (Arc<Confining>, Driving) {
+    let name = format!("run-{placement}");
+    let first = Heard::Phase(Phase::Placing);
+    Confining::began(placement, name, PathBuf::from("log"), first)
+}
+
+fn kept_files(line: &str) -> KeptFiles {
+    KeptFiles {
+        outcome: abi::role::halo::RunOutcome::Passed,
+        exit_code: Some(0),
+        line: line.to_owned(),
+        tail: String::new(),
+        files: Vec::new(),
+        outputs: Vec::new(),
+        unpacked: Vec::new(),
+    }
 }
 
 fn talk() -> Talk {
@@ -96,21 +101,26 @@ async fn a_command_kept_here_is_found_again_by_a_halo_started_since_and_stopped_
     assert!(unknown.await.unwrap().is_none());
     let numbered = processes.numbered(dir.path()).unwrap();
     assert!(numbered > 7, "a new command is numbered past the kept ones");
+    let told = Told::default();
     for scope in [Some(dir.path()), Some(Path::new("/w/22"))] {
-        let refused = processes.next("workspace", found.id, Some(0), scope);
+        let refused = processes.next("workspace", found.id, Some(0), scope, &told);
         assert_eq!(refused.await.unwrap_err().reason, reason::NOT_FOUND);
-        assert!(processes.stop("workspace", found.id, scope).await.is_none());
+        let stopped = processes.stop("workspace", found.id, scope, &told);
+        assert!(stopped.await.is_none());
     }
-    let stopped = processes.stop("workspace", found.id, None).await.unwrap();
-    assert!(stopped.stopped);
+    let stopped = processes.stop("workspace", found.id, None, &told);
+    assert!(stopped.await.unwrap().stopped);
     keeper.join().unwrap();
+    assert!(dir.path().join(KEPT).join("7").exists());
+    processes.let_go_told(told);
     assert!(!dir.path().join(KEPT).join("7").exists());
-    let gone = processes.next("workspace", found.id, Some(0), None).await;
-    assert_eq!(gone.unwrap_err().reason, reason::NOT_FOUND);
+    let told = Told::default();
+    let gone = processes.next("workspace", found.id, Some(0), None, &told);
+    assert_eq!(gone.await.unwrap_err().reason, reason::NOT_FOUND);
 }
 
 #[tokio::test]
-async fn a_command_that_ends_answers_its_output_and_errors_apart_and_leaves_no_folder() {
+async fn an_unnamed_command_that_ends_answers_its_output_and_errors_apart_and_leaves_no_folder() {
     let dir = tempfile::tempdir().unwrap();
     let speaks = ["/bin/sh", "-c", "echo out; echo err >&2; exit 3"];
     let keeper = command_kept(dir.path(), 3, None, &speaks);
@@ -119,7 +129,10 @@ async fn a_command_that_ends_answers_its_output_and_errors_apart_and_leaves_no_f
         .commands_found("workspace", 1, dir.path())
         .await
         .unwrap();
-    let waited = processes.next("workspace", 3, None, None).await.unwrap();
+    let waited = processes
+        .next("workspace", 3, None, None, &Told::default())
+        .await
+        .unwrap();
     keeper.join().unwrap();
     let ended = Ended {
         exit_code: Some(3),
@@ -174,7 +187,9 @@ async fn a_halo_keeps_every_running_command_and_clears_an_end_no_one_read_since_
         !since.join(SEEN).exists(),
         "a command started since is not marked"
     );
-    assert!(processes.stop("workspace", 4, None).await.unwrap().stopped);
+    let told = Told::default();
+    let stopped = processes.stop("workspace", 4, None, &told);
+    assert!(stopped.await.unwrap().stopped);
     keeper.join().unwrap();
 }
 
@@ -190,14 +205,13 @@ fn a_kept_name_is_one_plain_folder_name() {
 #[test]
 fn letting_a_placement_go_drops_the_confined_runs_it_started_and_keeps_the_others() {
     let processes = Processes::new(ready());
-    let (gone, mut gone_stop) = confining(1);
-    let (kept, mut kept_stop) = confining(2);
+    let (gone, gone_driving) = confining(1);
+    let (kept, kept_driving) = confining(2);
     processes.confining().insert(("compute".into(), 1), gone);
     processes.confining().insert(("compute".into(), 2), kept);
     processes.let_go(&BTreeSet::from([2]));
-    assert_eq!(gone_stop.try_recv(), Ok(Ending::Dropped));
-    let waiting = kept_stop.try_recv();
-    assert!(matches!(waiting, Err(oneshot::error::TryRecvError::Empty)));
+    assert_eq!(*gone_driving.stopped.borrow(), Ending::Dropped);
+    assert_eq!(*kept_driving.stopped.borrow(), Ending::Running);
     let left: Vec<u64> = processes
         .confining()
         .runs
@@ -210,11 +224,10 @@ fn letting_a_placement_go_drops_the_confined_runs_it_started_and_keeps_the_other
 #[test]
 fn a_confined_run_outlives_its_slots_code_and_is_found_again_by_its_name() {
     let processes = Processes::new(ready());
-    let (run, mut stop) = confining(1);
+    let (run, driving) = confining(1);
     processes.confining().insert(("compute".into(), 7), run);
     processes.let_go(&BTreeSet::from([1]));
-    let waiting = stop.try_recv();
-    assert!(matches!(waiting, Err(oneshot::error::TryRecvError::Empty)));
+    assert_eq!(*driving.stopped.borrow(), Ending::Running);
     let held = processes.held("compute", "run-1").unwrap();
     assert_eq!((held.id, held.log), (7, Some("log".to_owned())));
     assert!(processes.held("compute", "run-2").is_none());
@@ -236,14 +249,127 @@ fn a_run_let_go_or_ended_is_held_by_its_name_no_more() {
 }
 
 #[test]
+fn a_run_asked_to_stop_is_stopped_once_and_not_after_it_is_over() {
+    let (run, driving) = confining(1);
+    assert!(confined_stop(&run).stopped);
+    assert!(!confined_stop(&run).stopped);
+    run.end(Ending::Dropped);
+    assert_eq!(*driving.stopped.borrow(), Ending::Dropped);
+    let (over, driving) = confining(2);
+    driving.said.send_replace(Heard::Kept(kept_files("over")));
+    assert!(!confined_stop(&over).stopped);
+    assert_eq!(*driving.stopped.borrow(), Ending::Running);
+}
+
+#[test]
 fn a_name_already_confined_is_refused_to_a_second_run_of_the_same_program() {
     let processes = Processes::new(ready());
     let (run, _stop) = confining(1);
     processes.confining().insert(("compute".into(), 7), run);
-    let refused = processes.confining().free("compute", "run-1").unwrap_err();
+    let refused = processes.confining().free("compute", "run-1");
+    let refused = refused.err().unwrap();
     assert_eq!(refused.reason, reason::WRONG_STATE);
     assert!(processes.confining().free("files", "run-1").is_ok());
     assert!(processes.confining().free("compute", "run-2").is_ok());
+}
+
+#[tokio::test]
+async fn a_name_whose_end_was_told_starts_again_and_the_told_one_is_let_go_alone() {
+    let processes = Processes::new(ready());
+    let (run, driving) = confining(1);
+    processes.confining().insert(("compute".into(), 7), run);
+    driving.said.send_replace(Heard::Kept(kept_files("first")));
+    let told = Told::default();
+    let first = processes.waited("compute", 7, None, Waited::KeptFiles, &told);
+    assert_eq!(first.await.unwrap(), Waited::KeptFiles(kept_files("first")));
+    let replaced = processes.confining().free("compute", "run-1").unwrap();
+    assert!(replaced.is_some());
+    let (again, _driving) = confining(1);
+    processes.confining().insert(("compute".into(), 8), again);
+    processes.let_go_told(told);
+    let held = processes.held("compute", "run-1").map(|held| held.id);
+    assert_eq!(held, Some(8));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_confined_runs_end_is_told_to_each_that_asks_until_one_that_ended_well_was_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join(COMPUTE);
+    let folder = run_kept_at(&root.join("runs"), "7-1");
+    confined_run::end_recorded(&folder, &kept_files("exit code 0")).unwrap();
+    for halo in ["the one that ran it", "one started since"] {
+        let processes = Processes::new(ready());
+        let opened = processes
+            .cache_with_kept_runs("compute", &root, Cache::copying)
+            .await;
+        assert!(opened.is_ok(), "{halo}");
+        let taken = processes.taken_up("compute", 1, dir.path(), talk(), "7-1");
+        let id = taken.await.unwrap().expect(halo).id;
+        let end = Waited::KeptFiles(kept_files("exit code 0"));
+        let refused = Told::default();
+        let first = processes.waited("compute", id, None, Waited::KeptFiles, &refused);
+        assert_eq!(first.await.unwrap(), end);
+        assert!(folder.exists());
+        let ended_well = Told::default();
+        let again = processes.waited("compute", id, None, Waited::KeptFiles, &ended_well);
+        assert_eq!(again.await.unwrap(), end);
+        if halo == "one started since" {
+            processes.let_go_told(ended_well);
+            assert!(!folder.exists());
+            assert!(processes.held("compute", "7-1").is_none());
+        }
+    }
+}
+
+#[test]
+fn a_run_over_as_its_placement_goes_takes_its_folder_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("runs").join("7-1");
+    confined_run::end_recorded(&folder, &kept_files("exit code 0")).unwrap();
+    let processes = Processes::new(ready());
+    let first = Heard::Kept(kept_files("exit code 0"));
+    let (run, _) = Confining::began(1, "7-1".to_owned(), folder.join("log"), first);
+    processes.confining().insert(("compute".into(), 7), run);
+    processes.let_go(&BTreeSet::new());
+    assert!(!folder.exists());
+}
+
+#[tokio::test]
+async fn a_named_commands_end_is_told_to_each_that_asks_and_outlives_a_start_once_claimed() {
+    let dir = tempfile::tempdir().unwrap();
+    let speaks = ["/bin/sh", "-c", "echo out; exit 3"];
+    command_kept(dir.path(), 3, Some("9-1"), &speaks)
+        .join()
+        .unwrap();
+    let ended = Waited::Ended(Ended {
+        exit_code: Some(3),
+        signal: None,
+        stdout: b"out\n".to_vec(),
+        stderr: Vec::new(),
+    });
+    let folder = dir.path().join(KEPT).join("3");
+    for last in [false, false, true] {
+        let processes = Processes::new(ready());
+        processes
+            .commands_found("workspace", 1, dir.path())
+            .await
+            .unwrap();
+        let held = processes.held_named("workspace", 1, dir.path(), talk(), "9-1");
+        assert_eq!(held.await.unwrap().map(|held| held.id), Some(3));
+        let told = Told::default();
+        for _ in 0..2 {
+            let waited = processes.next("workspace", 3, None, None, &told);
+            assert_eq!(waited.await.unwrap(), ended);
+        }
+        assert!(
+            folder.exists(),
+            "an end told is kept until a run ended well"
+        );
+        if last {
+            processes.let_go_told(told);
+            assert!(!folder.exists());
+        }
+    }
 }
 
 #[tokio::test]
@@ -407,7 +533,9 @@ async fn letting_a_placement_go_stops_and_clears_the_commands_it_started_and_kee
     assert!(!dir.path().join(KEPT).join("1").exists());
     let held: Vec<Key> = processes.commands().runs.keys().cloned().collect();
     assert_eq!(held, [("shell".to_owned(), 2)]);
-    assert!(processes.stop("shell", 2, None).await.unwrap().stopped);
+    let told = Told::default();
+    let stopped = processes.stop("shell", 2, None, &told);
+    assert!(stopped.await.unwrap().stopped);
     stays.join().unwrap();
 }
 
@@ -471,14 +599,18 @@ async fn a_command_found_again_hears_the_ask_left_in_its_asks_folder() {
         .commands_found("workspace", 1, dir.path())
         .await
         .unwrap();
-    let heard = processes.next("workspace", 8, None, None).await.unwrap();
+    let heard = processes
+        .next("workspace", 8, None, None, &Told::default())
+        .await
+        .unwrap();
     let asked = Waited::Asked {
         ask: "ab".to_owned(),
         body: b"{}".to_vec(),
     };
     assert_eq!(heard, asked);
-    let stopped = processes.stop("workspace", 8, None).await.unwrap();
-    assert!(stopped.stopped);
+    let told = Told::default();
+    let stopped = processes.stop("workspace", 8, None, &told);
+    assert!(stopped.await.unwrap().stopped);
     keeper.join().unwrap();
 }
 

@@ -17,11 +17,12 @@ async fn only_a_confirmed_listing_releases_the_procedure_and_the_http_reader() {
     tokio::pin!(http);
     assert!(futures::poll!(&mut http).is_pending());
     assert!(futures::poll!(&mut opening).is_pending());
-    listing.send_replace(NodeHalo::Listed);
+    let halo = home.identity().unwrap().public_key().as_ref().to_vec();
+    listing.send_replace(NodeHalo::Listed { halo: halo.clone() });
     let genesis = opening.await.unwrap();
     assert_eq!(genesis.node, validator.public_key().as_ref());
-    assert_eq!(genesis.halo, home.identity().unwrap().public_key().as_ref());
-    assert_eq!(http.await.0, StatusCode::OK);
+    assert_eq!(genesis.halo, halo);
+    assert_eq!(http.await, (StatusCode::OK, crate::wire::listed_as(&halo)));
     let resumed = genesis_of(&workspace, &validator, listing.subscribe()).await;
     assert_eq!(resumed.unwrap(), genesis);
 }
@@ -35,6 +36,7 @@ async fn failure_or_loss_of_the_node_halo_stops_founding_without_minting_a_recip
         Some(NodeHalo::Off),
         Some(NodeHalo::Unkeyed),
         Some(NodeHalo::Unowned),
+        Some(NodeHalo::TakenOff),
         Some(NodeHalo::Stopped("bind failed".into())),
         Some(NodeHalo::Ended("lost".into())),
         None,

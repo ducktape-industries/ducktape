@@ -1,6 +1,6 @@
 //! The halo lane: a halo node, or an app that reached this node through a coordinator, speaks to it
-//! only over halo, so this node serves its API on the `ducktape/halo` lane, each halo stream one
-//! HTTP connection to the same route table its own door serves, less what needs a socket address.
+//! only over halo, so this node serves its API (`server::api`) on the `ducktape/halo` lane, each halo
+//! stream one HTTP connection, without what `server::router` adds at the node's own address.
 use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;

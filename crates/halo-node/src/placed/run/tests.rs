@@ -1,6 +1,7 @@
 // What a placed program's host asks of its grants before it takes an awaited call: a sandboxed run
 // needs Process, a command or a scoped file ask Shell, a plain file ask Workdir, and a target it
 // serves no grant for is refused.
+use super::super::tenancy::Runs;
 use super::*;
 
 fn process(ask: &ProcessAsk) -> Needs {
@@ -155,7 +156,7 @@ fn a_blob_its_node_could_not_serve_is_refused_with_the_nodes_own_reason() {
     assert_eq!(read, Err(unheld));
 }
 
-use node_client::wire::Served;
+use node_client::wire::{Covers, Served};
 
 #[test]
 fn every_placement_reads_its_placement_and_proves() {
@@ -168,139 +169,111 @@ fn every_placement_reads_its_placement_and_proves() {
     assert_eq!(needed(LOCK, &[]).unwrap(), Needs::Every);
 }
 
-fn head(height: u64, since: u64) -> Option<Event> {
-    Some(Event::Head { height, since })
+fn head(height: u64, since: u64) -> Vec<Event> {
+    vec![Event::Head { height, since }]
+}
+
+fn events(handing: &Handing, tenancy: &Tenancy, height: u64) -> Vec<Event> {
+    let works = handing.hand(tenancy, &[], Heads::Each, height);
+    works.into_iter().map(|work| work.event).collect()
+}
+
+fn stopped() -> String {
+    "the node stopped".to_owned()
 }
 
 #[tokio::test]
-async fn a_held_placement_is_handed_no_head_and_the_next_covers_the_heights_between() {
+async fn a_held_placement_is_handed_nothing_and_the_next_head_covers_the_heights_between() {
+    let tenancy = Tenancy::new(&[], &[]);
     let handing = Handing::new(3);
-    assert_eq!(handing.hand(5, Heads::Each), head(5, 3));
+    assert_eq!(events(&handing, &tenancy, 5), head(5, 3));
     let holding = Holding::default();
     handing.held(&holding).await;
     handing.held(&holding).await;
-    assert_eq!(handing.hand(6, Heads::Each), None);
-    assert_eq!(handing.hand(7, Heads::Each), None);
-    drop(holding);
-    assert_eq!(handing.hand(8, Heads::Each), head(8, 5));
-}
-
-#[tokio::test]
-async fn a_refused_runs_window_is_handed_once_while_unheld_and_the_next_head_covers_the_rest() {
-    let handing = Handing::new(3);
-    assert_eq!(handing.hand(5, Heads::Each), head(5, 3));
-    handing.leave(Event::Unfinished {
-        since: 3,
-        height: 5,
-        why: "the node stopped".to_owned(),
-    });
-    let holding = Holding::default();
-    handing.held(&holding).await;
-    assert_eq!(handing.hand(6, Heads::Each), None);
+    tenancy.leave(Left::window(3, 5), stopped());
+    assert_eq!(events(&handing, &tenancy, 6), []);
+    assert_eq!(events(&handing, &tenancy, 7), []);
     drop(holding);
     let unfinished = Event::Unfinished {
         since: 3,
         height: 5,
-        why: "the node stopped".to_owned(),
+        why: stopped(),
     };
-    assert_eq!(handing.hand(7, Heads::Each), Some(unfinished));
-    assert_eq!(handing.hand(8, Heads::Each), head(8, 5));
-    assert_eq!(handing.hand(8, Heads::Each), None);
+    let next = Event::Head {
+        height: 8,
+        since: 5,
+    };
+    assert_eq!(events(&handing, &tenancy, 8), [unfinished, next]);
+    assert_eq!(events(&handing, &tenancy, 8), []);
 }
 
 #[test]
-fn quiet_blocks_start_no_run_of_code_that_takes_no_heads_and_one_each_of_code_that_does() {
+fn code_that_takes_no_heads_starts_no_run_at_a_quiet_block_and_is_handed_what_stays_open() {
+    let tenancy = Tenancy::new(&[], &[]);
+    let handing = Handing::new(3);
     let runs = |heads| {
-        let handing = Handing::new(3);
         (4..=103)
-            .filter_map(|height| handing.hand(height, heads))
-            .count()
+            .map(|height| handing.hand(&tenancy, &[], heads, height).len())
+            .sum::<usize>()
     };
     assert_eq!(runs(Heads::None), 0);
     assert_eq!(runs(Heads::Each), 100);
-}
-
-#[test]
-fn a_window_a_refused_run_left_is_handed_to_code_that_takes_no_heads() {
-    let handing = Handing::new(3);
-    handing.leave(unfinished(3, 5));
-    assert_eq!(handing.hand(6, Heads::None), Some(unfinished(3, 5)));
-    assert_eq!(handing.hand(7, Heads::None), None);
-}
-
-fn left_by(event: &Event, height: u64) -> Option<Event> {
-    left(event, height).map(|left| left.with("the node stopped".to_owned()))
-}
-
-fn unfinished(since: u64, height: u64) -> Event {
-    Event::Unfinished {
-        since,
-        height,
-        why: "the node stopped".to_owned(),
+    for height in [104, 105] {
+        tenancy.leave(Left::window(3, 5), stopped());
+        let [again] = &handing.hand(&tenancy, &[], Heads::None, height)[..] else {
+            panic!("the open work is handed alone at {height}")
+        };
+        assert!(matches!(
+            again.event,
+            Event::Unfinished {
+                since: 3,
+                height: 5,
+                ..
+            }
+        ));
     }
 }
 
-#[test]
-fn a_refused_placed_or_head_run_leaves_its_window_and_a_lane_or_unfinished_run_none() {
-    assert_eq!(
-        left_by(&Event::Placed { id: 4 }, 45),
-        Some(unfinished(0, 45))
-    );
-    let head = Event::Head {
-        height: 50,
-        since: 45,
-    };
-    assert_eq!(left_by(&head, 50), Some(unfinished(45, 50)));
-    assert_eq!(left_by(&unfinished(45, 50), 51), None);
-    let cut = Event::Cut {
-        id: 1,
-        why: "gone".to_owned(),
-    };
-    assert_eq!(left_by(&cut, 51), None);
+#[tokio::test]
+async fn work_whose_run_ended_well_stays_open_until_a_block_holds_every_op_the_run_submitted() {
+    let work = Some(Left::window(45, 50));
+    let submitted = Submitted::default();
+    let (first, second) = (submitted.another(), submitted.another());
+    let mut settling = Box::pin(still_open(work.clone(), 50, Ok(()), submitted));
+    assert!(futures::poll!(&mut settling).is_pending());
+    second.send(Ok(())).unwrap();
+    assert!(futures::poll!(&mut settling).is_pending());
+    first.send(Ok(())).unwrap();
+    assert_eq!(settling.await, None);
+    let submitted = Submitted::default();
+    let (_in_flight, lost) = (submitted.another(), submitted.another());
+    let mut settling = Box::pin(still_open(work.clone(), 50, Ok(()), submitted));
+    assert!(futures::poll!(&mut settling).is_pending());
+    lost.send(Err(stopped())).unwrap();
+    assert_eq!(settling.await, Some((Left::window(45, 50), stopped())));
+    let submitted = Submitted::default();
+    let _in_flight = submitted.another();
+    let refused = still_open(work, 50, Err(stopped()), submitted).await;
+    assert_eq!(refused, Some((Left::window(45, 50), stopped())));
 }
 
-#[test]
-fn a_refused_follow_run_leaves_its_window_with_the_writes_it_was_handed() {
-    let changed = Event::Changed {
-        id: 2,
-        since: 45,
-        height: 50,
-        writes: vec![(b"a".to_vec(), Some(b"1".to_vec())), (b"b".to_vec(), None)],
-    };
-    let unanswered = Event::Unanswered {
-        id: 2,
-        since: 45,
-        height: 50,
-        why: "the node stopped".to_owned(),
-        writes: vec![(b"a".to_vec(), Some(b"1".to_vec())), (b"b".to_vec(), None)],
-    };
-    assert_eq!(left_by(&changed, 50), Some(unanswered));
-    let seeded = |after| Event::Seeded {
-        id: 3,
-        since: 40,
-        height: 44,
-        entries: vec![(b"k".to_vec(), b"v".to_vec())],
-        after,
-    };
-    let from_seed = |since| Event::Unanswered {
-        id: 3,
-        since,
-        height: 44,
-        why: "the node stopped".to_owned(),
-        writes: vec![(b"k".to_vec(), Some(b"v".to_vec()))],
-    };
-    assert_eq!(
-        left_by(&seeded(Seeding::Load), 44),
-        Some(from_seed(0)),
-        "a load seed's run was handed every row the seed holds"
-    );
-    let cut = left_by(&seeded(Seeding::Cut), 44);
-    assert_eq!(cut, Some(from_seed(40)));
-    let unanswered_again = left_by(&left_by(&changed, 50).unwrap(), 51);
-    assert_eq!(
-        unanswered_again, None,
-        "an Unanswered run that fails leaves nothing more"
-    );
+#[tokio::test]
+async fn an_op_whose_fate_is_never_told_is_lost_and_never_read_as_landed() {
+    let submitted = Submitted::default();
+    drop(submitted.another());
+    let left = still_open(Some(Left::window(45, 50)), 50, Ok(()), submitted).await;
+    let (left, _why) = left.expect("the work is open");
+    assert_eq!(left, Left::window(45, 50));
+}
+
+#[tokio::test]
+async fn a_lane_run_whose_op_is_lost_leaves_the_block_it_ran_at_and_one_that_only_ended_nothing() {
+    let submitted = Submitted::default();
+    submitted.another().send(Err(stopped())).unwrap();
+    let left = still_open(None, 50, Ok(()), submitted).await;
+    assert_eq!(left, Some((Left::window(49, 50), stopped())));
+    let nothing = Submitted::default();
+    assert_eq!(still_open(None, 50, Err(stopped()), nothing).await, None);
 }
 
 #[tokio::test]
@@ -466,27 +439,17 @@ fn at(height: u64) -> Option<Head> {
     })
 }
 
-fn found(held: Located) -> node_client::Result<Option<Located>> {
-    Ok(Some(held))
+fn found(held: Located) -> node_client::Result<TxFound> {
+    Ok(TxFound {
+        located: Some(held),
+        covers: None,
+    })
 }
 
-fn unfound() -> node_client::Result<Option<Located>> {
-    Ok(None)
-}
-
-fn listing(lowest: u64, newest: u64) -> node_client::Result<FactsPage> {
-    let newest = node_client::wire::Facts {
-        height: newest,
-        id: [0; 32],
-        parent: [0; 32],
-        time: newest * 10,
-        epoch: 0,
-        proposer: None,
-        txs: 0,
-    };
-    Ok(FactsPage {
-        blocks: vec![newest],
-        listed_from: Some(lowest),
+fn unfound(from: u64, through: u64) -> node_client::Result<TxFound> {
+    Ok(TxFound {
+        located: None,
+        covers: Some(Covers { from, through }),
     })
 }
 
@@ -499,9 +462,7 @@ async fn a_frame_a_block_holds_is_found_at_the_next_head_and_nothing_is_asked_be
         let held = located(Some(kept(Outcome::Applied { output: vec![7] })));
         async move { found(held) }
     };
-    let listed = || async { listing(1, 2) };
-    let one = || Some(1);
-    let mut locating = Box::pin(located_by(&mut heads, 1, find, listed, one));
+    let mut locating = Box::pin(located_by(&mut heads, 1, find));
     assert!(futures::poll!(&mut locating).is_pending());
     assert_eq!(finds.load(Ordering::SeqCst), 0);
     newest.send_replace(at(2));
@@ -511,100 +472,129 @@ async fn a_frame_a_block_holds_is_found_at_the_next_head_and_nothing_is_asked_be
 }
 
 #[tokio::test]
-async fn a_frame_no_block_holds_is_looked_up_at_each_head_and_given_up_only_past_its_window() {
+async fn a_landing_its_restarted_node_lost_is_posted_again_once_the_heads_come_back() {
     let (newest, mut heads) = watch::channel(at(3));
-    let finds = AtomicU64::new(0);
+    let (rejoined, mut rejoins) = watch::channel(1);
+    let pooled = AtomicU64::new(1);
     let find = || {
-        finds.fetch_add(1, Ordering::SeqCst);
-        async { unfound() }
-    };
-    let last = 3 + ANCHOR_WINDOW;
-    let lists = AtomicU64::new(0);
-    let listed = || {
-        lists.fetch_add(1, Ordering::SeqCst);
-        async move { listing(4, last + 1) }
-    };
-    let one = || Some(1);
-    let mut locating = Box::pin(located_by(&mut heads, 3, find, listed, one));
-    newest.send_replace(at(last));
-    assert!(futures::poll!(&mut locating).is_pending());
-    assert_eq!(finds.load(Ordering::SeqCst), 1);
-    assert_eq!(lists.load(Ordering::SeqCst), 0);
-    newest.send_replace(at(last + 1));
-    assert!(matches!(locating.await, Ok(None)));
-    assert_eq!(finds.load(Ordering::SeqCst), 2);
-    assert_eq!(lists.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test]
-async fn a_frame_unfound_past_its_window_is_unknown_once_its_node_lists_its_first_block_no_more() {
-    let (newest, mut heads) = watch::channel(at(3));
-    let find = || async { unfound() };
-    let listed = || async { listing(5, 4 + ANCHOR_WINDOW) };
-    let one = || Some(1);
-    let mut locating = Box::pin(located_by(&mut heads, 3, find, listed, one));
-    assert!(futures::poll!(&mut locating).is_pending());
-    newest.send_replace(at(3 + ANCHOR_WINDOW + 1));
-    let told = locating.await.unwrap_err();
-    assert_eq!(told.reason, reason::WRONG_STATE);
-    assert!(told.sentence.contains("block 4"), "{}", told.sentence);
-}
-
-#[tokio::test]
-async fn a_frame_is_not_given_up_while_the_node_looked_in_lists_no_block_past_its_window() {
-    let (newest, mut heads) = watch::channel(at(3));
-    let last = 3 + ANCHOR_WINDOW;
-    let through = AtomicU64::new(last - 1);
-    let find = || {
-        let caught_up = through.load(Ordering::SeqCst) > last;
+        let block_holds_it = pooled.load(Ordering::SeqCst) > 0;
         let held = located(Some(kept(Outcome::Applied { output: vec![7] })));
-        async move { Ok(caught_up.then_some(held)) }
+        async move {
+            match block_holds_it {
+                true => found(held),
+                false => unfound(4, 4),
+            }
+        }
     };
-    let listed = || {
-        let through = through.load(Ordering::SeqCst);
-        async move { listing(4, through) }
+    let post = || {
+        pooled.fetch_add(1, Ordering::SeqCst);
+        async { Ok(()) }
     };
-    let one = || Some(1);
-    let mut locating = Box::pin(located_by(&mut heads, 3, find, listed, one));
-    newest.send_replace(at(last + 1));
-    assert!(futures::poll!(&mut locating).is_pending());
-    through.store(last + 1, Ordering::SeqCst);
-    newest.send_replace(at(last + 2));
-    let held = locating.await.unwrap().expect("the block holds the frame");
+    let locating = located_by(&mut heads, 3, find);
+    let mut landing = Box::pin(posted_until(locating, &mut rejoins, post));
+    assert!(futures::poll!(&mut landing).is_pending());
+
+    let the_node_restarts = 0;
+    pooled.store(the_node_restarts, Ordering::SeqCst);
+    newest.send_replace(at(4));
+    assert!(futures::poll!(&mut landing).is_pending());
+    assert_eq!(pooled.load(Ordering::SeqCst), 0);
+
+    rejoined.send_modify(|streams| *streams += 1);
+    assert!(futures::poll!(&mut landing).is_pending());
+    assert_eq!(pooled.load(Ordering::SeqCst), 1);
+    newest.send_replace(at(5));
+    let held = landing
+        .await
+        .unwrap()
+        .expect("the next block holds the frame");
     assert_eq!(verdict(held), Ok(vec![7]));
 }
 
 #[tokio::test]
-async fn a_frame_is_not_given_up_on_a_listing_and_a_lookup_heard_over_two_connections() {
-    let (newest, mut heads) = watch::channel(at(3));
-    let last = 3 + ANCHOR_WINDOW;
-    let opened = AtomicU64::new(1);
-    let finds = AtomicU64::new(0);
-    let find = || {
-        let first = finds.fetch_add(1, Ordering::SeqCst) == 0;
-        opened.fetch_add(u64::from(first), Ordering::SeqCst);
-        async { unfound() }
+async fn a_landing_posted_again_waits_on_while_its_node_holds_it_and_ends_on_another_refusal() {
+    let answers = [reason::DUPLICATE, reason::ANCHOR, reason::UNAUTHORIZED];
+    let (rejoined, mut rejoins) = watch::channel(1);
+    let posts = AtomicU64::new(0);
+    let post = || {
+        let nth = posts.fetch_add(1, Ordering::SeqCst) as usize;
+        async move { refused(answers[nth]) }
     };
-    let listed = || async move { listing(4, last + 1) };
-    let connection = || Some(opened.load(Ordering::SeqCst));
-    let mut locating = Box::pin(located_by(&mut heads, 3, find, listed, connection));
-    newest.send_replace(at(last + 1));
-    assert!(futures::poll!(&mut locating).is_pending());
-    newest.send_replace(at(last + 2));
-    assert!(matches!(locating.await, Ok(None)));
-    assert_eq!(finds.load(Ordering::SeqCst), 2);
+    let locating = std::future::pending();
+    let mut landing = Box::pin(posted_until(locating, &mut rejoins, post));
+    for posted in 1..=2 {
+        rejoined.send_modify(|streams| *streams += 1);
+        assert!(futures::poll!(&mut landing).is_pending());
+        assert_eq!(posts.load(Ordering::SeqCst), posted);
+    }
+    rejoined.send_modify(|streams| *streams += 1);
+    assert_eq!(landing.await.unwrap_err().reason, reason::UNAUTHORIZED);
 }
 
 #[tokio::test]
-async fn a_frame_unfound_past_its_window_is_unknown_to_a_halo_that_keeps_no_session() {
+async fn a_frame_no_block_holds_is_looked_up_at_each_head_and_given_up_only_past_its_window() {
+    let last = 3 + ANCHOR_WINDOW;
     let (newest, mut heads) = watch::channel(at(3));
-    let find = || async { unfound() };
-    let listed = || async { listing(4, 5 + ANCHOR_WINDOW) };
-    let mut locating = Box::pin(located_by(&mut heads, 3, find, listed, || None));
-    newest.send_replace(at(3 + ANCHOR_WINDOW + 1));
-    let told = locating.await.unwrap_err();
-    assert_eq!(told.reason, reason::WRONG_STATE);
-    assert!(told.sentence.contains("no session"), "{}", told.sentence);
+    let through = AtomicU64::new(last - 1);
+    let find = || {
+        let through = through.load(Ordering::SeqCst);
+        async move { unfound(4, through) }
+    };
+    let mut locating = Box::pin(located_by(&mut heads, 3, find));
+    newest.send_replace(at(last - 1));
+    assert!(futures::poll!(&mut locating).is_pending());
+    through.store(last, Ordering::SeqCst);
+    newest.send_replace(at(last));
+    assert!(matches!(locating.await, Ok(None)));
+}
+
+#[tokio::test]
+async fn a_frame_is_never_given_up_when_its_node_let_go_of_a_block_that_could_hold_it() {
+    let last = 3 + ANCHOR_WINDOW;
+    let let_go_of_the_first = || unfound(5, last + 1);
+    let kept_nothing = || -> node_client::Result<TxFound> {
+        Ok(TxFound {
+            located: None,
+            covers: None,
+        })
+    };
+    let answers: [&dyn Fn() -> node_client::Result<TxFound>; 2] =
+        [&let_go_of_the_first, &kept_nothing];
+    for answer in answers {
+        let (newest, mut heads) = watch::channel(at(3));
+        let find = || async move { answer() };
+        let mut locating = Box::pin(located_by(&mut heads, 3, find));
+        newest.send_replace(at(last - 1));
+        assert!(futures::poll!(&mut locating).is_pending());
+        newest.send_replace(at(last));
+        let told = locating.await.unwrap_err();
+        assert_eq!(told.reason, reason::WRONG_STATE);
+        assert!(told.sentence.contains("block from 4"), "{}", told.sentence);
+    }
+}
+
+#[tokio::test]
+async fn a_frame_is_not_given_up_while_the_node_looked_in_is_behind_the_end_of_its_window() {
+    let (newest, mut heads) = watch::channel(at(3));
+    let last = 3 + ANCHOR_WINDOW;
+    let caught_up = AtomicU64::new(0);
+    let find = || {
+        let caught_up = caught_up.load(Ordering::SeqCst) == 1;
+        let held = located(Some(kept(Outcome::Applied { output: vec![7] })));
+        async move {
+            match caught_up {
+                true => found(held),
+                false => unfound(4, last - 1),
+            }
+        }
+    };
+    let mut locating = Box::pin(located_by(&mut heads, 3, find));
+    newest.send_replace(at(last + 1));
+    assert!(futures::poll!(&mut locating).is_pending());
+    caught_up.store(1, Ordering::SeqCst);
+    newest.send_replace(at(last + 2));
+    let held = locating.await.unwrap().expect("the block holds the frame");
+    assert_eq!(verdict(held), Ok(vec![7]));
 }
 
 fn located(receipt: Option<abi::Receipt>) -> Located {
@@ -666,25 +656,18 @@ async fn a_run_that_computes_without_yielding_leaves_the_halos_links_served() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_ended_placement_stops_its_runs_and_starts_none_after() {
-    let runs = Runs::default();
+async fn an_ended_tenancy_stops_its_runs_and_starts_none_after() {
+    let tenancy = Tenancy::new(&[], &[]);
+    let runs = &tenancy.runs;
     let (kept, stopped) = tokio::sync::oneshot::channel::<()>();
     let started = runs.start(async move {
         let _kept = kept;
         std::future::pending::<()>().await;
     });
     assert!(started.is_some());
-    runs.end().await;
+    tenancy.end().await;
     assert!(stopped.await.is_err());
     assert!(runs.start(async {}).is_none());
-}
-
-#[test]
-fn an_unfound_frame_is_in_no_block_only_while_its_node_lists_the_first_block_that_could_hold_it() {
-    assert!(in_no_block(Some(1), 500).is_ok());
-    assert!(in_no_block(Some(501), 500).is_ok());
-    assert!(in_no_block(Some(502), 500).is_err());
-    assert!(in_no_block(None, 500).is_err());
 }
 
 #[test]
@@ -944,34 +927,24 @@ fn a_follow_its_predecessor_opened_and_never_handed_loads_from_the_predecessors_
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_retired_placements_runs_finish_and_it_starts_none_after() {
-    let runs = Runs::default();
-    let (release, released) = tokio::sync::oneshot::channel::<()>();
-    let started = runs.start(async move {
-        released.await.expect("the test releases the run");
-    });
-    assert!(started.is_some());
-    let mut retired = runs.close().expect("an open placement's runs close once");
-    assert!(runs.start(async {}).is_none());
-    release.send(()).expect("the run waits for its release");
-    let ran = retired.join_next().await.expect("the run was kept");
-    assert!(ran.is_ok(), "a retired placement's run is never aborted");
-}
-
-#[tokio::test]
-async fn what_a_retired_placements_runs_leave_open_is_handed_to_its_successor() {
-    let retired = Handing::new(3);
+#[test]
+fn what_a_replaced_code_left_open_and_the_heads_it_was_never_handed_go_to_the_code_after_it() {
+    let tenancy = Tenancy::new(&[], &[]);
+    let replaced = Handing::new(3);
+    assert_eq!(events(&replaced, &tenancy, 5), head(5, 3));
+    let successor = Handing::new(9);
+    drop(replaced.retire(&successor));
+    tenancy.leave(Left::window(3, 5), stopped());
     let unfinished = Event::Unfinished {
         since: 3,
         height: 5,
-        why: "the node stopped".to_owned(),
+        why: stopped(),
     };
-    retired.leave(unfinished.clone());
-    let successor = Handing::new(5);
-    drained(&mut JoinSet::new(), &retired, &successor).await;
-    assert_eq!(successor.hand(6, Heads::Each), Some(unfinished));
-    assert_eq!(successor.hand(7, Heads::Each), head(7, 5));
+    let next = Event::Head {
+        height: 10,
+        since: 5,
+    };
+    assert_eq!(events(&successor, &tenancy, 10), [unfinished, next]);
 }
 
 #[test]

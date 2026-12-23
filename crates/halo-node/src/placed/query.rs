@@ -22,6 +22,7 @@ use runtime::{Code, Host, Ran};
 use tokio::sync::watch;
 
 use super::run::{AtPin, LetGo, Served, fetched, pinned_env, unserved};
+use super::tenancy::Tenancy;
 use crate::mesh::vouched::joined;
 use crate::{Seek, Sought};
 
@@ -29,8 +30,15 @@ pub(crate) const ROSTER: &str = "$programs";
 
 pub(crate) type Compiled = Mutex<BTreeMap<BlobId, Code>>;
 
+/// Who asks: the halo's side of the node, and the tenancy the asked programs compute in.
+#[derive(Clone, Copy)]
+pub(crate) struct Reader<'a> {
+    pub(crate) served: &'a Served,
+    pub(crate) tenancy: &'a Tenancy,
+}
+
 pub(crate) async fn asked(
-    served: &Served,
+    reader: Reader<'_>,
     node: &node_client::Client,
     at: &Env,
     let_go: &LetGo,
@@ -40,7 +48,7 @@ pub(crate) async fn asked(
         program,
         query: request,
     } = abi::decode(payload)?;
-    let pinned = served.pinned(node, at.height).await?;
+    let pinned = reader.served.pinned(node, at.height).await?;
     let call = ProgramCall::Query(request);
     let read_at = AtPin {
         pinned: pinned.pinned,
@@ -48,11 +56,19 @@ pub(crate) async fn asked(
         let_go,
         node,
     };
-    answered(served, at, read_at, asker(&served.key), program, call).await
+    answered(
+        reader,
+        at,
+        read_at,
+        asker(&reader.served.key),
+        program,
+        call,
+    )
+    .await
 }
 
 pub(crate) async fn asked_as(
-    served: &Served,
+    reader: Reader<'_>,
     node: &node_client::Client,
     at: &Env,
     let_go: &LetGo,
@@ -65,7 +81,7 @@ pub(crate) async fn asked_as(
         query,
     } = abi::decode(payload)?;
     let key = super::secrets::key_of(folder, key).await?;
-    let pinned = served.pinned(node, at.height).await?;
+    let pinned = reader.served.pinned(node, at.height).await?;
     let read_at = AtPin {
         pinned: pinned.pinned,
         trust: &pinned.trust,
@@ -73,11 +89,11 @@ pub(crate) async fn asked_as(
         node,
     };
     let call = ProgramCall::Query(query);
-    answered(served, at, read_at, asker(&key), program, call).await
+    answered(reader, at, read_at, asker(&key), program, call).await
 }
 
 pub(crate) async fn asked_at(
-    served: &Served,
+    reader: Reader<'_>,
     node: &node_client::Client,
     at: &Env,
     let_go: &LetGo,
@@ -88,7 +104,7 @@ pub(crate) async fn asked_at(
         program,
         query,
     } = abi::decode(payload)?;
-    let pinned = served.pinned(node, height).await?;
+    let pinned = reader.served.pinned(node, height).await?;
     let call = ProgramCall::Query(query);
     let read_at = AtPin {
         pinned: pinned.pinned,
@@ -96,11 +112,19 @@ pub(crate) async fn asked_at(
         let_go,
         node,
     };
-    answered(served, at, read_at, asker(&served.key), program, call).await
+    answered(
+        reader,
+        at,
+        read_at,
+        asker(&reader.served.key),
+        program,
+        call,
+    )
+    .await
 }
 
 async fn answered(
-    served: &Served,
+    reader: Reader<'_>,
     at: &Env,
     pinned: AtPin<'_>,
     origin: Origin,
@@ -108,8 +132,8 @@ async fn answered(
     call: ProgramCall,
 ) -> Result<Vec<u8>, Refusal> {
     let env = pinned_env(at, &pinned.pinned);
-    let asked = read(served, &env, pinned, Vec::new(), origin, program, call);
-    served.reading(env.height, asked).await
+    let asked = read(reader, &env, pinned, Vec::new(), origin, program, call);
+    reader.served.reading(env.height, asked).await
 }
 
 pub(super) async fn floored<T, F, G>(
@@ -163,7 +187,7 @@ fn asker(key: &PrivateKey) -> Origin {
 }
 
 fn read<'a>(
-    served: &'a Served,
+    reader: Reader<'a>,
     at: &'a Env,
     pinned: AtPin<'a>,
     stack: Vec<ProgramId>,
@@ -172,7 +196,7 @@ fn read<'a>(
     call: ProgramCall,
 ) -> BoxFuture<'a, Result<Vec<u8>, Refusal>> {
     Box::pin(async move {
-        let (program, code) = running(served, at, pinned, &origin, program).await?;
+        let (program, code) = running(reader, at, pinned, &origin, program).await?;
         let cycles = stack.contains(&program);
         if cycles {
             return Err(Refusal::new(
@@ -193,7 +217,7 @@ fn read<'a>(
         let mut stack = stack;
         stack.push(program);
         let mut reading = Reading {
-            served,
+            reader,
             at,
             pinned,
             me: env.me.clone(),
@@ -202,7 +226,7 @@ fn read<'a>(
         };
         let invocation = Invocation { env, call };
         let mut fuel = None;
-        let ran = (served.runtime)
+        let ran = (reader.tenancy.runtime)
             .start(&code, invocation, &mut reading, &mut fuel)
             .await;
         match ran {
@@ -214,25 +238,25 @@ fn read<'a>(
     })
 }
 
-fn compiled(served: &Served) -> MutexGuard<'_, BTreeMap<BlobId, Code>> {
-    served
+fn compiled(tenancy: &Tenancy) -> MutexGuard<'_, BTreeMap<BlobId, Code>> {
+    tenancy
         .compiled
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
 }
 
 async fn running(
-    served: &Served,
+    reader: Reader<'_>,
     at: &Env,
     pinned: AtPin<'_>,
     origin: &Origin,
     program: ProgramId,
 ) -> Result<(ProgramId, Code), Refusal> {
-    if let Some(code) = code_of(served, pinned, &program).await? {
+    if let Some(code) = code_of(reader, pinned, &program).await? {
         return Ok((program, code));
     }
-    let found = match renamed(served, at, pinned, origin, &program).await? {
-        Some(now) => code_of(served, pinned, &now).await?.map(|code| (now, code)),
+    let found = match renamed(reader, at, pinned, origin, &program).await? {
+        Some(now) => code_of(reader, pinned, &now).await?.map(|code| (now, code)),
         None => None,
     };
     found.ok_or_else(|| {
@@ -245,7 +269,7 @@ async fn running(
 }
 
 async fn renamed(
-    served: &Served,
+    reader: Reader<'_>,
     at: &Env,
     pinned: AtPin<'_>,
     origin: &Origin,
@@ -258,7 +282,7 @@ async fn renamed(
         return Ok(None);
     }
     let call = ProgramCall::Query(abi::encode(&programs::Read::Renames(at.height)));
-    let answer = read(served, at, pinned, Vec::new(), origin.clone(), role, call).await?;
+    let answer = read(reader, at, pinned, Vec::new(), origin.clone(), role, call).await?;
     match abi::decode(&answer)? {
         programs::Reply::Renames(renames) => Ok(now_of(renames, program)),
         _ => Err(Refusal::new(
@@ -273,7 +297,7 @@ fn now_of(renames: Vec<(ProgramId, ProgramId)>, program: &str) -> Option<Program
 }
 
 async fn code_of(
-    served: &Served,
+    reader: Reader<'_>,
     pinned: AtPin<'_>,
     program: &str,
 ) -> Result<Option<Code>, Refusal> {
@@ -282,29 +306,32 @@ async fn code_of(
         key: program.as_bytes().to_vec(),
         value: None,
     };
-    let sought = served.sought_at(pinned, ROSTER, &[row]).await?;
+    let sought = reader.served.sought_at(pinned, ROSTER, &[row]).await?;
     let Some(Sought::Written(value)) = sought.first() else {
         return Ok(None);
     };
     let id: BlobId = abi::decode(value)?;
-    let held = compiled(served).get(&id).cloned();
+    let held = compiled(reader.tenancy).get(&id).cloned();
     if let Some(code) = held {
         return Ok(Some(code));
     }
     let ids = [id];
-    let framed = (served.asked("blobs", || pinned.node.blobs(&ids)).await)
+    let framed = (reader
+        .served
+        .asked("blobs", || pinned.node.blobs(&ids))
+        .await)
         .map_err(|error| unread(error.to_string()))?
         .into_iter()
         .map(node_client::wire::Served::held)
         .collect::<Result<Vec<_>, Refusal>>()?;
     let module = joined(&ids, framed).map_err(unread)?;
-    let code = (served.runtime.load(&module)).map_err(|fault| unread(fault.to_string()))?;
-    compiled(served).insert(id, code.clone());
+    let code = (reader.tenancy.runtime.load(&module)).map_err(|fault| unread(fault.to_string()))?;
+    compiled(reader.tenancy).insert(id, code.clone());
     Ok(Some(code))
 }
 
 struct Reading<'a> {
-    served: &'a Served,
+    reader: Reader<'a>,
     at: &'a Env,
     pinned: AtPin<'a>,
     me: ProgramId,
@@ -315,7 +342,11 @@ struct Reading<'a> {
 impl Reading<'_> {
     async fn got(&self, key: Vec<u8>) -> Result<Option<Vec<u8>>, Refusal> {
         let row = Seek { key, value: None };
-        let sought = self.served.sought_at(self.pinned, &self.me, &[row]).await?;
+        let sought = self
+            .reader
+            .served
+            .sought_at(self.pinned, &self.me, &[row])
+            .await?;
         Ok(match sought.into_iter().next() {
             Some(Sought::Written(value)) => Some(value),
             Some(Sought::Missing) | None => None,
@@ -323,14 +354,22 @@ impl Reading<'_> {
     }
 
     async fn scanned(&self, scan: Scan) -> Result<Vec<Entry>, Refusal> {
-        let entries = self.served.scan_at(self.pinned, &self.me, &scan).await?;
+        let entries = self
+            .reader
+            .served
+            .scan_at(self.pinned, &self.me, &scan)
+            .await?;
         let limit = scan.limit.map_or(usize::MAX, |limit| limit as usize);
         let rows: Vec<Row> = (entries.into_iter())
             .filter(|entry| scan.admits(&entry.key))
             .take(limit)
             .map(|Entry { key, value }| Row { key, value })
             .collect();
-        let rows = self.served.proven_at(self.pinned, &self.me, rows).await?;
+        let rows = self
+            .reader
+            .served
+            .proven_at(self.pinned, &self.me, rows)
+            .await?;
         Ok(rows
             .into_iter()
             .map(|Row { key, value }| Entry { key, value })
@@ -340,7 +379,7 @@ impl Reading<'_> {
     async fn nested(&self, program: ProgramId, call: ProgramCall) -> Result<Vec<u8>, Refusal> {
         let origin = Origin::Program(self.me.clone());
         read(
-            self.served,
+            self.reader,
             self.at,
             self.pinned,
             self.stack.clone(),
@@ -379,7 +418,7 @@ impl Host for Reading<'_> {
     }
 
     async fn call(&mut self, op: HostOp, _fuel: &mut Option<u64>) -> HostReply {
-        let (served, node) = (self.served, self.pinned.node);
+        let (served, node) = (self.reader.served, self.pinned.node);
         match op {
             HostOp::Respond(bytes) => {
                 self.response.extend(bytes);

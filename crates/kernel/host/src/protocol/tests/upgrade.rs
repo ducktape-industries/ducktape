@@ -1,14 +1,17 @@
-//! A network founded at the oldest version by one validator applies every block through the vote
-//! that adopts the current version and past later epoch closes, restarted along the way or not.
+//! A one-validator network founded at the oldest version applies every block through the vote
+//! that adopts the current version and past later epoch closes, restarted or not. Before that
+//! version it reads every scheme the last stable does, and is given code that does not load.
 use std::path::Path;
 
 use abi::bulk::{self, Bulk};
+use abi::kernel::programs::Entry;
 use abi::kernel::validators;
 use abi::session::{Event, Input, Log, Sent, Session, Tick};
-use abi::{BlobId, CryptoOp, HostOp, Outcome, Scheme, carrier, reason, role};
+use abi::{BlobId, CryptoOp, HashKind, HostOp, Outcome, Scheme, carrier, reason, role};
 use commonware_cryptography::Digestible as _;
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 use fixture_probe::Step;
+use fixture_programs::Change;
 use fixture_wasm::{AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, PROBE, PROGRAMS, VALSET};
 use halo_contract as halo;
 use valset_contract::protocol::{Adoption, CHANGES, LATEST, Upgrade};
@@ -16,17 +19,21 @@ use valset_contract::protocol::{Adoption, CHANGES, LATEST, Upgrade};
 use crate::protocol::{
     self, Activation, CURRENT, Execution, OLDEST, Recovery, RulesBundle, governing,
 };
-use crate::{Block, BlockId, Founding, Genesis, Host, Layer, Limits, Submission, Tip};
+use crate::{
+    Block, BlockId, CODE_KIND, Founding, Genesis, Host, Layer, Limits, Submission, Tip, namespace,
+};
 
 const NETWORK: &str = "net";
 const SIGNER: &[u8] = b"signer";
-const TIME: u64 = 1_700_000_000;
+pub(super) const TIME: u64 = 1_700_000_000;
 const EPOCH: u64 = 4;
 const VOTED: u64 = 1;
+const UNLOADABLE_SET: u64 = 3;
 const ACTIVE: u64 = 5;
 const LAST: u64 = 13;
 const PLAIN: &[u8] = b"plain";
 const BULKED: &[u8] = b"bulked";
+const NO_WASM: &[u8] = b"no wasm";
 const VERIFIED: &[u8] = b"verified";
 
 const RESTARTS: [(u64, &str); 6] = [
@@ -38,7 +45,7 @@ const RESTARTS: [(u64, &str); 6] = [
     (12, "later_epoch_opened"),
 ];
 
-type Ctx = deterministic::Context;
+pub(super) type Ctx = deterministic::Context;
 
 fn founding(program: &str, code: &[u8], params: Vec<u8>, roles: &[&str]) -> Founding {
     Founding {
@@ -74,6 +81,7 @@ fn genesis() -> Genesis {
             founding("awaits", AWAITS, Vec::new(), &[role::AWAITS]),
             founding("halo", HALO, abi::encode(&halo), &[role::HALO]),
             founding("probe", PROBE, abi::encode(&Vec::<Step>::new()), &[]),
+            founding("spare", PROBE, abi::encode(&Vec::<Step>::new()), &[]),
         ],
         views: Vec::new(),
         hooks: Vec::new(),
@@ -102,7 +110,7 @@ fn recovery() -> Recovery {
     recovery
 }
 
-fn block_id(height: u64) -> BlockId {
+pub(super) fn block_id(height: u64) -> BlockId {
     if height == 0 {
         return genesis_id();
     }
@@ -111,7 +119,7 @@ fn block_id(height: u64) -> BlockId {
     id
 }
 
-fn submission(height: u64, target: &str, payload: Vec<u8>) -> Submission {
+pub(super) fn submission(height: u64, target: &str, payload: Vec<u8>) -> Submission {
     let anchored = height - 1;
     Submission {
         signer: SIGNER.to_vec(),
@@ -133,7 +141,7 @@ fn set(key: &[u8], height: u64) -> Vec<u8> {
     })])
 }
 
-fn verify_a_later_scheme(height: u64) -> Vec<u8> {
+fn verify_slh_dsa(height: u64) -> Vec<u8> {
     abi::encode(&vec![
         Step::Op(HostOp::Set {
             key: VERIFIED.to_vec(),
@@ -149,7 +157,7 @@ fn verify_a_later_scheme(height: u64) -> Vec<u8> {
     ])
 }
 
-fn commit_of_a_later_scheme() -> Vec<u8> {
+fn commit_with_slh_dsa() -> Vec<u8> {
     let sent = Sent {
         seq: 0,
         body: Vec::new(),
@@ -202,6 +210,27 @@ fn upgrade() -> Vec<u8> {
     abi::encode(&fixture_valset::Op::Vote(motion))
 }
 
+fn code_of(body: &[u8]) -> BlobId {
+    let framed = blob::frame(CODE_KIND, body).unwrap();
+    blob::id_of(HashKind::Sha256, &framed).unwrap()
+}
+
+fn put_unloadable() -> Vec<u8> {
+    abi::encode(&vec![Step::Op(HostOp::BlobPutAlone {
+        hash: HashKind::Sha256,
+        kind: CODE_KIND.to_owned(),
+        body: NO_WASM.to_vec(),
+    })])
+}
+
+fn set_unloadable() -> Vec<u8> {
+    abi::encode(&Change::Set(Entry {
+        program: "spare".into(),
+        code: code_of(NO_WASM),
+        params: Vec::new(),
+    }))
+}
+
 fn block(height: u64) -> Block {
     let bulk = Bulk {
         steps: vec![bulk::Step {
@@ -213,11 +242,15 @@ fn block(height: u64) -> Block {
     let mut submissions = vec![
         submission(height, "probe", set(PLAIN, height)),
         submission(height, bulk::PROGRAM, abi::encode(&bulk)),
-        submission(height, "probe", verify_a_later_scheme(height)),
-        submission(height, carrier::PROGRAM, commit_of_a_later_scheme()),
+        submission(height, "probe", verify_slh_dsa(height)),
+        submission(height, carrier::PROGRAM, commit_with_slh_dsa()),
     ];
     if height == VOTED {
         submissions.push(submission(height, "valset", upgrade()));
+        submissions.push(submission(height, "probe", put_unloadable()));
+    }
+    if height == UNLOADABLE_SET {
+        submissions.push(submission(height, "programs", set_unloadable()));
     }
     Block {
         height,
@@ -250,14 +283,15 @@ fn runs_every_height_its_decisions_govern(host: &Host<Ctx>) {
 
 async fn applied(host: &mut Host<Ctx>, height: u64) -> [u8; 32] {
     let applied = host.apply(block(height)).await.unwrap();
-    let [plain, bulked, verified, committed, votes @ ..] = applied.submissions.as_slice() else {
+    let [plain, bulked, verified, committed, others @ ..] = applied.submissions.as_slice() else {
         panic!("block {height} dropped a submission");
     };
-    for receipt in votes.iter().chain([plain]) {
+    for receipt in others.iter().chain([plain, verified]) {
         let ran = matches!(receipt.outcome, Outcome::Applied { .. });
         assert!(ran, "block {height}: {receipt:?}");
     }
     assert_eq!(stored(host, PLAIN), Some(height));
+    assert_eq!(stored(host, VERIFIED), Some(height));
     match &bulked.outcome {
         Outcome::Rejected(refusal) => {
             assert!(height < ACTIVE, "block {height}: {refusal}");
@@ -269,26 +303,15 @@ async fn applied(host: &mut Host<Ctx>, height: u64) -> [u8; 32] {
             assert_eq!(stored(host, BULKED), Some(height));
         }
     }
-    match &verified.outcome {
-        Outcome::Rejected(refusal) => {
-            assert!(height < ACTIVE, "block {height}: {refusal}");
-            assert_eq!(refusal.reason, reason::TRAP);
-            assert_eq!(stored(host, VERIFIED), None);
-        }
-        Outcome::Applied { .. } => {
-            assert!(height >= ACTIVE, "block {height} verified a later scheme");
-            assert_eq!(stored(host, VERIFIED), Some(height));
-        }
-    }
     let Outcome::Rejected(refusal) = &committed.outcome else {
         panic!("block {height} committed a session no program holds");
     };
-    let unread = refusal.sentence == "Unexpected variant tag: 6";
-    assert_eq!(unread, height < ACTIVE, "block {height}: {refusal}");
+    let unread = refusal.sentence.starts_with("Unexpected variant tag");
+    assert!(!unread, "block {height}: {refusal}");
     applied.root.0
 }
 
-async fn founded(context: Ctx, dir: &Path) -> Host<Ctx> {
+pub(super) async fn founded(context: Ctx, dir: &Path) -> Host<Ctx> {
     let founding = Host::found_in(context, NETWORK, dir, genesis_id(), genesis(), OLDEST);
     let (host, _) = Box::pin(founding).await.unwrap();
     recovery().install(dir).unwrap();
@@ -297,7 +320,7 @@ async fn founded(context: Ctx, dir: &Path) -> Host<Ctx> {
 
 async fn reopened(context: Ctx, dir: &Path) -> Host<Ctx> {
     let proof = Recovery::read(dir).unwrap().verify().unwrap();
-    Host::recover(context, NETWORK, dir, Some(proof))
+    Host::recover(context, NETWORK, dir, Some(proof), TIME)
         .await
         .unwrap()
 }
@@ -316,6 +339,12 @@ async fn chain(context: Ctx, restarts: &[(u64, &'static str)]) -> Vec<[u8; 32]> 
         }
         runs_every_height_its_decisions_govern(&host);
     }
+    assert_eq!(host.programs().unwrap()["spare"], code_of(PROBE));
+    let kept = host
+        .view(Layer::Confirmed)
+        .get(crate::NETWORK, &namespace::unadmitted("spare"))
+        .unwrap();
+    assert!(kept.is_some());
     let seated = host.epoch_validators(LAST / EPOCH).unwrap();
     assert_eq!(seated, Some(vec![b"v1".to_vec()]));
     roots

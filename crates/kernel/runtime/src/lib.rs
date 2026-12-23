@@ -11,6 +11,7 @@ use std::future::Future;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use abi::{HostOp, HostReply, Invocation, ProgramReply};
 use borsh::{BorshDeserialize, BorshSerialize};
@@ -49,6 +50,9 @@ impl std::error::Error for Fault {}
 /// The sentence of the trap a run takes when its budget runs out, whether
 /// its own instructions spent it or the host charged it away.
 pub const OUT_OF_FUEL: &str = "the run spent its fuel";
+
+/// The sentence of the trap a run takes once its runtime was interrupted.
+pub const INTERRUPTED: &str = "the run was ended while it computed";
 
 #[async_trait::async_trait]
 pub trait Host {
@@ -124,12 +128,23 @@ pub struct Runtime {
     engine_name: Arc<str>,
     limits: Limits,
     depth: Depth,
+    ending: Ending,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TrapFrames {
-    Dropped,
-    Kept,
+/// Whether a runtime's runs can be ended while they compute, and whether they were.
+#[derive(Clone)]
+enum Ending {
+    Never,
+    Interruptible(Arc<AtomicBool>),
+}
+
+impl Ending {
+    fn came(&self) -> bool {
+        match self {
+            Ending::Never => false,
+            Ending::Interruptible(interrupted) => interrupted.load(Ordering::SeqCst),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,18 +172,30 @@ struct Data {
 
 impl Runtime {
     pub fn new(limits: Limits) -> Runtime {
-        Runtime::with(limits, Depth::Native, TrapFrames::Dropped)
+        Runtime::with(limits, Depth::Native, Ending::Never)
     }
 
     pub fn counted(limits: Limits) -> Runtime {
-        Runtime::with(limits, Depth::Counted, TrapFrames::Dropped)
+        Runtime::with(limits, Depth::Counted, Ending::Never)
     }
 
-    pub fn with_trap_frames(limits: Limits) -> Runtime {
-        Runtime::with(limits, Depth::Native, TrapFrames::Kept)
+    /// A runtime whose runs [`Runtime::interrupt`] ends, and whose traps keep their frames.
+    pub fn interruptible(limits: Limits) -> Runtime {
+        Runtime::with(limits, Depth::Native, Ending::Interruptible(Arc::default()))
     }
 
-    fn with(limits: Limits, depth: Depth, frames: TrapFrames) -> Runtime {
+    /// Ends every run of an interruptible runtime, a computing one too, and lets none start after.
+    pub fn interrupt(&self) {
+        match &self.ending {
+            Ending::Never => {}
+            Ending::Interruptible(interrupted) => {
+                interrupted.store(true, Ordering::SeqCst);
+                self.engine.increment_epoch();
+            }
+        }
+    }
+
+    fn with(limits: Limits, depth: Depth, ending: Ending) -> Runtime {
         let mut config = Config::new();
         config
             .consume_fuel(limits.fuel.is_some())
@@ -195,11 +222,13 @@ impl Runtime {
             .wasm_branch_hinting(false)
             .wasm_component_model(false)
             .with_host_stack(Arc::new(stacks::Stacks::default()));
-        match frames {
-            TrapFrames::Dropped => {
+        match ending {
+            Ending::Never => {
                 config.wasm_backtrace_max_frames(None);
             }
-            TrapFrames::Kept => {}
+            Ending::Interruptible(_) => {
+                config.epoch_interruption(true);
+            }
         }
         match depth {
             Depth::Native => {}
@@ -216,6 +245,7 @@ impl Runtime {
             engine,
             limits,
             depth,
+            ending,
         }
     }
 
@@ -387,6 +417,10 @@ impl Runtime {
             },
         );
         store.limiter(|data| &mut data.limiter);
+        store.set_epoch_deadline(1);
+        if self.ending.came() {
+            return Err(Fault::Trap(INTERRUPTED.into()));
+        }
         if let Some(fuel) = *fuel {
             store.set_fuel(fuel).map_err(load(FUEL_UNSET))?;
         }
@@ -560,6 +594,7 @@ fn trap(error: wasmtime::Error) -> Fault {
     use wasmtime::Trap;
     let sentence = match error.downcast_ref::<Trap>() {
         Some(Trap::OutOfFuel) => OUT_OF_FUEL,
+        Some(Trap::Interrupt) => INTERRUPTED,
         Some(Trap::UnreachableCodeReached) => "the run trapped: unreachable",
         Some(Trap::MemoryOutOfBounds) => "the run trapped: out of bounds memory access",
         Some(Trap::IntegerDivisionByZero) => "the run trapped: integer divide by zero",

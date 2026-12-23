@@ -127,24 +127,19 @@ fn block(height: u64, sent: Vec<(&str, Vec<u8>)>) -> Block {
     }
 }
 
-fn rename() -> (&'static str, Vec<u8>) {
-    moved("probe", RENAMED)
+fn changed(change: &Change) -> (&'static str, Vec<u8>) {
+    ("programs", abi::encode(change))
 }
 
 fn moved(from: &str, to: &str) -> (&'static str, Vec<u8>) {
-    let change = Change::Rename {
+    changed(&Change::Rename {
         from: from.into(),
         to: to.into(),
-    };
-    ("programs", abi::encode(&change))
+    })
 }
 
-fn refilled(role: &str, program: &str) -> (&'static str, Vec<u8>) {
-    let change = Change::Fill {
-        role: role.into(),
-        program: Some(program.into()),
-    };
-    ("programs", abi::encode(&change))
+fn rename() -> (&'static str, Vec<u8>) {
+    moved("probe", RENAMED)
 }
 
 const UPLOAD: &[u8] = b"uploaded";
@@ -153,7 +148,11 @@ fn upload() -> blobs::Entry {
     blobs::Entry::of(&blob::frame("chunk", UPLOAD).unwrap()).unwrap()
 }
 
-async fn rename_the_blobs_program(host: &mut Host<Ctx>, beside: Vec<(&str, Vec<u8>)>) {
+async fn rename_the_blobs_program(
+    host: &mut Host<Ctx>,
+    beside: Vec<(&str, Vec<u8>)>,
+    runs_as: &str,
+) {
     let body = UPLOAD.to_vec();
     let keep = Step::Op(HostOp::put(HashKind::Sha256, "chunk".into(), body, None));
     let put = blobs::Op::Put {
@@ -166,10 +165,10 @@ async fn rename_the_blobs_program(host: &mut Host<Ctx>, beside: Vec<(&str, Vec<u
     host.apply(block(1, sent)).await.unwrap();
     let mut changes = beside;
     changes.push(moved("blobs", BLOBS_RENAMED));
-    changes.push(refilled(role::BLOBS, BLOBS_RENAMED));
+    changes.push(filled(role::BLOBS, BLOBS_RENAMED));
     host.apply(block(2, changes)).await.unwrap();
     host.apply(block(3, Vec::new())).await.unwrap();
-    assert_eq!(host.role(role::BLOBS).unwrap(), BLOBS_RENAMED);
+    assert_eq!(host.role(role::BLOBS).unwrap(), runs_as);
     assert!(host.blobs().has(&upload().id).unwrap());
 }
 
@@ -199,11 +198,20 @@ fn follow(steps: Vec<Step>) -> (&'static str, Vec<u8>) {
     )
 }
 
+fn filled(role: &str, program: &str) -> (&'static str, Vec<u8>) {
+    changed(&Change::Fill {
+        role: role.into(),
+        program: Some(program.into()),
+    })
+}
+
+fn closes(program: &str, number: u64) -> (&'static str, Vec<u8>) {
+    let key = format!("#closed/{program}").into_bytes();
+    ("identity", abi::encode(&(key, number)))
+}
+
 fn closed(number: u64) -> (&'static str, Vec<u8>) {
-    (
-        "identity",
-        abi::encode(&(b"#closed/probe".to_vec(), number)),
-    )
+    closes("probe", number)
 }
 
 async fn found(context: Ctx, dir: &std::path::Path) -> Host<Ctx> {
@@ -306,7 +314,7 @@ fn a_renamed_program_answers_under_its_new_id_over_the_same_state_and_account() 
 
         let root = host.root().unwrap();
         drop(host);
-        let reopened = Host::open(context.child("reopen"), "net", dir.path())
+        let reopened = Host::open(context.child("reopen"), "net", dir.path(), TIME)
             .await
             .unwrap();
         assert_eq!(reopened.root().unwrap(), root);
@@ -322,7 +330,7 @@ fn a_blob_the_renamed_blobs_program_claims_outlives_the_last_program_that_held_i
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();
         let mut host = found(context, dir.path()).await;
-        rename_the_blobs_program(&mut host, Vec::new()).await;
+        rename_the_blobs_program(&mut host, Vec::new(), BLOBS_RENAMED).await;
         host.apply(block(4, vec![let_go()])).await.unwrap();
         host.blobs().retention().swept();
         assert!(host.blobs().has(&upload().id).unwrap());
@@ -330,12 +338,11 @@ fn a_blob_the_renamed_blobs_program_claims_outlives_the_last_program_that_held_i
 }
 
 #[test]
-fn a_blob_the_blobs_program_claims_stays_while_a_follower_refuses_its_rename() {
+fn a_blob_the_blobs_program_claims_stays_while_its_rename_is_refused() {
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();
         let mut host = found(context.child("found"), dir.path()).await;
-        let refuse = follow(vec![Step::Fail("not yet".into())]);
-        rename_the_blobs_program(&mut host, vec![refuse]).await;
+        rename_the_blobs_program(&mut host, vec![closes("blobs", 1)], "blobs").await;
         assert!(host.programs().unwrap().contains_key("blobs"));
         let next = host
             .source()
@@ -347,7 +354,7 @@ fn a_blob_the_blobs_program_claims_stays_while_a_follower_refuses_its_rename() {
         assert!(host.blobs().has(&upload().id).unwrap());
         assert_eq!(applied.places.of(BLOBS_RENAMED), Some("blobs"));
 
-        host.apply(block(5, vec![follow(Vec::new())]))
+        host.apply(block(5, vec![closes("blobs", 0)]))
             .await
             .unwrap();
         host.apply(block(6, vec![unclaimed()])).await.unwrap();
@@ -373,19 +380,19 @@ fn a_host_reopened_while_a_rename_is_refused_finds_the_rows_and_keeps_a_claimed_
         };
         let sent = vec![
             ("blobs", abi::encode(&put)),
-            follow(vec![Step::Fail("not yet".into())]),
+            closes("blobs", 1),
             moved("blobs", BLOBS_RENAMED),
-            refilled(role::BLOBS, BLOBS_RENAMED),
+            filled(role::BLOBS, BLOBS_RENAMED),
         ];
         host.apply(block(3, sent)).await.unwrap();
         host.apply(block(4, Vec::new())).await.unwrap();
         drop(host);
         drop(snapshot);
 
-        let mut host = Host::open(context.child("reopen"), "net", dir.path())
+        let mut host = Host::open(context.child("reopen"), "net", dir.path(), TIME)
             .await
             .unwrap();
-        assert_eq!(host.role(role::BLOBS).unwrap(), BLOBS_RENAMED);
+        assert_eq!(host.role(role::BLOBS).unwrap(), "blobs");
         assert!(bundle_by(&host, BLOBS_RENAMED).is_some());
         assert!(host.blobs().retention().kept(&upload().id).unwrap());
         host.apply(block(5, Vec::new())).await.unwrap();
@@ -400,7 +407,7 @@ fn the_last_claim_the_renamed_blobs_program_drops_takes_the_blob_with_it() {
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();
         let mut host = found(context, dir.path()).await;
-        rename_the_blobs_program(&mut host, vec![let_go()]).await;
+        rename_the_blobs_program(&mut host, vec![let_go()], BLOBS_RENAMED).await;
         host.apply(block(4, vec![unclaimed()])).await.unwrap();
         host.blobs().retention().swept();
         assert!(!host.blobs().has(&upload().id).unwrap());
@@ -456,6 +463,51 @@ fn identity_refusing_a_rename_holds_both_ids_and_says_why_at_each_height() {
         let programs = host.programs().unwrap();
         assert!(programs.contains_key(RENAMED));
         assert!(!programs.contains_key("probe"));
+    });
+}
+
+#[test]
+fn a_role_names_the_id_its_program_runs_under_while_the_rename_is_held() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let genesis = Genesis {
+            epoch_length: 4,
+            ..genesis()
+        };
+        let founding = Host::found(
+            context.child("found"),
+            "net",
+            dir.path(),
+            block_id(0),
+            genesis,
+        );
+        let (mut host, _) = founding.await.unwrap();
+        let before = host.roles().clone();
+        let filling = [
+            (role::VALIDATORS, "valset", "owner/valset"),
+            (role::ACCESS, "access", "owner/access"),
+        ];
+        let sent = filling
+            .iter()
+            .flat_map(|(role, from, to)| [closes(from, 1), moved(from, to), filled(role, to)]);
+        host.apply(block(1, sent.collect())).await.unwrap();
+        for height in 2..6 {
+            host.apply(block(height, Vec::new())).await.unwrap();
+            assert_eq!(host.roles(), &before, "height {height}");
+        }
+        drop(host);
+        let mut host = Host::open(context.child("reopen"), "net", dir.path(), TIME)
+            .await
+            .unwrap();
+        assert_eq!(host.roles(), &before);
+
+        let opened = filling.iter().map(|(_, from, _)| closes(from, 0));
+        host.apply(block(6, opened.collect())).await.unwrap();
+        host.apply(block(7, Vec::new())).await.unwrap();
+        for (role, from, to) in filling {
+            assert_eq!(host.roles().get(role).map(String::as_str), Some(to));
+            assert!(!host.programs().unwrap().contains_key(from));
+        }
     });
 }
 
@@ -542,30 +594,69 @@ fn a_program_that_follows_renames_is_told_in_the_rename_block() {
 }
 
 #[test]
-fn a_follower_refusing_holds_the_rename_with_identity_unchanged_until_it_follows() {
+fn a_follower_refusing_loses_its_own_writes_and_the_rename_lands() {
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();
         let mut host = found(context.child("found"), dir.path()).await;
         let number = account(&host, "probe").await;
 
-        let refuse = follow(vec![Step::Fail("not yet".into())]);
+        let refuse = follow(vec![set(b"k", b"lost"), Step::Fail("not yet".into())]);
         host.apply(block(1, vec![refuse, rename()])).await.unwrap();
-        host.apply(block(2, Vec::new())).await.unwrap();
+        let applied = host.apply(block(2, Vec::new())).await.unwrap();
 
-        let programs = host.programs().unwrap();
-        assert!(programs.contains_key("probe"));
-        assert!(!programs.contains_key(RENAMED));
-        assert_eq!(account(&host, "probe").await, number);
-        assert_eq!(account(&host, RENAMED).await, None);
-
-        host.apply(block(3, vec![follow(Vec::new())]))
-            .await
-            .unwrap();
-        host.apply(block(4, Vec::new())).await.unwrap();
-
+        let refusals: Vec<&str> = applied
+            .admissions
+            .iter()
+            .filter(|receipt| matches!(receipt.outcome, Outcome::Rejected(_)))
+            .map(|receipt| receipt.program.as_str())
+            .collect();
+        assert_eq!(refusals, ["probe"]);
         assert!(host.programs().unwrap().contains_key(RENAMED));
         assert_eq!(account(&host, RENAMED).await, number);
         assert_eq!(account(&host, "probe").await, None);
+        assert_eq!(
+            value(&ask(&host, RENAMED, vec![get(b"k")]).await.unwrap()),
+            Some(b"v".to_vec())
+        );
+
+        let quiet = host.apply(block(3, Vec::new())).await.unwrap();
+        assert!(quiet.admissions.is_empty(), "{:?}", quiet.admissions);
+    });
+}
+
+#[test]
+fn a_program_that_fills_a_role_holds_a_rename_it_refuses_and_one_that_fills_none_does_not() {
+    const VALSET_RENAMED: &str = "owner/valset";
+    deterministic::Runner::default().start(|context| async move {
+        for (label, role) in [
+            ("access", Some(role::ACCESS)),
+            ("egress", Some(role::EGRESS)),
+            ("none", None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut host = found(context.child(label), dir.path()).await;
+            let refuse = follow(vec![Step::Fail("not yet".into())]);
+            let bind = role.map(|role| filled(role, "probe"));
+            let sent = [refuse].into_iter().chain(bind).collect();
+            host.apply(block(1, sent)).await.unwrap();
+            let sent = vec![
+                moved("valset", VALSET_RENAMED),
+                filled(role::VALIDATORS, VALSET_RENAMED),
+            ];
+            host.apply(block(2, sent)).await.unwrap();
+            host.apply(block(3, Vec::new())).await.unwrap();
+            let programs = host.programs().unwrap();
+            let holds = role.is_some();
+            assert_eq!(programs.contains_key("valset"), holds, "{label}");
+            assert_eq!(programs.contains_key(VALSET_RENAMED), !holds, "{label}");
+
+            host.apply(block(4, vec![follow(Vec::new())]))
+                .await
+                .unwrap();
+            host.apply(block(5, Vec::new())).await.unwrap();
+            let programs = host.programs().unwrap();
+            assert!(programs.contains_key(VALSET_RENAMED), "{label}");
+        }
     });
 }
 

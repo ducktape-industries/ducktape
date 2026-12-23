@@ -1,5 +1,5 @@
-// How a halo reads its own listing on each head (owned, it is held; asked of its owner, it waits
-// for the owner's claim; otherwise it asks again), keeps the newest head it heard to sign at, and
+// How a halo reads its own row each time it moves (owned, it is held; asked of its owner, it waits
+// for the claim; gone, it was taken off; else it asks), keeps the newest head it heard to sign at, and
 // that a replaced placement starts as a fresh one does and one that did not load is read again.
 use abi::role::halo::Heads;
 
@@ -11,21 +11,48 @@ fn node(owner: Option<AccountNumber>, asks: Option<AccountNumber>) -> Listed {
 
 #[test]
 fn a_node_its_owner_claimed_is_held() {
-    assert_eq!(listing(Some(&node(Some(7), None)), 7), Listing::Owned);
-    assert_eq!(listing(Some(&node(Some(7), Some(7))), 7), Listing::Owned);
+    for was in [Registration::Unasked, Registration::Asked, Registration::Held] {
+        let claimed = registration(was, Some(&node(Some(7), None)), 7);
+        assert_eq!(claimed, Registration::Held);
+        let asking = registration(was, Some(&node(Some(7), Some(7))), 7);
+        assert_eq!(asking, Registration::Held);
+    }
 }
 
 #[test]
 fn a_node_that_asks_its_owner_waits_for_the_claim() {
-    assert_eq!(listing(Some(&node(None, Some(7))), 7), Listing::Asked);
-    assert_eq!(listing(Some(&node(Some(8), Some(7))), 7), Listing::Asked);
+    let asks = |node| registration(Registration::Unasked, Some(&node), 7);
+    assert_eq!(asks(node(None, Some(7))), Registration::Asked);
+    assert_eq!(asks(node(Some(8), Some(7))), Registration::Asked);
 }
 
 #[test]
 fn an_unlisted_node_or_one_asking_another_asks_again() {
-    assert_eq!(listing(None, 7), Listing::Unasked);
-    assert_eq!(listing(Some(&node(None, Some(8))), 7), Listing::Unasked);
-    assert_eq!(listing(Some(&node(Some(8), None)), 7), Listing::Unasked);
+    let read = |row: Option<Listed>| registration(Registration::Unasked, row.as_ref(), 7);
+    assert_eq!(read(None), Registration::Unasked);
+    assert_eq!(read(Some(node(None, Some(8)))), Registration::Unasked);
+    assert_eq!(read(Some(node(Some(8), None))), Registration::Unasked);
+}
+
+#[test]
+fn a_node_whose_row_goes_was_taken_off_and_does_not_list_itself_again() {
+    for was in [
+        Registration::Asked,
+        Registration::Held,
+        Registration::TakenOff,
+    ] {
+        assert_eq!(registration(was, None, 7), Registration::TakenOff);
+    }
+    let back = registration(Registration::TakenOff, Some(&node(Some(7), None)), 7);
+    assert_eq!(back, Registration::Held);
+}
+
+#[test]
+fn a_register_refused_because_the_key_may_not_act_is_not_asked_again() {
+    let refused = |reason| key_stopped(&abi::Refusal::new(reason, "account 7 is suspended"));
+    assert!(refused(abi::reason::UNAUTHORIZED));
+    assert!(!refused(abi::reason::ANCHOR));
+    assert!(!refused(abi::reason::WRONG_STATE));
 }
 
 fn placed(id: PlacementId, program: &str, code: &[u8]) -> Placement {
@@ -42,8 +69,13 @@ fn placed(id: PlacementId, program: &str, code: &[u8]) -> Placement {
     }
 }
 
-fn heads(height: u64, since: u64) -> Option<Event> {
-    Some(Event::Head { height, since })
+fn heads(height: u64, since: u64) -> Vec<Event> {
+    vec![Event::Head { height, since }]
+}
+
+fn events(handing: &Handing, tenancy: &Tenancy, height: u64) -> Vec<Event> {
+    let works = handing.hand(tenancy, &[], Heads::Each, height);
+    works.into_iter().map(|work| work.event).collect()
 }
 
 #[test]
@@ -53,10 +85,11 @@ fn a_replacement_is_placed_afresh_from_its_load_and_the_running_one_is_left_alon
     assert!(taking_over(Some(&old), &old, 45).is_none());
     let (swapped, first) = taking_over(Some(&old), &new, 45).unwrap();
     assert_eq!(first, Event::Placed { id: 4 });
-    assert_eq!(swapped.hand(46, Heads::Each), heads(46, 45));
+    let tenancy = Tenancy::new(&[], &[]);
+    assert_eq!(events(&swapped, &tenancy, 46), heads(46, 45));
     let (fresh, first) = taking_over(None, &new, 47).unwrap();
     assert_eq!(first, Event::Placed { id: 4 });
-    assert_eq!(fresh.hand(48, Heads::Each), heads(48, 47));
+    assert_eq!(events(&fresh, &tenancy, 48), heads(48, 47));
 }
 
 #[test]
@@ -211,4 +244,40 @@ async fn a_head_is_handed_to_what_runs_while_a_read_of_the_placements_is_unanswe
         _ = tracking => unreachable!("tracking ends only once its heads do"),
         () = told => {}
     }
+}
+
+#[test]
+fn a_code_that_cannot_run_is_told_once_for_each_slot_that_holds_it() {
+    let code = placed(3, "compute", b"new").code;
+    let mut unrunnable = Unrunnable {
+        code,
+        why: "it asks a call this halo does not have".to_owned(),
+        answered: None,
+    };
+    let act = |id| carrier::halo::Act::Unrunnable {
+        id,
+        code,
+        why: "it asks a call this halo does not have".to_owned(),
+    };
+    assert_eq!(unrunnable.owed(3, code), Some(act(3)));
+    unrunnable.answered = Some(Answered::Heard(3));
+    assert_eq!(unrunnable.owed(3, code), None);
+    unrunnable.moved();
+    assert_eq!(unrunnable.owed(3, code), None);
+    assert_eq!(unrunnable.owed(4, code), Some(act(4)));
+    let changed = placed(4, "compute", b"newer").code;
+    assert_eq!(unrunnable.owed(4, changed), None);
+}
+
+#[test]
+fn a_refused_unrunnable_is_told_again_only_once_something_moved() {
+    let code = placed(3, "compute", b"new").code;
+    let mut unrunnable = Unrunnable {
+        code,
+        why: "it asks a call this halo does not have".to_owned(),
+        answered: Some(Answered::Refused(3)),
+    };
+    assert_eq!(unrunnable.owed(3, code), None);
+    unrunnable.moved();
+    assert!(unrunnable.owed(3, code).is_some());
 }

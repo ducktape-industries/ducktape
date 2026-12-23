@@ -7,8 +7,8 @@ use std::path::PathBuf;
 
 use live_wire::{
     Challenge, Code, Control, DatagramHeader, End, Ending, Forward, GroupHeader, Heard, Hello,
-    LaneMeta, Mode, Proof, Scheme, Speaker, Start, Track, Welcome, WsFrame, carried_preimage,
-    proof_preimage,
+    LaneMeta, Mode, Proof, Scheme, Speaker, Start, TAKEN, Track, Welcome, WsFrame,
+    carried_preimage, proof_preimage,
 };
 
 const MESSAGE: &str = "the live wire changed: if intended, regenerate with LIVE_GOLDEN_WRITE=1";
@@ -237,6 +237,23 @@ fn forwards() -> Vec<Forward> {
     ]
 }
 
+fn metas() -> Vec<LaneMeta> {
+    vec![
+        LaneMeta::Control,
+        LaneMeta::Group,
+        LaneMeta::Guest {
+            network: [1; 32],
+            account: 42,
+        },
+        LaneMeta::Carried {
+            network: [1; 32],
+            account: 42,
+            signature: vec![4; 64],
+        },
+        LaneMeta::Proven,
+    ]
+}
+
 #[test]
 fn every_message_keeps_its_bytes() {
     let header = GroupHeader { alias: 7, group: 9 };
@@ -247,22 +264,7 @@ fn every_message_keeps_its_bytes() {
     };
     check("control", &abi::encode(&controls()));
     check("forward", &abi::encode(&forwards()));
-    check(
-        "lane_meta",
-        &abi::encode(&vec![
-            LaneMeta::Control,
-            LaneMeta::Group,
-            LaneMeta::Guest {
-                network: [1; 32],
-                account: 42,
-            },
-            LaneMeta::Carried {
-                network: [1; 32],
-                account: 42,
-                signature: vec![4; 64],
-            },
-        ]),
-    );
+    check("lane_meta", &abi::encode(&metas()));
     check("group_header", &abi::encode(&header));
     check("datagram_header", &abi::encode(&datagram));
     check(
@@ -382,12 +384,10 @@ fn a_message_with_a_later_builds_field_after_its_own_reads_as_it_was() {
         let bytes = later(abi::encode(&forward));
         assert_eq!(Forward::heard(&bytes), Some(Heard::Known(forward)));
     }
-    let guest = LaneMeta::Guest {
-        network: [1; 32],
-        account: 42,
-    };
-    let bytes = later(abi::encode(&guest));
-    assert_eq!(LaneMeta::heard(&bytes), Some(Heard::Known(guest)));
+    for meta in metas() {
+        let bytes = later(abi::encode(&meta));
+        assert_eq!(LaneMeta::heard(&bytes), Some(Heard::Known(meta)));
+    }
 }
 
 #[test]
@@ -411,13 +411,20 @@ fn a_message_of_a_later_kind_names_its_request_and_ends_nothing() {
         request: 7,
     };
     assert_eq!(Forward::heard(&sent(after)), Some(later));
-    assert_eq!(
-        LaneMeta::heard(&[4]),
-        Some(Heard::Later {
-            kind: 4,
-            request: 0
-        })
-    );
+    let after = kinds(metas().iter().map(|one| abi::encode(one)[0]).collect());
+    let later = Heard::Later {
+        kind: after,
+        request: 0,
+    };
+    assert_eq!(LaneMeta::heard(&[after]), Some(later));
+}
+
+#[test]
+fn a_reader_that_has_no_name_for_a_stream_never_says_it_took_it() {
+    for kind in 0..=u8::MAX {
+        let word = abi::encode(&Forward::Unheard { request: 0, kind });
+        assert_ne!((word.len() as u32).to_le_bytes()[0], TAKEN);
+    }
 }
 
 #[test]

@@ -12,7 +12,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::{Context as TaskContext, Poll};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use commonware_codec::{Copying, DecodeExt as _};
@@ -34,9 +34,8 @@ use crate::quic::{self, Quic, Udp};
 use crate::reach::Reach;
 use crate::relay::{self, Pipe, Session};
 use crate::transport::{Ends, Error, Transport};
-use crate::{Admission, LaneId};
+use crate::{Admission, LaneId, UNNUMBERED};
 
-const YIELD: Duration = Duration::from_secs(1);
 const INBOUND: NonZeroUsize = NonZeroUsize::new(256).expect("nonzero");
 const DATAGRAMS: NonZeroUsize = NonZeroUsize::new(1024).expect("nonzero");
 
@@ -384,6 +383,15 @@ impl Peer {
 
     fn direct(&self) -> bool {
         self.path() == Some(Path::Direct)
+    }
+
+    async fn linked_directly(&self) {
+        let mut changed = self.changed.subscribe();
+        while !self.direct() {
+            if changed.changed().await.is_err() {
+                return;
+            }
+        }
     }
 
     fn adopt(&self, link: Link) {
@@ -1079,8 +1087,8 @@ impl Links {
         let unlinked = kept && peer.live().is_none() && self.members.https(key).is_none();
         let proof = self.proof(key);
         for (carrier, carrying) in self.all() {
-            let carries = self.members.coordinating(&carrier)
-                || (unlinked && self.members.kept(&carrier));
+            let carries =
+                self.members.coordinating(&carrier) || (unlinked && self.members.kept(&carrier));
             let Some(connection) = carrying.live().filter(|_| carrier != *key && carries) else {
                 continue;
             };
@@ -1103,8 +1111,8 @@ impl Links {
         let inside = connection
             .filter(|_| self.members.coordinating(carrier))
             .and_then(|connection| self.quic.inside(connection.remote_address()));
-        let inside = inside
-            .filter(|at| !public(at.ip()) && !at.ip().is_loopback() && !addrs.contains(at));
+        let inside =
+            inside.filter(|at| !public(at.ip()) && !at.ip().is_loopback() && !addrs.contains(at));
         addrs.extend(inside);
         addrs
     }
@@ -1273,22 +1281,26 @@ impl Links {
         }
     }
 
-    async fn learn(&self) {
-        let Ok(udp) = self.quic.local() else {
-            return;
+    fn asks(&self) -> Asks {
+        let seen_directly = !self.outside().is_empty();
+        let udp = self.quic.local().ok().filter(|_| !seen_directly);
+        let Some(udp) = udp else {
+            return Asks::new();
         };
-        for https in self.members.https_asked(&self.me) {
-            match self.reach.seen(&https, udp).await {
-                Ok(ip) => {
-                    let at = SocketAddr::new(ip.to_canonical(), udp.port());
-                    self.reckon(|seeing| seeing.guessed = Some(at));
-                    return;
+        self.members
+            .https_asked(&self.me)
+            .into_iter()
+            .map(|https| {
+                let asked = self.reach.seen(&https, udp);
+                async move {
+                    let ip = asked.await.inspect_err(|error| {
+                        tracing::debug!(target: "ducktape::halo", %https, %error, reason = "unseen", "halo could not learn its address from a member's https address");
+                    });
+                    Some(SocketAddr::new(ip.ok()?.to_canonical(), udp.port()))
                 }
-                Err(error) => {
-                    tracing::debug!(target: "ducktape::halo", %https, %error, reason = "unseen", "halo could not learn its address from a member's https address");
-                }
-            }
-        }
+                .boxed()
+            })
+            .collect()
     }
 
     fn saw(&self, from: &PublicKey, link: usize, addr: String) {
@@ -1313,6 +1325,7 @@ impl Links {
         if moved {
             self.stir();
         }
+        self.relearn.notify_one();
     }
 
     fn outside(&self) -> Vec<IpAddr> {
@@ -1438,8 +1451,11 @@ impl Links {
 
     fn lost(&self, key: &PublicKey, connection: &quinn::Connection) {
         self.release(key, Some(connection));
-        if !self.hears() {
+        let unseen = self.outside().is_empty();
+        if unseen {
             self.relearn.notify_one();
+        }
+        if !self.hears() {
             self.stir();
         }
     }
@@ -1471,15 +1487,16 @@ impl Links {
         if unaddressed {
             return Next::Wait;
         }
-        let dials_first = preferred(&self.me, key, Side::Dialed);
-        let answers = !self.members.coordinating(key);
-        let yields = answers && !dials_first && *tries == 0 && peer.live().is_none();
-        if yields {
-            *tries = 1;
-            return Next::Until(Instant::now() + YIELD);
-        }
         let began = Instant::now();
-        let attempt = self.dial(key, &peer, targets, &mut told).await;
+        let attempt = {
+            let dialed = self.dial(key, &peer, targets, &mut told);
+            let arrived = peer.linked_directly();
+            futures::pin_mut!(dialed, arrived);
+            match futures::future::select(dialed, arrived).await {
+                Either::Left((attempt, _)) => attempt,
+                Either::Right(((), _)) => Attempt::Linked,
+            }
+        };
         let ended = matches!(attempt, Attempt::Unreached | Attempt::Refused);
         peer.dialed.send_replace(ended);
         match attempt {
@@ -1503,6 +1520,7 @@ impl Links {
 impl Drop for Links {
     fn drop(&mut self) {
         self.quic.endpoint().close(0u32.into(), b"halo stopped");
+        self.relearn.notify_one();
     }
 }
 
@@ -1542,18 +1560,42 @@ async fn keeping(links: Weak<Links>, key: PublicKey, mut changed: watch::Receive
     }
 }
 
+type Asks = FuturesUnordered<futures::future::BoxFuture<'static, Option<SocketAddr>>>;
+
+async fn first_told(asks: &mut Asks) -> SocketAddr {
+    while let Some(told) = asks.next().await {
+        if let Some(at) = told {
+            return at;
+        }
+    }
+    std::future::pending().await
+}
+
 async fn learning(links: Weak<Links>) {
+    let Some(relearn) = links.upgrade().map(|links| links.relearn.clone()) else {
+        return;
+    };
+    let mut asks = Asks::new();
     loop {
-        let Some(strong) = links.upgrade() else {
+        let told = {
+            let told = first_told(&mut asks);
+            let relearned = relearn.notified();
+            futures::pin_mut!(told, relearned);
+            match futures::future::select(told, relearned).await {
+                Either::Left((at, _)) => Some(at),
+                Either::Right(((), _)) => None,
+            }
+        };
+        let Some(links) = links.upgrade() else {
             return;
         };
-        let relearn = strong.relearn.clone();
-        drop(strong);
-        relearn.notified().await;
-        let Some(strong) = links.upgrade() else {
-            return;
+        asks = match told {
+            Some(at) => {
+                links.reckon(|seeing| seeing.guessed = Some(at));
+                Asks::new()
+            }
+            None => links.asks(),
         };
-        strong.learn().await;
     }
 }
 
@@ -1776,6 +1818,11 @@ fn public(ip: IpAddr) -> bool {
     }
 }
 
+fn id_told(lanes: &HashMap<String, LaneId>, name: &str) -> Option<LaneId> {
+    let by_name = || lanes.values().copied().find(|id| *id == UNNUMBERED);
+    lanes.get(name).copied().or_else(by_name)
+}
+
 async fn telling(links: Weak<Links>, key: PublicKey, connection: quinn::Connection, path: Path) {
     let Some(strong) = links.upgrade() else {
         return;
@@ -1908,7 +1955,7 @@ impl Transport for Arc<Links> {
             let told = theirs
                 .borrow_and_update()
                 .as_ref()
-                .map(|lanes| lanes.get(name).copied());
+                .map(|lanes| id_told(lanes, name));
             match told {
                 Some(Some(id)) => return Ok(id),
                 Some(None) => return Err(Error::NoLane(name.to_owned())),
@@ -1952,6 +1999,15 @@ mod tests {
     }
 
     fn started(context: &runtime::Context, seed: u64, seats: Vec<Seat>) -> Arc<Links> {
+        reaching(context, seed, seats, crate::reach::Https::shared())
+    }
+
+    fn reaching(
+        context: &runtime::Context,
+        seed: u64,
+        seats: Vec<Seat>,
+        reach: Arc<dyn Reach>,
+    ) -> Arc<Links> {
         let members = Arc::new(Members::default());
         members.seat(seats);
         let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -1961,11 +2017,112 @@ mod tests {
             members,
             udp.into(),
             Queues::default(),
-            crate::reach::Https::shared(),
+            reach,
             "test",
             None,
         )
         .unwrap()
+    }
+
+    struct Quiet {
+        answers: &'static str,
+        asked: mpsc::UnboundedSender<(String, tokio::sync::oneshot::Receiver<()>)>,
+    }
+
+    impl Reach for Quiet {
+        fn relay(&self, _: &str) -> crate::reach::Reached<Pipe> {
+            Box::pin(async { Err(io::ErrorKind::Unsupported.into()) })
+        }
+
+        fn seen(&self, https: &str, _: SocketAddr) -> crate::reach::Reached<IpAddr> {
+            let (asking, dropped) = tokio::sync::oneshot::channel();
+            self.asked.send((https.to_owned(), dropped)).unwrap();
+            let answers = https == self.answers;
+            Box::pin(async move {
+                let _asking = asking;
+                if !answers {
+                    std::future::pending::<()>().await;
+                }
+                Ok("203.0.113.7".parse().unwrap())
+            })
+        }
+    }
+
+    fn proxied(seed: u64, https: &str) -> Seat {
+        Seat {
+            key: PrivateKey::from_seed(seed).public_key(),
+            halo: None,
+            https: Some(https.to_owned()),
+            validator: true,
+        }
+    }
+
+    #[test]
+    fn a_member_that_never_answers_keeps_no_other_from_telling_a_node_its_address() {
+        runtime::Runner::default().start(|context| async move {
+            let (asked, mut asks) = mpsc::unbounded_channel();
+            let quiet = Quiet {
+                answers: "wss://speaks",
+                asked,
+            };
+            let seats = vec![
+                proxied(1, "wss://quiet-own"),
+                proxied(2, "wss://quiet"),
+                proxied(3, "wss://speaks"),
+            ];
+            let links = reaching(&context, 1, seats, Arc::new(quiet));
+            links.relearn.notify_one();
+            let mut mine = links.reached_at();
+            mine.wait_for(|mine| !mine.is_empty()).await.unwrap();
+            let port = links.udp().unwrap().port();
+            let told = SocketAddr::new("203.0.113.7".parse().unwrap(), port);
+            assert_eq!(*mine.borrow(), [told]);
+            for _ in 0..3 {
+                let (_, dropped) = asks.recv().await.unwrap();
+                assert!(dropped.await.is_err(), "no ask outlives the first answer");
+            }
+        });
+    }
+
+    #[test]
+    fn a_node_that_waits_for_its_address_ends_with_its_links() {
+        runtime::Runner::default().start(|context| async move {
+            let (asked, mut asks) = mpsc::unbounded_channel();
+            let quiet = Quiet { answers: "", asked };
+            let links = reaching(
+                &context,
+                1,
+                vec![proxied(2, "wss://quiet")],
+                Arc::new(quiet),
+            );
+            links.relearn.notify_one();
+            let (_, dropped) = asks.recv().await.unwrap();
+            let held = Arc::downgrade(&links);
+            drop(links);
+            assert!(dropped.await.is_err());
+            assert!(held.upgrade().is_none());
+        });
+    }
+
+    #[test]
+    fn both_ends_of_a_pair_dial_at_once() {
+        runtime::Runner::default().start(|context| async move {
+            for (near, far) in [(1, 2), (2, 1)] {
+                let key = PrivateKey::from_seed(far).public_key();
+                let me = PrivateKey::from_seed(near).public_key();
+                let there = started(&context.child("there"), far, vec![seat(me, 1)]);
+                let there_at = there.udp().unwrap().port();
+                let here = started(
+                    &context.child("here"),
+                    near,
+                    vec![seat(key.clone(), there_at)],
+                );
+                let peer = here.peer(&key);
+                let mut changed = peer.changed.subscribe();
+                let next = here.keep(&key, &mut 0, &mut changed).await;
+                assert_eq!((next, peer.direct()), (Next::Wait, true));
+            }
+        });
     }
 
     fn say(links: &Arc<Links>, from: &PublicKey, said: Said) -> Option<Said> {
@@ -2061,6 +2218,54 @@ mod tests {
     }
 
     #[test]
+    fn a_table_past_the_last_number_is_told_in_one_message_and_its_late_lanes_open_by_name() {
+        use abi::role::halo::MAX_NAME;
+
+        runtime::Runner::default().start(|context| async move {
+            let near = PrivateKey::from_seed(1).public_key();
+            let far = PrivateKey::from_seed(2).public_key();
+            let here = started(&context.child("here"), 1, vec![seat(near, 1)]);
+            let there = started(&context.child("there"), 2, vec![seat(far.clone(), 1)]);
+            let there_at = there.udp().unwrap().port();
+            here.peered(here.members.peer(1, [seat(far.clone(), there_at)]));
+            let planed = |links: &Arc<Links>| {
+                let members = links.members.clone();
+                crate::Plane::new(Arc::new(links.clone()), members, crate::Pacer::unlimited())
+            };
+            let lane = |name: String, id: LaneId| crate::Lane {
+                name,
+                id,
+                cap: crate::Class::Member,
+                enabled: true,
+                pinned: false,
+                since: 0,
+            };
+            let long = |n: usize| format!("{n:0>MAX_NAME$}");
+            let numbered = |n: usize| LaneId::try_from(n).unwrap_or(UNNUMBERED);
+            let late = usize::from(UNNUMBERED) + 1;
+            let table = (0..=late).map(|n| lane(long(n), numbered(n)));
+            let serving = planed(&there);
+            serving.lanes(table.collect());
+            let told = there.lanes.borrow().clone();
+            let said = Said::Lanes { lanes: told };
+            control::write(&mut Vec::new(), &said).await.unwrap();
+
+            let asking = planed(&here);
+            asking.lanes(vec![lane(long(late), 7), lane("unserved".into(), 8)]);
+            let taking = serving.streams(&long(late), 1).unwrap();
+            let member = crate::Class::Member;
+            let opened = asking.open(&long(late), &far, member, b"late").await;
+            let _open = opened.unwrap();
+            assert_eq!(taking.accept().await.unwrap().meta, b"late");
+            let unserved = asking.open("unserved", &far, member, b"").await;
+            let Err(Error::Refused { reason, .. }) = unserved else {
+                panic!("the far end took a lane it does not serve");
+            };
+            assert_eq!(reason, crate::Refusal::NoLane);
+        });
+    }
+
+    #[test]
     fn a_word_from_or_about_a_key_that_is_not_seated_moves_nothing() {
         runtime::Runner::default().start(|context| async move {
             let me = PrivateKey::from_seed(1).public_key();
@@ -2117,9 +2322,9 @@ mod tests {
                 !peers.contains_key(&stranger),
                 "nothing is held for a key that is not seated"
             );
-            let moved = peers
-                .get(&member)
-                .is_some_and(|peer| *peer.told.borrow() != Told::default() || !peer.said().is_empty());
+            let moved = peers.get(&member).is_some_and(|peer| {
+                *peer.told.borrow() != Told::default() || !peer.said().is_empty()
+            });
             assert!(!moved, "a stranger's word moved nothing of a member's");
         });
     }
@@ -2474,7 +2679,9 @@ mod tests {
             };
             say(&node, &member, introduced.clone());
             assert!(
-                node.targets(&stranger, &node.peer(&stranger)).await.is_empty(),
+                node.targets(&stranger, &node.peer(&stranger))
+                    .await
+                    .is_empty(),
                 "a member vouches only for a key this node keeps"
             );
             say(&node, &coordinator, introduced);
@@ -2582,15 +2789,26 @@ mod tests {
     #[test]
     fn an_inside_address_is_dialed_only_where_its_node_is_seen_at_this_nodes_outside_ip() {
         let at = |text: &str| -> SocketAddr { text.parse().unwrap() };
-        let outside: [IpAddr; 2] = ["198.51.100.4".parse().unwrap(), "198.51.100.4".parse().unwrap()];
+        let outside: [IpAddr; 2] = [
+            "198.51.100.4".parse().unwrap(),
+            "198.51.100.4".parse().unwrap(),
+        ];
         let home = vec![at("198.51.100.4:54859"), at("192.168.75.20:9100")];
-        assert_eq!(beside(&outside, home.clone()), home, "behind one NAT, whatever port each link left at");
+        assert_eq!(
+            beside(&outside, home.clone()),
+            home,
+            "behind one NAT, whatever port each link left at"
+        );
         let away = vec![at("203.0.113.7:9002"), at("192.168.75.20:9100")];
         assert_eq!(beside(&outside, away), vec![at("203.0.113.7:9002")]);
         let unseen = vec![at("203.0.113.7:9002"), at("192.168.75.20:9100")];
         assert_eq!(beside(&[], unseen), vec![at("203.0.113.7:9002")]);
         let seen_inside = vec![at("10.42.0.7:9100")];
-        assert_eq!(beside(&[], seen_inside.clone()), seen_inside, "a coordinator that saw a private address vouches for it");
+        assert_eq!(
+            beside(&[], seen_inside.clone()),
+            seen_inside,
+            "a coordinator that saw a private address vouches for it"
+        );
     }
 
     fn coordinated(context: &runtime::Context) -> (Arc<Links>, PublicKey, impl Fn(&Arc<Links>)) {
@@ -3079,7 +3297,10 @@ mod tests {
                 reply: false,
             };
             say(&node, &member, told(&at));
-            assert_eq!(node.peer(&far).told.borrow().introduced.get(&member), Some(&at));
+            assert_eq!(
+                node.peer(&far).told.borrow().introduced.get(&member),
+                Some(&at)
+            );
             say(&node, &member, told(&[]));
             assert!(node.peer(&far).told.borrow().introduced.is_empty());
         });

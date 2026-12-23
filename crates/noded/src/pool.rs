@@ -6,11 +6,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use abi::Refusal;
+use commonware_cryptography::ed25519::PublicKey;
+use commonware_p2p::Fate;
 use host::Tip;
 use node::{Block, Checked, Mempool, Preconfirm, Source, Taken, Verified};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::changes::{Changes, Shown};
+use crate::mesh::Outbound;
 use crate::relay::Relay;
 use crate::view::{Current, Speculative, View};
 use crate::{Context, Error, Result};
@@ -44,7 +47,7 @@ enum Reposted {
 impl Reposted {
     fn of(taken: &Answer) -> Reposted {
         match taken {
-            Ok(Ok(Taken::Held(_))) => Reposted::Pending,
+            Ok(Ok(Taken::Held(_) | Taken::Unanchored)) => Reposted::Pending,
             Ok(Ok(Taken::New(_))) => Reposted::Retaken,
             Ok(Err(refusal)) if refusal.reason == abi::reason::DUPLICATE => Reposted::Refused,
             Ok(Err(_)) | Err(_) => Reposted::Unheld,
@@ -67,12 +70,6 @@ pub(crate) struct Build {
     reply: oneshot::Sender<Block>,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Offer {
-    Due,
-    Every,
-}
-
 pub(crate) enum Event<E: Context> {
     Build(Build),
     Receipt(Receipt),
@@ -80,7 +77,8 @@ pub(crate) enum Event<E: Context> {
     Withdrawn,
     Replay,
     Submit(Submit),
-    Offer(Offer),
+    Seated(Vec<PublicKey>),
+    Relayed(Fate<PublicKey>),
     Close(oneshot::Sender<()>),
     Unasked,
 }
@@ -131,8 +129,12 @@ impl<E: Context> Pooling<E> {
         answer.await.map_err(|_| Error::Stopped)?
     }
 
-    pub(crate) fn offer(&self, offer: Offer) {
-        let _ = self.inbox.send(Event::Offer(offer));
+    pub(crate) fn seated(&self, validators: Vec<PublicKey>) {
+        let _ = self.inbox.send(Event::Seated(validators));
+    }
+
+    pub(crate) fn relayed(&self, fate: Fate<PublicKey>) {
+        let _ = self.inbox.send(Event::Relayed(fate));
     }
 
     pub(crate) fn receipt(&self, receipt: Receipt) {
@@ -170,7 +172,7 @@ impl<E: Context> Pooling<E> {
 
 struct Pool<E: Context> {
     based: Based<E>,
-    relay: Arc<Relay<E>>,
+    relay: Relay<Outbound<E>>,
     network: Vec<u8>,
     posts: blob::service::Posts,
 }
@@ -204,7 +206,7 @@ pub(crate) fn start<E: Context>(
     verified: Verified,
     base: Arc<View<E>>,
     publishing: Publishing<E>,
-    relay: Arc<Relay<E>>,
+    relay: Relay<Outbound<E>>,
     posts: blob::service::Posts,
     tips: watch::Receiver<u64>,
 ) -> Result<Pooling<E>> {
@@ -271,7 +273,8 @@ async fn pooled<E: Context>(mut pool: Pool<E>, mut wakes: Wakes<E>) {
             Event::Withdrawn => withdrawn(),
             Event::Replay => replayed(&mut pool.based).await,
             Event::Submit(submit) => submitted(&mut pool, submit).await,
-            Event::Offer(offer) => offered(&mut pool, offer),
+            Event::Seated(validators) => seated(&mut pool, &validators),
+            Event::Relayed(fate) => relayed(&mut pool, fate),
             Event::Close(closer) => Flow::Closing(closer),
             Event::Unasked => Flow::Closed,
         };
@@ -400,6 +403,7 @@ async fn submitted<E: Context>(pool: &mut Pool<E>, submit: Submit) -> Flow {
     } = submit;
     let taken = take(&mut pool.based, checked, source, preconfirm).await;
     let _ = reply.send(taken);
+    pool.relay.send(pool.based.mempool.pool());
     Flow::Pooling
 }
 
@@ -428,6 +432,7 @@ async fn own<E: Context>(pool: &mut Pool<E>, frame: Vec<u8>) -> Answer {
         Err(refusal) => return Ok(Err(refusal)),
     };
     let taken = take(&mut pool.based, checked, Source::Client, Preconfirm::Off).await;
+    pool.relay.send(pool.based.mempool.pool());
     if let Err(error) = &taken {
         tracing::warn!(
             target: TARGET,
@@ -448,13 +453,7 @@ async fn receipted<E: Context>(pool: &mut Pool<E>, receipt: Receipt) -> Flow {
         reseated,
     } = receipt;
     let reposted = match posted {
-        Some(frame) => {
-            let reposted = Reposted::of(&own(pool, frame.clone()).await);
-            if reposted == Reposted::Retaken {
-                pool.relay.send([bytes::Bytes::from(frame)]);
-            }
-            reposted
-        }
+        Some(frame) => Reposted::of(&own(pool, frame).await),
         None => Reposted::Unheld,
     };
     if !reposted.wants_fresh(reseated) {
@@ -462,10 +461,9 @@ async fn receipted<E: Context>(pool: &mut Pool<E>, receipt: Receipt) -> Flow {
     }
     match own(pool, fresh.clone()).await {
         Ok(Ok(Taken::New(_))) => {
-            pool.posts.posted(bundle, fresh.clone());
-            pool.relay.send([bytes::Bytes::from(fresh)]);
+            pool.posts.posted(bundle, fresh);
         }
-        Ok(Ok(Taken::Held(_))) | Err(_) => {}
+        Ok(Ok(Taken::Held(_) | Taken::Unanchored)) | Err(_) => {}
         Ok(Err(refusal)) => tracing::debug!(
             target: "ducktape::blob",
             bundle,
@@ -476,12 +474,15 @@ async fn receipted<E: Context>(pool: &mut Pool<E>, receipt: Receipt) -> Flow {
     Flow::Pooling
 }
 
-fn offered<E: Context>(pool: &mut Pool<E>, offer: Offer) -> Flow {
-    let frames = match offer {
-        Offer::Due => pool.based.mempool.reoffer(),
-        Offer::Every => pool.based.mempool.reoffer_all(),
-    };
-    pool.relay.send(frames);
+fn seated<E: Context>(pool: &mut Pool<E>, validators: &[PublicKey]) -> Flow {
+    pool.relay.seat(validators);
+    pool.relay.send(pool.based.mempool.pool());
+    Flow::Pooling
+}
+
+fn relayed<E: Context>(pool: &mut Pool<E>, fate: Fate<PublicKey>) -> Flow {
+    pool.relay.hear(fate);
+    pool.relay.send(pool.based.mempool.pool());
     Flow::Pooling
 }
 
@@ -527,7 +528,6 @@ fn speculative<E: Context>(base: &Arc<View<E>>, mempool: &Mempool<E>, step: u64)
 #[cfg(test)]
 mod tests {
     use abi::Refusal;
-    use commonware_runtime::tokio::Context;
     use tokio::sync::{mpsc, oneshot, watch};
 
     use std::sync::Arc;
@@ -539,11 +539,13 @@ mod tests {
     use node::{Frame, Preconfirm, Signing as _, Source, Taken};
 
     use super::{
-        Answer, Based, Event, Offer, Receipt, Reposted, Wakes, next, rebase_onto, replay_one, take,
+        Answer, Based, Event, Receipt, Reposted, Wakes, next, rebase_onto, replay_one, take,
     };
     use crate::changes::Changes;
     use crate::view::Current;
     use crate::view::tests::{NETWORK, founded};
+
+    type Context = node::Steady<commonware_runtime::tokio::Context>;
 
     #[test]
     fn a_receipt_is_signed_again_only_when_its_posted_one_is_gone() {
@@ -579,8 +581,7 @@ mod tests {
             inbox: asked,
         };
         let published = Current::<Context>::new();
-        inbox.send(Event::Offer(Offer::Due)).unwrap();
-        inbox.send(Event::Offer(Offer::Every)).unwrap();
+        inbox.send(Event::Seated(Vec::new())).unwrap();
         tips.send_replace(1);
         receipts
             .send(Receipt {
@@ -595,7 +596,7 @@ mod tests {
         let event = next(&published, false, &mut wakes).await;
         assert!(matches!(event, Event::Receipt(_)));
         let event = next(&published, false, &mut wakes).await;
-        assert!(matches!(event, Event::Offer(Offer::Due)));
+        assert!(matches!(event, Event::Seated(_)));
     }
 
     #[tokio::test]
@@ -613,7 +614,7 @@ mod tests {
             inbox: asked,
         };
         let published = Current::<Context>::new();
-        inbox.send(Event::Offer(Offer::Due)).unwrap();
+        inbox.send(Event::Seated(Vec::new())).unwrap();
         tips.send_replace(1);
         receipts
             .send(Receipt {
@@ -648,7 +649,9 @@ mod tests {
             let taken = take(&mut based, checked, Source::Client, Preconfirm::Off).await;
             match taken {
                 Ok(Ok(Taken::New(_))) => {}
-                Ok(Ok(Taken::Held(_))) => panic!("a frame never sent before was held already"),
+                Ok(Ok(Taken::Held(_) | Taken::Unanchored)) => {
+                    panic!("a frame never sent before was held already")
+                }
                 Ok(Err(refusal)) => panic!("refused: {}: {}", refusal.reason, refusal.sentence),
                 Err(error) => panic!("the pool failed: {error}"),
             }
@@ -699,7 +702,9 @@ mod tests {
             let receipt = match take(&mut based, checked, Source::Client, Preconfirm::On).await {
                 Ok(Ok(Taken::New(Some(receipt)))) => receipt,
                 Ok(Ok(Taken::New(None))) => panic!("a preconfirmed frame came back unpredicted"),
-                Ok(Ok(Taken::Held(_))) => panic!("a frame never sent before was held already"),
+                Ok(Ok(Taken::Held(_) | Taken::Unanchored)) => {
+                    panic!("a frame never sent before was held already")
+                }
                 Ok(Err(refusal)) => panic!("refused: {}: {}", refusal.reason, refusal.sentence),
                 Err(error) => panic!("the pool failed: {error}"),
             };
