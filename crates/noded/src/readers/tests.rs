@@ -80,6 +80,10 @@ fn a_pass_is_read_of_its_header_a_sockets_protocols_and_an_earlier_apps_url() {
 
 #[test]
 fn a_pass_not_in_hex_or_not_signed_under_the_read_namespace_is_refused() {
+    let passed = |carried: &str, network: &[u8]| {
+        let frame = framed(carried)?;
+        node::verify_read(&frame, network)
+    };
     let unreadable = passed("zz", b"net").unwrap_err();
     assert_eq!(unreadable.reason, reason::INVALID_INPUT);
     let key = commonware_cryptography::ed25519::PrivateKey::from_seed(7);

@@ -43,6 +43,7 @@ const EVERY_KEY: &str = "listen = \"127.0.0.1:9000\"\n\
                          live_lane_per_sender = 16\n\
                          live_linger_ms = 700\n\
                          halo_lane_backlog = 2\n\
+                         asks_at_once = 6\n\
                          query_fuel = 5000000\n\
                          proven_closes = 5\n\
                          [consensus]\n\
@@ -81,6 +82,7 @@ fn every_key() -> Settings {
             live_lane_per_sender: Some(count(16)),
             live_linger_ms: NonZeroU64::new(700),
             halo_lane_backlog: Some(count(2)),
+            asks_at_once: Some(count(6)),
             query_fuel: NonZeroU64::new(5_000_000),
             proven_closes: Some(count(5)),
         },
@@ -133,6 +135,7 @@ fn a_count_the_file_names_must_be_nonzero_and_fit_a_tokio_semaphore() {
         "blob_serves_in_flight",
         "blob_backlog",
         "halo_lane_backlog",
+        "asks_at_once",
     ] {
         assert!(
             Settings::parse(&format!("[load]\n{key} = 0\n")).is_err(),
@@ -194,7 +197,7 @@ fn file_only_settings_reach_the_config() {
             live_linger: Duration::from_millis(700),
             halo_lane_backlog: count(2),
             rpc_cpus: None,
-            rpc_blocking_threads: None,
+            asks_at_once: Some(count(6)),
             query_fuel: NonZeroU64::new(5_000_000),
             proven_closes: count(5),
         }

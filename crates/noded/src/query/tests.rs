@@ -7,6 +7,7 @@ use commonware_cryptography::Signer as _;
 use fixture_probe::{Reply, Step};
 use node::{Frame, Signing as _};
 
+use crate::turns::tests::{Flood, stranger};
 use crate::view::tests::{Founded, NETWORK, TIME, founded};
 use crate::view::{Speculative, View};
 
@@ -23,18 +24,30 @@ fn pinned_at<'a, E: Context>(
     At::Pinned { chain, view }
 }
 
-fn query_at(founded: &Founded, layer: Layer, anchor: host::Tip) -> Query {
-    let frame = Frame::sign_query(
+fn chain<'a, E: Context>(
+    current: &'a Current<E>,
+    tips: watch::Receiver<u64>,
+    finalized: &'a watch::Receiver<u64>,
+) -> Chain<'a, E> {
+    Chain {
+        current,
+        tips,
+        finalized,
+    }
+}
+
+fn verified(frame: Frame) -> VerifiedAsk {
+    VerifiedAsk::Signed(node::verify_query(&frame.encode(), NETWORK).unwrap())
+}
+
+fn query_at(founded: &Founded, anchor: host::Tip) -> VerifiedAsk {
+    verified(Frame::sign_query(
         &founded.key,
         NETWORK,
         anchor,
         "probe",
         abi::encode(&vec![Step::Env]),
-    );
-    Query {
-        layer,
-        ask: Ask::Signed(frame.encode()),
-    }
+    ))
 }
 
 #[test]
@@ -43,10 +56,6 @@ fn a_query_anchored_at_the_newest_tip_is_answered_over_a_layer_a_block_behind() 
         let asked = abi::encode(&carrier::Read::Valset(valset::Read::QueryPolicy));
         let anchor = founded.next.tip();
         let frame = Frame::sign_query(&founded.key, NETWORK, anchor, carrier::PROGRAM, asked);
-        let query = Query {
-            layer: Layer::Preconfirmed,
-            ask: Ask::Signed(frame.encode()),
-        };
         let current = Current::new();
         current.views.store(Some(founded.next.clone()));
         current.speculative.store(Some(Arc::new(Speculative::over(
@@ -56,7 +65,8 @@ fn a_query_anchored_at_the_newest_tip_is_answered_over_a_layer_a_block_behind() 
         ))));
         let (_tips, tipped) = watch::channel(anchor.height);
         let (_finalized, known) = watch::channel(anchor.height);
-        let (_, queried) = answer(&current, tipped, &known, query, NETWORK.to_vec(), || TIME)
+        let (chain, layer) = (chain(&current, tipped, &known), Layer::Preconfirmed);
+        let (_, queried) = answer(chain, layer, verified(frame), &stranger(), || TIME)
             .await
             .unwrap()
             .unwrap();
@@ -72,18 +82,18 @@ fn a_query_anchored_at_the_newest_tip_is_answered_over_a_layer_a_block_behind() 
 fn a_signed_query_waits_for_its_finalized_anchor_and_reads_the_view_published_after_the_wait() {
     founded(|founded| async move {
         let anchor = founded.next.tip();
-        let query = query_at(&founded, Layer::Confirmed, anchor);
+        let query = query_at(&founded, anchor);
         let current = Current::new();
         current.views.store(Some(founded.first.clone()));
         let (tips, tipped) = watch::channel(founded.first.tip().height);
         let (_finalized, known) = watch::channel(anchor.height);
         let mut checking = current.checking_anchors.arm();
+        let asker = stranger();
         let mut answered = std::pin::pin!(answer(
-            &current,
-            tipped,
-            &known,
+            chain(&current, tipped, &known),
+            Layer::Confirmed,
             query,
-            NETWORK.to_vec(),
+            &asker,
             || TIME,
         ));
         let waiting = tokio::select! {
@@ -114,12 +124,13 @@ fn a_signed_query_waits_for_its_finalized_anchor_and_reads_the_view_published_af
 #[test]
 fn a_signed_query_anchored_beyond_known_finalization_is_refused_without_waiting() {
     founded(|founded| async move {
-        let query = query_at(&founded, Layer::Confirmed, founded.next.tip());
+        let query = query_at(&founded, founded.next.tip());
         let current = Current::new();
         current.views.store(Some(founded.first.clone()));
         let (_tips, tipped) = watch::channel(founded.first.tip().height);
         let (_finalized, known) = watch::channel(founded.first.tip().height);
-        let refused = answer(&current, tipped, &known, query, NETWORK.to_vec(), || TIME)
+        let (chain, layer) = (chain(&current, tipped, &known), Layer::Confirmed);
+        let refused = answer(chain, layer, query, &stranger(), || TIME)
             .await
             .unwrap();
         let Err(refused) = refused else {
@@ -134,12 +145,13 @@ fn a_signed_query_with_the_wrong_id_for_a_finalized_anchor_is_refused_after_the_
     founded(|founded| async move {
         let mut anchor = founded.next.tip();
         anchor.id[0] ^= 1;
-        let query = query_at(&founded, Layer::Confirmed, anchor);
+        let query = query_at(&founded, anchor);
         let current = Current::new();
         current.views.store(Some(founded.next.clone()));
         let (_tips, tipped) = watch::channel(anchor.height);
         let (_finalized, known) = watch::channel(anchor.height);
-        let refused = answer(&current, tipped, &known, query, NETWORK.to_vec(), || TIME)
+        let (chain, layer) = (chain(&current, tipped, &known), Layer::Confirmed);
+        let refused = answer(chain, layer, query, &stranger(), || TIME)
             .await
             .unwrap();
         let Err(refused) = refused else {
@@ -149,59 +161,17 @@ fn a_signed_query_with_the_wrong_id_for_a_finalized_anchor_is_refused_after_the_
     });
 }
 
-#[cfg(feature = "testkit")]
-#[test]
-fn an_op_signature_is_refused_before_waiting_for_its_finalized_anchor() {
-    founded(|founded| async move {
-        let frame = Frame::sign(
-            &founded.key,
-            NETWORK,
-            founded.next.tip(),
-            None,
-            "probe",
-            abi::encode(&vec![Step::Env]),
-        );
-        let query = Query {
-            layer: Layer::Confirmed,
-            ask: Ask::Signed(frame.encode()),
-        };
-        let current = Current::new();
-        current.views.store(Some(founded.first.clone()));
-        let (_tips, tipped) = watch::channel(founded.first.tip().height);
-        let (_finalized, known) = watch::channel(founded.next.tip().height);
-        let mut checking = current.checking_anchors.arm();
-        let mut answered = std::pin::pin!(answer(
-            &current,
-            tipped,
-            &known,
-            query,
-            NETWORK.to_vec(),
-            || TIME,
-        ));
-        let refused = tokio::select! {
-            waiting = checking.recv() => {
-                waiting.unwrap().release();
-                panic!("the node waited before checking the query signature");
-            }
-            answered = &mut answered => answered.unwrap(),
-        };
-        let Err(refused) = refused else {
-            panic!("the query accepted an op's signature");
-        };
-        assert_eq!(refused.reason, reason::INVALID_INPUT);
-    });
-}
-
 #[test]
 fn a_signed_query_wait_ends_when_the_applied_tip_stream_closes() {
     founded(|founded| async move {
-        let query = query_at(&founded, Layer::Confirmed, founded.next.tip());
+        let query = query_at(&founded, founded.next.tip());
         let current = Current::new();
         current.views.store(Some(founded.first.clone()));
         let (tips, tipped) = watch::channel(founded.first.tip().height);
         let (_finalized, known) = watch::channel(founded.next.tip().height);
         drop(tips);
-        let answered = answer(&current, tipped, &known, query, NETWORK.to_vec(), || TIME).await;
+        let (chain, layer) = (chain(&current, tipped, &known), Layer::Confirmed);
+        let answered = answer(chain, layer, query, &stranger(), || TIME).await;
         assert!(matches!(answered, Err(crate::Error::Stopped)));
     });
 }
@@ -260,20 +230,13 @@ fn a_pinned_scan_signed_at_a_tip_newer_than_its_pin_is_fresh_and_reads_its_pin()
             "probe",
             abi::encode(&Scan::prefix(b"")),
         );
-        let query = Query {
-            layer: Layer::Confirmed,
-            ask: Ask::Signed(frame.encode()),
-        };
-        let (_tips, tipped) = watch::channel(anchor.height);
         let (_finalized, known) = watch::channel(anchor.height);
-        let pin = founded.first.clone();
-        let scanned = scan_pinned(
-            &current,
-            tipped,
-            &known,
-            pin,
-            query,
-            NETWORK.to_vec(),
+        let pinned = pinned_at(&current, &known, founded.first.clone());
+        let scanned = scan(
+            pinned,
+            Layer::Confirmed,
+            verified(frame),
+            &stranger(),
             || TIME,
         )
         .await
@@ -284,6 +247,30 @@ fn a_pinned_scan_signed_at_a_tip_newer_than_its_pin_is_fresh_and_reads_its_pin()
                 refused.sentence
             );
         }
+    });
+}
+
+#[test]
+fn a_query_with_a_standing_is_answered_while_a_flood_of_strangers_fills_the_room() {
+    founded(|founded| async move {
+        let current = Current::new();
+        current.views.store(Some(founded.next.clone()));
+        let anchor = founded.next.tip();
+        let (_tips, tipped) = watch::channel(anchor.height);
+        let (_finalized, known) = watch::channel(anchor.height);
+        let mut flood = Flood::filling();
+        let asked = |asker: Asker| {
+            let chain = chain(&current, tipped.clone(), &known);
+            let query = query_at(&founded, anchor);
+            async move { answer(chain, Layer::Confirmed, query, &asker, || TIME).await }
+        };
+        let refused = asked(flood.stranger()).await;
+        assert!(matches!(refused, Err(crate::Error::Full)));
+        let (_, queried) = asked(flood.account(7)).await.unwrap().unwrap();
+        let replies: Vec<Reply> = abi::decode(&queried.answer.unwrap()).unwrap();
+        assert!(matches!(replies.as_slice(), [Reply::Env(_)]));
+        flood.over().await;
+        asked(flood.stranger()).await.unwrap().unwrap();
     });
 }
 

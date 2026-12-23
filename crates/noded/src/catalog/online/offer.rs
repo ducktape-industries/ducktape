@@ -80,14 +80,15 @@ pub struct Offered {
 impl Online {
     /// The channel's core for a node built at `built`, once each binary `take` names is on its disk or
     /// is the network's already, which `held` says of each blob it is asked for.
-    pub async fn core<F>(
+    pub async fn core<F, X>(
         &self,
         take: &[BlobId],
         built: Option<u64>,
         held: impl FnOnce(Vec<BlobId>) -> F,
-    ) -> Result<Offered, Refusal>
+    ) -> Result<Offered, X>
     where
-        F: Future<Output = Result<Vec<bool>, Refusal>>,
+        F: Future<Output = Result<Vec<bool>, X>>,
+        X: From<Refusal>,
     {
         let core = self.0.read().await?.core;
         let named = core.blobs();

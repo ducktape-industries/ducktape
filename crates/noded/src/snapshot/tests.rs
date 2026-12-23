@@ -18,6 +18,7 @@ use super::{
     ANCHOR, DIR, Kept, MANIFEST, RUNTIME, Reflink, Refused, Removals, Snapshots, Tick, fetched,
     resumed, served, swept,
 };
+use crate::turns::tests::stranger;
 use crate::wire::snapshot::{Ask, Part, Resume};
 
 const STORE: &str = "s";
@@ -376,7 +377,7 @@ fn framed(bytes: &[u8]) -> Vec<u8> {
 }
 
 async fn answered(kept: Arc<Kept>, ask: Ask) -> Vec<u8> {
-    let mut answer = Box::pin(served(kept, ask));
+    let mut answer = Box::pin(served(kept, ask, stranger()).await.unwrap());
     let mut bytes = Vec::new();
     while let Some(piece) = answer.next().await {
         bytes.extend_from_slice(&piece.unwrap());
@@ -470,7 +471,7 @@ async fn a_snapshot_a_download_reads_stays_until_its_answer_ends_and_goes_then()
     written_snapshot(&snapshots_dir, 7);
     let mut snapshots = snapshots(&snapshots_dir, &runtime, copied);
     let kept = snapshots.removals.served().load_full().unwrap();
-    let mut answer = Box::pin(served(kept, Ask::default()));
+    let mut answer = Box::pin(served(kept, Ask::default(), stranger()).await.unwrap());
     let head = answer.next().await.unwrap().unwrap();
     snapshots.keep(15, STORE, &empty_head(15));
     snapshots.settled();
@@ -532,7 +533,7 @@ async fn a_stalled_download_keeps_its_snapshot_however_many_newer_ones_land_and_
     std::fs::write(&big, vec![7u8; 2 * unit + 1]).unwrap();
     let mut snapshots = snapshots(&snapshots_dir, &runtime, copied);
     let kept = snapshots.removals.served().load_full().unwrap();
-    let mut stalled = Box::pin(served(kept, Ask::default()));
+    let mut stalled = Box::pin(served(kept, Ask::default(), stranger()).await.unwrap());
     let mut read = Vec::new();
     for _ in 0..3 {
         read.push(stalled.next().await.unwrap().unwrap());

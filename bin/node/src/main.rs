@@ -668,6 +668,18 @@ struct RunArgs {
     halo_lane_backlog: Option<NonZeroUsize>,
     #[arg(
         long,
+        value_parser = permits,
+        help = defaulted(
+            "the asks of one account, one member or all strangers together this node works on at \
+             once; the rest of theirs wait in their own line, and what waits is held to the room \
+             this many of the largest asks take",
+            "load.asks_at_once",
+            "as many as the CPUs asks run on"
+        )
+    )]
+    asks_at_once: Option<NonZeroUsize>,
+    #[arg(
+        long,
         help = defaulted(
             "the fuel one query this node answers off the chain may burn, the queries it makes \
              included; past it the query is refused as out of fuel. Frames never take it",
@@ -753,6 +765,7 @@ impl RunArgs {
                 live_lane_per_sender: self.live_lane_per_sender,
                 live_linger_ms: self.live_linger_ms,
                 halo_lane_backlog: self.halo_lane_backlog,
+                asks_at_once: self.asks_at_once,
                 query_fuel: self.query_fuel,
                 proven_closes: self.proven_closes,
             },
@@ -3132,6 +3145,7 @@ mod tests {
             "--live-lane-backlog",
             "--live-lane-per-sender",
             "--halo-lane-backlog",
+            "--asks-at-once",
         ] {
             assert!(run(&[flag, "0"]).is_err(), "{flag}");
             assert!(run(&[flag, &past_tokio]).is_err(), "{flag}");
@@ -3192,6 +3206,8 @@ mod tests {
             "700",
             "--halo-lane-backlog",
             "2",
+            "--asks-at-once",
+            "6",
             "--query-fuel",
             "5000000",
             "--leader-timeout-ms",
@@ -3237,6 +3253,7 @@ mod tests {
                     live_lane_per_sender: Some(count(16)),
                     live_linger_ms: NonZeroU64::new(700),
                     halo_lane_backlog: Some(count(2)),
+                    asks_at_once: Some(count(6)),
                     query_fuel: NonZeroU64::new(5_000_000),
                     proven_closes: None,
                 },

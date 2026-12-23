@@ -51,6 +51,7 @@ use crate::pool::{self, Pooling};
 use crate::relay::{self, Relay};
 use crate::source;
 use crate::transport;
+use crate::turns::{Keys, Turns};
 use crate::view::{Current, Facts, View, Views};
 use crate::writer::{Command, Inbox, Writer};
 use crate::{Client, Context, Daemon, Error, Logs, Result};
@@ -175,7 +176,7 @@ pub struct LoadConfig {
     pub live_linger: Duration,
     pub halo_lane_backlog: NonZeroUsize,
     pub rpc_cpus: Option<Vec<usize>>,
-    pub rpc_blocking_threads: Option<NonZeroUsize>,
+    pub asks_at_once: Option<NonZeroUsize>,
     pub query_fuel: Option<NonZeroU64>,
     pub proven_closes: NonZeroUsize,
 }
@@ -199,7 +200,7 @@ impl Default for LoadConfig {
             live_linger: live.linger,
             halo_lane_backlog: live.lane_backlog,
             rpc_cpus: None,
-            rpc_blocking_threads: None,
+            asks_at_once: None,
             query_fuel: None,
             proven_closes: PROVEN_CLOSES,
         }
@@ -847,7 +848,19 @@ async fn start<E: Context>(
         lanes,
         first_halo,
     } = halo_standing(&this, udp).await?;
-    let halo = halo_started(&context, &this, halo, listeners.halo, udp, &current)?;
+    let views = Arc::new(Views::new(current.clone(), context.child("views")));
+    let keys = Arc::new(Keys::new(views.clone()));
+    let turns = Arc::new(Turns::new(
+        asks_at_once(&load, &this.rpc_cpus),
+        keys.clone(),
+    ));
+    let admission = crate::admission::Founded {
+        views: views.clone(),
+        turns: turns.clone(),
+        node: this.identity.public_key().as_ref().to_vec(),
+    };
+    let halo = halo_started(&context, &this, halo, listeners.halo, udp, admission)?;
+    keys.seating(halo.members().clone());
     halo.seat(seats.clone());
     tabled(&halo, lanes.clone(), tip.height);
     let (coordinators, _) = watch::channel(abi::role::halo::Coordinators::default());
@@ -936,7 +949,8 @@ async fn start<E: Context>(
             identity: identity_role,
             crosspond: node.host().role(role::CROSSPOND).ok().cloned(),
         },
-        Arc::new(Views::new(current.clone(), context.child("views"))),
+        views,
+        turns.clone(),
         halo.clone(),
         door,
         load.live(),
@@ -1089,6 +1103,7 @@ async fn start<E: Context>(
         network,
         identity: identity_key,
         loans: Arc::default(),
+        turns,
         holds: statesync::Holds::default(),
         holds_ended: Default::default(),
         http: Default::default(),
@@ -1238,7 +1253,6 @@ async fn start<E: Context>(
         answers,
         queries,
         load.rpc_cpus,
-        load.rpc_blocking_threads,
     )?;
     if let (Some(source), Some(handle)) = (source, rpc.handle()) {
         handle.spawn(crate::retain::hold(daemon.clone(), source.clone()));
@@ -1466,19 +1480,20 @@ async fn halo_standing<E: Context>(this: &ThisNode<E>, udp: SocketAddr) -> Resul
     })
 }
 
+/// As many as run beside each other without waiting for a CPU, unless the operator says otherwise.
+fn asks_at_once(load: &LoadConfig, rpc_cpus: &[usize]) -> NonZeroUsize {
+    let cpus = NonZeroUsize::new(rpc_cpus.len()).unwrap_or(NonZeroUsize::MIN);
+    load.asks_at_once.unwrap_or(cpus)
+}
+
 fn halo_started<E: Context>(
     context: &E,
     this: &ThisNode<E>,
     config: HaloConfig,
     socket: std::net::UdpSocket,
     udp: SocketAddr,
-    current: &Arc<Current<E>>,
+    admission: crate::admission::Founded<E>,
 ) -> Result<Arc<Halo>> {
-    let admission = crate::admission::Founded {
-        context: context.child("admission"),
-        current: current.clone(),
-        node: this.identity.public_key().as_ref().to_vec(),
-    };
     let halo = Halo::holding(
         &context.child("halo"),
         this.identity.clone(),

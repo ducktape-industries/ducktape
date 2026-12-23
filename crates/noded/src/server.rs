@@ -11,12 +11,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use abi::Receipt;
+use abi::chain::Frame;
 use abi::{BlobId, ProgramId, Refusal, reason, role};
 use axum::Router;
-use axum::body::{Body, Bytes};
+use axum::body::{Body, Bytes, HttpBody as _};
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code};
 use axum::extract::{ConnectInfo, FromRequest, MatchedPath, Path, RawQuery, Request};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, Version};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Version};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, get, post};
 use axum::serve::ListenerExt as _;
@@ -32,13 +33,14 @@ use crate::changes::{self, Fanout, Newest, Published, Subscription, Watched, Wri
 use crate::ctx::{Ctx, UnreadCtx};
 use crate::readers::{Pass, Read as Reading};
 use crate::standing::{Watching, shared};
+use crate::turns::Asker;
 use crate::wire::{
     Admin, BlockAsk, Blocks, CORE_KIND, CatalogAsk, CatalogPage, ConsentAsk, Consented, CoreAsk,
     CoreOffer, FactsAsk, FactsPage, Finalized, Follow, Located, MissingAsk, MissingPage, Network,
     Page, PartPut, Play, Query, SOCKET_PROTOCOL, SUBMIT_BODY_BYTES, Submit, Submitted, TxAsk,
     TxFind, TxFound, TxPage, TxRange, Writes, route,
 };
-use crate::{Context, Daemon, offload};
+use crate::{Context, Daemon};
 
 const SUBMIT_BYTES: usize = BLOCK_BYTES;
 
@@ -52,7 +54,6 @@ impl Rpc {
         answers: tokio::sync::mpsc::UnboundedReceiver<Answered>,
         queries: tokio::sync::mpsc::UnboundedReceiver<crate::census::Queried>,
         rpc_cpus: Option<Vec<usize>>,
-        blocking_threads: Option<std::num::NonZeroUsize>,
     ) -> crate::Result<Rpc> {
         let pinned = rpc_cpus.is_some();
         let cpus = match rpc_cpus {
@@ -62,16 +63,12 @@ impl Rpc {
         let threads = cpus.len();
         tracing::info!(target: "ducktape::http", event = "rpc_cores", rpc = threads, pinned, "the rpc runtime runs beside the block threads");
         let cpus = Arc::new(cpus);
-        let mut builder = tokio::runtime::Builder::new_multi_thread();
-        builder
+        let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(threads)
             .thread_name("rpc")
             .on_thread_start(move || yielding(&cpus))
-            .enable_all();
-        if let Some(blocking) = blocking_threads {
-            builder.max_blocking_threads(blocking.get());
-        }
-        let runtime = builder.build()?;
+            .enable_all()
+            .build()?;
         let paced = daemon.clone();
         let router = router(daemon.clone());
         runtime.spawn(slow_lines(
@@ -290,6 +287,10 @@ fn api<E: Context>(daemon: &Arc<Daemon<E>>) -> Router<Arc<Daemon<E>>> {
         .route(route::BLOB_PUT_PART, post(blob_put_part::<E>));
     routes
         .layer(axum::middleware::from_fn_with_state(
+            daemon.turns.clone(),
+            crate::turns::weighed,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
             daemon.loans.clone(),
             crate::loans::lent,
         ))
@@ -368,11 +369,12 @@ impl<E: Context> session::Followed for Following<E> {
         let session::Asked { pass, follow, asks } = asked;
         let daemon = self.0.clone();
         let telling = async move {
-            let reader = match Pass::checked(&daemon, pass).await {
-                Ok(Pass(reader)) => reader,
-                Err(refused) => return session::refused(refused).await,
-            };
-            let ctx = match Ctx::of(&daemon) {
+            let Pass { reader, asker } =
+                match Pass::checked(&daemon, daemon.turns.asked(0), pass).await {
+                    Ok(pass) => pass,
+                    Err(refused) => return session::refused(refused).await,
+                };
+            let ctx = match Ctx::of(&daemon, asker) {
                 Ok(ctx) => ctx,
                 Err(error) => return session::refused(failed::<()>(error).into_response()).await,
             };
@@ -413,22 +415,24 @@ async fn blob_read<E: Context>(
 
 async fn read_judged<E: Context>(
     ctx: Ctx<E>,
-    Pass(reader): Pass,
+    Pass { reader, asker }: Pass,
     read: Reading<'_>,
-    request: Request,
+    mut request: Request,
     next: axum::middleware::Next,
 ) -> Response {
-    match admitted(&ctx, reader, &read).await {
-        Ok(()) => next.run(request).await,
-        Err(refused) => refused,
+    let ctx = ctx.asked_by(asker);
+    if let Err(refused) = admitted(&ctx, reader, &read).await {
+        return refused;
     }
+    request.extensions_mut().insert(ctx.asker().clone());
+    next.run(request).await
 }
 
 async fn judged<E: Context>(
     ctx: &Ctx<E>,
     reader: Vec<u8>,
 ) -> Result<crate::readers::Judged, Response> {
-    match crate::readers::judge(ctx.view().clone(), reader, ctx.now()).await {
+    match crate::readers::judge(ctx.asker(), ctx.view().clone(), reader, ctx.now()).await {
         Ok(Ok(judged)) => Ok(judged),
         Ok(Err(refusal)) => Err(Reply::<()>::Refused(refusal).into_response()),
         Err(error) => Err(failed::<()>(error).into_response()),
@@ -572,6 +576,18 @@ impl<S: Send + Sync, const MAX: usize> FromRequest<S> for Capped<MAX> {
     }
 }
 
+/// `request` with a body whose length is known. One that states none, as through a proxy that drops it,
+/// is read whole first; only a `POST` here has a body that is read.
+pub(crate) async fn measured(request: Request) -> Result<Request, Reply<()>> {
+    let stated = request.body().size_hint().exact().is_some();
+    if stated || request.method() != Method::POST {
+        return Ok(request);
+    }
+    let (head, body) = request.into_parts();
+    let Capped(read): Capped = Capped::from_request(Request::new(body), &()).await?;
+    Ok(Request::from_parts(head, Body::from(read)))
+}
+
 fn cut(error: impl std::fmt::Display) -> Reply<()> {
     Reply::Refused(Refusal::new(
         reason::INVALID_INPUT,
@@ -582,7 +598,14 @@ fn cut(error: impl std::fmt::Display) -> Reply<()> {
 pub enum Reply<T> {
     Answered(T),
     Refused(Refusal),
+    Full(String),
     Failed(String),
+}
+
+impl<T> From<Refusal> for Reply<T> {
+    fn from(refusal: Refusal) -> Self {
+        Reply::Refused(refusal)
+    }
 }
 
 impl<T: BorshSerialize> IntoResponse for Reply<T> {
@@ -592,6 +615,7 @@ impl<T: BorshSerialize> IntoResponse for Reply<T> {
             Reply::Refused(refusal) => {
                 (StatusCode::BAD_REQUEST, abi::encode(&refusal)).into_response()
             }
+            Reply::Full(sentence) => (StatusCode::TOO_MANY_REQUESTS, sentence).into_response(),
             Reply::Failed(sentence) => {
                 (StatusCode::INTERNAL_SERVER_ERROR, sentence).into_response()
             }
@@ -599,11 +623,16 @@ impl<T: BorshSerialize> IntoResponse for Reply<T> {
     }
 }
 
-fn failed<T>(error: impl ToString) -> Reply<T> {
-    Reply::Failed(error.to_string())
+pub(crate) fn failed<T>(error: impl Into<crate::Error>) -> Reply<T> {
+    let error = error.into();
+    let sentence = error.to_string();
+    match error {
+        crate::Error::Full => Reply::Full(sentence),
+        _ => Reply::Failed(sentence),
+    }
 }
 
-fn answered<T, E: ToString>(read: crate::Result<Result<T, E>>) -> Reply<T> {
+fn answered<T, E: Into<crate::Error>>(read: crate::Result<Result<T, E>>) -> Reply<T> {
     match read {
         Ok(Ok(value)) => Reply::Answered(value),
         Ok(Err(error)) => failed(error),
@@ -631,8 +660,8 @@ async fn access<E: Context>(ctx: Ctx<E>, RawQuery(query): RawQuery) -> String {
     ctx.access(crate::access::after(query.as_deref())).await
 }
 
-async fn network<E: Context>(ctx: Ctx<E>) -> Reply<Network> {
-    match ctx.network().await {
+async fn network<E: Context>(ctx: Ctx<E>, pass: Pass) -> Reply<Network> {
+    match ctx.asked_by(pass.asker).network().await {
         Ok(network) => Reply::Answered(network),
         Err(error) => failed(error),
     }
@@ -647,7 +676,7 @@ pub(crate) async fn submit_body<E: Context>(ctx: &Ctx<E>, body: &[u8]) -> Reply<
         Ok(submit) => submit,
         Err(refusal) => return Reply::Refused(refusal),
     };
-    taken(ctx.submit(frame, preconfirm).await)
+    taken(ctx.submit(frame.into(), preconfirm).await)
 }
 
 async fn fork_as<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<Submitted> {
@@ -808,10 +837,19 @@ async fn blobs<E: Context>(
         Ok(ids) => ids,
         Err(refusal) => return Reply::<()>::Refused(refusal).into_response(),
     };
-    let answer = pieces(ctx, ids, Records::asked(&headers))
-        .flat_map(futures::stream::iter)
-        .map(Ok::<_, std::convert::Infallible>);
+    let answer = parts(pieces(ctx, ids, Records::asked(&headers)));
     (StatusCode::OK, Body::from_stream(answer)).into_response()
+}
+
+/// Each part of each piece; a piece this node had no room to read ends the answer, since a record of
+/// it would say something of the blob.
+fn parts(
+    pieces: impl futures::Stream<Item = crate::Result<Vec<Bytes>>> + Send + 'static,
+) -> impl futures::Stream<Item = crate::Result<Bytes>> + Send + 'static {
+    use futures::TryStreamExt as _;
+    pieces
+        .map_ok(|piece| futures::stream::iter(piece.into_iter().map(Ok)))
+        .try_flatten()
 }
 
 async fn blobs_ranges<E: Context>(
@@ -834,13 +872,11 @@ async fn blobs_ranges<E: Context>(
                 body_range(&store, id, offset, len, &kept)
             })
             .await;
-            ranged(records.of(outcome(id, read)))
+            Ok(ranged(records.of(outcome(id, read)?)))
         }
     });
-    let answer = futures::stream::once(async move { vec![count] })
-        .chain(reads)
-        .flat_map(futures::stream::iter)
-        .map(Ok::<_, std::convert::Infallible>);
+    let count = futures::stream::once(async move { Ok(vec![count]) });
+    let answer = parts(count.chain(reads));
     (StatusCode::OK, Body::from_stream(answer)).into_response()
 }
 
@@ -869,13 +905,13 @@ fn pieces<E: Context>(
     ctx: Ctx<E>,
     ids: Vec<BlobId>,
     records: Records,
-) -> impl futures::Stream<Item = Vec<Bytes>> + Send + 'static {
+) -> impl futures::Stream<Item = crate::Result<Vec<Bytes>>> + Send + 'static {
     let count = Bytes::copy_from_slice(&(ids.len() as u32).to_le_bytes());
     let reads = futures::stream::iter(ids).then(move |id| {
         let ctx = ctx.clone();
-        async move { encoded(records.of(outcome(id, served(&ctx, id).await))) }
+        async move { Ok(encoded(records.of(outcome(id, served(&ctx, id).await)?))) }
     });
-    futures::stream::once(async move { vec![count] }).chain(reads)
+    futures::stream::once(async move { Ok(vec![count]) }).chain(reads)
 }
 
 struct Compressor {
@@ -896,28 +932,40 @@ async fn blobs_zstd<E: Context>(
         Ok(compressor) => compressor,
         Err(error) => return failed::<()>(error).into_response(),
     };
-    let answer = compressed(pieces(ctx, ids, Records::asked(&headers)), compressor);
+    let asker = ctx.asker().clone();
+    let answer = compressed(
+        pieces(ctx, ids, Records::asked(&headers)),
+        compressor,
+        asker,
+    );
     coding::as_it_is((StatusCode::OK, Body::from_stream(answer)))
 }
 
 fn compressed(
-    pieces: impl futures::Stream<Item = Vec<Bytes>> + Send + 'static,
+    pieces: impl futures::Stream<Item = crate::Result<Vec<Bytes>>> + Send + 'static,
     compressor: Compressor,
+    asker: Asker,
 ) -> impl futures::Stream<Item = crate::Result<Bytes>> + Send + 'static {
     let mut batches = compression_batches(pieces).boxed();
     futures::stream::once(async move {
         let first = batches.next().await;
-        futures::stream::unfold(Some((batches, compressor, first)), |state| async move {
-            let (mut batches, compressor, held) = state?;
-            let Some(plain) = held else {
-                let last = settled(offload(move || compressor.finish()).await);
-                return Some((last.map(Bytes::from), None));
+        let begun = Some((batches, compressor, first, asker));
+        futures::stream::unfold(begun, |state| async move {
+            let (mut batches, compressor, held, asker) = state?;
+            let plain = match held {
+                Some(Ok(plain)) => plain,
+                Some(Err(error)) => return Some((Err(error), None)),
+                None => {
+                    let last = settled(asker.offload(move || compressor.finish()).await);
+                    return Some((last.map(Bytes::from), None));
+                }
             };
-            let (done, next) =
-                futures::join!(offload(move || compressor.compress(&plain)), batches.next(),);
+            let compressing = asker.offload(move || compressor.compress(&plain));
+            let (done, next) = futures::join!(compressing, batches.next());
             match settled(done) {
                 Ok((compressor, out)) => {
-                    Some((Ok(Bytes::from(out)), Some((batches, compressor, next))))
+                    let rest = (batches, compressor, next, asker);
+                    Some((Ok(Bytes::from(out)), Some(rest)))
                 }
                 Err(error) => Some((Err(error), None)),
             }
@@ -927,27 +975,31 @@ fn compressed(
 }
 
 fn compression_batches(
-    pieces: impl futures::Stream<Item = Vec<Bytes>> + Send + 'static,
-) -> impl futures::Stream<Item = Vec<Bytes>> + Send + 'static {
+    pieces: impl futures::Stream<Item = crate::Result<Vec<Bytes>>> + Send + 'static,
+) -> impl futures::Stream<Item = crate::Result<Vec<Bytes>>> + Send + 'static {
     let input_size = zstd::zstd_safe::CCtx::in_size();
     futures::stream::unfold(Some(pieces.boxed()), move |state| async move {
         let mut pieces = state?;
         let mut plain = Vec::new();
         let mut bytes = 0usize;
         while let Some(piece) = pieces.next().await {
+            let piece = match piece {
+                Ok(piece) => piece,
+                Err(error) => return Some((Err(error), None)),
+            };
             for part in piece {
                 bytes = bytes.saturating_add(part.len());
                 plain.push(part);
             }
             let ready = bytes >= input_size;
             if ready {
-                return Some((plain, Some(pieces)));
+                return Some((Ok(plain), Some(pieces)));
             }
         }
         if plain.is_empty() {
             return None;
         }
-        Some((plain, None))
+        Some((Ok(plain), None))
     })
 }
 
@@ -1010,10 +1062,10 @@ async fn served_with<E: Context>(
 ) -> crate::Result<Read> {
     let view = ctx.view().clone();
     let now = ctx.now();
-    let readable = offload(move || {
+    let readable = ctx.asker().offload(move || {
         tokio::runtime::Handle::current().block_on(view.source().readable(&id, now))
-    })
-    .await??;
+    });
+    let readable = readable.await??;
     let store = ctx.blobs().store().clone();
     let retained = store.retention().kept(&id)?;
     let unserved = !readable && !retained && !ctx.blobs().opened(&id);
@@ -1024,13 +1076,18 @@ async fn served_with<E: Context>(
     if !held {
         return Ok(Read::Fetching);
     }
-    let framed = offload(move || read(store)).await??;
+    let framed = ctx.asker().offload(move || read(store)).await??;
     Ok(framed.map_or(Read::Unnamed, Read::Bytes))
 }
 
-pub(crate) fn outcome(id: BlobId, read: crate::Result<Read>) -> node_client::wire::Served {
+/// What a record says of a blob, but where this node had no room to read it, which says nothing of it.
+pub(crate) fn outcome(
+    id: BlobId,
+    read: crate::Result<Read>,
+) -> crate::Result<node_client::wire::Served> {
     use node_client::wire::Served;
-    match read {
+    Ok(match read {
+        Err(crate::Error::Full) => return Err(crate::Error::Full),
         Ok(Read::Bytes(framed)) => Served::Held(framed),
         Ok(Read::Unnamed) => Served::Absent,
         Ok(Read::Fetching) => Served::Failed(unheld(id)),
@@ -1044,7 +1101,7 @@ pub(crate) fn outcome(id: BlobId, read: crate::Result<Read>) -> node_client::wir
                 abi::hex(id.digest())
             ),
         )),
-    }
+    })
 }
 
 fn unheld(id: BlobId) -> Refusal {
@@ -1106,7 +1163,7 @@ async fn put<E: Context>(
         Ok(staged) => staged,
         Err(refusal) => return Reply::Refused(refusal),
     };
-    submit_staged(unread, put.frame, staged).await
+    submit_staged(unread, put.asker, put.frame, staged).await
 }
 
 async fn catalog<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<CatalogPage> {
@@ -1132,7 +1189,7 @@ async fn core_offered<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<Co
     let built = node_home::build_time();
     let held = |blobs| async {
         let held = held_each(&ctx, blobs).await.and_then(|held| Ok(held?));
-        held.map_err(|error| Refusal::new(reason::CORRUPT, error.to_string()))
+        held.map_err(failed)
     };
     match ctx.catalog().core(&asked.take, built, held).await {
         Ok(offered) => Reply::Answered(CoreOffer {
@@ -1141,7 +1198,7 @@ async fn core_offered<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<Co
             commit: offered.commit,
             platforms: offered.platforms,
         }),
-        Err(refusal) => Reply::Refused(refusal),
+        Err(unoffered) => unoffered,
     }
 }
 
@@ -1165,7 +1222,7 @@ async fn catalog_upload<E: Context>(
     let of_a_core = put.entries.iter().all(|entry| entry.kind == CORE_KIND);
     let framed = match of_a_core {
         true => Ok(unread.catalog().framed_core(&put.entries).await),
-        false => framed_apps(unread, put.entries.clone()).await,
+        false => framed_apps(unread, &put.asker, put.entries.clone()).await,
     };
     let mut framed = match framed {
         Ok(Ok(framed)) => framed,
@@ -1179,7 +1236,7 @@ async fn catalog_upload<E: Context>(
         Ok(staged) => staged,
         Err(refusal) => return Reply::Refused(refusal),
     };
-    submit_staged(unread, put.frame, staged).await
+    submit_staged(unread, put.asker, put.frame, staged).await
 }
 
 /// A put from the disk carries no bytes, so one that repeated a blob would cost its sender nothing and
@@ -1195,13 +1252,14 @@ fn names_each_once(entries: &[blob::contract::Entry]) -> Result<(), Refusal> {
 
 async fn framed_apps<E: Context>(
     unread: &UnreadCtx<E>,
+    asker: &Asker,
     entries: Vec<blob::contract::Entry>,
 ) -> crate::Result<Result<Framed, Refusal>> {
     let shelf = match unread.catalog().listed().await {
         Ok(shelf) => shelf,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    let framed = offload(move || shelf.framed_for(&entries)).await?;
+    let framed = asker.offload(move || shelf.framed_for(&entries)).await?;
     Ok(framed.map(|framed| -> Framed { Box::new(std::io::Cursor::new(framed)) }))
 }
 
@@ -1240,11 +1298,12 @@ async fn put_part<E: Context>(
         Ok(blob::service::Parted::Taken(settled)) => return taken_before(settled),
         Err(refusal) => return Reply::Refused(refusal),
     };
-    let submitted = submit_staged(unread, put.frame, staged).await;
+    let submitted = submit_staged(unread, put.asker, put.frame, staged).await;
     settling.settle(submit_outcome(&submitted));
     match submitted {
         Reply::Answered(submitted) => Reply::Answered(PartPut::Submitted(submitted)),
         Reply::Refused(refusal) => Reply::Refused(refusal),
+        Reply::Full(sentence) => Reply::Full(sentence),
         Reply::Failed(sentence) => Reply::Failed(sentence),
     }
 }
@@ -1260,7 +1319,9 @@ fn submit_outcome(submitted: &Reply<Submitted>) -> Result<(), Refusal> {
     match submitted {
         Reply::Answered(_) => Ok(()),
         Reply::Refused(refusal) => Err(refusal.clone()),
-        Reply::Failed(sentence) => Err(Refusal::new(reason::NOT_FOUND, sentence.clone())),
+        Reply::Full(sentence) | Reply::Failed(sentence) => {
+            Err(Refusal::new(reason::NOT_FOUND, sentence.clone()))
+        }
     }
 }
 
@@ -1306,7 +1367,8 @@ fn upload_chunk(chunk: Result<Bytes, axum::Error>) -> std::io::Result<Bytes> {
 }
 
 struct VerifiedPut {
-    frame: Vec<u8>,
+    asker: Asker,
+    frame: Bytes,
     id: host::SubmissionId,
     entries: Vec<blob::contract::Entry>,
     last_landing: u64,
@@ -1314,14 +1376,14 @@ struct VerifiedPut {
 
 enum Unput {
     Refused(Refusal),
-    Failed(String),
+    Failed(crate::Error),
 }
 
 impl Unput {
     fn reply<T>(self) -> Reply<T> {
         match self {
             Unput::Refused(refusal) => Reply::Refused(refusal),
-            Unput::Failed(sentence) => Reply::Failed(sentence),
+            Unput::Failed(error) => failed(error),
         }
     }
 }
@@ -1333,10 +1395,9 @@ async fn verified_put<E: Context>(
     body: &mut (impl tokio::io::AsyncRead + Unpin),
 ) -> Result<VerifiedPut, Unput> {
     let frame = framed_put(body).await.map_err(Unput::Refused)?;
-    let ctx = unread
-        .read()
-        .map_err(|error| Unput::Failed(error.to_string()))?;
-    let submission = node::verify(&frame, &ctx.network_id()).map_err(Unput::Refused)?;
+    let proven = unread.proven(frame.clone()).await;
+    let (submission, asker) = proven.map_err(Unput::Failed)?.map_err(Unput::Refused)?;
+    let ctx = unread.read(asker.clone()).map_err(Unput::Failed)?;
     let role = ctx
         .view()
         .source()
@@ -1349,9 +1410,10 @@ async fn verified_put<E: Context>(
         .view()
         .source()
         .fresh(&submission)
-        .map_err(|error| Unput::Failed(error.to_string()))?;
+        .map_err(|error| Unput::Failed(error.into()))?;
     fresh.map_err(Unput::Refused)?;
     Ok(VerifiedPut {
+        asker,
         frame,
         id: submission.id(),
         entries,
@@ -1361,10 +1423,11 @@ async fn verified_put<E: Context>(
 
 async fn submit_staged<E: Context>(
     unread: &UnreadCtx<E>,
-    frame: Vec<u8>,
+    asker: Asker,
+    frame: Bytes,
     staged: blob::service::Staged,
 ) -> Reply<Submitted> {
-    let ctx = match unread.read() {
+    let ctx = match unread.read(asker) {
         Ok(ctx) => ctx,
         Err(error) => return failed(error),
     };
@@ -1375,7 +1438,7 @@ async fn submit_staged<E: Context>(
     taken(submitted)
 }
 
-async fn framed_put(body: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result<Vec<u8>, Refusal> {
+async fn framed_put(body: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result<Bytes, Refusal> {
     use tokio::io::AsyncReadExt as _;
     let unread = |error: std::io::Error| {
         Refusal::new(
@@ -1393,7 +1456,7 @@ async fn framed_put(body: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result<Ve
     }
     let mut frame = vec![0u8; len];
     body.read_exact(&mut frame).await.map_err(unread)?;
-    Ok(frame)
+    Ok(Bytes::from(frame))
 }
 
 fn put_entries(
@@ -1436,14 +1499,14 @@ async fn held_each<E: Context>(
 ) -> crate::Result<host::Result<Vec<bool>>> {
     let view = ctx.view().clone();
     let now = ctx.now();
-    offload(move || {
+    let reading = ctx.asker().offload(move || {
         let source = view.source();
         let handle = tokio::runtime::Handle::current();
         ids.iter()
             .map(|id| handle.block_on(source.readable(id, now)))
             .collect()
-    })
-    .await
+    });
+    reading.await
 }
 
 async fn blobs_missing<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<MissingPage> {
@@ -1457,16 +1520,18 @@ async fn blobs_missing<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<M
         let (missing, next) = view.source().missing_among(after, most)?;
         Ok::<_, host::Error>(MissingPage { missing, next })
     };
-    answered(offload(page).await)
+    answered(ctx.asker().offload(page).await)
 }
 
-async fn programs<E: Context>(ctx: Ctx<E>, Pass(reader): Pass) -> Response {
+async fn programs<E: Context>(ctx: Ctx<E>, Pass { reader, asker }: Pass) -> Response {
+    let ctx = ctx.asked_by(asker);
     let judged = match judged(&ctx, reader).await {
         Ok(judged) => judged,
         Err(refused) => return refused,
     };
     let view = ctx.view().clone();
-    match offload(move || view.programs_read(judged.unread())).await {
+    let reading = move || view.programs_read(judged.unread());
+    match ctx.asker().offload(reading).await {
         Ok(Ok(encoded)) => Encoded(encoded).into_response(),
         Ok(Err(error)) => failed::<()>(error).into_response(),
         Err(error) => failed::<()>(error).into_response(),
@@ -1483,9 +1548,10 @@ async fn changes<E: Context>(
     ctx: Ctx<E>,
     Path(program): Path<ProgramId>,
     RawQuery(query): RawQuery,
-    Pass(reader): Pass,
+    Pass { reader, asker }: Pass,
     upgrade: WebSocketUpgrade,
 ) -> Response {
+    let ctx = ctx.asked_by(asker);
     if let Err(refused) = admitted(&ctx, reader, &Reading::Program(&program)).await {
         return refused;
     }
@@ -1504,9 +1570,10 @@ async fn watching<E: Context>(
     ctx: Ctx<E>,
     Path(program): Path<ProgramId>,
     RawQuery(query): RawQuery,
-    Pass(reader): Pass,
+    Pass { reader, asker }: Pass,
     upgrade: WebSocketUpgrade,
 ) -> Response {
+    let ctx = ctx.asked_by(asker);
     let follow = match followed(query.as_deref(), program) {
         Ok(follow) => follow,
         Err(refusal) => return Reply::<()>::Refused(refusal).into_response(),
@@ -1748,7 +1815,10 @@ async fn prove<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<light::Pr
     if let Some(refusal) = overlong(&asked) {
         return Reply::Refused(refusal);
     }
-    proven(ctx.prove(asked).await)
+    match ctx.prove(asked).await {
+        Ok(proved) => proven(proved),
+        Err(error) => failed(error),
+    }
 }
 
 async fn prove_protocol<E: Context>(
@@ -1799,8 +1869,9 @@ async fn prove_pinned<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<li
         return Reply::Refused(refusal);
     }
     match ctx.prove_pinned(asked).await {
-        Ok(proved) => proven(proved),
-        Err(refusal) => Reply::Refused(refusal),
+        Ok(Ok(proved)) => proven(proved),
+        Ok(Err(refusal)) => Reply::Refused(refusal),
+        Err(error) => failed(error),
     }
 }
 
@@ -1820,7 +1891,7 @@ fn proven(
 ) -> Reply<light::Proved> {
     match proved {
         Ok(proved) => Reply::Answered(proved),
-        Err(crate::crosspond::Unbuilt::State(error)) => failed(error),
+        Err(crate::crosspond::Unbuilt::State(error)) => Reply::Failed(error.to_string()),
         Err(unbuilt @ crate::crosspond::Unbuilt::Unopened) => {
             Reply::Refused(Refusal::new(reason::NOT_YET, unbuilt.to_string()))
         }
@@ -1869,22 +1940,29 @@ async fn health<E: Context>(ctx: Ctx<E>, RawQuery(query): RawQuery) -> Response 
     match ctx.health(since).await {
         Ok(Ok(health)) => crate::health::answered(&health),
         Ok(Err(error)) => crate::health::refused(StatusCode::BAD_REQUEST, error),
-        Err(error) => crate::health::refused(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+        Err(error) => crate::health::unread(&error),
     }
 }
 
 async fn admin<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<()> {
+    let not_ours = || {
+        Reply::Refused(Refusal::new(
+            reason::INVALID_INPUT,
+            "an admin verb is signed by the node's own key",
+        ))
+    };
+    match Frame::signer(&body) {
+        Ok((_, signer)) if signer == ctx.identity() => {}
+        Ok(_) => return not_ours(),
+        Err(refusal) => return Reply::Refused(refusal),
+    }
     let submission = match node::verify(&body, &ctx.network_id()) {
         Ok(submission) => submission,
         Err(refusal) => return Reply::Refused(refusal),
     };
-    let signed_by_the_node = submission.signer == ctx.identity();
     let addressed_to_admin = submission.target == crate::wire::ADMIN;
-    if !(signed_by_the_node && addressed_to_admin) {
-        return Reply::Refused(Refusal::new(
-            reason::INVALID_INPUT,
-            "an admin verb is signed by the node's own key",
-        ));
+    if !addressed_to_admin {
+        return not_ours();
     }
     let fresh = match ctx.view().source().fresh(&submission) {
         Ok(fresh) => fresh,
@@ -1954,6 +2032,16 @@ fn node_signed<E: Context, T>(
     target: &str,
     what: &str,
 ) -> Result<Vec<u8>, Reply<T>> {
+    let own = match Frame::signer(body) {
+        Ok((_, signer)) => ctx.signs_as_node(&signer),
+        Err(refusal) => return Err(Reply::Refused(refusal)),
+    };
+    if !own {
+        return Err(Reply::Refused(Refusal::new(
+            reason::UNAUTHORIZED,
+            format!("{what} is signed by the node's own key"),
+        )));
+    }
     let submission = match node::verify(body, &ctx.network_id()) {
         Ok(submission) => submission,
         Err(refusal) => return Err(Reply::Refused(refusal)),
@@ -1963,13 +2051,6 @@ fn node_signed<E: Context, T>(
         return Err(Reply::Refused(Refusal::new(
             reason::INVALID_INPUT,
             format!("{what} is addressed to {target}"),
-        )));
-    }
-    let own = ctx.signs_as_node(&submission.signer);
-    if !own {
-        return Err(Reply::Refused(Refusal::new(
-            reason::UNAUTHORIZED,
-            format!("{what} is signed by the node's own key"),
         )));
     }
     let fresh = match ctx.view().source().fresh(&submission) {
@@ -2052,9 +2133,10 @@ async fn sync_hold<E: Context>(ctx: Ctx<E>) -> Response {
 }
 
 async fn blobs_hold<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Response {
-    let admitted = match ctx.admit_hold(&body).await {
-        Ok(admitted) => admitted,
-        Err(refusal) => return Reply::<()>::Refused(refusal).into_response(),
+    let admitted = match ctx.admit_hold(body).await {
+        Ok(Ok(admitted)) => admitted,
+        Ok(Err(refusal)) => return Reply::<()>::Refused(refusal).into_response(),
+        Err(error) => return failed::<()>(error).into_response(),
     };
     let retention = ctx.blobs().store().retention();
     let reaches = match retention.hold_until(admitted.from, admitted.lapses_past) {
@@ -2135,8 +2217,10 @@ async fn snapshot<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Response {
         let none = Refusal::new(reason::NOT_FOUND, "this node keeps no snapshot");
         return Reply::<()>::Refused(none).into_response();
     };
-    let answer = crate::snapshot::served(kept, ask);
-    coding::as_it_is((StatusCode::OK, Body::from_stream(answer)))
+    match crate::snapshot::served(kept, ask, ctx.asker().clone()).await {
+        Ok(answer) => coding::as_it_is((StatusCode::OK, Body::from_stream(answer))),
+        Err(error) => failed::<()>(error).into_response(),
+    }
 }
 
 async fn metrics<E: Context>(ctx: Ctx<E>) -> Response {

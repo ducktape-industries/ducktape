@@ -93,7 +93,7 @@ fn load_config(load: LoadSettings) -> LoadConfig {
             .map_or(default.live_linger, |ms| Duration::from_millis(ms.get())),
         halo_lane_backlog: load.halo_lane_backlog.unwrap_or(default.halo_lane_backlog),
         rpc_cpus: None,
-        rpc_blocking_threads: None,
+        asks_at_once: load.asks_at_once,
         query_fuel: load.query_fuel,
         proven_closes: load.proven_closes.unwrap_or(default.proven_closes),
     }

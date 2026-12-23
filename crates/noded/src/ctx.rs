@@ -1,6 +1,6 @@
 // One RPC request's context, built by the server before routing: the newest view, taken once, and
-// the handles a handler may use. Handlers see the node only through it, or through an `UnreadCtx`,
-// which takes no view until its handler asks for one.
+// the handles a handler may use. Handlers see the node only through it, in its asker's turns, or through
+// an `UnreadCtx`, which takes no view until its handler asks for one.
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -13,6 +13,8 @@ use axum::response::{IntoResponse, Response};
 use node::{Preconfirm, Source, Taken};
 
 use crate::changes::{Subscription, Watched};
+use crate::query::VerifiedAsk;
+use crate::turns::Asker;
 use crate::view::View;
 use crate::wire::{
     BlockAsk, Blocks, FactsAsk, FactsPage, Finalized, Located, Network, Page, TxAsk, TxFind,
@@ -23,6 +25,7 @@ use crate::{Context, Daemon, Error, Result};
 pub(crate) struct Ctx<E: Context> {
     view: Arc<View<E>>,
     daemon: Arc<Daemon<E>>,
+    asker: Asker,
 }
 
 impl<E: Context> Clone for Ctx<E> {
@@ -30,6 +33,7 @@ impl<E: Context> Clone for Ctx<E> {
         Ctx {
             view: self.view.clone(),
             daemon: self.daemon.clone(),
+            asker: self.asker.clone(),
         }
     }
 }
@@ -46,10 +50,11 @@ impl<E: Context> FromRequestParts<Arc<Daemon<E>>> for Ctx<E> {
     type Rejection = Stopped;
 
     async fn from_request_parts(
-        _: &mut Parts,
+        parts: &mut Parts,
         daemon: &Arc<Daemon<E>>,
     ) -> std::result::Result<Self, Stopped> {
-        Ctx::of(daemon).map_err(Stopped)
+        let asker = crate::turns::asker(parts, &daemon.turns);
+        Ctx::of(daemon, asker).map_err(Stopped)
     }
 }
 
@@ -69,8 +74,18 @@ impl<E: Context> FromRequestParts<Arc<Daemon<E>>> for UnreadCtx<E> {
 }
 
 impl<E: Context> UnreadCtx<E> {
-    pub(crate) fn read(&self) -> Result<Ctx<E>> {
-        Ctx::of(&self.0)
+    pub(crate) fn read(&self, asker: Asker) -> Result<Ctx<E>> {
+        Ctx::of(&self.0, asker)
+    }
+
+    /// Checks the frame an upload opens with, and whose turns the rest of it takes.
+    pub(crate) async fn proven(
+        &self,
+        frame: bytes::Bytes,
+    ) -> Result<std::result::Result<(host::Submission, Asker), Refusal>> {
+        let asker = self.0.turns.asked(frame.len());
+        let check = |frame: bytes::Bytes, network: &[u8]| node::verify(&frame, network);
+        self.0.proven(&asker, frame, check).await
     }
 
     pub(crate) fn blobs(&self) -> &blob::service::Service {
@@ -87,12 +102,40 @@ impl<E: Context> UnreadCtx<E> {
 }
 
 impl<E: Context> Ctx<E> {
-    pub(crate) fn of(daemon: &Arc<Daemon<E>>) -> Result<Ctx<E>> {
+    pub(crate) fn of(daemon: &Arc<Daemon<E>>, asker: Asker) -> Result<Ctx<E>> {
         let view = daemon.view()?;
         Ok(Ctx {
             view,
             daemon: daemon.clone(),
+            asker,
         })
+    }
+
+    pub(crate) fn asked_by(self, asker: Asker) -> Ctx<E> {
+        Ctx { asker, ..self }
+    }
+
+    pub(crate) fn asker(&self) -> &Asker {
+        &self.asker
+    }
+
+    /// What the daemon reads for this request, in its asker's turn.
+    async fn reading<T, R>(&self, read: impl FnOnce(Arc<Daemon<E>>) -> R) -> Result<T>
+    where
+        T: Send + 'static,
+        R: Future<Output = Result<T>> + Send + 'static,
+    {
+        self.asker.work(read(self.daemon.clone())).await?
+    }
+
+    /// The same, for a read that keeps its thread until it is done.
+    async fn reading_through<T: Send + 'static>(
+        &self,
+        read: impl AsyncFnOnce(Arc<Daemon<E>>) -> T + Send + 'static,
+    ) -> Result<T> {
+        let daemon = self.daemon.clone();
+        let through = move || tokio::runtime::Handle::current().block_on(read(daemon));
+        self.asker.offload(through).await
     }
 
     pub(crate) fn view(&self) -> &Arc<View<E>> {
@@ -125,11 +168,13 @@ impl<E: Context> Ctx<E> {
 
     pub(crate) async fn submit(
         &self,
-        frame: Vec<u8>,
+        frame: bytes::Bytes,
         preconfirm: Preconfirm,
     ) -> Result<std::result::Result<Taken, Refusal>> {
-        let checked = match self.daemon.admit(frame.into()).await? {
-            Ok(checked) => checked,
+        let admissible = |frame: bytes::Bytes, network: &[u8]| node::admissible(frame, network);
+        let proven = self.daemon.proven(&self.asker, frame, admissible);
+        let (checked, asker) = match proven.await? {
+            Ok(proven) => proven,
             Err(refusal) => return Ok(Err(refusal)),
         };
         self.daemon
@@ -140,37 +185,57 @@ impl<E: Context> Ctx<E> {
                 checked.submission().anchor.height,
             )
             .await?;
-        self.daemon.take(checked, Source::Client, preconfirm).await
+        let daemon = self.daemon.clone();
+        let taking = async move { daemon.take(checked, Source::Client, preconfirm).await };
+        asker.submit(taking).await?
+    }
+
+    async fn verified(
+        &self,
+        ask: crate::wire::Ask,
+    ) -> Result<std::result::Result<(VerifiedAsk, Asker), Refusal>> {
+        let frame = match ask {
+            crate::wire::Ask::Signed(frame) => frame,
+            crate::wire::Ask::Unsigned { target, payload } => {
+                let asked = VerifiedAsk::Unsigned { target, payload };
+                return Ok(Ok((asked, self.asker.clone())));
+            }
+        };
+        let check = |frame: bytes::Bytes, network: &[u8]| node::verify_query(&frame, network);
+        let proven = self.daemon.proven(&self.asker, frame.into(), check).await?;
+        Ok(proven.map(|(submission, asker)| (VerifiedAsk::Signed(submission), asker)))
     }
 
     pub(crate) async fn query(
         &self,
         query: crate::wire::Query,
     ) -> Result<std::result::Result<(ProgramId, host::Queried), Refusal>> {
-        crate::query::answer(
-            &self.daemon.current,
-            self.tips(),
-            &self.daemon.finalized,
-            query,
-            self.network_id(),
-            || self.now(),
-        )
-        .await
+        let (asked, asker) = match self.verified(query.ask).await? {
+            Ok(verified) => verified,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let layer = query.layer;
+        crate::query::answer(self.chain(), layer, asked, &asker, || self.now()).await
     }
 
     pub(crate) async fn scan(
         &self,
         query: crate::wire::Query,
     ) -> Result<std::result::Result<Vec<abi::Entry>, Refusal>> {
-        crate::query::scan(
-            &self.daemon.current,
-            self.tips(),
-            &self.daemon.finalized,
-            query,
-            self.network_id(),
-            || self.now(),
-        )
-        .await
+        let (asked, asker) = match self.verified(query.ask).await? {
+            Ok(verified) => verified,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let at = crate::query::At::Newest(self.chain());
+        crate::query::scan(at, query.layer, asked, &asker, || self.now()).await
+    }
+
+    fn chain(&self) -> crate::query::Chain<'_, E> {
+        crate::query::Chain {
+            current: &self.daemon.current,
+            tips: self.tips(),
+            finalized: &self.daemon.finalized,
+        }
     }
 
     pub(crate) async fn pin(&self) -> PinAnswer<E> {
@@ -192,7 +257,8 @@ impl<E: Context> Ctx<E> {
     }
 
     async fn pinned(&self, height: u64, held: crate::view::Held<E>) -> PinAnswer<E> {
-        let Some(head) = self.daemon.head(height).await? else {
+        let head = self.reading(move |daemon| async move { daemon.head(height).await });
+        let Some(head) = head.await? else {
             let unkept = format!("this node keeps no block at {height}, the height its reads see");
             return Ok(Err(Refusal::new(abi::reason::NOT_FOUND, unkept)));
         };
@@ -209,16 +275,14 @@ impl<E: Context> Ctx<E> {
             Ok(view) => view,
             Err(unheld) => return Ok(Err(unheld)),
         };
-        crate::query::scan_pinned(
-            &self.daemon.current,
-            self.tips(),
-            &self.daemon.finalized,
-            view,
-            scan.query,
-            self.network_id(),
-            || self.now(),
-        )
-        .await
+        let crate::wire::Query { layer, ask } = scan.query;
+        let (asked, asker) = match self.verified(ask).await? {
+            Ok(verified) => verified,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let chain = self.chain();
+        let at = crate::query::At::Pinned { chain, view };
+        crate::query::scan(at, layer, asked, &asker, || self.now()).await
     }
 
     pub(crate) async fn play(
@@ -234,11 +298,13 @@ impl<E: Context> Ctx<E> {
     }
 
     pub(crate) async fn sync(&self, request: statesync::Request) -> Result<statesync::Response> {
-        self.daemon.sync(request).await
+        let served = async move |daemon: Arc<Daemon<E>>| daemon.sync(request).await;
+        self.reading_through(served).await?
     }
 
     pub(crate) async fn held_head(&self) -> Result<(statesync::Response, crate::HeldHead)> {
-        self.daemon.held_head().await
+        let held = async move |daemon: Arc<Daemon<E>>| daemon.held_head().await;
+        self.reading_through(held).await?
     }
 
     pub(crate) fn tips(&self) -> tokio::sync::watch::Receiver<u64> {
@@ -246,45 +312,54 @@ impl<E: Context> Ctx<E> {
     }
 
     pub(crate) async fn network(&self) -> Result<Network> {
-        self.daemon.network().await
+        self.reading(|daemon| async move { daemon.network().await })
+            .await
     }
 
     pub(crate) async fn traffic(
         &self,
         ask: crate::wire::traffic::Ask,
     ) -> Result<std::result::Result<crate::wire::traffic::Page, Refusal>> {
-        self.daemon.traffic(ask).await
+        self.reading(|daemon| async move { daemon.traffic(ask).await })
+            .await
     }
 
     pub(crate) async fn storage(
         &self,
         ask: crate::wire::storage::Ask,
     ) -> Result<crate::wire::storage::Page> {
-        self.daemon.storage(ask).await
+        self.reading(|daemon| async move { daemon.storage(ask).await })
+            .await
     }
 
     pub(crate) async fn blocks(&self, page: Blocks) -> Result<Page> {
-        self.daemon.blocks(page).await
+        self.reading(|daemon| async move { daemon.blocks(page).await })
+            .await
     }
 
     pub(crate) async fn block(&self, ask: BlockAsk) -> Result<Option<Finalized>> {
-        self.daemon.block(ask).await
+        self.reading(|daemon| async move { daemon.block(ask).await })
+            .await
     }
 
     pub(crate) async fn block_facts(&self, ask: FactsAsk) -> Result<FactsPage> {
-        self.daemon.block_facts(ask).await
+        self.reading(|daemon| async move { daemon.block_facts(ask).await })
+            .await
     }
 
     pub(crate) async fn txs(&self, range: TxRange) -> Result<TxPage> {
-        self.daemon.txs(range).await
+        self.reading(|daemon| async move { daemon.txs(range).await })
+            .await
     }
 
     pub(crate) async fn tx(&self, ask: TxAsk) -> Result<Option<Located>> {
-        self.daemon.tx(ask).await
+        self.reading(|daemon| async move { daemon.tx(ask).await })
+            .await
     }
 
     pub(crate) async fn tx_find(&self, ask: TxFind) -> Result<TxFound> {
-        self.daemon.tx_find(ask).await
+        self.reading(|daemon| async move { daemon.tx_find(ask).await })
+            .await
     }
 
     pub(crate) async fn activity(
@@ -292,7 +367,7 @@ impl<E: Context> Ctx<E> {
         query: activity::Query,
     ) -> Result<std::result::Result<activity::Reply, Refusal>> {
         let reads = self.daemon.activity.reads();
-        crate::offload(move || reads.read(query)).await?
+        self.asker.offload(move || reads.read(query)).await?
     }
 
     pub(crate) fn blobs(&self) -> &blob::service::Service {
@@ -301,21 +376,25 @@ impl<E: Context> Ctx<E> {
 
     pub(crate) async fn admit_hold(
         &self,
-        frame: &[u8],
-    ) -> std::result::Result<crate::retain::Admitted, abi::Refusal> {
-        self.daemon.admit_hold(frame).await
+        frame: bytes::Bytes,
+    ) -> Result<std::result::Result<crate::retain::Admitted, Refusal>> {
+        self.daemon.admit_hold(&self.asker, frame).await
     }
 
     pub(crate) async fn prove(
         &self,
         asked: light::Prove,
-    ) -> std::result::Result<light::Proved, crate::crosspond::Unbuilt> {
-        let served = self.view.sync();
-        let close = self.daemon.crosspond.newest();
-        let closed = close.as_ref().map_or(served, |close| close.view.sync());
-        let log = |program: &str| served.log(program, closed);
-        let place_of = |program: &str| self.view.source().place_of(program);
-        crate::crosspond::rows(&self.daemon.crosspond, &log, &place_of, asked).await
+    ) -> Result<std::result::Result<light::Proved, crate::crosspond::Unbuilt>> {
+        let view = self.view.clone();
+        let proved = async move |daemon: Arc<Daemon<E>>| {
+            let served = view.sync();
+            let close = daemon.crosspond.newest();
+            let closed = close.as_ref().map_or(served, |close| close.view.sync());
+            let log = |program: &str| served.log(program, closed);
+            let place_of = |program: &str| view.source().place_of(program);
+            crate::crosspond::rows(&daemon.crosspond, &log, &place_of, asked).await
+        };
+        self.reading_through(proved).await
     }
 
     pub(crate) async fn prove_protocol(
@@ -325,7 +404,8 @@ impl<E: Context> Ctx<E> {
         if at.network != self.daemon.descriptor.network {
             return Ok(None);
         }
-        self.daemon.history.protocol_at(at).await
+        self.reading(|daemon| async move { daemon.history.protocol_at(at).await })
+            .await
     }
 
     pub(crate) async fn prove_changes(
@@ -340,16 +420,29 @@ impl<E: Context> Ctx<E> {
         let Some(place) = self.view.source().place_of(&program) else {
             return Ok(Err(crate::crosspond::Unbuilt::Unserved(program)));
         };
-        self.daemon.history.changes(place, after, limit).await
+        let changes = |daemon: Arc<Daemon<E>>| async move {
+            let history = &daemon.history;
+            history.changes(place, after, limit).await
+        };
+        self.reading(changes).await
     }
 
-    pub(crate) async fn prove_pinned(&self, asked: crate::wire::PinnedProve) -> PinnedProof {
-        let close = self.daemon.current.pins.close(asked.pin)?;
-        let log = |program: &str| self.view.sync().log(program, close.view.sync());
-        let place_of = |program: &str| close.view.source().place_of(program);
-        let (closed, opened) = (&close.closed, &close.opened);
-        let proved = crate::crosspond::rows_at(closed, opened, &log, &place_of, asked.prove);
-        Ok(proved.await)
+    pub(crate) async fn prove_pinned(
+        &self,
+        asked: crate::wire::PinnedProve,
+    ) -> Result<PinnedProof> {
+        let close = match self.daemon.current.pins.close(asked.pin) {
+            Ok(close) => close,
+            Err(unheld) => return Ok(Err(unheld)),
+        };
+        let view = self.view.clone();
+        let proved = async move |_: Arc<Daemon<E>>| {
+            let log = |program: &str| view.sync().log(program, close.view.sync());
+            let place_of = |program: &str| close.view.source().place_of(program);
+            let (closed, opened) = (&close.closed, &close.opened);
+            crate::crosspond::rows_at(closed, opened, &log, &place_of, asked.prove).await
+        };
+        self.reading_through(proved).await.map(Ok)
     }
 
     pub(crate) fn logs(&self) -> Vec<String> {
@@ -360,7 +453,8 @@ impl<E: Context> Ctx<E> {
         &self,
         since: Option<u64>,
     ) -> Result<std::result::Result<crate::health::Health, String>> {
-        self.daemon.health(since).await
+        self.reading(|daemon| async move { daemon.health(since).await })
+            .await
     }
 
     pub(crate) fn retune(&self, directives: &str) -> std::result::Result<(), String> {
@@ -378,7 +472,7 @@ impl<E: Context> Ctx<E> {
 
     pub(crate) async fn metrics(self) -> Result<String> {
         let daemon = self.daemon;
-        crate::offload(move || daemon.context.encode()).await
+        self.asker.offload(move || daemon.context.encode()).await
     }
 
     pub(crate) fn subscribe(self, program: ProgramId, keys: bool) -> Subscription {
@@ -398,6 +492,7 @@ impl<E: Context> Ctx<E> {
             pull: changes.pull_on(writing, program, keys, watched),
             daemon: self.daemon,
             follow,
+            asker: self.asker,
         }
     }
 

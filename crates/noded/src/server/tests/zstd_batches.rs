@@ -5,14 +5,17 @@ use std::sync::atomic::AtomicUsize;
 use futures::TryStreamExt as _;
 use node_client::wire::Served;
 
+use crate::turns::tests::stranger;
+
 #[tokio::test]
 async fn tiny_pieces_share_a_compression_job_and_keep_the_tail() {
     let input_size = zstd::zstd_safe::CCtx::in_size();
-    let pieces = futures::stream::iter((0..=input_size).map(|_| vec![Bytes::from_static(&[0])]));
+    let pieces =
+        futures::stream::iter((0..=input_size).map(|_| Ok(vec![Bytes::from_static(&[0])])));
     let mut batches = compression_batches(pieces).boxed();
-    let first = batches.next().await.unwrap();
+    let first = batches.next().await.unwrap().unwrap();
     assert_eq!(first.len(), input_size);
-    let tail = batches.next().await.unwrap();
+    let tail = batches.next().await.unwrap().unwrap();
     assert_eq!(tail, vec![Bytes::from_static(&[0])]);
     assert!(batches.next().await.is_none());
 }
@@ -25,13 +28,13 @@ async fn a_batch_keeps_large_pieces_whole_and_stops_reading_at_the_input_goal() 
     let pieces = vec![vec![header.clone(), body.clone()], vec![tail.clone()]];
     let read = Arc::new(AtomicUsize::new(0));
     let observed = read.clone();
-    let pieces = futures::stream::iter(pieces).inspect(move |_| {
+    let pieces = futures::stream::iter(pieces.into_iter().map(Ok)).inspect(move |_| {
         observed.fetch_add(1, Ordering::SeqCst);
     });
     let mut batches = compression_batches(pieces).boxed();
-    assert_eq!(batches.next().await.unwrap(), vec![header, body]);
+    assert_eq!(batches.next().await.unwrap().unwrap(), vec![header, body]);
     assert_eq!(read.load(Ordering::SeqCst), 1);
-    assert_eq!(batches.next().await.unwrap(), vec![tail]);
+    assert_eq!(batches.next().await.unwrap().unwrap(), vec![tail]);
     assert!(batches.next().await.is_none());
 }
 
@@ -45,10 +48,10 @@ async fn compression_reads_only_when_polled_and_keeps_one_batch_ahead() {
     ];
     let read = Arc::new(AtomicUsize::new(0));
     let observed = read.clone();
-    let pieces = futures::stream::iter(pieces).inspect(move |_| {
+    let pieces = futures::stream::iter(pieces.into_iter().map(Ok)).inspect(move |_| {
         observed.fetch_add(1, Ordering::SeqCst);
     });
-    let mut answer = compressed(pieces, Compressor::new().unwrap()).boxed();
+    let mut answer = compressed(pieces, Compressor::new().unwrap(), stranger()).boxed();
     assert_eq!(read.load(Ordering::SeqCst), 0);
     answer.next().await.unwrap().unwrap();
     assert_eq!(read.load(Ordering::SeqCst), 2);
@@ -94,22 +97,37 @@ async fn an_empty_stream_and_an_empty_blob_answer_both_finish() {
 #[test]
 fn a_blob_the_node_cannot_serve_is_a_failed_record_and_only_an_unnamed_one_is_absent() {
     let id = blob::id_of(abi::HashKind::Sha256, b"held elsewhere").unwrap();
-    assert_eq!(outcome(id, Ok(Read::Unnamed)), Served::Absent);
+    assert_eq!(outcome(id, Ok(Read::Unnamed)).unwrap(), Served::Absent);
     assert_eq!(
-        outcome(id, Ok(Read::Bytes(b"framed".to_vec()))),
+        outcome(id, Ok(Read::Bytes(b"framed".to_vec()))).unwrap(),
         Served::Held(b"framed".to_vec())
     );
-    assert_eq!(outcome(id, Ok(Read::Fetching)), Served::Failed(unheld(id)));
+    assert_eq!(
+        outcome(id, Ok(Read::Fetching)).unwrap(),
+        Served::Failed(unheld(id))
+    );
     let broken = std::io::Error::from(std::io::ErrorKind::BrokenPipe);
-    let Served::Failed(refusal) = outcome(id, Err(broken.into())) else {
+    let Served::Failed(refusal) = outcome(id, Err(broken.into())).unwrap() else {
         panic!("a blob the node could not read is a failed record");
     };
     assert_eq!(refusal.reason, reason::CORRUPT);
     let outside = std::io::Error::new(std::io::ErrorKind::InvalidInput, "beyond its body");
-    let Served::Failed(refusal) = outcome(id, Err(outside.into())) else {
+    let Served::Failed(refusal) = outcome(id, Err(outside.into())).unwrap() else {
         panic!("a range outside its blob is a failed record");
     };
     assert_eq!(refusal.reason, reason::INVALID_INPUT);
+}
+
+#[tokio::test]
+async fn a_blob_the_node_has_no_room_to_read_ends_the_answer_and_is_never_said_to_be_missing() {
+    let id = blob::id_of(abi::HashKind::Sha256, b"asked in a flood").unwrap();
+    let full = || crate::Error::Full;
+    assert!(matches!(outcome(id, Err(full())), Err(crate::Error::Full)));
+    let count = vec![Bytes::copy_from_slice(&2u32.to_le_bytes())];
+    let pieces = futures::stream::iter([Ok(count), Err(full()), Ok(Vec::new())]);
+    let answer = compressed(pieces, Compressor::new().unwrap(), stranger());
+    let read: Vec<_> = answer.collect().await;
+    assert!(matches!(read.last(), Some(Err(crate::Error::Full))));
 }
 
 #[test]
@@ -194,7 +212,8 @@ fn plain_bytes(pieces: &[Vec<Bytes>]) -> Vec<u8> {
 }
 
 async fn packed(pieces: Vec<Vec<Bytes>>) -> Vec<u8> {
-    compressed(futures::stream::iter(pieces), Compressor::new().unwrap())
+    let pieces = futures::stream::iter(pieces.into_iter().map(Ok));
+    compressed(pieces, Compressor::new().unwrap(), stranger())
         .try_collect::<Vec<_>>()
         .await
         .unwrap()

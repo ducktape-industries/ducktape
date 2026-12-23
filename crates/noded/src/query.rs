@@ -1,5 +1,6 @@
 // Signed and unsigned queries and scans, judged at the newest applied view their anchor names
-// and by what their signer may read, then read from a layer of the node or a pinned view.
+// and by what their signer may read, then read from a layer of the node or a pinned view in their
+// asker's turn.
 
 use abi::carrier::{self, valset};
 use abi::kernel::validators::QueryPolicy;
@@ -7,12 +8,13 @@ use abi::{Entry, Origin, ProgramId, Refusal, Scan, reason};
 use host::{Layer, Source, Submission};
 use tokio::sync::watch;
 
+use crate::Context;
 use crate::readers::Read;
+use crate::turns::Asker;
 use crate::view::{Current, Reading, View};
-use crate::wire::{Ask, MOST_LISTED, Query};
-use crate::{Context, offload};
+use crate::wire::MOST_LISTED;
 
-enum VerifiedAsk {
+pub(crate) enum VerifiedAsk {
     Signed(Submission),
     Unsigned { target: ProgramId, payload: Vec<u8> },
 }
@@ -31,13 +33,13 @@ struct Prepared<E: Context> {
     time: u64,
 }
 
-struct Chain<'a, E: Context> {
-    current: &'a Current<E>,
-    tips: watch::Receiver<u64>,
-    finalized: &'a watch::Receiver<u64>,
+pub(crate) struct Chain<'a, E: Context> {
+    pub(crate) current: &'a Current<E>,
+    pub(crate) tips: watch::Receiver<u64>,
+    pub(crate) finalized: &'a watch::Receiver<u64>,
 }
 
-enum At<'a, E: Context> {
+pub(crate) enum At<'a, E: Context> {
     Newest(Chain<'a, E>),
     Pinned {
         chain: Chain<'a, E>,
@@ -49,21 +51,10 @@ type Viewed<E> = (std::sync::Arc<View<E>>, Reading<E>);
 
 async fn prepared<E: Context>(
     at: At<'_, E>,
-    query: Query,
-    network: Vec<u8>,
+    layer: Layer,
+    asking: VerifiedAsk,
     now: impl FnOnce() -> u64 + Send,
 ) -> crate::Result<Result<Prepared<E>, Refusal>> {
-    let layer = query.layer;
-    let asking = match query.ask {
-        Ask::Signed(frame) => {
-            let submission = match offload(move || node::verify_query(&frame, &network)).await? {
-                Ok(submission) => submission,
-                Err(refusal) => return Ok(Err(refusal)),
-            };
-            VerifiedAsk::Signed(submission)
-        }
-        Ask::Unsigned { target, payload } => VerifiedAsk::Unsigned { target, payload },
-    };
     let (judging, reading) = match viewed(at, &asking, layer).await? {
         Ok(viewed) => viewed,
         Err(refusal) => return Ok(Err(refusal)),
@@ -128,23 +119,17 @@ fn pinned<E: Context>(view: std::sync::Arc<View<E>>, layer: Layer) -> Result<Rea
 }
 
 pub(crate) async fn answer<E: Context>(
-    current: &Current<E>,
-    tips: watch::Receiver<u64>,
-    finalized: &watch::Receiver<u64>,
-    query: Query,
-    network: Vec<u8>,
+    chain: Chain<'_, E>,
+    layer: Layer,
+    ask: VerifiedAsk,
+    asker: &Asker,
     now: impl FnOnce() -> u64 + Send,
 ) -> crate::Result<Result<(ProgramId, host::Queried), Refusal>> {
-    let chain = Chain {
-        current,
-        tips,
-        finalized,
-    };
-    let prepared = match prepared(At::Newest(chain), query, network, now).await? {
+    let prepared = match prepared(At::Newest(chain), layer, ask, now).await? {
         Ok(prepared) => prepared,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    offload(move || {
+    let answering = asker.offload(move || {
         let Prepared {
             reading,
             judging,
@@ -154,55 +139,22 @@ pub(crate) async fn answer<E: Context>(
         } = prepared;
         let source = reading.source();
         tokio::runtime::Handle::current().block_on(asked(&source, &judging, layer, asking, time))
-    })
-    .await?
-    .map_err(crate::Error::from)
+    });
+    answering.await?.map_err(crate::Error::from)
 }
 
 pub(crate) async fn scan<E: Context>(
-    current: &Current<E>,
-    tips: watch::Receiver<u64>,
-    finalized: &watch::Receiver<u64>,
-    query: Query,
-    network: Vec<u8>,
-    now: impl FnOnce() -> u64 + Send,
-) -> crate::Result<Result<Vec<Entry>, Refusal>> {
-    let chain = Chain {
-        current,
-        tips,
-        finalized,
-    };
-    scan_at(At::Newest(chain), query, network, now).await
-}
-
-pub(crate) async fn scan_pinned<E: Context>(
-    current: &Current<E>,
-    tips: watch::Receiver<u64>,
-    finalized: &watch::Receiver<u64>,
-    view: std::sync::Arc<View<E>>,
-    query: Query,
-    network: Vec<u8>,
-    now: impl FnOnce() -> u64 + Send,
-) -> crate::Result<Result<Vec<Entry>, Refusal>> {
-    let chain = Chain {
-        current,
-        tips,
-        finalized,
-    };
-    scan_at(At::Pinned { chain, view }, query, network, now).await
-}
-
-async fn scan_at<E: Context>(
     at: At<'_, E>,
-    query: Query,
-    network: Vec<u8>,
+    layer: Layer,
+    ask: VerifiedAsk,
+    asker: &Asker,
     now: impl FnOnce() -> u64 + Send,
 ) -> crate::Result<Result<Vec<Entry>, Refusal>> {
-    let prepared = match prepared(at, query, network, now).await? {
+    let prepared = match prepared(at, layer, ask, now).await? {
         Ok(prepared) => prepared,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    offload(move || {
+    let scanning = asker.offload(move || {
         let Prepared {
             reading,
             judging,
@@ -212,9 +164,8 @@ async fn scan_at<E: Context>(
         } = prepared;
         let source = reading.source();
         tokio::runtime::Handle::current().block_on(scanned(&source, &judging, layer, asking, time))
-    })
-    .await?
-    .map_err(crate::Error::from)
+    });
+    scanning.await?.map_err(crate::Error::from)
 }
 
 async fn admitted<E: Context>(
@@ -358,24 +309,6 @@ fn unanswered(refusal: Refusal) -> Refusal {
             refusal.reason, refusal.sentence
         ),
     )
-}
-
-pub(crate) async fn carried<E: Context>(
-    current: &Current<E>,
-    read: carrier::Read,
-    time: u64,
-) -> Option<carrier::Answer> {
-    let view = current.view().ok()?;
-    let asked = abi::encode(&read);
-    let answered = crate::offload(move || {
-        let source = view.source();
-        let program = carrier::PROGRAM;
-        let asking = source.query(Layer::Confirmed, time, Origin::System, program, asked);
-        tokio::runtime::Handle::current().block_on(asking)
-    })
-    .await;
-    let bytes = answered.ok()?.ok()?.ok()?;
-    abi::decode(&bytes).ok()
 }
 
 async fn query_policy<E: Context>(
