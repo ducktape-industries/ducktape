@@ -107,6 +107,34 @@ fn every_handler_takes_the_request_context_and_none_takes_the_daemon() {
     );
 }
 
+const IN_TURNS: [&str; 8] = [
+    "server.rs",
+    "ctx.rs",
+    "query.rs",
+    "readers.rs",
+    "retain.rs",
+    "standing.rs",
+    "admission.rs",
+    "live/mod.rs",
+];
+
+#[test]
+fn what_a_request_has_the_node_do_runs_in_its_askers_turns() {
+    let bare: Vec<&str> = IN_TURNS
+        .into_iter()
+        .filter(|module| {
+            let text = source(module);
+            let mut offloads = text.match_indices("offload(");
+            offloads.any(|(at, _)| !text[..at].ends_with('.')) || text.contains("spawn_blocking")
+        })
+        .collect();
+    assert!(
+        bare.is_empty(),
+        "a request's work runs through `turns::Asker`, so one asker's never waits behind \
+         another's: {bare:?}"
+    );
+}
+
 const DISPATCHES: [(&str, &str); 10] = [
     ("live/table.rs", "match event {"),
     ("pool.rs", "let flow = match event {"),

@@ -3,7 +3,7 @@
 use borsh::{BorshDeserialize, BorshSerialize};
 use sha2::{Digest as _, Sha256};
 
-use crate::{BLOCK_BYTES, ProgramId, Refusal, Scheme};
+use crate::{BLOCK_BYTES, ProgramId, Refusal, Scheme, reason};
 
 pub const ANCHOR_WINDOW: u64 = 256;
 pub const RECENT: &str = "$recent";
@@ -106,6 +106,12 @@ impl Frame {
 
     pub fn decode(bytes: &[u8]) -> Result<Frame, Refusal> {
         crate::decode(bytes)
+    }
+
+    /// The key an encoded frame says signed it and that key's scheme, which only its proof bears out.
+    pub fn signer(mut bytes: &[u8]) -> Result<(Scheme, Vec<u8>), Refusal> {
+        let read = <(Scheme, Vec<u8>)>::deserialize(&mut bytes);
+        read.map_err(|error| Refusal::new(reason::PROTOCOL, error.to_string()))
     }
 }
 

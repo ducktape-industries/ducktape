@@ -169,6 +169,10 @@ where
         Ok(light::roots::root(&self.committed.roots()?))
     }
 
+    pub fn root_of(&self, program: &str) -> Result<Option<Root>> {
+        Ok(self.committed.root(self.loaded.place(program))?)
+    }
+
     pub fn view(&self, layer: Layer) -> View<'a> {
         self.committed.view(self.layers(layer))
     }

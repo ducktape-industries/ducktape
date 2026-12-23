@@ -419,11 +419,13 @@ pub(crate) mod tests {
 
     pub(crate) const NETWORK: &[u8] = b"net";
     pub(crate) const TIME: u64 = 1_700_000_000;
+    pub(crate) const ACCOUNT: abi::AccountNumber = 41;
     const NAME: &str = "net";
     const EPOCH_LENGTH: u64 = 2;
     const BLOCK_TIME_MS: u64 = 1_000;
 
     pub(crate) struct Founded {
+        pub(crate) context: Steady<runtime::Context>,
         pub(crate) first: Arc<View<Steady<runtime::Context>>>,
         pub(crate) next: Arc<View<Steady<runtime::Context>>>,
         pub(crate) mempool: Mempool<Steady<runtime::Context>>,
@@ -438,6 +440,11 @@ pub(crate) mod tests {
             params,
             roles: roles.iter().map(|role| (*role).to_owned()).collect(),
         }
+    }
+
+    /// The one key with an account on the founded network.
+    pub(crate) fn person() -> ed25519::PrivateKey {
+        ed25519::PrivateKey::from_seed(ACCOUNT)
     }
 
     fn genesis(key: &ed25519::PrivateKey) -> Genesis {
@@ -456,7 +463,7 @@ pub(crate) mod tests {
                 founding(
                     "identity",
                     IDENTITY,
-                    abi::encode(&Vec::<(Vec<u8>, u64)>::new()),
+                    abi::encode(&vec![(person().public_key().as_ref().to_vec(), ACCOUNT)]),
                     &[role::IDENTITY],
                 ),
                 founding("blobs", BLOBS, Vec::new(), &[role::BLOBS]),
@@ -622,6 +629,7 @@ pub(crate) mod tests {
             let spent = node.host().spent().clone();
             let next = Arc::new(View::of(&node, &facts, None).unwrap());
             test(Founded {
+                context: context.child("test"),
                 first,
                 next,
                 mempool,

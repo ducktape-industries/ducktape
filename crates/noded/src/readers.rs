@@ -10,12 +10,14 @@ use axum::extract::FromRequestParts;
 use axum::http::header::SEC_WEBSOCKET_PROTOCOL;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
-use host::{Layer, Source, Submission};
+use bytes::Bytes;
+use host::{Layer, Source};
 
-use crate::server::Reply as Answer;
+use crate::server::{Reply as Answer, failed};
+use crate::turns::Asker;
 use crate::view::View;
 use crate::wire::{READ_HEADER, read_pass};
-use crate::{Context, Daemon, offload};
+use crate::{Context, Daemon};
 
 pub(crate) enum Read<'a> {
     Program(&'a str),
@@ -98,12 +100,13 @@ pub(crate) async fn judged<E: Context>(
 }
 
 pub(crate) async fn judge<E: Context>(
+    asker: &Asker,
     view: Arc<View<E>>,
     key: Vec<u8>,
     time: u64,
 ) -> crate::Result<Result<Judged, Refusal>> {
     let judging = move || tokio::runtime::Handle::current().block_on(judged(&view, &key, time));
-    offload(judging).await?.map_err(crate::Error::from)
+    asker.offload(judging).await?.map_err(crate::Error::from)
 }
 
 pub(crate) async fn lists<E: Context>(
@@ -182,7 +185,11 @@ async fn members<E: Context>(
     }))
 }
 
-pub(crate) struct Pass(pub(crate) Vec<u8>);
+/// Who reads, by the key their pass proves (none for a request without one), and in whose turns.
+pub(crate) struct Pass {
+    pub(crate) reader: Vec<u8>,
+    pub(crate) asker: Asker,
+}
 
 impl<E: Context> FromRequestParts<Arc<Daemon<E>>> for Pass {
     type Rejection = Response;
@@ -191,29 +198,25 @@ impl<E: Context> FromRequestParts<Arc<Daemon<E>>> for Pass {
         parts: &mut Parts,
         daemon: &Arc<Daemon<E>>,
     ) -> Result<Pass, Response> {
-        Pass::checked(daemon, carried(parts)).await
+        let asker = crate::turns::asker(parts, &daemon.turns);
+        Pass::checked(daemon, asker, carried(parts)).await
     }
 }
 
 impl Pass {
     pub(crate) async fn checked<E: Context>(
         daemon: &Arc<Daemon<E>>,
+        asker: Asker,
         carried: Option<String>,
     ) -> Result<Pass, Response> {
         let Some(carried) = carried else {
-            return Ok(Pass(Vec::new()));
+            let reader = Vec::new();
+            return Ok(Pass { reader, asker });
         };
-        let network = daemon.descriptor.id();
-        let checked = offload(move || passed(&carried, &network)).await;
-        let submission = match checked {
-            Ok(Ok(submission)) => submission,
-            Ok(Err(refusal)) => return Err(Answer::<()>::Refused(refusal).into_response()),
-            Err(error) => return Err(Answer::<()>::Failed(error.to_string()).into_response()),
-        };
-        match fresh(daemon, &submission) {
-            Ok(Ok(())) => Ok(Pass(submission.signer)),
+        match passed(daemon, &asker, &carried).await {
+            Ok(Ok(pass)) => Ok(pass),
             Ok(Err(refusal)) => Err(Answer::<()>::Refused(refusal).into_response()),
-            Err(error) => Err(Answer::<()>::Failed(error.to_string()).into_response()),
+            Err(error) => Err(failed::<()>(error).into_response()),
         }
     }
 }
@@ -224,22 +227,33 @@ fn carried(parts: &Parts) -> Option<String> {
     read_pass(said(READ_HEADER), protocols, parts.uri.query()).map(str::to_owned)
 }
 
-fn passed(carried: &str, network: &[u8]) -> Result<Submission, Refusal> {
-    let frame = hex::decode(carried).map_err(|_| {
-        Refusal::new(
-            reason::INVALID_INPUT,
-            "a read pass is a frame signed under ducktape:read, in hex",
-        )
-    })?;
-    node::verify_read(&frame, network)
+fn framed(carried: &str) -> Result<Bytes, Refusal> {
+    let refused = |_| {
+        let why = "a read pass is a frame signed under ducktape:read, in hex";
+        Refusal::new(reason::INVALID_INPUT, why)
+    };
+    hex::decode(carried).map(Bytes::from).map_err(refused)
 }
 
-fn fresh<E: Context>(
+async fn passed<E: Context>(
     daemon: &Daemon<E>,
-    submission: &Submission,
-) -> crate::Result<Result<(), Refusal>> {
-    let view = daemon.view()?;
-    Ok(view.source().fresh(submission)?)
+    asker: &Asker,
+    carried: &str,
+) -> crate::Result<Result<Pass, Refusal>> {
+    let frame = match framed(carried) {
+        Ok(frame) => frame,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let check = |frame: Bytes, network: &[u8]| node::verify_read(&frame, network);
+    let (submission, asker) = match daemon.proven(asker, frame, check).await? {
+        Ok(proven) => proven,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let fresh = daemon.view()?.source().fresh(&submission)?;
+    Ok(fresh.map(|()| Pass {
+        reader: submission.signer,
+        asker,
+    }))
 }
 
 #[cfg(test)]

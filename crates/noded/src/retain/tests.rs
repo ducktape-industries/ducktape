@@ -4,6 +4,7 @@ use abi::{Outcome, reason};
 use fixture_halo::Op;
 
 use super::{placed, placed_on};
+use crate::turns::tests::stranger;
 use crate::view::tests::{Hosted, hosted_without_access};
 
 fn slots(slots: Vec<halo::Granted>) -> Vec<u8> {
@@ -32,7 +33,8 @@ fn a_node_the_halo_role_places_a_slot_on_holds() {
 
 async fn holds(hosted: &Hosted, node: &[u8]) -> bool {
     let state = hosted.host.snapshot().unwrap();
-    placed_on(state, 0, node.to_vec()).await.unwrap()
+    let holding = placed_on(&stranger(), state, 0, node.to_vec()).await;
+    holding.unwrap().unwrap()
 }
 
 fn all_applied(block: &host::Applied) {

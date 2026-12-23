@@ -282,6 +282,14 @@ pub(crate) fn answered(health: &Health) -> Response {
     }
 }
 
+pub(crate) fn unread(error: &Error) -> Response {
+    let status = match error {
+        Error::Full => StatusCode::TOO_MANY_REQUESTS,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    refused(status, error.to_string())
+}
+
 pub(crate) fn refused(status: StatusCode, error: String) -> Response {
     let body = serde_json::json!(Refused { error })
         .to_string()

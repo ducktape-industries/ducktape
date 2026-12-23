@@ -31,7 +31,7 @@ const EARLIER_READ: &str = "read=";
 pub const HISTORY_WINDOW: u64 = 1024;
 pub const MOST_LISTED: u32 = HISTORY_WINDOW as u32 + 1;
 pub const SUBMIT_BODY_BYTES: usize = abi::BLOCK_BYTES + size_of::<u32>() + size_of::<bool>();
-const REQUEST_HEAD_BYTES: usize = 16 << 10;
+pub const REQUEST_HEAD_BYTES: usize = 16 << 10;
 pub const SESSION_MESSAGE_BYTES: usize = SUBMIT_BODY_BYTES + REQUEST_HEAD_BYTES;
 
 /// The subprotocols a browser offers a socket to carry its read pass, since it can set no header.

@@ -1,6 +1,6 @@
 // A follow: one program's changes and its client's standing queries, on a `/v1/watch` socket or one of
 // many on a session. It pulls what moved since its last message, merged, only once its line takes more,
-// and runs again at that view each standing query whose read set those writes touched.
+// and runs again at that view, in its signer's turn, each standing query whose read set they touched.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -17,14 +17,16 @@ use host::{Layer, ReadSet, Submission, Written};
 
 use crate::changes::{Merged, Pull, Told, Watched, Writing};
 use crate::readers::Read;
+use crate::turns::Asker;
 use crate::view::{Reading, View};
 use crate::wire::{self, MOST_LISTED, Outcome, Pushed, SUBMIT_BODY_BYTES, Watch, Writes};
-use crate::{Context, Daemon, offload};
+use crate::{Context, Daemon};
 
 pub(crate) struct Watching<E: Context> {
     pub(crate) pull: Pull<E>,
     pub(crate) daemon: Arc<Daemon<E>>,
     pub(crate) follow: Follow,
+    pub(crate) asker: Asker,
 }
 
 #[derive(Clone)]
@@ -123,14 +125,16 @@ impl Follow {
 
 #[derive(Clone)]
 struct Asked {
+    asker: Asker,
     signer: Vec<u8>,
     target: ProgramId,
     payload: Vec<u8>,
 }
 
-impl From<Submission> for Asked {
-    fn from(submission: Submission) -> Asked {
+impl Asked {
+    fn of(submission: Submission, asker: Asker) -> Asked {
         Asked {
+            asker,
             signer: submission.signer,
             target: submission.target,
             payload: submission.payload,
@@ -239,6 +243,7 @@ struct Following<E: Context, L: Line> {
     stopping: bool,
     seed: Seed,
     follow: Follow,
+    asker: Asker,
 }
 
 pub(crate) async fn serve<E: Context>(socket: WebSocket, watching: Watching<E>) {
@@ -308,6 +313,7 @@ impl<E: Context, L: Line> Following<E, L> {
             pull,
             daemon,
             follow,
+            asker,
         } = watching;
         Following {
             line,
@@ -317,6 +323,7 @@ impl<E: Context, L: Line> Following<E, L> {
             stopping: false,
             seed: follow.owed(),
             follow,
+            asker,
         }
     }
 
@@ -419,19 +426,19 @@ impl<E: Context, L: Line> Following<E, L> {
         let time = self.daemon.now();
         let reader = self.follow.reader.clone();
         let program = self.follow.program.clone();
-        let judged = offload(move || {
+        let judging = self.asker.offload(move || {
             let judging = crate::readers::judged(&newest, &reader, time);
             match tokio::runtime::Handle::current().block_on(judging) {
                 Ok(Ok(judged)) => Ok(judged.admitted(&Read::Program(&program))),
                 Ok(Err(refusal)) => Ok(Err(refusal)),
                 Err(error) => Err(error),
             }
-        })
-        .await;
-        match judged {
+        });
+        match judging.await {
             Ok(Ok(Ok(()))) => Ok(()),
             Ok(Ok(Err(refusal))) => Err(Flow::Over(Over::Refused(refusal))),
-            Ok(Err(_)) | Err(_) => Err(Flow::Over(Over::Stopped)),
+            Ok(Err(_)) => Err(Flow::Over(Over::Stopped)),
+            Err(_) => Err(Flow::Over(Over::Ended)),
         }
     }
 
@@ -459,8 +466,11 @@ impl<E: Context, L: Line> Following<E, L> {
                 let program = self.follow.program.clone();
                 let at = reading.clone();
                 let hi = past(&prefix);
-                let read = offload(move || seed_page(&at, layer, &program, lo, hi)).await;
-                let Ok(Ok(entries)) = read else {
+                let page = move || seed_page(&at, layer, &program, lo, hi);
+                let Ok(read) = self.asker.offload(page).await else {
+                    return Seeded::Cut(Flow::Over(Over::Ended));
+                };
+                let Ok(entries) = read else {
                     return Seeded::Cut(Flow::Over(Over::Stopped));
                 };
                 from = after_page(&entries);
@@ -499,7 +509,6 @@ impl<E: Context, L: Line> Following<E, L> {
 
     async fn ask(&mut self, id: u32, frame: Vec<u8>) -> Flow {
         self.queries.let_go(id);
-        let room = self.queries.room(frame.len());
         let layer = self.layer();
         let Ok(reading) = self.daemon.current.reading(layer) else {
             return Flow::Over(Over::Stopped);
@@ -509,17 +518,16 @@ impl<E: Context, L: Line> Following<E, L> {
         };
         let height = reading.height();
         let step = reading.step();
-        let network = self.daemon.descriptor.id();
-        let time = self.daemon.now();
-        let first = move || asked_first(&newest, &reading, layer, &network, time, &frame);
-        let answered = match room {
-            Ok(()) => offload(first).await,
+        let first = match self.queries.room(frame.len()) {
+            Ok(()) => asked_first(&self.daemon, newest, reading, layer, frame).await,
             Err(refusal) => Ok(Err(refusal)),
         };
-        let outcome = match answered {
-            Ok(Ok((asked, ran))) => self.stand(id, step, asked, ran),
-            Ok(Err(refusal)) => Outcome::Refused(refusal),
-            Err(_) => Outcome::Refused(unserved()),
+        let Ok(first) = first else {
+            return Flow::Over(Over::Ended);
+        };
+        let outcome = match first {
+            Ok((asked, ran)) => self.stand(id, step, asked, ran),
+            Err(refusal) => Outcome::Refused(refusal),
         };
         let answer = Pushed::Answer {
             id,
@@ -584,25 +592,19 @@ async fn rerun<E: Context>(
     let Some(reading) = runnable else {
         return moved(&ids);
     };
-    let reran = offload(move || {
-        let started = Instant::now();
-        let ran: Vec<(u32, Ran)> = due
-            .into_iter()
-            .map(|(id, asked)| (id, run(&newest, &reading, layer, time, &asked)))
-            .collect();
-        (ran, started.elapsed())
-    })
-    .await;
-    let Ok((ran, held)) = reran else {
-        return moved(&ids);
-    };
+    let started = Instant::now();
+    let mut ran = Vec::with_capacity(due.len());
+    for (id, asked) in due {
+        let run = run_in_turn(newest.clone(), reading.clone(), layer, time, asked);
+        ran.push((id, run.await));
+    }
     tracing::debug!(
         target: "ducktape::http",
         event = "watch_reran",
         step,
         ?layer,
         count = ids.len() as u64,
-        held_ms = held.as_millis() as u64,
+        took_ms = started.elapsed().as_millis() as u64,
         "standing queries ran again at a block's view"
     );
     ran
@@ -687,23 +689,43 @@ impl Queries {
     }
 }
 
-fn asked_first<E: Context>(
-    newest: &View<E>,
-    reading: &Reading<E>,
+/// The query a client leaves here and its first answer, once its signature is checked; an error where
+/// that finds no room, since what is not proven cannot stand.
+async fn asked_first<E: Context>(
+    daemon: &Daemon<E>,
+    newest: Arc<View<E>>,
+    reading: Reading<E>,
     layer: Layer,
-    network: &[u8],
-    time: u64,
-    frame: &[u8],
-) -> Result<(Asked, Ran), Refusal> {
-    let submission = node::verify_query(frame, network)?;
+    frame: Vec<u8>,
+) -> crate::Result<Result<(Asked, Ran), Refusal>> {
+    let asker = daemon.turns.asked(frame.len());
+    let check = |frame: Bytes, network: &[u8]| node::verify_query(&frame, network);
+    let (submission, asker) = match daemon.proven(&asker, frame.into(), check).await? {
+        Ok(proven) => proven,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
     let fresh = reading.source().fresh(&submission);
-    let asked = Asked::from(submission);
+    let asked = Asked::of(submission, asker);
     let ran = match fresh {
-        Ok(Ok(())) => run(newest, reading, layer, time, &asked),
-        Ok(Err(refusal)) => return Err(refusal),
+        Ok(Ok(())) => run_in_turn(newest, reading, layer, daemon.now(), asked.clone()).await,
+        Ok(Err(refusal)) => return Ok(Err(refusal)),
         Err(_) => Ran::Moved(None),
     };
-    Ok((asked, ran))
+    Ok(Ok((asked, ran)))
+}
+
+/// One that finds no room is left to its client to ask, and still stands: the next write it reads runs
+/// it here again.
+async fn run_in_turn<E: Context>(
+    newest: Arc<View<E>>,
+    reading: Reading<E>,
+    layer: Layer,
+    time: u64,
+    asked: Asked,
+) -> Ran {
+    let asker = asked.asker.clone();
+    let running = asker.offload(move || run(&newest, &reading, layer, time, &asked));
+    running.await.unwrap_or(Ran::Moved(None))
 }
 
 fn run<E: Context>(
@@ -760,10 +782,6 @@ fn widened(reads: Option<ReadSet>, target: &str) -> ReadSet {
 
 fn moved(ids: &[u32]) -> Vec<(u32, Ran)> {
     ids.iter().map(|id| (*id, Ran::Moved(None))).collect()
-}
-
-fn unserved() -> Refusal {
-    Refusal::new(reason::UNSUPPORTED, "this node cannot serve the request")
 }
 
 fn pulled_on(flow: Flow) -> Flow {
@@ -825,6 +843,7 @@ mod tests {
         Asked, Follow, Line as _, MOST_LISTED, Next, Owes, Queries, Ran, SUBMIT_BODY_BYTES, Said,
         Seed, Shared, Standing, after_page, heard, owes, past, ran_refused,
     };
+    use crate::turns::tests::stranger;
     use crate::wire::{self, Outcome, Pushed, Watch, Writes};
 
     type E = node::Steady<commonware_runtime::tokio::Context>;
@@ -901,6 +920,7 @@ mod tests {
     fn standing() -> Standing {
         Standing {
             asked: Asked {
+                asker: stranger(),
                 signer: Vec::new(),
                 target: "probe".into(),
                 payload: Vec::new(),
