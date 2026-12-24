@@ -3518,7 +3518,10 @@ by itself, writes the anchor it joined at, and logs
 `state_rejoined` with reason `state_unmarked`. A state has two halves, the
 database in `state/` and each program's commitment in the runtime's storage, and
 they are thrown away together (`state::discard`), the database first, because
-either one left behind would be read as the state's again. A state the disk
+either one left behind would be read as the state's again. The database packs each
+block of a table it writes with LZ4 and says so in that block, so a table an older
+build wrote plain reads beside them, is packed when the database next rewrites it, and
+a build that writes plain tables reads both. A state the disk
 damaged in either half (`state::damage`) is joined over the same way, with reason
 `state_corrupt`: a block, journal entry or page whose checksum no longer matches
 what was written, a file that is gone or cut short, a read the disk refuses, or halves that end at different blocks

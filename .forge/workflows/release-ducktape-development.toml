@@ -1,11 +1,11 @@
 # The development node: each push to main (each change that lands) packs programs' main with the web app in it and builds the node for each platform with DUCKTAPE_PUBLISHED naming the development channel, and the signer's ducktape-mirror puts them under ducktape/development/.
-# A new push replaces the entire previous development node run, including started builds; ops/README.md § A ducktape release says how the channels are put together.
+# A started run goes to its end, and of the pushes that came meanwhile the newest goes next (`supersede`, forge-ci's README § Runs), so quick landings never keep a node release from coming out; ops/README.md § A ducktape release says how the channels are put together.
 name = "release-ducktape-development"
 
 [on]
 push = ["main"]
 trigger = false
-supersede = "latest"
+supersede = "waiting"
 
 [[jobs]]
 id = "web"

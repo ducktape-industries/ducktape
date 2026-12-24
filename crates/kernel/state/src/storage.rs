@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use borsh::{BorshDeserialize, BorshSerialize};
 
-use fluent31::{Db, Options, Snapshot, WriteBatch};
+use fluent31::{Compression, Db, Options, Snapshot, WriteBatch};
 use stored::Stored;
 
 use crate::{Error, LOCAL, Pending, Result, Slot, Tuning, Writes};
@@ -208,6 +208,7 @@ impl Storage {
             max_key_size: usize::MAX,
             max_value_size: usize::MAX,
             max_txn_write_bytes: usize::MAX,
+            compression: Compression::Lz4,
             ..Options::default()
         };
         Ok(Storage {

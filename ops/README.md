@@ -10,7 +10,7 @@ runs for itself (its alarms, its signer, its hosts) lives with that network.
 `stable` at a core `main` commit, and a cut release is stable: nothing
 promotes it and nothing builds it again. A setup-mode founding takes the pack
 its release channel's `release.json` names at that time, by its sha256 (README
-§ Found a network). Forge pins the `main` commits of programs and app when the stable dispatch arrives. It reuses a going or passed run only for the same inputs. The `founding` check builds the pinned programs checkout's
+§ Found a network). Forge pins the `main` commits of programs and app when the stable dispatch arrives. It reuses a going or passed run only for the same inputs. Any other dispatch waits for a started stable run to end, passed or not, and of those that wait the newest goes (`supersede = "waiting"`). The `founding` check builds the pinned programs checkout's
 founding (`make -j"$(nproc)" wasm-founding`) in the step's own target folder, taking cargo's
 sources from `CARGO_HOME`, and waits for no other check. The `programs` check
 builds nothing: it unpacks that founding, puts in it the file `COORDINATORS` names (tools
@@ -90,9 +90,9 @@ development releases beside the app's channels. Nothing publishes under
 1796825384), and its last release stays there for the nodes built for it.
 
 The development channel, `ducktape/development/`, is
-`release-ducktape-development.toml`'s: at each push to core's `main` it packs
+`release-ducktape-development.toml`'s: at a push to core's `main` it packs
 programs' `main` and builds the node for each platform, as the stable release
-does, with `DUCKTAPE_PUBLISHED` naming that channel, and mirrors with `CHANNEL`
+does, one run at a time, each to its end and then the newest push that waited, with `DUCKTAPE_PUBLISHED` naming that channel, and mirrors with `CHANNEL`
 `development`. A change that lands in programs alone reaches the channel with
 core's next push. The mirror puts each part up only over an older one: the pack by
 `release.json`'s `programs_time`, `anchors_time` and `page_time` together, the binaries by `time` and `app_time` together. Its `release.json`
