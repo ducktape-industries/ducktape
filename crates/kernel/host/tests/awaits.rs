@@ -1077,12 +1077,13 @@ fn a_joiner_that_syncs_while_a_frame_waits_resumes_it_as_the_network_does() {
             synced.insert(name, commitment);
         }
         let joiner_dir = tempfile::tempdir().unwrap();
-        let mut joiner = Host::adopt(
+        let mut joiner = Host::adopt_from(
             context.child("joiner"),
             "join",
             joiner_dir.path(),
             1,
             synced,
+            &mut state::Adoption::default(),
         )
         .await
         .unwrap();

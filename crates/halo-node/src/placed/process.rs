@@ -13,8 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use abi::role::halo::{
-    Ended, Env, Isolation, KeptFiles, Phase, PlacementId, ProcessAsk, Scope, Started, Steps,
-    Stopped, Waited,
+    Ended, Env, Isolation, Phase, PlacementId, ProcessAsk, Scope, Started, Steps, Stopped, Waited,
 };
 use abi::{Refusal, reason};
 use node_home::CpuList;
@@ -202,10 +201,6 @@ fn logged(log: &Path) -> Waited {
     }
 }
 
-fn kept_without_modes(kept: KeptFiles) -> Waited {
-    Waited::Kept(kept.into())
-}
-
 type Key = (String, u64);
 
 struct Held<T> {
@@ -319,7 +314,6 @@ enum AskedAs {
     In(InEnv),
     Steps(Steps),
     Next { id: u64, every_ms: Option<u64> },
-    NextFiles { id: u64, every_ms: Option<u64> },
     Stop { id: u64 },
     Held { name: String },
 }
@@ -401,9 +395,10 @@ fn asked_as(ask: ProcessAsk) -> AskedAs {
         ProcessAsk::Start { argv, background } => {
             in_env(placements_own(), kept(None, argv, background, nothing))
         }
-        ProcessAsk::Next { id, every_ms } => AskedAs::Next { id, every_ms },
+        ProcessAsk::Next { id, every_ms } | ProcessAsk::NextFiles { id, every_ms } => {
+            AskedAs::Next { id, every_ms }
+        }
         ProcessAsk::Stop { id } => AskedAs::Stop { id },
-        ProcessAsk::NextFiles { id, every_ms } => AskedAs::NextFiles { id, every_ms },
         ProcessAsk::RunWithin { scope, argv } => in_env(folder_env(scope), Verb::Run { argv }),
         ProcessAsk::StartWithin {
             scope,
@@ -713,15 +708,7 @@ impl Processes {
                 Ok(abi::encode(&started))
             }
             AskedAs::Next { id, every_ms } => {
-                let waited = self
-                    .waited(service, id, every_ms, kept_without_modes, told)
-                    .await?;
-                Ok(abi::encode(&waited))
-            }
-            AskedAs::NextFiles { id, every_ms } => {
-                let waited = self
-                    .waited(service, id, every_ms, Waited::KeptFiles, told)
-                    .await?;
+                let waited = self.waited(service, id, every_ms, told).await?;
                 Ok(abi::encode(&waited))
             }
             AskedAs::Stop { id } => {
@@ -1024,16 +1011,12 @@ impl Processes {
         service: &str,
         id: u64,
         every_ms: Option<u64>,
-        answered: fn(KeptFiles) -> Waited,
         told: &Told,
     ) -> Result<Waited, Refusal> {
         let key = (service.to_owned(), id);
         let confining = self.confining().get(&key).cloned();
         match confining {
-            Some(run) => {
-                self.confined_next(key, &run, every_ms, answered, told)
-                    .await
-            }
+            Some(run) => self.confined_next(key, &run, every_ms, told).await,
             None => self.next(service, id, every_ms, None, told).await,
         }
     }
@@ -1043,7 +1026,6 @@ impl Processes {
         key: Key,
         run: &Confining,
         every_ms: Option<u64>,
-        answered: fn(KeptFiles) -> Waited,
         told: &Told,
     ) -> Result<Waited, Refusal> {
         let mut waiting = run.waiting.lock().await;
@@ -1060,7 +1042,7 @@ impl Processes {
             Heard::Phase(phase) => Ok(Waited::Phase(phase)),
             Heard::Kept(kept) => {
                 told.also(key);
-                Ok(answered(kept))
+                Ok(Waited::KeptFiles(kept))
             }
             Heard::LetGo => {
                 self.confining().remove(&key);

@@ -1,6 +1,6 @@
-// A git fetch answered from forge and a node's blobs: forge lists the commits (History, else
-// Closure; Shallow for a depth), which it holds without their parents (Boundaries) and how each
-// object is stored (Entries); packed entries go as stored, loose ones as the node's bytes arrive.
+// A git fetch answered from forge and a node's blobs: forge lists the commits (History, or Shallow
+// for a depth), which it holds without their parents (Boundaries) and how each object is stored
+// (Entries); packed entries go as stored, loose ones as the node's bytes arrive.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -8,7 +8,7 @@ use std::io::{BufReader, Read};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, mpsc};
 
-use abi::{BlobId, HashKind, reason};
+use abi::{BlobId, HashKind};
 use gitcore::walk::{Closed, Deep, Deepened, Listed, Listing, ShallowListing, Trees};
 use gitcore::wire::upload::{Fetch, ShallowInfo, respond_shallow};
 use gitcore::{Commit, Error as GitError, Kind, MemoryObjects, Objects, Oid};
@@ -20,15 +20,6 @@ use crate::forge::{self, DeepWalk, Query, Reply, git_hash};
 pub struct Fetched {
     pub listed: Vec<Listed>,
     pub boundary: ShallowInfo,
-}
-
-impl Fetched {
-    fn whole(listed: Vec<Listed>) -> Fetched {
-        Fetched {
-            listed,
-            boundary: ShallowInfo::default(),
-        }
-    }
 }
 
 pub fn listed<A, R>(
@@ -47,20 +38,12 @@ where
         return shallow(repo, hash, command, ask, read);
     }
     let mut listing = Listing::of(&command.wants, &command.haves);
-    let mut first = true;
     while let Some(walk) = listing.pending() {
         let query = Query::History {
             repo: repo.to_owned(),
             walk: forge::Walk::of(walk),
         };
-        match ask(query) {
-            Ok(reply) => listing.receive(closed(hash, reply)?),
-            Err(Failure::Refused(refusal)) if first && refusal.reason == reason::INVALID_INPUT => {
-                return closure(repo, hash, command, ask).map(Fetched::whole);
-            }
-            Err(failure) => return Err(failure),
-        }
-        first = false;
+        listing.receive(closed(hash, ask(query)?)?);
     }
     let mut storage = Storage::new(repo, hash, &mut ask);
     let (listed, shallow) = with_trees(
@@ -95,22 +78,12 @@ where
         command.deepen,
         &command.shallows,
     );
-    let mut first = true;
     while let Some(deep) = listing.pending() {
         let query = Query::Shallow {
             repo: repo.to_owned(),
             walk: deep_walk(deep),
         };
-        match ask(query) {
-            Ok(reply) => listing.receive(deepened(hash, reply)?),
-            Err(Failure::Refused(refusal)) if first && refusal.reason == reason::INVALID_INPUT => {
-                return Err(Failure::Host(format!(
-                    "forge here serves no shallow fetch ({refusal}): fetch without --depth"
-                )));
-            }
-            Err(failure) => return Err(failure),
-        }
-        first = false;
+        listing.receive(deepened(hash, ask(query)?)?);
     }
     let mut boundary = ShallowInfo {
         shallow: listing.shallow().to_vec(),
@@ -199,23 +172,6 @@ fn deepened(hash: HashKind, reply: Reply) -> Result<Deepened, Failure> {
     })
 }
 
-fn closure(
-    repo: &str,
-    hash: HashKind,
-    command: &Fetch,
-    mut ask: impl FnMut(Query) -> Result<Reply, Failure>,
-) -> Result<Vec<Listed>, Failure> {
-    let mut listing = Listing::of(&command.wants, &command.haves);
-    while let Some(walk) = listing.pending() {
-        let query = Query::Closure {
-            repo: repo.to_owned(),
-            walk: forge::Walk::of(walk),
-        };
-        listing.receive(closed(hash, ask(query)?)?);
-    }
-    Ok(listing.into_listed())
-}
-
 fn with_trees<A, R>(
     storage: &mut Storage<A>,
     listed: Vec<Listed>,
@@ -300,11 +256,9 @@ fn parsed(store: &MemoryObjects, id: &Oid) -> Result<Commit, Failure> {
 fn closed(hash: HashKind, reply: Reply) -> Result<Closed, Failure> {
     let Reply::Closure { listed, next } = reply else {
         return Err(Failure::Host(format!(
-            "forge answered a closure with {reply:?}"
+            "forge answered a history with {reply:?}"
         )));
     };
-    let foreign =
-        || Failure::Host("forge listed an id of another hash than the repository's".into());
     let listed = listed
         .iter()
         .map(|item| item.parse(hash).ok_or_else(foreign))
@@ -591,11 +545,6 @@ mod tests {
         fetched.listed.iter().map(|item| item.id).collect()
     }
 
-    fn refused() -> Result<Reply, Failure> {
-        let refusal = abi::Refusal::new(reason::INVALID_INPUT, "forge: query did not decode");
-        Err(Failure::Refused(refusal))
-    }
-
     fn shallow_page(store: &MemoryObjects, walk: DeepWalk) -> Reply {
         let deep = deep_of(HashKind::Sha1, walk).unwrap();
         let page = gitcore::walk::shallow_history(store, deep, 2).unwrap();
@@ -622,20 +571,12 @@ mod tests {
         gitcore::walk::held_without_parents(store, &commit.parents).unwrap()
     }
 
-    fn answered(
-        store: &MemoryObjects,
-        knows_history: bool,
-        query: Query,
-    ) -> Result<Reply, Failure> {
+    fn answered(store: &MemoryObjects, query: Query) -> Result<Reply, Failure> {
         let walked = |walk: forge::Walk| walk.parse(HashKind::Sha1).unwrap();
         Ok(match query {
-            Query::Shallow { .. } | Query::History { .. } if !knows_history => return refused(),
             Query::Shallow { walk, .. } => shallow_page(store, walk),
             Query::History { walk, .. } => {
                 closure_page(gitcore::walk::history(store, walked(walk), 2).unwrap())
-            }
-            Query::Closure { walk, .. } => {
-                closure_page(gitcore::walk::closure(store, walked(walk), 2).unwrap())
             }
             Query::Bounds => Reply::Bounds {
                 bounds: default_bounds(),
@@ -657,6 +598,18 @@ mod tests {
             },
             query => panic!("a fetch asks no {query:?}"),
         })
+    }
+
+    fn closure_of(store: &MemoryObjects, fetch: &Fetch) -> BTreeSet<Oid> {
+        let mut listing = Listing::of(&fetch.wants, &fetch.haves);
+        while let Some(walk) = listing.pending() {
+            listing.receive(gitcore::walk::closure(store, walk, 2).unwrap());
+        }
+        listing
+            .into_listed()
+            .into_iter()
+            .map(|item| item.id)
+            .collect()
     }
 
     fn fetch_of(wants: &[Oid], haves: &[Oid], deepen: Option<u32>) -> Fetch {
@@ -693,23 +646,16 @@ mod tests {
         };
         for haves in [vec![], vec![root], vec![left]] {
             let fetch = fetch_of(&[merge], &haves, None);
-            let whole = listed(
-                "p",
-                HashKind::Sha1,
-                &fetch,
-                |r| answered(&store, false, r),
-                &mut read,
-            );
             let split = listed(
                 "p",
                 HashKind::Sha1,
                 &fetch,
-                |r| answered(&store, true, r),
+                |r| answered(&store, r),
                 &mut read,
             );
             assert_eq!(
                 ids(&split.unwrap()),
-                ids(&whole.unwrap()),
+                closure_of(&store, &fetch),
                 "haves {haves:?}"
             );
         }
@@ -733,19 +679,12 @@ mod tests {
         let framed = framed_of(&seed);
         let read = |ids: &[BlobId]| Ok(ids.iter().map(|id| framed.get(id).cloned()).collect());
         let fetch = fetch_of(&[merge], &[], None);
-        let fetched = listed(
-            "p",
-            HashKind::Sha1,
-            &fetch,
-            |r| answered(&seed, true, r),
-            read,
-        )
-        .unwrap();
+        let fetched = listed("p", HashKind::Sha1, &fetch, |r| answered(&seed, r), read).unwrap();
         assert_eq!(ids(&fetched), reachable(&store, merge));
         assert_eq!(fetched.boundary.shallow, vec![merge]);
         let mut response = Vec::new();
         let mut sink = |chunk: &[u8]| response.extend_from_slice(chunk);
-        let planned = stored("p", HashKind::Sha1, &fetched, |r| answered(&seed, true, r)).unwrap();
+        let planned = stored("p", HashKind::Sha1, &fetched, |r| answered(&seed, r)).unwrap();
         let arriving = planned
             .blob_ids()
             .into_iter()
@@ -766,28 +705,30 @@ mod tests {
     }
 
     #[test]
-    fn a_forge_without_boundaries_holds_none_and_a_fetch_reads_on() {
+    fn what_forge_refuses_of_a_fetch_reaches_git_as_forge_said_it() {
         let mut store = MemoryObjects::new(Hash::Sha1);
         let [root, _, _, merge] = history_of(&mut store);
         let framed = framed_of(&store);
         let read = |ids: &[BlobId]| Ok(ids.iter().map(|id| framed.get(id).cloned()).collect());
-        let fetch = fetch_of(&[merge], &[root], None);
-        let knowing = listed(
-            "p",
-            HashKind::Sha1,
-            &fetch,
-            |r| answered(&store, true, r),
-            read,
-        )
-        .unwrap();
-        let older = |query: Query| match query {
-            Query::Boundaries { .. } => refused(),
-            query => answered(&store, true, query),
-        };
-        let without = listed("p", HashKind::Sha1, &fetch, older, read).unwrap();
-        assert_eq!(ids(&without), ids(&knowing));
-        assert!(without.boundary.shallow.is_empty());
-        assert!(knowing.boundary.shallow.is_empty());
+        let said = abi::Refusal::new(abi::reason::INVALID_INPUT, "forge walks no such commit");
+        let asks_history = |query: &Query| matches!(query, Query::History { .. });
+        let asks_shallow = |query: &Query| matches!(query, Query::Shallow { .. });
+        let asks_boundaries = |query: &Query| matches!(query, Query::Boundaries { .. });
+        let whole = fetch_of(&[merge], &[root], None);
+        let deep = fetch_of(&[merge], &[], Some(1));
+        let refusing: [(&Fetch, fn(&Query) -> bool); 3] = [
+            (&whole, asks_history),
+            (&deep, asks_shallow),
+            (&whole, asks_boundaries),
+        ];
+        for (fetch, refuses) in refusing {
+            let ask = |query: Query| match refuses(&query) {
+                true => Err(Failure::Refused(said.clone())),
+                false => answered(&store, query),
+            };
+            let refused = listed("p", HashKind::Sha1, fetch, ask, read);
+            assert!(matches!(refused, Err(Failure::Refused(refusal)) if refusal == said));
+        }
     }
 
     #[test]
@@ -796,7 +737,7 @@ mod tests {
         let [root, left, right, merge] = history_of(&mut store);
         let framed = framed_of(&store);
         let read = |ids: &[BlobId]| Ok(ids.iter().map(|id| framed.get(id).cloned()).collect());
-        let ask = |request| answered(&store, true, request);
+        let ask = |request| answered(&store, request);
         let one_deep = fetch_of(&[merge], &[], Some(1));
         let one = listed("p", HashKind::Sha1, &one_deep, ask, read).unwrap();
         assert_eq!(ids(&one), reachable(&store, merge));
@@ -819,7 +760,7 @@ mod tests {
         assert_eq!(boundary, BTreeSet::from([left, right]));
         let mut response = Vec::new();
         let mut sink = |chunk: &[u8]| response.extend_from_slice(chunk);
-        let planned = stored("p", HashKind::Sha1, &one, |r| answered(&store, true, r)).unwrap();
+        let planned = stored("p", HashKind::Sha1, &one, |r| answered(&store, r)).unwrap();
         let arriving = planned
             .blob_ids()
             .into_iter()
@@ -840,42 +781,14 @@ mod tests {
     }
 
     #[test]
-    fn a_forge_without_shallow_refuses_a_fetch_with_a_depth_and_never_sends_it_whole() {
-        let mut store = MemoryObjects::new(Hash::Sha1);
-        let [_, _, _, merge] = history_of(&mut store);
-        let framed = framed_of(&store);
-        let read = |ids: &[BlobId]| Ok(ids.iter().map(|id| framed.get(id).cloned()).collect());
-        let fetch = fetch_of(&[merge], &[], Some(1));
-        let refusal = listed(
-            "p",
-            HashKind::Sha1,
-            &fetch,
-            |r| answered(&store, false, r),
-            read,
-        );
-        let Err(Failure::Host(why)) = refusal else {
-            panic!("a fetch with a depth was answered without forge's Shallow");
-        };
-        assert!(why.contains("--depth"), "{why}");
-    }
-
-    #[test]
     fn a_pack_is_written_in_listed_order_as_blobs_arrive_and_a_short_answer_fails_it() {
         let mut store = MemoryObjects::new(Hash::Sha1);
         let [_, _, _, merge] = history_of(&mut store);
         let framed = framed_of(&store);
         let read = |ids: &[BlobId]| Ok(ids.iter().map(|id| framed.get(id).cloned()).collect());
         let fetch = fetch_of(&[merge], &[], None);
-        let fetched = listed(
-            "p",
-            HashKind::Sha1,
-            &fetch,
-            |r| answered(&store, true, r),
-            read,
-        )
-        .unwrap();
-        let planned =
-            || stored("p", HashKind::Sha1, &fetched, |r| answered(&store, true, r)).unwrap();
+        let fetched = listed("p", HashKind::Sha1, &fetch, |r| answered(&store, r), read).unwrap();
+        let planned = || stored("p", HashKind::Sha1, &fetched, |r| answered(&store, r)).unwrap();
         let arriving = || {
             planned()
                 .blob_ids()
@@ -944,7 +857,7 @@ mod tests {
                 first_entry_from,
                 ..
             } => (oids, first_entry_from),
-            query => return answered(store, true, query),
+            query => return answered(store, query),
         };
         let mut budget = 7;
         let mut entries = Vec::new();
@@ -1108,7 +1021,7 @@ mod tests {
             "p",
             HashKind::Sha1,
             &fetch,
-            |r| answered(&store, true, r),
+            |r| answered(&store, r),
             |ids: &[BlobId]| Ok(ids.iter().map(|id| every.get(id).cloned()).collect()),
         )
         .unwrap();

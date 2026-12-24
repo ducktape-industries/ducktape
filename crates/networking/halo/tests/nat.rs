@@ -143,7 +143,6 @@ fn member(
     let port = router.free_port().unwrap();
     let host = router.behind(port).unwrap();
     let config = Config {
-        chain: "test".to_owned(),
         egress_bytes_per_sec: None,
         udp: Udp::Abstract(host),
         queues: Queues::default(),
@@ -595,7 +594,6 @@ async fn a_coordinator_lets_go_of_the_link_of_a_caller_that_moved_to_another_rou
         Udp::Abstract(phone.clone()),
         &PrivateKey::from_seed(2),
         members,
-        "test",
     )
     .unwrap();
     let key = coordinating.public_key();
@@ -640,7 +638,7 @@ async fn a_dial_whose_first_packets_are_lost_links_by_itself_once_they_pass() {
         validator: false,
     }]);
     let phone = Udp::Abstract(behind(BOX));
-    let caller = Quic::bind(phone, &PrivateKey::from_seed(2), members, "test").unwrap();
+    let caller = Quic::bind(phone, &PrivateKey::from_seed(2), members).unwrap();
     let dialed = caller.dial(&key, SocketAddr::new(NODE.into(), 9100));
     let passed = async {
         tokio::time::sleep(Duration::from_secs(10)).await;

@@ -2,6 +2,7 @@
 // fingerprinted, and rewritten as a zstd delta where that saves a tenth, on bases in proportion to it, for a
 // run pays by a blob's length; it lands only once it rebuilds the frame exactly, so a read trusts it.
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use abi::BlobId;
@@ -20,24 +21,28 @@ pub(super) const MIN_LEN: usize = 256;
 pub(super) const MAX_LEN: usize = 1 << 20;
 const PRINTS: usize = 16;
 const PER_PRINT: usize = 8;
+const SLOTS: usize = 1 << 18;
+const REMEMBERED: usize = SLOTS * PER_PRINT / PRINTS;
 pub(super) const TRIES: usize = 4;
 /// Records a refill takes from the log, under its lock, at most.
 pub(super) const REFILL: usize = 1024;
-/// Fingerprint keys a packer remembers at most, bounding its memory.
-const MAX_KEYS: usize = 4 << 20;
 
-#[derive(Default)]
+/// What one packer goes by from call to call. The records it remembers are a ring of the newest
+/// `REMEMBERED`, and each slot of `table` a ring of the last records with a fingerprint that falls
+/// there, so what it holds never grows. Two fingerprints may share a slot, and a slot may name a
+/// record's place a newer one took: either only offers a base the delta then does not pay for.
 pub struct Packer {
     pub(super) queue: VecDeque<BlobId>,
     /// Where the last refill ended in each stream.
     pub(super) cursor: super::segments::Cursor,
     /// Whether the last refill reached the log's end.
     pub(super) exhausted: bool,
-    pub(super) seen: HashSet<BlobId>,
     pub(super) budget: Option<u64>,
     pub(super) fit: Fit,
-    slots: Vec<BlobId>,
-    index: HashMap<u64, Vec<u32>>,
+    pub(super) seen: HashSet<BlobId>,
+    records: Vec<BlobId>,
+    next: usize,
+    table: Vec<[u32; PER_PRINT]>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -84,44 +89,67 @@ pub(super) struct Refitted {
     pub(super) more: bool,
 }
 
+impl Default for Packer {
+    fn default() -> Packer {
+        Packer::new()
+    }
+}
+
 impl Packer {
     pub fn new() -> Packer {
-        Packer::default()
+        Packer {
+            queue: VecDeque::new(),
+            cursor: super::segments::Cursor::default(),
+            exhausted: false,
+            budget: None,
+            fit: Fit::default(),
+            seen: HashSet::new(),
+            records: Vec::new(),
+            next: 0,
+            table: vec![[0; PER_PRINT]; SLOTS],
+        }
     }
 
-    /// The held records sharing the most fingerprints with `prints`, best first.
+    /// The remembered records sharing the most fingerprints with `prints`, best first, the newest
+    /// of equals.
     pub(super) fn candidates(&self, prints: &[u64]) -> Vec<BlobId> {
         let mut score: HashMap<u32, u32> = HashMap::new();
         for print in prints {
-            for slot in self.index.get(print).into_iter().flatten() {
-                *score.entry(*slot).or_default() += 1;
+            for named in self.table[slot_of(*print)] {
+                *score.entry(named).or_default() += 1;
             }
         }
+        score.remove(&0);
+        let age = |named: u32| (self.next + REMEMBERED - named as usize) % REMEMBERED;
         let mut ranked: Vec<(u32, u32)> = score.into_iter().collect();
-        ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(b.0.cmp(&a.0)));
+        ranked.sort_unstable_by_key(|(named, shared)| (Reverse(*shared), age(*named)));
         ranked
             .into_iter()
             .take(TRIES)
-            .map(|(slot, _)| self.slots[slot as usize])
+            .map(|(named, _)| self.records[named as usize - 1])
             .collect()
     }
 
     pub(super) fn remember(&mut self, id: BlobId, prints: &[u64]) {
-        let full = self.index.len() >= MAX_KEYS;
-        let slot = self.slots.len() as u32;
-        self.slots.push(id);
+        let place = self.next;
+        match self.records.get_mut(place) {
+            Some(oldest) => {
+                self.seen.remove(&std::mem::replace(oldest, id));
+            }
+            None => self.records.push(id),
+        }
+        self.seen.insert(id);
+        self.next = (place + 1) % REMEMBERED;
         for print in prints {
-            let known = self.index.contains_key(print);
-            if full && !known {
-                continue;
-            }
-            let slots = self.index.entry(*print).or_default();
-            if slots.len() == PER_PRINT {
-                slots.remove(0);
-            }
-            slots.push(slot);
+            let slot = &mut self.table[slot_of(*print)];
+            slot.rotate_left(1);
+            slot[PER_PRINT - 1] = place as u32 + 1;
         }
     }
+}
+
+fn slot_of(print: u64) -> usize {
+    (print ^ (print >> 32)) as usize % SLOTS
 }
 
 /// The smallest hashes of `framed`'s lines (NUL-separated entries for a git tree), keyed by
@@ -145,4 +173,33 @@ pub(super) fn prints(kind: &str, framed: &[u8]) -> Vec<u64> {
         .into_iter()
         .map(|hash| keyed | u64::from(hash))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use abi::HashKind;
+
+    use super::*;
+
+    fn id(n: usize) -> BlobId {
+        crate::id_of(HashKind::Sha256, &n.to_le_bytes()).unwrap()
+    }
+
+    #[test]
+    fn a_packer_holds_no_more_however_many_records_it_reads_and_offers_the_newest() {
+        let mut packer = Packer::new();
+        let shared = [7u64, 1 << 20, 3 << 30];
+        for n in 0..REMEMBERED + 3 {
+            let prints = [shared[0], shared[1], shared[2], n as u64 * 0x9e37_79b9];
+            packer.remember(id(n), &prints);
+        }
+        assert_eq!(packer.records.len(), REMEMBERED);
+        assert_eq!(packer.seen.len(), REMEMBERED);
+        assert_eq!(packer.table.len(), SLOTS);
+        assert!(!packer.seen.contains(&id(2)) && packer.seen.contains(&id(3)));
+        let last = REMEMBERED + 2;
+        let newest: Vec<BlobId> = (0..TRIES).map(|back| id(last - back)).collect();
+        assert_eq!(packer.candidates(&shared), newest);
+        assert!(Packer::new().candidates(&shared).is_empty());
+    }
 }

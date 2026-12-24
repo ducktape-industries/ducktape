@@ -226,7 +226,6 @@ pub async fn serve<E: commonware_runtime::Metrics>(
         udp,
         halo_node.peers,
         local.filter(|_| light.is_some()),
-        halo_node.chain_id,
         light.clone(),
         tunnels,
         moving,

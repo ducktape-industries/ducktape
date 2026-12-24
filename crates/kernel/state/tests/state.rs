@@ -280,12 +280,13 @@ fn a_joiner_rebuilds_storage_from_a_synced_commitment() {
         assert_eq!(synced.root().unwrap(), expected_root);
         assert_eq!(synced.height().unwrap(), Some(1));
         let dir = tempfile::tempdir().unwrap();
-        let joiner = Store::adopt(
+        let joiner = Store::adopt_from(
             context.child("joiner"),
             "s",
             storage(&dir),
             1,
             BTreeMap::from([(APP.to_owned(), synced)]),
+            &mut Adoption::default(),
         )
         .await
         .unwrap();

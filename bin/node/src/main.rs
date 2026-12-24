@@ -839,11 +839,6 @@ enum BlobVerb {
     },
     #[command(about = "list the blob ids the state names and the node lacks")]
     Missing,
-    #[command(
-        about = "with the node stopped, write every blob in this workspace's store back as one \
-                 framed file per blob, the layout builds before segments read"
-    )]
-    Unpack,
 }
 
 #[derive(Subcommand)]
@@ -1271,15 +1266,6 @@ fn execute(cli: Cli) -> Result<(), String> {
         }
         Verb::Wallet(verb) if !matches!(verb, WalletVerb::Consent { .. }) => {
             wallet(&workspace, verb)
-        }
-        Verb::Blob(BlobVerb::Unpack) => {
-            let store = blob::Blobs::open(&workspace.dir().join(host::BLOBS_DIR)).sentence()?;
-            let unpacked = store.unpack().sentence()?;
-            println!(
-                "wrote back {} blobs; {} did not read and are left for the node to fetch again",
-                unpacked.written, unpacked.unread
-            );
-            Ok(())
         }
         verb => {
             let client = client(&workspace, cli.node)?;
@@ -1905,7 +1891,6 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
         | Verb::Enroll { .. }
         | Verb::Run(_)
         | Verb::Founded
-        | Verb::Blob(BlobVerb::Unpack)
         | Verb::Fork(ForkVerb::New { .. })
         | Verb::Wallet(_) => unreachable!("handled before the client is built"),
     }
@@ -2531,17 +2516,20 @@ fn wallet(workspace: &Workspace, verb: WalletVerb) -> Result<(), String> {
                 );
                 Ok::<(), String>(())
             })?;
-            if !wallet.activated {
-                println!("not active: run `ducktape wallet use {name}`");
+            if let Some(line) = signs_with_another(&name, wallet.active.as_deref()) {
+                println!("{line}");
             }
             Ok(())
         }
         WalletVerb::Import { name, scheme } => {
             let words = words()?;
             let password = new_password()?;
-            let pubkey =
+            let wallet =
                 keystore::wallet::import(workspace.dir(), &name, scheme, &words, &password)?;
-            println!("{pubkey}");
+            println!("{}", wallet.pubkey);
+            if let Some(line) = signs_with_another(&name, wallet.active.as_deref()) {
+                println!("{line}");
+            }
             Ok(())
         }
         WalletVerb::List => {
@@ -2555,6 +2543,17 @@ fn wallet(workspace: &Workspace, verb: WalletVerb) -> Result<(), String> {
         WalletVerb::Use { name } => keystore::wallet::activate(workspace.dir(), &name),
         WalletVerb::Consent { .. } => unreachable!("a consent asks the node, so talk signs it"),
     }
+}
+
+fn signs_with_another(name: &str, active: Option<&str>) -> Option<String> {
+    let signs = match active {
+        Some(active) if active == name => return None,
+        Some(active) => format!("`{active}` stays the active wallet"),
+        None => "no wallet is active".into(),
+    };
+    Some(format!(
+        "{signs}: run `ducktape wallet use {name}` to sign with this one"
+    ))
 }
 
 fn signer(workspace: &Workspace) -> Result<Arc<dyn Signer>, String> {
@@ -2753,6 +2752,21 @@ mod tests {
             }
         });
         (base, asked)
+    }
+
+    #[test]
+    fn a_wallet_beside_an_active_one_says_which_of_them_signs() {
+        assert_eq!(super::signs_with_another("bob", Some("bob")), None);
+        assert_eq!(
+            super::signs_with_another("bob", Some("alice")).as_deref(),
+            Some(
+                "`alice` stays the active wallet: run `ducktape wallet use bob` to sign with this one"
+            )
+        );
+        assert_eq!(
+            super::signs_with_another("bob", None).as_deref(),
+            Some("no wallet is active: run `ducktape wallet use bob` to sign with this one")
+        );
     }
 
     #[test]

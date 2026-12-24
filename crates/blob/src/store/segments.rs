@@ -16,7 +16,7 @@ use borsh::{BorshDeserialize, BorshSerialize};
 use super::rows::Shared;
 use super::{
     Decoded, Error, Piece, Result, Usage, framed_len, gone, landing, not_kept, read_at, stored,
-    synced, synced_dir, unreadable, verified, window, write_at,
+    synced, synced_dir, unreadable, window, write_at,
 };
 use crate::parse;
 
@@ -27,34 +27,16 @@ pub(super) use log::{Flush, Left, Log, ROW_LACKED, ROW_LACKS_LISTED};
 const APPLIED: [u8; 8] = *b"dtblobs1";
 const COPIED: [u8; 8] = *b"dtblobc1";
 const MARKED: u64 = APPLIED.len() as u64;
-const LEGACY: Origin = Origin { segment: 0, at: 0 };
-/// The file naming the blobs a removal found still serving as a delta's base: each line `+name`
-/// or `-name`, replayed at open. Losing it only keeps a base's bytes longer than needed.
-const DOOMED: &str = "doomed";
 
 #[derive(BorshSerialize, BorshDeserialize)]
+#[borsh(use_discriminant = true)]
+#[repr(u8)]
 enum Head {
-    Blob {
-        id: BlobId,
-        kind: String,
-        len: u64,
-        encoded: u64,
-        crc: u32,
-    },
     Tomb {
         id: BlobId,
         segment: u64,
         at: u64,
-    },
-    Copy {
-        id: BlobId,
-        kind: String,
-        len: u64,
-        encoded: u64,
-        crc: u32,
-        origin_segment: u64,
-        origin_at: u64,
-    },
+    } = 1,
     Framed {
         id: BlobId,
         kind: String,
@@ -63,7 +45,7 @@ enum Head {
         crc: u32,
         frame: u64,
         frames: Vec<Frame>,
-    },
+    } = 3,
     FramedCopy {
         id: BlobId,
         kind: String,
@@ -74,7 +56,7 @@ enum Head {
         frames: Vec<Frame>,
         origin_segment: u64,
         origin_at: u64,
-    },
+    } = 4,
     /// A copy whose body is the blob's frame compressed against `base`'s frame as a zstd
     /// raw-content dictionary: the tidy pass that packs writes it, never a block's put.
     DeltaCopy {
@@ -86,7 +68,7 @@ enum Head {
         base: BlobId,
         origin_segment: u64,
         origin_at: u64,
-    },
+    } = 5,
 }
 
 #[derive(Clone, Copy, BorshSerialize, BorshDeserialize)]
@@ -138,10 +120,6 @@ pub(super) struct Record {
 
 pub(super) fn record(id: BlobId, framed: &[u8], frame: u64) -> Result<Record> {
     encoded(id, framed, None, frame)
-}
-
-pub(super) fn legacy_record(id: BlobId, framed: &[u8], frame: u64) -> Result<Record> {
-    encoded(id, framed, Some(LEGACY), frame)
 }
 
 fn encoded(id: BlobId, framed: &[u8], origin: Option<Origin>, frame: u64) -> Result<Record> {
@@ -210,11 +188,6 @@ fn encode(framed: &[u8], frame: u64) -> Result<Encoded> {
     })
 }
 
-fn reframed(id: &BlobId, kind: &str, logged: &Logged, body: &[u8], frame: u64) -> Result<Encoded> {
-    let framed = verified(id, inflated_whole(id, kind, logged, body)?)?;
-    encode(&framed, frame)
-}
-
 fn laid(head: &[u8], body: &[u8]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(8 + head.len() + body.len());
     bytes.extend_from_slice(&(head.len() as u32).to_le_bytes());
@@ -253,10 +226,7 @@ pub(super) fn framed(
             "its record's checksum disagrees with the bytes on disk".into(),
         ));
     }
-    match logged.frame {
-        0 => inflated_whole(id, kind, logged, &body),
-        _ => inflated_frames(file, id, logged, kind, &body),
-    }
+    inflated_frames(file, id, logged, kind, &body)
 }
 
 pub(super) fn range(
@@ -272,11 +242,6 @@ pub(super) fn range(
     let head = whole - logged.len;
     let (start, end) = window(logged.len, offset, want);
     let (from, to) = (head + start, head + end);
-    let unframed = logged.frame == 0;
-    if unframed {
-        let framed = kept.piece(id, Piece::Whole, || framed(file, id, logged, kind, false))?;
-        return Ok(framed[from as usize..to as usize].to_vec());
-    }
     let frames = frames_of(file, id, logged, kind)?;
     let mut bytes = Vec::with_capacity((to - from) as usize);
     let mut at = logged.body();
@@ -300,13 +265,6 @@ pub(super) fn range(
         at += frame.encoded;
     }
     Ok(bytes)
-}
-
-fn inflated_whole(id: &BlobId, kind: &str, logged: &Logged, body: &[u8]) -> Result<Vec<u8>> {
-    let framed = zstd::bulk::decompress(body, framed_len(kind, logged.len) as usize)
-        .map_err(|error| Error::Corrupt(*id, format!("its record does not decode: {error}")))?;
-    super::inflated(framed.len());
-    Ok(framed)
 }
 
 /// The encoded body of a delta record, checked against its checksum.
@@ -469,11 +427,6 @@ impl Logged {
         self.at + 8 + u64::from(self.head)
     }
 
-    /// A whole record of one zstd frame, which a tidy round reframes; a delta is never reframed.
-    fn unframed(&self) -> bool {
-        self.frame == 0 && self.base.is_none()
-    }
-
     fn grows(&self) -> u64 {
         let blob = self.origin
             == Origin {
@@ -551,12 +504,6 @@ enum Copied {
         from: (u64, u64),
         to: (u64, u64),
         size: u64,
-    },
-    Moved {
-        id: BlobId,
-        kind: String,
-        copy: Logged,
-        path: PathBuf,
     },
 }
 
@@ -648,36 +595,21 @@ impl Plan {
                 round.copies.push(Copied::Record { id, from, copy });
                 continue;
             }
-            let carried = match logged.frame {
-                0 => reframed(&id, &kind, &logged, &body, copier.frame),
-                _ => frames_of(&self.file, &id, &logged, &kind).map(|frames| Encoded {
-                    frame: logged.frame,
-                    frames,
-                    body,
-                    crc: logged.crc,
-                }),
-            };
-            let Encoded {
-                frame,
-                frames,
-                body,
-                crc,
-            } = match carried {
-                Ok(carried) => carried,
-                Err(Error::Corrupt(..) | Error::Collision(_)) => {
+            let frames = match frames_of(&self.file, &id, &logged, &kind) {
+                Ok(frames) => frames,
+                Err(Error::Corrupt(..)) => {
                     round.spoiled.push((id, logged));
                     continue;
                 }
                 Err(error) => return Err(error),
             };
-            let encoded = body.len() as u64;
             let head = borsh::to_vec(&Head::FramedCopy {
                 id,
                 kind,
                 len: logged.len,
-                encoded,
-                crc,
-                frame,
+                encoded: logged.encoded,
+                crc: logged.crc,
+                frame: logged.frame,
                 frames,
                 origin_segment: logged.origin.segment,
                 origin_at: logged.origin.at,
@@ -687,9 +619,6 @@ impl Plan {
                 segment,
                 at,
                 head: head.len() as u32,
-                encoded,
-                crc,
-                frame,
                 ..logged
             };
             let from = logged;
@@ -724,30 +653,27 @@ impl Round {
     }
 
     /// Points the index at what the round copied and retires the segments that drained, the log
-    /// locked for one row at a time.
+    /// locked for one row at a time; answers how many went.
     pub(super) fn land<'a>(
         self,
         log: &impl Fn() -> RwLockWriteGuard<'a, Log>,
         copier: &mut Copier,
-    ) -> Result<Landed> {
-        let mut landed = Landed {
-            retired: 0,
-            moved: 0,
-        };
+    ) -> Result<u64> {
         for copied in self.copies {
-            landed.moved += u64::from(log().land(copied)?);
+            log().land(copied)?;
             landing();
         }
         log().written(copier)?;
+        let mut retired = 0;
         for n in self.sources {
             let drained = log().drained(n)?;
             if !drained {
                 continue;
             }
             retire(log, n)?;
-            landed.retired += 1;
+            retired += 1;
         }
-        Ok(landed)
+        Ok(retired)
     }
 
     /// Writes `id`'s frame as `body`, a delta against `base`'s frame, beside `from`, the whole
@@ -811,34 +737,6 @@ impl Round {
         };
         self.copies.push(Copied::Record { id, from, copy });
         Ok(record.bytes.len() as u64)
-    }
-
-    pub(super) fn moved(
-        &mut self,
-        copier: &mut Copier,
-        record: Record,
-        path: PathBuf,
-    ) -> Result<()> {
-        let (segment, at) = copier.append(&record.bytes)?;
-        let copy = Logged {
-            segment,
-            at,
-            head: record.head,
-            encoded: record.encoded,
-            crc: record.crc,
-            kind: 0,
-            len: record.len,
-            frame: record.frame,
-            origin: LEGACY,
-            base: None,
-        };
-        self.copies.push(Copied::Moved {
-            id: record.id,
-            kind: record.kind,
-            copy,
-            path,
-        });
-        Ok(())
     }
 }
 
@@ -926,11 +824,6 @@ impl Copier {
     }
 }
 
-pub(super) struct Landed {
-    pub(super) retired: u64,
-    pub(super) moved: u64,
-}
-
 enum Scanned {
     Whole(Head, u32),
     Spoiled(u64),
@@ -960,9 +853,7 @@ fn whole_at(bytes: &[u8]) -> Option<()> {
         return None;
     }
     let (encoded, crc) = match head {
-        Head::Blob { encoded, crc, .. }
-        | Head::Copy { encoded, crc, .. }
-        | Head::Framed { encoded, crc, .. }
+        Head::Framed { encoded, crc, .. }
         | Head::FramedCopy { encoded, crc, .. }
         | Head::DeltaCopy { encoded, crc, .. } => (encoded, crc),
         Head::Tomb { .. } => return Some(()),
@@ -1057,9 +948,7 @@ fn next(reader: &mut BufReader<&fs::File>, at: u64, len: u64, newest: bool) -> R
         return Ok(Scanned::Short);
     };
     let (encoded, body_crc) = match &head {
-        Head::Blob { encoded, crc, .. }
-        | Head::Copy { encoded, crc, .. }
-        | Head::Framed { encoded, crc, .. }
+        Head::Framed { encoded, crc, .. }
         | Head::FramedCopy { encoded, crc, .. }
         | Head::DeltaCopy { encoded, crc, .. } => (*encoded, *crc),
         Head::Tomb { .. } => (0, crc32fast::hash(&[])),
@@ -1097,9 +986,7 @@ pub(super) fn heads(path: &Path) -> Vec<(u64, u64)> {
         let head_len = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
         let head: Head = borsh::from_slice(&bytes[at + 4..at + 4 + head_len]).unwrap();
         let encoded = match head {
-            Head::Blob { encoded, .. }
-            | Head::Copy { encoded, .. }
-            | Head::Framed { encoded, .. }
+            Head::Framed { encoded, .. }
             | Head::FramedCopy { encoded, .. }
             | Head::DeltaCopy { encoded, .. } => encoded as usize,
             Head::Tomb { .. } => 0,
@@ -1109,4 +996,64 @@ pub(super) fn heads(path: &Path) -> Vec<(u64, u64)> {
         at += size;
     }
     heads
+}
+
+#[cfg(test)]
+mod tests {
+    use abi::HashKind;
+
+    use super::*;
+
+    #[test]
+    fn a_record_head_keeps_its_number_and_a_retired_number_reads_as_no_head() {
+        let id = crate::id_of(HashKind::Sha256, b"part 0\0").unwrap();
+        let origin = (3u64, 8u64);
+        let heads = [
+            Head::Tomb {
+                id,
+                segment: origin.0,
+                at: origin.1,
+            },
+            Head::Framed {
+                id,
+                kind: "part".into(),
+                len: 0,
+                encoded: 0,
+                crc: 0,
+                frame: 1,
+                frames: Vec::new(),
+            },
+            Head::FramedCopy {
+                id,
+                kind: "part".into(),
+                len: 0,
+                encoded: 0,
+                crc: 0,
+                frame: 1,
+                frames: Vec::new(),
+                origin_segment: origin.0,
+                origin_at: origin.1,
+            },
+            Head::DeltaCopy {
+                id,
+                kind: "part".into(),
+                len: 0,
+                encoded: 0,
+                crc: 0,
+                base: id,
+                origin_segment: origin.0,
+                origin_at: origin.1,
+            },
+        ];
+        let numbers = heads.map(|head| borsh::to_vec(&head).unwrap()[0]);
+        assert_eq!(numbers, [1, 3, 4, 5]);
+        let whole = (id, "part".to_owned(), 0u64, 0u64, 0u32);
+        for (retired, body) in [
+            (0u8, borsh::to_vec(&whole).unwrap()),
+            (2u8, borsh::to_vec(&(whole, origin)).unwrap()),
+        ] {
+            let bytes = [vec![retired], body].concat();
+            assert!(borsh::from_slice::<Head>(&bytes).is_err());
+        }
+    }
 }

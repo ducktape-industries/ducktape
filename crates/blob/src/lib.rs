@@ -20,7 +20,7 @@ pub use store::stows;
 #[cfg(feature = "store")]
 pub use store::{
     Blobs, Decoded, Error, FRAME_BYTES, LackedPage, Layered, Listed, Names, Packed, Packer,
-    Promoted, Reader, Result, Retaining, Retention, SEGMENT_BYTES, Stage, Tidied, Tidier, Unpacked,
+    Promoted, Reader, Result, Retaining, Retention, SEGMENT_BYTES, Stage, Tidied, Tidier,
     Unsettled, Usage, file_entry, names, size_of, window,
 };
 

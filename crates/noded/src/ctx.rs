@@ -424,17 +424,6 @@ impl<E: Context> Ctx<E> {
         self.reading_through(proved).await
     }
 
-    pub(crate) async fn prove_protocol(
-        &self,
-        at: crate::wire::ProtocolAt,
-    ) -> Result<Option<crate::wire::ProtocolProof>> {
-        if at.network != self.daemon.descriptor.network {
-            return Ok(None);
-        }
-        self.reading(|daemon| async move { daemon.history.protocol_at(at).await })
-            .await
-    }
-
     pub(crate) async fn prove_changes(
         &self,
         asked: abi::prove::ProveChanges,

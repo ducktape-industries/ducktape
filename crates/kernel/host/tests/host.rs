@@ -3347,12 +3347,13 @@ fn a_joiner_adopts_synced_commitments_and_installs_the_blobs_it_lacks() {
         }
 
         let joiner_dir = tempfile::tempdir().unwrap();
-        let mut joiner = Host::adopt(
+        let mut joiner = Host::adopt_from(
             context.child("joiner"),
             "join",
             joiner_dir.path(),
             height,
             synced,
+            &mut state::Adoption::default(),
         )
         .await
         .unwrap();
@@ -5003,7 +5004,7 @@ fn a_released_blob_whose_file_will_not_go_leaves_its_block_applied() {
         ))
         .await
         .unwrap();
-        let file = dir.path().join("blobs").join(blob::name_of(&id));
+        let file = dir.path().join("blobs/big").join(blob::name_of(&id));
         std::fs::create_dir(&file).unwrap();
         std::fs::write(file.join("inside"), b"no remove_file takes a directory").unwrap();
 

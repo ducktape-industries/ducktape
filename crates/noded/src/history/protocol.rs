@@ -17,7 +17,6 @@ use state::Log;
 
 use super::History;
 use crate::crosspond::{self, Closed, Closes, Witness};
-use crate::wire::{ProtocolAt, ProtocolProof};
 use crate::{Context, Descriptor, DescriptorChain as _, Error, Result, offload};
 
 #[cfg(test)]
@@ -32,23 +31,6 @@ struct At {
     genesis: [u8; 32],
     close: u64,
     opening: u64,
-}
-
-impl From<ProtocolAt> for At {
-    fn from(asked: ProtocolAt) -> At {
-        let ProtocolAt {
-            network,
-            genesis,
-            close,
-            opening,
-        } = asked;
-        At {
-            network,
-            genesis,
-            close,
-            opening,
-        }
-    }
 }
 
 #[derive(BorshDeserialize, BorshSerialize)]
@@ -388,17 +370,5 @@ impl History {
         };
         record.install(dir).map_err(node::Error::from)?;
         Ok(())
-    }
-
-    pub(crate) async fn protocol_at(&self, asked: ProtocolAt) -> Result<Option<ProtocolProof>> {
-        let kept = self.clone();
-        offload(move || {
-            let Some(bytes) = kept.db.get(SEALED)? else {
-                return Ok(None);
-            };
-            let Sealed { at, place, proved } = stored::decode(&bytes)?;
-            Ok((at == At::from(asked)).then_some(ProtocolProof { place, proved }))
-        })
-        .await?
     }
 }

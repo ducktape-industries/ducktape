@@ -38,9 +38,6 @@ pub trait Chain: Clone + Send + Sync + 'static {
     fn settled_at(&self, _height: u64) -> impl Future<Output = Option<[u8; 32]>> + Send {
         std::future::ready(None)
     }
-    fn seal(&mut self, block: &mut Block, settled: Settled) {
-        block.settle(settled);
-    }
 }
 
 pub async fn unapplied(
@@ -270,7 +267,7 @@ where
         let stamps = || self.opening.stamps(block.height, self.chain.settled_tip()?);
         let sealing = opens.or_else(stamps);
         if let Some(settled) = sealing {
-            self.chain.seal(&mut block, settled);
+            block.settle(settled);
         }
         Some(Digested::compute(block, &Sequential).await)
     }

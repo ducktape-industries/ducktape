@@ -2,7 +2,6 @@ mod stores;
 
 use std::io;
 use std::num::{NonZeroU64, NonZeroUsize};
-use std::sync::Arc;
 use std::time::Duration;
 
 use commonware_broadcast::buffered;
@@ -220,11 +219,6 @@ impl Marshal {
     pub async fn processed(&self) -> Option<u64> {
         let processed = self.mailbox.get_processed().await?;
         Some(processed.height().get())
-    }
-
-    pub async fn block(&self, height: u64) -> Option<Arc<Block>> {
-        let block = self.mailbox.get_block(Height::new(height)).await?;
-        Some(block.inner_shared())
     }
 
     pub async fn certificate(&self, height: u64) -> Option<Certificate> {

@@ -445,7 +445,6 @@ fn reaching<E: Context>(
         node: identity.public_key().as_ref().to_vec(),
     };
     let config = ::halo::Config {
-        chain: CHAIN.to_owned(),
         egress_bytes_per_sec: None,
         udp: udp.into(),
         reach: ::halo::Https::shared(),

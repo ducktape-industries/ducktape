@@ -533,7 +533,6 @@ mod tests {
 
     fn halo(context: &runtime::Context, seed: u64) -> halo::Halo {
         let config = halo::Config {
-            chain: "pond".to_owned(),
             egress_bytes_per_sec: None,
             udp: std::net::UdpSocket::bind("127.0.0.1:0").unwrap().into(),
             reach: halo::Https::shared(),

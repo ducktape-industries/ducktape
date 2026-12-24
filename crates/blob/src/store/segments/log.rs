@@ -33,7 +33,6 @@ pub(in crate::store) const ROW_LACKS_LISTED: &[u8] = b"c";
 const ROW_DOOMED: u8 = b'y';
 const ROW_FREED: u8 = b'f';
 const ROW_AWAITED: u8 = b'p';
-const INDEXED: &str = "indexed";
 
 type Step = (u64, Option<(BlobId, Logged)>, Option<(Put, u64)>);
 
@@ -52,7 +51,7 @@ pub(super) struct Summary {
     dead: u64,
     records: u64,
     tombs: u64,
-    whole: u64,
+    reserved: u64,
     damaged: Option<u64>,
 }
 
@@ -64,17 +63,8 @@ impl Summary {
         }
     }
 
-    fn worn(&self) -> Option<u8> {
-        if self.damaged.is_some() {
-            return None;
-        }
-        let wasted = self.dead > 0 && self.dead >= self.live;
-        let unframed = self.whole > 0;
-        match (wasted, unframed) {
-            (true, _) => Some(0),
-            (false, true) => Some(1),
-            (false, false) => None,
-        }
+    fn worn(&self) -> bool {
+        self.damaged.is_none() && self.dead > 0 && self.dead >= self.live
     }
 }
 
@@ -114,7 +104,7 @@ pub(in crate::store) struct Log {
     /// Doomed blobs whose last delta went: the sweep asks the state about them again.
     freed: BTreeSet<BlobId>,
     /// The rows of `ROW_WORN`: a tidy reads them each round, and a block waits for this lock.
-    worn: BTreeSet<(u8, u64)>,
+    worn: BTreeSet<u64>,
     laying: bool,
     lost: BTreeSet<BlobId>,
     losing: Arc<Notify>,
@@ -167,8 +157,8 @@ fn stream_tag(stream: Stream) -> u8 {
     }
 }
 
-fn worn_key(rank: u8, n: u64) -> Vec<u8> {
-    key(ROW_WORN, &[&[rank], &n.to_be_bytes()])
+fn worn_key(n: u64) -> Vec<u8> {
+    key(ROW_WORN, &[&[0], &n.to_be_bytes()])
 }
 
 pub(super) fn register(rows: &Shared, next: &AtomicU64, stream: Stream) -> Result<u64> {
@@ -208,7 +198,6 @@ pub(super) fn register(rows: &Shared, next: &AtomicU64, stream: Stream) -> Resul
 impl Log {
     pub(in crate::store) fn open(
         dir: &Path,
-        heads: &Path,
         framed: &Path,
         index: &Path,
         segment_bytes: u64,
@@ -240,14 +229,11 @@ impl Log {
             awaited: BTreeMap::new(),
         };
         let of_this_layout = log.rows.get(ROW_LAID)?.as_deref() == Some(LAYOUT);
-        let laid = of_this_layout && heads.join(INDEXED).is_file();
-        let laid = laid && log.names_every_segment()?;
+        let laid = of_this_layout && log.names_every_segment()?;
         match laid {
             true => log.reopen()?,
-            false => log.lay(heads)?,
+            false => log.lay()?,
         }
-        drop_heads(heads)?;
-        let journal = log.adopt_doomed()?;
         log.freed = log.freed_rows()?;
         log.worn = log.worn_rows()?;
         let left = log.left_behind()?;
@@ -255,9 +241,6 @@ impl Log {
         log.removed(left);
         let token = log.rows().take(Writer::Store);
         log.rows.commit(token)?;
-        if let Some(journal) = journal {
-            fs::remove_file(journal)?;
-        }
         let active = match log.copying {
             Some(n) => Some((n, log.file(n)?, log.summary(n)?.len)),
             None => None,
@@ -456,7 +439,7 @@ impl Log {
         Ok(false)
     }
 
-    fn lay(&mut self, heads: &Path) -> Result<()> {
+    fn lay(&mut self) -> Result<()> {
         self.laying = true;
         self.rows().clear()?;
         let numbers = self.numbers()?;
@@ -507,9 +490,6 @@ impl Log {
         self.copying = copied;
         self.rows().put(ROW_LAID.to_vec(), LAYOUT.to_vec());
         self.rows().write_now()?;
-        fs::create_dir_all(heads)?;
-        fs::write(heads.join(INDEXED), b"")?;
-        synced_dir(heads)?;
         self.laying = false;
         Ok(())
     }
@@ -597,28 +577,6 @@ impl Log {
             };
             let here = Origin { segment: n, at };
             let blob = match head {
-                Head::Blob {
-                    id,
-                    kind,
-                    len,
-                    encoded,
-                    crc,
-                } => Some((id, kind, len, encoded, crc, 0, here, None)),
-                Head::Copy {
-                    id,
-                    kind,
-                    len,
-                    encoded,
-                    crc,
-                    origin_segment,
-                    origin_at,
-                } => {
-                    let origin = Origin {
-                        segment: origin_segment,
-                        at: origin_at,
-                    };
-                    Some((id, kind, len, encoded, crc, 0, origin, None))
-                }
                 Head::Framed {
                     id,
                     kind,
@@ -840,22 +798,17 @@ impl Log {
     fn write_summary(&mut self, n: u64, was: Option<Summary>, now: Summary) -> Result<()> {
         let mut rows = self.rows();
         rows.put(key(ROW_SUMMARY, &[&n.to_be_bytes()]), encoded(&now));
-        let (worn_was, worn_now) = (was.and_then(|was| was.worn()), now.worn());
-        if worn_was != worn_now {
-            if let Some(rank) = worn_was {
-                rows.delete(worn_key(rank, n));
-            }
-            if let Some(rank) = worn_now {
-                rows.put(worn_key(rank, n), Vec::new());
-            }
+        let worn = was.is_some_and(|was| was.worn());
+        match (worn, now.worn()) {
+            (false, true) => rows.put(worn_key(n), Vec::new()),
+            (true, false) => rows.delete(worn_key(n)),
+            (true, true) | (false, false) => {}
         }
         drop(rows);
-        if let Some(rank) = worn_was {
-            self.worn.remove(&(rank, n));
-        }
-        if let Some(rank) = worn_now {
-            self.worn.insert((rank, n));
-        }
+        match now.worn() {
+            true => self.worn.insert(n),
+            false => self.worn.remove(&n),
+        };
         let created = u64::from(was.is_none());
         let was = was.unwrap_or_default();
         self.totals(|totals| {
@@ -964,7 +917,6 @@ impl Log {
         self.adjust(logged.segment, |summary| {
             summary.live += logged.size();
             summary.records += 1;
-            summary.whole += u64::from(logged.unframed());
         })?;
         let old = self.blob(&id)?;
         let awaiting = self.awaited.get(&id).copied();
@@ -1000,7 +952,6 @@ impl Log {
             summary.live = summary.live.saturating_sub(old.size());
             summary.dead += old.size();
             summary.records -= 1;
-            summary.whole -= u64::from(old.unframed());
         })?;
         let at = key(
             ROW_HELD,
@@ -1217,6 +1168,7 @@ impl Log {
         frames::header(&self.framed.join(crate::name_of(id)), id)
     }
 
+    #[cfg(test)]
     pub(in crate::store) fn ids(&self) -> Result<Vec<BlobId>> {
         let rows = self.rows.range(&[ROW_BLOB], &[ROW_BLOB + 1], None, false)?;
         let mut ids = rows
@@ -1570,31 +1522,6 @@ impl Log {
         self.bury_one(id)
     }
 
-    fn adopt_doomed(&mut self) -> Result<Option<PathBuf>> {
-        let path = self.dir.join(DOOMED);
-        let text = match fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        let mut doomed = BTreeSet::new();
-        for line in text.lines() {
-            let (op, name) = line.split_at(line.len().min(1));
-            let Some(id) = super::super::named(name) else {
-                continue;
-            };
-            match op {
-                "+" => doomed.insert(id),
-                "-" => doomed.remove(&id),
-                _ => false,
-            };
-        }
-        for id in &doomed {
-            self.doom(id)?;
-        }
-        Ok(Some(path))
-    }
-
     fn bury_one(&mut self, id: &BlobId) -> Result<()> {
         let Some(row) = self.blob(id)? else {
             self.undoomed(id);
@@ -1605,10 +1532,6 @@ impl Log {
         self.entomb(*id, row.logged.origin, targets)?;
         self.undoomed(id);
         Ok(())
-    }
-
-    pub(in crate::store) fn bury_legacy(&mut self, id: &BlobId) -> Result<()> {
-        self.entomb(*id, LEGACY, Vec::new())
     }
 
     /// A tomb opens no new segment, which takes disk writes a block would wait for: the next record a
@@ -1726,21 +1649,18 @@ impl Log {
         self.active
     }
 
-    fn worn_rows(&self) -> Result<BTreeSet<(u8, u64)>> {
+    fn worn_rows(&self) -> Result<BTreeSet<u64>> {
         let rows = self.rows.range(&[ROW_WORN], &[ROW_WORN + 1], None, false)?;
         let segment = |row: &[u8]| {
             u64::from_be_bytes(row[2..10].try_into().expect("a worn row names a segment"))
         };
-        Ok(rows
-            .iter()
-            .map(|(row, _)| (row[1], segment(row)))
-            .collect())
+        Ok(rows.iter().map(|(row, _)| segment(row)).collect())
     }
 
-    /// The first `most` worn segments, the most wasted first. A store may hold as many as it has
+    /// The first `most` worn segments, the oldest first. A store may hold as many as it has
     /// segments, so a walk over all of them here would make a block wait longer the more was released.
     pub(in crate::store) fn worn(&self, most: usize) -> Vec<u64> {
-        self.worn.iter().take(most).map(|(_, n)| *n).collect()
+        self.worn.iter().take(most).copied().collect()
     }
 
     fn under(&self, tag: u8, n: u64) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
@@ -1794,8 +1714,8 @@ impl Log {
         Ok(())
     }
 
-    /// Points the index at one copy; whether it moved an older build's file in.
-    pub(super) fn land(&mut self, copied: Copied) -> Result<bool> {
+    /// Points the index at one copy.
+    pub(super) fn land(&mut self, copied: Copied) -> Result<()> {
         match copied {
             Copied::Record { id, from, copy } => {
                 self.reach(copy.segment, copy.at + copy.size())?;
@@ -1806,8 +1726,7 @@ impl Log {
                 };
                 let now = self.blob(&id)?.map(|row| row.logged);
                 let still = now == Some(from) && (!new_delta || base_held);
-                self.land_record(id, copy, still)?;
-                Ok(false)
+                self.land_record(id, copy, still)
             }
             Copied::Tomb {
                 put,
@@ -1816,27 +1735,7 @@ impl Log {
                 size,
             } => {
                 self.reach(to.0, to.1 + size)?;
-                self.landed_tomb(put, from, to)?;
-                Ok(false)
-            }
-            Copied::Moved {
-                id,
-                kind,
-                copy,
-                path,
-            } => {
-                self.reach(copy.segment, copy.at + copy.size())?;
-                let copy = Logged {
-                    kind: self.kind(&kind)?,
-                    ..copy
-                };
-                let fresh = path.is_file() && !self.holds(&id)?;
-                self.land_record(id, copy, fresh)?;
-                let moved = self.holds(&id)?;
-                if moved {
-                    self.leave(&path)?;
-                }
-                Ok(moved)
+                self.landed_tomb(put, from, to)
             }
         }
     }
@@ -1917,9 +1816,8 @@ impl Log {
     pub(in crate::store) fn strays(&mut self, round: Round, copier: &mut Copier) -> Result<()> {
         self.written(copier)?;
         for copied in round.copies {
-            let (id, copy) = match copied {
-                Copied::Record { id, copy, .. } | Copied::Moved { id, copy, .. } => (id, copy),
-                Copied::Tomb { .. } => continue,
+            let Copied::Record { id, copy, .. } = copied else {
+                continue;
             };
             self.adjust(copy.segment, |summary| summary.dead += copy.size())?;
             self.stray(id, copy.origin, copy.segment)?;
@@ -2036,8 +1934,8 @@ impl Log {
         for (row, _) in held {
             rows.delete(row);
         }
-        if let Some(rank) = summary.worn() {
-            rows.delete(worn_key(rank, n));
+        if summary.worn() {
+            rows.delete(worn_key(n));
         }
         rows.delete(key(ROW_SUMMARY, &[&segment]));
         rows.delete(key(
@@ -2046,9 +1944,7 @@ impl Log {
         ));
         rows.delete(key(ROW_OPEN, &[&segment]));
         drop(rows);
-        if let Some(rank) = summary.worn() {
-            self.worn.remove(&(rank, n));
-        }
+        self.worn.remove(&n);
         self.totals(|totals| {
             totals.segments = totals.segments.saturating_sub(1);
             totals.segment_bytes = totals.segment_bytes.saturating_sub(summary.len);
@@ -2140,8 +2036,8 @@ impl Log {
         for (row, _) in all(ROW_WORN) {
             from_maps.insert(format!("worn {row:?}"));
         }
-        for (rank, n) in &self.worn {
-            from_segments.insert(format!("worn {:?}", worn_key(*rank, *n)));
+        for n in &self.worn {
+            from_segments.insert(format!("worn {:?}", worn_key(*n)));
         }
         Indexed {
             tombs,
@@ -2212,14 +2108,4 @@ impl Flush {
     pub(in crate::store) fn write(self) -> Result<()> {
         self.rows.commit(self.token)
     }
-}
-
-fn drop_heads(heads: &Path) -> Result<()> {
-    for entry in fs::read_dir(heads)? {
-        let entry = entry?;
-        if entry.file_name() != INDEXED {
-            fs::remove_file(entry.path())?;
-        }
-    }
-    Ok(())
 }

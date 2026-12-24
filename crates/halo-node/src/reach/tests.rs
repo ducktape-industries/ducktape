@@ -77,7 +77,6 @@ fn laneless(
     admission: Option<Arc<dyn halo::Admission>>,
 ) -> Halo {
     let config = halo::Config {
-        chain: CHAIN.to_owned(),
         egress_bytes_per_sec: None,
         udp,
         queues: halo::Queues::default(),

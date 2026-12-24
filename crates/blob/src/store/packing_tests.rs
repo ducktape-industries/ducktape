@@ -590,36 +590,6 @@ fn a_put_again_lifts_the_doom_before_it_returns() {
     );
 }
 
-#[test]
-fn a_doom_is_a_row_and_an_older_builds_journal_is_adopted_at_open() {
-    let dir = tempfile::tempdir().unwrap();
-    let journal = dir.path().join(SEGMENTS).join("doomed");
-    let id = {
-        let blobs = sized(dir.path());
-        let versions = put_versions(&blobs, 30);
-        packed_all(&blobs);
-        let base = a_base(&blobs, &versions);
-        let id = versions[base].0;
-        blobs.remove(&id).unwrap();
-        assert!(blobs.log().doomed(&id).unwrap());
-        assert!(!journal.exists(), "a removal writes no journal");
-        blobs.log().undoom(&id).unwrap();
-        blobs.promote(Stage::default()).unwrap();
-        id
-    };
-    fs::write(&journal, format!("+{}\n", crate::name_of(&id))).unwrap();
-    let blobs = sized(dir.path());
-    assert!(
-        blobs.log().doomed(&id).unwrap(),
-        "the journal's doom is adopted"
-    );
-    assert!(!journal.exists(), "the adopted journal is gone");
-    assert!(
-        blobs.has(&id).unwrap(),
-        "a doomed base stays while a delta names it"
-    );
-}
-
 /// Review 460 #3: a refill takes a bounded page of the log under its lock, and a cursor at the end
 /// finds only what was written since.
 #[test]
@@ -669,8 +639,8 @@ fn a_record_written_after_a_refill_reached_the_copied_stream_is_packed() {
     );
 }
 
-/// Review 460 (48eee062) #1: a delta whose base is no longer held when an older build's store lays
-/// its index (a failed round's durable copy, its base unpinned and removed) gives way to the blob's
+/// Review 460 (48eee062) #1: a delta whose base is no longer held when a store lays its
+/// index (a failed round's durable copy, its base unpinned and removed) gives way to the blob's
 /// whole record.
 #[test]
 fn a_delta_whose_base_went_gives_way_to_its_whole_record_at_reopen() {

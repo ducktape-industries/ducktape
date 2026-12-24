@@ -46,15 +46,6 @@ fn the_deciding_epoch_selects_one_pair_independent_of_activation() {
     );
 }
 
-fn asked(at: &At) -> ProtocolAt {
-    ProtocolAt {
-        network: at.network.clone(),
-        genesis: at.genesis,
-        close: at.close,
-        opening: at.opening,
-    }
-}
-
 fn signed(key: ed25519::PrivateKey, block: &Block) -> Certificate {
     let seats = Set::try_from(vec![key.public_key()]).unwrap();
     let roster = consensus::Roster::new(NETWORK.as_bytes().to_vec(), Some(key), |_| None);
@@ -74,6 +65,11 @@ fn signed(key: ed25519::PrivateKey, block: &Block) -> Certificate {
             signatures: vec![vote.attestation.signature],
         },
     }
+}
+
+fn sealed(history: &History) -> Option<Sealed> {
+    let sealed = history.db.get(SEALED).unwrap();
+    sealed.map(|bytes| stored::decode(&bytes).unwrap())
 }
 
 #[test]
@@ -162,7 +158,7 @@ fn only_the_signed_child_releases_the_written_proof_and_pruning_cannot_replace_i
         drop(other);
         let other = History::open(&unstamped).unwrap();
         assert!(other.waiting().unwrap().is_none());
-        assert!(other.protocol_at(asked(&at)).await.unwrap().is_none());
+        assert!(sealed(&other).is_none());
         kept.prepare(waiting).await.unwrap();
         drop(kept);
         let kept = History::open(&file).unwrap();
@@ -177,7 +173,7 @@ fn only_the_signed_child_releases_the_written_proof_and_pruning_cannot_replace_i
         kept.protocol_opening(&later, Some(&certificate))
             .await
             .unwrap();
-        assert!(kept.protocol_at(asked(&at)).await.unwrap().is_none());
+        assert!(sealed(&kept).is_none());
         let mut wrong = block.clone();
         wrong.time += 1;
         assert!(
@@ -202,7 +198,8 @@ fn only_the_signed_child_releases_the_written_proof_and_pruning_cannot_replace_i
         kept.forget_closes(&[at.close]).unwrap();
         drop(kept);
         let kept = History::open(&file).unwrap();
-        let answer = kept.protocol_at(asked(&at)).await.unwrap().unwrap();
+        let answer = sealed(&kept).unwrap();
+        assert_eq!(answer.at, at);
         assert_eq!(answer.place, PLACE);
         reader::check(&answer, &trust, &block);
         let (_, accepted) = trust.read(PLACE, &answer.proved).unwrap();
@@ -212,26 +209,6 @@ fn only_the_signed_child_releases_the_written_proof_and_pruning_cannot_replace_i
         };
         assert_eq!(row.key, START.as_bytes().to_vec());
         assert!(matches!(&row.found, light::Found::Written { value: held, .. } if held == &value));
-        for other in [
-            ProtocolAt {
-                network: "other".into(),
-                ..asked(&at)
-            },
-            ProtocolAt {
-                genesis: [1; 32],
-                ..asked(&at)
-            },
-            ProtocolAt {
-                close: at.close + 1,
-                ..asked(&at)
-            },
-            ProtocolAt {
-                opening: at.opening + 1,
-                ..asked(&at)
-            },
-        ] {
-            assert!(kept.protocol_at(other).await.unwrap().is_none());
-        }
         let descriptor = Descriptor {
             network: NETWORK.into(),
             time: 0,

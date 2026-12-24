@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, num::NonZeroU64, ops::Range};
 use abi::{Entry, Root};
 use commonware_cryptography::sha256::Digest;
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
-use state::{Commitment, Error, Op, Storage, Store, commitment_name, digest};
+use state::{Adoption, Commitment, Error, Op, Storage, Store, commitment_name, digest};
 
 fn writes(height: u64) -> BTreeMap<Vec<u8>, Option<Vec<u8>>> {
     (0..32u64)
@@ -87,12 +87,13 @@ fn a_cut_resumes_at_the_next_operation_and_adopts_the_held_root() {
         assert_eq!(commitment.root().unwrap(), Root(target.root.0));
         assert_eq!(commitment.height().unwrap(), Some(127));
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::adopt(
+        let store = Store::adopt_from(
             context.child("adopt"),
             "joined",
             Storage::open(dir.path()).unwrap(),
             127,
             BTreeMap::from([("p".to_owned(), commitment)]),
+            &mut Adoption::default(),
         )
         .await
         .unwrap();

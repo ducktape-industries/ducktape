@@ -1,7 +1,7 @@
 //! halo over QUIC. Each node presents a self-signed certificate made from its ed25519 node key and
-//! offers `ducktape-halo/<chain id>`, then the bare `ducktape-halo` for one release; a coordinator,
-//! which serves every network, and its dialers offer `ducktape-coordinator` alone. A server takes
-//! any key's certificate; a dialer takes only the seated key it meant to reach.
+//! offers `ducktape-halo` whatever its network, since a node also links to a linked network's peers; a
+//! coordinator and its dialers offer `ducktape-coordinator` alone. A server takes any key's
+//! certificate; a dialer takes only the seated key it meant to reach.
 
 use std::fmt;
 use std::net::SocketAddr;
@@ -21,16 +21,8 @@ use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
 
 use crate::members::Members;
 
-pub const ALPN: &[u8] = b"ducktape-halo";
 pub const COORDINATING: &[u8] = b"ducktape-coordinator";
 
-pub fn alpn(chain: &str) -> Vec<u8> {
-    [ALPN, b"/", chain.as_bytes()].concat()
-}
-
-fn offered(chain: &str) -> Vec<Vec<u8>> {
-    vec![alpn(chain), ALPN.to_vec()]
-}
 const NAME: &str = "ducktape-halo";
 pub const IDLE: Duration = Duration::from_secs(30);
 const KEEP_ALIVE: Duration = Duration::from_secs(10);
@@ -315,7 +307,7 @@ pub async fn counted(connection: quinn::Connection, held: Held) {
 fn server(
     certified: &Certified,
     members: &Arc<Members>,
-    alpns: &[Vec<u8>],
+    alpn: &[u8],
 ) -> Result<quinn::ServerConfig, Error> {
     let admit = Admit {
         members: members.clone(),
@@ -329,7 +321,7 @@ fn server(
             vec![certified.cert.clone()],
             PrivateKeyDer::Pkcs8(certified.key.clone_key()),
         )?;
-    crypto.alpn_protocols = alpns.to_vec();
+    crypto.alpn_protocols = vec![alpn.to_vec()];
     let crypto = QuicServerConfig::try_from(crypto)?;
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(crypto));
     server.transport_config(transport(IDLE, KEEP_ALIVE));
@@ -340,7 +332,7 @@ pub struct Quic {
     endpoint: quinn::Endpoint,
     certified: Arc<Certified>,
     members: Arc<Members>,
-    alpns: Vec<Vec<u8>>,
+    alpn: &'static [u8],
 }
 
 impl Quic {
@@ -348,12 +340,10 @@ impl Quic {
         udp: impl Into<Udp>,
         identity: &PrivateKey,
         members: Arc<Members>,
-        chain: &str,
     ) -> Result<Quic, Error> {
         let certified = Arc::new(certified(identity)?);
-        let alpns = offered(chain);
-        let server = server(&certified, &members, &alpns)?;
-        Quic::on(udp.into(), certified, members, alpns, server)
+        let server = server(&certified, &members, NAME.as_bytes())?;
+        Quic::on(udp.into(), certified, members, NAME.as_bytes(), server)
     }
 
     pub fn coordinating(
@@ -362,17 +352,16 @@ impl Quic {
         members: Arc<Members>,
     ) -> Result<Quic, Error> {
         let certified = Arc::new(certified(identity)?);
-        let alpns = vec![COORDINATING.to_vec()];
-        let mut server = server(&certified, &members, &alpns)?;
+        let mut server = server(&certified, &members, COORDINATING)?;
         server.migration(false);
-        Quic::on(udp.into(), certified, members, alpns, server)
+        Quic::on(udp.into(), certified, members, COORDINATING, server)
     }
 
     fn on(
         udp: Udp,
         certified: Arc<Certified>,
         members: Arc<Members>,
-        alpns: Vec<Vec<u8>>,
+        alpn: &'static [u8],
         server: quinn::ServerConfig,
     ) -> Result<Quic, Error> {
         let runtime = quinn::default_runtime()
@@ -391,7 +380,7 @@ impl Quic {
             endpoint,
             certified,
             members,
-            alpns,
+            alpn,
         })
     }
 
@@ -400,8 +389,8 @@ impl Quic {
             Udp::Abstract(socket),
             self.certified.clone(),
             self.members.clone(),
-            self.alpns.clone(),
-            server(&self.certified, &self.members, &self.alpns)?,
+            self.alpn,
+            server(&self.certified, &self.members, self.alpn)?,
         )
     }
 
@@ -446,9 +435,9 @@ impl Quic {
         if !self.reaches(&at) {
             return Err(Error::OtherFamily);
         }
-        let alpns = match &expected {
-            Some(key) if self.members.coordinating(key) => vec![COORDINATING.to_vec()],
-            _ => self.alpns.clone(),
+        let alpn = match &expected {
+            Some(key) if self.members.coordinating(key) => COORDINATING,
+            _ => self.alpn,
         };
         let admit = Admit {
             members: self.members.clone(),
@@ -463,7 +452,7 @@ impl Quic {
                 vec![self.certified.cert.clone()],
                 PrivateKeyDer::Pkcs8(self.certified.key.clone_key()),
             )?;
-        crypto.alpn_protocols = alpns;
+        crypto.alpn_protocols = vec![alpn.to_vec()];
         let crypto = QuicClientConfig::try_from(crypto)?;
         let mut client = quinn::ClientConfig::new(Arc::new(crypto));
         client.transport_config(transport(IDLE, KEEP_ALIVE));
@@ -522,7 +511,7 @@ mod tests {
         runtime::Runner::default().start(|_| async move {
             let udp = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
             let identity = PrivateKey::from_seed(1);
-            let quic = Quic::bind(udp, &identity, Arc::new(Members::default()), "test").unwrap();
+            let quic = Quic::bind(udp, &identity, Arc::new(Members::default())).unwrap();
             let port = quic.local().unwrap().port();
             let toward = SocketAddr::from(([127, 0, 0, 1], 9));
             let leaves = SocketAddr::from(([127, 0, 0, 1], port));
@@ -559,14 +548,5 @@ mod tests {
         assert!(!closed.unreached(), "the member closed the dial itself");
         assert!(!Error::Unkeyed.unreached(), "the member answered keyless");
         assert!(!Error::OtherFamily.unreached(), "a local fault");
-    }
-
-    #[test]
-    fn a_node_offers_its_chain_first_and_the_bare_alpn_for_one_release() {
-        let offered = offered("duckpond");
-        assert_eq!(
-            offered,
-            vec![b"ducktape-halo/duckpond".to_vec(), ALPN.to_vec()]
-        );
     }
 }

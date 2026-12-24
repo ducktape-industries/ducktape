@@ -361,7 +361,6 @@ fn judged_chain<E: Context>(
         .route(route::TX_FIND, post(tx_find::<E>))
         .route(route::PROVE, post(prove::<E>))
         .route(route::PROVE_PINNED, post(prove_pinned::<E>))
-        .route(route::PROVE_PROTOCOL, post(prove_protocol::<E>))
         .route(route::PROVE_CHANGES, post(prove_changes::<E>))
         .merge(more)
         .route_layer(axum::middleware::from_fn_with_state(
@@ -1945,24 +1944,6 @@ async fn prove<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<light::Pr
     }
     match ctx.prove(asked).await {
         Ok(proved) => proven(proved),
-        Err(error) => failed(error),
-    }
-}
-
-async fn prove_protocol<E: Context>(
-    ctx: Ctx<E>,
-    Capped(body): Capped,
-) -> Reply<crate::wire::ProtocolProof> {
-    let at = match abi::decode(&body) {
-        Ok(at) => at,
-        Err(refusal) => return Reply::Refused(refusal),
-    };
-    match ctx.prove_protocol(at).await {
-        Ok(Some(proof)) => Reply::Answered(proof),
-        Ok(None) => Reply::Refused(Refusal::new(
-            reason::NOT_FOUND,
-            "this node holds no first protocol proof for that ledger and block pair".to_owned(),
-        )),
         Err(error) => failed(error),
     }
 }

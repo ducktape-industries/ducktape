@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use commonware_runtime::{Runner as _, Supervisor as _, tokio};
-use state::{Commitment, Storage, Store, Writes, commitment_name};
+use state::{Adoption, Commitment, Storage, Store, Writes, commitment_name};
 
 const PROGRAMS: u64 = 4;
 const BLOCKS: u64 = 48;
@@ -100,12 +100,13 @@ fn a_commitment_copied_between_two_commits_opens_at_the_root_it_had_at_the_copy(
             .map(|(program, commitment)| (program.clone(), commitment.root().unwrap()))
             .collect::<BTreeMap<_, _>>();
         let storage = Storage::open(&copy_dir.join("state")).unwrap();
-        let store = Store::adopt(
+        let store = Store::adopt_from(
             context.child("adopted"),
             "s",
             storage,
             BLOCKS - 1,
             commitments,
+            &mut Adoption::default(),
         )
         .await
         .unwrap();

@@ -194,7 +194,7 @@ fn a_release_on_a_line_logs_no_blob_unlink_failed() {
             body: b"stuck on disk".to_vec(),
         };
         host.apply(block(5, vec![Step::Op(put)])).await.unwrap();
-        let file = dir.path().join("blobs").join(blob::name_of(&id));
+        let file = dir.path().join("blobs/big").join(blob::name_of(&id));
         std::fs::create_dir(&file).unwrap();
         std::fs::write(file.join("inside"), b"no remove_file takes a directory").unwrap();
         let release = HostOp::BlobRelease(id);

@@ -85,7 +85,6 @@ impl Mesh {
         udp: std::net::UdpSocket,
         peers: Vec<String>,
         local: Option<LocalRoute>,
-        chain_id: String,
         light: Option<Arc<LightNode>>,
         tunnels: [Tunnel; 2],
         moving: watch::Sender<u64>,
@@ -93,7 +92,6 @@ impl Mesh {
         connections: Arc<Connections>,
     ) -> Result<Mesh> {
         let config = halo::Config {
-            chain: chain_id,
             egress_bytes_per_sec: None,
             udp: udp.into(),
             queues: halo::Queues::default(),

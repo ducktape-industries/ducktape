@@ -39,7 +39,6 @@ pub enum Kept {
 /// A member of a network, and the coordinators that introduce this computer to it.
 pub(crate) struct Meeting {
     pub(crate) node: PublicKey,
-    pub(crate) network: String,
     pub(crate) coordinators: Vec<Seat>,
     pub(crate) proof: Option<Vec<u8>>,
 }
@@ -109,7 +108,6 @@ impl Meeting {
     pub(crate) fn invited(pass: &Pass, device: &PublicKey) -> Result<Meeting> {
         Ok(Meeting {
             node: node_of(pass)?,
-            network: pass.signed.access.chain.clone(),
             coordinators: coordinator_seats(&listed_in(pass)),
             proof: pass.invited(device.as_ref()).map(|proof| proof.write()),
         })
@@ -162,12 +160,10 @@ async fn introduced<E: commonware_runtime::Metrics>(
 ) -> Result<Reached> {
     let Meeting {
         node,
-        network,
         coordinators,
         proof,
     } = meeting;
     let config = halo::Config {
-        chain: network,
         egress_bytes_per_sec: None,
         udp,
         queues: halo::Queues::default(),

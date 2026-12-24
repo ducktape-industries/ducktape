@@ -1639,8 +1639,8 @@ links in as any unseated key links to a network's node
 residents need; before founding it takes none), and over the lane it gets what the node's own door
 serves anyone at that address, whose authority is signatures and read lists, not the link. Its
 `GET /v1/access` answers its access info (`node_seal::reach`): its key, the
-chain its halo links under and the coordinators with their sequence, signed by the node, as one
-`ducktape-access:` text; `?after=<sequence>` waits until the list is newer. That text is fixed. An app
+name of its network (`setup` before its founding) and the coordinators with their
+sequence, signed by the node, as one `ducktape-access:` text; `?after=<sequence>` waits until the list is newer. That text is fixed. An app
 also reads `ducktape-home:` text, which may gain fields and ways to a coordinator: a node with more to
 say answers it beside this one, to an app whose request says it reads it. Its signing and
 proofs sit behind node-seal's feature `reach` (Ed25519 links aws-lc, which a phone's NDK may not
@@ -1770,7 +1770,8 @@ that name, so a symlinked one (`/lib64` to `usr/lib`) stays where programs look
 for it. The asks that name a `Scope` or none
 (`Run`, `Start`, `RunWithin`, `StartKept` and their kin) are still read, each as
 the env it meant: a scope's as `Folder`, none as the placement's own,
-unconfined. A confined env's workdir asks are answered by a child of the halo's
+unconfined. The workspace program of a network founded before 19 December 2026
+sends them to whatever halo it stands on. A confined env's workdir asks are answered by a child of the halo's
 own program under its folder's rules, and a command it starts is read and stopped
 only within that env). Every placement may read its own `Placement` and the `process` asks its
 halo takes (`process.takes`, their tags in ascending order), ask for a proof at
@@ -2165,7 +2166,10 @@ still reach the node directly. `GET /v1/halo/self` answers `Unregistered`,
 `Unaddressed` (it cleared its address), `Dialing { at }`, `Reached { at }`
 or `Unreachable { at, reason }`.
 
-A node takes a halo connection from any key whose certificate holds a
+A node offers and dials halo's QUIC under one ALPN, `ducktape-halo`, whatever its
+network, since it also links to a linked network's peers. What a link is with is the
+far end's node key, which a dialer pins; no name tells one network's nodes from
+another's. A node takes a halo connection from any key whose certificate holds a
 well-formed node key, the way its `/v1` surface takes any client: the key may
 open streams and send datagrams on the lanes the node serves capped below
 `Critical`, at no higher a class than that cap. A lane capped `Critical`
@@ -2839,15 +2843,13 @@ exit code, a summary line, the log's tail, each `Files` folder's files as
 chunks by their path in the tree, each saying whether the run left it
 executable by its owner, and each `Blobs` folder's files as held blobs of its
 kind (`{path, blob, size}`), so code a run builds is held as kind `program`
-under its code id with no put of its bytes through a block. A guest that asks
-the older `Next` is answered `Kept`, the same answer without the files' modes.
-What a run keeps, and what its kept files mean, is the guest's: compute keeps
+under its code id with no put of its bytes through a block. What a run keeps, and what its kept files mean, is the guest's: compute keeps
 `out`, and the packs of the commits a run made, which a step of its own writes
 (programs `crates/halo-extension-compute`).
 
 A confined run, and every command a program starts in an env (`KeptIn`,
 `AskingIn`, a fully confined `RunIn`, and the older `Start`, `StartWithin`,
-`StartKept`), is kept by a keeper of its own: the halo's running program started
+`StartKept`, `StartAsking`), is kept by a keeper of its own: the halo's running program started
 as `halo keep` in a session of its own, which holds a folder for the command's
 life, writes its output there or into the log it is given, takes a stop through
 the folder's FIFO and leaves the command's end there. An env's command is
@@ -2861,8 +2863,8 @@ or command outlives a change of its slot's code and the halo's own restart, and
 a halo told to stop lets go of its keepers at once; the node's systemd unit
 carries `KillMode=process`, so stopping it stops the halo alone. On its first ask a halo
 takes up every command kept in its placement's `kept` folder under the id it was
-started with, so `Next` and `Stop` reach it as before and `Held { name }` finds
-a `StartKept` one by its name. A running command is never cleared; an end no ask
+started with, so `NextIn` and `StopIn` reach it as before and `Held { name }`
+finds it by its name. A running command is never cleared; an end no ask
 read through a whole halo life, or a folder whose record does not read, is
 cleared at the next start. A confined run is found by its name with
 `Held { name }`, answered with its `Started` (under a new id) or none, and waited
@@ -2870,12 +2872,12 @@ on as before: on its first confined ask a halo marks every run folder it finds
 `unclaimed`, `Held` claims one, and one still unclaimed at the next start, or
 whose ask or end does not read, is stopped and cleared. The end of a named command or
 of a confined run is let go only once a run that was told it ended well, its
-frames landed: until then `Held` finds it and `Next` answers it again, across a
+frames landed: until then `Held` finds it and `NextIn` or `NextFiles` answers it again, across a
 change of code and a restart, a confined run's end being all its folder still
 holds. An end is told as its answer is handed to the program, so one that came
 only as the run ended was told to no one. A stop reaches a confined run whatever
 it is doing: one stopped while it places its inputs, waits on its node or puts what it left ends `Cancelled`
-and keeps nothing. A command that ends is answered whole (`Next`, its stdout and stderr
+and keeps nothing. A command that ends is answered whole (`NextIn`, its stdout and stderr
 apart), or a background one writes both into its log as they come; it answers
 the `pid` its keeper started it as, written in its folder, and is stopped by its
 id. Ids count on in a `numbered` file in the placement's folder, shared by its
@@ -2885,13 +2887,13 @@ kept is its own: once its slot leaves this computer its commands are stopped and
 cleared, and on each reconcile the halo stops and clears what a folder no slot
 places here any more kept (`kept` and `compute/runs`), every such folder on its
 first reconcile, when it also removes each folder of `process-logs` that names
-no folder of a placement (those of the earlier per-placement-id logs included). A whole `Run` or `RunWithin` is the halo's
+no folder of a placement (those of the earlier per-placement-id logs included). A whole `RunIn` that is not fully confined is the halo's
 own child and dies with it. The halo lets a confined run go, and stops it, only
 once its slot leaves this computer or asks for grants it doesn't accept. A name
-is its own until its end is told: a second `Steps` or `StartKept` under it
+is its own until its end is told: a second `Steps`, `KeptIn` or `AskingIn` under it
 before then is refused.
 
-A shell command started to take asks (`StartAsking`) is kept the same way and
+A shell command started to take asks (`AskingIn`) is kept the same way and
 is given an asks folder, `asks` in its kept folder (a confined command may write
 in it, never replace it or anything above it), named to it in `DUCKTAPE_WORKSPACE`, with
 `ducktape` (the halo's own program, which a confined command reads and runs but
@@ -2900,14 +2902,14 @@ this repository but three verbs, `call <program> <op>`, `query <program> <query>
 and `blob put <kind> <path>`, each of which writes an ask (a put first copies its file in, read as the command itself reads it),
 wake the halo through the folder's `asks` FIFO and wait on a FIFO of their own,
 so no unix socket is needed where a confined shell may open none. An ask is named
-by its place, one after the highest in the folder, so `Next` answers the first
+by its place, one after the highest in the folder, so `NextIn` answers the first
 asked first, and goes on in that order after a restart. It answers one whole ask
 at a time, as `Asked { ask, body }`, reading no link, until the program
-answers it with `Answer`: a command's asks take effect in the order it made
+answers it with `AnswerIn`: a command's asks take effect in the order it made
 them, and one that waits holds those behind it. The command's keeper holds
 `running` in the folder for as long as the command runs, and an asker waits on it
 beside its answer: whatever still waits when the command ends, its own children
-left behind included, ends with it and says so. `PutAsked` (Shell and Submit) links the copied file in
+left behind included, ends with it and says so. `PutAskedIn` (Shell and Submit) links the copied file in
 as a blob the node puts and answers its bundle, blob, framed length and size; the
 copy stays until its ask is answered, so an ask heard again can be put again.
 An ask unanswered when the halo restarts is heard again, and the folder goes
@@ -2956,7 +2958,7 @@ program's Bundle query with the uploader's signer and re-asks on change events.
 
 ```sh
 ducktape status                         # height, tip, root, epoch, identity, role bindings
-ducktape wallet new alice               # a user key, ML-DSA-65 unless --scheme ed25519; its password from DUCKTAPE_PASSWORD or a prompt that asks twice; prints its public key, then the 24 recovery words, once
+ducktape wallet new alice               # a user key, ML-DSA-65 unless --scheme ed25519; its password from DUCKTAPE_PASSWORD or a prompt that asks twice; prints its public key, then the 24 recovery words, once. The first one signs; a later one, new or imported, says which wallet stays active
 ducktape wallet import alice --scheme ml_dsa65  # the key its 12 or 24 words are, under the scheme `wallet new` said; the words from a prompt or stdin, never an argument
 ducktape schema                         # every program the network runs, and what each is for
 ducktape schema identity                # a program's ops and queries, a line each
@@ -2975,7 +2977,6 @@ ducktape programs                       # every program and its code blob
 ducktape blob get sha256:…              # a blob's framed bytes
 ducktape blob put code.wasm --kind program --wait  # put a bundle, print its ids, wait until it is held
 ducktape blob read sha256:… out.tar     # a files file object (files stat's node.file) into a local file, its chunks over --streams streams [default: CPU count], each checked against its id
-ducktape blob unpack                    # with the node stopped, every blob back as one file, for an older build
 ```
 
 A program is named as `ducktape schema` lists it: the ones a network can't do
@@ -3942,15 +3943,12 @@ live ones is copied forward and deleted on the next block. A larger blob is its
 own file (`blobs/big/`) of independent zstd frames of 1 MiB with an index at
 its end, so a range read decodes only the frames it covers. A blob's bytes are
 checked against its id once, as the node keeps them; a read checks each record's
-and frame's own checksum, and a file an older build left against its id. A blob
-whose bytes fail those checks is not here (`blob_damaged`): its row goes, reads
-answer that the node lacks it, and the node fetches it again from a member that
-holds it, as any blob it lacks. A segment or file that is gone, or that the disk
-does not read, is the same finding. A node
-started on a workspace an older build left reads its one file per blob where it
-lies and moves them into segments, at most 16 MiB of them a block. Before an
-older build starts on the same workspace, `ducktape blob unpack`, run with the
-node stopped, writes every blob back as one framed file.
+and frame's own checksum. A record is whole, in zstd frames of 1 MiB, or a delta;
+a segment's record of any other form is damage. A blob whose bytes fail those
+checks is not here (`blob_damaged`): its row goes, reads answer that the node
+lacks it, and the node fetches it again from a member that holds it, as any blob
+it lacks. A segment that is gone, or that the disk does not read, is the same
+finding.
 
 Where each blob lies, the tombstones still needed and each segment's accounting
 are rows of a database of their own (`blobs/index`), committed only after the
@@ -3963,18 +3961,15 @@ segment a tidy drained, is removed only once those rows are written, and a row
 records it until then, so a start removes what a stop left. A start reads the rows and only the segments
 a stop can have left ahead of them, not every segment it retains. A larger blob
 is found by its own file's header, and one still being written lies in
-`blobs/.framing`, which a start removes. A workspace an older build left lays
-its rows once by scanning its segments, and a start removes the per-segment
-heads such a build kept under `blobs/heads`. The laid rows are marked by
-`blobs/heads/indexed`; an older build's start removes that mark, so a node
-started again after one lays its rows anew.
+`blobs/.framing`, which a start removes. A start that finds no laid rows lays
+them by scanning the segments.
 
-With `DUCKTAPE_BLOB_PACK=1` the tidy thread also packs the segments, 2 MiB of
+The tidy thread also packs the segments, 2 MiB of
 records a round whatever the machine's speed: it rewrites a record as a zstd delta against a similar
 record of the same kind already held (chosen by its lines' smallest hashes,
 never more than 10 deltas from a whole record) where that saves a tenth. A run pays for a blob by its
 length, so a blob is kept as a delta only while it is at most 1 MiB and the blobs a read decodes under it are at
-most 16 times its bytes. The tidy thread of every node, packing or not, looks once at each record a tidy or a
+most 16 times its bytes. The tidy thread looks once at each record a tidy or a
 pack wrote, a bounded batch a round, and lays whole a delta that is past either bound, as an older build's may
 be. A row keeps how far it has looked, so what an older build writes after that is looked at when a newer one
 runs again. Once after each start the node logs `blob_refit_ended` (`ducktape::blobs`), when every delta it
@@ -3988,10 +3983,11 @@ removal of a blob some delta still names as its base waits, marked doomed by a
 row of the blob index, until its last delta goes. Then the sweep asks the state
 about it again, as about any marked blob: a doom is a hint, and one that a stop
 kept or brought back deletes nothing the state names. A start buries nothing by
-itself, and adopts an older build's `blobs/seg/doomed` journal once. The programs history packs from
-377 MB of records to 105 MB (Git's aggressive pack: 97 MB). A build without
-packing cannot read a packed record, so run `ducktape blob unpack` before
-rolling a packing node back to one.
+itself. What packing remembers to find a similar record is
+a ring of the newest 131,072 records it read, so its memory does not grow with
+the store. A history of 196,253 git objects (this repository's and the programs
+repository's) packs from 1,103 MB of records to 328 MB, where a packer that
+remembers every record gets 327 MB.
 
 A node keeps each program's compiled module under `images/` in the workspace,
 in a folder named by the fingerprint of the wasmtime engine that compiled it
@@ -4047,14 +4043,6 @@ depth-counted engine, whose indices are those of the instrumented module).
 Program builds strip function names, so an index is named against a build of
 the same source that keeps them. A unit run with `PrivateTmp=yes` keeps the file
 in its own `/tmp`.
-
-`POST /v1/prove/protocol` reads one retained proof by Borsh `ProtocolAt { network, genesis, close, opening }`.
-For the first decision imported into an existing ledger, the node proves the validators role's immutable start row and the next validator set at the last block of the deciding epoch.
-It keeps these witnesses in history outside the rolling window, binding them to the next block and its finalization certificate before serving them.
-`ProtocolProof { place, proved }` names the log and carries the signed header and a single written row.
-An opening that consensus accepts without a settlement leaves no proof, not a failed writer or a pending close to reopen.
-A different ledger or pair, or no sealed proof, returns `not_found`, never the newest proof.
-Readers must authenticate the header from their own trust anchor and check the log, key, decision and exact heights.
 
 `POST /v1/prove` answers a light client (`crates/kernel/light`): a borsh
 `Prove { program, rows }` names one program and, for each row, its key,
@@ -4306,38 +4294,13 @@ grouped by the question it answers; [`ops/README.md`](ops/README.md) covers
 the operator scripts. There is no docs site: the code and its comments are the
 record.
 
-### Egress HTTP traffic
-
-`Daemon::egress_traffic(after, limit)` reads cumulative program HTTP attempt
-counts and application payload bytes, with service rows sorted by name. The
-exclusive `next` name continues a page; zero limit returns totals without rows
-or continuation. Counters belong to the Station lifetime, surviving configuration
-reloads, service removal and calls using an older configuration. Observations
-are current and non-atomic, not retained history or frozen across pages.
-Only configured destinations and the reserved public `http` destination create
-rows; refused unknown names do not.
-
-Each actual send attempt starts one request, including connection-refused retries
-and resumed stream requests. It stays in flight through response-body EOF,
-failure or cancellation. Response heads and client/server status classes are
-counted separately from completed, failed and cancelled attempts: a completed
-body is not necessarily a successful status. A known-empty body completes at
-headers. Dropping an unread nonempty response cancels its attempt.
-
-Sent bytes count body data frames actually polled by the HTTP client, not offered
-request lengths. Received bytes count actual response chunks before whole-body
-collection or stream event splitting, including partial data before failure and
-raw resumed-stream payload. These are not TCP/TLS wire bytes, acknowledgements
-or physical connection lifetimes. Configuration reach probes, relay and crosspond
-traffic are outside this program HTTP boundary. Derive rates only from readings
-of the same Station lifetime; this accessor keeps no earlier history.
-
 ### Current traffic observations
 
 `POST /v1/traffic` takes `wire::traffic::Ask` and returns its `Page`, Borsh in
-and out like the other typed node reads. `halo_limit`, `peer_limit` and
-`egress_limit` independently bound lane/peer, member-connectivity and service
-pages. Each has its own exclusive cursor; zero returns that collection's totals
+and out like the other typed node reads: what this node itself carried. Halos send
+egress, not the node, so the page's `egress` is always empty and measures nothing;
+it stays in the shape because published apps and views read it. `halo_limit` and
+`peer_limit` independently bound lane/peer and member-connectivity pages. Each has its own exclusive cursor; zero returns that collection's totals
 with no rows or continuation, so paging one need not resend the others. A page holds
 at most `noded::wire::MOST_LISTED` rows whatever its limit asks. A lane/peer row lasts
 while the node links the peer or may dial it: a key no member goes with its last link,

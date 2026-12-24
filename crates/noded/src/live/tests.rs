@@ -375,7 +375,6 @@ fn node_in(
     let identity = PrivateKey::from_seed(seed);
     let key = identity.public_key();
     let config = halo::Config {
-        chain: "test".to_owned(),
         egress_bytes_per_sec: Some(1 << 30),
         udp: std::net::UdpSocket::bind("127.0.0.1:0").unwrap().into(),
         reach: halo::Https::shared(),
@@ -2740,7 +2739,6 @@ fn a_group_whose_first_object_comes_after_a_newer_groups_still_reaches_the_subsc
 
 fn stranger(context: &Context, seed: u64, to: &Node) -> Arc<Halo> {
     let config = halo::Config {
-        chain: "test".to_owned(),
         egress_bytes_per_sec: Some(1 << 30),
         udp: std::net::UdpSocket::bind("127.0.0.1:0").unwrap().into(),
         reach: halo::Https::shared(),

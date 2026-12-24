@@ -88,13 +88,6 @@ pub enum Taken {
 }
 
 impl Taken {
-    pub fn prediction(&self) -> Option<&Receipt> {
-        match self {
-            Taken::New(prediction) | Taken::Held(prediction) => prediction.as_ref(),
-            Taken::Unanchored => None,
-        }
-    }
-
     pub fn into_prediction(self) -> Option<Receipt> {
         match self {
             Taken::New(prediction) | Taken::Held(prediction) => prediction,

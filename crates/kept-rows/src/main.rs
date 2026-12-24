@@ -54,7 +54,7 @@ async fn run(
 ) -> kept_rows::Result<bool> {
     let bytes = std::fs::read(code).map_err(|error| format!("{code}: {error}"))?;
     let schema = schema_of(&bytes)?;
-    println!("code {}", kept_rows::code_id(&bytes));
+    println!("code {}", kept_rows::code_id(&bytes)?);
     let status = client
         .status()
         .await

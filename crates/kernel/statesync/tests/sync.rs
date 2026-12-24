@@ -181,10 +181,13 @@ async fn seal(
             .await
             .unwrap()
             .unwrap();
-        let predicted_applied = taken
-            .prediction()
-            .is_none_or(|receipt| matches!(receipt.outcome, abi::Outcome::Applied { .. }));
-        assert!(predicted_applied, "{taken:?}");
+        let predicted = taken.into_prediction();
+        assert!(
+            predicted
+                .as_ref()
+                .is_none_or(|receipt| matches!(receipt.outcome, abi::Outcome::Applied { .. })),
+            "{predicted:?}"
+        );
     }
     let tip = node.tip().unwrap();
     let block = pool.build(tip, std::iter::empty(), TIME + tip.height + 1);

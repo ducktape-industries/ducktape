@@ -1,3 +1,4 @@
+use abi::role::halo::KeptFiles;
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -354,7 +355,7 @@ async fn a_name_whose_end_was_told_starts_again_and_the_told_one_is_let_go_alone
     processes.confining().insert(("compute".into(), 7), run);
     driving.said.send_replace(Heard::Kept(kept_files("first")));
     let (answered, told) = (Told::default(), Told::default());
-    let first = processes.waited("compute", 7, None, Waited::KeptFiles, &answered);
+    let first = processes.waited("compute", 7, None, &answered);
     assert_eq!(first.await.unwrap(), Waited::KeptFiles(kept_files("first")));
     processes.handed(answered, &told);
     let replaced = processes.confining().free("compute", "run-1").unwrap();
@@ -382,11 +383,11 @@ async fn a_confined_runs_end_is_told_to_each_that_asks_until_one_that_ended_well
         let id = taken.await.unwrap().expect(halo).id;
         let end = Waited::KeptFiles(kept_files("exit code 0"));
         let refused = Told::default();
-        let first = processes.waited("compute", id, None, Waited::KeptFiles, &refused);
+        let first = processes.waited("compute", id, None, &refused);
         assert_eq!(first.await.unwrap(), end);
         assert!(folder.exists());
         let ended_well = Told::default();
-        let again = processes.waited("compute", id, None, Waited::KeptFiles, &ended_well);
+        let again = processes.waited("compute", id, None, &ended_well);
         assert_eq!(again.await.unwrap(), end);
         if halo == "one started since" {
             processes.let_go_told(ended_well);

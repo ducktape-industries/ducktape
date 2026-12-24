@@ -1,6 +1,6 @@
-// The node's blob store: zstd records in append-only segments, a blob over a segment as its own file
-// of zstd frames, and older builds' one file per blob until a commit moves it in. Bytes are checked
-// against their id once, as they are kept or moved in; a record's read checks only its checksums.
+// The node's blob store: zstd records in append-only segments, and a blob over a segment as its own
+// file of zstd frames. Bytes are checked against their id once, as they are kept; a record's read
+// checks only its checksums.
 
 mod frames;
 mod lacks;
@@ -18,7 +18,7 @@ mod unsettled;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{self, BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
+use std::io::{self, BufRead as _, BufReader, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(any(test, feature = "testkit"))]
@@ -104,7 +104,6 @@ const SWEEP_PAGE: usize = 256;
 const SEGMENTS: &str = "seg";
 const FRAMED: &str = "big";
 const HELD: &str = ".held";
-const HEADS: &str = "heads";
 const STAGING: &str = ".staging";
 const PARTIAL: &str = ".partial";
 const FRAMING: &str = ".framing";
@@ -258,8 +257,9 @@ impl FramedFiles {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             let names_a_blob = entry.file_name().to_str().and_then(named).is_some();
-            if names_a_blob {
-                framed.came(entry.metadata()?.len());
+            let file = entry.metadata()?;
+            if names_a_blob && file.is_file() {
+                framed.came(file.len());
             }
         }
         Ok(framed)
@@ -288,7 +288,6 @@ struct Shared {
     lacks: Lacks,
     framed: Mutex<FramedFiles>,
     copier: Mutex<Copier>,
-    moving: Mutex<Moving>,
     partials: AtomicU64,
     stored: watch::Sender<()>,
     held: DirLock,
@@ -325,31 +324,8 @@ impl CopyGate {
     }
 }
 
-#[derive(Default)]
-struct Moving {
-    listing: Option<fs::ReadDir>,
-    ended: bool,
-    waiting: Option<Legacy>,
-}
-
-struct Legacy {
-    id: BlobId,
-    path: PathBuf,
-    len: u64,
-}
-
 struct Partial {
     path: PathBuf,
-}
-
-enum Moved {
-    Logged(segments::Record),
-    Framed(Partial),
-}
-
-enum Found<T> {
-    Held(T),
-    Legacy,
 }
 
 pub struct Reader {
@@ -362,14 +338,7 @@ pub struct Reader {
 
 enum Pieces {
     Whole(Vec<u8>),
-    Legacy(fs::File),
     Frames(frames::Frames),
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Unpacked {
-    pub written: u64,
-    pub unread: u64,
 }
 
 struct Unfit {
@@ -428,7 +397,6 @@ impl Blobs {
         let (log, copier) = reopened(|| {
             Log::open(
                 &dir.join(SEGMENTS),
-                &dir.join(HEADS),
                 &dir.join(FRAMED),
                 &dir.join(INDEX),
                 sizes.segment,
@@ -449,7 +417,6 @@ impl Blobs {
             log: RwLock::new(log),
             framed: Mutex::new(FramedFiles::listed(&dir.join(FRAMED))?),
             copier: Mutex::new(copier),
-            moving: Mutex::default(),
             partials: AtomicU64::new(0),
             held,
             stored: watch::Sender::new(()),
@@ -593,9 +560,7 @@ impl Blobs {
         if let Some(bytes) = self.reading().weighs(id)? {
             return Ok(bytes);
         }
-        let framed = size_of(&self.framed_path(id))?;
-        let file = framed.map_or_else(|| size_of(&self.legacy(id)), |len| Ok(Some(len)))?;
-        Ok(file.unwrap_or(0))
+        Ok(size_of(&self.framed_path(id))?.unwrap_or(0))
     }
 
     fn copied(&self) {
@@ -608,37 +573,16 @@ impl Blobs {
         passed(&self.shared.sweep_gate);
     }
 
-    fn legacy(&self, id: &BlobId) -> PathBuf {
-        self.dir().join(name_of(id))
-    }
-
     fn framed_path(&self, id: &BlobId) -> PathBuf {
         self.dir().join(FRAMED).join(name_of(id))
     }
 
-    fn found(&self, id: &BlobId) -> Result<Option<Found<Hit>>> {
-        self.found_by(id, || self.reading(), |log| log.hit(id))
+    fn hit(&self, id: &BlobId) -> Result<Option<Hit>> {
+        self.reading().hit(id)
     }
 
-    fn known(&self, id: &BlobId) -> Result<Option<Found<BlobHeader>>> {
-        self.found_by(id, || self.reading(), |log| log.header(id))
-    }
-
-    fn found_by<'a, T>(
-        &'a self,
-        id: &BlobId,
-        mut lock: impl FnMut() -> RwLockReadGuard<'a, Log>,
-        look: impl Fn(&Log) -> Result<Option<T>>,
-    ) -> Result<Option<Found<T>>> {
-        let held = look(&lock())?;
-        if let Some(held) = held {
-            return Ok(Some(Found::Held(held)));
-        }
-        if self.legacy(id).is_file() {
-            return Ok(Some(Found::Legacy));
-        }
-        let held = look(&lock())?;
-        Ok(held.map(Found::Held))
+    fn known(&self, id: &BlobId) -> Result<Option<BlobHeader>> {
+        self.reading().header(id)
     }
 
     pub fn retention(&self) -> &Retention {
@@ -815,8 +759,8 @@ impl Blobs {
         Ok(full)
     }
 
-    #[cfg(test)]
-    fn remove(&self, id: &BlobId) -> Result<()> {
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn remove(&self, id: &BlobId) -> Result<()> {
         match self.remove_page(&[*id])?.pop() {
             Some((_, error)) => Err(error),
             None => Ok(()),
@@ -845,44 +789,32 @@ impl Blobs {
     /// file `left`.
     fn take_out(&self, id: &BlobId, left: &mut BTreeSet<PathBuf>) -> Result<()> {
         let mut log = self.log();
-        let framed = self.framed_path(id).is_file();
-        let legacy = self.legacy(id);
-        let only_legacy = !framed && !log.holds(id)? && legacy.is_file();
         log.bury(id)?;
-        if only_legacy {
-            log.bury_legacy(id)?;
-        }
-        let aside = match framed {
-            true => Some(self.set_aside(id, &self.framed_path(id))?),
-            false => None,
-        };
+        let aside = self.set_aside(id)?;
         drop(log);
-        if let Some(aside) = aside {
-            left.insert(self.dir().join(FRAMED));
-            gone(fs::remove_file(aside))?;
-        }
-        match fs::remove_file(legacy) {
-            Ok(()) => {
-                left.insert(self.dir().to_path_buf());
-                Ok(())
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error.into()),
-        }
+        let Some(aside) = aside else {
+            return Ok(());
+        };
+        left.insert(self.dir().join(FRAMED));
+        gone(fs::remove_file(aside))
     }
 
-    /// Moves a framed file off its path under the log's lock, so the same blob written again meanwhile
-    /// is not the file deleted; an open empties the folder it goes to.
-    fn set_aside(&self, id: &BlobId, path: &Path) -> Result<PathBuf> {
-        let aside = self.partial_path(id);
-        if let Some(bytes) = size_of(path)? {
-            fs::rename(path, &aside)?;
-            let framed = path == self.framed_path(id);
-            if framed {
-                self.framed_files().went(bytes);
-            }
+    /// Moves a blob's own file, where it has one, off its path under the log's lock, so the same blob
+    /// written again meanwhile is not the file deleted; an open empties the folder it goes to. It asks
+    /// for the file and not for what its header says, or a damaged one would stay for good.
+    fn set_aside(&self, id: &BlobId) -> Result<Option<PathBuf>> {
+        let path = self.framed_path(id);
+        let file = match fs::metadata(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            file => file?,
+        };
+        if !file.is_file() {
+            return Err(io::Error::from(io::ErrorKind::IsADirectory).into());
         }
-        Ok(aside)
+        let aside = self.partial_path(id);
+        fs::rename(path, &aside)?;
+        self.framed_files().went(file.len());
+        Ok(Some(aside))
     }
 
     fn partial_path(&self, id: &BlobId) -> PathBuf {
@@ -899,12 +831,10 @@ impl Blobs {
         for (id, framed) in stage.framed {
             let waited_before = promoted.waiting;
             let looked = Instant::now();
-            let held = here(self.found_by(
-                &id,
-                || self.waited(&mut promoted.waiting, || self.reading()),
-                |log| log.header(&id),
-            ))?
-            .is_some();
+            let known = self
+                .waited(&mut promoted.waiting, || self.reading())
+                .header(&id);
+            let held = here(known)?.is_some();
             let waited = promoted.waiting - waited_before;
             promoted.looking += looked.elapsed().saturating_sub(waited);
             if held {
@@ -969,88 +899,40 @@ impl Blobs {
         if into_worn {
             copier.roll()?;
         }
-        let (plans, batch) = {
-            let mut moving = self
-                .shared
-                .moving
-                .lock()
-                .expect("the legacy listing is never poisoned");
-            let waiting = moving.waiting.take_if(|_| !worn.is_empty());
-            match waiting {
-                Some(legacy) => (Vec::new(), vec![legacy]),
-                None => {
-                    let mut budget = whole;
-                    let mut plans = Vec::new();
-                    for n in worn {
-                        if budget == 0 {
-                            break;
-                        }
-                        let Some(plan) = self.plan(n, budget)? else {
-                            continue;
-                        };
-                        planned();
-                        budget = budget.saturating_sub(plan.bytes);
-                        let leaves_records = !plan.drains;
-                        plans.push(plan);
-                        if leaves_records {
-                            break;
-                        }
-                    }
-                    let batch = self.legacy_batch(&mut moving, budget, whole)?;
-                    (plans, batch)
-                }
+        let mut budget = whole;
+        let mut plans = Vec::new();
+        for n in worn {
+            if budget == 0 {
+                break;
             }
-        };
+            let Some(plan) = self.plan(n, budget)? else {
+                continue;
+            };
+            planned();
+            budget = budget.saturating_sub(plan.bytes);
+            let leaves_records = !plan.drains;
+            plans.push(plan);
+            if leaves_records {
+                break;
+            }
+        }
         let mut round = Round::default();
-        let mut framed = Vec::new();
-        let copied = self.copy(plans, batch, &mut copier, &mut round, &mut framed);
+        let copied = plans
+            .into_iter()
+            .try_for_each(|plan| plan.copy(&mut copier, &mut round))
+            .and_then(|()| copier.sync());
         let written = copier.appended();
         if let Err(error) = copied {
             self.log().strays(round, &mut copier)?;
-            for (_, partial) in framed {
-                let _ = fs::remove_file(&partial.path);
-            }
             return Err(error);
         }
         self.copied();
-        let landed = self.landed(round, &mut copier)?;
-        let retired = landed.retired;
-        let mut moved = landed.moved;
-        let mut dropped = Vec::new();
-        let mut published = Vec::new();
-        for (legacy, partial) in framed {
-            let mut log = self.log();
-            let fresh = legacy.path.is_file() && !log.holds(&legacy.id)?;
-            match fresh {
-                true => {
-                    self.frame(&legacy.id, &partial.path)?;
-                    published.push(legacy.path);
-                }
-                false => {
-                    dropped.push(partial.path);
-                    if log.holds(&legacy.id)? {
-                        log.leave(&legacy.path)?;
-                        moved += 1;
-                    }
-                }
-            }
-        }
+        let retired = self.landed(round, &mut copier)?;
         self.sync(Writer::Store)?;
         drop(copier);
         self.clear_left()?;
-        for path in dropped {
-            gone(fs::remove_file(path))?;
-        }
-        if !published.is_empty() {
-            synced_dir(&self.dir().join(FRAMED))?;
-        }
-        let moved = moved + published.len() as u64;
-        for path in published {
-            gone(fs::remove_file(path))?;
-        }
         Ok(Tidied {
             copied: written,
-            moved,
             retired,
         })
     }
@@ -1090,28 +972,6 @@ impl Blobs {
             }
         }
         segments::retire(&|| self.log(), n)
-    }
-
-    fn copy(
-        &self,
-        plans: Vec<Plan>,
-        batch: Vec<Legacy>,
-        copier: &mut Copier,
-        round: &mut Round,
-        framed: &mut Vec<(Legacy, Partial)>,
-    ) -> Result<()> {
-        for plan in plans {
-            plan.copy(copier, round)?;
-        }
-        for legacy in batch {
-            match self.moved(&legacy) {
-                Ok(Some(Moved::Logged(record))) => round.moved(copier, record, legacy.path)?,
-                Ok(Some(Moved::Framed(partial))) => framed.push((legacy, partial)),
-                Ok(None) | Err(Error::Corrupt(..) | Error::Collision(_)) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        copier.sync()
     }
 
     fn sync(&self, by: Writer) -> Result<()> {
@@ -1165,104 +1025,6 @@ impl Blobs {
         Ok(())
     }
 
-    fn legacy_batch(&self, moving: &mut Moving, budget: u64, whole: u64) -> Result<Vec<Legacy>> {
-        let mut batch = Vec::new();
-        let mut bytes = 0u64;
-        let fits = |bytes: u64, len: u64| bytes + len <= budget || (bytes == 0 && budget == whole);
-        if let Some(waiting) = moving.waiting.take() {
-            if !fits(bytes, waiting.len) {
-                moving.waiting = Some(waiting);
-                return Ok(batch);
-            }
-            bytes += waiting.len;
-            batch.push(waiting);
-        }
-        while !moving.ended {
-            if moving.listing.is_none() {
-                moving.listing = Some(fs::read_dir(self.dir())?);
-            }
-            let next = moving.listing.as_mut().and_then(Iterator::next);
-            let Some(entry) = next else {
-                moving.ended = true;
-                moving.listing = None;
-                break;
-            };
-            let entry = entry?;
-            let Some(id) = entry.file_name().to_str().and_then(named) else {
-                continue;
-            };
-            let meta = match entry.metadata() {
-                Ok(meta) => meta,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
-            };
-            if !meta.is_file() {
-                continue;
-            }
-            let legacy = Legacy {
-                id,
-                path: entry.path(),
-                len: meta.len(),
-            };
-            let over = !fits(bytes, legacy.len);
-            if over {
-                moving.waiting = Some(legacy);
-                break;
-            }
-            bytes += legacy.len;
-            batch.push(legacy);
-        }
-        Ok(batch)
-    }
-
-    fn moved(&self, legacy: &Legacy) -> Result<Option<Moved>> {
-        let over = legacy.len > self.shared.sizes.segment;
-        if over {
-            let file = match fs::File::open(&legacy.path) {
-                Ok(file) => file,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-                Err(error) => return Err(error.into()),
-            };
-            let partial = self.framed_partial(legacy.id, file, legacy.len)?;
-            return Ok(Some(Moved::Framed(partial)));
-        }
-        let framed = match fs::read(&legacy.path) {
-            Ok(framed) => framed,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        let framed = verified(&legacy.id, framed)?;
-        let record = segments::legacy_record(legacy.id, &framed, self.shared.sizes.frame)?;
-        Ok(Some(Moved::Logged(record)))
-    }
-
-    pub fn unpack(self) -> Result<Unpacked> {
-        let ids = self.reading().ids()?;
-        let mut unpacked = Unpacked::default();
-        for id in ids {
-            let framed = match self.framed_held(&id) {
-                Ok(Some(framed)) => framed,
-                Ok(None) => continue,
-                Err(Error::Corrupt(..) | Error::Collision(_)) => {
-                    unpacked.unread += 1;
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            let partial = self.dir().join(format!("{}{PARTIAL}", name_of(&id)));
-            let mut file = fs::File::create(&partial)?;
-            file.write_all(&framed)?;
-            file.sync_data()?;
-            fs::rename(&partial, self.legacy(&id))?;
-            unpacked.written += 1;
-        }
-        synced_dir(self.dir())?;
-        gone(fs::remove_dir_all(self.dir().join(SEGMENTS)))?;
-        gone(fs::remove_dir_all(self.dir().join(FRAMED)))?;
-        gone(fs::remove_dir_all(self.dir().join(INDEX)))?;
-        Ok(unpacked)
-    }
-
     pub fn framed(&self, id: &BlobId) -> Result<Option<Vec<u8>>> {
         let began = Instant::now();
         let framed = self.healed(|| self.framed_found(id));
@@ -1271,13 +1033,9 @@ impl Blobs {
     }
 
     fn framed_found(&self, id: &BlobId) -> Result<Option<Vec<u8>>> {
-        match self.found(id)? {
+        match self.hit(id)? {
             None => Ok(None),
-            Some(Found::Held(hit)) => self.whole(id, hit, false),
-            Some(Found::Legacy) => match legacy_framed(&self.legacy(id), id, false)? {
-                Some(framed) => Ok(Some(framed)),
-                None => self.framed_held(id),
-            },
+            Some(hit) => self.whole(id, hit, false),
         }
     }
 
@@ -1286,21 +1044,9 @@ impl Blobs {
     }
 
     fn framed_once_found(&self, id: &BlobId) -> Result<Option<Vec<u8>>> {
-        match self.found(id)? {
+        match self.hit(id)? {
             None => Ok(None),
-            Some(Found::Held(hit)) => self.whole(id, hit, true),
-            Some(Found::Legacy) => match legacy_framed(&self.legacy(id), id, true)? {
-                Some(framed) => Ok(Some(framed)),
-                None => self.framed_held(id),
-            },
-        }
-    }
-
-    fn framed_held(&self, id: &BlobId) -> Result<Option<Vec<u8>>> {
-        let hit = self.reading().hit(id)?;
-        match hit {
-            None => Ok(None),
-            Some(hit) => self.whole(id, hit, false),
+            Some(hit) => self.whole(id, hit, true),
         }
     }
 
@@ -1370,14 +1116,7 @@ impl Blobs {
         let record = self.reading().record(id)?;
         let lost = match record {
             Some(logged) => self.lose_record(id, &logged)?,
-            None => {
-                let framed = self.framed_path(id);
-                let framed = self.lose_file(id, &framed, || frames::sound(&framed, id))?;
-                let legacy = self.legacy(id);
-                let legacy =
-                    self.lose_file(id, &legacy, || legacy_framed(&legacy, id, false).map(drop))?;
-                framed | legacy
-            }
+            None => self.lose_file(id)?,
         };
         if lost {
             tracing::error!(target: "ducktape::blobs", event = "blob_damaged", id = %name_of(id), why, "a blob's bytes on this disk fail their checks; the blob is not here until it is given again");
@@ -1391,7 +1130,7 @@ impl Blobs {
         if !here {
             return Ok(true);
         }
-        let read = self.framed_held(id).and_then(|framed| match framed {
+        let read = self.framed_found(id).and_then(|framed| match framed {
             Some(framed) => parsed(id, &framed).map(drop),
             None => Ok(()),
         });
@@ -1413,34 +1152,32 @@ impl Blobs {
         Ok(turn)
     }
 
-    fn landed(&self, mut round: Round, copier: &mut Copier) -> Result<segments::Landed> {
+    /// How many segments the round retired.
+    fn landed(&self, mut round: Round, copier: &mut Copier) -> Result<u64> {
         for (id, logged) in round.spoiled() {
             self.lose_logged(&id, &logged)?;
         }
         round.land(&|| self.log(), copier)
     }
 
-    fn lose_file(
-        &self,
-        id: &BlobId,
-        path: &Path,
-        read: impl FnOnce() -> Result<()>,
-    ) -> Result<bool> {
-        let Some(file) = open_file(path)? else {
+    fn lose_file(&self, id: &BlobId) -> Result<bool> {
+        let path = self.framed_path(id);
+        let Some(file) = open_file(&path)? else {
             return Ok(false);
         };
-        let bad = still_bad(read())?;
+        let bad = still_bad(frames::sound(&path, id))?;
         if !bad {
             return Ok(false);
         }
         let _turn = self.listed_as_lost(id)?;
         let mut log = self.log();
-        let replaced = !same_file(&file, path);
+        let replaced = !same_file(&file, &path);
         if replaced {
             return Ok(false);
         }
-        let aside = self.set_aside(id, path)?;
-        log.leave(&aside)?;
+        if let Some(aside) = self.set_aside(id)? {
+            log.leave(&aside)?;
+        }
         log.told_lost(*id);
         Ok(true)
     }
@@ -1469,47 +1206,8 @@ impl Blobs {
         }
     }
 
-    fn open_legacy(&self, id: &BlobId) -> Result<Option<(fs::File, BlobHeader, u64)>> {
-        let file = match fs::File::open(self.legacy(id)) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        let mut reader = BufReader::new(file);
-        let mut head = Vec::new();
-        reader.read_until(0, &mut head)?;
-        let ended_at_nul = head.last() == Some(&0);
-        if !ended_at_nul {
-            return Err(Error::Corrupt(*id, "the frame has no header".into()));
-        }
-        let header = parse_header(&head[..head.len() - 1])
-            .ok_or_else(|| Error::Corrupt(*id, "the header does not parse".into()))?;
-        let body_start = head.len() as u64;
-        let file = reader.into_inner();
-        let body_len = file.metadata()?.len() - body_start;
-        let header_matches_body = header.len == body_len;
-        if !header_matches_body {
-            return Err(Error::Corrupt(
-                *id,
-                "the header length disagrees with the body".into(),
-            ));
-        }
-        Ok(Some((file, header, body_start)))
-    }
-
     pub fn stat(&self, id: &BlobId) -> Result<Option<BlobHeader>> {
-        self.healed(|| self.stat_found(id))
-    }
-
-    fn stat_found(&self, id: &BlobId) -> Result<Option<BlobHeader>> {
-        match self.known(id)? {
-            None => Ok(None),
-            Some(Found::Held(header)) => Ok(Some(header)),
-            Some(Found::Legacy) => match self.open_legacy(id)? {
-                Some((_, header, _)) => Ok(Some(header)),
-                None => self.reading().header(id),
-            },
-        }
+        self.healed(|| self.known(id))
     }
 
     pub fn read(
@@ -1532,19 +1230,9 @@ impl Blobs {
         len: u64,
         kept: &Decoded,
     ) -> Result<Option<Vec<u8>>> {
-        match self.found(id)? {
+        match self.hit(id)? {
             None => Ok(None),
-            Some(Found::Held(hit)) => self.read_held(id, hit, offset, len, kept),
-            Some(Found::Legacy) => match self.read_legacy(id, offset, len)? {
-                Some(bytes) => Ok(Some(bytes)),
-                None => {
-                    let hit = self.reading().hit(id)?;
-                    match hit {
-                        None => Ok(None),
-                        Some(hit) => self.read_held(id, hit, offset, len, kept),
-                    }
-                }
-            },
+            Some(hit) => self.read_held(id, hit, offset, len, kept),
         }
     }
 
@@ -1577,17 +1265,6 @@ impl Blobs {
         }
     }
 
-    fn read_legacy(&self, id: &BlobId, offset: u64, len: u64) -> Result<Option<Vec<u8>>> {
-        let Some((mut file, header, body_start)) = self.open_legacy(id)? else {
-            return Ok(None);
-        };
-        let (start, end) = window(header.len, offset, len);
-        file.seek(SeekFrom::Start(body_start + start))?;
-        let mut bytes = vec![0u8; (end - start) as usize];
-        file.read_exact(&mut bytes)?;
-        Ok(Some(bytes))
-    }
-
     pub fn size(&self, id: &BlobId) -> Result<Option<u64>> {
         let header = self.stat(id)?;
         Ok(header.map(|header| framed_len(&header.kind, header.len)))
@@ -1604,24 +1281,13 @@ impl Blobs {
     }
 
     fn reader_found(&self, id: &BlobId, offset: u64) -> Result<Option<Reader>> {
-        let pieces = match self.found(id)? {
-            None => None,
-            Some(Found::Held(hit)) => self.pieces(id, hit)?,
-            Some(Found::Legacy) => match open_file(&self.legacy(id))? {
-                Some(file) => Some(Pieces::Legacy(file)),
-                None => {
-                    let hit = self.reading().hit(id)?;
-                    match hit {
-                        None => None,
-                        Some(hit) => self.pieces(id, hit)?,
-                    }
-                }
-            },
-        };
-        let Some(pieces) = pieces else {
+        let Some(hit) = self.hit(id)? else {
             return Ok(None);
         };
-        Reader::at(self.clone(), pieces, offset).map(Some)
+        let Some(pieces) = self.pieces(id, hit)? else {
+            return Ok(None);
+        };
+        Ok(Some(Reader::at(self.clone(), pieces, offset)))
     }
 
     fn pieces(&self, id: &BlobId, hit: Hit) -> Result<Option<Pieces>> {
@@ -1880,11 +1546,13 @@ impl Blobs {
             let Some(framed) = self.undamaged(framed)? else {
                 continue;
             };
-            packer.seen.insert(id);
             packed.read += framed.len() as u64;
-            let prints = pack::prints(&kind, &framed);
             let whole = logged.base().is_none();
             let small = packer.fit.takes(framed.len() as u64, 0);
+            let prints = match small {
+                true => pack::prints(&kind, &framed),
+                false => Vec::new(),
+            };
             let wanted = whole
                 && small
                 && framed.len() >= pack::MIN_LEN
@@ -2005,23 +1673,18 @@ impl Blobs {
 }
 
 impl Reader {
-    fn at(store: Blobs, mut pieces: Pieces, offset: u64) -> Result<Reader> {
-        let len = match &mut pieces {
+    fn at(store: Blobs, pieces: Pieces, offset: u64) -> Reader {
+        let len = match &pieces {
             Pieces::Whole(framed) => framed.len() as u64,
-            Pieces::Legacy(file) => {
-                let len = file.metadata()?.len();
-                file.seek(SeekFrom::Start(offset.min(len)))?;
-                len
-            }
             Pieces::Frames(frames) => frames.framed_len(),
         };
-        Ok(Reader {
+        Reader {
             store,
             len,
             at: offset,
             ahead: None,
             pieces,
-        })
+        }
     }
 
     pub fn framed_len(&self) -> u64 {
@@ -2045,11 +1708,6 @@ impl Reader {
         }
         let piece = match &mut self.pieces {
             Pieces::Whole(framed) => framed.split_off(self.at as usize),
-            Pieces::Legacy(file) => {
-                let mut bytes = vec![0u8; (self.len - self.at).min(FRAME_BYTES) as usize];
-                file.read_exact(&mut bytes)?;
-                bytes
-            }
             Pieces::Frames(frames) => frames.tail_at(self.at)?,
         };
         self.at += piece.len() as u64;
@@ -2116,29 +1774,6 @@ fn stored<T>(id: &BlobId, read: io::Result<T>) -> Result<T> {
         true => Error::Corrupt(*id, error.to_string()),
         false => error.into(),
     })
-}
-
-fn verified(id: &BlobId, framed: Vec<u8>) -> Result<Vec<u8>> {
-    let named = id_of(id.kind(), &framed)? == *id;
-    if !named {
-        return Err(Error::Corrupt(
-            *id,
-            "its bytes do not hash to its id".into(),
-        ));
-    }
-    Ok(framed)
-}
-
-fn legacy_framed(path: &Path, id: &BlobId, once: bool) -> Result<Option<Vec<u8>>> {
-    let Some(mut file) = open_file(path)? else {
-        return Ok(None);
-    };
-    if once {
-        not_kept(&file, 0, 0)?;
-    }
-    let mut framed = Vec::new();
-    stored(id, file.read_to_end(&mut framed))?;
-    verified(id, framed).map(Some)
 }
 
 fn open_file(path: &Path) -> Result<Option<fs::File>> {
@@ -3270,67 +2905,21 @@ mod tests {
     }
 
     #[test]
-    fn legacy_files_move_into_the_store_a_commit_at_a_time_while_every_read_answers() {
+    fn a_file_named_as_a_blob_beside_the_segments_is_no_blob_and_a_tidy_leaves_it() {
         let dir = tempfile::tempdir().unwrap();
-        let bodies: Vec<(&str, Vec<u8>)> = vec![
-            ("page", text(1)),
-            ("blob", text(2)),
-            ("page", text(3)),
-            ("part", noise(9 << 20, 4)),
-            ("part", noise(9 << 20, 5)),
-        ];
-        let ids: Vec<BlobId> = bodies
-            .iter()
-            .map(|(kind, body)| {
-                let framed = frame(kind, body).unwrap();
-                let id = id_of(HashKind::Sha256, &framed).unwrap();
-                fs::write(dir.path().join(name_of(&id)), &framed).unwrap();
-                id
-            })
-            .collect();
-        let legacy = |dir: &Path| {
-            ids.iter()
-                .filter(|id| dir.join(name_of(id)).is_file())
-                .count()
-        };
-        let reads = |blobs: &Blobs| {
-            for (id, (kind, body)) in ids.iter().zip(&bodies) {
-                let blob = blobs.get(id).unwrap().unwrap();
-                assert_eq!((blob.kind.as_str(), &blob.body), (*kind, body));
-                let header = blobs.stat(id).unwrap().unwrap();
-                assert_eq!(
-                    (header.kind.as_str(), header.len),
-                    (*kind, body.len() as u64)
-                );
-                assert_eq!(
-                    blobs.read(id, 1, 3, &Decoded::default()).unwrap().unwrap(),
-                    body[1..4]
-                );
-            }
-        };
+        let framed = frame("page", &text(1)).unwrap();
+        let id = id_of(HashKind::Sha256, &framed).unwrap();
+        let file = dir.path().join(name_of(&id));
+        fs::write(&file, &framed).unwrap();
         let blobs = Blobs::open(dir.path()).unwrap();
-        reads(&blobs);
-
-        let mut commits = 0;
-        let mut left = legacy(dir.path());
-        while left > 0 {
-            blobs.promote(Stage::default()).unwrap();
-            blobs.tidy().unwrap();
-            commits += 1;
-            let now = legacy(dir.path());
-            assert!(
-                now < left,
-                "commit {commits} moved no legacy file: {now} left"
-            );
-            reads(&blobs);
-            left = now;
-        }
-        assert_eq!(
-            commits, 2,
-            "18 MiB of legacy blobs move in two commits of at most {SEGMENT_BYTES} bytes"
-        );
-        drop(blobs);
-        reads(&Blobs::open(dir.path()).unwrap());
+        assert!(!blobs.has(&id).unwrap());
+        assert_eq!(blobs.get(&id).unwrap(), None);
+        assert_eq!(blobs.tidy().unwrap(), Tidied::default());
+        blobs.write(&id, &framed).unwrap();
+        assert_eq!(blobs.get(&id).unwrap().unwrap().body, text(1));
+        blobs.remove(&id).unwrap();
+        assert!(!blobs.has(&id).unwrap());
+        assert_eq!(fs::read(&file).unwrap(), framed);
     }
 
     fn header_and(body: &[u8]) -> Vec<u8> {
@@ -3431,51 +3020,6 @@ mod tests {
 
     fn segment_bytes(dir: &Path) -> u64 {
         every_file(&dir.join(SEGMENTS)).values().sum()
-    }
-
-    #[test]
-    fn an_open_drops_the_heads_an_older_build_kept_and_keeps_the_laid_mark() {
-        let dir = tempfile::tempdir().unwrap();
-        let blobs = Blobs::sized(dir.path(), SMALL).unwrap();
-        let (ids, _) = put_each(&blobs, dir.path(), 30);
-        drop(blobs);
-        let heads = dir.path().join(HEADS);
-        for name in ["1", "2", "3.part"] {
-            fs::write(heads.join(name), b"segment heads 1\n").unwrap();
-        }
-        let blobs = Blobs::sized(dir.path(), SMALL).unwrap();
-        assert!(ids.iter().all(|id| blobs.has(id).unwrap()));
-        let left: Vec<_> = fs::read_dir(&heads)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        assert_eq!(left, ["indexed"]);
-        drop(blobs);
-        fs::remove_dir_all(dir.path().join(INDEX)).unwrap();
-        let blobs = Blobs::sized(dir.path(), SMALL).unwrap();
-        assert!(
-            ids.iter().all(|id| blobs.has(id).unwrap()),
-            "a lay scans the segments alone"
-        );
-    }
-
-    #[test]
-    fn a_store_an_older_build_opened_since_lays_its_index_again() {
-        let dir = tempfile::tempdir().unwrap();
-        let blobs = Blobs::sized(dir.path(), SMALL).unwrap();
-        let (ids, _) = put_each(&blobs, dir.path(), 30);
-        drop(blobs);
-        let indexed = dir.path().join(HEADS).join("indexed");
-        assert!(indexed.is_file());
-        fs::remove_file(&indexed).unwrap();
-        fs::remove_file(dir.path().join(SEGMENTS).join(format!("{:020}", 1))).unwrap();
-        let blobs = Blobs::sized(dir.path(), SMALL).unwrap();
-        assert!(
-            !blobs.has(&ids[0]).unwrap(),
-            "the index is laid from the segments left, not read back"
-        );
-        assert_eq!(blobs.get(&ids[29]).unwrap().unwrap().body, noise(300, 29));
-        assert!(indexed.is_file());
     }
 
     #[test]
@@ -3619,130 +3163,6 @@ mod tests {
         assert_eq!(reader.piece().unwrap().unwrap(), framed[10..]);
         assert_eq!(reader.piece().unwrap(), None);
         assert_eq!(blobs.size(&id).unwrap(), Some(framed.len() as u64));
-    }
-
-    #[test]
-    fn a_legacy_file_over_a_segment_moves_into_frames_and_a_copy_a_crash_left_is_unlinked() {
-        let dir = tempfile::tempdir().unwrap();
-        let blobs = Blobs::sized(dir.path(), SMALL).unwrap();
-        let mut stage = Stage::default();
-        let twice = stage.put(HashKind::Sha256, "page", &text(6)).unwrap();
-        blobs.promote(stage).unwrap();
-        drop(blobs);
-        let bodies = [noise(10_000, 7), text(5), text(6)];
-        let ids: Vec<BlobId> = bodies
-            .iter()
-            .enumerate()
-            .map(|(i, body)| {
-                let framed = frame("page", body).unwrap();
-                let id = id_of(HashKind::Sha256, &framed).unwrap();
-                if i != 0 {
-                    fs::write(dir.path().join(name_of(&id)), &framed).unwrap();
-                }
-                id
-            })
-            .collect();
-        assert_eq!(ids[2], twice);
-        let blobs = Blobs::sized(dir.path(), SMALL).unwrap();
-        assert_eq!(blobs.tidy().unwrap().moved, 2);
-        assert!(!blobs.log().worn(usize::MAX).is_empty());
-        drop(blobs);
-        fs::write(
-            dir.path().join(name_of(&ids[0])),
-            frame("page", &bodies[0]).unwrap(),
-        )
-        .unwrap();
-        let left = || {
-            ids.iter()
-                .filter(|id| dir.path().join(name_of(id)).is_file())
-                .count()
-        };
-        let reads = |blobs: &Blobs| {
-            for (id, body) in ids.iter().zip(&bodies) {
-                assert_eq!(blobs.get(id).unwrap().unwrap().body, *body);
-                assert_eq!(
-                    blobs
-                        .read(id, 5000, 3, &Decoded::default())
-                        .unwrap()
-                        .unwrap(),
-                    body.get(5000..5003).unwrap_or_default()
-                );
-            }
-        };
-
-        let blobs = Blobs::sized(dir.path(), SMALL).unwrap();
-        let (extra, _) = put_each(&blobs, dir.path(), 60);
-        for (i, id) in extra.iter().enumerate() {
-            if !i.is_multiple_of(3) {
-                blobs.remove(id).unwrap();
-            }
-        }
-        reads(&blobs);
-        assert_eq!(left(), 1);
-        let first = blobs.tidy().unwrap();
-        assert!(first.copied > 0, "compaction gets the first round");
-        assert_eq!(first.moved, 0);
-        let worn = blobs.log().worn(usize::MAX);
-        assert!(!worn.is_empty(), "more compaction is pending");
-        reads(&blobs);
-
-        let second = blobs.tidy().unwrap();
-        assert_eq!(second.copied, 0, "the waiting file gets its own round");
-        assert_eq!(second.retired, 0);
-        assert_eq!(second.moved, 1, "the big file moves within two rounds");
-        assert_eq!(left(), 0);
-        assert_eq!(
-            blobs.log().worn(usize::MAX),
-            worn,
-            "compaction waits for its turn"
-        );
-        reads(&blobs);
-
-        let third = blobs.tidy().unwrap();
-        assert!(third.copied > 0, "compaction resumes after the file moves");
-        assert_eq!(third.moved, 0);
-        reads(&blobs);
-        for (i, id) in extra.iter().enumerate() {
-            let want = i.is_multiple_of(3).then(|| noise(300, i as u64));
-            assert_eq!(blobs.get(id).unwrap().map(|blob| blob.body), want);
-        }
-        assert!(dir.path().join(FRAMED).join(name_of(&ids[0])).is_file());
-        drop(blobs);
-        reads(&Blobs::sized(dir.path(), SMALL).unwrap());
-    }
-
-    #[test]
-    fn unpack_writes_every_blob_back_as_the_one_file_an_older_build_reads() {
-        let dir = tempfile::tempdir().unwrap();
-        let blobs = Blobs::sized(dir.path(), SMALL).unwrap();
-        let bodies = [text(1), noise(3000, 2), noise(10_000, 3)];
-        let mut stage = Stage::default();
-        let ids: Vec<BlobId> = bodies
-            .iter()
-            .map(|body| stage.put(HashKind::Sha256, "part", body).unwrap())
-            .collect();
-        blobs.promote(stage).unwrap();
-        assert!(dir.path().join(FRAMED).join(name_of(&ids[2])).is_file());
-
-        let unpacked = blobs.unpack().unwrap();
-        assert_eq!(
-            unpacked,
-            Unpacked {
-                written: 3,
-                unread: 0
-            }
-        );
-        for (id, body) in ids.iter().zip(&bodies) {
-            let file = fs::read(dir.path().join(name_of(id))).unwrap();
-            assert_eq!(file, frame("part", body).unwrap());
-        }
-        assert!(!dir.path().join(SEGMENTS).exists());
-        assert!(!dir.path().join(FRAMED).exists());
-        assert!(!dir.path().join(INDEX).exists());
-        let reopened = Blobs::sized(dir.path(), SMALL).unwrap();
-        for (id, body) in ids.iter().zip(&bodies) {
-            assert_eq!(reopened.get(id).unwrap().unwrap().body, *body);
-        }
     }
 
     fn appended(before: &BTreeMap<PathBuf, u64>, after: &BTreeMap<PathBuf, u64>) -> u64 {
@@ -4157,21 +3577,14 @@ mod tests {
     }
 
     #[test]
-    fn a_tidy_round_says_what_it_copied_moved_and_retired() {
+    fn a_tidy_round_says_what_it_copied_and_retired() {
         let dir = tempfile::tempdir().unwrap();
         let (blobs, ids) = worn(dir.path());
-        let bodies = [text(11), text(12), text(13)];
-        for body in &bodies {
-            let framed = frame("page", body).unwrap();
-            let id = id_of(HashKind::Sha256, &framed).unwrap();
-            fs::write(dir.path().join(name_of(&id)), &framed).unwrap();
-        }
         let before = every_file(&dir.path().join(SEGMENTS));
         let mut said = Tidied::default();
-        for _ in 0..ids.len() + bodies.len() {
+        for _ in 0..ids.len() {
             let round = blobs.tidy().unwrap();
             said.copied += round.copied;
-            said.moved += round.moved;
             said.retired += round.retired;
         }
         let after = every_file(&dir.path().join(SEGMENTS));
@@ -4188,14 +3601,7 @@ mod tests {
             retired > 0 && copied > 0,
             "the rounds retired {retired} and copied {copied}"
         );
-        assert_eq!(
-            said,
-            Tidied {
-                copied,
-                moved: bodies.len() as u64,
-                retired
-            }
-        );
+        assert_eq!(said, Tidied { copied, retired });
         reads_kept(&blobs, &ids, &[]);
     }
 
@@ -4571,94 +3977,6 @@ mod tests {
         let covering = blobs.read(&id, end, 100, &Decoded::default()).unwrap();
         assert_eq!(covering, None);
         assert_eq!(blobs.get(&id).unwrap(), None);
-    }
-
-    const OLDER: &str = "fixtures/segment-whole-records";
-
-    fn older_bodies() -> [(&'static str, Vec<u8>); 2] {
-        let ramp: Vec<u8> = (0..3 * FRAME_BYTES + 5).map(|i| (i % 251) as u8).collect();
-        [("page", text(1)), ("part", ramp)]
-    }
-
-    fn older_ids() -> Vec<BlobId> {
-        older_bodies()
-            .iter()
-            .map(|(kind, body)| id_of(HashKind::Sha256, &frame(kind, body).unwrap()).unwrap())
-            .collect()
-    }
-
-    fn older_store() -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
-        let segments = dir.path().join(SEGMENTS);
-        fs::create_dir_all(&segments).unwrap();
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join(OLDER);
-        fs::copy(&fixture, segments.join(format!("{:020}", 1))).unwrap();
-        dir
-    }
-
-    #[test]
-    fn records_older_builds_wrote_read_back_whole_and_by_range() {
-        let dir = older_store();
-        let blobs = Blobs::open(dir.path()).unwrap();
-        let bodies = older_bodies();
-        for ((kind, body), id) in bodies.iter().zip(older_ids()) {
-            let blob = blobs.get(&id).unwrap().unwrap();
-            assert_eq!((blob.kind.as_str(), &blob.body), (*kind, body));
-            let at = body.len() / 2;
-            assert_eq!(
-                blobs
-                    .read(&id, at as u64, 9, &Decoded::default())
-                    .unwrap()
-                    .unwrap(),
-                body[at..at + 9]
-            );
-        }
-    }
-
-    #[test]
-    fn a_tidy_rewrites_records_older_builds_wrote_so_a_range_inflates_one_frame() {
-        let dir = older_store();
-        let blobs = Blobs::open(dir.path()).unwrap();
-        let bodies = older_bodies();
-        let ids = older_ids();
-        let big = &bodies[1].1;
-        let at = 2 * FRAME_BYTES as usize + 7;
-        let range = |blobs: &Blobs| {
-            let before = inflated_so_far();
-            let read = blobs
-                .read(&ids[1], at as u64, 6, &Decoded::default())
-                .unwrap()
-                .unwrap();
-            assert_eq!(read, big[at..at + 6]);
-            inflated_so_far() - before
-        };
-        let whole = framed_len("part", big.len() as u64);
-        assert_eq!(
-            range(&blobs),
-            whole,
-            "a record an older build wrote inflates whole until a tidy rewrites it"
-        );
-        put_noise(&blobs, SEGMENT_BYTES - 1024, 0);
-        blobs.tidy().unwrap();
-        let older = dir.path().join(SEGMENTS).join(format!("{:020}", 1));
-        assert!(
-            !older.exists(),
-            "a tidy rewrites every record of the older segment and retires it"
-        );
-        let reads = |blobs: &Blobs| {
-            for ((kind, body), id) in bodies.iter().zip(&ids) {
-                let blob = blobs.get(id).unwrap().unwrap();
-                assert_eq!((blob.kind.as_str(), &blob.body), (*kind, body));
-            }
-            let spent = range(blobs);
-            assert!(
-                spent <= FRAME_BYTES,
-                "a range of a rewritten record inflated {spent} bytes"
-            );
-        };
-        reads(&blobs);
-        drop(blobs);
-        reads(&Blobs::open(dir.path()).unwrap());
     }
 
     fn leb(bytes: &[u8]) -> Option<(u64, u64)> {

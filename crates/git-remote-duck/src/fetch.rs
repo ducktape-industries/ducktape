@@ -1,5 +1,5 @@
 // git-remote-duck's git fetch, clone and ls-remote: upload-pack v2 over forge. `ls-refs` goes to
-// forge's `Upload`; `fetch` lists commits (`History`, `Closure`, `Shallow` for `--depth`), expands
+// forge's `Upload`; `fetch` lists commits (`History`, or `Shallow` for `--depth`), expands
 // their trees from the node's blobs, and writes the pack from the node's streamed answer.
 
 use std::io::{BufRead, Write};

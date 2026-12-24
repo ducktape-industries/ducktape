@@ -52,10 +52,6 @@ fn each_query_and_op_is_one_forge_takes_and_reads_back_the_same() {
             repo: repo(),
             request: vec![1, 0xff],
         },
-        Query::Closure {
-            repo: repo(),
-            walk: walk(),
-        },
         Query::History {
             repo: repo(),
             walk: walk(),

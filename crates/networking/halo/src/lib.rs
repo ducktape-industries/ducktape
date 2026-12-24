@@ -48,7 +48,6 @@ const EGRESS_BURST: u64 = 256 << 10;
 type StartPlane = fn(Arc<Arc<Links>>, Arc<Members>, Pacer) -> Plane<Arc<Links>>;
 
 pub struct Config {
-    pub chain: String,
     pub egress_bytes_per_sec: Option<u64>,
     pub udp: Udp,
     /// Every connection to this computer, this halo's links among them.
@@ -170,7 +169,6 @@ impl Halo {
             config.udp,
             config.queues,
             config.reach,
-            &config.chain,
             config.admission,
             config.connections,
         )?;
@@ -276,6 +274,7 @@ impl Halo {
         self.links.told_lanes(key)
     }
 
+    #[cfg(feature = "sim")]
     pub fn reached_at(&self) -> tokio::sync::watch::Receiver<Vec<SocketAddr>> {
         self.links.reached_at()
     }

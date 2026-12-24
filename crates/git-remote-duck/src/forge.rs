@@ -21,10 +21,6 @@ pub enum Query {
         #[serde(with = "hexed")]
         request: Vec<u8>,
     },
-    Closure {
-        repo: String,
-        walk: Walk,
-    },
     History {
         repo: String,
         walk: Walk,

@@ -103,7 +103,6 @@ pub mod route {
     pub const HEALTH: &str = "/v1/health";
     pub const PROVE: &str = "/v1/prove";
     pub const PROVE_PINNED: &str = "/v1/prove/pinned";
-    pub const PROVE_PROTOCOL: &str = "/v1/prove/protocol";
     pub const PROVE_CHANGES: &str = "/v1/prove/changes";
     pub const SESSION: &str = "/v1/session";
     pub const ADMIN: &str = "/v1/admin";
@@ -506,14 +505,6 @@ pub enum Told {
     Body(Vec<u8>),
     Ended,
     Cut(String),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct ProtocolAt {
-    pub network: String,
-    pub genesis: [u8; 32],
-    pub close: u64,
-    pub opening: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]

@@ -1800,28 +1800,10 @@ pub mod role {
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-        pub struct Chunks {
-            pub path: String,
-            pub size: u64,
-            pub chunks: Vec<BlobId>,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
         pub struct Output {
             pub path: String,
             pub blob: BlobId,
             pub size: u64,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-        pub struct Kept {
-            pub outcome: RunOutcome,
-            pub exit_code: Option<i32>,
-            pub line: String,
-            pub tail: String,
-            pub changes: Vec<Chunks>,
-            pub outputs: Vec<Output>,
-            pub unpacked: Vec<String>,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -1841,25 +1823,6 @@ pub mod role {
             pub files: Vec<KeptFile>,
             pub outputs: Vec<Output>,
             pub unpacked: Vec<String>,
-        }
-
-        impl From<KeptFiles> for Kept {
-            fn from(kept: KeptFiles) -> Self {
-                let changes = kept.files.into_iter().map(|file| Chunks {
-                    path: file.path,
-                    size: file.size,
-                    chunks: file.chunks,
-                });
-                Kept {
-                    outcome: kept.outcome,
-                    exit_code: kept.exit_code,
-                    line: kept.line,
-                    tail: kept.tail,
-                    changes: changes.collect(),
-                    outputs: kept.outputs,
-                    unpacked: kept.unpacked,
-                }
-            }
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -1885,7 +1848,7 @@ pub mod role {
             pub size: u64,
         }
 
-        /// Tag 5 (Evicted) is retired and never reused.
+        /// Tags 3 (Kept) and 5 (Evicted) are retired and never reused.
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
         #[borsh(use_discriminant = true)]
         #[repr(u8)]
@@ -1893,7 +1856,6 @@ pub mod role {
             Beat = 0,
             Ended(Ended) = 1,
             Phase(Phase) = 2,
-            Kept(Kept) = 3,
             Logged { bytes: u64, line: String } = 4,
             KeptFiles(KeptFiles) = 6,
             Asked { ask: String, body: Vec<u8> } = 7,
@@ -2385,10 +2347,8 @@ mod tests {
     }
 
     #[test]
-    fn next_files_is_answered_with_kept_files_which_read_as_kept_without_their_modes() {
-        use crate::role::halo::{
-            Chunks, Kept, KeptFile, KeptFiles, ProcessAsk, RunOutcome, Waited,
-        };
+    fn next_files_is_answered_with_kept_files() {
+        use crate::role::halo::{KeptFile, KeptFiles, ProcessAsk, RunOutcome, Waited};
         let next = ProcessAsk::NextFiles {
             id: 1,
             every_ms: None,
@@ -2413,25 +2373,22 @@ mod tests {
         assert_eq!(answered[0], 6);
         assert_eq!(
             borsh::from_slice::<Waited>(&answered).unwrap(),
-            Waited::KeptFiles(kept.clone())
+            Waited::KeptFiles(kept)
         );
-        let read = Kept::from(kept);
-        let unmoded = Chunks {
-            path: "/shared/x/out/run.sh".into(),
-            size: 3,
-            chunks: Vec::new(),
-        };
-        assert_eq!(read.changes, vec![unmoded]);
-        assert_eq!(read.line, "exit code 0");
     }
 
     #[test]
-    fn the_retired_process_asks_and_the_evicted_tag_read_as_nothing() {
+    fn the_retired_process_asks_and_answers_read_as_nothing() {
         use crate::role::halo::{ProcessAsk, Waited};
-        for retired in [4u8, 5, 6, 7, 8] {
-            assert!(borsh::from_slice::<ProcessAsk>(&[retired]).is_err());
+        let unknown = |refused: std::io::Error| refused.to_string().contains("variant tag");
+        for retired in [4u8, 5, 6, 7, 8, 9] {
+            let refused = borsh::from_slice::<ProcessAsk>(&[retired]).unwrap_err();
+            assert!(unknown(refused), "ask {retired}");
         }
-        assert!(borsh::from_slice::<Waited>(&[5]).is_err());
+        for retired in [3u8, 5] {
+            let refused = borsh::from_slice::<Waited>(&[retired]).unwrap_err();
+            assert!(unknown(refused), "answer {retired}");
+        }
         assert_eq!(borsh::to_vec(&Waited::Beat).unwrap(), [0]);
     }
 

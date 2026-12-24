@@ -1,4 +1,4 @@
-//! The access info this node hands an app: its key, the chain its halo links under and the
+//! The access info this node hands an app: its key, the name of its network and the
 //! network's coordinators with their sequence, signed by the node, answered at once or, asked
 //! `?after=<sequence>`, once the list it holds is newer than that.
 use abi::role::halo::Coordinators;

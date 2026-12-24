@@ -132,8 +132,8 @@ A network's move to a new core follows `node-roll/README.md`: what is published,
   `[artifact]` pairing and the rest `ducktape run --help` names) are its
   home's `/data/node.toml`. The node gets
   each key of the Secret `node-env`, when there is one, as an environment
-  variable: the network's own environment, such as `DUCKTAPE_BLOB_PACK`. Its
-  pod resolves names only through public resolvers (`dnsPolicy: None`).
+  variable: the network's own environment. Its pod resolves names only through
+  public resolvers (`dnsPolicy: None`).
 - With `HOST=IP`, `deploy` binds the node's HTTP port at `IP:HTTP_PORT`
   (TCP) and its halo port at `IP:HALO_PORT` (UDP) on the machine that runs
   the pod, 8844 and 9100 unless set: a network reached only on a host

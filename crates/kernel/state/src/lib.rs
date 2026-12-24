@@ -343,17 +343,6 @@ where
             .collect()
     }
 
-    pub async fn adopt(
-        context: E,
-        name: &str,
-        storage: Storage,
-        height: u64,
-        commitments: BTreeMap<ProgramId, Commitment<E>>,
-    ) -> Result<Store<E>> {
-        let mut adoption = Adoption::default();
-        Store::adopt_from(context, name, storage, height, commitments, &mut adoption).await
-    }
-
     pub async fn adopt_from(
         context: E,
         name: &str,

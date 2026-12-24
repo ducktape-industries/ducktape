@@ -1070,17 +1070,6 @@ where
         Ok(host)
     }
 
-    pub async fn adopt(
-        context: E,
-        name: &str,
-        dir: &Path,
-        height: u64,
-        commitments: BTreeMap<ProgramId, Commitment<E>>,
-    ) -> Result<Host<E>> {
-        let mut adoption = state::Adoption::default();
-        Host::adopt_from(context, name, dir, height, commitments, &mut adoption).await
-    }
-
     pub async fn adopt_from(
         context: E,
         name: &str,
@@ -4264,10 +4253,6 @@ fn tidier_of<E: Context + Spawner>(store: &Store<E>, blobs: &Blobs) -> Result<Ti
         "blob_tidy_copied_bytes",
         "bytes the blob store's tidy rounds wrote into its copy segments",
     );
-    let moved = metrics.counter(
-        "blob_tidy_moved_files",
-        "files an older build kept one per blob that tidy rounds moved into the store",
-    );
     let retired = metrics.counter(
         "blob_tidy_retired_segments",
         "segments the blob store's tidy rounds emptied and removed",
@@ -4279,7 +4264,6 @@ fn tidier_of<E: Context + Spawner>(store: &Store<E>, blobs: &Blobs) -> Result<Ti
     );
     let tidier = Tidier::spawn(blobs.clone(), move |tidied, spent| {
         copied.inc_by(tidied.copied);
-        moved.inc_by(tidied.moved);
         retired.inc_by(tidied.retired);
         rounds.observe(spent.as_secs_f64());
     })?;

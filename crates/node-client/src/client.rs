@@ -405,19 +405,6 @@ impl Client {
         self.post(route::QUERY, &Query { layer, ask }).await
     }
 
-    pub async fn query_unsigned(
-        &self,
-        layer: Layer,
-        target: &str,
-        payload: Vec<u8>,
-    ) -> Result<Vec<u8>> {
-        let ask = Ask::Unsigned {
-            target: target.to_owned(),
-            payload,
-        };
-        self.post(route::QUERY, &Query { layer, ask }).await
-    }
-
     pub async fn ask(&self, layer: Layer, target: &str, payload: Vec<u8>) -> Result<Vec<u8>> {
         let query = |ask| abi::encode(&Query { layer, ask });
         let asker = self.asker.as_ref();
@@ -777,13 +764,6 @@ impl Client {
 
     pub async fn prove(&self, asked: &light::Prove) -> Result<light::Proved> {
         self.post(route::PROVE, asked).await
-    }
-
-    pub async fn prove_protocol(
-        &self,
-        at: &crate::wire::ProtocolAt,
-    ) -> Result<crate::wire::ProtocolProof> {
-        self.post(route::PROVE_PROTOCOL, at).await
     }
 
     pub async fn prove_changes(

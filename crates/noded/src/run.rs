@@ -140,12 +140,10 @@ impl Default for HaloConfig {
 impl HaloConfig {
     pub(crate) fn on(
         &self,
-        descriptor: &Descriptor,
         socket: std::net::UdpSocket,
         admission: Option<Arc<dyn halo::Admission>>,
     ) -> halo::Config {
         halo::Config {
-            chain: descriptor.network.clone(),
             egress_bytes_per_sec: self.egress_bytes_per_sec,
             udp: socket.into(),
             reach: halo::Https::shared(),
@@ -863,7 +861,7 @@ async fn start<E: Context>(
         turns: turns.clone(),
         node: this.identity.public_key().as_ref().to_vec(),
     };
-    let config = halo.on(&this.descriptor, listeners.halo, Some(Arc::new(admission)));
+    let config = halo.on(listeners.halo, Some(Arc::new(admission)));
     let halo = halo_started(&context, &this, config, udp)?;
     keys.seating(halo.members().clone());
     halo.seat(seats.clone());

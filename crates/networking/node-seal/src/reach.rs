@@ -1,5 +1,5 @@
 //! What a client holds to reach a node from anywhere: the node's own signed word of its key, the
-//! chain its halo links under and its network's coordinators with their sequence, maybe with an
+//! name of its network and that network's coordinators with their sequence, maybe with an
 //! invite's secret; and the proof a device key carries so that node's halo admits it.
 use abi::open::{self, Open};
 use borsh::{BorshDeserialize, BorshSerialize};

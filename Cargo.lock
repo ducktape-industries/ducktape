@@ -4111,7 +4111,6 @@ dependencies = [
  "hex",
  "node-client",
  "node-home",
- "sha2 0.10.9",
  "tokio",
  "wasmparser 0.251.0",
 ]

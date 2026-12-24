@@ -1,7 +1,7 @@
 use super::*;
 use host::protocol::{Origin, RulesBundle};
 
-pub(super) fn check(proof: &ProtocolProof, trust: &light::Trust, block: &Block) {
+pub(super) fn check(proof: &Sealed, trust: &light::Trust, block: &Block) {
     let start = imported(2);
     let origin = Origin {
         trust: trust.clone(),

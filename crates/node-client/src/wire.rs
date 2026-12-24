@@ -9,9 +9,3 @@ pub struct PinnedProve {
     pub pin: u64,
     pub prove: light::Prove,
 }
-
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct ProtocolProof {
-    pub place: String,
-    pub proved: light::Proved,
-}

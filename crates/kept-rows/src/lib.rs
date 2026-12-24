@@ -5,7 +5,7 @@ use std::fmt;
 use abi::chain::Layer;
 use abi::role::halo::MAX_PAGE;
 use abi::section::schema::{LONGER, SECTION, returned, roots};
-use abi::{BlobId, Scan};
+use abi::{BlobId, HashKind, Scan};
 use borsh::BorshDeserialize;
 use borsh::schema::{BorshSchemaContainer, Definition, Fields};
 use node_client::Client;
@@ -88,13 +88,11 @@ impl fmt::Display for Count {
     }
 }
 
-pub fn code_id(code: &[u8]) -> String {
-    use sha2::{Digest as _, Sha256};
-    let framed = Sha256::new()
-        .chain_update(format!("program {}\0", code.len()))
-        .chain_update(code)
-        .finalize();
-    hex::encode(framed)
+pub fn code_id(code: &[u8]) -> Result<String> {
+    let framed = blob::frame("program", code).map_err(|refusal| refusal.sentence)?;
+    let id =
+        blob::id_of(HashKind::Sha256, &framed).map_err(|collision| format!("{collision:?}"))?;
+    Ok(hex::encode(id.digest()))
 }
 
 pub fn schema_of(code: &[u8]) -> Result<BorshSchemaContainer> {

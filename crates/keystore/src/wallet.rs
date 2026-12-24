@@ -92,13 +92,15 @@ pub struct WalletRow {
     pub active: bool,
 }
 
-/// Every `keys/*.key`, sorted by name, with the active flag applied.
+/// Every `keys/*.key`, sorted by name, with the active flag applied: none where the workspace has
+/// no `keys` yet, and a refusal where they are there and do not read.
 pub fn list(workspace: &Path) -> Result<Vec<WalletRow>, String> {
     let keys = keys_dir(workspace);
     let mut rows = Vec::new();
     let entries = match std::fs::read_dir(&keys) {
         Ok(entries) => entries,
-        Err(_) => return Ok(rows), // no keystore yet = no wallets
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(rows),
+        Err(error) => return Err(format!("read {}: {error}", keys.display())),
     };
     let active = active_name(workspace);
     for entry in entries.flatten() {
@@ -210,7 +212,7 @@ pub struct Minted {
 
 pub struct Wallet {
     pub pubkey: String,
-    pub activated: bool,
+    pub active: Option<String>,
 }
 
 impl Minted {
@@ -233,22 +235,9 @@ pub fn reopen(workspace: &Path, name: &str, password: &str) -> Result<Minted, St
 }
 
 fn minted(workspace: &Path, name: &str, words: String, key: &dyn Signer) -> Minted {
-    let activated = match activate_first_wallet(workspace, name) {
-        Ok(()) => true,
-        Err(error) => {
-            tracing::warn!(
-                target: "ducktape::auth",
-                reason = "active_pointer_write_failed",
-                name,
-                %error,
-                "minted wallet but could not activate it"
-            );
-            false
-        }
-    };
     let wallet = Wallet {
         pubkey: hex(&key.public_key()),
-        activated,
+        active: active_with(workspace, name),
     };
     Minted {
         wallet,
@@ -257,19 +246,21 @@ fn minted(workspace: &Path, name: &str, words: String, key: &dyn Signer) -> Mint
 }
 
 /// Restore a named wallet from its words, sealed under a fresh `password`.
-/// Returns the pubkey-hex — the same identity the words were minted as, when `kind` is the one
-/// they were minted under: words carry the seed alone, so another kind is another key.
+/// Answers the same identity the words were minted as, when `kind` is the one they were minted
+/// under: words carry the seed alone, so another kind is another key.
 pub fn import(
     workspace: &Path,
     name: &str,
     kind: Kind,
     mnemonic: &str,
     password: &str,
-) -> Result<String, String> {
+) -> Result<Wallet, String> {
     let path = new_wallet_path(workspace, name)?;
     let key = userkey::restore_user_key_at(&path, kind, mnemonic, password)?;
-    activate_first_wallet(workspace, name)?;
-    Ok(hex(&key.public_key()))
+    Ok(Wallet {
+        pubkey: hex(&key.public_key()),
+        active: active_with(workspace, name),
+    })
 }
 
 /// The active-pointer write — what `ducktape wallet use <name>` and the launch
@@ -293,6 +284,22 @@ fn new_wallet_path(workspace: &Path, name: &str) -> Result<PathBuf, String> {
         std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
     Ok(path)
+}
+
+/// The wallet `active` names once `name`'s key file is written. The key file
+/// stands whatever becomes of the pointer, and `ducktape wallet use` writes the
+/// pointer alone, so a failure here is said and never undoes the wallet.
+fn active_with(workspace: &Path, name: &str) -> Option<String> {
+    if let Err(error) = activate_first_wallet(workspace, name) {
+        tracing::warn!(
+            target: "ducktape::auth",
+            reason = "active_pointer_write_failed",
+            name,
+            %error,
+            "the wallet's key is written but it could not be made active"
+        );
+    }
+    active_name(workspace)
 }
 
 /// the first wallet in an empty keystore becomes active; later mints never
@@ -341,7 +348,7 @@ mod tests {
         assert!(reopen(workspace, "bob", "password-123").is_err());
         let (words, wallet) = seen(reopen(workspace, "alice", "password-123").unwrap());
         let restored = import(workspace, "again", Kind::MlDsa65, &words, "password-456").unwrap();
-        assert_eq!(restored, wallet.pubkey);
+        assert_eq!(restored.pubkey, wallet.pubkey);
     }
 
     #[test]
@@ -385,14 +392,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let workspace = dir.path();
 
-        let (words, Wallet { pubkey, activated }) =
+        let (words, Wallet { pubkey, active }) =
             seen(create(workspace, "alice", Kind::Ed25519, "password-123").unwrap());
         assert_eq!(words.split_whitespace().count(), 24);
         assert_eq!(pubkey.len(), 64);
-        assert!(activated);
+        assert_eq!(active.as_deref(), Some("alice"));
         assert_eq!(active_name(workspace).as_deref(), Some("alice"));
 
-        seen(create(workspace, "bob", Kind::Ed25519, "password-123").unwrap());
+        let (_, wallet) = seen(create(workspace, "bob", Kind::Ed25519, "password-123").unwrap());
+        assert_eq!(wallet.active.as_deref(), Some("alice"));
         assert_eq!(active_name(workspace).as_deref(), Some("alice"));
 
         assert!(create(workspace, "alice", Kind::Ed25519, "password-123").is_err());
@@ -402,7 +410,8 @@ mod tests {
         assert_eq!(active_name(workspace).as_deref(), Some("bob"));
 
         let imported = import(workspace, "alice2", Kind::Ed25519, &words, "password-456").unwrap();
-        assert_eq!(imported, pubkey);
+        assert_eq!(imported.pubkey, pubkey);
+        assert_eq!(imported.active.as_deref(), Some("bob"));
         assert_eq!(
             list(workspace)
                 .unwrap()
@@ -426,12 +435,12 @@ mod tests {
         std::fs::create_dir_all(&keys).unwrap();
         std::fs::create_dir_all(keys.join(ACTIVE_FILE)).unwrap();
 
-        let (words, Wallet { pubkey, activated }) =
+        let (words, Wallet { pubkey, active }) =
             seen(create(workspace, "alice", Kind::Ed25519, "password-123").unwrap());
         assert_eq!(words.split_whitespace().count(), 24);
         assert_eq!(pubkey.len(), 64);
-        assert!(
-            !activated,
+        assert_eq!(
+            active, None,
             "the pointer write failed, so create must say so"
         );
         assert!(
@@ -443,6 +452,27 @@ mod tests {
             Some("alice"),
             "the pointer write failed, so alice must not read back as active"
         );
+    }
+
+    #[test]
+    fn an_import_whose_pointer_does_not_write_answers_the_wallet_it_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let (minted, restored) = (dir.path().join("minted"), dir.path().join("restored"));
+        let (words, Wallet { pubkey, .. }) =
+            seen(create(&minted, "alice", Kind::Ed25519, "password-123").unwrap());
+        std::fs::create_dir_all(keys_dir(&restored).join(ACTIVE_FILE)).unwrap();
+        let imported = import(&restored, "alice", Kind::Ed25519, &words, "password-456").unwrap();
+        assert_eq!(imported.pubkey, pubkey);
+        assert_eq!(imported.active, None);
+        assert!(key_file(&restored, "alice").exists());
+    }
+
+    #[test]
+    fn keys_that_do_not_read_are_a_refusal_and_a_workspace_without_any_lists_none() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(list(dir.path()).unwrap().is_empty());
+        std::fs::write(keys_dir(dir.path()), "not a folder").unwrap();
+        assert!(list(dir.path()).is_err());
     }
 
     #[test]

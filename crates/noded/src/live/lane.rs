@@ -709,7 +709,6 @@ impl<E: crate::Context> PeerLink<E> {
                 | halo::Error::Overlong(_)
                 | halo::Error::Refused { .. }
                 | halo::Error::Untold { .. }
-                | halo::Error::Closed
                 | halo::Error::Io(_),
                 _,
             ) => Link::Closed,

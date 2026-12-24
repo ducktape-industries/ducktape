@@ -554,7 +554,6 @@ fn bound() -> std::net::UdpSocket {
 
 fn node(context: &runtime::Context, seed: u64, udp: std::net::UdpSocket) -> Halo {
     let config = halo::Config {
-        chain: CHAIN.to_owned(),
         egress_bytes_per_sec: None,
         udp: udp.into(),
         queues: halo::Queues::default(),
@@ -628,7 +627,6 @@ async fn goes_past_the_peer_that_answers_first(
         bound(),
         peers.to_vec(),
         None,
-        CHAIN.to_owned(),
         Some(Arc::new(light(dir.path(), &client, [1, 2]))),
         tunnels,
         watch::channel(0).0,
@@ -687,7 +685,6 @@ fn a_halo_no_validator_answered_is_not_held_by_a_member_that_is_behind() {
             halo_at,
             peers,
             None,
-            CHAIN.to_owned(),
             Some(Arc::new(light(dir.path(), &client, [1, 2]))),
             tunnels,
             watch::channel(0).0,

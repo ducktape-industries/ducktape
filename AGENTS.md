@@ -36,6 +36,14 @@ under `ops/`.
   row would split it. The wasm imports
   `host_call`, `host_take` and `host_park` are the whole set, so a new host
   function is a `HostOp`; another import would load on some builds only.
+- A form (a stored record, a message, an ask, a route) is deleted only when no
+  published release leaves it on a disk as it runs, sends it or asks for it, and no
+  program of a published pack does. The app moves the node on a person's computer
+  to the newest stable at launch, while that network keeps the programs it was
+  founded with until somebody there updates them, so nobody can be told an order
+  between the two. The first release a network could be founded with is 2a6d0b13
+  (29 October 2026): a form that ended before it may go. The process asks without
+  an env and the empty egress part of `/v1/traffic` stay for this reason.
 - Extend live wire contracts. Do not add speculative compatibility paths or
   a version gate for connections or admission. The
   invitation/join flow in particular is v1 — a "v2" hint anywhere in it is a
@@ -53,8 +61,9 @@ under `ops/`.
   no client: that our own apps are published first is our release's order
   (ops/node-roll/README.md), never a check in the node.
 - No core change needs a program's Set, a vote or another node's update to keep
-  what works today working. A network's computers come to a newer core one at a
-  time, on networks nobody can tell an order to. What is new between nodes,
+  what works today working (one did, before publication:
+  `ops/node-roll/README.md`, step 3). A network's computers come to a newer core
+  one at a time, on networks nobody can tell an order to. What is new between nodes,
   or asked of a program, falls back to what the older side answers: offer the new
   form, and take its refusal for the answer of an older build
   (`noded::live::lane::after`). A network's programs may stay older than its nodes for

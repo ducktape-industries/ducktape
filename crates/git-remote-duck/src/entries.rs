@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Seek, Write};
 
-use abi::{BlobId, HashKind, reason};
+use abi::{BlobId, HashKind};
 use gitcore::pack::Stored;
 use gitcore::walk::Listed;
 use gitcore::{Kind, MemoryObjects, Objects, Oid};
@@ -85,13 +85,7 @@ where
                 repo: self.repo.to_owned(),
                 oids: asked.iter().map(Oid::to_hex).collect(),
             };
-            let reply = match (self.ask)(query) {
-                Ok(reply) => reply,
-                Err(Failure::Refused(refusal)) if refusal.reason == reason::INVALID_INPUT => {
-                    return Ok(BTreeSet::new());
-                }
-                Err(failure) => return Err(failure),
-            };
+            let reply = (self.ask)(query)?;
             let Reply::Boundaries { boundaries: named } = reply else {
                 return Err(Failure::Host(format!(
                     "forge answered boundaries with {reply:?}"

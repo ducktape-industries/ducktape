@@ -8,7 +8,6 @@ use std::sync::{Arc, RwLock};
 use commonware_codec::{Copying, DecodeExt as _};
 use commonware_consensus::simplex::scheme::ed25519::Scheme;
 use commonware_consensus::types::Epoch;
-use commonware_cryptography::Signer as _;
 use commonware_cryptography::certificate::{Provider, Scheme as _, Scoped};
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use commonware_utils::ordered::Set;
@@ -86,14 +85,6 @@ impl Roster {
         let seats_someone = !verifier.participants().is_empty();
         seats_someone.then_some((verifier, Standing::Follower))
     }
-
-    pub fn participates(&self, epoch: u64) -> bool {
-        let Some(me) = &self.me else {
-            return false;
-        };
-        self.seated(epoch)
-            .is_some_and(|validators| validators.position(&me.public_key()).is_some())
-    }
 }
 
 impl Provider for Roster {
@@ -123,6 +114,8 @@ pub fn validators_of(keys: &[Vec<u8>]) -> Option<Set<PublicKey>> {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use commonware_cryptography::Signer as _;
 
     use super::*;
 

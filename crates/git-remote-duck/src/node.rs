@@ -42,15 +42,6 @@ pub struct Node {
 }
 
 impl Node {
-    pub async fn connect(url: &str, key: Arc<dyn Signer>) -> Result<Node, String> {
-        let client = client(url.trim_end_matches('/'))?;
-        let status = client
-            .status()
-            .await
-            .map_err(|error| format!("{url}: {}", crate::with_causes(&error)))?;
-        Node::at(client, status, key)
-    }
-
     pub async fn of(chain: &ducklink::ChainId, key: Arc<dyn Signer>) -> Result<Node, String> {
         let (client, status) = crate::chain::node_of(chain).await?;
         Node::at(client, status, key)

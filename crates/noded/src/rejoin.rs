@@ -28,7 +28,7 @@ pub(crate) async fn rejoined<E: Context>(
     let joined_at = crate::run::kept_source(workspace)?;
     let seats = asked(known.network(), joined_at.as_ref());
     let members = seats.iter().filter(|seat| seat.key != me).count();
-    let halo = linking(context, workspace, descriptor, config, socket, seats)?;
+    let halo = linking(context, workspace, config, socket, seats)?;
     tabled(&halo, known.network(), joined_at.as_ref()).await;
     let mut joining = Joining {
         context: context.child("rejoin"),
@@ -88,7 +88,6 @@ impl<E: Context> Givers for Joining<'_, E> {
 fn linking<E: Context>(
     context: &E,
     workspace: &Workspace,
-    descriptor: &Descriptor,
     config: &HaloConfig,
     socket: &std::net::UdpSocket,
     seats: Vec<Seat>,
@@ -96,7 +95,7 @@ fn linking<E: Context>(
     let halo = Halo::start(
         &context.child("rejoin_halo"),
         workspace.identity()?,
-        config.on(descriptor, socket.try_clone()?, None),
+        config.on(socket.try_clone()?, None),
     )
     .map_err(|error| Error::Address(format!("--halo {:?}: {error}", socket.local_addr())))?;
     halo.seat(seats);

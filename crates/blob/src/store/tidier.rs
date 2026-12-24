@@ -12,7 +12,6 @@ use super::{Blobs, Packer, Result};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Tidied {
     pub copied: u64,
-    pub moved: u64,
     pub retired: u64,
 }
 
@@ -56,13 +55,12 @@ impl Tidier {
         blobs: Blobs,
         said: impl FnMut(&Tidied, Duration) + Send + 'static,
     ) -> Result<Tidier> {
-        Tidier::spawn_packing(blobs, packing().then(Packer::new), said)
+        Tidier::spawn_packing(blobs, Packer::new(), said)
     }
 
-    /// With a packer, each round packs once after it tidies.
     fn spawn_packing(
         blobs: Blobs,
-        packer: Option<Packer>,
+        packer: Packer,
         mut said: impl FnMut(&Tidied, Duration) + Send + 'static,
     ) -> Result<Tidier> {
         let bell = Arc::new(Bell::default());
@@ -148,17 +146,10 @@ fn swept(blobs: &Blobs) -> bool {
     }
 }
 
-/// Whether this node packs its blob store into deltas between tidy rounds: off unless
-/// `DUCKTAPE_BLOB_PACK=1`, so a build that carries packing still rolls back to one that cannot
-/// read a delta until an operator turns it on.
-fn packing() -> bool {
-    std::env::var_os("DUCKTAPE_BLOB_PACK").is_some_and(|value| value == "1")
-}
-
 fn tidying(
     blobs: &Blobs,
     bell: &Bell,
-    mut packer: Option<Packer>,
+    mut packer: Packer,
     said: &mut impl FnMut(&Tidied, Duration),
 ) {
     let mut walk_ended = false;
@@ -195,7 +186,6 @@ fn tidying(
                         target: "ducktape::blobs",
                         event = "blob_tidied",
                         copied = tidied.copied,
-                        moved = tidied.moved,
                         retired = tidied.retired,
                         spent_ms = spent.as_millis() as u64,
                         "a blob store tidy round took longer than a fifth of a block"
@@ -207,7 +197,7 @@ fn tidying(
                 target: "ducktape::blobs",
                 event = "blob_tidy_failed",
                 %error,
-                "the blob store kept a worn segment or an old file this round; the next wake tries again"
+                "the blob store kept a worn segment this round; the next wake tries again"
             ),
         }
         if more {
@@ -244,30 +234,28 @@ fn tidying(
         }
         // One pack call per wake and no more: the host rings the bell once a block commits, so
         // packing runs in the gap between blocks and never re-arms itself while records remain.
-        if let Some(packer) = packer.as_mut() {
-            let began = Instant::now();
-            match blobs.pack(packer) {
-                Ok(packed) => {
-                    if packed.packed > 0 {
-                        tracing::info!(
-                            target: "ducktape::blobs",
-                            event = "blob_packed",
-                            read = packed.read,
-                            packed = packed.packed,
-                            written = packed.written,
-                            replaced = packed.replaced,
-                            spent_ms = began.elapsed().as_millis() as u64,
-                            "the blob store rewrote records as deltas against similar ones"
-                        );
-                    }
+        let began = Instant::now();
+        match blobs.pack(&mut packer) {
+            Ok(packed) => {
+                if packed.packed > 0 {
+                    tracing::info!(
+                        target: "ducktape::blobs",
+                        event = "blob_packed",
+                        read = packed.read,
+                        packed = packed.packed,
+                        written = packed.written,
+                        replaced = packed.replaced,
+                        spent_ms = began.elapsed().as_millis() as u64,
+                        "the blob store rewrote records as deltas against similar ones"
+                    );
                 }
-                Err(error) => tracing::warn!(
-                    target: "ducktape::blobs",
-                    event = "blob_pack_failed",
-                    %error,
-                    "the blob store kept its records whole this round; the next wake tries again"
-                ),
             }
+            Err(error) => tracing::warn!(
+                target: "ducktape::blobs",
+                event = "blob_pack_failed",
+                %error,
+                "the blob store kept its records whole this round; the next wake tries again"
+            ),
         }
         #[cfg(test)]
         {
@@ -279,13 +267,11 @@ fn tidying(
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-
     use abi::HashKind;
 
     use super::*;
     use crate::store::Sizes;
-    use crate::{frame, id_of, name_of};
+    use crate::{frame, id_of};
 
     #[test]
     fn a_wake_packs_once_and_the_next_pack_waits_for_the_next_wake() {
@@ -299,7 +285,7 @@ mod tests {
         }
         let mut packer = Packer::new();
         packer.budget = Some(1);
-        let tidier = Tidier::spawn_packing(blobs, Some(packer), |_, _| {}).unwrap();
+        let tidier = Tidier::spawn_packing(blobs, packer, |_, _| {}).unwrap();
         tidier.wake();
         assert_eq!(
             tidier.settled(),
@@ -318,13 +304,16 @@ mod tests {
             segment: 4096,
             frame: 512,
         };
+        let blobs = Blobs::sized(dir.path(), sizes).unwrap();
         for i in 0..20u64 {
             let body: Vec<u8> = (0..1000u64).map(|j| (i * 31 + j * 7) as u8).collect();
             let framed = frame("part", &body).unwrap();
             let id = id_of(HashKind::Sha256, &framed).unwrap();
-            fs::write(dir.path().join(name_of(&id)), &framed).unwrap();
+            blobs.write(&id, &framed).unwrap();
+            if i % 3 != 0 {
+                blobs.remove(&id).unwrap();
+            }
         }
-        let blobs = Blobs::sized(dir.path(), sizes).unwrap();
         let rounds = Arc::new(Mutex::new(Vec::new()));
         let heard = rounds.clone();
         let tidier = Tidier::spawn(blobs.clone(), move |tidied, _| {

@@ -682,11 +682,10 @@ impl Links {
         udp: Udp,
         queues: Queues,
         reach: Arc<dyn Reach>,
-        chain: &str,
         admission: Option<Arc<dyn Admission>>,
         connections: Arc<Connections>,
     ) -> Result<Arc<Links>, quic::Error> {
-        let quic = Quic::bind(udp, &identity, members.clone(), chain)?;
+        let quic = Quic::bind(udp, &identity, members.clone())?;
         let links = Links::over(
             context,
             identity,
@@ -825,6 +824,7 @@ impl Links {
         }
     }
 
+    #[cfg(feature = "sim")]
     pub fn reached_at(&self) -> watch::Receiver<Vec<SocketAddr>> {
         self.mine.subscribe()
     }
@@ -2379,7 +2379,6 @@ mod tests {
             udp.into(),
             Queues::default(),
             reach,
-            "test",
             None,
             connections,
         )
@@ -2925,7 +2924,7 @@ mod tests {
                 let members = Arc::new(Members::default());
                 members.seat([seat(me.clone(), port)]);
                 let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-                Quic::bind(udp, &PrivateKey::from_seed(seed), members, "test").unwrap()
+                Quic::bind(udp, &PrivateKey::from_seed(seed), members).unwrap()
             };
             let (first, second) = (stranger(3), stranger(4));
             let stopped = first.dial(&me, at).await.unwrap();
@@ -3784,7 +3783,6 @@ mod tests {
             udp.into(),
             Queues::default(),
             crate::reach::Https::shared(),
-            "test",
             Some(Arc::new(admission)),
             Arc::default(),
         )
