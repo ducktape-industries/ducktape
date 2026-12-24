@@ -206,6 +206,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
     let book = mesh::book::Book::open(workspace.dir());
     let network = halo_node.chain_id.clone();
     http.set_nonblocking(true)?;
+    let bound = http.local_addr()?;
     let listener = tokio::net::TcpListener::from_std(http)?;
     let app = web
         .served(Router::new().merge(routes))
@@ -241,6 +242,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
         placed::Host::new(
             placed::NodeApi {
                 client: client.clone(),
+                own: attached::OwnApi::new(bound, mesh.path_in()),
             },
             light,
             key,

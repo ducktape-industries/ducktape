@@ -13,6 +13,39 @@ use tower::ServiceExt as _;
 
 use super::*;
 
+#[test]
+fn a_command_is_handed_this_api_on_loopback_and_only_while_the_link_in_is_a_direct_one() {
+    let at = |bound: &str, path: Option<Path>| {
+        OwnApi::new(bound.parse().unwrap(), move || path).while_direct()
+    };
+    let loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, 9180));
+    let direct = Some(Path::Direct);
+    for bound in ["127.0.0.1:9180", "0.0.0.0:9180"] {
+        assert_eq!(at(bound, direct), Some(loopback), "{bound}");
+    }
+    for elsewhere in ["192.168.75.48:9180", "127.0.0.2:9180", "[::1]:9180"] {
+        assert_eq!(at(elsewhere, direct), None, "{elsewhere}");
+    }
+    for path in [Some(Path::Relayed), None] {
+        assert_eq!(at("127.0.0.1:9180", path), None, "{path:?}");
+    }
+}
+
+#[test]
+fn the_link_in_is_asked_each_time_so_a_command_follows_how_it_stands_now() {
+    let direct = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let now = direct.clone();
+    let own = OwnApi::new("127.0.0.1:9180".parse().unwrap(), move || {
+        Some(match now.load(Ordering::Relaxed) {
+            true => Path::Direct,
+            false => Path::Relayed,
+        })
+    });
+    assert_eq!(own.while_direct(), None);
+    direct.store(true, Ordering::Relaxed);
+    assert!(own.while_direct().is_some());
+}
+
 async fn served(routes: Router) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let at = listener.local_addr().unwrap();

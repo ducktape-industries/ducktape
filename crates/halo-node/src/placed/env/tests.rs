@@ -218,12 +218,33 @@ fn a_full_env_writes_its_folder_and_reaches_the_ports_it_was_given_alone() {
 }
 
 #[test]
+fn a_full_env_asks_the_halos_own_api_while_there_is_one_and_else_a_member_and_reaches_it() {
+    let members = ["wss://pond.example:443".to_owned()];
+    let own: SocketAddr = "127.0.0.1:9180".parse().unwrap();
+    let asked = |own, members: &[String]| {
+        let mut connect = vec![22];
+        let node = node_reached(own, members, &mut connect);
+        (node, connect)
+    };
+    let public = Node::Public("https://pond.example:443".to_owned());
+    assert_eq!(asked(None, &members), (Some(public), vec![22, 443]));
+    for members in [&members[..], &[]] {
+        assert_eq!(
+            asked(Some(own), members),
+            (Some(Node::Own(own)), vec![22, 9180])
+        );
+    }
+    assert_eq!(asked(None, &[]), (None, vec![22]));
+}
+
+#[test]
 fn a_fully_confined_commands_keeper_starts_it_under_confine_with_no_reach_of_its_own() {
     let (dir, logs, kept) = (folder(), folder(), folder());
     let located = located_folder(dir.path(), logs.path(), Vec::new());
     let full = Full {
         rules: full_rules(&located.rules, vec![443]),
         env: kept_env(&located.folder),
+        loopback: None,
         wrapper: Wrapper::Seatbelt,
     };
     let made = Made {

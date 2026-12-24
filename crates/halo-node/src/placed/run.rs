@@ -50,11 +50,13 @@ use super::query::Reader;
 use super::tenancy::{Begun, Left, Tenancy, Work};
 use super::workdir::Reach;
 use super::{Slotted, TARGET, http, locks, process, retain, secrets, state, workdir};
+use crate::attached::OwnApi;
 use crate::mesh::vouched;
 use crate::{LightNode, Seek, Sought};
 
 pub(crate) struct Served {
     pub(crate) client: Client,
+    pub(crate) own_api: OwnApi,
     pub(crate) key: PrivateKey,
     pub(crate) network: String,
     pub(crate) processes: process::Processes,
@@ -1324,6 +1326,7 @@ async fn process_asked(
     let logs = logs_of(served, placed);
     let talk = super::compute::Talk {
         client: served.client.clone(),
+        own_api: served.own_api.clone(),
         key: served.key.clone(),
         placing,
         heads: served.newest.subscribe(),
@@ -1480,6 +1483,7 @@ async fn blobs_put(
     let BlobsAsk { blobs: items } = abi::decode(payload)?;
     let talk = super::compute::Talk {
         client: served.client.clone(),
+        own_api: served.own_api.clone(),
         key: served.key.clone(),
         placing: None,
         heads: served.newest.subscribe(),

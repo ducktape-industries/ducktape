@@ -7,6 +7,7 @@ mod tests;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::ErrorKind;
+use std::net::SocketAddr;
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Component, Path, PathBuf};
@@ -18,6 +19,7 @@ use sandbox::{Net, Rules};
 use seating::endpoint::{Endpoint, Scheme};
 
 use super::asks::Asking;
+use super::compute::backend::Node;
 use super::compute::keep::{self, Within};
 use super::compute::ready::Readiness;
 use super::compute::run as confined_run;
@@ -54,6 +56,7 @@ enum How {
 struct Full {
     rules: Rules,
     env: Vec<(String, OsString)>,
+    loopback: Option<u16>,
     wrapper: Wrapper,
 }
 
@@ -74,6 +77,7 @@ pub(crate) struct Keeper {
 
 struct Inside<'a> {
     rules: &'a Rules,
+    loopback: Option<u16>,
     folder: &'a Path,
     kept: &'a Path,
     env_file: &'a Path,
@@ -222,13 +226,15 @@ async fn full(
             "a fully confined env reaches its node, which did not answer: {why}"
         ))
     })?;
-    let node = node_reached(&members, &mut connect);
+    let node = node_reached(talk.own_api.while_direct(), &members, &mut connect);
     let mut env = kept_env(&located.folder);
-    env.extend(node.map(|node| (backend::NODE.to_owned(), OsString::from(node))));
+    let url = node.as_ref().map(Node::url);
+    env.extend(url.map(|url| (backend::NODE.to_owned(), OsString::from(url))));
     env.extend(network.map(|network| (backend::NETWORK.to_owned(), OsString::from(network))));
     Ok(Full {
         rules: full_rules(&located.rules, connect),
         env,
+        loopback: node.as_ref().and_then(Node::loopback_port),
         wrapper,
     })
 }
@@ -254,15 +260,23 @@ fn wrapper(
     }
 }
 
-fn node_reached(members: &[String], connect: &mut Vec<u16>) -> Option<String> {
+fn node_reached(
+    own: Option<SocketAddr>,
+    members: &[String],
+    connect: &mut Vec<u16>,
+) -> Option<Node> {
+    if let Some(at) = own {
+        connect.push(at.port());
+        return Some(Node::Own(at));
+    }
     if let Some(node) = confined_run::reached(members, connect) {
-        return Some(node);
+        return Some(Node::Public(node));
     }
     let web = (members.iter())
         .filter_map(|address| address.parse::<Endpoint>().ok())
         .find(|endpoint| matches!(endpoint.scheme, Scheme::Wss | Scheme::Ws))?;
     connect.push(web.port);
-    confined_run::reached(members, connect)
+    confined_run::reached(members, connect).map(Node::Public)
 }
 
 fn kept_env(folder: &Path) -> Vec<(String, OsString)> {
@@ -375,6 +389,7 @@ fn bubblewrapped(
             let owner = fs::metadata(inside.kept).sentence()?;
             Some(wrap::Net {
                 pasta,
+                loopback: inside.loopback,
                 resolv: &resolv,
                 uid: owner.uid(),
                 gid: owner.gid(),
@@ -470,6 +485,7 @@ impl Full {
         wrap::env_file(&env_file, &env)?;
         let inside = Inside {
             rules: &rules,
+            loopback: self.loopback,
             folder: &located.folder,
             kept,
             env_file: &env_file,

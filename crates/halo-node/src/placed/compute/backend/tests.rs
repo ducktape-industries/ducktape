@@ -174,7 +174,7 @@ fn a_step_sees_its_tree_and_only_the_lines_it_names_each_its_own_copy_written_wh
             tree: &tree,
             steps: &run,
             lines: &lines,
-            node: Some("https://node.example"),
+            node: Some(&Node::Public("https://node.example".to_owned())),
             network: Some("pond-0a1b2c3d"),
         },
         &wrapping,
@@ -238,6 +238,50 @@ fn a_step_sees_its_tree_and_only_the_lines_it_names_each_its_own_copy_written_wh
     );
     let building_env = wrap::env_read(&dir.join("env.1")).unwrap();
     assert!(!building_env.iter().any(|(name, _)| name == "PATH"));
+}
+
+#[test]
+fn a_step_handed_the_halos_own_api_reaches_that_port_of_this_computer_beside_its_own() {
+    let root = tempfile::tempdir().unwrap();
+    let mut machine = shell_machine(root.path());
+    machine.connect = Some(vec![443]);
+    let dir = root.path().join("runs/r-1");
+    let tree = dir.join(TREE);
+    let run = steps(vec![step(&["git", "fetch"])]);
+    made(&tree, &run, &[], true).unwrap();
+    let own = Node::Own("127.0.0.1:9180".parse().unwrap());
+    let public = Node::Public("https://node.example".to_owned());
+    let wrapping = Wrapping::Bubblewrap {
+        bwrap: Path::new("/opt/bwrap"),
+        net: Some((Path::new("/usr/bin/pasta"), "")),
+    };
+    let asked = [
+        (&own, "http://127.0.0.1:9180", "9180", vec!["443", "9180"]),
+        (&public, "https://node.example", "none", vec!["443"]),
+    ];
+    for (node, url, forwarded, connects) in asked {
+        let runs = Run {
+            machine: &machine,
+            dir: &dir,
+            tree: &tree,
+            steps: &run,
+            lines: &[],
+            node: Some(node),
+            network: None,
+        };
+        let launched = launched(&runs, &wrapping, wrap::inner).unwrap();
+        let args = texts(&launched[0]);
+        let after = |flag: &str| -> Vec<&str> {
+            (args.windows(2))
+                .filter(|pair| pair[0] == flag)
+                .map(|pair| pair[1].as_str())
+                .collect()
+        };
+        assert_eq!(after("-T"), [forwarded]);
+        assert_eq!(after("--connect"), connects);
+        let env = wrap::env_read(&dir.join("env.0")).unwrap();
+        assert!(env.contains(&(NODE.into(), url.into())), "{env:?}");
+    }
 }
 
 #[test]

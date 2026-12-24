@@ -23,6 +23,7 @@ pub struct Seen {
 
 pub struct Net<'a> {
     pub pasta: &'a Path,
+    pub loopback: Option<u16>,
     pub resolv: &'a Path,
     pub uid: u32,
     pub gid: u32,
@@ -47,15 +48,13 @@ const UNSHARED: [&str; 10] = [
     "/dev",
 ];
 
-const PASTA: [&str; 13] = [
+const PASTA: [&str; 11] = [
     "--config-net",
     "--quiet",
     "--foreground",
     "--no-map-gw",
     "--no-udp",
     "-t",
-    "none",
-    "-T",
     "none",
     "-u",
     "none",
@@ -78,12 +77,15 @@ pub fn proc_probe(bwrap: &Path) -> Command {
     command
 }
 
-fn bwrapped(bwrap: &Path, pasta: Option<&Path>) -> Command {
-    let Some(pasta) = pasta else {
+fn bwrapped(bwrap: &Path, net: Option<&Net<'_>>) -> Command {
+    let Some(net) = net else {
         return Command::new(bwrap);
     };
-    let mut command = Command::new(pasta);
-    command.args(PASTA).arg("--").arg(bwrap);
+    let out = net.loopback.map(|port| port.to_string());
+    let mut command = Command::new(net.pasta);
+    command.args(PASTA);
+    command.arg("-T").arg(out.as_deref().unwrap_or("none"));
+    command.arg("--").arg(bwrap);
     command
 }
 
@@ -225,7 +227,7 @@ pub fn wrapped(
 ) -> Result<Command, String> {
     let shown = mounts.dir.join(super::keep::IMAGE);
     let halo = halo_seen();
-    let mut command = bwrapped(bwrap, mounts.net.as_ref().map(|net| net.pasta));
+    let mut command = bwrapped(bwrap, mounts.net.as_ref());
     command.env_clear().current_dir("/");
     command.args(UNSHARED);
     if let Some(net) = &mounts.net {
@@ -562,8 +564,9 @@ mod tests {
     }
 
     #[test]
-    fn a_run_with_its_own_network_starts_under_pasta_that_forwards_nothing_and_carries_no_udp() {
-        let mounts = Mounts {
+    fn a_run_with_its_own_network_starts_under_pasta_that_forwards_out_its_nodes_port_alone_and_carries_no_udp()
+     {
+        let mounts = |loopback| Mounts {
             dir: Path::new("/w/r-1"),
             tree: Path::new("/w/r-1/tree"),
             at: Path::new("/w/run"),
@@ -571,32 +574,41 @@ mod tests {
             lent: &[],
             net: Some(Net {
                 pasta: Path::new("/usr/bin/pasta"),
+                loopback,
                 resolv: Path::new("/w/r-1/resolv.conf"),
                 uid: 994,
                 gid: 985,
             }),
         };
-        let command = wrapped(
-            Path::new("/opt/bwrap"),
-            &sandbox::Rules::default(),
-            &mounts,
-            Path::new("/w/run/work"),
-            Path::new("/w/r-1/env"),
-            Path::new("/usr/bin/true"),
-            &[],
-        )
-        .unwrap();
+        let started = |loopback| {
+            wrapped(
+                Path::new("/opt/bwrap"),
+                &sandbox::Rules::default(),
+                &mounts(loopback),
+                Path::new("/w/run/work"),
+                Path::new("/w/r-1/env"),
+                Path::new("/usr/bin/true"),
+                &[],
+            )
+            .unwrap()
+        };
+        let command = started(None);
         assert_eq!(command.get_program(), "/usr/bin/pasta");
         assert_eq!(command.get_envs().count(), 0);
         let args = texts(&command);
         let bwrap = args.iter().position(|arg| arg == "/opt/bwrap").unwrap();
-        assert_eq!(args[..bwrap - 1], PASTA);
+        assert_eq!(args[..PASTA.len()], PASTA);
         assert_eq!(args[bwrap - 1], "--");
         assert!(args[..bwrap].iter().any(|arg| arg == "--no-map-gw"));
         assert!(args[..bwrap].iter().any(|arg| arg == "--no-udp"));
         for closed in ["-t", "-T", "-u", "-U"] {
             assert_eq!(after(&args[..bwrap], closed), ["none"]);
         }
+        let mut out = texts(&started(Some(9180)));
+        assert_eq!(after(&out, "-T"), ["9180"]);
+        let named = out.iter().position(|arg| arg == "9180").unwrap();
+        out[named] = "none".to_owned();
+        assert_eq!(out, args, "nothing else of it moves");
         assert!(!args.iter().any(|arg| arg == "--unshare-net"));
         assert_eq!(after(&args, "--uid"), ["994"]);
         assert_eq!(after(&args, "--gid"), ["985"]);

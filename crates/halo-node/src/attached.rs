@@ -4,6 +4,7 @@
 #[cfg(test)]
 mod tests;
 
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use axum::Router;
@@ -16,6 +17,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
 use connections::http::{Socket, Upgrade};
 use futures::{SinkExt as _, StreamExt as _};
+use halo::Path;
 use node_client::Client;
 use node_client::wire::{READ_HEADER, SESSION_MESSAGE_BYTES, SOCKET_PROTOCOL, read_pass, route};
 use tokio_tungstenite::tungstenite;
@@ -23,6 +25,31 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 struct Attached {
     source: Client,
+}
+
+/// This API as the commands the halo confines on this computer ask it.
+#[derive(Clone)]
+pub(crate) struct OwnApi {
+    at: Option<SocketAddr>,
+    path_in: Arc<dyn Fn() -> Option<Path> + Send + Sync>,
+}
+
+impl OwnApi {
+    pub(crate) fn new(
+        bound: SocketAddr,
+        path_in: impl Fn() -> Option<Path> + Send + Sync + 'static,
+    ) -> OwnApi {
+        let at = crate::local_socket(bound);
+        let on_loopback = at.ip() == Ipv4Addr::LOCALHOST;
+        OwnApi {
+            at: on_loopback.then_some(at),
+            path_in: Arc::new(path_in),
+        }
+    }
+
+    pub(crate) fn while_direct(&self) -> Option<SocketAddr> {
+        self.at.filter(|_| (self.path_in)() == Some(Path::Direct))
+    }
 }
 
 pub(crate) fn routes(source: Client) -> Router {

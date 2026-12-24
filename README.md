@@ -2896,13 +2896,15 @@ bubblewrap or `confine`, and an `env` name holding `=` or NUL, or a value
 holding NUL, is refused. A confined run starts only on Linux.
 
 Where `pasta` is on the host's `PATH`, bubblewrap starts under `pasta
---config-net --quiet --foreground --no-map-gw --no-udp -t none -T none -u none
--U none`, so each run has a network namespace of its own: its own loopback, a
+--config-net --quiet --foreground --no-map-gw --no-udp -t none -u none -U none
+-T none`, so each run has a network namespace of its own: its own loopback, a
 copy of the host's address with a TCP route out through pasta, nothing
 forwarded in or out, no gateway address mapped to the host's loopback, and no
-UDP carried off it. Each of `-t`, `-T`, `-u` and `-U` is named `none`, since
+UDP carried off it. Each of `-t`, `-T`, `-u` and `-U` is named, since
 pasta defaults one left out to `auto` and exits refusing UDP forwarding beside
-`--no-udp`. There
+`--no-udp`. A run handed the halo's own API as its node (below) has
+`-T <its port>` in place of `-T none`: that one port of its loopback is the
+host's. There
 a run may bind and listen on any address, and its UDP is its own: it binds,
 connects and sends to any address and port, and a datagram reaches only the
 namespace itself, so nodes a run starts side by side reach each other at the
@@ -2937,11 +2939,28 @@ directly avoids a fresh lookup through the OS user's shared temp folder.
 A cross build still finds its own SDK, since `cc-rs` and `rustc` pass over an
 `SDKROOT` naming another platform's. A halo that finds no Xcode logs
 `xcode_unfound` and its runs get neither.
-`DUCKTAPE_NODE` names the first member whose chain address is a `ws://` or
-`wss://` one on a port `connect` lists (as `http://` or `https://`), which
-git-remote-duck asks after any node `git duck login` recorded, so a fetch from
-forge and a `duck://` dependency a build's cache lacks need nothing set first;
-with no such member it is not set. A toolchain's folder joins `read`, its
+`DUCKTAPE_NODE` is what the run asks for its node, which git-remote-duck does
+after any node `git duck login` recorded, so a fetch from forge and a `duck://`
+dependency a build's cache lacks need nothing set first. It is set where a
+member's chain address is a `ws://` or `wss://` one on a port `connect` lists,
+and nobody configures it:
+
+- While the halo's link to the member it goes through is a direct one, it is the
+  halo's own HTTP door (`--http`) on this computer's loopback, which answers the
+  node API over that link. So what a run fetches takes the way the halo already
+  found to its node, and follows the node wherever it moves; no address inside
+  a house or a datacenter is on the chain or in a run's setup. The run may
+  connect to that port beside those `connect` lists. A fully confined env is
+  handed it whatever its ports, since it always reaches its node.
+- While that link is relayed, or where the door does not answer at `127.0.0.1`
+  (it is bound to another address alone), it is the first such member's address,
+  as `http://` or `https://`. A relayed link is one WebSocket through that same
+  address, which the halo's own work shares, so a run opens its own there instead.
+
+The halo decides as the run starts, and a run keeps what it was handed: the
+door's address is the same after the halo restarts, and it answers over
+whatever link the halo has then. A restart cuts a fetch in flight, as a node's
+own restart does. A toolchain's folder joins `read`, its
 `bin` comes first on the step's `PATH` after the lent names (then `/usr/bin`
 and `/bin`), and each `NAME=VALUE` line of its `env` file is set with
 `${TOOLCHAIN}`, `${TREE}` and `${TMPDIR}` filled in, and `${WORK}`, `${OUT}`
@@ -2952,8 +2971,8 @@ Its writable folders are its tree and the lines it writes. On Linux
 Landlock also lets it write `/dev/null`, `/dev/zero` and `/dev/full`; read and
 execute only beneath the `read` folders,
 its own `/proc`, and `/dev/random` and `/dev/urandom`; connect only to the TCP
-ports `connect` lists, on any host, and bind or listen on none unless its
-network is its own (above); signal no process, and reach no abstract unix
+ports `connect` lists and its node's, on any host, and bind or listen on none
+unless its network is its own (above); signal no process, and reach no abstract unix
 socket, outside its run; reach, where the kernel's Landlock answers ABI 9 or
 later, only the Unix sockets the run made itself; and make no socket but a
 stream TCP one, an unnamed `socketpair`, a Unix one from ABI 9, a UDP one in a

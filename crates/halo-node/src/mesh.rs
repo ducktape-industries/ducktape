@@ -20,7 +20,7 @@ use connections::Connections;
 use futures::future::{BoxFuture, select_ok};
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt as _, Stream, StreamExt};
-use halo::{Class, Halo, Seat};
+use halo::{Class, Halo, Path, Seat};
 use node_client::Client;
 use node_client::wire::{Head, Pushed, Status};
 use seating::{laned, roles_the_seating_reads, seated};
@@ -364,6 +364,14 @@ impl Mesh {
 
     pub(crate) fn way_in(&self) -> watch::Receiver<WayIn> {
         self.way_in.clone()
+    }
+
+    pub(crate) fn path_in(&self) -> impl Fn() -> Option<Path> + Send + Sync + use<> {
+        let (way_in, halo) = (self.way_in(), self.halo.clone());
+        move || {
+            let member = way_in.borrow().through()?.member.clone();
+            halo.path(&member)
+        }
     }
 
     fn relays_known(&self) -> Result<Vec<PublicKey>> {

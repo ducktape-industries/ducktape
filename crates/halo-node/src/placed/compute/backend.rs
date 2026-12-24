@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::File;
+use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 
 use abi::BlobId;
@@ -351,6 +352,30 @@ pub fn log_end(log: &Path) -> std::io::Result<(u64, Vec<u8>)> {
     Ok((size, end))
 }
 
+/// The node a confined command asks: a member at its public address, or the halo's own API on this
+/// computer's loopback, which reaches the member over the halo's link.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Node {
+    Public(String),
+    Own(SocketAddr),
+}
+
+impl Node {
+    pub fn url(&self) -> String {
+        match self {
+            Node::Public(url) => url.clone(),
+            Node::Own(at) => crate::reachable_base(*at),
+        }
+    }
+
+    pub fn loopback_port(&self) -> Option<u16> {
+        match self {
+            Node::Public(_) => None,
+            Node::Own(at) => Some(at.port()),
+        }
+    }
+}
+
 /// One run as its steps are launched: its folder, its tree, its lines' folders on the host in the
 /// order the run names them, the node its steps reach and the network it serves, where known.
 pub struct Run<'a> {
@@ -359,7 +384,7 @@ pub struct Run<'a> {
     pub tree: &'a Path,
     pub steps: &'a Steps,
     pub lines: &'a [PathBuf],
-    pub node: Option<&'a str>,
+    pub node: Option<&'a Node>,
     pub network: Option<&'a str>,
 }
 
@@ -445,6 +470,7 @@ fn launch(
                     let owner = std::fs::metadata(run.dir).sentence()?;
                     Some(wrap::Net {
                         pasta,
+                        loopback: run.node.and_then(Node::loopback_port),
                         resolv: &resolv,
                         uid: std::os::unix::fs::MetadataExt::uid(&owner),
                         gid: std::os::unix::fs::MetadataExt::gid(&owner),
@@ -505,7 +531,7 @@ fn prepared(
         env.push(("SDKROOT".into(), xcode.sdk.clone().into()));
     }
     if let Some(node) = run.node {
-        env.push((NODE.into(), node.into()));
+        env.push((NODE.into(), node.url().into()));
     }
     if let Some(network) = run.network {
         env.push((NETWORK.into(), network.into()));
@@ -521,7 +547,7 @@ fn prepared(
     };
     env.extend((step.env.iter()).map(|(name, value)| (name.clone(), filled(value).into())));
     Ok(Prepared {
-        rules: rules(machine, at, lines, lent, toolchain.as_deref()),
+        rules: rules(run, at, lines, lent, toolchain.as_deref()),
         program: resolved(program, toolchain.as_deref()),
         args: args.to_vec(),
         env,
@@ -530,12 +556,13 @@ fn prepared(
 }
 
 fn rules(
-    machine: &Machine,
+    run: &Run<'_>,
     at: &Path,
     lines: &[PathBuf],
     lent: Option<&Path>,
     toolchain: Option<&Path>,
 ) -> sandbox::Rules {
+    let machine = run.machine;
     let mut read = machine.read.clone();
     read.extend(machine.opened.iter().cloned());
     read.extend(toolchain.map(Path::to_path_buf));
@@ -548,7 +575,8 @@ fn rules(
     write.extend(machine.opened.iter().cloned());
     let devices = WRITE_DEVICES.iter().map(PathBuf::from);
     write.extend(devices.filter(|device| device.exists()));
-    let connect = machine.connect.clone().unwrap_or_default();
+    let mut connect = machine.connect.clone().unwrap_or_default();
+    connect.extend(run.node.and_then(Node::loopback_port));
     sandbox::Rules {
         read,
         write,

@@ -56,6 +56,7 @@ pub(crate) fn blob_text(id: &abi::BlobId) -> String {
 
 pub(crate) struct Talk {
     pub(crate) client: node_client::Client,
+    pub(crate) own_api: crate::attached::OwnApi,
     pub(crate) key: commonware_cryptography::ed25519::PrivateKey,
     pub(crate) placing: Option<super::retain::Reading>,
     pub(crate) heads: tokio::sync::watch::Receiver<Option<node_client::wire::Head>>,

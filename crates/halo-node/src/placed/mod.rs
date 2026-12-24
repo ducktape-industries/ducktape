@@ -62,6 +62,7 @@ use node_home::adopted::{self, Role, moves};
 use runtime::Side;
 use tokio::sync::{mpsc, watch};
 
+use crate::attached::OwnApi;
 use crate::mesh::vouched::{joined, keyed};
 use crate::{Error, LightNode, Result, Seek, Sought, TAKEN_OFF};
 use lane::{Arrival, Lanes};
@@ -79,6 +80,7 @@ const UNDISPLAYED: &str = "this computer's halo was handed no display";
 
 pub(crate) struct NodeApi {
     pub(crate) client: Client,
+    pub(crate) own: OwnApi,
 }
 
 pub(crate) struct Host {
@@ -245,6 +247,7 @@ impl Host {
         let (accepts, lacked) = grants_served(accepts, &ready, &desktop);
         let served = Served {
             client: api.client,
+            own_api: api.own,
             key,
             network,
             processes: process::Processes::new(ready, run_cpus),

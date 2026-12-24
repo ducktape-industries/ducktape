@@ -2,6 +2,7 @@
 //! its files placed, its steps handed to its keeper and waited on (by any halo that finds its
 //! folder), each line's cache kept as its layer or cleared, its log and kept folders put, and its
 //! end kept in its folder until a run of its program that was told it ended well.
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -10,7 +11,7 @@ use seating::endpoint::{Endpoint, Scheme};
 use tokio::sync::watch;
 
 use super::ask::KeptAsk;
-use super::backend::{self, Wrapping};
+use super::backend::{self, Node, Wrapping};
 use super::cache::{Cache, Ended, Lease, Leasing, Released, Unadded, removed};
 use super::decide::{self, End, Ending, Outcome, Unsaid};
 use super::end::KeptEnd;
@@ -256,9 +257,14 @@ async fn node(talk: &Talk, connect: &[u16], log: &Log) -> Result<Reached, String
     let _ = log.line(ASKING);
     let (members, network) = members(talk).await?;
     Ok(Reached {
-        node: reached(&members, connect),
+        node: node_of(talk.own_api.while_direct(), &members, connect),
         network,
     })
+}
+
+fn node_of(own: Option<SocketAddr>, members: &[String], connect: &[u16]) -> Option<Node> {
+    let public = reached(members, connect)?;
+    Some(own.map_or(Node::Public(public), Node::Own))
 }
 
 pub(crate) async fn members(talk: &Talk) -> Result<(Vec<String>, Option<String>), String> {
@@ -278,7 +284,7 @@ pub(crate) async fn members(talk: &Talk) -> Result<(Vec<String>, Option<String>)
 }
 
 struct Reached {
-    node: Option<String>,
+    node: Option<Node>,
     network: Option<String>,
 }
 
@@ -478,7 +484,7 @@ struct Launching<'a> {
     dir: &'a Path,
     tree: &'a Path,
     leases: &'a [Lease],
-    node: Option<&'a str>,
+    node: Option<&'a Node>,
     network: Option<&'a str>,
 }
 
@@ -598,7 +604,7 @@ async fn finished(
                 dir: &dir,
                 tree: &tree,
                 leases,
-                node: reached.node.as_deref(),
+                node: reached.node.as_ref(),
                 network: reached.network.as_deref(),
             };
             let wrapping = wrapping(bwrap.as_deref(), net, &asked.runs);
@@ -828,10 +834,23 @@ mod tests {
         assert_eq!(gone, Err(Unsaid::Unreached("away".into())));
     }
 
+    #[test]
+    fn a_run_asks_the_halos_own_api_while_there_is_one_and_else_the_member_its_ports_reach() {
+        let members = ["wss://pond.example:443".to_owned()];
+        let own: SocketAddr = "127.0.0.1:9180".parse().unwrap();
+        let public = Node::Public("https://pond.example:443".to_owned());
+        assert_eq!(node_of(None, &members, &[443]), Some(public));
+        assert_eq!(node_of(Some(own), &members, &[443]), Some(Node::Own(own)));
+        for unreached in [Vec::new(), vec![4873]] {
+            assert_eq!(node_of(Some(own), &members, &unreached), None);
+        }
+    }
+
     fn asked(root: &Path, name: &str) -> Asked {
         Asked {
             talk: Talk {
                 client: node_client::Client::new("http://127.0.0.1:9"),
+                own_api: crate::attached::OwnApi::new(([127, 0, 0, 1], 9).into(), || None),
                 key: PrivateKey::from_seed(0),
                 placing: None,
                 heads: watch::channel(None).1,

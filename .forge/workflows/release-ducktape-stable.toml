@@ -16,9 +16,6 @@ steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.s
 
 [jobs.env]
 DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape"
-GIT_CONFIG_COUNT = "1"
-GIT_CONFIG_KEY_0 = "duck.duckpond-725bcad1.node"
-GIT_CONFIG_VALUE_0 = "https://duckpond.ducktape.industries"
 
 [[jobs]]
 id = "founding"
@@ -29,9 +26,6 @@ steps = ["git config --global --add safe.directory '*'", "ANCHORS=\"$WORK/tools/
 
 [jobs.env]
 DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape"
-GIT_CONFIG_COUNT = "1"
-GIT_CONFIG_KEY_0 = "duck.duckpond-725bcad1.node"
-GIT_CONFIG_VALUE_0 = "https://duckpond.ducktape.industries"
 
 [[jobs]]
 id = "programs"
@@ -50,9 +44,6 @@ steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.s
 
 [jobs.env]
 DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape"
-GIT_CONFIG_COUNT = "1"
-GIT_CONFIG_KEY_0 = "duck.duckpond-725bcad1.node"
-GIT_CONFIG_VALUE_0 = "https://duckpond.ducktape.industries"
 
 [[jobs]]
 id = "linux-aarch64"
@@ -63,9 +54,6 @@ steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.s
 
 [jobs.env]
 DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape"
-GIT_CONFIG_COUNT = "1"
-GIT_CONFIG_KEY_0 = "duck.duckpond-725bcad1.node"
-GIT_CONFIG_VALUE_0 = "https://duckpond.ducktape.industries"
 
 [[jobs]]
 id = "macos-aarch64"
