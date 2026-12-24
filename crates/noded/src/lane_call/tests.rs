@@ -44,9 +44,9 @@ fn started(context: &runtime::Context, seed: u64) -> (Arc<Halo>, Seat) {
         queues: Queues::default(),
         admission: None,
         connections: Arc::default(),
+        lanes: Some(table()),
     };
     let halo = Arc::new(Halo::start(context, identity, config).unwrap());
-    halo.plane().lanes(table());
     let seat = Seat {
         key,
         halo: Some(format!("localhost:{}", halo.udp().unwrap().port())),

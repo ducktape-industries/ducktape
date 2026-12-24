@@ -152,16 +152,16 @@ fn member(
         }),
         admission: None,
         connections: Arc::default(),
+        lanes: Some(vec![Lane {
+            name: BULK.into(),
+            id: 0,
+            cap: Class::Critical,
+            enabled: true,
+            pinned: false,
+            since: 0,
+        }]),
     };
     let halo = Arc::new(Halo::start(context, identity, config).unwrap());
-    halo.plane().lanes(vec![Lane {
-        name: BULK.into(),
-        id: 0,
-        cap: Class::Critical,
-        enabled: true,
-        pinned: false,
-        since: 0,
-    }]);
     let bulk = Arc::new(
         halo.plane()
             .streams(BULK, 64)

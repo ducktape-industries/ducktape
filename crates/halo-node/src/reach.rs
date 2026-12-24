@@ -170,6 +170,7 @@ async fn introduced<E: commonware_runtime::Metrics>(
         reach: halo::Https::shared(),
         admission: None,
         connections: crate::connections(),
+        lanes: None,
     };
     let halo = Halo::start(context, key.clone(), config)
         .map_err(|error| Error::Setup(format!("this computer opens no UDP socket: {error}")))?;

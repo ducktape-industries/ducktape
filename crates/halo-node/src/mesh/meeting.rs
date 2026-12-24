@@ -539,6 +539,7 @@ mod tests {
             queues: halo::Queues::default(),
             admission: None,
             connections: std::sync::Arc::default(),
+            lanes: None,
         };
         halo::Halo::start(context, PrivateKey::from_seed(seed), config).unwrap()
     }

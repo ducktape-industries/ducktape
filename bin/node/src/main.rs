@@ -2456,8 +2456,9 @@ fn halo_bound(bound: SocketAddr) -> Option<String> {
 }
 
 fn decode_invite(text: &str) -> Result<Invite, String> {
-    let bytes = hex::decode(text).sentence()?;
-    abi::decode(&bytes).map_err(|refusal| refusal.sentence)
+    let unread = |why: String| format!("that is no invite `ducktape invite` printed: {why}");
+    let bytes = hex::decode(text).sentence().map_err(unread)?;
+    abi::decode(&bytes).map_err(|refusal| unread(refusal.sentence))
 }
 
 fn withdrawal(invite: &Invite, node: &[u8]) -> Result<serde_json::Value, String> {
@@ -3064,6 +3065,14 @@ mod tests {
         let parsed = Cli::try_parse_from(["ducktape", "clear-halo"]).unwrap();
         assert!(matches!(parsed.verb, Verb::ClearHalo));
         assert!(Cli::try_parse_from(["ducktape", "clear-halo", "a.example.org:9100"]).is_err());
+    }
+
+    #[test]
+    fn a_text_that_is_no_invite_is_called_none() {
+        for text in ["0", "00", "an invite"] {
+            let said = super::decode_invite(text).err().unwrap();
+            assert!(said.starts_with("that is no invite"), "{said}");
+        }
     }
 
     #[test]

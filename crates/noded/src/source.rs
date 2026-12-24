@@ -251,16 +251,16 @@ mod tests {
             queues: Queues::default(),
             admission: None,
             connections: Arc::default(),
+            lanes: Some(vec![Lane {
+                name: crate::HALO_LANE.into(),
+                id: 2,
+                cap: Class::Member,
+                enabled: true,
+                pinned: false,
+                since: 0,
+            }]),
         };
         let halo = Halo::start(context, identity, config).unwrap();
-        halo.plane().lanes(vec![Lane {
-            name: crate::HALO_LANE.into(),
-            id: 2,
-            cap: Class::Member,
-            enabled: true,
-            pinned: false,
-            since: 0,
-        }]);
         let seat = Seat {
             key,
             halo: Some(format!("localhost:{}", halo.udp().unwrap().port())),

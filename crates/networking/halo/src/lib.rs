@@ -55,6 +55,9 @@ pub struct Config {
     pub queues: Queues,
     pub reach: Arc<dyn Reach>,
     pub admission: Option<Arc<dyn Admission>>,
+    /// The table this halo starts with, or `None` where it is told later (`Plane::lanes`): until one
+    /// is, it opens and takes no stream.
+    pub lanes: Option<Vec<Lane>>,
 }
 
 pub trait Admission: Send + Sync {
@@ -177,6 +180,9 @@ impl Halo {
             None => Pacer::unlimited(),
         };
         let plane = plane(Arc::new(links.clone()), members.clone(), pacer);
+        if let Some(lanes) = config.lanes {
+            plane.lanes(lanes);
+        }
         let peers = Peers {
             holder: members.holder(),
             links: links.clone(),

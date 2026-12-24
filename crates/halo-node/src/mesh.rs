@@ -99,6 +99,7 @@ impl Mesh {
             reach: halo::Https::shared(),
             admission: Some(Arc::new(Introduced)),
             connections,
+            lanes: None,
         };
         let halo = Halo::start(context, key.clone(), config)
             .map_err(|error| node_home::Error::Address(format!("--halo: {error}")))?;

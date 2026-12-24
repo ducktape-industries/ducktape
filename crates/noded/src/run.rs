@@ -150,6 +150,7 @@ impl HaloConfig {
             queues: self.queues(),
             admission,
             connections: halo_node::connections(),
+            lanes: None,
         }
     }
 

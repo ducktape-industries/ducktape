@@ -83,6 +83,7 @@ fn laneless(
         reach: halo::Https::shared(),
         admission,
         connections: Arc::default(),
+        lanes: None,
     };
     Halo::start(context, identity.clone(), config).unwrap()
 }

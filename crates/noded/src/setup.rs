@@ -451,17 +451,17 @@ fn reaching<E: Context>(
         queues: ::halo::Queues::default(),
         admission: Some(Arc::new(admission)),
         connections: halo_node::connections(),
+        lanes: Some(vec![Lane {
+            name: halo_lane::LANE.to_owned(),
+            id: 0,
+            cap: Class::Client,
+            enabled: true,
+            pinned: false,
+            since: 0,
+        }]),
     };
     let halo = Halo::start(&context.child("setup_halo"), identity.clone(), config)
         .map_err(|error| Error::Address(format!("the setup halo: {error}")))?;
-    halo.plane().lanes(vec![Lane {
-        name: halo_lane::LANE.to_owned(),
-        id: 0,
-        cap: Class::Client,
-        enabled: true,
-        pinned: false,
-        since: 0,
-    }]);
     halo.coordinate(seating::coordinator_seats(listed));
     Ok(Arc::new(halo))
 }

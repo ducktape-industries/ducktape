@@ -57,9 +57,9 @@ fn member(context: &runtime::Context, seed: u64) -> (Arc<Halo>, Seat) {
         queues: Queues::default(),
         admission: None,
         connections: Arc::default(),
+        lanes: Some(vec![blobs_lane()]),
     };
     let halo = Arc::new(Halo::start(context, identity, config).unwrap());
-    halo.plane().lanes(vec![blobs_lane()]);
     let seat = Seat {
         key,
         halo: Some(format!("localhost:{}", halo.udp().unwrap().port())),

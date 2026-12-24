@@ -560,6 +560,7 @@ fn node(context: &runtime::Context, seed: u64, udp: std::net::UdpSocket) -> Halo
         reach: halo::Https::shared(),
         admission: Some(Arc::new(Introduced)),
         connections: Arc::default(),
+        lanes: None,
     };
     Halo::start(context, PrivateKey::from_seed(seed), config).unwrap()
 }

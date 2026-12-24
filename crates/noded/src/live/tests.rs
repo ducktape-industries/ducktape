@@ -381,16 +381,16 @@ fn node_in(
         queues: halo::Queues::default(),
         admission: None,
         connections: Arc::default(),
+        lanes: Some(vec![Lane {
+            name: LANE.into(),
+            id: 1,
+            cap: Class::Client,
+            enabled: true,
+            pinned: false,
+            since: 0,
+        }]),
     };
     let halo = Arc::new(Halo::start(&context.child("halo"), identity.clone(), config).unwrap());
-    halo.plane().lanes(vec![Lane {
-        name: LANE.into(),
-        id: 1,
-        cap: Class::Client,
-        enabled: true,
-        pinned: false,
-        since: 0,
-    }]);
     let (shutdown, down) = watch::channel(false);
     let relay = Relay::start(
         Steady::new(context.child("live")),
@@ -2745,6 +2745,14 @@ fn stranger(context: &Context, seed: u64, to: &Node) -> Arc<Halo> {
         queues: halo::Queues::default(),
         admission: None,
         connections: Arc::default(),
+        lanes: Some(vec![Lane {
+            name: LANE.into(),
+            id: 1,
+            cap: Class::Client,
+            enabled: true,
+            pinned: false,
+            since: 0,
+        }]),
     };
     let halo = Arc::new(
         Halo::start(
@@ -2754,14 +2762,6 @@ fn stranger(context: &Context, seed: u64, to: &Node) -> Arc<Halo> {
         )
         .unwrap(),
     );
-    halo.plane().lanes(vec![Lane {
-        name: LANE.into(),
-        id: 1,
-        cap: Class::Client,
-        enabled: true,
-        pinned: false,
-        since: 0,
-    }]);
     halo.seat([to.seat()]);
     halo
 }
