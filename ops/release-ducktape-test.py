@@ -1,4 +1,5 @@
-"""A release's `founds` step passes only when its own node, programs and ducktape-found finish a founding."""
+"""A release's `founding` step hands on what programs' checkout built, `programs` packs that with the web app and builds nothing, and `founds` passes only when its own node, programs and ducktape-found finish a founding."""
+import json
 import os
 import pathlib
 import subprocess
@@ -22,6 +23,43 @@ exit 3
 ASKED = "  ducktape-found --node http://127.0.0.1:1 --at 7.3 --choose <id>"
 FAILED = "The founding stopped: refused\n  ducktape-found --node http://127.0.0.1:1 --restart"
 STOPPED = "The founding stopped: refused\n  ducktape-found --node http://127.0.0.1:1 --at 7.3 --open-desk"
+MAKEFILE = """built = $(CARGO_TARGET_DIR)/wasm32-unknown-unknown/release
+wasm-founding:
+\tmkdir -p $(built)/founding
+\tcat $(ANCHORS) > $(built)/founding/founding.toml
+\ttar -C $(built) -czf $(built)/founding.tar.gz founding
+"""
+PACK = """#!/bin/sh
+cat "$2/founding.toml" "$2/coordinators.toml" "$3" > "$1/programs-0.tar.zst"
+echo '{"programs": "ab", "pack": "programs-0.tar.zst"}' > "$1/release.json"
+"""
+
+
+def packs():
+    with tempfile.TemporaryDirectory() as temp:
+        root = pathlib.Path(temp)
+        needs, work = root / "needs", root / "work"
+        script, listed, web = work / "programs" / "tools", work / "tools" / "release", needs / "web"
+        for folder in (script, listed, web):
+            folder.mkdir(parents=True)
+        (work / "programs" / "Makefile").write_text(MAKEFILE)
+        (script / "release-pack.sh").write_text(PACK)
+        (script / "release-pack.sh").chmod(0o755)
+        (listed / "anchors.toml").write_text("the programs, ")
+        (listed / "coordinators.toml").write_text("the coordinators, ")
+        for name, text in (("web.sha256", "0\n"), ("web-0.tar.zst", "the web app"), ("app.commit", "cd\n"), ("app.time", "7\n")):
+            (web / name).write_text(text)
+        git = ["git", "-C", str(work / "tools"), "-c", "user.name=a", "-c", "user.email=a@b"]
+        for asked in (["init", "-q"], ["add", "."], ["commit", "-qm", "listed"]):
+            subprocess.run([*git, *asked], check=True)
+        env = {
+            **os.environ, "NEEDS": str(needs), "WORK": str(work), "TMPDIR": temp,
+            "ANCHORS": str(listed / "anchors.toml"), "COORDINATORS": str(listed / "coordinators.toml"),
+        }
+        subprocess.run([SCRIPT, "founding", str(needs / "founding")], env=env, check=True, stdout=subprocess.DEVNULL)
+        (work / "programs" / "Makefile").unlink()
+        subprocess.run([SCRIPT, "programs", str(root / "out")], env=env, check=True)
+        return (root / "out" / "programs-0.tar.zst").read_text(), json.loads((root / "out" / "release.json").read_text())
 
 
 def founds(shown, ends):
@@ -49,6 +87,9 @@ def founds(shown, ends):
         return ran
 
 
+packed, record = packs()
+assert packed == "the programs, the coordinators, the web app", packed
+assert (record["programs"], record["page"], record["page_time"]) == ("ab", "cd", 7), record
 finished = founds(ASKED, ends=0)
 assert finished.returncode == 0, finished.stderr
 for shown, ends in ((ASKED, 1), (ASKED, 3), (FAILED, 0), (STOPPED, 0)):

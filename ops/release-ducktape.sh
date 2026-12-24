@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# A ducktape release's builds: `ops/release-ducktape.sh web <out>` packs the web app from the app checkout Forge pinned for this run, `programs <out>` packs the programs a founding unpacks with that web app beside them, offering the networks the file ANCHORS names, with the file COORDINATORS as the pack's `coordinators.toml`, and recording the commit that holds the two and the app commit of the web app, and `<target> <out>` builds the node and halo for one target, each stamped with the core commit it builds (DUCKTAPE_COMMIT), and ducktape-found, the founding CLI, from the same app checkout, their paths neutral (ops/neutral-paths.sh) and checked in each binary. `founds <out>` founds a network with the node, the programs and the ducktape-found this release built, and fails when the founding does not finish.
+# A ducktape release's builds: `ops/release-ducktape.sh web <out>` packs the web app from the app checkout Forge pinned for this run, `founding <out>` builds the programs a founding unpacks, offering the networks the file ANCHORS names, `programs <out>` builds nothing and packs what those two made, with the file COORDINATORS as the pack's `coordinators.toml`, recording the commit that holds ANCHORS and COORDINATORS and the app commit of the web app, and `<target> <out>` builds the node and halo for one target, each stamped with the core commit it builds (DUCKTAPE_COMMIT), and ducktape-found, the founding CLI, from the same app checkout, their paths neutral (ops/neutral-paths.sh) and checked in each binary. `founds <out>` founds a network with the node, the programs and the ducktape-found this release built, and fails when the founding does not finish.
 # The release workflows run each in a check of its own; ops/README.md § A ducktape release says where the outputs are published.
 set -euo pipefail
-what=${1:?programs, web, founds, or the target triple to build for}
+what=${1:?web, founding, programs, founds, or the target triple to build for}
 out=${2:?the folder the check keeps}
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 mkdir -p "$out"
@@ -15,20 +15,28 @@ digest() {
   if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi
 }
 
+if [[ "$what" == founding ]]; then
+  : "${ANCHORS:?the file naming the networks this pack recommends}"
+  make -C "${WORK:?the workflow inputs}/programs" -j"$(nproc)" wasm-founding
+  cp "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/founding.tar.gz" "$out/"
+  exit 0
+fi
+
 if [[ "$what" == programs ]]; then
   programs="${WORK:?the workflow inputs}/programs"
+  needs=${NEEDS:?the outputs of the founding and web jobs}
   recommends=$(dirname "${ANCHORS:?the file naming the networks this pack recommends}")
-  founding="$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/founding"
-  web_sha=$(cat "${NEEDS:?the outputs of the web job}/web/web.sha256")
-  make -C "$programs" -j"$(nproc)" wasm-founding
+  founding="$scratch/founding"
+  web_sha=$(cat "$needs/web/web.sha256")
+  tar -xzf "$needs/founding/founding.tar.gz" -C "$scratch"
   cp "${COORDINATORS:?the file listing the coordinators a network founded from this pack starts with}" "$founding/coordinators.toml"
-  "$programs/tools/release-pack.sh" "$out" "$founding" "$NEEDS/web/web-$web_sha.tar.zst"
+  "$programs/tools/release-pack.sh" "$out" "$founding" "$needs/web/web-$web_sha.tar.zst"
   core=$(git -C "$repo" rev-parse HEAD)
   core_time=$(git -C "$repo" show -s --format=%ct HEAD)
   anchors=$(git -C "$recommends" rev-parse HEAD)
   anchors_time=$(git -C "$recommends" show -s --format=%ct HEAD)
-  page=$(cat "$NEEDS/web/app.commit")
-  page_time=$(cat "$NEEDS/web/app.time")
+  page=$(cat "$needs/web/app.commit")
+  page_time=$(cat "$needs/web/app.time")
   python3 - "$out/release.json" "$core" "$core_time" "$anchors" "$anchors_time" "$page" "$page_time" <<'PY'
 import json, sys
 written, core, core_time, anchors, anchors_time = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4], int(sys.argv[5])
