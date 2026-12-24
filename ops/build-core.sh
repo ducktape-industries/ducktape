@@ -27,6 +27,8 @@ if [[ "$computer" == Darwin-* ]]; then
     echo "this core is built with $DUCKTAPE_APPLE_TOOLS and this Mac has $apple, so nothing is built here" >&2
     exit 0
   fi
+  SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
+  export SDKROOT
 fi
 published=${DUCKTAPE_PUBLISHED:?the release channel the node founds from}
 export DUCKTAPE_PUBLISHED
