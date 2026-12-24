@@ -8,7 +8,7 @@ use abi::{BlobId, Refusal};
 pub use client::{
     BlobsHeld, Client, Heights, Keepalive, Leaf, PinnedHead, Pooled, Upload, heads_over, known,
 };
-pub use hold::{HoldSource, Holder, Holding, Wanted, next_epoch};
+pub use hold::{HoldSource, Holder, Holding, Wanted};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

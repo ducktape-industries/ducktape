@@ -1,5 +1,6 @@
-// What this node tells of itself in its own valset member record, at start and at each epoch: that
-// it reads stated frames, naming to the mesh every member that says the same, and what it runs.
+// What this node tells of itself in its own valset member record, read at start and at each epoch:
+// that it reads stated frames, naming to the mesh every member that says the same, and what it runs.
+// What the validators program does not answer is said once, and again only when its answer changes.
 
 use std::sync::Arc;
 
@@ -18,6 +19,18 @@ const TARGET: &str = "ducktape::speaks";
 pub(crate) const STATED: &str = "stated-frames";
 
 type Speaking = Vec<(Vec<u8>, Vec<String>)>;
+
+#[derive(Default)]
+struct Unanswered {
+    speaking: Option<Refusal>,
+    runs: Option<Refusal>,
+}
+
+fn unsaid(said: &mut Option<Refusal>, refusal: Refusal) -> Option<&Refusal> {
+    let again = said.as_ref() == Some(&refusal);
+    let refusal: &Refusal = said.insert(refusal);
+    (!again).then_some(refusal)
+}
 
 #[derive(Debug, PartialEq, Eq)]
 struct Heard {
@@ -47,12 +60,13 @@ pub(crate) async fn speaking<E: Context>(daemon: Arc<Daemon<E>>, declared: Decla
     }
     let mut tips = daemon.tips.subscribe();
     let mut epoch = None;
+    let mut unanswered = Unanswered::default();
     loop {
         let now = daemon.network.epoch_after(*tips.borrow_and_update());
         if epoch != Some(now) {
             epoch = Some(now);
-            hear(&daemon, &declared).await;
-            says_what_it_runs(&daemon).await;
+            hear(&daemon, &declared, &mut unanswered.speaking).await;
+            says_what_it_runs(&daemon, &mut unanswered.runs).await;
         }
         if tips.changed().await.is_err() {
             return;
@@ -60,7 +74,11 @@ pub(crate) async fn speaking<E: Context>(daemon: Arc<Daemon<E>>, declared: Decla
     }
 }
 
-async fn hear<E: Context>(daemon: &Daemon<E>, declared: &Declared<PublicKey>) {
+async fn hear<E: Context>(
+    daemon: &Daemon<E>,
+    declared: &Declared<PublicKey>,
+    said: &mut Option<Refusal>,
+) {
     let speaking = match read(daemon, Read::Speaking).await {
         Ok(Ok(Answer::Speaking(speaking))) => Ok(speaking),
         Ok(Ok(_)) => Err(mismatched("Speaking")),
@@ -78,16 +96,19 @@ async fn hear<E: Context>(daemon: &Daemon<E>, declared: &Declared<PublicKey>) {
     let speaking = match speaking {
         Ok(speaking) => speaking,
         Err(refusal) => {
-            tracing::info!(
-                target: TARGET,
-                event = "speaking_unanswered",
-                reason = %refusal.reason,
-                sentence = %refusal.sentence,
-                "the validators program does not say which members read stated frames; every link stays unstated"
-            );
+            if let Some(refusal) = unsaid(said, refusal) {
+                tracing::info!(
+                    target: TARGET,
+                    event = "speaking_unanswered",
+                    reason = %refusal.reason,
+                    sentence = %refusal.sentence,
+                    "the validators program does not say which members read stated frames; every link stays unstated"
+                );
+            }
             return;
         }
     };
+    *said = None;
     let Heard { speakers, declares } = heard(&speaking, &daemon.identity);
     declared.declare(speakers);
     if declares {
@@ -101,26 +122,40 @@ async fn hear<E: Context>(daemon: &Daemon<E>, declared: &Declared<PublicKey>) {
     }
 }
 
-async fn says_what_it_runs<E: Context>(daemon: &Daemon<E>) {
+async fn says_what_it_runs<E: Context>(daemon: &Daemon<E>, said: &mut Option<Refusal>) {
     let runs = node_home::adopted::runs(host::protocol::CURRENT);
     let key = daemon.identity.to_vec();
-    let why = match read(daemon, Read::Runs { key }).await {
+    let refusal = match read(daemon, Read::Runs { key }).await {
         Ok(Ok(Answer::Runs(told))) => {
+            *said = None;
             if told.as_ref() != Some(&runs) {
                 tell(daemon, Act::Runs(runs)).await;
             }
             return;
         }
-        Ok(Ok(_)) => mismatched("Runs").sentence,
-        Ok(Err(refusal)) => refusal.sentence,
-        Err(error) => error.to_string(),
+        Ok(Ok(_)) => mismatched("Runs"),
+        Ok(Err(refusal)) => refusal,
+        Err(error) => {
+            tracing::warn!(
+                target: TARGET,
+                event = "version_unread",
+                %error,
+                "the node could not read what its network records it runs"
+            );
+            return;
+        }
     };
+    let Some(refusal) = unsaid(said, refusal) else {
+        return;
+    };
+    let network = &daemon.descriptor.network;
     tracing::info!(
         target: TARGET,
         event = "version_untold",
+        network,
         version = node_home::build_version(),
-        %why,
-        "the network keeps no record of what this node runs; the node tells it again at the next epoch"
+        why = %refusal.sentence,
+        "{network} does not record yet which version each computer runs; this node works as before and is recorded once {network}'s version and its validators program take it"
     );
 }
 
@@ -220,6 +255,21 @@ mod tests {
 
     fn key(seed: u64) -> PublicKey {
         PrivateKey::from_seed(seed).public_key()
+    }
+
+    #[test]
+    fn what_the_validators_program_does_not_answer_is_said_once_until_its_answer_changes() {
+        let runs = |version| {
+            let sentence = format!("this one runs {version}");
+            Refusal::new(reason::UNSUPPORTED, sentence)
+        };
+        let mut said = None;
+        assert_eq!(unsaid(&mut said, runs(3)), Some(&runs(3)));
+        for _ in 0..9 {
+            assert_eq!(unsaid(&mut said, runs(3)), None);
+        }
+        assert_eq!(unsaid(&mut said, runs(4)), Some(&runs(4)));
+        assert_eq!(unsaid(&mut said, runs(4)), None);
     }
 
     #[test]

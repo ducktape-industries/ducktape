@@ -1,3 +1,4 @@
+use abi::protocol::LATEST;
 use abi::role::HALO;
 use abi::{Refusal, Roles, Root, reason};
 use node_client::wire::Pushed;
@@ -8,7 +9,7 @@ use tokio::sync::watch;
 
 use super::{
     Entries, Failed, Moved, ROLES, asked, codes_moved, failed, held, lacking, placements_moved,
-    posted, roles_told,
+    posted, roles_told, version_moved,
 };
 
 fn roles(halo: &str) -> Roles {
@@ -80,6 +81,22 @@ fn a_live_code_moves_by_its_programs_name_and_every_code_when_the_follow_begins_
     let written = codes_moved(&block(8, vec![(b"compute".to_vec(), Some(vec![1]))]));
     assert_eq!(written, Some(Moved::Codes(vec!["compute".to_owned()])));
     assert_eq!(codes_moved(&block(9, Vec::new())), None);
+}
+
+#[test]
+fn the_voted_version_moves_to_the_height_its_seed_or_a_block_writes() {
+    let latest = |begins: u64| (LATEST.as_bytes().to_vec(), abi::encode(&begins));
+    let seed = Pushed::Seed {
+        height: 7,
+        entries: vec![latest(64)],
+    };
+    assert_eq!(version_moved(&seed), Some(Moved::Version { begins: 64 }));
+    let (key, value) = latest(640);
+    let voted = version_moved(&block(500, vec![(key, Some(value))]));
+    assert_eq!(voted, Some(Moved::Version { begins: 640 }));
+    assert_eq!(version_moved(&Pushed::Seeded { height: 7 }), None);
+    let other = block(8, vec![(b"protocol/latestX".to_vec(), Some(vec![1; 8]))]);
+    assert_eq!(version_moved(&other), None);
 }
 
 fn the_node_failed(status: u16) -> node_client::Error {

@@ -1,11 +1,12 @@
 //! What a halo follows of the chain for itself: the network's roles, held once proven when it
-//! verifies, and its own row and placements. A node that does not serve, or does not know the block a
-//! read was signed at, is away until its next head; one that refuses a follow ends the halo.
+//! verifies, its own row and placements, and the voted version. A node that does not serve, or does not
+//! know the block a read was signed at, is away until its next head; one that refuses a follow ends it.
 use std::future::Future;
 use std::sync::Arc;
 
+use abi::protocol::LATEST;
 use abi::role::halo::{GRANTS, NODES, OPTIONAL, OWNER_GRANTS, SLOTS};
-use abi::{Refusal, Roles, reason};
+use abi::{Refusal, Roles, reason, role};
 use futures::StreamExt as _;
 use node_client::wire::{Pushed, capabilities};
 use tokio::sync::{mpsc, watch};
@@ -23,8 +24,14 @@ const ROLES: &[u8] = b"roles";
 type Entries = Vec<(Vec<u8>, Vec<u8>)>;
 
 struct Following {
-    halo: String,
+    programs: Programs,
     task: AbortHandle,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Programs {
+    halo: String,
+    validators: Option<String>,
 }
 
 impl Drop for Following {
@@ -50,6 +57,8 @@ pub(crate) enum Moved {
     Codes(Vec<String>),
     /// The follow of the live codes began anew: any of them may have been written unheard.
     EveryCode,
+    /// The height the newest protocol version the network voted begins at.
+    Version { begins: u64 },
 }
 
 pub(crate) async fn followed(
@@ -109,9 +118,12 @@ pub(crate) async fn followed(
                 owed = Some(told);
                 continue;
             }
-            let halo = told.get(abi::role::HALO).cloned();
+            let programs = told.get(role::HALO).map(|halo| Programs {
+                halo: halo.clone(),
+                validators: told.get(role::VALIDATORS).cloned(),
+            });
             served.roles.send_replace(Some(told));
-            placements = following(&served, &me, &moved, &ended, placements, halo);
+            placements = following(&served, &me, &moved, &ended, placements, programs);
         }
     }
 }
@@ -316,17 +328,17 @@ fn following(
     moved: &mpsc::UnboundedSender<Moved>,
     ended: &mpsc::UnboundedSender<String>,
     held: Option<Following>,
-    halo: Option<String>,
+    programs: Option<Programs>,
 ) -> Option<Following> {
-    let same = held.as_ref().map(|following| &following.halo) == halo.as_ref();
+    let same = held.as_ref().map(|following| &following.programs) == programs.as_ref();
     if same {
         return held;
     }
     drop(held);
-    let halo = halo?;
+    let programs = programs?;
     let placed = placed(
         served.clone(),
-        halo.clone(),
+        programs.halo.clone(),
         halo_prefixes(me),
         placements_moved,
         moved.clone(),
@@ -338,16 +350,18 @@ fn following(
         codes_moved,
         moved.clone(),
     );
+    let voted = voted(served.clone(), programs.validators.clone(), moved.clone());
     let ended = ended.clone();
     let task = tokio::spawn(async move {
         let why = tokio::select! {
             why = placed => why,
             why = coded => why,
+            why = voted => why,
         };
         let _ = ended.send(why);
     });
     Some(Following {
-        halo,
+        programs,
         task: task.abort_handle(),
     })
 }
@@ -362,9 +376,28 @@ fn halo_prefixes(me: &[u8]) -> Vec<Vec<u8>> {
     ]
 }
 
+/// Only what the halo tells of itself waits on this, so a node that refuses it does not end the halo.
+async fn voted(
+    served: Arc<Served>,
+    validators: Option<String>,
+    moved: mpsc::UnboundedSender<Moved>,
+) -> String {
+    if let Some(validators) = validators {
+        let latest = vec![LATEST.as_bytes().to_vec()];
+        let why = placed(served, validators, latest, version_moved, moved).await;
+        tracing::info!(
+            target: TARGET,
+            event = "versions_unfollowed",
+            %why,
+            "the halo no longer hears which version its network votes; it goes on as it was"
+        );
+    }
+    std::future::pending().await
+}
+
 async fn placed(
     served: Arc<Served>,
-    halo: String,
+    program: String,
     prefixes: Vec<Vec<u8>>,
     read: fn(&Pushed) -> Option<Moved>,
     moved: mpsc::UnboundedSender<Moved>,
@@ -372,10 +405,10 @@ async fn placed(
     let mut heads = served.newest.subscribe();
     let client = &served.client;
     loop {
-        let follow = || client.follow(&halo, &prefixes);
+        let follow = || client.follow(&program, &prefixes);
         let mut stream = match asked(follow, &mut heads, "placements").await {
             Ok(stream) => stream,
-            Err(why) => return format!("the node refused to follow {halo}'s placements: {why}"),
+            Err(why) => return format!("the node refused to follow {program}: {why}"),
         };
         while let Some(Ok(pushed)) = stream.next().await {
             let Some(told) = read(&pushed) else {
@@ -398,6 +431,21 @@ pub(crate) fn moved_at(pushed: &Pushed) -> Option<u64> {
 
 fn placements_moved(pushed: &Pushed) -> Option<Moved> {
     moved_at(pushed).map(|_| Moved::Placements)
+}
+
+fn version_moved(pushed: &Pushed) -> Option<Moved> {
+    let latest = LATEST.as_bytes();
+    let written = match pushed {
+        Pushed::Seed { entries, .. } => (entries.iter())
+            .find(|(key, _)| key == latest)
+            .map(|(_, value)| value),
+        Pushed::Block { writes, .. } => (writes.iter())
+            .find(|(key, _)| key == latest)
+            .and_then(|(_, value)| value.as_ref()),
+        Pushed::Seeded { .. } | Pushed::Answer { .. } | Pushed::Flushed { .. } => None,
+    };
+    let begins = abi::decode(written?).ok()?;
+    Some(Moved::Version { begins })
 }
 
 fn codes_moved(pushed: &Pushed) -> Option<Moved> {

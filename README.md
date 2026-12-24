@@ -790,8 +790,12 @@ built from (none for a build that names none), the voted blob it became (none
 for a file a person put there) and the highest protocol it executes, whenever
 that differs from what is recorded. The network takes that from
 `abi::version::Version::Running` on; below it nothing is told. Both programs keep the bytes they
-were told (`Open`, `docs/growing-shapes.md`), so a node of a later build is not recorded short. A halo the
-network did not hear tells it again in the next epoch. valset's `Running` and
+were told (`Open`, `docs/growing-shapes.md`), so a node of a later build is not recorded short. A
+network, a node or a program older than the question is an expected answer, not a fault: it is said once,
+naming the network, and again only when the answer changes. A node reads its own record at each epoch. A halo
+asks its node again only once something moved that could change the answer (`placed/telling.rs`): the voted
+version begins, the halo program's code moves, its link to the node begins anew, or, where the program
+refused it, its row or a placement moves; an epoch that passes is none of these. valset's `Running` and
 halo's `Running` answer them for every member and every listed halo. A vote for a
 core names no version, and no app has to be updated before it (`AGENTS.md`, Live
 contracts): the network goes on by the version it runs, and a newer one that core

@@ -533,10 +533,9 @@ impl Client {
 
     async fn send(&mut self, control: Control) {
         let bytes = abi::encode(&control);
-        tokio::io::AsyncWriteExt::write_u32_le(&mut self.send, bytes.len() as u32)
-            .await
-            .unwrap();
-        tokio::io::AsyncWriteExt::write_all(&mut self.send, &bytes)
+        let mut frame = (bytes.len() as u32).to_le_bytes().to_vec();
+        frame.extend(bytes);
+        tokio::io::AsyncWriteExt::write_all(&mut self.send, &frame)
             .await
             .unwrap();
     }

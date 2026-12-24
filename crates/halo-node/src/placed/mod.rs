@@ -30,6 +30,7 @@ mod query;
 mod retain;
 mod run;
 mod secrets;
+mod telling;
 mod tenancy;
 mod workdir;
 
@@ -64,6 +65,7 @@ use crate::{Error, LightNode, Result, Seek, Sought, TAKEN_OFF};
 use lane::{Arrival, Lanes};
 use run::{Handing, Placed, Served};
 use state::Moved;
+use telling::{Telling, Untaken};
 use tenancy::{Tenancy, Work};
 
 pub(crate) const TARGET: &str = "ducktape::placed";
@@ -88,8 +90,7 @@ pub(crate) struct Host {
     accepts: Vec<Capability>,
     lacked: lacks::Lacked,
     description: Description,
-    /// The height from which the halo tells the network what it runs, until it has.
-    tells_from: Option<u64>,
+    telling: Telling,
     way_moves: watch::Receiver<u64>,
     moves: bool,
 }
@@ -272,7 +273,7 @@ impl Host {
             accepts,
             lacked,
             description: Description::Owed,
-            tells_from: Some(0),
+            telling: Telling::new(),
             way_moves,
             moves,
         }
@@ -336,6 +337,9 @@ impl Host {
         if self.description == Description::Refused {
             self.description = Description::Owed;
         }
+        let roles = self.served.roles.borrow().clone();
+        let halo = roles.as_ref().and_then(|roles| roles.get(abi::role::HALO));
+        self.telling.moved(moved, halo.map(String::as_str));
         forget_rewritten(&mut self.unrunnable, moved);
         for unrunnable in self.unrunnable.values_mut() {
             unrunnable.moved();
@@ -381,7 +385,7 @@ impl Host {
             self.describe().await;
         }
         let tells = *self.registration.borrow() == Registration::Held
-            && self.tells_from.is_some_and(|from| head.height >= from);
+            && self.telling.due(head.height);
         if tells {
             self.says_what_it_runs(head.height).await;
         }
@@ -437,7 +441,7 @@ impl Host {
             return;
         }
         self.description = Description::Owed;
-        self.tells_from = Some(0);
+        self.telling.unlisted();
         if was != now {
             tracing::warn!(
                 target: TARGET,
@@ -475,44 +479,26 @@ impl Host {
 
     async fn says_what_it_runs(&mut self, height: u64) {
         let runs = node_home::adopted::runs(host::protocol::CURRENT);
-        let Err(why) = self.told(&runs).await else {
-            self.tells_from = None;
-            return;
-        };
-        let status = self.served.client.status().await;
-        let epoch = status.map_or(0, |status| status.epoch_length);
-        self.tells_from = Some(node_client::next_epoch(height, epoch));
-        tracing::info!(
-            target: TARGET,
-            event = "halo_version_untold",
-            version = node_home::build_version(),
-            %why,
-            "the network keeps no record of what this halo runs; the halo tells it again in the next epoch"
-        );
+        let answer = self.told(&runs).await;
+        if let Some(untaken) = self.telling.answered(height, answer) {
+            untaken.say(&self.served.network);
+        }
     }
 
-    async fn told(&self, runs: &Open<carrier::Runs>) -> std::result::Result<(), String> {
-        let read = carrier::halo::Read::Runs {
-            key: self.me.clone(),
-        };
-        let asked = abi::encode(&carrier::Read::Halo(read));
-        let client = &self.served.client;
-        let answer = client
-            .ask(Layer::Confirmed, carrier::PROGRAM, asked)
-            .await
-            .map_err(|error| error.to_string())?;
-        let carrier::Answer::Halo(carrier::halo::Answer::Runs(told)) =
-            abi::decode(&answer).map_err(|refusal| refusal.sentence)?
-        else {
-            return Err("halo answered Runs with something else".to_owned());
+    async fn told(&self, runs: &Open<carrier::Runs>) -> std::result::Result<(), Untaken> {
+        let key = self.me.clone();
+        let answer = self.halo_read(carrier::halo::Read::Runs { key }).await?;
+        let carrier::halo::Answer::Runs(told) = answer else {
+            let why = "halo answered Runs with something else";
+            return Err(Untaken::Refused(why.to_owned()));
         };
         if told.as_ref() == Some(runs) {
             return Ok(());
         }
         let op = abi::encode(&carrier::Act::Halo(carrier::halo::Act::Runs(runs.clone())));
-        let node = client.sessioned();
-        let landed = self.served.land(&node, carrier::PROGRAM, op).await;
-        landed.map(|_| ()).map_err(|refusal| refusal.sentence)
+        let node = self.served.client.sessioned();
+        self.served.land(&node, carrier::PROGRAM, op).await?;
+        Ok(())
     }
 
     async fn say_lacked(&self) {
@@ -1060,7 +1046,7 @@ fn taking_over(
 
 fn forget_rewritten(unrunnable: &mut BTreeMap<String, Unrunnable>, moved: &Moved) {
     match moved {
-        Moved::Placements => {}
+        Moved::Placements | Moved::Version { .. } => {}
         Moved::Codes(programs) => unrunnable.retain(|program, _| !programs.contains(program)),
         Moved::EveryCode => unrunnable.clear(),
     }
