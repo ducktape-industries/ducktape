@@ -22,7 +22,7 @@ use light::Followed;
 use node::{Node, Rules, Synced};
 use state::{Adoption, Commitment, Files, SyncFailure, SyncTarget, commitment_name};
 
-use trust::{Standing, standing};
+use trust::{Standing, has_passed, standing};
 
 pub use chain_frame::finalized::Anchor;
 pub use own::taken_back;
@@ -431,9 +431,17 @@ async fn adopting<E: Context, X: Exchange>(
     let mut healed = false;
     let mut fetched = BTreeSet::new();
     loop {
-        let (head, commitments) = match placed.take() {
-            Some(placed) => placed,
-            None => adopted_head(&context, name, asking, past, &mut adoption.files).await?,
+        let begun = match placed.take() {
+            Some(placed) => begun(asking, placed, &mut adoption.files, own).await?,
+            None => None,
+        };
+        let Begun {
+            head,
+            followed,
+            commitments,
+        } = match begun {
+            Some(begun) => begun,
+            None => adopted_head(&context, name, asking, past, &mut adoption.files, own).await?,
         };
         let synced = Synced {
             height: head.tip.height,
@@ -478,7 +486,7 @@ async fn adopting<E: Context, X: Exchange>(
         };
         let stands = match vouched {
             true => Standing::Trusted,
-            false => standing(&node, &head, &asking.trusted().await?)?,
+            false => standing(&node, &head, &followed?)?,
         };
         let short = match stands {
             Standing::Passed { epoch } => Some(Short::Passed { epoch }),
@@ -587,6 +595,68 @@ pub async fn fill<E: Context, X: Exchange>(
 
 type Placed<E> = (Head, BTreeMap<ProgramId, Commitment<E>>);
 
+/// A head whose commitments the join holds, and what the node was told to trust as it read it.
+struct Begun<E: Context> {
+    head: Head,
+    followed: Result<Followed>,
+    commitments: BTreeMap<ProgramId, Commitment<E>>,
+}
+
+async fn begun<E: Context, X: Exchange>(
+    asking: &Asking<E, X>,
+    (head, commitments): Placed<E>,
+    open: &mut Open<E>,
+    own: Option<&dyn OwnBlocks>,
+) -> Result<Option<Begun<E>>> {
+    let followed = trusted_unless_own_blocks_vouch(asking, own).await?;
+    if !overtaken(asking, &head, &followed).await? {
+        return Ok(Some(Begun {
+            head,
+            followed,
+            commitments,
+        }));
+    }
+    for (program, commitment) in commitments {
+        open.insert(program, commitment.into_files()?);
+    }
+    Ok(None)
+}
+
+async fn trusted_unless_own_blocks_vouch<E: Context, X: Exchange>(
+    asking: &Asking<E, X>,
+    own: Option<&dyn OwnBlocks>,
+) -> Result<Result<Followed>> {
+    match (asking.trusted().await, own) {
+        (Err(error), None) => Err(error),
+        (followed, _) => Ok(followed),
+    }
+}
+
+async fn overtaken<E: Context, X: Exchange>(
+    asking: &Asking<E, X>,
+    head: &Head,
+    followed: &Result<Followed>,
+) -> Result<bool> {
+    let Ok(followed) = followed else {
+        return Ok(false);
+    };
+    if !has_passed(head, followed) {
+        return Ok(false);
+    }
+    let source_moved = crate::head(asking).await?.tip != head.tip;
+    if source_moved {
+        tracing::info!(
+            target: "ducktape::sync",
+            event = "join_retargeted",
+            reason = "trust_passed",
+            height = head.tip.height,
+            epoch = followed.trust.epoch,
+            "the epoch the join trusts is past the head it read, and so is the source; it reads the head again before it adopts any state"
+        );
+    }
+    Ok(source_moved)
+}
+
 async fn placed<E: Context, X: Exchange, P: Place>(
     context: &E,
     name: &str,
@@ -694,7 +764,8 @@ async fn adopted_head<E: Context, X: Exchange>(
     asking: &Asking<E, X>,
     past: Option<u64>,
     open: &mut Open<E>,
-) -> Result<(Head, BTreeMap<ProgramId, Commitment<E>>)> {
+    own: Option<&dyn OwnBlocks>,
+) -> Result<Begun<E>> {
     let mut retargets: u64 = 0;
     let mut ended: u64 = 0;
     let mut unanswered: u64 = 0;
@@ -704,9 +775,19 @@ async fn adopted_head<E: Context, X: Exchange>(
         if !anchor_names_the_tip {
             return Err(Error::Head);
         }
+        let followed = trusted_unless_own_blocks_vouch(asking, own).await?;
+        if overtaken(asking, &head, &followed).await? {
+            continue;
+        }
         let synced = synced_to(context, name, asking, &head.targets, number, hold, open).await;
         let error = match synced {
-            Ok(commitments) => return Ok((head, commitments)),
+            Ok(commitments) => {
+                return Ok(Begun {
+                    head,
+                    followed,
+                    commitments,
+                });
+            }
             Err(error) => error,
         };
         if matches!(error, Error::Stopped) {

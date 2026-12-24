@@ -174,3 +174,68 @@ fn a_state_older_than_the_node_trusts_is_taken_only_at_a_block_the_node_itself_f
         assert_eq!(*with.as_ref().unwrap(), first);
     });
 }
+
+/// Serves from the source and proves nothing of whom to trust.
+#[derive(Clone)]
+struct Unproving(Loopback);
+
+impl Exchange for Unproving {
+    type Error = Outage;
+
+    async fn exchange(&self, request: Request) -> Result<Response, Outage> {
+        let Ok(response) = self.0.exchange(request).await;
+        Ok(response)
+    }
+
+    async fn hold(&self, past: Option<u64>) -> Result<statesync::Held, Outage> {
+        let Ok(held) = self.0.hold(past).await;
+        Ok(held)
+    }
+
+    async fn trusted(&self) -> Result<Followed, Outage> {
+        Err(Outage(Failure::Definite))
+    }
+
+    fn stream_blobs(
+        &self,
+        ids: Vec<BlobId>,
+    ) -> impl Stream<Item = Result<Option<Vec<u8>>, Outage>> + Send {
+        self.0.stream_blobs(ids).map(|answer| {
+            let Ok(framed) = answer;
+            Ok(framed)
+        })
+    }
+}
+
+#[test]
+fn a_state_the_nodes_own_blocks_vouch_for_is_taken_from_a_source_that_proves_no_trust() {
+    deterministic::Runner::default().start(|context| async move {
+        let mut network = found(&context).await;
+        let first = network.advance(Vec::new()).await;
+        let root = network.root().await;
+        let mut blocks = network.source.blocks.lock().unwrap().clone();
+        blocks.push(Block::next(first, TIME + 9, Vec::new()));
+        let kept = own(&context, "with", &carrying(blocks, root)).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut taken = Vec::new();
+        for own in [None, Some(&kept as &dyn chain_frame::finalized::OwnBlocks)] {
+            let joined = rejoin(
+                context.child("joiner"),
+                "joiner",
+                dir.path(),
+                NETWORK.to_vec(),
+                PAUSE,
+                Unproving(network.exchange()),
+                own,
+            )
+            .await;
+            let writes_its_state = dir.path().join(host::STATE_DIR).exists();
+            taken.push((
+                joined.map(|joined| joined.node.tip().unwrap()),
+                writes_its_state,
+            ));
+        }
+        assert!(matches!(taken[0], (Err(Error::Exchange(_)), false)));
+        assert!(matches!(taken[1], (Ok(tip), true) if tip == first));
+    });
+}

@@ -101,12 +101,40 @@ fn a_source_that_stays_behind_what_the_joiner_trusts_ends_the_join() {
     });
 }
 
-/// Serves from the source, which opens the next epoch while the join asks what it stands on.
+impl Loopback {
+    async fn close_an_epoch(&self, keys: &[ed25519::PrivateKey], members: &[validators::Member]) {
+        let tip = self.0.node.lock().await.tip().unwrap();
+        let closes_at = (tip.height / EPOCH_LENGTH + 1) * EPOCH_LENGTH;
+        let mut height = tip.height;
+        while height < closes_at {
+            let step = set(b"moving", &height.to_le_bytes());
+            let frames = vec![frame(&key(11), vec![step])];
+            height = advance(&self.0, keys, members, frames).await.height;
+        }
+        self.0.followed.lock().unwrap().trust.epoch = closes_at / EPOCH_LENGTH;
+    }
+}
+
+/// Serves from the source, which opens the next epoch while the join asks what it trusts.
 #[derive(Clone)]
 struct Opening {
     source: Loopback,
     keys: Vec<ed25519::PrivateKey>,
     members: Vec<validators::Member>,
+    opened: Arc<AtomicUsize>,
+    state: std::path::PathBuf,
+}
+
+impl Opening {
+    fn of(network: &Network, joiner: &Path) -> Opening {
+        Opening {
+            source: network.exchange(),
+            keys: network.keys.clone(),
+            members: network.members.clone(),
+            opened: Arc::default(),
+            state: joiner.join(host::STATE_DIR),
+        }
+    }
 }
 
 impl Exchange for Opening {
@@ -117,13 +145,14 @@ impl Exchange for Opening {
     }
 
     async fn hold(&self, past: Option<u64>) -> Result<statesync::Held, Infallible> {
+        assert!(!self.state.exists(), "the join adopted a state it left");
         self.source.hold(past).await
     }
 
     async fn trusted(&self) -> Result<Followed, Infallible> {
-        let mut tip = self.source.0.node.lock().await.tip().unwrap();
-        while tip.height < EPOCH_LENGTH {
-            tip = advance(&self.source.0, &self.keys, &self.members, Vec::new()).await;
+        let is_first = self.opened.fetch_add(1, Ordering::SeqCst) == 0;
+        if is_first {
+            self.source.close_an_epoch(&self.keys, &self.members).await;
         }
         self.source.trusted().await
     }
@@ -137,18 +166,133 @@ impl Exchange for Opening {
 }
 
 #[test]
-fn a_join_whose_trust_passed_the_state_it_adopted_adopts_the_sources_next_one() {
+fn a_join_whose_trust_is_past_the_head_it_read_reads_the_next_one_before_it_adopts_any() {
     deterministic::Runner::default().start(|context| async move {
         let mut network = found(&context).await;
         network.advance_to(1).await;
-        network.followed_to(1, None);
-        let opening = Opening {
+        let dir = tempfile::tempdir().unwrap();
+        let joined = join(
+            context.child("joiner"),
+            "joiner",
+            dir.path(),
+            NETWORK.to_vec(),
+            PAUSE,
+            Opening::of(&network, dir.path()),
+        );
+        let node = joined.await.unwrap().node;
+        assert_eq!(node.tip().unwrap().height, EPOCH_LENGTH);
+        assert_eq!(node.host().root().unwrap(), network.root().await);
+    });
+}
+
+#[test]
+fn a_join_whose_trust_is_past_its_snapshot_syncs_what_changed_since_before_it_adopts_any() {
+    deterministic::Runner::default().start(|context| async move {
+        let mut network = found(&context).await;
+        network.advance_to(1).await;
+        let snapshot = snapshot_of(&context, &network, "joiner", None).await;
+        let discards = snapshot.discards.clone();
+        let dir = tempfile::tempdir().unwrap();
+        let joined = join_with(
+            context.child("joiner"),
+            "joiner",
+            dir.path(),
+            NETWORK.to_vec(),
+            PAUSE,
+            Opening::of(&network, dir.path()),
+            snapshot,
+        );
+        let node = joined.await.unwrap().node;
+        assert_eq!(node.tip().unwrap().height, EPOCH_LENGTH);
+        assert_eq!(node.host().root().unwrap(), network.root().await);
+        assert_eq!(discards.load(Ordering::SeqCst), 0);
+    });
+}
+
+/// Serves from the source, which closes an epoch during each of the first syncs it answers.
+#[derive(Clone)]
+struct Closing {
+    source: Loopback,
+    keys: Vec<ed25519::PrivateKey>,
+    members: Vec<validators::Member>,
+    holds: Arc<AtomicUsize>,
+    closed: Arc<AtomicUsize>,
+}
+
+const CLOSES: usize = 3;
+
+impl Closing {
+    fn of(network: &Network) -> Closing {
+        Closing {
             source: network.exchange(),
             keys: network.keys.clone(),
             members: network.members.clone(),
-        };
-        let (joined, _dir) = joining(&context, opening).await.unwrap();
-        assert_eq!(joined.tip().unwrap().height, EPOCH_LENGTH);
-        assert_eq!(joined.host().root().unwrap(), network.root().await);
+            holds: Arc::default(),
+            closed: Arc::default(),
+        }
+    }
+}
+
+impl Exchange for Closing {
+    type Error = Infallible;
+
+    async fn exchange(&self, request: Request) -> Result<Response, Infallible> {
+        let sync = self.holds.load(Ordering::SeqCst);
+        let is_the_first_of_its_sync = probe_sync(Asked::Request(&request))
+            && sync <= CLOSES
+            && self.closed.swap(sync, Ordering::SeqCst) < sync;
+        if is_the_first_of_its_sync {
+            self.source.close_an_epoch(&self.keys, &self.members).await;
+        }
+        self.source.exchange(request).await
+    }
+
+    async fn hold(&self, past: Option<u64>) -> Result<statesync::Held, Infallible> {
+        self.holds.fetch_add(1, Ordering::SeqCst);
+        self.source.hold(past).await
+    }
+
+    async fn trusted(&self) -> Result<Followed, Infallible> {
+        self.source.trusted().await
+    }
+
+    fn stream_blobs(
+        &self,
+        ids: Vec<BlobId>,
+    ) -> impl Stream<Item = Result<Option<Vec<u8>>, Infallible>> + Send {
+        self.source.stream_blobs(ids)
+    }
+}
+
+#[test]
+fn a_join_that_outlasts_an_epoch_adopts_the_head_it_began_with_and_follows_from_there() {
+    deterministic::Runner::default().start(|context| async move {
+        let mut network = found(&context).await;
+        let first = network.advance_to(1).await;
+        let closing = Closing::of(&network);
+        let (mut node, _dir) = joining(&context, closing.clone()).await.unwrap();
+        assert_eq!(node.tip().unwrap(), first);
+        assert_eq!(closing.closed.load(Ordering::SeqCst), 1);
+        assert_eq!(closing.holds.load(Ordering::SeqCst), 1);
+
+        caught_up(&mut node, &network.source).await;
+        assert_eq!(node.host().root().unwrap(), network.root().await);
+    });
+}
+
+#[test]
+fn a_node_whose_readoption_outlasts_an_epoch_stands_at_the_head_it_began_with() {
+    deterministic::Runner::default().start(|context| async move {
+        let mut network = found(&context).await;
+        let mut read = Read::joined(&context, &mut network).await;
+        let began = network.source.node.lock().await.tip().unwrap();
+        let closing = Closing::of(&network);
+        read.readopt(&context, closing.clone()).await;
+        assert_eq!(read.node.tip().unwrap(), began);
+        assert_eq!(closing.closed.load(Ordering::SeqCst), 1);
+        assert_eq!(closing.holds.load(Ordering::SeqCst), 1);
+
+        caught_up(&mut read.node, &network.source).await;
+        assert_eq!(read.node.host().root().unwrap(), network.root().await);
     });
 }

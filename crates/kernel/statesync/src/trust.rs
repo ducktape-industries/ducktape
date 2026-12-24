@@ -7,7 +7,7 @@ use abi::Root;
 use chain_frame::finalized::Anchor;
 use clock::Context;
 use commonware_codec::Encode as _;
-use light::{CertificateKind, Followed, Trust};
+use light::{Accepted, CertificateKind, Followed, Trust};
 use node::Node;
 
 use crate::{Error, Head, Result};
@@ -20,22 +20,29 @@ pub(crate) enum Standing {
     },
 }
 
+pub(crate) fn has_passed(head: &Head, followed: &Followed) -> bool {
+    let is_settled = settling(head, followed).is_some();
+    !is_settled && signed_in(&head.anchor) < followed.trust.epoch
+}
+
+fn settling<'a>(head: &Head, followed: &'a Followed) -> Option<&'a Accepted> {
+    let close = followed.close.as_ref();
+    close.filter(|close| close.height == head.tip.height)
+}
+
 pub(crate) fn standing<E: Context>(
     node: &Node<E>,
     head: &Head,
     followed: &Followed,
 ) -> Result<Standing> {
-    let Followed { trust, close } = followed;
-    let settled = close
-        .as_ref()
-        .filter(|close| close.height == head.tip.height);
-    if let Some(close) = settled {
+    if let Some(close) = settling(head, followed) {
         let (expected, actual) = (Root(close.settled), node.host().root()?);
         return match actual == expected {
             true => Ok(Standing::Trusted),
             false => Err(Error::Root { expected, actual }),
         };
     }
+    let trust = &followed.trust;
     let epoch = signed_in(&head.anchor);
     let mut seated = node
         .epoch_validators(epoch)?
