@@ -3947,7 +3947,8 @@ length, so a blob is kept as a delta only while it is at most 1 MiB and the blob
 most 16 times its bytes. The tidy thread of every node, packing or not, looks once at each record a tidy or a
 pack wrote, a bounded batch a round, and lays whole a delta that is past either bound, as an older build's may
 be. A row keeps how far it has looked, so what an older build writes after that is looked at when a newer one
-runs again. A
+runs again. Once after each start the node logs `blob_refit_ended` (`ducktape::blobs`), when every delta it
+holds has been looked at. A
 blob's id, kind and bytes never change: a delta is written only once it rebuilds
 its record's frame exactly, and a read rebuilds the frame through its own chain;
 a reader (a program's query or op, or one `/v1/blobs/ranges` request) holds the

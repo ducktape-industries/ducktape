@@ -161,6 +161,7 @@ fn tidying(
     mut packer: Option<Packer>,
     said: &mut impl FnMut(&Tidied, Duration),
 ) {
+    let mut walk_ended = false;
     loop {
         let mut state = bell.state();
         while !state.due && !state.stop && state.placing.is_none() {
@@ -214,14 +215,26 @@ fn tidying(
             continue;
         }
         match blobs.refit() {
-            Ok(Refitted { whole: 0, .. }) => {}
-            Ok(Refitted { whole, more }) => tracing::info!(
-                target: "ducktape::blobs",
-                event = "blob_refitted",
-                whole,
-                more,
-                "the blob store rewrote deltas whole that decode more than their blobs may ask for"
-            ),
+            Ok(Refitted { whole, more }) => {
+                if whole > 0 {
+                    tracing::info!(
+                        target: "ducktape::blobs",
+                        event = "blob_refitted",
+                        whole,
+                        more,
+                        "the blob store rewrote deltas whole that decode more than their blobs may ask for"
+                    );
+                }
+                let ends_now = !more && !walk_ended;
+                if ends_now {
+                    walk_ended = true;
+                    tracing::info!(
+                        target: "ducktape::blobs",
+                        event = "blob_refit_ended",
+                        "the blob store has judged every delta it holds"
+                    );
+                }
+            }
             Err(error) => tracing::warn!(
                 target: "ducktape::blobs",
                 event = "blob_refit_failed",
