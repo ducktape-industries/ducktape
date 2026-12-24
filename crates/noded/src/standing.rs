@@ -384,6 +384,7 @@ impl<E: Context, L: Line> Following<E, L> {
             reading,
             writes,
             written,
+            landed_as_told,
             closes,
             bytes: _,
             kept: _until_said,
@@ -400,7 +401,7 @@ impl<E: Context, L: Line> Following<E, L> {
             .queries
             .standing
             .iter()
-            .filter(|(_, standing)| standing.moved_by(step, &written))
+            .filter(|(_, standing)| standing.moved_by(step, &written, &landed_as_told))
             .map(|(id, standing)| (*id, standing.asked.clone()))
             .collect();
         let time = self.daemon.now();
@@ -635,9 +636,9 @@ async fn rerun<E: Context>(
 }
 
 impl Standing {
-    fn moved_by(&self, height: u64, written: &Written) -> bool {
+    fn moved_by(&self, height: u64, written: &Written, landed_as_told: &Written) -> bool {
         let older = self.at < height;
-        older && self.reads.touched(written)
+        older && (self.reads.touched(written) || self.reads.moved_by_landing(landed_as_told))
     }
 
     fn landed(&mut self, height: u64, ran: Ran) -> Option<Outcome> {
@@ -877,6 +878,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     use abi::{Refusal, reason};
+    use host::query::Rows;
     use host::{ReadSet, Written};
 
     use abi::Entry;
@@ -1036,12 +1038,43 @@ mod tests {
         let spent = Refusal::new(reason::TRAP, host::OUT_OF_FUEL);
         let ran = ran_refused(spent, ReadSet::default());
         assert_eq!(standing.landed(2, ran), Some(Outcome::Moved));
-        assert!(!standing.moved_by(2, &wrote("probe", b"any")));
-        assert!(standing.moved_by(3, &wrote("probe", b"any")));
-        assert!(standing.moved_by(3, &wrote(host::PROGRAMS, b"probe")));
-        assert!(!standing.moved_by(3, &wrote("other", b"any")));
+        let none = Written::new();
+        assert!(!standing.moved_by(2, &wrote("probe", b"any"), &none));
+        assert!(standing.moved_by(3, &wrote("probe", b"any"), &none));
+        assert!(standing.moved_by(3, &wrote(host::PROGRAMS, b"probe"), &none));
+        assert!(!standing.moved_by(3, &wrote("other", b"any"), &none));
         let refused = ran_refused(Refusal::new("probe", "no"), ReadSet::default());
         let landed = standing.landed(3, refused);
         assert!(matches!(landed, Some(Outcome::Refused(_))));
+    }
+
+    #[test]
+    fn a_row_landed_as_it_was_predicted_runs_again_a_query_that_read_its_program_whole() {
+        let mut standing = standing();
+        standing.reads = ReadSet::default();
+        standing.reads.whole("probe");
+        let none = Written::new();
+        assert!(standing.moved_by(2, &none, &wrote("probe", b"said")));
+        assert!(!standing.moved_by(2, &none, &wrote("other", b"said")));
+    }
+
+    #[test]
+    fn a_row_landed_as_it_was_predicted_runs_again_only_a_query_that_read_it_as_of_the_last_block()
+    {
+        let none = Written::new();
+        let reads = |rows| {
+            let mut reads = ReadSet::default();
+            reads.of(rows).point("probe", b"said");
+            let mut standing = standing();
+            standing.reads = reads;
+            standing
+        };
+        let landed = wrote("probe", b"said");
+        assert!(reads(Rows::Committed).moved_by(2, &none, &landed));
+        assert!(!reads(Rows::Newest).moved_by(2, &none, &landed));
+        assert!(!reads(Rows::Committed).moved_by(2, &none, &wrote("probe", b"other")));
+        for rows in [Rows::Committed, Rows::Newest] {
+            assert!(reads(rows).moved_by(2, &landed, &none));
+        }
     }
 }

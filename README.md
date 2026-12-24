@@ -4128,6 +4128,9 @@ cross it: each frame the node predicts whose op flushes is sent at once as
 predicted over; each block is sent once the pool has rebuilt the layer over
 it, holding only the keys whose value differs from what the socket was told,
 the keys of a dropped frame among them; asks and reruns read that layer.
+A key a block writes as it was predicted moves only the standing queries that
+read it as of the last block (`CommittedGet`, `CommittedScan`), that read its
+program's `Root`, or that the node could not run; those run again.
 Pings are as on `/v1/changes`, the epoch cut is judged as a session's, by the one
 message being written, and a frame that is not a `Watch` ends the socket.
 

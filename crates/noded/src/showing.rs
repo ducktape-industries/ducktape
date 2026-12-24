@@ -1,6 +1,6 @@
 // What the clients of the flushed layer were told it holds, and the keys that move for them when a
-// predicted frame flushes or a block pairs with the layer the pool rebuilt over it. Steps decide;
-// the fanout tells.
+// predicted frame flushes or a block pairs with the layer the pool rebuilt over it: one it lands as
+// it was told moves only what was read as of the last block. Steps decide; the fanout tells.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -33,6 +33,7 @@ pub(crate) struct Reconciled<V> {
     pub(crate) base: u64,
     pub(crate) block: Option<Paired>,
     pub(crate) moved: Written,
+    pub(crate) landed_as_told: Written,
     pub(crate) view: V,
 }
 
@@ -78,6 +79,7 @@ impl<V: Clone> Showing<V> {
             base,
             block: None,
             moved,
+            landed_as_told: Written::new(),
             view,
         }
     }
@@ -102,7 +104,7 @@ impl<V: Clone> Showing<V> {
         let rebuilt = self.rebuilt.take()?;
         let through = self.heard.partition_point(|heard| heard.height <= base);
         let paired: Vec<Heard> = self.heard.drain(..through).collect();
-        let moved = moved(&self.told, &paired, &rebuilt.flushed);
+        let (moved, landed_as_told) = moved(&self.told, &paired, &rebuilt.flushed);
         self.told = rebuilt.flushed;
         let block = paired.last().map(|last| Paired {
             height: last.height,
@@ -113,12 +115,13 @@ impl<V: Clone> Showing<V> {
             base,
             block,
             moved,
+            landed_as_told,
             view: rebuilt.view,
         })
     }
 }
 
-fn moved(told: &Overlay, paired: &[Heard], flushed: &Overlay) -> Written {
+fn moved(told: &Overlay, paired: &[Heard], flushed: &Overlay) -> (Written, Written) {
     let mut confirmed: BTreeMap<(ProgramId, Vec<u8>), Option<&[u8]>> = BTreeMap::new();
     for heard in paired {
         for (program, slots) in &heard.writes.programs {
@@ -131,7 +134,7 @@ fn moved(told: &Overlay, paired: &[Heard], flushed: &Overlay) -> Written {
     for entry in told.entries().chain(flushed.entries()) {
         candidates.insert((entry.program.to_owned(), entry.key.to_vec()));
     }
-    let mut moved = Written::new();
+    let (mut moved, mut landed_as_told) = (Written::new(), Written::new());
     for candidate in candidates {
         let (program, key) = &candidate;
         let before = told.get(program, key);
@@ -139,12 +142,15 @@ fn moved(told: &Overlay, paired: &[Heard], flushed: &Overlay) -> Written {
             .get(program, key)
             .or_else(|| confirmed.get(&candidate).copied());
         let shown_as_it_was = before.is_some() && before == after;
-        if !shown_as_it_was {
-            let (program, key) = candidate;
-            moved.entry(program).or_default().insert(key);
-        }
+        let keys = match (shown_as_it_was, confirmed.contains_key(&candidate)) {
+            (false, _) => &mut moved,
+            (true, true) => &mut landed_as_told,
+            (true, false) => continue,
+        };
+        let (program, key) = candidate;
+        keys.entry(program).or_default().insert(key);
     }
-    moved
+    (moved, landed_as_told)
 }
 
 #[cfg(test)]
@@ -244,6 +250,7 @@ mod tests {
         assert!(showing.block(block).is_none());
         let reconciled = showing.rebuilt(rebuilt(2, &[("held", Some("4"))])).unwrap();
         assert_eq!(keys(&reconciled.moved), ["diverged", "dropped", "other"]);
+        assert_eq!(keys(&reconciled.landed_as_told), ["same"]);
         assert_eq!(reconciled.block.map(|block| block.height), Some(2));
         assert_eq!(reconciled.view, 2);
     }

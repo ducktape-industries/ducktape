@@ -5363,6 +5363,8 @@ fn a_watched_query_records_each_key_it_read_each_range_its_scans_covered_and_the
         let steps = vec![
             get(b"a"),
             get(b"missing"),
+            op(HostOp::CommittedGet(b"c".to_vec())),
+            op(HostOp::CommittedScan(Scan::prefix(b"y/"))),
             op(HostOp::Scan(Scan::prefix(b"k/").limit(2))),
             op(HostOp::Scan(Scan::prefix(b"z/").limit(2))),
             op(HostOp::Root("ping".into())),
@@ -5372,6 +5374,8 @@ fn a_watched_query_records_each_key_it_read_each_range_its_scans_covered_and_the
         let moved = [
             ("probe", "a"),
             ("probe", "missing"),
+            ("probe", "c"),
+            ("probe", "y/1"),
             ("probe", "k/0"),
             ("probe", "k/2"),
             ("probe", "z/9"),

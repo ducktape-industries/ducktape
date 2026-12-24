@@ -1085,13 +1085,6 @@ where
         self.world.pays(fuel, price)
     }
 
-    fn got(&self, view: View<'r>, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let me = self.world.loaded.place(&self.env.me);
-        let value = view.get(me, key)?;
-        self.world.note(|reads| reads.point(me, key));
-        Ok(value)
-    }
-
     fn taken_in(&self, replay: &abi::session::Replay) -> Result<Replaying> {
         let loaded = self.world.loaded;
         let program = loaded.current(&replay.program, self.env.height);
@@ -1206,7 +1199,10 @@ where
     }
 
     async fn get(&self, rows: Rows, key: &[u8]) -> Read<Option<Vec<u8>>> {
-        Ok(Ok(self.got(self.rows(rows), key)?))
+        let me = self.world.loaded.place(&self.env.me);
+        let value = self.rows(rows).get(me, key)?;
+        self.world.note(|reads| reads.of(rows).point(me, key));
+        Ok(Ok(value))
     }
 
     async fn scan(
@@ -1222,7 +1218,8 @@ where
         let Some(entries) = scanned else {
             return Ok(Err(unpaid()));
         };
-        self.world.note(|reads| reads.scanned(me, scan, &entries));
+        self.world
+            .note(|reads| reads.of(rows).scanned(me, scan, &entries));
         Ok(Ok(entries))
     }
 

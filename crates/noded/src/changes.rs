@@ -190,6 +190,7 @@ pub(crate) struct Merged<E: Context> {
     pub(crate) reading: Option<Reading<E>>,
     pub(crate) writes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     pub(crate) written: host::Written,
+    pub(crate) landed_as_told: host::Written,
     pub(crate) closes: bool,
     /// What all of it takes, its connection's until it is told.
     pub(crate) bytes: u64,
@@ -659,6 +660,7 @@ impl<E: Context> Merged<E> {
             reading: Some(Reading::Confirmed(view.clone())),
             writes: BTreeMap::new(),
             written: host::Written::new(),
+            landed_as_told: host::Written::new(),
             closes: false,
             bytes: 0,
             kept,
@@ -673,6 +675,7 @@ impl<E: Context> Merged<E> {
             reading: None,
             writes: BTreeMap::new(),
             written: host::Written::new(),
+            landed_as_told: host::Written::new(),
             closes: false,
             bytes: 0,
             kept,
@@ -687,6 +690,7 @@ impl<E: Context> Merged<E> {
             reading: None,
             writes: BTreeMap::new(),
             written: host::Written::new(),
+            landed_as_told: host::Written::new(),
             closes: false,
             bytes: 0,
             kept,
@@ -707,7 +711,10 @@ impl<E: Context> Merged<E> {
             self.closes |= block.closes;
         }
         for (moved, keys) in &reconciled.moved {
-            self.touched(moved, keys.iter());
+            self.bytes += bytes_newly_noted(&mut self.written, moved, keys.iter());
+        }
+        for (landed, keys) in &reconciled.landed_as_told {
+            self.bytes += bytes_newly_noted(&mut self.landed_as_told, landed, keys.iter());
         }
         let place = places.of(program);
         let Some(keys) = place.and_then(|place| reconciled.moved.get(place)) else {
@@ -725,7 +732,7 @@ impl<E: Context> Merged<E> {
         self.reading = wrote.view.clone().map(Reading::Confirmed);
         self.closes |= closes;
         for (written, slots) in &wrote.writes.programs {
-            self.touched(written, slots.keys());
+            self.bytes += bytes_newly_noted(&mut self.written, written, slots.keys());
         }
         let place = wrote.places.of(program);
         let Some(slots) = place.and_then(|place| wrote.writes.programs.get(place)) else {
@@ -733,15 +740,6 @@ impl<E: Context> Merged<E> {
         };
         for (key, slot) in slots {
             self.wrote(key, shown(keys, slot));
-        }
-    }
-
-    fn touched<'k>(&mut self, program: &ProgramId, keys: impl Iterator<Item = &'k Vec<u8>>) {
-        let written = self.written.entry(program.clone()).or_default();
-        for key in keys {
-            if written.insert(key.clone()) {
-                self.bytes += (size_of::<Vec<u8>>() + key.len()) as u64;
-            }
         }
     }
 
@@ -760,6 +758,17 @@ impl<E: Context> Merged<E> {
             kept.set(self.bytes);
         }
     }
+}
+
+fn bytes_newly_noted<'k>(
+    written: &mut host::Written,
+    program: &ProgramId,
+    keys: impl Iterator<Item = &'k Vec<u8>>,
+) -> u64 {
+    let held = written.entry(program.clone()).or_default();
+    keys.filter(|key| held.insert((*key).clone()))
+        .map(|key| (size_of::<Vec<u8>>() + key.len()) as u64)
+        .sum()
 }
 
 fn taken<E: Context>(fanout: &mut Fanout<E>, take: Take<E>) -> Flow {

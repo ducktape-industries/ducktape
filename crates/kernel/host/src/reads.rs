@@ -1,5 +1,6 @@
-// What a standing query read, recorded by the host as it runs: each key it got, the range each
-// scan covered and each program it read whole, so a block's writes tell whether its answer moved.
+// What a standing query read, recorded by the host as it runs: each key it got, the range each scan
+// covered and each program it read whole, so a block's writes tell whether its answer moved. What it
+// read as of the last block or whole (a root, a query not run) moves even where a row lands as told.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
@@ -7,6 +8,8 @@ use std::sync::{Mutex, PoisonError};
 
 use abi::{Entry, ProgramId, Scan};
 use state::Writes;
+
+use crate::query::Rows;
 
 pub type Written = BTreeMap<ProgramId, BTreeSet<Vec<u8>>>;
 
@@ -20,9 +23,15 @@ pub fn written(writes: &Writes) -> Written {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReadSet {
+    keys: Keys,
+    committed: Keys,
+    wholes: BTreeSet<ProgramId>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Keys {
     points: BTreeMap<ProgramId, BTreeSet<Vec<u8>>>,
     spans: BTreeMap<ProgramId, Vec<Span>>,
-    wholes: BTreeSet<ProgramId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,6 +41,54 @@ struct Span {
 }
 
 impl ReadSet {
+    pub fn point(&mut self, program: &str, key: &[u8]) {
+        self.keys.point(program, key);
+    }
+
+    pub fn scanned(&mut self, program: &str, scan: &Scan, entries: &[Entry]) {
+        self.keys.scanned(program, scan, entries);
+    }
+
+    pub fn whole(&mut self, program: &str) {
+        self.wholes.insert(program.to_owned());
+    }
+
+    pub fn of(&mut self, rows: Rows) -> &mut Keys {
+        match rows {
+            Rows::Newest => &mut self.keys,
+            Rows::Committed => &mut self.committed,
+        }
+    }
+
+    pub fn union(&mut self, other: ReadSet) {
+        self.keys.union(other.keys);
+        self.committed.union(other.committed);
+        self.wholes.extend(other.wholes);
+    }
+
+    pub fn programs(&self) -> impl Iterator<Item = &str> {
+        self.keys
+            .programs()
+            .chain(self.committed.programs())
+            .chain(&self.wholes)
+            .map(String::as_str)
+    }
+
+    pub fn touched(&self, written: &Written) -> bool {
+        written.iter().any(|(program, keys)| {
+            let whole = self.wholes.contains(program);
+            whole || self.keys.touched(program, keys) || self.committed.touched(program, keys)
+        })
+    }
+
+    pub fn moved_by_landing(&self, landed_as_predicted: &Written) -> bool {
+        landed_as_predicted.iter().any(|(program, keys)| {
+            self.wholes.contains(program) || self.committed.touched(program, keys)
+        })
+    }
+}
+
+impl Keys {
     pub fn point(&mut self, program: &str, key: &[u8]) {
         self.points
             .entry(program.to_owned())
@@ -61,37 +118,20 @@ impl ReadSet {
         self.spans.entry(program.to_owned()).or_default().push(span);
     }
 
-    pub fn whole(&mut self, program: &str) {
-        self.wholes.insert(program.to_owned());
+    fn programs(&self) -> impl Iterator<Item = &ProgramId> {
+        self.points.keys().chain(self.spans.keys())
     }
 
-    pub fn union(&mut self, other: ReadSet) {
+    fn union(&mut self, other: Keys) {
         for (program, keys) in other.points {
             self.points.entry(program).or_default().extend(keys);
         }
         for (program, spans) in other.spans {
             self.spans.entry(program).or_default().extend(spans);
         }
-        self.wholes.extend(other.wholes);
     }
 
-    pub fn programs(&self) -> impl Iterator<Item = &str> {
-        let pointed = self.points.keys();
-        let spanned = self.spans.keys();
-        pointed
-            .chain(spanned)
-            .chain(self.wholes.iter())
-            .map(String::as_str)
-    }
-
-    pub fn touched(&self, written: &Written) -> bool {
-        written
-            .iter()
-            .any(|(program, keys)| self.touches(program, keys))
-    }
-
-    fn touches(&self, program: &str, keys: &BTreeSet<Vec<u8>>) -> bool {
-        let whole = self.wholes.contains(program);
+    fn touched(&self, program: &str, keys: &BTreeSet<Vec<u8>>) -> bool {
         let pointed = self
             .points
             .get(program)
@@ -100,7 +140,7 @@ impl ReadSet {
             .spans
             .get(program)
             .is_some_and(|spans| spans.iter().any(|span| span.holds_any(keys)));
-        whole || pointed || spanned
+        pointed || spanned
     }
 }
 
