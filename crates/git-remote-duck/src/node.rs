@@ -114,7 +114,10 @@ impl Node {
         let signer = || Ok(self.key.clone());
         let read = program_client::followed(&self.schemas, &self.client, CLIENT, signer, program)
             .await
-            .map_err(Failure::Host)?;
+            .map_err(|error| match error {
+                program_client::Error::Client(error) => failure(error),
+                program_client::Error::Said(said) => Failure::Host(said),
+            })?;
         let read = Arc::new(read);
         self.interfaces
             .lock()

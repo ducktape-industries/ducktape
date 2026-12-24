@@ -14,6 +14,7 @@ mod voted;
 #[cfg(test)]
 mod written;
 
+use std::error::Error as _;
 use std::io::{ErrorKind, Read as _};
 use std::net::SocketAddr;
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -1349,7 +1350,7 @@ impl Stopped {
             noded::Error::HaloEnded(why) => Stopped::Lost(why),
             error @ noded::Error::Broke { again: true, .. } => Stopped::Lost(error.to_string()),
             noded::Error::Outdated { .. } => Stopped::Outdated(http),
-            error => Stopped::Failed(error.to_string()),
+            error => Stopped::Failed(said(&error)),
         }
     }
 }
@@ -2817,10 +2818,42 @@ trait Sentence<T> {
     fn sentence(self) -> Result<T, String>;
 }
 
-impl<T, E: std::fmt::Display> Sentence<T> for Result<T, E> {
+impl<T, E: std::fmt::Display + 'static> Sentence<T> for Result<T, E> {
     fn sentence(self) -> Result<T, String> {
-        self.map_err(|error| error.to_string())
+        self.map_err(|error| said(&error))
     }
+}
+
+fn said<E: std::fmt::Display + 'static>(error: &E) -> String {
+    let unanswered = clients(error).and_then(unanswered);
+    unanswered.unwrap_or_else(|| error.to_string())
+}
+
+fn clients(error: &dyn std::any::Any) -> Option<&node_client::Error> {
+    if let Some(noded::Error::Client(error)) = error.downcast_ref() {
+        return Some(error);
+    }
+    if let Some(program_client::Error::Client(error)) = error.downcast_ref() {
+        return Some(error);
+    }
+    error.downcast_ref()
+}
+
+fn unanswered(error: &node_client::Error) -> Option<String> {
+    let nobody_took_it = error.transient() == Some("source_unreachable");
+    let node_client::Error::Http(error) = error else {
+        return None;
+    };
+    if !nobody_took_it {
+        return None;
+    }
+    let causes = std::iter::successors(error.source(), |&cause| cause.source());
+    let why = causes.last()?;
+    let at = error.url().map(|url| url.origin().ascii_serialization());
+    let at = at.map(|node| format!(" at {node}")).unwrap_or_default();
+    Some(format!(
+        "no node answers{at} ({why}): `ducktape run` on its workspace starts it"
+    ))
 }
 
 #[cfg(test)]
@@ -2840,6 +2873,32 @@ mod tests {
         Settings, Verb, VoteVerb, WalletVerb, client, halo_bound, op_bytes, set_up_here,
         withdrawal,
     };
+
+    #[test]
+    fn every_command_names_a_node_that_is_not_running_and_what_starts_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = noded::Workspace::at(dir.path());
+        let bound = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = bound.local_addr().unwrap();
+        drop(bound);
+        let client = node_client::Client::new(format!("http://{address}"));
+        let runtime = super::client_runtime().unwrap();
+        let keyless = || Err::<Arc<dyn keyscheme::Signer>, _>("no key".to_owned());
+        let status = || runtime.block_on(client.status()).map(|_| ());
+        let program = runtime.block_on(crate::json::running(&workspace, &client, keyless, "chat"));
+        let named = format!("no node answers at http://{address} (");
+        for said in [
+            super::Sentence::sentence(status()).unwrap_err(),
+            program.map(|_| ()).unwrap_err(),
+            super::said(&noded::Error::Client(status().unwrap_err())),
+        ] {
+            assert!(said.starts_with(&named), "{said}");
+            assert!(said.contains("`ducktape run`"), "{said}");
+        }
+        let unnamed = noded::Error::Client(status().unwrap_err().without_url());
+        let said = super::said(&unnamed);
+        assert!(said.starts_with("no node answers ("), "{said}");
+    }
 
     #[test]
     fn a_command_with_no_node_to_ask_says_how_to_start_or_name_one() {

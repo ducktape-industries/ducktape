@@ -48,7 +48,7 @@ impl<S: Fn() -> Result<Arc<dyn Signer>, String>> Codes for Node<'_, S> {
 
     async fn guide(&self, program: &str) -> Result<Option<Vec<u8>>, String> {
         let code = self.code(program).await?;
-        json::guide(self.client, program, &code).await
+        json::guide(self.client, program, &code).await.sentence()
     }
 }
 

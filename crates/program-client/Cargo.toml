@@ -12,6 +12,7 @@ chain-frame = { workspace = true }
 keyscheme = { workspace = true }
 node-client = { workspace = true }
 serde_json = { workspace = true }
+thiserror = { workspace = true }
 wasmparser = { workspace = true }
 
 [dev-dependencies]

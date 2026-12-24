@@ -31,7 +31,8 @@ pub async fn of_role(
     status: &Status,
     role: &str,
 ) -> Result<Interface, String> {
-    program_client::of_role(workspace.dir(), client, status, role).await
+    let read = program_client::of_role(workspace.dir(), client, status, role).await;
+    read.sentence()
 }
 
 pub async fn followed<K: Signer>(
@@ -40,7 +41,9 @@ pub async fn followed<K: Signer>(
     signer: impl Fn() -> Result<K, String>,
     program: &str,
 ) -> Result<Interface, String> {
-    program_client::followed(workspace.dir(), client, crate::CLIENT, signer, program).await
+    let read =
+        program_client::followed(workspace.dir(), client, crate::CLIENT, signer, program).await;
+    read.sentence()
 }
 
 pub async fn running<K: Signer>(
@@ -49,7 +52,9 @@ pub async fn running<K: Signer>(
     signer: impl Fn() -> Result<K, String>,
     program: &str,
 ) -> Result<BlobId, String> {
-    program_client::running(workspace.dir(), client, crate::CLIENT, signer, program).await
+    let read =
+        program_client::running(workspace.dir(), client, crate::CLIENT, signer, program).await;
+    read.sentence()
 }
 
 pub async fn ask(
@@ -60,7 +65,8 @@ pub async fn ask(
     request: Vec<u8>,
     layer: Layer,
 ) -> Result<Vec<u8>, String> {
-    program_client::ask(client, caller(key), status, program, request, layer).await
+    let answer = program_client::ask(client, caller(key), status, program, request, layer).await;
+    answer.sentence()
 }
 
 pub async fn asked(
@@ -325,7 +331,9 @@ pub async fn consent(
         .bound(role::IDENTITY)
         .map_err(|refusal| refusal.sentence)?
         .to_owned();
-    let identity = program_client::interface(workspace.dir(), client, &program).await?;
+    let identity = program_client::interface(workspace.dir(), client, &program)
+        .await
+        .sentence()?;
     let request = identity
         .encode_query(&json!({"generation": {"key": hex::encode(&key)}}))
         .sentence()?;

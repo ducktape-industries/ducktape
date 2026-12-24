@@ -15,6 +15,20 @@ use serde_json::{Value, json};
 
 const SCHEMAS: &str = "schemas";
 
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(transparent)]
+    Client(#[from] node_client::Error),
+    #[error("{0}")]
+    Said(String),
+}
+
+impl From<String> for Error {
+    fn from(said: String) -> Error {
+        Error::Said(said)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Caller<'a> {
     pub name: &'a str,
@@ -26,7 +40,7 @@ pub async fn of_role(
     client: &Client,
     status: &Status,
     role: &str,
-) -> Result<Interface, String> {
+) -> Result<Interface, Error> {
     let program = status
         .roles
         .bound(role)
@@ -34,8 +48,8 @@ pub async fn of_role(
     interface(dir, client, program).await
 }
 
-pub async fn interface(dir: &Path, client: &Client, program: &str) -> Result<Interface, String> {
-    let programs = client.programs().await.map_err(|error| error.to_string())?;
+pub async fn interface(dir: &Path, client: &Client, program: &str) -> Result<Interface, Error> {
+    let programs = client.programs().await?;
     let code = programs.get(program).ok_or_else(|| unknown(program))?;
     interface_of(dir, client, program, code).await
 }
@@ -46,7 +60,7 @@ pub async fn followed<K: Signer>(
     name: &str,
     signer: impl Fn() -> Result<K, String>,
     program: &str,
-) -> Result<Interface, String> {
+) -> Result<Interface, Error> {
     let code = running(dir, client, name, signer, program).await?;
     interface_of(dir, client, program, &code).await
 }
@@ -57,8 +71,8 @@ pub async fn running<K: Signer>(
     name: &str,
     signer: impl Fn() -> Result<K, String>,
     program: &str,
-) -> Result<BlobId, String> {
-    let programs = client.programs().await.map_err(|error| error.to_string())?;
+) -> Result<BlobId, Error> {
+    let programs = client.programs().await?;
     if let Some(code) = programs.get(program) {
         return Ok(*code);
     }
@@ -67,17 +81,16 @@ pub async fn running<K: Signer>(
         format!("{missing}; whether it was renamed takes a signed query: {why}")
     })?;
     let renames = renames(dir, client, Caller { name, key: &key }).await?;
-    successor(&programs, &renames, program)
-        .copied()
-        .ok_or_else(|| unknown(program))
+    let successor = successor(&programs, &renames, program).copied();
+    Ok(successor.ok_or_else(|| unknown(program))?)
 }
 
 async fn renames(
     dir: &Path,
     client: &Client,
     caller: Caller<'_>,
-) -> Result<Vec<(String, String)>, String> {
-    let status = client.status().await.map_err(|error| error.to_string())?;
+) -> Result<Vec<(String, String)>, Error> {
+    let status = client.status().await?;
     let programs = status
         .roles
         .bound(role::PROGRAMS)
@@ -96,8 +109,9 @@ async fn renames(
     )
     .await?;
     let told = reply(&interface, programs, &answer)?;
-    serde_json::from_value(told["renames"].clone())
-        .map_err(|fault| format!("program {programs}'s renames do not read: {fault}"))
+    let renames = serde_json::from_value(told["renames"].clone())
+        .map_err(|fault| format!("program {programs}'s renames do not read: {fault}"))?;
+    Ok(renames)
 }
 
 fn successor<'a>(
@@ -120,7 +134,7 @@ pub async fn interface_of(
     client: &Client,
     program: &str,
     code: &BlobId,
-) -> Result<Interface, String> {
+) -> Result<Interface, Error> {
     let folder = schemas(dir);
     if let Some(interface) = kept(&folder, code).and_then(|kept| Interface::read(&kept).ok()) {
         return Ok(interface);
@@ -140,7 +154,7 @@ pub async fn guide(
     client: &Client,
     program: &str,
     code: &BlobId,
-) -> Result<Option<Vec<u8>>, String> {
+) -> Result<Option<Vec<u8>>, Error> {
     let framed = held(client, program, code).await?;
     let (_, module) = blob::parse(&framed).ok_or_else(|| absent(program, code))?;
     Ok(section(module, abi::section::tools::GUIDE_SECTION)
@@ -148,23 +162,20 @@ pub async fn guide(
         .map(<[u8]>::to_vec))
 }
 
-async fn held(client: &Client, program: &str, code: &BlobId) -> Result<Vec<u8>, String> {
-    client
-        .blob(*code)
-        .await
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| absent(program, code))
+async fn held(client: &Client, program: &str, code: &BlobId) -> Result<Vec<u8>, Error> {
+    let framed = client.blob(*code).await?;
+    Ok(framed.ok_or_else(|| absent(program, code))?)
 }
 
-async fn fetched(client: &Client, program: &str, code: &BlobId) -> Result<Vec<u8>, String> {
+async fn fetched(client: &Client, program: &str, code: &BlobId) -> Result<Vec<u8>, Error> {
     let framed = held(client, program, code).await?;
     let (_, module) = blob::parse(&framed).ok_or_else(|| absent(program, code))?;
     match section(module, borsh_json::SECTION).map_err(|error| error.to_string())? {
         Some(section) => Ok(section.to_vec()),
-        None => Err(format!(
+        None => Err(Error::Said(format!(
             "program {program}'s code carries no {} section, so it has no schema",
             borsh_json::SECTION
-        )),
+        ))),
     }
 }
 
@@ -216,10 +227,8 @@ pub async fn ask(
     program: &str,
     request: Vec<u8>,
     layer: Layer,
-) -> Result<Vec<u8>, String> {
-    asked(client, caller, status, program, request, layer)
-        .await
-        .map_err(|error| error.to_string())
+) -> Result<Vec<u8>, Error> {
+    Ok(asked(client, caller, status, program, request, layer).await?)
 }
 
 pub async fn asked(
