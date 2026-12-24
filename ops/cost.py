@@ -244,6 +244,7 @@ def measured(release, home, seconds, settle, links):
         coordinator, key, at, way = network.coordinator()
         node = network.found(key, at)
         time.sleep(settle)
+        node_from, node_wrote = time.time(), spent(node.pid)["written"]
         rows["node, founded"] = over(node, seconds)
 
         halo = network.halo("halo", "--join", network.url, "--owner", "1")
@@ -283,6 +284,8 @@ def measured(release, home, seconds, settle, links):
             "kb_of_memory_a_link": round((spent(coordinator.pid)["own_mb"] - own_before) * 1024 / made, 1),
             "bytes_a_link_made": round(made_with),
         }
+        wrote = (spent(node.pid)["written"] - node_wrote) / 1024
+        rows["node, founded"]["disk_kb_per_s"] = round(wrote / (time.time() - node_from), 3)
     finally:
         network.stop()
     return rows, relay, programs

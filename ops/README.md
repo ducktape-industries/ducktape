@@ -268,7 +268,8 @@ A network's move to a new core follows `node-roll/README.md`: what is published,
   numbers as JSON and `--against FILE` shows an earlier measurement beside them, so a heavier build is seen. Every
   halo runs as the one who runs the script and all of it goes when the script ends. Compare only runs on one machine
   with the same cores (`taskset -c 0-3 ops/cost.py stable`) and the same `--seconds`: the node's memory and its
-  founding grow with cores. A Mac answers with its own counts (`proc_pid_rusage`): what it calls the footprint
+  founding grow with cores. What the node writes is counted over the whole run and not over `--seconds`, since it
+  swings more than twofold from one half minute to the next. A Mac answers with its own counts (`proc_pid_rusage`): what it calls the footprint
   stands for own memory, and it tells no mapped files.
 
 ## The tests' disk
