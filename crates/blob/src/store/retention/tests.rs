@@ -5,7 +5,7 @@ use abi::{BlobId, HashKind};
 
 use super::{Blobs, Mark, Retention};
 use crate::store::sweep_tests::{bytes, names, put};
-use crate::store::{Result, SWEEP_PAGE};
+use crate::store::{Result, SWEEP_PAGE, on_disk};
 
 trait ById {
     fn keeps(&self, released: u64) -> bool;
@@ -403,6 +403,43 @@ fn a_blob_taken_back_from_a_claim_counts_among_those_kept_again() {
     assert_eq!(retention.index().weighed.bytes, 10);
     assert!(!retention.kept(&claimed[0]).unwrap());
     assert!(retention.kept(&claimed[1]).unwrap());
+}
+
+#[test]
+fn a_blob_marked_again_at_the_same_height_once_a_claim_came_to_it_keeps_that_mark() {
+    let dir = tempfile::tempdir().unwrap();
+    let retention = opened(&dir);
+    let claimed = [id(1), id(2)];
+    let [marked_again, left_alone] = claimed;
+    retention.keep(&claimed, 1).unwrap();
+    retention.committed(1, names(&[]));
+    let mut claim = retention.claim(claimed.len(), &[]).unwrap().unwrap();
+    assert_eq!(claim.going(&claimed).count(), claimed.len());
+    retention.keep(&[marked_again], 1).unwrap();
+    claim.unmark().unwrap();
+    assert!(!retention.kept(&left_alone).unwrap());
+    assert!(retention.kept(&marked_again).unwrap());
+    assert_eq!(due(&retention, 1), [marked_again]);
+}
+
+#[test]
+fn a_blob_marked_again_at_the_same_height_as_a_claim_drops_its_mark_keeps_that_mark() {
+    let dir = tempfile::tempdir().unwrap();
+    let blobs = Blobs::open(dir.path()).unwrap();
+    let released = id(1);
+    blobs.retention().keep(&[released], 1).unwrap();
+    blobs.retention().committed(1, names(&[]));
+    let mut claim = blobs.retention().claim(1, &[]).unwrap().unwrap();
+    assert_eq!(claim.going(&[released]).count(), 1);
+    let mut lands = Some(blobs.clone());
+    on_disk(move |_| {
+        if let Some(blobs) = lands.take() {
+            blobs.retention().keep(&[released], 1).unwrap();
+        }
+    });
+    claim.unmark().unwrap();
+    assert!(blobs.retention().kept(&released).unwrap());
+    assert_eq!(due(blobs.retention(), 1), [released]);
 }
 
 #[test]

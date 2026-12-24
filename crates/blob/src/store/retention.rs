@@ -51,6 +51,7 @@ struct Leaving {
 struct Claimed {
     mark: Mark,
     reached: bool,
+    marked_again: bool,
 }
 
 /// A released blob, and the bytes it takes on the disk once the sweep has weighed it.
@@ -316,6 +317,7 @@ impl Retention {
         let claimed = |mark: &Mark| Claimed {
             mark: *mark,
             reached: false,
+            marked_again: false,
         };
         index.leaving = Some(Leaving {
             ids: marks.iter().map(|mark| (mark.id, claimed(mark))).collect(),
@@ -448,12 +450,16 @@ impl Retention {
         let mut moved = 0;
         let mut batch = WriteBatch::new();
         for id in &ids {
+            let mut released = released;
+            let its_mark_goes = index.marks_again(id);
             if let Some(before) = self.released(id)? {
-                if before >= released {
+                let stays_marked = before >= released && !its_mark_goes;
+                if stays_marked {
                     continue;
                 }
                 moved += self.counted(&index, before, id)?;
                 batch.delete(kept_key(before, id));
+                released = released.max(before);
             }
             let kept = kept_key(released, id);
             if kept < index.first_kept {
@@ -523,10 +529,13 @@ impl Retention {
         }))
     }
 
-    /// Drops these marks, and not a newer one a block left on the same blob since.
+    /// Drops these marks, and not one left on the same blob since.
     fn unmark(&self, gone: &[Mark]) -> Result<()> {
         self.together(|marks| {
             for mark in gone {
+                if self.index().marked_again(&mark.id) {
+                    continue;
+                }
                 marks.delete(mark.key())?;
                 let row = released_key(&mark.id);
                 let newest = marks.get(&row)?.as_deref() == Some(&mark.released.to_be_bytes()[..]);
@@ -608,6 +617,23 @@ impl Index {
         });
         hand.and_then(|id| ids.get(&id))
             .is_some_and(|claimed| kept(&claimed.mark))
+    }
+
+    /// Whether the claim came to this blob, so its mark goes; the one left now is no longer the claim's.
+    fn marks_again(&mut self, id: &BlobId) -> bool {
+        let leaving = self.leaving.as_mut();
+        let claimed = leaving.and_then(|leaving| leaving.ids.get_mut(id));
+        let Some(claimed) = claimed.filter(|claimed| claimed.reached) else {
+            return false;
+        };
+        claimed.marked_again = true;
+        true
+    }
+
+    fn marked_again(&self, id: &BlobId) -> bool {
+        let leaving = self.leaving.as_ref();
+        let claimed = leaving.and_then(|leaving| leaving.ids.get(id));
+        claimed.is_some_and(|claimed| claimed.marked_again)
     }
 
     /// Of two holds that lapse together, the one the lower covers.
