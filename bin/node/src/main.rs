@@ -1579,10 +1579,8 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
                 "epoch     {} (length {})",
                 status.epoch, status.epoch_length
             );
-            println!(
-                "time      {} (block {} ms)",
-                status.time, status.block_time_ms
-            );
+            println!("blocks    one every {} ms", status.block_time_ms);
+            println!("founded   {} (unix ms)", status.time);
             println!("identity  {}", hex::encode(&status.identity));
             println!("contract  {}", status.contract);
             if let Ok(Some(door)) = client.halo_door().await {

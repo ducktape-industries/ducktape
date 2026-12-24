@@ -607,26 +607,25 @@ fn profile(kind: Value) -> Value {
 
 #[test]
 fn only_an_agent_accounts_key_is_served_and_any_other_is_refused_with_how_to_make_one() {
-    let key = "ab";
     let agent = json!({"program": {
         "manager": 21,
         "category": "agent",
         "standing": "active",
         "script": null,
     }});
-    let (seated, manager) = super::agent(key, Some(profile(agent))).unwrap();
+    let (seated, manager) = super::agent(Some(profile(agent))).unwrap();
     assert_eq!((seated.number, manager), (60, 21));
-    let person = super::agent(key, Some(profile(json!("user")))).unwrap_err();
+    let person = super::agent(Some(profile(json!("user")))).unwrap_err();
     assert!(
-        person.starts_with("the key ab acts as account 60 (scout), a person's own account. ducktape mcp signs only as an agent account"),
+        person.starts_with("this workspace's active wallet key acts as account 60 (scout), a person's own account. ducktape mcp signs only as an agent account"),
         "{person}"
     );
     assert!(person.contains("create_agent"), "{person}");
-    let system = super::agent(key, Some(profile(json!({"system": "chat"})))).unwrap_err();
+    let system = super::agent(Some(profile(json!({"system": "chat"})))).unwrap_err();
     assert!(system.contains("program chat's own account"), "{system}");
-    let none = super::agent(key, None).unwrap_err();
+    let none = super::agent(None).unwrap_err();
     assert!(
-        none.starts_with("the key ab acts as no account. "),
+        none.starts_with("this workspace's active wallet key acts as no account. "),
         "{none}"
     );
     assert!(none.contains("add_key"), "{none}");
