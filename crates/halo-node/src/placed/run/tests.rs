@@ -708,7 +708,7 @@ fn reading_or_stopping_a_scoped_run_needs_shell() {
 }
 
 #[test]
-fn a_call_on_a_process_a_server_a_peer_or_another_run_waits_on_other_than_the_node() {
+fn a_call_on_the_computer_a_server_a_peer_or_another_run_waits_on_other_than_the_node() {
     let waits = |ask: &ProcessAsk| waits_on_other_than_the_node(PROCESS, &abi::encode(ask));
     assert!(waits(&ProcessAsk::NextFiles {
         id: 1,
@@ -722,7 +722,10 @@ fn a_call_on_a_process_a_server_a_peer_or_another_run_waits_on_other_than_the_no
         argv: vec!["sh".into()],
         background: true,
     }));
-    for target in [HTTP, HTTP_OPEN, HTTP_NEXT, LANE, HOLD] {
+    let elsewhere = [
+        HTTP, HTTP_OPEN, HTTP_NEXT, LANE, HOLD, WORKDIR, SCREEN, INPUT,
+    ];
+    for target in elsewhere {
         assert!(waits_on_other_than_the_node(target, &[]), "{target}");
     }
     for target in [QUERY, QUERY_AT, QUERY_AS, BLOBS_READ, PROVE, SUBMIT, LAND] {

@@ -570,7 +570,7 @@ fn process_needs(ask: &ProcessAsk) -> Needs {
 
 fn waits_on_other_than_the_node(target: &str, payload: &[u8]) -> bool {
     match target {
-        HTTP | HTTP_OPEN | HTTP_NEXT | LANE | HOLD => true,
+        HTTP | HTTP_OPEN | HTTP_NEXT | LANE | HOLD | WORKDIR | SCREEN | INPUT => true,
         PROCESS => abi::decode(payload).is_ok_and(|ask| waits_on_a_process(&ask)),
         _ => false,
     }

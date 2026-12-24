@@ -1826,7 +1826,8 @@ inputs, the halo holds at its node the blobs released past the height that read
 reads at. A step an answer resumes reads on at the height of the steps before it, so
 an id one step read is still answered in the next. A run all of whose calls in
 flight wait on something other than the node (an `http` server, the far end of a
-`lane`, another run's `hold`, or a process it runs or asks the next of) holds nothing, however long that takes: the node could
+`lane`, another run's `hold`, a process it runs or asks the next of, or the folder, screen
+or input of the computer it runs on) holds nothing, however long that takes: the node could
 otherwise delete no blob released since the oldest open call began. The step that
 ends such a wait holds from the newest head the halo knows, so a program reads the
 row again after the wait and not a blob id it kept from before. A halo keeps one hold
