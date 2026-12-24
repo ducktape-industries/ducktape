@@ -2251,11 +2251,13 @@ right. Each node dials every member once it is seated and keeps that
 connection open, and a connection carries streams both ways, so a member
 whose halo address takes no inbound UDP still takes part by dialing out. A
 changed address is dialed from the next block on. Both ends of a pair dial at
-once; when both dials land, both ends use the one the lower key dialed. An end whose own dial is
-still on its way lets it go once the other's lands, so a link the far end has just taken can close at
-once, with no reason said, as a relayed link closes when a direct one takes its place. Such a link
-ended because another stands or is being dialed, so what was being opened over it goes on over that
-one, or waits for it to land. Halo says a reason whenever it closes a link for any other cause, and
+once; when both dials land, both ends use the one the lower key dialed. The end that takes a dial
+speaks first, the end that dialed speaks as it keeps the link, before anything else goes over it, and
+only then does the link count at the end that took it. An end whose own dial is still on its way lets it go once the other's counts, and
+that one the other end keeps already, so the two never let go of both. A link closes with no reason
+said when a direct one takes a relayed one's place, and at an older far end that lets go a dial this
+node had counted: another stands or is being dialed, so what was being opened over it goes on over
+that one, or waits for it to land. Halo says a reason whenever it closes a link for any other cause, and
 what was being opened over a link that ends so fails, unless another link to the member stands. A dial to a member that
 never answers ends when QUIC's idle timeout passes. A member the node does not
 reach, because nothing answers or a hop on the way answers for it (a reset, or
@@ -2389,8 +2391,8 @@ port), for then both sit behind one NAT, which need not carry a packet back to
 its own outside address, and the address names a host on its own network; an
 introduction holding no public address is what the coordinator itself saw and
 is dialed whole. Where that fails the relayed link
-stays. A dial counts once the far end has said its first word over it, for one that turns the
-key away does so after the handshake looks done to the dialer; each introduction dials anew, so a
+stays. A dial counts at the end that dialed once the far end has said its first word over it, for one
+that turns the key away does so after the handshake looks done to the dialer; each introduction dials anew, so a
 phone turned away a moment before it was let in tries again on the node's own word.
 
 A link goes between two addresses, and a computer or a phone that moves to another network has left

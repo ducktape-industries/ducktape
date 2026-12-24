@@ -20,6 +20,7 @@ use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
 
 use crate::members::Members;
 
+pub const NO_ROOM: &[u8] = b"no room";
 pub const COORDINATING: &[u8] = b"ducktape-coordinator";
 
 const NAME: &str = "ducktape-halo";
@@ -345,7 +346,7 @@ pub async fn counted(connection: quinn::Connection, held: Held) {
     };
     futures::pin_mut!(over, proved);
     futures::future::select(over, proved).await;
-    connection.close(0u32.into(), b"no room");
+    connection.close(0u32.into(), NO_ROOM);
 }
 
 fn server(
