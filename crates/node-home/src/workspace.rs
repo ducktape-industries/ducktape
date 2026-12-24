@@ -367,14 +367,38 @@ impl Workspace {
         if lines.is_empty() {
             return Ok(());
         }
-        let path = self.dir.join(NODE);
-        let kept = match std::fs::read_to_string(&path) {
-            Ok(kept) => kept,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(error) => return Err(Error::io(path.display(), error)),
-        };
+        let kept = self.settings_text()?;
+        self.write_settings(&format!("{lines}{kept}"))
+    }
+
+    /// Has the node serve at `http` from its next start, in place of the address its settings name.
+    pub fn keep_http(&self, http: SocketAddr) -> Result<()> {
+        let is_kept = self.settings()?.http == Some(http);
+        if is_kept {
+            return Ok(());
+        }
+        let parsed = self.settings_text()?.parse::<toml_edit::DocumentMut>();
+        let mut settings = parsed.map_err(|error| self.refused_settings(error.to_string()))?;
+        settings["http"] = toml_edit::value(http.to_string());
+        self.write_settings(&settings.to_string())
+    }
+
+    fn settings_text(&self) -> Result<String> {
+        let path = self.settings_file();
+        match std::fs::read_to_string(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            read => read.on(path.display()),
+        }
+    }
+
+    fn write_settings(&self, text: &str) -> Result<()> {
         std::fs::create_dir_all(&self.dir).on(self.dir.display())?;
-        whole::replace(&path, format!("{lines}{kept}").as_bytes())
+        whole::replace(&self.settings_file(), text.as_bytes())
+    }
+
+    fn refused_settings(&self, reason: String) -> Error {
+        let path = self.settings_file();
+        Error::Settings { path, reason }
     }
 
     pub fn joined(&self) -> bool {
@@ -520,15 +544,7 @@ impl Workspace {
     }
 
     pub fn settings(&self) -> Result<Settings> {
-        let path = self.settings_file();
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Settings::default());
-            }
-            Err(error) => return Err(Error::io(path.display(), error)),
-        };
-        Settings::parse(&text).map_err(|reason| Error::Settings { path, reason })
+        Settings::parse(&self.settings_text()?).map_err(|reason| self.refused_settings(reason))
     }
 
     pub fn coordinators(&self) -> Result<Option<Coordinators>> {
@@ -580,7 +596,7 @@ mod tests {
     use commonware_runtime::Runner as _;
 
     use super::{Coordinator, Coordinators, Descriptor, HALO_NODE, HaloNode, LISTED, Workspace};
-    use crate::{CpuList, Error, LightSettings};
+    use crate::{CpuList, Error, LightSettings, Settings};
 
     fn light(network: &str) -> LightSettings {
         LightSettings {
@@ -598,6 +614,36 @@ mod tests {
         let missing = Workspace::at(dir.path()).http().unwrap_err().to_string();
         let named = dir.path().join("http").display().to_string();
         assert!(missing.starts_with(&named), "{missing}");
+    }
+
+    #[test]
+    fn a_node_keeps_the_address_it_is_given_in_place_of_the_one_named_and_nothing_else_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::at(dir.path());
+        assert_eq!(workspace.settings().unwrap(), Settings::default());
+        let http = "127.0.0.1:62409".parse().unwrap();
+        let given = "http = \"127.0.0.1:62409\"\n";
+        let others = "# mine\nlog = \"debug\"\n\n[load]\nquery_fuel = 7\n";
+        let written = [
+            (String::new(), given.to_owned()),
+            (
+                format!("http = \"127.0.0.1:0\"\n{others}"),
+                format!("{given}{others}"),
+            ),
+            (format!("{given}{others}"), format!("{given}{others}")),
+        ];
+        for (named, kept) in written {
+            std::fs::write(workspace.settings_file(), named).unwrap();
+            workspace.keep_http(http).unwrap();
+            let read = std::fs::read_to_string(workspace.settings_file()).unwrap();
+            assert_eq!(read, kept);
+        }
+        std::fs::write(workspace.settings_file(), others).unwrap();
+        workspace.keep_http(http).unwrap();
+        let settings = workspace.settings().unwrap();
+        assert_eq!(settings.http, Some(http));
+        assert_eq!(settings.log.as_deref(), Some("debug"));
+        assert_eq!(settings.load.query_fuel.map(u64::from), Some(7));
     }
 
     #[test]

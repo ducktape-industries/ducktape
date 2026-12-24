@@ -691,7 +691,11 @@ given. A service already running as install would define it is left running. Eac
 `ducktape --workspace <workspace> run` with the binary install ran as, starts it
 again at each login and after every end that was not asked for, however often it
 fails (ten seconds apart), and appends its output to the workspace's
-`service.log`. The service manager holds the node's `http` socket (the
+`service.log`. `node_home::service::node_workspaces` reads the definitions back as
+the workspaces whose nodes are kept so, which is how the desktop app finds a node
+it did not make; it has such a node serve on where it last answered
+(`Workspace::keep_http` puts that address in `node.toml`), whatever a flag or the
+file named. The service manager holds the node's `http` socket (the
 one `node.toml` keeps, settled first as setup does) and hands it to the node,
 so the node answers from the moment install returns. Install prints one line of
 JSON: `address`, the URL the node answers at, and `setup_code`, the code a
@@ -1488,7 +1492,9 @@ again.
 
 Beside those files the ducktape home holds folders of its own, all named by
 `crates/ducktape-home`: `local/` and `nodes/<id>/`, the workspaces of the nodes
-the desktop app made; `halos/`, its halos' `halo` binary and a workspace
+the desktop app runs, where a link `nodes/<id>` stands for a workspace a person
+kept elsewhere and had the app take over (the home itself, say, or one
+`service install` registered); `halos/`, its halos' `halo` binary and a workspace
 `<network>-<founded>/` for each; `remotes/` and `secrets/`, the app's keys; and
 `git/`, the keys `git duck login` made. git-remote-duck asks each node of a
 link's network whose workspace stands there, so a network founded in the app is

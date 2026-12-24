@@ -29,7 +29,7 @@ pub enum Standing {
     Running(u32),
 }
 
-pub use manager::{install, name, standing, stop, uninstall};
+pub use manager::{install, name, node_workspaces, standing, stop, uninstall};
 
 pub fn status(id: &str) -> Result<String, String> {
     let name = manager::name(id);
@@ -39,6 +39,45 @@ pub fn status(id: &str) -> Result<String, String> {
         Standing::Running(pid) => format!("running as pid {pid}, with {name}"),
     };
     Ok(standing)
+}
+
+/// The workspaces of the nodes defined in `folder`, each file named with what stands `before` and `after` its id: those
+/// a node runs from by its folder alone, so neither a halo's nor one whose key is kept elsewhere.
+fn node_workspaces_in(
+    folder: &Path,
+    (before, after): (&str, &str),
+    arguments: fn(&str) -> Option<Vec<String>>,
+) -> Result<Vec<PathBuf>, String> {
+    let unread = |path: &Path, error: std::io::Error| format!("{}: {error}", path.display());
+    let entries = match std::fs::read_dir(folder) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        read => read.map_err(|error| unread(folder, error))?,
+    };
+    let mut workspaces = Vec::new();
+    for entry in entries {
+        let path = entry.map_err(|error| unread(folder, error))?.path();
+        let name = path.file_name().and_then(|name| name.to_str());
+        let is_ours = name.is_some_and(|name| name.starts_with(before) && name.ends_with(after));
+        if !is_ours {
+            continue;
+        }
+        let defined = match std::fs::read_to_string(&path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            read => read.map_err(|error| unread(&path, error))?,
+        };
+        workspaces.extend(arguments(&defined).as_deref().and_then(node_workspace));
+    }
+    workspaces.sort();
+    Ok(workspaces)
+}
+
+fn node_workspace(arguments: &[String]) -> Option<PathBuf> {
+    match arguments {
+        [_, flag, workspace, verb] if flag == "--workspace" && verb == "run" => {
+            Some(PathBuf::from(workspace))
+        }
+        _ => None,
+    }
 }
 
 const FIRST_HANDED: RawFd = 3;
@@ -233,8 +272,12 @@ fn said(error: impl std::fmt::Display) -> String {
 }
 
 #[cfg(any(target_os = "macos", test))]
+const LAUNCHD_FILES: (&str, &str) = ("industries.ducktape.node.", ".plist");
+
+#[cfg(any(target_os = "macos", test))]
 fn launchd_label(id: &str) -> String {
-    format!("industries.ducktape.node.{id}")
+    let (before, _) = LAUNCHD_FILES;
+    format!("{before}{id}")
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -271,12 +314,33 @@ fn plist(unit: &Unit) -> String {
 }
 
 #[cfg(any(target_os = "macos", test))]
+fn launchd_arguments(plist: &str) -> Option<Vec<String>> {
+    let (_, after) = plist.split_once("<key>ProgramArguments</key>")?;
+    let (_, array) = after.split_once("<array>")?;
+    let (array, _) = array.split_once("</array>")?;
+    let arguments = array.split("<string>").skip(1).map(|rest| {
+        let (argument, _) = rest.split_once("</string>")?;
+        Some(xml_unescaped(argument))
+    });
+    arguments.collect()
+}
+
+#[cfg(any(target_os = "macos", test))]
 fn xml_escaped(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn xml_unescaped(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -301,8 +365,12 @@ fn launchd_standing(printed: &str) -> Standing {
 }
 
 #[cfg(any(not(target_os = "macos"), test))]
+const SYSTEMD_FILES: (&str, &str) = ("ducktape-", ".service");
+
+#[cfg(any(not(target_os = "macos"), test))]
 fn systemd_service_name(id: &str) -> String {
-    format!("ducktape-{id}.service")
+    let (before, after) = SYSTEMD_FILES;
+    format!("{before}{id}{after}")
 }
 
 #[cfg(any(not(target_os = "macos"), test))]
@@ -339,6 +407,31 @@ fn systemd_service(unit: &Unit) -> String {
 }
 
 #[cfg(any(not(target_os = "macos"), test))]
+fn systemd_arguments(service: &str) -> Option<Vec<String>> {
+    let defined = |line: &str| line.strip_prefix("ExecStart=").map(str::to_owned);
+    let command = service.lines().find_map(defined)?;
+    let mut arguments = Vec::new();
+    let mut letters = command.chars();
+    let mut quoted: Option<String> = None;
+    while let Some(letter) = letters.next() {
+        match (quoted.take(), letter) {
+            (None, '"') => quoted = Some(String::new()),
+            (None, _) => {}
+            (Some(argument), '"') => arguments.push(argument),
+            (Some(mut argument), letter) => {
+                let escapes = matches!(letter, '\\' | '%' | '$');
+                argument.push(match escapes {
+                    true => letters.next()?,
+                    false => letter,
+                });
+                quoted = Some(argument);
+            }
+        }
+    }
+    quoted.is_none().then_some(arguments)
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
 fn systemd_quoted(argument: &str) -> String {
     let escaped = argument
         .replace('\\', "\\\\")
@@ -367,15 +460,25 @@ mod manager {
     use std::net::TcpListener;
     use std::path::PathBuf;
 
-    use super::{SOCKET, Standing, Unit, home, launchd_label, ran, remove};
+    use super::{
+        LAUNCHD_FILES, SOCKET, Standing, Unit, home, launchd_arguments, launchd_label, ran, remove,
+    };
 
     pub fn name(id: &str) -> String {
         format!("launchd as {}", launchd_label(id))
     }
 
+    fn folder() -> Result<PathBuf, String> {
+        Ok(home()?.join("Library").join("LaunchAgents"))
+    }
+
     fn plist(id: &str) -> Result<PathBuf, String> {
-        let agents = home()?.join("Library").join("LaunchAgents");
-        Ok(agents.join(format!("{}.plist", launchd_label(id))))
+        let (_, after) = LAUNCHD_FILES;
+        Ok(folder()?.join(format!("{}{after}", launchd_label(id))))
+    }
+
+    pub fn node_workspaces() -> Result<Vec<PathBuf>, String> {
+        super::node_workspaces_in(&folder()?, LAUNCHD_FILES, launchd_arguments)
     }
 
     fn domain() -> String {
@@ -567,8 +670,8 @@ mod manager {
     use std::path::PathBuf;
 
     use super::{
-        Standing, Unit, home, ran, remove, systemd_service_name as service,
-        systemd_socket_name as socket,
+        SYSTEMD_FILES, Standing, Unit, home, ran, remove, systemd_arguments,
+        systemd_service_name as service, systemd_socket_name as socket,
     };
 
     pub fn name(id: &str) -> String {
@@ -582,6 +685,10 @@ mod manager {
             None => home()?.join(".config"),
         };
         Ok(config.join("systemd").join("user"))
+    }
+
+    pub fn node_workspaces() -> Result<Vec<PathBuf>, String> {
+        super::node_workspaces_in(&folder()?, SYSTEMD_FILES, systemd_arguments)
     }
 
     fn systemctl(arguments: &[&str]) -> Result<String, String> {
@@ -828,6 +935,69 @@ mod tests {
             systemd_quoted("a \"b\" 5% $X\\"),
             "\"a \\\"b\\\" 5%% $$X\\\\\""
         );
+    }
+
+    #[test]
+    fn a_definition_reads_back_as_the_arguments_it_was_written_with() {
+        let mut unit = unit();
+        unit.arguments[2] = "/Users/a & b/<5%> $X \\ \"it's\"".to_owned();
+        assert_eq!(
+            launchd_arguments(&plist(&unit)),
+            Some(unit.arguments.clone())
+        );
+        assert_eq!(
+            systemd_arguments(&systemd_service(&unit)),
+            Some(unit.arguments)
+        );
+        for other in [
+            "",
+            "ExecStart=\"/bin/a",
+            "<key>ProgramArguments</key><array><string>",
+        ] {
+            assert_eq!(launchd_arguments(other), None);
+            assert_eq!(systemd_arguments(other), None);
+        }
+    }
+
+    #[test]
+    fn the_nodes_a_manager_keeps_are_those_whose_folder_alone_runs_them() {
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path().join("agents");
+        let nodes = |names, arguments| node_workspaces_in(&folder, names, arguments).unwrap();
+        assert!(nodes(LAUNCHD_FILES, launchd_arguments).is_empty());
+        std::fs::create_dir(&folder).unwrap();
+        let define = |id: &str, arguments: &[&str]| {
+            let arguments = arguments.iter().map(|argument| (*argument).to_owned());
+            let unit = Unit {
+                id: id.to_owned(),
+                arguments: arguments.collect(),
+                ..unit()
+            };
+            let agent = folder.join(format!("{}.plist", launchd_label(id)));
+            std::fs::write(agent, plist(&unit)).unwrap();
+            let service = folder.join(systemd_service_name(id));
+            std::fs::write(service, systemd_service(&unit)).unwrap();
+        };
+        define("0000000a", &["/bin/ducktape", "--workspace", "/b", "run"]);
+        define("0000000b", &["/bin/ducktape", "--workspace", "/a", "run"]);
+        define(
+            "0000000c",
+            &["/bin/halo", "--workspace", "/c", "--owner", "7"],
+        );
+        let keys_elsewhere = [
+            "/bin/ducktape",
+            "--workspace",
+            "/d",
+            "--node-keys",
+            "/k",
+            "run",
+        ];
+        define("0000000d", &keys_elsewhere);
+        std::fs::write(folder.join("com.example.other.plist"), b"other").unwrap();
+        std::fs::write(folder.join("ducktape-0000000a.socket"), b"other").unwrap();
+        let kept = [PathBuf::from("/a"), PathBuf::from("/b")];
+        assert_eq!(nodes(LAUNCHD_FILES, launchd_arguments), kept);
+        assert_eq!(nodes(SYSTEMD_FILES, systemd_arguments), kept);
     }
 
     #[test]

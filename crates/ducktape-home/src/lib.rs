@@ -19,11 +19,14 @@ pub fn root() -> Result<PathBuf, String> {
 }
 
 pub fn workspaces(home: &Path) -> io::Result<Vec<PathBuf>> {
-    let mut workspaces = vec![home.to_owned()];
-    workspaces.extend(made_workspaces(home)?);
+    let mut workspaces = made_workspaces(home)?;
+    workspaces.retain(|workspace| workspace != home);
+    workspaces.insert(0, home.to_owned());
     Ok(workspaces)
 }
 
+/// The workspaces whose nodes the desktop app runs: `local`, and each folder under `nodes`. A link there stands for a
+/// folder its person keeps elsewhere, whose node the app took over, and reads as that folder.
 pub fn made_workspaces(home: &Path) -> io::Result<Vec<PathBuf>> {
     let local = local_workspace(home);
     let mut made = folders_in(&nodes(home))?;
@@ -85,7 +88,8 @@ fn folders_in(folder: &Path) -> io::Result<Vec<PathBuf>> {
     for entry in entries {
         let path = entry?.path();
         if path.is_dir() {
-            folders.push(path);
+            let linked = std::fs::read_link(&path).map(|to| folder.join(to));
+            folders.push(linked.unwrap_or(path));
         }
     }
     Ok(folders)
@@ -144,6 +148,23 @@ mod tests {
             workspaces(home).unwrap(),
             [home.to_owned(), local, first, second]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_under_nodes_reads_as_the_folder_it_stands_for() {
+        use std::os::unix::fs::symlink;
+        let folder = tempfile::tempdir().unwrap();
+        let (home, elsewhere) = (folder.path().join("home"), folder.path().join("own"));
+        for made in [nodes(&home).join("a"), elsewhere.clone()] {
+            std::fs::create_dir_all(made).unwrap();
+        }
+        symlink(&elsewhere, nodes(&home).join("b")).unwrap();
+        symlink(&home, nodes(&home).join("c")).unwrap();
+        symlink(folder.path().join("gone"), nodes(&home).join("d")).unwrap();
+        let made = [home.clone(), nodes(&home).join("a"), elsewhere.clone()];
+        assert_eq!(made_workspaces(&home).unwrap(), made);
+        assert_eq!(workspaces(&home).unwrap(), made);
     }
 
     #[test]
