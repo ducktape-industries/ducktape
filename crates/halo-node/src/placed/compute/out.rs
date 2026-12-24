@@ -15,6 +15,7 @@ use node_client::Upload;
 
 use super::backend::{self, blocking};
 use super::decide::{self, Unsaid};
+use super::handed::Handed;
 use super::{Sentence as _, Talk};
 
 /// Files read from a run's tree once, to be put as often as the node takes to hear them, and what
@@ -46,7 +47,7 @@ impl<T> Gathered<T> {
         });
     }
 
-    pub async fn put(&self, talk: &Talk) -> Result<(), Unsaid> {
+    pub async fn put(&self, talk: &Talk, handed: &Handed) -> Result<(), Unsaid> {
         if self.entries.is_empty() {
             return Ok(());
         }
@@ -54,7 +55,7 @@ impl<T> Gathered<T> {
             kind: upload.kind.clone(),
             path: upload.path.clone(),
         });
-        put(talk, self.entries.clone(), uploads.collect()).await?;
+        put(talk, self.entries.clone(), uploads.collect(), handed).await?;
         Ok(())
     }
 
@@ -199,9 +200,10 @@ pub async fn put_bytes(
         .await
         .map_err(Unsaid::Refused)?;
     let paths: Vec<PathBuf> = uploads.iter().map(|upload| upload.path.clone()).collect();
+    let handed = Handed::default();
     let put = match entries.is_empty() {
         true => Ok(None),
-        false => put(talk, entries, uploads).await.map(Some),
+        false => put(talk, entries, uploads, &handed).await.map(Some),
     };
     let _ = blocking(move || {
         paths
@@ -242,24 +244,16 @@ pub async fn put(
     talk: &Talk,
     entries: Vec<blob::contract::Entry>,
     uploads: Vec<Upload>,
+    handed: &Handed,
 ) -> Result<u64, Unsaid> {
-    let status = talk.client.status().await.map_err(Unsaid::of)?;
-    let program = status
-        .roles
-        .bound(role::BLOBS)
-        .map_err(|refusal| Unsaid::Refused(refusal.sentence))?;
-    let put = blob::contract::Op::Put { blobs: entries };
-    let frame = Frame::sign(
-        &talk.key,
-        status.network.as_bytes(),
-        status.anchor(),
-        None,
-        program,
-        abi::encode(&put),
-    );
+    let op = blob::contract::Op::Put {
+        blobs: entries.clone(),
+    };
+    let frame = signed(talk, &op).await?;
     let mut blocks = talk.client.changes(RECENT).await.map_err(Unsaid::of)?;
-    let landed = talk.client.land_blobs(&frame, uploads).await;
-    let (put_at, receipt) = landed.map_err(Unsaid::of)?;
+    handed.note(&frame, entries);
+    let put = talk.client.land_blobs(&frame, uploads).await;
+    let (put_at, receipt) = put.map_err(Unsaid::of)?;
     let bundle: u64 = match receipt.outcome {
         Outcome::Applied { output } => {
             abi::decode(&output).map_err(|refusal| Unsaid::Refused(refusal.sentence))?
@@ -286,6 +280,34 @@ pub async fn put(
                 )));
             }
         };
+    }
+}
+
+async fn signed(talk: &Talk, op: &blob::contract::Op) -> Result<Frame, Unsaid> {
+    let status = talk.client.status().await.map_err(Unsaid::of)?;
+    let program = status
+        .roles
+        .bound(role::BLOBS)
+        .map_err(|refusal| Unsaid::Refused(refusal.sentence))?;
+    Ok(Frame::sign(
+        &talk.key,
+        status.network.as_bytes(),
+        status.anchor(),
+        None,
+        program,
+        abi::encode(op),
+    ))
+}
+
+pub async fn sent(talk: &Talk, op: &blob::contract::Op) -> Result<(), Unsaid> {
+    let frame = signed(talk, op).await?;
+    let (_, receipt) = talk.client.land(&frame).await.map_err(Unsaid::of)?;
+    match receipt.outcome {
+        Outcome::Applied { .. } => Ok(()),
+        Outcome::Rejected(refusal) => Err(Unsaid::Refused(format!(
+            "{}: {}",
+            refusal.reason, refusal.sentence
+        ))),
     }
 }
 

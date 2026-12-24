@@ -1841,7 +1841,7 @@ fn verdict(located: Located) -> Result<Vec<u8>, Refusal> {
 
 /// Where a node places a frame at one head.
 #[derive(Debug)]
-enum Placing {
+pub(super) enum Placing {
     /// This block holds it.
     InBlock(Box<Located>),
     /// A block the node does not show yet could still hold it.
@@ -1888,7 +1888,7 @@ fn headless() -> Refusal {
     )
 }
 
-async fn located_by<P>(
+pub(super) async fn located_by<P>(
     newest: &mut watch::Receiver<Option<Head>>,
     placed: impl Fn(u64) -> P,
 ) -> Result<Option<Located>, Refusal>
@@ -1906,7 +1906,7 @@ where
     }
 }
 
-fn placed_by(at: u64, anchored: u64, found: TxFound) -> Placing {
+pub(super) fn placed_by(at: u64, anchored: u64, found: TxFound) -> Placing {
     if let Some(located) = found.located {
         return Placing::InBlock(Box::new(located));
     }
@@ -1931,6 +1931,6 @@ fn unknown_landing(anchored: u64) -> Refusal {
     )
 }
 
-fn unanswered(error: node_client::Error) -> Refusal {
+pub(super) fn unanswered(error: node_client::Error) -> Refusal {
     Refusal::new(reason::WRONG_STATE, error.to_string())
 }

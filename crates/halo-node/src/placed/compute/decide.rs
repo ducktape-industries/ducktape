@@ -20,8 +20,9 @@ impl Ending {
     }
 }
 
-pub async fn moved(stop: &mut watch::Receiver<Ending>, from: Ending) -> Ending {
-    let ending = stop.wait_for(|now| *now != from).await.map(|now| *now);
+pub async fn moved(stop: &mut watch::Receiver<Ending>) -> Ending {
+    let asked = stop.wait_for(|now| *now != Ending::Running).await;
+    let ending = asked.map(|now| *now);
     match ending {
         Ok(ending) => ending,
         Err(_) => std::future::pending().await,
@@ -30,12 +31,11 @@ pub async fn moved(stop: &mut watch::Receiver<Ending>, from: Ending) -> Ending {
 
 pub async fn unless_ended<T>(
     stop: &mut watch::Receiver<Ending>,
-    from: Ending,
     work: impl Future<Output = T>,
 ) -> Result<T, Ending> {
     tokio::select! {
         biased;
-        ending = moved(stop, from) => Err(ending),
+        ending = moved(stop) => Err(ending),
         done = work => Ok(done),
     }
 }
@@ -168,18 +168,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn what_a_run_waits_on_is_let_go_once_its_ending_moves_and_not_for_an_ask_it_began_under()
-    {
-        let (asked, mut stop) = watch::channel(Ending::Stopped);
+    async fn what_a_run_waits_on_is_let_go_once_it_is_asked_to_end_and_kept_while_it_runs() {
+        let (asked, mut stop) = watch::channel(Ending::Running);
+        let kept = unless_ended(&mut stop, async { 7 });
+        assert_eq!(kept.await, Ok(7));
         let never = std::future::pending::<()>();
-        let mut waiting = Box::pin(unless_ended(&mut stop, Ending::Stopped, never));
+        let mut waiting = Box::pin(unless_ended(&mut stop, never));
         assert!(futures::poll!(&mut waiting).is_pending());
         asked.send_replace(Ending::Dropped);
         assert_eq!(waiting.await, Err(Ending::Dropped));
-        let kept = unless_ended(&mut stop, Ending::Dropped, async { 7 });
-        assert_eq!(kept.await, Ok(7));
         let never = std::future::pending::<()>();
-        let early = unless_ended(&mut stop, Ending::Running, never);
+        let early = unless_ended(&mut stop, never);
         assert_eq!(
             early.await,
             Err(Ending::Dropped),

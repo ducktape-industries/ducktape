@@ -3057,7 +3057,12 @@ exit code, a summary line, the log's tail, each `Files` folder's files as
 chunks by their path in the tree, each saying whether the run left it
 executable by its owner, and each `Blobs` folder's files as held blobs of its
 kind (`{path, blob, size}`), so code a run builds is held as kind `program`
-under its code id with no put of its bytes through a block. What a run keeps, and what its kept files mean, is the guest's: compute keeps
+under its code id with no put of its bytes through a block. A run it was
+told to stop keeps nothing, so the host puts none of what it left. A put cut short, by a stop,
+a lost node or a refusal after it landed, leaves blobs the run's end does not name: once that end
+is told, the host asks its node where the put's frame landed (`/v1/tx/find`) and ends its bundle
+with blobs' `Release` over that bundle alone. A halo that stops before it did leaves the bundle.
+What a run keeps, and what its kept files mean, is the guest's: compute keeps
 `out`, and the packs of the commits a run made, which a step of its own writes
 (programs `crates/halo-extension-compute`).
 

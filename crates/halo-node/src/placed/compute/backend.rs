@@ -270,7 +270,7 @@ pub async fn placed(
 ) -> Result<(), String> {
     for place in places {
         let at = in_tree(tree, &place.path)?;
-        let bytes = decide::unless_ended(stop, Ending::Running, content(&place.content, talk));
+        let bytes = decide::unless_ended(stop, content(&place.content, talk));
         let bytes = bytes.await.map_err(|_| STOPPED.to_owned())??;
         let exec = place.exec;
         blocking(move || written(&at, &bytes, exec)).await?;

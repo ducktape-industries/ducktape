@@ -736,7 +736,7 @@ pub async fn waited(folder: &Path, stopping: &mut watch::Receiver<Ending>) -> (E
     let mut end = apart(move || ended(&at));
     let kept = tokio::select! {
         kept = &mut end => kept,
-        _ = decide::moved(stopping, Ending::Running) => {
+        _ = decide::moved(stopping) => {
             let _ = stop(folder);
             end.await
         }
