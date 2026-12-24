@@ -1469,6 +1469,8 @@ bytes at any version, since no block holds what it spent.
 `Version::Stowed` lets a program say that its blocks never read a kind of blob it holds (`BlobUnread`),
 and a node let go of such bodies once storages have them (`BlobStowed`, `BlobStow`, `BlobStowage`,
 `BlobReaders`; "Stowed blobs" below).
+`Version::RoomBounds` bounds what a live room's state may grow to and what one of its ticks may spend,
+so that anyone can settle whatever tick a leader forges (`abi::session::STATE_BYTES`).
 `ducktape vote programs schedule-over --program <name> --code <id> --expected
 <id>|none --at <height> --params <hex>` builds the programs op from its flags: a
 Set of the program to the code and params at that height, refused unless the
@@ -1578,6 +1580,7 @@ not, and both have to find the same room for what comes after.
 
 From `Version::Limits` a session's input runs on a budget of its own, the same on every network and with
 limits or without, since its ticks are replayed by others long after the limits may have changed.
+From `Version::RoomBounds` all the inputs of one tick share that budget.
 Without limits a run is stopped by nothing but `$network/limits`, a frame's fuel and a run's memory
 that a founding below it could name, and a block does all it was given.
 
@@ -2687,7 +2690,12 @@ A node whose claim the role refuses asks again once the role writes the session,
 is a member anew. Anyone settles a forged tick (`Settle`, which the kernel replays, from `Version::Prepared`
 only with the code the room's program runs or ran just before, so a forgery stands once that program
 was upgraded twice since) or an unsigned input (`Unsigned`): the node is barred, the commit and those after it are voided, and
-the next leader commits them again first. A node that took one unsigned input is believed for
+the next leader commits them again first. So that a forged tick can be settled whatever its leader
+ran, from `Version::RoomBounds` an input that would grow the state past `abi::session::STATE_BYTES`
+changes nothing, and neither does one that comes once its tick spent what one input may: a block
+carries the state any tick starts from, and a frame replays the tick. An honest leader meets neither
+bound: it runs one input a tick, and stops once the state is past `MAX_GROUP_BYTES`, which is no
+more. A node that took one unsigned input is believed for
 none, so its range is committed again with only who joined and left (`abi::session::again`), and
 a leader looks for one in every voided log first, so it takes nobody's made-up input for its own.
 Every other member checks each standing commit it did not make: it verifies each input's signature
@@ -2699,7 +2707,8 @@ from, until the commit is settled. It keeps the number of the last commit it pas
 workspace (`checks/`), so a restart goes on from there. A fault of its own (no process, a blob
 not here yet) passes no commit: it looks again at the next block, in an ended room too. It passes
 over, saying so, only what no member can settle: a commit whose log or code the network does not
-name, a log that does not decode, code that does not load, a state longer than a block. A
+name, a log that does not decode, code that does not load, and below `Version::RoomBounds` a state
+longer than a block. A
 validator tells the role how far it disputes no commit (`Checked`, from `Version::Growth` on), once
 it checked as many since it last told as there are validators, so a commit costs the chain about one
 such act however many validate. What more than two thirds of the validators passed is settled for

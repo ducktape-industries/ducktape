@@ -183,7 +183,9 @@ pub struct Signed<T> {
 }
 
 /// The kernel's replay of one tick (`HostOp::Replay`): `program`'s `code` over `state`, which
-/// must have `prev_root`, taking `inputs` at `tick`. Answers the root after it.
+/// must have `prev_root`, taking `inputs` at `tick`. Answers the root after it. An input that would
+/// grow the state past [`STATE_BYTES`], or comes once the tick spent what one input may, changes
+/// nothing, here as where the room is led.
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
 pub struct Replay {
     pub program: ProgramId,
@@ -286,6 +288,15 @@ fn came_and_left(inputs: &[Input]) -> Vec<Input> {
         .filter(|input| matches!(input.event, Event::Joined | Event::Left))
         .cloned()
         .collect()
+}
+
+/// The most bytes, by [`entry_bytes`], an input may grow a room's state to from
+/// `Version::RoomBounds` on, so that a block carries the settlement of whatever tick runs from it.
+pub const STATE_BYTES: usize = 4 << 20;
+
+/// What a state's entry takes in an act or a log that carries the state.
+pub fn entry_bytes(key: &[u8], value: &[u8]) -> usize {
+    2 * size_of::<u32>() + key.len() + value.len()
 }
 
 /// The hash every session tree is built with; its owner passes sha256.

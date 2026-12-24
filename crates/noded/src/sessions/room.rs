@@ -7,8 +7,8 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet};
 
 use abi::session::{
-    Event, Input, Keyframe, Log, PRECONF_NAMESPACE, Preconf, Session, Signed, Tick, Tip, Update,
-    Write,
+    Event, Input, Keyframe, Log, PRECONF_NAMESPACE, Preconf, STATE_BYTES, Session, Signed, Tick,
+    Tip, Update, Write,
 };
 use abi::{BlobId, Root};
 use bytes::Bytes;
@@ -20,6 +20,8 @@ use crate::live::Inbound;
 pub(super) type State = BTreeMap<Vec<u8>, Vec<u8>>;
 
 const PART_HEAD: usize = 6;
+
+const _: () = assert!(MAX_GROUP_BYTES <= STATE_BYTES);
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct TooLarge(pub(super) &'static str);

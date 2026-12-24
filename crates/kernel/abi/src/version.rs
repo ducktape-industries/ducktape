@@ -58,6 +58,8 @@ versions! {
     BytesDecoded,
     /// A body no block reads, which a member may let go of once storages have it.
     Stowed,
+    /// What a live room's state may grow to and what one of its ticks may spend.
+    RoomBounds,
 }
 
 impl Version {
@@ -93,6 +95,7 @@ mod tests {
             (17, "Prepared"),
             (18, "BytesDecoded"),
             (19, "Stowed"),
+            (20, "RoomBounds"),
         ]
         .map(|(number, name)| (number, name.to_owned()));
         assert_eq!(numbered, given);

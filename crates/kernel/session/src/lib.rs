@@ -9,7 +9,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::ops::Bound;
 
-use abi::session::{Call, Input, Log, Tick, Write};
+use abi::session::{Call, Input, Log, STATE_BYTES, Tick, Write, entry_bytes};
 use abi::version::Version;
 use abi::{
     Cause, CryptoOp, Entry, Env, HostOp, HostReply, Invocation, Origin, Principal, ProgramCall,
@@ -66,6 +66,7 @@ pub struct Engine {
     setting: Setting,
     crypto: Crypto,
     state: State,
+    state_bytes: usize,
 }
 
 /// What one tick did: the keys it changed, the root after it and the fuel its calls burned.
@@ -84,12 +85,17 @@ impl Engine {
         crypto: Crypto,
         state: State,
     ) -> Engine {
+        let state_bytes = state
+            .iter()
+            .map(|(key, value)| entry_bytes(key, value))
+            .sum();
         Engine {
             runtime,
             code,
             setting,
             crypto,
             state,
+            state_bytes,
         }
     }
 
@@ -119,26 +125,41 @@ impl Engine {
         inputs: &[Input],
         mut left: Option<u64>,
     ) -> (Stepped, bool) {
-        let each = self.runtime.limits().fuel;
+        let bounded = self.setting.version >= Version::RoomBounds as u64;
+        let mut own = self.runtime.limits().fuel;
         let mut changed: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
         let mut spent = 0u64;
         let mut cut = false;
         for input in inputs {
-            let budget = match (each, left) {
-                (Some(each), Some(left)) => Some(each.min(left)),
-                (each, None) => each,
+            let tick_is_spent = own == Some(0);
+            if tick_is_spent {
+                break;
+            }
+            let budget = match (own, left) {
+                (Some(own), Some(left)) => Some(own.min(left)),
+                (own, None) => own,
                 (None, left) => left,
             };
             let (burned, applied, exhausted) = self.call(tick, input, budget).await;
             spent = spent.saturating_add(burned);
             left = left.map(|left| left.saturating_sub(burned));
-            if exhausted && budget != each {
+            let cut_short = exhausted && budget != own;
+            if cut_short {
                 cut = true;
                 break;
+            }
+            if bounded {
+                own = own.map(|own| own.saturating_sub(burned));
             }
             let Some(writes) = applied else {
                 continue;
             };
+            let state_bytes = self.bytes_after(&writes);
+            let outgrown = bounded && state_bytes > self.state_bytes.max(STATE_BYTES);
+            if outgrown {
+                continue;
+            }
+            self.state_bytes = state_bytes;
             for (key, value) in writes {
                 match &value {
                     Some(value) => self.state.insert(key.clone(), value.clone()),
@@ -153,6 +174,16 @@ impl Engine {
             spent,
         };
         (stepped, cut)
+    }
+
+    fn bytes_after(&self, writes: &Writes) -> usize {
+        writes
+            .iter()
+            .fold(self.state_bytes, |bytes, (key, written)| {
+                let of = |value: &Vec<u8>| entry_bytes(key, value);
+                let without = bytes - self.state.get(key).map_or(0, of);
+                without + written.as_ref().map_or(0, of)
+            })
     }
 
     async fn call(

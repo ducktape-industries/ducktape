@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
-use abi::session::{Event, Input, Log, Sent, Session, Tick, merkle};
+use abi::carrier::sessions::Act;
+use abi::session::{Event, Input, Log, STATE_BYTES, Sent, Session, Tick, entry_bytes, merkle};
+use abi::version::Version;
 use abi::{BlobId, CryptoOp, Entry, HostReply, Refusal, Root, Scan, Scheme, reason};
 use runtime::{Limits, Runtime, price};
 
@@ -15,14 +17,26 @@ fn no_crypto(_op: CryptoOp) -> HostReply {
 }
 
 fn engine(state: State) -> Engine {
+    engine_at(Version::First, state)
+}
+
+fn engine_at(version: Version, state: State) -> Engine {
+    engine_within(50_000_000, version, state)
+}
+
+fn engine_within(fuel: u64, version: Version, state: State) -> Engine {
     let runtime = Runtime::counted(Limits {
-        fuel: Some(50_000_000),
+        fuel: Some(fuel),
         memory_bytes: None,
     });
     let code = runtime
         .load(fixture_wasm::SESSION)
         .expect("the session fixture loads");
-    Engine::new(runtime, code, setting(), no_crypto, state)
+    let setting = Setting {
+        version: version as u64,
+        ..setting()
+    };
+    Engine::new(runtime, code, setting, no_crypto, state)
 }
 
 fn setting() -> Setting {
@@ -41,11 +55,19 @@ fn joined(account: u64) -> Input {
 }
 
 fn moved(account: u64, seq: u64, delta: i64) -> Input {
+    sent(account, seq, delta.to_le_bytes().to_vec())
+}
+
+fn mapped(account: u64, seq: u64, length: usize) -> Input {
+    sent(account, seq, (length as u32).to_le_bytes().to_vec())
+}
+
+fn sent(account: u64, seq: u64, body: Vec<u8>) -> Input {
     Input {
         account,
         event: Event::Sent(Sent {
             seq,
-            body: delta.to_le_bytes().to_vec(),
+            body,
             scheme: Scheme::Ed25519,
             key: Vec::new(),
             proof: Vec::new(),
@@ -116,7 +138,10 @@ async fn a_left_player_is_deleted_and_the_write_says_so() {
 }
 
 async fn log_of(ticks: &[(u64, Vec<Input>)]) -> (Root, Log) {
-    let mut leader = engine(State::new());
+    log_led_by(engine(State::new()), ticks).await
+}
+
+async fn log_led_by(mut leader: Engine, ticks: &[(u64, Vec<Input>)]) -> (Root, Log) {
     let prev_root = leader.root();
     let mut logged = Vec::new();
     for (tick, inputs) in ticks {
@@ -193,6 +218,108 @@ async fn a_replay_refuses_a_snapshot_that_is_not_the_range_start() {
             found,
         }
     );
+}
+
+fn settlement(log: &Log, replayed: Replayed) -> (u64, usize) {
+    let Replayed::Diverged {
+        position, state, ..
+    } = replayed
+    else {
+        panic!("a forged log replays as it says");
+    };
+    let act = Act::Settle {
+        session: log.session.clone(),
+        commit: 0,
+        position,
+        state: state.into_iter().collect(),
+    };
+    (position, abi::encode(&act).len())
+}
+
+#[tokio::test]
+async fn a_leader_that_forges_a_tick_over_a_state_no_block_carries_is_settled_by_the_tick_that_grew_it()
+ {
+    let ticks = [
+        (1, vec![joined(7)]),
+        (2, vec![mapped(7, 0, abi::BLOCK_BYTES)]),
+        (3, vec![moved(7, 1, 1)]),
+        (4, vec![moved(7, 2, 1)]),
+    ];
+    let (prev_root, mut log) = log_led_by(engine(State::new()), &ticks).await;
+    let made_up = State::from([(b"pos/7".to_vec(), 99i64.to_le_bytes().to_vec())]);
+    for tick in &mut log.ticks[2..] {
+        tick.root = state_root(&made_up);
+    }
+
+    let before = engine_at(Version::Stowed, State::new());
+    let (position, carried) = settlement(&log, crate::replay(before, prev_root, &log).await);
+    assert_eq!(position, 2);
+    assert!(carried > abi::BLOCK_BYTES, "a block carries it");
+
+    let bounded = engine_at(Version::RoomBounds, State::new());
+    let (position, carried) = settlement(&log, crate::replay(bounded, prev_root, &log).await);
+    assert_eq!(position, 1);
+    assert!(carried < STATE_BYTES);
+}
+
+fn held(engine: &Engine) -> usize {
+    engine
+        .state()
+        .iter()
+        .map(|(key, value)| entry_bytes(key, value))
+        .sum()
+}
+
+#[tokio::test]
+async fn an_input_that_would_grow_the_state_past_its_bound_changes_nothing() {
+    let mut engine = engine_at(Version::RoomBounds, State::new());
+    engine.step(1, &[joined(7)]).await;
+    let room_left = STATE_BYTES - held(&engine) - entry_bytes(b"map", &[]);
+    let before = engine.root();
+    let over = engine.step(2, &[mapped(7, 0, room_left + 1)]).await;
+    assert_eq!((over.writes, over.root), (Vec::new(), before));
+    let full = engine.step(3, &[mapped(7, 1, room_left)]).await;
+    assert_eq!((full.writes.len(), held(&engine)), (1, STATE_BYTES));
+    let one_more = engine.step(4, &[joined(8), moved(7, 2, 5)]).await;
+    assert_eq!(position(&engine, 8), None);
+    assert_eq!(position(&engine, 7), Some(5), "the rest of the tick runs");
+    assert_eq!(one_more.writes.len(), 1);
+    engine.step(5, &[mapped(7, 3, 9), joined(8)]).await;
+    assert_eq!(position(&engine, 8), Some(0), "a smaller map leaves room");
+}
+
+#[tokio::test]
+async fn a_state_past_the_bound_already_shrinks_and_never_grows() {
+    let wide = State::from([(b"map".to_vec(), vec![0; 2 * STATE_BYTES])]);
+    let mut engine = engine_at(Version::RoomBounds, wide);
+    engine.step(1, &[joined(7)]).await;
+    assert_eq!(position(&engine, 7), None);
+    engine.step(2, &[mapped(7, 0, STATE_BYTES + 1)]).await;
+    assert_eq!(held(&engine), STATE_BYTES + 1 + entry_bytes(b"map", &[]));
+}
+
+#[tokio::test]
+async fn a_ticks_inputs_together_spend_what_one_input_may() {
+    let crowd: Vec<Input> = (0..20).map(joined).collect();
+    let one = engine(State::new()).step(1, &crowd[..1]).await.spent;
+    let budget = 5 * one + one / 2;
+    let led_at = |version| engine_within(budget, version, State::new());
+
+    let mut each = led_at(Version::Stowed);
+    assert!(each.step(1, &crowd).await.spent > budget);
+    assert_eq!(each.state().len(), crowd.len());
+
+    let mut shared = led_at(Version::RoomBounds);
+    let stepped = shared.step(1, &crowd).await;
+    assert_eq!((stepped.spent, shared.state().len()), (budget, 5));
+    let settled = led_at(Version::RoomBounds)
+        .step_within(1, &crowd, budget)
+        .await;
+    assert_eq!(settled, Some(stepped));
+    let short = led_at(Version::RoomBounds)
+        .step_within(1, &crowd, budget - 1)
+        .await;
+    assert_eq!(short, None);
 }
 
 async fn one_tick_over(map: usize) -> Ask {
@@ -294,14 +421,7 @@ fn a_state_root_turns_on_every_key_and_value() {
 }
 
 fn bounded_engine(fuel: u64) -> Engine {
-    let runtime = Runtime::counted(Limits {
-        fuel: Some(fuel),
-        memory_bytes: None,
-    });
-    let code = runtime
-        .load(fixture_wasm::SESSION)
-        .expect("the session fixture loads");
-    Engine::new(runtime, code, setting(), no_crypto, State::new())
+    engine_within(fuel, Version::First, State::new())
 }
 
 #[tokio::test]

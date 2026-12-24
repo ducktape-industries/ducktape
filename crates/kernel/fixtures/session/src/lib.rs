@@ -1,5 +1,6 @@
 //! A session program for the kernel's tests: each player's position, set when it joins, moved
-//! by the eight-byte deltas it sends and dropped when it leaves.
+//! by the eight-byte deltas it sends and dropped when it leaves, and a map every player writes
+//! again as long as the four bytes it sends say.
 #[cfg(target_arch = "wasm32")]
 mod program {
     use abi::kernel::access::{Need, Resource};
@@ -45,10 +46,17 @@ mod program {
                 Event::Joined => ctx.set(key, 0i64.to_le_bytes()),
                 Event::Left => ctx.delete(key),
                 Event::Sent(sent) => {
+                    if let Ok(length) = <[u8; 4]>::try_from(sent.body.as_slice()) {
+                        ctx.set(
+                            b"map".to_vec(),
+                            vec![7; u32::from_le_bytes(length) as usize],
+                        );
+                        return Ok(());
+                    }
                     let Ok(delta) = <[u8; 8]>::try_from(sent.body.as_slice()) else {
                         return Err(Refusal::new(
                             reason::INVALID_INPUT,
-                            "a delta is eight bytes",
+                            "a delta is eight bytes and a map's length four",
                         ));
                     };
                     let moved = position(ctx.get(&key)) + i64::from_le_bytes(delta);
