@@ -1,12 +1,12 @@
-// How a node fetches the blobs its state names and it lacks while it applies blocks: a page of them at
-// a time, in one stream from the node it follows, from its start and again from each state it takes
-// over. A block that lacks a blob asks for it in a stream of its own, then asks halo.
+// How a node fetches the blobs its state names and it lacks while it applies blocks: a page at a time
+// from the node it follows, from its start and from each state it takes over. A block that lacks a blob
+// asks for it in a stream of its own, then halo, and those on the lines beside it come in another.
 
-use std::collections::{BTreeMap, BTreeSet, btree_map};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
-use futures::stream::StreamExt as _;
+use futures::stream::{Stream, StreamExt as _};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
@@ -15,10 +15,13 @@ use blob::{Named, SEGMENT_BYTES};
 use statesync::{Exchange as _, Install as _};
 
 use crate::source::Source;
+use crate::wire::MOST_LISTED;
 use crate::{Context, Daemon, Result, offload};
 
 /// As many ids as weigh what a block may.
 const PAGE: u64 = (abi::BLOCK_BYTES / size_of::<BlobId>()) as u64;
+
+const READ_AHEAD_BYTES: u64 = abi::BLOCK_BYTES as u64;
 
 /// Fills for the state the node starts on and each one it takes over. While it takes one over
 /// `may_fill` is false: the takeover has the disk and the source to itself, and the state it brings is
@@ -26,9 +29,16 @@ const PAGE: u64 = (abi::BLOCK_BYTES / size_of::<BlobId>()) as u64;
 pub(crate) async fn filling<E: Context>(
     daemon: Arc<Daemon<E>>,
     source: Source,
+    streams: Arc<Streams>,
     may_fill: watch::Receiver<bool>,
 ) {
-    passes(may_fill, || fill(&daemon, &source)).await;
+    let pass = || async {
+        let missed_last = streams.missed_last.subscribe();
+        let beside = |id| read_ahead_beside(&daemon, &source, &streams, id);
+        let ahead = reading_ahead(missed_last, beside);
+        futures::join!(fill(&daemon, &source), ahead);
+    };
+    passes(may_fill, pass).await;
 }
 
 async fn passes<F: Future<Output = ()>>(mut may_fill: watch::Receiver<bool>, pass: impl Fn() -> F) {
@@ -97,6 +107,53 @@ async fn fill<E: Context>(daemon: &Daemon<E>, source: &Source) {
     }
 }
 
+async fn reading_ahead<F: Future<Output = ()>>(
+    mut missed_last: watch::Receiver<Option<BlobId>>,
+    beside: impl Fn(BlobId) -> F,
+) {
+    loop {
+        let missed = *missed_last.borrow_and_update();
+        if let Some(id) = missed {
+            beside(id).await;
+        }
+        if missed_last.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn read_ahead_beside<E: Context>(
+    daemon: &Daemon<E>,
+    source: &Source,
+    streams: &Arc<Streams>,
+    id: BlobId,
+) {
+    let listing = async {
+        let view = daemon.view()?;
+        let most = u64::from(MOST_LISTED);
+        offload(move || view.source().lacked_on_lines_beside(&id, most))
+            .await?
+            .map_err(crate::Error::from)
+    };
+    let lacked: Result<Vec<BlobId>> = listing.await;
+    let claimed = match lacked {
+        Ok(lacked) => streams.claim(Cause::ReadAhead, lacked),
+        Err(error) => {
+            tracing::warn!(
+                target: "ducktape::sync",
+                event = "read_ahead_unlisted",
+                ?id,
+                %error,
+                "the node could not read which blobs lie beside one a block missed; each block fetches what it reads on its own"
+            );
+            return;
+        }
+    };
+    if !claimed.ids.is_empty() {
+        streamed(daemon, source, claimed).await;
+    }
+}
+
 pub(crate) fn put_by<E: Context>(daemon: &Daemon<E>, block: &node::Block) -> Vec<BlobId> {
     let Ok(view) = daemon.view() else {
         return Vec::new();
@@ -124,17 +181,89 @@ pub(crate) fn put_by<E: Context>(daemon: &Daemon<E>, block: &node::Block) -> Vec
 pub(crate) struct Streams {
     asked: Mutex<Asked>,
     answered: tokio::sync::Notify,
+    missed_last: watch::Sender<Option<BlobId>>,
 }
 
 #[derive(Default)]
 struct Asked {
     opened: u64,
-    carrying: BTreeMap<BlobId, u64>,
+    carrying: BTreeMap<BlobId, Carried>,
 }
 
-struct Claimed {
+struct Carried {
     stream: u64,
+    cause: Cause,
+}
+
+/// What one stream is to bring until it lands, the stream ends or a block asks for it too.
+struct Claimed {
+    streams: Arc<Streams>,
+    stream: u64,
+    cause: Cause,
     ids: Vec<BlobId>,
+}
+
+impl Claimed {
+    async fn bring(
+        &self,
+        answers: impl Stream<Item = Result<Option<Vec<u8>>>>,
+        mut arriving: Arriving,
+    ) -> Result<()> {
+        let most = match self.cause {
+            Cause::PutLanded | Cause::BlockMissed => u64::MAX,
+            Cause::ReadAhead => READ_AHEAD_BYTES,
+        };
+        let mut brought = 0;
+        futures::pin_mut!(answers);
+        for id in self.ids.iter().copied() {
+            if brought >= most {
+                break;
+            }
+            let Some(answer) = answers.next().await else {
+                break;
+            };
+            match answer? {
+                Some(framed) => {
+                    brought += framed.len() as u64;
+                    arriving.install(id, framed).await?;
+                }
+                None => self.streams.given_up(self.stream, &[id]),
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Claimed {
+    fn drop(&mut self) {
+        self.streams.given_up(self.stream, &self.ids);
+    }
+}
+
+/// Why a stream was asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cause {
+    PutLanded,
+    BlockMissed,
+    /// A block may release one while it is on its way.
+    ReadAhead,
+}
+
+impl Cause {
+    fn name(self) -> &'static str {
+        match self {
+            Cause::PutLanded => "put_landed",
+            Cause::BlockMissed => "block_missed",
+            Cause::ReadAhead => "read_ahead",
+        }
+    }
+
+    fn named(self) -> Named {
+        match self {
+            Cause::PutLanded | Cause::BlockMissed => Named::Next,
+            Cause::ReadAhead => Named::Before,
+        }
+    }
 }
 
 impl Streams {
@@ -144,27 +273,49 @@ impl Streams {
             .expect("the streamed blob ids are never poisoned")
     }
 
-    fn claim(&self, ids: impl IntoIterator<Item = BlobId>) -> Claimed {
+    fn claim(self: &Arc<Self>, cause: Cause, ids: impl IntoIterator<Item = BlobId>) -> Claimed {
         let mut asked = self.asked();
         asked.opened += 1;
         let stream = asked.opened;
+        let a_block_needs_it = cause != Cause::ReadAhead;
         let ids = ids
             .into_iter()
-            .filter(|id| match asked.carrying.entry(*id) {
-                btree_map::Entry::Vacant(free) => {
-                    free.insert(stream);
-                    true
+            .filter(|id| {
+                let carried = asked.carrying.get(id);
+                let is_free = carried.is_none_or(|carried| {
+                    let only_read_ahead = carried.cause == Cause::ReadAhead;
+                    only_read_ahead && a_block_needs_it
+                });
+                if is_free {
+                    asked.carrying.insert(*id, Carried { stream, cause });
                 }
-                btree_map::Entry::Occupied(_) => false,
+                is_free
             })
             .collect();
-        Claimed { stream, ids }
+        let streams = self.clone();
+        Claimed {
+            streams,
+            stream,
+            cause,
+            ids,
+        }
     }
 
-    fn answered(&self, stream: u64, ids: &[BlobId]) {
+    fn landed(&self, ids: &[BlobId]) {
         let mut asked = self.asked();
         for id in ids {
-            if asked.carrying.get(id) == Some(&stream) {
+            asked.carrying.remove(id);
+        }
+        drop(asked);
+        self.answered.notify_waiters();
+    }
+
+    fn given_up(&self, stream: u64, ids: &[BlobId]) {
+        let mut asked = self.asked();
+        for id in ids {
+            let carried = asked.carrying.get(id);
+            let is_its_own = carried.is_some_and(|carried| carried.stream == stream);
+            if is_its_own {
                 asked.carrying.remove(id);
             }
         }
@@ -195,11 +346,11 @@ pub(crate) fn landing<E: Context>(
     block: &node::Block,
     streams: &Arc<Streams>,
 ) {
-    let puts = streams.claim(put_by(daemon, block));
+    let puts = streams.claim(Cause::PutLanded, put_by(daemon, block));
     if puts.ids.is_empty() {
         return;
     }
-    stream(daemon, source, puts, streams, "put_landed");
+    stream(daemon, source, puts);
 }
 
 pub(crate) fn batch<E: Context>(
@@ -218,64 +369,43 @@ pub(crate) fn batch<E: Context>(
         .wanted()?
         .into_iter()
         .filter(|wanted| named.insert(*wanted));
-    let claimed = streams.claim(read.iter().copied().chain(wanted));
+    let is_on_its_way = streams.carries(&[id]);
+    let needed = read.iter().copied().chain(wanted);
+    let claimed = streams.claim(Cause::BlockMissed, needed);
     if !claimed.ids.is_empty() {
-        stream(daemon, source, claimed, streams, "block_missed");
+        stream(daemon, source, claimed);
+    }
+    if !is_on_its_way {
+        streams.missed_last.send_replace(Some(id));
     }
     Ok(read)
 }
 
-fn stream<E: Context>(
-    daemon: &Arc<Daemon<E>>,
-    source: &Source,
-    claimed: Claimed,
-    streams: &Arc<Streams>,
-    cause: &'static str,
-) {
+fn stream<E: Context>(daemon: &Arc<Daemon<E>>, source: &Source, claimed: Claimed) {
     let asking = daemon.clone();
     let source = source.clone();
-    let streams = streams.clone();
     daemon.context.child("batch").spawn(move |_| async move {
-        streamed(&asking, &source, claimed, &streams, cause).await;
+        streamed(&asking, &source, claimed).await;
     });
 }
 
-async fn streamed<E: Context>(
-    daemon: &Daemon<E>,
-    source: &Source,
-    claimed: Claimed,
-    streams: &Streams,
-    cause: &'static str,
-) {
-    let Claimed { stream, ids } = claimed;
-    let asked = ids.len();
+async fn streamed<E: Context>(daemon: &Daemon<E>, source: &Source, claimed: Claimed) {
+    let asked = claimed.ids.len();
+    let cause = claimed.cause.name();
     let (arriving, arrived) = arriving();
-    let asking = async {
-        let mut arriving = arriving;
-        let answers = source.stream_blobs(ids.clone());
-        futures::pin_mut!(answers);
-        for id in ids.iter().copied() {
-            let Some(answer) = answers.next().await else {
-                break;
-            };
-            match answer? {
-                Some(framed) => arriving.install(id, framed).await?,
-                None => streams.answered(stream, &[id]),
-            }
-        }
-        Ok(())
-    };
+    let asking = claimed.bring(source.stream_blobs(claimed.ids.clone()), arriving);
     let land = |page: Page| {
         let ids: Vec<BlobId> = page.iter().map(|(id, _)| *id).collect();
-        let landing = daemon.blobs.land(page, Named::Next);
+        let landing = daemon.blobs.land(page, claimed.cause.named());
+        let streams = &claimed.streams;
         async move {
             let landed = landing.await?;
-            streams.answered(stream, &ids);
+            streams.landed(&ids);
             Ok::<_, blob::Error>(landed)
         }
     };
     let batched = landed_beside(asking, arrived, land).await;
-    streams.answered(stream, &ids);
+    drop(claimed);
     match batched {
         Ok(landed) => tracing::info!(
             target: "ducktape::sync",
@@ -283,7 +413,7 @@ async fn streamed<E: Context>(
             cause,
             asked,
             landed,
-            "the node asked its source in one stream for blobs a block put or read that it lacks, with every blob it still wants"
+            "the node asked its source in one stream for blobs it lacks: those a block put, those one read and every one it still wants, or those beside one it read"
         ),
         Err(error) => tracing::warn!(
             target: "ducktape::sync",
@@ -496,45 +626,143 @@ mod tests {
         assert!(landed_beside(asking, arrived, land).await.is_err());
     }
 
+    fn missed(streams: &Arc<Streams>, ids: impl IntoIterator<Item = u8>) -> Claimed {
+        streams.claim(Cause::BlockMissed, ids.into_iter().map(id))
+    }
+
+    fn read_ahead(streams: &Arc<Streams>, ids: impl IntoIterator<Item = u8>) -> Claimed {
+        streams.claim(Cause::ReadAhead, ids.into_iter().map(id))
+    }
+
     #[test]
     fn a_blob_already_in_a_stream_is_not_claimed_again_until_it_is_answered() {
-        let streams = Streams::default();
-        let first = streams.claim([id(1), id(2)]);
-        assert_eq!(first.ids, vec![id(1), id(2)]);
-        assert_eq!(streams.claim([id(2), id(3)]).ids, vec![id(3)]);
-        streams.answered(first.stream, &[id(2)]);
-        assert_eq!(streams.claim([id(2)]).ids, vec![id(2)]);
+        let streams = Arc::<Streams>::default();
+        let first = missed(&streams, [1, 2]);
+        assert_eq!(first.ids, [id(1), id(2)]);
+        assert_eq!(missed(&streams, [2, 3]).ids, [id(3)]);
+        assert_eq!(read_ahead(&streams, [2, 4]).ids, [id(4)]);
+        streams.landed(&[id(2)]);
+        assert_eq!(missed(&streams, [2]).ids, [id(2)]);
+    }
+
+    #[test]
+    fn a_stream_that_is_dropped_carries_no_blob() {
+        let streams = Arc::<Streams>::default();
+        let ahead = read_ahead(&streams, [1, 2]);
+        let read = [id(1)];
+        let mut settled = std::pin::pin!(streams.settled(&read));
+        assert_eq!(settled.as_mut().now_or_never(), None);
+        drop(ahead);
+        assert_eq!(settled.as_mut().now_or_never(), Some(()));
+        assert!(!streams.carries(&[id(2)]));
+    }
+
+    #[test]
+    fn a_block_asks_itself_for_a_blob_that_is_read_ahead_and_goes_on_with_the_first_to_land() {
+        let streams = Arc::<Streams>::default();
+        let ahead = read_ahead(&streams, [1, 2]);
+        let read = [id(1)];
+
+        let asked = missed(&streams, [1]);
+        assert_eq!(asked.ids, [id(1)]);
+        let mut settled = std::pin::pin!(streams.settled(&read));
+        assert_eq!(settled.as_mut().now_or_never(), None);
+        streams.landed(&[id(1)]);
+        assert_eq!(settled.as_mut().now_or_never(), Some(()));
+
+        let asked_again = missed(&streams, [2]);
+        drop(ahead);
+        assert!(
+            streams.carries(&[id(2)]),
+            "the block's own stream brings it"
+        );
+        drop(asked_again);
+        assert!(!streams.carries(&[id(2)]));
+    }
+
+    #[tokio::test]
+    async fn a_read_ahead_ends_once_it_brought_what_a_block_may_weigh() {
+        let streams = Arc::<Streams>::default();
+        let half = vec![0; READ_AHEAD_BYTES as usize / 2];
+        let answers = || {
+            let half = half.clone();
+            futures::stream::repeat_with(move || Ok(Some(half.clone())))
+        };
+        let brought_by = async |claimed: Claimed| {
+            let (arriving, mut arrived) = arriving();
+            let took = async {
+                let mut took = Vec::new();
+                while let Some(came) = arrived.recv().await {
+                    took.push(came.blob.0);
+                }
+                took
+            };
+            let (asked, took) = futures::join!(claimed.bring(answers(), arriving), took);
+            asked.unwrap();
+            took
+        };
+        let ahead = read_ahead(&streams, 1..=5);
+        assert_eq!(brought_by(ahead).await, [id(1), id(2)]);
+        assert!(!streams.carries(&[id(3), id(4), id(5)]));
+        let needed = missed(&streams, 1..=5);
+        assert_eq!(brought_by(needed).await.len(), 5);
+    }
+
+    #[tokio::test]
+    async fn a_read_ahead_ends_before_the_next_which_starts_at_the_blob_missed_last() {
+        let (began, mut reads) = unbounded_channel();
+        let missed = watch::Sender::new(None);
+        let reading = reading_ahead(missed.subscribe(), |id| {
+            let (ends, ended) = oneshot::channel::<()>();
+            began.send((id, ends)).unwrap();
+            async move { ended.await.unwrap() }
+        });
+        let missing = async move {
+            missed.send_replace(Some(id(1)));
+            let (first, ends) = reads.recv().await.unwrap();
+            assert_eq!(first, id(1));
+            missed.send_replace(Some(id(2)));
+            missed.send_replace(Some(id(3)));
+            tokio::task::yield_now().await;
+            assert!(reads.try_recv().is_err());
+            ends.send(()).unwrap();
+            let (last, ends) = reads.recv().await.unwrap();
+            assert_eq!(last, id(3));
+            drop(missed);
+            ends.send(()).unwrap();
+        };
+        futures::join!(reading, missing);
     }
 
     #[test]
     fn a_stream_that_ends_leaves_in_flight_a_blob_another_stream_claimed_since() {
-        let streams = Streams::default();
-        let first = streams.claim([id(1)]);
-        streams.answered(first.stream, &[id(1)]);
-        let second = streams.claim([id(1)]);
-        streams.answered(first.stream, &[id(1)]);
+        let streams = Arc::<Streams>::default();
+        let first = missed(&streams, [1]);
+        streams.landed(&[id(1)]);
+        let second = missed(&streams, [1]);
+        drop(first);
         assert!(streams.carries(&[id(1)]));
-        streams.answered(second.stream, &[id(1)]);
+        drop(second);
         assert!(!streams.carries(&[id(1)]));
     }
 
     #[test]
     fn a_read_waits_until_every_blob_of_its_bundle_in_a_stream_is_answered() {
-        let streams = Streams::default();
-        let claimed = streams.claim([id(1), id(2)]);
+        let streams = Arc::<Streams>::default();
+        let _claimed = missed(&streams, [1, 2]);
         let bundle = [id(1), id(2), id(9)];
         let mut settled = std::pin::pin!(streams.settled(&bundle));
         assert_eq!(settled.as_mut().now_or_never(), None);
-        streams.answered(claimed.stream, &[id(1)]);
+        streams.landed(&[id(1)]);
         assert_eq!(settled.as_mut().now_or_never(), None);
-        streams.answered(claimed.stream, &[id(2)]);
+        streams.landed(&[id(2)]);
         assert_eq!(settled.as_mut().now_or_never(), Some(()));
     }
 
     #[test]
     fn a_read_of_a_bundle_no_stream_carries_does_not_wait() {
-        let streams = Streams::default();
-        streams.claim([id(5)]);
+        let streams = Arc::<Streams>::default();
+        let _other = missed(&streams, [5]);
         assert_eq!(streams.settled(&[id(1), id(2)]).now_or_never(), Some(()));
     }
 }

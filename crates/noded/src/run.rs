@@ -1237,6 +1237,7 @@ async fn start<E: Context>(
     )?;
     let fills = watch::Sender::new(true);
     let may_fill = fills.subscribe();
+    let streams = Arc::<crate::fill::Streams>::default();
     let pump = context.child("pump").spawn({
         let writing = Writing {
             daemon: daemon.clone(),
@@ -1253,7 +1254,7 @@ async fn start<E: Context>(
             began: tip.height,
             ended: None,
             following,
-            streams: Arc::default(),
+            streams: streams.clone(),
             fills,
             taken_over: None,
             workspace: workspace.clone(),
@@ -1281,7 +1282,12 @@ async fn start<E: Context>(
     )?;
     if let (Some(source), Some(handle)) = (source, rpc.handle()) {
         handle.spawn(crate::retain::hold(daemon.clone(), source.clone()));
-        handle.spawn(crate::fill::filling(daemon.clone(), source, may_fill));
+        handle.spawn(crate::fill::filling(
+            daemon.clone(),
+            source,
+            streams,
+            may_fill,
+        ));
     }
     if let Some(handle) = rpc.handle() {
         crate::halo::spawn(daemon.clone(), handle);

@@ -3941,14 +3941,21 @@ a follower's stream carries the bytes as they reach its source. A block that rea
 the node still lacks asks the source in one
 stream for it, every other blob of the open bundle that names it, and every blob
 the node still wants from the bundles it applied and does not hold
-(`cause=block_missed`); a blob already in a stream is not asked again. The block
+(`cause=block_missed`); a blob such a stream already carries is not asked again. The block
 waits at that read until every blob of that bundle still in a stream has been answered,
 so a block that reads a whole bundle waits once for the bytes still in flight, not
-a round trip per blob, and a blob a stream already carries is never fetched a
-second time; the source's own hold ends each stream. Only a blob that answer
+a round trip per blob; the source's own hold ends each stream. Only a blob that answer
 leaves unheld (the source did not serve it, the stream failed or the blob did not
 install) is then fetched over halo and from the source, as a node with no source
-fetches every blob. Once the blob is here the block goes on from that read, so it runs
+fetches every blob. A blob asked for so also says which are read next, since a program
+reads what it holds in the order of its lines: in a stream of its own the node asks for
+those it lacks on the lines to either side, the nearest first, as many each way as a list
+the node answers holds (`cause=read_ahead`). That is a guess, so no block waits for it: one
+that reads a blob on its way there asks for it itself too and goes on with whichever lands
+first. The stream ends once it brought as many bytes as a block may weigh, and the next begins
+at the blob missed last by then; a re-adoption drops it with the fill. So a walk
+over old rows waits a round trip for a run of them, not for each. Once the blob is here
+the block goes on from that read, so it runs
 once however many blobs it lacks. The node logs the first one a block waits for
 (`blob_unavailable`) and, as the block ends, how many there were and how long they took
 (`blobs_awaited`), and it hears its commands meanwhile. A program's code is read before the

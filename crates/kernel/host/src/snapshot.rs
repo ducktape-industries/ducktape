@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use abi::kernel::validators;
 use abi::stowed::Stowed;
-use abi::{BlobId, Origin, ProgramId, Refusal, Roles, Root, reason};
+use abi::{BlobId, Origin, ProgramId, Refusal, Roles, Root, Scan, reason};
 use blob::{Blobs, LackedPage, Listing, Retaining, Stage};
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
@@ -294,6 +294,39 @@ where
             }
         }
         Ok((missing.into_iter().collect(), next))
+    }
+
+    pub fn lacked_on_lines_beside(
+        &self,
+        id: &BlobId,
+        most_to_either_side: u64,
+    ) -> Result<Vec<BlobId>> {
+        let view = self.committed.view(Vec::new());
+        let on = view.scan(BLOBS, &Scan::prefix(namespace::on_every_line(id)).limit(1))?;
+        let Some(on) = on.first() else {
+            return Ok(Vec::new());
+        };
+        let (holder, line) = namespace::holder_and_line_on(&on.key)?;
+        let its_lines = namespace::lines(&holder);
+        let here = namespace::line(&holder, &line);
+        let after = Scan::prefix(&its_lines).after(&here);
+        let before = Scan::range(its_lines, Some(here)).reverse();
+        let mut nearest_first = Vec::new();
+        for side in [after, before] {
+            let lines = view.scan(BLOBS, &side.limit(most_to_either_side))?;
+            nearest_first.extend(lines.into_iter().enumerate());
+        }
+        nearest_first.sort_by_key(|(lines_away, _)| *lines_away);
+        let mut lacked = Vec::new();
+        for (_, line) in nearest_first {
+            let id = namespace::on_line(&line.value)?;
+            let lacks = !self.blobs.has(&id)?;
+            let is_to_have = lacks && stowed::is_expected(&view, &id)?;
+            if is_to_have {
+                lacked.push(id);
+            }
+        }
+        Ok(lacked)
     }
 
     fn lacked_among(&self, after: Option<BlobId>, most: u64) -> Result<LackedPage> {

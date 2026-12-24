@@ -199,6 +199,16 @@ pub fn on(id: &BlobId, holder: &str, line: &[u8]) -> Vec<u8> {
     [ON, abi::encode(&(id, holder, line)).as_slice()].concat()
 }
 
+pub fn on_every_line(id: &BlobId) -> Vec<u8> {
+    [ON, blob(id).as_slice()].concat()
+}
+
+pub fn holder_and_line_on(key: &[u8]) -> Result<(ProgramId, Vec<u8>)> {
+    let named = key.get(ON.len()..).unwrap_or_default();
+    let (_, holder, line): (BlobId, _, _) = abi::decode(named).map_err(corrupt)?;
+    Ok((holder, line))
+}
+
 pub fn on_lines(id: &BlobId, holder: &str) -> Vec<u8> {
     [ON, abi::encode(&(id, holder)).as_slice()].concat()
 }

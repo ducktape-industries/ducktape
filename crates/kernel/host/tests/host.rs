@@ -4927,6 +4927,67 @@ fn a_list_of_lacked_blobs_an_older_release_wrote_past_is_read_from_the_roster_ag
 }
 
 #[test]
+fn the_lacked_blobs_beside_one_are_those_on_its_holders_lines_around_it_the_nearest_first() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let founded = genesis(vec![
+            founding("probe", PROBE, script(Vec::new())),
+            founding("other", PROBE, script(Vec::new())),
+        ]);
+        let mut host = found(context, "net", dir.path(), founded).await;
+        let framed = |line: u8| blob::frame("file", &[line]).unwrap();
+        let id = |line: u8| blob_id("file", &[line]);
+        let lacked = [1, 2, 4, 5, 6, 7, 8];
+        let entries = lacked.map(|line| blobs::Entry::of(&framed(line)).unwrap());
+        let put = blobs::Op::Put {
+            blobs: entries.into(),
+        };
+        let receipt = Submission {
+            signer: b"v1".to_vec(),
+            ..submit("blobs", abi::encode(&blobs::Op::Receipt { bundle: 0 }))
+        };
+        let hold = |line: u8| {
+            op(HostOp::BlobHold {
+                id: id(line),
+                line: vec![line],
+            })
+        };
+        let here = op(HostOp::put(
+            HashKind::Sha256,
+            "file".to_owned(),
+            vec![3],
+            Some(vec![3]),
+        ));
+        let held = [1, 2, 4, 5, 6, 7].map(hold);
+        let blocks = [
+            submit("blobs", abi::encode(&put)),
+            receipt,
+            submit("probe", script(held.into_iter().chain([here]).collect())),
+            submit("other", script(vec![hold(8)])),
+        ];
+        for (height, run) in (1..).zip(blocks) {
+            let applied = host.apply(block(height, vec![run])).await.unwrap();
+            let outcome = &applied.submissions[0].outcome;
+            assert!(matches!(outcome, Outcome::Applied { .. }), "{outcome:?}");
+        }
+
+        let beside = |host: &Host<Ctx>, line: u8, most: u64| {
+            host.source()
+                .lacked_on_lines_beside(&id(line), most)
+                .unwrap()
+        };
+        assert_eq!(beside(&host, 4, 1), [id(5)], "line 3 is here");
+        assert_eq!(beside(&host, 4, 2), [id(5), id(6), id(2)]);
+        assert_eq!(beside(&host, 3, 1), [id(4), id(2)]);
+        let all = [5, 6, 2, 7, 1].map(id);
+        assert_eq!(beside(&host, 4, 100), all, "line 8 is another program's");
+        host.install(id(6), &framed(6)).unwrap();
+        assert_eq!(beside(&host, 4, 2), [id(5), id(2)]);
+        assert_eq!(beside(&host, 9, 100), [], "no line has it");
+    });
+}
+
+#[test]
 fn a_blob_held_for_several_reasons_stays_until_the_last_one_goes_or_a_release() {
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();
