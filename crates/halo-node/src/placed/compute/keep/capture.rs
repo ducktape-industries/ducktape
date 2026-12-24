@@ -1,7 +1,8 @@
 //! The keeper ends log capture after the group stop. Drain the bytes then queued, even when
-//! a writer outside the group still holds the output pipe.
+//! a writer outside the group still holds the output pipe. The end is told with a byte, not by
+//! closing its pipe: a process another thread is starting holds a copy until it runs its program.
 use std::fs::File;
-use std::io::{self, PipeReader, PipeWriter, Read};
+use std::io::{self, PipeReader, PipeWriter, Read, Write as _};
 use std::process::Command;
 use std::time::SystemTime;
 
@@ -11,9 +12,11 @@ use super::super::log;
 
 pub(super) struct Capture {
     input: Input,
-    end: PipeWriter,
+    end: End,
     log: File,
 }
+
+struct End(PipeWriter);
 
 struct Input {
     data: PipeReader,
@@ -33,21 +36,27 @@ impl Capture {
         let Self { input, end, log } = self;
         let stamping = std::thread::spawn(move || log::stamping(input, log, SystemTime::now));
         move || {
-            drop(end);
+            let _ = end.tell();
             let _ = stamping.join();
         }
     }
 }
 
+impl End {
+    fn tell(mut self) -> io::Result<()> {
+        self.0.write_all(&[0])
+    }
+}
+
 impl Input {
-    fn new(data: PipeReader) -> io::Result<(Self, PipeWriter)> {
+    fn new(data: PipeReader) -> io::Result<(Self, End)> {
         let (end, signal) = io::pipe()?;
         let input = Self {
             data,
             end,
             remaining: None,
         };
-        Ok((input, signal))
+        Ok((input, End(signal)))
     }
 }
 

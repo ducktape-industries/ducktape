@@ -1,5 +1,3 @@
-use std::io::Write as _;
-
 use super::*;
 
 #[test]
@@ -11,7 +9,7 @@ fn a_writer_held_past_the_end_cannot_delay_completion_or_extend_the_tail() {
     input.read_exact(&mut first).unwrap();
     assert_eq!(&first, b"a");
     writer.write_all(b"bcd").unwrap();
-    drop(end);
+    end.tell().unwrap();
     input.read_exact(&mut first).unwrap();
     assert_eq!(&first, b"b");
     writer.write_all(b"late").unwrap();
@@ -22,11 +20,27 @@ fn a_writer_held_past_the_end_cannot_delay_completion_or_extend_the_tail() {
 }
 
 #[test]
+fn an_end_is_heard_while_a_process_being_started_holds_a_copy_of_its_pipe() {
+    let (reader, mut writer) = io::pipe().unwrap();
+    let (mut input, end) = Input::new(reader).unwrap();
+    let copy = end.0.try_clone().unwrap();
+    writer.write_all(b"a").unwrap();
+    end.tell().unwrap();
+    let mut first = [0];
+    input.read_exact(&mut first).unwrap();
+    writer.write_all(b"late").unwrap();
+    let mut tail = Vec::new();
+    input.read_to_end(&mut tail).unwrap();
+    assert_eq!((&first, tail.as_slice()), (b"a", &b""[..]));
+    drop((copy, writer));
+}
+
+#[test]
 fn the_stamper_finishes_a_partial_line_even_with_an_open_writer() {
     let (reader, mut writer) = io::pipe().unwrap();
     let (input, end) = Input::new(reader).unwrap();
     writer.write_all(b"line\npartial").unwrap();
-    drop(end);
+    end.tell().unwrap();
     let mut recorded = Vec::new();
     log::stamping(input, &mut recorded, || SystemTime::UNIX_EPOCH).unwrap();
     let text = String::from_utf8(recorded).unwrap();
