@@ -118,9 +118,83 @@ Three things can't be made again. Back each up somewhere other than the server:
   While this server is the network's one validator, losing the key stops the
   network for good.
 - **The founder's wallet**, the folder `$ROOT/account`, and its password.
-- **The state**, the node's workspace. A second computer that joins with
-  `ducktape run --join https://mynet.example.org` holds a copy that keeps itself
-  up to date.
+- **The state**, the node's workspace. A second computer that joins holds a copy
+  that keeps itself up to date.
+
+On the server, `ducktape --workspace "$ROOT/node" invite` prints an invite that
+seats one node. On the second computer, install the release as in step 1 of
+[`start-a-network.md`](start-a-network.md) and join, with `INVITE` set to it:
+
+```sh
+ducktape --workspace "$ROOT/node" run --join https://mynet.example.org --invite "$INVITE" --owner 1
+```
+
+`1` is the founder's account. Then go on as that page's § 6 does: once `status`
+answers there, stop it, keep it running with `service install`, and claim it on
+the server. A computer you claimed can also take over the server's work.
+
+### When the founder's device is lost
+
+The 24 recovery words bring the account back on any computer. In the app, open
+the network, press *a recovery key* under *Already have an account* and type the
+words. In a terminal, make the wallet again; it asks for the words, then for a
+new password:
+
+```sh
+ducktape --workspace "$ROOT/account" wallet import me --scheme ml_dsa65
+```
+
+### When the server is lost
+
+The second computer goes on in its place, from the last block it copied, once it
+has the server's `identity.key`. Two computers that sign with one validator key
+can split the network, so do this only when the server will not come back. On the
+second computer, stop its node, put your copy of the key in the place of its own
+and start it again:
+
+```sh
+ducktape --workspace "$ROOT/node" service stop
+cp /path/to/your/copy/identity.key "$ROOT/node/identity.key"
+ducktape --workspace "$ROOT/node" service install
+```
+
+`ducktape --workspace "$ROOT/node" status` then shows the height growing, and
+people can write again. Give this computer the ports and the proxy of step 2 and
+point the network's names at it, so that their apps find it.
+
+The server also called the models for the agents and fetched from the web, and
+nothing does that until this computer is given the work. That takes the
+founder's wallet here, from your backup or from the words as above, and `URL`
+set to this node's address. The first command lists both computers' halos: set
+`HERE` to the key of this one's and `LOST` to the server's. The rest hand over
+what the founding had given the server: this computer may run what the network
+places, runs the same four programs, speaks for the network on its links to
+others, and answers for the app catalog the agents read. The last one takes the
+server off the list:
+
+```sh
+ducktape --workspace "$ROOT/account" --node "$URL" query halo '{"nodes":{"limit":20}}'
+ducktape --workspace "$ROOT/account" --node "$URL" op halo "{\"attach\":{\"node\":\"$HERE\",\"attached\":true}}" --land
+for program in ducktape-industries/model ducktape-industries/egress ducktape-industries/secrets crosspond; do
+  ducktape --workspace "$ROOT/account" --node "$URL" encode --raw halo "{\"place_on\":{\"node\":\"$HERE\",\"program\":\"$program\"}}" |
+    ducktape --workspace "$ROOT/node" vote role halo
+done
+ducktape --workspace "$ROOT/account" --node "$URL" encode --raw crosspond "{\"halos\":{\"halos\":[{\"key\":\"$HERE\",\"at\":\"\"}]}}" |
+  ducktape --workspace "$ROOT/node" vote role crosspond
+ducktape --workspace "$ROOT/account" --node "$URL" op ducktape-industries/egress "{\"assign\":{\"service\":\"app-catalog\",\"nodes\":[\"$HERE\"]}}" --land
+ducktape --workspace "$ROOT/account" --node "$URL" op halo "{\"unlist\":{\"node\":\"$LOST\"}}" --land
+```
+
+The `crosspond` vote replaces the whole list, so any other computer you had named
+there goes in it too.
+
+Then add your AI account again in the app, under Models. Its sign-in was sealed
+to the lost server, and no other computer can open it. What people kept in
+Secrets was there too, so they put it in again.
+
+If you never claimed this computer, it does not ask for an owner yet: put
+`halo_owner = 1` in its `node.toml` before it starts, then claim it before the
+commands above.
 
 ## 6. Ask and send
 

@@ -118,6 +118,12 @@ code = "ownership.wasm"
 roles = ["ownership"]
 
 [[programs]]
+id = "crosspond"
+code = "crosspond.wasm"
+params = "crosspond.params"   # this network's epoch length, and the links and offers it founds with
+roles = ["crosspond"]
+
+[[programs]]
 id = "ping"
 code = "ping.wasm"
 params = "ping.params"        # optional: the bytes the program's init receives
