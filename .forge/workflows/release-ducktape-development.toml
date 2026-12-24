@@ -1,5 +1,5 @@
 # The development node: each push to main (each change that lands) packs programs' main with the web app in it and builds the node for each platform with DUCKTAPE_PUBLISHED naming the development channel, and the signer's ducktape-mirror puts them under ducktape/development/.
-# A started run goes to its end, and of the pushes that came meanwhile the newest goes next (`supersede`, forge-ci's README § Runs), so quick landings never keep a node release from coming out; ops/README.md § A ducktape release says how the channels are put together.
+# A started run goes to its end, and of the pushes that came meanwhile the newest goes next (`supersede`, forge-ci's README § Runs), so quick landings never keep a node release from coming out. Its Linux jobs want after-landing, a label no slot of the merge line's machines carries, so no landing waits behind them (README.md § Develop); ops/README.md § A ducktape release says how the channels are put together.
 name = "release-ducktape-development"
 
 [on]
@@ -10,7 +10,7 @@ supersede = "waiting"
 [[jobs]]
 id = "web"
 inputs = [{path = "app", forge = {repo = "app", rev = "main"}}]
-runs-on = ["pods"]
+runs-on = ["after-landing"]
 image = "rust-1.96.1"
 steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.sh web \"$OUT\""]
 
@@ -23,7 +23,7 @@ GIT_CONFIG_VALUE_0 = "https://duckpond.ducktape.industries"
 [[jobs]]
 id = "founding"
 inputs = [{path = "programs", forge = {repo = "programs", rev = "main"}}, {path = "tools", forge = {repo = "tools", rev = "main"}}]
-runs-on = ["pods"]
+runs-on = ["after-landing"]
 image = "rust-1.96.1"
 steps = ["git config --global --add safe.directory '*'", "ANCHORS=\"$WORK/tools/release/anchors.toml\" ops/release-ducktape.sh founding \"$OUT\""]
 
@@ -36,7 +36,7 @@ GIT_CONFIG_VALUE_0 = "https://duckpond.ducktape.industries"
 [[jobs]]
 id = "programs"
 inputs = [{path = "programs", forge = {repo = "programs", rev = "main"}}, {path = "tools", forge = {repo = "tools", rev = "main"}}]
-runs-on = ["pods"]
+runs-on = ["after-landing"]
 needs = ["founding", "web"]
 image = "rust-1.96.1"
 steps = ["git config --global --add safe.directory '*'", "ANCHORS=\"$WORK/tools/release/anchors.toml\" COORDINATORS=\"$WORK/tools/release/coordinators.toml\" ops/release-ducktape.sh programs \"$OUT\""]
@@ -44,7 +44,7 @@ steps = ["git config --global --add safe.directory '*'", "ANCHORS=\"$WORK/tools/
 [[jobs]]
 id = "linux-x86_64"
 inputs = [{path = "app", forge = {repo = "app", rev = "main"}}]
-runs-on = ["pods"]
+runs-on = ["after-landing"]
 image = "rust-1.96.1"
 steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.sh x86_64-unknown-linux-gnu \"$OUT\""]
 
@@ -57,7 +57,7 @@ GIT_CONFIG_VALUE_0 = "https://duckpond.ducktape.industries"
 [[jobs]]
 id = "linux-aarch64"
 inputs = [{path = "app", forge = {repo = "app", rev = "main"}}]
-runs-on = ["pods"]
+runs-on = ["after-landing"]
 image = "rust-1.96.1"
 steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.sh aarch64-unknown-linux-gnu \"$OUT\""]
 
@@ -79,7 +79,7 @@ DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape/development"
 
 [[jobs]]
 id = "founds"
-runs-on = ["udp"]
+runs-on = ["udp", "after-landing"]
 needs = ["programs", "linux-x86_64"]
 image = "rust-1.96.1"
 steps = ["ops/release-ducktape.sh founds \"$OUT\""]
