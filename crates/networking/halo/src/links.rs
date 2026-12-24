@@ -929,10 +929,8 @@ impl Links {
             forget: OnceLock::new(),
             connections,
         });
-        let main = links.quic.endpoint().clone();
-        tokio::spawn(accepting(Arc::downgrade(&links), main, || Way::Main));
-        if let Some(door) = links.quic.door().cloned() {
-            tokio::spawn(accepting(Arc::downgrade(&links), door, || Way::Door));
+        for (endpoint, way) in links.listening() {
+            tokio::spawn(accepting(Arc::downgrade(&links), endpoint, way));
         }
         tokio::spawn(learning(Arc::downgrade(&links)));
         links
@@ -1119,8 +1117,9 @@ impl Links {
     }
 
     /// Returns once `key` is linked, or once nothing is left to come of it: this node dials no such
-    /// key, or each coordinator that could introduce it has ended its step, named here.
-    pub async fn sought(&self, key: &PublicKey) -> Result<(), Vec<(PublicKey, Unmet)>> {
+    /// key, or each coordinator that could introduce it has ended its step, named here. It names none
+    /// once this node's own socket is gone, which is `endpoint_lost`'s to tell.
+    pub async fn sought(self: &Arc<Self>, key: &PublicKey) -> Result<(), Vec<(PublicKey, Unmet)>> {
         loop {
             let Some(peer) = self.known(key) else {
                 return Err(Vec::new());
@@ -1156,11 +1155,34 @@ impl Links {
                     None => asking = true,
                 }
             }
-            if !asking {
+            if !asking && !self.stopped() {
                 return Err(unmet);
             }
             futures::future::select_all(woken).await;
         }
+    }
+
+    /// Asked of the endpoints themselves: a dial one ended as it stopped may be heard of before
+    /// `accepting` is told.
+    fn stopped(self: &Arc<Self>) -> bool {
+        let mut listening = self.listening().into_iter();
+        listening.any(|(endpoint, way)| match endpoint.accept().now_or_never() {
+            Some(Some(incoming)) => {
+                tokio::spawn(arriving(Arc::downgrade(self), incoming, way()));
+                false
+            }
+            Some(None) => true,
+            None => false,
+        })
+    }
+
+    fn listening(&self) -> Vec<(quinn::Endpoint, fn() -> Way)> {
+        let main: fn() -> Way = || Way::Main;
+        let door: fn() -> Way = || Way::Door;
+        let other = self.quic.door().map(|endpoint| (endpoint, door));
+        let both = std::iter::once((self.quic.endpoint(), main)).chain(other);
+        both.map(|(endpoint, way)| (endpoint.clone(), way))
+            .collect()
     }
 
     fn introducing(&self, key: &PublicKey) -> Vec<PublicKey> {
@@ -2295,36 +2317,37 @@ async fn learning(links: Weak<Links>) {
 
 async fn accepting(links: Weak<Links>, endpoint: quinn::Endpoint, way: fn() -> Way) {
     while let Some(incoming) = endpoint.accept().await {
-        let links = links.clone();
-        tokio::spawn(async move {
-            let Some(held) = links.upgrade().map(|links| links.connections.open(0)) else {
-                return;
-            };
-            let coming = quic::coming_up(&held, incoming.into_future());
-            let Ok(connection) = coming.await else {
-                return;
-            };
-            let Some(links) = links.upgrade() else {
-                return;
-            };
-            let Some(peer) = quic::peer_of(&connection) else {
-                connection.close(0u32.into(), b"no node key");
-                return;
-            };
-            if peer == links.me {
-                connection.close(0u32.into(), b"reached itself");
-                return;
-            }
-            if !links.welcomes(&peer) {
-                connection.close(0u32.into(), b"unadmitted");
-                return;
-            }
-            links.carry(&peer, connection, Side::Accepted, way(), held);
-        });
+        tokio::spawn(arriving(links.clone(), incoming, way()));
     }
     if let Some(links) = links.upgrade() {
         links.lost.send_replace(true);
     }
+}
+
+async fn arriving(links: Weak<Links>, incoming: quinn::Incoming, way: Way) {
+    let Some(held) = links.upgrade().map(|links| links.connections.open(0)) else {
+        return;
+    };
+    let coming = quic::coming_up(&held, incoming.into_future());
+    let Ok(connection) = coming.await else {
+        return;
+    };
+    let Some(links) = links.upgrade() else {
+        return;
+    };
+    let Some(peer) = quic::peer_of(&connection) else {
+        connection.close(0u32.into(), b"no node key");
+        return;
+    };
+    if peer == links.me {
+        connection.close(0u32.into(), b"reached itself");
+        return;
+    }
+    if !links.welcomes(&peer) {
+        connection.close(0u32.into(), b"unadmitted");
+        return;
+    }
+    links.carry(&peer, connection, Side::Accepted, way, held);
 }
 
 async fn carried(
@@ -4314,6 +4337,20 @@ mod tests {
                 Err(vec![(key.clone(), Unmet::Undialed { inside: false })]),
                 "an introduction to an address this node's socket cannot dial"
             );
+        });
+    }
+
+    #[test]
+    fn a_node_whose_own_socket_is_gone_says_nothing_of_its_coordinator() {
+        runtime::Runner::default().start(|context| async move {
+            let node = started(&context, 1, Vec::new());
+            let asked = PrivateKey::from_seed(2).public_key();
+            let coordinator = PrivateKey::from_seed(9).public_key();
+            node.quic.endpoint().close(0u32.into(), b"gone");
+            holding(&node, &asked, vec![seat(coordinator.clone(), 1)]);
+            let mut ended = node.peer(&coordinator).ended.subscribe();
+            ended.wait_for(Option::is_some).await.unwrap();
+            assert_eq!(node.sought(&asked).now_or_never(), None);
         });
     }
 

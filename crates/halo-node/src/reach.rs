@@ -203,7 +203,14 @@ async fn introduced<E: commonware_runtime::Metrics>(
 /// The lane table `node` tells once it is linked, without which a halo opens no stream.
 async fn lanes_told(halo: &Halo, node: &PublicKey, coordinators: &[Seat]) -> Result<Vec<Lane>> {
     loop {
-        if let Err(unmet) = halo.sought(node).await {
+        let sought = tokio::select! {
+            biased;
+            sought = halo.sought(node) => sought,
+            () = halo.endpoint_lost() => {
+                return Err(Error::Setup("this computer's own UDP socket ended".to_owned()));
+            }
+        };
+        if let Err(unmet) = sought {
             return Err(Error::Setup(unreached(coordinators, &unmet)));
         }
         if let Some(lanes) = told_over_its_link(halo, node).await {

@@ -228,6 +228,13 @@ impl Host {
         Ok(())
     }
 
+    /// Its socket fails from here on, as one a system took back does.
+    pub fn taken_back(&self) {
+        let _ = self.arrived.send((self.bound, Bytes::new()));
+        let mut inbound = self.inbound.lock().unwrap_or_else(PoisonError::into_inner);
+        inbound.close();
+    }
+
     fn settle(&self) -> io::Result<()> {
         self.mapping(Flow::Every)?;
         let six = self.bound.is_ipv6() && self.routed().six.is_some();

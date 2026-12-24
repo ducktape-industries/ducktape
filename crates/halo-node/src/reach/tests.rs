@@ -210,6 +210,31 @@ fn a_join_waits_for_the_lanes_its_node_tells() {
 }
 
 #[test]
+fn a_join_whose_own_socket_is_gone_says_so() {
+    run(|context| async move {
+        let [meeting, node, joining] = [1, 2, 3].map(PrivateKey::from_seed);
+        let router = Router::new(Kind::Cone, OTHER_HOME, &Internet::default());
+        let socket = router.behind(HALO).unwrap();
+        socket.taken_back();
+        let meeting = Meeting {
+            node: node.public_key(),
+            coordinators: vec![seat(
+                meeting.public_key(),
+                Some(format!("{MEETING}:{HALO}")),
+            )],
+            proof: None,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let udp = socket.into();
+        let joined = introduced(&context, &joining, meeting, dir.path(), udp, None);
+        let Err(why) = joined.await else {
+            panic!("reached a node with no socket");
+        };
+        assert!(why.to_string().contains("own UDP socket"), "{why}");
+    });
+}
+
+#[test]
 fn a_node_that_leaves_before_it_tells_its_lanes_ends_the_join() {
     run(|context| async move {
         let (member, own, node) = untold(&context).await;

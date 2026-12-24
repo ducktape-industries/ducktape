@@ -2424,7 +2424,9 @@ so the asker's `sought` ends naming it. It says so only of a key its chain answe
 it could not read its chain for, as while it stops or has no room for the ask, it leaves
 unanswered, and it publishes the state it opened with before it links to a coordinator. A
 coordinator or an asker of an older build skips both words, and the asker then waits as one
-not answered yet.
+not answered yet. An asker whose own socket is gone, as a phone's may be after sleep, knows
+nothing of its coordinators: its `sought` names none, and `endpoint_lost` tells it to set out
+anew.
 
 A
 membership move closes the node's links to each member it unseats before it
