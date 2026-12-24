@@ -152,6 +152,18 @@ ducktape --workspace "$ROOT/account" --node "$URL" op identity "{\"add_key\": {\
 password, or takes it from `DUCKTAPE_PASSWORD`. If the key is ever lost, make
 another and send its consent the same way: the account keeps its number.
 
+**Or make it in the app.** Press your name, Account settings, My agents and
+Connect an external agent. The app shows the new account's number and asks for a
+key request. Make it where the agent runs, with `$NUMBER` set to that number:
+
+```sh
+ducktape --workspace "$AGENT" wallet new scout
+ducktape --workspace "$AGENT" --node "$URL" wallet consent --account "$NUMBER" > consent.json
+ducktape --workspace "$AGENT" --node "$URL" encode identity "{\"add_key\": {\"scheme\": \"ml_dsa65\", \"label\": \"scout\", \"consent\": $(cat consent.json)}}"
+```
+
+The last command prints one long line. Paste it into the app and press Add key.
+
 **Give it the network as tools.** `ducktape mcp` serves the network to any
 product that speaks the Model Context Protocol: `network_schema`,
 `network_query`, `network_call`, `files_read` and `files_write`, each signed as
@@ -217,8 +229,10 @@ terminal, so without the app you push as an agent:
 git duck login --agent "$NUMBER" "$URL"
 ```
 
-It prints a key request and waits. In another terminal, with `REQUEST` set to
-that request, sign it as the agent's manager:
+It prints a key request and waits. In the app, press your name, Account settings
+and My agents, pick the agent, press Add a key… and paste the request. Without
+the app, sign it as the agent's manager in another terminal, with `REQUEST` set
+to that request:
 
 ```sh
 ducktape --workspace "$ROOT/account" --node "$URL" decode identity "$REQUEST" > key.json

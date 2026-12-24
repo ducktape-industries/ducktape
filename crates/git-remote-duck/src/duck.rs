@@ -60,7 +60,7 @@ enum Verb {
             long,
             value_name = "NUMBER",
             conflicts_with = "read_only",
-            help = "put the key on your agent NUMBER (a bot, CI) instead: paste the key request it shows in the app's Settings, Agents, or send it as the agent's manager with `ducktape op identity`"
+            help = "put the key on your agent NUMBER (a bot, CI) instead: paste the key request it shows in the app, under your name, Account settings, My agents, or send it as the agent's manager with `ducktape op identity`"
         )]
         agent: Option<u64>,
         #[arg(
@@ -169,7 +169,8 @@ async fn login(
     if let Some(agent) = agent {
         let label = link::label();
         let request = link::agent_request(&node, agent, &label).await?;
-        println!("In the app, Settings, Agents, paste this key request for agent {agent}:");
+        println!("In the app, press your name and Account settings. Under My agents pick account");
+        println!("{agent}, press Add a key and paste this key request:");
         println!();
         println!("{request}");
         println!();
