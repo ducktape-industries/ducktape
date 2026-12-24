@@ -14,6 +14,7 @@ const INVITED: &[u8] = b"ducktape invite admits a device";
 pub const VOUCHED: &[u8] = b"ducktape account vouches a halo key";
 const PREFIX: &str = "ducktape-access:";
 const OPEN_PREFIX: &str = "ducktape-home:";
+const MARK: &str = "🦆";
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct Coordinator {
@@ -103,7 +104,7 @@ pub enum Proof {
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Unread {
-    #[error("access info begins with {PREFIX}")]
+    #[error("access info begins with {MARK} or {PREFIX}")]
     Prefix,
     #[error("access info is letters A to Z and digits 2 to 7 after its prefix")]
     Letters,
@@ -185,11 +186,19 @@ impl Pass {
         format!("{prefix}{}", write_letters(&bytes).to_ascii_lowercase())
     }
 
+    pub fn copied(&self) -> String {
+        let written = self.write();
+        format!("{MARK}{}", written.strip_prefix(PREFIX).unwrap_or(&written))
+    }
+
     pub fn read(text: &str) -> Result<Pass, Unread> {
         let text = text.trim();
+        let marked = text.strip_prefix(MARK).map(str::trim_start);
+        let text = marked.unwrap_or(text);
         let open = text.strip_prefix(OPEN_PREFIX);
         let letters = open
             .or_else(|| text.strip_prefix(PREFIX))
+            .or(marked)
             .ok_or(Unread::Prefix)?;
         let bytes = read_letters(letters).ok_or(Unread::Letters)?;
         let pass = match open {

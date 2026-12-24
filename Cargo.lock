@@ -4500,6 +4500,7 @@ dependencies = [
  "node",
  "node-client",
  "node-home",
+ "node-seal",
  "noded",
  "program-client",
  "rand 0.10.2",

@@ -1788,7 +1788,7 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
                 payload: &payload,
             };
             sent.land(client, &frame).await?;
-            println!("{}", pass.write());
+            println!("{}", pass.copied());
             Ok(())
         }
         Verb::WithdrawInvite { invite } => {
@@ -2243,8 +2243,9 @@ fn joined_first(
     flags: &Settings,
 ) -> Result<bool, String> {
     let invite = join.invite.map(|hex| decode_invite(&hex)).transpose()?;
-    let settings = workspace.settings().sentence()?;
     let source = Source::read(&source).sentence()?;
+    noded::settle_sockets(workspace, flags).sentence()?;
+    let settings = workspace.settings().sentence()?;
     let bound = flags.halo.or(settings.halo);
     let halo = join.halo_address.or_else(|| bound.and_then(halo_bound));
     let log = flags.log.clone().or(settings.log);
@@ -3031,6 +3032,31 @@ mod tests {
             halo_bound("198.51.100.7:9100".parse().unwrap()),
             Some("198.51.100.7:9100".to_string())
         );
+    }
+
+    #[test]
+    fn a_join_that_names_no_socket_settles_the_ones_its_node_starts_on() {
+        use commonware_cryptography::Signer as _;
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = super::Workspace::at(dir.path());
+        let node = commonware_cryptography::ed25519::PrivateKey::from_seed(2);
+        let access = node_seal::reach::Access {
+            node: node.public_key().as_ref().try_into().unwrap(),
+            chain: "home-1".to_owned(),
+            coordinators: Vec::new(),
+            sequence: 1,
+        };
+        let text = super::Pass::inviting(access.sign(&node)).write();
+        let unlisted = super::joined_first(
+            &workspace,
+            text,
+            super::JoinArgs::default(),
+            &Settings::default(),
+        );
+        let said = unlisted.unwrap_err();
+        assert!(said.contains("no coordinator is listed"), "{said}");
+        let started = super::NodeConfig::load(&workspace, Settings::default()).unwrap();
+        assert!(started.listen.p2p.ip().is_loopback());
     }
 
     #[test]

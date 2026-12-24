@@ -154,7 +154,7 @@ ducktape --workspace "$ROOT/account" --node "$URL" access
 ducktape --workspace "$ROOT/node" invite
 ```
 
-The first prints a line that begins `ducktape-access:`. The app shows the same text for a device it invites. Whoever holds it may reach this node and make one account here, so hand it over privately. The second prints an invite that seats one node, good for 72 hours. On the second computer, install the release as in step 1 and join once in the foreground, with `ACCESS` and `INVITE` set to the two:
+The first prints a line that begins with 🦆. The app shows the same text for a device it invites, and takes this one in its Connect screen. Whoever holds it may reach this node and make one account here, so hand it over privately. The second prints an invite that seats one node, good for 72 hours. On the second computer, install the release as in step 1 and join once in the foreground, with `ACCESS` and `INVITE` set to the two:
 
 ```sh
 ducktape --workspace "$ROOT/node" run --join "$ACCESS" --invite "$INVITE"

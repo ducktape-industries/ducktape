@@ -48,5 +48,6 @@ tikv-jemallocator = { workspace = true }
 [dev-dependencies]
 borsh = { workspace = true }
 fixture-wasm = { workspace = true }
+node-seal = { path = "../../crates/networking/node-seal", features = ["reach"] }
 tempfile = { workspace = true }
 wat = "1"

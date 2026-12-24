@@ -1077,9 +1077,11 @@ its own halo, and a computer that runs only a halo joins with
 the `halo` binary's and `ducktape run` never reads it.
 
 Any node joins through a running one: `ducktape run --join <source>` on a
-workspace that joined no network signs an enrollment with the node's key and
+workspace that joined no network keeps in `node.toml` a socket for each of `listen`,
+`http` and `halo` that neither a flag nor the file names, as setup does, then signs an
+enrollment with the node's key and
 sends it to the program in the validators role. The source is a member's HTTP
-address, or its access text (`ducktape-access:…`), which the app shows and
+address, or its access text (`🦆…`), which the app shows and
 `ducktape access` prints: the member's key, its network's coordinators and an
 invite. With a text the joining node opens a halo of its own, proves the invite
 to the member, and the coordinators introduce the two, so neither needs an
@@ -1175,7 +1177,7 @@ runs no node (an egress halo node, below).
 ```sh
 ducktape run --join https://a.example.org --halo-address b.example.org:9100 --invite <hex> \
   --listen 127.0.0.1:9000 --http 127.0.0.1:8844 --halo 0.0.0.0:9100
-ducktape run --join ducktape-access:<letters> --invite <hex>   # both behind routers
+ducktape run --join 🦆<letters> --invite <hex>   # both behind routers
 ```
 
 Each epoch's first block carries, as its last frame, the root of the
@@ -1647,7 +1649,8 @@ residents need; before founding it takes none), and over the lane it gets what t
 serves anyone at that address, whose authority is signatures and read lists, not the link. Its
 `GET /v1/access` answers its access info (`node_seal::reach`): its key, the
 name of its network (`setup` before its founding) and the coordinators with their
-sequence, signed by the node, as one `ducktape-access:` text; `?after=<sequence>` waits until the list is newer. That text is fixed. An app
+sequence, signed by the node, as one `ducktape-access:` text; `?after=<sequence>` waits until the list is newer. That text is fixed.
+What a person copies carries 🦆 in place of that prefix, and `Pass::read` takes either. An app
 also reads `ducktape-home:` text, which may gain fields and ways to a coordinator: a node with more to
 say answers it beside this one, to an app whose request says it reads it. Its signing and
 proofs sit behind node-seal's feature `reach` (Ed25519 links aws-lc, which a phone's NDK may not
@@ -1958,8 +1961,9 @@ through it fails instead of waiting.
 `ducktape run` reads `node.toml` from the workspace. The file is optional,
 and every key in it is too. Every `ducktape run` flag has a key, named like
 the flag with `_` for `-`. A flag overrides the file, and the file overrides
-the built-in default. `listen` and `halo` have no default, so the node
-refuses to start unless the flag or the file names each. A key this
+the built-in default. `listen` and `halo` have no default: setup, a join, `start` and
+`service install` keep one of each in the file where neither it nor a flag names one,
+and a plain `run` on a workspace that founded or joined refuses to start without them. A key this
 build does not have is left unread, and the log names it as the node starts
 (`setting_unread`): the file a workspace is started as may be older than the core
 it becomes, or newer than its `node.toml`. A misspelled key shows only there, so

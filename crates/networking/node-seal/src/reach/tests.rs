@@ -40,6 +40,24 @@ fn access_info_reads_back_as_written_only_while_the_nodes_signature_holds() {
 }
 
 #[test]
+fn a_copied_text_reads_back_with_its_invite_and_so_does_the_written_one() {
+    let node = PrivateKey::from_seed(1);
+    let pass = Pass::inviting(access(&node, 3).sign(&node));
+    let letters = pass.write().replace("ducktape-access:", "");
+    assert_eq!(pass.copied(), format!("🦆{letters}"));
+    for text in [
+        pass.write(),
+        pass.copied(),
+        format!("  🦆 {letters}\n"),
+        format!("🦆{}", pass.write()),
+    ] {
+        assert_eq!(Pass::read(&text), Ok(pass.clone()), "{text}");
+    }
+    assert_eq!(Pass::read(&letters), Err(Unread::Prefix));
+    assert_eq!(Pass::read("🦆https://a.example.org"), Err(Unread::Letters));
+}
+
+#[test]
 fn a_node_writes_the_access_info_every_installed_app_reads() {
     let node = PrivateKey::from_seed(1);
     let access = access(&node, 3);
