@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::future::Future as _;
+use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::Arc;
 use std::task::{Context as Task, Waker};
@@ -47,6 +48,7 @@ fn member(context: &runtime::Context, seed: u64) -> (Arc<Halo>, Seat) {
         reach: halo::Https::shared(),
         queues: Queues::default(),
         admission: None,
+        connections: Arc::default(),
     };
     let halo = Arc::new(Halo::start(context, identity, config).unwrap());
     halo.plane().lanes(vec![blobs_lane()]);
@@ -994,10 +996,14 @@ fn staged_as_framed(service: &Service, framed: &[Vec<u8>]) -> bool {
     })
 }
 
-fn staged_files(service: &Service) -> usize {
+fn staging(service: &Service) -> PathBuf {
     let any = Entry::of(&frame("output", b"any").unwrap()).unwrap().id;
-    let folder = service.store().staging(&any, 0).unwrap();
-    std::fs::read_dir(folder.parent().unwrap()).unwrap().count()
+    let staged = service.store().staging(&any, 0).unwrap();
+    staged.parent().unwrap().canonicalize().unwrap()
+}
+
+fn staged_files(service: &Service) -> usize {
+    std::fs::read_dir(staging(service)).unwrap().count()
 }
 
 #[test]
@@ -1032,6 +1038,33 @@ fn a_part_cut_inside_an_entry_holds_every_byte_it_received_and_the_next_part_goe
             staged_as_framed(&service, &framed),
             "each entry is staged as the bytes that arrived"
         );
+    });
+}
+
+/// The staging files this process has open.
+#[cfg(target_os = "linux")]
+fn staging_open(service: &Service) -> usize {
+    let folder = staging(service);
+    std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .filter_map(|open| std::fs::read_link(open.ok()?.path()).ok())
+        .filter(|file| file.starts_with(&folder))
+        .count()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_put_that_waits_for_its_next_part_keeps_no_file_open() {
+    runtime::Runner::default().start(|context| async move {
+        let (service, _dir) = quiet(&context);
+        let (_, entries, body) = put_of(&["sent in parts by whoever holds a key"]);
+        let mut first = &body[..body.len() / 2];
+        let held = service
+            .stage_part([5; 32], &entries, 0, &mut first, u64::MAX)
+            .await
+            .unwrap();
+        assert!(matches!(held, Parted::Held(_)));
+        assert_eq!(staging_open(&service), 0);
     });
 }
 

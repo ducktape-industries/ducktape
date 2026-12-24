@@ -162,6 +162,10 @@ impl<S> Paced<S> {
         self.class
     }
 
+    pub fn get_ref(&self) -> &S {
+        &self.inner
+    }
+
     /// The stream under the pacing, for what only the stream can do (a lane abandoning it).
     pub fn into_inner(self) -> S {
         self.inner

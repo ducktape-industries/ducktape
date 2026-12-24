@@ -14,12 +14,15 @@ use abi::chain::Frame;
 use abi::{AccountNumber, Origin, Refusal, Root, Scheme, role};
 use axum::body::HttpBody as _;
 use axum::extract::{Request, State};
+use axum::http::Extensions;
 use axum::http::request::Parts;
 use axum::middleware::Next;
 use axum::response::{IntoResponse as _, Response};
 use bytes::Bytes;
 use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::ed25519::PublicKey;
+use connections::http::Caller;
+use connections::{Held, Owner};
 use halo::Members;
 use host::Layer;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -94,8 +97,10 @@ pub(crate) struct Asker {
     turns: Arc<Turns>,
     signer: Option<Arc<Signer>>,
     bytes: usize,
-    /// It is waited for on a connection opened for it alone, so it is never refused for lack of room.
+    /// Whoever asked says nothing more until it is done, so it is never refused for lack of room.
     greeted: bool,
+    /// The connection it came over; nothing for one no connection of its own brought.
+    connection: Option<Held>,
 }
 
 struct Turn {
@@ -130,11 +135,12 @@ impl Turns {
             signer: None,
             bytes: REQUEST_HEAD_BYTES + body,
             greeted: false,
+            connection: None,
         }
     }
 
-    /// The ask a connection opens with and waits on. It is let go with its connection, so however many
-    /// wait, they are no more than the connections this node holds open already.
+    /// An ask a connection, or one stream of it, says and waits on before it says more. It is let go with
+    /// its connection, so however many wait, they are no more than this node counts as open already.
     pub(crate) fn greeted(self: &Arc<Self>) -> Asker {
         Asker {
             greeted: true,
@@ -264,6 +270,38 @@ impl Asker {
             Ok(checked)
         });
         Ok(proven.await?.map(|checked| (checked, own)))
+    }
+
+    /// The next ask of `body` bytes over the same connection.
+    pub(crate) fn asks(&self, body: usize) -> Asker {
+        Asker {
+            connection: self.connection.clone(),
+            ..self.turns.asked(body)
+        }
+    }
+
+    pub(crate) fn over(self, connection: &Held) -> Asker {
+        Asker {
+            connection: Some(connection.clone()),
+            ..self
+        }
+    }
+
+    pub(crate) fn connection(&self) -> Option<&Held> {
+        self.connection.as_ref()
+    }
+
+    /// Whoever asks has just proved it, so what their connection holds is counted as theirs. Only a proof
+    /// nobody else could have brought says so: a frame off the chain is anybody's to send again.
+    pub(crate) fn recognised(&self) {
+        let (Some(connection), Some(signer)) = (&self.connection, &self.signer) else {
+            return;
+        };
+        match self.turns.stands(signer).0 {
+            Party::Account(account) => connection.belongs(Owner::Account(account)),
+            Party::Node(key) => connection.belongs(Owner::Node(key)),
+            Party::Strangers | Party::Unmet => {}
+        }
     }
 
     /// The same ask from `key`, which something else than a signature proved.
@@ -456,12 +494,20 @@ pub(crate) async fn weighed(
     };
     let carried = usize::try_from(request.body().size_hint().lower());
     let body = carried.map_or(SUBMIT_BODY_BYTES, |bytes| bytes.min(SUBMIT_BODY_BYTES));
-    request.extensions_mut().insert(turns.asked(body));
+    let asker = came_over(request.extensions(), turns.asked(body));
+    request.extensions_mut().insert(asker);
     next.run(request).await
 }
 
 /// The asker of a request that came through [`weighed`]; one that did not weighs as the largest does.
 pub(crate) fn asker(parts: &Parts, turns: &Arc<Turns>) -> Asker {
     let weighed = parts.extensions.get::<Asker>().cloned();
-    weighed.unwrap_or_else(|| turns.asked(SUBMIT_BODY_BYTES))
+    weighed.unwrap_or_else(|| came_over(&parts.extensions, turns.asked(SUBMIT_BODY_BYTES)))
+}
+
+fn came_over(extensions: &Extensions, asker: Asker) -> Asker {
+    match Caller::found(extensions) {
+        Some(caller) => asker.over(caller.held()),
+        None => asker,
+    }
 }

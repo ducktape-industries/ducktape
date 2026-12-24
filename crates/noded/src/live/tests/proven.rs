@@ -72,6 +72,37 @@ fn a_member_announces_under_no_account_but_its_own_where_the_room_names_nodes() 
 }
 
 #[test]
+fn a_word_over_the_live_lane_waits_for_its_turn_in_a_flood_and_is_heard_after_it() {
+    runtime::Runner::default().start(|context| async move {
+        let ledger = Arc::new(Ledger::default());
+        let bob = seated(&ledger, 12, 43);
+        ledger.holds(&PrivateKey::from_seed(CHANGED), 50);
+        ledger.grant("room", None, Grant::all());
+        let turns = turns(1);
+        let node = node_in(turns.clone(), GENESIS, context.child("node"), 1, ledger);
+        let mut changed = Changed::member(&context, &node).await;
+        let (mut bob, _) = Client::open(&node, &bob).await;
+        bob.watch(1, namespace("room")).await;
+
+        let mut flood = Flood::of(&turns);
+        flood.fills(&Party::Strangers);
+        flood.fills(&Party::Unmet);
+        let unmet = flood.asks_of(&Party::Unmet);
+        announced(&mut changed.control, track("room", "voice/50"), 50).await;
+        while flood.asks_of(&Party::Unmet) == unmet {
+            tokio::task::yield_now().await;
+        }
+        flood.over().await;
+        assert_eq!(
+            bob.recv().await,
+            heard(track("room", "voice/50"), 50, true),
+            "a word that waited is not lost"
+        );
+        node.shutdown.send_replace(true);
+    });
+}
+
+#[test]
 fn a_member_is_sent_no_track_its_account_may_not_hear_where_the_room_names_nodes() {
     runtime::Runner::default().start(|context| async move {
         let ledger = Arc::new(Ledger::default());

@@ -25,6 +25,7 @@ commonware-p2p = { workspace = true }
 commonware-runtime = { workspace = true }
 commonware-stream = { workspace = true }
 commonware-utils = { workspace = true }
+connections = { workspace = true, features = ["http"] }
 consensus = { workspace = true }
 disk = { workspace = true, features = ["table"] }
 fluent31 = { workspace = true }

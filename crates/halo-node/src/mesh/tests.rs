@@ -560,6 +560,7 @@ fn node(context: &runtime::Context, seed: u64, udp: std::net::UdpSocket) -> Halo
         queues: halo::Queues::default(),
         reach: halo::Https::shared(),
         admission: Some(Arc::new(Introduced)),
+        connections: Arc::default(),
     };
     Halo::start(context, PrivateKey::from_seed(seed), config).unwrap()
 }
@@ -632,6 +633,7 @@ async fn goes_past_the_peer_that_answers_first(
         tunnels,
         watch::channel(0).0,
         &reach,
+        Arc::default(),
     );
     let answers_late = async {
         first.linked(&key(3)).await;
@@ -690,6 +692,7 @@ fn a_halo_no_validator_answered_is_not_held_by_a_member_that_is_behind() {
             tunnels,
             watch::channel(0).0,
             &reach,
+            Arc::default(),
         );
         let links_late = async {
             asks.recv().await.unwrap();

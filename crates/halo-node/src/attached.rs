@@ -8,12 +8,13 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::Message;
 use axum::extract::{OriginalUri, Request, State};
 use axum::http::header::SEC_WEBSOCKET_PROTOCOL;
 use axum::http::{HeaderMap, HeaderName, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
+use connections::http::{Socket, Upgrade};
 use futures::{SinkExt as _, StreamExt as _};
 use node_client::Client;
 use node_client::wire::{READ_HEADER, SESSION_MESSAGE_BYTES, SOCKET_PROTOCOL, read_pass, route};
@@ -44,7 +45,7 @@ async fn socket(
     State(attached): State<Arc<Attached>>,
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
-    upgrade: WebSocketUpgrade,
+    upgrade: Upgrade,
 ) -> Response {
     let at = uri.path_and_query().map_or(uri.path(), |at| at.as_str());
     let url = format!("{}{at}", attached.source.base().replacen("http", "ws", 1));
@@ -53,8 +54,7 @@ async fn socket(
     let protocols = said(SEC_WEBSOCKET_PROTOCOL.as_str());
     let pass = read_pass(said(READ_HEADER), protocols, uri.query()).map(str::to_owned);
     upgrade
-        .max_message_size(SESSION_MESSAGE_BYTES)
-        .max_frame_size(SESSION_MESSAGE_BYTES)
+        .most(SESSION_MESSAGE_BYTES)
         .protocols([SOCKET_PROTOCOL])
         .on_upgrade(move |socket| relayed_socket(socket, source, url, pass))
 }
@@ -109,7 +109,7 @@ impl Attached {
     }
 }
 
-async fn relayed_socket(mut socket: WebSocket, source: Client, url: String, pass: Option<String>) {
+async fn relayed_socket(mut socket: Socket, source: Client, url: String, pass: Option<String>) {
     let unbounded = WebSocketConfig {
         max_message_size: None,
         max_frame_size: None,

@@ -18,8 +18,11 @@
 #   crates/blob/       — blobs: the content-addressed store, the blobs program's
 #                        contract, and (feature `node`) how a node gathers,
 #                        serves and receipts them over halo
-#   crates/networking/ — halo: the network between members, off consensus
-#                        (QUIC links, the egress pacer and its classes);
+#   crates/networking/ — connections: what everything connected to this
+#                        computer has it hold, and who is let go when that is
+#                        more than it has left; halo: the network between
+#                        members, off consensus (QUIC links, the egress pacer
+#                        and its classes);
 #                        live-wire: the types a client and a node speak
 #                        live tracks in; delivery: age ephemeral request,
 #                        seal and accept, the one way a secret reaches a
@@ -73,6 +76,7 @@ members = [
     "crates/ducklink",
     "crates/gitcore",
     "crates/program-client",
+    "crates/networking/connections",
     "crates/networking/halo",
     "crates/networking/live-wire",
     "crates/networking/delivery",
@@ -213,6 +217,7 @@ sandbox = { path = "crates/sandbox" }
 noded = { path = "crates/noded" }
 halo-node = { path = "crates/halo-node" }
 git-remote-duck = { path = "crates/git-remote-duck" }
+connections = { path = "crates/networking/connections" }
 halo = { path = "crates/networking/halo" }
 halo-lane = { path = "crates/networking/halo-lane" }
 # the live wire: what a client and a node say over QUIC or a websocket to

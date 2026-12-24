@@ -5,7 +5,7 @@ pub(crate) use traffic::HttpLog;
 pub use traffic::HttpTraffic;
 
 use std::collections::BTreeSet;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -15,13 +15,15 @@ use abi::chain::Frame;
 use abi::{BlobId, ProgramId, Refusal, reason, role};
 use axum::Router;
 use axum::body::{Body, Bytes, HttpBody as _};
-use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code};
-use axum::extract::{ConnectInfo, FromRequest, MatchedPath, Path, RawQuery, Request};
+use axum::extract::ws::{CloseFrame, Message, close_code};
+use axum::extract::{FromRequest, MatchedPath, Path, RawQuery, Request};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Version};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, get, post};
 use axum::serve::ListenerExt as _;
 use borsh::BorshSerialize;
+use connections::Connections;
+use connections::http::{Caller, Listening, Port, Socket, Upgrade};
 use futures::pin_mut;
 use futures::{SinkExt as _, StreamExt as _};
 use http_body_util::{BodyExt as _, LengthLimitError, Limited};
@@ -82,6 +84,10 @@ impl Rpc {
             daemon.dir.clone(),
             daemon.tips.subscribe(),
         ));
+        runtime.spawn(measuring(
+            daemon.halo.connections().clone(),
+            daemon.tips.subscribe(),
+        ));
         runtime.spawn(changes::fan(fanout));
         runtime.spawn(crate::census::census(
             daemon.network.epoch_length,
@@ -90,7 +96,12 @@ impl Rpc {
         ));
         for _ in 0..threads {
             let door = listener.try_clone()?;
-            runtime.spawn(accepting(door, router.clone(), daemon.shutdown.subscribe()));
+            runtime.spawn(accepting(
+                door,
+                daemon.halo.connections().clone(),
+                router.clone(),
+                daemon.shutdown.subscribe(),
+            ));
         }
         Ok(Rpc(Some(runtime)))
     }
@@ -100,8 +111,17 @@ impl Rpc {
     }
 }
 
+/// Measures what the computer has left at each block, since the node's own files and memory grow with
+/// them.
+async fn measuring(connections: Arc<Connections>, mut tips: tokio::sync::watch::Receiver<u64>) {
+    while tips.changed().await.is_ok() {
+        connections.measure();
+    }
+}
+
 async fn accepting(
     door: std::net::TcpListener,
+    connections: Arc<Connections>,
     router: Router,
     mut down: tokio::sync::watch::Receiver<bool>,
 ) {
@@ -117,9 +137,13 @@ async fn accepting(
             tracing::debug!(target: "ducktape::http", %error, "a connection keeps nagle");
         }
     });
-    let served = axum::serve(
+    let port = Port {
         listener,
-        router.into_make_service_with_connect_info::<SocketAddr>(),
+        connections,
+    };
+    let served = axum::serve(
+        Listening(port),
+        router.into_make_service_with_connect_info::<Caller>(),
     )
     .with_graceful_shutdown(async move {
         let _ = down.wait_for(|down| *down).await;
@@ -204,7 +228,12 @@ fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
         ))
         .with_state(daemon);
     let routes = web.served(routes).layer(node_home::cors());
-    session::sessioned(outward(routes, http), following)
+    called(session::sessioned(outward(routes, http), following))
+}
+
+/// Every door's router, with what its connections hold counted.
+pub(crate) fn called(routes: Router) -> Router {
+    routes.layer(axum::middleware::from_fn(connections::http::carried))
 }
 
 fn outward(routes: Router, http: HttpLog) -> Router {
@@ -295,6 +324,7 @@ fn api<E: Context>(daemon: &Arc<Daemon<E>>) -> Router<Arc<Daemon<E>>> {
             crate::loans::lent,
         ))
         .merge(uploads)
+        .layer(axum::middleware::from_fn(connections::http::whole))
 }
 
 fn shared_blob_reads<S: Clone + Send + Sync + 'static>(
@@ -349,7 +379,7 @@ pub(crate) fn halo_lane_router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
             timed::<E>,
         ))
         .with_state(daemon);
-    session::sessioned(outward(routes, http), following)
+    called(session::sessioned(outward(routes, http), following))
 }
 
 struct Following<E: Context>(Arc<Daemon<E>>);
@@ -366,20 +396,29 @@ impl<E: Context> session::Followed for Following<E> {
     }
 
     fn follow(&self, writing: Arc<Writing>, asked: session::Asked) -> session::Telling {
-        let session::Asked { pass, follow, asks } = asked;
+        let session::Asked {
+            caller,
+            pass,
+            follow,
+            kept,
+            asks,
+        } = asked;
         let daemon = self.0.clone();
         let telling = async move {
-            let Pass { reader, asker } =
-                match Pass::checked(&daemon, daemon.turns.asked(0), pass).await {
-                    Ok(pass) => pass,
-                    Err(refused) => return session::refused(refused).await,
-                };
+            let asker = daemon.turns.asked(0).over(caller.held());
+            let Pass { reader, asker } = match Pass::checked(&daemon, asker, pass).await {
+                Ok(pass) => pass,
+                Err(refused) => return session::refused(refused).await,
+            };
             let ctx = match Ctx::of(&daemon, asker) {
                 Ok(ctx) => ctx,
                 Err(error) => return session::refused(failed::<()>(error).into_response()).await,
             };
             match watched(ctx, writing, follow, reader).await {
-                Ok(watching) => session::followed(|line| shared(line, asks, watching)),
+                Ok(watching) => session::followed(caller.held(), |line| {
+                    drop(kept);
+                    shared(line, asks, watching)
+                }),
                 Err(refused) => session::refused(refused).await,
             }
         };
@@ -558,21 +597,38 @@ fn holds_closed(ended: &AtomicU64, height: u64) {
     }
 }
 
+/// A request's body whole, its connection's for as long as anybody holds it.
 struct Capped<const MAX: usize = SUBMIT_BODY_BYTES>(Bytes);
 
 impl<S: Send + Sync, const MAX: usize> FromRequest<S> for Capped<MAX> {
     type Rejection = Reply<()>;
 
     async fn from_request(request: Request, _: &S) -> Result<Self, Reply<()>> {
-        let read = Limited::new(request.into_body(), MAX).collect().await;
-        match read {
-            Ok(body) => Ok(Capped(body.to_bytes())),
-            Err(error) if error.is::<LengthLimitError>() => Err(Reply::Refused(Refusal::new(
-                reason::CAPACITY,
-                format!("the request is over the {MAX} bytes this route reads"),
-            ))),
-            Err(error) => Err(cut(error)),
-        }
+        let caller = Caller::found(request.extensions()).unwrap_or_default();
+        let (kept, body) = arrived(&caller, request.into_body(), MAX).await?;
+        Ok(Capped(kept.with(body)))
+    }
+}
+
+/// A body whole, and what its connection is counted for it.
+async fn arrived(
+    caller: &Caller,
+    body: Body,
+    most: usize,
+) -> Result<(connections::Kept, Bytes), Reply<()>> {
+    let mut kept = caller.held().keeps(0);
+    let arriving = body.map_frame(|frame| {
+        kept.more(frame.data_ref().map_or(0, Bytes::len) as u64);
+        frame
+    });
+    let read = Limited::new(arriving, most).collect().await;
+    match read {
+        Ok(body) => Ok((kept, body.to_bytes())),
+        Err(error) if error.is::<LengthLimitError>() => Err(Reply::Refused(Refusal::new(
+            reason::CAPACITY,
+            format!("the request is over the {most} bytes this route reads"),
+        ))),
+        Err(error) => Err(cut(error)),
     }
 }
 
@@ -584,8 +640,9 @@ pub(crate) async fn measured(request: Request) -> Result<Request, Reply<()>> {
         return Ok(request);
     }
     let (head, body) = request.into_parts();
-    let Capped(read): Capped = Capped::from_request(Request::new(body), &()).await?;
-    Ok(Request::from_parts(head, Body::from(read)))
+    let caller = Caller::found(&head.extensions).unwrap_or_default();
+    let (_kept, read) = arrived(&caller, body, SUBMIT_BODY_BYTES).await?;
+    Ok(Request::from_parts(head, caller.waiting(read)))
 }
 
 fn cut(error: impl std::fmt::Display) -> Reply<()> {
@@ -1155,6 +1212,7 @@ async fn put<E: Context>(
         Ok(put) => put,
         Err(unput) => return unput.reply(),
     };
+    let _staging = unread.caller().held().keeps_files(1);
     let staged = match unread
         .blobs()
         .stage(&put.entries, &mut body, put.last_landing)
@@ -1288,6 +1346,7 @@ async fn put_part<E: Context>(
             ));
         }
     };
+    let _staging = unread.caller().held().keeps_files(1);
     let parted = unread
         .blobs()
         .stage_part(put.id, &put.entries, from, &mut body, put.last_landing)
@@ -1394,7 +1453,8 @@ async fn verified_put<E: Context>(
     unread: &UnreadCtx<E>,
     body: &mut (impl tokio::io::AsyncRead + Unpin),
 ) -> Result<VerifiedPut, Unput> {
-    let frame = framed_put(body).await.map_err(Unput::Refused)?;
+    let held = unread.caller().held();
+    let frame = framed_put(held, body).await.map_err(Unput::Refused)?;
     let proven = unread.proven(frame.clone()).await;
     let (submission, asker) = proven.map_err(Unput::Failed)?.map_err(Unput::Refused)?;
     let ctx = unread.read(asker.clone()).map_err(Unput::Failed)?;
@@ -1412,6 +1472,7 @@ async fn verified_put<E: Context>(
         .fresh(&submission)
         .map_err(|error| Unput::Failed(error.into()))?;
     fresh.map_err(Unput::Refused)?;
+    asker.recognised();
     Ok(VerifiedPut {
         asker,
         frame,
@@ -1438,7 +1499,10 @@ async fn submit_staged<E: Context>(
     taken(submitted)
 }
 
-async fn framed_put(body: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result<Bytes, Refusal> {
+async fn framed_put(
+    held: &connections::Held,
+    body: &mut (impl tokio::io::AsyncRead + Unpin),
+) -> Result<Bytes, Refusal> {
     use tokio::io::AsyncReadExt as _;
     let unread = |error: std::io::Error| {
         Refusal::new(
@@ -1454,9 +1518,10 @@ async fn framed_put(body: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result<By
             format!("the put frame is {len} bytes and a frame is at most {SUBMIT_BYTES}"),
         ));
     }
+    let kept = held.keeps(len as u64);
     let mut frame = vec![0u8; len];
     body.read_exact(&mut frame).await.map_err(unread)?;
-    Ok(Bytes::from(frame))
+    Ok(kept.with(Bytes::from(frame)))
 }
 
 fn put_entries(
@@ -1549,7 +1614,7 @@ async fn changes<E: Context>(
     Path(program): Path<ProgramId>,
     RawQuery(query): RawQuery,
     Pass { reader, asker }: Pass,
-    upgrade: WebSocketUpgrade,
+    upgrade: Upgrade,
 ) -> Response {
     let ctx = ctx.asked_by(asker);
     if let Err(refused) = admitted(&ctx, reader, &Reading::Program(&program)).await {
@@ -1571,7 +1636,7 @@ async fn watching<E: Context>(
     Path(program): Path<ProgramId>,
     RawQuery(query): RawQuery,
     Pass { reader, asker }: Pass,
-    upgrade: WebSocketUpgrade,
+    upgrade: Upgrade,
 ) -> Response {
     let ctx = ctx.asked_by(asker);
     let follow = match followed(query.as_deref(), program) {
@@ -1631,7 +1696,7 @@ fn asked(query: Option<&str>, word: &str) -> bool {
     query.is_some_and(|query| query.split('&').any(|asked| asked == word))
 }
 
-async fn heads<E: Context>(ctx: Ctx<E>, upgrade: WebSocketUpgrade) -> Response {
+async fn heads<E: Context>(ctx: Ctx<E>, upgrade: Upgrade) -> Response {
     let subscription = ctx.subscribe_heads();
     upgrade
         .protocols([SOCKET_PROTOCOL])
@@ -1646,7 +1711,7 @@ enum Next {
     Ended,
 }
 
-async fn stream(socket: WebSocket, subscription: Subscription) {
+async fn stream(socket: Socket, subscription: Subscription) {
     let (client, frames) = socket.split();
     streamed(client, frames, subscription).await
 }
@@ -2230,7 +2295,7 @@ async fn metrics<E: Context>(ctx: Ctx<E>) -> Response {
     }
 }
 
-async fn p2p<E: Context>(ctx: Ctx<E>, upgrade: WebSocketUpgrade) -> Response {
+async fn p2p<E: Context>(ctx: Ctx<E>, upgrade: Upgrade) -> Response {
     let mesh = ctx.mesh();
     upgrade.on_upgrade(move |socket| crate::transport::inbound_websocket(socket, mesh))
 }
@@ -2259,36 +2324,35 @@ async fn lane_call<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<Vec<u
     }
 }
 
-async fn live_socket<E: Context>(ctx: Ctx<E>, upgrade: WebSocketUpgrade) -> Response {
+async fn live_socket<E: Context>(ctx: Ctx<E>, upgrade: Upgrade) -> Response {
     let live = ctx.live();
     crate::live::ws_upgrade(upgrade).on_upgrade(move |socket| live.serve_ws(socket))
 }
 
-async fn halo_relay<E: Context>(
-    ctx: Ctx<E>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    upgrade: WebSocketUpgrade,
-) -> Response {
-    let from = peer.ip().to_canonical();
-    ctx.halo().relaying().upgraded(upgrade, Some(from))
+async fn halo_relay<E: Context>(ctx: Ctx<E>, upgrade: Upgrade) -> Response {
+    ctx.halo().relaying().upgraded(upgrade)
 }
 
 const CLIENT_IP: &str = "cf-connecting-ip";
 
-async fn seen(ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap) -> String {
-    seen_from(&headers, peer).to_string()
+async fn seen(caller: Caller, headers: HeaderMap) -> Response {
+    let Some(peer) = caller.peer() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    seen_from(&headers, peer.ip()).to_string().into_response()
 }
 
-fn seen_from(headers: &HeaderMap, peer: SocketAddr) -> IpAddr {
+fn seen_from(headers: &HeaderMap, peer: IpAddr) -> IpAddr {
     headers
         .get(CLIENT_IP)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.trim().parse().ok())
-        .unwrap_or(peer.ip().to_canonical())
+        .unwrap_or(peer.to_canonical())
 }
 
 #[cfg(test)]
 mod tests {
+    mod half_sent;
     mod zstd_batches;
 
     use std::collections::BTreeMap;
@@ -2587,13 +2651,12 @@ mod tests {
         let router = Router::new().route(halo::SEEN_ROUTE, get(seen));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(
-                listener,
-                router.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .await
-        });
+        let port = Port {
+            listener,
+            connections: Arc::default(),
+        };
+        let router = router.into_make_service_with_connect_info::<Caller>();
+        tokio::spawn(async move { axum::serve(Listening(port), router).await });
         let url = format!("http://{address}{}", halo::SEEN_ROUTE);
         let client = reqwest::Client::new();
         let mut answers = Vec::new();

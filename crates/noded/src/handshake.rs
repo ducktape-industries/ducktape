@@ -6,7 +6,10 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
+use commonware_codec::varint::UInt;
+use commonware_codec::{EncodeSize as _, FixedSize as _};
+use commonware_cryptography::ed25519::{PrivateKey, PublicKey, Signature};
+use commonware_cryptography::handshake::sake::SynAck;
 use commonware_cryptography::{ChaCha20Poly1305, transcript::Transcript};
 use commonware_runtime::{Clock, Sink, Stream};
 use commonware_stream::{Handshake, cups, sake};
@@ -19,6 +22,14 @@ const ANY_CLOCK: Duration = Duration::from_millis(u64::MAX);
 type Told = Arc<dyn Dates + Send + Sync>;
 
 pub(crate) type Upgrade = cups::Cups<Dated, ChaCha20Poly1305>;
+
+/// How long the mesh's answer to a greeting is. It writes more only to a peer it knows, which signed for
+/// this very handshake.
+pub(crate) fn answer_bytes() -> usize {
+    let answer = SynAck::<Signature>::SIZE;
+    let length = u32::try_from(answer).expect("a handshake's answer is short");
+    UInt(length).encode_size() + answer
+}
 
 pub(crate) fn upgrade(signer: PrivateKey, dates: impl Dates + Send + Sync + 'static) -> Upgrade {
     dated(signer, dates, ANY_CLOCK, ANY_CLOCK)

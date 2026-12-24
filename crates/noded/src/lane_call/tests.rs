@@ -44,6 +44,7 @@ fn started(context: &runtime::Context, seed: u64) -> (Arc<Halo>, Seat) {
         reach: ::halo::Https::shared(),
         queues: Queues::default(),
         admission: None,
+        connections: Arc::default(),
     };
     let halo = Arc::new(Halo::start(context, identity, config).unwrap());
     halo.plane().lanes(table());

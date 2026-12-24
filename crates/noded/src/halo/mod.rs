@@ -1,13 +1,14 @@
 //! The halo lane: a halo node, or an app that reached this node through a coordinator, speaks to it
 //! only over halo, so this node serves its API (`server::api`) on the `ducktape/halo` lane, each halo
-//! stream one HTTP connection, without what `server::router` adds at the node's own address.
+//! stream one HTTP connection, without what `server::router` adds at the node's own address. What it
+//! holds is its link's.
 use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
 
 use ::halo::{Halo, Transport};
 use ::halo_lane::LANE;
-use commonware_cryptography::ed25519::PublicKey;
+use connections::http::{Caller, Door, Listening};
 
 use crate::{Context, Daemon, Result};
 
@@ -15,29 +16,23 @@ const TARGET: &str = "ducktape::halo";
 
 pub(crate) type Lane = Arc<::halo::Streams<Arc<::halo::Links>>>;
 
-type Connection = Pin<Box<::halo::Paced<<Arc<::halo::Links> as Transport>::Stream>>>;
+type Stream = Pin<Box<::halo::Paced<<Arc<::halo::Links> as Transport>::Stream>>>;
 
 pub(crate) fn bind(halo: &Halo, backlog: NonZeroUsize) -> Result<Lane> {
     Ok(Arc::new(halo.plane().streams(LANE, backlog.get())?))
 }
 
-struct Connections(Lane);
+struct LaneDoor(Lane);
 
-impl axum::serve::Listener for Connections {
-    type Io = Connection;
-    type Addr = PublicKey;
+impl Door for LaneDoor {
+    type Io = Stream;
 
-    async fn accept(&mut self) -> (Connection, PublicKey) {
+    async fn accept(&mut self) -> (Stream, Caller) {
         let Some(inbound) = self.0.accept().await else {
             return std::future::pending().await;
         };
-        (Box::pin(inbound.stream), inbound.from)
-    }
-
-    fn local_addr(&self) -> std::io::Result<PublicKey> {
-        Err(std::io::Error::other(
-            "a halo lane has no address of its own",
-        ))
+        let caller = Caller::of(inbound.stream.get_ref().held().clone(), None);
+        (Box::pin(inbound.stream), caller)
     }
 }
 
@@ -48,7 +43,8 @@ pub(crate) fn spawn<E: Context>(daemon: Arc<Daemon<E>>, rpc: tokio::runtime::Han
 }
 
 pub(crate) async fn served(lane: Lane, router: axum::Router) {
-    if let Err(error) = axum::serve(Connections(lane), router).await {
+    let router = router.into_make_service_with_connect_info::<Caller>();
+    if let Err(error) = axum::serve(Listening(LaneDoor(lane)), router).await {
         tracing::error!(
             target: TARGET,
             event = "halo_lane_stopped",

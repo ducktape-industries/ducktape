@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use abi::{ProgramId, Roles};
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
+use connections::Connections;
 use futures::future::{BoxFuture, select_ok};
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt as _, Stream, StreamExt};
@@ -89,6 +90,7 @@ impl Mesh {
         tunnels: [Tunnel; 2],
         moving: watch::Sender<u64>,
         reach: &Reaching,
+        connections: Arc<Connections>,
     ) -> Result<Mesh> {
         let config = halo::Config {
             chain: chain_id,
@@ -97,6 +99,7 @@ impl Mesh {
             queues: halo::Queues::default(),
             reach: halo::Https::shared(),
             admission: Some(Arc::new(Introduced)),
+            connections,
         };
         let halo = Halo::start(context, key.clone(), config)
             .map_err(|error| node_home::Error::Address(format!("--halo: {error}")))?;

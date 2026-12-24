@@ -846,6 +846,7 @@ async fn read_forward(stream: &mut Stream) -> Option<Heard<Forward>> {
     loop {
         let len = stream.read_u32_le().await.ok()?;
         let read = len.min(FORWARD_BYTES);
+        let _arriving = stream.get_ref().held().keeps(read.into());
         let mut bytes = vec![0u8; read as usize];
         stream.read_exact(&mut bytes).await.ok()?;
         let mut over = stream.take((len - read).into());

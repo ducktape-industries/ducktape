@@ -8,8 +8,10 @@ use std::time::Instant;
 
 use abi::{Entry, Origin, ProgramId, Refusal, Scan, reason};
 use axum::body::Bytes;
-use axum::extract::ws::{CloseFrame, Message, WebSocket, close_code};
+use axum::extract::ws::{CloseFrame, Message, close_code};
 use commonware_cryptography::{Hasher as _, Sha256, sha256};
+use connections::http::Socket;
+use connections::{Held, Kept};
 use futures::channel::mpsc;
 use futures::stream::{BoxStream, SplitSink, SplitStream};
 use futures::{SinkExt as _, Stream, StreamExt as _, pin_mut};
@@ -101,6 +103,15 @@ impl Follow {
         }
     }
 
+    /// What it takes to keep it.
+    fn bytes(&self) -> usize {
+        let prefixes = match &self.writes {
+            Writes::Every => 0,
+            Writes::Under(prefixes) => prefixes.iter().map(Vec::len).sum(),
+        };
+        self.program.len() + self.reader.len() + prefixes
+    }
+
     fn narrows(&self) -> bool {
         matches!(self.writes, Writes::Under(_))
     }
@@ -149,10 +160,13 @@ struct Standing {
     sent: Option<sha256::Digest>,
 }
 
+/// The queries that stand, and what its connection keeps here for them and for the follow itself.
 #[derive(Default)]
 struct Queries {
     standing: BTreeMap<u32, Standing>,
     bytes: usize,
+    follow: usize,
+    kept: Option<Kept>,
 }
 
 enum Ran {
@@ -199,7 +213,7 @@ pub(crate) trait Line: Send {
 }
 
 struct Alone {
-    client: SplitSink<WebSocket, Message>,
+    client: SplitSink<Socket, Message>,
     writing: Arc<Writing>,
 }
 
@@ -223,7 +237,10 @@ impl Line for Alone {
 }
 
 /// A follow's place on a session, whose heads say the node is alive while the follow has nothing to say.
-pub(crate) struct Shared(pub(crate) mpsc::Sender<Vec<u8>>);
+pub(crate) struct Shared {
+    pub(crate) line: mpsc::Sender<Vec<u8>>,
+    pub(crate) held: Held,
+}
 
 impl Line for Shared {
     async fn say(&mut self, said: Said) -> Result<(), Gone> {
@@ -231,7 +248,8 @@ impl Line for Shared {
             return Ok(());
         };
         let pushed = abi::encode(&pushed);
-        self.0.send(pushed).await.map_err(|_| Gone)
+        let _untaken = self.held.keeps(pushed.len() as u64);
+        self.line.send(pushed).await.map_err(|_| Gone)
     }
 }
 
@@ -246,7 +264,7 @@ struct Following<E: Context, L: Line> {
     asker: Asker,
 }
 
-pub(crate) async fn serve<E: Context>(socket: WebSocket, watching: Watching<E>) {
+pub(crate) async fn serve<E: Context>(socket: Socket, watching: Watching<E>) {
     let (client, mut frames) = socket.split();
     let writing = watching.pull.writing.clone();
     let mut following = Following::of(Alone { client, writing }, watching);
@@ -287,7 +305,7 @@ impl<E: Context> From<Watch> for Next<E> {
 }
 
 impl<E: Context> Following<E, Alone> {
-    async fn close(mut self, closing: CloseFrame, frames: SplitStream<WebSocket>) {
+    async fn close(mut self, closing: CloseFrame, frames: SplitStream<Socket>) {
         let stopping = self.stopping;
         let close = self.line.send(Message::Close(Some(closing)));
         let closed = async {
@@ -315,11 +333,12 @@ impl<E: Context, L: Line> Following<E, L> {
             follow,
             asker,
         } = watching;
+        let queries = Queries::of(follow.bytes(), asker.connection());
         Following {
             line,
             pull,
             daemon,
-            queries: Queries::default(),
+            queries,
             stopping: false,
             seed: follow.owed(),
             follow,
@@ -366,6 +385,8 @@ impl<E: Context, L: Line> Following<E, L> {
             writes,
             written,
             closes,
+            bytes: _,
+            kept: _until_said,
         } = merged;
         if let Err(flow) = self.still_reads().await {
             return pulled_on(flow);
@@ -519,7 +540,10 @@ impl<E: Context, L: Line> Following<E, L> {
         let height = reading.height();
         let step = reading.step();
         let first = match self.queries.room(frame.len()) {
-            Ok(()) => asked_first(&self.daemon, newest, reading, layer, frame).await,
+            Ok(()) => {
+                let asker = self.asker.asks(frame.len());
+                asked_first(&self.daemon, asker, newest, reading, layer, frame).await
+            }
             Err(refusal) => Ok(Err(refusal)),
         };
         let Ok(first) = first else {
@@ -663,6 +687,21 @@ fn decoded<E: Context>(bytes: &[u8]) -> Next<E> {
 }
 
 impl Queries {
+    fn of(follow: usize, connection: Option<&Held>) -> Queries {
+        Queries {
+            follow,
+            kept: connection.map(|held| held.keeps(follow as u64)),
+            ..Queries::default()
+        }
+    }
+
+    fn count(&mut self) {
+        let bytes = self.follow + self.bytes;
+        if let Some(kept) = &mut self.kept {
+            kept.set(bytes as u64);
+        }
+    }
+
     fn room(&self, frame: usize) -> Result<(), Refusal> {
         let too_many = self.standing.len() >= MOST_LISTED as usize;
         let too_large = self.bytes + frame > SUBMIT_BODY_BYTES;
@@ -680,11 +719,13 @@ impl Queries {
         self.let_go(id);
         self.bytes += standing.asked.payload.len();
         self.standing.insert(id, standing);
+        self.count();
     }
 
     fn let_go(&mut self, id: u32) {
         if let Some(gone) = self.standing.remove(&id) {
             self.bytes -= gone.asked.payload.len();
+            self.count();
         }
     }
 }
@@ -693,12 +734,12 @@ impl Queries {
 /// that finds no room, since what is not proven cannot stand.
 async fn asked_first<E: Context>(
     daemon: &Daemon<E>,
+    asker: Asker,
     newest: Arc<View<E>>,
     reading: Reading<E>,
     layer: Layer,
     frame: Vec<u8>,
 ) -> crate::Result<Result<(Asked, Ran), Refusal>> {
-    let asker = daemon.turns.asked(frame.len());
     let check = |frame: Bytes, network: &[u8]| node::verify_query(&frame, network);
     let (submission, asker) = match daemon.proven(&asker, frame.into(), check).await? {
         Ok(proven) => proven,
@@ -707,7 +748,10 @@ async fn asked_first<E: Context>(
     let fresh = reading.source().fresh(&submission);
     let asked = Asked::of(submission, asker);
     let ran = match fresh {
-        Ok(Ok(())) => run_in_turn(newest, reading, layer, daemon.now(), asked.clone()).await,
+        Ok(Ok(())) => {
+            asked.asker.recognised();
+            run_in_turn(newest, reading, layer, daemon.now(), asked.clone()).await
+        }
         Ok(Err(refusal)) => return Ok(Err(refusal)),
         Err(_) => Ran::Moved(None),
     };
@@ -837,6 +881,7 @@ mod tests {
 
     use abi::Entry;
     use axum::extract::ws::Message;
+    use connections::http::Caller;
     use futures::StreamExt as _;
 
     use super::{
@@ -877,7 +922,8 @@ mod tests {
     #[tokio::test]
     async fn a_follow_on_a_session_says_what_moved_and_nothing_at_a_quiet_block() {
         let (line, mut told) = futures::channel::mpsc::channel(1);
-        let mut line = Shared(line);
+        let held = Caller::default().held().clone();
+        let mut line = Shared { line, held };
         assert!(line.say(Said::Quiet(1)).await.is_ok());
         let seeded = Pushed::Seeded { height: 2 };
         assert!(line.say(Said::Pushed(seeded.clone())).await.is_ok());

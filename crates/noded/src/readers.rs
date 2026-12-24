@@ -250,7 +250,11 @@ async fn passed<E: Context>(
         Err(refusal) => return Ok(Err(refusal)),
     };
     let fresh = daemon.view()?.source().fresh(&submission)?;
-    Ok(fresh.map(|()| Pass {
+    if let Err(refusal) = fresh {
+        return Ok(Err(refusal));
+    }
+    asker.recognised();
+    Ok(Ok(Pass {
         reader: submission.signer,
         asker,
     }))

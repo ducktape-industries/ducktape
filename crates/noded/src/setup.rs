@@ -22,6 +22,7 @@ use axum::response::Response;
 use axum::routing::get;
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
+use connections::http::{Caller, Door, Listening, Port};
 use node_seal::SetupCode;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -33,6 +34,7 @@ use crate::catalog::online::{Fetch, Online};
 use crate::founder::words::{Both, Phrase, fault, phrase, unread};
 use crate::founder::{Ended, Founder, Host, NO_NETWORK, Naming, Node, Opening, Procedure as _};
 use crate::founding::{Founding, Validator};
+use crate::server::called;
 use crate::wire::{SetupAnswer, SetupAsk, route};
 use crate::{Context, Error, LoadConfig, Result};
 
@@ -109,9 +111,14 @@ pub async fn set_up<E: Context>(
         .with_state(reached)
         .merge(crate::founder::channel::routes(code, answer));
     let lane = crate::halo::bind(&reach, LoadConfig::default().halo_lane_backlog)?;
-    let lane = tokio::spawn(crate::halo::served(lane, routes.clone()));
+    let lane = tokio::spawn(crate::halo::served(lane, called(routes.clone())));
     let routes = routes.layer(map_response(last_on_its_connection));
-    let server = Server::start(listener, web.served(routes).layer(node_home::cors()));
+    let app = called(web.served(routes).layer(node_home::cors()));
+    let port = Port {
+        listener,
+        connections: reach.connections().clone(),
+    };
+    let server = Server::start(port, app);
     let published = crate::founding::published(halo);
     let online = Arc::new(Online::new(
         crate::catalog::online::published(),
@@ -229,18 +236,18 @@ struct Server {
 }
 
 impl Server {
-    fn start(listener: TcpListener, app: Router) -> Server {
+    fn start(port: Port<TcpListener>, app: Router) -> Server {
         let (stop, stopping) = oneshot::channel::<()>();
         let (open, shut) = oneshot::channel::<()>();
-        let door = Door {
-            listener,
-            _open: open,
-        };
+        let door = SetupDoor { port, _open: open };
+        let app = app.into_make_service_with_connect_info::<Caller>();
         let serving = tokio::spawn(async move {
             let stopped = async {
                 stopping.await.ok();
             };
-            axum::serve(door, app).with_graceful_shutdown(stopped).await
+            axum::serve(Listening(door), app)
+                .with_graceful_shutdown(stopped)
+                .await
         });
         Server {
             stop,
@@ -259,21 +266,16 @@ impl Server {
 }
 
 /// The server's listener, whose drop is what `Server::shut` waits for.
-struct Door {
-    listener: TcpListener,
+struct SetupDoor {
+    port: Port<TcpListener>,
     _open: oneshot::Sender<()>,
 }
 
-impl axum::serve::Listener for Door {
+impl Door for SetupDoor {
     type Io = TcpStream;
-    type Addr = SocketAddr;
 
-    async fn accept(&mut self) -> (TcpStream, SocketAddr) {
-        axum::serve::Listener::accept(&mut self.listener).await
-    }
-
-    fn local_addr(&self) -> std::io::Result<SocketAddr> {
-        self.listener.local_addr()
+    async fn accept(&mut self) -> (TcpStream, Caller) {
+        self.port.accept().await
     }
 }
 
@@ -433,6 +435,7 @@ fn reaching<E: Context>(
         reach: ::halo::Https::shared(),
         queues: ::halo::Queues::default(),
         admission: Some(Arc::new(admission)),
+        connections: halo_node::connections(),
     };
     let halo = Halo::start(&context.child("setup_halo"), identity.clone(), config)
         .map_err(|error| Error::Address(format!("the setup halo: {error}")))?;
@@ -536,6 +539,13 @@ mod tests {
     use crate::founder::words::{Phrase, phrase};
     use crate::wire::{SetupAnswer, SetupAsk, Watching};
 
+    fn unbounded(listener: TcpListener) -> super::Port<TcpListener> {
+        super::Port {
+            listener,
+            connections: Default::default(),
+        }
+    }
+
     const ASK: &[u8] = b"POST /ask HTTP/1.1\r\nhost: node\r\ncontent-length: 0\r\n\r\n";
 
     #[tokio::test]
@@ -554,7 +564,7 @@ mod tests {
         let routes = Router::new()
             .route("/ask", post(ask))
             .layer(map_response(super::last_on_its_connection));
-        let setup = super::Server::start(TcpListener::from_std(port).unwrap(), routes);
+        let setup = super::Server::start(unbounded(TcpListener::from_std(port).unwrap()), routes);
         let mut watching = TcpStream::connect(address).await.unwrap();
         watching.write_all(ASK).await.unwrap();
         taken.recv().await.unwrap();
@@ -582,7 +592,7 @@ mod tests {
         let routes = Router::new()
             .route("/ask", post(|| async {}))
             .layer(map_response(super::last_on_its_connection));
-        let _setup = super::Server::start(port, routes);
+        let _setup = super::Server::start(unbounded(port), routes);
         let mut asking = TcpStream::connect(address).await.unwrap();
         asking.write_all(ASK).await.unwrap();
         let mut answered = Vec::new();

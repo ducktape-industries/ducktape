@@ -1,7 +1,7 @@
 //! How mesh connections reach other nodes. The mesh dials each member at a loopback bridge
 //! that carries the bytes to the member's tcp, tls, ws or wss endpoint, or over halo to one no
 //! address reaches; tls and websocket connections that arrive at this node, over halo included,
-//! are carried into the mesh's own listener.
+//! are handed to the mesh as its own port hands it those that arrive there.
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -10,6 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use commonware_cryptography::ed25519::PublicKey;
+use connections::http::Socket;
+use connections::{Connections, Held, Moving};
 use futures::future::BoxFuture;
 use futures::{FutureExt as _, Sink, SinkExt as _, Stream, StreamExt as _};
 use halo::{Class, Halo};
@@ -25,11 +27,14 @@ use tokio_tungstenite::tungstenite;
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 
 use crate::endpoint::{Endpoint, Scheme};
+use crate::link::{Arrived, Carrying, Wire};
 use crate::wire::route;
 use crate::{Error, Result};
 
 const CHUNK: usize = 64 << 10;
 const OPEN: Duration = Duration::from_secs(5);
+/// What a websocket's bytes lie in on their way to the mesh and back: a piece read, and one each way.
+const PASSING: u64 = 3 * CHUNK as u64;
 const ACCEPT_BACKOFF: Duration = Duration::from_secs(1);
 
 pub fn loopback(listen: SocketAddr) -> SocketAddr {
@@ -218,10 +223,10 @@ impl Drop for Bridges {
     }
 }
 
-async fn accepted(listener: &TcpListener) -> TcpStream {
+async fn accepted(listener: &TcpListener) -> (TcpStream, SocketAddr) {
     loop {
         match listener.accept().await {
-            Ok((stream, _)) => return stream,
+            Ok(accepted) => return accepted,
             Err(_) => tokio::time::sleep(ACCEPT_BACKOFF).await,
         }
     }
@@ -229,7 +234,7 @@ async fn accepted(listener: &TcpListener) -> TcpStream {
 
 async fn outbound(listener: TcpListener, meeting: Meeting, dialer: Dialer) {
     loop {
-        let mesh = accepted(&listener).await;
+        let (mesh, _) = accepted(&listener).await;
         let meeting = meeting.clone();
         let dialer = dialer.clone();
         tokio::spawn(async move {
@@ -379,34 +384,53 @@ async fn pipe(
     Ok(())
 }
 
-pub async fn inbound_tls(listener: TcpListener, acceptor: TlsAcceptor, mesh: SocketAddr) {
+/// Lets those the one before made room for close first, so no burst opens files past the room.
+pub async fn inbound_tls(
+    connections: Arc<Connections>,
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    mesh: Carrying,
+) {
     loop {
-        let remote = accepted(&listener).await;
-        let acceptor = acceptor.clone();
+        tokio::task::yield_now().await;
+        let (remote, address) = accepted(&listener).await;
+        let held = connections.open(1);
+        let (acceptor, mesh) = (acceptor.clone(), mesh.clone());
         tokio::spawn(async move {
-            let carried = async {
-                remote.set_nodelay(true)?;
-                let remote = tokio::time::timeout(OPEN, acceptor.accept(remote))
-                    .await
-                    .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
-                let local = TcpStream::connect(mesh).await?;
-                local.set_nodelay(true)?;
-                pipe(local, remote).await
-            };
-            if let Err(error) = carried.await {
-                tracing::debug!(target: "ducktape::mesh", %error, "a tls connection ended");
+            match taken(remote, held.clone(), acceptor).await {
+                Ok(stream) => mesh.carry(Arrived {
+                    address,
+                    stream,
+                    held: Some(held),
+                }),
+                Err(error) => {
+                    tracing::debug!(target: "ducktape::mesh", %error, "a tls connection ended");
+                }
             }
         });
     }
 }
 
-pub async fn inbound_websocket(socket: axum::extract::ws::WebSocket, mesh: SocketAddr) {
-    let carried = async {
-        let local = TcpStream::connect(mesh).await?;
-        local.set_nodelay(true)?;
-        splice(socket, local, axum_binary, axum_frame).await
-    };
-    if let Err(error) = carried.await {
+async fn taken(remote: TcpStream, held: Held, acceptor: TlsAcceptor) -> io::Result<Wire> {
+    remote.set_nodelay(true)?;
+    let accepting = acceptor.accept(Moving::new(remote, held));
+    let stream = tokio::time::timeout(OPEN, accepting)
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+    Ok(Box::pin(stream))
+}
+
+/// One inside a halo link comes from this computer, as far as the mesh sees, and the link stays its own.
+pub async fn inbound_websocket(socket: Socket, mesh: Carrying) {
+    let (held, peer) = (socket.caller().held().clone(), socket.caller().peer());
+    let _passing = held.keeps(PASSING);
+    let (near, far) = tokio::io::duplex(CHUNK);
+    mesh.carry(Arrived {
+        address: peer.unwrap_or(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        stream: Box::pin(far),
+        held: peer.is_some().then_some(held),
+    });
+    if let Err(error) = splice(socket, near, axum_binary, axum_frame).await {
         tracing::debug!(target: "ducktape::mesh", %error, "a websocket connection ended");
     }
 }
@@ -441,7 +465,7 @@ fn axum_frame(message: axum::extract::ws::Message) -> Frame {
 
 async fn splice<S, M, E>(
     socket: S,
-    tcp: TcpStream,
+    mesh: impl AsyncRead + AsyncWrite,
     wrap: fn(Vec<u8>) -> M,
     frame: fn(M) -> Frame,
 ) -> io::Result<()>
@@ -450,7 +474,7 @@ where
     E: std::error::Error + Send + Sync + 'static,
 {
     let (mut to_peer, mut from_peer) = socket.split();
-    let (mut from_mesh, mut to_mesh) = tcp.into_split();
+    let (mut from_mesh, mut to_mesh) = tokio::io::split(mesh);
     let sending = async {
         let mut buffer = vec![0; CHUNK];
         loop {

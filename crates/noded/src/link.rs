@@ -1,9 +1,11 @@
-// The p2p mesh's connections: the runtime's own, and those accepted on the listener the node was handed, read and written in pieces so a link dies after a stretch with no bytes moving, never while a long message is still moving.
-// `Mesh::start` hands `Linked` to commonware p2p in place of the runtime context, so commonware's one bind takes that listener.
+// The p2p mesh's connections: the runtime's own, and those that arrive at the port the node was handed, read and written in pieces so a link dies after a stretch with no bytes moving, never while a long message is still moving.
+// `Mesh::start` hands `Linked` to commonware p2p in place of the runtime context, so commonware's one bind takes that port.
+// One that arrives counts among the node's connections until the mesh speaks to it as to a member, and is the node's own work from then on.
 
 use std::future::Future;
+use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
@@ -15,11 +17,15 @@ use commonware_runtime::{
     Clock, Error, Handle, IoBufs, Metrics, Name, Network, Resolver, SinkOf, Spawner, StreamOf,
     Supervisor,
 };
+use connections::{Connections, Held, Kept, Moving};
 use futures::future::{Either, select};
 use governor::clock::{Clock as GovernorClock, ReasonablyRealtime};
 use rand_core::{TryCryptoRng, TryRng};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, BufReader, ReadHalf, WriteHalf};
+use tokio::sync::mpsc;
+
+use crate::handshake;
+use crate::transport::Duplex;
 
 const PIECE_BYTES: usize = 64 << 10;
 
@@ -29,14 +35,115 @@ pub struct Linked<E> {
     handed: Handed,
 }
 
-/// The bound listener a node hands its mesh, until commonware binds it; every child of a
-/// `Linked` shares it.
+/// The port a node hands its mesh, until commonware binds it; every child of a `Linked` shares it.
 #[derive(Clone, Default)]
-struct Handed(Arc<ArcSwapOption<std::net::TcpListener>>);
+struct Handed(Arc<ArcSwapOption<Port>>);
 
 impl Handed {
-    fn take(&self) -> Option<std::net::TcpListener> {
+    fn take(&self) -> Option<Port> {
         self.0.swap(None).and_then(Arc::into_inner)
+    }
+}
+
+/// Where connections of the mesh arrive: its own listener, bound, and whatever else carries them here.
+pub struct Port {
+    listener: std::net::TcpListener,
+    carried: mpsc::UnboundedReceiver<Arrived>,
+    connections: Arc<Connections>,
+}
+
+/// Hands the mesh what reached this node by another door.
+#[derive(Clone)]
+pub struct Carrying(mpsc::UnboundedSender<Arrived>);
+
+/// The bytes of an arrival, whose halves the mesh reads and writes from tasks of their own.
+pub type Wire = Pin<Box<dyn Duplex + Sync>>;
+
+/// A connection of the mesh's, whichever door it came by.
+pub struct Arrived {
+    pub address: SocketAddr,
+    pub stream: Wire,
+    /// Its place among the node's connections; nothing for one inside a halo link, which has its own.
+    pub held: Option<Held>,
+}
+
+impl Port {
+    pub fn new(listener: std::net::TcpListener, connections: Arc<Connections>) -> (Port, Carrying) {
+        let (carrying, carried) = mpsc::unbounded_channel();
+        let port = Port {
+            listener,
+            carried,
+            connections,
+        };
+        (port, Carrying(carrying))
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.listener.local_addr()
+    }
+
+    /// The port at work, whose listener must be bound at `socket`.
+    fn arriving(self, socket: SocketAddr) -> Result<Arriving, Error> {
+        let bound = self.local_addr().map_err(|_| Error::BindFailed)?;
+        if bound != socket {
+            return Err(Error::BindFailed);
+        }
+        let listener = crate::transport::served(self.listener).map_err(|_| Error::BindFailed)?;
+        Ok(Arriving {
+            listener,
+            carried: self.carried,
+            connections: self.connections,
+        })
+    }
+}
+
+impl Carrying {
+    /// A mesh that is gone drops it.
+    pub fn carry(&self, arrived: Arrived) {
+        let _ = self.0.send(arrived);
+    }
+}
+
+struct Arriving {
+    listener: tokio::net::TcpListener,
+    carried: mpsc::UnboundedReceiver<Arrived>,
+    connections: Arc<Connections>,
+}
+
+impl Arriving {
+    /// Lets those the one before made room for close first, so no burst opens files past the room.
+    async fn next(&mut self) -> Result<Arrived, Error> {
+        tokio::task::yield_now().await;
+        tokio::select! {
+            accepted = self.listener.accept() => {
+                let (stream, address) = accepted.map_err(|_| Error::Closed)?;
+                let held = self.connections.open(1);
+                Ok(Arrived {
+                    address,
+                    stream: Box::pin(Moving::new(settled(stream), held.clone())),
+                    held: Some(held),
+                })
+            }
+            Some(carried) = self.carried.recv() => Ok(carried),
+        }
+    }
+}
+
+impl Arrived {
+    fn halves(self) -> (Written, Read) {
+        let Arrived { stream, held, .. } = self;
+        let buffer = held.as_ref().map(|held| held.keeps(PIECE_BYTES as u64));
+        let (read, write) = tokio::io::split(stream);
+        let written = Written {
+            sink: write,
+            bytes: 0,
+            stranger: held,
+        };
+        let read = Read {
+            stream: BufReader::with_capacity(PIECE_BYTES, read),
+            _buffer: buffer,
+        };
+        (written, read)
     }
 }
 
@@ -46,21 +153,41 @@ pub struct Listener<L, C> {
     idle: Duration,
 }
 
-/// Where a listener accepts: the runtime's own socket, or the one the node was handed.
+/// Where a listener accepts: the runtime's own socket, or the port the node was handed.
 enum Door<L> {
     Runtime(L),
-    Handed(tokio::net::TcpListener),
+    Handed(Arriving),
 }
 
-/// One end of a connection: the runtime's own, or one accepted on the handed listener.
+/// One end of a connection: the runtime's own, or one that arrived at the handed port.
 pub enum Half<R, T> {
     Runtime(R),
     Handed(T),
 }
 
-pub struct Written(OwnedWriteHalf);
+pub struct Written {
+    sink: WriteHalf<Wire>,
+    bytes: usize,
+    /// Its place among the node's connections, until the mesh writes to it as to a member.
+    stranger: Option<Held>,
+}
 
-pub struct Read(BufReader<OwnedReadHalf>);
+pub struct Read {
+    stream: BufReader<ReadHalf<Wire>>,
+    _buffer: Option<Kept>,
+}
+
+impl Written {
+    async fn write(&mut self, mut bufs: IoBufs) -> io::Result<()> {
+        self.bytes = self.bytes.saturating_add(bufs.len());
+        let to_a_member = self.bytes > handshake::answer_bytes();
+        if let Some(held) = self.stranger.take_if(|_| to_a_member) {
+            held.ours();
+        }
+        self.sink.write_all_buf(&mut bufs).await?;
+        self.sink.flush().await
+    }
+}
 
 pub struct Sink<S, C> {
     inner: S,
@@ -83,12 +210,12 @@ impl<E> Linked<E> {
         }
     }
 
-    /// A `Linked` whose bind takes `listener`, which the caller bound, rather than binding one.
-    pub fn handing(context: E, idle: Duration, listener: std::net::TcpListener) -> Linked<E> {
+    /// A `Linked` whose bind takes `port`, which the caller bound, rather than binding one.
+    pub fn handing(context: E, idle: Duration, port: Port) -> Linked<E> {
         Linked {
             context,
             idle,
-            handed: Handed(Arc::new(ArcSwapOption::from_pointee(listener))),
+            handed: Handed(Arc::new(ArcSwapOption::from_pointee(port))),
         }
     }
 
@@ -138,24 +265,12 @@ fn wrapped<S, T, C: Supervisor>(
     (sink, stream)
 }
 
-/// The handed listener, which must be bound at `socket`, as tokio's.
-fn handed(
-    listener: std::net::TcpListener,
-    socket: SocketAddr,
-) -> Result<tokio::net::TcpListener, Error> {
-    let bound = listener.local_addr().map_err(|_| Error::BindFailed)?;
-    if bound != socket {
-        return Err(Error::BindFailed);
-    }
-    crate::transport::served(listener).map_err(|_| Error::BindFailed)
-}
-
 impl<E: Network + Clock + Supervisor> Network for Linked<E> {
     type Listener = Listener<E::Listener, E>;
 
     async fn bind(&self, socket: SocketAddr) -> Result<Self::Listener, Error> {
         let inner = match self.handed.take() {
-            Some(listener) => Door::Handed(handed(listener, socket)?),
+            Some(port) => Door::Handed(port.arriving(socket)?),
             None => Door::Runtime(self.context.bind(socket).await?),
         };
         Ok(Listener {
@@ -172,20 +287,16 @@ impl<E: Network + Clock + Supervisor> Network for Linked<E> {
     }
 }
 
-/// A connection accepted on the handed listener, set as the node's runtime sets the ones it
-/// accepts itself: no delay, no linger. Its reads and writes are bounded by the link's idle limit.
-fn accepted(stream: tokio::net::TcpStream) -> (Written, Read) {
+/// A connection accepted on the handed port, set as the node's runtime sets the ones it accepts
+/// itself: no delay, no linger.
+fn settled(stream: tokio::net::TcpStream) -> tokio::net::TcpStream {
     if let Err(error) = stream.set_nodelay(true) {
         tracing::debug!(target: "ducktape::mesh", %error, "an accepted link keeps its delay");
     }
     if let Err(error) = stream.set_zero_linger() {
         tracing::debug!(target: "ducktape::mesh", %error, "an accepted link keeps its linger");
     }
-    let (read, write) = stream.into_split();
-    (
-        Written(write),
-        Read(BufReader::with_capacity(PIECE_BYTES, read)),
-    )
+    stream
 }
 
 impl<L: commonware_runtime::Listener, C: Clock + Supervisor> commonware_runtime::Listener
@@ -200,9 +311,10 @@ impl<L: commonware_runtime::Listener, C: Clock + Supervisor> commonware_runtime:
                 let (address, sink, stream) = listener.accept().await?;
                 (address, Half::Runtime(sink), Half::Runtime(stream))
             }
-            Door::Handed(listener) => {
-                let (stream, address) = listener.accept().await.map_err(|_| Error::Closed)?;
-                let (sink, stream) = accepted(stream);
+            Door::Handed(arriving) => {
+                let arrived = arriving.next().await?;
+                let address = arrived.address;
+                let (sink, stream) = arrived.halves();
                 (address, Half::Handed(sink), Half::Handed(stream))
             }
         };
@@ -210,10 +322,10 @@ impl<L: commonware_runtime::Listener, C: Clock + Supervisor> commonware_runtime:
         Ok((address, sink, stream))
     }
 
-    fn local_addr(&self) -> Result<SocketAddr, std::io::Error> {
+    fn local_addr(&self) -> io::Result<SocketAddr> {
         match &self.inner {
             Door::Runtime(listener) => listener.local_addr(),
-            Door::Handed(listener) => listener.local_addr(),
+            Door::Handed(arriving) => arriving.listener.local_addr(),
         }
     }
 }
@@ -222,12 +334,10 @@ impl<R: commonware_runtime::Sink> commonware_runtime::Sink for Half<R, Written> 
     async fn send(&mut self, bufs: impl Into<IoBufs> + Send) -> Result<(), Error> {
         match self {
             Half::Runtime(sink) => sink.send(bufs).await,
-            Half::Handed(Written(sink)) => {
-                let mut bufs = bufs.into();
-                sink.write_all_buf(&mut bufs)
-                    .await
-                    .map_err(|_| Error::SendFailed)
-            }
+            Half::Handed(written) => written
+                .write(bufs.into())
+                .await
+                .map_err(|_| Error::SendFailed),
         }
     }
 }
@@ -236,9 +346,9 @@ impl<R: commonware_runtime::Stream> commonware_runtime::Stream for Half<R, Read>
     async fn recv(&mut self, len: usize) -> Result<IoBufs, Error> {
         match self {
             Half::Runtime(stream) => stream.recv(len).await,
-            Half::Handed(Read(stream)) => {
+            Half::Handed(read) => {
                 let mut buf = vec![0; len];
-                stream
+                read.stream
                     .read_exact(&mut buf)
                     .await
                     .map_err(|_| Error::RecvFailed)?;
@@ -250,8 +360,8 @@ impl<R: commonware_runtime::Stream> commonware_runtime::Stream for Half<R, Read>
     fn peek(&self, max_len: usize) -> &[u8] {
         match self {
             Half::Runtime(stream) => stream.peek(max_len),
-            Half::Handed(Read(stream)) => {
-                let buffered = stream.buffer();
+            Half::Handed(read) => {
+                let buffered = read.stream.buffer();
                 &buffered[..buffered.len().min(max_len)]
             }
         }

@@ -65,6 +65,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use abi::{ProgramId, Refusal, reason};
+use connections::Held;
 use consensus::{Network, Votes};
 use host::Applied;
 use node::{Checked, Preconfirm, Taken};
@@ -322,7 +323,7 @@ pub struct Daemon<E: Context> {
     key: commonware_cryptography::ed25519::PrivateKey,
     catalog: catalog::online::Online,
     founding: Option<Arc<founder::Open>>,
-    mesh: std::net::SocketAddr,
+    mesh: link::Carrying,
     /// Each validator's newest finalize vote, as a height (`network.rs`).
     votes: Votes,
     halo_self: watch::Sender<wire::HaloSelf>,
@@ -454,12 +455,18 @@ impl<E: Context> Daemon<E> {
         Ok(statesync::anchored(served, &**view.sync()).await)
     }
 
-    pub(crate) fn subscribe(&self, program: ProgramId, keys: bool) -> Subscription {
-        self.changes.subscribe(Follows::Program { program, keys })
+    pub(crate) fn subscribe(
+        &self,
+        program: ProgramId,
+        keys: bool,
+        connection: Option<&Held>,
+    ) -> Subscription {
+        let changes = self.changes.over(connection);
+        changes.subscribe(Follows::Program { program, keys })
     }
 
-    pub(crate) fn subscribe_heads(&self) -> Subscription {
-        self.changes.subscribe(Follows::Heads)
+    pub(crate) fn subscribe_heads(&self, connection: Option<&Held>) -> Subscription {
+        self.changes.over(connection).subscribe(Follows::Heads)
     }
 
     pub(crate) async fn hang_up(&self) {

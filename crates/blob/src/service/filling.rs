@@ -13,7 +13,9 @@ pub(super) struct Filling {
     entry: Entry,
     upload: u64,
     temp: Temp,
-    file: tokio::fs::File,
+    /// Open only while bytes come: a put sent in parts waits for the next over no connection, so
+    /// nothing bounds how many do.
+    file: Option<tokio::fs::File>,
     hasher: Hasher,
     framing: Framing,
     written: u64,
@@ -49,7 +51,7 @@ impl Filling {
             entry: entry.clone(),
             upload,
             temp,
-            file,
+            file: Some(file),
             hasher: Hasher::new(entry.id.kind()),
             framing: Framing::Reading(Vec::new()),
             written: 0,
@@ -65,12 +67,22 @@ impl Filling {
     }
 
     pub(super) async fn fill(&mut self, bytes: &[u8]) -> std::io::Result<()> {
-        self.file.write_all(bytes).await?;
-        self.file.flush().await?;
+        let mut file = match self.file.take() {
+            Some(file) => file,
+            None => self.temp.appended().await?,
+        };
+        file.write_all(bytes).await?;
+        file.flush().await?;
+        self.file = Some(file);
         self.hasher.update(bytes);
         self.framing.read(bytes);
         self.written += bytes.len() as u64;
         Ok(())
+    }
+
+    /// Its bytes so far, waiting for more.
+    pub(super) fn paused(self) -> Filling {
+        Filling { file: None, ..self }
     }
 
     pub(super) fn filled(self) -> Result<Filled, Refusal> {

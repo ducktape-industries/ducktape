@@ -7,8 +7,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code};
+use axum::extract::ws::{CloseFrame, Message, close_code};
 use bytes::Bytes;
+use connections::http::{Socket, Upgrade};
+use connections::{Held, Kept};
 use futures::{Sink, SinkExt as _, Stream, StreamExt as _};
 use halo::{Class, Pacer};
 use live_wire::{
@@ -17,8 +19,11 @@ use live_wire::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::futures::Notified;
+use tokio::sync::mpsc::error::SendError;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
+
+use crate::turns::{Asker, Turns};
 
 use super::Config;
 use super::backlog::{Backlog, Taken};
@@ -58,6 +63,22 @@ pub enum Inbound {
     /// Bytes that are not the wire: the session is closed as malformed.
     Garbled,
     Closed,
+}
+
+impl Inbound {
+    /// What its connection is counted for while it waits.
+    fn bytes(&self) -> usize {
+        match self {
+            Inbound::Control(control) => control.most_encoded_bytes(),
+            Inbound::Object { body, .. } => body.len(),
+            Inbound::Datagram { payload, .. } => payload.len(),
+            Inbound::GroupEnd { .. }
+            | Inbound::Oversize { .. }
+            | Inbound::Later(_)
+            | Inbound::Garbled
+            | Inbound::Closed => 0,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -285,7 +306,7 @@ fn outlet(config: &Config) -> (Outlet, Egress) {
 /// closes the connection: the writer gets `linger` to put out the last message, then the
 /// connection is closed under it.
 pub struct Link {
-    pub inbound: mpsc::Receiver<Inbound>,
+    pub inbound: Arrived,
     pub outlet: Outlet,
     pub datagrams: bool,
     pub path: &'static str,
@@ -295,6 +316,41 @@ pub struct Link {
     writer: Option<JoinHandle<()>>,
     connection: Option<quinn::Connection>,
     open: Option<watch::Receiver<()>>,
+    /// The connection a client came over; nothing for a session no connection of its own brought.
+    held: Option<Held>,
+}
+
+/// Where what a client sends goes: it is counted for its connection until its session takes it.
+#[derive(Clone)]
+pub struct Inlet {
+    events: mpsc::Sender<(Inbound, Option<Kept>)>,
+    held: Option<Held>,
+}
+
+/// What a client sent that its session did not take yet, the oldest first.
+pub struct Arrived(mpsc::Receiver<(Inbound, Option<Kept>)>);
+
+fn inlet(config: &Config, held: Option<&Held>) -> (Inlet, Arrived) {
+    let (events, arrived) = mpsc::channel(config.session_inbound.get());
+    let held = held.cloned();
+    (Inlet { events, held }, Arrived(arrived))
+}
+
+impl Inlet {
+    pub async fn send(&self, event: Inbound) -> Result<(), SendError<()>> {
+        let kept = self.held.as_ref().map(|held| {
+            held.moved();
+            held.keeps(event.bytes() as u64)
+        });
+        let sent = self.events.send((event, kept)).await;
+        sent.map_err(|_| SendError(()))
+    }
+}
+
+impl Arrived {
+    pub async fn recv(&mut self) -> Option<Inbound> {
+        self.0.recv().await.map(|(event, _)| event)
+    }
 }
 
 /// Resolves when the outlet was closed by anyone: fan-out that found the session behind, a
@@ -367,20 +423,30 @@ impl Link {
     pub fn quic(
         connection: quinn::Connection,
         control: (quinn::SendStream, quinn::RecvStream),
+        held: Held,
         pacer: Pacer,
         config: &Config,
     ) -> Link {
         let (control_send, control_recv) = control;
-        let (inbound, receiving) = mpsc::channel(config.session_inbound.get());
+        let (inbound, receiving) = inlet(config, Some(&held));
         let (outlet, egress) = outlet(config);
         let closing = egress.closing.clone();
         let readers = vec![
-            tokio::spawn(quic_control_reading(control_recv, inbound.clone())),
-            tokio::spawn(quic_groups_reading(connection.clone(), inbound.clone())),
+            tokio::spawn(quic_control_reading(
+                control_recv,
+                held.clone(),
+                inbound.clone(),
+            )),
+            tokio::spawn(quic_groups_reading(
+                connection.clone(),
+                held.clone(),
+                inbound.clone(),
+            )),
             tokio::spawn(quic_datagrams_reading(connection.clone(), inbound)),
         ];
         let writer = tokio::spawn(quic_writing(
             connection.clone(),
+            held.clone(),
             control_send,
             egress,
             pacer,
@@ -397,6 +463,16 @@ impl Link {
             writer: Some(writer),
             connection: Some(connection),
             open: None,
+            held: Some(held),
+        }
+    }
+
+    /// Whoever opens a session waits for each step of it in turn, let go with its connection.
+    pub(crate) fn asks_in(&self, turns: &Arc<Turns>) -> Asker {
+        let asker = turns.greeted();
+        match &self.held {
+            Some(held) => asker.over(held),
+            None => asker,
         }
     }
 
@@ -425,7 +501,8 @@ async fn read_control(recv: &mut quinn::RecvStream) -> Result<Option<Inbound>, (
     }
 }
 
-async fn quic_control_reading(mut recv: quinn::RecvStream, inbound: mpsc::Sender<Inbound>) {
+async fn quic_control_reading(mut recv: quinn::RecvStream, held: Held, inbound: Inlet) {
+    let _arriving = held.keeps(WS_MESSAGE as u64);
     loop {
         let event = match read_control(&mut recv).await {
             Ok(Some(event)) => event,
@@ -440,13 +517,14 @@ async fn quic_control_reading(mut recv: quinn::RecvStream, inbound: mpsc::Sender
     }
 }
 
-async fn quic_groups_reading(connection: quinn::Connection, inbound: mpsc::Sender<Inbound>) {
+async fn quic_groups_reading(connection: quinn::Connection, held: Held, inbound: Inlet) {
     while let Ok(stream) = connection.accept_uni().await {
-        tokio::spawn(quic_group_reading(stream, inbound.clone()));
+        tokio::spawn(quic_group_reading(stream, held.clone(), inbound.clone()));
     }
 }
 
-async fn quic_group_reading(mut stream: quinn::RecvStream, inbound: mpsc::Sender<Inbound>) {
+async fn quic_group_reading(mut stream: quinn::RecvStream, held: Held, inbound: Inlet) {
+    let mut arriving = held.opens();
     let mut header = [0u8; GroupHeader::LEN];
     if stream.read_exact(&mut header).await.is_err() {
         return;
@@ -485,6 +563,7 @@ async fn quic_group_reading(mut stream: quinn::RecvStream, inbound: mpsc::Sender
                 .await;
             return;
         }
+        arriving.set(held.idle() + len as u64);
         let mut body = vec![0u8; len];
         if stream.read_exact(&mut body).await.is_err() {
             break false;
@@ -532,7 +611,7 @@ async fn prefix(stream: &mut quinn::RecvStream) -> Prefix {
     }
 }
 
-async fn quic_datagrams_reading(connection: quinn::Connection, inbound: mpsc::Sender<Inbound>) {
+async fn quic_datagrams_reading(connection: quinn::Connection, inbound: Inlet) {
     while let Ok(datagram) = connection.read_datagram().await {
         let Some(event) = datagram_arrived(datagram) else {
             continue;
@@ -558,6 +637,7 @@ fn datagram_arrived(mut bytes: Bytes) -> Option<Inbound> {
 
 async fn quic_writing(
     connection: quinn::Connection,
+    held: Held,
     mut control: quinn::SendStream,
     mut egress: Egress,
     pacer: Pacer,
@@ -567,10 +647,10 @@ async fn quic_writing(
     let mut groups = Groups::new(group_queue);
     // One group writer per group stream, at the track's priority.
     let spawn = |priority: Priority| {
-        let (connection, pacer) = (connection.clone(), pacer.clone());
+        let (connection, held, pacer) = (connection.clone(), held.clone(), pacer.clone());
         move |header, queue| {
             tokio::spawn(quic_group_writing(
-                connection, pacer, header, priority, queue,
+                connection, held, pacer, header, priority, queue,
             ));
         }
     };
@@ -580,6 +660,7 @@ async fn quic_writing(
                 if framed(&mut control, &abi::encode(&message)).await.is_err() {
                     return;
                 }
+                held.moved();
             }
             Drained::Out(Out::Object {
                 header,
@@ -626,6 +707,7 @@ async fn quic_writing(
 /// as it is queued; finished when the group completes, reset when it is cut short.
 async fn quic_group_writing(
     connection: quinn::Connection,
+    held: Held,
     pacer: Pacer,
     header: GroupHeader,
     priority: Priority,
@@ -637,6 +719,7 @@ async fn quic_group_writing(
     let _ = stream.set_priority(stream_priority(priority));
     let mut paced = pacer.pace(stream, Class::Client);
     if groups::written(&mut paced, &header, &mut queue).await {
+        held.moved();
         let _ = paced.shutdown().await;
     } else {
         let _ = paced.into_inner().reset(0u32.into());
@@ -646,16 +729,14 @@ async fn quic_group_writing(
 // ---- websocket ----
 
 /// The upgrade every `/v1/live` door runs: messages and frames capped at `WS_MESSAGE`.
-pub fn ws_upgrade(upgrade: WebSocketUpgrade) -> WebSocketUpgrade {
-    upgrade
-        .max_message_size(WS_MESSAGE)
-        .max_frame_size(WS_MESSAGE)
+pub fn ws_upgrade(upgrade: Upgrade) -> Upgrade {
+    upgrade.most(WS_MESSAGE)
 }
 
 /// The node's own end of a session it opens on itself: what it sends the relay as a client
 /// would, and what the relay sends back.
 pub struct Local {
-    pub inbound: mpsc::Sender<Inbound>,
+    pub inbound: Inlet,
     egress: Egress,
 }
 
@@ -678,7 +759,7 @@ impl Local {
 impl Link {
     /// A session with no connection under it: the node itself is the client, through [`Local`].
     pub fn local(config: &Config) -> (Link, Local) {
-        let (inbound, receiving) = mpsc::channel(config.session_inbound.get());
+        let (inbound, receiving) = inlet(config, None);
         let (outlet, egress) = outlet(config);
         let closing = egress.closing.clone();
         let link = Link {
@@ -692,22 +773,24 @@ impl Link {
             writer: None,
             connection: None,
             open: None,
+            held: None,
         };
         (link, Local { inbound, egress })
     }
 
-    pub fn ws(socket: WebSocket, config: &Config) -> Link {
+    pub fn ws(socket: Socket, config: &Config) -> Link {
+        let held = socket.caller().held().clone();
         let (sink, stream) = socket.split();
-        Link::websocket(sink, stream, config)
+        Link::websocket(sink, stream, Some(held), config)
     }
 
-    fn websocket<W, R, Failed>(sink: W, stream: R, config: &Config) -> Link
+    fn websocket<W, R, Failed>(sink: W, stream: R, held: Option<Held>, config: &Config) -> Link
     where
         W: Sink<Message> + Send + Unpin + 'static,
         R: Stream<Item = Result<Message, Failed>> + Send + Unpin + 'static,
         Failed: Send + 'static,
     {
-        let (inbound, receiving) = mpsc::channel(config.session_inbound.get());
+        let (inbound, receiving) = inlet(config, held.as_ref());
         let (outlet, egress) = outlet(config);
         let closing = egress.closing.clone();
         let mut halves = JoinSet::new();
@@ -725,6 +808,7 @@ impl Link {
             writer: Some(tokio::spawn(ended)),
             connection: None,
             open: None,
+            held,
         }
     }
 }
@@ -733,7 +817,7 @@ impl Link {
 /// is the QUIC transport's, and a client pings within it (the pong is the socket's own). What
 /// comes once the session takes no more is dropped, not left unread: a socket let go with bytes
 /// unread is reset, and a reset takes the last message from a client that has not read it yet.
-async fn ws_reading<R, Failed>(mut stream: R, inbound: mpsc::Sender<Inbound>)
+async fn ws_reading<R, Failed>(mut stream: R, inbound: Inlet)
 where
     R: Stream<Item = Result<Message, Failed>> + Unpin,
 {
@@ -939,7 +1023,7 @@ impl Link {
         S: AsyncRead + AsyncWrite + Send + 'static,
     {
         let (read, write) = tokio::io::split(stream);
-        let (inbound, receiving) = mpsc::channel(config.session_inbound.get());
+        let (inbound, receiving) = inlet(config, None);
         let (outlet, egress) = outlet(config);
         let closing = egress.closing.clone();
         let readers = vec![tokio::spawn(carried_reading(read, inbound))];
@@ -955,6 +1039,7 @@ impl Link {
             writer: Some(writer),
             connection: None,
             open: None,
+            held: None,
         }
     }
 }
@@ -1001,7 +1086,7 @@ pub fn carried_arrived(read: Read, counting: &mut HashMap<(Alias, u64), u32>) ->
     }
 }
 
-async fn carried_reading<R: AsyncRead + Unpin>(mut read: R, inbound: mpsc::Sender<Inbound>) {
+async fn carried_reading<R: AsyncRead + Unpin>(mut read: R, inbound: Inlet) {
     let mut counting: HashMap<(Alias, u64), u32> = HashMap::new();
     loop {
         for event in carried_arrived(read_carried(&mut read).await, &mut counting) {
@@ -1135,7 +1220,7 @@ mod tests {
     ) {
         let (to_node, stream) = futures::channel::mpsc::channel(0);
         let (sink, from_node) = futures::channel::mpsc::channel(8);
-        let mut link = Link::websocket(sink, stream, &Config::default());
+        let mut link = Link::websocket(sink, stream, None, &Config::default());
         let (links, open) = watch::channel(());
         link.held_open(open);
         link.outlet.send(Out::Control(last));

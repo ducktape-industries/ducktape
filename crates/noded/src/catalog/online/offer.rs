@@ -90,7 +90,8 @@ impl Online {
         F: Future<Output = Result<Vec<bool>, X>>,
         X: From<Refusal>,
     {
-        let core = self.0.read().await?.core;
+        let release = self.0.read().await?;
+        let core = &release.core;
         let named = core.blobs();
         let held = held(named.clone()).await?;
         let wanted: Vec<BlobId> = (named.into_iter().zip(held))

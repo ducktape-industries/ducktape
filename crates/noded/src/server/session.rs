@@ -12,10 +12,12 @@ use abi::{Refusal, reason};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::Request;
-use axum::extract::ws::{Message, WebSocketUpgrade};
+use axum::extract::ws::Message;
 use axum::http::{HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse as _, Response};
 use axum::routing::{MethodRouter, get};
+use connections::http::{Caller, Upgrade};
+use connections::{Held, Kept};
 use futures::channel::{mpsc as queue, oneshot};
 use futures::stream::{AbortHandle, BoxStream, SelectAll};
 use futures::{FutureExt as _, Sink, SinkExt as _, Stream, StreamExt as _, pin_mut};
@@ -38,8 +40,11 @@ pub(crate) trait Followed: Clone + Send + Sync + 'static {
 }
 
 pub(crate) struct Asked {
+    pub(crate) caller: Caller,
     pub(crate) pass: Option<String>,
     pub(crate) follow: Follow,
+    /// What the ask holds, until the follow that comes of it counts its own.
+    pub(crate) kept: Kept,
     pub(crate) asks: BoxStream<'static, Watch>,
 }
 
@@ -59,12 +64,13 @@ pub(crate) async fn refused(response: Response) -> Telling {
     futures::stream::iter(told).boxed()
 }
 
-pub(crate) fn followed<Served>(serve: impl FnOnce(Shared) -> Served) -> Telling
+pub(crate) fn followed<Served>(held: &Held, serve: impl FnOnce(Shared) -> Served) -> Telling
 where
     Served: Future<Output = Over> + Send + 'static,
 {
     let (line, pushed) = queue::channel(0);
-    let over = serve(Shared(line)).map(|over| Told::Cut(why(over)));
+    let held = held.clone();
+    let over = serve(Shared { line, held }).map(|over| Told::Cut(why(over)));
     let opened = futures::stream::iter([Told::Status(StatusCode::OK.as_u16())]);
     let told = futures::stream::select(pushed.map(Told::Body), over.into_stream());
     opened.chain(told).boxed()
@@ -87,16 +93,15 @@ pub(crate) fn sessioned(routes: Router, following: impl Followed) -> Router {
 }
 
 fn session(asked: Router, following: impl Followed) -> MethodRouter {
-    let session = move |upgrade: WebSocketUpgrade| {
+    let session = move |upgrade: Upgrade| {
         let asked = asked.clone();
         let following = following.clone();
-        let upgrade = upgrade
-            .max_message_size(SESSION_MESSAGE_BYTES)
-            .max_frame_size(SESSION_MESSAGE_BYTES);
+        let upgrade = upgrade.most(SESSION_MESSAGE_BYTES);
         async move {
             upgrade.on_upgrade(move |socket| async move {
+                let caller = socket.caller().clone();
                 let (client, asks) = socket.split();
-                served(client, asks, asked, following).await
+                served(caller, client, asks, asked, following).await
             })
         }
     };
@@ -129,7 +134,11 @@ enum Left {
     Closing,
 }
 
-type Waiting = (Watch, oneshot::Sender<()>);
+struct Waiting {
+    watch: Watch,
+    _kept: Kept,
+    _taken: oneshot::Sender<()>,
+}
 
 struct Standing {
     asks: queue::UnboundedSender<Waiting>,
@@ -143,6 +152,7 @@ impl Drop for Standing {
 }
 
 struct Session<F> {
+    caller: Caller,
     routes: Router,
     following: F,
     writing: Arc<Writing>,
@@ -154,14 +164,20 @@ struct Session<F> {
     heads: Option<oneshot::Receiver<()>>,
 }
 
-async fn served<C, F, Failed>(client: C, asks: F, routes: Router, following: impl Followed)
-where
+async fn served<C, F, Failed>(
+    caller: Caller,
+    client: C,
+    asks: F,
+    routes: Router,
+    following: impl Followed,
+) where
     C: Sink<Message> + Unpin,
     F: Stream<Item = Result<Message, Failed>> + Unpin,
 {
     let writing = Arc::new(Writing::default());
     let (asking, rooms) = mpsc::channel(1);
     let session = Session {
+        caller,
         routes,
         following,
         writing: writing.clone(),
@@ -234,7 +250,7 @@ impl<F: Followed> Session<F> {
                     let Ok(ask) = abi::decode(&bytes) else {
                         return Left::Ended;
                     };
-                    self.asked(ask);
+                    self.asked(ask, bytes.len() as u64);
                 }
                 asked = rooms.recv(), if room.is_none() => {
                     let Some(asked) = asked else {
@@ -263,7 +279,7 @@ impl<F: Followed> Session<F> {
         }
     }
 
-    fn asked(&mut self, ask: SessionAsk) {
+    fn asked(&mut self, ask: SessionAsk, bytes: u64) {
         let SessionAsk { id, pass, asked } = ask;
         match asked {
             SessionAsked::Release(asked) => {
@@ -273,8 +289,14 @@ impl<F: Followed> Session<F> {
             }
             SessionAsked::Route { route, body } => self.route(id, pass, route, body),
             SessionAsked::Heads => self.heads(id),
-            SessionAsked::Follow(follow) => self.follow(id, pass, follow),
-            SessionAsked::Watch { follow, watch } => self.watch(id, follow, watch),
+            SessionAsked::Follow(follow) => {
+                let kept = self.caller.held().keeps(bytes);
+                self.follow(id, pass, follow, kept);
+            }
+            SessionAsked::Watch { follow, watch } => {
+                let kept = self.caller.held().keeps(bytes);
+                self.watch(id, follow, watch, kept);
+            }
         }
     }
 
@@ -291,7 +313,7 @@ impl<F: Followed> Session<F> {
         if pins {
             self.pinning.insert(id);
         }
-        let asked = request(route, pass, body);
+        let asked = request(&self.caller, route, pass, body);
         self.answer(id, answering(self.routes.clone(), id, pins, asked));
     }
 
@@ -312,7 +334,7 @@ impl<F: Followed> Session<F> {
         self.flying.push(Box::pin(saying(id, newest(head))));
     }
 
-    fn follow(&mut self, id: u64, pass: Option<String>, follow: Follow) {
+    fn follow(&mut self, id: u64, pass: Option<String>, follow: Follow, kept: Kept) {
         let unheard = self.heads.is_none();
         if unheard {
             return self.refuse(id, reason::WRONG_STATE, UNHEARD);
@@ -323,9 +345,11 @@ impl<F: Followed> Session<F> {
         }
         let (asks, waiting) = queue::unbounded::<Waiting>();
         let asked = Asked {
+            caller: self.caller.clone(),
             pass,
             follow,
-            asks: waiting.map(|(watch, _)| watch).boxed(),
+            kept,
+            asks: waiting.map(|waiting| waiting.watch).boxed(),
         };
         let telling = self.following.follow(self.writing.clone(), asked);
         let (telling, letting_go) = futures::stream::abortable(telling);
@@ -350,12 +374,16 @@ impl<F: Followed> Session<F> {
         }
     }
 
-    fn watch(&mut self, id: u64, follow: u64, watch: Watch) {
+    fn watch(&mut self, id: u64, follow: u64, watch: Watch, kept: Kept) {
         let Some(follow) = self.follows.get(&follow) else {
             return;
         };
-        let (waiting, taken) = oneshot::channel();
-        let _ = follow.asks.unbounded_send((watch, waiting));
+        let (taking, taken) = oneshot::channel();
+        let _ = follow.asks.unbounded_send(Waiting {
+            watch,
+            _kept: kept,
+            _taken: taking,
+        });
         let taken = taken.map(move |_| Said::Answered(id));
         self.unanswered += 1;
         self.flying.push(Box::pin(taken.into_stream()));
@@ -403,8 +431,9 @@ const UNHEARD: &str =
     "a quiet follow says nothing, so a session asks for the heads before it follows";
 const FULL: &str = "this session pins and follows as much as one may: let one go first";
 
-fn request(route: SessionRoute, pass: Option<String>, body: Vec<u8>) -> Request {
-    let mut asked = Request::new(Body::from(body));
+fn request(caller: &Caller, route: SessionRoute, pass: Option<String>, body: Vec<u8>) -> Request {
+    let mut asked = Request::new(caller.waiting(body.into()));
+    caller.asks(asked.extensions_mut());
     *asked.method_mut() = match route {
         SessionRoute::Status => Method::GET,
         _ => Method::POST,

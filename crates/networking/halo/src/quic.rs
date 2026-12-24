@@ -10,6 +10,8 @@ use std::time::Duration;
 
 use commonware_codec::{Copying, DecodeExt as _, Encode as _};
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
+use connections::Held;
+use futures::future::Either;
 use quinn::crypto::rustls::{NoInitialCipherSuite, QuicClientConfig, QuicServerConfig};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
@@ -35,6 +37,11 @@ const KEEP_ALIVE: Duration = Duration::from_secs(10);
 pub(crate) const STREAMS_A_LINK_STARTS_WITH: u32 = 100;
 pub(crate) const STREAM_WINDOW: u32 = 1_250_000;
 pub(crate) const LINK_WINDOW: u32 = STREAMS_A_LINK_STARTS_WITH * STREAM_WINDOW;
+/// QUIC's own for a link of any key, once it is known whose it is.
+const SEND_WINDOW: u64 = 8 * STREAM_WINDOW as u64;
+/// What a connection nobody has proved to be theirs may have this node hold, sent and unread or written
+/// and untaken: one stream's window each way.
+pub const UNPROVED: u64 = 2 * STREAM_WINDOW as u64;
 const ED25519_PKCS8: [u8; 16] = [
     0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
 ];
@@ -59,6 +66,8 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("relay: {0}")]
     Relay(crate::relay::Ended),
+    #[error("this computer has no more room for what its connections hold")]
+    Crowded,
 }
 
 impl Error {
@@ -238,9 +247,14 @@ impl ClientCertVerifier for Admit {
 }
 
 /// A server on this node key's certificate and one ALPN that asks no client for a certificate,
-/// for a service beside halo on a socket of its own; its clients pin the node key. It keeps
-/// halo's idle timeout and keep-alive.
-pub fn open_server(identity: &PrivateKey, alpn: &[u8]) -> Result<quinn::ServerConfig, Error> {
+/// for a service beside halo on a socket of its own; its clients pin the node key. A connection to it
+/// has what one of halo's has until somebody proves it is theirs, so [`counted`] goes beside it.
+pub fn open_server(
+    identity: &PrivateKey,
+    alpn: &[u8],
+    idle: Duration,
+    keep_alive: Duration,
+) -> Result<quinn::ServerConfig, Error> {
     let certified = certified(identity)?;
     let mut crypto = rustls::ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -249,19 +263,53 @@ pub fn open_server(identity: &PrivateKey, alpn: &[u8]) -> Result<quinn::ServerCo
     crypto.alpn_protocols = vec![alpn.to_vec()];
     let crypto = QuicServerConfig::try_from(crypto)?;
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(crypto));
-    server.transport_config(transport());
+    server.transport_config(transport(idle, keep_alive));
     Ok(server)
 }
 
-fn transport() -> Arc<quinn::TransportConfig> {
+fn transport(idle: Duration, keep_alive: Duration) -> Arc<quinn::TransportConfig> {
     let mut transport = quinn::TransportConfig::default();
-    let idle = quinn::IdleTimeout::try_from(IDLE).expect("thirty seconds is a valid idle timeout");
+    let idle = quinn::IdleTimeout::try_from(idle).expect("the idle limit fits quinn's");
     transport.max_idle_timeout(Some(idle));
-    transport.keep_alive_interval(Some(KEEP_ALIVE));
+    transport.keep_alive_interval(Some(keep_alive));
     transport.max_concurrent_bidi_streams(STREAMS_A_LINK_STARTS_WITH.into());
     transport.stream_receive_window(STREAM_WINDOW.into());
-    transport.receive_window(LINK_WINDOW.into());
+    transport.receive_window(STREAM_WINDOW.into());
+    transport.send_window(STREAM_WINDOW.into());
     Arc::new(transport)
+}
+
+/// A connection as it comes up, given up once it is let go.
+pub async fn coming_up<T, Failed>(
+    held: &Held,
+    coming: impl Future<Output = Result<T, Failed>>,
+) -> Result<T, Error>
+where
+    Error: From<Failed>,
+{
+    let over = held.over();
+    futures::pin_mut!(coming, over);
+    match futures::future::select(coming, over).await {
+        Either::Left((came, _)) => Ok(came?),
+        Either::Right(((), _)) => Err(Error::Crowded),
+    }
+}
+
+/// Goes beside whatever serves `connection`: until somebody proves it is theirs all it may have this node
+/// hold is counted for it, and once it is let go it is closed here.
+pub async fn counted(connection: quinn::Connection, held: Held) {
+    held.promises(UNPROVED);
+    let over = held.over();
+    let proved = async {
+        held.known().await;
+        connection.set_receive_window(LINK_WINDOW.into());
+        connection.set_send_window(SEND_WINDOW);
+        held.promises(0);
+        std::future::pending::<()>().await
+    };
+    futures::pin_mut!(over, proved);
+    futures::future::select(over, proved).await;
+    connection.close(0u32.into(), b"no room");
 }
 
 fn server(
@@ -284,7 +332,7 @@ fn server(
     crypto.alpn_protocols = alpns.to_vec();
     let crypto = QuicServerConfig::try_from(crypto)?;
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(crypto));
-    server.transport_config(transport());
+    server.transport_config(transport(IDLE, KEEP_ALIVE));
     Ok(server)
 }
 
@@ -418,7 +466,7 @@ impl Quic {
         crypto.alpn_protocols = alpns;
         let crypto = QuicClientConfig::try_from(crypto)?;
         let mut client = quinn::ClientConfig::new(Arc::new(crypto));
-        client.transport_config(transport());
+        client.transport_config(transport(IDLE, KEEP_ALIVE));
         let connecting = self.endpoint.connect_with(client, at, NAME)?;
         Ok(connecting.await?)
     }

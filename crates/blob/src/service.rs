@@ -725,6 +725,11 @@ impl Temp {
         let file = std::fs::File::create(&temp.path)?;
         Ok((temp, tokio::fs::File::from_std(file)))
     }
+
+    async fn appended(&self) -> std::io::Result<tokio::fs::File> {
+        let mut opening = tokio::fs::OpenOptions::new();
+        opening.append(true).open(&self.path).await
+    }
 }
 
 impl Drop for Temp {
@@ -1773,7 +1778,7 @@ impl Inner {
             match filled {
                 PartFill::Full => {}
                 PartFill::Paused => {
-                    state.filling = Some(filling);
+                    state.filling = Some(filling.paused());
                     return Received::Paused;
                 }
                 PartFill::Unlandable => return Received::Refused(unlandable_put()),

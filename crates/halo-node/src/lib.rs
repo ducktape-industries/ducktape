@@ -14,11 +14,13 @@ mod tunnel;
 mod verb;
 
 use std::future::IntoFuture as _;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use abi::role::halo::Capability;
 use axum::Router;
 use commonware_cryptography::Signer as _;
+use connections::http::{Caller, Listening, Port, carried};
+use connections::{Connections, Sizes};
 use node_home::{CpuList, HaloNode, Workspace};
 
 pub use join::LocalMember;
@@ -130,6 +132,18 @@ impl TryFrom<HaloNode> for Service {
     }
 }
 
+/// Every connection to this process, whichever of its doors or halos took it, so they share one room.
+/// It is sized by what a node speaks: a request's head, and the largest thing one may ask.
+pub fn connections() -> Arc<Connections> {
+    static OPEN: LazyLock<Arc<Connections>> = LazyLock::new(|| {
+        Connections::here(Sizes {
+            idle: node_client::wire::REQUEST_HEAD_BYTES as u64,
+            largest: node_client::wire::SESSION_MESSAGE_BYTES as u64,
+        })
+    });
+    OPEN.clone()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn serve<E: commonware_runtime::Metrics>(
     context: &E,
@@ -195,8 +209,15 @@ pub async fn serve<E: commonware_runtime::Metrics>(
     let listener = tokio::net::TcpListener::from_std(http)?;
     let app = web
         .served(Router::new().merge(routes))
-        .layer(node_home::cors());
-    let serving = axum::serve(listener, app).into_future();
+        .layer(node_home::cors())
+        .layer(axum::middleware::from_fn(carried));
+    let connections = connections();
+    let port = Port {
+        listener,
+        connections: connections.clone(),
+    };
+    let app = app.into_make_service_with_connect_info::<Caller>();
+    let serving = axum::serve(Listening(port), app).into_future();
     tokio::pin!(serving);
     let joining = mesh::Mesh::join(
         context,
@@ -210,6 +231,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
         tunnels,
         moving,
         &reach,
+        connections,
     );
     let mesh = tokio::select! {
         served = &mut serving => return served.map_err(Error::from),

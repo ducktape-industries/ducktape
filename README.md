@@ -3335,15 +3335,56 @@ it waits, the first to come first.
 - A device a coordinator introduces is looked up in the turns of the account that vouches for
   it, else in its own. Where there is no room it is not dialed, just as one nobody vouches for
   is not, and is introduced again when it next links to a coordinator. A live client's
-  handshake is checked and looked up in its key's turns as well, but it waits for them
-  however little room there is: its connection stands open either way, and it leaves the line
-  with it.
+  handshake is checked and looked up in its key's turns as well, and so is each word a halo
+  link says of the live tracks and each session it carries here for a linked network's user.
+  Those wait however little room there is: whoever said one says nothing more until it is
+  judged, and it leaves the line with its connection.
 - What a block has the node look up again for what is open already (whose key a live session
   is, whether its grants stand) is the node's own work and waits for no turn, so a node with
   no room takes nothing from a person that the chain did not.
 - What a node answers from memory (its status, its tip) takes no turn, and neither does
-  what it asks of others for a request: `/v1/lane/call`, and the newest catalog, read where
-  the release channel publishes it.
+  what it asks of others for a request: `/v1/lane/call`, and what the release channel
+  publishes, the newest catalog and the core it offers. However many ask for that meanwhile,
+  they wait for one read of the channel and one download of the pack it names, which any of
+  them carries on and which ends with the last of them.
+
+**Connections hold no more than the computer has left.** Anyone may open connections to a
+node, stop halfway through what they send, or never take what they asked for, and the node
+holds it all meanwhile. So the crate `connections` counts it, for the connection it is held
+for, whichever door that came through: HTTP and its websockets, halo's links with the streams
+on them, the live door, the mesh's own port and its TLS door. It counts what a connection sent
+that nobody took yet, a body as it comes in, an answer until it is taken, the buffers of a
+websocket, the changes a watch has not read, and `REQUEST_HEAD_BYTES` for one that says nothing
+at all. It counts its files too: its socket, and the one each upload on it is staged in. A put
+sent in parts keeps no file open between them.
+
+- Connections and everything else on the computer get as much memory each: what connections
+  hold and what is free then are halved between them, and there is always room for one of the
+  largest requests. The node asks the computer, or the cgroup it runs in, for what is free. The
+  files the process may open are halved the same way, since a node that cannot open one stops.
+  It asks again each time connections took in as much as that request, and at each block, since
+  what the node itself holds and opens grows with them. Nothing sets either, and a computer
+  that does not say bounds nothing.
+- Past that, whoever holds the most loses the one connection of theirs that sent or took
+  something longest ago: it is closed, and what was asked on it is dropped. An account counts
+  for itself, and so does each halo this node keeps a link to: a member's, a linked network's,
+  a coordinator, each from the moment this node dials it. All who have proved nothing count
+  together. So a flood of strangers costs strangers their stalled connections, a newcomer is
+  let in all the same, an account that holds less than they do is served through it, and nobody
+  is let go for being slow while there is room.
+- Whose a connection is, the first proof made on it says that nobody else could have brought: a
+  read pass, a signed query, a live handshake, a halo link's own key where this node keeps a
+  link to it. A signed frame says nothing of it, since a frame in a block is anyone's to send
+  again.
+- A mesh connection is a stranger's like any other until the mesh writes to it past its one
+  answer to a greeting. It does so only to a member that signed for that very handshake. From
+  then on the connection is the node's own work: no flood can close it, and it counts among
+  what the node itself holds.
+- What waits unread in a QUIC connection nobody can see, so a halo link or a live client that
+  has proved nothing has the windows of one stream (`halo::quic::UNPROVED`) and counts as
+  though they were full. They widen the moment it proves whose it is. One stream is as fast
+  either way.
+- A halo that runs on its own holds its connections to its own computer the same way.
 
 An asker that is refused decides when to ask again. No client here does so on its own at
 once: a halo does at the next head it hears of, a node that joins a block time later, and
@@ -4058,7 +4099,7 @@ once.
 | Disk | `crates/disk/` | `disk`: how much room the disk has, and what a failed read says of the disk, for every store a node keeps: a database's errors, and the rows it lays again once damaged (feature `table`), and the errors of the logs under the commitments and the marshal (feature `logs`) |
 | Blobs | `crates/blob/` | `blob`: the framing a blob's id hashes and the blobs program's contract (wasm32, no features); the content-addressed store (feature `store`), of which a process has one for each directory: an open answers the one still open there, a hold keeps it open, and one still closing on another thread is waited for; and the service a node gathers, serves and receipts blobs with over halo (feature `node`) |
 | Readers | `crates/borsh-json/`, `crates/program-client/`, `crates/ducklink/`, `crates/gitcore/` | What anything outside a program reads one by: `borsh-json`, a program's ops, queries and replies as JSON by the schema its code carries; `program-client`, which reads a live program's code from a node and speaks to it that way, so core links no program's crate; `ducklink`, the one grammar of `duck://`; `gitcore`, git's objects, packs, walks and merges |
-| Network | `crates/networking/halo/`, `crates/networking/live-wire/` | `halo`, the network between members off consensus: QUIC on UDP at each member's registered halo address, admission of current members by node key, lanes bound by name over the halo role's table, the egress pacer and its priority classes; `live-wire`, the messages a desktop client and a node speak to publish and subscribe to live tracks, which a client links on its own |
+| Network | `crates/networking/halo/`, `crates/networking/live-wire/`, `crates/networking/connections/` | `halo`, the network between members off consensus: QUIC on UDP at each member's registered halo address, admission of current members by node key, lanes bound by name over the halo role's table, the egress pacer and its priority classes; `live-wire`, the messages a desktop client and a node speak to publish and subscribe to live tracks, which a client links on its own; `connections`, what every connection to the computer has it hold, and which is let go once that is more than it has left (its HTTP side is the feature `http`) |
 | Wire | `crates/node-wire/` | Every route and message of `/v1` once, over `abi`, borsh and serde alone, so the node, its clients (`crates/node-client/`) and the app, in a browser too, link one copy; its tests hold the bytes |
 | Daemon | `crates/noded/`, `bin/node/` | The `/v1` HTTP and WebSocket surface, the lookup mesh, the workspace on disk, the client, and the `ducktape` binary |
 

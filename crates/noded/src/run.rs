@@ -151,6 +151,7 @@ impl HaloConfig {
             reach: halo::Https::shared(),
             queues: self.queues(),
             admission,
+            connections: halo_node::connections(),
         }
     }
 
@@ -862,7 +863,8 @@ async fn start<E: Context>(
         turns: turns.clone(),
         node: this.identity.public_key().as_ref().to_vec(),
     };
-    let halo = halo_started(&context, &this, halo, listeners.halo, udp, admission)?;
+    let config = halo.on(&this.descriptor, listeners.halo, Some(Arc::new(admission)));
+    let halo = halo_started(&context, &this, config, udp)?;
     keys.seating(halo.members().clone());
     halo.seat(seats.clone());
     tabled(&halo, lanes.clone(), tip.height);
@@ -960,12 +962,13 @@ async fn start<E: Context>(
         shutdown.subscribe(),
     )?;
 
+    let (port, carrying) = crate::link::Port::new(listeners.p2p, halo.connections().clone());
     let (mesh, mut tracker, marshal_lanes, engine_channels, (relay_sender, relay_receiver)) =
         Mesh::start(
             context.child("mesh"),
             identity.clone(),
             &descriptor.id(),
-            listeners.p2p,
+            port,
             members.len(),
             crate::transport::over_halo(halo.clone()),
         )?;
@@ -1146,7 +1149,7 @@ async fn start<E: Context>(
             workspace.dir(),
         ),
         founding: founding_open.as_ref().map(|(open, _)| open.clone()),
-        mesh: transport::loopback(p2p),
+        mesh: carrying,
         halo_self,
         node_halo,
         doors: halo_node::Doors::default(),
@@ -1309,11 +1312,12 @@ async fn start<E: Context>(
         tasks.push(driven);
     }
     if let Some((listener, acceptor)) = tls {
-        let mesh = transport::loopback(p2p);
+        let connections = daemon.halo.connections().clone();
+        let mesh = daemon.mesh.clone();
         tasks.push(
             context
                 .child("tls")
-                .spawn(move |_| transport::inbound_tls(listener, acceptor, mesh)),
+                .spawn(move |_| transport::inbound_tls(connections, listener, acceptor, mesh)),
         );
     }
     daemon.halo.plane().take_held();
@@ -1496,17 +1500,11 @@ fn asks_at_once(load: &LoadConfig, rpc_cpus: &[usize]) -> NonZeroUsize {
 fn halo_started<E: Context>(
     context: &E,
     this: &ThisNode<E>,
-    config: HaloConfig,
-    socket: std::net::UdpSocket,
+    config: halo::Config,
     udp: SocketAddr,
-    admission: crate::admission::Founded<E>,
 ) -> Result<Arc<Halo>> {
-    let halo = Halo::holding(
-        &context.child("halo"),
-        this.identity.clone(),
-        config.on(&this.descriptor, socket, Some(Arc::new(admission))),
-    )
-    .map_err(|error| Error::Address(format!("--halo {udp}: {error}")))?;
+    let halo = Halo::holding(&context.child("halo"), this.identity.clone(), config)
+        .map_err(|error| Error::Address(format!("--halo {udp}: {error}")))?;
     Ok(Arc::new(halo))
 }
 

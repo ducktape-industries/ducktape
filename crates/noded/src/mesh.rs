@@ -15,7 +15,7 @@ use consensus::channel::{BACKFILL, BROADCAST, CERTIFICATE, RELAY, RESOLVER, VOTE
 use consensus::{EngineChannels, MarshalLanes};
 
 use crate::handshake;
-use crate::link::Linked;
+use crate::link::{Linked, Port};
 use crate::transport::{self, Bridges, Meeting, OverHalo};
 use crate::{Context, Result};
 
@@ -58,7 +58,7 @@ impl<E: Context> Mesh<E> {
         context: E,
         identity: PrivateKey,
         namespace: &[u8],
-        listener: std::net::TcpListener,
+        port: Port,
         members: usize,
         halo: OverHalo,
     ) -> Result<Started<E>> {
@@ -66,7 +66,7 @@ impl<E: Context> Mesh<E> {
         // whenever it is not among the members (commonware `peer_set_limit`)
         let peers = NZUsize!(members.max(ROOM) + 1);
         let me = identity.public_key();
-        let listen = listener.local_addr()?;
+        let listen = port.local_addr()?;
         let mut config = Config::local(
             handshake::upgrade(identity, context.child("dates")),
             namespace,
@@ -81,7 +81,7 @@ impl<E: Context> Mesh<E> {
         // only the current epoch's set: nothing reads an older one, and the
         // previous epoch's engine is gone at the switch
         config.tracked_peer_sets = NZUsize!(1);
-        let linked = Linked::handing(context, LINK_TIMEOUT, listener);
+        let linked = Linked::handing(context, LINK_TIMEOUT, port);
         let (mut network, oracle) = Network::new(linked, config);
         let quota = Quota::per_second(NZU32!(QUOTA_PER_SECOND));
         let marshal = MarshalLanes {
@@ -213,23 +213,21 @@ mod tests {
 
     use super::*;
 
+    fn port() -> Port {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        Port::new(listener, std::sync::Arc::default()).0
+    }
+
     fn unlinked() -> OverHalo {
         std::sync::Arc::new(|_| Box::pin(futures::future::pending()))
     }
 
     fn track_foreign(foreign: u64) {
         tokio::Runner::default().start(|context| async move {
-            let listen = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = port();
             let identity = PrivateKey::from_seed(0);
-            let (mesh, mut tracker, _, _, _) = Mesh::start(
-                Steady::new(context),
-                identity,
-                b"mesh",
-                listen,
-                1,
-                unlinked(),
-            )
-            .unwrap();
+            let (mesh, mut tracker, _, _, _) =
+                Mesh::start(Steady::new(context), identity, b"mesh", port, 1, unlinked()).unwrap();
             let members: Vec<Member> = (1..=foreign)
                 .map(|seed| Member {
                     key: PrivateKey::from_seed(seed).public_key().as_ref().to_vec(),
@@ -252,12 +250,12 @@ mod tests {
     #[test]
     fn a_member_without_an_address_is_a_primary_peer() {
         tokio::Runner::default().start(|context| async move {
-            let listen = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = port();
             let (mesh, mut tracker, _, _, _) = Mesh::start(
                 Steady::new(context),
                 PrivateKey::from_seed(0),
                 b"mesh",
-                listen,
+                port,
                 1,
                 unlinked(),
             )
@@ -279,13 +277,13 @@ mod tests {
     #[test]
     fn two_members_meet_over_halo_only_where_neither_names_an_address() {
         tokio::Runner::default().start(|context| async move {
-            let listen = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = port();
             let me = PrivateKey::from_seed(0);
             let (_mesh, mut tracker, _, _, _) = Mesh::start(
                 Steady::new(context),
                 me.clone(),
                 b"mesh",
-                listen,
+                port,
                 2,
                 unlinked(),
             )

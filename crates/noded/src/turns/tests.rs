@@ -74,6 +74,13 @@ pub(crate) fn turns(at_once: usize) -> Arc<Turns> {
     known_by(Arc::new(Book::default()), at_once)
 }
 
+/// The turns of a node with one turn that says `key` is `account`'s.
+pub(crate) fn knowing(key: &[u8], account: AccountNumber) -> Arc<Turns> {
+    let book = Book::default();
+    book.gives(key, Some(account));
+    known_by(Arc::new(book), 1)
+}
+
 /// The newest state of the founded network, and the turns of a node with one turn that knows of
 /// each key what that state says, and that its own is a member's.
 pub(crate) fn known_at(founded: &Founded) -> (Arc<Views<Steady<Context>>>, Arc<Turns>) {

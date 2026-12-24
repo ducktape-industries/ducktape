@@ -1,16 +1,30 @@
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use axum::Router;
+use axum::routing::get;
+use commonware_cryptography::Signer as _;
+use commonware_cryptography::ed25519::PrivateKey;
 use commonware_runtime::mocks::Channel;
 use commonware_runtime::{
     Clock as _, Error, IoBufs, Listener as _, Network as _, Runner as _, Sink as _, Spawner as _,
     Stream as _, Supervisor as _, deterministic,
 };
+use commonware_stream::{Sender as _, Upgrader as _};
+use connections::Connections;
+use connections::http::{Caller, Listening, Upgrade};
+use futures::{SinkExt as _, StreamExt as _};
+use node::Steady;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio_tungstenite::tungstenite::Message;
 
-use super::{Linked, Sink, Stream};
+use super::{Linked, Port, Sink, Stream};
 use crate::handshake::tests::started_a_day_ahead;
+use crate::handshake::upgrade;
 use crate::mesh::{LINK_TIMEOUT, PING_FREQUENCY};
+use crate::transport;
 
 const IDLE: Duration = Duration::from_secs(20);
 
@@ -174,5 +188,119 @@ fn a_redial_the_mesh_waits_for_comes_on_time_when_the_clock_is_set_back_before_i
         mesh.sleep_until(redial).await;
 
         assert_eq!(seconds_since(&context, start), 2);
+    });
+}
+
+fn bound() -> std::net::TcpListener {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap()
+}
+
+#[test]
+fn an_arrival_counts_as_a_strangers_until_the_mesh_writes_to_it_as_to_a_member() {
+    commonware_runtime::tokio::Runner::default().start(|context| async move {
+        let node = Steady::new(context);
+        let connections: Arc<Connections> = Arc::default();
+        let listener = bound();
+        let at = listener.local_addr().unwrap();
+        let (port, _carrying) = Port::new(listener, connections.clone());
+        let linked = Linked::handing(node.child("linked"), IDLE, port);
+        let mut door = linked.bind(at).await.unwrap();
+        let (sink, stream) = node.dial(at).await.unwrap();
+        let (_, answers, greeted) = door.accept().await.unwrap();
+        let counted = || connections.held().1;
+        assert_eq!(counted(), 1);
+
+        let (dialer, listener) = (PrivateKey::from_seed(1), PrivateKey::from_seed(2));
+        let dialed = listener.public_key();
+        let dial = upgrade(dialer, node.child("dates")).dial(
+            node.child("dial"),
+            b"mesh",
+            1024,
+            dialed,
+            stream,
+            sink,
+        );
+        let listen = upgrade(listener, node.child("dates")).listen(
+            node.child("listen"),
+            b"mesh",
+            1024,
+            |_| async { true },
+            greeted,
+            answers,
+        );
+        let (dialed, listened) = futures::join!(dial, listen);
+        let (_member, (_, mut mesh, _)) = (dialed.unwrap(), listened.unwrap());
+        assert_eq!(counted(), 1, "anyone who greets it is answered");
+        mesh.send(vec![7; 8]).await.unwrap();
+        assert_eq!(counted(), 0, "and only who proved itself hears more");
+    });
+}
+
+#[test]
+fn what_another_door_carries_here_reaches_the_mesh_as_one_connection() {
+    commonware_runtime::tokio::Runner::default().start(|context| async move {
+        let connections: Arc<Connections> = Arc::default();
+        let listener = bound();
+        let at = listener.local_addr().unwrap();
+        let (port, carrying) = Port::new(listener, connections.clone());
+        let linked = Linked::handing(context.child("linked"), IDLE, port);
+        let mut door = linked.bind(at).await.unwrap();
+
+        let tls = transport::served(bound()).unwrap();
+        let tls_at = tls.local_addr().unwrap();
+        let acceptor = transport::acceptor().unwrap();
+        let carried = transport::inbound_tls(connections.clone(), tls, acceptor, carrying.clone());
+        tokio::spawn(carried);
+        let member = tokio::net::TcpStream::connect(tls_at).await.unwrap();
+        let from = member.local_addr().unwrap();
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let connector = tokio_rustls::TlsConnector::from(transport::dialer().unwrap());
+        let mut member = connector.connect(name, member).await.unwrap();
+        let (address, mut to_member, mut from_member) = door.accept().await.unwrap();
+        assert_eq!(address, from);
+        assert_eq!(connections.held().1, 1);
+        member.write_all(b"hello").await.unwrap();
+        assert_eq!(
+            from_member.recv(5).await.unwrap().coalesce().as_ref(),
+            b"hello"
+        );
+        to_member.send(b"there".to_vec()).await.unwrap();
+        let mut answer = [0; 5];
+        member.read_exact(&mut answer).await.unwrap();
+        assert_eq!(&answer, b"there");
+        drop((to_member, from_member));
+        while connections.held().1 > 0 {
+            tokio::task::yield_now().await;
+        }
+
+        let http = transport::served(bound()).unwrap();
+        let http_at = http.local_addr().unwrap();
+        let mesh = move |upgrade: Upgrade| async move {
+            upgrade.on_upgrade(move |socket| transport::inbound_websocket(socket, carrying))
+        };
+        let app = Router::new().route("/", get(mesh));
+        let app = app.into_make_service_with_connect_info::<Caller>();
+        let http = connections::http::Port {
+            listener: http,
+            connections: connections.clone(),
+        };
+        tokio::spawn(async move { axum::serve(Listening(http), app).await });
+        let url = format!("ws://{http_at}/");
+        let (mut member, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        let (_, mut to_member, mut from_member) = door.accept().await.unwrap();
+        assert_eq!(connections.held().1, 1);
+        member
+            .send(Message::Binary(b"hello".to_vec()))
+            .await
+            .unwrap();
+        assert_eq!(
+            from_member.recv(5).await.unwrap().coalesce().as_ref(),
+            b"hello"
+        );
+        to_member.send(b"there".to_vec()).await.unwrap();
+        let answer = member.next().await.unwrap().unwrap();
+        assert_eq!(answer, Message::Binary(b"there".to_vec()));
+        drop((to_member, from_member));
+        assert!(member.next().await.unwrap().unwrap().is_close());
     });
 }

@@ -10,6 +10,7 @@ use axum::extract::FromRequestParts;
 use axum::http::StatusCode;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
+use connections::http::Caller;
 use node::{Preconfirm, Source, Taken};
 
 use crate::changes::{Subscription, Watched};
@@ -60,22 +61,32 @@ impl<E: Context> FromRequestParts<Arc<Daemon<E>>> for Ctx<E> {
 
 /// The context of a request that has read nothing of this node's state yet, and keeps none of it: an
 /// upload comes in as slowly as its sender likes.
-pub(crate) struct UnreadCtx<E: Context>(Arc<Daemon<E>>);
+pub(crate) struct UnreadCtx<E: Context> {
+    daemon: Arc<Daemon<E>>,
+    caller: Caller,
+}
 
 impl<E: Context> FromRequestParts<Arc<Daemon<E>>> for UnreadCtx<E> {
     type Rejection = Infallible;
 
     async fn from_request_parts(
-        _: &mut Parts,
+        parts: &mut Parts,
         daemon: &Arc<Daemon<E>>,
     ) -> std::result::Result<Self, Infallible> {
-        Ok(UnreadCtx(daemon.clone()))
+        Ok(UnreadCtx {
+            daemon: daemon.clone(),
+            caller: Caller::found(&parts.extensions).unwrap_or_default(),
+        })
     }
 }
 
 impl<E: Context> UnreadCtx<E> {
     pub(crate) fn read(&self, asker: Asker) -> Result<Ctx<E>> {
-        Ctx::of(&self.0, asker)
+        Ctx::of(&self.daemon, asker)
+    }
+
+    pub(crate) fn caller(&self) -> &Caller {
+        &self.caller
     }
 
     /// Checks the frame an upload opens with, and whose turns the rest of it takes.
@@ -83,22 +94,34 @@ impl<E: Context> UnreadCtx<E> {
         &self,
         frame: bytes::Bytes,
     ) -> Result<std::result::Result<(host::Submission, Asker), Refusal>> {
-        let asker = self.0.turns.asked(frame.len());
+        let asker = self.daemon.turns.asked(frame.len());
+        let asker = asker.over(self.caller.held());
         let check = |frame: bytes::Bytes, network: &[u8]| node::verify(&frame, network);
-        self.0.proven(&asker, frame, check).await
+        self.daemon.proven(&asker, frame, check).await
     }
 
     pub(crate) fn blobs(&self) -> &blob::service::Service {
-        &self.0.blobs
+        &self.daemon.blobs
     }
 
     pub(crate) fn catalog(&self) -> &crate::catalog::online::Online {
-        &self.0.catalog
+        &self.daemon.catalog
     }
 
     pub(crate) fn answered(&self, answered: crate::server::Answered) {
-        let _ = self.0.answered.send(answered);
+        let _ = self.daemon.answered.send(answered);
     }
+}
+
+/// An answered query was fresh, so whoever signed it asks here now.
+fn told<T>(
+    answer: std::result::Result<T, Refusal>,
+    asker: &Asker,
+) -> std::result::Result<T, Refusal> {
+    if answer.is_ok() {
+        asker.recognised();
+    }
+    answer
 }
 
 impl<E: Context> Ctx<E> {
@@ -215,7 +238,8 @@ impl<E: Context> Ctx<E> {
             Err(refusal) => return Ok(Err(refusal)),
         };
         let layer = query.layer;
-        crate::query::answer(self.chain(), layer, asked, &asker, || self.now()).await
+        let answering = crate::query::answer(self.chain(), layer, asked, &asker, || self.now());
+        Ok(told(answering.await?, &asker))
     }
 
     pub(crate) async fn scan(
@@ -227,7 +251,8 @@ impl<E: Context> Ctx<E> {
             Err(refusal) => return Ok(Err(refusal)),
         };
         let at = crate::query::At::Newest(self.chain());
-        crate::query::scan(at, query.layer, asked, &asker, || self.now()).await
+        let scanning = crate::query::scan(at, query.layer, asked, &asker, || self.now());
+        Ok(told(scanning.await?, &asker))
     }
 
     fn chain(&self) -> crate::query::Chain<'_, E> {
@@ -282,7 +307,8 @@ impl<E: Context> Ctx<E> {
         };
         let chain = self.chain();
         let at = crate::query::At::Pinned { chain, view };
-        crate::query::scan(at, layer, asked, &asker, || self.now()).await
+        let scanning = crate::query::scan(at, layer, asked, &asker, || self.now());
+        Ok(told(scanning.await?, &asker))
     }
 
     pub(crate) async fn play(
@@ -476,7 +502,8 @@ impl<E: Context> Ctx<E> {
     }
 
     pub(crate) fn subscribe(self, program: ProgramId, keys: bool) -> Subscription {
-        self.daemon.subscribe(program, keys)
+        let connection = self.asker.connection();
+        self.daemon.subscribe(program, keys, connection)
     }
 
     pub(crate) fn watch(
@@ -487,7 +514,7 @@ impl<E: Context> Ctx<E> {
         follow: crate::standing::Follow,
     ) -> crate::standing::Watching<E> {
         let program = follow.program.clone();
-        let changes = &self.daemon.changes;
+        let changes = self.daemon.changes.over(self.asker.connection());
         crate::standing::Watching {
             pull: changes.pull_on(writing, program, keys, watched),
             daemon: self.daemon,
@@ -497,11 +524,11 @@ impl<E: Context> Ctx<E> {
     }
 
     pub(crate) fn subscribe_heads(self) -> Subscription {
-        self.daemon.subscribe_heads()
+        self.daemon.subscribe_heads(self.asker.connection())
     }
 
-    pub(crate) fn mesh(self) -> std::net::SocketAddr {
-        self.daemon.mesh
+    pub(crate) fn mesh(self) -> crate::link::Carrying {
+        self.daemon.mesh.clone()
     }
 
     pub(crate) fn live(self) -> Arc<crate::live::Relay<E>> {

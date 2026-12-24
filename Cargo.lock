@@ -1709,6 +1709,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "connections"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "bytes",
+ "connections",
+ "futures",
+ "http-body",
+ "http-body-util",
+ "rustix",
+ "sysinfo",
+ "tokio",
+ "tokio-tungstenite 0.24.0",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "consensus"
 version = "0.1.0"
 dependencies = [
@@ -3263,6 +3281,7 @@ dependencies = [
  "commonware-codec",
  "commonware-cryptography",
  "commonware-runtime",
+ "connections",
  "futures",
  "halo",
  "quinn",
@@ -3311,6 +3330,7 @@ dependencies = [
  "commonware-codec",
  "commonware-cryptography",
  "commonware-runtime",
+ "connections",
  "delivery",
  "disk",
  "ducklink",
@@ -4596,6 +4616,7 @@ dependencies = [
  "commonware-runtime",
  "commonware-stream",
  "commonware-utils",
+ "connections",
  "consensus",
  "delivery",
  "disk",

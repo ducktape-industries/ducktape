@@ -28,6 +28,7 @@ use std::sync::Arc;
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use commonware_runtime::Metrics;
+use connections::{Connections, Held};
 
 pub use abi::role::halo::{Lane, LaneId, UNNUMBERED};
 pub use class::Class;
@@ -50,6 +51,8 @@ pub struct Config {
     pub chain: String,
     pub egress_bytes_per_sec: Option<u64>,
     pub udp: Udp,
+    /// Every connection to this computer, this halo's links among them.
+    pub connections: Arc<Connections>,
     pub queues: Queues,
     pub reach: Arc<dyn Reach>,
     pub admission: Option<Arc<dyn Admission>>,
@@ -169,6 +172,7 @@ impl Halo {
             config.reach,
             &config.chain,
             config.admission,
+            config.connections,
         )?;
         let pacer = match config.egress_bytes_per_sec {
             Some(rate) => Pacer::new(rate, EGRESS_BURST),
@@ -279,9 +283,15 @@ impl Halo {
     pub async fn relayed(
         &self,
         pipe: Pipe,
+        held: Held,
         from: Option<IpAddr>,
     ) -> Result<PublicKey, quic::Error> {
-        self.links.relayed(pipe, from).await
+        self.links.relayed(pipe, held, from).await
+    }
+
+    /// Every connection to this computer, its own links among them.
+    pub fn connections(&self) -> &Arc<Connections> {
+        self.links.connections()
     }
 
     pub fn members(&self) -> &Arc<Members> {

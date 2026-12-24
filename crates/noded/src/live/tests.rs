@@ -11,11 +11,11 @@ use abi::carrier::crosspond::LinkId;
 use abi::live::Grant;
 use axum::Router;
 use axum::extract::State as AxumState;
-use axum::extract::ws::WebSocketUpgrade;
 use axum::routing::get;
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use commonware_runtime::{Metrics as _, Runner as _, Supervisor as _, tokio as runtime};
+use connections::http::Upgrade;
 use futures::{SinkExt as _, StreamExt as _};
 use halo::{Class, Halo, Lane, Seat};
 use host::{Applied, Places};
@@ -381,6 +381,7 @@ fn node_in(
         reach: halo::Https::shared(),
         queues: halo::Queues::default(),
         admission: None,
+        connections: Arc::default(),
     };
     let halo = Arc::new(Halo::start(&context.child("halo"), identity.clone(), config).unwrap());
     halo.plane().lanes(vec![Lane {
@@ -1244,7 +1245,7 @@ impl WsClient {
 async fn ws_door(relay: Arc<Relay<Steady<Context>>>) -> std::net::SocketAddr {
     async fn upgrade(
         AxumState(relay): AxumState<Arc<Relay<Steady<Context>>>>,
-        upgrade: WebSocketUpgrade,
+        upgrade: Upgrade,
     ) -> axum::response::Response {
         ws_upgrade(upgrade).on_upgrade(move |socket| relay.serve_ws(socket))
     }
@@ -2746,6 +2747,7 @@ fn stranger(context: &Context, seed: u64, to: &Node) -> Arc<Halo> {
         reach: halo::Https::shared(),
         queues: halo::Queues::default(),
         admission: None,
+        connections: Arc::default(),
     };
     let halo = Arc::new(
         Halo::start(

@@ -96,7 +96,7 @@ async fn an_ask_is_answered_by_the_route_it_names_under_its_id_with_its_pass_as_
     let routes = Router::new().route(route::TX, post(echo));
     let (asks, asked) = mpsc::unbounded();
     let (client, mut answers) = mpsc::unbounded();
-    let serving = tokio::spawn(served(client, asked, routes, Unfollowed));
+    let serving = tokio::spawn(served(Caller::default(), client, asked, routes, Unfollowed));
     asks.unbounded_send(ask(7, Some("ab"), SessionRoute::Tx, b"cd"))
         .unwrap();
     let first = answer(&mut answers).await;
@@ -112,7 +112,13 @@ async fn a_head_an_ask_pins_stays_pinned_until_the_session_lets_it_go() {
     let (kept, mut let_go) = oneshot::channel();
     let (asks, asked) = mpsc::unbounded();
     let (client, mut answers) = mpsc::unbounded();
-    let serving = tokio::spawn(served(client, asked, pinning(kept), Unfollowed));
+    let serving = tokio::spawn(served(
+        Caller::default(),
+        client,
+        asked,
+        pinning(kept),
+        Unfollowed,
+    ));
     asks.unbounded_send(ask(3, None, SessionRoute::Pin, &[]))
         .unwrap();
     assert_eq!(told(&mut answers).await, Told::Status(200));
@@ -130,7 +136,13 @@ async fn a_session_whose_socket_ends_lets_every_head_it_pinned_go() {
     let (kept, let_go) = oneshot::channel();
     let (asks, asked) = mpsc::unbounded();
     let (client, mut answers) = mpsc::unbounded();
-    let serving = tokio::spawn(served(client, asked, pinning(kept), Unfollowed));
+    let serving = tokio::spawn(served(
+        Caller::default(),
+        client,
+        asked,
+        pinning(kept),
+        Unfollowed,
+    ));
     asks.unbounded_send(ask(3, None, SessionRoute::Pin, &[]))
         .unwrap();
     assert_eq!(told(&mut answers).await, Told::Status(200));
@@ -154,7 +166,7 @@ async fn a_status_ask_is_a_get_and_a_blobs_ask_asks_for_each_blobs_outcome() {
         .route(route::BLOBS, post(outcomes));
     let (asks, asked) = mpsc::unbounded();
     let (client, mut answers) = mpsc::unbounded();
-    let serving = tokio::spawn(served(client, asked, routes, Unfollowed));
+    let serving = tokio::spawn(served(Caller::default(), client, asked, routes, Unfollowed));
     let status = ask(1, None, SessionRoute::Status, &[]);
     asks.unbounded_send(status).unwrap();
     assert_eq!(told(&mut answers).await, Told::Status(200));
@@ -175,7 +187,7 @@ async fn a_catalog_ask_is_a_post_to_the_catalog_route_with_its_body() {
     let routes = Router::new().route(route::CATALOG, post(echo));
     let (asks, asked) = mpsc::unbounded();
     let (client, mut answers) = mpsc::unbounded();
-    let serving = tokio::spawn(served(client, asked, routes, Unfollowed));
+    let serving = tokio::spawn(served(Caller::default(), client, asked, routes, Unfollowed));
     let catalog = ask(1, None, SessionRoute::Catalog, b"page");
     asks.unbounded_send(catalog).unwrap();
     assert_eq!(told(&mut answers).await, Told::Status(200));
@@ -199,7 +211,7 @@ async fn an_answer_the_socket_takes_no_more_of_stops_no_ask_being_read() {
     let routes = pinning(kept).route(route::TX, post(echo));
     let (asks, asked) = mpsc::unbounded();
     let (client, mut answers) = mpsc::channel(0);
-    let serving = tokio::spawn(served(client, asked, routes, Unfollowed));
+    let serving = tokio::spawn(served(Caller::default(), client, asked, routes, Unfollowed));
     let pin = ask(3, None, SessionRoute::Pin, &[]);
     asks.unbounded_send(pin).unwrap();
     for _ in 0..3 {
@@ -242,7 +254,13 @@ fn session_over(routes: Router) -> impl FnMut(Asked) -> Vec<Told> {
     let (client, mut answers) = mpsc::unbounded();
     let mut pool = LocalPool::new();
     pool.spawner()
-        .spawn_local(served(client, asked, routes, Still::default()))
+        .spawn_local(served(
+            Caller::default(),
+            client,
+            asked,
+            routes,
+            Still::default(),
+        ))
         .unwrap();
     move |ask| {
         asks.unbounded_send(ask).unwrap();
@@ -263,7 +281,13 @@ fn read_while_nothing_is_taken(asks: impl Iterator<Item = Asked>) -> usize {
     let (client, _untaken) = mpsc::channel(0);
     let mut pool = LocalPool::new();
     pool.spawner()
-        .spawn_local(served(client, asked, routes, Still::default()))
+        .spawn_local(served(
+            Caller::default(),
+            client,
+            asked,
+            routes,
+            Still::default(),
+        ))
         .unwrap();
     pool.run_until_stalled();
     read.get()
@@ -284,6 +308,32 @@ fn a_session_whose_client_takes_nothing_reads_so_many_asks_and_no_more_whatever_
     });
     let watched = heads().chain([follow(1, "still")]).chain(watched);
     assert_eq!(read_while_nothing_is_taken(watched), 2 + AT_ONCE);
+}
+
+#[test]
+fn asks_nobody_took_yet_are_counted_for_the_sessions_connection() {
+    let connections = Arc::new(connections::Connections::default());
+    let caller = Caller::of(connections.open(0), None);
+    let stalls = |request: Request| async move {
+        let _untaken = request;
+        std::future::pending::<StatusCode>().await
+    };
+    let routes = Router::new().route(route::TX, post(stalls));
+    let (asks, asked) = mpsc::unbounded();
+    let (client, _untaken) = mpsc::channel(0);
+    let mut pool = LocalPool::new();
+    pool.spawner()
+        .spawn_local(served(caller, client, asked, routes, Unfollowed))
+        .unwrap();
+    for id in 0..10 {
+        asks.unbounded_send(ask(id, None, SessionRoute::Tx, &[7; 1_000]))
+            .unwrap();
+    }
+    pool.run_until_stalled();
+    assert!(connections.held().0 >= 10 * 1_000);
+    drop(asks);
+    pool.run_until_stalled();
+    assert_eq!(connections.held(), (0, 0));
 }
 
 #[test]
@@ -312,7 +362,7 @@ fn the_next_ask_is_answered_once_those_unanswered_end_together_though_one_of_the
         }
         let mut pool = LocalPool::new();
         pool.spawner()
-            .spawn_local(served(client, asked, routes, Unfollowed))
+            .spawn_local(served(Caller::default(), client, asked, routes, Unfollowed))
             .unwrap();
         pool.run_until_stalled();
         end.send(()).unwrap();
@@ -466,7 +516,7 @@ impl Followed for Node {
             _ => None,
         };
         let spent = asked.follow.program == "spent";
-        followed(move |mut line| async move {
+        followed(asked.caller.held(), move |mut line| async move {
             let _left = left;
             if spent {
                 return Over::Refused(Refusal::new(reason::UNAUTHORIZED, "read no longer"));
@@ -476,7 +526,7 @@ impl Followed for Node {
                 Some(loud) => loud.next().await,
                 None => std::future::pending().await,
             } {
-                let _ = line.0.send(pushed).await;
+                let _ = line.line.send(pushed).await;
             }
             Over::Stopped
         })
@@ -541,7 +591,13 @@ where
         followed,
     };
     let (asks, asking) = mpsc::unbounded();
-    let serving = tokio::spawn(served(client, asking, Router::new(), node));
+    let serving = tokio::spawn(served(
+        Caller::default(),
+        client,
+        asking,
+        Router::new(),
+        node,
+    ));
     Sessioned {
         changes,
         asks,

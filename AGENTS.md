@@ -320,6 +320,9 @@ what it does not decide fails by chance, and takes whatever change is staged out
   write was taken says nothing, so assert what the peer does next.
 - What a component's own task can also cause is not the test's to claim. Assert that it happened,
   not that this call was the one that did it.
+- A wait has no limit, so one whose event never comes holds the line until somebody looks. Where the
+  code going wrong would keep the event away, assert inside the wait what must hold meanwhile, so
+  the test fails there (`settled` in `crates/networking/connections/tests/files.rs`).
 
 ## Worktree Cleanup (a merged worktree is garbage — remove it)
 

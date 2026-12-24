@@ -1,7 +1,7 @@
 //! The app catalog of the release channel this node was built from: the channel's
 //! `release.signed.json`, which the publisher's release key signs, names a programs pack by its
 //! sha256, which the node downloads once into its workspace and offers, and the core a network may
-//! move to.
+//! move to. However many ask meanwhile, the channel is read and a pack downloaded once, for all.
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -11,8 +11,10 @@ use arc_swap::ArcSwapOption;
 use serde::Deserialize;
 use tokio::sync::watch;
 
+use self::joined::Joined;
 use super::Shelf;
 
+mod joined;
 mod offer;
 mod signed;
 
@@ -66,8 +68,11 @@ struct Inner {
     release_key: String,
     dir: PathBuf,
     kept: ArcSwapOption<Kept>,
+    reads: Joined<Result<Arc<Release>, Refusal>>,
     named: Mutex<Option<String>>,
     attempts: AtomicU64,
+    /// By its pack's name, or `CURRENT` for the one the disk held.
+    shelves: Joined<Result<Arc<Shelf>, Refusal>>,
     taking: tokio::sync::Mutex<()>,
     fetch: watch::Sender<Fetch>,
 }
@@ -81,8 +86,10 @@ impl Online {
             release_key: release_key.to_owned(),
             dir,
             kept: ArcSwapOption::empty(),
+            reads: Joined::default(),
             named: Mutex::new(None),
             attempts: AtomicU64::new(0),
+            shelves: Joined::default(),
             taking: tokio::sync::Mutex::new(()),
             fetch: watch::channel(Fetch::Reading).0,
         }))
@@ -94,8 +101,8 @@ impl Online {
 
     pub async fn newest(&self) -> Result<Arc<Shelf>, Refusal> {
         self.0.told(Fetch::Reading);
-        let pack = match self.0.released().await {
-            Ok(pack) => pack,
+        let pack = match self.0.read().await {
+            Ok(release) => release.pack.clone(),
             Err(unread) => return self.held(unread).await,
         };
         if let Some(shelf) = self.0.kept_as(&pack) {
@@ -106,13 +113,8 @@ impl Online {
                 "the release channel names the pack {pack}, which is not {PACK_PREFIX}<sha256>{PACK_SUFFIX}"
             ))
         })?;
-        let sum = hex::encode(sha256);
-        self.0.placed(&pack, &sum, &sha256).await?;
-        let inner = self.0.clone();
-        let installed = tokio::task::spawn_blocking(move || inner.install(pack, sum));
-        installed
-            .await
-            .map_err(|error| refused(error.to_string()))?
+        let shelved = self.0.clone().shelved(pack.clone(), sha256);
+        self.0.shelves.join(&pack, shelved).await
     }
 
     pub async fn listed(&self) -> Result<Arc<Shelf>, Refusal> {
@@ -127,8 +129,11 @@ impl Online {
             return Ok(shelf);
         }
         let inner = self.0.clone();
-        let held = tokio::task::spawn_blocking(move || inner.held(unread));
-        held.await.map_err(|error| refused(error.to_string()))?
+        let held = async move {
+            let held = tokio::task::spawn_blocking(move || inner.held(unread));
+            held.await.map_err(|error| refused(error.to_string()))?
+        };
+        self.0.shelves.join(CURRENT, held).await
     }
 }
 
@@ -149,6 +154,22 @@ impl Inner {
         let kept = self.kept.load_full()?;
         let current = kept.pack == pack;
         current.then(|| kept.shelf.clone())
+    }
+
+    async fn shelved(
+        self: Arc<Self>,
+        pack: String,
+        sha256: [u8; 32],
+    ) -> Result<Arc<Shelf>, Refusal> {
+        if let Some(shelf) = self.kept_as(&pack) {
+            return Ok(shelf);
+        }
+        let sum = hex::encode(sha256);
+        self.placed(&pack, &sum, &sha256).await?;
+        let installed = tokio::task::spawn_blocking(move || self.install(pack, sum));
+        installed
+            .await
+            .map_err(|error| refused(error.to_string()))?
     }
 
     async fn placed(&self, pack: &str, sum: &str, sha256: &[u8; 32]) -> Result<(), Refusal> {
@@ -275,14 +296,18 @@ impl Inner {
         aside
     }
 
-    async fn released(&self) -> Result<String, Refusal> {
-        let pack = self.read().await?.pack;
-        let mut named = self.named.lock().unwrap_or_else(PoisonError::into_inner);
-        *named = Some(pack.clone());
-        Ok(pack)
+    async fn read(self: &Arc<Self>) -> Result<Arc<Release>, Refusal> {
+        let inner = self.clone();
+        let reading = async move {
+            let release = inner.released().await?;
+            let mut named = inner.named.lock().unwrap_or_else(PoisonError::into_inner);
+            *named = Some(release.pack.clone());
+            Ok(Arc::new(release))
+        };
+        self.reads.join(RELEASE, reading).await
     }
 
-    async fn read(&self) -> Result<Release, Refusal> {
+    async fn released(&self) -> Result<Release, Refusal> {
         let url = format!("{}/{RELEASE}", self.published);
         let unread = |what: &str, error: &dyn std::fmt::Display| {
             refused(format!("the release channel's {url}: {what}: {error}"))

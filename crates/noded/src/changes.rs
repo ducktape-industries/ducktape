@@ -3,11 +3,15 @@
 // pulls the blocks since its last, merged. All on one socket share its `Writing`, which this task judges.
 
 use std::collections::BTreeMap;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Poll, ready};
 
 use abi::ProgramId;
+use connections::{Held, Kept};
 use consensus::Network;
+use futures::Stream;
 use futures::channel::{mpsc as queue, oneshot as cut};
 use state::Writes;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -67,10 +71,7 @@ fn came(height: u64) -> u64 {
 }
 
 enum Delivery<E: Context> {
-    Queued {
-        follows: Follows,
-        sender: queue::UnboundedSender<Published>,
-    },
+    Queued { follows: Follows, outbox: Outbox },
     Newest(watch::Sender<Option<Head>>),
     Pulled(Pulled<E>),
 }
@@ -86,12 +87,64 @@ struct Pulled<E: Context> {
     program: ProgramId,
     keys: bool,
     watched: Watched,
+    connection: Option<Held>,
     merged: Option<Box<Merged<E>>>,
     asked: Option<oneshot::Sender<Merged<E>>>,
 }
 
+/// Where a subscriber's words wait for it, its connection's until they are taken.
+struct Outbox {
+    sender: queue::UnboundedSender<Untaken>,
+    connection: Option<Held>,
+}
+
+struct Untaken {
+    word: Published,
+    _kept: Option<Kept>,
+}
+
+pub(crate) struct Inbox(queue::UnboundedReceiver<Untaken>);
+
+impl Outbox {
+    fn say(&self, word: Published) -> bool {
+        let bytes = word.bytes();
+        let kept = self.connection.as_ref().map(|held| held.keeps(bytes));
+        let untaken = Untaken { word, _kept: kept };
+        self.sender.unbounded_send(untaken).is_ok()
+    }
+}
+
+impl Stream for Inbox {
+    type Item = Published;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<Option<Published>> {
+        let untaken = ready!(Pin::new(&mut self.0).poll_next(cx));
+        Poll::Ready(untaken.map(|untaken| untaken.word))
+    }
+}
+
+impl Published {
+    fn bytes(&self) -> u64 {
+        let said: u64 = match self {
+            Published::Change(change) => change.writes.iter().map(entry_bytes).sum(),
+            Published::Head(_) | Published::Ping(_) => 0,
+        };
+        size_of::<Untaken>() as u64 + said
+    }
+}
+
+type Entry = (Vec<u8>, Option<Vec<u8>>);
+
+fn entry_bytes((key, value): &Entry) -> u64 {
+    let value = value.as_ref().map_or(0, Vec::len);
+    (size_of::<Entry>() + key.len() + value) as u64
+}
+
 pub(crate) struct Subscription {
-    pub(crate) changes: queue::UnboundedReceiver<Published>,
+    pub(crate) changes: Inbox,
     pub(crate) writing: Arc<Writing>,
     pub(crate) cut: cut::Receiver<()>,
 }
@@ -138,6 +191,9 @@ pub(crate) struct Merged<E: Context> {
     pub(crate) writes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     pub(crate) written: host::Written,
     pub(crate) closes: bool,
+    /// What all of it takes, its connection's until it is told.
+    pub(crate) bytes: u64,
+    pub(crate) kept: Option<Kept>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,6 +240,8 @@ enum Flow {
 pub(crate) struct Changes<E: Context> {
     inbox: mpsc::UnboundedSender<Event<E>>,
     sockets: Arc<AtomicU64>,
+    /// Whoever asks for them, and has this node keep what it does not take.
+    connection: Option<Held>,
 }
 
 impl<E: Context> Clone for Changes<E> {
@@ -191,6 +249,7 @@ impl<E: Context> Clone for Changes<E> {
         Changes {
             inbox: self.inbox.clone(),
             sockets: self.sockets.clone(),
+            connection: self.connection.clone(),
         }
     }
 }
@@ -220,8 +279,17 @@ impl<E: Context> Changes<E> {
         let changes = Changes {
             inbox,
             sockets: Arc::new(AtomicU64::new(0)),
+            connection: None,
         };
         (changes, fanout)
+    }
+
+    /// The same changes, asked for over `connection`.
+    pub(crate) fn over(&self, connection: Option<&Held>) -> Changes<E> {
+        Changes {
+            connection: connection.cloned(),
+            ..self.clone()
+        }
     }
 
     pub(crate) fn opened(&self, head: Head, confirmed: Option<Arc<View<E>>>) {
@@ -230,9 +298,11 @@ impl<E: Context> Changes<E> {
 
     pub(crate) fn subscribe(&self, follows: Follows) -> Subscription {
         let (sender, changes) = queue::unbounded();
-        let seated = self.seat(Arc::default(), Delivery::Queued { follows, sender });
+        let connection = self.connection.clone();
+        let outbox = Outbox { sender, connection };
+        let seated = self.seat(Arc::default(), Delivery::Queued { follows, outbox });
         Subscription {
-            changes,
+            changes: Inbox(changes),
             writing: seated.writing,
             cut: seated.cut,
         }
@@ -258,6 +328,7 @@ impl<E: Context> Changes<E> {
             program,
             keys,
             watched,
+            connection: self.connection.clone(),
             merged: None,
             asked: None,
         };
@@ -281,6 +352,7 @@ impl<E: Context> Changes<E> {
         Changes {
             inbox,
             sockets: Arc::default(),
+            connection: None,
         }
     }
 
@@ -366,8 +438,8 @@ fn subscribed<E: Context>(fanout: &mut Fanout<E>, mut subscriber: Subscriber<E>)
     let kept = match &mut subscriber.delivery {
         Delivery::Queued {
             follows: Follows::Heads,
-            sender,
-        } => opens_on_head(sender, fanout.head),
+            outbox,
+        } => opens_on_head(outbox, fanout.head),
         Delivery::Queued {
             follows: Follows::Program { .. },
             ..
@@ -383,11 +455,11 @@ fn subscribed<E: Context>(fanout: &mut Fanout<E>, mut subscriber: Subscriber<E>)
     Flow::Fanning
 }
 
-fn opens_on_head(sender: &queue::UnboundedSender<Published>, head: Option<Head>) -> bool {
+fn opens_on_head(outbox: &Outbox, head: Option<Head>) -> bool {
     let Some(head) = head else {
         return true;
     };
-    sender.unbounded_send(Published::Head(head)).is_ok()
+    outbox.say(Published::Head(head))
 }
 
 fn cut_every<E: Context>(
@@ -431,7 +503,7 @@ fn written<E: Context>(fanout: &mut Fanout<E>, wrote: Wrote<E>) -> Flow {
             return false;
         }
         match &mut subscriber.delivery {
-            Delivery::Queued { follows, sender } => queued(sender, follows, &wrote, closes),
+            Delivery::Queued { follows, outbox } => queued(outbox, follows, &wrote, closes),
             Delivery::Newest(newest) => newest.send(Some(wrote.head)).is_ok(),
             Delivery::Pulled(pulled) => pulled.add(&wrote, closes),
         }
@@ -482,20 +554,11 @@ fn tell<E: Context>(fanout: &mut Fanout<E>, reconciled: &Reconciled<Arc<Speculat
     });
 }
 
-fn queued<E: Context>(
-    sender: &queue::UnboundedSender<Published>,
-    follows: &Follows,
-    wrote: &Wrote<E>,
-    closes: bool,
-) -> bool {
-    let ping = || {
-        sender
-            .unbounded_send(Published::Ping(wrote.head.height))
-            .is_ok()
-    };
+fn queued<E: Context>(outbox: &Outbox, follows: &Follows, wrote: &Wrote<E>, closes: bool) -> bool {
+    let ping = || outbox.say(Published::Ping(wrote.head.height));
     match word(follows, wrote) {
         None => ping(),
-        Some(said) => sender.unbounded_send(said).is_ok() && (!closes || ping()),
+        Some(said) => outbox.say(said) && (!closes || ping()),
     }
 }
 
@@ -530,7 +593,7 @@ impl<E: Context> Pulled<E> {
         let Some(view) = confirmed.filter(|_| watches_confirmed) else {
             return true;
         };
-        self.merged = Some(Box::new(Merged::seated(view)));
+        self.merged = Some(Box::new(Merged::seated(view, self.keeping())));
         true
     }
 
@@ -542,7 +605,7 @@ impl<E: Context> Pulled<E> {
         let mut merged = self
             .merged
             .take()
-            .unwrap_or_else(|| Box::new(Merged::at(wrote)));
+            .unwrap_or_else(|| Box::new(Merged::at(wrote, self.keeping())));
         merged.add(&self.program, self.keys, wrote, closes);
         self.hold(merged)
     }
@@ -559,12 +622,17 @@ impl<E: Context> Pulled<E> {
         let mut merged = self
             .merged
             .take()
-            .unwrap_or_else(|| Box::new(Merged::over(reconciled)));
+            .unwrap_or_else(|| Box::new(Merged::over(reconciled, self.keeping())));
         merged.tell(&self.program, reconciled, places);
         self.hold(merged)
     }
 
-    fn hold(&mut self, merged: Box<Merged<E>>) -> bool {
+    fn keeping(&self) -> Option<Kept> {
+        self.connection.as_ref().map(|held| held.keeps(0))
+    }
+
+    fn hold(&mut self, mut merged: Box<Merged<E>>) -> bool {
+        merged.counted();
         let Some(asked) = self.asked.take() else {
             self.merged = Some(merged);
             return true;
@@ -582,7 +650,7 @@ impl<E: Context> Pulled<E> {
 }
 
 impl<E: Context> Merged<E> {
-    fn seated(view: &Arc<View<E>>) -> Merged<E> {
+    fn seated(view: &Arc<View<E>>, kept: Option<Kept>) -> Merged<E> {
         let height = view.tip().height;
         Merged {
             height,
@@ -592,10 +660,12 @@ impl<E: Context> Merged<E> {
             writes: BTreeMap::new(),
             written: host::Written::new(),
             closes: false,
+            bytes: 0,
+            kept,
         }
     }
 
-    fn at(wrote: &Wrote<E>) -> Merged<E> {
+    fn at(wrote: &Wrote<E>, kept: Option<Kept>) -> Merged<E> {
         Merged {
             height: wrote.head.height,
             told: Told::Block { root: wrote.root },
@@ -604,10 +674,12 @@ impl<E: Context> Merged<E> {
             writes: BTreeMap::new(),
             written: host::Written::new(),
             closes: false,
+            bytes: 0,
+            kept,
         }
     }
 
-    fn over(reconciled: &Reconciled<Arc<Speculative<E>>>) -> Merged<E> {
+    fn over(reconciled: &Reconciled<Arc<Speculative<E>>>, kept: Option<Kept>) -> Merged<E> {
         Merged {
             height: reconciled.base,
             told: Told::Flushed,
@@ -616,6 +688,8 @@ impl<E: Context> Merged<E> {
             writes: BTreeMap::new(),
             written: host::Written::new(),
             closes: false,
+            bytes: 0,
+            kept,
         }
     }
 
@@ -633,17 +707,14 @@ impl<E: Context> Merged<E> {
             self.closes |= block.closes;
         }
         for (moved, keys) in &reconciled.moved {
-            self.written
-                .entry(moved.clone())
-                .or_default()
-                .extend(keys.iter().cloned());
+            self.touched(moved, keys.iter());
         }
         let place = places.of(program);
         let Some(keys) = place.and_then(|place| reconciled.moved.get(place)) else {
             return;
         };
         for key in keys {
-            self.writes.insert(key.clone(), None);
+            self.wrote(key, None);
         }
     }
 
@@ -654,18 +725,39 @@ impl<E: Context> Merged<E> {
         self.reading = wrote.view.clone().map(Reading::Confirmed);
         self.closes |= closes;
         for (written, slots) in &wrote.writes.programs {
-            let keys_written = slots.keys().cloned();
-            self.written
-                .entry(written.clone())
-                .or_default()
-                .extend(keys_written);
+            self.touched(written, slots.keys());
         }
         let place = wrote.places.of(program);
         let Some(slots) = place.and_then(|place| wrote.writes.programs.get(place)) else {
             return;
         };
         for (key, slot) in slots {
-            self.writes.insert(key.clone(), shown(keys, slot));
+            self.wrote(key, shown(keys, slot));
+        }
+    }
+
+    fn touched<'k>(&mut self, program: &ProgramId, keys: impl Iterator<Item = &'k Vec<u8>>) {
+        let written = self.written.entry(program.clone()).or_default();
+        for key in keys {
+            if written.insert(key.clone()) {
+                self.bytes += (size_of::<Vec<u8>>() + key.len()) as u64;
+            }
+        }
+    }
+
+    fn wrote(&mut self, key: &[u8], value: Option<Vec<u8>>) {
+        let entry = (key.to_vec(), value);
+        let more = entry_bytes(&entry);
+        let (key, value) = entry;
+        let len = key.len() as u64;
+        let before = self.writes.insert(key, value);
+        let less = before.map_or(0, |before| entry_bytes(&(Vec::new(), before)) + len);
+        self.bytes = self.bytes + more - less;
+    }
+
+    fn counted(&mut self) {
+        if let Some(kept) = &mut self.kept {
+            kept.set(self.bytes);
         }
     }
 }

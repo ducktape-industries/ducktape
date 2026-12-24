@@ -309,6 +309,43 @@ fn a_watch_socket_that_pulls_late_gets_every_block_since_merged_into_one_then_wa
 }
 
 #[test]
+fn what_a_socket_did_not_take_is_counted_for_its_connection_until_it_does() {
+    let (changes, mut fanout) = Changes::<E>::new(network());
+    let connections = Arc::new(connections::Connections::default());
+    let held = connections.open(0);
+    let changes = changes.over(Some(&held));
+    let written = Follows::Program {
+        program: "probe".to_owned(),
+        keys: false,
+    };
+    let mut queued = changes.subscribe(written);
+    step(&mut fanout);
+    let (quiet, _) = connections.held();
+    let long = "k".repeat(1_000);
+    for height in 1..=3 {
+        changes.wrote(wrote_keys(height, &[("probe", &long)]));
+    }
+    step(&mut fanout);
+    assert!(connections.held().0 >= quiet + 3 * 1_000);
+    heard(&mut queued);
+    assert_eq!(connections.held().0, quiet);
+
+    let pull = changes.pull_on(Arc::default(), "probe".into(), false, Watched::Confirmed);
+    changes.wrote(wrote_keys(5, &[("probe", &long)]));
+    changes.wrote(wrote_keys(6, &[("probe", &long), ("other", &long)]));
+    step(&mut fanout);
+    heard(&mut queued);
+    let merged_writes_and_two_keys_moved = 3 * 1_000;
+    assert!(connections.held().0 >= quiet + merged_writes_and_two_keys_moved);
+    let taking = pull.next();
+    step(&mut fanout);
+    let merged = taking.now_or_never().unwrap().unwrap();
+    assert!(connections.held().0 >= quiet + merged_writes_and_two_keys_moved);
+    drop(merged);
+    assert_eq!(connections.held().0, quiet);
+}
+
+#[test]
 fn a_cut_ends_every_socket_and_the_fanout_goes_on_for_the_next() {
     let (changes, mut fanout) = Changes::<E>::new(network());
     let mut heads = changes.subscribe(Follows::Heads);

@@ -2,6 +2,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use abi::chain::Preconfirm;
 use abi::reason;
+use axum::extract::ws::WebSocketUpgrade;
 use axum::http::Request;
 use axum::serve::ListenerExt as _;
 use node_client::Error;

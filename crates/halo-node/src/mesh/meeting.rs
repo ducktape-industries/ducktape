@@ -539,6 +539,7 @@ mod tests {
             reach: halo::Https::shared(),
             queues: halo::Queues::default(),
             admission: None,
+            connections: std::sync::Arc::default(),
         };
         halo::Halo::start(context, PrivateKey::from_seed(seed), config).unwrap()
     }

@@ -251,6 +251,7 @@ mod tests {
             reach: halo::Https::shared(),
             queues: Queues::default(),
             admission: None,
+            connections: Arc::default(),
         };
         let halo = Halo::start(context, identity, config).unwrap();
         halo.plane().lanes(vec![Lane {

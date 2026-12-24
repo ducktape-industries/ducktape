@@ -26,8 +26,10 @@ const CATALOG: &str = "[[programs]]\nid = \"chat\"\ncode = \"chat.wasm\"\nroles 
 #[derive(Default)]
 struct Channel {
     files: Mutex<Vec<(String, Vec<u8>)>>,
+    asked: Mutex<Vec<String>>,
     stalls: Mutex<Option<String>>,
     stalled: Notify,
+    resumes: Notify,
 }
 
 type Served = Arc<Channel>;
@@ -78,10 +80,11 @@ async fn serve(
     State(served): State<Served>,
     Path(file): Path<String>,
 ) -> Result<Vec<u8>, StatusCode> {
+    served.asked.lock().unwrap().push(file.clone());
     let stalls = served.stalls.lock().unwrap().as_deref() == Some(file.as_str());
     if stalls {
         served.stalled.notify_one();
-        std::future::pending::<()>().await;
+        served.resumes.notified().await;
     }
     let files = served.files.lock().unwrap();
     let found = files.iter().find(|(name, _)| *name == file);
@@ -296,6 +299,54 @@ async fn a_stalled_download_holds_up_no_other_listing_put_or_later_release() {
     assert_eq!(offered_code(&newer), code_id("code of chat 3"));
 }
 
+/// A channel whose newest pack is `code`'s, asked for its release by one who stalls there.
+async fn stalled_at_the_release(
+    code: &str,
+    workspace: &std::path::Path,
+) -> (Served, Online, tokio::task::JoinHandle<Arc<Shelf>>) {
+    let served = Served::default();
+    let packed = pack(code);
+    release(&served, &named(&packed), packed);
+    let online = Online::new(channel(&served).await, &release_key(), workspace);
+    *served.stalls.lock().unwrap() = Some(RELEASE.to_owned());
+    let reading = online.clone();
+    let reading = tokio::spawn(async move { reading.newest().await.unwrap() });
+    served.stalled.notified().await;
+    *served.stalls.lock().unwrap() = None;
+    (served, online, reading)
+}
+
+#[tokio::test]
+async fn however_many_ask_meanwhile_the_channel_is_read_and_the_pack_downloaded_once() {
+    let workspace = tempfile::tempdir().unwrap();
+    let (served, online, reading) = stalled_at_the_release("code of chat", workspace.path()).await;
+    let asking = (0..8).map(|_| online.newest());
+    let mut asking = std::pin::pin!(futures::future::join_all(asking));
+    assert!(futures::FutureExt::now_or_never(&mut asking).is_none());
+
+    served.resumes.notify_one();
+    let first = reading.await.unwrap();
+    for listed in asking.await {
+        assert!(Arc::ptr_eq(&listed.unwrap(), &first));
+    }
+    let asked = served.asked.lock().unwrap();
+    let reads = asked.iter().filter(|file| *file == RELEASE).count();
+    assert_eq!((reads, asked.len() - reads), (1, 1));
+}
+
+#[tokio::test]
+async fn whoever_began_a_read_and_gives_up_leaves_it_to_those_who_still_wait() {
+    let workspace = tempfile::tempdir().unwrap();
+    let (served, online, reading) = stalled_at_the_release("code of chat", workspace.path()).await;
+    let mut waiting = std::pin::pin!(online.newest());
+    assert!(futures::FutureExt::now_or_never(&mut waiting).is_none());
+    reading.abort();
+    assert!(reading.await.is_err());
+    served.resumes.notify_one();
+    let listed = waiting.await.unwrap();
+    assert_eq!(offered_code(&listed), code_id("code of chat"));
+}
+
 fn placed_in(dir: &std::path::Path, code: &str) -> (String, String) {
     let packed = pack(code);
     let name = named(&packed);
@@ -367,12 +418,12 @@ async fn a_fetch_tells_what_it_does_until_the_pack_is_unpacked() {
     ));
     let fetch = online.fetch();
     let stalling = online.clone();
-    let _stalled = tokio::spawn(async move { stalling.newest().await });
+    let stalled = tokio::spawn(async move { stalling.newest().await });
     served.stalled.notified().await;
     assert_eq!(*fetch.borrow(), Fetch::Downloading { got: 0, of: None });
 
-    *served.stalls.lock().unwrap() = None;
-    online.newest().await.unwrap();
+    served.resumes.notify_one();
+    stalled.await.unwrap().unwrap();
     assert_eq!(*fetch.borrow(), Fetch::Unpacking);
 }
 

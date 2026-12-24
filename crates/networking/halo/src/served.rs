@@ -2,15 +2,17 @@
 //! that reach a member over HTTPS alone.
 
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, State};
+use axum::extract::State;
+use axum::extract::ws::Message;
+use axum::middleware::from_fn;
 use axum::response::Response;
 use axum::routing::get;
 use bytes::Bytes;
+use connections::http::{Caller, Listening, Port, Socket, Upgrade, carried};
 use futures::{SinkExt as _, StreamExt as _};
 
 use crate::Halo;
@@ -39,18 +41,24 @@ impl Relaying {
     }
 
     pub async fn serve(self, listener: tokio::net::TcpListener) -> io::Result<()> {
-        let app = self
-            .routes::<()>()
-            .into_make_service_with_connect_info::<SocketAddr>();
-        axum::serve(listener, app).await
+        let port = Port {
+            listener,
+            connections: self.links.connections().clone(),
+        };
+        let app = self.routes::<()>().layer(from_fn(carried));
+        let app = app.into_make_service_with_connect_info::<Caller>();
+        axum::serve(Listening(port), app).await
     }
 
-    pub fn upgraded(self, upgrade: WebSocketUpgrade, from: Option<IpAddr>) -> Response {
+    pub fn upgraded(self, upgrade: Upgrade) -> Response {
+        let peer = upgrade.caller().peer();
+        let from = peer.map(|peer| peer.ip().to_canonical());
         upgrade.on_upgrade(move |socket| self.relayed(socket, from))
     }
 
-    async fn relayed(self, socket: WebSocket, from: Option<IpAddr>) {
-        if let Err(error) = self.links.relayed(piped(socket), from).await {
+    async fn relayed(self, socket: Socket, from: Option<IpAddr>) {
+        let held = socket.caller().held().clone();
+        if let Err(error) = self.links.relayed(piped(socket), held, from).await {
             tracing::debug!(
                 target: "ducktape::halo",
                 %error,
@@ -61,15 +69,11 @@ impl Relaying {
     }
 }
 
-async fn upgraded(
-    State(relaying): State<Relaying>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    upgrade: WebSocketUpgrade,
-) -> Response {
-    relaying.upgraded(upgrade, Some(peer.ip().to_canonical()))
+async fn upgraded(State(relaying): State<Relaying>, upgrade: Upgrade) -> Response {
+    relaying.upgraded(upgrade)
 }
 
-fn piped(socket: WebSocket) -> Pipe {
+fn piped(socket: Socket) -> Pipe {
     let (sink, stream) = socket.split();
     let send = sink.sink_map_err(io::Error::other).with(|packet: Bytes| {
         futures::future::ready(Ok::<Message, io::Error>(Message::Binary(packet)))

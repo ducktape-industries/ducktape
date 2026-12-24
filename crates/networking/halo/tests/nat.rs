@@ -99,8 +99,9 @@ impl Reach for Caller {
             let server = server.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
             let (near, far) = Pipe::pair();
             let far = counted(far, &web);
+            let held = Arc::new(connections::Connections::default()).open(1);
             tokio::spawn(async move {
-                let _ = server.relayed(far, Some(public)).await;
+                let _ = server.relayed(far, held, Some(public)).await;
             });
             Ok(counted(near, &web))
         })
@@ -151,6 +152,7 @@ fn member(
             public: public.into(),
         }),
         admission: None,
+        connections: Arc::default(),
     };
     let halo = Arc::new(Halo::start(context, identity, config).unwrap());
     halo.plane().lanes(vec![Lane {
