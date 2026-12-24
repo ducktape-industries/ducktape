@@ -1,5 +1,5 @@
-use host::Tip;
-use node::{Block, Settled};
+use abi::chain::Tip;
+use chain_frame::block::{Block, Settled};
 
 use super::{Opening, Unopened};
 

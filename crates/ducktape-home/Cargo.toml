@@ -4,13 +4,13 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 
-# ONE resolution of this operator's on-disk root, and nothing else.
+# Where this user's ducktape home is and what stands in it: the one list of the
+# folders `ducktape`, `halo`, `git duck` and the desktop app keep there. A
+# workspace's own files are `node_home::Workspace`'s.
 #
-# A leaf with ZERO dependencies on purpose. Its readers are the `ducktape`
-# CLI and the desktop app, and anything added here lands in both graphs, so
-# nothing is.
-#
-# The home holds one directory per workspace and nothing else; a workspace's
-# own layout is `noded::Workspace`'s — this one knows only the root the
-# workspaces hang off.
+# A leaf with ZERO dependencies on purpose: whatever is added here lands in
+# every one of those graphs, so nothing is.
 [dependencies]
+
+[dev-dependencies]
+tempfile = { workspace = true }

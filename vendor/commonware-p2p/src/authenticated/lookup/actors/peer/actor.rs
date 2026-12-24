@@ -1,18 +1,11 @@
-use super::{
-    Config, Error, Mailbox, Message,
-    ledger::{Event, Ledger},
-    link::{Lane, Seen, activated, returns},
-};
-use crate::{
-    Link,
-    authenticated::{
-        channels::Channels,
-        connection::{self, Inbox, Outbox},
-        data::EncodedData,
-        lookup::{metrics, types},
-        relay::{Receivers, Relay, StatedLane},
-        throttle::Throttle,
-    },
+use super::{Config, Error, Mailbox, Message};
+use crate::authenticated::{
+    channels::Channels,
+    connection::{self, Inbox, Outbox},
+    data::{Data, EncodedData},
+    lookup::{metrics, types},
+    relay::{Prioritized, Receivers, Relay},
+    throttle::Throttle,
 };
 use commonware_codec::Decode;
 use commonware_cryptography::PublicKey;
@@ -22,9 +15,14 @@ use commonware_runtime::{
     telemetry::metrics::CounterFamily,
 };
 use commonware_stream::{Receiver, Sender};
-use commonware_utils::{Widen, channel::ring, time::SYSTEM_TIME_PRECISION};
+use commonware_utils::{
+    Widen,
+    channel::{mpsc, ring},
+    time::SYSTEM_TIME_PRECISION,
+};
 use futures::{FutureExt as _, StreamExt as _};
 use rand_core::CryptoRng;
+use stated_delivery::{Handed, Received, Written};
 use std::{future::Future, time::Duration};
 use tracing::debug;
 
@@ -55,7 +53,7 @@ pub struct Actor<E: Spawner + Clock + Metrics, C: PublicKey> {
 
     control: ring::Receiver<Message>,
     receivers: Receivers<EncodedData>,
-    stated: StatedLane<EncodedData>,
+    stated: mpsc::UnboundedReceiver<Handed<EncodedData>>,
 
     sent_messages: CounterFamily<metrics::Message<C>>,
     received_messages: CounterFamily<metrics::Message<C>>,
@@ -65,7 +63,8 @@ pub struct Actor<E: Spawner + Clock + Metrics, C: PublicKey> {
 impl<E: Spawner + Clock + CryptoRng + Metrics, C: PublicKey> Actor<E, C> {
     pub fn new(context: E, cfg: Config<C>) -> (Self, Mailbox, Relay<EncodedData>) {
         let (control_sender, control_receiver) = Mailbox::new(cfg.mailbox_size);
-        let (relay, receivers, stated) = Relay::new(context.child("relay"), cfg.mailbox_size);
+        let (relay, receivers) = Relay::new(context.child("relay"), cfg.mailbox_size);
+        let (relay, stated) = relay.stating();
         (
             Self {
                 context,
@@ -87,18 +86,11 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, C: PublicKey> Actor<E, C> {
     pub async fn run<S: Sender, R: Receiver>(
         self,
         peer: C,
-        link: Link,
         (mut conn_sender, mut conn_receiver): (S, R),
         channels: Channels<C>,
     ) -> Result<(), Error<S::Error, R::Error>> {
-        let mut activation = Some(channels.activation(&peer));
-        let (named, linked) = (channels.declared(), peer.clone());
-        let seen = Seen::default();
-        let (written, read) = (seen.clone(), seen.clone());
-        let mut lane = Lane::new(self.stated, channels.stated().clone(), peer.clone(), link);
-        let allowance = lane.allowance();
-        let mut ledger = Ledger::new(peer.clone(), link, lane.bursts());
-        let (hearing, mut returns) = returns();
+        let (mut lane, hearing) = channels.lanes.lane(peer.clone(), self.stated);
+        let ending = lane.ending();
 
         // Create per-connection counters and rate limiters
         let sent_messages = &self.sent_messages;
@@ -138,7 +130,6 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, C: PublicKey> Actor<E, C> {
                 let mut deadline = context.current() + self.ping_frequency;
 
                 // Enter into the main loop
-                let mut steps = Vec::new();
                 select_loop! {
                     context,
                     on_stopped => {},
@@ -154,35 +145,17 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, C: PublicKey> Actor<E, C> {
                             .map_err(Error::SendFailed)?;
                         deadline = context.current() + self.ping_frequency;
                     },
-                    declared = activated(&activation) => {
-                        activation = None;
-                        if declared {
-                            written.wrote();
-                            ledger.on(Event::Activated, &mut steps);
+                    // Write what the stated lane has for the peer.
+                    turned = lane.turned() => {
+                        let written = turned.ok_or(connection::Error::Disconnected)??;
+                        for message in written {
+                            match message {
+                                Written::Message(data) => outbox.push(Prioritized::Data(data))?,
+                                Written::Frame(frame) => {
+                                    outbox.append(types::Message::Stated(frame).encode_iobufs());
+                                }
+                            }
                         }
-                        ledger.settle(&mut steps);
-                        lane.perform(&mut steps, &mut outbox)?;
-                        conn_sender
-                            .send_many(outbox.drain())
-                            .await
-                            .map_err(Error::SendFailed)?;
-                    },
-                    handed = lane.recv() => {
-                        let event = handed.ok_or(connection::Error::Disconnected)?;
-                        ledger.on(event, &mut steps);
-                        lane.perform(&mut steps, &mut outbox)?;
-                        conn_sender
-                            .send_many(outbox.drain())
-                            .await
-                            .map_err(Error::SendFailed)?;
-                    },
-                    event = returns.recv() => {
-                        ledger.on(event, &mut steps);
-                        while let Some(event) = returns.try_recv() {
-                            ledger.on(event, &mut steps);
-                        }
-                        ledger.settle(&mut steps);
-                        lane.perform(&mut steps, &mut outbox)?;
                         conn_sender
                             .send_many(outbox.drain())
                             .await
@@ -219,27 +192,17 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, C: PublicKey> Actor<E, C> {
 
                 match msg {
                     types::Message::Data(data) => inbox.deliver(data).await?,
-                    types::Message::Stated { token, data } => {
-                        read.heard();
-                        // A stated message is never dropped: the peer sent it within credit this
-                        // side granted for space it holds.
-                        if !allowance.take(data.channel) {
-                            return Err(Error::OverCredit);
+                    types::Message::Stated(frame) => {
+                        if let Some(Received {
+                            channel,
+                            message,
+                            ticket,
+                        }) = hearing.hear(frame)?
+                        {
+                            let data = Data { channel, message };
+                            inbox.enqueue(data, Some(ticket)).await?;
                         }
-                        let ticket = hearing.ticket(data.channel, token);
-                        inbox.enqueue(data, Some(ticket)).await?;
                     }
-                    // Credit and refusals answer this side's own stated sends, so they are not
-                    // paced.
-                    types::Message::Credit { channel, amount } => {
-                        read.heard();
-                        hearing.tell(Event::PeerCredit { channel, amount });
-                    }
-                    types::Message::Refused { channel, token } => {
-                        read.heard();
-                        hearing.tell(Event::PeerRefused { channel, token });
-                    }
-                    types::Message::CreditBefore { .. } => {}
                     types::Message::Ping => {
                         ping_throttle.receive(true).await;
 
@@ -252,9 +215,7 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, C: PublicKey> Actor<E, C> {
 
         // Wait for one of the handlers to finish or shutdown
         let ended = connection::wait(&self.context, send_handler, receive_handler).await;
-        if seen.unanswered() {
-            named.withdraw(&linked);
-        }
+        ending.ended();
         ended.map_err(Error::UnexpectedFailure)?
     }
 }
@@ -346,82 +307,6 @@ mod tests {
     }
 
     #[test]
-    fn a_peer_whose_link_ends_on_a_stated_frame_is_written_none_until_the_records_are_read_again() {
-        deterministic::Runner::default().start(|context| async move {
-            let (local, remote) = (PrivateKey::from_seed(1), PrivateKey::from_seed(2));
-            let (peer, me) = (local.public_key(), remote.public_key());
-            let mut channels = create_channels(context.child("channels"));
-            let quota = Quota::per_second(NonZeroU32::new(100).unwrap());
-            let _channel = channels.register_stated(0, quota, context.child("channel"));
-            let declared = channels.declared();
-            for (label, answers) in [("answers", true), ("ends", false)] {
-                declared.declare([peer.clone()]);
-                let context = context.child(label);
-                let (local_sink, remote_stream) = mocks::Channel::init();
-                let (remote_sink, local_stream) = mocks::Channel::init();
-                let listening = context.child("listener").spawn({
-                    let handshake = handshake(remote.clone());
-                    move |context| async move {
-                        handshake
-                            .listen(
-                                context,
-                                STREAM_NAMESPACE,
-                                MAX_MESSAGE_SIZE,
-                                |_| async { true },
-                                remote_stream,
-                                remote_sink,
-                            )
-                            .await
-                            .map(|(_, sender, receiver)| (sender, receiver))
-                    }
-                });
-                let (mut sender, mut receiver) = handshake(local.clone())
-                    .dial(
-                        context.child("dialer"),
-                        STREAM_NAMESPACE,
-                        MAX_MESSAGE_SIZE,
-                        me.clone(),
-                        local_stream,
-                        local_sink,
-                    )
-                    .await
-                    .expect("dial failed");
-                let linked = listening
-                    .await
-                    .expect("listen failed")
-                    .expect("listen result failed");
-                let (actor, _mailbox, _relay) = Actor::<deterministic::Context, PublicKey>::new(
-                    context.child("actor"),
-                    default_peer_config(context.child("config")),
-                );
-                let running = context.child("running").spawn({
-                    let (peer, channels) = (peer.clone(), channels.clone());
-                    move |_| actor.run(peer, 0, linked, channels)
-                });
-
-                let first = receiver.recv().await.expect("no frame").coalesce();
-                assert_eq!(first.as_ref()[0], types::CREDIT_PREFIX);
-                if answers {
-                    let credit = types::Message::Credit {
-                        channel: 0,
-                        amount: 1,
-                    };
-                    sender.send(credit.encode()).await.expect("send failed");
-                }
-                drop((sender, receiver));
-                assert!(running.await.expect("actor failed").is_err());
-                assert_eq!(
-                    channels.activation(&peer).wait().now_or_never(),
-                    answers.then_some(true)
-                );
-            }
-            let waiting = channels.activation(&peer);
-            declared.declare([peer.clone()]);
-            assert_eq!(waiting.wait().now_or_never(), Some(true));
-        });
-    }
-
-    #[test]
     fn test_invalid_channel_no_unbounded_metric_cardinality() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
@@ -508,7 +393,7 @@ mod tests {
 
             // The actor should reject the message and return InvalidChannel.
             let result = peer_actor
-                .run(local_pk.clone(), 0, (remote_sender, remote_receiver), channels)
+                .run(local_pk.clone(), (remote_sender, remote_receiver), channels)
                 .await;
             assert!(
                 matches!(
@@ -640,7 +525,7 @@ mod tests {
             let peer = local_pk.clone();
             let peer_handle = context.child("task").spawn(move |_context| async move {
                 peer_actor
-                    .run(peer, 0, (remote_sender, remote_receiver), channels)
+                    .run(peer, (remote_sender, remote_receiver), channels)
                     .await
             });
 
@@ -771,7 +656,7 @@ mod tests {
             local_sender.send(msg.encode()).await.expect("send failed");
 
             let result = peer_actor
-                .run(local_pk, 0, (remote_sender, remote_receiver), channels)
+                .run(local_pk, (remote_sender, remote_receiver), channels)
                 .await;
             assert!(
                 matches!(result, Err(Error::DecodeFailed(_))),

@@ -2,9 +2,11 @@ use super::*;
 use crate::chain::{App, Chain, Opening};
 use crate::{Ancestry, Cadence, Pace, SimMesh, Timeouts, Votes};
 use commonware_consensus::marshal::standard::Inline;
-use commonware_consensus::simplex::types::{Activity, Context as Proposing, Finalize, Proposal};
+use commonware_consensus::simplex::types::{
+    Activity, Context as Proposing, Finalization, Finalize, Proposal,
+};
 use commonware_consensus::{Automaton as _, Reporter as _};
-use commonware_cryptography::{Digestible as _, Signer as _, ed25519};
+use commonware_cryptography::{Signer as _, ed25519};
 use commonware_p2p::simulated;
 use commonware_runtime::{Metrics as _, Quota, Runner as _, Supervisor as _, deterministic};
 use commonware_utils::acknowledgement::Acknowledgement as _;

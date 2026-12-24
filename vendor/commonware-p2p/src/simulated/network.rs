@@ -1207,20 +1207,6 @@ impl<P: PublicKey, E: Clock> crate::LimitedSender for Sender<P, E> {
     ) -> Result<Self::Checked<'_>, SystemTime> {
         self.limited_sender.check(recipients)
     }
-
-    /// The simulated network models a best-effort link: it states no fates.
-    fn send_stated(
-        &mut self,
-        _peer: Self::PublicKey,
-        _message: impl Into<IoBufs> + Send,
-        _priority: bool,
-    ) -> Result<crate::Token, crate::Refusal> {
-        Err(crate::Refusal::NotStated)
-    }
-
-    fn states(&self, _peer: &Self::PublicKey) -> bool {
-        false
-    }
 }
 
 /// A sender that routes recipients per message via a user-provided function.
@@ -1265,20 +1251,6 @@ impl<P: PublicKey, E: Clock, F: SplitForwarder<P>> crate::LimitedSender for Spli
             forwarder: self.forwarder.clone(),
             recipients,
         })
-    }
-
-    /// The simulated network models a best-effort link: it states no fates.
-    fn send_stated(
-        &mut self,
-        _peer: Self::PublicKey,
-        _message: impl Into<IoBufs> + Send,
-        _priority: bool,
-    ) -> Result<crate::Token, crate::Refusal> {
-        Err(crate::Refusal::NotStated)
-    }
-
-    fn states(&self, _peer: &Self::PublicKey) -> bool {
-        false
     }
 }
 
@@ -1343,11 +1315,6 @@ impl<P: PublicKey> crate::Receiver for Receiver<P> {
 
     async fn recv(&mut self) -> Result<NetworkMessage<Self::PublicKey>, Error> {
         self.receiver.recv().await.ok_or(Error::NetworkClosed)
-    }
-
-    async fn recv_stated(&mut self) -> Result<crate::Heard<Self::PublicKey>, Error> {
-        let message = self.receiver.recv().await.ok_or(Error::NetworkClosed)?;
-        Ok(crate::Heard::Message(message, crate::Delivery::none()))
     }
 
     fn capacity(&self) -> NonZeroUsize {

@@ -1,9 +1,10 @@
 //! A node's client without the node: the wire its HTTP API speaks and the client that speaks it.
+pub mod carrier;
 mod client;
 mod hold;
 pub mod wire;
 
-use abi::{BlobId, Refusal};
+use abi::{BlobId, Refusal, reason};
 
 pub use client::{
     BlobsHeld, Client, Heights, Keepalive, Leaf, PinnedHead, Pooled, Upload, heads_over, known,
@@ -44,6 +45,12 @@ pub enum Error {
     Misnamed(BlobId),
 }
 
+impl Error {
+    pub fn corrupt(sentence: impl Into<String>) -> Error {
+        Error::Decode(Refusal::new(reason::PROTOCOL, sentence))
+    }
+}
+
 impl From<tokio_tungstenite::tungstenite::Error> for Error {
     fn from(error: tokio_tungstenite::tungstenite::Error) -> Error {
         Error::Ws(Box::new(error))
@@ -52,12 +59,6 @@ impl From<tokio_tungstenite::tungstenite::Error> for Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-pub mod endpoint;
-mod seating;
 mod trust;
 
-pub use seating::{
-    Laned, Seating, coordinator_seats, laned, roles_the_seating_reads, seated, seating, seats,
-    valset_answer,
-};
 pub use trust::{Unfollowed, followed, named};

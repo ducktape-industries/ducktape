@@ -3,10 +3,13 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
+use clock::Steady;
 use commonware_codec::varint::UInt;
 use commonware_consensus::Reporter as _;
 use commonware_consensus::marshal::store::Blocks;
-use commonware_consensus::simplex::types::{Activity, Finalize, Notarization, Notarize, Proposal};
+use commonware_consensus::simplex::types::{
+    Activity, Finalization, Finalize, Notarization, Notarize, Proposal,
+};
 use commonware_cryptography::{Digested, Digestible as _, Signer as _, ed25519};
 use commonware_p2p::simulated;
 use commonware_runtime::{Quota, Runner as _, Supervisor as _, deterministic, tokio as runtime};
@@ -20,7 +23,6 @@ use commonware_utils::sequence::U64;
 use commonware_utils::{NZU32, NZUsize};
 use futures::StreamExt as _;
 use futures::channel::mpsc;
-use node::Steady;
 
 use super::super::stores::{Left, Opened, Rounds};
 use super::*;

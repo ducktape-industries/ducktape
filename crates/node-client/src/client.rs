@@ -257,8 +257,7 @@ impl Client {
         let status: Status = self
             .answering(move |_| async move {
                 if let Some((session, carried)) = self.session_for(route::STATUS) {
-                    let heard = session.asked(self, carried, None, Vec::new()).await?;
-                    return heard.answered();
+                    return session.asked(self, carried, None, Vec::new()).await;
                 }
                 let response = self.http.get(self.url(route::STATUS)).send().await?;
                 answered(response).await
@@ -483,8 +482,7 @@ impl Client {
                 let ask = self.asking(asker, target, payload, &used).await?;
                 if let Some((session, carried)) = self.session_for(route) {
                     let pass = self.passed(&used).await?;
-                    let heard = session.asked(self, carried, pass, body(ask)).await?;
-                    return heard.answered();
+                    return session.asked(self, carried, pass, body(ask)).await;
                 }
                 let asked = self.read(self.http.post(self.url(route)), &used).await?;
                 let response = asked.body(body(ask)).send().await?;
@@ -1035,8 +1033,7 @@ impl Client {
             async move {
                 if let Some((session, carried)) = self.session_for(route) {
                     let pass = self.passed(&used).await?;
-                    let heard = session.asked(self, carried, pass, body.to_vec()).await?;
-                    return heard.answered();
+                    return session.asked(self, carried, pass, body.to_vec()).await;
                 }
                 let asked = self.read(self.http.post(self.url(route)), &used).await?;
                 let response = asked.body(body).send().await?;

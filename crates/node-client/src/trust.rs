@@ -35,9 +35,7 @@ pub async fn named(client: &Client, key: &PrivateKey) -> std::result::Result<Fol
     match client.newest().await {
         Ok(header) => following(trusting(0, header.validators), accepts, client).await,
         Err(error) if closed_none(&error) => {
-            let seating = crate::seating(client, key, &status).await?;
-            let seated = seating.seats.iter().filter(|seat| seat.validator);
-            let mut validators: Vec<_> = seated.map(|seat| seat.key.as_ref().to_vec()).collect();
+            let mut validators = crate::carrier::validators(client, key, &status).await?;
             validators.sort();
             Ok(unmoved(trusting(status.epoch, validators)))
         }

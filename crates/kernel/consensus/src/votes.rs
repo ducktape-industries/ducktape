@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use arc_swap::ArcSwap;
 
+use chain_frame::block::Digest;
 use commonware_actor::Feedback;
 use commonware_consensus::Reporter;
 use commonware_consensus::simplex::scheme::ed25519::Scheme;
@@ -21,7 +22,6 @@ use commonware_consensus::simplex::types::{Activity, Finalize};
 use commonware_consensus::types::Round;
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_utils::ordered::Set;
-use node::Digest;
 
 use crate::engine::VIEW_RETENTION;
 

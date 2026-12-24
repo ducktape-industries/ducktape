@@ -1,10 +1,12 @@
-use abi::reason;
+use abi::{BlobId, Refusal, reason};
+use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
 use tokio::io::DuplexStream;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::protocol::Role;
 
 use super::*;
-use crate::wire::{CatalogAsk, CatalogPage, Head, Pinned, SESSION_MESSAGE_BYTES};
+use crate::client::tests::status_at;
+use crate::wire::{CatalogAsk, CatalogPage, Head, Pinned, SESSION_MESSAGE_BYTES, Served};
 
 type Node = WebSocketStream<DuplexStream>;
 
@@ -65,6 +67,15 @@ async fn heard(node: &mut Node) -> SessionAsk {
         let message = node.next().await.unwrap().unwrap();
         if let Message::Binary(bytes) = message {
             return abi::decode(&bytes).unwrap();
+        }
+    }
+}
+
+async fn heard_route(node: &mut Node) -> SessionAsk {
+    loop {
+        let sent = heard(node).await;
+        if matches!(sent.asked, SessionAsked::Route { .. }) {
+            return sent;
         }
     }
 }
@@ -151,7 +162,7 @@ async fn a_pin_is_read_from_the_session_and_let_go_when_its_handle_drops() {
 async fn an_ask_no_session_takes_is_refused_alone_and_never_sent() {
     let (session, mut node) = opened().await;
     let client = Client::new("http://unasked");
-    let asked = |body: Vec<u8>| session.asked(&client, SessionRoute::Submit, None, body);
+    let asked = |body: Vec<u8>| session.asked::<()>(&client, SessionRoute::Submit, None, body);
     let Err(Error::Refused(refusal)) = asked(vec![0; SESSION_MESSAGE_BYTES]).await else {
         panic!("an ask no session takes is refused");
     };
@@ -163,7 +174,7 @@ async fn an_ask_no_session_takes_is_refused_alone_and_never_sent() {
         sent.asked
     };
     let (answer, first_sent) = tokio::join!(asked(vec![7]), node_tells);
-    assert_eq!(answer.unwrap().status, StatusCode::OK);
+    answer.unwrap();
     let carried = SessionAsked::Route {
         route: SessionRoute::Submit,
         body: vec![7],
@@ -201,6 +212,52 @@ async fn a_sessioned_client_reads_the_catalog_on_its_session() {
         body: abi::encode(&ask),
     };
     assert_eq!(asked, carried);
+}
+
+#[tokio::test]
+async fn an_ask_refused_for_its_aged_pass_is_sent_again_with_another() {
+    let (session, mut node) = opened().await;
+    let client = Client {
+        session: Some(session),
+        ..Client::new("http://unasked")
+    }
+    .asking_as(PrivateKey::from_seed(1));
+    *client.held_pass() = Some("aged".to_owned());
+    let ids = vec![BlobId::Sha256([2; 32])];
+    let blobs = SessionAsked::Route {
+        route: SessionRoute::Blobs,
+        body: abi::encode(&ids),
+    };
+    let status = SessionAsked::Route {
+        route: SessionRoute::Status,
+        body: Vec::new(),
+    };
+    let held = vec![Served::Held(vec![7])];
+    let answers = [
+        (400, abi::encode(&Refusal::new(reason::ANCHOR, "aged out"))),
+        (200, abi::encode(&status_at(5))),
+        (200, abi::encode(&held)),
+    ];
+    let node_tells = async {
+        let mut asks = Vec::new();
+        for (status, body) in answers {
+            let sent = heard_route(&mut node).await;
+            tell(&mut node, sent.id, Told::Status(status)).await;
+            tell(&mut node, sent.id, Told::Body(body)).await;
+            tell(&mut node, sent.id, Told::Ended).await;
+            asks.push((sent.asked, sent.pass));
+        }
+        asks
+    };
+    let reading = async move { client.blobs(&ids).await };
+    let (read, asks) = tokio::join!(reading, node_tells);
+    assert_eq!(read.unwrap(), held);
+    let [(first, aged), (between, _), (again, renewed)] = &asks[..] else {
+        panic!("the node heard {asks:?}");
+    };
+    assert_eq!((first, between, again), (&blobs, &status, &blobs));
+    assert_eq!(aged.as_deref(), Some("aged"));
+    assert!(renewed.is_some() && renewed != aged, "{renewed:?}");
 }
 
 #[tokio::test]

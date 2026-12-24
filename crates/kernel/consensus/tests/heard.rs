@@ -4,6 +4,8 @@
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
+use chain_frame::block::Block;
+use chain_frame::finalized::Anchor;
 use commonware_cryptography::{Signer as _, ed25519};
 use commonware_p2p::simulated;
 use commonware_runtime::{
@@ -12,12 +14,11 @@ use commonware_runtime::{
 use commonware_utils::acknowledgement::{Acknowledgement as _, Exact};
 use commonware_utils::{NZU32, NZUsize, probability};
 use consensus::{
-    Ancestry, Anchor, Cadence, Chain, EngineMux, Marshal, Membership, Network, Roster, SimMesh,
-    Stores, Timeouts, Transport,
+    Ancestry, Cadence, Chain, EngineMux, Marshal, Membership, Network, Roster, SimMesh, Stores,
+    Timeouts, Transport,
 };
 use futures::StreamExt as _;
 use futures::channel::mpsc;
-use node::Block;
 
 type Ctx = deterministic::Context;
 

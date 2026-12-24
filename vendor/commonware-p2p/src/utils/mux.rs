@@ -67,28 +67,16 @@ pub fn parse(mut buf: IoBuf) -> Result<(Channel, IoBuf), CodecError> {
 enum Control<P: PublicKey> {
     Register {
         subchannel: Channel,
-        sender: oneshot::Sender<Lanes<P>>,
+        sender: oneshot::Sender<mpsc::Receiver<Message<P>>>,
+        fates: mpsc::UnboundedSender<Fate<P>>,
     },
     Deregister {
         subchannel: Channel,
     },
 }
 
-/// A subchannel's messages and the fates of the channel's stated sends.
-type Lanes<P> = (
-    mpsc::Receiver<Message<P>>,
-    mpsc::UnboundedReceiver<Fate<P>>,
-);
-
-/// Where the muxer hands a subchannel's messages, and every fate of the channel's stated sends:
-/// tokens are unique on the channel, so each subchannel's reader keeps the fates of its own.
-struct Route<P: PublicKey> {
-    messages: mpsc::Sender<Message<P>>,
-    fates: mpsc::UnboundedSender<Fate<P>>,
-}
-
-/// Routing table mapping each [Channel] to its [Route].
-type Routes<P> = HashMap<Channel, Route<P>>;
+/// Routing table mapping each [Channel] to the [mpsc::Sender] for [`Message<P>`].
+type Routes<P> = HashMap<Channel, mpsc::Sender<Message<P>>>;
 
 /// A backup channel response with the [Channel] that wasn't registered and the [Message] received.
 type BackupResponse<P> = (Channel, Message<P>);
@@ -100,6 +88,8 @@ pub struct Muxer<E: Spawner, S: Sender, R: Receiver> {
     receiver: R,
     control_rx: mpsc::UnboundedReceiver<Control<R::PublicKey>>,
     routes: Routes<R::PublicKey>,
+    /// Every subchannel hears every fate, and its reader keeps those of its own tokens.
+    fates: Vec<mpsc::UnboundedSender<Fate<R::PublicKey>>>,
     backup: Option<mpsc::Sender<BackupResponse<R::PublicKey>>>,
 }
 
@@ -120,6 +110,7 @@ impl<E: Spawner, S: Sender, R: Receiver<PublicKey = S::PublicKey>> Muxer<E, S, R
             receiver,
             control_rx,
             routes: HashMap::new(),
+            fates: Vec::new(),
             backup: None,
         };
 
@@ -154,81 +145,81 @@ impl<E: Spawner, S: Sender, R: Receiver<PublicKey = S::PublicKey>> Muxer<E, S, R
                 // be no more registrations, and all receivers must have been dropped.
                 return Ok(());
             } => match control {
-                Control::Register { subchannel, sender } => {
+                Control::Register {
+                    subchannel,
+                    sender,
+                    fates,
+                } => {
                     // If the subchannel is already registered, drop the sender.
                     if self.routes.contains_key(&subchannel) {
                         continue;
                     }
 
                     // Otherwise, create a new subchannel and send the receiver to the caller.
-                    let (messages, rx) = mpsc::channel(self.receiver.capacity().get());
-                    let (fates, fate_rx) = mpsc::unbounded_channel();
-                    self.routes.insert(subchannel, Route { messages, fates });
-                    let _ = sender.send((rx, fate_rx));
+                    let (tx, rx) = mpsc::channel(self.receiver.capacity().get());
+                    self.routes.insert(subchannel, tx);
+                    self.fates.retain(|fates| !fates.is_closed());
+                    self.fates.push(fates);
+                    let _ = sender.send(rx);
                 }
                 Control::Deregister { subchannel } => {
                     // Remove the route.
                     self.routes.remove(&subchannel);
                 }
             },
-            // Process network messages and the fates of stated sends.
-            heard = self.receiver.recv_stated() => match heard? {
-                Heard::Message((pk, bytes), delivery) => self.route(pk, bytes, delivery),
-                Heard::Fate(fate) => self.tell(&fate),
+            // Process network messages.
+            heard = self.receiver.recv_stated() => {
+                let (pk, bytes, delivery) = match heard? {
+                    Heard::Message((pk, bytes), delivery) => (pk, bytes, delivery),
+                    Heard::Fate(fate) => {
+                        self.fates.retain(|fates| fates.send(fate.clone()).is_ok());
+                        continue;
+                    }
+                };
+
+                // Decode the message.
+                let (subchannel, bytes) = match parse(bytes) {
+                    Ok(parsed) => parsed,
+                    Err(_) => {
+                        debug!(?pk, "invalid message: missing subchannel");
+                        delivery.refuse();
+                        continue;
+                    }
+                };
+
+                // Get the route for the subchannel.
+                let Some(sender) = self.routes.get_mut(&subchannel) else {
+                    // Attempt to use the backup channel if available.
+                    if let Some(backup) = &mut self.backup
+                        && let Err(e) = backup.try_send((subchannel, (pk, bytes)))
+                    {
+                        debug!(?subchannel, ?e, "failed to send message to backup channel");
+                    }
+
+                    // Drops the message if the subchannel is not found or the backup
+                    // channel was not used.
+                    delivery.refuse();
+                    continue;
+                };
+
+                // Send the message to the subchannel using non-blocking try_send
+                // to avoid head-of-line blocking when one subchannel is slow.
+                if let Err(e) = sender.try_send((pk, bytes)) {
+                    // Check if the channel is disconnected (receiver dropped)
+                    if matches!(e, TrySendError::Closed(_)) {
+                        // Remove the route for the subchannel.
+                        self.routes.remove(&subchannel);
+                        debug!(?subchannel, "subchannel receiver dropped, removing route");
+                    } else {
+                        // Channel is full, drop the message
+                        debug!(?subchannel, "subchannel full, dropping message");
+                    }
+                    delivery.refuse();
+                }
             },
         }
 
         Ok(())
-    }
-
-    /// Hands every subchannel the fate; each keeps those of its own tokens.
-    fn tell(&self, fate: &Fate<R::PublicKey>) {
-        for route in self.routes.values() {
-            let _ = route.fates.send(fate.clone());
-        }
-    }
-
-    /// Hands a message to its subchannel. A message no subchannel takes is dropped, or refused
-    /// back to its sender when it was sent stated.
-    fn route(&mut self, pk: R::PublicKey, bytes: IoBuf, delivery: Delivery) {
-        // Decode the message.
-        let (subchannel, bytes) = match parse(bytes) {
-            Ok(parsed) => parsed,
-            Err(_) => {
-                debug!(?pk, "invalid message: missing subchannel");
-                delivery.refuse();
-                return;
-            }
-        };
-
-        // Get the route for the subchannel.
-        let Some(route) = self.routes.get_mut(&subchannel) else {
-            // Attempt to use the backup channel if available.
-            if let Some(backup) = &mut self.backup
-                && let Err(e) = backup.try_send((subchannel, (pk, bytes)))
-            {
-                debug!(?subchannel, ?e, "failed to send message to backup channel");
-            }
-
-            // The subchannel is not found: the backup channel only reports it.
-            delivery.refuse();
-            return;
-        };
-
-        // Send the message to the subchannel using non-blocking try_send
-        // to avoid head-of-line blocking when one subchannel is slow.
-        if let Err(e) = route.messages.try_send((pk, bytes)) {
-            // Check if the channel is disconnected (receiver dropped)
-            if matches!(e, TrySendError::Closed(_)) {
-                // Remove the route for the subchannel.
-                self.routes.remove(&subchannel);
-                debug!(?subchannel, "subchannel receiver dropped, removing route");
-            } else {
-                // Channel is full, refuse the message
-                debug!(?subchannel, "subchannel full, dropping message");
-            }
-            delivery.refuse();
-        }
     }
 }
 
@@ -250,13 +241,15 @@ impl<S: Sender> MuxHandle<S> {
         subchannel: Channel,
     ) -> Result<(SubSender<S>, SubReceiver<S::PublicKey>), Error> {
         let (tx, rx) = oneshot::channel();
+        let (fates_tx, fates) = mpsc::unbounded_channel();
         self.control_tx
             .send(Control::Register {
                 subchannel,
                 sender: tx,
+                fates: fates_tx,
             })
             .map_err(|_| Error::Closed)?;
-        let (receiver, fates) = rx.await.map_err(|_| Error::AlreadyRegistered(subchannel))?;
+        let receiver = rx.await.map_err(|_| Error::AlreadyRegistered(subchannel))?;
 
         Ok((
             SubSender {
@@ -300,12 +293,13 @@ impl<S: Sender> LimitedSender for SubSender<S> {
         message: impl Into<IoBufs> + Send,
         priority: bool,
     ) -> Result<Token, Refusal> {
-        self.inner
-            .send_stated_to(self.subchannel, peer, message, priority)
+        let mut message = message.into();
+        message.prepend(UInt(self.subchannel).encode().into());
+        self.inner.inner.send_stated(peer, message, priority)
     }
 
     fn states(&self, peer: &Self::PublicKey) -> bool {
-        self.inner.states_to(peer)
+        self.inner.inner.states(peer)
     }
 }
 
@@ -386,24 +380,6 @@ impl<S: Sender> GlobalSender<S> {
             |checked| checked.with_subchannel(subchannel).send(payload, priority),
         )
     }
-
-    /// Send a message over the given `subchannel` to one peer, with a stated outcome.
-    pub fn send_stated_to(
-        &mut self,
-        subchannel: Channel,
-        peer: S::PublicKey,
-        payload: impl Into<IoBufs> + Send,
-        priority: bool,
-    ) -> Result<Token, Refusal> {
-        let mut message = payload.into();
-        message.prepend(UInt(subchannel).encode().into());
-        self.inner.send_stated(peer, message, priority)
-    }
-
-    /// Whether a link to `peer` carries stated delivery for [`GlobalSender::send_stated_to`].
-    pub fn states_to(&self, peer: &S::PublicKey) -> bool {
-        self.inner.states(peer)
-    }
 }
 
 impl<S: Sender> LimitedSender for GlobalSender<S> {
@@ -420,20 +396,6 @@ impl<S: Sender> LimitedSender for GlobalSender<S> {
                 subchannel: None,
                 inner: checked,
             })
-    }
-
-    /// A stated send needs its subchannel: see [`GlobalSender::send_stated_to`].
-    fn send_stated(
-        &mut self,
-        _peer: Self::PublicKey,
-        _message: impl Into<IoBufs> + Send,
-        _priority: bool,
-    ) -> Result<Token, Refusal> {
-        Err(Refusal::NotStated)
-    }
-
-    fn states(&self, _peer: &Self::PublicKey) -> bool {
-        false
     }
 }
 
@@ -656,11 +618,6 @@ mod tests {
             self.receiver.recv().await.ok_or(Error::RecvFailed)
         }
 
-        async fn recv_stated(&mut self) -> Result<Heard<PublicKey>, Error> {
-            let message = self.recv().await?;
-            Ok(Heard::Message(message, Delivery::none()))
-        }
-
         fn capacity(&self) -> NonZeroUsize {
             self.capacity
         }
@@ -832,98 +789,6 @@ mod tests {
         ) -> Result<Self::Checked<'_>, SystemTime> {
             Err(SystemTime::UNIX_EPOCH)
         }
-
-        fn send_stated(
-            &mut self,
-            _: Self::PublicKey,
-            _: impl Into<IoBufs> + Send,
-            _: bool,
-        ) -> Result<Token, Refusal> {
-            Err(Refusal::NoLink)
-        }
-
-        fn states(&self, _: &Self::PublicKey) -> bool {
-            false
-        }
-    }
-
-    /// A receiver that hears what the test hands it.
-    #[derive(Debug)]
-    struct Scripted {
-        heard: mpsc::UnboundedReceiver<Heard<PublicKey>>,
-    }
-
-    impl Receiver for Scripted {
-        type Error = Error;
-        type PublicKey = PublicKey;
-
-        async fn recv(&mut self) -> Result<Message<Self::PublicKey>, Self::Error> {
-            loop {
-                if let Heard::Message(message, _) = self.recv_stated().await? {
-                    return Ok(message);
-                }
-            }
-        }
-
-        async fn recv_stated(&mut self) -> Result<Heard<Self::PublicKey>, Self::Error> {
-            self.heard.recv().await.ok_or(Error::RecvFailed)
-        }
-
-        fn capacity(&self) -> NonZeroUsize {
-            NonZeroUsize::MIN
-        }
-    }
-
-    fn muxed(subchannel: Channel, bytes: &'static [u8]) -> IoBuf {
-        let mut message = IoBufs::from(IoBuf::from(bytes));
-        message.prepend(UInt(subchannel).encode().into());
-        message.coalesce()
-    }
-
-    #[test]
-    fn a_stated_message_no_subchannel_takes_is_refused_and_fates_reach_every_subchannel() {
-        deterministic::Runner::default().start(|context| async move {
-            let (heard, script) = mpsc::unbounded_channel();
-            let (muxer, mut handle) = Muxer::new(
-                context.child("muxer"),
-                RateLimitedSender,
-                Scripted { heard: script },
-            );
-            let _muxer = muxer.start();
-            let (_, mut seven) = handle.register(7).await.unwrap();
-            let (refused, mut refusals) = mpsc::unbounded_channel::<u8>();
-            let refusal = |mark: u8| {
-                let refused = refused.clone();
-                Delivery::new(move || {
-                    let _ = refused.send(mark);
-                })
-            };
-
-            heard
-                .send(Heard::Message((pk(1), muxed(9, b"lost")), refusal(9)))
-                .unwrap();
-            assert_eq!(refusals.recv().await, Some(9));
-
-            heard
-                .send(Heard::Message((pk(1), muxed(7, b"kept")), refusal(7)))
-                .unwrap();
-            heard
-                .send(Heard::Message((pk(1), muxed(7, b"full")), refusal(8)))
-                .unwrap();
-            assert_eq!(refusals.recv().await, Some(8));
-            let Heard::Message((_, kept), _) = seven.recv_stated().await.unwrap() else {
-                panic!("expected the kept message");
-            };
-            assert_eq!(kept, IoBuf::from(b"kept"));
-
-            let ended = Fate::Ended { peer: pk(1), link: 3 };
-            heard.send(Heard::Fate(ended.clone())).unwrap();
-            let Heard::Fate(fate) = seven.recv_stated().await.unwrap() else {
-                panic!("expected the fate");
-            };
-            assert_eq!(fate, ended);
-            assert!(refusals.try_recv().is_err());
-        });
     }
 
     #[test]

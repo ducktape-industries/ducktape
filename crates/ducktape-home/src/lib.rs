@@ -1,27 +1,69 @@
-//! THE ducktape home resolution: `$DUCKTAPE_HOME` when set to a non-empty
-//! value, else `$HOME/.ducktape`.
-//!
-//! One function in a zero-dependency leaf, so every reader resolves the same
-//! root and a set-but-empty override reads as unset everywhere. The home
-//! holds one directory per workspace and nothing else; what a workspace holds
-//! is `noded::Workspace`'s to say.
+//! The ducktape home, `$DUCKTAPE_HOME` when it says something, else `~/.ducktape`, and what stands in
+//! it. The home is itself the workspace of a command run without `--workspace`, and beside that
+//! workspace's own files, which are `node_home::Workspace`'s to name, stand the folders named here.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 
-/// the directory this operator's workspaces live in: `$DUCKTAPE_HOME` when
-/// the override is set to a non-empty value (tests, portable setups), else
-/// `~/.ducktape`.
-///
-/// set-but-empty is unset: honouring an empty value would resolve every root
-/// under it to a RELATIVE path in whatever directory the process happened to
-/// start in.
+const LOCAL: &str = "local";
+const NODES: &str = "nodes";
+const HALOS: &str = "halos";
+const HALO: &str = "halo";
+const REMOTES: &str = "remotes";
+const SECRETS: &str = "secrets";
+const GIT: &str = "git";
+
 pub fn root() -> Result<PathBuf, String> {
     root_from(std::env::var_os("DUCKTAPE_HOME"), std::env::var_os("HOME"))
 }
 
-/// the resolution above with both variables passed in, so a test covers set /
-/// set-but-empty / unset without mutating this process's environment.
+pub fn workspaces(home: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut workspaces = vec![home.to_owned()];
+    workspaces.extend(made_workspaces(home)?);
+    Ok(workspaces)
+}
+
+pub fn made_workspaces(home: &Path) -> io::Result<Vec<PathBuf>> {
+    let local = local_workspace(home);
+    let mut made = folders_in(&nodes(home))?;
+    made.sort();
+    Ok(local
+        .is_dir()
+        .then_some(local)
+        .into_iter()
+        .chain(made)
+        .collect())
+}
+
+pub fn local_workspace(home: &Path) -> PathBuf {
+    home.join(LOCAL)
+}
+
+pub fn nodes(home: &Path) -> PathBuf {
+    home.join(NODES)
+}
+
+pub fn halo_workspace(home: &Path, network: &str, founded: u64) -> PathBuf {
+    home.join(HALOS).join(format!("{network}-{founded}"))
+}
+
+pub fn halo_binary(home: &Path) -> PathBuf {
+    home.join(HALOS).join(HALO)
+}
+
+pub fn remotes(home: &Path) -> PathBuf {
+    home.join(REMOTES)
+}
+
+pub fn secrets(home: &Path) -> PathBuf {
+    home.join(SECRETS)
+}
+
+pub fn git_keys(home: &Path) -> PathBuf {
+    home.join(GIT)
+}
+
 fn root_from(root: Option<OsString>, home: Option<OsString>) -> Result<PathBuf, String> {
     let overridden = root.filter(|root| !root.is_empty());
     match overridden {
@@ -34,14 +76,25 @@ fn root_from(root: Option<OsString>, home: Option<OsString>) -> Result<PathBuf, 
     }
 }
 
+fn folders_in(folder: &Path) -> io::Result<Vec<PathBuf>> {
+    let entries = match std::fs::read_dir(folder) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        read => read?,
+    };
+    let mut folders = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        if path.is_dir() {
+            folders.push(path);
+        }
+    }
+    Ok(folders)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Empty-means-unset is the half that is easy to get wrong and the half a
-    /// shell reader gets for free: with `DUCKTAPE_HOME=` exported, a resolver
-    /// that only asks "is it set" hands back a relative path in whatever
-    /// directory the process happened to start in.
     #[test]
     fn takes_an_override_and_reads_an_empty_one_as_unset() {
         let home = Some(OsString::from("/home/duck"));
@@ -62,5 +115,58 @@ mod tests {
             neither.contains("DUCKTAPE_HOME") && neither.contains("HOME"),
             "the error names both variables an operator can set: {neither}"
         );
+    }
+
+    #[test]
+    fn the_workspaces_are_the_home_then_the_local_one_where_it_is_then_each_folder_under_nodes() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        assert_eq!(made_workspaces(home).unwrap(), Vec::<PathBuf>::new());
+        assert_eq!(workspaces(home).unwrap(), [home.to_owned()]);
+        let (first, second) = (nodes(home).join("a"), nodes(home).join("b"));
+        for workspace in [&second, &first] {
+            std::fs::create_dir_all(workspace).unwrap();
+        }
+        std::fs::write(nodes(home).join("stray"), b"").unwrap();
+        std::fs::create_dir_all(halo_workspace(home, "duckpond", 7)).unwrap();
+        std::fs::create_dir_all(git_keys(home)).unwrap();
+        assert_eq!(
+            made_workspaces(home).unwrap(),
+            [first.clone(), second.clone()]
+        );
+        let local = local_workspace(home);
+        std::fs::create_dir_all(&local).unwrap();
+        assert_eq!(
+            made_workspaces(home).unwrap(),
+            [local.clone(), first.clone(), second.clone()]
+        );
+        assert_eq!(
+            workspaces(home).unwrap(),
+            [home.to_owned(), local, first, second]
+        );
+    }
+
+    #[test]
+    fn what_stands_in_a_home_keeps_the_place_it_has_on_every_computer() {
+        let home = Path::new("/srv/duck");
+        let placed = [
+            local_workspace(home),
+            nodes(home),
+            halo_workspace(home, "duckpond", 7),
+            halo_binary(home),
+            remotes(home),
+            secrets(home),
+            git_keys(home),
+        ];
+        let kept = [
+            "/srv/duck/local",
+            "/srv/duck/nodes",
+            "/srv/duck/halos/duckpond-7",
+            "/srv/duck/halos/halo",
+            "/srv/duck/remotes",
+            "/srv/duck/secrets",
+            "/srv/duck/git",
+        ];
+        assert_eq!(placed, kept.map(PathBuf::from));
     }
 }

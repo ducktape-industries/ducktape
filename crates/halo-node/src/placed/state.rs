@@ -8,6 +8,7 @@ use abi::protocol::LATEST;
 use abi::role::halo::{GRANTS, NODES, OPTIONAL, OWNER_GRANTS, SLOTS};
 use abi::{Refusal, Roles, reason, role};
 use futures::StreamExt as _;
+use host::ROLES;
 use node_client::wire::{Pushed, capabilities};
 use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
@@ -18,8 +19,6 @@ use crate::mesh::vouched::{keyed, proven_roles};
 
 #[cfg(test)]
 mod tests;
-
-const ROLES: &[u8] = b"roles";
 
 type Entries = Vec<(Vec<u8>, Vec<u8>)>;
 
@@ -345,7 +344,7 @@ fn following(
     );
     let coded = self::placed(
         served.clone(),
-        super::query::ROSTER.to_owned(),
+        host::PROGRAMS.to_owned(),
         vec![Vec::new()],
         codes_moved,
         moved.clone(),

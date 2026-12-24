@@ -1,5 +1,5 @@
 use crate::{
-    Channel, Link, Recipients, Refusal, Token,
+    Channel, Recipients, Refusal, Token,
     authenticated::{channels::Channels, data::EncodedData, relay::Relay},
     utils::limited::Connected,
 };
@@ -14,6 +14,7 @@ use commonware_utils::{
     channel::{oneshot, ring},
     sync::Mutex,
 };
+use stated_delivery::{Frame, Handed};
 use std::{
     collections::VecDeque,
     fmt,
@@ -27,15 +28,14 @@ pub enum Message<P: PublicKey> {
     Ready {
         peer: P,
         relay: Relay<EncodedData>,
-        channels: oneshot::Sender<(Channels<P>, Link)>,
+        channels: oneshot::Sender<Channels<P>>,
     },
-    /// Notify the router that a peer's link is no longer available.
-    Release { peer: P, link: Link },
-    /// Send a pre-encoded stated frame to one peer, stating its fate.
+    /// Notify the router that a peer is no longer available.
+    Release { peer: P },
+    /// Send a stated message to one peer.
     Stated {
         peer: P,
-        token: Token,
-        encoded: EncodedData,
+        handed: Handed<EncodedData>,
     },
     /// Send pre-encoded data to one or more recipients.
     Content {
@@ -84,8 +84,8 @@ impl<P: PublicKey> Mailbox<P> {
 
     /// Notify the router that a peer is ready to communicate.
     ///
-    /// Returns the channels and the link's number, or `None` if the router has shut down.
-    pub async fn ready(&self, peer: P, relay: Relay<EncodedData>) -> Option<(Channels<P>, Link)> {
+    /// Returns `None` if the router has shut down.
+    pub async fn ready(&self, peer: P, relay: Relay<EncodedData>) -> Option<Channels<P>> {
         let (channels, receiver) = oneshot::channel();
         let _ = self.0.enqueue(Message::Ready {
             peer,
@@ -99,8 +99,8 @@ impl<P: PublicKey> Mailbox<P> {
     ///
     /// This may fail during shutdown if the router has already exited,
     /// which is harmless since the router no longer tracks any peers.
-    pub fn release(&self, peer: P, link: Link) -> Feedback {
-        match self.0.enqueue(Message::Release { peer, link }) {
+    pub fn release(&self, peer: P) -> Feedback {
+        match self.0.enqueue(Message::Release { peer }) {
             Unreliable::Outcome(feedback) => feedback,
             Unreliable::Rejected => unreachable!("router release cannot be rejected"),
         }
@@ -223,9 +223,7 @@ impl<P: PublicKey> Messenger<P> {
         })
     }
 
-    /// Sends a stated message to `peer`; the router states its fate on the channel.
-    ///
-    /// The router mailbox never drops a stated message: the sender's quota bounds them.
+    /// Sends a stated message to `peer`, or returns why it was refused at once.
     pub(in crate::authenticated) fn stated(
         &self,
         peer: P,
@@ -233,23 +231,19 @@ impl<P: PublicKey> Messenger<P> {
         token: Token,
         message: IoBufs,
     ) -> Result<(), Refusal> {
-        let Some(mailbox) = self.shared.mailbox.get() else {
-            return Err(Refusal::NoLink);
+        let mailbox = self.shared.mailbox.get().ok_or(Refusal::NoLink)?;
+        let mailbox = mailbox.as_ref().ok_or(Refusal::Closed)?;
+        let message = EncodedData {
+            channel,
+            payload: Frame::stated(channel, token, message),
         };
-        let Some(mailbox) = mailbox else {
-            return Err(Refusal::Closed);
-        };
-        let encoded = EncodedData::stated(channel, token, message);
-        let outcome = mailbox.0.enqueue(Message::Stated {
-            peer,
+        let handed = Handed {
+            channel,
             token,
-            encoded,
-        });
-        if outcome.accepted() {
-            Ok(())
-        } else {
-            Err(Refusal::Closed)
-        }
+            message,
+        };
+        let sent = mailbox.0.enqueue(Message::Stated { peer, handed });
+        sent.accepted().then_some(()).ok_or(Refusal::Closed)
     }
 }
 
@@ -353,7 +347,7 @@ mod tests {
                 Unreliable::Rejected
             );
             assert_eq!(
-                mailbox.release(PrivateKey::from_seed(2).public_key(), 0),
+                mailbox.release(PrivateKey::from_seed(2).public_key()),
                 Feedback::Backoff
             );
 

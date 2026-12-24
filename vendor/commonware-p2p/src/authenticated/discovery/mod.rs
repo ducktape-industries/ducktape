@@ -2654,7 +2654,7 @@ mod tests {
             // Register peer 1 with a small relay buffer and keep the receivers
             // alive without draining them.
             let slow_peer = ed25519::PrivateKey::from_seed(0).public_key();
-            let (slow_relay, _slow_receivers, _) =
+            let (slow_relay, _slow_receivers) =
                 Relay::new(context.child("slow_relay"), NZUsize!(10));
             assert!(
                 mailbox.ready(slow_peer.clone(), slow_relay).await.is_some(),
@@ -2663,7 +2663,7 @@ mod tests {
 
             // Register peer 2 with large buffer
             let fast_peer = ed25519::PrivateKey::from_seed(1).public_key();
-            let (fast_relay, mut fast_receivers, _) =
+            let (fast_relay, mut fast_receivers) =
                 Relay::new(context.child("fast_relay"), NZUsize!(100));
             assert!(
                 mailbox.ready(fast_peer.clone(), fast_relay).await.is_some(),

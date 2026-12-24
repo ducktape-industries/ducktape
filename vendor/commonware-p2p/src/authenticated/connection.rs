@@ -1,7 +1,7 @@
 //! Per-connection queues, counters and rate limiters shared by the peer actors.
 
 use super::{
-    channels::{self, Channels, Ticket},
+    channels::{self, Channels},
     data::{Data, EncodedData},
     relay::{self, Prioritized, Receivers},
     throttle::Throttle,
@@ -14,6 +14,7 @@ use commonware_runtime::{
     Clock, Error as RuntimeError, Handle, IoBufs, RateLimiter, Spawner, Supervisor,
     telemetry::metrics::{CounterFamily, raw::Counter},
 };
+use stated_delivery::Ticket;
 use std::{collections::BTreeMap, future::Future, hash::Hash, vec::Drain};
 use thiserror::Error;
 use tracing::debug;
@@ -131,21 +132,15 @@ impl<P: PublicKey, T: Control> Outbox<P, T> {
                 .encode(msg)
                 .ok_or_else(|| Error::Killed(self.peer.to_string()))?,
             Prioritized::Data(msg) => {
-                self.write(msg);
-                return Ok(());
+                self.sent
+                    .get(&msg.channel)
+                    .expect("outbound message on invalid channel")
+                    .inc();
+                msg.payload
             }
         };
         self.batch.push(payload);
         Ok(())
-    }
-
-    /// Records `data` as sent and appends it to the batch.
-    pub(crate) fn write(&mut self, data: EncodedData) {
-        self.sent
-            .get(&data.channel)
-            .expect("outbound message on invalid channel")
-            .inc();
-        self.batch.push(data.payload);
     }
 
     /// Appends `payload` to the batch without recording it as sent.
@@ -226,8 +221,7 @@ impl<E: Clock + Supervisor, P: PublicKey> Inbox<E, P> {
         self.enqueue(data, None).await
     }
 
-    /// Delivers `data` as [Self::deliver] does, with the ticket its reader answers it by when it
-    /// was sent stated: a message with a ticket is kept past the channel's capacity.
+    /// Delivers `data` as [Self::deliver] does, with the ticket that answers its stated sender.
     pub(crate) async fn enqueue(&self, data: Data, ticket: Option<Ticket>) -> Result<(), Error> {
         let Some((throttle, sender)) = self.channels.get(&data.channel) else {
             debug!(peer = ?self.peer, channel = data.channel, "invalid channel");

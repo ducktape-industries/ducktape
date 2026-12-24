@@ -33,7 +33,7 @@ use connections::{Connections, Held};
 pub use abi::role::halo::{Lane, LaneId, UNNUMBERED};
 pub use class::Class;
 pub use links::{Carried, Linked, Links, Path, Queues, Unintroduced, Unmet};
-pub use members::{Members, Seat};
+pub use members::{Members, Seat, Seated};
 pub use pacer::{Paced, Pacer};
 pub use plane::{Datagrams, Inbound, Plane, Refusal, Streams, Taken, tells};
 pub use quic::Udp;

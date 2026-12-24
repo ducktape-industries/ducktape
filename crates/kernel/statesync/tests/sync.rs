@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use abi::{BlobId, HostOp, kernel::validators, role};
 
+use chain_frame::finalized::{Certificate, validators_of};
 use commonware_codec::{Decode as _, Encode as _, EncodeSize as _};
-use commonware_consensus::marshal::Start;
 use commonware_consensus::simplex::scheme::ed25519::Scheme;
 use commonware_consensus::simplex::types::{Finalization, Finalize, Proposal};
 use commonware_consensus::types::{Epoch, Round, View};
@@ -23,7 +23,6 @@ use commonware_cryptography::{Digestible as _, Signer as _, ed25519, sha256};
 use commonware_parallel::Sequential;
 use commonware_runtime::{Clock as _, Runner as _, Storage as _, Supervisor as _, deterministic};
 use commonware_utils::iter::NonEmpty;
-use consensus::{Certificate, validators_of};
 use fixture_halo as halo;
 use fixture_probe::Step;
 use fixture_programs::Change;
@@ -689,7 +688,7 @@ fn a_joiner_adopts_the_state_at_a_finalized_tip() {
             joined.node.epoch_members(0).unwrap(),
             Some(network.members.clone())
         );
-        let Start::Floor(certificate) = joined.anchor.start() else {
+        let Anchor::Finalized(certificate) = joined.anchor else {
             panic!("a finalized tip starts from its certificate");
         };
         assert_eq!(certificate, network.source.certificates.lock().unwrap()[&2]);
@@ -799,11 +798,10 @@ fn a_joiner_at_genesis_starts_from_the_genesis_block() {
         .await
         .unwrap();
         assert_eq!(joined.node.tip().unwrap(), network.source.genesis.tip());
-        let Start::Genesis(block) = joined.anchor.start() else {
+        let Anchor::Genesis(block) = joined.anchor else {
             panic!("a genesis tip starts from the genesis block");
         };
-        assert_eq!(block.inner(), &network.source.genesis);
-        assert_eq!(block.digest(), network.source.genesis.digest());
+        assert_eq!(block, network.source.genesis);
     });
 }
 

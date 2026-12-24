@@ -1,6 +1,6 @@
 //! Mock implementations for testing.
 
-use crate::{CheckedSender, Heard, LimitedSender, Receiver, Recipients, Refusal, Token};
+use crate::{CheckedSender, LimitedSender, Receiver, Recipients};
 use commonware_actor::{Feedback, Unreliable};
 use commonware_cryptography::PublicKey;
 use commonware_runtime::{
@@ -85,19 +85,6 @@ impl<P: PublicKey> LimitedSender for InertSender<P> {
             },
         })
     }
-
-    fn send_stated(
-        &mut self,
-        _: Self::PublicKey,
-        _: impl Into<IoBufs> + Send,
-        _: bool,
-    ) -> Result<Token, Refusal> {
-        Err(Refusal::NotStated)
-    }
-
-    fn states(&self, _: &Self::PublicKey) -> bool {
-        false
-    }
 }
 
 impl<P: PublicKey> CheckedSender for InertCheckedSender<P> {
@@ -117,10 +104,6 @@ impl<P: PublicKey> Receiver for InertReceiver<P> {
     type PublicKey = P;
 
     async fn recv(&mut self) -> Result<(P, IoBuf), Self::Error> {
-        future::pending().await
-    }
-
-    async fn recv_stated(&mut self) -> Result<Heard<P>, Self::Error> {
         future::pending().await
     }
 
@@ -166,19 +149,6 @@ mod tests {
             _recipients: Recipients<Self::PublicKey>,
         ) -> Result<Self::Checked<'_>, SystemTime> {
             Ok(self.clone())
-        }
-
-        fn send_stated(
-            &mut self,
-            _: Self::PublicKey,
-            _: impl Into<IoBufs> + Send,
-            _: bool,
-        ) -> Result<Token, Refusal> {
-            Err(Refusal::NoLink)
-        }
-
-        fn states(&self, _: &Self::PublicKey) -> bool {
-            false
         }
     }
 

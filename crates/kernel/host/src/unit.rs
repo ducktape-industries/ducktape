@@ -7,12 +7,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use abi::AccountNumber;
 use abi::kernel::awaits::{Answer, FrameId, Ticket};
 use abi::kernel::ownership::{self, Write};
-use abi::open::Open;
-use abi::stowed::{Readers, Stowed, Unstowed};
+use abi::stowed::{Readers, Stowage, Stowed, Unstowed};
 use abi::version::Version;
 use abi::{
     BlobId, Cause, Env, HostOp, HostReply, Invocation, ItemRef, Message, Origin, Outcome,
-    ProgramCall, ProgramId, Receipt, Refusal, Roles, reason, role,
+    ProgramCall, ProgramId, Receipt, Refusal, Roles, Root, reason, role,
 };
 use blob::contract::Holding;
 use blob::contract::storage::STOWING;
@@ -25,6 +24,7 @@ use state::{Committed, Overlay, Reads, View};
 use crate::clock::{Clock, Entered, Owner, Wait};
 use crate::limits::{Allowance, Limits};
 use crate::namespace::Body;
+use crate::query::{self, Rows};
 use crate::reads::{ReadSet, Recorder};
 use crate::{Error, Result, crypto, namespace, parked, stowed};
 
@@ -827,15 +827,8 @@ pub(crate) fn unknown(view: &View<'_>, program: &str) -> Result<Refusal> {
     ))
 }
 
-fn unpaid() -> HostReply {
-    HostReply::Refused(Refusal::new(reason::CAPACITY, runtime::OUT_OF_FUEL))
-}
-
-fn host_fault() -> HostReply {
-    HostReply::Refused(Refusal::new(
-        reason::UNSUPPORTED,
-        "this node cannot serve the request",
-    ))
+fn unpaid() -> Refusal {
+    Refusal::new(reason::CAPACITY, runtime::OUT_OF_FUEL)
 }
 
 /// The piece of a blob one run read last: the node keeps it decoded, and a run pays for it once.
@@ -870,7 +863,9 @@ impl Pieces {
     }
 }
 
-type Replaying = std::result::Result<(Runtime, Code), HostReply>;
+type Read<T> = query::Answer<T, Error>;
+
+type Replaying = std::result::Result<(Runtime, Code), Refusal>;
 
 struct Reader<'r, E>
 where
@@ -889,11 +884,14 @@ where
     E: Context + Spawner,
 {
     fn view(&self) -> View<'r> {
-        self.world.store.view(self.layers.clone())
+        self.rows(Rows::Newest)
     }
 
-    fn confirmed(&self) -> View<'r> {
-        self.world.store.view(Vec::new())
+    fn rows(&self, rows: Rows) -> View<'r> {
+        self.world.store.view(match rows {
+            Rows::Newest => self.layers.clone(),
+            Rows::Committed => Vec::new(),
+        })
     }
 
     async fn readable(&self, id: &BlobId, fuel: &mut Option<u64>) -> Result<bool> {
@@ -963,7 +961,7 @@ where
     }
 
     /// The programs whose blocks read such a body by the code they run now.
-    fn readers(&self) -> Result<HostReply> {
+    fn readers(&self) -> Result<Readers> {
         let (view, scan) = (self.view(), stowed::readers());
         let rows = view.scan(namespace::BLOBS, &scan)?;
         self.world
@@ -979,21 +977,19 @@ where
                 programs.push(program.to_owned());
             }
         }
-        let readers = Open::of(&Readers { programs });
-        Ok(HostReply::Value(Some(abi::encode(&readers))))
+        Ok(Readers { programs })
     }
 
     /// What this node's own rows say, which no two nodes' need to agree on.
-    fn stowage(&self) -> Result<HostReply> {
+    fn stowage(&self) -> Read<Stowage> {
         let in_a_block = self.world.runs == Runs::Chain;
         if in_a_block {
-            return Ok(HostReply::Refused(Refusal::new(
+            return Ok(Err(Refusal::new(
                 reason::WRONG_STATE,
                 "how a node is with the bodies no block reads is its own word, which no block hears",
             )));
         }
-        let stowage = self.world.blobs.stows().stowage()?;
-        Ok(HostReply::Value(Some(abi::encode(&Open::of(&stowage)))))
+        Ok(Ok(self.world.blobs.stows().stowage()?))
     }
 
     fn blobs(&self) -> Layered<'r> {
@@ -1083,69 +1079,11 @@ where
         self.world.pays(fuel, price)
     }
 
-    async fn blob(&self, id: &BlobId, fuel: &mut Option<u64>) -> Result<HostReply> {
-        let header = match self.read_header(id, fuel).await? {
-            Ok(Some(header)) => header,
-            Ok(None) => return Ok(HostReply::Blob(None)),
-            Err(refusal) => return Ok(HostReply::Refused(refusal)),
-        };
-        if !self.pays_for_blob(id, (header.len, 0, header.len), fuel) {
-            return Ok(unpaid());
-        }
-        let blob = self.given(id, |layered| layered.get(id)).await?;
-        Ok(HostReply::Blob(Some(blob)))
-    }
-
-    async fn blob_range(
-        &self,
-        id: &BlobId,
-        offset: u64,
-        len: u64,
-        fuel: &mut Option<u64>,
-    ) -> Result<HostReply> {
-        let header = match self.read_header(id, fuel).await? {
-            Ok(Some(header)) => header,
-            Ok(None) => return Ok(HostReply::Value(None)),
-            Err(refusal) => return Ok(HostReply::Refused(refusal)),
-        };
-        if !self.pays_for_blob(id, (header.len, offset, len), fuel) {
-            return Ok(unpaid());
-        }
-        let decoded = &self.kept.decoded;
-        let read = |layered: &Layered<'r>| layered.read(id, offset, len, decoded);
-        let bytes = self.given(id, read).await?;
-        Ok(HostReply::Value(Some(bytes)))
-    }
-
     fn got(&self, view: View<'r>, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let me = self.world.loaded.place(&self.env.me);
         let value = view.get(me, key)?;
         self.world.note(|reads| reads.point(me, key));
         Ok(value)
-    }
-
-    fn scanned(
-        &self,
-        view: View<'r>,
-        scan: &abi::Scan,
-        fuel: &mut Option<u64>,
-    ) -> Result<HostReply> {
-        let me = self.world.loaded.place(&self.env.me);
-        let scanned = view.scan_while(me, scan, |key, value| {
-            self.world.pays(fuel, price::scanned(key, value))
-        })?;
-        let Some(entries) = scanned else {
-            return Ok(unpaid());
-        };
-        self.world.note(|reads| reads.scanned(me, scan, &entries));
-        Ok(HostReply::Entries(entries))
-    }
-
-    fn rooted(&self, program: &str) -> Result<Option<abi::Root>> {
-        let place = self.world.loaded.place(program);
-        let root = self.world.store.root(place)?;
-        self.world.note(|reads| reads.whole(place));
-        Ok(root)
     }
 
     fn taken_in(&self, replay: &abi::session::Replay) -> Result<Replaying> {
@@ -1159,7 +1097,7 @@ where
                 "the session's program neither runs this code nor ran it just before",
             ),
         };
-        Ok(Err(HostReply::Refused(refused)))
+        Ok(Err(refused))
     }
 
     async fn compiled(&self, code: &BlobId, len: u64, fuel: &mut Option<u64>) -> Result<Replaying> {
@@ -1173,10 +1111,7 @@ where
         let kept = self.given(code, |layered| layered.get(code)).await?;
         Ok(match runtime.load(&kept.body) {
             Ok(code) => Ok((runtime, code)),
-            Err(fault) => Err(HostReply::Refused(Refusal::new(
-                reason::INVALID_INPUT,
-                fault.to_string(),
-            ))),
+            Err(fault) => Err(Refusal::new(reason::INVALID_INPUT, fault.to_string())),
         })
     }
 
@@ -1184,9 +1119,9 @@ where
         &self,
         replay: abi::session::Replay,
         fuel: &mut Option<u64>,
-    ) -> Result<HostReply> {
+    ) -> Result<std::result::Result<Root, Refusal>> {
         if self.env.roles.get(abi::role::SESSIONS) != Some(&self.env.me) {
-            return Ok(HostReply::Refused(Refusal::new(
+            return Ok(Err(Refusal::new(
                 reason::UNAUTHORIZED,
                 "only the program bound to the sessions role replays a session's tick",
             )));
@@ -1194,12 +1129,12 @@ where
         let header = match self.read_header(&replay.code, fuel).await? {
             Ok(Some(header)) => header,
             Ok(None) => {
-                return Ok(HostReply::Refused(Refusal::new(
+                return Ok(Err(Refusal::new(
                     reason::NOT_FOUND,
                     "the session's code is no blob this network holds",
                 )));
             }
-            Err(refusal) => return Ok(HostReply::Refused(refusal)),
+            Err(refusal) => return Ok(Err(refusal)),
         };
         let prepared = self.world.version >= Version::Prepared as u64;
         let replaying = match prepared {
@@ -1208,12 +1143,12 @@ where
         };
         let (runtime, code) = match replaying {
             Ok(replaying) => replaying,
-            Err(refused) => return Ok(refused),
+            Err(refused) => return Ok(Err(refused)),
         };
         let state: session::State = replay.state.into_iter().collect();
         let starts_from_the_named_root = session::state_root(&state) == replay.prev_root;
         if !starts_from_the_named_root {
-            return Ok(HostReply::Refused(Refusal::new(
+            return Ok(Err(Refusal::new(
                 reason::INVALID_INPUT,
                 "the state named does not have the root the tick starts from",
             )));
@@ -1231,142 +1166,142 @@ where
         );
         let Some(left) = fuel.as_mut() else {
             let stepped = engine.step(replay.tick, &replay.inputs).await;
-            return Ok(HostReply::Root(Some(stepped.root)));
+            return Ok(Ok(stepped.root));
         };
         match engine.step_within(replay.tick, &replay.inputs, *left).await {
             Some(stepped) => {
                 *left = left.saturating_sub(stepped.spent);
-                Ok(HostReply::Root(Some(stepped.root)))
+                Ok(Ok(stepped.root))
             }
             None => {
                 *left = 0;
-                Ok(HostReply::Refused(Refusal::new(
+                Ok(Err(Refusal::new(
                     reason::CAPACITY,
                     "the tick's inputs need more fuel than this call has left",
                 )))
             }
         }
     }
-
-    /// Serves a read. A query it makes runs on `fuel`, the caller's.
-    async fn serve(&self, op: HostOp, fuel: &mut Option<u64>) -> Result<HostReply> {
-        let reply = match op {
-            HostOp::Get(key) => HostReply::Value(self.got(self.view(), &key)?),
-            HostOp::Scan(scan) => self.scanned(self.view(), &scan, fuel)?,
-            HostOp::CommittedGet(key) => HostReply::Value(self.got(self.confirmed(), &key)?),
-            HostOp::CommittedScan(scan) => self.scanned(self.confirmed(), &scan, fuel)?,
-            HostOp::BlobGet(id) => self.blob(&id, fuel).await?,
-            HostOp::BlobStat(id) => HostReply::BlobHeader(self.stat(&id, fuel).await?),
-            HostOp::BlobRead { id, offset, len } => self.blob_range(&id, offset, len, fuel).await?,
-            HostOp::BlobStowed(id) => {
-                let stowed = self.stowed(&id)?;
-                HostReply::Value(stowed.map(|stowed| abi::encode(&Open::of(&stowed))))
-            }
-            HostOp::BlobStowage => self.stowage()?,
-            HostOp::BlobReaders => self.readers()?,
-            HostOp::Root(program) => HostReply::Root(self.rooted(&program)?),
-            HostOp::Query { program, request } => HostReply::Query(
-                query(
-                    self.world,
-                    self.layers.clone(),
-                    self.stage,
-                    self.stack,
-                    Origin::Program(self.env.me.clone()),
-                    program,
-                    request,
-                    fuel,
-                )
-                .await?,
-            ),
-            HostOp::Resource { program, key } => HostReply::Query(
-                resource(
-                    self.world,
-                    self.layers.clone(),
-                    self.stage,
-                    self.stack,
-                    Origin::Program(self.env.me.clone()),
-                    program,
-                    key,
-                    fuel,
-                )
-                .await?,
-            ),
-            HostOp::Crypto(op) => crypto::serve(op),
-            HostOp::Replay(replay) => self.replayed(replay, fuel).await?,
-            HostOp::Client => HostReply::Client(None),
-            HostOp::Await { .. } | HostOp::Carry { .. } | HostOp::Defer | HostOp::Resume { .. } => {
-                HostReply::Refused(Refusal::new(reason::UNSUPPORTED, "a query does not await"))
-            }
-            HostOp::Set { .. }
-            | HostOp::SetOwned { .. }
-            | HostOp::Delete(_)
-            | HostOp::BlobPutAlone { .. }
-            | HostOp::BlobRelease(_)
-            | HostOp::BlobPut { .. }
-            | HostOp::BlobReleaseLines { .. }
-            | HostOp::BlobHold { .. }
-            | HostOp::BlobUnread { .. }
-            | HostOp::BlobStow { .. }
-            | HostOp::Emit(_)
-            | HostOp::Event(_)
-            | HostOp::Output(_)
-            | HostOp::Respond(_) => {
-                HostReply::Refused(Refusal::new(reason::UNSUPPORTED, "a query does not write"))
-            }
-        };
-        Ok(reply)
-    }
 }
 
-struct Query<'a, E>
+impl<'r, E> query::Reads for Reader<'r, E>
 where
     E: Context + Spawner,
 {
-    world: World<'a, E>,
-    env: Env,
-    layers: Vec<&'a Overlay>,
-    stage: &'a Stage,
-    stack: Vec<ProgramId>,
-    response: Vec<u8>,
-    fault: Option<Error>,
-    kept: Pieces,
-}
+    type Fault = Error;
+    type Waiting = Option<Entered<'r>>;
 
-#[async_trait::async_trait]
-impl<E> runtime::Host for Query<'_, E>
-where
-    E: Context + Spawner,
-{
     fn version(&self) -> u64 {
         self.world.version
     }
 
-    async fn call(&mut self, op: HostOp, fuel: &mut Option<u64>) -> HostReply {
-        let _waiting = self.world.waiting(&op);
-        let result = match op {
-            HostOp::Respond(bytes) => {
-                self.response.extend(bytes);
-                Ok(HostReply::Done)
-            }
-            other => {
-                let reader = Reader {
-                    world: self.world,
-                    layers: self.layers.clone(),
-                    stage: self.stage,
-                    env: &self.env,
-                    stack: &self.stack,
-                    kept: &self.kept,
-                };
-                reader.serve(other, fuel).await
-            }
+    fn waiting(&self, op: &HostOp) -> Option<Entered<'r>> {
+        self.world.waiting(op)
+    }
+
+    async fn get(&self, rows: Rows, key: &[u8]) -> Read<Option<Vec<u8>>> {
+        Ok(Ok(self.got(self.rows(rows), key)?))
+    }
+
+    async fn scan(
+        &self,
+        rows: Rows,
+        scan: &abi::Scan,
+        fuel: &mut Option<u64>,
+    ) -> Read<Vec<abi::Entry>> {
+        let me = self.world.loaded.place(&self.env.me);
+        let scanned = self.rows(rows).scan_while(me, scan, |key, value| {
+            self.world.pays(fuel, price::scanned(key, value))
+        })?;
+        let Some(entries) = scanned else {
+            return Ok(Err(unpaid()));
         };
-        match result {
-            Ok(reply) => reply,
-            Err(error) => {
-                self.fault = Some(error);
-                host_fault()
-            }
+        self.world.note(|reads| reads.scanned(me, scan, &entries));
+        Ok(Ok(entries))
+    }
+
+    async fn blob_header(
+        &self,
+        id: &BlobId,
+        fuel: &mut Option<u64>,
+    ) -> Read<Option<abi::BlobHeader>> {
+        Ok(Ok(self.stat(id, fuel).await?))
+    }
+
+    async fn blob(&self, id: &BlobId, fuel: &mut Option<u64>) -> Read<Option<abi::Blob>> {
+        let header = match self.read_header(id, fuel).await? {
+            Ok(Some(header)) => header,
+            Ok(None) => return Ok(Ok(None)),
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if !self.pays_for_blob(id, (header.len, 0, header.len), fuel) {
+            return Ok(Err(unpaid()));
         }
+        let blob = self.given(id, |layered| layered.get(id)).await?;
+        Ok(Ok(Some(blob)))
+    }
+
+    async fn blob_range(
+        &self,
+        id: &BlobId,
+        offset: u64,
+        len: u64,
+        fuel: &mut Option<u64>,
+    ) -> Read<Option<Vec<u8>>> {
+        let header = match self.read_header(id, fuel).await? {
+            Ok(Some(header)) => header,
+            Ok(None) => return Ok(Ok(None)),
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if !self.pays_for_blob(id, (header.len, offset, len), fuel) {
+            return Ok(Err(unpaid()));
+        }
+        let decoded = &self.kept.decoded;
+        let read = |layered: &Layered<'r>| layered.read(id, offset, len, decoded);
+        let bytes = self.given(id, read).await?;
+        Ok(Ok(Some(bytes)))
+    }
+
+    async fn blob_stowed(&self, id: &BlobId) -> Read<Option<Stowed>> {
+        Ok(Ok(self.stowed(id)?))
+    }
+
+    async fn blob_stowage(&self) -> Read<Stowage> {
+        self.stowage()
+    }
+
+    async fn blob_readers(&self) -> Read<Readers> {
+        Ok(Ok(self.readers()?))
+    }
+
+    async fn root(&self, program: &str) -> Read<Option<Root>> {
+        let place = self.world.loaded.place(program);
+        let root = self.world.store.root(place)?;
+        self.world.note(|reads| reads.whole(place));
+        Ok(Ok(root))
+    }
+
+    async fn ask(
+        &self,
+        program: ProgramId,
+        call: ProgramCall,
+        fuel: &mut Option<u64>,
+    ) -> Read<Vec<u8>> {
+        ask(
+            self.world,
+            self.layers.clone(),
+            self.stage,
+            self.stack,
+            Origin::Program(self.env.me.clone()),
+            program,
+            call,
+            fuel,
+        )
+        .await
+    }
+
+    async fn replay(&self, replay: abi::session::Replay, fuel: &mut Option<u64>) -> Read<Root> {
+        self.replayed(replay, fuel).await
     }
 }
 
@@ -1451,24 +1386,6 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn resource<'a, E>(
-    world: World<'a, E>,
-    layers: Vec<&'a Overlay>,
-    stage: &'a Stage,
-    stack: &[ProgramId],
-    origin: Origin,
-    program: ProgramId,
-    key: String,
-    fuel: &mut Option<u64>,
-) -> Result<std::result::Result<Vec<u8>, Refusal>>
-where
-    E: Context + Spawner,
-{
-    let call = ProgramCall::Resource(key);
-    ask(world, layers, stage, stack, origin, program, call, fuel).await
-}
-
-#[allow(clippy::too_many_arguments)]
 async fn ask<'a, E>(
     world: World<'a, E>,
     layers: Vec<&'a Overlay>,
@@ -1483,26 +1400,16 @@ where
     E: Context + Spawner,
 {
     let program = world.loaded.current(&program, world.height).to_owned();
-    let cycles = stack.contains(&program);
-    if cycles {
-        return Ok(Err(Refusal::new(
-            reason::PROTOCOL,
-            format!("{program} is already answering a query on this stack"),
-        )));
-    }
-    let env = Env {
-        network: world.network.to_vec(),
+    let at = query::At {
+        network: world.network,
         height: world.height,
         time: world.time,
-        me: program,
-        origin,
-        // a query acts as no one: it reads, and its origin says who asks
-        sender: None,
-        roles: world.roles.clone(),
-        cause: Cause::Direct,
+        roles: world.roles,
     };
-    let mut stack = stack.to_vec();
-    stack.push(env.me.clone());
+    let (stack, env) = match query::begun(at, stack, origin, program) {
+        Ok(begun) => begun,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
     read(world, layers, stage, stack, env, call, fuel).await
 }
 
@@ -1544,27 +1451,16 @@ where
         env: env.clone(),
         call,
     };
-    let mut unit = Query {
+    let reader = Reader {
         world,
-        env,
         layers,
         stage,
-        stack,
-        response: Vec::new(),
-        fault: None,
-        kept: Pieces::default(),
+        env: &env,
+        stack: &stack,
+        kept: &Pieces::default(),
     };
-    let running = world.entered(Owner::Program(unit.env.me.clone()));
-    let verdict = runtime.run(&module, invocation, &mut unit, fuel).await;
-    drop(running);
-    if let Some(fault) = unit.fault {
-        return Err(fault);
-    }
-    Ok(match verdict {
-        Ok(Ok(())) => Ok(unit.response),
-        Ok(Err(refusal)) => Err(refusal),
-        Err(fault) => Err(refusal_of(fault)),
-    })
+    let _running = world.entered(Owner::Program(env.me.clone()));
+    query::answered(&reader, runtime, &module, invocation, fuel).await
 }
 
 type Runner<'a> = (&'a Runtime, Code);
@@ -1865,7 +1761,7 @@ where
         let me = self.place();
         let prefix = namespace::on_lines(id, &me);
         let Some(held_on) = self.releasing(&prefix, fuel)? else {
-            return Ok(unpaid());
+            return Ok(HostReply::Refused(unpaid()));
         };
         for entry in held_on {
             let line = namespace::line_on(&entry.key, &prefix)?;
@@ -1884,7 +1780,7 @@ where
         let mine = namespace::lines(&me);
         let under = [mine.as_slice(), prefix].concat();
         let Some(held) = self.releasing(&under, fuel)? else {
-            return Ok(unpaid());
+            return Ok(HostReply::Refused(unpaid()));
         };
         for entry in held {
             let id = namespace::on_line(&entry.value)?;
@@ -2205,14 +2101,14 @@ where
                     stack: &[],
                     kept: &self.kept,
                 };
-                reader.serve(other, fuel).await
+                query::served(&reader, other, fuel).await
             }
         };
         match result {
             Ok(reply) => reply,
             Err(error) => {
                 self.fault = Some(error);
-                host_fault()
+                query::unserved()
             }
         }
     }

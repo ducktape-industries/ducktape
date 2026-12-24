@@ -17,6 +17,12 @@ pub struct Seat {
     pub validator: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Seated {
+    pub key: PublicKey,
+    pub validator: bool,
+}
+
 #[derive(Default)]
 pub struct Members {
     seats: RwLock<HashMap<PublicKey, Seat>>,
@@ -282,43 +288,18 @@ impl Members {
             .collect()
     }
 
-    pub fn candidates(
-        &self,
-        me: &PublicKey,
-        sender: Option<&PublicKey>,
-        sender_first: bool,
-    ) -> Vec<PublicKey> {
-        let seats = self.read();
-        let mut validators: Vec<&PublicKey> = Vec::new();
-        let mut residents: Vec<&PublicKey> = Vec::new();
-        for seat in seats.values() {
-            let pile = if seat.validator {
-                &mut validators
-            } else {
-                &mut residents
-            };
-            pile.push(&seat.key);
-        }
-        validators.sort();
-        residents.sort();
-        let (early, late) = match sender_first {
-            true => (sender, None),
-            false => (None, sender),
-        };
-        let ordered = early
-            .into_iter()
-            .chain(validators)
-            .chain(late)
-            .chain(residents);
-        let mut candidates: Vec<PublicKey> = Vec::new();
-        for key in ordered {
-            let askable = key != me && seats.contains_key(key);
-            let fresh = !candidates.contains(key);
-            if askable && fresh {
-                candidates.push(key.clone());
-            }
-        }
-        candidates
+    pub fn others(&self, me: &PublicKey) -> Vec<Seated> {
+        let mut others: Vec<Seated> = self
+            .read()
+            .values()
+            .filter(|seat| seat.key != *me)
+            .map(|seat| Seated {
+                key: seat.key.clone(),
+                validator: seat.validator,
+            })
+            .collect();
+        others.sort_by(|one, other| one.key.cmp(&other.key));
+        others
     }
 }
 
@@ -368,27 +349,19 @@ mod tests {
     }
 
     #[test]
-    fn a_fetch_asks_the_sender_first_only_when_told_and_otherwise_after_the_validators() {
+    fn the_others_are_every_seated_member_but_oneself_each_with_whether_it_votes() {
         let members = Members::default();
-        members.seat([seat(0, true), seat(1, true), seat(2, false), seat(3, false)]);
-        assert_eq!(
-            members.candidates(&key(1), Some(&key(3)), true),
-            [key(3), key(0), key(2)]
-        );
-        assert_eq!(
-            members.candidates(&key(1), Some(&key(3)), false),
-            [key(0), key(3), key(2)]
-        );
-        let mut validators = vec![key(0), key(1)];
-        validators.sort();
-        let expected: Vec<PublicKey> = validators.into_iter().chain([key(3)]).collect();
-        assert_eq!(members.candidates(&key(2), Some(&key(1)), false), expected);
-        assert!(
-            members
-                .candidates(&key(0), Some(&key(9)), true)
-                .iter()
-                .all(|k| *k != key(9))
-        );
+        members.seat([seat(0, true), seat(1, true), seat(2, false)]);
+        members.peer(members.holder(), [seat(7, false)]);
+        let mut expected = vec![(key(0), true), (key(2), false)];
+        expected.sort();
+        let others: Vec<(PublicKey, bool)> = members
+            .others(&key(1))
+            .into_iter()
+            .map(|other| (other.key, other.validator))
+            .collect();
+        assert_eq!(others, expected);
+        assert_eq!(members.others(&key(9)).len(), 3);
     }
 
     #[test]
@@ -424,7 +397,7 @@ mod tests {
     }
 
     #[test]
-    fn a_peer_is_dialed_at_its_addresses_but_is_no_member_and_never_a_candidate() {
+    fn a_peer_is_dialed_at_its_addresses_but_is_no_member() {
         let members = Members::default();
         members.seat([seat(0, true), seat(1, false)]);
         let changed = members.peer(
@@ -443,9 +416,10 @@ mod tests {
             Some("wss://peer.example")
         );
         assert!(
-            !members
-                .candidates(&key(0), Some(&key(7)), false)
-                .contains(&key(7))
+            members
+                .others(&key(0))
+                .iter()
+                .all(|other| other.key != key(7))
         );
         assert!(!members.peered(&key(1)) && members.dialable(&key(1)));
     }

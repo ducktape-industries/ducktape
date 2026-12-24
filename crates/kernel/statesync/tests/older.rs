@@ -11,6 +11,7 @@ use abi::protocol::{
     change_key,
 };
 use abi::{BlobId, Refusal, Root, reason};
+use chain_frame::finalized::validators_of;
 use commonware_codec::{Copying, Decode as _};
 use commonware_consensus::simplex::scheme::ed25519::Scheme;
 use commonware_consensus::simplex::types::{Finalization, Finalize, Proposal};
@@ -19,7 +20,6 @@ use commonware_cryptography::{Signer as _, ed25519, sha256};
 use commonware_parallel::Sequential;
 use commonware_runtime::{Runner as _, Supervisor as _, tokio};
 use commonware_utils::iter::NonEmpty;
-use consensus::validators_of;
 use fixture_valset::{Motion, Op};
 use futures::lock::Mutex;
 use futures::{Stream, StreamExt as _};

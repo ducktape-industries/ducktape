@@ -4,6 +4,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use chain_frame::block::Block;
+use chain_frame::finalized::{Anchor, Certificate};
 use commonware_consensus::simplex::scheme::ed25519::Scheme;
 use commonware_consensus::simplex::types::{Finalization, Finalize, Proposal};
 use commonware_consensus::types::{Epoch, Round, View};
@@ -15,11 +17,8 @@ use commonware_utils::acknowledgement::Exact;
 use commonware_utils::iter::NonEmpty;
 use commonware_utils::ordered::Set;
 use commonware_utils::{NZU32, NZUsize};
-use consensus::{
-    Ancestry, Anchor, Certificate, Chain, Marshal, Network, Roster, SimMesh, Stores, Transport,
-};
+use consensus::{Ancestry, Chain, Marshal, Network, Roster, SimMesh, Stores, Transport};
 use futures::channel::mpsc;
-use node::Block;
 
 type Ctx = deterministic::Context;
 type Deliveries = mpsc::UnboundedReceiver<(Arc<Block>, Exact)>;

@@ -5,6 +5,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use chain_frame::block::{Block, Settled};
+use chain_frame::finalized::{Anchor, Certificate, OwnBlocks as _, Vouched};
 use commonware_cryptography::{Signer as _, ed25519};
 use commonware_p2p::simulated;
 use commonware_runtime::{Quota, Runner as _, Supervisor as _, deterministic};
@@ -12,12 +14,11 @@ use commonware_utils::acknowledgement::{Acknowledgement as _, Exact};
 use commonware_utils::ordered::Set;
 use commonware_utils::{NZU32, NZUsize};
 use consensus::{
-    Ancestry, Anchor, Cadence, Certificate, Chain, EngineMux, Finalized, Marshal, Membership,
-    Network, Roster, SimMesh, Standing, Stores, Timeouts, Transport, Vouched,
+    Ancestry, Cadence, Chain, EngineMux, Finalized, Marshal, Membership, Network, Roster, SimMesh,
+    Standing, Stores, Timeouts, Transport,
 };
 use futures::StreamExt as _;
 use futures::channel::mpsc;
-use node::{Block, Settled};
 
 const NETWORK: &[u8] = b"behind";
 const NAME: &str = "behind";
@@ -196,7 +197,7 @@ async fn ran(context: Ctx, stores: Stores, anchor: Anchor, tip: &Block, until: u
             ran.seated.push((at, seated(&mut membership, &block).await));
         }
         if network.opens_an_epoch(at) {
-            ran.opened = marshal.certificate(at).await;
+            ran.opened = marshal.reader().certificate(at).await;
         }
         ran.blocks.push(Block::clone(&block));
         ack.acknowledge();
@@ -283,8 +284,8 @@ fn a_marshal_told_of_a_later_state_the_node_took_over_hands_on_that_states_block
             .any(|height| std::future::ready(height == later))
             .await;
         assert!(went_on, "the network finalizes past where the node stands");
-        let taken_over = marshal.certificate(later).await.unwrap();
-        marshal.mailbox().set_floor(taken_over);
+        let taken_over = marshal.reader().certificate(later).await.unwrap();
+        membership.goes_on_from(taken_over);
         let (next, ack) = taken.next().await.unwrap();
         assert_eq!(next.height, later);
         drop(unacknowledged);

@@ -24,7 +24,7 @@ fn place(home: &Path, name: &str, kind: Kind) -> Result<Place, String> {
         Kind::Ed25519 => ("git-key", format!("{name}.key")),
         Kind::MlDsa65 => ("git-key-mldsa65", format!("{name}-mldsa65.key")),
     };
-    let file = home.join("git").join(file);
+    let file = ducktape_home::git_keys(home).join(file);
     match file_only() {
         true => Ok(Place::in_file(kind, file)),
         false => Place::in_os(

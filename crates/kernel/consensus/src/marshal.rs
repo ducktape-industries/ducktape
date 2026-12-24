@@ -4,32 +4,36 @@ use std::io;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::time::Duration;
 
+use abi::chain::Tip;
+use chain_frame::block::{Block, Digest};
+use chain_frame::finalized::{Anchor, Certificate};
+use clock::Context;
 use commonware_broadcast::buffered;
-use commonware_consensus::marshal::Config;
+#[cfg(feature = "sim")]
+use commonware_consensus::marshal::core::DigestFallback;
 use commonware_consensus::marshal::core::{Actor, Mailbox};
 use commonware_consensus::marshal::resolver::p2p as backfill;
 use commonware_consensus::marshal::standard::Standard;
+use commonware_consensus::marshal::{Config, Start};
 use commonware_consensus::simplex::scheme::ed25519::Scheme;
-use commonware_consensus::simplex::types::Finalization;
 use commonware_consensus::types::{FixedEpocher, Height, ViewDelta};
 use commonware_cryptography::ed25519::PublicKey;
+use commonware_cryptography::{Digested, Digestible as _};
 use commonware_p2p::{Blocker, Provider, Receiver, Sender};
 use commonware_parallel::Sequential;
 use commonware_runtime::Handle;
 use commonware_storage::archive;
 use commonware_utils::NonZeroDuration;
 use commonware_utils::vec::NonEmptyVec;
-use node::{Block, Digest};
 
-use crate::anchor::Anchor;
+use crate::Network;
 use crate::chain::{Chain, Delivery};
 use crate::lanes::MarshalLanes;
 use crate::lent::{Loan, lend};
 use crate::roster::Roster;
-use crate::{Context, Network};
 pub(crate) use stores::Mark;
 use stores::{BUFFER, ITEMS_PER_SECTION, Opened, page_cache};
-pub use stores::{Finalized, Stores, Vouched};
+pub use stores::{Finalized, Stores};
 
 const MAILBOX: NonZeroUsize = NonZeroUsize::new(1024).expect("nonzero");
 const DEQUE: usize = 16;
@@ -38,8 +42,10 @@ const REPAIR_BATCH: NonZeroUsize = NonZeroUsize::new(64).expect("nonzero");
 const PENDING_ACKS: NonZeroUsize = NonZeroUsize::new(1).expect("nonzero");
 const FETCH_PACING: Duration = Duration::from_secs(1);
 
-pub type Certificate = Finalization<Scheme, Digest>;
-pub type MarshalMailbox = Mailbox<Scheme, Standard<Block>>;
+pub(crate) type MarshalMailbox = Mailbox<Scheme, Standard<Block>>;
+
+#[derive(Clone)]
+pub struct MarshalReader(MarshalMailbox);
 
 pub struct Marshal {
     mailbox: MarshalMailbox,
@@ -153,7 +159,7 @@ impl Marshal {
                 epocher: FixedEpocher::new(
                     NonZeroU64::new(network.epoch_length).expect("an epoch spans blocks"),
                 ),
-                start: anchor.start(),
+                start: start(&anchor),
                 partition_prefix: stores.prefix(),
                 mailbox_size: MAILBOX,
                 view_retention: ViewDelta::new(VIEW_RETENTION),
@@ -184,7 +190,11 @@ impl Marshal {
         })
     }
 
-    pub fn mailbox(&self) -> &MarshalMailbox {
+    pub fn reader(&self) -> MarshalReader {
+        MarshalReader(self.mailbox.clone())
+    }
+
+    pub(crate) fn mailbox(&self) -> &MarshalMailbox {
         &self.mailbox
     }
 
@@ -221,12 +231,46 @@ impl Marshal {
         Some(processed.height().get())
     }
 
-    pub async fn certificate(&self, height: u64) -> Option<Certificate> {
-        self.mailbox.get_finalization(Height::new(height)).await
-    }
-
     pub fn hint(&self, height: u64, peers: NonEmptyVec<PublicKey>) {
         self.mailbox.hint_finalized(Height::new(height), peers);
+    }
+
+    #[cfg(feature = "sim")]
+    pub fn ended(&self) -> impl Future<Output = ()> + use<> {
+        let never = commonware_cryptography::sha256::Digest([0xab; 32]);
+        let told = self
+            .mailbox
+            .subscribe_by_digest(never, DigestFallback::Wait);
+        async move {
+            let _ = told.await;
+        }
+    }
+}
+
+impl MarshalReader {
+    pub async fn block(&self, height: u64) -> Option<Block> {
+        let block = self.0.get_block(Height::new(height)).await?;
+        Some(block.inner().clone())
+    }
+
+    pub async fn certificate(&self, height: u64) -> Option<Certificate> {
+        self.0.get_finalization(Height::new(height)).await
+    }
+
+    pub async fn anchor(&self, tip: Tip) -> Option<Anchor> {
+        match tip.height {
+            0 => self.block(0).await.map(Anchor::Genesis),
+            height => self.certificate(height).await.map(Anchor::Finalized),
+        }
+    }
+}
+
+fn start(anchor: &Anchor) -> Start<Scheme, Digest, Digested<Block>> {
+    match anchor {
+        Anchor::Genesis(block) => {
+            Start::Genesis(Digested::precomputed(block.clone(), block.digest()))
+        }
+        Anchor::Finalized(certificate) => Start::Floor(certificate.clone()),
     }
 }
 

@@ -1,11 +1,13 @@
 // Which node serves a duck:// link's chain, from what this machine already knows: the node
 // `git duck login` recorded in git's config (duck.<label>-<salt>.node), else the node a confined run
-// is handed in DUCKTAPE_NODE, else the local node's workspace.
+// is handed in DUCKTAPE_NODE, else each node in this user's ducktape home that holds a network so named.
 
+use std::path::Path;
 use std::process::Command;
 
 use ducklink::{ChainId, Link};
 use node_client::Client;
+use node_home::Workspace;
 
 const NAMED: &str = "DUCKTAPE_NODE";
 
@@ -53,13 +55,19 @@ pub fn forge_link(authority: impl std::fmt::Display, forge: Option<&str>, repo: 
 
 pub async fn node_of(chain: &ChainId) -> Result<(Client, node_client::wire::Status), String> {
     let recorded = recorded(chain)?;
-    let mut silent = Vec::new();
-    for (base, recorded) in known_nodes(recorded, std::env::var(NAMED).ok()) {
+    let here = ducktape_home::root().map(|home| nodes_here(&home, &chain.label));
+    let known = known_nodes(
+        recorded,
+        std::env::var(NAMED).ok(),
+        here.unwrap_or_default(),
+    );
+    let mut passed = Vec::new();
+    for (base, recorded) in known {
         let client = crate::node::client(base.clone())?;
         let status = match client.status().await {
             Ok(status) => status,
             Err(error) => {
-                silent.push(format!(
+                passed.push(format!(
                     "{base} did not answer ({})",
                     crate::with_causes(&error)
                 ));
@@ -73,19 +81,23 @@ pub async fn node_of(chain: &ChainId) -> Result<(Client, node_client::wire::Stat
         if recorded || status.network == chain.label {
             let theirs = ChainId::of(&status.network, &status.genesis)
                 .map_or_else(|| status.network.clone(), |id| id.to_string());
-            return Err(format!(
+            let another = format!(
                 "{base} serves {theirs}, not {chain}: a network founded again under its name is another chain"
-            ));
+            );
+            if recorded {
+                return Err(another);
+            }
+            passed.push(another);
         }
     }
-    if silent.is_empty() {
+    if passed.is_empty() {
         return Err(format!(
             "this machine knows no node of {chain}: run `git duck login <node-url>` with one of its nodes' addresses"
         ));
     }
     Err(format!(
         "no node of {chain} answered: {}",
-        silent.join("; ")
+        passed.join("; ")
     ))
 }
 
@@ -118,13 +130,28 @@ pub fn recorded(chain: &ChainId) -> Result<Option<String>, String> {
     }
 }
 
-fn known_nodes(recorded: Option<String>, named: Option<String>) -> Vec<(String, bool)> {
+fn nodes_here(home: &Path, label: &str) -> Vec<String> {
+    let workspaces = ducktape_home::workspaces(home).unwrap_or_else(|_| vec![home.to_owned()]);
+    let holds_another = |workspace: &Workspace| {
+        let held = workspace.descriptor();
+        held.is_ok_and(|held| held.network != label)
+    };
+    workspaces
+        .into_iter()
+        .map(Workspace::at)
+        .filter(|workspace| !holds_another(workspace))
+        .filter_map(|workspace| workspace.http().ok())
+        .map(|address| format!("http://{address}"))
+        .collect()
+}
+
+fn known_nodes(
+    recorded: Option<String>,
+    named: Option<String>,
+    here: Vec<String>,
+) -> Vec<(String, bool)> {
     let mut nodes: Vec<(String, bool)> = recorded.into_iter().map(|base| (base, true)).collect();
-    let local = ducktape_home::root()
-        .ok()
-        .and_then(|home| node_home::Workspace::at(home).http().ok())
-        .map(|address| format!("http://{address}"));
-    for base in named.into_iter().chain(local) {
+    for base in named.into_iter().chain(here) {
         let base = base.trim_end_matches('/').to_owned();
         if !nodes.iter().any(|(known, _)| *known == base) {
             nodes.push((base, false));
@@ -141,7 +168,10 @@ mod tests {
     fn a_remote_is_one_repository_of_the_program_its_link_names() {
         let remote = Remote::parse("duck://dognet-b5b6ea90/forge/app").unwrap();
         assert_eq!(remote.chain.to_string(), "dognet#b5b6ea90");
-        assert_eq!((remote.program.as_str(), remote.repo.as_str()), ("forge", "app"));
+        assert_eq!(
+            (remote.program.as_str(), remote.repo.as_str()),
+            ("forge", "app")
+        );
         assert_eq!(remote.link(), "duck://dognet-b5b6ea90/forge/app");
         let named = "duck://dognet-b5b6ea90/@ducktape-industries/forge/app";
         let remote = Remote::parse(named).unwrap();
@@ -186,13 +216,47 @@ mod tests {
 
     #[test]
     fn the_node_a_run_is_handed_is_asked_after_the_recorded_one_and_once() {
-        let nodes = known_nodes(Some("http://a".into()), Some("http://b/".into()));
+        let (a, b, c) = ("http://a", "http://b", "http://c");
+        let known = |named: &str, here: &[&str]| {
+            let here = here.iter().map(|base| (*base).to_owned()).collect();
+            known_nodes(Some(a.into()), Some(named.into()), here)
+        };
+        let (first, then) = ((a.to_owned(), true), |base: &str| (base.to_owned(), false));
         assert_eq!(
-            nodes[..2],
-            [("http://a".to_owned(), true), ("http://b".to_owned(), false)]
+            known("http://b/", &[c, b]),
+            [first.clone(), then(b), then(c)]
         );
-        let nodes = known_nodes(Some("http://a".into()), Some("http://a".into()));
-        assert_eq!(nodes[0], ("http://a".to_owned(), true));
-        assert!(!nodes[1..].iter().any(|(base, _)| base == "http://a"));
+        assert_eq!(known(a, &[a]), [first]);
+    }
+
+    #[test]
+    fn a_node_founded_in_the_app_is_asked_for_its_network_and_no_other() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let runs = |folder: std::path::PathBuf, network: Option<&str>, address: &str| {
+            std::fs::create_dir_all(&folder).unwrap();
+            let workspace = Workspace::at(folder);
+            workspace.write_http(address.parse().unwrap()).unwrap();
+            let Some(network) = network else { return };
+            let descriptor = node_home::Descriptor {
+                network: network.into(),
+                time: 7,
+                block_time_ms: 500,
+            };
+            workspace
+                .mark_founded::<node_home::Descriptor>(&descriptor, None)
+                .unwrap();
+        };
+        let made = |name: &str| ducktape_home::nodes(home).join(name);
+        runs(made("a"), Some("dognet"), "127.0.0.1:1");
+        runs(made("b"), Some("catnet"), "127.0.0.1:2");
+        assert_eq!(nodes_here(home, "dognet"), ["http://127.0.0.1:1"]);
+        assert_eq!(nodes_here(home, "catnet"), ["http://127.0.0.1:2"]);
+        assert_eq!(nodes_here(home, "birdnet"), Vec::<String>::new());
+        runs(home.to_owned(), None, "127.0.0.1:3");
+        assert_eq!(
+            nodes_here(home, "dognet"),
+            ["http://127.0.0.1:3", "http://127.0.0.1:1"]
+        );
     }
 }

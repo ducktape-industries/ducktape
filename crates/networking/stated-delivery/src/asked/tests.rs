@@ -1,0 +1,60 @@
+use super::*;
+
+const PEER: char = 'p';
+
+fn queued(token: Token, link: Link) -> Fate<char> {
+    Fate::Queued {
+        peer: PEER,
+        token,
+        link,
+    }
+}
+
+fn refused(token: Token, why: Refusal) -> Fate<char> {
+    Fate::Refused {
+        peer: PEER,
+        token,
+        why,
+    }
+}
+
+fn ended(link: Link) -> Fate<char> {
+    Fate::Ended { peer: PEER, link }
+}
+
+fn asked(ids: &[(u8, Token)]) -> Asked<u8> {
+    let mut asked = Asked::default();
+    for (id, token) in ids {
+        asked.sent(*id, *token);
+    }
+    asked
+}
+
+#[test]
+fn an_answered_request_is_lost_to_no_later_end() {
+    let mut asked = asked(&[(1, 0)]);
+    assert!(asked.told(&queued(0, 3)).is_empty());
+    asked.forget(1);
+    assert!(asked.told(&ended(3)).is_empty());
+    assert!(asked.told(&refused(0, Refusal::NoSubchannel)).is_empty());
+}
+
+#[test]
+fn a_refused_request_is_lost_once_and_by_why_it_was_refused() {
+    let mut asked = asked(&[(1, 0), (2, 1), (3, 2)]);
+    let unread = asked.told(&refused(0, Refusal::NoSubchannel));
+    assert_eq!(unread, [(1, Lost::Unread)]);
+    let unsent = asked.told(&refused(1, Refusal::NoLink));
+    assert_eq!(unsent, [(2, Lost::Unsent)]);
+    assert!(asked.told(&refused(1, Refusal::NoLink)).is_empty());
+}
+
+#[test]
+fn an_ended_link_loses_only_what_was_queued_on_it() {
+    let mut asked = asked(&[(1, 0), (2, 1)]);
+    asked.told(&queued(0, 3));
+    assert_eq!(asked.told(&ended(3)), [(1, Lost::Cut)]);
+    asked.told(&queued(1, 4));
+    assert!(asked.told(&ended(3)).is_empty());
+    assert_eq!(asked.told(&ended(4)), [(2, Lost::Cut)]);
+}

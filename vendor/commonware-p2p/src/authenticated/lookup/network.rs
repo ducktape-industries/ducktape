@@ -166,14 +166,8 @@ where
         self.channels.register(channel, rate, context)
     }
 
-    /// Register a channel whose sends may state their [`crate::Fate`].
-    ///
-    /// It behaves as [`Self::register`] until a link carries it stated: once both ends are
-    /// declared to the other (see [`Self::declared`]), each end grants the other credit of one quota burst for
-    /// the channel and returns a credit for every message its reader takes, so a stated message
-    /// is never dropped at the receiver. A stated send either is queued on a link or refused, a
-    /// queued one reaches the peer's reader unless the link ends or the peer refuses it, and the
-    /// channel's receiver tells each of those as a [`crate::Fate`].
+    /// Register a channel as [`Self::register`] does, whose sends to a peer that is
+    /// [declared](Self::declared) may state their [`crate::Fate`].
     #[allow(clippy::type_complexity)]
     pub fn register_stated(
         &mut self,
@@ -190,11 +184,10 @@ where
         self.channels.register_stated(channel, rate, context)
     }
 
-    /// The peers that declare they read stated frames: a link grants its peer credit on the
-    /// stated channels once its peer is declared. Name only peers whose code reads them: a peer
-    /// that does not drops the link on the first credit frame.
-    pub fn declared(&self) -> channels::Declared<U::PublicKey> {
-        self.channels.declared()
+    /// The peers that read stated frames. Name only peers whose code does: any other ends the
+    /// link on the first one.
+    pub fn declared(&self) -> stated_delivery::Declared<U::PublicKey> {
+        self.channels.lanes.declared()
     }
 
     /// Starts the network.

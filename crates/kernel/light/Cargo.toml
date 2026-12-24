@@ -25,6 +25,7 @@ commonware-cryptography = { workspace = true, optional = true }
 commonware-consensus = { workspace = true }
 commonware-runtime = { workspace = true }
 commonware-utils = { workspace = true }
+chain-frame = { workspace = true }
 consensus = { workspace = true }
 node = { workspace = true }
 state = { workspace = true }

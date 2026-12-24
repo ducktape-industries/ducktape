@@ -21,8 +21,9 @@ use futures::future::{BoxFuture, select_ok};
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt as _, Stream, StreamExt};
 use halo::{Class, Halo, Seat};
+use node_client::Client;
 use node_client::wire::{Head, Pushed, Status};
-use node_client::{Client, laned, roles_the_seating_reads, seated};
+use seating::{laned, roles_the_seating_reads, seated};
 use tokio::sync::{mpsc, watch};
 
 use crate::tunnel::{CARRYING, Tunnel, Way, ways};

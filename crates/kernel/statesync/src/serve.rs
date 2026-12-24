@@ -6,32 +6,19 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use abi::{ProgramId, Refusal, reason};
 use arc_swap::ArcSwap;
+use clock::Context;
 use commonware_codec::{Copying, DecodeExt as _, Encode as _, EncodeSize as _};
-use commonware_consensus::types::Height;
 use commonware_cryptography::{Hasher as _, Sha256};
-use consensus::MarshalMailbox;
 use futures::TryStreamExt as _;
 use host::Tip;
 use node::Node;
 use state::{Indexes, Log, Serving, Source as _, SyncRequest, SyncResponse, SyncTarget};
 
+use crate::Anchor;
 use crate::wire::{Head, Manifest, Request, Response};
-use crate::{Anchor, Context};
 
 pub trait Anchors: Send + Sync {
     fn anchor(&self, tip: Tip) -> impl Future<Output = Option<Anchor>> + Send;
-}
-
-impl Anchors for MarshalMailbox {
-    async fn anchor(&self, tip: Tip) -> Option<Anchor> {
-        if tip.height == 0 {
-            let genesis = self.get_block(Height::zero()).await?;
-            return Some(Anchor::Genesis(genesis.inner().clone()));
-        }
-        self.get_finalization(Height::new(tip.height))
-            .await
-            .map(Anchor::Finalized)
-    }
 }
 
 pub struct Published<E: Context> {

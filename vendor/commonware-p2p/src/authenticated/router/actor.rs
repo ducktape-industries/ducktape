@@ -3,7 +3,7 @@ use super::{
     ingress::{Mailbox, Message},
 };
 use crate::{
-    Fate, Link, Recipients, Refusal, Token,
+    Recipients,
     authenticated::{channels::Channels, data::EncodedData, relay::Relay},
 };
 use commonware_actor::mailbox;
@@ -11,6 +11,7 @@ use commonware_cryptography::PublicKey;
 use commonware_macros::select_loop;
 use commonware_runtime::{ContextCell, Handle, Metrics, Spawner, spawn_cell};
 use commonware_utils::channel::ring;
+use stated_delivery::Handed;
 use std::collections::BTreeMap;
 use tracing::debug;
 
@@ -19,8 +20,7 @@ pub struct Actor<E: Spawner + Metrics, P: PublicKey> {
     context: ContextCell<E>,
 
     control: mailbox::UnreliableReceiver<Message<P>>,
-    connections: BTreeMap<P, (Link, Relay<EncodedData>)>,
-    next_link: Link,
+    connections: BTreeMap<P, Relay<EncodedData>>,
     open_subscriptions: Vec<ring::Sender<Vec<P>>>,
 }
 
@@ -37,7 +37,6 @@ impl<E: Spawner + Metrics, P: PublicKey> Actor<E, P> {
                 context: ContextCell::new(context),
                 control: control_receiver,
                 connections: BTreeMap::new(),
-                next_link: 0,
                 open_subscriptions: Vec::new(),
             },
             Mailbox::new(control_sender),
@@ -46,27 +45,19 @@ impl<E: Spawner + Metrics, P: PublicKey> Actor<E, P> {
 
     /// Sends pre-encoded data to the given `recipient`.
     fn send(&mut self, recipient: &P, encoded: EncodedData, priority: bool) {
-        if let Some((_, relay)) = self.connections.get_mut(recipient) {
+        if let Some(relay) = self.connections.get_mut(recipient) {
             let _ = relay.send(encoded, priority);
         }
     }
 
     /// Hands a stated message to the peer's link, or states that no link carries it.
-    fn send_stated(&mut self, routing: &Channels<P>, peer: P, token: Token, encoded: EncodedData) {
-        let stated = routing
-            .stated()
-            .get(&encoded.channel)
-            .expect("stated message on a channel registered without a fate stream");
-        let handed = self
-            .connections
-            .get(&peer)
-            .is_some_and(|(_, relay)| relay.send_stated(token, encoded).is_ok());
-        if !handed {
-            stated.tell(Fate::Refused {
-                peer,
-                token,
-                why: Refusal::NoLink,
-            });
+    fn send_stated(&self, routing: &Channels<P>, peer: P, handed: Handed<EncodedData>) {
+        let unsent = match self.connections.get(&peer) {
+            Some(relay) => relay.send_stated(handed),
+            None => Some(handed),
+        };
+        if let Some(unsent) = unsent {
+            routing.lanes.unlinked(peer, unsent);
         }
     }
 
@@ -83,7 +74,7 @@ impl<E: Spawner + Metrics, P: PublicKey> Actor<E, P> {
             }
             Recipients::All => {
                 // Send to all connected peers
-                for (_, relay) in self.connections.values_mut() {
+                for relay in self.connections.values_mut() {
                     let _ = relay.send(encoded.clone(), priority);
                 }
             }
@@ -114,27 +105,18 @@ impl<E: Spawner + Metrics, P: PublicKey> Actor<E, P> {
                     relay,
                     channels,
                 } => {
-                    let link = self.next_link;
-                    self.next_link += 1;
-                    debug!(?peer, link, "peer ready");
-                    self.connections.insert(peer, (link, relay));
-                    let _ = channels.send((routing.clone(), link));
+                    debug!(?peer, "peer ready");
+                    self.connections.insert(peer, relay);
+                    let _ = channels.send(routing.clone());
                     self.notify_subscribers();
                 }
-                Message::Release { peer, link } => {
-                    let current = self.connections.get(&peer).is_some_and(|(held, _)| *held == link);
-                    if current {
-                        debug!(?peer, link, "peer released");
-                        self.connections.remove(&peer);
-                        self.notify_subscribers();
-                    }
+                Message::Release { peer } => {
+                    debug!(?peer, "peer released");
+                    self.connections.remove(&peer);
+                    self.notify_subscribers();
                 }
-                Message::Stated {
-                    peer,
-                    token,
-                    encoded,
-                } => {
-                    self.send_stated(&routing, peer, token, encoded);
+                Message::Stated { peer, handed } => {
+                    self.send_stated(&routing, peer, handed);
                 }
                 Message::Content {
                     recipients,

@@ -14,11 +14,10 @@ commonware-runtime = { workspace = true }
 commonware-storage = { workspace = true }
 dashmap = "6"
 disk = { workspace = true }
-governor = { workspace = true }
 chain-frame = { workspace = true }
+clock = { workspace = true }
 host = { workspace = true }
 keyscheme = { workspace = true }
-rand_core = { workspace = true }
 state = { workspace = true }
 thiserror = { workspace = true }
 wasmparser = { workspace = true }

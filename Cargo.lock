@@ -1174,11 +1174,14 @@ name = "chain-frame"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "borsh",
  "bytes",
  "commonware-codec",
  "commonware-consensus",
  "commonware-cryptography",
+ "commonware-utils",
  "keyscheme",
+ "stored",
 ]
 
 [[package]]
@@ -1281,6 +1284,15 @@ name = "clap_lex"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
+
+[[package]]
+name = "clock"
+version = "0.1.0"
+dependencies = [
+ "commonware-runtime",
+ "governor",
+ "rand_core 0.10.1",
+]
 
 [[package]]
 name = "cmake"
@@ -1524,6 +1536,7 @@ dependencies = [
  "rand 0.10.2",
  "rand_core 0.10.1",
  "rand_distr",
+ "stated-delivery",
  "thiserror 2.0.18",
  "tracing",
 ]
@@ -1560,6 +1573,7 @@ dependencies = [
  "futures",
  "rand 0.10.2",
  "rand_core 0.10.1",
+ "stated-delivery",
  "tracing",
 ]
 
@@ -1733,7 +1747,8 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "arc-swap",
- "borsh",
+ "chain-frame",
+ "clock",
  "commonware-actor",
  "commonware-broadcast",
  "commonware-codec",
@@ -1747,10 +1762,7 @@ dependencies = [
  "consensus",
  "disk",
  "futures",
- "host",
- "node",
  "rand_core 0.10.1",
- "stored",
  "tempfile",
  "thiserror 2.0.18",
  "tracing",
@@ -2451,6 +2463,9 @@ dependencies = [
 [[package]]
 name = "ducktape-home"
 version = "0.1.0"
+dependencies = [
+ "tempfile",
+]
 
 [[package]]
 name = "dunce"
@@ -3354,6 +3369,7 @@ dependencies = [
  "runtime",
  "rustix",
  "sandbox",
+ "seating",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -4225,6 +4241,7 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "borsh",
+ "chain-frame",
  "commonware-codec",
  "commonware-consensus",
  "commonware-cryptography",
@@ -4434,6 +4451,7 @@ dependencies = [
  "abi",
  "bytes",
  "chain-frame",
+ "clock",
  "commonware-codec",
  "commonware-consensus",
  "commonware-cryptography",
@@ -4448,10 +4466,8 @@ dependencies = [
  "fixture-relay",
  "fixture-valset",
  "fixture-wasm",
- "governor",
  "host",
  "keyscheme",
- "rand_core 0.10.1",
  "state",
  "tempfile",
  "thiserror 2.0.18",
@@ -4515,7 +4531,6 @@ dependencies = [
  "commonware-codec",
  "commonware-cryptography",
  "futures",
- "halo",
  "hex",
  "keyscheme",
  "light",
@@ -4532,7 +4547,6 @@ dependencies = [
  "tokio-tungstenite 0.24.0",
  "tokio-util",
  "tracing",
- "url",
 ]
 
 [[package]]
@@ -4610,6 +4624,8 @@ dependencies = [
  "blob",
  "borsh",
  "bytes",
+ "chain-frame",
+ "clock",
  "commonware-actor",
  "commonware-codec",
  "commonware-consensus",
@@ -4658,6 +4674,7 @@ dependencies = [
  "rustix",
  "rustls",
  "sandbox",
+ "seating",
  "serde",
  "serde_json",
  "session",
@@ -6243,6 +6260,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
+name = "seating"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "commonware-codec",
+ "commonware-cryptography",
+ "halo",
+ "node-client",
+ "url",
+]
+
+[[package]]
 name = "sec1"
 version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6784,6 +6813,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "stated-delivery"
+version = "0.1.0"
+dependencies = [
+ "commonware-actor",
+ "commonware-codec",
+ "commonware-cryptography",
+ "commonware-macros",
+ "commonware-p2p",
+ "commonware-resolver",
+ "commonware-runtime",
+ "commonware-stream",
+ "commonware-utils",
+ "futures",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "statesync"
 version = "0.1.0"
 dependencies = [
@@ -6791,6 +6837,8 @@ dependencies = [
  "arc-swap",
  "blob",
  "borsh",
+ "chain-frame",
+ "clock",
  "commonware-codec",
  "commonware-consensus",
  "commonware-cryptography",

@@ -1,9 +1,9 @@
 //! What a node last read of its network from its state, kept beside the state so that a node whose
 //! state is gone still knows whom to ask for it, over which lanes, and which validators to believe.
 use borsh::{BorshDeserialize, BorshSerialize};
+use chain_frame::finalized::Anchor;
 use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
-use consensus::Anchor;
 use halo::{Lane, Seat};
 use kept::KeptNetwork;
 use light::{Followed, Trust};

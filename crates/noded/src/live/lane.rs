@@ -222,8 +222,8 @@ impl<E: crate::Context> Lanes<E> {
 
     /// An announce to every member.
     pub fn announce(&mut self, words: Words) {
-        for member in self.halo.members().candidates(&self.me, None, false) {
-            self.hand(member, ToPeer::Said(words.clone()));
+        for member in self.halo.members().others(&self.me) {
+            self.hand(member.key, ToPeer::Said(words.clone()));
         }
     }
 
@@ -284,7 +284,8 @@ impl<E: crate::Context> Lanes<E> {
             self.resets.clear();
             return None;
         }
-        let seated = self.halo.members().candidates(&self.me, None, false);
+        let others = self.halo.members().others(&self.me);
+        let seated: Vec<PublicKey> = others.into_iter().map(|other| other.key).collect();
         self.peers.retain(|member, _| seated.contains(member));
         self.resets.retain(|member, _| seated.contains(member));
         Some(seated)

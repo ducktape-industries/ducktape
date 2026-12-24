@@ -26,9 +26,9 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tokio_tungstenite::tungstenite;
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 
-use crate::endpoint::{Endpoint, Scheme};
 use crate::link::{Arrived, Carrying, Wire};
 use crate::wire::route;
+use crate::{Endpoint, Scheme};
 use crate::{Error, Result};
 
 const CHUNK: usize = 64 << 10;

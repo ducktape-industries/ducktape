@@ -5,32 +5,58 @@
 mod tests;
 
 use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::future::Future;
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{MutexGuard, PoisonError};
 
 use abi::chain::Layer;
 use abi::kernel::programs;
-use abi::open::Open;
 use abi::role::halo::{QueryAs, QueryAsk, QueryAt, Row};
+use abi::session::Replay;
+use abi::stowed::{Readers, Stowage, Stowed};
 use abi::{
-    Blob, BlobHeader, BlobId, Cause, Entry, Env, HostOp, HostReply, Invocation, Origin,
-    ProgramCall, ProgramId, Refusal, Scan, reason,
+    Blob, BlobHeader, BlobId, Entry, Env, HostOp, Invocation, Origin, ProgramCall, ProgramId,
+    Refusal, Root, Scan, reason,
 };
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 use futures::future::BoxFuture;
+use host::PROGRAMS;
+use host::query::{Answer, At, Reads, Rows, begun};
 use node_client::wire::Head;
-use runtime::{Code, Host, Ran};
-use tokio::sync::watch;
+use runtime::Code;
+use tokio::sync::{Mutex, watch};
 
-use super::run::{AtPin, LetGo, Served, fetched, pinned_env, unserved};
+use super::run::{AtPin, LetGo, Served, fetched, pinned_env};
 use super::tenancy::Tenancy;
 use crate::mesh::vouched::joined;
 use crate::{Seek, Sought};
 
-pub(crate) const ROSTER: &str = "$programs";
+type Read<T> = Answer<T, Infallible>;
 
-pub(crate) type Compiled = Mutex<BTreeMap<BlobId, Code>>;
+#[derive(Default)]
+pub(crate) struct Compiled(std::sync::Mutex<BTreeMap<ProgramId, (BlobId, Code)>>);
+
+impl Compiled {
+    fn held(&self) -> MutexGuard<'_, BTreeMap<ProgramId, (BlobId, Code)>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn running(&self, program: &str, id: &BlobId) -> Option<Code> {
+        let held = self.held();
+        let (_, code) = held.get(program).filter(|(held, _)| held == id)?;
+        Some(code.clone())
+    }
+
+    fn keep(&self, program: &str, id: BlobId, code: Code) {
+        self.held().insert(program.to_owned(), (id, code));
+    }
+
+    fn forget(&self, program: &str) {
+        self.held().remove(program);
+    }
+}
 
 /// Who asks: the halo's side of the node, and the tenancy the asked programs compute in.
 #[derive(Clone, Copy)]
@@ -221,52 +247,27 @@ fn read<'a>(
 ) -> BoxFuture<'a, Result<Vec<u8>, Refusal>> {
     Box::pin(async move {
         let (program, code) = running(reader, at, pinned, &origin, program).await?;
-        let cycles = stack.contains(&program);
-        if cycles {
-            return Err(Refusal::new(
-                reason::PROTOCOL,
-                format!("{program} is already answering a query on this stack"),
-            ));
-        }
-        let env = Env {
-            network: at.network.clone(),
+        let here = At {
+            network: &at.network,
             height: at.height,
             time: at.time,
-            me: program.clone(),
-            origin,
-            sender: None,
-            roles: at.roles.clone(),
-            cause: Cause::Direct,
+            roles: &at.roles,
         };
-        let mut stack = stack;
-        stack.push(program);
-        let mut reading = Reading {
+        let (stack, env) = begun(here, &stack, origin, program)?;
+        let reading = Reading {
             reader,
             at,
             pinned,
             me: env.me.clone(),
             stack,
-            response: Vec::new(),
+            last: LastBlob::default(),
         };
+        let runtime = &reader.tenancy.runtime;
         let invocation = Invocation { env, call };
-        let mut fuel = None;
-        let ran = (reader.tenancy.runtime)
-            .start(&code, invocation, &mut reading, &mut fuel)
-            .await;
-        match ran {
-            Ok(Ran::Done(Ok(()))) => Ok(reading.response),
-            Ok(Ran::Done(Err(refusal))) => Err(refusal),
-            Ok(Ran::Parked(_)) => Err(Refusal::new(reason::PROTOCOL, "a query awaits nothing")),
-            Err(fault) => Err(Refusal::new(reason::WRONG_STATE, fault.to_string())),
-        }
+        let Ok(answer) =
+            host::query::answered(&reading, runtime, &code, invocation, &mut None).await;
+        answer
     })
-}
-
-fn compiled(tenancy: &Tenancy) -> MutexGuard<'_, BTreeMap<BlobId, Code>> {
-    tenancy
-        .compiled
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
 }
 
 async fn running(
@@ -330,13 +331,14 @@ async fn code_of(
         key: program.as_bytes().to_vec(),
         value: None,
     };
-    let sought = reader.served.sought_at(pinned, ROSTER, &[row]).await?;
+    let sought = reader.served.sought_at(pinned, PROGRAMS, &[row]).await?;
+    let compiled = &reader.tenancy.compiled;
     let Some(Sought::Written(value)) = sought.first() else {
+        compiled.forget(program);
         return Ok(None);
     };
     let id: BlobId = abi::decode(value)?;
-    let held = compiled(reader.tenancy).get(&id).cloned();
-    if let Some(code) = held {
+    if let Some(code) = compiled.running(program, &id) {
         return Ok(Some(code));
     }
     let ids = [id];
@@ -350,8 +352,30 @@ async fn code_of(
         .collect::<Result<Vec<_>, Refusal>>()?;
     let module = joined(&ids, framed).map_err(unread)?;
     let code = (reader.tenancy.runtime.load(&module)).map_err(|fault| unread(fault.to_string()))?;
-    compiled(reader.tenancy).insert(id, code.clone());
+    compiled.keep(program, id, code.clone());
     Ok(Some(code))
+}
+
+#[derive(Default)]
+struct LastBlob(Mutex<Option<(BlobId, Blob)>>);
+
+impl LastBlob {
+    async fn read<F, T>(
+        &self,
+        id: &BlobId,
+        fetch: impl FnOnce() -> F,
+        read: impl FnOnce(&Blob) -> T,
+    ) -> Result<Option<T>, Refusal>
+    where
+        F: Future<Output = Result<Option<Blob>, Refusal>>,
+    {
+        let mut last = self.0.lock().await;
+        let held = last.as_ref().is_some_and(|(held, _)| held == id);
+        if !held {
+            *last = fetch().await?.map(|blob| (*id, blob));
+        }
+        Ok(last.as_ref().map(|(_, blob)| read(blob)))
+    }
 }
 
 struct Reading<'a> {
@@ -360,12 +384,15 @@ struct Reading<'a> {
     pinned: AtPin<'a>,
     me: ProgramId,
     stack: Vec<ProgramId>,
-    response: Vec<u8>,
+    last: LastBlob,
 }
 
 impl Reading<'_> {
-    async fn got(&self, program: &str, key: Vec<u8>) -> Result<Option<Vec<u8>>, Refusal> {
-        let row = Seek { key, value: None };
+    async fn got(&self, program: &str, key: &[u8]) -> Result<Option<Vec<u8>>, Refusal> {
+        let row = Seek {
+            key: key.to_vec(),
+            value: None,
+        };
         let sought = self
             .reader
             .served
@@ -377,11 +404,11 @@ impl Reading<'_> {
         })
     }
 
-    async fn scanned(&self, scan: Scan) -> Result<Vec<Entry>, Refusal> {
+    async fn scanned(&self, scan: &Scan) -> Result<Vec<Entry>, Refusal> {
         let entries = self
             .reader
             .served
-            .scan_at(self.pinned, &self.me, &scan)
+            .scan_at(self.pinned, &self.me, scan)
             .await?;
         let limit = scan.limit.map_or(usize::MAX, |limit| limit as usize);
         let rows: Vec<Row> = (entries.into_iter())
@@ -400,16 +427,99 @@ impl Reading<'_> {
             .collect())
     }
 
-    async fn stowed(&self, id: &BlobId) -> Result<Option<Vec<u8>>, Refusal> {
-        let roster = self.got(host::BLOBS, abi::encode(id)).await?;
-        let stowed = host::stowed::told(roster.as_deref())
-            .map_err(|error| Refusal::new(reason::CORRUPT, error.to_string()))?;
-        Ok(stowed.map(|stowed| abi::encode(&Open::of(&stowed))))
+    async fn stowed(&self, id: &BlobId) -> Result<Option<Stowed>, Refusal> {
+        let roster = self.got(host::BLOBS, &abi::encode(id)).await?;
+        host::stowed::told(roster.as_deref())
+            .map_err(|error| Refusal::new(reason::CORRUPT, error.to_string()))
     }
 
-    async fn nested(&self, program: ProgramId, call: ProgramCall) -> Result<Vec<u8>, Refusal> {
+    async fn of_blob<T>(
+        &self,
+        id: &BlobId,
+        read: impl FnOnce(&Blob) -> T + Send,
+    ) -> Result<Option<T>, Refusal> {
+        let fetch = || fetched(self.reader.served, self.pinned, *id);
+        self.last.read(id, fetch, read).await
+    }
+}
+
+fn header(blob: &Blob) -> BlobHeader {
+    BlobHeader {
+        kind: blob.kind.clone(),
+        len: blob.body.len() as u64,
+    }
+}
+
+fn sliced(blob: &Blob, offset: u64, len: u64) -> Vec<u8> {
+    let (start, end) = blob::window(blob.body.len() as u64, offset, len);
+    blob.body[start as usize..end as usize].to_vec()
+}
+
+fn unserved(what: &str) -> Refusal {
+    Refusal::new(reason::UNSUPPORTED, format!("a halo serves no {what}"))
+}
+
+impl Reads for Reading<'_> {
+    type Fault = Infallible;
+    type Waiting = ();
+
+    fn version(&self) -> u64 {
+        host::protocol::CURRENT
+    }
+
+    fn waiting(&self, _op: &HostOp) {}
+
+    async fn get(&self, _rows: Rows, key: &[u8]) -> Read<Option<Vec<u8>>> {
+        Ok(self.got(&self.me, key).await)
+    }
+
+    async fn scan(&self, _rows: Rows, scan: &Scan, _fuel: &mut Option<u64>) -> Read<Vec<Entry>> {
+        Ok(self.scanned(scan).await)
+    }
+
+    async fn blob_header(&self, id: &BlobId, _fuel: &mut Option<u64>) -> Read<Option<BlobHeader>> {
+        Ok(self.of_blob(id, header).await)
+    }
+
+    async fn blob(&self, id: &BlobId, _fuel: &mut Option<u64>) -> Read<Option<Blob>> {
+        Ok(self.of_blob(id, Blob::clone).await)
+    }
+
+    async fn blob_range(
+        &self,
+        id: &BlobId,
+        offset: u64,
+        len: u64,
+        _fuel: &mut Option<u64>,
+    ) -> Read<Option<Vec<u8>>> {
+        let slice = |blob: &Blob| sliced(blob, offset, len);
+        Ok(self.of_blob(id, slice).await)
+    }
+
+    async fn blob_stowed(&self, id: &BlobId) -> Read<Option<Stowed>> {
+        Ok(self.stowed(id).await)
+    }
+
+    async fn blob_stowage(&self) -> Read<Stowage> {
+        Ok(Err(unserved("word on the bodies no block reads")))
+    }
+
+    async fn blob_readers(&self) -> Read<Readers> {
+        Ok(Err(unserved("list of the programs that read such a body")))
+    }
+
+    async fn root(&self, _program: &str) -> Read<Option<Root>> {
+        Ok(Err(unserved("program's root")))
+    }
+
+    async fn ask(
+        &self,
+        program: ProgramId,
+        call: ProgramCall,
+        _fuel: &mut Option<u64>,
+    ) -> Read<Vec<u8>> {
         let origin = Origin::Program(self.me.clone());
-        read(
+        let asked = read(
             self.reader,
             self.at,
             self.pinned,
@@ -417,69 +527,11 @@ impl Reading<'_> {
             origin,
             program,
             call,
-        )
-        .await
-    }
-}
-
-fn header(blob: Option<Blob>) -> Option<BlobHeader> {
-    blob.map(|blob| BlobHeader {
-        kind: blob.kind,
-        len: blob.body.len() as u64,
-    })
-}
-
-fn sliced(blob: Option<Blob>, offset: u64, len: u64) -> Option<Vec<u8>> {
-    let body = blob?.body;
-    let (start, end) = blob::window(body.len() as u64, offset, len);
-    Some(body[start as usize..end as usize].to_vec())
-}
-
-fn replied<T>(answer: Result<T, Refusal>, reply: impl FnOnce(T) -> HostReply) -> HostReply {
-    match answer {
-        Ok(value) => reply(value),
-        Err(refusal) => HostReply::Refused(refusal),
-    }
-}
-
-#[async_trait::async_trait]
-impl Host for Reading<'_> {
-    fn version(&self) -> u64 {
-        host::protocol::CURRENT
+        );
+        Ok(asked.await)
     }
 
-    async fn call(&mut self, op: HostOp, _fuel: &mut Option<u64>) -> HostReply {
-        let (served, pinned) = (self.reader.served, self.pinned);
-        match op {
-            HostOp::Respond(bytes) => {
-                self.response.extend(bytes);
-                HostReply::Done
-            }
-            HostOp::Get(key) | HostOp::CommittedGet(key) => {
-                replied(self.got(&self.me, key).await, HostReply::Value)
-            }
-            HostOp::Scan(scan) | HostOp::CommittedScan(scan) => {
-                replied(self.scanned(scan).await, HostReply::Entries)
-            }
-            HostOp::Query { program, request } => {
-                HostReply::Query(self.nested(program, ProgramCall::Query(request)).await)
-            }
-            HostOp::Resource { program, key } => {
-                HostReply::Query(self.nested(program, ProgramCall::Resource(key)).await)
-            }
-            HostOp::BlobGet(id) => replied(fetched(served, pinned, id).await, HostReply::Blob),
-            HostOp::BlobStat(id) => replied(fetched(served, pinned, id).await, |blob| {
-                HostReply::BlobHeader(header(blob))
-            }),
-            HostOp::BlobRead { id, offset, len } => {
-                replied(fetched(served, pinned, id).await, |blob| {
-                    HostReply::Value(sliced(blob, offset, len))
-                })
-            }
-            HostOp::BlobStowed(id) => replied(self.stowed(&id).await, HostReply::Value),
-            HostOp::Client => HostReply::Client(None),
-            HostOp::Crypto(op) => host::serve_crypto(op),
-            other => HostReply::Refused(unserved(&other)),
-        }
+    async fn replay(&self, _replay: Replay, _fuel: &mut Option<u64>) -> Read<Root> {
+        Ok(Err(unserved("replay of a session's tick")))
     }
 }

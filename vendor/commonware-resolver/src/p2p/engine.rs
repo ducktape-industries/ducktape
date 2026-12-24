@@ -1,7 +1,7 @@
 use super::{
     Producer,
     config::Config,
-    fetcher::{Config as FetcherConfig, Fetcher, Refetch},
+    fetcher::{Config as FetcherConfig, Fetcher},
     inflight::Inflight,
     ingress::{FetchKey, Mailbox, Message},
     metrics, wire,
@@ -23,6 +23,7 @@ use commonware_runtime::{
 use commonware_utils::{Span, channel::oneshot, futures::Pool as FuturesPool};
 use futures::future::{self, Either};
 use rand_core::Rng;
+use stated_delivery::Lost;
 use tracing::{debug, error, trace, warn};
 
 /// Represents a pending serve operation.
@@ -278,7 +279,7 @@ where
             // Handle network messages and the fates of stated requests
             heard = receiver.recv_stated() => match heard {
                 Ok(WrappedHeard::Message((peer, msg))) => self.handle_network_message(peer, msg),
-                Ok(WrappedHeard::Fate(fate)) => self.handle_fate(fate),
+                Ok(WrappedHeard::Fate(fate)) => self.handle_fate(&fate),
                 Err(err) => {
                     // Break if the receiver is closed
                     error!(?err, "receiver closed");
@@ -315,14 +316,13 @@ where
         }
     }
 
-    /// Handle what the network says about a stated request or a stated link: a fetch it ended
-    /// is asked again, at once when the request never reached the peer.
-    fn handle_fate(&mut self, fate: Fate<P>) {
-        for refetch in self.fetcher.on_fate(fate) {
+    /// Ask again for what the network lost, at once unless the peer has no reader for it.
+    fn handle_fate(&mut self, fate: &Fate<P>) {
+        for (key, lost) in self.fetcher.on_fate(fate) {
             self.metrics.fetch.inc(Status::Failure);
-            match refetch {
-                Refetch::Now(key) => self.fetcher.add_ready(key),
-                Refetch::Paced(key) => self.fetcher.add_retry(key),
+            match lost {
+                Lost::Unsent | Lost::Cut => self.fetcher.add_ready(key),
+                Lost::Unread => self.fetcher.add_retry(key),
             }
         }
     }
@@ -396,21 +396,18 @@ where
         );
         let msg = wire::Message { id, payload };
 
-        // Send message to peer: stated where the link states it, so the requester learns of a
-        // lost answer from its own link; best-effort otherwise.
-        let sent = match sender.send_stated(peer.clone(), &msg, priority) {
-            Ok(_) => true,
-            Err(Refusal::NotStated) => !sender
-                .send(Recipients::One(peer.clone()), msg, priority)
-                .is_empty(),
-            Err(Refusal::NoLink | Refusal::NoSubchannel | Refusal::Closed) => false,
+        // Send message to peer
+        let result = match sender.send_stated(peer.clone(), &msg, priority) {
+            Ok(_) => vec![peer.clone()],
+            Err(Refusal::NotStated) => sender.send(Recipients::One(peer.clone()), msg, priority),
+            Err(_) => Vec::new(),
         };
 
         // Log result, but do not handle errors.
-        if sent {
-            trace!(?peer, ?id, "serve sent");
-        } else {
+        if result.is_empty() {
             warn!(?peer, ?id, "serve send failed");
+        } else {
+            trace!(?peer, ?id, "serve sent");
         };
     }
 

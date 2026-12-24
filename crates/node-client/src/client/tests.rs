@@ -126,7 +126,7 @@ fn tip(height: u64) -> Tip {
     }
 }
 
-fn status_at(height: u64) -> Status {
+pub(super) fn status_at(height: u64) -> Status {
     Status {
         network: "n".to_owned(),
         time: 0,

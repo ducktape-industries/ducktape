@@ -462,7 +462,7 @@ fn reaching<E: Context>(
         pinned: false,
         since: 0,
     }]);
-    halo.coordinate(node_client::coordinator_seats(listed));
+    halo.coordinate(seating::coordinator_seats(listed));
     Ok(Arc::new(halo))
 }
 

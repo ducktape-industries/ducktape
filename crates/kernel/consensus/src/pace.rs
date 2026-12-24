@@ -5,8 +5,8 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use chain_frame::block::Block;
 use commonware_utils::{Faults, N3f1};
-use node::Block;
 
 use crate::Cadence;
 

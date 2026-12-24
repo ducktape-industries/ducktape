@@ -1,6 +1,8 @@
 //! A chain's frames and blocks without the kernel: how a frame is signed and checked, how a block
-//! is laid out, and whether one carries a frame, so a client refuses what no node would take.
+//! is laid out and whether one carries a frame, so a client refuses what no node would take, and what
+//! a finalized one is to whoever reads it.
 pub mod block;
+pub mod finalized;
 pub mod frame;
 
 use abi::{BLOCK_BYTES, Refusal, reason};

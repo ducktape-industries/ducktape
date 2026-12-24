@@ -1,4 +1,3 @@
-mod anchor;
 mod cadence;
 mod catchup;
 mod chain;
@@ -12,21 +11,15 @@ mod pace;
 mod roster;
 mod votes;
 
-use commonware_runtime::{Clock, Metrics, Spawner, Storage};
-use node::Dates;
-
-pub use anchor::Anchor;
 pub use cadence::{Cadence, CadenceError, Timeouts};
 pub use chain::{App, Chain, Opening, unapplied};
 pub use commonware_consensus::marshal::ancestry::Ancestry;
 pub use engine::proposer;
 pub use lanes::{EngineChannels, EngineMux, MarshalLanes, channel};
-pub use marshal::{
-    Certificate, Finalized, Marshal, MarshalError, MarshalMailbox, Stores, Transport, Vouched,
-};
+pub use marshal::{Finalized, Marshal, MarshalError, MarshalReader, Stores, Transport};
 pub use membership::{Error as MembershipError, Membership, Standing};
 pub use pace::Pace;
-pub use roster::{Roster, validators_of};
+pub use roster::Roster;
 pub use votes::Votes;
 
 #[cfg(feature = "sim")]
@@ -61,16 +54,6 @@ impl Network {
     pub fn anchors_anew(&self, applied: u64, tip: u64) -> bool {
         self.opens_an_epoch(applied) && applied == tip
     }
-}
-
-pub trait Context:
-    Spawner + Clock + Dates + Storage + Metrics + rand_core::CryptoRng + Send + Sync + 'static
-{
-}
-
-impl<E> Context for E where
-    E: Spawner + Clock + Dates + Storage + Metrics + rand_core::CryptoRng + Send + Sync + 'static
-{
 }
 
 #[cfg(test)]

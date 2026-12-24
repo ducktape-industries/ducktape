@@ -5,10 +5,10 @@ use std::path::Path;
 use abi::protocol::{START, Start, opening};
 use abi::{ProgramId, role};
 use borsh::{BorshDeserialize, BorshSerialize};
+use chain_frame::finalized::Certificate;
 use commonware_codec::Encode as _;
-use commonware_consensus::types::Height;
 use commonware_cryptography::Digestible as _;
-use consensus::{Certificate, MarshalMailbox, Network};
+use consensus::{MarshalReader, Network};
 use fluent31::WriteBatch;
 use host::Layer;
 use host::protocol::{Authority, Origin, Recovery, RulesBundle};
@@ -254,7 +254,7 @@ impl History {
 
     pub(crate) async fn recover_protocol(
         &self,
-        marshal: &MarshalMailbox,
+        finalized: &MarshalReader,
         height: u64,
     ) -> Result<()> {
         let kept = self.clone();
@@ -265,16 +265,15 @@ impl History {
         if opening > height {
             return Ok(());
         }
-        let Some(block) = marshal.get_block(Height::new(opening)).await else {
+        let Some(block) = finalized.block(opening).await else {
             tracing::error!(
                 height = opening,
                 "the first protocol opening block is not held"
             );
             return Ok(());
         };
-        let certificate = marshal.get_finalization(Height::new(opening)).await;
-        self.finish(waiting, block.inner(), certificate.as_ref())
-            .await
+        let certificate = finalized.certificate(opening).await;
+        self.finish(waiting, &block, certificate.as_ref()).await
     }
 
     pub(crate) async fn protocol_opening(

@@ -3,8 +3,8 @@ use std::io;
 
 use abi::{ProgramId, Refusal};
 use borsh::{BorshDeserialize, BorshSerialize};
+use chain_frame::finalized::Anchor;
 use commonware_codec::{DecodeExt as _, Encode as _};
-use consensus::Anchor;
 use host::Tip;
 use state::SyncTarget;
 

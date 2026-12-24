@@ -1,6 +1,5 @@
 mod bringing;
 
-use node_client::seats;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -15,6 +14,7 @@ use abi::carrier::{self, valset};
 use abi::role;
 use blob::contract::Bundle;
 use blob::service::Fetched;
+use chain_frame::finalized::{Anchor, Certificate, validators_of};
 use commonware_codec::Encode as _;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use commonware_cryptography::{Digestible as _, Signer as _};
@@ -26,8 +26,8 @@ use commonware_runtime::telemetry::metrics::{Gauge, Histogram, MetricsExt as _, 
 use commonware_utils::Acknowledgement as _;
 use commonware_utils::acknowledgement::Exact;
 use consensus::{
-    Ancestry, Anchor, Cadence, Chain, EngineMux, Finalized, Marshal, MarshalMailbox, Membership,
-    Network, Roster, Stores, Timeouts, Transport, validators_of,
+    Ancestry, Cadence, Chain, EngineMux, Finalized, Marshal, MarshalReader, Membership, Network,
+    Roster, Stores, Timeouts, Transport,
 };
 use disk::Damage;
 use futures::StreamExt as _;
@@ -37,12 +37,10 @@ use halo_node::{Kept, Reached};
 use host::{Applied, Layer, Source};
 use node::{Block, Frame, Node, Sequenced, Signing as _};
 use node_home::adopted::{self, Due};
-use statesync::Anchors as _;
 use statesync::{Failure, Fault as _};
 use tokio::sync::watch;
 
 use crate::changes::Changes;
-use crate::endpoint::Endpoint;
 use crate::history::History;
 use crate::known::{self, Known};
 use crate::live;
@@ -55,7 +53,7 @@ use crate::transport;
 use crate::turns::{Keys, Turns};
 use crate::view::{Current, Facts, View, Views};
 use crate::writer::{Command, Inbox, Writer};
-use crate::{Client, Context, Daemon, Error, Logs, Result};
+use crate::{Client, Context, Daemon, Endpoint, Error, Logs, Result};
 use crate::{Descriptor, DescriptorChain as _, Founding, Workspace};
 use bringing::{Bringing, Hearing, Raced};
 
@@ -1166,7 +1164,7 @@ async fn start<E: Context>(
         Some((marshal, membership, _)) => {
             let consensus = Consensus {
                 timeouts,
-                anchors: marshal.mailbox().clone(),
+                finalized: marshal.reader(),
                 membership,
                 snapshots: crate::snapshot::Snapshots::new(
                     workspace.dir().join(crate::snapshot::DIR),
@@ -1183,13 +1181,13 @@ async fn start<E: Context>(
         None => (None, None),
     };
     let anchor = match &consensus {
-        Some(consensus) => consensus.anchors.anchor(tip).await,
+        Some(consensus) => consensus.finalized.anchor(tip).await,
         None => None,
     };
-    let anchors = consensus
+    let finalized = consensus
         .as_ref()
-        .map(|consensus| consensus.anchors.clone());
-    if let Some(anchors) = anchors {
+        .map(|consensus| consensus.finalized.clone());
+    if let Some(finalized) = finalized {
         if daemon.network.closes_an_epoch(tip.height) {
             daemon
                 .history
@@ -1198,7 +1196,7 @@ async fn start<E: Context>(
         }
         daemon
             .history
-            .recover_protocol(&anchors, tip.height)
+            .recover_protocol(&finalized, tip.height)
             .await?;
     }
     published(&node, &daemon, anchor);
@@ -1641,7 +1639,7 @@ async fn halo_seats<E: Context>(
     })
     .await?;
     let read = members.iter().inspect(|member| member_read(member));
-    Ok(seats(read, &validators, &cleared))
+    Ok(seating::seats(read, &validators, &cleared))
 }
 
 async fn role_read<E: Context, T>(
@@ -1720,7 +1718,7 @@ async fn coordinate_halo<E: Context>(
 ) {
     match halo_coordinators(node).await {
         Ok(listed) => {
-            halo.coordinate(node_client::coordinator_seats(&listed));
+            halo.coordinate(seating::coordinator_seats(&listed));
             if let Err(error) = workspace.write_listed_coordinators(&listed) {
                 tracing::warn!(
                     target: "ducktape::halo",
@@ -1988,7 +1986,7 @@ impl<E: Context> Writing<E> {
 
 struct Consensus<E: Context> {
     timeouts: Timeouts,
-    anchors: MarshalMailbox,
+    finalized: MarshalReader,
     membership: Seating<E>,
     snapshots: crate::snapshot::Snapshots,
 }
@@ -3152,7 +3150,7 @@ async fn readopted<E: Context>(
         votes_again(&daemon, node, consensus, tip).await?;
     }
     if let Anchor::Finalized(certificate) = anchor {
-        consensus.anchors.set_floor(certificate);
+        consensus.membership.goes_on_from(certificate);
     }
     Ok(())
 }
@@ -3267,7 +3265,7 @@ async fn applied<E: Context>(
     let daemon: &Daemon<E> = daemon;
     let consenting = consensus.is_some();
     let anchor = match consensus.as_mut() {
-        Some(consensus) => consensus.anchors.anchor(node.tip()?).await,
+        Some(consensus) => consensus.finalized.anchor(node.tip()?).await,
         None => None,
     };
     let finalization = match &anchor {
@@ -3494,7 +3492,7 @@ fn record_opening<E: Context>(
     node: &Node<E>,
     block: &Block,
     height: u64,
-    finalization: Option<&consensus::Certificate>,
+    finalization: Option<&Certificate>,
 ) -> Result<Option<OpenedClose>> {
     let at_the_tip = node.tip()?.height == block.height;
     let Some(certificate) = finalization.filter(|_| at_the_tip) else {

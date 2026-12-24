@@ -6,9 +6,14 @@ use std::fs;
 use std::io;
 use std::num::{NonZeroU16, NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 
 use abi::Root;
+use abi::chain::Tip;
+use chain_frame::block::{Block, Digest};
+use chain_frame::finalized::{Anchor, Certificate, OwnBlocks, Vouched};
+use clock::Context;
 use commonware_codec::CodecShared;
 use commonware_codec::varint::UInt;
 use commonware_consensus::simplex::scheme::ed25519::Scheme;
@@ -23,12 +28,9 @@ use commonware_storage::metadata::{self, Metadata};
 use commonware_storage::translator::TwoCap;
 use commonware_utils::sequence::U64;
 use disk::{Damage, log_damage};
-use host::Tip;
-use node::{Block, Digest};
 
-use super::{Certificate, MarshalError};
-use crate::anchor::Anchor;
-use crate::{Context, Network};
+use super::MarshalError;
+use crate::Network;
 
 pub(super) const ITEMS_PER_SECTION: NonZeroU64 = NonZeroU64::new(1024).expect("nonzero");
 pub(super) const BUFFER: NonZeroUsize = NonZeroUsize::new(1 << 16).expect("nonzero");
@@ -337,17 +339,6 @@ impl Stores {
 /// The finalized blocks this node keeps, read before its marshal takes them.
 pub struct Finalized<E: Context>(Blocks<E>);
 
-/// What this node's own finalized blocks say of a state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Vouched {
-    Held,
-    Unheld,
-    /// A later block of them carries another root for the state's block.
-    Apart {
-        expected: Root,
-    },
-}
-
 impl<E: Context> Finalized<E> {
     pub async fn open(context: &E, partition: &str, runtime: &Path) -> Option<Finalized<E>> {
         let left = Mark::of(runtime, partition).left();
@@ -356,23 +347,6 @@ impl<E: Context> Finalized<E> {
         }
         let blocks = blocks(context, partition, &page_cache()).await;
         blocks.map_err(|error| unread(&error)).ok().map(Finalized)
-    }
-
-    pub fn holds(&self, from: u64, to: u64) -> bool {
-        let (held_to, _) = self.0.next_gap(from);
-        held_to.is_some_and(|held_to| held_to >= to)
-    }
-
-    pub async fn vouched(&self, tip: Tip, root: Root) -> Vouched {
-        let own = self.block(tip.height).await;
-        let held = own.is_some_and(|block| block.tip() == tip);
-        if !held {
-            return Vouched::Unheld;
-        }
-        match self.settled(tip.height).await {
-            Some(expected) if expected != root => Vouched::Apart { expected },
-            Some(_) | None => Vouched::Held,
-        }
     }
 
     async fn block(&self, height: u64) -> Option<Arc<Block>> {
@@ -408,6 +382,27 @@ impl<E: Context> Finalized<E> {
             blocks = put.expect("a finalized block is kept");
         }
         Finalized(blocks)
+    }
+}
+
+impl<E: Context> OwnBlocks for Finalized<E> {
+    fn holds(&self, from: u64, to: u64) -> bool {
+        let (held_to, _) = self.0.next_gap(from);
+        held_to.is_some_and(|held_to| held_to >= to)
+    }
+
+    fn vouched(&self, tip: Tip, root: Root) -> Pin<Box<dyn Future<Output = Vouched> + Send + '_>> {
+        Box::pin(async move {
+            let own = self.block(tip.height).await;
+            let held = own.is_some_and(|block| block.tip() == tip);
+            if !held {
+                return Vouched::Unheld;
+            }
+            match self.settled(tip.height).await {
+                Some(expected) if expected != root => Vouched::Apart { expected },
+                Some(_) | None => Vouched::Held,
+            }
+        })
     }
 }
 

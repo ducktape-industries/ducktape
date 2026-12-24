@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use node::Block;
+use chain_frame::block::Block;
 
 use super::{Dated, Kept, Pace};
 use crate::{Cadence, Timeouts};

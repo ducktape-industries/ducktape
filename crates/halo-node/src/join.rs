@@ -109,7 +109,7 @@ async fn join(
     without_an_address: Unaddressed<'_>,
 ) -> Result<HaloNode> {
     let status = client.status().await?;
-    let seating = node_client::seating(client, key, &status).await?;
+    let seating = seating::seating(client, key, &status).await?;
     let found_without_an_address = match without_an_address {
         Unaddressed::No => false,
         Unaddressed::Introduced => true,

@@ -1,19 +1,18 @@
-//! Who a halo node seats: the members, validators and halo-cleared keys the chain names, and the
-//! coordinators the halo program lists, read through a client.
+//! Who halo seats: the members, validators and halo-cleared keys the chain names, and the lanes and
+//! coordinators the halo program lists, read through a node's client. A client that seats nobody
+//! links `node-client` alone, so nothing of halo's transport comes with it.
+pub mod endpoint;
 
 use abi::carrier::{self, valset};
-use abi::chain::Layer;
 use abi::kernel::validators::Member;
 use abi::role::halo::Coordinators;
-use abi::{Refusal, reason};
-use chain_frame::frame::{Frame, Signing as _};
 use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use halo::{Lane, Seat};
+use node_client::wire::Status;
+use node_client::{Client, Error, Result};
 
-use crate::endpoint::{Endpoint, Scheme};
-use crate::wire::Status;
-use crate::{Client, Error, Result};
+use endpoint::{Endpoint, Scheme};
 
 pub struct Seating {
     pub seats: Vec<Seat>,
@@ -46,49 +45,30 @@ pub async fn seating(client: &Client, key: &PrivateKey, status: &Status) -> Resu
     })
 }
 
-async fn ask(
-    client: &Client,
-    key: &PrivateKey,
-    status: &Status,
-    read: carrier::Read,
-) -> Result<Vec<u8>> {
-    let network = status.network.as_bytes();
-    let query = abi::encode(&read);
-    let frame = Frame::sign_query(key, network, status.anchor(), carrier::PROGRAM, query);
-    client.query(Layer::Confirmed, frame.encode()).await
-}
-
 pub async fn seated(client: &Client, key: &PrivateKey, status: &Status) -> Result<Vec<Seat>> {
-    let read = async |read: valset::Read| {
-        let answer = ask(client, key, status, carrier::Read::Valset(read)).await?;
-        valset_answer(&answer)
-    };
+    let read = |read: valset::Read| node_client::carrier::valset(client, key, status, read);
     let valset::Answer::Members(members) = read(valset::Read::Members).await? else {
-        return Err(corrupt(
-            "the validators program answered Members with another answer".into(),
+        return Err(Error::corrupt(
+            "the validators program answered Members with another answer",
         ));
     };
-    let valset::Answer::Validators(validators) = read(valset::Read::Validators).await? else {
-        return Err(corrupt(
-            "the validators program answered Validators with another answer".into(),
-        ));
-    };
+    let validators = node_client::carrier::validators(client, key, status).await?;
     let valset::Answer::HaloCleared(cleared) = read(valset::Read::HaloCleared).await? else {
-        return Err(corrupt(
-            "the validators program answered HaloCleared with another answer".into(),
+        return Err(Error::corrupt(
+            "the validators program answered HaloCleared with another answer",
         ));
     };
     Ok(seats(&members, &validators, &cleared))
 }
 
 pub async fn laned(client: &Client, key: &PrivateKey, status: &Status) -> Result<Laned> {
-    let read = |read: carrier::halo::Read| ask(client, key, status, carrier::Read::Halo(read));
+    let read = |read| node_client::carrier::ask(client, key, status, carrier::Read::Halo(read));
     let lanes = read(carrier::halo::Read::Lanes).await?;
     let carrier::Answer::Halo(carrier::halo::Answer::Lanes(lanes)) =
         abi::decode(&lanes).map_err(Error::Decode)?
     else {
-        return Err(corrupt(
-            "the halo program answered Lanes with another reply".into(),
+        return Err(Error::corrupt(
+            "the halo program answered Lanes with another reply",
         ));
     };
     let coordinators = read(carrier::halo::Read::Coordinators)
@@ -149,27 +129,13 @@ fn relay_address(address: Option<&str>) -> Option<String> {
     web.then(|| endpoint.to_string())
 }
 
-pub fn valset_answer(answer: &[u8]) -> Result<valset::Answer> {
-    match abi::decode(answer).map_err(Error::Decode)? {
-        carrier::Answer::Valset(answer) => Ok(answer),
-        _ => Err(corrupt(
-            "the validators role answered with another role's answer".into(),
-        )),
-    }
-}
-
-fn corrupt(sentence: String) -> Error {
-    Error::Decode(Refusal::new(reason::PROTOCOL, sentence))
-}
-
 #[cfg(test)]
 mod tests {
-    use abi::carrier::{self, valset};
     use abi::kernel::validators::Member;
     use commonware_cryptography::Signer as _;
     use commonware_cryptography::ed25519::PrivateKey;
 
-    use super::{coordinator_seats, relay_address, seats, valset_answer};
+    use super::{coordinator_seats, relay_address, seats};
 
     #[test]
     fn a_member_that_cleared_its_halo_address_is_seated_with_none() {
@@ -213,16 +179,6 @@ mod tests {
         assert_eq!(seated[0].halo.as_deref(), Some("coordinator.example:9100"));
         assert_eq!(seated[0].https, None);
         assert!(!seated[0].validator);
-    }
-
-    #[test]
-    fn a_valset_answer_is_the_validators_role_s_and_no_other() {
-        let cleared = valset::Answer::HaloCleared(vec![vec![7]]);
-        let answered = abi::encode(&carrier::Answer::Valset(cleared.clone()));
-        assert_eq!(valset_answer(&answered).unwrap(), cleared);
-        let other = carrier::Answer::Identity(carrier::identity::Answer::Account(None));
-        assert!(valset_answer(&abi::encode(&other)).is_err());
-        assert!(valset_answer(&[0xff]).is_err());
     }
 
     #[test]

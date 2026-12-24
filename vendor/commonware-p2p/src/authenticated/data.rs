@@ -41,10 +41,6 @@ impl Read for Data {
 /// Prefix byte identifying a data frame on the wire.
 pub(crate) const DATA_PREFIX: u8 = 0;
 
-/// Prefix byte identifying a stated data frame on the lookup wire. This patch's frames are
-/// numbered from here, far from upstream's, which count up from 0.
-pub(crate) const STATED_PREFIX: u8 = 208;
-
 /// The overhead (in bytes) when encoding a `message` into a data frame.
 ///
 /// The byte overhead is calculated as the sum of the following:
@@ -53,9 +49,8 @@ pub(crate) const STATED_PREFIX: u8 = 208;
 /// - 5: Message length varint (lengths longer than 32 bits are forbidden by the codec)
 pub(crate) const DATA_OVERHEAD: u32 = 1 + 10 + 5;
 
-/// The maximum overhead (in bytes) when encoding a `message` into any frame: a stated data
-/// frame adds its token varint (10) to a data frame's.
-pub const MAX_PAYLOAD_OVERHEAD: u32 = DATA_OVERHEAD + 10;
+/// The maximum overhead (in bytes) when encoding a `message` into any frame.
+pub const MAX_PAYLOAD_OVERHEAD: u32 = DATA_OVERHEAD + stated_delivery::frame::TOKEN_OVERHEAD;
 
 /// Maximum application payload size supported by the upgrader's streams.
 ///
@@ -94,28 +89,6 @@ impl EncodedData {
         UInt(channel).write(&mut header);
         payload_len.write(&mut header);
         assert_eq!(header.len(), header_len, "data header size mismatch");
-        message.prepend(header.freeze());
-
-        Self {
-            channel,
-            payload: message,
-        }
-    }
-
-    /// Encode stated data frame bytes in-place as:
-    /// `STATED_PREFIX || channel || token || message_len || message`.
-    pub fn stated(channel: Channel, token: u64, mut message: IoBufs) -> Self {
-        let payload_len = message.len();
-        let header_len = STATED_PREFIX.encode_size()
-            + UInt(channel).encode_size()
-            + UInt(token).encode_size()
-            + payload_len.encode_size();
-        let mut header = IoBufMut::with_capacity(header_len);
-        STATED_PREFIX.write(&mut header);
-        UInt(channel).write(&mut header);
-        UInt(token).write(&mut header);
-        payload_len.write(&mut header);
-        assert_eq!(header.len(), header_len, "stated header size mismatch");
         message.prepend(header.freeze());
 
         Self {

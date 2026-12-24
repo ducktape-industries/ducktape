@@ -1,10 +1,15 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use abi::chain::Tip;
+use abi::{Blob, BlobId};
 use axum::http::StatusCode;
 use chain_frame::frame::{Frame, Signing as _};
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
+use wasm_encoder::Module;
+
+use crate::placed::tenancy::Tenancy;
 
 #[test]
 fn a_placement_asks_a_query_as_the_signer_of_the_frames_its_halo_signs() {
@@ -17,29 +22,67 @@ fn a_placement_asks_a_query_as_the_signer_of_the_frames_its_halo_signs() {
     assert_eq!(super::asker(&key), abi::Origin::External(frame.body.signer));
 }
 
-fn blob(body: &[u8]) -> Option<abi::Blob> {
-    Some(abi::Blob {
+fn blob(body: &[u8]) -> Blob {
+    Blob {
         kind: "chunk".into(),
         body: body.to_vec(),
-    })
+    }
 }
 
 #[test]
 fn a_query_stats_a_blob_as_its_kind_and_body_length() {
-    let header = super::header(blob(b"sealed chunk"));
-    let header = header.expect("a held blob has a header");
+    let header = super::header(&blob(b"sealed chunk"));
     assert_eq!((header.kind.as_str(), header.len), ("chunk", 12));
-    assert_eq!(super::header(None), None);
 }
 
 #[test]
 fn a_query_reads_a_blobs_slice_cut_at_its_end() {
-    let read = |offset, len| super::sliced(blob(b"0123456789"), offset, len);
-    assert_eq!(read(2, 3).as_deref(), Some(&b"234"[..]));
-    assert_eq!(read(8, 64).as_deref(), Some(&b"89"[..]));
-    assert_eq!(read(12, 4).as_deref(), Some(&b""[..]));
-    assert_eq!(read(0, u64::MAX).as_deref(), Some(&b"0123456789"[..]));
-    assert_eq!(super::sliced(None, 0, 4), None);
+    let read = |offset, len| super::sliced(&blob(b"0123456789"), offset, len);
+    assert_eq!(read(2, 3), b"234");
+    assert_eq!(read(8, 64), b"89");
+    assert_eq!(read(12, 4), b"");
+    assert_eq!(read(0, u64::MAX), b"0123456789");
+}
+
+#[tokio::test]
+async fn a_blob_a_query_reads_in_pieces_is_fetched_once() {
+    let last = super::LastBlob::default();
+    let fetches = AtomicUsize::new(0);
+    let fetched = |held: Option<Blob>| {
+        fetches.fetch_add(1, Ordering::SeqCst);
+        async { Ok(held) }
+    };
+    let (first, second) = (BlobId::Sha256([1; 32]), BlobId::Sha256([2; 32]));
+    let len = |blob: &Blob| blob.body.len();
+    let sized = last.read(&first, || fetched(Some(blob(b"0123"))), len);
+    assert_eq!(sized.await.unwrap(), Some(4));
+    for offset in 0..4 {
+        let piece = |blob: &Blob| super::sliced(blob, offset, 1);
+        let read = last.read(&first, || fetched(None), piece).await.unwrap();
+        assert_eq!(read, Some(vec![b'0' + offset as u8]));
+    }
+    assert_eq!(fetches.load(Ordering::SeqCst), 1);
+    let absent = last.read(&second, || fetched(None), len);
+    assert_eq!(absent.await.unwrap(), None);
+    let held_since = last.read(&second, || fetched(Some(blob(b"01"))), len);
+    assert_eq!(held_since.await.unwrap(), Some(2));
+    assert_eq!(fetches.into_inner(), 3);
+}
+
+#[test]
+fn a_halo_keeps_the_code_a_program_runs_and_none_it_ran_before() {
+    let tenancy = Tenancy::new(&[], &[]);
+    let code = || tenancy.runtime.load(&Module::new().finish()).unwrap();
+    let (before, now) = (BlobId::Sha256([1; 32]), BlobId::Sha256([2; 32]));
+    let compiled = &tenancy.compiled;
+    compiled.keep("files", before, code());
+    compiled.keep("chat", before, code());
+    assert!(compiled.running("files", &before).is_some());
+    compiled.keep("files", now, code());
+    assert!(compiled.running("files", &before).is_none());
+    assert!(compiled.running("files", &now).is_some());
+    compiled.forget("files");
+    assert_eq!(compiled.held().keys().collect::<Vec<_>>(), ["chat"]);
 }
 
 fn head(height: u64) -> Option<node_client::wire::Head> {

@@ -105,6 +105,9 @@ default-features = false
 version = "0.10.1"
 default-features = false
 
+[dependencies.stated-delivery]
+path = "../../crates/networking/stated-delivery"
+
 [dependencies.tracing]
 version = "0.1.44"
 

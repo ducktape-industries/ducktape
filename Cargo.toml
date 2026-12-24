@@ -4,8 +4,9 @@
 #                        runtime (the wasmtime embedding), state (the
 #                        authenticated store and its commitments), stored
 #                        (records a node keeps on its disk), host (the sandbox: submit,
-#                        query, deliver), chain-frame (frames and blocks, no
-#                        kernel), node (the mempool and applying blocks),
+#                        query, deliver), chain-frame (frames, blocks and what a
+#                        finalized one is, no kernel), clock (the two clocks a
+#                        node reads), node (the mempool and applying blocks),
 #                        consensus (simplex BFT over marshal, per-epoch
 #                        engines, catch-up), statesync (a joiner adopts a
 #                        network's state); fixtures/ is its own workspace of
@@ -27,11 +28,14 @@
 #                        live tracks in; delivery: age ephemeral request,
 #                        seal and accept, the one way a secret reaches a
 #                        node or an app; node-seal: the setup channel a
-#                        client speaks to a node before it is founded
+#                        client speaks to a node before it is founded;
+#                        seating: who halo seats, read from the chain through
+#                        a client; stated-delivery: a message on the mesh whose
+#                        sender is told its fate, called by the vendored p2p
 #   crates/node-wire/  — the /v1 wire: every route and message once, for the
 #                        node, its clients and the app
 #   crates/node-client/ — the client a node's clients speak that wire with,
-#                        and the seats a halo node reads, without the node
+#                        without the node and without halo
 #   crates/node-home/  — a node's home folder without the node: keys,
 #                        node.toml, logs and page
 #   crates/noded/      — the daemon library: the /v1 http+ws surface, the
@@ -50,6 +54,7 @@ resolver = "2"
 members = [
     "crates/kernel/abi",
     "crates/kernel/chain-frame",
+    "crates/kernel/clock",
     "crates/node-client",
     "crates/node-wire",
     "crates/kept-rows",
@@ -88,6 +93,8 @@ members = [
     "crates/halo-node",
     "crates/git-remote-duck",
     "crates/networking/halo-lane",
+    "crates/networking/seating",
+    "crates/networking/stated-delivery",
     "bin/node",
     "bin/halo",
     "bin/target-used",
@@ -139,9 +146,11 @@ commonware-codec = "2026.11.0"
 # pinned here so every commonware crate stays on the one version.
 commonware-consensus = "2026.11.0"
 commonware-p2p = "2026.11.0"
+commonware-resolver = "2026.11.0"
 commonware-stream = "2026.11.0"
 commonware-parallel = "2026.11.0"
 commonware-utils = "2026.11.0"
+commonware-macros = "2026.11.0"
 commonware-actor = "2026.11.0"
 governor = "0.10.4"
 base64 = "0.22"
@@ -188,6 +197,7 @@ mldsa = { path = "crates/kernel/mldsa" }
 slhdsa = { path = "crates/kernel/slhdsa" }
 abi = { path = "crates/kernel/abi" }
 chain-frame = { path = "crates/kernel/chain-frame" }
+clock = { path = "crates/kernel/clock" }
 node-client = { path = "crates/node-client" }
 node-wire = { path = "crates/node-wire" }
 node-home = { path = "crates/node-home" }
@@ -208,7 +218,7 @@ fixture-wasm = { path = "crates/kernel/fixture-wasm" }
 # the keys a person and a device keep, linked by the CLI, git's remote helper
 # and the desktop app.
 keystore = { path = "crates/keystore" }
-# `$DUCKTAPE_HOME` else `~/.ducktape`, resolved once for every reader of it.
+# `$DUCKTAPE_HOME` else `~/.ducktape`, and the folders that stand in it.
 ducktape-home = { path = "crates/ducktape-home" }
 # confinement (Landlock and seccomp, or Seatbelt), which a machine's shell runs take on.
 sandbox = { path = "crates/sandbox" }
@@ -220,6 +230,8 @@ git-remote-duck = { path = "crates/git-remote-duck" }
 connections = { path = "crates/networking/connections" }
 halo = { path = "crates/networking/halo" }
 halo-lane = { path = "crates/networking/halo-lane" }
+# who halo seats, read from the chain through a client: for a node and a halo node, never a client.
+seating = { path = "crates/networking/seating" }
 # the live wire: what a client and a node say over QUIC or a websocket to
 # publish and subscribe to tracks; a client links this and nothing of the node.
 live-wire = { path = "crates/networking/live-wire" }

@@ -3,19 +3,19 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use commonware_consensus::marshal::core::DigestFallback;
-use commonware_cryptography::{Signer as _, ed25519, sha256};
+use chain_frame::block::Block;
+use chain_frame::finalized::Anchor;
+use commonware_cryptography::{Signer as _, ed25519};
 use commonware_p2p::simulated;
 use commonware_runtime::{Quota, Runner as _, Supervisor as _, deterministic};
 use commonware_utils::acknowledgement::Exact;
 use commonware_utils::{NZU32, NZUsize};
 use consensus::{
-    Ancestry, Anchor, Cadence, Chain, EngineMux, Marshal, Membership, Network, Roster, SimMesh,
-    Stores, Timeouts, Transport,
+    Ancestry, Cadence, Chain, EngineMux, Marshal, Membership, Network, Roster, SimMesh, Stores,
+    Timeouts, Transport,
 };
 use futures::StreamExt as _;
 use futures::channel::mpsc;
-use node::Block;
 use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt as _};
 
@@ -101,10 +101,7 @@ fn an_actor_ended_by_a_dropped_acknowledgement_leaves_its_engines_no_closed_mail
             )
             .await
             .unwrap();
-            let never = sha256::Digest([0xab; 32]);
-            let ended = marshal
-                .mailbox()
-                .subscribe_by_digest(never, DigestFallback::Wait);
+            let ended = marshal.ended();
             let mux = EngineMux::start(
                 context.child("lanes"),
                 mesh.engine_channels().await,
@@ -126,7 +123,7 @@ fn an_actor_ended_by_a_dropped_acknowledgement_leaves_its_engines_no_closed_mail
                 .await
                 .unwrap();
             deliveries.next().await.expect("a block is delivered");
-            assert!(ended.await.is_err(), "the actor ends on the dropped ack");
+            ended.await;
             membership.stop().await;
             marshal.stop().await;
         });

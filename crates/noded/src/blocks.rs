@@ -7,8 +7,8 @@ use std::time::{Duration, SystemTime};
 
 use abi::Receipt;
 use arc_swap::ArcSwap;
+use chain_frame::finalized::{Certificate, validators_of};
 use commonware_cryptography::sha256;
-use consensus::{Certificate, validators_of};
 use host::{ANCHOR_WINDOW, Submission, SubmissionId};
 use node::{BLOCK_BYTES, Block, Carried, Frame, Node};
 

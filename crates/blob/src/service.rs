@@ -11,7 +11,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use abi::{BlobId, Refusal, reason};
 use borsh::{BorshDeserialize, BorshSerialize};
 use commonware_cryptography::ed25519::PublicKey;
-use halo::{Class, Halo, Inbound, Links, Paced, Streams};
+use halo::{Class, Halo, Inbound, Links, Paced, Seated, Streams};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::{Notify, Semaphore, watch};
 use tokio::task::{AbortHandle, JoinSet};
@@ -23,6 +23,7 @@ use crate::{Blobs, Error, Named, names, size_of};
 mod bundles;
 mod fetching;
 mod filling;
+mod order;
 mod stored;
 mod stowing;
 mod transfers;
@@ -30,6 +31,7 @@ mod wants;
 pub use fetching::Fetching;
 use fetching::held;
 use filling::{Filled, Filling, misnamed};
+use order::asked_in_turn;
 pub use stored::{Kinded, Places, Walked};
 use stowing::Stowing;
 use transfers::{Outcome, TransferFailure, TransferLog};
@@ -1448,11 +1450,8 @@ impl Inner {
         let sender_first = receipting && self.unheld(id);
         let mut unreached = BTreeMap::new();
         let mut linked = false;
-        for peer in self
-            .halo
-            .members()
-            .candidates(me, sender.as_ref(), sender_first)
-        {
+        let seated = self.halo.members().others(me);
+        for peer in asked_in_turn(seated, sender.as_ref(), sender_first) {
             let offer_seen = self.state().wanted.offer_seen(&peer);
             let Err(miss) = self.pull(&peer, id, declared, class).await else {
                 return Ok(());
@@ -2084,11 +2083,7 @@ fn heard(inner: &Arc<Inner>) -> Heard {
 
 fn hearing_offers(inner: &Arc<Inner>) -> JoinSet<()> {
     let mut offers = JoinSet::new();
-    for member in inner
-        .halo
-        .members()
-        .candidates(inner.halo.me(), None, false)
-    {
+    for Seated { key: member, .. } in inner.halo.members().others(inner.halo.me()) {
         let mut link = inner.halo.link_changes(&member);
         let mut lanes = inner.halo.told_lanes(&member);
         let inner = inner.clone();

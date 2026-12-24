@@ -3,10 +3,9 @@
 
 use abi::{BlobId, ProgramId, Roles};
 use commonware_cryptography::ed25519::PublicKey;
+use host::ROLES;
 
 use crate::{LightNode, Seek, Sought};
-
-const ROLES: &[u8] = b"roles";
 
 pub(super) fn relayable(
     proven: Option<&[Vec<u8>]>,

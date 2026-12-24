@@ -10,9 +10,6 @@ use thiserror::Error;
 mod actor;
 pub use actor::Actor;
 
-mod ledger;
-mod link;
-
 mod ingress;
 pub use ingress::{Mailbox, Message};
 
@@ -30,6 +27,8 @@ pub struct Config<C: PublicKey> {
 pub enum Error<S, R> {
     #[error(transparent)]
     Connection(#[from] connection::Error),
+    #[error(transparent)]
+    Stated(#[from] stated_delivery::Broken),
     #[error("send failed: {0}")]
     SendFailed(S),
     #[error("receive failed: {0}")]
@@ -38,8 +37,4 @@ pub enum Error<S, R> {
     DecodeFailed(CodecError),
     #[error("unexpected failure: {0}")]
     UnexpectedFailure(commonware_runtime::Error),
-    #[error("stated message past the credit granted")]
-    OverCredit,
-    #[error(transparent)]
-    HeldBack(#[from] ledger::HeldBack),
 }

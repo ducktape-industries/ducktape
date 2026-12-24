@@ -2,11 +2,12 @@
 //! disk took back, or take an older one a member gives, since the blocks after it are applied again.
 use std::path::Path;
 
-use consensus::{Finalized, Vouched};
+use chain_frame::finalized::{OwnBlocks, Vouched};
+use clock::Context;
 use node::Node;
 use state::Behind;
 
-use crate::{Context, Error, Result};
+use crate::{Error, Result};
 
 pub async fn taken_back<E: Context>(
     context: E,
@@ -14,7 +15,7 @@ pub async fn taken_back<E: Context>(
     dir: &Path,
     time: u64,
     behind: &Behind,
-    own: &Finalized<E>,
+    own: &dyn OwnBlocks,
 ) -> Result<Node<E>> {
     let unhealed = || Error::State(behind.clone().into());
     let holds_what_it_lost = own.holds(behind.at + 1, behind.reached);
@@ -31,7 +32,7 @@ pub async fn taken_back<E: Context>(
     }
 }
 
-pub(crate) async fn vouched<E: Context>(node: &Node<E>, own: &Finalized<E>) -> Result<bool> {
+pub(crate) async fn vouched<E: Context>(node: &Node<E>, own: &dyn OwnBlocks) -> Result<bool> {
     let actual = node.host().root()?;
     match own.vouched(node.tip()?, actual).await {
         Vouched::Held => Ok(true),

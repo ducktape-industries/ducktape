@@ -1,15 +1,22 @@
+//! What a finalized block is to whoever reads one, whichever engine finalized it: the certificate its
+//! validators signed, the block or certificate a node goes on from, the seats of an epoch, and what the
+//! finalized blocks a node keeps say of a state.
 use std::io;
+use std::pin::Pin;
 
+use abi::Root;
+use abi::chain::Tip;
 use borsh::{BorshDeserialize, BorshSerialize};
-use commonware_codec::{Copying, Decode, Encode, Read};
-use commonware_consensus::marshal::Start;
+use commonware_codec::{Copying, Decode, DecodeExt as _, Encode, Read};
 use commonware_consensus::simplex::scheme::ed25519::Scheme;
+use commonware_consensus::simplex::types::Finalization;
 use commonware_cryptography::certificate::Verifier as _;
-use commonware_cryptography::{Digested, Digestible as _};
-use host::Tip;
-use node::{Block, Digest};
+use commonware_cryptography::ed25519::PublicKey;
+use commonware_utils::ordered::Set;
 
-use crate::marshal::Certificate;
+use crate::block::{Block, Digest};
+
+pub type Certificate = Finalization<Scheme, Digest>;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Anchor {
@@ -24,15 +31,33 @@ impl Anchor {
             Anchor::Finalized(certificate) => certificate.proposal.payload.0 == tip.id,
         }
     }
+}
 
-    pub fn start(&self) -> Start<Scheme, Digest, Digested<Block>> {
-        match self {
-            Anchor::Genesis(block) => {
-                Start::Genesis(Digested::precomputed(block.clone(), block.digest()))
-            }
-            Anchor::Finalized(certificate) => Start::Floor(certificate.clone()),
-        }
-    }
+pub trait OwnBlocks: Send + Sync {
+    fn holds(&self, from: u64, to: u64) -> bool;
+
+    fn vouched(&self, tip: Tip, root: Root) -> Pin<Box<dyn Future<Output = Vouched> + Send + '_>>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Vouched {
+    Held,
+    Unheld,
+    /// A later block of them carries another root for the state's block.
+    Apart {
+        expected: Root,
+    },
+}
+
+/// The seat set of an epoch from the keys its validators program answers
+/// `Validators` with; never from its `Members`, which hold residents too.
+pub fn validators_of(keys: &[Vec<u8>]) -> Option<Set<PublicKey>> {
+    let keys: Vec<PublicKey> = keys
+        .iter()
+        .map(|key| PublicKey::decode(Copying(key.as_slice())))
+        .collect::<Result<_, _>>()
+        .ok()?;
+    Set::try_from(keys).ok()
 }
 
 impl stored::Stored for Anchor {

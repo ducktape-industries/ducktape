@@ -16,7 +16,7 @@ hash = "1a846e6d35253cadd8a737824b6435059d521b91b42faca84fac3f436231c4c0"
 
 ["commonware_p2p::authenticated::lookup::types::tests::conformance::CodecConformance<Message>"]
 n_cases = 65536
-hash = "8d01e32e7066708d68f410462ad88576a5d7dbc6bb4a13cc27e71eea247c1900"
+hash = "d3e85c4a686b2b20a7af190a6446d22c356584166b1e245757c4a45428c4c416"
 
 ["commonware_p2p::types::tests::conformance::CodecConformance<Address>"]
 n_cases = 65536

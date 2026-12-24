@@ -93,7 +93,7 @@ fn certificate(signed: &Signed<'_>, block: &Block) -> Vec<u8> {
         .into_iter()
         .map(|vote| vote.attestation.signature)
         .collect();
-    let finalization: consensus::Certificate = Finalization {
+    let finalization: chain_frame::finalized::Certificate = Finalization {
         proposal,
         certificate: Certificate {
             signers,

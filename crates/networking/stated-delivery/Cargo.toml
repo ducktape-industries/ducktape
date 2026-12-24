@@ -1,0 +1,23 @@
+[package]
+name = "stated-delivery"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+# What a mesh tells the sender of a message to one peer. vendor/commonware-p2p and
+# vendor/commonware-resolver depend on it by path, so what is ours of them is built, linted and
+# tested here and their patch is only the calls (vendor/README.md).
+[dependencies]
+commonware-codec = { workspace = true }
+commonware-cryptography = { workspace = true }
+commonware-macros = { workspace = true }
+commonware-runtime = { workspace = true }
+commonware-utils = { workspace = true }
+futures = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+commonware-actor = { workspace = true }
+commonware-p2p = { workspace = true }
+commonware-resolver = { workspace = true, features = ["mocks"] }
+commonware-stream = { workspace = true }

@@ -33,6 +33,7 @@ delivery = { path = "../networking/delivery" }
 disk = { workspace = true }
 runtime = { workspace = true }
 node-client = { workspace = true }
+seating = { workspace = true }
 ducklink = { workspace = true }
 node-home = { workspace = true }
 node-seal = { path = "../networking/node-seal", features = ["reach"] }

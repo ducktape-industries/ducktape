@@ -11,7 +11,7 @@ use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, MapAccess, Unexpected, Visitor};
 use serde::{Deserialize, Deserializer};
 
-use crate::endpoint::Endpoint;
+use crate::Endpoint;
 use crate::{Descriptor, Error, Result};
 
 #[derive(Debug, Deserialize)]

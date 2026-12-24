@@ -49,8 +49,7 @@ impl Client {
         let body = &abi::encode(&ids);
         self.answering(move |used| async move {
             let pass = self.passed(&used).await?;
-            let heard = session.asked(self, carried, pass, body.clone()).await?;
-            heard.answered()
+            session.asked(self, carried, pass, body.clone()).await
         })
         .await
     }

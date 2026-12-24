@@ -6,8 +6,11 @@ license.workspace = true
 
 [dependencies]
 abi = { workspace = true }
+borsh = { workspace = true }
 bytes = "1"
 commonware-codec = { workspace = true }
 commonware-consensus = { workspace = true }
 commonware-cryptography = { workspace = true }
+commonware-utils = { workspace = true }
 keyscheme = { workspace = true }
+stored = { workspace = true }

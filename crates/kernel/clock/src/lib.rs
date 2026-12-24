@@ -1,6 +1,6 @@
-//! The two clocks a node reads, each asked for by name. A wait, a deadline and a span are read on
-//! the context's own `Clock`, which `Steady` keeps from ever going back. A date, which a block or
-//! another computer compares, is read with `Dates`, on the computer's clock as it stands now.
+//! The two clocks a node reads, each asked for by name, and the runtime `Context` that has both. A wait,
+//! a deadline and a span are read on the context's own `Clock`, which `Steady` keeps from ever going back.
+//! A date, which a block or another computer compares, is read with `Dates`, as the computer has it now.
 
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
@@ -15,7 +15,17 @@ use commonware_runtime::{
     StreamOf, Supervisor, deterministic, tokio,
 };
 use governor::clock::{Clock as GovernorClock, ReasonablyRealtime};
-use rand_core::{TryCryptoRng, TryRng};
+use rand_core::{CryptoRng, TryCryptoRng, TryRng};
+
+pub trait Context:
+    Spawner + Clock + Dates + Storage + Metrics + CryptoRng + Send + Sync + 'static
+{
+}
+
+impl<E> Context for E where
+    E: Spawner + Clock + Dates + Storage + Metrics + CryptoRng + Send + Sync + 'static
+{
+}
 
 pub trait Dates {
     fn date(&self) -> SystemTime;

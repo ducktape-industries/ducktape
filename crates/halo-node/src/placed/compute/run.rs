@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use abi::role::halo::{KeptFile, KeptFiles, Output, Phase, RunOutcome, Steps};
-use node_client::endpoint::{Endpoint, Scheme};
+use seating::endpoint::{Endpoint, Scheme};
 use tokio::sync::watch;
 
 use super::ask::KeptAsk;
@@ -251,7 +251,7 @@ pub(crate) async fn members(talk: &Talk) -> Result<(Vec<String>, Option<String>)
         .status()
         .await
         .map_err(|error| error.to_string())?;
-    let seats = node_client::seated(&talk.client, &talk.key, &status)
+    let seats = seating::seated(&talk.client, &talk.key, &status)
         .await
         .map_err(|error| error.to_string())?;
     let members: Vec<String> = (seats.into_iter())

@@ -405,7 +405,7 @@ impl<C: PublicKey> InfoVerifier<C> {
 mod tests {
     use super::*;
     use crate::authenticated::{
-        data::DATA_OVERHEAD,
+        data::DATA_OVERHEAD as MAX_PAYLOAD_OVERHEAD,
         data::allocations::{allocation_calls_during, frame},
     };
     use commonware_codec::{Decode, DecodeExt};
@@ -602,7 +602,10 @@ mod tests {
             channel: u64::MAX,
             message,
         });
-        assert_eq!(payload.encode_size(), message_len + DATA_OVERHEAD as usize);
+        assert_eq!(
+            payload.encode_size(),
+            message_len + MAX_PAYLOAD_OVERHEAD as usize
+        );
     }
 
     #[test]

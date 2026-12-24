@@ -78,7 +78,7 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, C: PublicKey> Actor<E, C> {
     pub fn new(context: E, cfg: Config<C>) -> (Self, Mailbox<C>, Relay<EncodedData>) {
         let (control_sender, control_receiver) =
             Mailbox::new(context.child("mailbox"), cfg.mailbox_size);
-        let (relay, receivers, _) = Relay::new(context.child("relay"), cfg.mailbox_size);
+        let (relay, receivers) = Relay::new(context.child("relay"), cfg.mailbox_size);
         (
             Self {
                 context,

@@ -1222,7 +1222,7 @@ as its own parent, ahead of the proposer's clock, or behind it by what a view
 gives its leader or more does not say when it was made, so on such a parent it
 rests one block time from when its turn comes.
 
-A node reads two clocks (`node::Steady`, `node::Dates`), and which one a time
+A node reads two clocks (`clock::Steady`, `clock::Dates`), and which one a time
 is read on follows from who compares it. A time only this node compares, a
 view's deadline, a retry, a redial, a rate or a span, is read on its context's
 `Clock`, or on an `Instant` where code has no context: neither goes back, so
@@ -1230,7 +1230,7 @@ setting the computer's clock back does not move a deadline away. A time a block
 carries, or that another computer or a program compares, a block's date, the
 mesh handshake's stamps, a query's time, is read with `Dates`, on the
 computer's clock as it stands. The runtime's own context reads both on the
-computer's clock, so it is no `consensus::Context`: whatever starts a node
+computer's clock, so it is no `clock::Context`: whatever starts a node
 wraps it in `Steady` first. The handshake refuses no peer over its stamps, so
 two computers whose clocks disagree still link. It carries the date for nodes
 older than that rule, which refuse a stamp more than 5 s ahead of their clock
@@ -1258,13 +1258,11 @@ are asked first; a link that is not stated (a peer that has not declared)
 keeps the request timeout, which goes once no member is left undeclared. A
 stated link also tells its sender each time the peer has room for more, the
 first of these being the link's start. A
-node rolled back below this code must first clear its declaration (valset
-`Declare` with nothing spoken) and wait one epoch, since peers re-read
-`Speaking` only at their next epoch; until then their credit frames end its
-links. The frames members write each other are listed in
-[docs/mesh-frames.md](docs/mesh-frames.md). The
-commonware p2p and resolver crates carrying this are vendored
-(`vendor/README.md`).
+node put back on a build that reads no stated frame loses each link once, and
+is then written none until the records are read again. The exchange is
+`crates/networking/stated-delivery`, which the vendored commonware p2p and
+resolver crates call (`vendor/README.md`), and
+[docs/mesh-frames.md](docs/mesh-frames.md) says what each frame and fate means.
 
 Membership changes only by the validators' vote. The door starts closed, so
 a stranger needs an invite a validator signed: `ducktape invite` prints one,
@@ -1407,6 +1405,14 @@ each named by the code's id, so `ducktape query`, `ducktape op` and
 `ducktape mcp` fetch a code from the node once, not on every call; an id names its bytes, so a kept
 schema never goes stale, and one that no longer reads is fetched and kept
 again.
+
+Beside those files the ducktape home holds folders of its own, all named by
+`crates/ducktape-home`: `local/` and `nodes/<id>/`, the workspaces of the nodes
+the desktop app made; `halos/`, its halos' `halo` binary and a workspace
+`<network>-<founded>/` for each; `remotes/` and `secrets/`, the app's keys; and
+`git/`, the keys `git duck login` made. git-remote-duck asks each node of a
+link's network whose workspace stands there, so a network founded in the app is
+cloned from on that computer with no `git duck login`.
 
 ### What a run may spend
 
@@ -4155,15 +4161,25 @@ once.
 
 | Layer | Where | What |
 | --- | --- | --- |
-| Kernel | `crates/kernel/` | `abi` (the bytes ABI, the signed frame as a client writes it, and which of its languages a speaker uses to a reader), `chain-frame` (signing and checking a frame, and a block's layout), `program` (the small program SDK the fixtures compile against), `runtime` (the wasmtime embedding), `state-proof` (the bytes state is committed in, and the checks of a proof against them), `state` (the authenticated store and its commitments), `stored` (how a node or a halo writes a record it keeps on its own disk, so every later release reads it), `host` (the sandbox: submit, query, and the messages a frame emits, run in that frame), `node` (frames, blocks, the mempool), `consensus` (Simplex BFT over marshal, per-epoch engines, catch-up), `statesync` (a joiner adopts a network's state); `fixtures/` is its own workspace of wasm32 test programs, which `fixture-wasm` compiles from source whenever the test suites build, packing the interface a fixture declares as its `ducktape.schema` section |
+| Kernel | `crates/kernel/` | `abi` (the bytes ABI, the signed frame as a client writes it, and which of its languages a speaker uses to a reader), `chain-frame` (signing and checking a frame, a block's layout, and what a finalized block is), `clock` (the clock deadlines are kept on, and the one dates are read from), `program` (the small program SDK the fixtures compile against), `runtime` (the wasmtime embedding), `state-proof` (the bytes state is committed in, and the checks of a proof against them), `state` (the authenticated store and its commitments), `stored` (how a node or a halo writes a record it keeps on its own disk, so every later release reads it), `host` (the sandbox: submit, query, and the messages a frame emits, run in that frame; its `query` module serves every host call a query makes, over the kernel's own rows or the proven ones a halo reads), `node` (frames, blocks, the mempool), `consensus` (Simplex BFT over marshal, per-epoch engines, catch-up), `statesync` (a joiner adopts a network's state); `fixtures/` is its own workspace of wasm32 test programs, which `fixture-wasm` compiles from source whenever the test suites build, packing the interface a fixture declares as its `ducktape.schema` section |
 | Programs | the `programs` repository | The contracts a program compiles against (`crates/kernel/abi` here, which it takes by git at the core rev it pins, and the full program SDK, programs `crates/sdk/program`), the system programs (programs `crates/system/`: the boot set, `programs`, `valset`, `identity`, `blobs`, `awaits` and `halo`, whose suite founds this host over their bytes, and `scheduler`, `access`, `ownership` and `crosspond`) and the app programs |
 | Disk | `crates/disk/` | `disk`: how much room the disk has, and what a failed read says of the disk, for every store a node keeps: a database's errors, and the rows it lays again once damaged (feature `table`), and the errors of the logs under the commitments and the marshal (feature `logs`) |
 | Blobs | `crates/blob/` | `blob`: the framing a blob's id hashes and the blobs program's contract (wasm32, no features); the content-addressed store (feature `store`), of which a process has one for each directory: an open answers the one still open there, a hold keeps it open, and one still closing on another thread is waited for; and the service a node gathers, serves and receipts blobs with over halo (feature `node`) |
 | Readers | `crates/borsh-json/`, `crates/program-client/`, `crates/ducklink/`, `crates/gitcore/` | What anything outside a program reads one by: `borsh-json`, a program's ops, queries and replies as JSON by the schema its code carries; `program-client`, which reads a live program's code from a node and speaks to it that way, so core links no program's crate; `ducklink`, the one grammar of `duck://`; `gitcore`, git's objects, packs, walks and merges |
-| Network | `crates/networking/halo/`, `crates/networking/live-wire/`, `crates/networking/connections/` | `halo`, the network between members off consensus: QUIC on UDP at each member's registered halo address, admission of current members by node key, lanes bound by name over the halo role's table, the egress pacer and its priority classes; `live-wire`, the messages a desktop client and a node speak to publish and subscribe to live tracks, which a client links on its own; `connections`, what every connection to the computer has it hold, and which is let go once that is more than it has left (its HTTP side is the feature `http`) |
+| Network | `crates/networking/` | `halo`, the network between members off consensus: QUIC on UDP at each member's registered halo address, admission of current members by node key, lanes bound by name over the halo role's table, the egress pacer and its priority classes; `live-wire`, the messages a desktop client and a node speak to publish and subscribe to live tracks, which a client links on its own; `connections`, what every connection to the computer has it hold, and which is let go once that is more than it has left (its HTTP side is the feature `http`); `seating`, whom halo seats, read from the chain through a client; `stated-delivery`, a message on the mesh whose sender is told its fate ([docs/mesh-frames.md](docs/mesh-frames.md)) |
 | Wire | `crates/node-wire/` | Every route and message of `/v1` once, over `abi`, borsh and serde alone, so the node, its clients (`crates/node-client/`) and the app, in a browser too, link one copy; its tests hold the bytes |
 | Daemon | `crates/noded/`, `bin/node/` | The `/v1` HTTP and WebSocket surface, the lookup mesh, the workspace on disk, the client, and the `ducktape` binary |
 
+A part that need not know of another does not link it, so a change to the other never reaches it:
+
+- git and every client read the chain through `node-client`, which links neither halo nor QUIC. What
+  halos need to seat each other is `seating`, linked by halos and nodes alone.
+- `consensus` orders frames and decides blocks without the kernel that runs them. It names a block by
+  `chain-frame`, and gives a reader the finalized blocks it asks for rather than its engine's mailbox.
+- `statesync` is told what a finalized block is by `chain-frame` as well, and links no consensus.
+- The protocol of stated delivery links none of the commonware network that carries it.
+
+`bin/node/tests/boundaries.rs` holds the crates each of these may not reach.
 
 ### Halo lane traffic
 

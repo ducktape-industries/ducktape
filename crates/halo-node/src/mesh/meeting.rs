@@ -8,8 +8,8 @@ use futures::future::{BoxFuture, FutureExt as _, Shared};
 use futures::{Stream, StreamExt as _};
 use halo::{Class, Peering, Seat};
 use light::Trust;
-use node_client::seating;
 use node_client::wire::Head;
+use seating::seating;
 
 use super::{Mesh, TARGET, joined_lanes};
 use crate::tunnel::Tunnel;

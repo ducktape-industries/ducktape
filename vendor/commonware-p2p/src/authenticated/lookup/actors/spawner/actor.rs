@@ -111,24 +111,21 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, C: Public
                             }
 
                             // Register peer with the router (may fail during shutdown)
-                            let Some((channels, link)) = router.ready(peer.clone(), messenger).await
-                            else {
+                            let Some(channels) = router.ready(peer.clone(), messenger).await else {
                                 debug!(?peer, "router shut down during peer setup");
                                 drop(reservation);
                                 return;
                             };
 
                             // Run peer
-                            let result = peer_actor
-                                .run(peer.clone(), link, connection, channels)
-                                .await;
+                            let result = peer_actor.run(peer.clone(), connection, channels).await;
 
                             // Let the router know the peer has exited
                             match result {
                                 Ok(()) => debug!(?peer, "peer shutdown gracefully"),
                                 Err(e) => debug!(error = ?e, ?peer, "peer shutdown"),
                             }
-                            let _ = router.release(peer, link);
+                            let _ = router.release(peer);
                             // Release the reservation
                             drop(reservation)
                         });

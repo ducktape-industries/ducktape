@@ -5,6 +5,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
+use chain_frame::block::{Block, Digest};
+use chain_frame::finalized::Anchor;
+use clock::Steady;
 use commonware_consensus::Application as _;
 use commonware_consensus::marshal::ancestry;
 use commonware_consensus::simplex::types::Context as Proposal;
@@ -16,13 +19,12 @@ use commonware_utils::acknowledgement::{Acknowledgement as _, Exact};
 use commonware_utils::vec::NonEmptyVec;
 use commonware_utils::{NZU32, NZUsize, probability};
 use consensus::{
-    Ancestry, Anchor, App, Cadence, Chain, EngineMux, Marshal, Membership, Network, Opening, Pace,
-    Roster, SimMesh, Stores, Timeouts, Transport,
+    Ancestry, App, Cadence, Chain, EngineMux, Marshal, Membership, Network, Opening, Pace, Roster,
+    SimMesh, Stores, Timeouts, Transport,
 };
 use futures::StreamExt as _;
 use futures::channel::mpsc;
 use futures::future::join_all;
-use node::{Block, Steady};
 
 type Ctx = deterministic::Context;
 type Seated = Membership<
@@ -139,7 +141,7 @@ fn read(context: &Ctx) -> u64 {
     since.as_millis() as u64
 }
 
-fn round(parent: &Block) -> Proposal<node::Digest, ed25519::PublicKey> {
+fn round(parent: &Block) -> Proposal<Digest, ed25519::PublicKey> {
     Proposal {
         round: Round::new(Epoch::new(0), View::new(1)),
         leader: ed25519::PrivateKey::from_seed(1).public_key(),

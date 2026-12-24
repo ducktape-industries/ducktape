@@ -1,0 +1,10 @@
+[package]
+name = "clock"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+commonware-runtime = { workspace = true }
+governor = { workspace = true }
+rand_core = { workspace = true }

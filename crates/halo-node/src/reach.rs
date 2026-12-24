@@ -9,7 +9,7 @@ use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use halo::{Class, Halo, Lane, Seat, Udp, Unmet};
-use node_client::{Client, coordinator_seats};
+use node_client::Client;
 use node_seal::reach::{Pass, Unread};
 
 use crate::mesh::{TARGET, joined_lanes};
@@ -108,7 +108,7 @@ impl Meeting {
     pub(crate) fn invited(pass: &Pass, device: &PublicKey) -> Result<Meeting> {
         Ok(Meeting {
             node: node_of(pass)?,
-            coordinators: coordinator_seats(&listed_in(pass)),
+            coordinators: seating::coordinator_seats(&listed_in(pass)),
             proof: pass.invited(device.as_ref()).map(|proof| proof.write()),
         })
     }

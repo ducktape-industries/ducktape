@@ -7,9 +7,8 @@ license.workspace = true
 [dependencies]
 arc-swap = { workspace = true }
 abi = { workspace = true }
-borsh = { workspace = true }
-node = { workspace = true }
-host = { workspace = true }
+chain-frame = { workspace = true }
+clock = { workspace = true }
 disk = { workspace = true, features = ["logs"] }
 commonware-broadcast = "2026.11.0"
 commonware-consensus = { workspace = true }
@@ -24,7 +23,6 @@ commonware-codec = { workspace = true }
 zstd = { workspace = true }
 futures = { workspace = true }
 rand_core = { workspace = true }
-stored = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 

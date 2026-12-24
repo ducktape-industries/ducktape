@@ -110,6 +110,9 @@ version = "0.6.0"
 version = "2.0.18"
 default-features = false
 
+[dependencies.stated-delivery]
+path = "../../crates/networking/stated-delivery"
+
 [dependencies.tracing]
 version = "0.1.44"
 

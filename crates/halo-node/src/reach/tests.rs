@@ -160,7 +160,7 @@ fn a_node_behind_a_router_is_reached_with_the_text_its_app_shows() {
             Some(Arc::new(vouching)),
         );
         answering(&member);
-        member.coordinate(coordinator_seats(&listed_in(&pass)));
+        member.coordinate(seating::coordinator_seats(&listed_in(&pass)));
         let mut seen = member.reached_at();
         seen.wait_for(|at| !at.is_empty()).await.unwrap();
 

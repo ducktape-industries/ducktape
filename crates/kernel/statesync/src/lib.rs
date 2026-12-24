@@ -10,10 +10,11 @@ use std::path::Path;
 use std::time::Duration;
 
 use abi::{BlobId, ProgramId, Refusal, reason};
+use chain_frame::finalized::{Certificate, OwnBlocks, validators_of};
+use clock::Context;
 use commonware_consensus::simplex::scheme::ed25519::Scheme;
 use commonware_cryptography::{Hasher as _, Sha256};
 use commonware_parallel::Sequential;
-use consensus::{Certificate, Finalized, validators_of};
 use disk::Damage;
 use futures::{FutureExt as _, Stream, StreamExt as _};
 use host::protocol::Recovery;
@@ -23,8 +24,7 @@ use state::{Adoption, Commitment, Files, SyncFailure, SyncTarget, commitment_nam
 
 use trust::{Standing, standing};
 
-pub use consensus::Anchor;
-pub use consensus::Context;
+pub use chain_frame::finalized::Anchor;
 pub use own::taken_back;
 pub use remote::Remote;
 pub use serve::{
@@ -259,7 +259,7 @@ pub async fn rejoin<E: Context, X: Exchange>(
     network: Vec<u8>,
     pause: Duration,
     exchange: X,
-    own: Option<&Finalized<E>>,
+    own: Option<&dyn OwnBlocks>,
 ) -> Result<Joined<E>> {
     let asking = Asking {
         context: context.child("ask"),
@@ -424,7 +424,7 @@ async fn adopting<E: Context, X: Exchange>(
     past: Option<u64>,
     mut placed: Option<Placed<E>>,
     rules: Rules,
-    own: Option<&Finalized<E>>,
+    own: Option<&dyn OwnBlocks>,
 ) -> Result<Joined<E>> {
     let dir = over.dir();
     let mut retargets: u64 = 0;

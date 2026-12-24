@@ -9,7 +9,6 @@ mod config;
 mod cores;
 mod crosspond;
 mod ctx;
-use node_client::endpoint;
 mod exchange;
 pub use exchange::{Synced, streamed_blobs};
 pub use snapshot::fetch as fetch_snapshot;
@@ -80,14 +79,12 @@ pub use config::{
     LoadSettings, NodeConfig, Resolve, Settings, permits,
 };
 pub use cores::pin_block_threads;
-pub use endpoint::{Endpoint, Scheme};
 pub use fork::{Forked, fork};
 pub use founding::Founding;
 pub use halo_node::Source;
 pub use home::{DescriptorChain, runtime_config};
 pub use mesh::{LINK_TIMEOUT, Mesh};
 pub use node_client::{Client, Pooled, Upload};
-pub use node_client::{Seating, seating};
 pub use node_halo::OwnHalo;
 pub use node_home::Logs;
 use node_home::archive;
@@ -101,6 +98,7 @@ pub use node_seal::reach::Pass;
 pub use run::{
     HaloConfig, Listen, Listeners, LoadConfig, Running, enroll, init, invite, join, run, run_on,
 };
+pub use seating::endpoint::{Endpoint, Scheme};
 pub use server::HttpTraffic;
 pub use setup::{Programs, SetUp, set_up};
 pub use view::{View, Views};
@@ -110,12 +108,12 @@ use crate::changes::{Changes, Follows, Subscription, Wrote};
 use crate::wire::Head;
 
 pub trait Context:
-    consensus::Context + commonware_runtime::Network + commonware_runtime::Resolver
+    clock::Context + commonware_runtime::Network + commonware_runtime::Resolver
 {
 }
 
 impl<E> Context for E where
-    E: consensus::Context + commonware_runtime::Network + commonware_runtime::Resolver
+    E: clock::Context + commonware_runtime::Network + commonware_runtime::Resolver
 {
 }
 

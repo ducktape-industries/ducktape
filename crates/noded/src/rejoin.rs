@@ -3,6 +3,7 @@
 //! one as new as the node was, it takes an older one its own finalized blocks lead on from.
 use std::time::Duration;
 
+use chain_frame::finalized::OwnBlocks;
 use commonware_cryptography::Signer as _;
 use consensus::Finalized;
 use halo::{Halo, Seat};
@@ -75,7 +76,7 @@ impl<E: Context> Givers for Joining<'_, E> {
             self.descriptor.id(),
             Duration::from_millis(self.descriptor.block_time_ms),
             self.source.clone(),
-            self.own,
+            self.own.map(|own| own as &dyn OwnBlocks),
         ));
         Ok(joined.await?)
     }
@@ -99,7 +100,7 @@ fn linking<E: Context>(
     )
     .map_err(|error| Error::Address(format!("--halo {:?}: {error}", socket.local_addr())))?;
     halo.seat(seats);
-    halo.coordinate(node_client::coordinator_seats(&crate::run::listed_before(
+    halo.coordinate(seating::coordinator_seats(&crate::run::listed_before(
         workspace,
     )));
     Ok(halo)

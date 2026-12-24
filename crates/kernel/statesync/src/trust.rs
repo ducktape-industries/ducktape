@@ -4,12 +4,13 @@
 use std::cmp::Ordering;
 
 use abi::Root;
+use chain_frame::finalized::Anchor;
+use clock::Context;
 use commonware_codec::Encode as _;
-use consensus::Anchor;
 use light::{CertificateKind, Followed, Trust};
 use node::Node;
 
-use crate::{Context, Error, Head, Result};
+use crate::{Error, Head, Result};
 
 pub(crate) enum Standing {
     Trusted,

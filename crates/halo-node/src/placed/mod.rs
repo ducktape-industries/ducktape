@@ -858,7 +858,7 @@ impl Host {
                 value: None,
             })
             .collect();
-        let found = (self.served.light).seek(query::ROSTER, &sought, 0).await?;
+        let found = (self.served.light).seek(host::PROGRAMS, &sought, 0).await?;
         let mut codes = BTreeMap::new();
         for (program, found) in programs.iter().zip(found) {
             if let Sought::Written(value) = found {

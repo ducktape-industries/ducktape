@@ -10,6 +10,7 @@ abi = { workspace = true }
 # a network's name rule, asked when a founder sends the name
 ducklink = { workspace = true }
 node-client = { workspace = true }
+seating = { workspace = true }
 node-home = { workspace = true }
 halo-lane = { workspace = true }
 arc-swap = { workspace = true }
@@ -18,6 +19,8 @@ axum = { version = "0.8", features = ["http2", "ws"] }
 blob = { workspace = true, features = ["node"] }
 borsh = { workspace = true }
 bytes = "1"
+chain-frame = { workspace = true }
+clock = { workspace = true }
 commonware-codec = { workspace = true }
 commonware-consensus = { workspace = true }
 commonware-cryptography = { workspace = true }

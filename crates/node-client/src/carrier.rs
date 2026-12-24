@@ -1,0 +1,56 @@
+//! What a network's own programs answer a client that asks them by role through the carrier, signed by
+//! the client's key at the node's anchor.
+#[cfg(test)]
+mod tests;
+
+use abi::carrier::{self, valset};
+use abi::chain::Layer;
+use chain_frame::frame::{Frame, Signing as _};
+use commonware_cryptography::ed25519::PrivateKey;
+
+use crate::wire::Status;
+use crate::{Client, Error, Result};
+
+pub async fn ask(
+    client: &Client,
+    key: &PrivateKey,
+    status: &Status,
+    read: carrier::Read,
+) -> Result<Vec<u8>> {
+    let network = status.network.as_bytes();
+    let query = abi::encode(&read);
+    let frame = Frame::sign_query(key, network, status.anchor(), carrier::PROGRAM, query);
+    client.query(Layer::Confirmed, frame.encode()).await
+}
+
+pub async fn valset(
+    client: &Client,
+    key: &PrivateKey,
+    status: &Status,
+    read: valset::Read,
+) -> Result<valset::Answer> {
+    let answer = ask(client, key, status, carrier::Read::Valset(read)).await?;
+    valset_answer(&answer)
+}
+
+pub async fn validators(
+    client: &Client,
+    key: &PrivateKey,
+    status: &Status,
+) -> Result<Vec<Vec<u8>>> {
+    match valset(client, key, status, valset::Read::Validators).await? {
+        valset::Answer::Validators(validators) => Ok(validators),
+        _ => Err(Error::corrupt(
+            "the validators program answered Validators with another answer",
+        )),
+    }
+}
+
+fn valset_answer(answer: &[u8]) -> Result<valset::Answer> {
+    match abi::decode(answer).map_err(Error::Decode)? {
+        carrier::Answer::Valset(answer) => Ok(answer),
+        _ => Err(Error::corrupt(
+            "the validators role answered with another role's answer",
+        )),
+    }
+}

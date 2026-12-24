@@ -640,7 +640,7 @@ fn page(scan: &Scan, entries: Vec<Entry>) -> (Vec<Row>, Option<Vec<u8>>) {
     (rows, next)
 }
 
-pub(super) fn unserved(op: &HostOp) -> Refusal {
+fn unserved(op: &HostOp) -> Refusal {
     let name = format!("{op:?}");
     let name = name
         .split([' ', '(', '{'])

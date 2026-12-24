@@ -42,42 +42,7 @@ stability_scope!(BETA {
     /// Alias for identifying communication channels.
     pub type Channel = u64;
 
-    /// Identifies one stated send on its channel, unique across the channel's senders.
-    pub type Token = u64;
-
-    /// Numbers one connection to a peer for the network's lifetime.
-    pub type Link = u64;
-
-    /// Why a stated send will not reach the peer's channel.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum Refusal {
-        /// No connection to the peer carries it.
-        NoLink,
-        /// The connection to the peer does not carry stated delivery on this channel.
-        NotStated,
-        /// The peer has no receiver for the message's subchannel.
-        NoSubchannel,
-        /// The network has shut down.
-        Closed,
-    }
-
-    /// What happened to stated sends on a channel, and to the links that carry them.
-    ///
-    /// Every stated send gets exactly one `Queued` or `Refused`. A queued message reaches the
-    /// peer's channel unless its link ends (`Ended`) or the peer refuses it (`Refused`). A sender
-    /// that hands a link no more than it was `Credited` leaves nothing waiting on the link.
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub enum Fate<P: PublicKey> {
-        /// The message waits on the link for the peer to take it.
-        Queued { peer: P, token: Token, link: Link },
-        /// The message will not reach the peer's channel.
-        Refused { peer: P, token: Token, why: Refusal },
-        /// The link ended; what was queued on it and not answered is lost.
-        Ended { peer: P, link: Link },
-        /// The peer has room for `amount` more messages on the link: its reader is there, or took
-        /// that many. The first on a link is when the link starts to carry stated delivery.
-        Credited { peer: P, link: Link, amount: u64 },
-    }
+    pub use stated_delivery::{Delivery, Fate, Link, Refusal, Token};
 
     /// What a channel's receiver hears: a message, with its way back to a stated sender, or the
     /// fate of one of this channel's own stated sends.
@@ -85,34 +50,6 @@ stability_scope!(BETA {
     pub enum Heard<P: PublicKey> {
         Message(Message<P>, Delivery),
         Fate(Fate<P>),
-    }
-
-    /// A received stated message's way back to its sender.
-    pub struct Delivery(Option<Box<dyn FnOnce() + Send>>);
-
-    impl Delivery {
-        /// A delivery with no way back: the message was not sent stated.
-        pub const fn none() -> Self {
-            Self(None)
-        }
-
-        /// A delivery whose refusal runs `refuse`.
-        pub fn new(refuse: impl FnOnce() + Send + 'static) -> Self {
-            Self(Some(Box::new(refuse)))
-        }
-
-        /// Tells the sender the message was not taken.
-        pub fn refuse(self) {
-            if let Some(refuse) = self.0 {
-                refuse();
-            }
-        }
-    }
-
-    impl Debug for Delivery {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.debug_tuple("Delivery").field(&self.0.is_some()).finish()
-        }
     }
 
     /// Enum indicating the set of recipients to send a message to.
@@ -213,25 +150,24 @@ stability_scope!(BETA {
             recipients: Recipients<Self::PublicKey>,
         ) -> Result<Self::Checked<'_>, SystemTime>;
 
-        /// Sends a message to one peer with a stated outcome.
+        /// Sends a message to one peer whose [`Fate`] [`Receiver::recv_stated`] tells under the
+        /// returned token, or answers why it was refused at once.
         ///
-        /// A stated send is held to the peer's credit, which it grants for the room its reader
-        /// has and returns as its reader drains; it does not take the channel's rate limit, which
-        /// the caller checks with [`Self::check`] where it starts traffic (an answer is bounded by
-        /// the requests it answers), and the peer still paces what arrives.
-        ///
-        /// Returns the send's token, whose [`Fate`] the channel's [`Receiver::recv_stated`] tells, or
-        /// the refusal when it is known at once.
+        /// The peer's credit bounds it, not the channel's rate limit, which the caller checks with
+        /// [`Self::check`] where it starts traffic.
         fn send_stated(
             &mut self,
-            peer: Self::PublicKey,
-            message: impl Into<IoBufs> + Send,
-            priority: bool,
-        ) -> Result<Token, Refusal>;
+            _peer: Self::PublicKey,
+            _message: impl Into<IoBufs> + Send,
+            _priority: bool,
+        ) -> Result<Token, Refusal> {
+            Err(Refusal::NotStated)
+        }
 
-        /// Whether a link to `peer` carries stated delivery on this channel now: while it does
-        /// not, [`Self::send_stated`] answers [`Refusal::NotStated`].
-        fn states(&self, peer: &Self::PublicKey) -> bool;
+        /// Whether [`Self::send_stated`] reaches `peer` on this channel now.
+        fn states(&self, _peer: &Self::PublicKey) -> bool {
+            false
+        }
     }
 
     /// Interface for sending messages to [`Recipients`] that are not currently rate-limited.
@@ -327,7 +263,12 @@ stability_scope!(BETA {
         /// this channel's stated sends; a channel without stated sends hears only messages.
         fn recv_stated(
             &mut self,
-        ) -> impl Future<Output = Result<Heard<Self::PublicKey>, Self::Error>> + Send;
+        ) -> impl Future<Output = Result<Heard<Self::PublicKey>, Self::Error>> + Send {
+            async move {
+                let message = self.recv().await?;
+                Ok(Heard::Message(message, Delivery::none()))
+            }
+        }
 
         /// Returns how many messages this receiver holds before it may drop arrivals.
         ///

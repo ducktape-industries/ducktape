@@ -14,8 +14,8 @@ use std::process::{Command, Stdio};
 
 use abi::role::halo::{Env, Isolation, Opened, Scope};
 use abi::{Refusal, reason};
-use node_client::endpoint::{Endpoint, Scheme};
 use sandbox::{Net, Rules};
+use seating::endpoint::{Endpoint, Scheme};
 
 use super::asks::Asking;
 use super::compute::keep::{self, Within};

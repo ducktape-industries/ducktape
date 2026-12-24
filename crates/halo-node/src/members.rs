@@ -80,7 +80,8 @@ impl Members {
             let (members, mut changed) = (halo.members().clone(), halo.membership_changed());
             async move {
                 loop {
-                    let seated = members.candidates(&me, None, false);
+                    let others = members.others(&me);
+                    let seated = others.into_iter().map(|other| other.key).collect();
                     order.send_modify(|order| reseated(order, seated, &me));
                     let unseats = changed.changed().await.is_err();
                     if unseats {

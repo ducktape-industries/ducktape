@@ -78,7 +78,7 @@ impl<S: Sender, V: Encode> WrappedSender<S, V> {
         self.sender.send(recipients, encoded, priority)
     }
 
-    /// Send a message to one peer with a stated outcome (see [`crate::LimitedSender::send_stated`]).
+    /// Send a message to one peer whose fate is stated (see [`crate::LimitedSender::send_stated`]).
     pub fn send_stated(
         &mut self,
         peer: S::PublicKey,
@@ -89,7 +89,7 @@ impl<S: Sender, V: Encode> WrappedSender<S, V> {
         self.sender.send_stated(peer, encoded, priority)
     }
 
-    /// Whether a link to `peer` carries stated delivery now (see [`crate::LimitedSender::states`]).
+    /// Whether a stated message reaches `peer` now (see [`crate::LimitedSender::states`]).
     pub fn states(&self, peer: &S::PublicKey) -> bool {
         self.sender.states(peer)
     }
@@ -157,13 +157,12 @@ impl<R: Receiver, V: Decode> WrappedReceiver<R, V> {
 
     /// Receive a message, decoded, or the fate of one of the channel's stated sends.
     pub async fn recv_stated(&mut self) -> Result<WrappedHeard<R::PublicKey, V>, R::Error> {
-        match self.receiver.recv_stated().await? {
-            Heard::Fate(fate) => Ok(WrappedHeard::Fate(fate)),
+        Ok(match self.receiver.recv_stated().await? {
+            Heard::Fate(fate) => WrappedHeard::Fate(fate),
             Heard::Message((pk, bytes), _) => {
-                let decoded = V::decode_cfg(bytes, &self.config);
-                Ok(WrappedHeard::Message((pk, decoded)))
+                WrappedHeard::Message((pk, V::decode_cfg(bytes, &self.config)))
             }
-        }
+        })
     }
 }
 
@@ -411,11 +410,6 @@ mod tests {
                 .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))
         }
 
-        async fn recv_stated(&mut self) -> Result<crate::Heard<Self::PublicKey>, Self::Error> {
-            let message = crate::Receiver::recv(self).await?;
-            Ok(crate::Heard::Message(message, crate::Delivery::none()))
-        }
-
         fn capacity(&self) -> NonZeroUsize {
             self.capacity
         }
@@ -438,11 +432,6 @@ mod tests {
                 .recv()
                 .await
                 .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))
-        }
-
-        async fn recv_stated(&mut self) -> Result<crate::Heard<Self::PublicKey>, Self::Error> {
-            let message = crate::Receiver::recv(self).await?;
-            Ok(crate::Heard::Message(message, crate::Delivery::none()))
         }
 
         fn capacity(&self) -> NonZeroUsize {

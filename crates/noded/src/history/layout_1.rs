@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use abi::{Outcome, Refusal, Root};
-use consensus::Anchor;
+use chain_frame::finalized::Anchor;
 use node::Block;
 
 use super::*;

@@ -7,6 +7,7 @@ mod parked;
 mod parking;
 mod preparing;
 pub mod protocol;
+pub mod query;
 mod reads;
 mod scheduling;
 mod snapshot;
@@ -55,7 +56,7 @@ pub use clock::{Inside, Ran};
 pub use crypto::serve as serve_crypto;
 pub use limits::Limits;
 pub use namespace::{
-    BLOBS, INDEXED_AT, LACKED_AT, NETWORK, PARKED, PROGRAMS, RECENT, RESERVED, SPENT,
+    BLOBS, INDEXED_AT, LACKED_AT, NETWORK, PARKED, PROGRAMS, RECENT, RESERVED, ROLES, SPENT,
     epoch_validators, place,
 };
 pub use parking::PAGE_FUEL;

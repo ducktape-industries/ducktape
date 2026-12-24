@@ -2,10 +2,7 @@ use crate::p2p::{score::Score, wire};
 use ahash::{AHashMap, AHashSet};
 use commonware_actor::{Feedback, Unreliable};
 use commonware_cryptography::PublicKey;
-use commonware_p2p::{
-    Fate, Link, Recipients, Refusal, Sender, Token,
-    utils::codec::{CheckedWrappedSender, WrappedSender},
-};
+use commonware_p2p::{Fate, Recipients, Sender, utils::codec::WrappedSender};
 use commonware_runtime::{
     Clock, Metrics,
     telemetry::metrics::{
@@ -20,6 +17,7 @@ use commonware_utils::{
 };
 use rand::RngExt as _;
 use rand_core::Rng;
+use stated_delivery::{Asked, Lost};
 use std::{
     collections::{VecDeque, hash_map::Entry},
     mem,
@@ -57,31 +55,6 @@ struct ActiveRequest<P, Key> {
     key: Key,
     peer: P,
     start: SystemTime,
-    /// Set when the request went out stated: it then waits for its answer or a fate, with no
-    /// deadline.
-    stated: Option<StatedRequest>,
-}
-
-/// A stated request's token, and the link the network queued it on once it says so.
-struct StatedRequest {
-    token: Token,
-    link: Option<Link>,
-}
-
-/// How a request went out.
-enum Sent {
-    /// Best-effort, retried when its deadline passes.
-    Timed,
-    /// Stated: the network tells its fate.
-    Stated(Token),
-}
-
-/// A fetch a fate ended, and when the engine asks for it again.
-pub enum Refetch<Key> {
-    /// At once: the request never reached the peer.
-    Now(Key),
-    /// After the retry pacing, as for a peer without the data.
-    Paced(Key),
 }
 
 /// Throughput scores of the latest tracked peer set in public-key order.
@@ -241,10 +214,8 @@ where
     active: PrioritySet<ID, SystemTime>,
     /// Request data for active requests (ID -> request details)
     requests: AHashMap<ID, ActiveRequest<P, Key>>,
-    /// Stated requests by token
-    tokens: AHashMap<Token, ID>,
-    /// Stated requests by the link they were queued on
-    queued: AHashMap<Link, AHashSet<ID>>,
+    /// The active requests sent stated, which wait for an answer or a fate and have no deadline.
+    asked: Asked<ID>,
 
     // Config
     /// Maximum wait for a response.
@@ -324,8 +295,7 @@ where
             request_id: None,
             active: PrioritySet::new(),
             requests: AHashMap::new(),
-            tokens: AHashMap::new(),
-            queued: AHashMap::new(),
+            asked: Asked::default(),
             fetch_timeout: config.fetch_timeout,
             pending: PrioritySet::new(),
             pending_sequence: 0,
@@ -397,37 +367,6 @@ where
             peers.push(self.participants.peers[index].0.clone());
         }
         peers
-    }
-
-    /// Sends a request on the peer's stated link.
-    fn send_stated<NetS: Sender<PublicKey = P>>(
-        sender: &mut WrappedSender<NetS, wire::Message<Key>>,
-        peer: &P,
-        message: &wire::Message<Key>,
-        priority: bool,
-    ) -> Option<Sent> {
-        match sender.send_stated(peer.clone(), message, priority) {
-            Ok(token) => Some(Sent::Stated(token)),
-            Err(why) => {
-                debug!(?peer, ?why, "stated send refused");
-                None
-            }
-        }
-    }
-
-    /// Sends a request best-effort.
-    fn send_timed<NetS: Sender<PublicKey = P>>(
-        checked: CheckedWrappedSender<'_, NetS, wire::Message<Key>>,
-        message: wire::Message<Key>,
-        priority: bool,
-    ) -> Option<Sent> {
-        match checked.send(message, priority) {
-            Unreliable::Outcome(Feedback::Ok | Feedback::Backoff) => Some(Sent::Timed),
-            feedback @ (Unreliable::Rejected | Unreliable::Outcome(Feedback::Closed)) => {
-                debug!(?feedback, "send failed");
-                None
-            }
-        }
     }
 
     /// Attempts to send a fetch request for a pending key.
@@ -506,7 +445,7 @@ where
                     }
                 };
 
-                // Attempt send: stated on a stated link, best-effort otherwise
+                // Attempt send
                 let id = self.request_id.unwrap_or_else(|| self.context.next_u64());
                 self.request_id = Some(id.wrapping_add(1));
                 let message = wire::Message {
@@ -515,21 +454,30 @@ where
                 };
                 let outcome = if stated {
                     drop(checked);
-                    Self::send_stated(sender, &peer, &message, self.priority_requests)
+                    match sender.send_stated(peer.clone(), &message, self.priority_requests) {
+                        Ok(token) => {
+                            self.asked.sent(id, token);
+                            Unreliable::new(Feedback::Ok)
+                        }
+                        Err(_) => Unreliable::Rejected,
+                    }
                 } else {
-                    Self::send_timed(checked, message, self.priority_requests)
+                    checked.send(message, self.priority_requests)
                 };
-                let Some(how) = outcome else {
-                    // Send was not handled, try next peer
-                    self.requests_sent.inc(Status::Dropped);
-                    continue;
-                };
-
-                // Success, so move from pending to active
-                self.requests_sent.inc(Status::Success);
-                let now = self.context.current();
-                sent = Some((key.clone(), id, peer, now, how));
-                break;
+                match outcome {
+                    Unreliable::Outcome(Feedback::Ok | Feedback::Backoff) => {
+                        // Success, so move from pending to active
+                        self.requests_sent.inc(Status::Success);
+                        let now = self.context.current();
+                        sent = Some((key.clone(), id, peer, now));
+                        break;
+                    }
+                    feedback @ (Unreliable::Rejected | Unreliable::Outcome(Feedback::Closed)) => {
+                        // Send was not handled, try next peer
+                        self.requests_sent.inc(Status::Dropped);
+                        debug!(?peer, ?feedback, "send failed");
+                    }
+                }
             }
             if sent.is_some() {
                 break;
@@ -538,30 +486,15 @@ where
 
         // Restore the pending queue before moving a successful request to active tracking.
         self.pending = pending;
-        if let Some((key, id, peer, start, how)) = sent {
+        if let Some((key, id, peer, start)) = sent {
             assert!(self.pending.remove(&key));
-            let stated = match how {
-                Sent::Timed => {
-                    let deadline = start
-                        .checked_add(self.fetch_timeout.get())
-                        .expect("time overflowed");
-                    self.active.put(id, deadline);
-                    None
-                }
-                Sent::Stated(token) => {
-                    self.tokens.insert(token, id);
-                    Some(StatedRequest { token, link: None })
-                }
-            };
-            self.requests.insert(
-                id,
-                ActiveRequest {
-                    key,
-                    peer,
-                    start,
-                    stated,
-                },
-            );
+            if !self.asked.holds(id) {
+                let deadline = start
+                    .checked_add(self.fetch_timeout.get())
+                    .expect("time overflowed");
+                self.active.put(id, deadline);
+            }
+            self.requests.insert(id, ActiveRequest { key, peer, start });
             return;
         }
 
@@ -576,13 +509,9 @@ where
 
     /// Retains only the fetches whose keys satisfy the predicate.
     pub fn retain(&mut self, predicate: impl Fn(&Key) -> bool) {
-        let ended: Vec<_> = self
-            .requests
-            .extract_if(|_, req| !predicate(&req.key))
-            .collect();
-        for (id, req) in ended {
+        for (id, _) in self.requests.extract_if(|_, req| !predicate(&req.key)) {
             self.active.remove(&id);
-            self.forget_stated(id, &req);
+            self.asked.forget(id);
         }
         self.pending.retain(&predicate);
         self.targets.retain(|k, _| predicate(k));
@@ -675,102 +604,6 @@ where
         Some(req.key)
     }
 
-    /// Removes the active request matching `id` and `peer`.
-    fn pop_request(&mut self, id: ID, peer: &P) -> Option<ActiveRequest<P, Key>> {
-        let req = match self.requests.entry(id) {
-            Entry::Occupied(entry) if &entry.get().peer == peer => entry.remove(),
-            _ => return None,
-        };
-        self.active.remove(&id);
-        self.forget_stated(id, &req);
-        Some(req)
-    }
-
-    /// Charges `peer` the wait since `start` plus the retry delay, for zero useful bytes.
-    fn charge(&mut self, peer: &P, start: SystemTime) {
-        let elapsed = self
-            .context
-            .current()
-            .duration_since(start)
-            .unwrap_or_default();
-        self.update_performance(peer, elapsed.saturating_add(self.retry_delay), 0);
-    }
-
-    /// Drops a stated request's token and its place on its link.
-    fn forget_stated(&mut self, id: ID, req: &ActiveRequest<P, Key>) {
-        let Some(stated) = &req.stated else {
-            return;
-        };
-        self.tokens.remove(&stated.token);
-        let Some(link) = stated.link else {
-            return;
-        };
-        if let Some(ids) = self.queued.get_mut(&link) {
-            ids.remove(&id);
-            if ids.is_empty() {
-                self.queued.remove(&link);
-            }
-        }
-    }
-
-    /// Takes in what the network says about a stated send or a stated link, and returns the
-    /// fetches it ended.
-    pub fn on_fate(&mut self, fate: Fate<P>) -> Vec<Refetch<Key>> {
-        match fate {
-            Fate::Queued { token, link, .. } => self.on_queued(token, link),
-            Fate::Refused { peer, token, why } => self.on_refused(&peer, token, why),
-            Fate::Ended { peer, link } => self.on_ended(&peer, link),
-            Fate::Credited { .. } => Vec::new(),
-        }
-    }
-
-    fn on_queued(&mut self, token: Token, link: Link) -> Vec<Refetch<Key>> {
-        let Some(&id) = self.tokens.get(&token) else {
-            return Vec::new();
-        };
-        if let Some(StatedRequest {
-            link: queued_on, ..
-        }) = self
-            .requests
-            .get_mut(&id)
-            .and_then(|req| req.stated.as_mut())
-        {
-            *queued_on = Some(link);
-            self.queued.entry(link).or_default().insert(id);
-        }
-        Vec::new()
-    }
-
-    fn on_refused(&mut self, peer: &P, token: Token, why: Refusal) -> Vec<Refetch<Key>> {
-        let Some(&id) = self.tokens.get(&token) else {
-            return Vec::new();
-        };
-        let Some(req) = self.pop_request(id, peer) else {
-            return Vec::new();
-        };
-        match why {
-            Refusal::NoSubchannel => {
-                self.charge(peer, req.start);
-                vec![Refetch::Paced(req.key)]
-            }
-            Refusal::NoLink | Refusal::NotStated | Refusal::Closed => vec![Refetch::Now(req.key)],
-        }
-    }
-
-    fn on_ended(&mut self, peer: &P, link: Link) -> Vec<Refetch<Key>> {
-        let Some(ids) = self.queued.remove(&link) else {
-            return Vec::new();
-        };
-        let mut ended = Vec::with_capacity(ids.len());
-        for id in ids {
-            if let Some(req) = self.pop_request(id, peer) {
-                self.charge(peer, req.start);
-                ended.push(Refetch::Now(req.key));
-            }
-        }
-        ended
-    }
-
     /// Processes a response from a peer.
     ///
     /// Removes the matching request and returns its key and network response time. For a data
@@ -785,7 +618,12 @@ where
     /// `reconcile()` call may remove that peer from the candidate pool for future sends, but it
     /// does not retroactively invalidate the in-flight request.
     pub fn pop_response(&mut self, id: ID, peer: &P) -> Option<(Key, Duration)> {
-        let req = self.pop_request(id, peer)?;
+        let req = match self.requests.entry(id) {
+            Entry::Occupied(entry) if &entry.get().peer == peer => entry.remove(),
+            _ => return None,
+        };
+        self.active.remove(&id);
+        self.asked.forget(id);
         let elapsed = self
             .context
             .current()
@@ -810,6 +648,24 @@ where
         let (key, elapsed) = self.pop_response(id, peer)?;
         self.update_performance(peer, elapsed.saturating_add(self.retry_delay), 0);
         Some(key)
+    }
+
+    /// Takes what the network says of a stated send and returns the keys whose request it lost.
+    ///
+    /// A peer that was reached is charged as [`Self::pop_missing`] charges it.
+    pub fn on_fate(&mut self, fate: &Fate<P>) -> Vec<(Key, Lost)> {
+        let mut lost = Vec::new();
+        for (id, how) in self.asked.told(fate) {
+            let Some((key, elapsed)) = self.pop_response(id, fate.peer()) else {
+                continue;
+            };
+            if how != Lost::Unsent {
+                let charged = elapsed.saturating_add(self.retry_delay);
+                self.update_performance(fate.peer(), charged, 0);
+            }
+            lost.push((key, how));
+        }
+        lost
     }
 
     /// Reconciles the peers available to future fetches with the latest tracked peer set.
@@ -1011,19 +867,6 @@ mod tests {
                 recipients,
             })
         }
-
-        fn send_stated(
-            &mut self,
-            _: Self::PublicKey,
-            _: impl Into<IoBufs> + Send,
-            _: bool,
-        ) -> Result<Token, Refusal> {
-            Err(Refusal::NotStated)
-        }
-
-        fn states(&self, _: &Self::PublicKey) -> bool {
-            false
-        }
     }
 
     // Mock sender that succeeds
@@ -1062,55 +905,6 @@ mod tests {
                 sender: &mut self.0,
                 recipients,
             })
-        }
-
-        fn send_stated(
-            &mut self,
-            _: Self::PublicKey,
-            _: impl Into<IoBufs> + Send,
-            _: bool,
-        ) -> Result<Token, Refusal> {
-            Err(Refusal::NotStated)
-        }
-
-        fn states(&self, _: &Self::PublicKey) -> bool {
-            false
-        }
-    }
-
-    // Mock sender whose stated sends each take the next token, while its links state
-    #[derive(Default, Clone, Debug)]
-    struct StatedMockSender {
-        inner: SuccessMockSenderInner,
-        next: Arc<std::sync::atomic::AtomicU64>,
-        unstated: Arc<std::sync::atomic::AtomicBool>,
-    }
-
-    impl LimitedSender for StatedMockSender {
-        type PublicKey = PublicKey;
-        type Checked<'a> = CheckedSender<'a, SuccessMockSenderInner>;
-
-        fn check(
-            &mut self,
-            recipients: Recipients<Self::PublicKey>,
-        ) -> Result<Self::Checked<'_>, SystemTime> {
-            Ok(CheckedSender {
-                sender: &mut self.inner,
-                recipients,
-            })
-        }
-
-        fn send_stated(
-            &mut self,
-            _: Self::PublicKey,
-            _: impl Into<IoBufs> + Send,
-            _: bool,
-        ) -> Result<Token, Refusal> {
-            Ok(self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
-        }
-
-        fn states(&self, _: &Self::PublicKey) -> bool {
-            !self.unstated.load(std::sync::atomic::Ordering::Relaxed)
         }
     }
 
@@ -1167,19 +961,6 @@ mod tests {
                 recipients,
             })
         }
-
-        fn send_stated(
-            &mut self,
-            _: Self::PublicKey,
-            _: impl Into<IoBufs> + Send,
-            _: bool,
-        ) -> Result<Token, Refusal> {
-            Err(Refusal::NotStated)
-        }
-
-        fn states(&self, _: &Self::PublicKey) -> bool {
-            false
-        }
     }
 
     fn create_test_fetcher(context: Context) -> Fetcher<Context, PublicKey, MockKey> {
@@ -1226,7 +1007,6 @@ mod tests {
                 key,
                 peer,
                 start: now,
-                stated: None,
             },
         );
     }
@@ -1263,132 +1043,6 @@ mod tests {
         assert_eq!(fetcher.len_active(), 1);
         let (&id, req) = fetcher.requests.iter().next().unwrap();
         (id, req.peer.clone())
-    }
-
-    /// A fetcher with one peer, and a sender whose links all carry stated requests.
-    fn stated_fetcher(
-        context: Context,
-    ) -> (
-        Fetcher<Context, PublicKey, MockKey>,
-        WrappedSender<StatedMockSender, wire::Message<MockKey>>,
-        PublicKey,
-    ) {
-        let sender = WrappedSender::new(StatedMockSender::default());
-        let mut fetcher = create_test_fetcher(context);
-        let me = PrivateKey::from_seed(0).public_key();
-        let peer = PrivateKey::from_seed(1).public_key();
-        fetcher.reconcile(&[me, peer.clone()]);
-        (fetcher, sender, peer)
-    }
-
-    fn keys(refetches: Vec<Refetch<MockKey>>) -> Vec<(bool, MockKey)> {
-        refetches
-            .into_iter()
-            .map(|refetch| match refetch {
-                Refetch::Now(key) => (true, key),
-                Refetch::Paced(key) => (false, key),
-            })
-            .collect()
-    }
-
-    #[test]
-    fn a_stated_fetch_has_no_deadline_and_is_never_asked_again_while_it_waits() {
-        Runner::default().start(|context| async move {
-            let (mut fetcher, mut sender, peer) = stated_fetcher(context);
-            fetcher.add_ready(MockKey(1));
-            let (id, _) = send_next(&mut fetcher, &mut sender);
-            assert_eq!(fetcher.get_active_deadline(), None);
-            assert!(fetcher.pop_active().is_none());
-            assert!(
-                fetcher
-                    .on_fate(Fate::Queued {
-                        peer: peer.clone(),
-                        token: 0,
-                        link: 3
-                    })
-                    .is_empty()
-            );
-            assert_eq!(fetcher.get_pending_deadline(), None);
-            assert!(fetcher.pop_response(id, &peer).is_some());
-            assert!(fetcher.on_fate(Fate::Ended { peer, link: 3 }).is_empty());
-        });
-    }
-
-    #[test]
-    fn a_refused_stated_fetch_is_asked_again() {
-        Runner::default().start(|context| async move {
-            let (mut fetcher, _, peer) = stated_fetcher(context.child("fetcher"));
-            let mock = StatedMockSender::default();
-            let unstated = mock.unstated.clone();
-            let mut sender = WrappedSender::new(mock);
-            fetcher.add_ready(MockKey(1));
-            fetcher.fetch(&mut sender);
-            fetcher.add_ready(MockKey(2));
-            fetcher.fetch(&mut sender);
-
-            let refused = fetcher.on_fate(Fate::Refused {
-                peer: peer.clone(),
-                token: 0,
-                why: Refusal::NoSubchannel,
-            });
-            assert_eq!(keys(refused), vec![(false, MockKey(1))]);
-
-            let refused = fetcher.on_fate(Fate::Refused {
-                peer: peer.clone(),
-                token: 1,
-                why: Refusal::NoLink,
-            });
-            assert_eq!(keys(refused), vec![(true, MockKey(2))]);
-            assert_eq!(fetcher.len_active(), 0);
-
-            // The network says the link no longer states, so the next request goes best-effort
-            // with a deadline.
-            unstated.store(true, std::sync::atomic::Ordering::Relaxed);
-            fetcher.add_ready(MockKey(2));
-            fetcher.fetch(&mut sender);
-            assert!(fetcher.get_active_deadline().is_some());
-        });
-    }
-
-    #[test]
-    fn an_ended_link_asks_again_only_what_was_queued_on_it() {
-        Runner::default().start(|context| async move {
-            let (mut fetcher, mut sender, peer) = stated_fetcher(context);
-            for key in [1, 2] {
-                fetcher.add_ready(MockKey(key));
-                fetcher.fetch(&mut sender);
-            }
-            assert!(
-                fetcher
-                    .on_fate(Fate::Queued {
-                        peer: peer.clone(),
-                        token: 0,
-                        link: 3
-                    })
-                    .is_empty()
-            );
-
-            let ended = fetcher.on_fate(Fate::Ended {
-                peer: peer.clone(),
-                link: 3,
-            });
-            assert_eq!(keys(ended), vec![(true, MockKey(1))]);
-            assert_eq!(fetcher.len_active(), 1);
-
-            // The other request is queued on the next link, which ending later asks it again.
-            assert!(
-                fetcher
-                    .on_fate(Fate::Queued {
-                        peer: peer.clone(),
-                        token: 1,
-                        link: 4
-                    })
-                    .is_empty()
-            );
-            let ended = fetcher.on_fate(Fate::Ended { peer, link: 4 });
-            assert_eq!(keys(ended), vec![(true, MockKey(2))]);
-            assert_eq!(fetcher.len_active(), 0);
-        });
     }
 
     #[test]
@@ -3515,19 +3169,6 @@ mod tests {
                 sender: self,
                 recipients,
             })
-        }
-
-        fn send_stated(
-            &mut self,
-            _: Self::PublicKey,
-            _: impl Into<IoBufs> + Send,
-            _: bool,
-        ) -> Result<Token, Refusal> {
-            Err(Refusal::NotStated)
-        }
-
-        fn states(&self, _: &Self::PublicKey) -> bool {
-            false
         }
     }
 

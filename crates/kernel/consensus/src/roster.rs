@@ -5,7 +5,6 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
-use commonware_codec::{Copying, DecodeExt as _};
 use commonware_consensus::simplex::scheme::ed25519::Scheme;
 use commonware_consensus::types::Epoch;
 use commonware_cryptography::certificate::{Provider, Scheme as _, Scoped};
@@ -98,17 +97,6 @@ impl Provider for Roster {
         };
         Some(scheme)
     }
-}
-
-/// The seat set of an epoch from the keys its validators program answers
-/// `Validators` with; never from its `Members`, which hold residents too.
-pub fn validators_of(keys: &[Vec<u8>]) -> Option<Set<PublicKey>> {
-    let keys: Vec<PublicKey> = keys
-        .iter()
-        .map(|key| PublicKey::decode(Copying(key.as_slice())))
-        .collect::<Result<_, _>>()
-        .ok()?;
-    Set::try_from(keys).ok()
 }
 
 #[cfg(test)]

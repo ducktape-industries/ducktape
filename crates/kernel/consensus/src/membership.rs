@@ -1,4 +1,8 @@
 use abi::Root;
+use abi::chain::Tip;
+use chain_frame::block::Settled;
+use chain_frame::finalized::{Anchor, Certificate, validators_of};
+use clock::Context;
 use commonware_consensus::simplex::Listening;
 use commonware_cryptography::certificate::Scheme as _;
 use commonware_cryptography::ed25519::PublicKey;
@@ -7,19 +11,16 @@ use commonware_runtime::Handle;
 use commonware_utils::ordered::Set;
 use futures::StreamExt as _;
 use futures::channel::mpsc;
-use host::Tip;
-use node::Settled;
 
-use crate::anchor::Anchor;
 use crate::catchup::{self, Signal};
 use crate::chain::{Chain, Opening};
 use crate::engine::{Engine, Epoch, Swept, floor, kept_from, sweep, swept};
 use crate::lanes::{EngineMux, Lanes};
 use crate::marshal::{Marshal, MarshalMailbox};
 use crate::pace::{Kept, Pace};
-use crate::roster::{Roster, validators_of};
+use crate::roster::Roster;
 use crate::votes::Votes;
-use crate::{Cadence, Context, Network};
+use crate::{Cadence, Network};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -121,6 +122,10 @@ where
 
     pub fn anchored(&mut self, anchor: Anchor) {
         self.anchor = anchor;
+    }
+
+    pub fn goes_on_from(&self, certificate: Certificate) {
+        self.marshal.set_floor(certificate);
     }
 
     /// The finalize votes the engines this membership seats hear.

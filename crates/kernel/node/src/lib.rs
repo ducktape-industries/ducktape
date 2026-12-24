@@ -1,4 +1,3 @@
-mod clock;
 mod flushes;
 mod mempool;
 pub mod pool;

@@ -42,9 +42,9 @@ enum Asking {
 type Asker = oneshot::Sender<Result<Heard>>;
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct Heard {
-    pub(super) status: StatusCode,
-    pub(super) body: Vec<u8>,
+struct Heard {
+    status: StatusCode,
+    body: Vec<u8>,
 }
 
 struct Released {
@@ -108,15 +108,16 @@ impl Session {
         Ok((Released { asks, pinned_by }, answer))
     }
 
-    pub(super) async fn asked(
+    pub(super) async fn asked<T: borsh::BorshDeserialize>(
         &self,
         client: &Client,
         route: SessionRoute,
         pass: Option<String>,
         body: Vec<u8>,
-    ) -> Result<Heard> {
+    ) -> Result<T> {
         let (_, answer) = self.asking(client, route, pass, body).await?;
-        answer.await.map_err(|_| Error::Closed)?
+        let heard = answer.await.map_err(|_| Error::Closed)??;
+        read_as(heard.status, &heard.body)
     }
 
     pub(super) async fn pinned(
@@ -137,12 +138,6 @@ impl Session {
             pinned: pinned?,
             _held: Box::new((held, self.clone())),
         })
-    }
-}
-
-impl Heard {
-    pub(super) fn answered<T: borsh::BorshDeserialize>(self) -> Result<T> {
-        read_as(self.status, &self.body)
     }
 }
 

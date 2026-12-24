@@ -213,12 +213,13 @@ mod network;
 mod types;
 
 pub use crate::authenticated::{
-    channels::{Declared, Error, Receiver, Sender},
+    channels::{Error, Receiver, Sender},
     max_size,
 };
 pub use actors::tracker::Oracle;
 pub use config::Config;
 pub use network::Network;
+pub use stated_delivery::Declared;
 
 #[cfg(test)]
 mod tests {
@@ -2232,7 +2233,7 @@ mod tests {
             let _handle = router.start(channels);
 
             let slow_peer = ed25519::PrivateKey::from_seed(0).public_key();
-            let (slow_relay, _slow_receivers, _) =
+            let (slow_relay, _slow_receivers) =
                 Relay::new(context.child("slow_relay"), NZUsize!(10));
             assert!(
                 mailbox.ready(slow_peer, slow_relay).await.is_some(),
@@ -2240,7 +2241,7 @@ mod tests {
             );
 
             let fast_peer = ed25519::PrivateKey::from_seed(1).public_key();
-            let (fast_relay, mut fast_receivers, _) =
+            let (fast_relay, mut fast_receivers) =
                 Relay::new(context.child("fast_relay"), NZUsize!(100));
             assert!(
                 mailbox.ready(fast_peer, fast_relay).await.is_some(),
