@@ -278,6 +278,18 @@ A network's move to a new core follows `node-roll/README.md`: what is published,
   alone, answers their `fsync` and `fdatasync` at once. No test can tell: one that kills a process and
   opens its store again reads the kernel's page cache, which outlives the process.
 
+## The tests' runner
+
+- `beside.py AT_ONCE PRELOAD COMMAND...`, called by `.forge/workflows/gates.toml`'s `tests`, runs a
+  `cargo test` command's test programs `AT_ONCE` at a time once the command is over, each with the library
+  `PRELOAD` loaded. cargo runs them one after another, and most of them leave most of the machine idle. For
+  that one command the script makes itself cargo's runner (`CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER`):
+  called by cargo it writes down a test program's folder, environment and arguments and answers that it
+  passed, and runs a documentation test where cargo asks, since rustdoc deletes that program right after. The
+  programs are not handed the runner, so a test that calls cargo itself gets cargo's own behaviour. A
+  program's words come out whole as it ends. The run fails if the command or any program failed, and names
+  them on its last lines. `beside-test.py` drives it with a stand-in for cargo.
+
 ## Worktrees
 
 - `worktree-clean.sh` — removes task worktrees whose work is on

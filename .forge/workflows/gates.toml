@@ -7,7 +7,7 @@
 # unit and boundary test of the workspace on a slot whose sandbox gives a run UDP and Unix sockets
 # of its own (udp) and whose machine is fast (merge), since the whole line waits for it. tests builds through the rust toolchain's target-used and ends with its sweep, so its
 # cache line keeps only the units that build used (ops/README.md), and its test programs wait for no
-# disk to confirm a write (ops/unsynced.c). The macOS clippy is
+# disk to confirm a write (ops/unsynced.c) and run eight at once (ops/beside.py). The macOS clippy is
 # lint.toml's, which runs in the merge line and on a change's heads. The check that every target compiles
 # is compile.toml's, which runs on a change's heads and on main and never in the merge line, where tests
 # compiles the same targets.
@@ -44,5 +44,5 @@ id = "tests"
 runs-on = ["udp", "merge"]
 image = "rust-1.96.1"
 steps = ["cc -shared -fPIC -o \"$TMPDIR/unsynced.so\" ops/unsynced.c", """
-CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="env LD_PRELOAD=$TMPDIR/unsynced.so" target-used cargo test --workspace --locked --no-fail-fast
+python3 ops/beside.py 8 "$TMPDIR/unsynced.so" target-used cargo test --workspace --locked --no-fail-fast
 """, "target-used sweep"]

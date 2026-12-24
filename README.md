@@ -4583,7 +4583,9 @@ so a network rules `merge` on the slots of its fastest machines alone. It builds
 Its test programs have their `fsync` and `fdatasync` answered at once by `ops/unsynced.c`: a disk
 may confirm fewer than a hundred writes a second, the stores the tests open wait for thousands, and
 every file they write is deleted with the run. cargo and rustc, which write the cache line, wait
-for the disk as ever, and so does a test you run yourself.
+for the disk as ever, and so does a test you run yourself. The programs run eight at once
+(`ops/beside.py`), each one's words whole and as it ended, so a test shares its machine with other
+programs' tests as well as with its own program's.
 `.forge/workflows/lint.toml` runs there too, and on each change opened or given a new head, so its
 author sees a red before asking to merge. Its `macos` runs
 clippy with `-D warnings` over what the macOS release builds (`node-bin` and `halo-bin`, with
