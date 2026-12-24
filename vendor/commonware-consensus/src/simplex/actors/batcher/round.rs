@@ -422,6 +422,17 @@ impl<
         self.votes.has_nullify(signer)
     }
 
+    /// Returns whether so many participants refused the view that those left
+    /// are fewer than a quorum, so that no notarization can form.
+    pub fn is_quorum_out_of_reach(&self) -> bool {
+        let participants = self.verifier.participants();
+        let left = (0..participants.len())
+            .map(Participant::from_usize)
+            .filter(|&participant| !self.votes.has_refused(participant))
+            .count();
+        left < participants.quorum::<N3f1>() as usize
+    }
+
     /// Returns whether `participant` has not voted for `proposal` locally.
     ///
     /// Uses tracker membership, including compact state, because verification stops

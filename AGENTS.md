@@ -85,6 +85,13 @@ under `ops/`.
   than a wire message's, and a change to its shape raises its `LAYOUT` and reads the
   earlier ones in `older`. The committed bytes of an earlier layout or ledger are never
   written again. README.md lists the records, and the files and rows outside this and why.
+- A core keeps a workspace openable by the core before it until a protocol version that
+  one does not execute begins, or, where none does, until the network votes the core
+  after it: a core that does not work goes back to the one before
+  (`node_home::adopted::moves`), which has to open what is on the disk. So a new
+  `LAYOUT`, store or index is written from that block on or beside the old one,
+  never in its place at open. `crates/kernel/stored/src/tests.rs` fails on a record whose
+  `LAYOUT` was raised without that.
 - Every route and message of `/v1` is written once, in `crates/node-wire`, over
   `abi`, borsh and serde alone so a browser app links it. A client that reads a node
   depends on that crate; it never writes a layout of its own, which compiles

@@ -3,7 +3,6 @@ use abi::chain::Tip;
 use chain_frame::block::Settled;
 use chain_frame::finalized::{Anchor, Certificate, validators_of};
 use clock::Context;
-use commonware_consensus::simplex::Listening;
 use commonware_cryptography::certificate::Scheme as _;
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_p2p::{Blocker, Receiver, Sender};
@@ -54,7 +53,6 @@ pub struct Membership<E: Context, S: Sender, R: Receiver, B, C> {
     chain: C,
     votes: Votes,
     seen: Kept,
-    listening: Listening<PublicKey>,
     engine: Option<Engine>,
     held: Option<u64>,
     swept: Option<Swept<E>>,
@@ -107,7 +105,6 @@ where
             chain,
             votes: Votes::default(),
             seen: Kept::default(),
-            listening: Listening::default(),
             engine: None,
             held: Some(marshal.held()),
             swept: None,
@@ -181,6 +178,7 @@ where
     ) -> Result<Standing, Error> {
         let Some((scheme, standing)) = self.roster.standing(epoch) else {
             self.engine = None;
+            self.lanes.leave();
             self.votes.clear();
             return Ok(Standing::Follower);
         };
@@ -200,7 +198,7 @@ where
         let lanes = self.lanes.register(epoch).await;
         self.engine = None;
         self.swept = Some(sweep(&self.context, &self.partition, record, epoch).await);
-        self.votes.seat(scheme.participants());
+        self.votes.seat(scheme.participants(), cadence);
         self.engine = Some(Engine::start(
             self.context.child("engine").with_attribute("epoch", epoch),
             &self.partition,
@@ -213,7 +211,7 @@ where
                 votes: self.votes.clone(),
                 opening,
                 pace: Pace::keeping(cadence, self.seen.clone()),
-                listening: self.listening.clone(),
+                listening: self.votes.listening(),
             },
             lanes,
             &self.marshal,

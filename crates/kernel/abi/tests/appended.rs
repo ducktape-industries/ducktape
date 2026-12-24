@@ -290,19 +290,42 @@ fn the_halo_carrier_holds_rows_a_later_build_grew_at_tag_six() {
 
 #[test]
 fn what_a_process_runs_is_carried_whole_when_a_later_build_grew_it() {
-    use abi::carrier::{Runs, halo, valset};
-    use abi::open::Open;
+    use abi::carrier::{Runs, WentBack, halo, valset};
+    use abi::open::{Later, Open};
 
+    let runs = |leaves, went_back| Runs {
+        commit: Some(BlobId::Sha1([2; 20])),
+        core: None,
+        protocol: 5,
+        leaves: Later(leaves),
+        went_back: Later(went_back),
+    };
+    let back = WentBack {
+        core: BlobId::Sha1([3; 20]),
+        decision: Some(4),
+        why: "no".to_owned(),
+    };
     let earlier = [&[1, 1][..], &[2; 20], &[0], &number(5)].concat();
-    let grown = [&earlier[..], &[1]].concat();
-    for bytes in [earlier, grown] {
+    let leaving = [&earlier[..], &[1], &number(4)].concat();
+    let returned = [
+        &earlier[..],
+        &[0, 1, 1],
+        &[3; 20],
+        &[1],
+        &number(4),
+        &framed(b"no"),
+    ]
+    .concat();
+    let grown = [&returned[..], &[1]].concat();
+    let told = [
+        (earlier, runs(None, None)),
+        (leaving, runs(Some(4), None)),
+        (returned, runs(None, Some(back.clone()))),
+        (grown, runs(None, Some(back))),
+    ];
+    for (bytes, read) in told {
         let told = Open::carried(bytes.clone());
-        let runs = Runs {
-            commit: Some(BlobId::Sha1([2; 20])),
-            core: None,
-            protocol: 5,
-        };
-        assert_eq!(told.read(), Some(runs));
+        assert_eq!(told.read(), Some(read));
         let sent = framed(&bytes);
         let answered = [&[1][..], &sent].concat();
         assert_eq!(

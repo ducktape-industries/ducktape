@@ -6,6 +6,8 @@ mod mcp;
 #[cfg(unix)]
 mod service;
 mod told;
+#[cfg(unix)]
+mod voted;
 #[cfg(test)]
 mod written;
 
@@ -30,7 +32,7 @@ use futures::StreamExt as _;
 use host::Layer;
 use keyscheme::Signer;
 use node::{Frame, Preconfirm, Signing as _, Steady};
-use node_home::adopted::{self, Role, Stayed};
+use node_home::adopted::{self, Role, Stayed, moves};
 use node_home::{End, Hold, Holder};
 use noded::signalled;
 use noded::wire::{Admin, HaloDoor, OnRouter, Status, Submitted};
@@ -173,6 +175,15 @@ enum Verb {
         about = "print the node's height, tip, root, epoch and identity, and what its router opened to it"
     )]
     Status,
+    #[cfg(unix)]
+    #[command(
+        about = "print the cores the network votes on, the one it adopted last, how far its \
+                 validators are with it, and where this workspace's node and halo are, as JSON"
+    )]
+    Core {
+        #[command(subcommand)]
+        verb: Option<voted::CoreVerb>,
+    },
     #[command(
         about = "submit a signed frame to the pool; the payload is borsh bytes, from a file or \
                  stdin, as `encode --raw` writes them. With \
@@ -923,6 +934,17 @@ enum ProtocolVote {
 }
 
 impl ProtocolVote {
+    fn begins_where_no_node_says_what_it_runs(&self) -> Option<u64> {
+        match self {
+            Self::Upgrade {
+                previous_version,
+                next_version,
+                ..
+            } if *previous_version < abi::version::Version::Running as u64 => Some(*next_version),
+            _ => None,
+        }
+    }
+
     fn motion(self, status: &Status) -> Result<serde_json::Value, String> {
         Ok(match self {
             Self::Import { history, requested } => {
@@ -1330,6 +1352,7 @@ fn end_of(
     hold: &Hold,
     ran: Result<(), Stopped>,
 ) -> (End, Result<(), String>) {
+    keeps_how_it_ended(workspace, &ran);
     match ran {
         Ok(()) => (End::Asked, Ok(())),
         Err(Stopped::Lost(said)) => (End::Lost { said: said.clone() }, Err(said)),
@@ -1341,6 +1364,23 @@ fn end_of(
                 Stayed::Failed(said) => (End::Failed { said: said.clone() }, Err(said)),
             }
         }
+    }
+}
+
+fn keeps_how_it_ended(workspace: &Workspace, ran: &Result<(), Stopped>) {
+    let dir = workspace.dir();
+    let kept = match ran {
+        Ok(()) => moves::stops(dir, Role::Node),
+        Err(Stopped::Lost(said) | Stopped::Failed(said)) => moves::fails(dir, Role::Node, said),
+        Err(Stopped::Outdated(_)) => Ok(()),
+    };
+    if let Err(error) = kept {
+        tracing::error!(
+            target: "ducktape::node",
+            event = "core_unmarked",
+            %error,
+            "the workspace does not keep how this core ended"
+        );
     }
 }
 
@@ -1512,6 +1552,8 @@ fn client(workspace: &Workspace, node: Option<String>) -> Result<Client, String>
 
 async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), String> {
     match verb {
+        #[cfg(unix)]
+        Verb::Core { verb } => voted::talk(workspace, client, verb).await,
         Verb::Status => {
             let status = client.status().await.sentence()?;
             println!("network   {}", status.network);
@@ -2220,10 +2262,7 @@ async fn motion(workspace: &Workspace, client: &Client, verb: VoteVerb) -> Resul
         VoteVerb::Queries { policy } => {
             plain(serde_json::json!({ "queries": { "policy": policy.spoken() } }))
         }
-        VoteVerb::Protocol(vote) => {
-            let status = client.status().await.sentence()?;
-            plain(vote.motion(&status)?)
-        }
+        VoteVerb::Protocol(vote) => plain(scheduled(workspace, client, vote).await?),
         VoteVerb::Programs(ProgramsVote::ScheduleOver { set, .. }) => {
             let status = client.status().await.sentence()?;
             let interface = json::of_role(workspace, client, &status, role::PROGRAMS).await?;
@@ -2234,6 +2273,56 @@ async fn motion(workspace: &Workspace, client: &Client, verb: VoteVerb) -> Resul
             declared(serde_json::from_slice(&bytes(motion)?).sentence()?)?
         }
     })
+}
+
+async fn scheduled(
+    workspace: &Workspace,
+    client: &Client,
+    vote: ProtocolVote,
+) -> Result<serde_json::Value, String> {
+    let unheard = vote.begins_where_no_node_says_what_it_runs();
+    let status = client.status().await.sentence()?;
+    let motion = vote.motion(&status)?;
+    let Some(version) = unheard else {
+        return Ok(motion);
+    };
+    let voter = workspace.identity().sentence()?;
+    if status.identity != voter.public_key() {
+        return Err(format!(
+            "the vote says that your own node executes version {version}, and another node answers here: vote through the node of this workspace"
+        ));
+    }
+    let node = client.build().await.sentence()?;
+    this_node_executes(version, node.as_deref(), node_home::build_commit())?;
+    let valset = json::of_role(workspace, client, &status, role::VALIDATORS).await?;
+    let vouched = serde_json::json!({ "upgrade_vouched": motion["upgrade"] });
+    let knows_it = valset
+        .encode_op(&serde_json::json!({ "vote": vouched }))
+        .is_ok();
+    Ok(match knows_it {
+        true => vouched,
+        false => motion,
+    })
+}
+
+fn this_node_executes(version: u64, node: Option<&str>, ours: Option<&str>) -> Result<(), String> {
+    let (Some(node), Some(ours)) = (node, ours) else {
+        return Err(format!(
+            "the vote says that your node executes version {version}, and a build that names no commit cannot be told from another: build ducktape with DUCKTAPE_COMMIT set and run your node on it"
+        ));
+    };
+    if node != ours {
+        return Err(format!(
+            "the vote says that your node executes version {version}, and your node runs {node} while this ducktape was built from {ours}: vote with the ducktape your node runs"
+        ));
+    }
+    let newest = host::protocol::CURRENT;
+    if version > newest {
+        return Err(format!(
+            "your node executes versions up to {newest} and would stop at version {version}: update it first"
+        ));
+    }
+    Ok(())
 }
 
 fn declared(json: serde_json::Value) -> Result<Motion, String> {
@@ -2924,6 +3013,31 @@ mod tests {
                 "next": { "version": 2, "from": 640 },
             } }))
         );
+    }
+
+    #[test]
+    fn a_vote_vouches_only_for_a_node_that_runs_this_build_and_executes_the_version() {
+        let newest = host::protocol::CURRENT;
+        let executes = super::this_node_executes;
+        assert_eq!(executes(newest, Some("a1"), Some("a1")), Ok(()));
+        let older = executes(newest, Some("b2"), Some("a1")).unwrap_err();
+        assert!(older.contains("your node runs b2"), "{older}");
+        for (node, ours) in [(None, None), (None, Some("a1")), (Some("a1"), None)] {
+            let unnamed = executes(newest, node, ours).unwrap_err();
+            assert!(unnamed.contains("names no commit"), "{unnamed}");
+        }
+        assert!(executes(newest + 1, Some("a1"), Some("a1")).is_err());
+
+        let running = abi::version::Version::Running as u64;
+        let vote = |previous_version| super::ProtocolVote::Upgrade {
+            previous_version,
+            previous_from: 0,
+            next_version: newest,
+            next_from: 640,
+        };
+        let vouches = |from| vote(from).begins_where_no_node_says_what_it_runs();
+        assert_eq!(vouches(running - 1), Some(newest));
+        assert_eq!(vouches(running), None);
     }
 
     #[test]

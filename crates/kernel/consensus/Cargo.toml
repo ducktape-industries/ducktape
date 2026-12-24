@@ -24,6 +24,7 @@ zstd = { workspace = true }
 futures = { workspace = true }
 rand_core = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true, features = ["sync"] }
 tracing = { workspace = true }
 
 [features]

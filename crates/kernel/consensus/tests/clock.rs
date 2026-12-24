@@ -133,7 +133,12 @@ fn app(validators: usize) -> App<Ctx, Dating> {
         first: 0,
         settled: None,
     };
-    App::new(chain, Pace::new(cadence()).among(validators), unsettled)
+    App::new(
+        chain,
+        Pace::new(cadence()).among(validators),
+        unsettled,
+        consensus::Votes::default(),
+    )
 }
 
 fn read(context: &Ctx) -> u64 {
@@ -471,14 +476,14 @@ fn a_clock_still_a_day_ahead_that_founded_the_network_holds_nothing_up() {
     goes_on(DAY, DAY, 0);
 }
 
-/// Whether blocks go on where the leader of the second view stops as it begins, and the first of
-/// four validators has its clock set back a day at `corrected`.
 fn blocks_go_on(waits: Waits, corrected: u64) -> bool {
     deterministic::Runner::timed(Duration::from_secs(600)).start(|context| async move {
         let genesis = Block::genesis(NETWORK, 0);
         let clock = Clock::ahead(DAY, waits);
         let mut clocks = vec![Clock::on_time(); 4];
-        clocks[0] = clock.clone();
+        for set_back in [0, 3] {
+            clocks[set_back] = clock.clone();
+        }
         let (mut seats, mut deliveries) = found(&context, &genesis, &clocks).await;
         let mut delivered = deliveries.remove(0);
         let corrected = UNIX_EPOCH + Duration::from_millis(corrected);

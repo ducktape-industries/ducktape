@@ -25,6 +25,7 @@ mod history;
 mod home;
 mod known;
 mod lane_call;
+mod leaving;
 mod link;
 pub mod live;
 mod loans;
@@ -329,6 +330,7 @@ pub struct Daemon<E: Context> {
     mesh: link::Carrying,
     /// Each validator's newest finalize vote, as a height (`network.rs`).
     votes: Votes,
+    leaves: watch::Sender<Option<leaving::Word>>,
     halo_self: watch::Sender<wire::HaloSelf>,
     halo_door: Option<door::Told>,
     node_halo: watch::Sender<node_halo::NodeHalo>,
@@ -364,6 +366,11 @@ impl<E: Context> Daemon<E> {
             identity: &self.identity,
             readers: &self.readers,
         }
+    }
+
+    pub(crate) fn validates(&self, epoch: u64) -> Result<bool> {
+        let seated = self.view()?.source().epoch_validators(epoch)?;
+        Ok(seated.is_some_and(|seated| seated.contains(&self.identity.to_vec())))
     }
 
     pub(crate) fn now(&self) -> u64 {

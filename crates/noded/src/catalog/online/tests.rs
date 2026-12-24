@@ -495,6 +495,11 @@ fn published_core(served: &Served, url: &str, halo_blob: Option<&str>) -> (BlobI
         "time": BUILT,
         "binaries": { "linux-x86_64": named("node", node, Some(node_blob)) },
         "halo": { "linux-x86_64": named("halo", halo, halo_blob) },
+        "source": {
+            "repository": "duck://net/forge/core",
+            "executes": 12,
+            "inputs": { "DUCKTAPE_PUBLISHED": "ab" },
+        },
     });
     publish(served, signed(&signer(), RELEASE_NS, &manifest.to_string()));
     let mut files = served.files.lock().unwrap();
@@ -521,6 +526,15 @@ async fn the_channels_core_is_offered_as_blobs_and_put_from_what_was_taken() {
         let back = online.core(&[], built, held_none).await.unwrap();
         assert!(back.platforms.is_empty(), "{built:?}");
     }
+    let source = online.core_source().await.unwrap().unwrap();
+    assert_eq!(Some(source.commit), offer.commit);
+    assert_eq!(source.repository, "duck://net/forge/core");
+    assert_eq!(source.executes, 12);
+    let read = abi::protocol::Input {
+        name: "DUCKTAPE_PUBLISHED".to_owned(),
+        value: "ab".to_owned(),
+    };
+    assert_eq!(source.inputs, vec![read]);
     assert_eq!(offered.len(), 1);
     assert_eq!(offered[0].name, "linux-x86_64");
     assert_eq!((offered[0].node.blob, offered[0].node.len), (node, 6));

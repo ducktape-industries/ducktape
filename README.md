@@ -490,7 +490,9 @@ block it is due at.
 Below protocol version 4 (`abi::version::Version::ValidatorsAnswer`) the
 epoch's assigned member (`reads::assigned` over all members, invited ones
 included) alone answers, as those blocks ran. A network that ran before a version
-moves to it by its validators' vote (valset's `Upgrade`).
+moves to it by its validators' vote. From `Version::Running` on that is the vote
+for the core that brings the version, then the vote that begins it, both in the
+network's settings (valset's view, in the app under Settings, Networks).
 Preparation and ordinary `Read` each keep a pin of their own, which names the
 validator that answers first the rows made from its block on; the others follow
 it in turn once it stops signing, since a member that answered alone would leave
@@ -738,26 +740,79 @@ records each platform's node and halo by blob for the protocol version in force
 the block that records it, it takes the node adopted for its platform
 (`<os>-<arch>`, as `linux-x86_64`) into the workspace's `core/<version>/`
 (`ducktape`, and `node.blob` naming the blob it was taken from), fetching the
-blob from its peers when its own store lacks it, and then becomes it: the same
-process runs the new program (`exec`), with its pid, its arguments, its `http`
+blob from its peers when its own store lacks it, and becomes it in its turn: the
+same process runs the new program (`exec`), with its pid, its arguments, its `http`
 socket, its hold and the CPUs it started with, so the service manager, the app,
-a container's first process or a shell see one process that never ended. A stop asked while it moves
-ends it, as one asked before or after does. Every node goes at that block,
-validators included, so a network whose validators already hold the core pauses
-while they start as it.
+a container's first process or a shell see one process that never ended. A stop
+asked while it moves ends it, as one asked before or after does.
+
+A core runs from a file of its own, `core/running/<blob>/ducktape` (or `halo`), a
+hard link to the one it was taken as. `core/<version>/` may hold the next core long
+before this node's turn comes, and what a running node starts out of its own
+binary (the process that prepares a code, a session's, a halo's keeper of a run)
+has to be the core that runs. The process that holds the workspace removes the
+files of other cores as it becomes the next one.
+
+Turns keep a network running while its validators move. valset keeps one row for
+the core adopted last (`TURNS`, `abi::protocol::Turns`), and each node reads its
+turn off that row and the votes it hears (`crates/noded/src/leaving.rs`). The row
+names the decision that adopted the core and the version its binaries stand
+under in `CORES`, the validators that said they leave and are not back yet in
+the order they said it (`away`), whether one has signed as that core (`signed`),
+and the first that went back from it before any had (`failed`). A validator says
+on the chain that it leaves (`Runs::leaves`), so block order says who is first.
+Until one validator has signed as the new core (`signed`), only the first to say
+so goes: it is the trial, and a core that does not work costs one validator. The
+word another said meanwhile is not listed, and it says it again when its turn
+comes. A validator is back once it says what it runs, which it does after it
+signed a block and heard every other validator, save one it takes for silent.
+Its signature alone needs only a quorum of links, and were the next one to go
+then, a view could need the missing link and last until the certification
+timeout. After that a validator goes once enough others signed the newest block
+without it and without those that said so earlier and are not back: a quorum of
+them, or every other one in a network of three or fewer, which stops for as long
+as any one is away. A node that signs nothing, and a halo, go once `signed` is
+set, all together, since no block waits for them. A node whose next height needs
+the new core goes at once, and so does every node of a network whose valset
+keeps no such row.
+
+The workspace remembers which core did its work there (`core/node.moves` and
+`core/halo.moves`, `crates/node-home/src/adopted/moves.rs`). A core has done its
+work once a validator signed a block as it, another node applied one, or a halo
+told the network what it runs. Until then, a start that finds that it ended any
+other way than by a stop asked of it runs the core before it, says on the chain
+which core it went back from and why (`Runs::went_back`), and does not try that
+one again until the network votes a core again, the same one included. There is
+no way back past the first block of a protocol version the core before does not
+execute. The new core therefore keeps what the workspace stores openable by the
+one before it (`AGENTS.md`, Live contracts).
+
+While no validator signed as the new core and the one that tried is silent, no
+other goes, and the network goes on as it was, one short. With seven validators
+or more, vote the core again: another one tries. With four to six, vote the silent
+one out. With three or fewer the network has stopped, and the silent validator's own
+computer has to be started again.
+
 `DUCKTAPE_CORE=<pid>:<blob>` tells a process which adopted blob it is.
-Every `ducktape run` and every `halo` does the same as it starts: it becomes the
-program in the newest `core/<version>/` its workspace holds. Where the vote named
+Every `ducktape run` and every `halo` becomes, as it starts, the core that did its
+work in its workspace last, or the one it left for. In a workspace with no such
+record it becomes the program in the newest `core/<version>/` held. Where the vote named
 none for this platform there, the workspace keeps that too (`node.none`,
 `halo.none`), and the file started runs as it is when it executes that version;
 one that does not becomes the newest program held. So whoever installs a file
-decides what runs only where the vote decided nothing.
+decides what runs only where the vote decided nothing, or where they say so:
+after `ducktape core use-installed` the workspace runs the file it is started with,
+in place of the core that worked there last, until it becomes a voted core again.
+It works on a stopped node too, and keeps a core that failed there from being
+tried again for the same vote.
 
-`follow_core = false` in `node.toml` keeps a workspace's node or halo on the file
-it is started as, whatever the vote adopts and however it is started: the way back
-from a core that does not work on one computer, and the choice of an operator who
-installs each core by hand. Such a node ends `failed` at the first height its file
-does not execute (`Unfollowed`).
+`follow_core = false` in `node.toml` keeps a workspace's node or halo on the core
+it runs until its operator takes the next one: `ducktape core accept` lets both
+move to the core voted last, in their turn, and `ducktape core` prints how far the
+network has come with it. It decides which core comes next and never which one a
+start runs: that is the last one that worked here, as anywhere. Such a node ends `failed` at the first height its core
+does not execute (`Unfollowed`). It says nothing on the chain while it waits, so it
+takes no turn from another.
 
 A node that was away while its network moved on starts all the same. A height
 whose protocol its binary cannot execute holds only the blocks from there on:
@@ -767,17 +822,20 @@ holds none, the address it joined at. The node asks again as for any blob it nee
 and at each block its source passes, since it passes none itself, until one of them
 has it. Its landing is what makes the node go on,
 as that core. A network lets go of a core once it adopts another, so a node that
-was away through more than one may wait for a core nobody holds. When its source
-no longer serves that one, the node reads there which core the network runs now,
+was away through more than one may wait for a core nobody holds. When whom it
+asks no longer serves that one, it reads there which core the network runs now,
 takes it only as the validators' records prove it (`/v1/prove`, checked from the
 epoch the node stopped in), and goes on as it: a newer core executes every older
-version, so it applies the blocks the node missed. A node that keeps no source,
-as the one its network was founded on, cannot read that: away through more than
-one core, it waits until a member serves the one its own state names. Its owner
-starts it as the newer file with `follow_core = false`, and takes that out again
-once the node has caught up, or it takes no later core. A node ends `failed`
-when the vote adopted no node for its platform (`Unreleased`), or when the
-adopted core itself does not execute the version (`Unrunnable`).
+version, so it applies the blocks the node missed. A validator comes back the same
+way, since a version begins once a quorum executes it, not every validator.
+A node that keeps no source, as the one its network was founded on, cannot read
+that: away through more than one core, it waits until a member serves the one its
+own state names. Its owner stops it, sets `follow_core = false`, says
+`ducktape core use-installed`, so that a core it moved to earlier is not what the
+start runs, and starts the newer file. Once the node has caught up they take
+`follow_core = false` out again, or it takes no later core by itself. A node ends `failed` when the vote adopted no node for its platform
+(`Unreleased`), or when the adopted core itself does not execute the version
+(`Unrunnable`).
 
 A halo on its own takes the `halo` beside it, into `core/<version>/halo`, only as
 its light node proves the validators' records at a closed epoch, whatever `[light]
@@ -798,23 +856,39 @@ version begins, the halo program's code moves, its link to the node begins anew,
 refused it, its row or a placement moves; an epoch that passes is none of these. valset's `Running` and
 halo's `Running` answer them for every member and every listed halo. A vote for a
 core names no version, and no app has to be updated before it (`AGENTS.md`, Live
-contracts): the network goes on by the version it runs, and a newer one that core
-executes begins by a vote of its own, valset's `Upgrade`, once `Running` shows who
-executes it. valset then names the same core for the new version.
+contracts): the network goes on by the version it runs.
+
+The versions a core brings begin by a second vote (`Upgrade`), one press in the
+network's settings (valset's view). valset takes it only once a quorum of the validators runs a
+core that executes the version, and until the version begins it refuses what would
+leave less than that quorum: a promotion, a demotion, a removal, a validator that
+leaves, or a core that does not execute the version. A voted core goes on under
+the version that begins, so a node away meanwhile still finds it.
 
 The core to vote comes from the release channel the connected node was built
 from. `/v1/core` takes a borsh `CoreAsk { take }` and answers a `CoreOffer {
 node, executes, commit, platforms }`: this node's key, the newest protocol
 version it executes, the commit the offered core was built from, and each
 platform's node and halo as the channel's `release.signed.json` names them, by
-the blob of kind `core` a network keeps them as and the binary's length. A core
+the blob of kind `core` a network keeps them as and the binary's length.
+`/v1/core/source` answers where those binaries come from (`abi::protocol::Source`):
+the repository, the commit, what the build read beside the code and the newest
+protocol version they execute, out of the `source` the release names. A vote
+carries it, so any validator's owner can hold the voted files against the code:
+`ducktape core check` builds them again with the voted commit's own
+`ops/build-core.sh` and prints for each platform whether a file is the same,
+different, or not one this computer builds. That build gets of this computer's
+environment its `PATH`, `HOME`, `TMPDIR` and `DEVELOPER_DIR`, and of the vote only
+the inputs the commit's own script declares (`ops/build-core.sh --inputs`), so a
+vote cannot run or change anything its commit does not hold. A vote that names another input, no source, or one that
+does not build is told as unchecked, and the others are checked all the same. A core
 built from an older commit than this node (`DUCKTAPE_COMMIT_TIME`) names no
 platform, so no network is offered the way back. It answers once each binary in
 `take` is in the workspace's `apps` folder, checked against the sha256 the
 release names, or is the network's already. Each ask leaves in that folder only
 the binaries the release names now and the network does not hold.
-`/v1/catalog/put` puts them from there. The app's Apps page does both, then
-votes.
+`/v1/catalog/put` puts them from there. Software version in Network settings
+does both, then votes.
 
 A halo joins a network by itself and is kept running the same way:
 `halo --workspace <workspace> --join <member> --owner <account> service
@@ -1288,7 +1362,11 @@ which ran the first version from its first block, and prints it, so every other
 validator votes that same file before the height it requests (`--requested`, by
 default past the next two epoch openings). `ducktape vote protocol upgrade
 --previous-version <v> --previous-from <height> --next-version <v> --next-from
-<height>` adopts the next version over the activation in force.
+<height>` adopts the next version over the activation in force. Valset refuses it while fewer than a
+quorum of the validators' nodes say they execute that version. Below `Version::Running` no node says so,
+and the vote says it for the voter's own node instead (valset's `UpgradeVouched`): the command sends it
+only through the voter's own node, where that node runs the same build as the command, both name the
+commit they were built from, and the build executes the version.
 `ducktape vote motion [<file>]` votes for any motion the live valset declares, given as JSON
 in the file or on stdin and read by that schema, so a motion valset gains needs
 no newer `ducktape`: `{"web": {"archive": {"sha256": "<id>"}}}` puts up a web app.
@@ -1992,7 +2070,7 @@ log = "info"                  # --log; default info
 block_cpus = "0-5"            # --block-cpus; default none: block and rpc threads share every CPU
 own_halo = true               # default true: the node runs its own halo from <workspace>/halo
 router_port = true            # default true: ask the home router for one UDP port to the node's door ("The door" below); false asks it nothing
-follow_core = true            # default true: run the core the network's vote adopts; false stays on the file it was started as
+follow_core = true            # default true: run the core the network's vote adopts; false stays on the core that runs here until `ducktape core accept`
 halo_owner = 7                # --owner; the account that halo asks to own it at its first join
 
 [load]
@@ -2061,8 +2139,10 @@ heard a quorum all along. A leader it has yet to hear is not silent: after its
 node starts, after another validator joins, and after the node itself was cut
 off from the quorum for that long, it listens for the whole skip timeout first,
 and until then a leader that is down costs a view its leader timeout. A skip
-vote against a leader the others hear splits the votes, and the view then lasts
-until the certification timeout. The node keeps whom it has heard from one
+vote against a leader the others hear splits the votes. Once so many voted to
+skip that the rest are fewer than a quorum, those who voted for the block skip
+too, and the view ends. A split that only the vote of a validator that is down
+could settle lasts until the certification timeout. The node keeps whom it has heard from one
 epoch to the next (`Listening`, in `vendor/commonware-consensus`), so a new
 epoch does not start the listening over.
 
@@ -4031,14 +4111,18 @@ wrote it, so each is `stored::Stored` (`crates/kernel/stored`): the state's
 pending row, each namespace's totals and the roots it keeps from before a cut, history's block summaries, closes, openings, set changes and first
 protocol decision, the activity index's frames and refusals, the workspace's
 `network`, `anchor`, `protocol`, `open-founding`, `coordinators` and
-`known-network` files, the light node's trust, the lanes table in a halo's peer book and a confined run's
-`asked` and `ended`. A record of layout 1 is its bare borsh bytes; a later
+`known-network` files, the light node's trust, the lanes table in a halo's peer
+book, which cores the workspace ran and accepted (`core/node.moves`,
+`core/halo.moves`, `core/accepted`) and a confined run's `asked` and `ended`. A
+record of layout 1 is its bare borsh bytes; a later
 layout starts with a mark and its number. A change to a record's shape raises
 its `LAYOUT` and reads each earlier one in `older`. A record has a type of its
 own, never a reply's or another wire message's: history keeps a block as
 `Summary` and the routes make `Finalized` from it. What it takes from elsewhere
 is evidence, kept as it was checked: a block, a certificate, a root, a proof, a
 trust or a rules bundle, so a change to one of those is a change to the record.
+No record goes to a layout the core before cannot read while a node may still go
+back to that core (`AGENTS.md`, Live contracts).
 The bytes of each layout are committed with the tests that read them, most in a
 `layout_1`, `layout_2` or `layout_3` folder beside them. An older release that meets a layout it does not
 know refuses the record by its number.

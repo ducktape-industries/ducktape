@@ -1,5 +1,6 @@
 mod bringing;
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -35,13 +36,14 @@ use halo::{Class, Halo, Lane, Seat};
 use halo_node::{Kept, Reached};
 use host::{Applied, Layer, Source};
 use node::{Block, Frame, Node, Sequenced, Signing as _};
-use node_home::adopted::{self, Due};
+use node_home::adopted::{self, Due, moves};
 use statesync::{Failure, Fault as _};
 use tokio::sync::watch;
 
 use crate::changes::Changes;
 use crate::history::History;
 use crate::known::{self, Known};
+use crate::leaving::{self, Turn};
 use crate::live;
 use crate::mesh::{Mesh, Outbound, Tracker};
 use crate::newest_core::{self, CoreSource, Named, Now};
@@ -1160,6 +1162,7 @@ async fn start<E: Context>(
         ),
         founding: founding_open.as_ref().map(|(open, _)| open.clone()),
         mesh: carrying,
+        leaves: watch::Sender::new(None),
         halo_self,
         halo_door,
         node_halo,
@@ -1220,15 +1223,14 @@ async fn start<E: Context>(
         daemon.opened(head);
     }
 
-    let (mut core, mut runs_next) = (None, true);
+    let mut following = Following::default();
     awaits(
         &daemon,
         &node,
         workspace,
         source.as_ref(),
         voted,
-        &mut core,
-        &mut runs_next,
+        &mut following,
     )?;
     let fills = watch::Sender::new(true);
     let may_fill = fills.subscribe();
@@ -1247,8 +1249,7 @@ async fn start<E: Context>(
             unmarked: None,
             began: tip.height,
             ended: None,
-            core,
-            runs_next,
+            following,
             streams: Arc::default(),
             fills,
             taken_over: None,
@@ -1286,7 +1287,11 @@ async fn start<E: Context>(
         crate::reads::spawn(daemon.clone(), &handle, reads_heard);
     }
     if let Some(handle) = rpc.handle() {
-        handle.spawn(crate::speaks::speaking(daemon.clone(), declared));
+        handle.spawn(crate::speaks::speaking(
+            daemon.clone(),
+            declared,
+            workspace.clone(),
+        ));
     }
     let leading = crate::sessions::spawn(daemon.clone(), sessions_heard);
     let preparing = load
@@ -1394,7 +1399,16 @@ async fn open_this_node<E: Context>(
     )
     .await?;
     node.meter_queries(load.query_fuel.map(NonZeroU64::get));
-    let voted = follows_the_vote(&node, workspace)?;
+    moves::began(workspace.dir(), ROLE)?;
+    let next = node.host().source().next_height()?;
+    let version = node.host().schedule().version(next);
+    moves::passes(workspace.dir(), ROLE, version)?;
+    let me = identity.public_key();
+    let others = Others {
+        me: me.as_ref(),
+        signed: &BTreeMap::new(),
+    };
+    let voted = follows_the_vote(&node, workspace, &others)?;
     let solo = node.host().parent().is_some();
     if solo {
         loopback_only(listeners)?;
@@ -1940,8 +1954,7 @@ struct Writing<E: Context> {
     unmarked: Option<u64>,
     began: u64,
     ended: Option<Ended>,
-    core: Option<Lacked>,
-    runs_next: bool,
+    following: Following,
     streams: Arc<crate::fill::Streams>,
     /// Whether the filler runs: not while the node takes another state over.
     fills: watch::Sender<bool>,
@@ -2291,6 +2304,8 @@ enum Event<D = Delivery, C = Command> {
     Delivered(D),
     /// The core the vote recorded landed, or the network runs something else by now, named here.
     CoreLanded(Option<Now>),
+    /// A validator's vote was heard while this node waits for the others to do without it.
+    Voted,
     Unfed,
     Asked(Option<C>),
     Housekeeping,
@@ -2317,8 +2332,13 @@ async fn write<E: Context>(mut writing: Writing<E>, deliveries: mpsc::UnboundedR
     loop {
         let mut feeding = Feeding {
             deliveries: &mut deliveries,
-            core: writing.core.as_mut().map(|lacked| &mut lacked.landed),
-            held: !writing.runs_next,
+            core: writing
+                .following
+                .core
+                .as_mut()
+                .map(|lacked| &mut lacked.landed),
+            votes: writing.following.votes.as_mut(),
+            held: !writing.following.runs_next,
         };
         let event = feeding
             .next(&mut writing.commands, writing.housekeeping)
@@ -2326,6 +2346,7 @@ async fn write<E: Context>(mut writing: Writing<E>, deliveries: mpsc::UnboundedR
         let flow = match event {
             Event::Delivered(delivery) => delivered(&mut writing, &mut deliveries, delivery).await,
             Event::CoreLanded(since) => core_landed(&mut writing, &mut deliveries, since),
+            Event::Voted => follows_again(&mut writing, &mut deliveries, None),
             Event::Unfed => unfed(&mut deliveries),
             Event::Asked(command) => commanded(&mut writing, command).await,
             Event::Housekeeping => housekept(&mut writing),
@@ -2341,6 +2362,7 @@ async fn write<E: Context>(mut writing: Writing<E>, deliveries: mpsc::UnboundedR
 struct Feeding<'a, D> {
     deliveries: &'a mut Option<mpsc::UnboundedReceiver<D>>,
     core: Option<&'a mut futures::channel::oneshot::Receiver<Option<Now>>>,
+    votes: Option<&'a mut watch::Receiver<()>>,
     /// The next height runs a protocol this binary does not, so it waits for the core that does.
     held: bool,
 }
@@ -2366,6 +2388,7 @@ impl<D> Feeding<'_, D> {
         tokio::select! {
             biased;
             since = core => Event::CoreLanded(since),
+            () = heard(self.votes.as_deref_mut()) => Event::Voted,
             delivery = fed.next() => delivery.map_or(Event::Unfed, Event::Delivered),
             command = commands.next() => Event::Asked(command),
             () = tokio::task::yield_now(), if spare => Event::Housekeeping,
@@ -2385,27 +2408,48 @@ async fn landed(
     }
 }
 
+async fn heard(votes: Option<&mut watch::Receiver<()>>) {
+    let Some(votes) = votes else {
+        return std::future::pending().await;
+    };
+    if votes.changed().await.is_err() {
+        std::future::pending().await
+    }
+}
+
 fn core_landed<E: Context>(
     writing: &mut Writing<E>,
     deliveries: &mut Option<mpsc::UnboundedReceiver<Delivery>>,
     since: Option<Now>,
 ) -> Flow {
-    writing.core = None;
-    let voted = match since {
-        None => follows_the_vote(&writing.node, &writing.workspace),
-        Some(now) => follows_the_network(&writing.node, &writing.workspace, now),
+    writing.following.core = None;
+    follows_again(writing, deliveries, since)
+}
+
+fn follows_again<E: Context>(
+    writing: &mut Writing<E>,
+    deliveries: &mut Option<mpsc::UnboundedReceiver<Delivery>>,
+    since: Option<Now>,
+) -> Flow {
+    let Writing {
+        daemon,
+        node,
+        workspace,
+        source,
+        following,
+        ..
+    } = &mut *writing;
+    let signed = daemon.votes.heights();
+    let others = Others {
+        me: &daemon.identity,
+        signed: &signed,
     };
-    let awaited = voted.and_then(|voted| {
-        awaits(
-            &writing.daemon,
-            &writing.node,
-            &writing.workspace,
-            writing.source.as_ref(),
-            voted,
-            &mut writing.core,
-            &mut writing.runs_next,
-        )
-    });
+    let voted = match since {
+        None => follows_the_vote(node, workspace, &others),
+        Some(now) => follows_the_network(node, workspace, now, &others),
+    };
+    let awaited =
+        voted.and_then(|voted| awaits(daemon, node, workspace, source.as_ref(), voted, following));
     if let Err(error) = awaited {
         writing.ends_by("core_untaken", None, error);
         *deliveries = None;
@@ -2522,6 +2566,44 @@ struct Voted {
     /// The adopted node's blob this node does not hold yet.
     lacks: Option<abi::BlobId>,
     runs_next: bool,
+    says: Option<leaving::Word>,
+    waits: bool,
+}
+
+impl Voted {
+    fn goes_on(runs_next: bool) -> Voted {
+        Voted {
+            lacks: None,
+            runs_next,
+            says: None,
+            waits: false,
+        }
+    }
+}
+
+/// What this node knows of the validators beside what its state holds.
+struct Others<'a> {
+    me: &'a [u8],
+    signed: &'a BTreeMap<Vec<u8>, u64>,
+}
+
+/// Where this node is with the core its network adopted last.
+struct Following {
+    core: Option<Lacked>,
+    runs_next: bool,
+    waits: bool,
+    votes: Option<watch::Receiver<()>>,
+}
+
+impl Default for Following {
+    fn default() -> Following {
+        Following {
+            core: None,
+            runs_next: true,
+            waits: false,
+            votes: None,
+        }
+    }
 }
 
 /// The adopted node's blob being fetched, and the end of its fetch.
@@ -2533,8 +2615,8 @@ struct Lacked {
     landed: futures::channel::oneshot::Receiver<Option<Now>>,
 }
 
-/// A source a node reads the network's newest core from, and what it checks the proof against: the
-/// validators of the epoch it stopped in.
+/// What a node checks the proof of the network's newest core against: the validators of the epoch it
+/// stopped in.
 #[derive(Clone)]
 struct Proving {
     workspace: Workspace,
@@ -2638,9 +2720,14 @@ fn awaits<E: Context>(
     workspace: &Workspace,
     source: Option<&source::Source>,
     voted: Voted,
-    core: &mut Option<Lacked>,
-    runs_next: &mut bool,
+    following: &mut Following,
 ) -> Result<()> {
+    let Following {
+        core,
+        runs_next,
+        waits,
+        votes,
+    } = following;
     let holds = !voted.runs_next;
     let fetching = core.as_ref().map(|lacked| (lacked.blob, lacked.holds));
     let lacks = voted.lacks.map(|blob| (blob, holds));
@@ -2659,11 +2746,77 @@ fn awaits<E: Context>(
         };
     }
     *runs_next = voted.runs_next;
+    *waits = voted.waits;
+    let is_heard = votes.is_some();
+    match voted.says {
+        None => *votes = None,
+        Some(_) if is_heard => {}
+        Some(_) => *votes = Some(daemon.votes.changes()),
+    }
+    daemon.leaves.send_if_modified(|leaves| {
+        let changed = *leaves != voted.says;
+        *leaves = voted.says;
+        changed
+    });
     Ok(())
 }
 
-fn leaves_for_the_core(version: u64) -> Result<Voted> {
+fn leaves_for_the_core(
+    workspace: &Workspace,
+    Named { version, blob }: Named,
+    decision: Option<u64>,
+) -> Result<Voted> {
+    let executes = host::protocol::CURRENT;
+    moves::choose(workspace.dir(), ROLE, blob, decision, executes)?;
     Err(Error::Outdated { version })
+}
+
+fn goes_in_turn<E: Context>(
+    node: &Node<E>,
+    workspace: &Workspace,
+    named: Named,
+    turns: Option<&abi::protocol::Turns>,
+    runs_next: bool,
+    others: &Others<'_>,
+) -> Result<Voted> {
+    let decision = turns.map(|turns| turns.decision);
+    if !runs_next {
+        return leaves_for_the_core(workspace, named, decision);
+    }
+    let went_back = moves::went_back(workspace.dir(), ROLE)?;
+    let went_back_from_it =
+        went_back.is_some_and(|tried| tried.core == named.blob && tried.decision == decision);
+    if went_back_from_it {
+        return Ok(Voted::goes_on(runs_next));
+    }
+    let Some(turns) = turns else {
+        return leaves_for_the_core(workspace, named, decision);
+    };
+    let tip = node.tip()?.height;
+    let epoch = tip.saturating_add(1) / node.epoch_length()?;
+    let unrecorded = || Error::Corrupt(format!("the state records no epoch {epoch}"));
+    let seated = node.epoch_validators(epoch)?.ok_or_else(unrecorded)?;
+    let standing = leaving::Standing {
+        me: others.me,
+        seated: &seated,
+        signed: others.signed,
+        tip,
+    };
+    let word = |stands| leaving::Word {
+        decision: turns.decision,
+        stands,
+    };
+    let says = match leaving::turn(turns, &standing) {
+        Turn::Leaves => return leaves_for_the_core(workspace, named, decision),
+        Turn::Says => Some(word(false)),
+        Turn::Stands => Some(word(true)),
+        Turn::Waits => None,
+    };
+    Ok(Voted {
+        says,
+        waits: true,
+        ..Voted::goes_on(runs_next)
+    })
 }
 
 /// Whether the workspace took the core, out of the node's own store.
@@ -2687,6 +2840,7 @@ fn follows_the_network<E: Context>(
     node: &Node<E>,
     workspace: &Workspace,
     now: Now,
+    others: &Others<'_>,
 ) -> Result<Voted> {
     let named = match now {
         Now::Named(named) => named,
@@ -2698,8 +2852,8 @@ fn follows_the_network<E: Context>(
         return Err(Error::Unrunnable { version });
     }
     match takes(node, workspace, named)? {
-        true => leaves_for_the_core(version),
-        false => follows_the_vote(node, workspace),
+        true => leaves_for_the_core(workspace, named, None),
+        false => follows_the_vote(node, workspace, others),
     }
 }
 
@@ -2710,7 +2864,11 @@ fn unreleased(workspace: &Workspace, version: u64) -> Result<Error> {
     Ok(Error::Unreleased { version, platform })
 }
 
-fn follows_the_vote<E: Context>(node: &Node<E>, workspace: &Workspace) -> Result<Voted> {
+fn follows_the_vote<E: Context>(
+    node: &Node<E>,
+    workspace: &Workspace,
+    others: &Others<'_>,
+) -> Result<Voted> {
     let host = node.host();
     let next = host.source().next_height()?;
     let runs_next = match host.schedule().execution(next) {
@@ -2718,37 +2876,49 @@ fn follows_the_vote<E: Context>(node: &Node<E>, workspace: &Workspace) -> Result
         Err(host::Error::UnsupportedProtocol { .. }) => false,
         Err(error) => return Err(error.into()),
     };
-    let Some(host::protocol::Voted { version, core }) = host.voted()? else {
-        return Ok(Voted {
-            lacks: None,
-            runs_next,
-        });
+    let voted = host.voted()?;
+    let Some(host::protocol::Voted {
+        version,
+        core,
+        turns,
+    }) = voted
+    else {
+        return Ok(Voted::goes_on(runs_next));
     };
     let goes_on_unless = |stuck: Error| match runs_next {
-        true => Ok(Voted {
-            lacks: None,
-            runs_next,
-        }),
+        true => Ok(Voted::goes_on(runs_next)),
         false => Err(stuck),
     };
-    let follows = workspace.settings()?.follows_the_core();
+    let platform = adopted::platform();
+    let named = adopted::blob_named(core.as_ref(), ROLE, &platform);
+    let follows = match named {
+        Some(blob) => adopted::follows(workspace, blob)?,
+        None => workspace.settings()?.follows_the_core(),
+    };
     if !follows {
-        return goes_on_unless(Error::Unfollowed { version });
+        let unaccepted = goes_on_unless(Error::Unfollowed { version })?;
+        return Ok(Voted {
+            waits: named != adopted::running(),
+            ..unaccepted
+        });
     }
     let newest = adopted::newest(workspace.dir(), ROLE)?;
     let runs_a_later_one = newest.is_some_and(|newest| newest.version > version);
     if runs_a_later_one {
         return goes_on_unless(Error::Unrunnable { version });
     }
-    let platform = adopted::platform();
     let taken = adopted::taken(workspace.dir(), ROLE, version)?;
     let running = adopted::running();
+    let goes = |blob| {
+        let named = Named { version, blob };
+        goes_in_turn(node, workspace, named, turns.as_ref(), runs_next, others)
+    };
     let lacks = match adopted::due(core.as_ref(), ROLE, &platform, taken, running) {
         Due::Take(blob) => match takes(node, workspace, Named { version, blob })? {
-            true => return leaves_for_the_core(version),
+            true => return goes(blob),
             false => Some(blob),
         },
-        Due::Taken => return leaves_for_the_core(version),
+        Due::Taken(blob) => return goes(blob),
         Due::Running if !runs_next => return Err(Error::Unrunnable { version }),
         Due::Unreleased => {
             let unreleased = unreleased(workspace, version)?;
@@ -2759,7 +2929,10 @@ fn follows_the_vote<E: Context>(node: &Node<E>, workspace: &Workspace) -> Result
         }
         Due::Running => None,
     };
-    Ok(Voted { lacks, runs_next })
+    Ok(Voted {
+        lacks,
+        ..Voted::goes_on(runs_next)
+    })
 }
 
 async fn closing<E: Context>(writing: Writing<E>, closer: Closer) {
@@ -3292,9 +3465,8 @@ async fn applied<E: Context>(
         consensus,
         tracker,
         known,
-        core,
         source,
-        runs_next,
+        following,
         ..
     } = writing;
     let daemon: &Daemon<E> = daemon;
@@ -3434,19 +3606,21 @@ async fn applied<E: Context>(
         phases.receipting = lap.lap();
     }
     let next = node.host().source().next_height()?;
-    let executes_next = node.host().schedule().execution(next).is_ok();
-    let follows = adopts_a_core || !executes_next;
+    let schedule = node.host().schedule();
+    let begins_a_version = schedule.version(next) != schedule.version(block.height);
+    if begins_a_version {
+        moves::passes(workspace.dir(), ROLE, schedule.version(next))?;
+    }
+    let executes_next = schedule.execution(next).is_ok();
+    let follows = adopts_a_core || !executes_next || following.waits;
     if follows {
-        let voted = follows_the_vote(node, &workspace)?;
-        awaits(
-            &clock,
-            node,
-            &workspace,
-            source.as_ref(),
-            voted,
-            core,
-            runs_next,
-        )?;
+        let signed = daemon.votes.heights();
+        let others = Others {
+            me: &daemon.identity,
+            signed: &signed,
+        };
+        let voted = follows_the_vote(node, &workspace, &others)?;
+        awaits(&clock, node, &workspace, source.as_ref(), voted, following)?;
     }
     if !opens_an_epoch {
         if let Some(consensus) = consensus.as_mut() {
@@ -3638,6 +3812,7 @@ mod tests {
         let mut feeding = Feeding {
             deliveries,
             core: None,
+            votes: None,
             held: false,
         };
         feeding.next(asked, housekeeping).await
@@ -3668,6 +3843,106 @@ mod tests {
         }
     }
 
+    fn follow<E: crate::Context>(
+        node: &node::Node<E>,
+        workspace: &crate::Workspace,
+    ) -> crate::Result<super::Voted> {
+        let signed = BTreeMap::new();
+        let me = node.epoch_validators(0)?.unwrap_or_default().concat();
+        let others = super::Others {
+            me: &me,
+            signed: &signed,
+        };
+        super::follows_the_vote(node, workspace, &others)
+    }
+
+    #[test]
+    fn a_core_whose_turns_are_counted_is_left_for_once_said_and_not_again_after_going_back() {
+        use abi::protocol::{Away, Binary, Core, Platform, TURNS, Turns, core_key};
+        use commonware_runtime::{Runner as _, tokio as runtime};
+        use fixture_valset::Motion;
+        use host::protocol::CURRENT;
+        use node_home::adopted::{
+            self,
+            moves::{self, Moves, Step, Try},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = crate::Workspace::at(dir.path());
+        let path = dir.path().to_owned();
+        let config = runtime::Config::new().with_storage_directory(path.join("runtime"));
+        runtime::Runner::new(config).start(|context| async move {
+            let context = node::Steady::new(context);
+            let (mut node, _, key) = crate::view::tests::found_at(&context, &path).await;
+            let framed = blob::frame("program", b"the next node").unwrap();
+            let core = blob::id_of(abi::HashKind::Sha256, &framed).unwrap();
+            node.host().blobs().write(&core, &framed).unwrap();
+            let binary = Binary {
+                blob: core,
+                len: framed.len() as u64,
+            };
+            let adopted = Core {
+                version: CURRENT,
+                platforms: vec![Platform {
+                    name: adopted::platform(),
+                    node: binary,
+                    halo: binary,
+                }],
+            };
+            let turns = |away| Turns {
+                decision: 7,
+                version: CURRENT,
+                signed: false,
+                failed: None,
+                away,
+                source: None,
+            };
+            let counted = |turns: Turns| Motion::Write {
+                rows: vec![
+                    (core_key(CURRENT), abi::encode(&adopted)),
+                    (TURNS.as_bytes().to_vec(), abi::encode(&turns)),
+                ],
+            };
+            next_block(&mut node, &key, Some(counted(turns(Vec::new())))).await;
+            let first = follow(&node, &workspace).unwrap();
+            let unlisted = crate::leaving::Word {
+                decision: 7,
+                stands: false,
+            };
+            assert_eq!(
+                (first.lacks, first.says, first.waits),
+                (None, Some(unlisted), true)
+            );
+            let me = node.epoch_validators(0).unwrap().unwrap().remove(0);
+            let said = Away {
+                key: me,
+                decision: 7,
+            };
+            next_block(&mut node, &key, Some(counted(turns(vec![said])))).await;
+            let leaves = follow(&node, &workspace).err().unwrap();
+            assert!(matches!(leaves, crate::Error::Outdated { version } if version == CURRENT));
+            let kept = moves::read(&path, super::ROLE).unwrap().unwrap();
+            let chosen = Try {
+                core,
+                decision: Some(7),
+                executes_before: CURRENT,
+                step: Step::Next,
+            };
+            assert_eq!(kept.tries, Some(chosen.clone()));
+
+            let step = Step::Failed {
+                why: "it did not open".to_owned(),
+            };
+            let back = Moves {
+                worked: None,
+                tries: Some(Try { step, ..chosen }),
+            };
+            std::fs::write(path.join("core/node.moves"), stored::encode(&back)).unwrap();
+            let stays = follow(&node, &workspace).unwrap();
+            assert_eq!((stays.says, stays.waits), (None, false));
+        });
+    }
+
     #[test]
     fn a_vote_is_followed_from_its_block_and_a_height_past_this_binary_waits_for_its_core() {
         use abi::protocol::{
@@ -3685,7 +3960,12 @@ mod tests {
         runtime::Runner::new(config).start(|context| async move {
             let context = node::Steady::new(context);
             let (mut node, _, key) = crate::view::tests::found_at(&context, &path).await;
-            let quiet = super::follows_the_vote(&node, &workspace).unwrap();
+            let signed = BTreeMap::new();
+            let alone = super::Others {
+                me: &[],
+                signed: &signed,
+            };
+            let quiet = follow(&node, &workspace).unwrap();
             assert!(quiet.runs_next);
             assert_eq!(quiet.lacks, None);
 
@@ -3727,13 +4007,13 @@ mod tests {
                 ],
             };
             next_block(&mut node, &key, Some(votes(&unnamed))).await;
-            let voted = super::follows_the_vote(&node, &workspace).unwrap();
+            let voted = follow(&node, &workspace).unwrap();
             assert_eq!((voted.lacks, voted.runs_next), (None, true));
             let marked = path.join("core").join(format!("{:020}", next.version));
             assert!(marked.join("node.none").exists());
 
             next_block(&mut node, &key, Some(votes(&adopted))).await;
-            let voted = super::follows_the_vote(&node, &workspace).unwrap();
+            let voted = follow(&node, &workspace).unwrap();
             assert_eq!(
                 voted.lacks,
                 Some(core),
@@ -3750,13 +4030,13 @@ mod tests {
                 blob: blob::id_of(abi::HashKind::Sha256, &framed_later).unwrap(),
             };
             let landed = super::Now::Named(later);
-            let not_landed = super::follows_the_network(&node, &away, landed).unwrap();
+            let not_landed = super::follows_the_network(&node, &away, landed, &alone).unwrap();
             assert_eq!(not_landed.lacks, Some(core));
             node.host()
                 .blobs()
                 .write(&later.blob, &framed_later)
                 .unwrap();
-            let passed_on = super::follows_the_network(&node, &away, landed);
+            let passed_on = super::follows_the_network(&node, &away, landed, &alone);
             assert!(
                 matches!(passed_on, Err(crate::Error::Outdated { version }) if version == later.version)
             );
@@ -3766,13 +4046,13 @@ mod tests {
             let none_here = crate::Workspace::at(none_here.path());
             let version = later.version;
             let dropped = super::Now::Unreleased { version };
-            let ends = super::follows_the_network(&node, &none_here, dropped);
+            let ends = super::follows_the_network(&node, &none_here, dropped, &alone);
             let error = ends.err().unwrap();
             assert!(matches!(error, crate::Error::Unreleased { version: at, .. } if at == version));
             assert!(matches!(super::Ended::of(error), super::Ended::Core(_)));
             let marked = none_here.dir().join("core").join(format!("{version:020}"));
             assert!(marked.join("node.none").exists());
-            let replays = super::follows_the_vote(&node, &away).unwrap();
+            let replays = follow(&node, &away).unwrap();
             assert_eq!(
                 (replays.lacks, replays.runs_next),
                 (None, true),
@@ -3782,11 +4062,11 @@ mod tests {
             while node.tip().unwrap().height + 1 < next.from {
                 next_block(&mut node, &key, None).await;
             }
-            let cannot = super::follows_the_vote(&node, &away).err().unwrap();
+            let cannot = follow(&node, &away).err().unwrap();
             assert!(
                 matches!(cannot, crate::Error::Unrunnable { version } if version == next.version)
             );
-            let due = super::follows_the_vote(&node, &workspace).unwrap();
+            let due = follow(&node, &workspace).unwrap();
             assert_eq!(due.lacks, Some(core));
             assert!(
                 !due.runs_next,
@@ -3794,7 +4074,7 @@ mod tests {
             );
 
             node.host().blobs().write(&core, &framed).unwrap();
-            let landed = super::follows_the_vote(&node, &workspace).err().unwrap();
+            let landed = follow(&node, &workspace).err().unwrap();
             assert!(
                 matches!(landed, crate::Error::Outdated { version } if version == next.version)
             );
@@ -3804,14 +4084,14 @@ mod tests {
             assert_eq!(std::fs::read(newest.program).unwrap(), b"the next node");
 
             std::fs::write(workspace.settings_file(), "follow_core = false\n").unwrap();
-            let stays = super::follows_the_vote(&node, &workspace).err().unwrap();
+            let stays = follow(&node, &workspace).err().unwrap();
             assert!(
                 matches!(stays, crate::Error::Unfollowed { version } if version == next.version)
             );
             assert!(matches!(super::Ended::of(stays), super::Ended::Core(_)));
 
             std::fs::write(workspace.settings_file(), "follow_core = \n").unwrap();
-            let unread = super::follows_the_vote(&node, &workspace).err().unwrap();
+            let unread = follow(&node, &workspace).err().unwrap();
             let broke = super::Ended::of(unread);
             assert!(
                 matches!(broke, super::Ended::Broke { damage: Damage::None, .. }),
@@ -3831,6 +4111,7 @@ mod tests {
         let mut feeding = Feeding {
             deliveries: &mut deliveries,
             core: Some(&mut landed),
+            votes: None,
             held: true,
         };
         let event = feeding.next(&mut asked, Housekeeping::Done).await;

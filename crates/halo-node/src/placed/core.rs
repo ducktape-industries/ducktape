@@ -1,22 +1,41 @@
 //! The halo program its network's vote adopted: followed as the validators record it, taken only
-//! as the chain proves it whatever the halo verifies, since it runs outside every grant.
+//! as the chain proves it whatever the halo verifies, since it runs outside every grant, and run
+//! once a validator signed as the node adopted beside it.
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use abi::protocol::{Adoption, CORES, Core, LATEST, START, Start, change_key, core_key};
+use abi::protocol::{
+    Adoption, CORES, Core, LATEST, START, Start, TURNS, Turns, change_key, core_key,
+};
 use abi::version::Version;
-use abi::{BlobId, role};
+use abi::{BlobId, open, role};
 use futures::StreamExt as _;
-use node_home::adopted::{self, Due, Role};
+use node_home::Workspace;
+use node_home::adopted::{self, Due, Role, moves};
 
 use super::TARGET;
 use super::run::{Served, fetched_from, held_roles};
 use super::state::{asked, moved_at};
 use crate::{Error, LightNode, Seek, Sought};
 
+/// What the halo does about the core adopted last.
+enum Took {
+    Goes,
+    Stays,
+    /// Its operator has not accepted this one, and the workspace does not follow by itself.
+    Unaccepted(BlobId),
+}
+
+enum Heard {
+    Moved(u64),
+    Accepted,
+    Cut,
+}
+
 pub(crate) async fn followed(served: Arc<Served>, home: PathBuf) -> Error {
+    let home = Workspace::at(home);
     let mut heads = served.newest.subscribe();
-    let prefixes = [LATEST.as_bytes().to_vec(), CORES.as_bytes().to_vec()];
+    let prefixes = [LATEST, CORES, TURNS].map(|prefix| prefix.as_bytes().to_vec());
     loop {
         let valset = match validators(&served).await {
             Ok(valset) => valset,
@@ -27,21 +46,57 @@ pub(crate) async fn followed(served: Arc<Served>, home: PathBuf) -> Error {
             Ok(stream) => stream,
             Err(error) => return error.into(),
         };
-        while let Some(Ok(pushed)) = stream.next().await {
-            let Some(height) = moved_at(&pushed) else {
-                continue;
+        let mut unaccepted = None;
+        let mut moved = 0;
+        loop {
+            let heard = tokio::select! {
+                pushed = stream.next() => match pushed {
+                    Some(Ok(pushed)) => match moved_at(&pushed) {
+                        Some(height) => Heard::Moved(height),
+                        None => continue,
+                    },
+                    Some(Err(_)) | None => Heard::Cut,
+                },
+                blob = accepted(&home, unaccepted, &mut heads) => match blob {
+                    Ok(()) => Heard::Accepted,
+                    Err(stopped) => return stopped,
+                },
             };
-            loop {
+            moved = match heard {
+                Heard::Moved(height) => height,
+                Heard::Accepted => moved,
+                Heard::Cut => break,
+            };
+            unaccepted = loop {
                 heads.borrow_and_update();
-                match taken(&served, &home, &valset, height).await {
-                    Ok(true) => return Error::Outdated,
-                    Ok(false) => break,
-                    Err(why) => untaken(height, &why),
+                match taken(&served, &home, &valset, moved).await {
+                    Ok(Took::Goes) => return Error::Outdated,
+                    Ok(Took::Stays) => break None,
+                    Ok(Took::Unaccepted(blob)) => break Some(blob),
+                    Err(why) => untaken(moved, &why),
                 }
                 if heads.changed().await.is_err() {
                     return Error::Stopped;
                 }
-            }
+            };
+        }
+    }
+}
+
+async fn accepted<T>(
+    home: &Workspace,
+    core: Option<BlobId>,
+    heads: &mut tokio::sync::watch::Receiver<T>,
+) -> Result<(), Error> {
+    let Some(core) = core else {
+        return std::future::pending().await;
+    };
+    loop {
+        if heads.changed().await.is_err() {
+            return Err(Error::Stopped);
+        }
+        if adopted::follows(home, core).is_ok_and(|follows| follows) {
+            return Ok(());
         }
     }
 }
@@ -54,32 +109,48 @@ async fn validators(served: &Served) -> Result<String, String> {
 
 async fn taken(
     served: &Served,
-    home: &std::path::Path,
+    home: &Workspace,
     valset: &str,
     height: u64,
-) -> Result<bool, String> {
+) -> Result<Took, String> {
+    let dir = home.dir();
     let (version, core) = adopted_last(&served.light, valset, height).await?;
-    let held = adopted::taken(home, Role::Halo, version).map_err(said)?;
+    let held = adopted::taken(dir, Role::Halo, version).map_err(said)?;
     let platform = adopted::platform();
-    let due = adopted::due(
-        core.as_ref(),
-        Role::Halo,
-        &platform,
-        held,
-        adopted::running(),
-    );
-    let blob = match due {
-        Due::Take(blob) => blob,
-        Due::Taken => return Ok(true),
+    let running = adopted::running();
+    let blob = match adopted::due(core.as_ref(), Role::Halo, &platform, held, running) {
+        Due::Take(blob) | Due::Taken(blob) => blob,
         Due::Unreleased => {
-            adopted::unnamed(home, Role::Halo, version).map_err(said)?;
-            return Ok(false);
+            adopted::unnamed(dir, Role::Halo, version).map_err(said)?;
+            return Ok(Took::Stays);
         }
-        Due::Running => return Ok(false),
+        Due::Running => return Ok(Took::Stays),
     };
-    let body = body(served, blob).await?;
-    adopted::take(home, Role::Halo, version, &blob, &body).map_err(said)?;
-    Ok(true)
+    if !adopted::follows(home, blob).map_err(said)? {
+        return Ok(Took::Unaccepted(blob));
+    }
+    if held != Some(blob) {
+        let body = body(served, blob).await?;
+        adopted::take(dir, Role::Halo, version, &blob, &body).map_err(said)?;
+    }
+    let turns = proven(&served.light, valset, TURNS.as_bytes().to_vec(), height).await?;
+    let turns = turns.and_then(|row| open::read::<Turns>(&row));
+    let turns = turns.filter(|turns| turns.version == version);
+    let went_back = moves::went_back(dir, Role::Halo).map_err(said)?;
+    if !goes(blob, turns.as_ref(), went_back.as_ref()) {
+        return Ok(Took::Stays);
+    }
+    let decision = turns.map(|turns| turns.decision);
+    moves::choose(dir, Role::Halo, blob, decision, crate::EXECUTES).map_err(said)?;
+    Ok(Took::Goes)
+}
+
+fn goes(blob: BlobId, turns: Option<&Turns>, went_back: Option<&moves::Try>) -> bool {
+    let decision = turns.map(|turns| turns.decision);
+    let went_back_from_it =
+        went_back.is_some_and(|tried| tried.core == blob && tried.decision == decision);
+    let is_proven = turns.is_none_or(|turns| turns.signed);
+    is_proven && !went_back_from_it
 }
 
 /// The protocol version a network adopted last and the core named for it, as its validators' records
@@ -218,6 +289,37 @@ mod tests {
         assert_eq!(voted_in(&rows).await, Ok((3, None)));
         rows.insert(core_key(3), abi::encode(&core(3)));
         assert_eq!(voted_in(&rows).await, Ok((3, Some(core(3)))));
+    }
+
+    #[test]
+    fn a_halo_goes_once_a_validator_signed_and_never_back_to_a_core_it_left() {
+        let blob = BlobId::Sha256([5; 32]);
+        let turns = |decision, signed| Turns {
+            decision,
+            version: 3,
+            signed,
+            failed: None,
+            away: Vec::new(),
+            source: None,
+        };
+        let left = moves::Try {
+            core: blob,
+            decision: Some(2),
+            executes_before: 3,
+            step: moves::Step::Failed {
+                why: "no".to_owned(),
+            },
+        };
+        assert!(goes(blob, None, None));
+        assert!(!goes(blob, Some(&turns(2, false)), None));
+        assert!(goes(blob, Some(&turns(2, true)), None));
+        assert!(!goes(blob, Some(&turns(2, true)), Some(&left)));
+        assert!(goes(blob, Some(&turns(3, true)), Some(&left)));
+        assert!(goes(
+            BlobId::Sha256([6; 32]),
+            Some(&turns(2, true)),
+            Some(&left)
+        ));
     }
 
     #[tokio::test]

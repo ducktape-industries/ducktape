@@ -1,5 +1,6 @@
-//! Whom a validator takes for silent: not one it has yet to hear, at a network's start, at an
-//! epoch's or after an outage, but one it has listened to all along without hearing.
+//! Whom a validator takes for silent: one listened to all along without hearing, never one yet to hear.
+//! When it knows them all: not while one it makes blocks with has no link to it. And that nobody waits
+//! out a view, or for ever for one: too many voted to skip it, or a validator is late to its epoch.
 
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
@@ -24,6 +25,9 @@ type Ctx = deterministic::Context;
 
 const NETWORK: &[u8] = b"heard";
 const BLOCK_TIME: u64 = 1_000;
+const PAST_THE_FIRST_PROPOSAL: Duration = Duration::from_millis(BLOCK_TIME + BLOCK_TIME / 2);
+const SLOW: Duration = Duration::from_millis(100);
+const OUTAGE: Duration = Duration::from_millis(2 * BLOCK_TIME);
 const OUTAGE_PAST_THE_SKIP_TIMEOUT: Duration = Duration::from_millis(60 * BLOCK_TIME);
 
 #[derive(Clone)]
@@ -53,13 +57,25 @@ fn cadence() -> Cadence {
     Cadence::new(Duration::from_millis(BLOCK_TIME), Timeouts::default()).unwrap()
 }
 
+/// A block a validator applied.
+struct Reached {
+    height: u64,
+    at: u64,
+    knows_the_others: bool,
+}
+
+type Member = (
+    SimMesh<Ctx>,
+    ed25519::PrivateKey,
+    mpsc::UnboundedSender<Reached>,
+);
+
 async fn validate(
     context: Ctx,
-    mesh: SimMesh<Ctx>,
-    key: ed25519::PrivateKey,
+    (mesh, key, telling): Member,
     validators: Vec<Vec<u8>>,
     network: Network,
-    telling: Option<mpsc::UnboundedSender<u64>>,
+    enters_late_by: Duration,
 ) {
     let genesis = Block::genesis(NETWORK, 0);
     let (applied, mut blocks) = mpsc::unbounded();
@@ -104,18 +120,22 @@ async fn validate(
         .unwrap();
     while let Some(block) = blocks.next().await {
         if network.closes_an_epoch(block.height) {
+            context.sleep(enters_late_by).await;
             membership
                 .seat(block.tip(), root, &validators, cadence())
                 .await
                 .unwrap();
         }
-        if let Some(telling) = &telling {
-            let _ = telling.unbounded_send(now(&context));
-        }
+        let knows_the_others = membership.votes().knows_the_others(context.current());
+        let _ = telling.unbounded_send(Reached {
+            height: block.height,
+            at: now(&context),
+            knows_the_others,
+        });
     }
 }
 
-/// The links of four validators, each named by its place in the order they lead.
+/// The links of the validators, each named by its place in the order they lead.
 struct Mesh {
     oracle: simulated::Oracle<ed25519::PublicKey, Ctx>,
     peers: Vec<ed25519::PublicKey>,
@@ -166,9 +186,17 @@ impl Mesh {
     }
 
     async fn link(&self, those: impl Fn(usize, usize) -> bool) {
+        self.link_at(those, |from, to| self.latency(from, to)).await;
+    }
+
+    async fn link_at(
+        &self,
+        those: impl Fn(usize, usize) -> bool,
+        latency: impl Fn(usize, usize) -> Duration,
+    ) {
         for (from, to) in self.pairs(those) {
             let link = simulated::Link {
-                latency: self.latency(from, to),
+                latency: latency(from, to),
                 jitter: Duration::ZERO,
                 success_rate: probability!(1.0),
             };
@@ -190,40 +218,67 @@ fn are_in_two_halves(leader: usize, one: usize, other: usize) -> bool {
     half(one) != half(other)
 }
 
+struct Setting {
+    validators: u64,
+    epoch_length: u64,
+    half_hear_late: Option<usize>,
+    never_starts: Option<usize>,
+    enters_late: Option<usize>,
+}
+
+impl Setting {
+    fn of(epoch_length: u64) -> Setting {
+        Setting {
+            validators: 4,
+            epoch_length,
+            half_hear_late: None,
+            never_starts: None,
+            enters_late: None,
+        }
+    }
+}
+
 struct Running {
     mesh: Mesh,
     nodes: Vec<Handle<()>>,
-    reached: mpsc::UnboundedReceiver<u64>,
+    reached: Vec<mpsc::UnboundedReceiver<Reached>>,
 }
 
 impl Running {
-    async fn start(
-        context: &Ctx,
-        epoch_length: u64,
-        half_hear_late: Option<usize>,
-        never_starts: Option<usize>,
-    ) -> Running {
-        let mut keys: Vec<_> = (1..=4).map(ed25519::PrivateKey::from_seed).collect();
+    async fn start(context: &Ctx, setting: Setting) -> Running {
+        let Setting {
+            validators,
+            epoch_length,
+            half_hear_late,
+            never_starts,
+            enters_late,
+        } = setting;
+        let mut keys: Vec<_> = (1..=validators)
+            .map(ed25519::PrivateKey::from_seed)
+            .collect();
         keys.sort_by_key(|key| key.public_key());
         let peers: Vec<_> = keys.iter().map(|key| key.public_key()).collect();
         let validators: Vec<_> = peers.iter().map(|key| key.as_ref().to_vec()).collect();
         let mesh = Mesh::start(context, peers, half_hear_late).await;
-        let (telling, reached) = mpsc::unbounded();
-        let mut nodes = Vec::new();
+        let (mut nodes, mut reached) = (Vec::new(), Vec::new());
         for (index, key) in keys.into_iter().enumerate() {
+            let (telling, told) = mpsc::unbounded();
+            reached.push(told);
             if never_starts == Some(index) {
                 continue;
             }
             let quota = Quota::per_second(NZU32!(1024));
             let lanes = SimMesh::new(mesh.oracle.clone(), key.public_key(), quota);
             let (validators, network) = (validators.clone(), Network { epoch_length });
-            let telling = (index == 0).then(|| telling.clone());
+            let enters_late_by = match enters_late == Some(index) {
+                true => PAST_THE_FIRST_PROPOSAL,
+                false => Duration::ZERO,
+            };
             let context = context.child("node").with_attribute("index", index);
-            nodes.push(
-                context.spawn(move |context| {
-                    validate(context, lanes, key, validators, network, telling)
-                }),
-            );
+            nodes.push(context.spawn(move |context| {
+                let member = (lanes, key, telling);
+                validate(context, member, validators, network, enters_late_by)
+            }));
         }
         Running {
             mesh,
@@ -233,14 +288,19 @@ impl Running {
     }
 
     async fn gaps(&mut self, blocks: usize) -> Vec<u64> {
-        let mut last = self.reached.next().await.unwrap();
+        let mut last = self.reached[0].next().await.unwrap().at;
         let mut gaps = Vec::new();
         while gaps.len() < blocks {
-            let at = self.reached.next().await.unwrap();
+            let at = self.reached[0].next().await.unwrap().at;
             gaps.push(at - last);
             last = at;
         }
         gaps
+    }
+
+    fn newest(&mut self, validator: usize) -> Option<u64> {
+        let told = std::iter::from_fn(|| self.reached[validator].try_recv().ok());
+        told.last().map(|reached| reached.height)
     }
 
     fn stop(self) {
@@ -263,7 +323,12 @@ fn runner() -> deterministic::Runner {
 fn a_leader_half_the_validators_have_yet_to_hear_costs_no_view_at_the_start_or_in_a_later_epoch() {
     for late in 0..4 {
         let gaps = runner().start(|context| async move {
-            let mut running = Running::start(&context, 4, Some(late), None).await;
+            let half_hear_late = Some(late);
+            let setting = Setting {
+                half_hear_late,
+                ..Setting::of(4)
+            };
+            let mut running = Running::start(&context, setting).await;
             let gaps = running.gaps(24).await;
             running.stop();
             gaps
@@ -277,7 +342,12 @@ fn a_leader_half_the_validators_have_yet_to_hear_costs_no_view_at_the_start_or_i
 fn a_validator_that_never_started_is_skipped_at_once_in_every_epoch_after_it_was_listened_to() {
     let epoch = 40;
     let gaps = runner().start(|context| async move {
-        let mut running = Running::start(&context, epoch, None, Some(2)).await;
+        let never_starts = Some(2);
+        let setting = Setting {
+            never_starts,
+            ..Setting::of(epoch)
+        };
+        let mut running = Running::start(&context, setting).await;
         let gaps = running.gaps(3 * epoch as usize).await;
         running.stop();
         gaps
@@ -293,11 +363,11 @@ fn a_leader_yet_to_be_heard_after_an_outage_costs_no_view() {
     for late in 0..4 {
         let halves = move |from, to| are_in_two_halves(late, from, to);
         let gaps = runner().start(|context| async move {
-            let mut running = Running::start(&context, 1_000, None, None).await;
+            let mut running = Running::start(&context, Setting::of(1_000)).await;
             running.gaps(4).await;
             running.mesh.cut(halves).await;
             context.sleep(OUTAGE_PAST_THE_SKIP_TIMEOUT).await;
-            while let Ok(at) = running.reached.try_recv() {
+            while let Ok(Reached { at, .. }) = running.reached[0].try_recv() {
                 assert!(
                     at + 2 * BLOCK_TIME < now(&context),
                     "the halves went on alone"
@@ -306,7 +376,7 @@ fn a_leader_yet_to_be_heard_after_an_outage_costs_no_view() {
             running.mesh.half_hear_late = Some(late);
             running.mesh.link(halves).await;
             let healed = now(&context);
-            let first = running.reached.next().await.unwrap() - healed;
+            let first = running.reached[0].next().await.unwrap().at - healed;
             let mut gaps = running.gaps(8).await;
             gaps.insert(0, first);
             running.stop();
@@ -315,4 +385,95 @@ fn a_leader_yet_to_be_heard_after_an_outage_costs_no_view() {
         let steady = gaps.iter().all(|gap| *gap < 5 * BLOCK_TIME);
         assert!(steady, "{late}: {gaps:?}");
     }
+}
+
+#[test]
+fn a_view_too_many_voted_to_skip_is_left_without_waiting_for_the_certification_timeout() {
+    for unheard in 0..4 {
+        let by_half = move |from, to| from == unheard && are_in_two_halves(unheard, from, to);
+        let gaps = runner().start(|context| async move {
+            let mut running = Running::start(&context, Setting::of(1_000)).await;
+            running.gaps(4).await;
+            running.mesh.cut(by_half).await;
+            let gaps = running.gaps(8).await;
+            running.stop();
+            gaps
+        });
+        let skipped = gaps.iter().any(|gap| *gap > 2 * BLOCK_TIME);
+        let at_once = gaps.iter().all(|gap| *gap < 5 * BLOCK_TIME);
+        assert!(skipped && at_once, "{unheard}: {gaps:?}");
+    }
+}
+
+#[test]
+fn a_validator_late_to_an_epoch_costs_no_view_while_another_is_off() {
+    let gaps = runner().start(|context| async move {
+        let (never_starts, enters_late) = (Some(2), Some(3));
+        let setting = Setting {
+            never_starts,
+            enters_late,
+            ..Setting::of(8)
+        };
+        let mut running = Running::start(&context, setting).await;
+        let gaps = running.gaps(48).await;
+        running.stop();
+        gaps
+    });
+    let went_on = gaps.iter().all(|gap| *gap < 5 * BLOCK_TIME);
+    assert!(went_on, "{gaps:?}");
+}
+
+#[test]
+fn a_validator_that_signs_with_a_quorum_does_not_know_the_others_before_it_is_linked_to_each() {
+    runner().start(|context| async move {
+        let mut running = Running::start(&context, Setting::of(1_000)).await;
+        let first_and_last = |from, to| usize::abs_diff(from, to) == 3;
+        running.mesh.cut(first_and_last).await;
+        for block in 0..8 {
+            let reached = running.reached[0].next().await.unwrap();
+            assert!(!reached.knows_the_others, "{block} at {}", reached.at);
+        }
+        running.mesh.link(first_and_last).await;
+        for _ in 0..4 {
+            running.reached[0].next().await.unwrap();
+        }
+        assert!(running.reached[0].next().await.unwrap().knows_the_others);
+        running.stop();
+    });
+}
+
+#[test]
+fn a_validator_cut_off_as_an_epoch_ends_joins_the_next_one_the_others_need_it_for() {
+    let network = Network { epoch_length: 8 };
+    let last = (1..)
+        .find(|height| network.closes_an_epoch(*height))
+        .unwrap();
+    let moments = (800..1_040).step_by(30).map(Duration::from_millis);
+    let cases = moments.flat_map(|moment| [(1, moment), (2, moment)]);
+    let missed_the_last: Vec<_> = cases
+        .map(|(cut_off, moment)| {
+            runner().start(|context| async move {
+                let setting = Setting {
+                    validators: 3,
+                    ..Setting::of(8)
+                };
+                let mut running = Running::start(&context, setting).await;
+                let from_it = move |from: usize, _: usize| from == cut_off;
+                running.mesh.cut(from_it).await;
+                running.mesh.link_at(from_it, |_, _| SLOW).await;
+                while running.reached[0].next().await.unwrap().height + 1 < last {}
+                context.sleep(moment).await;
+                let its_links = move |from: usize, to: usize| from == cut_off || to == cut_off;
+                running.mesh.cut(its_links).await;
+                context.sleep(OUTAGE).await;
+                let entered_the_next = running.newest(0) == Some(last);
+                let stayed_behind = running.newest(cut_off) == Some(last - 1);
+                running.mesh.link(its_links).await;
+                running.gaps(2).await;
+                running.stop();
+                entered_the_next && stayed_behind
+            })
+        })
+        .collect();
+    assert!(missed_the_last.contains(&true), "{missed_the_last:?}");
 }

@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use super::*;
 
 #[derive(BorshSerialize, BorshDeserialize)]
@@ -72,5 +74,46 @@ fn a_record_cut_short_is_damaged_not_of_another_layout() {
     assert!(
         matches!(refused, Err(Unread::Damaged { .. })),
         "{refused:?}"
+    );
+}
+
+const RAISED: [&str; 1] = ["KeptFounding"];
+
+#[test]
+fn no_record_is_written_in_a_layout_the_core_before_cannot_read() {
+    let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = here.ancestors().nth(3).unwrap();
+    let mut folders = vec![root.join("crates"), root.join("bin")];
+    let mut raised: Vec<String> = Vec::new();
+    let mut records = 0;
+    while let Some(folder) = folders.pop() {
+        if folder == here {
+            continue;
+        }
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            match path.extension() {
+                _ if path.is_dir() => folders.push(path),
+                Some(extension) if extension == "rs" => {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    let records_here = text.split("Stored for ").skip(1);
+                    for record in records_here {
+                        records += 1;
+                        let body = record.split("\n}").next().unwrap();
+                        if body.contains("const LAYOUT") {
+                            let name = record.split([' ', '{']).next().unwrap();
+                            raised.push(name.to_owned());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(records > 0);
+    assert_eq!(
+        raised, RAISED,
+        "a computer going back runs the core before this one, which cannot read a raised layout \
+         (AGENTS.md, Live contracts)"
     );
 }

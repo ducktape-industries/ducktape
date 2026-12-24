@@ -57,6 +57,7 @@ use commonware_cryptography::ed25519::PrivateKey;
 use futures::StreamExt as _;
 use node_client::Client;
 use node_client::wire::Head;
+use node_home::adopted::{self, Role, moves};
 use runtime::Side;
 use tokio::sync::{mpsc, watch};
 
@@ -186,11 +187,7 @@ enum Description {
     Refused,
 }
 
-fn registration(
-    was: Registration,
-    node: Option<&Listed>,
-    owner: AccountNumber,
-) -> Registration {
+fn registration(was: Registration, node: Option<&Listed>, owner: AccountNumber) -> Registration {
     let Some(node) = node else {
         return match was {
             Registration::Unasked => Registration::Unasked,
@@ -382,13 +379,13 @@ impl Host {
                 "the halo could not list itself under its owner; it tries again on the next head"
             );
         }
-        let describes =
-            *self.registration.borrow() == Registration::Held && self.description == Description::Owed;
+        let describes = *self.registration.borrow() == Registration::Held
+            && self.description == Description::Owed;
         if describes {
             self.describe().await;
         }
-        let tells = *self.registration.borrow() == Registration::Held
-            && self.telling.due(head.height);
+        let tells =
+            *self.registration.borrow() == Registration::Held && self.telling.due(head.height);
         if tells {
             self.says_what_it_runs(head.height).await;
         }
@@ -481,10 +478,27 @@ impl Host {
     }
 
     async fn says_what_it_runs(&mut self, height: u64) {
-        let runs = node_home::adopted::runs(host::protocol::CURRENT);
+        let went_back = moves::went_back(&self.home, Role::Halo);
+        let went_back = went_back.unwrap_or_else(|error| {
+            tracing::warn!(target: TARGET, event = "moves_unread", %error, "the workspace does not say which core it went back from");
+            None
+        });
+        let runs = adopted::runs(crate::EXECUTES, None, went_back);
         let answer = self.told(&runs).await;
+        if telling::is_heard(&answer) {
+            self.keeps_that_it_works();
+        }
         if let Some(untaken) = self.telling.answered(height, answer) {
             untaken.say(&self.served.network);
+        }
+    }
+
+    fn keeps_that_it_works(&self) {
+        if !self.moves {
+            return;
+        }
+        if let Err(error) = moves::works(&self.home, Role::Halo) {
+            tracing::error!(target: TARGET, event = "core_unmarked", %error, "the workspace does not keep that this core did its work");
         }
     }
 
@@ -900,7 +914,13 @@ impl Host {
         tenancy: Arc<Tenancy>,
         slotted: Slotted,
         handing: Arc<Handing>,
-    ) -> std::result::Result<(Placed, Option<tokio::sync::mpsc::UnboundedReceiver<Arrival>>), Unloaded> {
+    ) -> std::result::Result<
+        (
+            Placed,
+            Option<tokio::sync::mpsc::UnboundedReceiver<Arrival>>,
+        ),
+        Unloaded,
+    > {
         let Slotted {
             placement, earlier, ..
         } = &slotted;

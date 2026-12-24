@@ -10,7 +10,7 @@ use commonware_runtime::Runner as _;
 use commonware_runtime::tokio::{Config, Runner};
 use futures::channel::oneshot;
 use futures::future::BoxFuture;
-use node_home::adopted::{self, Role, Stayed};
+use node_home::adopted::{self, Role, Stayed, moves};
 use node_home::{End, HaloNode, Hold, Holder, Logs, Settings, Workspace};
 
 use crate::reach::Source;
@@ -248,6 +248,10 @@ pub fn run(
     mut runner: RunBy,
     hold: &Hold,
 ) -> Result<(), Ended> {
+    let is_a_process = matches!(runner, RunBy::Process);
+    if is_a_process {
+        moves::began(workspace.dir(), Role::Halo).map_err(said)?;
+    }
     let ran = match runner.joining(workspace, bootstrap, hold) {
         Ok(Joining::Joined) => served(
             workspace, page, flags, bootstrap, http, relay, desktop, runner, hold,
@@ -255,6 +259,14 @@ pub fn run(
         Ok(Joining::Stopped) => Ok(()),
         Err(ended) => Err(ended),
     };
+    if is_a_process {
+        let dir = workspace.dir();
+        let kept = match &ran {
+            Ok(()) => moves::stops(dir, Role::Halo),
+            Err(ended) => moves::fails(dir, Role::Halo, &ended.to_string()),
+        };
+        kept.map_err(said)?;
+    }
     hold.ended(end_of(&ran)).map_err(said)?;
     ran
 }
@@ -290,7 +302,7 @@ fn served(
     let runtime = Config::new().with_storage_directory(workspace.runtime_dir());
     Runner::new(runtime).start(|context| async move {
         let key = workspace.identity().map_err(said)?;
-        service.moves = settings.follows_the_core() && matches!(runner, RunBy::Process);
+        service.moves = matches!(runner, RunBy::Process);
         let kept = http.try_clone().map_err(said)?;
         let home = workspace.clone();
         let reach = runner.reach();

@@ -1,11 +1,14 @@
 //! A network's protocol record, as the program filling the validators role keeps it and the kernel
-//! reads it: how the network started, each upgrade its vote adopted and the binaries of each version.
+//! reads it: how the network started, each upgrade its vote adopted, the binaries of each version and
+//! whose turn it is to move to them.
+use crate::open::Open;
 use crate::{BlobId, BorshDeserialize, BorshSchema, BorshSerialize};
 
 pub const START: &str = "protocol/start";
 pub const CHANGES: &str = "protocol/change/";
 pub const LATEST: &str = "protocol/latest";
 pub const CORES: &str = "protocol/core/";
+pub const TURNS: &str = "protocol/turns";
 
 pub fn change_key(from: u64) -> Vec<u8> {
     [CHANGES.as_bytes(), &from.to_be_bytes()].concat()
@@ -108,6 +111,45 @@ pub struct Platform {
 pub struct Core {
     pub version: u64,
     pub platforms: Vec<Platform>,
+}
+
+/// Where the binaries a vote names come from, so that whoever votes can build them again.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+pub struct Source {
+    pub repository: String,
+    pub commit: BlobId,
+    pub inputs: Vec<Input>,
+    pub executes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+pub struct Input {
+    pub name: String,
+    pub value: String,
+}
+
+/// How far a network is with the core it adopted last. A reader takes the value from the row's
+/// bytes with `open::read`.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+pub struct Turns {
+    pub decision: u64,
+    pub version: u64,
+    pub signed: bool,
+    pub failed: Option<Failed>,
+    pub away: Vec<Away>,
+    pub source: Option<Open<Source>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+pub struct Away {
+    pub key: Vec<u8>,
+    pub decision: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+pub struct Failed {
+    pub key: Vec<u8>,
+    pub why: String,
 }
 
 pub fn opening(at: u64, epoch_length: u64) -> Option<u64> {

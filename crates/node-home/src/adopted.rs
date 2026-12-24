@@ -1,6 +1,6 @@
 //! The core a network's vote names for a protocol version on this platform (`abi::protocol::CORES`), kept in
-//! a workspace's `core/<version>/`, or that it names none. A `ducktape run` or `halo` there becomes the
-//! one last named as it starts, and again in place when the network adopts a newer one while it runs.
+//! a workspace's `core/<version>/`, or that it names none. A `ducktape run` or `halo` there becomes the one it
+//! moved to last as it starts ([`moves`]), and a newer one in place, from a file no core taken later replaces.
 use std::io::{ErrorKind, Write as _};
 use std::net::TcpListener;
 use std::os::unix::fs::OpenOptionsExt as _;
@@ -9,13 +9,19 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use abi::BlobId;
-use abi::carrier::Runs;
-use abi::open::Open;
+use abi::carrier::{Runs, WentBack};
+use abi::open::{Later, Open};
 use abi::protocol::{Binary, Core, Platform};
 
 use crate::{Error, Hold, On as _, Result, Workspace, cpus, service};
 
+pub mod moves;
+
+use moves::{Step, Try};
+
 const FOLDER: &str = "core";
+const PREVIOUS: &str = "previous";
+const RUNS_FROM: &str = "running";
 const PART: &str = ".part";
 const RUNS: u32 = 0o755;
 const READS: u32 = 0o644;
@@ -63,8 +69,8 @@ impl Role {
 pub enum Due {
     /// This process is the one the vote adopted.
     Running,
-    /// The workspace already holds the one the vote adopted.
-    Taken,
+    /// The workspace already holds the one the vote adopted, taken from this blob.
+    Taken(BlobId),
     /// The vote adopted this blob, which the workspace has not taken yet.
     Take(BlobId),
     /// The vote adopted none for this platform.
@@ -95,7 +101,7 @@ pub fn due(
     };
     match (running == Some(blob), taken == Some(blob)) {
         (true, _) => Due::Running,
-        (false, true) => Due::Taken,
+        (false, true) => Due::Taken(blob),
         (false, false) => Due::Take(blob),
     }
 }
@@ -115,7 +121,11 @@ fn folder(workspace: &Path, version: u64) -> PathBuf {
 }
 
 pub fn taken(workspace: &Path, role: Role, version: u64) -> Result<Option<BlobId>> {
-    let path = folder(workspace, version).join(role.taken());
+    taken_in(&folder(workspace, version), role)
+}
+
+fn taken_in(dir: &Path, role: Role) -> Result<Option<BlobId>> {
+    let path = dir.join(role.taken());
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
@@ -127,10 +137,92 @@ pub fn taken(workspace: &Path, role: Role, version: u64) -> Result<Option<BlobId
 }
 
 pub fn take(workspace: &Path, role: Role, version: u64, blob: &BlobId, body: &[u8]) -> Result<()> {
+    keep_what_worked(workspace, role, version, blob)?;
     let dir = folder(workspace, version);
     std::fs::create_dir_all(&dir).on(dir.display())?;
+    unmarked(&dir, role)?;
     placed(&dir.join(role.file()), body, RUNS)?;
     placed(&dir.join(role.taken()), &abi::encode(blob), READS)
+}
+
+fn unmarked(dir: &Path, role: Role) -> Result<()> {
+    removed(&dir.join(role.taken()))?;
+    let folder = std::fs::File::open(dir).on(dir.display())?;
+    folder.sync_all().on(dir.display())
+}
+
+fn removed(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != ErrorKind::NotFound => Err(Error::io(path.display(), error)),
+        _ => Ok(()),
+    }
+}
+
+fn keep_what_worked(workspace: &Path, role: Role, version: u64, next: &BlobId) -> Result<()> {
+    let Some(held) = held(workspace, role, version)? else {
+        return Ok(());
+    };
+    let worked = moves::worked(workspace, role)? == Some(held.blob);
+    let is_replaced = held.blob != *next;
+    let kept = worked && is_replaced;
+    if !kept {
+        return Ok(());
+    }
+    let dir = workspace.join(FOLDER).join(PREVIOUS);
+    std::fs::create_dir_all(&dir).on(dir.display())?;
+    let program = dir.join(role.file());
+    unmarked(&dir, role)?;
+    removed(&program)?;
+    std::fs::hard_link(&held.program, &program).on(program.display())?;
+    placed(&dir.join(role.taken()), &abi::encode(&held.blob), READS)
+}
+
+fn runs_from(workspace: &Path, blob: &BlobId) -> PathBuf {
+    let cores = workspace.join(FOLDER).join(RUNS_FROM);
+    cores.join(hex::encode(abi::encode(blob)))
+}
+
+fn own_file(workspace: &Path, role: Role, newest: &Newest) -> Result<PathBuf> {
+    let dir = runs_from(workspace, &newest.blob);
+    std::fs::create_dir_all(&dir).on(dir.display())?;
+    let program = dir.join(role.file());
+    match std::fs::hard_link(&newest.program, &program) {
+        Err(error) if error.kind() != ErrorKind::AlreadyExists => {
+            Err(Error::io(program.display(), error))
+        }
+        _ => Ok(program),
+    }
+}
+
+fn the_holder_lets_go_of_others(workspace: &Path, role: Role, next: &BlobId) -> Result<()> {
+    let used = running().into_iter().chain([*next]);
+    let used: Vec<PathBuf> = used.map(|blob| runs_from(workspace, &blob)).collect();
+    let cores = workspace.join(FOLDER).join(RUNS_FROM);
+    for entry in std::fs::read_dir(&cores).on(cores.display())? {
+        let core = entry.on(cores.display())?.path();
+        let is_left = core.is_dir() && !used.contains(&core);
+        if is_left {
+            removed(&core.join(role.file()))?;
+        }
+    }
+    Ok(())
+}
+
+fn program_of(workspace: &Path, role: Role, blob: BlobId) -> Result<Option<Newest>> {
+    for version in versions(workspace)? {
+        let held = held(workspace, role, version)?;
+        if let Some(held) = held.filter(|held| held.blob == blob) {
+            return Ok(Some(held));
+        }
+    }
+    let dir = workspace.join(FOLDER).join(PREVIOUS);
+    let program = dir.join(role.file());
+    let taken = taken_in(&dir, role)?.filter(|taken| *taken == blob && program.exists());
+    Ok(taken.map(|blob| Newest {
+        version: 0,
+        program,
+        blob,
+    }))
 }
 
 /// Keeps that the vote names no program of `role` for this platform at `version`.
@@ -152,6 +244,15 @@ pub fn newest(workspace: &Path, role: Role) -> Result<Option<Newest>> {
         }
     }
     Ok(None)
+}
+
+fn runs_as_it_is(workspace: &Path, role: Role, executes: u64) -> Result<bool> {
+    let Some(version) = versions(workspace)?.into_iter().next() else {
+        return Ok(false);
+    };
+    let named = held(workspace, role, version)?.is_some();
+    let unnamed = folder(workspace, version).join(role.unnamed()).exists();
+    Ok(!named && unnamed && version <= executes)
 }
 
 /// The adopted program a file that executes up to `executes` becomes: the one last named, or, where
@@ -200,13 +301,28 @@ pub fn running() -> Option<BlobId> {
     named_for(std::process::id(), &std::env::var(RUNNING).ok()?)
 }
 
-/// What this process tells its network it runs.
-pub fn runs(protocol: u64) -> Open<Runs> {
-    Open::of(&Runs {
+pub fn runs(protocol: u64, leaves: Option<u64>, went_back: Option<Try>) -> Open<Runs> {
+    let went_back = went_back.and_then(|tried| match tried.step {
+        Step::Failed { why } => Some(WentBack {
+            core: tried.core,
+            decision: tried.decision,
+            why,
+        }),
+        Step::Next | Step::Started => None,
+    });
+    let mut runs = Runs {
         commit: crate::build_commit().and_then(commit),
         core: running(),
         protocol,
-    })
+        leaves: Later(leaves),
+        went_back: Later(went_back),
+    };
+    let past = abi::encode(&runs).len().saturating_sub(Runs::BYTES);
+    if let Some(back) = &mut runs.went_back.0 {
+        let fits = back.why.len().saturating_sub(past);
+        back.why.truncate(back.why.floor_char_boundary(fits));
+    }
+    Open::of(&runs)
 }
 
 /// A build's commit as nodes tell it, out of the hex it is written in.
@@ -236,30 +352,66 @@ pub enum Stayed {
     Failed(String),
 }
 
-/// Turns a file that executes protocol versions up to `executes` into the adopted program it is to
-/// run as, if there is another one.
+pub fn follows(workspace: &Workspace, blob: BlobId) -> Result<bool> {
+    let follows = workspace.settings()?.follows_the_core();
+    Ok(follows || moves::accepted(workspace.dir())?.contains(&blob))
+}
+
 pub fn become_at_start(
     workspace: &Workspace,
     role: Role,
     executes: u64,
 ) -> std::result::Result<(), String> {
+    let Some((program, mut command)) = starts_as(workspace, role, executes)? else {
+        return Ok(());
+    };
+    let error = command.exec();
+    Err(unstarted(&program, &error))
+}
+
+type Starts = std::result::Result<Option<(Newest, Command)>, String>;
+
+fn starts_as(workspace: &Workspace, role: Role, executes: u64) -> Starts {
+    let dir = workspace.dir();
+    let Some(record) = moves::read(dir, role).map_err(said)? else {
+        return starts_as_the_last_named(workspace, role, executes);
+    };
+    let is_tried = moves::is_tried(dir, role).map_err(said)?;
+    if is_tried {
+        return Ok(None);
+    }
+    let (runs, left) = moves::at_start(record);
+    let is_tried_now = left
+        .tries
+        .as_ref()
+        .is_some_and(|tried| tried.step == Step::Started);
+    let runs_as_it_is = !is_tried_now && runs_as_it_is(dir, role, executes).map_err(said)?;
+    let becomes = runs.filter(|blob| !runs_as_it_is && running() != Some(*blob));
+    let Some(blob) = becomes else {
+        moves::started(dir, role, &left).map_err(said)?;
+        return Ok(None);
+    };
+    let program = program_of(dir, role, blob).map_err(said)?;
+    let program = program.ok_or_else(|| format!("the core {blob:?} left this workspace"))?;
+    let command = command(dir, role, &program)?;
+    moves::started(dir, role, &left).map_err(said)?;
+    Ok(Some((program, command)))
+}
+
+fn starts_as_the_last_named(workspace: &Workspace, role: Role, executes: u64) -> Starts {
     let follows = workspace.settings().map_err(said)?.follows_the_core();
     if !follows {
-        return Ok(());
+        return Ok(None);
     }
     let named = named_last(workspace.dir(), role, executes).map_err(said)?;
     let running = running();
-    match named.filter(|named| running != Some(named.blob)) {
-        Some(named) => {
-            let error = command(&named).exec();
-            Err(unstarted(&named, &error))
-        }
-        None => Ok(()),
-    }
+    let Some(named) = named.filter(|named| running != Some(named.blob)) else {
+        return Ok(None);
+    };
+    let command = command(workspace.dir(), role, &named)?;
+    Ok(Some((named, command)))
 }
 
-/// Turns this process into the newest adopted program, or says why it stayed what it is. Whether a
-/// stop was asked is read last, right before the program runs.
 pub fn become_in_place(
     workspace: &Workspace,
     role: Role,
@@ -267,12 +419,15 @@ pub fn become_in_place(
     hold: &Hold,
     stop_was_asked: impl FnOnce() -> bool,
 ) -> Stayed {
-    let newest = match newest(workspace.dir(), role) {
-        Ok(Some(newest)) => newest,
-        Ok(None) => return Stayed::Failed("the adopted core left this workspace".to_owned()),
-        Err(error) => return Stayed::Failed(error.to_string()),
+    let chosen = chosen(workspace.dir(), role).and_then(|(program, left)| {
+        let command = command(workspace.dir(), role, &program)?;
+        the_holder_lets_go_of_others(workspace.dir(), role, &program.blob).map_err(said)?;
+        Ok((program, left, command))
+    });
+    let (program, left, mut command) = match chosen {
+        Ok(chosen) => chosen,
+        Err(why) => return Stayed::Failed(why),
     };
-    let mut command = command(&newest);
     let handed = hold
         .handed()
         .map_err(said)
@@ -284,16 +439,28 @@ pub fn become_in_place(
     if stop_was_asked() {
         return Stayed::Asked;
     }
+    if let Err(why) = moves::started(workspace.dir(), role, &left) {
+        return Stayed::Failed(why.to_string());
+    }
     let error = command.exec();
-    Stayed::Failed(unstarted(&newest, &error))
+    Stayed::Failed(unstarted(&program, &error))
 }
 
-fn command(newest: &Newest) -> Command {
-    let mut command = Command::new(&newest.program);
+fn chosen(workspace: &Path, role: Role) -> std::result::Result<(Newest, moves::Moves), String> {
+    let left_the_workspace = || "the adopted core left this workspace".to_owned();
+    let record = moves::read(workspace, role).map_err(said)?;
+    let (runs, left) = moves::at_start(record.ok_or_else(left_the_workspace)?);
+    let blob = runs.ok_or_else(left_the_workspace)?;
+    let program = program_of(workspace, role, blob).map_err(said)?;
+    Ok((program.ok_or_else(left_the_workspace)?, left))
+}
+
+fn command(workspace: &Path, role: Role, newest: &Newest) -> std::result::Result<Command, String> {
+    let mut command = Command::new(own_file(workspace, role, newest).map_err(said)?);
     command
         .args(std::env::args_os().skip(1))
         .env(RUNNING, naming(std::process::id(), &newest.blob));
-    command
+    Ok(command)
 }
 
 fn unstarted(newest: &Newest, error: &std::io::Error) -> String {
@@ -364,7 +531,10 @@ mod tests {
         };
         assert_eq!(due_on(Role::Node, LINUX, None, None), Due::Take(blob(1)));
         assert_eq!(due_on(Role::Halo, LINUX, None, None), Due::Take(blob(9)));
-        assert_eq!(due_on(Role::Node, LINUX, Some(1), None), Due::Taken);
+        assert_eq!(
+            due_on(Role::Node, LINUX, Some(1), None),
+            Due::Taken(blob(1))
+        );
         assert_eq!(due_on(Role::Node, LINUX, Some(2), None), Due::Take(blob(1)));
         assert_eq!(due_on(Role::Node, LINUX, Some(1), Some(1)), Due::Running);
         assert_eq!(
@@ -428,25 +598,27 @@ mod tests {
         assert_eq!(runs(9), Some(blob(2)), "the vote named one after all");
     }
 
+    fn starts(workspace: &Workspace) -> Option<PathBuf> {
+        let starts = starts_as(workspace, Role::Node, 3).unwrap();
+        starts.map(|(program, _)| program.program)
+    }
+
     #[test]
     fn a_workspace_that_does_not_follow_the_core_leaves_a_process_as_it_is() {
-        use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
         let workspace = Workspace::at(dir.path());
         take(dir.path(), Role::Node, 3, &blob(1), b"three").unwrap();
-        let program = newest(dir.path(), Role::Node).unwrap().unwrap().program;
-        let unstarting = std::fs::Permissions::from_mode(0o644);
-        std::fs::set_permissions(program, unstarting).unwrap();
-        let unstarted = become_at_start(&workspace, Role::Node, 3).unwrap_err();
-        assert!(unstarted.contains("does not start"), "{unstarted}");
+        let three = folder(dir.path(), 3).join("ducktape");
+        assert_eq!(starts(&workspace), Some(three));
         std::fs::write(workspace.settings_file(), "follow_core = false\n").unwrap();
-        assert_eq!(become_at_start(&workspace, Role::Node, 3), Ok(()));
+        assert_eq!(starts(&workspace), None);
     }
 
     fn becomes(stop_was_asked: impl FnOnce() -> bool) -> Stayed {
         let dir = tempfile::tempdir().unwrap();
         let workspace = Workspace::at(dir.path());
         take(dir.path(), Role::Node, 3, &blob(1), b"three").unwrap();
+        moves::choose(dir.path(), Role::Node, blob(1), Some(1), 3).unwrap();
         let hold = workspace.hold(crate::Holder::Run).unwrap();
         let http = TcpListener::bind("127.0.0.1:0").unwrap();
         become_in_place(&workspace, Role::Node, &http, &hold, stop_was_asked)
@@ -455,6 +627,179 @@ mod tests {
     #[test]
     fn a_stop_asked_before_a_process_becomes_the_core_ends_it_instead() {
         assert_eq!(becomes(|| true), Stayed::Asked);
+    }
+
+    #[test]
+    fn a_start_runs_what_the_workspace_moved_to_and_never_a_core_it_has_not_chosen() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let program = |blob| program_of(dir, Role::Node, blob).unwrap();
+        take(dir, Role::Node, 3, &blob(1), b"one").unwrap();
+        let worked = moves::Moves {
+            worked: Some(blob(1)),
+            tries: None,
+        };
+        moves::started(dir, Role::Node, &worked).unwrap();
+        take(dir, Role::Node, 3, &blob(2), b"two").unwrap();
+        let kept = program(blob(1)).unwrap().program;
+        assert_eq!(std::fs::read(kept).unwrap(), b"one", "the way back is kept");
+        assert_eq!(moves::at_start(worked.clone()), (Some(blob(1)), worked));
+        moves::choose(dir, Role::Node, blob(2), Some(4), 3).unwrap();
+        let (two, left) = chosen(dir, Role::Node).unwrap();
+        assert_eq!(std::fs::read(two.program).unwrap(), b"two");
+        assert_eq!(left.tries.unwrap().step, Step::Started);
+        take(dir, Role::Node, 3, &blob(3), b"three").unwrap();
+        assert_eq!(program(blob(2)), None);
+        take(dir, Role::Node, 4, &blob(1), b"one").unwrap();
+        assert_eq!(program(blob(1)).unwrap().version, 4);
+    }
+
+    #[test]
+    fn a_running_core_keeps_its_file_whatever_is_taken_until_the_next_one_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let taken = |byte: u8, body: &[u8]| {
+            take(dir, Role::Node, 3, &blob(byte), body).unwrap();
+            newest(dir, Role::Node).unwrap().unwrap()
+        };
+        let runs = |newest: &Newest| {
+            let command = command(dir, Role::Node, newest).unwrap();
+            PathBuf::from(command.get_program())
+        };
+        let one = runs(&taken(1, b"one"));
+        let two = taken(2, b"two");
+        assert_eq!(std::fs::read(&one).unwrap(), b"one", "it never worked");
+        let halo = Newest {
+            blob: blob(1),
+            ..two.clone()
+        };
+        let halo = command(dir, Role::Halo, &halo).unwrap();
+        assert!(one.exists(), "a halo leaves the node's alone");
+        let two = runs(&two);
+        assert_eq!(std::fs::read(&two).unwrap(), b"two");
+        assert!(one.exists(), "a start that holds nothing takes nothing");
+        the_holder_lets_go_of_others(dir, Role::Node, &blob(2)).unwrap();
+        assert_eq!((one.exists(), two.exists()), (false, true));
+        assert!(Path::new(halo.get_program()).exists());
+    }
+
+    #[test]
+    fn a_take_that_was_cut_short_leaves_the_core_that_worked_and_never_the_next_one_in_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        take(dir, Role::Node, 3, &blob(1), b"one").unwrap();
+        let worked = moves::Moves {
+            worked: Some(blob(1)),
+            tries: None,
+        };
+        moves::started(dir, Role::Node, &worked).unwrap();
+        let marker = folder(dir, 3).join("node.blob.part");
+        std::fs::create_dir(&marker).unwrap();
+        take(dir, Role::Node, 3, &blob(2), b"two").unwrap_err();
+        let runs = |blob| {
+            let program = program_of(dir, Role::Node, blob).unwrap();
+            program.map(|held| std::fs::read(held.program).unwrap())
+        };
+        assert_eq!((runs(blob(1)), runs(blob(2))), (Some(b"one".into()), None));
+        std::fs::remove_dir(&marker).unwrap();
+        take(dir, Role::Node, 3, &blob(2), b"two").unwrap();
+        assert_eq!(runs(blob(1)), Some(b"one".into()));
+        assert_eq!(runs(blob(2)), Some(b"two".into()));
+    }
+
+    #[test]
+    fn a_restart_goes_back_to_the_core_that_worked_whether_or_not_the_workspace_follows() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::at(dir.path());
+        std::fs::write(workspace.settings_file(), "follow_core = false\n").unwrap();
+        let dir = dir.path();
+        take(dir, Role::Node, 3, &blob(1), b"one").unwrap();
+        let record = moves::Moves {
+            worked: Some(blob(1)),
+            tries: None,
+        };
+        moves::started(dir, Role::Node, &record).unwrap();
+        let one = folder(dir, 3).join("ducktape");
+        assert_eq!(starts(&workspace), Some(one.clone()));
+        take(dir, Role::Node, 4, &blob(2), b"two").unwrap();
+        let tries = Some(Try {
+            core: blob(2),
+            decision: Some(4),
+            executes_before: 3,
+            step: Step::Started,
+        });
+        moves::started(dir, Role::Node, &moves::Moves { tries, ..record }).unwrap();
+        assert_eq!(starts(&workspace), Some(one));
+        let went_back = moves::went_back(dir, Role::Node).unwrap().unwrap();
+        assert_eq!((went_back.core, went_back.decision), (blob(2), Some(4)));
+    }
+
+    #[test]
+    fn a_workspace_told_to_run_the_file_it_is_started_with_leaves_the_core_that_worked() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::at(dir.path());
+        let dir = dir.path();
+        take(dir, Role::Node, 3, &blob(1), b"one").unwrap();
+        let one = folder(dir, 3).join("ducktape");
+        assert_eq!(starts(&workspace), Some(one.clone()));
+        moves::runs_the_file_it_is_started_with(dir, Role::Node).unwrap();
+        let runs_its_file = "no record named what this workspace runs";
+        assert_eq!(starts(&workspace), None, "{runs_its_file}");
+        let tried = |step| moves::Moves {
+            worked: Some(blob(1)),
+            tries: Some(Try {
+                core: blob(2),
+                decision: Some(4),
+                executes_before: 3,
+                step,
+            }),
+        };
+        let why = "no".to_owned();
+        for (step, is_told) in [
+            (Step::Next, false),
+            (Step::Started, false),
+            (Step::Failed { why }, true),
+        ] {
+            moves::started(dir, Role::Node, &tried(step)).unwrap();
+            moves::runs_the_file_it_is_started_with(dir, Role::Node).unwrap();
+            assert_eq!((starts(&workspace), starts(&workspace)), (None, None));
+            let went_back = moves::went_back(dir, Role::Node).unwrap();
+            assert_eq!(went_back.is_some(), is_told);
+        }
+        moves::choose(dir, Role::Node, blob(1), Some(5), 3).unwrap();
+        let next = "it moves to the next core it chooses";
+        assert_eq!(starts(&workspace), Some(one), "{next}");
+    }
+
+    #[test]
+    fn a_workspace_that_does_not_follow_takes_only_what_its_operator_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::at(dir.path());
+        assert!(follows(&workspace, blob(1)).unwrap());
+        std::fs::write(workspace.settings_file(), "follow_core = false\n").unwrap();
+        assert!(!follows(&workspace, blob(1)).unwrap());
+        moves::accept(dir.path(), &[blob(1)]).unwrap();
+        assert!(follows(&workspace, blob(1)).unwrap());
+        assert!(!follows(&workspace, blob(2)).unwrap());
+    }
+
+    #[test]
+    fn why_a_core_was_left_is_told_within_what_a_network_keeps() {
+        let failed = |why: &str| {
+            Some(Try {
+                core: blob(2),
+                decision: Some(4),
+                executes_before: 3,
+                step: Step::Failed {
+                    why: why.to_owned(),
+                },
+            })
+        };
+        let told = runs(9, None, failed(&"가".repeat(Runs::BYTES)));
+        assert_eq!(Runs::told(&told), Ok(()));
+        let told = runs(9, Some(4), failed("no disk")).read().unwrap();
+        assert_eq!(told.leaves, Later(Some(4)));
+        assert_eq!(told.went_back.0.unwrap().why, "no disk");
     }
 
     #[test]

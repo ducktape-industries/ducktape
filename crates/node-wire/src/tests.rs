@@ -779,6 +779,32 @@ fn health_answers_the_names_installed_apps_read() {
 }
 
 #[test]
+fn the_source_of_an_offered_core_is_told_in_a_frame_a_later_build_may_grow() {
+    let source = abi::protocol::Source {
+        repository: "r".to_owned(),
+        commit: abi::BlobId::Sha1([4; 20]),
+        inputs: vec![abi::protocol::Input {
+            name: "n".to_owned(),
+            value: "v".to_owned(),
+        }],
+        executes: 12,
+    };
+    let mut row = vec![1, 0, 0, 0, b'r', 1];
+    row.extend([4; 20]);
+    row.extend([1, 0, 0, 0, 1, 0, 0, 0, b'n', 1, 0, 0, 0, b'v']);
+    row.extend(12u64.to_le_bytes());
+    let told = |row: &[u8]| {
+        let length = u32::try_from(row.len()).unwrap().to_le_bytes();
+        [&[1], &length[..], row].concat()
+    };
+    let read = |bytes: Vec<u8>| abi::decode::<CoreSource>(&bytes).unwrap().source;
+    assert_eq!(read(told(&row)).unwrap().read(), Some(source.clone()));
+    row.push(9);
+    assert_eq!(read(told(&row)).unwrap().read(), Some(source));
+    assert_eq!(read(vec![0]), None);
+}
+
+#[test]
 fn the_core_a_node_offers_follows_the_nodes_field_order() {
     let blob = |n: u8| abi::BlobId::Sha256([n; 32]);
     let mut ask = vec![1, 0, 0, 0, 0];

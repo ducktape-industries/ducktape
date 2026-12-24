@@ -6,6 +6,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
+use abi::protocol::{Input, Source};
 use abi::{BlobId, Refusal};
 use blob::contract::Entry;
 use serde::Deserialize;
@@ -27,6 +28,15 @@ pub(super) struct Binaries {
     binaries: BTreeMap<String, Binary>,
     #[serde(default)]
     halo: BTreeMap<String, Binary>,
+    source: Option<BuiltFrom>,
+}
+
+/// What `ops/build-core.sh` said it built the binaries of, and where its code is.
+#[derive(Clone, Deserialize)]
+struct BuiltFrom {
+    repository: String,
+    inputs: BTreeMap<String, String>,
+    executes: u64,
 }
 
 #[derive(Deserialize)]
@@ -57,6 +67,25 @@ impl Binaries {
             })
         };
         self.binaries.iter().filter_map(platform).collect()
+    }
+
+    fn source(&self) -> Option<Source> {
+        let commit = self
+            .commit
+            .as_deref()
+            .and_then(node_home::adopted::commit)?;
+        let BuiltFrom {
+            repository,
+            inputs,
+            executes,
+        } = self.source.clone()?;
+        let inputs = inputs.into_iter();
+        Some(Source {
+            repository,
+            commit,
+            inputs: inputs.map(|(name, value)| Input { name, value }).collect(),
+            executes,
+        })
     }
 
     fn blobs(&self) -> Vec<BlobId> {
@@ -115,6 +144,10 @@ impl Online {
             commit: core.commit.as_deref().and_then(node_home::adopted::commit),
             platforms,
         })
+    }
+
+    pub async fn core_source(&self) -> Result<Option<Source>, Refusal> {
+        Ok(self.0.read().await?.core.source())
     }
 
     /// The binaries taken before, read off the disk as the blobs a network keeps them as.

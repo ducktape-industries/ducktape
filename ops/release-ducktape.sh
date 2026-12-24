@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# A ducktape release's builds: `ops/release-ducktape.sh web <out>` packs the web app from the app checkout Forge pinned for this run, `founding <out>` builds the programs a founding unpacks, offering the networks the file ANCHORS names, `programs <out>` builds nothing and packs what those two made, with the file COORDINATORS as the pack's `coordinators.toml`, recording the commit that holds ANCHORS and COORDINATORS and the app commit of the web app, and `<target> <out>` builds the node and halo for one target, each stamped with the core commit it builds (DUCKTAPE_COMMIT), and ducktape-found, the founding CLI, from the same app checkout, their paths neutral (ops/neutral-paths.sh) and checked in each binary. `founds <out>` founds a network with the node, the programs and the ducktape-found this release built, and fails when the founding does not finish.
+# A ducktape release's builds: `ops/release-ducktape.sh web <out>` packs the web app from the app checkout Forge pinned for this run, `founding <out>` builds the programs a founding unpacks, offering the networks the file ANCHORS names, `programs <out>` builds nothing and packs what those two made, with the file COORDINATORS as the pack's `coordinators.toml`, recording the commit that holds ANCHORS and COORDINATORS and the app commit of the web app, and `<target> <out>` builds the node and halo for one target (ops/build-core.sh, which leaves source.json beside them) and ducktape-found, the founding CLI, from the same app checkout, their paths neutral (ops/neutral-paths.sh) and checked in each binary. `founds <out>` founds a network with the node, the programs and the ducktape-found this release built, and fails when the founding does not finish.
 # The release workflows run each in a check of its own; ops/README.md § A ducktape release says where the outputs are published.
 set -euo pipefail
 what=${1:?web, founding, programs, founds, or the target triple to build for}
@@ -93,24 +93,21 @@ case "$what" in
   *) echo "no release is built for $what" >&2; exit 1 ;;
 esac
 published=${DUCKTAPE_PUBLISHED:?the release channel the node founds from}
-if [[ "$what" == *-linux-gnu ]]; then
-  compiler="${TOOLCHAIN:?the toolchain folder}/bin/${what%%-*}-linux-gnu.2.28"
-  triple=${what//-/_}
-  export "CC_$triple=$compiler-cc" "CXX_$triple=$compiler-c++" "CARGO_TARGET_${triple^^}_LINKER=$compiler-cc"
-fi
 commit=$(git -C "$repo" rev-parse HEAD)
-export DUCKTAPE_COMMIT="$commit"
 DUCKTAPE_COMMIT_TIME=$(git -C "$repo" show -s --format=%ct HEAD)
-export DUCKTAPE_COMMIT_TIME
-cd "$repo"
+export DUCKTAPE_COMMIT="$commit" DUCKTAPE_COMMIT_TIME
+export NEUTRAL_PATHS_ALSO="$app=/app"
+"$repo/ops/build-core.sh" "$out" "$platform"
 source "$repo/ops/neutral-paths.sh"
-neutral_paths_map "$app" /app
-cargo build --locked --release -p node-bin -p halo-bin --target "$what"
+if [[ "$what" == *-linux-gnu ]]; then
+  source "$repo/ops/linux-compilers.sh" "$what"
+fi
 (cd "$app" && cargo build --locked --release -p ducktape-found --target "$what")
+found=ducktape-found-$platform
+cp "$CARGO_TARGET_DIR/$what/release/ducktape-found" "$out/$found"
+neutral_paths_check "$out/$found"
 for binary in ducktape halo ducktape-found; do
   name=$binary-$platform
-  cp "${CARGO_TARGET_DIR:-$repo/target}/$what/release/$binary" "$out/$name"
-  neutral_paths_check "$out/$name"
   (cd "$out" && digest "$name" > "$name.sha256")
 done
 echo "ducktape-$platform and halo-$platform of core $commit and ducktape-found-$platform of app $app_commit, founding from $published/release.json"

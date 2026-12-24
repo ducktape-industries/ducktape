@@ -390,6 +390,14 @@ impl<S: Scheme, D: Digest> VoteTracker<S, D> {
     pub(super) fn has_nullify(&self, signer: Participant) -> bool {
         self.nullify(signer).is_some()
     }
+
+    /// Returns whether `signer` nullified without having notarized, after which
+    /// it never notarizes.
+    pub(super) fn has_refused(&self, signer: Participant) -> bool {
+        self.has_nullify(signer)
+            && self.notarize(signer).is_none()
+            && !self.remembered(signer, Self::NOTARIZE.seen)
+    }
 }
 
 #[cfg(test)]

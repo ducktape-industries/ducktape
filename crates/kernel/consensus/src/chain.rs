@@ -19,6 +19,7 @@ use futures::StreamExt as _;
 use rand_core::Rng;
 
 use crate::pace::{Dated, Pace};
+use crate::votes::Votes;
 
 pub trait Chain: Clone + Send + Sync + 'static {
     fn supports(&self, height: u64) -> impl Future<Output = bool> + Send;
@@ -161,6 +162,7 @@ pub struct App<E, C> {
     chain: C,
     pace: Pace,
     opening: Opening,
+    votes: Votes,
     _runtime: PhantomData<fn() -> E>,
 }
 
@@ -170,17 +172,19 @@ impl<E, C: Clone> Clone for App<E, C> {
             chain: self.chain.clone(),
             pace: self.pace.clone(),
             opening: self.opening,
+            votes: self.votes.clone(),
             _runtime: PhantomData,
         }
     }
 }
 
 impl<E, C: Chain> App<E, C> {
-    pub fn new(chain: C, pace: Pace, opening: Opening) -> App<E, C> {
+    pub fn new(chain: C, pace: Pace, opening: Opening, votes: Votes) -> App<E, C> {
         App {
             chain,
             pace,
             opening,
+            votes,
             _runtime: PhantomData,
         }
     }
@@ -270,6 +274,7 @@ where
         if let Some(settled) = sealing {
             block.settle(settled);
         }
+        self.votes.judged(block.height);
         Some(Digested::compute(block, &Sequential).await)
     }
 
@@ -291,7 +296,11 @@ where
         }
         let follows = block.follows(parent);
         let opened = self.opened(block).await;
-        follows && opened && self.takes(&context, block, parent, arrived).await
+        let taken = follows && opened && self.takes(&context, block, parent, arrived).await;
+        if taken {
+            self.votes.judged(block.height);
+        }
+        taken
     }
 }
 

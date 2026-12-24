@@ -5675,6 +5675,13 @@ mod tests {
                 }
                 context.sleep(Duration::from_secs(1)).await;
             }
+            expect_timeout(
+                &mut context,
+                &mut voter_receiver,
+                view,
+                TimeoutReason::QuorumOutOfReach,
+            )
+            .await;
 
             let next_view = view.next();
             batcher_mailbox.update(Span::none(), next_view, leader, View::zero(), None);

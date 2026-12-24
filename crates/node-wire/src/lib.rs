@@ -84,6 +84,7 @@ pub mod route {
     pub const CATALOG_PUT: &str = "/v1/catalog/put";
     pub const PACK: &str = "/v1/pack";
     pub const CORE: &str = "/v1/core";
+    pub const CORE_SOURCE: &str = "/v1/core/source";
     pub const CONSENT: &str = "/v1/consent";
     /// `/v1/changes/<program>[?keys]`: a websocket of each block's writes
     /// to the program (`?keys`: the keys alone), a ping carrying the block's
@@ -571,6 +572,14 @@ pub struct CorePlatform {
     pub name: String,
     pub node: CoreBinary,
     pub halo: CoreBinary,
+}
+
+/// Where the binaries of the core the release channel offers come from, which a vote for it carries
+/// (`abi::protocol::Source`): none where the channel does not say it. It is of `CoreOffer::commit`
+/// only while the channel offers that core, so a vote takes it where the two commits are one.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct CoreSource {
+    pub source: Option<abi::open::Open<abi::protocol::Source>>,
 }
 
 /// A binary as the blob of kind `core` a network keeps it as, and the binary's own length.

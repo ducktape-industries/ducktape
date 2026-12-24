@@ -1,0 +1,561 @@
+//! `ducktape core`: the core a network votes on or adopted last and where this computer is with it,
+//! the operator's word for a workspace that does not follow by itself, and whether the voted files
+//! are what the voted source builds here.
+use std::ffi::OsStr;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use abi::{BlobId, HashKind, role};
+use clap::Subcommand;
+use host::Layer;
+use node_home::adopted::{self, Role, moves};
+use noded::wire::CORE_KIND;
+use noded::{Client, Workspace};
+use serde_json::{Value, json};
+
+use crate::{Sentence as _, blob_id, blob_json};
+
+const PAGE: u32 = 100;
+const GIT_REMOTE: &str = "git-remote-duck";
+
+#[derive(Subcommand)]
+pub enum CoreVerb {
+    #[command(
+        about = "let this workspace's node and halo become the core the network adopted last, in \
+                 their turn, where follow_core is false: a node that runs sees it at its next block"
+    )]
+    Accept,
+    #[command(
+        about = "let this workspace's node and halo run the file they are started with from the \
+                 next start on, in place of the core that worked here last, until they become a \
+                 voted core again. The way on for a computer whose core cannot run the next block \
+                 and that finds the newer one nowhere: say this, then start the newer file"
+    )]
+    UseInstalled,
+    #[command(
+        about = "build the voted core again from the commit and the inputs its vote names, and \
+                 print for each platform's node and halo whether the file is the voted one (same), \
+                 another (different), or not one this computer builds (unbuilt). It checks the \
+                 cores still voted on, or the adopted one while none is. The build runs that \
+                 commit's own code as you, and reads of the vote only the inputs that code \
+                 declares. It fails where a file is different or a vote could not be checked, \
+                 whose reason stands under `unchecked`"
+    )]
+    Check {
+        #[arg(
+            long,
+            help = "a folder ops/toolchain installed, to build with [default: install one for this check]"
+        )]
+        toolchain: Option<PathBuf>,
+    },
+}
+
+/// The network's validators program, asked in its own schema's JSON: a question it does not have is
+/// one it does not answer yet.
+struct Valset<'a> {
+    client: &'a Client,
+    workspace: &'a Workspace,
+}
+
+impl Valset<'_> {
+    async fn asked(&self, query: &Value) -> Result<Option<Value>, String> {
+        let status = self.client.status().await.sentence()?;
+        let identity = self.workspace.identity().sentence()?;
+        let program = status.roles.bound(role::VALIDATORS);
+        let program = program.map_err(|refusal| refusal.sentence)?;
+        let valset =
+            crate::json::of_role(self.workspace, self.client, &status, role::VALIDATORS).await?;
+        let Ok(request) = valset.encode_query(query) else {
+            return Ok(None);
+        };
+        let layer = Layer::Preconfirmed;
+        let answer =
+            crate::json::ask(self.client, &identity, &status, program, request, layer).await?;
+        crate::json::reply(&valset, program, &answer).map(Some)
+    }
+
+    async fn waiting(&self) -> Result<Vec<Value>, String> {
+        let mut cores = Vec::new();
+        let mut after = Value::Null;
+        loop {
+            let page = json!({ "waiting": { "page": { "after": after, "limit": PAGE } } });
+            let Some(answer) = self.asked(&page).await? else {
+                return Ok(cores);
+            };
+            let page = &answer["waiting"]["page"];
+            let waiting = page["items"].as_array().into_iter().flatten();
+            cores.extend(waiting.filter_map(voted_core));
+            after = page["next"].clone();
+            if after.is_null() {
+                return Ok(cores);
+            }
+        }
+    }
+
+    async fn turns(&self) -> Result<Value, String> {
+        let answer = self.asked(&json!("turns")).await?;
+        Ok(answer.map_or(Value::Null, |answer| answer["turns"].clone()))
+    }
+
+    async fn adopted(&self, turns: &Value) -> Result<Value, String> {
+        let version = match turns["version"].as_u64() {
+            Some(version) => version,
+            None => {
+                let height = self.client.status().await.sentence()?.height;
+                let at = json!({ "protocol_at": { "height": height } });
+                let at = self.asked(&at).await?.unwrap_or_default();
+                let version = at["protocol_at"]["version"].as_u64();
+                version.ok_or("this network's validators program names no protocol version")?
+            }
+        };
+        let core = json!({ "core": { "version": version } });
+        let core = self.asked(&core).await?.unwrap_or_default();
+        Ok(core["core"].clone())
+    }
+}
+
+fn voted_core(waiting: &Value) -> Option<Value> {
+    let voted = waiting["motion"].get("core_update")?;
+    let mut core = voted.clone();
+    core["voters"] = waiting["voters"].clone();
+    Some(core)
+}
+
+fn named_here(core: &Value) -> Result<Vec<BlobId>, String> {
+    let platform = adopted::platform();
+    let mut platforms = core["platforms"].as_array().into_iter().flatten();
+    let named = platforms.find(|named| named["name"] == platform.as_str());
+    let named = named.ok_or(format!(
+        "the network adopted no core for {platform}, this computer's platform"
+    ))?;
+    [Role::Node, Role::Halo]
+        .into_iter()
+        .map(|role| blob_of(named, role))
+        .collect()
+}
+
+fn field(role: Role) -> &'static str {
+    match role {
+        Role::Node => "node",
+        Role::Halo => "halo",
+    }
+}
+
+fn blob_of(platform: &Value, role: Role) -> Result<BlobId, String> {
+    let hex = platform[field(role)]["blob"]["sha256"].as_str();
+    let hex = hex.ok_or("the vote names a file by no sha256")?;
+    blob_id(&format!("sha256:{hex}"))
+}
+
+pub async fn talk(
+    workspace: &Workspace,
+    client: &Client,
+    verb: Option<CoreVerb>,
+) -> Result<(), String> {
+    let valset = Valset { client, workspace };
+    match verb {
+        None => {
+            let turns = valset.turns().await?;
+            let shown = json!({
+                "waiting": valset.waiting().await?,
+                "adopted": valset.adopted(&turns).await?,
+                "turns": turns,
+                "workspace": here(workspace)?,
+            });
+            printed(&shown)
+        }
+        Some(CoreVerb::Accept) => {
+            let adopted = valset.adopted(&valset.turns().await?).await?;
+            let named = named_here(&adopted)?;
+            moves::accept(workspace.dir(), &named).sentence()?;
+            printed(&here(workspace)?)
+        }
+        Some(CoreVerb::UseInstalled) => {
+            for role in [Role::Node, Role::Halo] {
+                moves::runs_the_file_it_is_started_with(workspace.dir(), role).sentence()?;
+            }
+            printed(&here(workspace)?)
+        }
+        Some(CoreVerb::Check { toolchain }) => {
+            let mut cores = valset.waiting().await?;
+            if cores.is_empty() {
+                let turns = valset.turns().await?;
+                let mut adopted = valset.adopted(&turns).await?;
+                if adopted.is_null() {
+                    return Err("the network votes on no core and adopted none".to_owned());
+                }
+                adopted["source"] = turns["source"].clone();
+                cores.push(adopted);
+            }
+            let scratch = workspace.dir().join("core-check");
+            let check = |core: &Value| {
+                let checked = checked(&scratch, core, toolchain.as_deref());
+                std::fs::remove_dir_all(&scratch).ok();
+                checked
+            };
+            each_checked(&cores, check, printed)
+        }
+    }
+}
+
+fn each_checked(
+    cores: &[Value],
+    check: impl Fn(&Value) -> Result<Checked, String>,
+    mut tell: impl FnMut(&Value) -> Result<(), String>,
+) -> Result<(), String> {
+    let (mut differ, mut unchecked) = (0, 0);
+    for core in cores {
+        match check(core) {
+            Ok(checked) => {
+                differ += usize::from(checked.differs);
+                tell(&checked.report)?;
+            }
+            Err(why) => {
+                unchecked += 1;
+                let platforms = &core["platforms"];
+                tell(
+                    &json!({ "source": core["source"], "platforms": platforms, "unchecked": why }),
+                )?;
+            }
+        }
+    }
+    match (differ, unchecked) {
+        (0, 0) => Ok(()),
+        (0, _) => Err("a voted core could not be checked here".to_owned()),
+        _ => Err("a voted file is not what its source builds here".to_owned()),
+    }
+}
+
+fn printed(value: &Value) -> Result<(), String> {
+    println!("{}", serde_json::to_string_pretty(value).sentence()?);
+    Ok(())
+}
+
+fn here(workspace: &Workspace) -> Result<Value, String> {
+    let dir = workspace.dir();
+    let kept = |role| {
+        let moves = moves::read(dir, role).sentence()?;
+        let worked = moves.as_ref().and_then(|moves| moves.worked);
+        let tries = moves.and_then(|moves| moves.tries).map(|tried| {
+            let (step, why) = match tried.step {
+                moves::Step::Next => ("next", None),
+                moves::Step::Started => ("started", None),
+                moves::Step::Failed { why } => ("went_back", Some(why)),
+            };
+            json!({ "core": blob_json(&tried.core), "step": step, "why": why })
+        });
+        Ok::<Value, String>(json!({ "worked": worked.as_ref().map(blob_json), "tries": tries }))
+    };
+    let accepted = moves::accepted(dir).sentence()?;
+    Ok(json!({
+        "platform": adopted::platform(),
+        "follows": workspace.settings().sentence()?.follows_the_core(),
+        "accepted": accepted.iter().map(blob_json).collect::<Vec<_>>(),
+        "node": kept(Role::Node)?,
+        "halo": kept(Role::Halo)?,
+    }))
+}
+
+struct Checked {
+    report: Value,
+    differs: bool,
+}
+
+fn checked(scratch: &Path, core: &Value, toolchain: Option<&Path>) -> Result<Checked, String> {
+    let source = &core["source"];
+    if source.is_null() {
+        return Err(
+            "the vote names no source, so nothing here can tell what its files are built from"
+                .to_owned(),
+        );
+    }
+    let built = scratch.join("built");
+    built_from(scratch, &built, source, toolchain)?;
+    let said = std::fs::read(built.join("source.json"));
+    let said = said.map_or(Value::Null, |said| {
+        serde_json::from_slice(&said).unwrap_or_default()
+    });
+    Ok(compared(core, &built, &said))
+}
+
+fn compared(core: &Value, built: &Path, said: &Value) -> Checked {
+    let mut differs = false;
+    let platforms = core["platforms"].as_array().into_iter().flatten();
+    let platforms: Vec<Value> = platforms
+        .map(|platform| {
+            let name = platform["name"].as_str().unwrap_or_default();
+            let mut told = json!({ "name": name });
+            for (role, program) in [(Role::Node, "ducktape"), (Role::Halo, "halo")] {
+                let file = built.join(format!("{program}-{name}"));
+                let same = kept_as(&file).map(|own| Ok(own) == blob_of(platform, role));
+                differs |= same == Some(false);
+                told[field(role)] = match same {
+                    Some(true) => "same".into(),
+                    Some(false) => "different".into(),
+                    None => "unbuilt".into(),
+                };
+            }
+            told
+        })
+        .collect();
+    let voted = &core["source"]["executes"];
+    let executes = match said["executes"].is_null() {
+        true => "unbuilt",
+        false if said["executes"] == *voted => "same",
+        false => "different",
+    };
+    differs |= executes == "different";
+    let source = &core["source"];
+    let report = json!({ "source": source, "executes": executes, "platforms": platforms });
+    Checked { report, differs }
+}
+
+fn kept_as(file: &Path) -> Option<BlobId> {
+    let body = std::fs::read(file).ok()?;
+    let framed = blob::frame(CORE_KIND, &body).ok()?;
+    blob::id_of(HashKind::Sha256, &framed).ok()
+}
+
+fn built_from(
+    scratch: &Path,
+    built: &Path,
+    source: &Value,
+    toolchain: Option<&Path>,
+) -> Result<(), String> {
+    let tools = scratch.join("tools");
+    std::fs::create_dir_all(&tools).sentence()?;
+    symlink(std::env::current_exe().sentence()?, tools.join(GIT_REMOTE)).sentence()?;
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(std::iter::once(tools).chain(std::env::split_paths(&path)));
+    let path = path.sentence()?;
+    let repository = source["repository"].as_str().unwrap_or_default();
+    let commit = &source["commit"];
+    let commit = commit["sha1"].as_str().or(commit["sha256"].as_str());
+    let commit = commit.ok_or("the vote names no commit")?;
+    let checkout = scratch.join("core");
+    let mut clone = Command::new("git");
+    clone
+        .args(["clone", "--no-checkout", "--"])
+        .arg(repository)
+        .arg(&checkout);
+    ran(clone.env("PATH", &path))?;
+    let mut switch = Command::new("git");
+    switch.arg("-C").arg(&checkout);
+    switch.args(["checkout", "--detach", commit]);
+    ran(switch.env("PATH", &path))?;
+    let inputs = inputs_of(source, &declared(&checkout, &path)?)?;
+    let mut build = builder(&checkout, &path);
+    build.arg(built).envs(inputs);
+    build.env("CARGO_TARGET_DIR", scratch.join("target"));
+    if let Some(toolchain) = toolchain {
+        build.env("TOOLCHAIN", std::path::absolute(toolchain).sentence()?);
+    }
+    ran(&mut build)
+}
+
+fn builder(checkout: &Path, path: &OsStr) -> Command {
+    let mut build = Command::new(checkout.join("ops/build-core.sh"));
+    build.current_dir(checkout).env_clear().env("PATH", path);
+    let kept = ["HOME", "TMPDIR", "DEVELOPER_DIR"].map(|name| (name, std::env::var_os(name)));
+    build.envs(
+        kept.into_iter()
+            .filter_map(|(name, value)| Some((name, value?))),
+    );
+    build
+}
+
+fn declared(checkout: &Path, path: &OsStr) -> Result<Vec<String>, String> {
+    let said = builder(checkout, path)
+        .arg("--inputs")
+        .output()
+        .sentence()?;
+    match said.status.success() {
+        true => {
+            let names = String::from_utf8(said.stdout).sentence()?;
+            Ok(names.lines().map(str::to_owned).collect())
+        }
+        false => Err("the voted commit does not say which inputs its build reads".to_owned()),
+    }
+}
+
+fn inputs_of(source: &Value, declared: &[String]) -> Result<Vec<(String, String)>, String> {
+    let inputs = source["inputs"].as_array().into_iter().flatten();
+    inputs
+        .map(|input| {
+            let name = input["name"].as_str().unwrap_or_default().to_owned();
+            let value = input["value"].as_str().unwrap_or_default().to_owned();
+            match declared.contains(&name) {
+                true => Ok((name, value)),
+                false => Err(format!(
+                    "the vote sets {name:?}, which the build of its commit does not read as an input"
+                )),
+            }
+        })
+        .collect()
+}
+
+fn ran(command: &mut Command) -> Result<(), String> {
+    let program = command.get_program().to_string_lossy().into_owned();
+    let status = command
+        .stdin(Stdio::null())
+        .stdout(std::io::stderr())
+        .status()
+        .map_err(|error| format!("{program}: {error}"))?;
+    match status.success() {
+        true => Ok(()),
+        false => Err(format!("{program} ended with {status}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use abi::open::{Later, Open};
+    use abi::protocol::{Platform, Source};
+    use borsh::schema::BorshSchemaContainer;
+
+    use super::*;
+
+    fn voted(node: &BlobId, halo: &BlobId, name: &str) -> Value {
+        json!({
+            "name": name,
+            "node": { "blob": blob_json(node), "len": 4 },
+            "halo": { "blob": blob_json(halo), "len": 4 },
+        })
+    }
+
+    #[test]
+    fn a_check_tells_the_voted_files_apart_from_other_ones_and_from_ones_not_built_here() {
+        let dir = tempfile::tempdir().unwrap();
+        for (file, body) in [("ducktape-here", "node"), ("halo-here", "halo")] {
+            std::fs::write(dir.path().join(file), body).unwrap();
+        }
+        let id = |file: &str| kept_as(&dir.path().join(file)).unwrap();
+        let (node, halo) = (id("ducktape-here"), id("halo-here"));
+        let source = json!({ "executes": 12 });
+        let core = json!({
+            "platforms": [voted(&node, &halo, "here"), voted(&node, &halo, "elsewhere")],
+            "source": source,
+        });
+        let told = compared(&core, dir.path(), &source);
+        assert!(!told.differs);
+        assert_eq!(
+            told.report["platforms"],
+            json!([
+                { "name": "here", "node": "same", "halo": "same" },
+                { "name": "elsewhere", "node": "unbuilt", "halo": "unbuilt" },
+            ])
+        );
+        let core = json!({ "platforms": [voted(&node, &node, "here")], "source": source });
+        let told = compared(&core, dir.path(), &json!({ "executes": 13 }));
+        assert!(told.differs);
+        assert_eq!(told.report["executes"], "different");
+        let platform = &told.report["platforms"][0];
+        assert_eq!(
+            (&platform["node"], &platform["halo"]),
+            (&json!("same"), &json!("different"))
+        );
+    }
+
+    #[test]
+    fn a_vote_that_cannot_be_checked_is_told_and_the_ones_after_it_are_checked_all_the_same() {
+        let told = |differs| Checked {
+            report: json!({ "executes": "same" }),
+            differs,
+        };
+        let cores = [json!({ "source": null }), json!({ "source": 1 })];
+        let run = |differs| {
+            let mut reports = Vec::new();
+            let check = |core: &Value| match core["source"].is_null() {
+                true => Err("no source".to_owned()),
+                false => Ok(told(differs)),
+            };
+            let ended = each_checked(&cores, check, |report| {
+                reports.push(report.clone());
+                Ok(())
+            });
+            assert_eq!(reports[0]["unchecked"], "no source");
+            assert_eq!(reports[1]["executes"], "same");
+            ended.unwrap_err()
+        };
+        assert!(run(false).contains("could not be checked"));
+        assert!(run(true).contains("not what its source builds"));
+    }
+
+    #[test]
+    fn a_vote_sets_only_the_inputs_the_build_of_its_commit_declares() {
+        let core = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2);
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let declared = declared(core.unwrap(), &path).unwrap();
+        let with = |name: &str| {
+            let input = json!({ "name": name, "value": "a" });
+            inputs_of(&json!({ "inputs": [input] }), &declared)
+        };
+        let channel = "DUCKTAPE_PUBLISHED";
+        assert_eq!(
+            with(channel),
+            Ok(vec![(channel.to_owned(), "a".to_owned())])
+        );
+        for name in ["BASH_ENV", "PATH", "RUSTC_WRAPPER", "HOME"] {
+            assert!(with(name).unwrap_err().contains(name));
+        }
+    }
+
+    #[derive(borsh::BorshSerialize, borsh::BorshSchema)]
+    struct Update {
+        previous: u64,
+        platforms: Vec<Platform>,
+        source: Later<Option<Open<Source>>>,
+    }
+
+    fn asked(source: Option<Source>) -> Value {
+        let update = Update {
+            previous: 3,
+            platforms: Vec::new(),
+            source: Later(source.map(Open::from)),
+        };
+        let schema = BorshSchemaContainer::for_type::<Update>();
+        let bytes = abi::encode(&update);
+        borsh_json::decode(&schema, schema.declaration(), "core_update", &bytes).unwrap()
+    }
+
+    #[test]
+    fn a_waiting_vote_for_a_core_is_read_with_who_voted_and_any_other_vote_is_passed_over() {
+        let commit = BlobId::Sha1([7; 20]);
+        let motion = asked(Some(Source {
+            repository: "duck://net/forge/core".to_owned(),
+            commit,
+            inputs: Vec::new(),
+            executes: 12,
+        }));
+        let waiting = json!({ "motion": { "core_update": motion }, "voters": ["aa"] });
+        let core = voted_core(&waiting).unwrap();
+        assert_eq!(
+            (&core["previous"], &core["voters"]),
+            (&json!(3), &json!(["aa"]))
+        );
+        let source = &core["source"];
+        assert_eq!(source["repository"], "duck://net/forge/core");
+        assert_eq!(source["commit"], blob_json(&commit));
+        assert_eq!(source["executes"], 12);
+        let without = json!({ "motion": { "core_update": asked(None) }, "voters": [] });
+        assert!(voted_core(&without).unwrap()["source"].is_null());
+        let other = json!({ "motion": { "promote": { "key": "aa" } }, "voters": [] });
+        assert_eq!(voted_core(&other), None);
+    }
+
+    #[test]
+    fn the_files_an_operator_accepts_are_those_of_this_computers_platform() {
+        let (node, halo) = (BlobId::Sha256([1; 32]), BlobId::Sha256([2; 32]));
+        let core = |name: &str| json!({ "platforms": [voted(&node, &halo, name)] });
+        assert_eq!(
+            named_here(&core(&adopted::platform())),
+            Ok(vec![node, halo])
+        );
+        assert!(
+            named_here(&core("elsewhere"))
+                .unwrap_err()
+                .contains("no core")
+        );
+    }
+}

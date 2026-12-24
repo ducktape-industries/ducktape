@@ -89,7 +89,12 @@ fn a_finalization_the_engine_reports_releases_a_staged_proposal_without_a_broadc
         .unwrap();
         let mut inline = Inline::new(
             context.child("staged"),
-            App::<deterministic::Context, _>::new(chain.clone(), Pace::new(cadence), opening),
+            App::<deterministic::Context, _>::new(
+                chain.clone(),
+                Pace::new(cadence),
+                opening,
+                Votes::default(),
+            ),
             marshal.mailbox().clone(),
             FixedEpocher::new(NonZeroU64::new(network.epoch_length).unwrap()),
         );

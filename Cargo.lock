@@ -1765,6 +1765,7 @@ dependencies = [
  "rand_core 0.10.1",
  "tempfile",
  "thiserror 2.0.18",
+ "tokio",
  "tracing",
  "tracing-subscriber",
  "zstd",

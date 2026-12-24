@@ -1,7 +1,9 @@
 //! Reconcile the authenticated start with a particular ledger. Recovery follows only links
 //! back to the trusted decision. A running node already checked the previous link. A ledger
 //! founded before a founding wrote its start takes the import its validators vote as it is written.
-use abi::protocol::{Adoption, CORES, Core, LATEST, START, Start, change_key, core_key};
+use abi::protocol::{
+    Adoption, CORES, Core, LATEST, START, Start, TURNS, Turns, change_key, core_key,
+};
 use abi::web::{WEB, Web};
 use state::{View, Writes};
 
@@ -14,6 +16,7 @@ use crate::{NETWORK, RECENT, bound, corrupt, namespace, network_of, program_id, 
 pub struct Voted {
     pub version: u64,
     pub core: Option<Core>,
+    pub turns: Option<Turns>,
 }
 
 pub(crate) struct Protocol {
@@ -224,7 +227,14 @@ impl Protocol {
             .get(&place, &core_key(version))?
             .map(|value| abi::decode(&value).map_err(corrupt))
             .transpose()?;
-        Ok(Some(Voted { version, core }))
+        let turns = view.get(&place, TURNS.as_bytes())?;
+        let turns = turns.and_then(|row| abi::open::read::<Turns>(&row));
+        let turns = turns.filter(|turns| turns.version == version);
+        Ok(Some(Voted {
+            version,
+            core,
+            turns,
+        }))
     }
 
     pub(crate) fn activations(&self) -> Result<namespace::Activations> {
@@ -285,8 +295,9 @@ pub(crate) fn adopts_core(view: &View<'_>, writes: &Writes) -> Result<bool> {
     let Some(written) = writes.programs.get(&place) else {
         return Ok(false);
     };
-    let cores = CORES.as_bytes();
-    Ok(written.keys().any(|key| key.starts_with(cores)))
+    let adopts = [CORES.as_bytes(), TURNS.as_bytes()];
+    let mut keys = written.keys();
+    Ok(keys.any(|key| adopts.iter().any(|row| key.starts_with(row))))
 }
 
 pub(crate) fn adopted_web(view: &View<'_>) -> Result<Option<abi::open::Open<Web>>> {
@@ -406,9 +417,17 @@ mod tests {
             at: 2,
             proposal: Box::new(Import {
                 network: b"sample".to_vec(),
-                founding: Founding { genesis: [1; 32], epoch_length: 4, version: CURRENT },
+                founding: Founding {
+                    genesis: [1; 32],
+                    epoch_length: 4,
+                    version: CURRENT,
+                },
                 requested: 10,
-                history: History { reads: Some(1), layout: Some(3), ..History::default() },
+                history: History {
+                    reads: Some(1),
+                    layout: Some(3),
+                    ..History::default()
+                },
             }),
         };
         let first = start.first().unwrap();
@@ -428,13 +447,22 @@ mod tests {
         assert_eq!(history.layout_from, 3);
         assert_eq!(crate::deepest_nesting(history.measured_depth_from, 9), 8);
         assert_eq!(ledger.schedule.execution(9).unwrap(), Execution::Historical);
-        assert_eq!(ledger.schedule.execution(10).unwrap(), Execution::Version(CURRENT));
-        assert_eq!(crate::deepest_nesting(history.measured_depth_from, 10), crate::MAX_DEPTH);
+        assert_eq!(
+            ledger.schedule.execution(10).unwrap(),
+            Execution::Version(CURRENT)
+        );
+        assert_eq!(
+            crate::deepest_nesting(history.measured_depth_from, 10),
+            crate::MAX_DEPTH
+        );
         ledger.schedule.frozen = Some(1);
         let history = ledger.activations().unwrap();
         assert_eq!(history.reads_from, 1);
         assert!(history.layout_from > 10);
-        assert_eq!(ledger.schedule.execution(10).unwrap(), Execution::Historical);
+        assert_eq!(
+            ledger.schedule.execution(10).unwrap(),
+            Execution::Historical
+        );
         assert_eq!(crate::deepest_nesting(history.measured_depth_from, 10), 8);
     }
 

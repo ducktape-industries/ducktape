@@ -89,7 +89,7 @@ impl Engine {
             let cadence = pace.cadence();
             let inline = Inline::new(
                 context.child("inline"),
-                App::<E, C>::new(chain, pace, epoch.opening),
+                App::<E, C>::new(chain, pace, epoch.opening, epoch.votes.clone()),
                 marshal.clone(),
                 FixedEpocher::new(
                     NonZeroU64::new(network.epoch_length).expect("an epoch spans blocks"),

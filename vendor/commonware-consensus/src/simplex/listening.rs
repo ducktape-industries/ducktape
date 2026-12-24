@@ -81,6 +81,28 @@ impl<P: PublicKey> Listening<P> {
         };
         !recent(peer.quiet_since, now, timeout) && heard(&peers, now, timeout) >= required
     }
+
+    /// Returns true once the node listens to `others` peers and heard each, save those it takes for
+    /// silent.
+    ///
+    /// A node that just started may hear a quorum before it is linked to the rest.
+    pub fn knows_all(
+        &self,
+        others: usize,
+        now: SystemTime,
+        timeout: Duration,
+        required: usize,
+    ) -> bool {
+        let peers = self.peers.lock();
+        if peers.len() != others {
+            return false;
+        }
+        let hears_a_quorum = heard(&peers, now, timeout) >= required;
+        peers.values().all(|peer| {
+            let is_silent = hears_a_quorum && !recent(peer.quiet_since, now, timeout);
+            peer.heard.is_some() || is_silent
+        })
+    }
 }
 
 fn recent(at: SystemTime, now: SystemTime, timeout: Duration) -> bool {
@@ -135,6 +157,28 @@ mod tests {
         assert!(silent(&listening, &peers[0], 33));
         listening.hear(&peers[0], at(39), TIMEOUT, REQUIRED);
         assert!(!silent(&listening, &peers[0], 39));
+    }
+
+    #[test]
+    fn a_node_knows_every_peer_once_it_heard_each_or_takes_it_for_silent() {
+        let peers = peers(3);
+        let knows = |listening: &Listening<Key>, second| {
+            listening.knows_all(3, at(second), TIMEOUT, REQUIRED)
+        };
+        let linked = Listening::default();
+        linked.listen_to(peers.iter().cloned(), at(0));
+        hear(&linked, &peers[1..], 1..4);
+        assert!(!knows(&linked, 3), "it hears a quorum, not the third");
+        linked.hear(&peers[0], at(4), TIMEOUT, REQUIRED);
+        assert!(knows(&linked, 4));
+        let one_off = Listening::default();
+        one_off.listen_to(peers.iter().cloned(), at(0));
+        hear(&one_off, &peers[1..], 1..40);
+        assert!(!knows(&one_off, 32));
+        assert!(knows(&one_off, 33));
+        let alone = Listening::<Key>::default();
+        assert!(!knows(&alone, 0), "no engine listens yet");
+        assert!(alone.knows_all(0, at(0), TIMEOUT, 0));
     }
 
     #[test]

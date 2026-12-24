@@ -36,15 +36,15 @@ use std::{
 use tracing::{Instrument as _, Span, debug, info_span, trace};
 
 /// Tracks the current view, its leader, and whether the voter has already been
-/// sent the leader-nullify hint for it.
+/// told that others' nullifies leave the view nothing to wait for.
 ///
 /// The hint is tracked separately from other timeout reasons because the
 /// voter may ignore an inactivity hint (a buffered proposal disproves it)
-/// but must always act on the leader's own nullify.
+/// but must always act on the leader's own nullify, and on a quorum out of reach.
 struct Current {
     view: View,
     leader: Option<Participant>,
-    leader_nullify_hinted: bool,
+    nullify_hinted: bool,
 }
 
 /// Listens to every participant of `scheme` but ourselves.
@@ -298,17 +298,27 @@ where
         );
     }
 
-    /// Returns true if the leader has nullified the current view
-    /// and we have not yet notified the voter.
-    fn leader_nullified(current: &Current, work: &BTreeMap<View, Round<S, B, D, Re>>) -> bool {
-        if current.leader_nullify_hinted {
-            return false;
+    /// Returns why the nullifies of others leave nothing to wait for in the
+    /// current view, if they do and we have not yet notified the voter.
+    ///
+    /// Either its leader nullified it, or so many did that no notarization can
+    /// form. Without the second, those who notarized would wait for the
+    /// certification timeout, and until then the nullifies lack their votes.
+    fn abandoned(
+        current: &Current,
+        work: &BTreeMap<View, Round<S, B, D, Re>>,
+    ) -> Option<TimeoutReason> {
+        if current.nullify_hinted {
+            return None;
         }
-        let Some(leader) = current.leader else {
-            return false;
-        };
-        work.get(&current.view)
-            .is_some_and(|round| round.has_nullify(leader))
+        let leader = current.leader?;
+        let round = work.get(&current.view)?;
+        if round.has_nullify(leader) {
+            return Some(TimeoutReason::LeaderNullify);
+        }
+        round
+            .is_quorum_out_of_reach()
+            .then_some(TimeoutReason::QuorumOutOfReach)
     }
 
     /// Returns the round for `view`, creating it if needed (see
@@ -419,7 +429,7 @@ where
         let mut current = Current {
             view: View::zero(),
             leader: None,
-            leader_nullify_hinted: false,
+            nullify_hinted: false,
         };
         let mut finalized = self.floor;
         let mut work: BTreeMap<View, Round<S, B, D, Re>> = BTreeMap::new();
@@ -465,7 +475,7 @@ where
                         current = Current {
                             view: new_current,
                             leader: Some(leader),
-                            leader_nullify_hinted: false,
+                            nullify_hinted: false,
                         };
                         finalized = new_finalized;
 
@@ -502,12 +512,12 @@ where
                         let timeout_reason = match self.skip {
                             SkipPolicy::Disabled => None,
                             SkipPolicy::Enabled { timeout, .. } => {
-                                match Self::leader_nullified(&current, &work) {
-                                    // Leader already buffered a nullify for this now-current view
-                                    // (allowed because we accept votes at or below `current`, at
-                                    // `current+1`, or at the next term start)
-                                    true => Some(TimeoutReason::LeaderNullify),
-                                    false => match am_leader {
+                                match Self::abandoned(&current, &work) {
+                                    // Nullifies already buffered for this now-current view
+                                    // abandon it (allowed because we accept votes at or below
+                                    // `current`, at `current+1`, or at the next term start)
+                                    Some(reason) => Some(reason),
+                                    None => match am_leader {
                                         // If we are the leader, we should not timeout
                                         true => None,
                                         // If we are not the leader and the leader is
@@ -520,8 +530,8 @@ where
                             }
                         };
                         if let Some(timeout_reason) = timeout_reason {
-                            current.leader_nullify_hinted =
-                                matches!(timeout_reason, TimeoutReason::LeaderNullify);
+                            current.nullify_hinted =
+                                !matches!(timeout_reason, TimeoutReason::Inactivity);
                             voter.timeout(Rnd::new(self.epoch, current.view), timeout_reason);
                         }
 
@@ -668,19 +678,20 @@ where
                         .get_or_create_by(&sender)
                         .try_set_max(view.get());
 
-                    // When skipping is enabled, a nullify from the current leader expires
-                    // the voter's timeout. We check after adding because duplicate votes are
+                    // When skipping is enabled, a nullify from the current leader, or
+                    // nullifies that put a quorum out of reach, expire the voter's
+                    // timeout. We check after adding because duplicate votes are
                     // rejected.
                     if matches!(self.skip, SkipPolicy::Enabled { .. })
-                        && Self::leader_nullified(&current, &work)
+                        && let Some(reason) = Self::abandoned(&current, &work)
                     {
-                        current.leader_nullify_hinted = true;
+                        current.nullify_hinted = true;
                         let round = Rnd::new(self.epoch, current.view);
                         let _guard = work
                             .get(&current.view)
                             .map_or(&MISSING_SPAN, |round| round.span())
                             .enter();
-                        voter.timeout(round, TimeoutReason::LeaderNullify);
+                        voter.timeout(round, reason);
                     }
                     dirty_views.push(view);
                 }

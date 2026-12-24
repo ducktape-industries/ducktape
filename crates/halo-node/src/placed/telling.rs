@@ -45,6 +45,13 @@ impl From<Refusal> for Untaken {
     }
 }
 
+pub(super) fn is_heard(answer: &Result<(), Untaken>) -> bool {
+    matches!(
+        answer,
+        Ok(()) | Err(Untaken::QuestionUnknown | Untaken::VersionBelow(_))
+    )
+}
+
 impl Telling {
     pub(super) fn new() -> Telling {
         Telling {

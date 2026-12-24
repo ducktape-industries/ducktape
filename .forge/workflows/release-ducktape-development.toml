@@ -93,3 +93,4 @@ steps = ["ducktape-mirror"]
 
 [jobs.env]
 CHANNEL = "development"
+SOURCE = "duck://duckpond-725bcad1/forge/core"

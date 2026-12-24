@@ -296,6 +296,8 @@ fn what_a_process_runs_is_told_and_read_from_the_version_its_act_began_at() {
             commit: Some(BlobId::Sha1([2; 20])),
             core: None,
             protocol: 5,
+            leaves: crate::open::Later(None),
+            went_back: crate::open::Later(None),
         })
     };
     let told = [

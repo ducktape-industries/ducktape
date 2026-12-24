@@ -26,7 +26,10 @@ zstd tar named by its sha256, `web-<sha256>.tar.zst`, and the `programs` check,
 which waits on it and on `founding`, puts that archive in the pack as `web.tar.zst`, where a
 founding finds it (README § Found a network). A running network takes a new web
 app by its validators' vote, with no release here.
-`ops/release-ducktape.sh` is each step. It makes
+`ops/release-ducktape.sh` is each step, and `ops/build-core.sh` in it builds the
+node and halo alone, so whoever votes a core runs the same script
+(`ducktape core check`); beside them it leaves `source.json`, the newest protocol
+version they execute and what the build read beside the code. The release step makes
 one mktemp folder under `TMPDIR` (named in its template: macOS's bare `mktemp -d`
 ignores `TMPDIR` for the user temp folder) before any step runs, points `CARGO_TARGET_DIR` and
 `ZIG_GLOBAL_CACHE_DIR` into it and uses Forge's checkouts under `$WORK`,
@@ -58,8 +61,8 @@ changing what is built.
 |---|---|---|
 | `founding` | a compute machine (forge's CI, toolchain `rust-1.96.1`) | `founding.tar.gz`, what `make wasm-founding` built at the pinned programs commit, which only `programs` reads |
 | `programs` | a compute machine, building nothing | `programs-<sha256>.tar.zst`, `programs.sha256`, `release.json` (this core commit and its time, the programs commit and pack name of the pack it made, the commit and time of the repository whose files name the networks the pack recommends and its coordinators, `anchors` and `anchors_time`: the workflow's `ANCHORS` and `COORDINATORS`, tools `release/anchors.toml` and `release/coordinators.toml`, and the app commit and time its web app was built from, `page` and `page_time`) |
-| `web` | a compute machine, with the host's `brotli` | `web-<sha256>.tar.zst` (app `ops/web/build.sh` and `ops/web/pack.sh` at the pinned app commit), `web.sha256`, `app.time` (its commit time), `app.commit` (the app commit it packed) |
-| `linux-x86_64` | a compute machine, linked by the toolchain's zig against glibc 2.28 (`<toolchain>/bin/x86_64-linux-gnu.2.28-cc`, `toolchain/install`), so it runs on any glibc from 2.28 on | `ducktape-linux-x86_64` and `halo-linux-x86_64` (the halo binary, `halo-bin`), each with its `.sha256`, either of which runs as git-remote-duck when called by that name; `ducktape-found-linux-x86_64` (the founding CLI, app `crates/found`) with its `.sha256` |
+| `web` | a compute machine, with the host's `brotli` | `web-<sha256>.tar.zst` (app `ops/web/build.sh` and app `ops/web/pack.sh` at the pinned app commit), `web.sha256`, `app.time` (its commit time), `app.commit` (the app commit it packed) |
+| `linux-x86_64` | a compute machine, linked by the toolchain's zig against glibc 2.28 (`<toolchain>/bin/x86_64-linux-gnu.2.28-cc`, `toolchain/install`), so it runs on any glibc from 2.28 on | `ducktape-linux-x86_64` and `halo-linux-x86_64` (the halo binary, `halo-bin`), each with its `.sha256`, either of which runs as git-remote-duck when called by that name; `source.json`; `ducktape-found-linux-x86_64` (the founding CLI, app `crates/found`) with its `.sha256` |
 | `linux-aarch64` | a compute machine, built the same way against glibc 2.28 (`<toolchain>/bin/aarch64-linux-gnu.2.28-cc`) | `ducktape-linux-aarch64`, `halo-linux-aarch64` and `ducktape-found-linux-aarch64`, each with its `.sha256` |
 | `macos-aarch64` | a Mac: a compute run confined by Seatbelt, wanting `mac-release` for stable and `mac-development` for development, so no stable waits behind a development build | `ducktape-macos-aarch64`, `halo-macos-aarch64` and `ducktape-found-macos-aarch64`, each with its `.sha256` |
 | `founds` | a compute slot labelled `udp`, whose sandbox gives a run UDP and Unix sockets of its own (`udp` and `after-landing` for development) | nothing: it passes when `linux-x86_64`'s `ducktape` and `ducktape-found` found a network from the pack of `programs` to its end, answering the model account with `later` (`ducktape-found` ends 0) |
@@ -69,7 +72,8 @@ In the development release the four Linux checks that build, and `programs`, wan
 
 A compute run reads none of its machine user's home, so a host's `git duck login` is invisible to it. Each of the four that build names, in its own env instead (`GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_0`, `GIT_CONFIG_VALUE_0`), the node app's and programs' `duck://` dependencies come from, which git-remote-duck reads for cargo, so any compute machine builds a release with no git config of its own.
 
-`mirror` records what the binaries were built from, core (`commit`, `time`) and app
+`mirror` records what the binaries were built from, core (`commit`, `time`), where they come from (`source`:
+the repository its env `SOURCE` names, and the one `source.json` every platform left) and app
 (`app`, `app_time`), and what the pack was made from: programs (`programs`,
 `programs_time`), the networks it recommends and its coordinators (`anchors`, `anchors_time`) and the app its
 web app was built from (`page`, `page_time`). Stable never mixes a stale input with a newer one.

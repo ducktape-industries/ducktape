@@ -1,18 +1,22 @@
-// What this node tells of itself in its own valset member record, read at start and at each epoch:
-// that it reads stated frames, naming to the mesh every member that says the same, and what it runs.
-// What the validators program does not answer is said once, and again only when its answer changes.
+// What this node tells of itself in its own valset member record: at each epoch, that it reads stated
+// frames, naming to the mesh every member that says the same; and what it runs, once it did its work
+// here. What the validators program does not answer is said once, and again when its answer changes.
 
 use std::sync::Arc;
 
+use abi::carrier::Runs;
 use abi::carrier::valset::{Act, Answer, Read};
+use abi::open::Open;
 use abi::{Origin, Refusal, carrier, reason};
 use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_p2p::authenticated::lookup::Declared;
 use host::Layer;
 use node::{Frame, Preconfirm, Signing as _, Source, Taken};
+use node_home::adopted::{self, Role, moves};
 
-use crate::{Context, Daemon, Result, offload};
+use crate::leaving::Word;
+use crate::{Context, Daemon, Result, Workspace, offload};
 
 const TARGET: &str = "ducktape::speaks";
 
@@ -54,23 +58,86 @@ fn heard(speaking: &Speaking, me: &[u8]) -> Heard {
     }
 }
 
-pub(crate) async fn speaking<E: Context>(daemon: Arc<Daemon<E>>, declared: Declared<PublicKey>) {
+pub(crate) async fn speaking<E: Context>(
+    daemon: Arc<Daemon<E>>,
+    declared: Declared<PublicKey>,
+    workspace: Workspace,
+) {
     if daemon.forked() {
         return;
     }
     let mut tips = daemon.tips.subscribe();
+    let mut leaves = daemon.leaves.subscribe();
+    let mut work = Work {
+        opened_at: *tips.borrow(),
+        is_validator: true,
+        done: false,
+    };
     let mut epoch = None;
+    let mut told = None;
     let mut unanswered = Unanswered::default();
     loop {
-        let now = daemon.network.epoch_after(*tips.borrow_and_update());
-        if epoch != Some(now) {
+        let tip = *tips.borrow_and_update();
+        let leaves_for = *leaves.borrow_and_update();
+        let now = daemon.network.epoch_after(tip);
+        let is_a_new_epoch = epoch != Some(now);
+        if is_a_new_epoch {
             epoch = Some(now);
+            told = None;
             hear(&daemon, &declared, &mut unanswered.speaking).await;
-            says_what_it_runs(&daemon, &mut unanswered.runs).await;
+            work.is_validator = daemon.validates(now).unwrap_or(true);
         }
-        if tips.changed().await.is_err() {
+        let just_did_its_work = work.is_done_now(&daemon, tip);
+        if just_did_its_work {
+            keeps_that_it_works(&workspace);
+        }
+        let is_owed = told != Some(leaves_for) && work.can_be_told(&daemon);
+        if is_owed {
+            told = Some(leaves_for);
+            says_what_it_runs(&daemon, &workspace, leaves_for, &mut unanswered.runs).await;
+        }
+        let ended = tokio::select! {
+            moved = tips.changed() => moved.is_err(),
+            moved = leaves.changed() => moved.is_err(),
+        };
+        if ended {
             return;
         }
+    }
+}
+
+struct Work {
+    opened_at: u64,
+    is_validator: bool,
+    done: bool,
+}
+
+impl Work {
+    fn is_done_now<E: Context>(&mut self, daemon: &Daemon<E>, tip: u64) -> bool {
+        if self.done {
+            return false;
+        }
+        self.done = match self.is_validator {
+            true => daemon.votes.signs(&daemon.identity),
+            false => tip > self.opened_at,
+        };
+        self.done
+    }
+
+    fn can_be_told<E: Context>(&self, daemon: &Daemon<E>) -> bool {
+        let is_linked = || daemon.votes.knows_the_others(daemon.context.current());
+        self.done && (!self.is_validator || is_linked())
+    }
+}
+
+fn keeps_that_it_works(workspace: &Workspace) {
+    if let Err(error) = moves::works(workspace.dir(), Role::Node) {
+        tracing::error!(
+            target: TARGET,
+            event = "core_unmarked",
+            %error,
+            "the workspace does not keep that this core works here, so its next start runs the one before"
+        );
     }
 }
 
@@ -122,13 +189,28 @@ async fn hear<E: Context>(
     }
 }
 
-async fn says_what_it_runs<E: Context>(daemon: &Daemon<E>, said: &mut Option<Refusal>) {
-    let runs = node_home::adopted::runs(host::protocol::CURRENT);
+async fn says_what_it_runs<E: Context>(
+    daemon: &Daemon<E>,
+    workspace: &Workspace,
+    leaves: Option<Word>,
+    said: &mut Option<Refusal>,
+) {
+    let went_back = moves::went_back(workspace.dir(), Role::Node).unwrap_or_else(|error| {
+        tracing::warn!(
+            target: TARGET,
+            event = "moves_unread",
+            %error,
+            "the workspace does not say which core it went back from"
+        );
+        None
+    });
+    let decision = leaves.map(|word| word.decision);
+    let runs = adopted::runs(host::protocol::CURRENT, decision, went_back);
     let key = daemon.identity.to_vec();
     let refusal = match read(daemon, Read::Runs { key }).await {
         Ok(Ok(Answer::Runs(told))) => {
             *said = None;
-            if told.as_ref() != Some(&runs) {
+            if is_untold(told.as_ref(), &runs, leaves) {
                 tell(daemon, Act::Runs(runs)).await;
             }
             return;
@@ -157,6 +239,11 @@ async fn says_what_it_runs<E: Context>(daemon: &Daemon<E>, said: &mut Option<Ref
         why = %refusal.sentence,
         "{network} does not record yet which version each computer runs; this node works as before and is recorded once {network}'s version and its validators program take it"
     );
+}
+
+fn is_untold(told: Option<&Open<Runs>>, runs: &Open<Runs>, leaves: Option<Word>) -> bool {
+    let waits_to_be_listed = leaves.is_some_and(|word| !word.stands);
+    told != Some(runs) || waits_to_be_listed
 }
 
 fn mismatched(read: &str) -> Refusal {
@@ -287,6 +374,24 @@ mod tests {
                 declares: true,
             }
         );
+    }
+
+    #[test]
+    fn a_word_in_the_nodes_record_that_the_row_does_not_list_is_said_again() {
+        let word = |stands| {
+            Some(Word {
+                decision: 2,
+                stands,
+            })
+        };
+        let goes_on = adopted::runs(9, None, None);
+        let leaves = adopted::runs(9, Some(2), None);
+        assert!(is_untold(None, &goes_on, None));
+        assert!(!is_untold(Some(&goes_on), &goes_on, None));
+        assert!(is_untold(Some(&goes_on), &leaves, word(false)));
+        assert!(is_untold(Some(&leaves), &leaves, word(false)));
+        assert!(!is_untold(Some(&leaves), &leaves, word(true)));
+        assert!(is_untold(Some(&leaves), &goes_on, None));
     }
 
     #[test]

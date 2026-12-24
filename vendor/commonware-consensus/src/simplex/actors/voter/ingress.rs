@@ -138,9 +138,9 @@ impl<S: Scheme, D: Digest> Policy for Message<S, D> {
             return;
         }
 
-        // For the same view, LeaderNullify is stronger than Inactivity. A
-        // buffered proposal may suppress inactivity, but the leader's explicit
-        // refusal must still abandon the view.
+        // For the same view, LeaderNullify and QuorumOutOfReach are stronger than
+        // Inactivity. A buffered proposal may suppress inactivity, but the leader's
+        // explicit refusal, or that of too many others, must still abandon the view.
         if let Self::Timeout {
             round: new_round,
             reason: new_reason,
@@ -153,15 +153,16 @@ impl<S: Scheme, D: Digest> Policy for Message<S, D> {
                 )
             })
         {
-            if *new_reason == TimeoutReason::LeaderNullify
-                && matches!(
-                    &overflow.messages[index],
-                    Self::Timeout {
-                        reason: TimeoutReason::Inactivity,
-                        ..
-                    }
-                )
-            {
+            if matches!(
+                new_reason,
+                TimeoutReason::LeaderNullify | TimeoutReason::QuorumOutOfReach
+            ) && matches!(
+                &overflow.messages[index],
+                Self::Timeout {
+                    reason: TimeoutReason::Inactivity,
+                    ..
+                }
+            ) {
                 overflow.messages[index] = message;
             }
             return;

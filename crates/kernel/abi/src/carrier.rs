@@ -2,7 +2,7 @@
 //! Each names its role by its variant, and that role's program answers it as
 //! `ProgramCall::Carrier` or `ProgramCall::Read`.
 
-use crate::open::Open;
+use crate::open::{Later, Open};
 use crate::{BlobId, BorshDeserialize, BorshSchema, BorshSerialize, role};
 
 pub const PROGRAM: &str = "$carrier";
@@ -71,6 +71,16 @@ pub struct Runs {
     pub core: Option<BlobId>,
     /// The highest protocol version it executes.
     pub protocol: u64,
+    pub leaves: Later<Option<u64>>,
+    pub went_back: Later<Option<WentBack>>,
+}
+
+/// A core a node or a halo became and did not stay.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+pub struct WentBack {
+    pub core: BlobId,
+    pub decision: Option<u64>,
+    pub why: String,
 }
 
 impl Runs {
@@ -546,10 +556,12 @@ mod tests {
             commit: Some(BlobId::Sha256([1; 32])),
             core: Some(BlobId::Sha256([2; 32])),
             protocol: 9,
+            leaves: Later(None),
+            went_back: Later(None),
         };
         let told = |length: usize| {
             let mut bytes = crate::encode(&runs);
-            bytes.resize(length, 7);
+            bytes.resize(length.max(bytes.len()), 7);
             Open::carried(bytes)
         };
         assert_eq!(Runs::told(&Open::of(&runs)), Ok(()));

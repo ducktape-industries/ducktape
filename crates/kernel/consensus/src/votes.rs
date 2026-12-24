@@ -1,28 +1,26 @@
-//! Each validator's newest finalize vote this node's engine heard, as the
-//! height of the block it voted for.
-//!
-//! The engine reports every signer-unique vote in its retained window,
-//! one that lands after its certificate reached quorum included, so a
-//! validator whose votes usually arrive last shows here though no
-//! certificate carries it. A vote names a proposal, not a height: it
-//! counts once this node has applied the block it names, whichever of the
-//! two comes second. A vote for a block this node never applies (an
-//! orphaned notarization, a digest no block has) never counts.
+//! Each validator's newest finalize vote this node's engine heard, as the height of the block it voted
+//! for: a vote counts once this node applied the block it names. The engine reports its journal's votes
+//! again as it starts, so this node's own count only past the first block this process judged.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, SystemTime};
 
 use arc_swap::ArcSwap;
 
 use chain_frame::block::Digest;
 use commonware_actor::Feedback;
 use commonware_consensus::Reporter;
+use commonware_consensus::simplex::Listening;
 use commonware_consensus::simplex::scheme::ed25519::Scheme;
 use commonware_consensus::simplex::types::{Activity, Finalize};
 use commonware_consensus::types::Round;
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_utils::ordered::Set;
+use commonware_utils::{Faults as _, N3f1};
+use tokio::sync::watch;
 
+use crate::Cadence;
 use crate::engine::VIEW_RETENTION;
 
 /// The applied blocks a late vote can still name. The engine admits votes
@@ -41,6 +39,9 @@ const PENDING: usize = 256;
 pub struct Votes {
     book: Arc<Mutex<Book>>,
     heights: Arc<ArcSwap<BTreeMap<Vec<u8>, u64>>>,
+    judged: Arc<OnceLock<u64>>,
+    listening: Listening<PublicKey>,
+    changed: watch::Sender<()>,
 }
 
 #[derive(Default)]
@@ -48,6 +49,7 @@ struct Book {
     /// The keys of the validators this node's engine is seated with, none
     /// while it runs no engine: the only votes the book takes.
     seated: BTreeSet<Vec<u8>>,
+    skip_timeout: Duration,
     /// The blocks this node applied last, oldest first.
     applied: VecDeque<(Digest, u64)>,
     /// Voters' keys, by the round and digest they voted for, while the
@@ -90,6 +92,39 @@ impl Votes {
         self.heights.load_full()
     }
 
+    pub fn changes(&self) -> watch::Receiver<()> {
+        self.changed.subscribe()
+    }
+
+    pub fn signs(&self, key: &[u8]) -> bool {
+        let signed = self.heights().get(key).copied();
+        let judged = self.judged.get().copied();
+        signed
+            .zip(judged)
+            .is_some_and(|(signed, judged)| signed > judged)
+    }
+
+    pub fn knows_the_others(&self, now: SystemTime) -> bool {
+        let (seated, skip_timeout) = {
+            let book = self.book();
+            (book.seated.len(), book.skip_timeout)
+        };
+        let Some(others) = seated.checked_sub(1) else {
+            return false;
+        };
+        let others_of_a_quorum = (N3f1::quorum(seated) as usize).saturating_sub(1);
+        self.listening
+            .knows_all(others, now, skip_timeout, others_of_a_quorum)
+    }
+
+    pub(crate) fn listening(&self) -> Listening<PublicKey> {
+        self.listening.clone()
+    }
+
+    pub(crate) fn judged(&self, height: u64) {
+        let _ = self.judged.set(height);
+    }
+
     /// Forgets every vote and takes none until the next [`Votes::seat`].
     pub(crate) fn clear(&self) {
         let mut book = self.book();
@@ -100,8 +135,9 @@ impl Votes {
     /// Seats the book for an engine seated with `validators`: it takes only
     /// their votes and forgets every other key's, so a validator seated again
     /// after a demotion shows no height until it votes again.
-    pub(crate) fn seat(&self, validators: &Set<PublicKey>) {
+    pub(crate) fn seat(&self, validators: &Set<PublicKey>, cadence: Cadence) {
         let mut book = self.book();
+        book.skip_timeout = cadence.skip_timeout();
         let Book {
             seated,
             pending,
@@ -141,6 +177,7 @@ impl Votes {
             applied,
             pending,
             signed,
+            ..
         } = &mut *book;
         // a dropped engine can report once more after its seat moved on
         if !seated.contains(&key) {
@@ -166,6 +203,7 @@ impl Votes {
 
     fn publish(&self, book: &Book) {
         self.heights.store(Arc::new(book.signed.clone()));
+        self.changed.send_replace(());
     }
 }
 
@@ -208,8 +246,13 @@ mod tests {
     use commonware_cryptography::{Signer as _, ed25519, sha256};
 
     use super::*;
+    use crate::Timeouts;
 
     const NAMESPACE: &[u8] = b"votes";
+
+    fn cadence() -> Cadence {
+        Cadence::new(Duration::from_secs(1), Timeouts::default()).unwrap()
+    }
 
     struct Seated {
         keys: Vec<ed25519::PrivateKey>,
@@ -228,7 +271,7 @@ mod tests {
         /// A book seated with these validators.
         fn votes(&self) -> Votes {
             let votes = Votes::default();
-            votes.seat(&self.validators);
+            votes.seat(&self.validators, cadence());
             votes
         }
 
@@ -298,6 +341,34 @@ mod tests {
     }
 
     #[test]
+    fn a_validator_signs_here_once_its_vote_past_the_first_block_it_judged_is_applied() {
+        let seated = Seated::new();
+        let votes = seated.votes();
+        let me = seated.keys[0].public_key();
+        seated.vote(&votes, 0, 5, block(5));
+        votes.applied(block(5), 5);
+        assert!(!votes.signs(me.as_ref()), "a vote the journal gave back");
+        votes.judged(6);
+        votes.judged(7);
+        votes.applied(block(6), 6);
+        seated.vote(&votes, 0, 6, block(6));
+        assert!(
+            !votes.signs(me.as_ref()),
+            "its journal may name this block too"
+        );
+        let mut changes = votes.changes();
+        seated.vote(&votes, 0, 7, block(7));
+        assert!(!votes.signs(me.as_ref()), "block 7 is not final");
+        assert!(!changes.has_changed().unwrap());
+        votes.applied(block(7), 7);
+        assert!(changes.has_changed().unwrap());
+        assert!(votes.signs(me.as_ref()));
+        changes.mark_unchanged();
+        votes.seat(&seated.validators, cadence());
+        assert!(votes.signs(me.as_ref()), "a new epoch keeps what it gave");
+    }
+
+    #[test]
     fn the_waiting_votes_are_bounded_oldest_round_first() {
         let seated = Seated::new();
         let votes = seated.votes();
@@ -328,6 +399,13 @@ mod tests {
     }
 
     #[test]
+    fn a_node_that_is_seated_nowhere_or_hears_nobody_yet_does_not_know_the_others() {
+        let knows = |votes: &Votes| votes.knows_the_others(SystemTime::UNIX_EPOCH);
+        assert!(!knows(&Votes::default()));
+        assert!(!knows(&Seated::new().votes()));
+    }
+
+    #[test]
     fn a_cleared_book_takes_no_vote_until_it_is_seated_again() {
         let seated = Seated::new();
         let votes = seated.votes();
@@ -337,7 +415,7 @@ mod tests {
         // the dropped engine's batcher reports once more
         seated.vote(&votes, 0, 7, block(5));
         assert!(votes.heights().is_empty());
-        votes.seat(&seated.validators);
+        votes.seat(&seated.validators, cadence());
         seated.vote(&votes, 0, 7, block(5));
         assert_eq!(seated.height(&votes, 0), Some(5));
     }
@@ -352,13 +430,13 @@ mod tests {
         seated.vote(&votes, 3, 8, block(6));
         // validator 3 is demoted; its old engine reports it once more
         let three: Vec<_> = seated.validators.iter().take(3).cloned().collect();
-        votes.seat(&Set::try_from(three).unwrap());
+        votes.seat(&Set::try_from(three).unwrap(), cadence());
         seated.vote(&votes, 3, 8, block(6));
         votes.applied(block(6), 6);
         assert_eq!(seated.height(&votes, 0), Some(5));
         assert_eq!(seated.height(&votes, 3), None);
         // and seated again: nothing from its old seat survives
-        votes.seat(&seated.validators);
+        votes.seat(&seated.validators, cadence());
         assert_eq!(seated.height(&votes, 3), None);
     }
 }

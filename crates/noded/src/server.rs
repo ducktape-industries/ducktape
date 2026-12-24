@@ -38,9 +38,9 @@ use crate::standing::{Watching, shared};
 use crate::turns::Asker;
 use crate::wire::{
     Admin, BlockAsk, Blocks, CORE_KIND, CatalogAsk, CatalogPage, ConsentAsk, Consented, CoreAsk,
-    CoreOffer, FactsAsk, FactsPage, Finalized, Follow, Located, MissingAsk, MissingPage, Network,
-    PackPage, Page, PartPut, Play, Query, SOCKET_PROTOCOL, SUBMIT_BODY_BYTES, Submit, Submitted,
-    TxAsk, TxFind, TxFound, TxPage, TxRange, Writes, route,
+    CoreOffer, CoreSource, FactsAsk, FactsPage, Finalized, Follow, Located, MissingAsk,
+    MissingPage, Network, PackPage, Page, PartPut, Play, Query, SOCKET_PROTOCOL, SUBMIT_BODY_BYTES,
+    Submit, Submitted, TxAsk, TxFind, TxFound, TxPage, TxRange, Writes, route,
 };
 use crate::{Context, Daemon};
 
@@ -247,7 +247,8 @@ fn api<E: Context>(daemon: &Arc<Daemon<E>>) -> Router<Arc<Daemon<E>>> {
         .route(route::BLOBS_HELD, post(blobs_held::<E>))
         .route(route::BLOBS_MISSING, post(blobs_missing::<E>))
         .route(route::PACK, post(pack::<E>))
-        .route(route::CORE, post(core_offered::<E>));
+        .route(route::CORE, post(core_offered::<E>))
+        .route(route::CORE_SOURCE, get(core_source::<E>));
     let blob_reads = judged_blobs(daemon, blob_reads);
     let chain_reads = Router::new()
         .route(route::BLOCKS, post(blocks::<E>))
@@ -1323,6 +1324,15 @@ async fn core_offered<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<Co
             platforms: offered.platforms,
         }),
         Err(unoffered) => unoffered,
+    }
+}
+
+async fn core_source<E: Context>(ctx: Ctx<E>) -> Reply<CoreSource> {
+    match ctx.catalog().core_source().await {
+        Ok(source) => Reply::Answered(CoreSource {
+            source: source.map(abi::open::Open::from),
+        }),
+        Err(refusal) => Reply::Refused(refusal),
     }
 }
 
