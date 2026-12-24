@@ -60,7 +60,7 @@ enum Verb {
             long,
             value_name = "NUMBER",
             conflicts_with = "read_only",
-            help = "put the key on your agent NUMBER (a bot, CI) instead: paste the key request it shows in the app's Settings, Agents"
+            help = "put the key on your agent NUMBER (a bot, CI) instead: paste the key request it shows in the app's Settings, Agents, or send it as the agent's manager with `ducktape op identity`"
         )]
         agent: Option<u64>,
         #[arg(
@@ -172,6 +172,15 @@ async fn login(
         println!("In the app, Settings, Agents, paste this key request for agent {agent}:");
         println!();
         println!("{request}");
+        println!();
+        println!(
+            "Without the app, its manager sends it from a terminal, with REQUEST set to it and"
+        );
+        println!("ACCOUNT to the folder of the manager's wallet:");
+        println!();
+        let ducktape = format!("ducktape --workspace \"$ACCOUNT\" --node {base}");
+        println!("    {ducktape} decode identity \"$REQUEST\" > key.json");
+        println!("    {ducktape} op identity \"$(cat key.json)\" --land");
         println!();
         println!("Waiting for the key to be on agent {agent}…");
         link::await_account(&node, agent).await?;
@@ -474,8 +483,10 @@ mod tests {
         }
         let line = std::iter::once("git duck").chain(rest.iter().map(String::as_str));
         let error = Cli::try_parse_from(line).err()?;
+        let left_to_the_reader = written.words.iter().any(|word| stands_in(word));
         let stands = match error.kind() {
             ErrorKind::DisplayHelp => true,
+            ErrorKind::ValueValidation => left_to_the_reader,
             ErrorKind::MissingRequiredArgument
             | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
                 written.place == Place::Mention

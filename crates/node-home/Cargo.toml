@@ -42,4 +42,5 @@ zstd = { workspace = true }
 
 [dev-dependencies]
 commonware-runtime = { workspace = true }
+rustix = { workspace = true, features = ["stdio"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net"] }

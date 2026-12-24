@@ -205,3 +205,26 @@ another network founded under the same name, so a link without it is refused.
 Asking a program takes a wallet key, any key, since a query is signed too;
 `ducktape wallet new` makes one, and no account is needed. The validators can
 open queries to everyone with `ducktape vote queries open`.
+
+## 9. Push to its repositories
+
+git signs a push with a key of its own, which `git duck login` makes on this
+computer and puts on an account. Your own account takes it from the app, where
+you type the code it prints. An agent you manage takes it from the app or from a
+terminal, so without the app you push as an agent:
+
+```sh
+git duck login --agent "$NUMBER" "$URL"
+```
+
+It prints a key request and waits. In another terminal, with `REQUEST` set to
+that request, sign it as the agent's manager:
+
+```sh
+ducktape --workspace "$ROOT/account" --node "$URL" decode identity "$REQUEST" > key.json
+ducktape --workspace "$ROOT/account" --node "$URL" op identity "$(cat key.json)" --land
+```
+
+`git duck create <repo>` then makes a repository owned by that account and prints
+its `duck://` link, and git clones, fetches and pushes over it. Its owner says
+who else may push there.

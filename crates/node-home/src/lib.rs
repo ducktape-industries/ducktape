@@ -10,6 +10,7 @@ mod hold;
 mod logout;
 mod logs;
 mod open_files;
+pub mod out;
 pub mod service;
 mod signal;
 mod sockets;

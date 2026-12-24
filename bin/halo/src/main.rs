@@ -1,6 +1,9 @@
 //! `halo`: the light end of a ducktape network, holding no consensus and no state: it reaches the
 //! network through a member, serves its computer's programs the node API, and runs what its owner
 //! placed on it.
+#[macro_use]
+extern crate node_home;
+
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;

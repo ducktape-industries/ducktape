@@ -1,3 +1,6 @@
+#[macro_use]
+extern crate node_home;
+
 mod json;
 #[cfg(unix)]
 mod lifetime;
@@ -11,7 +14,7 @@ mod voted;
 #[cfg(test)]
 mod written;
 
-use std::io::{Read as _, Write as _};
+use std::io::{ErrorKind, Read as _};
 use std::net::SocketAddr;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
@@ -33,7 +36,7 @@ use host::Layer;
 use keyscheme::Signer;
 use node::{Frame, Preconfirm, Signing as _, Steady};
 use node_home::adopted::{self, Role, Stayed, moves};
-use node_home::{End, Hold, Holder};
+use node_home::{End, Hold, Holder, out};
 use noded::signalled;
 use noded::wire::{Admin, HaloDoor, OnRouter, Status, Submitted};
 use noded::{
@@ -868,7 +871,7 @@ enum VoteVerb {
     #[command(about = "make enrolling take an invite")]
     Close,
     #[command(
-        about = "send the program bound to a role an op, a file or stdin: `programs` schedules or cancels a program change, `halo` opens, sets or closes a lane"
+        about = "send the program bound to a role an op, its bytes in a file or on stdin as `ducktape encode --raw` writes them: `programs` schedules or cancels a program change, `halo` places a program on a node (`place_on`) or opens, sets or closes a lane"
     )]
     Role {
         role: String,
@@ -1538,10 +1541,22 @@ fn client_runtime() -> Result<tokio::runtime::Runtime, String> {
         .sentence()
 }
 
+fn address(workspace: &Workspace) -> Result<String, String> {
+    match workspace.http() {
+        Err(node_home::Error::Io { error, .. }) if error.kind() == ErrorKind::NotFound => {
+            Err(format!(
+                "no node has come up in {} yet: `ducktape run` starts one there, and --node names one that runs elsewhere",
+                workspace.dir().display()
+            ))
+        }
+        answered => Ok(format!("http://{}", answered.sentence()?)),
+    }
+}
+
 fn client(workspace: &Workspace, node: Option<String>) -> Result<Client, String> {
     let base = match node {
         Some(url) => url,
-        None => format!("http://{}", workspace.http().sentence()?),
+        None => address(workspace)?,
     };
     let client = Client::new(base);
     Ok(match workspace.identity() {
@@ -1790,7 +1805,11 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
                 let change = change.sentence()?;
                 for (key, value) in change.writes {
                     let value = value.map(hex::encode).unwrap_or_else(|| "-".into());
-                    println!("{}\t{}\t{value}", change.height, hex::encode(key));
+                    let (height, key) = (change.height, hex::encode(key));
+                    let is_read = out::print(format_args!("{height}\t{key}\t{value}\n"));
+                    if !is_read {
+                        return Ok(());
+                    }
                 }
             }
             Ok(())
@@ -2746,9 +2765,8 @@ fn bytes(path: Option<PathBuf>) -> Result<Vec<u8>, String> {
 }
 
 fn emit(bytes: &[u8]) -> Result<(), String> {
-    let mut stdout = std::io::stdout().lock();
-    stdout.write_all(bytes).sentence()?;
-    stdout.flush().sentence()
+    out::emit(bytes).sentence()?;
+    Ok(())
 }
 
 fn blob_text(id: &BlobId) -> String {
@@ -2817,8 +2835,21 @@ mod tests {
 
     use super::{
         ArtifactSettings, Cli, ConsensusSettings, CpuList, Ink, LoadSettings, ProgramsVote,
-        Settings, Verb, VoteVerb, WalletVerb, halo_bound, op_bytes, set_up_here, withdrawal,
+        Settings, Verb, VoteVerb, WalletVerb, client, halo_bound, op_bytes, set_up_here,
+        withdrawal,
     };
+
+    #[test]
+    fn a_command_with_no_node_to_ask_says_how_to_start_or_name_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = noded::Workspace::at(dir.path());
+        let refused = client(&workspace, None).err().unwrap();
+        let named = dir.path().display().to_string();
+        for told in [named.as_str(), "`ducktape run`", "--node"] {
+            assert!(refused.contains(told), "{refused}");
+        }
+        assert!(!refused.contains("os error"), "{refused}");
+    }
 
     #[test]
     fn a_founded_node_names_its_key_and_what_losing_it_means() {

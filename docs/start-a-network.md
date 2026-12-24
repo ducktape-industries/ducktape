@@ -164,11 +164,23 @@ ducktape --workspace "$ROOT/node" run --join "$ACCESS" --invite "$INVITE"
 
 If it cannot reach the first computer it ends, naming for each coordinator what failed: the coordinator did not answer, it holds no link to the first computer, which may be off, the first computer turned this one away, or it introduced the two and no path opened. Inside one network, such as one home's, the first computer did not answer there: its firewall, or a Wi-Fi that keeps its devices apart, is the place to look. Between two networks, neither router let the other in. Some routers and offices never do; then one of the two needs a way in: IPv6 on both sides, the port `status` names on the first computer opened in its router, or an address the other can dial (README § Reach a node), such as an HTTPS tunnel. A text whose invite already made an account opens nothing more: the first computer turns it away and the join ends saying so, so print a new one. Once the two are linked, the second is seated at the next epoch and then follows the chain. Once `ducktape --workspace "$ROOT/node" status` answers there with the network's height, stop it (Ctrl-C) and keep it running with `ducktape --workspace "$ROOT/node" service install`, which needs neither text again.
 
-For the second computer to work for the network too, not only follow it, its halo needs an owner: add `--owner N` to that first run, `N` the founder's account number (identity's `of_key` query answers it for the key `ducktape --workspace "$ROOT/account" wallet list` shows). The halo program's `nodes` query then lists it as asking the founder, who claims it once on the first computer:
+For the second computer to work for the network too, not only follow it, its halo needs an owner: add `--owner N` to that first run, `N` the founder's account number (identity's `of_key` query answers it for the key `ducktape --workspace "$ROOT/account" wallet list` shows). The halo program's `nodes` query then lists it as asking the founder, who claims it once on the first computer, by the `key` that query answers for it. That is its halo's own key, not the one `status` shows:
 
 ```sh
+ducktape --workspace "$ROOT/account" --node "$URL" query halo '{"nodes":{"limit":20}}'
 ducktape --workspace "$ROOT/account" --node "$URL" op halo '{"claim":{"node":"<its key>"}}' --land
 ```
+
+### Let another person in
+
+A person who has the app needs only the 🦆 text: their app takes it in its Connect screen and makes their account. A person without the app joins with a computer of their own, as above. Once its `status` answers, they make their account there, with a wallet of their own and `URL` set to the `address` that `service install` printed on that computer:
+
+```sh
+ducktape --workspace "$ROOT/account" wallet new me
+ducktape --workspace "$ROOT/account" --node "$URL" op identity '{"create":{"name":"<their name>","scheme":"ml_dsa65"}}' --land
+```
+
+`wallet new` prints the key's 24 recovery words once, the only way back to the account if the folder or its password is lost. The op's `returned` is the account's number, by which others write to it and list it.
 
 ## What a computer needs to run builds and agents
 

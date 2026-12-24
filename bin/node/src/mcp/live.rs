@@ -133,12 +133,11 @@ impl Live<'_> {
         };
         let (profile, manager) = super::agent(&self.public(), profile)?;
         Ok(format!(
-            "You act on network {} through the node at {} as agent account {} ({}), managed by account {manager}, with the key {}. Every op you send with network_call and every file you write with files_write is that account's, and each program decides what it may do. network_schema with no program lists the programs that run.",
+            "You act on network {} through the node at {} as agent account {} ({}), managed by account {manager}. Every op you send with network_call and every file you write with files_write is that account's, and each program decides what it may do. network_schema with no program lists the programs that run.",
             status.network,
             self.client.base(),
             profile.number,
-            profile.name,
-            self.public()
+            profile.name
         ))
     }
 }

@@ -2,6 +2,9 @@
 // network as held parts, a fetch listed by forge and read from the node's blobs), and git duck, which
 // sets git up for them (a chain's node in git's config, this machine's git key on an account).
 
+#[macro_use]
+extern crate node_home;
+
 pub mod chain;
 pub mod duck;
 mod entries;

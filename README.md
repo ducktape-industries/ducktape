@@ -1356,8 +1356,9 @@ printed; valset refuses that once someone enrolled with it. Validators vote with
 `ducktape vote promote|demote|remove <key>`, `ducktape vote open|close` (the
 door), `ducktape vote queries signed|open` (whether the network answers unsigned
 queries), `ducktape vote role <role> <op>`, which runs `op` on the program bound
-to the role once it passes (`programs` takes a program change, `halo` a lane
-to open, set or close; neither takes a change from anything else). A passed role vote prints
+to the role once it passes (`programs` takes a program change, `halo` a program
+to place on a node or a lane to open, set or close; `ducktape encode --raw` writes the
+op's bytes). A passed role vote prints
 what valset says became of its op (`Decision`): applied, refused and why (the command then
 fails), or not answered yet.
 `ducktape vote protocol import [<file>]` records, once, the history a ledger ran

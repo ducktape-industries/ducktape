@@ -1,4 +1,5 @@
 use std::fmt::Write as _;
+use std::io::IsTerminal as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -51,9 +52,13 @@ impl Logs {
             ring: ring.clone(),
             filter: handle,
         };
+        let mut told = tracing_subscriber::fmt::layer().with_writer(std::io::stderr);
+        if !std::io::stderr().is_terminal() {
+            told.set_ansi(false);
+        }
         tracing_subscriber::registry()
             .with(filter)
-            .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+            .with(told)
             .with(Ring { ring })
             .try_init()
             .map_err(|error| error.to_string())?;
