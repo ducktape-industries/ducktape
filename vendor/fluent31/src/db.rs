@@ -118,6 +118,13 @@ impl Signal {
         *g = true;
         self.cv.notify_all();
     }
+    pub(crate) fn wait(&self) {
+        let mut notified = self.mu.lock();
+        while !*notified {
+            self.cv.wait(&mut notified);
+        }
+        *notified = false;
+    }
     pub fn wait_timeout(&self, d: Duration) {
         let mut g = self.mu.lock();
         if !*g {
@@ -482,15 +489,36 @@ impl DbInner {
     }
 
     pub fn deregister_snapshot(&self, seq: SeqNo) {
-        self.snapshots.lock().deregister(seq);
+        let (before, after) = {
+            let mut snapshots = self.snapshots.lock();
+            let before = self.watermark_under(&snapshots);
+            snapshots.deregister(seq);
+            (before, self.watermark_under(&snapshots))
+        };
+        let a_retired_file_may_go = self
+            .retired
+            .lock()
+            .iter()
+            .any(|retired| (before..after).contains(&retired.retired_at));
+        if a_retired_file_may_go {
+            self.compact_signal.notify();
+        }
+    }
+
+    fn written_head_rotated(&self) {
+        self.written_rotations.fetch_add(1, Ordering::Relaxed);
+        self.compact_signal.notify();
     }
 
     /// GC watermark: versions with seqno <= watermark - 1... precisely: the
     /// smallest seqno any current or future reader may use. Loading
     /// `visible` inside the lock pairs with `register_snapshot`.
     pub fn watermark(&self) -> SeqNo {
-        let g = self.snapshots.lock();
-        match g.min() {
+        self.watermark_under(&self.snapshots.lock())
+    }
+
+    fn watermark_under(&self, snapshots: &SnapshotList) -> SeqNo {
+        match snapshots.min() {
             Some(s) => s,
             None => self.visible_seqno.load(Ordering::Acquire) + 1,
         }
@@ -863,7 +891,7 @@ impl DbInner {
             if head_written >= self.opts.vlog_file_size {
                 self.rotate_vlog_locked()?;
                 if placed == Placed::Written {
-                    self.written_rotations.fetch_add(1, Ordering::Relaxed);
+                    self.written_head_rotated();
                 }
             }
             Ok(())
@@ -1132,7 +1160,7 @@ impl DbInner {
                     let (_, head_written, _) = self.vlog.head_state();
                     if head_written >= self.opts.vlog_file_size {
                         self.rotate_vlog_locked()?;
-                        self.written_rotations.fetch_add(1, Ordering::Relaxed);
+                        self.written_head_rotated();
                     }
                     Ok(())
                 };
@@ -2096,15 +2124,14 @@ fn commit_thread(db: Arc<DbInner>) {
                 }
                 return;
             }
-            let idle = periodic
-                .map(|every| {
-                    every
-                        .saturating_sub(last_sync.elapsed())
-                        .max(Duration::from_millis(1))
-                })
-                .unwrap_or(Duration::from_millis(100))
-                .min(Duration::from_millis(100));
-            db.commit_signal.wait_timeout(idle);
+            match periodic {
+                Some(every) => {
+                    let until_the_next_sync = every.saturating_sub(last_sync.elapsed());
+                    db.commit_signal
+                        .wait_timeout(until_the_next_sync.max(Duration::from_millis(1)));
+                }
+                None => db.commit_signal.wait(),
+            }
             continue;
         }
 
@@ -2255,7 +2282,7 @@ fn flush_thread(db: Arc<DbInner>) {
     while !db.shutdown.load(Ordering::Acquire) {
         match db.flush_one() {
             Ok(true) => continue,
-            Ok(false) => db.flush_signal.wait_timeout(Duration::from_millis(200)),
+            Ok(false) => db.flush_signal.wait(),
             Err(e) => {
                 // set_bg_error releases the lock immediately: holding it
                 // across the backoff would stall every bg_error poller
@@ -2267,16 +2294,28 @@ fn flush_thread(db: Arc<DbInner>) {
     }
 }
 
+const PAUSE_BETWEEN_SAMPLES: Duration = Duration::from_millis(250);
+
 enum Maintained {
     Worked,
+    SamplesWait,
     Idle,
     Stopped,
 }
 
+fn one_pass(db: &Arc<DbInner>) -> Result<Maintained> {
+    if crate::compaction::maintenance_pass(db)? {
+        return Ok(Maintained::Worked);
+    }
+    if crate::compaction::samples_wait(db)? {
+        return Ok(Maintained::SamplesWait);
+    }
+    Ok(Maintained::Idle)
+}
+
 fn maintained(db: &Arc<DbInner>) -> Maintained {
-    match crate::compaction::maintenance_pass(db) {
-        Ok(true) => Maintained::Worked,
-        Ok(false) => Maintained::Idle,
+    match one_pass(db) {
+        Ok(maintained) => maintained,
         Err(Error::Closed) => Maintained::Stopped,
         Err(e) => {
             db.set_bg_failure("compaction", &e);
@@ -2290,7 +2329,8 @@ fn compact_thread(db: Arc<DbInner>) {
     while !db.shutdown.load(Ordering::Acquire) {
         match maintained(&db) {
             Maintained::Worked => {}
-            Maintained::Idle => db.compact_signal.wait_timeout(Duration::from_millis(250)),
+            Maintained::SamplesWait => db.compact_signal.wait_timeout(PAUSE_BETWEEN_SAMPLES),
+            Maintained::Idle => db.compact_signal.wait(),
             Maintained::Stopped => return,
         }
     }
@@ -3594,6 +3634,102 @@ mod flush_tests {
 
         db.flush_one().unwrap();
         assert!(db.every_memtable_is_in_tables_through(second));
+    }
+}
+
+#[cfg(test)]
+mod rest_tests {
+    use super::*;
+
+    const VALUES_A_FILE: usize = 80;
+
+    fn store_without_workers(dir: &Path) -> Arc<DbInner> {
+        let options = Options {
+            sync: SyncMode::Never,
+            value_threshold: 1 << 10,
+            vlog_file_size: (VALUES_A_FILE as u64) << 16,
+            ..Options::default()
+        };
+        open_inner(dir, options).unwrap()
+    }
+
+    fn fill_two_live_files_then_a_dead_one(db: &DbInner) {
+        let key = |i: usize| format!("key/{i:06}");
+        let keys = 3 * VALUES_A_FILE + 20;
+        for i in 0..keys {
+            let mut batch = WriteBatch::new();
+            batch.put(key(i), vec![7; 1 << 16]);
+            db.write_batch(batch).unwrap();
+        }
+        let mut deletes = WriteBatch::new();
+        for i in 2 * VALUES_A_FILE - 5..keys {
+            deletes.delete(key(i));
+        }
+        db.write_batch(deletes).unwrap();
+    }
+
+    fn work_until_the_thread_would_sleep(db: &Arc<DbInner>) {
+        loop {
+            match maintained(db) {
+                Maintained::Worked | Maintained::SamplesWait => {}
+                Maintained::Idle => return,
+                Maintained::Stopped => panic!("the store is closed"),
+            }
+        }
+    }
+
+    fn was_told(signal: &Signal) -> bool {
+        std::mem::take(&mut *signal.mu.lock())
+    }
+
+    #[test]
+    fn a_dead_file_behind_live_ones_is_collected_before_the_thread_sleeps() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = store_without_workers(dir.path());
+        fill_two_live_files_then_a_dead_one(&db);
+        work_until_the_thread_would_sleep(&db);
+        assert_eq!(db.retired.lock().len(), 1);
+    }
+
+    #[test]
+    fn a_manual_compaction_tells_the_compaction_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = store_without_workers(dir.path());
+        was_told(&db.compact_signal);
+        crate::compaction::compact_until_quiet(&db).unwrap();
+        assert!(was_told(&db.compact_signal));
+    }
+
+    #[test]
+    fn only_a_drop_that_lets_a_retired_file_go_tells_the_compaction_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = store_without_workers(dir.path());
+        fill_two_live_files_then_a_dead_one(&db);
+        let oldest = db.register_snapshot();
+        work_until_the_thread_would_sleep(&db);
+        let beside_it = db.register_snapshot();
+        let mut later = WriteBatch::new();
+        later.put("later", "v");
+        db.write_batch(later).unwrap();
+        let newest = db.register_snapshot();
+        was_told(&db.compact_signal);
+
+        db.deregister_snapshot(newest);
+        db.deregister_snapshot(beside_it);
+        assert!(
+            !was_told(&db.compact_signal),
+            "the oldest snapshot still holds the file"
+        );
+
+        db.deregister_snapshot(oldest);
+        assert!(was_told(&db.compact_signal));
+
+        let past_the_file = db.register_snapshot();
+        db.deregister_snapshot(past_the_file);
+        assert!(
+            !was_told(&db.compact_signal),
+            "the file waits for a flush alone"
+        );
     }
 }
 

@@ -256,6 +256,21 @@ A network's move to a new core follows `node-roll/README.md`: what is published,
   `env`: the halo reads a folder with none as empty, so a run's cargo
   writes outside `$CACHE` and every run on the line builds from nothing.
 
+## What a release costs
+
+- `cost.py RELEASE` measures what a release spends while nobody uses it, on the machine it runs on: it founds a
+  throwaway network with the release's own binaries, places on a joined halo the programs the founding placed on its
+  own node, and prints one table that names the build, the machine and the programs. `RELEASE` is `stable` or
+  `development`, taken from that channel, or a folder holding `ducktape`, `halo`, `ducktape-found` and, for programs
+  other than the pack that release's channel names, `programs/`.
+  The rows are the node, a halo with nothing placed, that halo as its programs are placed and once it started again,
+  and the coordinator, whose bytes a link are counted by a UDP pass-through in front of it. `--keep FILE` writes the
+  numbers as JSON and `--against FILE` shows an earlier measurement beside them, so a heavier build is seen. Every
+  halo runs as the one who runs the script and all of it goes when the script ends. Compare only runs on one machine
+  with the same cores (`taskset -c 0-3 ops/cost.py stable`) and the same `--seconds`: the node's memory and its
+  founding grow with cores. A Mac answers with its own counts (`proc_pid_rusage`): what it calls the footprint
+  stands for own memory, and it tells no mapped files.
+
 ## The tests' disk
 
 - `unsynced.c`, built and preloaded by `.forge/workflows/gates.toml`'s `tests` into the test programs

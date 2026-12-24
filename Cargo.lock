@@ -6119,6 +6119,7 @@ dependencies = [
  "fixture-probe",
  "fixture-wasm",
  "futures",
+ "libc",
  "rayon",
  "rustix",
  "sha2 0.10.9",

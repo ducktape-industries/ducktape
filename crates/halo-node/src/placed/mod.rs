@@ -22,6 +22,7 @@ mod desktop;
 mod door;
 mod env;
 mod http;
+mod images;
 mod lacks;
 mod lane;
 mod locks;
@@ -693,7 +694,16 @@ impl Host {
             }
             let _ = processes.let_go(&kept);
         }
-        Ok(settled(proven, unloaded))
+        let settled = settled(proven, unloaded);
+        if settled == Reconciled::Current {
+            let running = self.running.placements();
+            let running = running.iter();
+            images::keep_only(
+                &self.home,
+                running.map(|placed| (&placed.tenancy.runtime, placed.placement.code)),
+            );
+        }
+        Ok(settled)
     }
 
     async fn kept_running(
@@ -938,7 +948,8 @@ impl Host {
         let module = joined(&[placement.code], framed).map_err(later)?;
         let heads = heads::declared(&module);
         let runtime = tenancy.runtime.clone();
-        let compiling = move || runtime.load_as(&module, Side::Placed);
+        let (home, id) = (self.home.clone(), placement.code);
+        let compiling = move || images::load(&runtime, &home, &id, &module);
         let code = tokio::task::spawn_blocking(compiling)
             .await
             .map_err(|lost| later(lost.to_string()))?

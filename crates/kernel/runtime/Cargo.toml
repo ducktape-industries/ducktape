@@ -21,6 +21,9 @@ zstd = { workspace = true }
 zstd-safe = { workspace = true }
 zstd-sys = { workspace = true }
 
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt"] }
 fixture-probe = { path = "../fixtures/probe" }

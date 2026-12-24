@@ -49,6 +49,10 @@ use runtime::heap::Heap;
 #[global_allocator]
 static ALLOCATOR: Heap<tikv_jemallocator::Jemalloc> = Heap(tikv_jemallocator::Jemalloc);
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[unsafe(export_name = "malloc_conf")]
+static ONE_ARENA_A_CORE: &[u8; 16] = b"narenas_ratio:1\0";
+
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 #[global_allocator]
 static ALLOCATOR: Heap<std::alloc::System> = Heap(std::alloc::System);

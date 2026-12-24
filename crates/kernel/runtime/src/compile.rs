@@ -1,6 +1,6 @@
-//! Compiling a module: on an engine of the compile's own, built from the loading engine's config,
-//! so the compiler state wasmtime pools per engine goes when the compile ends, and on threads whose
-//! stack Cranelift's recursion fits in: the node's named ones, or one alone.
+//! Compiling a module: on an engine of the compile's own, so the compiler state wasmtime pools per
+//! engine goes when the compile ends, and on threads whose stack Cranelift's recursion fits in: the
+//! node's named ones, or one alone. After it the system's allocator returns what it freed.
 use std::io;
 use std::sync::OnceLock;
 
@@ -9,9 +9,27 @@ use wasmtime::{Engine, Module};
 const COMPILE_THREAD_STACK: usize = 64 << 20;
 
 pub(crate) fn module(engine: &Engine, wasm: &[u8]) -> wasmtime::Result<Module> {
-    let image = image(engine, wasm)?;
-    unsafe { Module::deserialize(engine, image) }
+    let loaded =
+        image(engine, wasm).and_then(|image| unsafe { Module::deserialize(engine, image) });
+    give_back();
+    loaded
 }
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn give_back() {
+    unsafe { libc::malloc_trim(0) };
+}
+
+#[cfg(target_vendor = "apple")]
+pub(crate) fn give_back() {
+    unsafe extern "C" {
+        fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+    }
+    unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
+}
+
+#[cfg(not(any(target_vendor = "apple", all(target_os = "linux", target_env = "gnu"))))]
+pub(crate) fn give_back() {}
 
 pub(crate) fn image(engine: &Engine, wasm: &[u8]) -> wasmtime::Result<Vec<u8>> {
     on_compile_threads(|| {

@@ -307,9 +307,12 @@ pub(crate) fn maintenance_pass(db: &Arc<DbInner>) -> Result<bool> {
 /// until every level holds at most one run.
 pub(crate) fn compact_until_quiet(db: &Arc<DbInner>) -> Result<()> {
     db.check_bg_error()?;
-    let _guard = db.compaction_mu.lock();
-    Scheduler::new(true).run(db)?;
-    Ok(())
+    let compacted = {
+        let _guard = db.compaction_mu.lock();
+        Scheduler::new(true).run(db)
+    };
+    db.compact_signal.notify();
+    compacted.map(|_| ())
 }
 
 impl Scheduler {
@@ -817,13 +820,11 @@ fn written_marks(db: &DbInner) -> (SeqNo, u64) {
     (visible.saturating_sub(relocated), rotations)
 }
 
-fn sample_victim(
-    db: &Arc<DbInner>,
+fn due_for_sampling(
+    db: &DbInner,
+    (written, rotations): (SeqNo, u64),
     oldest_first: &[Arc<VlogFileHandle>],
 ) -> Result<Option<Arc<VlogFileHandle>>> {
-    let (written, rotations) = written_marks(db);
-
-    let mut candidate = None;
     for handle in oldest_first {
         let sampled = db.gc_sampled_at.lock().get(&handle.id).copied();
         let is_due = sampled.is_none_or(|(at_seq, at_rotations)| {
@@ -832,11 +833,23 @@ fn sample_victim(
         let is_big_enough = handle.file.len()? >= GC_SAMPLE_MIN_FILE;
         let is_candidate = is_due && is_big_enough;
         if is_candidate {
-            candidate = Some(handle.clone());
-            break;
+            return Ok(Some(handle.clone()));
         }
     }
-    let Some(handle) = candidate else {
+    Ok(None)
+}
+
+pub(crate) fn samples_wait(db: &DbInner) -> Result<bool> {
+    let due = due_for_sampling(db, written_marks(db), &collectable_files(db)?)?;
+    Ok(due.is_some())
+}
+
+fn sample_victim(
+    db: &Arc<DbInner>,
+    oldest_first: &[Arc<VlogFileHandle>],
+) -> Result<Option<Arc<VlogFileHandle>>> {
+    let (written, rotations) = written_marks(db);
+    let Some(handle) = due_for_sampling(db, (written, rotations), oldest_first)? else {
         return Ok(None);
     };
     let id = handle.id;
@@ -1066,6 +1079,7 @@ pub(crate) fn gc_vlog_locked(db: &Arc<DbInner>) -> Result<Option<u64>> {
         retired_at,
         handle,
     });
+    db.compact_signal.notify();
     info!(
         parent: &db.span,
         vlog = victim_id,

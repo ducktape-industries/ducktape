@@ -98,7 +98,10 @@ impl Place<'_> {
         }
         let made = compile::image(engine, wasm);
         self.warn_unkept(self.keep(&rewritten, &made));
-        read().unwrap_or_else(|| unsafe { Module::deserialize(engine, made.ok()?) }.ok())
+        let module =
+            read().unwrap_or_else(|| unsafe { Module::deserialize(engine, made.ok()?) }.ok());
+        compile::give_back();
+        module
     }
 
     pub(crate) fn held(&self, digest: &str) -> Option<Kept> {

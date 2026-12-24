@@ -40,8 +40,11 @@ Nothing it builds is fetched from a ducktape network.
 
 On Linux GNU targets, the node binary links jemalloc for Rust and native
 allocations instead of glibc malloc, which can retain freed buffers in
-per-thread arenas after bursts of work. Other targets keep the system
-allocator. No preload library or allocator tuning is required.
+per-thread arenas after bursts of work. The binary keeps one jemalloc arena a
+core (`malloc_conf` in `bin/node/src/main.rs`), where jemalloc would keep four:
+an arena gives its freed pages back only as a thread asks something of it, so a
+node that went quiet holds more of them the more arenas it has. Other targets
+keep the system allocator. No preload library or allocator tuning is required.
 
 ## Found a network
 
@@ -1813,6 +1816,9 @@ A halo runs placements only as a light node: on each head it reads its slots,
 proves each slot row, its grants row and its program's roster entry, and runs
 exactly that code, read from the chain's blobs (a slot whose program has no
 roster entry, no grants row or no `halo_call` export is left out on its own),
+compiled once: what compiling made is kept under `<halo home>/images/` as a node
+keeps its programs' (`crates/halo-node/src/placed/images.rs`), a later start maps
+it, and what no slot here runs any longer is removed,
 one run per event, each served only what its placement
 grants: `http` (a request through this halo, `http.open` and `http.next` for a
 body a chunk at a time, an open refused as `not_found` having sent nothing; both
@@ -4241,7 +4247,8 @@ the store. A history of 196,253 git objects (this repository's and the programs
 repository's) packs from 1,103 MB of records to 328 MB, where a packer that
 remembers every record gets 327 MB.
 
-A node keeps each program's compiled module under `images/` in the workspace,
+A node keeps each program's compiled module under `images/` in the workspace
+(and a halo the code of its slots, under `images/` in its home),
 in a folder named by the fingerprint of the wasmtime engine that compiled it
 (`Engine::precompile_compatibility_hash`), as a file named by the code's blob id
 and the sha256 of the wasm it compiled, with its own sha256 beside it in a
@@ -4253,9 +4260,11 @@ differently reads none of an earlier one's. A start finds the module by that not
 and maps it: it neither reads nor rewrites the code, and only a code the node has
 not run before compiles. A kept module that does not read, or whose bytes are not its digest's, is compiled
 again and replaced, and a folder that takes no file (`module_unkept`) leaves the
-module running from memory. A
-founding compiles all its codes at once, before its first block. After that it
-happens beside the chain, in the node's preparing worker
+module running from memory. Where a process allocates from the system's
+allocator (every halo, and a node anywhere but on Linux GNU), what a compile
+freed goes back to the system as it ends, since that allocator otherwise keeps it
+for as long as the process runs. A founding compiles all its codes, as many at once as the computer has cores,
+before its first block. After that it happens beside the chain, in the node's preparing worker
 (`crates/noded/src/preparing/`): when the programs program moves it asks which
 changes that bring code were asked for since it asked last (`Waiting`), and for
 all that wait once another program fills a role, and it has each of their codes,

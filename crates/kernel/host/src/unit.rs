@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use abi::AccountNumber;
@@ -376,7 +377,7 @@ impl Loaded {
         Ok(admitted.map(|admitted| admitted.map(|_| compiled)))
     }
 
-    /// Compiles what a founding runs, all at once: the founding maps the images this leaves.
+    /// Compiles what a founding runs: the founding maps the images this leaves.
     pub fn compile_all(
         &self,
         codes: &BTreeSet<BlobId>,
@@ -384,24 +385,14 @@ impl Loaded {
         blobs: &Layered<'_>,
     ) -> Result<()> {
         let compiling = &self.compiling_at(height);
-        std::thread::scope(|scope| {
-            let started: Vec<_> = codes
+        let codes: Vec<&BlobId> = codes.iter().collect();
+        let compiled = one_a_core(&codes, |code| {
+            let compiled = Compiled::default();
+            compiling
                 .iter()
-                .map(|code| {
-                    scope.spawn(move || {
-                        let compiled = Compiled::default();
-                        compiling.iter().try_for_each(|rules| {
-                            self.compile(*rules, &compiled, code, blobs).map(|_| ())
-                        })
-                    })
-                })
-                .collect();
-            started.into_iter().try_for_each(|compiled| {
-                compiled
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-            })
-        })
+                .try_for_each(|rules| self.compile(*rules, &compiled, code, blobs).map(|_| ()))
+        });
+        compiled.into_iter().collect()
     }
 
     pub fn module_at(
@@ -616,19 +607,7 @@ impl Loaded {
         height: u64,
         blobs: &Blobs,
     ) -> Result<Vec<(ProgramId, Slot)>> {
-        let slots: Vec<Result<Slot>> = std::thread::scope(|scope| {
-            let loading: Vec<_> = stale
-                .iter()
-                .map(|(_, code)| scope.spawn(move || self.slot(code, height, blobs)))
-                .collect();
-            loading
-                .into_iter()
-                .map(|slot| {
-                    slot.join()
-                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-                })
-                .collect()
-        });
+        let slots = one_a_core(&stale, |(_, code)| self.slot(code, height, blobs));
         let programs = stale.into_iter().map(|(program, _)| program.clone());
         programs
             .zip(slots)
@@ -654,6 +633,33 @@ impl Loaded {
             compiled,
         })
     }
+}
+
+fn one_a_core<T: Sync, R: Send>(work: &[T], each: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let cores = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
+    let next = AtomicUsize::new(0);
+    let takes = || {
+        std::iter::from_fn(|| {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            work.get(index).map(|piece| (index, each(piece)))
+        })
+        .collect::<Vec<_>>()
+    };
+    let mut done: Vec<(usize, R)> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..cores.min(work.len()))
+            .map(|_| scope.spawn(takes))
+            .collect();
+        threads
+            .into_iter()
+            .flat_map(|thread| {
+                thread
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
+    });
+    done.sort_unstable_by_key(|(index, _)| *index);
+    done.into_iter().map(|(_, done)| done).collect()
 }
 
 fn budget(founded: runtime::Limits, limits: Option<Limits>) -> (u64, u64) {
