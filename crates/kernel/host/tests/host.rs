@@ -5471,6 +5471,27 @@ fn a_blob_marked_released_is_not_found_unnamed_a_second_time() {
 }
 
 #[test]
+fn a_blob_that_lands_behind_the_sweep_is_marked_though_its_old_mark_still_stands() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context, "net", dir.path(), standard()).await;
+        let framed = blob::frame("part", b"fetched as the sweep passes").unwrap();
+        let id = blob::id_of(abi::HashKind::Sha256, &framed).unwrap();
+        let ids = std::collections::BTreeSet::from([id]);
+        host.blobs().write(&id, &framed).unwrap();
+        host.mark_unnamed(&ids, TIME).await.unwrap();
+        let gate = host.blobs().gate_unmarks();
+        host.apply(block(1, Vec::new())).await.unwrap();
+        gate.reached();
+        assert!(!host.blobs().has(&id).unwrap());
+        host.blobs().write(&id, &framed).unwrap();
+        host.mark_unnamed(&ids, TIME).await.unwrap();
+        drop(gate);
+        assert!(!swept(&host).has(&id).unwrap(), "it stays for good");
+    });
+}
+
+#[test]
 fn a_host_opens_again_while_something_else_still_has_its_blob_store() {
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();

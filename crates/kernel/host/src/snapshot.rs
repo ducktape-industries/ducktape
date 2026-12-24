@@ -363,7 +363,7 @@ where
     pub async fn unnamed(&self, ids: &BTreeSet<BlobId>, time: u64) -> Result<Vec<BlobId>> {
         let mut unnamed = Vec::new();
         for id in ids {
-            let named = self.blobs.retention().kept(id)? || self.readable(id, time).await?;
+            let named = self.blobs.retention().will_take(id)? || self.readable(id, time).await?;
             if !named {
                 unnamed.push(*id);
             }

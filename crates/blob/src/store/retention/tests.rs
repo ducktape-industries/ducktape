@@ -411,12 +411,17 @@ fn a_blob_marked_again_at_the_same_height_once_a_claim_came_to_it_keeps_that_mar
     let retention = opened(&dir);
     let claimed = [id(1), id(2)];
     let [marked_again, left_alone] = claimed;
+    let taken = || claimed.map(|id| retention.will_take(&id).unwrap());
     retention.keep(&claimed, 1).unwrap();
     retention.committed(1, names(&[]));
     let mut claim = retention.claim(claimed.len(), &[]).unwrap().unwrap();
+    assert_eq!(taken(), [true, true]);
     assert_eq!(claim.going(&claimed).count(), claimed.len());
+    assert_eq!(taken(), [false, false]);
     retention.keep(&[marked_again], 1).unwrap();
+    assert_eq!(taken(), [true, false]);
     claim.unmark().unwrap();
+    assert_eq!(taken(), [true, false]);
     assert!(!retention.kept(&left_alone).unwrap());
     assert!(retention.kept(&marked_again).unwrap());
     assert_eq!(due(&retention, 1), [marked_again]);

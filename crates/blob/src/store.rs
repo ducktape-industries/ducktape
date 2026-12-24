@@ -307,6 +307,8 @@ struct Shared {
     gate: Mutex<Option<Armed>>,
     #[cfg(any(test, feature = "testkit"))]
     sweep_gate: Mutex<Option<Armed>>,
+    #[cfg(any(test, feature = "testkit"))]
+    unmark_gate: Mutex<Option<Armed>>,
     /// The room the disk has left, where a test says it.
     #[cfg(any(test, feature = "testkit"))]
     room: Mutex<Option<u64>>,
@@ -437,6 +439,8 @@ impl Blobs {
             #[cfg(any(test, feature = "testkit"))]
             sweep_gate: Mutex::default(),
             #[cfg(any(test, feature = "testkit"))]
+            unmark_gate: Mutex::default(),
+            #[cfg(any(test, feature = "testkit"))]
             room: Mutex::default(),
             #[cfg(test)]
             asking: Mutex::default(),
@@ -551,6 +555,12 @@ impl Blobs {
         armed(&self.shared.sweep_gate)
     }
 
+    /// Stops the next page of the sweep once what it let go of is gone, before its marks are.
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn gate_unmarks(&self) -> CopyGate {
+        armed(&self.shared.unmark_gate)
+    }
+
     /// The store takes the disk to have this room left from here on.
     #[cfg(any(test, feature = "testkit"))]
     pub fn give_room(&self, bytes: u64) {
@@ -583,6 +593,11 @@ impl Blobs {
     fn decided(&self) {
         #[cfg(any(test, feature = "testkit"))]
         passed(&self.shared.sweep_gate);
+    }
+
+    fn unmarking(&self) {
+        #[cfg(any(test, feature = "testkit"))]
+        passed(&self.shared.unmark_gate);
     }
 
     fn framed_path(&self, id: &BlobId) -> PathBuf {
@@ -810,6 +825,7 @@ impl Blobs {
             );
         }
         let full = claim.len() == SWEEP_PAGE;
+        self.unmarking();
         claim.unmark()?;
         Ok(full)
     }

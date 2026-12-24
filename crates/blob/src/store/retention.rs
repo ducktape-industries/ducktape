@@ -488,6 +488,13 @@ impl Retention {
         Ok(self.released(id)?.is_some())
     }
 
+    /// Whether a mark stands that takes this blob with it. One the sweep came to already is about to go,
+    /// so it takes nothing that landed since.
+    pub fn will_take(&self, id: &BlobId) -> Result<bool> {
+        let index = self.index();
+        Ok(!index.mark_goes(id) && self.released(id)?.is_some())
+    }
+
     /// The first rows marked at or below `height` that no hold keeps and no block is naming.
     fn due(&self, index: &mut Index, height: u64, most: usize) -> Result<Vec<Mark>> {
         let newest = index.lowest_live(height).unwrap_or(height).min(height);
@@ -628,6 +635,12 @@ impl Index {
         };
         claimed.marked_again = true;
         true
+    }
+
+    fn mark_goes(&self, id: &BlobId) -> bool {
+        let leaving = self.leaving.as_ref();
+        let claimed = leaving.and_then(|leaving| leaving.ids.get(id));
+        claimed.is_some_and(|claimed| claimed.reached && !claimed.marked_again)
     }
 
     fn marked_again(&self, id: &BlobId) -> bool {

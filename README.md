@@ -3584,6 +3584,8 @@ the host's next open. Three things keep the two apart (`blob::Retention`):
 - The sweep reads no mark newer than the state it asks, and drops only the mark
   it read. A blob marked again once the sweep has come to it keeps that mark, at the
   same height too, so one that lands as the sweep passes goes with the next sweep.
+  Whoever marks what landed asks whether a mark will still take it (`will_take`): one
+  the sweep has come to takes nothing more, though its row stands until the page ends.
 - A hold takes back what the sweep has not come to, and returns once the blob in
   the sweep's hand is none it keeps. So neither a block, a hold nor a re-adoption
   waits for a page of deletions.
