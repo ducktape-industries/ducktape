@@ -1682,7 +1682,7 @@ the first member that links for the proofs of each change since the set it trust
 whoever that member is, dials the validators those proofs name, and takes only one of
 them as its relay. It asks over a connection to that member alone, so one whose node is
 behind keeps the halo from no other member. A member that did not answer (`halo_trust_unanswered`) is asked again
-over its next link, and one that was itself behind also once it tells a head in a later
+once a link to it ends or it links anew, and one that was itself behind also once it tells a head in a later
 epoch. Only a member whose proofs do not lead on from the halo's trust
 (`halo_trust_unlinked`) is asked no more; where that is every member, the halo needs a
 new trust anchor.

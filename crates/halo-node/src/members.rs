@@ -254,6 +254,7 @@ mod tests {
         let way = |member: &PublicKey| Way {
             member: member.clone(),
             since_ms: 0,
+            ended: 0,
         };
         members.iter().map(way).collect()
     }

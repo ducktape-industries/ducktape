@@ -148,7 +148,7 @@ where
             event = "core_source_unheard",
             past,
             error = %refused,
-            "the source of a node that waits for its core does not say when it passes a block; the node listens again once a member links or leaves"
+            "the source of a node that waits for its core does not say when it passes a block; the node listens again once a member links or one of its links ends"
         );
         let ended = moves.changed().await.is_err();
         if ended {

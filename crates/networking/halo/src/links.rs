@@ -9,7 +9,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::{Context as TaskContext, Poll, ready};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -73,13 +73,15 @@ pub enum Path {
 }
 
 /// A key this node holds an open link to: whether it is a seated member, the path its best link
-/// takes, and since when (unix ms) its oldest open link has been up.
+/// takes, since when (unix ms) its oldest open link has been up, and how many links to it have ended,
+/// each of which cut what it carried even where another link still stands.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Linked {
     pub key: PublicKey,
     pub member: bool,
     pub path: Path,
     pub since_ms: u64,
+    pub ended: u64,
 }
 
 fn unix_ms() -> u64 {
@@ -400,6 +402,7 @@ fn replaced(held: &mut Vec<SocketAddr>, addrs: Vec<SocketAddr>) -> bool {
 struct Peer {
     dialing: tokio::sync::Mutex<()>,
     links: Mutex<Vec<Link>>,
+    links_ended: AtomicU64,
     changed: watch::Sender<()>,
     kept: AtomicBool,
     judged: AtomicBool,
@@ -416,6 +419,7 @@ impl Default for Peer {
         Peer {
             dialing: tokio::sync::Mutex::default(),
             links: Mutex::default(),
+            links_ended: AtomicU64::new(0),
             changed: watch::channel(()).0,
             kept: AtomicBool::new(false),
             judged: AtomicBool::new(false),
@@ -645,6 +649,7 @@ impl Peer {
     fn forget(&self, connection: &quinn::Connection) {
         let mut held = self.held();
         held.retain(|kept| kept.connection.stable_id() != connection.stable_id());
+        self.links_ended.fetch_add(1, Ordering::AcqRel);
         drop(held);
         self.changed.send_replace(());
     }
@@ -1099,11 +1104,13 @@ impl Links {
                     .filter(|link| link.open())
                     .map(|link| link.since_ms)
                     .min()?;
+                let ended = peer.links_ended.load(Ordering::Acquire);
                 drop(held);
                 Some(Linked {
                     member: self.members.seated(&key),
                     path,
                     since_ms,
+                    ended,
                     key,
                 })
             })

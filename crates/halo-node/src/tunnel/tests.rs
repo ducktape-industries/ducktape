@@ -34,11 +34,12 @@ fn way(member: &PublicKey, since_ms: u64) -> Way {
     Way {
         member: member.clone(),
         since_ms,
+        ended: 0,
     }
 }
 
 fn through(member: &PublicKey, since_ms: u64) -> WayIn {
-    WayIn::Through(way(member, since_ms))
+    WayIn::Through(Box::new(way(member, since_ms)))
 }
 
 fn linked_since(key: &PublicKey, since_ms: u64) -> Linked {
@@ -47,6 +48,7 @@ fn linked_since(key: &PublicKey, since_ms: u64) -> Linked {
         member: true,
         path: LinkPath::Relayed,
         since_ms,
+        ended: 0,
     }
 }
 

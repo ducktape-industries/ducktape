@@ -88,6 +88,7 @@ fn way(seed: u64, since_ms: u64) -> Way {
     Way {
         member: PrivateKey::from_seed(seed).public_key(),
         since_ms,
+        ended: 0,
     }
 }
 
@@ -109,10 +110,10 @@ async fn a_member_whose_node_is_behind_is_passed_over_until_its_heads_reach_the_
     tell(&behind_tells, 40);
     tell(&current_tells, 120);
     stage.link(&[behind.clone(), current.clone()]);
-    stage.comes_to(WayIn::Through(current)).await;
+    stage.comes_to(WayIn::Through(Box::new(current))).await;
     tell(&behind_tells, 99);
     tell(&behind_tells, 100);
-    stage.comes_to(WayIn::Through(behind)).await;
+    stage.comes_to(WayIn::Through(Box::new(behind))).await;
     assert_eq!(
         *stage.moves.borrow(),
         2,
@@ -130,7 +131,7 @@ async fn with_every_linked_member_behind_the_halo_is_away_until_one_catches_up()
     stage.comes_to(WayIn::Away(Why::Behind)).await;
     assert_eq!(*stage.moves.borrow(), 0);
     tell(&tells, 100);
-    stage.comes_to(WayIn::Through(only)).await;
+    stage.comes_to(WayIn::Through(Box::new(only))).await;
 }
 
 #[tokio::test]
@@ -141,7 +142,7 @@ async fn a_member_that_never_answers_keeps_no_other_from_being_gone_through() {
     let current_tells = stage.nodes.serves(&current.member);
     stage.link(&[silent, current.clone()]);
     tell(&current_tells, 100);
-    stage.comes_to(WayIn::Through(current)).await;
+    stage.comes_to(WayIn::Through(Box::new(current))).await;
 }
 
 #[tokio::test]
@@ -153,12 +154,14 @@ async fn a_member_gone_through_whose_heads_end_is_asked_again_and_the_next_curre
     let _asked_beside_it = stage.nodes.serves(&next.member);
     tell(&first_tells, 100);
     stage.link(&[first.clone(), next.clone()]);
-    stage.comes_to(WayIn::Through(first.clone())).await;
+    stage
+        .comes_to(WayIn::Through(Box::new(first.clone())))
+        .await;
     stage.nodes.refuses(&first.member);
     let next_tells = stage.nodes.serves(&next.member);
     tell(&next_tells, 101);
     drop(first_tells);
-    stage.comes_to(WayIn::Through(next)).await;
+    stage.comes_to(WayIn::Through(Box::new(next))).await;
 }
 
 #[tokio::test]
@@ -168,7 +171,7 @@ async fn a_link_that_goes_leaves_no_way_in_and_one_that_opens_anew_is_asked_anew
     let tells = stage.nodes.serves(&before.member);
     tell(&tells, 100);
     stage.link(std::slice::from_ref(&before));
-    stage.comes_to(WayIn::Through(before)).await;
+    stage.comes_to(WayIn::Through(Box::new(before))).await;
     stage.link(&[]);
     stage.comes_to(WayIn::Away(Why::Unlinked)).await;
     let anew = way(1, 2);
@@ -177,7 +180,7 @@ async fn a_link_that_goes_leaves_no_way_in_and_one_that_opens_anew_is_asked_anew
     stage.link(std::slice::from_ref(&anew));
     stage.comes_to(WayIn::Away(Why::Behind)).await;
     tell(&tells, 100);
-    stage.comes_to(WayIn::Through(anew)).await;
+    stage.comes_to(WayIn::Through(Box::new(anew))).await;
 }
 
 #[tokio::test]
@@ -190,9 +193,9 @@ async fn a_refused_connection_has_the_members_that_refused_and_the_one_gone_thro
     let tells = stage.nodes.serves(&only.member);
     tell(&tells, 100);
     stage.refusing.send(WayIn::Away(Why::Untold)).unwrap();
-    stage.comes_to(WayIn::Through(only.clone())).await;
+    stage.comes_to(WayIn::Through(Box::new(only.clone()))).await;
     stage.nodes.refuses(&only.member);
-    stage.refusing.send(WayIn::Through(only)).unwrap();
+    stage.refusing.send(WayIn::Through(Box::new(only))).unwrap();
     stage.comes_to(WayIn::Away(Why::Untold)).await;
 }
 
@@ -203,5 +206,5 @@ async fn a_halo_that_trusts_no_height_goes_through_a_linked_member_that_tells_an
     let tells = stage.nodes.serves(&only.member);
     tell(&tells, 0);
     stage.link(std::slice::from_ref(&only));
-    stage.comes_to(WayIn::Through(only)).await;
+    stage.comes_to(WayIn::Through(Box::new(only))).await;
 }

@@ -12,7 +12,7 @@ use node_client::wire::Head;
 use seating::seating;
 
 use super::{Mesh, TARGET, joined_lanes};
-use crate::tunnel::Tunnel;
+use crate::tunnel::{Tunnel, Way, ways};
 use crate::{Error, Result};
 
 /// Ends once asking the member again may tell more than it told.
@@ -97,7 +97,7 @@ pub(super) async fn met(members: &mut impl Members, unreached: Error) -> Result<
                     event = "halo_trust_unanswered",
                     %member,
                     %why,
-                    "a member gave no proofs that lead on; it is asked again over its next link"
+                    "a member gave no proofs that lead on; it is asked again once a link to it ends or it links anew"
                 );
                 Some(again)
             }
@@ -163,17 +163,15 @@ where
     links.next().await
 }
 
-fn link_since(peering: &Peering, member: &PublicKey) -> Option<u64> {
-    let links = peering.connected();
-    let link = links.into_iter().find(|link| link.key == *member);
-    link.map(|link| link.since_ms)
+fn way_to(peering: &Peering, member: &PublicKey) -> Option<Way> {
+    ways(std::slice::from_ref(member), &peering.connected()).pop()
 }
 
-async fn relinked(peering: Peering, member: PublicKey, over: Option<u64>) {
+async fn relinked(peering: Peering, member: PublicKey, over: Option<Way>) {
     loop {
         let mut changes = peering.link_changes(&member);
-        let held = link_since(&peering, &member);
-        let another = held.is_some_and(|since| over != Some(since));
+        let held = way_to(&peering, &member);
+        let another = held.is_some() && held != over;
         if another {
             return;
         }
@@ -223,7 +221,7 @@ impl Members for Mesh {
 
     async fn carried(&mut self, member: &PublicKey) -> Result<Carried> {
         let peering = self.halo.peering();
-        let over = link_since(&peering, member);
+        let over = way_to(&peering, member);
         let relinked = relinked(peering, member.clone(), over).boxed().shared();
         let Some(light) = self.light.clone() else {
             return Ok(Carried::On(relinked));
@@ -562,13 +560,50 @@ mod tests {
             here.linked(there.me()).await;
             let peering = here.peering();
             let member = there.me().clone();
-            let over = link_since(&peering, &member);
+            let over = way_to(&peering, &member);
             assert!(over.is_some());
             relinked(peering.clone(), member.clone(), None).await;
-            let held = relinked(peering.clone(), member.clone(), over);
+            let held = relinked(peering.clone(), member.clone(), over.clone());
             assert!(futures::poll!(Box::pin(held)).is_pending());
-            let before_it = over.map(|since| since - 1);
+            let before_it = over.map(|way| Way {
+                since_ms: way.since_ms - 1,
+                ..way
+            });
             relinked(peering, member, before_it).await;
+        });
+    }
+
+    #[test]
+    fn a_member_is_asked_again_once_its_later_link_ended_though_the_older_one_stands() {
+        runtime::Runner::default().start(|context| async move {
+            let here = halo(&context.child("here"), 1);
+            let [older, later] = ["older", "later"].map(|label| halo(&context.child(label), 2));
+            let member = older.me().clone();
+            let seated = |key: &PublicKey, at: Option<String>| Seat {
+                key: key.clone(),
+                halo: at,
+                https: None,
+                validator: true,
+            };
+            here.seat([seated(&member, None)]);
+            let dir = tempfile::tempdir().unwrap();
+            let members = crate::Members::through(&here, dir.path()).unwrap();
+            let mut moves = members.moves();
+            let at = format!("localhost:{}", here.udp().unwrap().port());
+            older.seat([seated(here.me(), Some(at.clone()))]);
+            moves.wait_for(|moves| *moves == 1).await.unwrap();
+            let over = way_to(&here.peering(), &member);
+            let mut changes = here.link_changes(&member);
+            later.seat([seated(here.me(), Some(at))]);
+            while here.paths(&member).len() < 2 {
+                changes.changed().await.unwrap();
+            }
+            let mut relinked = Box::pin(relinked(here.peering(), member.clone(), over));
+            assert!(futures::poll!(&mut relinked).is_pending());
+            later.stopped().await;
+            relinked.await;
+            moves.wait_for(|moves| *moves >= 2).await.unwrap();
+            assert_eq!(here.paths(&member).len(), 1);
         });
     }
 }

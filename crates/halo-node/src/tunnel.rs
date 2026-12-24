@@ -93,10 +93,12 @@ impl Drop for Accepting {
     }
 }
 
+/// The links a member is reached over: another way once one of them ended, which may have cut an ask.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Way {
     pub(crate) member: PublicKey,
     pub(crate) since_ms: u64,
+    pub(crate) ended: u64,
 }
 
 pub(crate) fn ways(dialing: &[PublicKey], connected: &[Linked]) -> Vec<Way> {
@@ -107,6 +109,7 @@ pub(crate) fn ways(dialing: &[PublicKey], connected: &[Linked]) -> Vec<Way> {
             Some(Way {
                 member: member.clone(),
                 since_ms: link.since_ms,
+                ended: link.ended,
             })
         })
         .collect()

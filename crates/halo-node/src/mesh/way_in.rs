@@ -22,7 +22,7 @@ mod tests;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum WayIn {
     /// This one, whose node is at the chain's present.
-    Through(Way),
+    Through(Box<Way>),
     /// None yet: a linked member has still to tell how far its node has come.
     Asking,
     /// None, and why.
@@ -227,7 +227,7 @@ fn way_in_of(candidates: &[Candidate]) -> WayIn {
         return WayIn::Away(Why::Unlinked);
     };
     match nearest.standing {
-        Standing::Current => WayIn::Through(nearest.way.clone()),
+        Standing::Current => WayIn::Through(Box::new(nearest.way.clone())),
         Standing::Asked => WayIn::Asking,
         Standing::Untold => WayIn::Away(Why::Untold),
         Standing::Behind => WayIn::Away(Why::Behind),

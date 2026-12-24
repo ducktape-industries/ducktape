@@ -355,10 +355,12 @@ fn a_kept_table_gives_way_to_the_lanes_the_linked_member_tells_before_any_reques
         Way {
             member: key(1),
             since_ms: 1,
+            ended: 0,
         },
         Way {
             member: key(2),
             since_ms: 2,
+            ended: 0,
         },
     ];
     let told_by = |member: &PublicKey| (*member == key(1)).then(|| heard.clone());
@@ -403,6 +405,7 @@ async fn a_round_that_read_nothing_waits_for_its_way_to_move_or_its_lanes_to_be_
         moving.send_replace(vec![Way {
             member: key(1),
             since_ms: 1,
+            ended: 0,
         }]);
         next.await;
     }
@@ -485,10 +488,11 @@ async fn a_halo_says_why_it_is_away_when_it_has_no_way_in_and_reached_when_it_ha
     };
     let heard = || std::mem::take(&mut *told.lock().unwrap());
     let through = |n| {
-        WayIn::Through(Way {
+        WayIn::Through(Box::new(Way {
             member: key(n),
             since_ms: 1,
-        })
+            ended: 0,
+        }))
     };
     let reached = || vec![crate::Reach::Reached];
     let away = |why: Why| vec![crate::Reach::Away(why.to_string())];
@@ -528,19 +532,20 @@ async fn a_round_comes_once_the_halo_goes_through_another_member_and_not_while_i
     let through = |n| Way {
         member: key(n),
         since_ms: 1,
+        ended: 0,
     };
     let from = through(1);
-    let (choosing, mut way_in) = watch::channel(WayIn::Through(from.clone()));
+    let (choosing, mut way_in) = watch::channel(WayIn::Through(Box::new(from.clone())));
     let mut moved = std::pin::pin!(way_moved(&mut way_in, Some(&from)));
     for same in [
         WayIn::Asking,
         WayIn::Away(Why::Untold),
-        WayIn::Through(from.clone()),
+        WayIn::Through(Box::new(from.clone())),
     ] {
         choosing.send_replace(same);
         assert!(futures::poll!(moved.as_mut()).is_pending());
     }
-    choosing.send_replace(WayIn::Through(through(2)));
+    choosing.send_replace(WayIn::Through(Box::new(through(2))));
     moved.await;
 }
 
