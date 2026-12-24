@@ -550,14 +550,15 @@ mod tests {
         runtime::Runner::default().start(|context| async move {
             let here = halo(&context.child("here"), 1);
             let there = halo(&context.child("there"), 2);
-            let seats = [&here, &there].map(|halo| Seat {
-                key: halo.me().clone(),
-                halo: Some(format!("localhost:{}", halo.udp().unwrap().port())),
+            let member_at = |member: &halo::Halo, at: Option<String>| Seat {
+                key: member.me().clone(),
+                halo: at,
                 https: None,
                 validator: true,
-            });
-            here.seat(seats.to_vec());
-            there.seat(seats.to_vec());
+            };
+            there.seat([member_at(&here, None)]);
+            let at = format!("localhost:{}", there.udp().unwrap().port());
+            here.seat([member_at(&there, Some(at))]);
             here.linked(there.me()).await;
             let peering = here.peering();
             let member = there.me().clone();
