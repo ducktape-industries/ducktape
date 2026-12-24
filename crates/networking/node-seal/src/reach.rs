@@ -191,8 +191,13 @@ impl Pass {
         format!("{MARK}{}", written.strip_prefix(PREFIX).unwrap_or(&written))
     }
 
+    pub fn linked(&self, page: &str) -> String {
+        format!("{page}#{}", self.write().to_ascii_uppercase())
+    }
+
     pub fn read(text: &str) -> Result<Pass, Unread> {
-        let text = text.trim();
+        let held = (text.rsplit_once('#')).map(|(_, held)| held.to_ascii_lowercase());
+        let text = held.as_deref().unwrap_or(text).trim();
         let marked = text.strip_prefix(MARK).map(str::trim_start);
         let text = marked.unwrap_or(text);
         let open = text.strip_prefix(OPEN_PREFIX);

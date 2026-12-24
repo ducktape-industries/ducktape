@@ -58,6 +58,29 @@ fn a_copied_text_reads_back_with_its_invite_and_so_does_the_written_one() {
 }
 
 #[test]
+fn a_link_holds_the_text_after_its_hash_in_letters_a_qr_code_writes_short() {
+    let node = PrivateKey::from_seed(1);
+    let page = "https://example.org/link/";
+    let pass = Pass::inviting(access(&node, 3).sign(&node));
+    let link = pass.linked(page);
+    let held = link.strip_prefix("https://example.org/link/#").unwrap();
+    let short = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit() || " $%*+-./:".contains(c);
+    assert!(held.chars().all(short), "{held}");
+    for text in [
+        link.clone(),
+        format!(" {link}\n"),
+        format!("duck://#{held}"),
+        format!("{page}#{}", pass.write()),
+        format!("{page}#{}", pass.copied()),
+    ] {
+        assert_eq!(Pass::read(&text), Ok(pass.clone()), "{text}");
+    }
+    for text in [page, "https://example.org/link/#home", "http://10.0.0.2:26600/#"] {
+        assert_eq!(Pass::read(text), Err(Unread::Prefix), "{text}");
+    }
+}
+
+#[test]
 fn a_node_writes_the_access_info_every_installed_app_reads() {
     let node = PrivateKey::from_seed(1);
     let access = access(&node, 3);

@@ -1081,8 +1081,8 @@ workspace that joined no network keeps in `node.toml` a socket for each of `list
 `http` and `halo` that neither a flag nor the file names, as setup does, then signs an
 enrollment with the node's key and
 sends it to the program in the validators role. The source is a member's HTTP
-address, or its access text (`🦆…`), which the app shows and
-`ducktape access` prints: the member's key, its network's coordinators and an
+address, or its access text (`🦆…`), which `ducktape access` prints and the app
+shows as a link and a QR code: the member's key, its network's coordinators and an
 invite. With a text the joining node opens a halo of its own, proves the invite
 to the member, and the coordinators introduce the two, so neither needs an
 address; everything the join then asks of the member's HTTP crosses that link.
@@ -1651,7 +1651,9 @@ serves anyone at that address, whose authority is signatures and read lists, not
 `GET /v1/access` answers its access info (`node_seal::reach`): its key, the
 name of its network (`setup` before its founding) and the coordinators with their
 sequence, signed by the node, as one `ducktape-access:` text; `?after=<sequence>` waits until the list is newer. That text is fixed.
-What a person copies carries 🦆 in place of that prefix, and `Pass::read` takes either. An app
+What a person copies carries 🦆 in place of that prefix. As a link (`Pass::linked`) the text stands
+in capitals after the `#` of a page's address: a browser sends no page what follows its `#`, and a
+QR code writes capitals short. `Pass::read` takes each of these, whatever page the link names. An app
 also reads `ducktape-home:` text, which may gain fields and ways to a coordinator: a node with more to
 say answers it beside this one, to an app whose request says it reads it. Its signing and
 proofs sit behind node-seal's feature `reach` (Ed25519 links aws-lc, which a phone's NDK may not
