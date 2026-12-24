@@ -1,12 +1,13 @@
 //! A network's independent trust input and the evidence a peer can supply. Only the first
-//! resolution and its exact settlement cross the boundary into execution.
+//! resolution and its exact settlement cross the boundary into execution. The genesis block says
+//! whether the ledger was founded with its version recorded or by a release from before that.
 use borsh::{BorshDeserialize, BorshSerialize};
 use chain_frame::block::Block;
 use commonware_codec::{Copying, Decode as _};
 use commonware_cryptography::{Digestible as _, Hasher as _, Sha256};
 use light::{Found, Header, Proved, Proven, Trust};
 
-use super::{Activation, Error, Founding, Result, START, Schedule, Start, after_opening};
+use super::{Activation, Error, Founding, OLDEST, Result, START, Schedule, Start, after_opening};
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct Origin {
@@ -44,6 +45,7 @@ pub struct Verified {
     pub(super) fork: Option<super::Fork>,
     origin: Origin,
     start: Start,
+    unrecorded: bool,
     point: Option<Settlement>,
     latest: Activation,
 }
@@ -66,6 +68,10 @@ impl Verified {
 
     pub fn start(&self) -> &Start {
         &self.start
+    }
+
+    pub fn unrecorded(&self) -> bool {
+        self.unrecorded
     }
 
     pub fn settlement(&self) -> Option<Settlement> {
@@ -139,9 +145,15 @@ impl Origin {
         if length == 0 || self.place.is_empty() {
             return Err(Error::ProtocolHistory);
         }
+        let older = Block::genesis(network, self.time);
+        let mut unrecorded = false;
         let (start, point, genesis) = match bundle {
             RulesBundle::Created(founding) => {
-                let block = Block::founded(network, self.time, founding.version, length);
+                unrecorded = founding.version == OLDEST && founding.genesis == older.digest().0;
+                let block = match unrecorded {
+                    true => older,
+                    false => Block::founded(network, self.time, founding.version, length),
+                };
                 (Start::Created(founding.clone()), None, block)
             }
             RulesBundle::Imported { proved, .. } => {
@@ -154,7 +166,7 @@ impl Origin {
                 }
                 let earliest = after_opening(*at, length).ok_or(Error::ProtocolHistory)?;
                 let point = settlement(&proved.header, earliest - 1)?;
-                (start, Some(point), Block::genesis(network, self.time))
+                (start, Some(point), older)
             }
         };
         let founding = start.founding();
@@ -170,6 +182,7 @@ impl Origin {
             fork: None,
             origin: self.clone(),
             start,
+            unrecorded,
             point,
             latest,
         })

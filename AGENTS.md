@@ -68,11 +68,14 @@ under `ops/`.
 - Which binary runs a workspace is the workspace's own network's to say: the core its vote
   adopted (`node_home::adopted`), which `run`, `start`, a service, a container and `halo` all
   become by themselves. Nothing else, no app, starter or installer, replaces, picks or pins it.
-- A borsh record a node or a halo keeps on its own disk is read by every later release:
-  it implements `stored::Stored` (`crates/kernel/stored`), has a type of its own rather
+- What an earlier published release left on a disk opens in every later one, on networks
+  nobody here founded or can name. A release that needs something new of a ledger makes it
+  itself at start, from what the ledger holds, and a test opens a ledger the earlier
+  release wrote (`statesync/tests/older.rs`). A borsh record a node or a halo keeps
+  implements `stored::Stored` (`crates/kernel/stored`), has a type of its own rather
   than a wire message's, and a change to its shape raises its `LAYOUT` and reads the
-  earlier ones in `older`. The committed bytes of an earlier layout are never written
-  again. README.md lists the records, and the files and rows outside this and why.
+  earlier ones in `older`. The committed bytes of an earlier layout or ledger are never
+  written again. README.md lists the records, and the files and rows outside this and why.
 - Every route and message of `/v1` is written once, in `crates/node-wire`, over
   `abi`, borsh and serde alone so a browser app links it. A client that reads a node
   depends on that crate; it never writes a layout of its own, which compiles

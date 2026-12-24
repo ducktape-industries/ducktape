@@ -28,8 +28,8 @@ pub struct Forked {
 pub fn fork(from: &Workspace, to: &Workspace) -> Result<Forked> {
     to.own_keys_only()?;
     let descriptor = from.descriptor()?;
-    let record = Recovery::read(from.dir())?;
     let locked = Storage::open(&from.dir().join(host::STATE_DIR)).map_err(host::Error::from)?;
+    let record = Recovery::of(&locked, from.dir(), descriptor.time)?;
     let parent = Runner::new(runtime_config(from)).start(|context| {
         let context = Steady::new(context);
         stopped(context, from, &descriptor.network, locked, record)
@@ -208,7 +208,7 @@ mod tests {
     use super::fork;
     use crate::founding::tests::pack;
     use crate::home::runtime_config;
-    use crate::{Error, Workspace};
+    use crate::{Descriptor, Error, Workspace};
 
     const NETWORK: &str = "pond";
 
@@ -231,8 +231,8 @@ mod tests {
 
     fn standing(workspace: &Workspace) -> (Tip, [u8; 32]) {
         Runner::new(runtime_config(workspace)).start(|context| async move {
-            let network = workspace.descriptor().unwrap().network;
-            let node = Node::open(Steady::new(context), &network, workspace.dir()).await;
+            let Descriptor { network, time, .. } = workspace.descriptor().unwrap();
+            let node = Node::open(Steady::new(context), &network, workspace.dir(), time).await;
             let node = node.unwrap();
             (node.tip().unwrap(), node.host().root().unwrap().0)
         })
@@ -240,7 +240,7 @@ mod tests {
 
     fn unindexed(workspace: &Workspace) {
         Runner::new(runtime_config(workspace)).start(|context| async move {
-            let node = Node::open(Steady::new(context), NETWORK, workspace.dir());
+            let node = Node::open(Steady::new(context), NETWORK, workspace.dir(), 0);
             let node = node.await.unwrap();
             let store = node.host().store();
             for program in store.programs() {
@@ -278,7 +278,7 @@ mod tests {
         let child = &Workspace::at(home.path().join("child"));
         founded(parent);
         Runner::new(runtime_config(parent)).start(|context| async move {
-            let running = Node::open(Steady::new(context), NETWORK, parent.dir());
+            let running = Node::open(Steady::new(context), NETWORK, parent.dir(), 0);
             let running = running.await.unwrap();
             let refused = fork(parent, child);
             let locked = matches!(

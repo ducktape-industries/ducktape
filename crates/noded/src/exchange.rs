@@ -17,14 +17,16 @@ pub struct Synced {
     client: Client,
     key: PrivateKey,
     workspace: Workspace,
+    founded: u64,
 }
 
 impl Synced {
-    pub fn at(client: Client, key: PrivateKey, workspace: &Workspace) -> Synced {
+    pub fn at(client: Client, key: PrivateKey, workspace: &Workspace, founded: u64) -> Synced {
         Synced {
             client,
             key,
             workspace: workspace.clone(),
+            founded,
         }
     }
 }
@@ -53,10 +55,17 @@ impl Exchange for Synced {
     async fn trusted(&self) -> Result<Followed> {
         crate::known::trusted(&self.workspace, &self.client, &self.key).await
     }
+
+    fn founded(&self) -> Option<u64> {
+        Some(self.founded)
+    }
 }
 
 pub(crate) async fn answered(client: &Client, request: &statesync::Request) -> Result<Response> {
-    client.post(route::SYNC, request).await.map_err(unurled)
+    match client.post(route::SYNC, request).await {
+        Err(node_client::Error::Refused(refusal)) => Ok(Response::Refused(refusal)),
+        answer => answer.map_err(unurled),
+    }
 }
 
 pub fn streamed_blobs(

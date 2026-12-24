@@ -513,6 +513,41 @@ impl Parts {
     }
 }
 
+pub struct Adopted<E>
+where
+    E: Context + Spawner,
+{
+    store: Store<E>,
+    blobs: Blobs,
+    images: PathBuf,
+    height: u64,
+}
+
+impl<E> Adopted<E>
+where
+    E: Context + Spawner,
+{
+    pub fn view(&self) -> View<'_> {
+        self.store.view(Vec::new())
+    }
+
+    pub async fn host(self, proof: Option<&protocol::Verified>) -> Result<Host<E>> {
+        let Adopted {
+            store,
+            blobs,
+            images,
+            height,
+        } = self;
+        let view = store.view(Vec::new());
+        let protocol = protocol::Protocol::recover(&view, height, proof)?;
+        protocol.reconcile(&view, height, || Ok(light::roots::root(&store.roots()?).0))?;
+        let loaded = loaded(&view, height, &blobs, &images, &protocol)?;
+        let host = Host::assemble(store, blobs, loaded, protocol)?;
+        Box::pin(host.sweep_images()).await?;
+        Ok(host)
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Preconfirmed {
     pub(crate) overlay: Overlay,
@@ -1051,27 +1086,25 @@ where
         adoption: &mut state::Adoption<E>,
     ) -> Result<Host<E>> {
         let parts = Parts::open(dir)?;
-        Host::adopt_over(context, name, parts, height, commitments, adoption, None).await
+        let rows = Host::adopt_rows(context, name, parts, height, commitments, adoption).await?;
+        rows.host(None).await
     }
 
-    pub async fn adopt_over(
+    pub async fn adopt_rows(
         context: E,
         name: &str,
         parts: Parts,
         height: u64,
         commitments: BTreeMap<ProgramId, Commitment<E>>,
         adoption: &mut state::Adoption<E>,
-        proof: Option<&protocol::Verified>,
-    ) -> Result<Host<E>> {
-        let store =
-            Store::adopt_from(context, name, parts.storage, height, commitments, adoption).await?;
-        let view = store.view(Vec::new());
-        let protocol = protocol::Protocol::recover(&view, height, proof)?;
-        protocol.reconcile(&view, height, || Ok(light::roots::root(&store.roots()?).0))?;
-        let loaded = loaded(&view, height, &parts.blobs, &parts.images, &protocol)?;
-        let host = Host::assemble(store, parts.blobs, loaded, protocol)?;
-        Box::pin(host.sweep_images()).await?;
-        Ok(host)
+    ) -> Result<Adopted<E>> {
+        let storage = parts.storage;
+        Ok(Adopted {
+            store: Store::adopt_from(context, name, storage, height, commitments, adoption).await?,
+            blobs: parts.blobs,
+            images: parts.images,
+            height,
+        })
     }
 
     pub async fn release(&mut self) -> Result<(Parts, state::Adoption<E>)> {
@@ -1719,7 +1752,8 @@ where
         let applied = applied?;
         self.settled = settled.after(&applied.writes);
         let view = self.store.view(Vec::new());
-        self.protocol.advance(&view, block.height, ends_an_epoch)?;
+        self.protocol
+            .advance(&view, block.height, ends_an_epoch, &applied.writes)?;
         self.loaded
             .meter_from(self.protocol.schedule.first(Version::Limits));
         self.protocol

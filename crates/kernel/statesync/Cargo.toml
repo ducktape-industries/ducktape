@@ -34,4 +34,7 @@ fixture-probe = { path = "../fixtures/probe" }
 fixture-relay = { path = "../fixtures/relay" }
 fixture-valset = { path = "../fixtures/valset" }
 fixture-wasm = { workspace = true }
+hex = "0.4"
+tar = "0.4"
 tempfile = { workspace = true }
+zstd = { workspace = true }

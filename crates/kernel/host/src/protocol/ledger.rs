@@ -1,5 +1,6 @@
 //! Reconcile the authenticated start with a particular ledger. Recovery follows only links
-//! back to the trusted decision. A running node already checked the previous link.
+//! back to the trusted decision. A running node already checked the previous link. A ledger
+//! founded before a founding wrote its start takes the import its validators vote as it is written.
 use abi::protocol::{Adoption, CORES, Core, LATEST, START, Start, change_key, core_key};
 use state::{View, Writes};
 
@@ -19,6 +20,7 @@ pub(crate) struct Protocol {
     pub(crate) start: Start,
     pub(crate) schedule: Schedule,
     point: Option<Settlement>,
+    unrecorded: bool,
 }
 
 impl Protocol {
@@ -31,6 +33,7 @@ impl Protocol {
             }),
             start: Start::Created(founding),
             point: None,
+            unrecorded: false,
         }
     }
 
@@ -59,7 +62,21 @@ impl Protocol {
                 if !same {
                     return Err(Error::ProtocolHistory);
                 }
-                (proof.start().clone(), proof.settlement(), proof.latest())
+                let written = row.as_deref().filter(|_| proof.unrecorded());
+                match written {
+                    None => (proof.start().clone(), proof.settlement(), proof.latest()),
+                    Some(row) => {
+                        let start = imported(row, height)?;
+                        let first = start.first().ok_or(Error::ProtocolHistory)?;
+                        let founded_with = proof.start().first();
+                        let latest = proof.latest();
+                        let pin = match Some(latest) == founded_with {
+                            true => first,
+                            false => latest,
+                        };
+                        (start, None, pin)
+                    }
+                }
             }
             None => {
                 let bytes = row.as_deref().ok_or(Error::ProtocolHistory)?;
@@ -71,21 +88,20 @@ impl Protocol {
                 (start, None, first)
             }
         };
-        let epoch = view
-            .get(NETWORK, namespace::EPOCH_LENGTH)?
-            .ok_or(Error::ProtocolHistory)?;
-        let length: u64 = abi::decode(&epoch).map_err(corrupt)?;
-        if length == 0 || start.founding().epoch_length != length {
+        let founding = verified.map_or(&start, Verified::start).founding();
+        if founding.epoch_length != epoch_length(view)? {
             return Err(Error::ProtocolHistory);
         }
         let first = start.first().ok_or(Error::ProtocolHistory)?;
+        let length = start.founding().epoch_length;
         let fork = verified.and_then(|v| v.fork.as_ref());
-        let genesis = fork.map_or(start.founding().genesis, |f| f.hash);
+        let genesis = fork.map_or(founding.genesis, |f| f.hash);
         let mut ledger = Self {
             genesis,
             start,
             point,
             schedule: Schedule::initial(first),
+            unrecorded: verified.is_some_and(Verified::unrecorded),
         };
         if let Some(frozen) = fork.and_then(|f| f.frozen) {
             if row.is_some() || latest(view, &place)?.is_some() {
@@ -103,8 +119,11 @@ impl Protocol {
     }
 
     fn check_start(&self, row: Option<&[u8]>, height: u64) -> Result<()> {
-        let before = matches!(self.start, Start::Imported { at, .. } if height < at);
-        let expected = (!before).then(|| abi::encode(&self.start));
+        let unwritten = match self.start {
+            Start::Created(_) => self.unrecorded,
+            Start::Imported { at, .. } => height < at,
+        };
+        let expected = (!unwritten).then(|| abi::encode(&self.start));
         if row != expected.as_deref() {
             return Err(Error::ProtocolHistory);
         }
@@ -139,10 +158,34 @@ impl Protocol {
         Ok(())
     }
 
-    pub(crate) fn advance(&mut self, view: &View<'_>, height: u64, closes: bool) -> Result<()> {
+    fn begins(&mut self, view: &View<'_>, height: u64, writes: &Writes) -> Result<()> {
+        let start = START.as_bytes();
+        let awaits_it = self.unrecorded && matches!(self.start, Start::Created(_));
+        let mut written = writes.programs.values();
+        let arrives = awaits_it && written.any(|rows| rows.contains_key(start));
+        if !arrives {
+            return Ok(());
+        }
+        let Some(row) = view.get(&place(view)?, start)? else {
+            return Ok(());
+        };
+        self.start = imported(&row, height)?;
+        let first = self.start.first().ok_or(Error::ProtocolHistory)?;
+        self.schedule = Schedule::initial(first);
+        Ok(())
+    }
+
+    pub(crate) fn advance(
+        &mut self,
+        view: &View<'_>,
+        height: u64,
+        closes: bool,
+        writes: &Writes,
+    ) -> Result<()> {
         if self.schedule.frozen.is_some() {
             return Ok(());
         }
+        self.begins(view, height, writes)?;
         let decides = matches!(self.start, Start::Imported { at, .. } if at == height);
         if !closes && !decides {
             return Ok(());
@@ -184,6 +227,9 @@ impl Protocol {
     }
 
     pub(crate) fn activations(&self) -> Result<namespace::Activations> {
+        if self.unrecorded {
+            return Ok(namespace::Activations::default());
+        }
         let first = self.start.first().ok_or(Error::ProtocolHistory)?;
         match &self.start {
             Start::Created(_) => Ok(namespace::Activations::default()),
@@ -195,7 +241,7 @@ impl Protocol {
     }
 }
 
-fn place(view: &View<'_>) -> Result<String> {
+pub(super) fn place(view: &View<'_>) -> Result<String> {
     let roles = roles_of(view)?;
     let validator = bound(&roles, abi::role::VALIDATORS)?;
     Ok(view
@@ -203,6 +249,28 @@ fn place(view: &View<'_>) -> Result<String> {
         .map(program_id)
         .transpose()?
         .unwrap_or_else(|| validator.clone()))
+}
+
+pub(super) fn epoch_length(view: &View<'_>) -> Result<u64> {
+    let row = view.get(NETWORK, namespace::EPOCH_LENGTH)?;
+    let length: u64 = abi::decode(&row.ok_or(Error::ProtocolHistory)?).map_err(corrupt)?;
+    match length {
+        0 => Err(Error::ProtocolHistory),
+        length => Ok(length),
+    }
+}
+
+pub(super) fn start(view: &View<'_>, place: &str) -> Result<Option<Start>> {
+    view.get(place, START.as_bytes())?
+        .map(|row| abi::decode(&row).map_err(corrupt))
+        .transpose()
+}
+
+fn imported(row: &[u8], height: u64) -> Result<Start> {
+    match abi::decode(row).map_err(corrupt)? {
+        start @ Start::Imported { at, .. } if at <= height => Ok(start),
+        _ => Err(Error::ProtocolHistory),
+    }
 }
 
 fn latest(view: &View<'_>, place: &str) -> Result<Option<u64>> {
@@ -285,7 +353,13 @@ mod tests {
             }),
         };
         let first = start.first().unwrap();
-        let mut ledger = Protocol { start, schedule: Schedule::initial(first), point: None, genesis: [1; 32] };
+        let mut ledger = Protocol {
+            start,
+            schedule: Schedule::initial(first),
+            point: None,
+            genesis: [1; 32],
+            unrecorded: false,
+        };
         let row = abi::encode(&ledger.start);
         ledger.check_start(None, 1).unwrap();
         assert!(ledger.check_start(Some(&row), 1).is_err());

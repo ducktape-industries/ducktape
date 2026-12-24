@@ -36,6 +36,22 @@ pub struct History {
     pub read_responder: Option<Assignment>,
 }
 
+impl History {
+    pub const FROM_THE_FIRST_BLOCK: History = History {
+        layout: Some(0),
+        reads: Some(0),
+        measured_depth: Some(0),
+        counted_depth: Some(0),
+        renamed: Some(0),
+        carrier: Some(0),
+        kernel: Some(0),
+        follows: Some(0),
+        calls_follow: Some(0),
+        preparation_responder: None,
+        read_responder: None,
+    };
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
 pub struct Founding {
     pub genesis: [u8; 32],

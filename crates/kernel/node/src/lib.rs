@@ -13,8 +13,9 @@ use abi::{BlobId, Origin, ProgramId, Refusal, kernel::validators};
 use commonware_cryptography::Digestible as _;
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
+use host::protocol::Recovery;
 use host::{Applied, Genesis, Host, Layer, Snapshot, Submission, SubmissionId, Tip};
-use state::{Commitment, View};
+use state::{Commitment, Storage, View};
 
 pub use chain_frame::{admissible, block, frame, played};
 
@@ -110,6 +111,18 @@ where
     pub commitments: BTreeMap<ProgramId, Commitment<E>>,
 }
 
+#[derive(Clone)]
+pub enum Rules {
+    Kept(Box<Recovery>),
+    Answered {
+        theirs: Box<Recovery>,
+        own: Option<Box<Recovery>>,
+    },
+    Unrecorded {
+        time: u64,
+    },
+}
+
 pub struct Node<E>
 where
     E: Context + Spawner + Dates,
@@ -118,7 +131,7 @@ where
     host: Host<E>,
     network: Vec<u8>,
     verified: Verified,
-    recovery: host::protocol::Recovery,
+    recovery: Recovery,
 }
 
 impl<E> Node<E>
@@ -137,7 +150,7 @@ where
             host::protocol::CURRENT,
             genesis.epoch_length,
         );
-        let recovery = host::protocol::Recovery::founding(&genesis, block.digest().0)?;
+        let recovery = Recovery::founding(&genesis, block.digest().0)?;
         recovery.verify()?;
         let (host, applied) =
             Host::found(context.child("host"), name, dir, block.digest().0, genesis).await?;
@@ -146,12 +159,17 @@ where
         Ok((node, block, applied))
     }
 
-    pub async fn open(context: E, name: &str, dir: &Path) -> Result<Node<E>> {
-        let recovery = host::protocol::Recovery::read(dir)?;
+    pub async fn open(context: E, name: &str, dir: &Path, time: u64) -> Result<Node<E>> {
+        let storage = Storage::open(&dir.join(host::STATE_DIR)).map_err(host::Error::from)?;
+        let recovery = Recovery::of(&storage, dir, time)?;
         let proof = recovery.verify()?;
+        if !Recovery::installed(dir) {
+            recovery.install(dir)?;
+        }
         let now = context.date_ms();
-        let host = Host::recover(context.child("host"), name, dir, Some(proof), now).await?;
-        Node::over(context, host, recovery)
+        let opening = context.child("host");
+        let host = Host::recover_over(opening, name, dir, storage, Some(proof), now);
+        Node::over(context, Box::pin(host).await?, recovery)
     }
 
     pub async fn adopt_over(
@@ -160,19 +178,27 @@ where
         parts: host::Parts,
         synced: Synced<E>,
         adoption: &mut state::Adoption<E>,
-        recovery: host::protocol::Recovery,
+        rules: Rules,
     ) -> Result<Node<E>> {
-        let proof = recovery.verify()?;
-        let host = Host::adopt_over(
+        let rows = Host::adopt_rows(
             context.child("host"),
             name,
             parts,
             synced.height,
             synced.commitments,
             adoption,
-            Some(&proof),
         )
         .await?;
+        let recovery = match rules {
+            Rules::Kept(own) => *own,
+            Rules::Answered { theirs, own } => match theirs.borne_out(&rows.view())? {
+                true => *theirs,
+                false => *own.ok_or(host::Error::ProtocolHistory)?,
+            },
+            Rules::Unrecorded { time } => Recovery::from_rows(&rows.view(), synced.height, time)?,
+        };
+        let proof = recovery.verify()?;
+        let host = Box::pin(rows.host(Some(&proof))).await?;
         Node::over(context, host, recovery)
     }
 
@@ -180,7 +206,7 @@ where
         Ok(self.host.release().await?)
     }
 
-    fn over(context: E, host: Host<E>, recovery: host::protocol::Recovery) -> Result<Node<E>> {
+    fn over(context: E, host: Host<E>, recovery: Recovery) -> Result<Node<E>> {
         let network = host.network().to_vec();
         let verified = Verified::new(&network);
         Ok(Node {
@@ -192,7 +218,7 @@ where
         })
     }
 
-    pub fn recovery(&self) -> &host::protocol::Recovery {
+    pub fn recovery(&self) -> &Recovery {
         &self.recovery
     }
 

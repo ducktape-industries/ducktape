@@ -18,7 +18,7 @@ use disk::Damage;
 use futures::{FutureExt as _, Stream, StreamExt as _};
 use host::protocol::Recovery;
 use light::Followed;
-use node::{Node, Synced};
+use node::{Node, Rules, Synced};
 use state::{Adoption, Commitment, Files, SyncFailure, SyncTarget, commitment_name};
 
 use trust::{Standing, standing};
@@ -160,6 +160,10 @@ pub trait Exchange: Clone + Send + Sync + 'static {
 
     fn trusted(&self) -> impl Future<Output = std::result::Result<Followed, Self::Error>> + Send;
 
+    fn founded(&self) -> Option<u64> {
+        None
+    }
+
     fn turn(&self) -> impl Future<Output = ()> + Send {
         std::future::ready(())
     }
@@ -234,6 +238,7 @@ pub async fn join_with<E: Context, X: Exchange, P: Place>(
         pause,
     };
     let placed = placed(&context, name, &asking, place).await?;
+    let rules = rules(dir, &asking).await?;
     adopting(
         context,
         name,
@@ -243,7 +248,7 @@ pub async fn join_with<E: Context, X: Exchange, P: Place>(
         &asking,
         None,
         placed,
-        None,
+        rules,
         None,
     )
     .await
@@ -263,6 +268,7 @@ pub async fn rejoin<E: Context, X: Exchange>(
         exchange,
         pause,
     };
+    let rules = rules(dir, &asking).await?;
     adopting(
         context,
         name,
@@ -272,7 +278,7 @@ pub async fn rejoin<E: Context, X: Exchange>(
         &asking,
         None,
         None,
-        None,
+        rules,
         own,
     )
     .await
@@ -319,7 +325,7 @@ pub async fn readopt<E: Context, X: Exchange>(
         &asking,
         Some(past),
         None,
-        Some(recovery),
+        Rules::Kept(Box::new(recovery)),
         None,
     )
     .await
@@ -351,13 +357,32 @@ impl<'a> Over<'a> {
     }
 }
 
-async fn recorded<E: Context, X: Exchange>(
-    dir: Option<&Path>,
-    asking: &Asking<E, X>,
-) -> Result<Recovery> {
-    if let Some(dir) = dir.filter(|dir| Recovery::installed(dir)) {
-        return Ok(Recovery::read(dir)?);
+async fn rules<E: Context, X: Exchange>(dir: &Path, asking: &Asking<E, X>) -> Result<Rules> {
+    let mut own = None;
+    if Recovery::installed(dir) {
+        let recovery = Box::new(Recovery::read(dir)?);
+        let settled = !recovery.unrecorded()?;
+        if settled {
+            return Ok(Rules::Kept(recovery));
+        }
+        own = Some(recovery);
     }
+    let refusal = match recorded(asking).await {
+        Ok(theirs) => {
+            let theirs = Box::new(theirs);
+            return Ok(Rules::Answered { theirs, own });
+        }
+        Err(Error::Refused(refusal)) => refusal,
+        Err(error) => return Err(error),
+    };
+    match (own, asking.exchange.founded()) {
+        (Some(own), _) => Ok(Rules::Kept(own)),
+        (None, Some(time)) => Ok(Rules::Unrecorded { time }),
+        (None, None) => Err(Error::Refused(refusal)),
+    }
+}
+
+async fn recorded<E: Context, X: Exchange>(asking: &Asking<E, X>) -> Result<Recovery> {
     let mut record = Vec::new();
     let mut named = None;
     loop {
@@ -400,14 +425,10 @@ async fn adopting<E: Context, X: Exchange>(
     asking: &Asking<E, X>,
     past: Option<u64>,
     mut placed: Option<Placed<E>>,
-    recovery: Option<Recovery>,
+    rules: Rules,
     own: Option<&Finalized<E>>,
 ) -> Result<Joined<E>> {
     let dir = over.dir();
-    let recovery = match recovery {
-        Some(recovery) => recovery,
-        None => recorded(dir, asking).await?,
-    };
     let mut retargets: u64 = 0;
     let mut healed = false;
     let mut fetched = BTreeSet::new();
@@ -426,7 +447,7 @@ async fn adopting<E: Context, X: Exchange>(
             over.opened()?,
             synced,
             &mut adoption,
-            recovery.clone(),
+            rules.clone(),
         )
         .await;
         let mut node = match adopted {
@@ -479,7 +500,7 @@ async fn adopting<E: Context, X: Exchange>(
             }
             let joined = Joined::over(node, head.anchor).await?;
             if let Some(dir) = dir {
-                recovery.install(dir)?;
+                joined.node.recovery().install(dir)?;
             }
             return Ok(joined);
         };

@@ -21,7 +21,7 @@ fn refusing() -> (tokio::net::TcpSocket, String) {
 
 fn synced(base: String) -> noded::Synced {
     let workspace = noded::Workspace::at("no-workspace-yet");
-    noded::Synced::at(Client::new(base), PrivateKey::from_seed(1), &workspace)
+    noded::Synced::at(Client::new(base), PrivateKey::from_seed(1), &workspace, 0)
 }
 
 async fn failure_of(base: String) -> Failure {
@@ -58,6 +58,21 @@ fn a_route_the_source_does_not_serve_is_definite() {
     runtime().block_on(async {
         let base = answering(StatusCode::NOT_FOUND).await;
         assert_eq!(failure_of(base).await, Failure::Definite);
+    });
+}
+
+#[test]
+fn a_request_an_older_source_does_not_know_is_answered_by_its_refusal() {
+    runtime().block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let refusal = abi::Refusal::new(abi::reason::PROTOCOL, "the request does not decode");
+        let body = abi::encode(&refusal);
+        let router = axum::Router::new()
+            .fallback(move || async move { (StatusCode::BAD_REQUEST, body.clone()) });
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let answered = synced(base).exchange(Request::Rules { at: 0 }).await;
+        assert_eq!(answered.unwrap(), Response::Refused(refusal));
     });
 }
 

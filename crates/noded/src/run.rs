@@ -502,7 +502,7 @@ async fn adopt<E: Context>(
     };
     let placing =
         crate::snapshot::Placing::new(member.clone(), workspace.dir(), workspace.runtime_dir());
-    let exchange = crate::exchange::Synced::at(member, identity, workspace);
+    let exchange = crate::exchange::Synced::at(member, identity, workspace, status.time);
     let kept = source.kept().map_err(crate::node_halo::halo_failed)?;
     let listed = source.listed();
     adopted(
@@ -690,12 +690,12 @@ async fn opened<E: Context>(
     socket: &std::net::UdpSocket,
     known: &Known,
 ) -> Result<Node<E>> {
-    let network = descriptor.network.clone();
+    let (network, time) = (descriptor.network.clone(), descriptor.time);
     let dir = workspace.dir().to_path_buf();
     let opened = crate::cores::open_beside_blocks(
         context.child("node"),
         beside.clone(),
-        move |context| async move { Node::open(context, &network, &dir).await },
+        move |context| async move { Node::open(context, &network, &dir, time).await },
     )
     .await?;
     let error = match opened {
@@ -776,7 +776,7 @@ async fn taken_back<E: Context>(
     beside: Vec<usize>,
     behind: state::Behind,
 ) -> Result<Option<Node<E>>> {
-    let network = descriptor.network.clone();
+    let (network, time) = (descriptor.network.clone(), descriptor.time);
     let (dir, runtime) = (workspace.dir().to_path_buf(), workspace.runtime_dir());
     let state::Behind { at, reached, .. } = behind;
     let taken = crate::cores::open_beside_blocks(
@@ -785,7 +785,7 @@ async fn taken_back<E: Context>(
         move |context| async move {
             let own = Finalized::open(&context, &network, &runtime).await?;
             let state = context.child("state");
-            let taken = statesync::taken_back(state, &network, &dir, &behind, &own).await;
+            let taken = statesync::taken_back(state, &network, &dir, time, &behind, &own).await;
             own.close().await;
             Some(taken)
         },

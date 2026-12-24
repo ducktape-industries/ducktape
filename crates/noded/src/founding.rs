@@ -556,7 +556,7 @@ pub(crate) mod tests {
                 assert!(workspace.anchor::<statesync::Anchor>().is_ok());
                 assert_eq!(workspace.source().unwrap(), None);
                 assert_eq!(workspace.identity().unwrap().public_key(), key.public_key());
-                let node = node::Node::open(context.child("open"), again, home.path()).await;
+                let node = node::Node::open(context.child("open"), again, home.path(), 0).await;
                 assert_eq!(node.unwrap().tip().unwrap().height, 0);
             }
             let refused = found(context.child("founded"), "other").await;

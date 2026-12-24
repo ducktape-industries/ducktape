@@ -3110,7 +3110,7 @@ impl Read {
         assert_eq!(self.first_ops().await, read);
         let Read { dir, node, before } = self;
         drop((node, before));
-        let reopened = Node::open(context.child("reopened"), "joiner", dir.path());
+        let reopened = Node::open(context.child("reopened"), "joiner", dir.path(), TIME);
         assert_eq!(reopened.await.unwrap().host().root().unwrap(), root);
     }
 }

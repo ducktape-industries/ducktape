@@ -6783,13 +6783,16 @@ dependencies = [
  "fixture-valset",
  "fixture-wasm",
  "futures",
+ "hex",
  "host",
  "light",
  "node",
  "state",
+ "tar",
  "tempfile",
  "thiserror 2.0.18",
  "tracing",
+ "zstd",
 ]
 
 [[package]]

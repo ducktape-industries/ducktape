@@ -19,6 +19,8 @@ use abi::carrier::{
     self,
     valset::{Grant, Invite},
 };
+use abi::protocol::{History, after_opening};
+use abi::version::Version;
 use abi::{BlobId, HashKind, Outcome, Receipt, role};
 use borsh_json::discover::Ask;
 use clap::{Args, Parser, Subcommand};
@@ -31,7 +33,7 @@ use node::{Frame, Preconfirm, Signing as _, Steady};
 use node_home::adopted::{self, Role, Stayed};
 use node_home::{End, Hold, Holder};
 use noded::signalled;
-use noded::wire::{Admin, Submitted};
+use noded::wire::{Admin, Status, Submitted};
 use noded::{
     ArtifactSettings, Client, ConsensusSettings, CpuList, Endpoint, HaloConfig, LoadConfig,
     LoadSettings, Logs, NodeConfig, Pass, Settings, Source, Upload, Workspace, runtime_config,
@@ -881,10 +883,22 @@ enum VoteVerb {
 #[derive(Subcommand)]
 enum ProtocolVote {
     #[command(
-        about = "record the history a ledger ran before its validators decided its schedule: \
-                 valset's Import as JSON, a file or stdin"
+        about = "record the history a ledger ran before its validators decided its schedule. With \
+                 no file it is composed from the node and printed, for every other validator to \
+                 vote the same: the first version from the first block, which a network whose \
+                 founding recorded no version ran"
     )]
-    Import { history: Option<PathBuf> },
+    Import {
+        #[arg(help = "valset's Import as JSON, a file or - for stdin")]
+        history: Option<PathBuf>,
+        #[arg(
+            long,
+            conflicts_with = "history",
+            help = "the height by which every validator has voted [default: past the next two \
+                    epoch openings]"
+        )]
+        requested: Option<u64>,
+    },
     #[command(
         about = "adopt the next protocol version from a height, over the activation in force"
     )]
@@ -901,11 +915,20 @@ enum ProtocolVote {
 }
 
 impl ProtocolVote {
-    fn motion(self) -> Result<serde_json::Value, String> {
+    fn motion(self, status: &Status) -> Result<serde_json::Value, String> {
         Ok(match self {
-            Self::Import { history } => {
-                let history = bytes(history)?;
-                let import: serde_json::Value = serde_json::from_slice(&history).sentence()?;
+            Self::Import { history, requested } => {
+                let import = match history {
+                    Some(path) => {
+                        let file = (path.as_os_str() != "-").then_some(path);
+                        serde_json::from_slice(&bytes(file)?).sentence()?
+                    }
+                    None => {
+                        let import = composed(status, requested)?;
+                        println!("{import}");
+                        import
+                    }
+                };
                 serde_json::json!({ "import_protocol": import })
             }
             Self::Upgrade {
@@ -919,6 +942,34 @@ impl ProtocolVote {
             } }),
         })
     }
+}
+
+fn composed(status: &Status, requested: Option<u64>) -> Result<serde_json::Value, String> {
+    let opening = |at| after_opening(at, status.epoch_length);
+    let requested = requested.or_else(|| opening(opening(status.height)?));
+    let history = History::FROM_THE_FIRST_BLOCK;
+    Ok(serde_json::json!({
+        "network": hex::encode(&status.network),
+        "founding": {
+            "genesis": hex::encode(status.genesis),
+            "epoch_length": status.epoch_length,
+            "version": Version::First as u64,
+        },
+        "history": {
+            "layout": history.layout,
+            "reads": history.reads,
+            "measured_depth": history.measured_depth,
+            "counted_depth": history.counted_depth,
+            "renamed": history.renamed,
+            "carrier": history.carrier,
+            "kernel": history.kernel,
+            "follows": history.follows,
+            "calls_follow": history.calls_follow,
+            "preparation_responder": null,
+            "read_responder": null,
+        },
+        "requested": requested.ok_or("the node counts no epochs")?,
+    }))
 }
 
 #[derive(Subcommand)]
@@ -2143,7 +2194,10 @@ async fn motion(workspace: &Workspace, client: &Client, verb: VoteVerb) -> Resul
         VoteVerb::Queries { policy } => {
             plain(serde_json::json!({ "queries": { "policy": policy.spoken() } }))
         }
-        VoteVerb::Protocol(vote) => plain(vote.motion()?),
+        VoteVerb::Protocol(vote) => {
+            let status = client.status().await.sentence()?;
+            plain(vote.motion(&status)?)
+        }
         VoteVerb::Programs(ProgramsVote::ScheduleOver { set, .. }) => {
             let status = client.status().await.sentence()?;
             let interface = json::of_role(workspace, client, &status, role::PROGRAMS).await?;
@@ -2755,16 +2809,62 @@ mod tests {
         assert_eq!(asked.load(Ordering::SeqCst), 1);
     }
 
+    fn status() -> super::Status {
+        super::Status {
+            network: "pond".to_owned(),
+            time: 1,
+            block_time_ms: 1000,
+            epoch_length: 64,
+            height: 100,
+            tip: [1; 32],
+            root: abi::Root([2; 32]),
+            epoch: 1,
+            identity: vec![3; 32],
+            contract: 1,
+            genesis: [7; 32],
+            roles: abi::Roles::default(),
+        }
+    }
+
     #[test]
-    fn a_protocol_vote_reads_its_history_file_and_builds_valsets_upgrade_motion() {
-        let args = ["ducktape", "vote", "protocol", "import", "history.json"];
-        let Verb::Vote(VoteVerb::Protocol(vote)) = Cli::try_parse_from(args).unwrap().verb else {
-            panic!("not a protocol vote");
+    fn a_protocol_vote_reads_its_history_file_or_composes_it_and_builds_valsets_motions() {
+        let voted = |args: &[&str]| {
+            let args = ["ducktape", "vote", "protocol", "import"]
+                .iter()
+                .chain(args);
+            let Verb::Vote(VoteVerb::Protocol(vote)) = Cli::try_parse_from(args).unwrap().verb
+            else {
+                panic!("not a protocol vote");
+            };
+            vote.motion(&status())
         };
-        assert!(matches!(
-            vote,
-            super::ProtocolVote::Import { history: Some(_) }
-        ));
+        let import = |requested: u64| {
+            serde_json::json!({
+                "network": "706f6e64",
+                "founding": { "genesis": "07".repeat(32), "epoch_length": 64, "version": 2 },
+                "history": {
+                    "layout": 0,
+                    "reads": 0,
+                    "measured_depth": 0,
+                    "counted_depth": 0,
+                    "renamed": 0,
+                    "carrier": 0,
+                    "kernel": 0,
+                    "follows": 0,
+                    "calls_follow": 0,
+                    "preparation_responder": null,
+                    "read_responder": null,
+                },
+                "requested": requested,
+            })
+        };
+        let motion =
+            |import: serde_json::Value| Ok(serde_json::json!({ "import_protocol": import }));
+        assert_eq!(voted(&[]), motion(import(193)));
+        assert_eq!(voted(&["--requested", "900"]), motion(import(900)));
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), import(500).to_string()).unwrap();
+        assert_eq!(voted(&[file.path().to_str().unwrap()]), motion(import(500)));
         let upgrade = super::ProtocolVote::Upgrade {
             previous_version: 1,
             previous_from: 0,
@@ -2772,7 +2872,7 @@ mod tests {
             next_from: 640,
         };
         assert_eq!(
-            upgrade.motion(),
+            upgrade.motion(&status()),
             Ok(serde_json::json!({ "upgrade": {
                 "previous": { "version": 1, "from": 0 },
                 "next": { "version": 2, "from": 640 },

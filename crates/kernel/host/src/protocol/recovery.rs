@@ -1,12 +1,21 @@
-//! The operator's trust record is local. Only the bundle may come from a peer.
+//! The operator's trust record is local. Only the bundle may come from a peer. A ledger founded
+//! before a founding kept one is given its own here, from its rows.
 use std::io::Write as _;
 use std::path::Path;
 
 use borsh::{BorshDeserialize, BorshSerialize};
 use light::Trust;
 
-use super::{CURRENT, Checkpoint, Error, Founding, Origin, Result, RulesBundle, Verified};
-use crate::Genesis;
+use abi::protocol::{History, Start};
+use chain_frame::block::Block;
+use commonware_cryptography::Digestible as _;
+use state::{Storage, View};
+
+use super::ledger;
+use super::{
+    CURRENT, Checkpoint, Error, Fork, Founding, OLDEST, Origin, Result, RulesBundle, Verified,
+};
+use crate::{Genesis, NETWORK, namespace};
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub enum Authority {
@@ -78,6 +87,61 @@ impl Recovery {
         })
     }
 
+    pub fn from_rows(view: &View<'_>, height: u64, time: u64) -> Result<Self> {
+        let network = crate::network_of(view)?;
+        let place = ledger::place(view)?;
+        let epoch_length = ledger::epoch_length(view)?;
+        let founding = Founding {
+            genesis: Block::genesis(&network, time).digest().0,
+            epoch_length,
+            version: OLDEST,
+        };
+        if !ran_from_the_first_block(view, &founding, None)? {
+            return Err(Error::ProtocolHistory);
+        }
+        let epoch = height / epoch_length;
+        let validators = view
+            .get(NETWORK, &namespace::epoch_validators(epoch))?
+            .map(|keys| abi::decode(&keys).map_err(crate::corrupt))
+            .transpose()?;
+        let origin = Origin {
+            trust: Trust {
+                network: String::from_utf8(network).map_err(|_| Error::ProtocolHistory)?,
+                epoch,
+                epoch_length,
+                validators: validators.unwrap_or_default(),
+            },
+            time,
+            genesis: founding.genesis,
+            place,
+        };
+        Ok(Self {
+            authority: Authority::First(origin),
+            bundle: RulesBundle::Created(founding),
+            fork: None,
+        })
+    }
+
+    pub fn of(storage: &Storage, dir: &Path, time: u64) -> Result<Self> {
+        if Self::installed(dir) {
+            return Self::read(dir);
+        }
+        let height = storage.height()?.ok_or(Error::Unfounded)?;
+        Self::from_rows(&View::new(storage, Vec::new()), height, time)
+    }
+
+    pub fn borne_out(&self, view: &View<'_>) -> Result<bool> {
+        let proof = self.verify()?;
+        if !proof.unrecorded() {
+            return Ok(true);
+        }
+        ran_from_the_first_block(view, proof.start().founding(), self.fork.as_ref())
+    }
+
+    pub fn unrecorded(&self) -> Result<bool> {
+        Ok(self.verify()?.unrecorded())
+    }
+
     pub const FILE: &str = "protocol";
 
     pub fn installed(dir: &Path) -> bool {
@@ -110,4 +174,24 @@ impl Recovery {
         }
         Ok(proof)
     }
+}
+
+fn ran_from_the_first_block(
+    view: &View<'_>,
+    founding: &Founding,
+    fork: Option<&Fork>,
+) -> Result<bool> {
+    let says_so = match ledger::start(view, &ledger::place(view)?)? {
+        None => true,
+        Some(Start::Created(_)) => false,
+        Some(Start::Imported { proposal, .. }) => {
+            let of = proposal.founding.genesis;
+            let its_own = of == founding.genesis || fork.is_some_and(|fork| fork.hash == of);
+            its_own
+                && proposal.founding.epoch_length == founding.epoch_length
+                && proposal.history == History::FROM_THE_FIRST_BLOCK
+        }
+    };
+    let copied = view.get(NETWORK, namespace::PARENT)?.is_some();
+    Ok(says_so && copied == fork.is_some())
 }

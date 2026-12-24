@@ -16,7 +16,7 @@ struct Lone {
 
 impl Lone {
     async fn opened(&self, context: &Ctx, label: &'static str) -> node::Result<Node<Ctx>> {
-        Node::open(context.child(label), LONE, self.dir.path()).await
+        Node::open(context.child(label), LONE, self.dir.path(), TIME).await
     }
 
     async fn behind(&self, context: &Ctx, label: &'static str) -> state::Behind {
@@ -95,7 +95,7 @@ fn a_state_its_disk_took_back_goes_on_with_the_nodes_own_blocks() {
         assert_eq!((behind.at, behind.reached), (1, 3));
 
         let short = own(&context, "short", &lone.blocks[..2]).await;
-        let taken = taken_back(context.child("unled"), LONE, dir, &behind, &short).await;
+        let taken = taken_back(context.child("unled"), LONE, dir, TIME, &behind, &short).await;
         let refused = taken.err();
         assert!(
             matches!(refused, Some(Error::State(state::Error::Behind(_)))),
@@ -105,7 +105,7 @@ fn a_state_its_disk_took_back_goes_on_with_the_nodes_own_blocks() {
 
         let blocks = carrying(lone.blocks.clone(), lone.roots[0]);
         let whole = own(&context, "whole", &blocks).await;
-        let taken = taken_back(context.child("led"), LONE, dir, &behind, &whole).await;
+        let taken = taken_back(context.child("led"), LONE, dir, TIME, &behind, &whole).await;
         let mut node = taken.unwrap();
         assert_eq!(node.tip().unwrap(), lone.blocks[0].tip());
         assert_eq!(node.host().root().unwrap(), lone.roots[0]);
@@ -126,7 +126,7 @@ fn a_state_its_disk_took_back_to_another_root_than_its_blocks_carry_is_refused()
         let blocks = carrying(lone.blocks.clone(), another);
         let own = own(&context, "own", &blocks).await;
         let state = context.child("led");
-        let taken = taken_back(state, LONE, lone.dir.path(), &behind, &own).await;
+        let taken = taken_back(state, LONE, lone.dir.path(), TIME, &behind, &own).await;
         let refused = taken.err();
         let expected = (another, lone.roots[0]);
         assert!(

@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use abi::protocol::{Adoption, CORES, Core, LATEST, START, Start, change_key, core_key};
+use abi::version::Version;
 use abi::{BlobId, role};
 use futures::StreamExt as _;
 use node_home::adopted::{self, Due, Role};
@@ -102,12 +103,13 @@ where
             let change = change.ok_or("the close holds no change its latest names")?;
             read::<Adoption>(&change)?.upgrade.next.version
         }
-        None => {
-            let start = row(START.as_bytes().to_vec()).await?;
-            let start = start.ok_or("the close holds no start of the protocol")?;
-            let first = read::<Start>(&start)?.first();
-            first.ok_or("the protocol starts at no version")?.version
-        }
+        None => match row(START.as_bytes().to_vec()).await? {
+            Some(start) => {
+                let first = read::<Start>(&start)?.first();
+                first.ok_or("the protocol starts at no version")?.version
+            }
+            None => Version::First as u64,
+        },
     };
     let core = row(core_key(version)).await?;
     let core = core.as_deref().map(read::<Core>).transpose()?;
@@ -219,8 +221,13 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_ledger_that_holds_no_start_runs_the_first_version_and_voted_no_core() {
+        let first = Version::First as u64;
+        assert_eq!(voted_in(&Rows::new()).await, Ok((first, None)));
+    }
+
+    #[tokio::test]
     async fn a_close_that_proves_no_whole_vote_names_no_core() {
-        assert!(voted_in(&Rows::new()).await.is_err());
         let mut rows = founded(2);
         adopts(&mut rows, 3, 128);
         rows.remove(&change_key(128));

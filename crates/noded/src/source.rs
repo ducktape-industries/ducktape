@@ -171,6 +171,11 @@ impl Exchange for Source {
         crate::streamed_blobs(self.client(), ids)
     }
 
+    fn founded(&self) -> Option<u64> {
+        let descriptor = self.workspace.descriptor().ok()?;
+        Some(descriptor.time)
+    }
+
     async fn turn(&self) {
         self.members.turn().await;
         self.turned();

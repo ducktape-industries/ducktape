@@ -12,6 +12,7 @@ pub async fn taken_back<E: Context>(
     context: E,
     name: &str,
     dir: &Path,
+    time: u64,
     behind: &Behind,
     own: &Finalized<E>,
 ) -> Result<Node<E>> {
@@ -23,7 +24,7 @@ pub async fn taken_back<E: Context>(
     let storage = state::Storage::open(&dir.join(host::STATE_DIR))?;
     state::cut_back(&context, name, &storage, behind).await?;
     drop(storage);
-    let node = Node::open(context.child("node"), name, dir).await?;
+    let node = Node::open(context.child("node"), name, dir, time).await?;
     match vouched(&node, own).await? {
         true => Ok(node),
         false => Err(unhealed()),

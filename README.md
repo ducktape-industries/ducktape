@@ -1109,7 +1109,12 @@ operations answer holds one operation at least, and naming the hash of the whole
 opens the state only once that record verifies against the state's own
 decision; it keeps the record as `protocol` in its workspace, which every later
 start opens with. A marked workspace that already holds one (a node joining
-again) keeps its own, and a state whose decision differs from it is refused. Either
+again) keeps its own, and a state whose decision differs from it is refused. A source
+whose release keeps no such record refuses the ask, and the join makes the record from
+the rows it adopts, as a start does for a ledger founded before records (below); one a
+workspace made so gives way to the one a source answers. A source's word that its ledger
+ran so from the first block is held to the same rows: where they show another history a
+first join is refused, and a node joining again keeps its own record. Either
 way a join takes a state only when it stands under validators the node trusts: a
 state names its own validators and carries its own certificate, so by itself it
 vouches for nothing. A node that was in the network before trusts the validators
@@ -1261,10 +1266,14 @@ to open, set or close; neither takes a change from anything else). A passed role
 what valset says became of its op (`Decision`): applied, refused and why (the command then
 fails), or not answered yet.
 `ducktape vote protocol import [<file>]` records, once, the history a ledger ran
-before its validators decided its protocol schedule: the file, or stdin, is
-valset's `Import` as JSON (the network, its founding, each activation height it
-ran and the height the first version is asked to count from), read by the node's
-live valset schema like every other motion. `ducktape vote protocol upgrade
+before its validators decided its protocol schedule: the file, or stdin for `-`,
+is valset's `Import` as JSON (the network, its founding, each activation height
+it ran and the height the first version is asked to count from), read by the
+node's live valset schema like every other motion. With no file the command
+composes the history of a network founded before a founding recorded its version,
+which ran the first version from its first block, and prints it, so every other
+validator votes that same file before the height it requests (`--requested`, by
+default past the next two epoch openings). `ducktape vote protocol upgrade
 --previous-version <v> --previous-from <height> --next-version <v> --next-from
 <height>` adopts the next version over the activation in force.
 A node supports a block at height h only from the schedule the decisions that
@@ -3080,6 +3089,19 @@ source, the listed coordinators and `known-network`; the keys, `node.toml` and t
 runtime stay, and a join keeps the blobs it already holds) before they write their
 own. Only a marked
 workspace's records are read as its network's.
+
+A node opens every ledger an earlier published node founded. One founded before a
+founding recorded its protocol version holds no `protocol/start` row and no `protocol`
+record beside it, so the first start here makes the record from the ledger's own rows
+(`host::protocol::Recovery::from_rows`): the ledger ran version 2 from its first block
+with every rule in force and no assigned responder, which is how each release before the
+record ran a network it held no switch heights for. Its validators may import that
+history later (`ducktape vote protocol import`), and the ledger goes on under version 2
+until the import's first height; whatever an import says of the past, the ledger's own
+record decides it there. A ledger with no record is refused where its rows show it ran
+anything else: a founding that recorded its version, an import of another history, which
+only that import's proof vouches for, or a fork an earlier release made, which does not
+say what its parent ran and is made again from that parent instead.
 
 A fork is a throwaway copy of a stopped network's state that runs alone. With
 the parent's node stopped, `ducktape --workspace <new> fork new --from

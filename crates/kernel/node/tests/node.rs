@@ -1164,7 +1164,7 @@ fn a_branch_reopens_with_its_own_genesis_and_rejects_a_changed_parent_record() {
             .branch(context.child("copy"), child.path(), "child", TIME)
             .await
             .unwrap();
-        let node = Node::open(context.child("reopen"), "child", child.path())
+        let node = Node::open(context.child("reopen"), "child", child.path(), TIME)
             .await
             .unwrap();
         assert_eq!(node.tip().unwrap(), block.tip());
@@ -1209,7 +1209,7 @@ fn a_restart_reopens_at_the_tip() {
         let record = host::protocol::Recovery::read(dir.path()).unwrap();
         std::fs::remove_file(dir.path().join("protocol")).unwrap();
         assert!(
-            Node::open(context.child("missing"), "net", dir.path())
+            Node::open(context.child("missing"), "net", dir.path(), TIME)
                 .await
                 .is_err()
         );
@@ -1220,7 +1220,7 @@ fn a_restart_reopens_at_the_tip() {
         founding.version += 1;
         assert!(changed.install(dir.path()).is_err());
         record.install(dir.path()).unwrap();
-        let node = Node::open(context.child("second"), "net", dir.path())
+        let node = Node::open(context.child("second"), "net", dir.path(), TIME)
             .await
             .unwrap();
         let mut node = TestNode::over(context.child("pool"), node);

@@ -80,7 +80,7 @@ pub(super) fn check(proof: &ProtocolProof, trust: &light::Trust, block: &Block) 
 }
 
 #[test]
-fn empty_genesis_cannot_become_a_new_founding() {
+fn a_genesis_without_a_version_stands_for_the_first_one_alone() {
     let mut founding = imported(2).founding().clone();
     let mut origin = Origin {
         trust: light::Trust {
@@ -93,20 +93,20 @@ fn empty_genesis_cannot_become_a_new_founding() {
         genesis: founding.genesis,
         place: PLACE.into(),
     };
-    assert!(
-        origin
-            .verify(&RulesBundle::Created(founding.clone()))
-            .is_err()
-    );
+    let unrecorded = |origin: &Origin, founding: &Founding| {
+        let verified = origin.verify(&RulesBundle::Created(founding.clone()));
+        verified.ok().map(|verified| verified.unrecorded())
+    };
+    assert_eq!(founding.version, host::protocol::OLDEST);
+    assert_eq!(unrecorded(&origin, &founding), Some(true));
+    founding.version = host::protocol::CURRENT;
+    assert_eq!(unrecorded(&origin, &founding), None);
+    founding.version = host::protocol::OLDEST;
     origin.genesis = Block::founded(NETWORK.as_bytes(), 0, founding.version, EPOCH)
         .digest()
         .0;
     founding.genesis = origin.genesis;
-    assert!(
-        origin
-            .verify(&RulesBundle::Created(founding.clone()))
-            .is_ok()
-    );
+    assert_eq!(unrecorded(&origin, &founding), Some(false));
     founding.version = host::protocol::CURRENT + 1;
     assert!(
         origin
