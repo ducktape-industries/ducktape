@@ -177,9 +177,9 @@ fn a_state_older_than_the_node_trusts_is_taken_only_at_a_block_the_node_itself_f
 
 /// Serves from the source and proves nothing of whom to trust.
 #[derive(Clone)]
-struct Unproving(Loopback);
+struct Unproving<X>(X);
 
-impl Exchange for Unproving {
+impl<X: Exchange<Error = Infallible>> Exchange for Unproving<X> {
     type Error = Outage;
 
     async fn exchange(&self, request: Request) -> Result<Response, Outage> {
@@ -237,5 +237,29 @@ fn a_state_the_nodes_own_blocks_vouch_for_is_taken_from_a_source_that_proves_no_
         }
         assert!(matches!(taken[0], (Err(Error::Exchange(_)), false)));
         assert!(matches!(taken[1], (Ok(tip), true) if tip == first));
+    });
+}
+
+#[test]
+fn a_state_the_nodes_own_blocks_vouch_for_is_kept_though_the_source_went_on_past_its_epoch() {
+    deterministic::Runner::default().start(|context| async move {
+        let mut network = found(&context).await;
+        let first = network.advance(Vec::new()).await;
+        let root = network.root().await;
+        let mut blocks = network.source.blocks.lock().unwrap().clone();
+        blocks.push(Block::next(first, TIME + 9, Vec::new()));
+        let kept = own(&context, "with", &carrying(blocks, root)).await;
+        let dir = tempfile::tempdir().unwrap();
+        let joined = rejoin(
+            context.child("joiner"),
+            "joiner",
+            dir.path(),
+            NETWORK.to_vec(),
+            PAUSE,
+            Unproving(trust::Closing::of(&network, &[2, 1])),
+            Some(&kept as &dyn chain_frame::finalized::OwnBlocks),
+        );
+        let node = joined.await.unwrap().node;
+        assert_eq!(node.tip().unwrap(), first);
     });
 }

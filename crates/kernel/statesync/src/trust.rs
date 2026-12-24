@@ -25,6 +25,10 @@ pub(crate) fn has_passed(head: &Head, followed: &Followed) -> bool {
     !is_settled && signed_in(&head.anchor) < followed.trust.epoch
 }
 
+pub(crate) fn is_an_epoch_past(now: &Head, head: &Head) -> bool {
+    signed_in(&now.anchor) > signed_in(&head.anchor)
+}
+
 fn settling<'a>(head: &Head, followed: &'a Followed) -> Option<&'a Accepted> {
     let close = followed.close.as_ref();
     close.filter(|close| close.height == head.tip.height)

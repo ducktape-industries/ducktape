@@ -209,24 +209,24 @@ fn a_join_whose_trust_is_past_its_snapshot_syncs_what_changed_since_before_it_ad
     });
 }
 
-/// Serves from the source, which closes an epoch during each of the first syncs it answers.
+/// Serves from the source, which closes so many epochs during each of the first syncs it answers.
 #[derive(Clone)]
-struct Closing {
+pub(super) struct Closing {
     source: Loopback,
     keys: Vec<ed25519::PrivateKey>,
     members: Vec<validators::Member>,
+    closes: Vec<usize>,
     holds: Arc<AtomicUsize>,
     closed: Arc<AtomicUsize>,
 }
 
-const CLOSES: usize = 3;
-
 impl Closing {
-    fn of(network: &Network) -> Closing {
+    pub(super) fn of(network: &Network, closes: &[usize]) -> Closing {
         Closing {
             source: network.exchange(),
             keys: network.keys.clone(),
             members: network.members.clone(),
+            closes: closes.to_vec(),
             holds: Arc::default(),
             closed: Arc::default(),
         }
@@ -238,11 +238,13 @@ impl Exchange for Closing {
 
     async fn exchange(&self, request: Request) -> Result<Response, Infallible> {
         let sync = self.holds.load(Ordering::SeqCst);
-        let is_the_first_of_its_sync = probe_sync(Asked::Request(&request))
-            && sync <= CLOSES
-            && self.closed.swap(sync, Ordering::SeqCst) < sync;
-        if is_the_first_of_its_sync {
-            self.source.close_an_epoch(&self.keys, &self.members).await;
+        let is_the_first_of_its_sync =
+            probe_sync(Asked::Request(&request)) && self.closed.swap(sync, Ordering::SeqCst) < sync;
+        let closes = self.closes.get(sync.wrapping_sub(1)).copied().unwrap_or(0);
+        for _ in 0..closes {
+            if is_the_first_of_its_sync {
+                self.source.close_an_epoch(&self.keys, &self.members).await;
+            }
         }
         self.source.exchange(request).await
     }
@@ -265,15 +267,29 @@ impl Exchange for Closing {
 }
 
 #[test]
-fn a_join_that_outlasts_an_epoch_adopts_the_head_it_began_with_and_follows_from_there() {
+fn a_join_that_outlasts_epochs_takes_what_changed_since_until_none_closes() {
     deterministic::Runner::default().start(|context| async move {
         let mut network = found(&context).await;
-        let first = network.advance_to(1).await;
-        let closing = Closing::of(&network);
+        network.advance_to(1).await;
+        let closing = Closing::of(&network, &[2, 1]);
+        let (node, _dir) = joining(&context, closing.clone()).await.unwrap();
+        let tip = network.source.node.lock().await.tip().unwrap();
+        assert_eq!(tip.height, 3 * EPOCH_LENGTH);
+        assert_eq!(node.tip().unwrap(), tip);
+        assert_eq!(node.host().root().unwrap(), network.root().await);
+        assert_eq!(closing.holds.load(Ordering::SeqCst), 3);
+    });
+}
+
+#[test]
+fn a_join_that_every_pass_leaves_as_far_behind_starts_from_the_last_head_and_follows() {
+    deterministic::Runner::default().start(|context| async move {
+        let mut network = found(&context).await;
+        network.advance_to(1).await;
+        let closing = Closing::of(&network, &[1; 9]);
         let (mut node, _dir) = joining(&context, closing.clone()).await.unwrap();
-        assert_eq!(node.tip().unwrap(), first);
-        assert_eq!(closing.closed.load(Ordering::SeqCst), 1);
-        assert_eq!(closing.holds.load(Ordering::SeqCst), 1);
+        assert_eq!(node.tip().unwrap().height, EPOCH_LENGTH);
+        assert_eq!(closing.holds.load(Ordering::SeqCst), 2);
 
         caught_up(&mut node, &network.source).await;
         assert_eq!(node.host().root().unwrap(), network.root().await);
@@ -281,16 +297,27 @@ fn a_join_that_outlasts_an_epoch_adopts_the_head_it_began_with_and_follows_from_
 }
 
 #[test]
-fn a_node_whose_readoption_outlasts_an_epoch_stands_at_the_head_it_began_with() {
+fn a_join_whose_source_falls_silent_once_the_state_is_written_starts_from_it() {
+    deterministic::Runner::default().start(|context| async move {
+        let mut network = found(&context).await;
+        let first = network.advance_to(1).await;
+        let silent = Silent(Closing::of(&network, &[1]));
+        let (node, _dir) = joining(&context, silent).await.unwrap();
+        assert_eq!(node.tip().unwrap(), first);
+    });
+}
+
+#[test]
+fn a_node_whose_readoption_outlasts_an_epoch_takes_what_changed_since() {
     deterministic::Runner::default().start(|context| async move {
         let mut network = found(&context).await;
         let mut read = Read::joined(&context, &mut network).await;
         let began = network.source.node.lock().await.tip().unwrap();
-        let closing = Closing::of(&network);
+        let closing = Closing::of(&network, &[1; 9]);
         read.readopt(&context, closing.clone()).await;
-        assert_eq!(read.node.tip().unwrap(), began);
-        assert_eq!(closing.closed.load(Ordering::SeqCst), 1);
-        assert_eq!(closing.holds.load(Ordering::SeqCst), 1);
+        let next_epoch = (began.height / EPOCH_LENGTH + 1) * EPOCH_LENGTH;
+        assert_eq!(read.node.tip().unwrap().height, next_epoch);
+        assert_eq!(closing.holds.load(Ordering::SeqCst), 2);
 
         caught_up(&mut read.node, &network.source).await;
         assert_eq!(read.node.host().root().unwrap(), network.root().await);

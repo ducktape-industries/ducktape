@@ -1194,7 +1194,8 @@ else refuses the whole snapshot before anything is adopted (a copy short of
 its newest log section opens cleanly at an older root): the join logs
 `join_snapshot_refused`, removes what it moved and syncs the state by proof, as
 it does from a source that keeps no snapshot. A snapshot sits at an epoch's
-last block, and a node that joined from one follows the blocks after it.
+last block, so a node that adopted one still has the blocks after it to apply, or
+what they changed to take (below).
 Before it adopts anything the join reads its source's protocol record, the
 network's trusted origin and the proof of its protocol decision (`Rules` on
 `/v1/sync`, a cursor at a time, each answer holding one byte at least as an
@@ -1231,8 +1232,13 @@ trusted ones, or, in a later epoch, more than a third of the trusted ones must
 have signed the tip; if not, the join is refused and the node keeps nothing of
 it. What the node trusts is asked as it reads the head, before it syncs any of the
 state, and the state is judged by that answer: the epochs that close while a join
-writes a large state never make it start over. Where the trust is past the head by
-then and the source has moved on, the join reads the head again first. A source still
+writes a large state never make it untrusted. Where the trust is past the head by
+then and the source has moved on, the join reads the head again first. A written
+state is as old as its writing took. Where an epoch closed meanwhile, the join
+reads the head again and takes only what changed since (`join_retargeted` with
+reason `left_behind`), and goes on so while each pass leaves the node fewer blocks
+behind than the one before. It then starts at the last of these heads, not at the
+first, whose every later block it would have to apply on its way to the tip. A source still
 behind the epoch the node trusts is asked for its head again once the state is
 written, and refused if that has not moved. The root of a tip inside an epoch is settled
 only by a later block: a node that adopted a false one meets the true root there,
@@ -3545,8 +3551,8 @@ holder chooses. Two owners go by it, each for what it keeps:
   Then a follower that reads a blob its source let go of re-adopts the state, and a
   halo's run that does ends and is run again, both as above. What goes is released: a
   source never lets go of a blob its head names. So a follower that no source holds
-  anything for stands, after each re-adoption, at the head its source had as that one
-  began, and the next one fetches only what changed since, until it follows.
+  anything for stands, after each re-adoption, at the head its source had as that one's last
+  pass began, and the next one fetches only what changed since, until it follows.
 - **Replaced state** (`noded::loans`). Whatever answers a `/v1` request reads the
   state of one block, and what later blocks replace of it stays on the disk until
   the request ends: a pin, a join's hold, a snapshot download, the seed of a watch, or

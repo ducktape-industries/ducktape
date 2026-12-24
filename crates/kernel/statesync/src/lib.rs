@@ -22,7 +22,7 @@ use light::Followed;
 use node::{Node, Rules, Synced};
 use state::{Adoption, Commitment, Files, SyncFailure, SyncTarget, commitment_name};
 
-use trust::{Standing, has_passed, standing};
+use trust::{Standing, has_passed, is_an_epoch_past, standing};
 
 pub use chain_frame::finalized::Anchor;
 pub use own::taken_back;
@@ -428,6 +428,7 @@ async fn adopting<E: Context, X: Exchange>(
 ) -> Result<Joined<E>> {
     let dir = over.dir();
     let mut retargets: u64 = 0;
+    let mut nearest = None;
     let mut healed = false;
     let mut fetched = BTreeSet::new();
     loop {
@@ -500,34 +501,56 @@ async fn adopting<E: Context, X: Exchange>(
                 unserved.first().map(|blob| Short::Unserved { blob: *blob })
             }
         };
-        let Some(short) = short else {
-            if retargets > 0 {
-                node.host().mark_unnamed(&fetched, node.now()).await?;
+        let (reason, left) = match short {
+            Some(short) => {
+                let source_moved = crate::head(asking).await?.tip != head.tip;
+                if !source_moved {
+                    return Err(short.into());
+                }
+                (short.reason(), None)
             }
-            let joined = Joined::over(node, head.anchor).await?;
-            if let Some(dir) = dir {
-                joined.node.recovery().install(dir)?;
+            None => {
+                let left = match vouched {
+                    true => None,
+                    false => left_behind(asking, &head).await,
+                };
+                let is_nearer = left.is_some_and(|left| nearest.is_none_or(|before| left < before));
+                if !is_nearer {
+                    if retargets > 0 {
+                        node.host().mark_unnamed(&fetched, node.now()).await?;
+                    }
+                    let joined = Joined::over(node, head.anchor).await?;
+                    if let Some(dir) = dir {
+                        joined.node.recovery().install(dir)?;
+                    }
+                    return Ok(joined);
+                }
+                nearest = left;
+                ("left_behind", left)
             }
-            return Ok(joined);
         };
-        let now = crate::head(asking).await?;
-        let source_moved = now.tip != head.tip;
-        if !source_moved {
-            return Err(short.into());
-        }
         let rewritten = adoption.replaced().len();
         (_, adoption) = node.release().await?;
         retargets += 1;
         tracing::info!(
             target: "ducktape::sync",
             event = "join_retargeted",
-            reason = short.reason(),
+            reason,
             height = head.tip.height,
+            left_behind = left,
             rewritten,
             retargets,
             "the source moved past the state the join adopted; it reads the head again"
         );
     }
+}
+
+async fn left_behind<E: Context, X: Exchange>(asking: &Asking<E, X>, head: &Head) -> Option<u64> {
+    let Ok(Response::Head(now)) = asking.exchange.exchange(Request::Head).await else {
+        return None;
+    };
+    let is_worth_a_pass = is_an_epoch_past(&now, head);
+    is_worth_a_pass.then(|| now.tip.height.saturating_sub(head.tip.height))
 }
 
 /// Why an adopted state is not the one to run, though its source may give a later one that is.

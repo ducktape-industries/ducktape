@@ -1852,6 +1852,42 @@ fn cut(
     (cut, told)
 }
 
+/// Serves as `X` does, and does not say how far it is: a join stands at the head it holds.
+#[derive(Clone)]
+struct Silent<X>(X);
+
+impl<X: Exchange<Error = Infallible>> Exchange for Silent<X> {
+    type Error = Outage;
+
+    async fn exchange(&self, request: Request) -> Result<Response, Outage> {
+        if matches!(request, Request::Head) {
+            return Err(Outage(Failure::Transient("silent")));
+        }
+        let Ok(response) = self.0.exchange(request).await;
+        Ok(response)
+    }
+
+    async fn hold(&self, past: Option<u64>) -> Result<statesync::Held, Outage> {
+        let Ok(held) = self.0.hold(past).await;
+        Ok(held)
+    }
+
+    async fn trusted(&self) -> Result<Followed, Outage> {
+        let Ok(followed) = self.0.trusted().await;
+        Ok(followed)
+    }
+
+    fn stream_blobs(
+        &self,
+        ids: Vec<BlobId>,
+    ) -> impl Stream<Item = Result<Option<Vec<u8>>, Outage>> + Send {
+        self.0.stream_blobs(ids).map(|answer| {
+            let Ok(framed) = answer;
+            Ok(framed)
+        })
+    }
+}
+
 fn never(_: Asked<'_>) -> bool {
     false
 }
@@ -1917,17 +1953,17 @@ fn goes_on_after_an_outage(cuts: fn(Asked<'_>) -> bool, heads: usize) {
 
 #[test]
 fn a_join_whose_source_drops_mid_sync_asks_again_and_goes_on() {
-    goes_on_after_an_outage(probe_sync, 2);
+    goes_on_after_an_outage(probe_sync, 3);
 }
 
 #[test]
 fn a_join_whose_source_drops_while_it_fetches_blobs_asks_again_and_goes_on() {
-    goes_on_after_an_outage(blobs, 1);
+    goes_on_after_an_outage(blobs, 2);
 }
 
 #[test]
 fn a_join_whose_blob_stream_is_cut_mid_way_asks_for_the_blobs_it_lacks_and_goes_on() {
-    goes_on_after_an_outage(past_the_first_blob, 1);
+    goes_on_after_an_outage(past_the_first_blob, 2);
 }
 
 /// Two members a joining node holds a link to. One of them never answers what `broken` names.
@@ -2089,7 +2125,7 @@ fn a_join_holding_its_head_adopts_it_while_the_source_prunes_past_it() {
             dir.path(),
             NETWORK.to_vec(),
             PAUSE,
-            holding.clone(),
+            Silent(holding.clone()),
         )
         .await
         .unwrap();
@@ -2122,6 +2158,31 @@ fn a_join_holding_its_head_adopts_it_while_the_source_prunes_past_it() {
 }
 
 #[test]
+fn a_join_that_passes_again_holds_each_head_it_syncs_while_the_source_prunes_past_it() {
+    deterministic::Runner::default().start(|context| async move {
+        let mut network = found(&context).await;
+        let first = network.advance(churn(CHURN_ROUNDS)).await;
+        let holding = pruning_source(&network, Hold::Held, Vec::new());
+
+        let dir = tempfile::tempdir().unwrap();
+        let joined = join(
+            context.child("joiner"),
+            "joiner",
+            dir.path(),
+            NETWORK.to_vec(),
+            PAUSE,
+            holding.clone(),
+        );
+        let mut node = joined.await.unwrap().node;
+        assert_eq!(holding.stale.load(Ordering::SeqCst), 0);
+        assert!(node.tip().unwrap().height > first.height);
+
+        caught_up(&mut node, &network.source).await;
+        assert_eq!(node.host().root().unwrap(), network.root().await);
+    });
+}
+
+#[test]
 fn a_join_whose_source_restarts_mid_sync_holds_the_new_head_and_finishes() {
     deterministic::Runner::default().start(|context| async move {
         let mut network = found(&context).await;
@@ -2141,7 +2202,7 @@ fn a_join_whose_source_restarts_mid_sync_holds_the_new_head_and_finishes() {
         .unwrap();
 
         assert_eq!(restarting.stale.load(Ordering::SeqCst), 1);
-        assert_eq!(restarting.heads.load(Ordering::SeqCst), 2);
+        assert_eq!(restarting.heads.load(Ordering::SeqCst), 3);
         let source = network.source.node.lock().await;
         let tip = source.tip().unwrap();
         assert!(tip.height > first.height);
@@ -2371,7 +2432,7 @@ fn a_join_lets_go_of_each_program_it_synced_and_holds_the_rest() {
             dir.path(),
             NETWORK.to_vec(),
             PAUSE,
-            releasing.clone(),
+            Silent(releasing.clone()),
         )
         .await
         .unwrap();
@@ -2541,7 +2602,7 @@ fn a_release_that_lands_while_a_join_holds_its_head_leaves_the_join_on_that_head
             dir.path(),
             NETWORK.to_vec(),
             PAUSE,
-            holding.clone(),
+            Silent(holding.clone()),
         )
         .await
         .unwrap();
