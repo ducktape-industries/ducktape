@@ -126,6 +126,10 @@ pub async fn set_up<E: Context>(
         workspace.dir(),
     ));
     workspace.forget_founding()?;
+    let mut placing = tokio::task::JoinSet::new();
+    if web.takes_archives() {
+        placing.spawn(page_of(web, programs.clone(), online.clone()));
+    }
     let mut ids = context.child("foundings");
     let mut founder = Arc::new(Founder::new(ids.next_u64(), PROGRAMS_STEP));
     let mut founding: Option<Running<'_>> = None;
@@ -219,6 +223,7 @@ pub async fn set_up<E: Context>(
     let serving = server.shut().await;
     founder.close();
     drop(founding);
+    drop(placing);
     drop(held);
     lane.abort();
     drop(reach);
@@ -226,6 +231,17 @@ pub async fn set_up<E: Context>(
     set_up.ok_or_else(|| {
         Error::Setup("setup ended before a network was founded or joined".to_owned())
     })
+}
+
+async fn page_of(web: node_home::Web, programs: Programs, online: Arc<Online>) {
+    let page = match &programs {
+        Programs::Folder(folder) => {
+            format!("the one in the programs folder {}", folder.display())
+        }
+        Programs::Released => crate::page::released(&online),
+    };
+    let pack = fetched(&programs, online.newest());
+    crate::page::from_pack(web, page, pack).await;
 }
 
 /// The setup server on the port the network's node serves next.

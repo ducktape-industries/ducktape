@@ -59,6 +59,7 @@ mod transport;
 mod turns;
 mod view;
 pub use node_client::wire;
+mod page;
 mod writer;
 
 use std::sync::Arc;
@@ -92,7 +93,7 @@ pub use node_home::cors;
 pub use node_home::settle_sockets;
 pub use node_home::signalled;
 pub use node_home::{Descriptor, HaloNode, Workspace};
-pub use node_home::{Page, Pairing, Placement, Web};
+pub use node_home::{Pairing, Placement, Web};
 pub use node_seal::SetupCode;
 pub use node_seal::reach::Pass;
 pub use run::{
@@ -303,6 +304,7 @@ pub struct Daemon<E: Context> {
     started: health::Started,
     dir: std::path::PathBuf,
     web: node_home::Web,
+    voted_page: watch::Sender<Option<page::Named>>,
     activity: activity::Index,
     pub logs: Logs,
     pub shutdown: watch::Sender<bool>,

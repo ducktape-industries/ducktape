@@ -1,5 +1,4 @@
 use axum::body::Body;
-use sha2::Digest as _;
 
 use super::*;
 
@@ -71,27 +70,42 @@ fn packed(files: &[(&str, &str)]) -> Vec<u8> {
     zstd::encode_all(&tar.into_inner().unwrap()[..], 0).unwrap()
 }
 
-async fn served_at(bytes: Vec<u8>) -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let app = Router::new().route("/web.tar.zst", get(move || async move { bytes }));
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    format!("http://{address}/web.tar.zst")
+fn brotli(text: &str) -> Vec<u8> {
+    let stored = (text.len() as u32 - 1) << 4 | 1 << 20;
+    let mut stream = stored.to_le_bytes()[..3].to_vec();
+    stream.extend_from_slice(text.as_bytes());
+    stream.push(3);
+    stream
 }
 
-async fn settled(web: &Web) -> Placement {
-    let mut told = web.placement.subscribe();
-    let settled = told
-        .wait_for(|placement| !matches!(placement, Placement::Placing { .. }))
-        .await
+fn gunzipped(path: &Path) -> String {
+    let mut text = String::new();
+    let file = std::fs::File::open(path).unwrap();
+    flate2::read::GzDecoder::new(file)
+        .read_to_string(&mut text)
         .unwrap();
-    settled.clone()
+    text
+}
+
+fn placed_at(folder: &Path, page: &str) -> Placement {
+    Placement::Placed {
+        folder: folder.to_path_buf(),
+        page: page.to_owned(),
+    }
+}
+
+fn serving(folder: &Path, pairing: Option<Pairing>) -> Web {
+    Web::of(placed_at(folder, "the one under test"), pairing)
+}
+
+fn archive(byte: u8) -> BlobId {
+    BlobId::Sha256([byte; 32])
 }
 
 #[tokio::test]
 async fn a_placed_page_answers_beneath_app_and_sends_the_root_and_app_there() {
     let built = built_page();
-    let served = Web::of(Placement::Placed(built.path().to_path_buf()), None).served(Router::new());
+    let served = serving(built.path(), None).served(Router::new());
     let sent = [
         ("/", "/app/"),
         ("/app", "/app/"),
@@ -122,19 +136,20 @@ async fn a_placed_page_answers_beneath_app_and_sends_the_root_and_app_there() {
 
 #[tokio::test]
 async fn a_page_not_placed_says_why_on_every_path() {
-    let url = "https://dl.example.org/web-1.tar.zst";
-    let placing = Web::of(Placement::Placing { url: url.into() }, None).served(Router::new());
+    let page = "the one the vote names";
+    let placing = Web::of(Placement::Placing { page: page.into() }, None).served(Router::new());
     let answer = asked(&placing, "pond.example.org", "/app/app.js").await;
     assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE);
-    assert!(answer.text().contains(url), "{}", answer.text());
+    assert!(answer.text().contains(page), "{}", answer.text());
     assert_eq!(answer.headers[header::CACHE_CONTROL], "no-cache");
     let failed = Placement::Failed {
-        url: url.into(),
-        reason: "the web app files at it are refused".into(),
+        page: page.into(),
+        reason: "its bytes are refused".into(),
     };
     let failed = Web::of(failed, None).served(Router::new());
     let answer = asked(&failed, "pond.example.org", "/app/").await;
     assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(answer.text().contains(page), "{}", answer.text());
     assert!(answer.text().contains("are refused"), "{}", answer.text());
     let unnamed = Web::unnamed().served(Router::new());
     let answer = asked(&unnamed, "pond.example.org", "/app/").await;
@@ -145,11 +160,7 @@ async fn a_page_not_placed_says_why_on_every_path() {
 async fn the_artifact_host_is_answered_by_its_loader_alone() {
     let built = built_page();
     let api = Router::new().route("/v1/status", get(|| async { "status" }));
-    let served = Web::of(
-        Placement::Placed(built.path().to_path_buf()),
-        Some(pairing()),
-    )
-    .served(api);
+    let served = serving(built.path(), Some(pairing())).served(api);
     let loader = [
         ("/", "the loader"),
         ("/index.html", "the loader"),
@@ -198,8 +209,8 @@ async fn an_artifact_host_with_no_policy_to_send_serves_nothing_of_the_loader() 
     std::fs::write(blank.path().join(LOADER).join(POLICY), "\n").unwrap();
     let placements = [
         Placement::Unnamed,
-        Placement::Placed(unsaid.path().to_path_buf()),
-        Placement::Placed(blank.path().to_path_buf()),
+        placed_at(unsaid.path(), "the one that says nothing"),
+        placed_at(blank.path(), "the one that says it blank"),
     ];
     for placement in placements {
         let served = Web::of(placement, Some(pairing())).served(Router::new());
@@ -212,6 +223,25 @@ async fn an_artifact_host_with_no_policy_to_send_serves_nothing_of_the_loader() 
                 "{path}"
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn a_page_placed_while_the_node_runs_brings_its_own_policy() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = Workspace::at(home.path().to_path_buf());
+    let web = Web::start(&workspace, None, Some(pairing()));
+    let served = web.served(Router::new());
+    for (byte, policy) in [(1, "default-src 'self'"), (2, PACKED_POLICY)] {
+        let page = packed(&[
+            (PAGE, "the page"),
+            ("artifact/index.html", "the loader"),
+            ("artifact/policy", policy),
+        ]);
+        web.place(archive(byte), page, "the one under test").await;
+        let answer = asked(&served, "artifact.example.org", "/").await;
+        assert_eq!(answer.text(), "the loader");
+        assert_eq!(answer.headers[header::CONTENT_SECURITY_POLICY], policy);
     }
 }
 
@@ -294,99 +324,138 @@ fn flags_name_the_pairing_over_the_file() {
 #[test]
 fn a_folder_page_is_placed_from_the_start_and_the_home_keeps_no_older_web_folder() {
     let home = tempfile::tempdir().unwrap();
-    let older = home.path().join(folder_of(&[1; 32]));
+    let older = home.path().join(folder_of(&archive(1)));
+    let half = home
+        .path()
+        .join(format!("{}.partx", folder_of(&archive(2))));
     std::fs::create_dir_all(&older).unwrap();
+    std::fs::create_dir_all(&half).unwrap();
     std::fs::create_dir_all(home.path().join(OLDER_FOLDER)).unwrap();
     std::fs::create_dir_all(home.path().join("web-notes")).unwrap();
     let built = built_page();
     let workspace = Workspace::at(home.path().to_path_buf());
-    let web = Web::start(
-        &workspace,
-        Some(&Page::Folder(built.path().to_path_buf())),
-        None,
-    );
-    assert_eq!(
-        web.placement(),
-        Placement::Placed(built.path().to_path_buf())
-    );
+    let web = Web::start(&workspace, Some(built.path()), None);
+    let page = format!("the folder {} this node was given", built.path().display());
+    assert_eq!(web.placement(), placed_at(built.path(), &page));
+    assert!(!web.takes_archives());
     assert!(!older.exists());
+    assert!(!half.exists());
     assert!(!home.path().join(OLDER_FOLDER).exists());
     assert!(home.path().join("web-notes").exists());
 }
 
 #[tokio::test]
-async fn an_archive_is_fetched_beside_the_start_checked_and_placed_in_the_folder_its_sum_names() {
+async fn an_archive_is_placed_with_the_copies_its_brotli_files_make_and_a_later_start_serves_it() {
     let home = tempfile::tempdir().unwrap();
     let workspace = Workspace::at(home.path().to_path_buf());
-    let older = home.path().join(folder_of(&[1; 32]));
-    std::fs::create_dir_all(&older).unwrap();
-    let bytes = packed(&[("index.html", "the page")]);
-    let sha256: [u8; 32] = sha2::Sha256::digest(&bytes).into();
-    let url = served_at(bytes).await;
-    let page = Page::Archive {
-        url: url.clone(),
-        sha256,
+    let mut tar = tar::Builder::new(Vec::new());
+    let files = [
+        ("index.html.br", "the page"),
+        ("lib/app.js.br", "the script"),
+    ];
+    for (path, text) in files {
+        let bytes = brotli(text);
+        let mut head = tar::Header::new_gnu();
+        head.set_size(bytes.len() as u64);
+        head.set_mode(0o644);
+        head.set_cksum();
+        tar.append_data(&mut head, path, &bytes[..]).unwrap();
+    }
+    let bytes = zstd::encode_all(&tar.into_inner().unwrap()[..], 0).unwrap();
+    let web = Web::start(&workspace, None, None);
+    assert_eq!(web.placement(), Placement::Unnamed);
+    web.awaits("the first");
+    let first = Placement::Placing {
+        page: "the first".into(),
     };
-    let web = Web::start(&workspace, Some(&page), None);
-    assert_eq!(web.placement(), Placement::Placing { url });
-    let folder = home.path().join(folder_of(&sha256));
-    assert_eq!(settled(&web).await, Placement::Placed(folder.clone()));
-    assert_eq!(
-        std::fs::read_to_string(folder.join(PAGE)).unwrap(),
-        "the page"
-    );
-    assert!(!older.exists());
-    let unreachable = Page::Archive {
-        url: "http://127.0.0.1:1/web.tar.zst".into(),
-        sha256,
-    };
-    let again = Web::start(&workspace, Some(&unreachable), None);
-    assert_eq!(again.placement(), Placement::Placed(folder));
+    assert_eq!(web.placement(), first);
+    web.place(archive(7), bytes, "the first").await;
+    let folder = home.path().join(folder_of(&archive(7)));
+    assert_eq!(web.placement(), placed_at(&folder, "the first"));
+    for (file, text) in [("index.html", "the page"), ("lib/app.js", "the script")] {
+        let plain = std::fs::read_to_string(folder.join(file)).unwrap();
+        assert_eq!(plain, text);
+        assert_eq!(gunzipped(&folder.join(format!("{file}.gz"))), text);
+        assert!(folder.join(format!("{file}.br")).is_file());
+    }
+    let again = Web::start(&workspace, None, None);
+    let before = placed_at(&folder, "the one this node served before");
+    assert_eq!(again.placement(), before);
+    assert!(!again.keeps(&archive(8), "the vote's"));
+    assert_eq!(again.placement(), before);
+    assert!(again.keeps(&archive(7), "the vote's"));
+    assert_eq!(again.placement(), placed_at(&folder, "the vote's"));
 }
 
 #[tokio::test]
-async fn an_archive_whose_bytes_are_not_the_ones_named_is_not_placed_and_says_why() {
+async fn a_page_stays_up_until_the_next_one_is_placed_whole() {
     let home = tempfile::tempdir().unwrap();
     let workspace = Workspace::at(home.path().to_path_buf());
-    let url = served_at(packed(&[("index.html", "the page")])).await;
-    let page = Page::Archive {
-        url: url.clone(),
-        sha256: [7; 32],
-    };
-    let web = Web::start(&workspace, Some(&page), None);
-    let Placement::Failed { url: from, reason } = settled(&web).await else {
-        panic!("bytes of another sum are not placed");
-    };
-    assert_eq!(from, url);
-    assert!(
-        reason.contains("are not the ones this build names"),
-        "{reason}"
-    );
-    assert!(!home.path().join(folder_of(&[7; 32])).exists());
+    let web = Web::start(&workspace, None, None);
+    let first = home.path().join(folder_of(&archive(1)));
+    let page = packed(&[(PAGE, "the first page")]);
+    web.place(archive(1), page, "the first").await;
+    let mut linked = tar::Builder::new(Vec::new());
+    let mut head = tar::Header::new_gnu();
+    head.set_entry_type(tar::EntryType::Symlink);
+    head.set_size(0);
+    linked.append_link(&mut head, PAGE, "/etc/hosts").unwrap();
+    let linked = zstd::encode_all(&linked.into_inner().unwrap()[..], 0).unwrap();
+    let bad = [
+        b"no archive".to_vec(),
+        packed(&[("app.js", "a script and no page")]),
+        packed(&[("index.html.br", "no brotli")]),
+        linked,
+    ];
+    for bytes in bad {
+        web.awaits("the bad one");
+        web.place(archive(2), bytes, "the bad one").await;
+        assert_eq!(web.placement(), placed_at(&first, "the first"));
+        assert!(!home.path().join(folder_of(&archive(2))).exists());
+    }
+    web.lacks("the bad one", "no node holds it");
+    assert_eq!(web.placement(), placed_at(&first, "the first"));
+    let page = packed(&[(PAGE, "the second page")]);
+    web.place(archive(2), page, "the second").await;
+    let second = home.path().join(folder_of(&archive(2)));
+    assert_eq!(web.placement(), placed_at(&second, "the second"));
+    assert!(!first.exists());
 }
 
 #[tokio::test]
-async fn an_archive_not_reached_is_not_placed_and_says_why() {
+async fn the_page_being_served_is_never_the_one_that_goes() {
     let home = tempfile::tempdir().unwrap();
     let workspace = Workspace::at(home.path().to_path_buf());
-    let url = "http://127.0.0.1:1/web.tar.zst".to_string();
-    let page = Page::Archive {
-        url: url.clone(),
-        sha256: [7; 32],
-    };
-    let web = Web::start(&workspace, Some(&page), None);
-    let Placement::Failed { url: from, reason } = settled(&web).await else {
-        panic!("an archive not reached is not placed");
-    };
-    assert_eq!(from, url);
-    assert!(reason.contains("not reached"), "{reason}");
+    let web = Web::start(&workspace, None, None);
+    let page = packed(&[(PAGE, "the first page")]);
+    web.place(archive(1), page, "the first").await;
+    let page = packed(&[(PAGE, "the second page")]);
+    let second = placed(home.path(), &archive(2), &page).unwrap();
+    web.leaves_the_rest(home.path());
+    assert!(home.path().join(folder_of(&archive(1))).exists());
+    assert!(!second.exists());
+}
+
+#[tokio::test]
+async fn a_node_with_no_page_says_which_one_it_could_not_place_and_why() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = Workspace::at(home.path().to_path_buf());
+    let web = Web::start(&workspace, None, None);
+    let bytes = packed(&[("app.js", "a script and no page")]);
+    web.place(archive(2), bytes, "the bad one").await;
+    let served = web.served(Router::new());
+    let answer = asked(&served, "pond.example.org", "/app/").await;
+    assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE);
+    let said = answer.text();
+    assert!(said.contains("the bad one"), "{said}");
+    assert!(said.contains("holds no index.html"), "{said}");
 }
 
 #[tokio::test]
 async fn the_page_keeps_the_routes_fallback_for_every_path_and_method_it_does_not_take() {
     let built = built_page();
     let routes = Router::new().fallback(|| async { (StatusCode::NOT_FOUND, "unrouted") });
-    let served = Web::of(Placement::Placed(built.path().to_path_buf()), None).served(routes);
+    let served = serving(built.path(), None).served(routes);
     let root = asked(&served, "pond.example.org", "/").await;
     assert_eq!(root.status, StatusCode::SEE_OTHER);
     assert_eq!(root.headers[header::LOCATION], "/app/");

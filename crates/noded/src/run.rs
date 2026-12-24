@@ -1123,6 +1123,7 @@ async fn start<E: Context>(
         },
         dir: workspace.dir().to_path_buf(),
         web,
+        voted_page: watch::Sender::new(node.host().adopted_web()?),
         activity,
         logs,
         shutdown,
@@ -1295,7 +1296,12 @@ async fn start<E: Context>(
         };
         move |_| crate::node_halo::running(daemon, kept)
     });
-    let mut tasks = vec![relayed, leading, dialing, node_halo];
+    let page = context.child("page").spawn({
+        let daemon = daemon.clone();
+        let voted = daemon.voted_page.subscribe();
+        move |_| crate::page::following(daemon.web.clone(), voted, daemon)
+    });
+    let mut tasks = vec![relayed, leading, dialing, node_halo, page];
     tasks.extend(preparing);
     if let Some((open, record)) = founding_open {
         let base = halo_node::reachable_base(http);
@@ -3143,6 +3149,7 @@ async fn readopted<E: Context>(
         tip.height,
         recorded_bundles(&node.host().source(), daemon.blobs.open())?,
     )?;
+    crate::page::told(&daemon.voted_page, node.host().adopted_web()?);
     let Some(consensus) = consensus.as_mut() else {
         return Ok(());
     };
@@ -3390,10 +3397,16 @@ async fn applied<E: Context>(
     phases.recording = lap.lap();
     announce(daemon, in_history, state_view, wrote.as_ref());
     phases.publishing += lap.lap();
-    let adopts_a_core = match &wrote {
-        Some(applied) => node.host().adopts_core(&applied.writes)?,
-        None => false,
+    let (adopts_a_core, adopts_a_web) = match &wrote {
+        Some(applied) => (
+            node.host().adopts_core(&applied.writes)?,
+            node.host().adopts_web(&applied.writes)?,
+        ),
+        None => (false, false),
     };
+    if adopts_a_web {
+        crate::page::told(&daemon.voted_page, node.host().adopted_web()?);
+    }
     if let Some(applied) = wrote {
         let blobs = node.host().role(role::BLOBS)?;
         let writes = applied.wrote(blobs).cloned();

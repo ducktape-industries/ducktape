@@ -14,7 +14,7 @@ mod recovery;
 pub use evidence::{Checkpoint, Origin, RulesBundle, Settlement, Verified};
 pub use fork::Fork;
 pub use ledger::Voted;
-pub(crate) use ledger::{Protocol, adopts_core};
+pub(crate) use ledger::{Protocol, adopted_web, adopts_core, adopts_web};
 pub use recovery::{Authority, Recovery};
 
 pub const OLDEST: u64 = Version::First as u64;

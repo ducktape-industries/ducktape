@@ -12,7 +12,7 @@ mod written;
 use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
 use std::num::{NonZeroU64, NonZeroUsize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use abi::carrier::{
@@ -465,7 +465,8 @@ struct RunArgs {
     #[arg(
         long,
         help = "the web app this node serves under /app, a folder; left out, `web` beside this binary, \
-                else the web app archive this build names, fetched beside the node's start"
+                else the one the network's validators voted for, or while a network names none, \
+                the one in the release channel's programs pack"
     )]
     web: Option<PathBuf>,
     #[arg(
@@ -878,6 +879,15 @@ enum VoteVerb {
         about = "decide the protocol schedule: an existing ledger's history once, then each next version"
     )]
     Protocol(ProtocolVote),
+    #[command(
+        about = "vote for any motion the live valset declares, as JSON, a file or stdin: \
+                 {\"web\": {\"archive\": {\"sha256\": \"<id>\"}}}"
+    )]
+    Motion {
+        motion: Option<PathBuf>,
+        #[arg(long, help = ROLLBACK)]
+        rollback: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -998,7 +1008,7 @@ const ROLLBACK: &str = "an explicit rollback: a programs Set may run code built 
 impl VoteVerb {
     fn rollback(&self) -> bool {
         match self {
-            VoteVerb::Role { rollback, .. } => *rollback,
+            VoteVerb::Role { rollback, .. } | VoteVerb::Motion { rollback, .. } => *rollback,
             VoteVerb::Programs(ProgramsVote::ScheduleOver { rollback, .. }) => *rollback,
             VoteVerb::Promote { .. }
             | VoteVerb::Demote { .. }
@@ -1345,7 +1355,7 @@ fn run(
 ) -> Result<(), Stopped> {
     let join = std::mem::take(&mut args.join);
     let programs = args.programs.take();
-    let page = page_of(args.web.take())?;
+    let page = own_page(args.web.take())?;
     let flags = args.settings();
     let joining = join.source.clone().filter(|_| !workspace.joined());
     if let Some(source) = joining {
@@ -1362,7 +1372,7 @@ fn run(
             workspace,
             code,
             programs,
-            page.as_ref(),
+            page.as_deref(),
             pairing.clone(),
             &flags,
             set_up_http,
@@ -1383,7 +1393,7 @@ fn run(
     Runner::new(runtime).start(|context| async move {
         let logs = Logs::install(&config.log)?;
         let mut signalled = Box::pin(signalled().sentence()?);
-        let web = noded::Web::start(workspace, page.as_ref(), pairing);
+        let web = noded::Web::start(workspace, page.as_deref(), pairing);
         for setting in &config.unread {
             tracing::warn!(target: "ducktape::node", event = "setting_unread", setting, "node.toml names a setting this build does not have");
         }
@@ -2204,7 +2214,23 @@ async fn motion(workspace: &Workspace, client: &Client, verb: VoteVerb) -> Resul
             let op = interface.encode_op(&set.op()?).sentence()?;
             voted(role::PROGRAMS.to_owned(), op)
         }
+        VoteVerb::Motion { motion, .. } => {
+            declared(serde_json::from_slice(&bytes(motion)?).sentence()?)?
+        }
     })
+}
+
+fn declared(json: serde_json::Value) -> Result<Motion, String> {
+    let role = match json.get("role") {
+        None => None,
+        Some(carried) => {
+            let (Some(role), Some(op)) = (carried["role"].as_str(), carried["op"].as_str()) else {
+                return Err("a role motion names its role and its op, the op as hex".to_owned());
+            };
+            Some((role.to_owned(), hex::decode(op).sentence()?))
+        }
+    };
+    Ok(Motion { json, role })
 }
 
 fn voted(role: String, op: Vec<u8>) -> Motion {
@@ -2282,7 +2308,7 @@ fn set_up_first(
     workspace: &Workspace,
     code: noded::SetupCode,
     programs: Option<PathBuf>,
-    page: Option<&noded::Page>,
+    page: Option<&Path>,
     pairing: Option<noded::Pairing>,
     flags: &Settings,
     activated: Option<std::net::TcpListener>,
@@ -2304,12 +2330,8 @@ fn set_up_first(
         Logs::install(&log)?;
         let mut signalled = Box::pin(signalled().sentence()?);
         let web = noded::Web::start(workspace, page, pairing);
-        let served = web.placement() != noded::Placement::Unnamed;
         let code_shown = code.to_string();
-        print!(
-            "{}",
-            waiting_to_be_set_up(&ink, &address, &code_shown, served)
-        );
+        print!("{}", waiting_to_be_set_up(&ink, &address, &code_shown));
         hold.serving().sentence()?;
         let setting_up = noded::set_up(
             Steady::new(context),
@@ -2379,21 +2401,14 @@ impl Ink {
     }
 }
 
-fn waiting_to_be_set_up(ink: &Ink, address: &str, code: &str, served: bool) -> String {
-    let opened = match served {
-        true => format!(
-            "  {}     {}\n\n  {}\n  {}\n",
-            ink.dim("Open"),
-            ink.bold(&format!("{address}/#setup={code}")),
-            "Open the link in a browser, or in the Ducktape app choose",
-            "Connect → Set up a new node and enter the address and the code.",
-        ),
-        false => format!(
-            "\n  {}\n  {}\n",
-            "In the Ducktape app, choose Connect → Set up a new node",
-            "and enter the address and the code.",
-        ),
-    };
+fn waiting_to_be_set_up(ink: &Ink, address: &str, code: &str) -> String {
+    let opened = format!(
+        "  {}     {}\n\n  {}\n  {}\n",
+        ink.dim("Open"),
+        ink.bold(&format!("{address}/#setup={code}")),
+        "Open the link in a browser, or in the Ducktape app choose",
+        "Connect → Set up a new node and enter the address and the code.",
+    );
     format!(
         "\n  {}\n\n  {}  {}\n  {}     {}\n{opened}  {}\n\n",
         ink.bold("ducktape · a new node, waiting to be set up"),
@@ -2405,30 +2420,14 @@ fn waiting_to_be_set_up(ink: &Ink, address: &str, code: &str, served: bool) -> S
     )
 }
 
-const WEB_URL: Option<&str> = option_env!("DUCKTAPE_WEB_URL");
-const WEB_SHA256: Option<&str> = option_env!("DUCKTAPE_WEB_SHA256");
-
-fn page_of(web: Option<PathBuf>) -> Result<Option<noded::Page>, String> {
-    if let Some(folder) = web {
-        return Ok(Some(noded::Page::Folder(folder)));
+fn own_page(web: Option<PathBuf>) -> Result<Option<PathBuf>, String> {
+    if web.is_some() {
+        return Ok(web);
     }
     let binary = std::env::current_exe().sentence()?;
     let beside = binary.parent().ok_or("the binary sits in no folder")?;
     let beside = beside.join("web");
-    if beside.is_dir() {
-        return Ok(Some(noded::Page::Folder(beside)));
-    }
-    let Some((url, sum)) = WEB_URL.zip(WEB_SHA256) else {
-        return Ok(None);
-    };
-    let sha256 = hex::decode(sum)
-        .ok()
-        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-        .ok_or("this build's web app checksum is not 32 bytes of hex")?;
-    Ok(Some(noded::Page::Archive {
-        url: url.to_owned(),
-        sha256,
-    }))
+    Ok(beside.is_dir().then_some(beside))
 }
 
 fn set_up_here(ink: &Ink, set_up: &noded::SetUp, key: &std::path::Path) -> String {
@@ -2878,6 +2877,37 @@ mod tests {
                 "next": { "version": 2, "from": 640 },
             } }))
         );
+    }
+
+    #[test]
+    fn a_motion_given_as_json_goes_as_said_and_a_role_motion_keeps_the_check_of_its_source() {
+        let args = ["ducktape", "vote", "motion", "web.json", "--rollback"];
+        let Verb::Vote(vote) = Cli::try_parse_from(args).unwrap().verb else {
+            panic!("not a vote");
+        };
+        assert!(vote.rollback());
+        assert!(matches!(
+            vote,
+            VoteVerb::Motion {
+                motion: Some(_),
+                ..
+            }
+        ));
+        let web = serde_json::json!({ "web": { "archive": { "sha256": "ab".repeat(32) } } });
+        let motion = super::declared(web.clone()).unwrap();
+        assert_eq!((motion.json, motion.role), (web, None));
+        let role =
+            |op: serde_json::Value| serde_json::json!({ "role": { "role": "programs", "op": op } });
+        let motion = super::declared(role("043c".into())).unwrap();
+        assert_eq!(motion.json, role("043c".into()));
+        assert_eq!(motion.role, Some(("programs".to_owned(), vec![4, 60])));
+        for unread in [
+            serde_json::json!("04g"),
+            serde_json::json!({ "utf8": "op" }),
+            serde_json::Value::Null,
+        ] {
+            assert!(super::declared(role(unread)).is_err());
+        }
     }
 
     #[test]

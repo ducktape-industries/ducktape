@@ -1,10 +1,12 @@
-//! The web app a node serves under `/app`, placed beside the node's start from a folder or the archive its build
-//! names, and the artifact loader the node's settings pair with its pages, answered on the artifact origin's host
+//! The web app a node serves under `/app`: its own folder, else the last archive placed whole beside the node's
+//! start, and the artifact loader the node's settings pair with its pages, answered on the artifact origin's host
 //! under the policy the web app packs beside it: what an artifact may load is the app's to say.
 use std::convert::Infallible;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use abi::BlobId;
 use axum::extract::{Request, State};
 use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
@@ -17,35 +19,31 @@ use tower::ServiceExt as _;
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::config::ArtifactSettings;
-use crate::{Error, Result, Settings, Workspace, archive};
+use crate::{Error, On as _, Result, Settings, Workspace, archive};
 
 const OLDER_FOLDER: &str = "web";
 const OLDER_PART: &str = "web.part";
 const FOLDER_PREFIX: &str = "web-";
+const PART: &str = ".part";
 const PAGE: &str = "index.html";
+const BROTLI_BUFFER: usize = 1 << 16;
 const WORKER: &str = "sw.js";
 const APP: &str = "/app";
 const LOADER: &str = "artifact";
 const POLICY: &str = "policy";
 const NOTHING_LOADS: HeaderValue = HeaderValue::from_static("default-src 'none'");
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Page {
-    Folder(PathBuf),
-    Archive { url: String, sha256: [u8; 32] },
-}
-
-/// Where the node's web app stands.
+/// Where the node's web app stands, with the words that say which page it is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Placement {
-    /// The build names no archive and the node was started with no folder.
+    /// The node has no page and none is named.
     Unnamed,
-    /// The archive at this URL is being fetched and checked.
-    Placing { url: String },
-    /// The folder the page is served from.
-    Placed(PathBuf),
-    /// The archive at this URL was not placed, for this reason.
-    Failed { url: String, reason: String },
+    /// The node has no page yet: this one is on its way.
+    Placing { page: String },
+    /// The folder this page is served from.
+    Placed { folder: PathBuf, page: String },
+    /// The node has no page: this one was not placed, for this reason.
+    Failed { page: String, reason: String },
 }
 
 /// An artifact origin and the page origins its loader takes messages from, with the host its requests name.
@@ -127,11 +125,13 @@ fn origin_of(named: &str) -> Result<(String, String)> {
     ))
 }
 
-/// The node's web app and artifact loader: the placement its page answers from and the pairing its loader answers with.
+/// The node's web app and artifact loader: the placement its page answers from, the folder an archive is placed in
+/// when the node has no page of its own, and the pairing its loader answers with.
 #[derive(Clone)]
 pub struct Web {
     placement: Arc<watch::Sender<Placement>>,
     pairing: Option<Arc<Pairing>>,
+    placed_in: Option<Arc<Path>>,
 }
 
 impl Web {
@@ -143,38 +143,107 @@ impl Web {
         Web {
             placement: Arc::new(watch::Sender::new(placement)),
             pairing: pairing.map(Arc::new),
+            placed_in: None,
         }
     }
 
-    pub fn start(workspace: &Workspace, page: Option<&Page>, pairing: Option<Pairing>) -> Web {
+    pub fn start(workspace: &Workspace, own: Option<&Path>, pairing: Option<Pairing>) -> Web {
         let dir = workspace.dir();
-        let (url, sha256) = match page {
-            None => return Web::of(Placement::Unnamed, pairing),
-            Some(Page::Folder(folder)) => {
-                left_behind(dir, None);
-                return Web::of(Placement::Placed(folder.clone()), pairing);
-            }
-            Some(Page::Archive { url, sha256 }) => (url.clone(), *sha256),
-        };
-        let name = folder_of(&sha256);
-        let sum = hex::encode(sha256);
-        let held = archive::unpacked(dir, &name).is_some_and(|kept| kept == sum);
-        if held {
-            left_behind(dir, Some(&name));
-            return Web::of(Placement::Placed(dir.join(name)), pairing);
+        let web = Web::of(Placement::Unnamed, pairing);
+        if let Some(folder) = own {
+            left_behind(dir, None);
+            let page = format!("the folder {} this node was given", folder.display());
+            web.serves(folder.to_path_buf(), page);
+            return web;
         }
-        let web = Web::of(Placement::Placing { url: url.clone() }, pairing);
-        tokio::spawn(placed(
-            web.placement.clone(),
-            dir.to_path_buf(),
-            url,
-            sha256,
-        ));
-        web
+        if let Some(folder) = last_placed(dir) {
+            web.serves(folder, "the one this node served before".to_owned());
+        }
+        Web {
+            placed_in: Some(dir.into()),
+            ..web
+        }
     }
 
     pub fn placement(&self) -> Placement {
         self.placement.borrow().clone()
+    }
+
+    pub fn placements(&self) -> watch::Receiver<Placement> {
+        self.placement.subscribe()
+    }
+
+    pub fn takes_archives(&self) -> bool {
+        self.placed_in.is_some()
+    }
+
+    fn has_a_page(&self) -> bool {
+        matches!(self.placement(), Placement::Placed { .. })
+    }
+
+    pub fn keeps(&self, archive: &BlobId, page: &str) -> bool {
+        let Placement::Placed { folder, .. } = self.placement() else {
+            return false;
+        };
+        let kept = folder.file_name() == Some(folder_of(archive).as_ref());
+        if kept {
+            self.serves(folder, page.to_owned());
+        }
+        kept
+    }
+
+    pub fn awaits(&self, page: &str) {
+        self.without_a_page(Placement::Placing {
+            page: page.to_owned(),
+        });
+    }
+
+    pub fn lacks(&self, page: &str, why: &str) {
+        let stays = self.has_a_page();
+        tracing::warn!(target: "ducktape::web", event = "web_unplaced", page, error = why, stays, "this web app is not placed: the node goes on with the page it has, or /app answers why it has none");
+        self.without_a_page(Placement::Failed {
+            page: page.to_owned(),
+            reason: why.to_owned(),
+        });
+    }
+
+    pub async fn place(&self, archive: BlobId, bytes: Vec<u8>, page: &str) {
+        let Some(dir) = self.placed_in.clone() else {
+            return;
+        };
+        let into = dir.clone();
+        let unpacking = tokio::task::spawn_blocking(move || placed(&into, &archive, &bytes));
+        match unpacking.await {
+            Ok(Ok(folder)) => self.serves(folder, page.to_owned()),
+            Ok(Err(error)) => return self.lacks(page, &error.to_string()),
+            Err(error) => return self.lacks(page, &error.to_string()),
+        }
+        let web = self.clone();
+        let leaving = tokio::task::spawn_blocking(move || web.leaves_the_rest(&dir));
+        leaving.await.ok();
+    }
+
+    fn leaves_the_rest(&self, dir: &Path) {
+        let Placement::Placed { folder, .. } = self.placement() else {
+            return;
+        };
+        left_behind(dir, folder.file_name().and_then(|name| name.to_str()));
+    }
+
+    fn serves(&self, folder: PathBuf, page: String) {
+        tracing::info!(target: "ducktape::web", event = "web_placed", page, folder = %folder.display(), "the node serves this web app");
+        self.placement
+            .send_replace(Placement::Placed { folder, page });
+    }
+
+    fn without_a_page(&self, placement: Placement) {
+        self.placement.send_if_modified(|now| {
+            let has_a_page = matches!(now, Placement::Placed { .. });
+            if !has_a_page {
+                *now = placement;
+            }
+            !has_a_page
+        });
     }
 
     pub fn artifact(&self) -> Option<&Artifact> {
@@ -209,45 +278,83 @@ impl Web {
     }
 }
 
-fn folder_of(sha256: &[u8; 32]) -> String {
-    format!("{FOLDER_PREFIX}{}", hex::encode(sha256))
+fn folder_of(archive: &BlobId) -> String {
+    format!("{FOLDER_PREFIX}{}", hex::encode(archive.digest()))
 }
 
-async fn placed(
-    placement: Arc<watch::Sender<Placement>>,
-    dir: PathBuf,
-    url: String,
-    sha256: [u8; 32],
-) {
-    let name = folder_of(&sha256);
-    let settled = match fetched_and_unpacked(&dir, &name, &url, &sha256).await {
-        Ok(folder) => {
-            left_behind(&dir, Some(&name));
-            tracing::info!(target: "ducktape::web", event = "web_placed", "the web app is placed");
-            Placement::Placed(folder)
-        }
-        Err(error) => {
-            tracing::warn!(target: "ducktape::web", event = "web_unplaced", %error, "the web app is not placed, so /app answers why");
-            Placement::Failed {
-                url,
-                reason: error.to_string(),
-            }
-        }
-    };
-    placement.send_replace(settled);
+fn last_placed(dir: &Path) -> Option<PathBuf> {
+    let whole = std::fs::read_dir(dir).ok()?.flatten().filter(|entry| {
+        let name = entry.file_name();
+        name.to_str().is_some_and(|name| is_whole(dir, name))
+    });
+    let placed_at = |entry: &std::fs::DirEntry| entry.metadata()?.modified();
+    whole
+        .max_by_key(|entry| placed_at(entry).ok())
+        .map(|entry| entry.path())
 }
 
-async fn fetched_and_unpacked(
-    dir: &Path,
-    name: &str,
-    url: &str,
-    sha256: &[u8; 32],
-) -> Result<PathBuf> {
-    let bytes = archive::fetched("web app files", url, sha256, |_, _| {}).await?;
-    let folder = dir.join(name);
-    let part = dir.join(format!("{name}.part"));
-    archive::unpacked_once(bytes, hex::encode(sha256), part, folder.clone()).await?;
+fn is_whole(dir: &Path, name: &str) -> bool {
+    let sum = name.strip_prefix(FOLDER_PREFIX);
+    sum.is_some_and(|sum| archive::unpacked(dir, name).as_deref() == Some(sum))
+}
+
+fn placed(dir: &Path, archive: &BlobId, bytes: &[u8]) -> Result<PathBuf> {
+    let name = folder_of(archive);
+    let folder = dir.join(&name);
+    if is_whole(dir, &name) {
+        return Ok(folder);
+    }
+    let part = tempfile::Builder::new()
+        .prefix(&format!("{name}{PART}"))
+        .tempdir_in(dir)
+        .on(dir.display())?;
+    let sum = hex::encode(archive.digest());
+    archive::unpack_once(bytes, &sum, part.path(), &folder, made_a_page)?;
     Ok(folder)
+}
+
+fn made_a_page(folder: &Path) -> Result<()> {
+    let packed = brotli_files_in(folder)?;
+    for brotli in packed {
+        plain_and_gzip_beside(&brotli).on(brotli.display())?;
+    }
+    match folder.join(PAGE).is_file() {
+        true => Ok(()),
+        false => Err(Error::Setup(format!("its archive holds no {PAGE}"))),
+    }
+}
+
+fn brotli_files_in(folder: &Path) -> Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(folder).on(folder.display())? {
+        let entry = entry.on(folder.display())?;
+        let path = entry.path();
+        let kind = entry.file_type().on(path.display())?;
+        if kind.is_symlink() {
+            return Err(Error::Setup(format!(
+                "its archive holds the link {}, which would serve a file of this computer",
+                entry.file_name().display()
+            )));
+        }
+        let is_brotli = path.extension().is_some_and(|extension| extension == "br");
+        if kind.is_dir() {
+            found.extend(brotli_files_in(&path)?);
+        } else if is_brotli {
+            found.push(path);
+        }
+    }
+    Ok(found)
+}
+
+fn plain_and_gzip_beside(brotli: &Path) -> std::io::Result<()> {
+    let packed = std::fs::read(brotli)?;
+    let mut plain = Vec::new();
+    brotli_decompressor::Decompressor::new(&packed[..], BROTLI_BUFFER).read_to_end(&mut plain)?;
+    std::fs::write(brotli.with_extension(""), &plain)?;
+    let gzip = std::fs::File::create(brotli.with_extension("gz"))?;
+    let mut gzip = flate2::write::GzEncoder::new(gzip, flate2::Compression::default());
+    gzip.write_all(&plain)?;
+    gzip.finish().map(drop)
 }
 
 fn left_behind(dir: &Path, kept: Option<&str>) {
@@ -261,7 +368,7 @@ fn left_behind(dir: &Path, kept: Option<&str>) {
         };
         let older = is_web_folder(name) && Some(name) != kept;
         if older {
-            std::fs::remove_dir_all(entry.path()).ok();
+            archive::removed(&entry.path());
         }
     }
 }
@@ -269,7 +376,9 @@ fn left_behind(dir: &Path, kept: Option<&str>) {
 fn is_web_folder(name: &str) -> bool {
     let named_by_its_sum = name
         .strip_prefix(FOLDER_PREFIX)
-        .is_some_and(|sum| sum.len() == 64 && sum.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        .and_then(|rest| rest.split(PART).next())
+        .and_then(|sum| hex::decode(sum).ok())
+        .is_some_and(|digest| matches!(digest.len(), 20 | 32));
     let older = name == OLDER_FOLDER || name == OLDER_PART;
     named_by_its_sum || older
 }
@@ -278,20 +387,20 @@ type Said = (StatusCode, String);
 
 fn placed_or_said(placement: Placement) -> std::result::Result<PathBuf, Said> {
     match placement {
-        Placement::Placed(folder) => Ok(folder),
-        Placement::Placing { url } => Err((
+        Placement::Placed { folder, .. } => Ok(folder),
+        Placement::Placing { page } => Err((
             StatusCode::SERVICE_UNAVAILABLE,
-            format!("this node is fetching its web app from {url}"),
+            format!("this node is taking its web app, {page}"),
         )),
-        Placement::Failed { url, reason } => Err((
+        Placement::Failed { page, reason } => Err((
             StatusCode::SERVICE_UNAVAILABLE,
             format!(
-                "this node did not place its web app from {url}: {reason}. It fetches it again when it next starts."
+                "this node has no web app: {page} was not placed: {reason}. It tries again when it next starts, or once the validators vote for another."
             ),
         )),
         Placement::Unnamed => Err((
             StatusCode::NOT_FOUND,
-            "this node serves no web app: its build names none and it was started with no --web folder".into(),
+            "this node serves no web app: it was started with no --web folder, and no network names it one".into(),
         )),
     }
 }

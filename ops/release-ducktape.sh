@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# A ducktape release's builds: `ops/release-ducktape.sh programs <out>` packs the programs a founding unpacks, offering the networks the file ANCHORS names, with the file COORDINATORS as the pack's `coordinators.toml`, and recording the commit that holds the two, `web <out>` packs the web app a node serves from the app checkout Forge pinned for this run, and `<target> <out>` builds the node and halo for one target, each stamped with the core commit it builds (DUCKTAPE_COMMIT), and ducktape-found, the founding CLI, from the app commit the web pack was built at (its app.commit), their paths neutral (ops/neutral-paths.sh) and checked in each binary. `founds <out>` founds a network with the node, the programs and the ducktape-found this release built, and fails when the founding does not finish.
+# A ducktape release's builds: `ops/release-ducktape.sh web <out>` packs the web app from the app checkout Forge pinned for this run, `programs <out>` packs the programs a founding unpacks with that web app beside them, offering the networks the file ANCHORS names, with the file COORDINATORS as the pack's `coordinators.toml`, and recording the commit that holds the two and the app commit of the web app, and `<target> <out>` builds the node and halo for one target, each stamped with the core commit it builds (DUCKTAPE_COMMIT), and ducktape-found, the founding CLI, from the same app checkout, their paths neutral (ops/neutral-paths.sh) and checked in each binary. `founds <out>` founds a network with the node, the programs and the ducktape-found this release built, and fails when the founding does not finish.
 # The release workflows run each in a check of its own; ops/README.md § A ducktape release says where the outputs are published.
 set -euo pipefail
 what=${1:?programs, web, founds, or the target triple to build for}
@@ -19,18 +19,22 @@ if [[ "$what" == programs ]]; then
   programs="${WORK:?the workflow inputs}/programs"
   recommends=$(dirname "${ANCHORS:?the file naming the networks this pack recommends}")
   founding="$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/founding"
+  web_sha=$(cat "${NEEDS:?the outputs of the web job}/web/web.sha256")
   make -C "$programs" -j"$(nproc)" wasm-founding
   cp "${COORDINATORS:?the file listing the coordinators a network founded from this pack starts with}" "$founding/coordinators.toml"
-  "$programs/tools/release-pack.sh" "$out" "$founding"
+  "$programs/tools/release-pack.sh" "$out" "$founding" "$NEEDS/web/web-$web_sha.tar.zst"
   core=$(git -C "$repo" rev-parse HEAD)
   core_time=$(git -C "$repo" show -s --format=%ct HEAD)
   anchors=$(git -C "$recommends" rev-parse HEAD)
   anchors_time=$(git -C "$recommends" show -s --format=%ct HEAD)
-  python3 - "$out/release.json" "$core" "$core_time" "$anchors" "$anchors_time" <<'PY'
+  page=$(cat "$NEEDS/web/app.commit")
+  page_time=$(cat "$NEEDS/web/app.time")
+  python3 - "$out/release.json" "$core" "$core_time" "$anchors" "$anchors_time" "$page" "$page_time" <<'PY'
 import json, sys
 written, core, core_time, anchors, anchors_time = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4], int(sys.argv[5])
+page, page_time = sys.argv[6], int(sys.argv[7])
 packed = json.load(open(written))
-record = {"commit": core, "time": core_time, **packed, "anchors": anchors, "anchors_time": anchors_time}
+record = {"commit": core, "time": core_time, **packed, "anchors": anchors, "anchors_time": anchors_time, "page": page, "page_time": page_time}
 open(written, "w").write(json.dumps(record) + "\n")
 PY
   exit 0
@@ -63,9 +67,8 @@ app=${WORK:?the workflow inputs}/app
 app_commit=$(git -C "$app" rev-parse HEAD)
 if [[ "$what" == web ]]; then
   "$app/ops/web/build.sh" "$scratch/page"
+  "$app/ops/web/pack.sh" "$scratch/page" "$out/web.tar.zst"
   dated=$(git -C "$app" show -s --format=%ct HEAD)
-  tar --sort=name --format=gnu --owner=0 --group=0 --numeric-owner --mtime="@$dated" \
-    -C "$scratch/page" -cf - . | zstd -q -19 -o "$out/web.tar.zst"
   sha=$(digest "$out/web.tar.zst" | cut -d' ' -f1)
   mv "$out/web.tar.zst" "$out/web-$sha.tar.zst"
   printf '%s\n' "$sha" > "$out/web.sha256"
@@ -81,15 +84,7 @@ case "$what" in
   aarch64-apple-darwin) platform=macos-aarch64 ;;
   *) echo "no release is built for $what" >&2; exit 1 ;;
 esac
-published=${DUCKTAPE_PUBLISHED:?the release channel the node founds from and fetches its web app under}
-web_sha=$(cat "${NEEDS:?the outputs of the web job}/web/web.sha256")
-export DUCKTAPE_WEB_URL="$published/web-$web_sha.tar.zst"
-export DUCKTAPE_WEB_SHA256="$web_sha"
-web_commit=$(cat "$NEEDS/web/app.commit")
-if [[ "$app_commit" != "$web_commit" ]]; then
-  echo "ducktape-found would use app $app_commit but the web pack uses $web_commit" >&2
-  exit 1
-fi
+published=${DUCKTAPE_PUBLISHED:?the release channel the node founds from}
 if [[ "$what" == *-linux-gnu ]]; then
   compiler="${TOOLCHAIN:?the toolchain folder}/bin/${what%%-*}-linux-gnu.2.28"
   triple=${what//-/_}
@@ -110,4 +105,4 @@ for binary in ducktape halo ducktape-found; do
   neutral_paths_check "$out/$name"
   (cd "$out" && digest "$name" > "$name.sha256")
 done
-echo "ducktape-$platform and halo-$platform of core $commit and ducktape-found-$platform of app $app_commit, founding from $published/release.json and fetching $DUCKTAPE_WEB_URL"
+echo "ducktape-$platform and halo-$platform of core $commit and ducktape-found-$platform of app $app_commit, founding from $published/release.json"

@@ -6,7 +6,7 @@ Everything here comes from the stable release channel, `https://dl.ducktape.indu
 
 ## From the app
 
-A person with the desktop app needs none of the steps below. Put `ducktape` on the computer that will host the network and run `ducktape --workspace DIR run` on a workspace that founded and joined nothing. It prints a setup code and the address it answers at, and, when its build carries the web app, a link that opens setup in a browser. In the app, Connect's "Set up a new node" takes that address and code. The steps below are the same founding with no app, answered by `ducktape-found` (app's `crates/found`), which runs the founding library the app runs.
+A person with the desktop app needs none of the steps below. Put `ducktape` on the computer that will host the network and run `ducktape --workspace DIR run` on a workspace that founded and joined nothing. It prints a setup code, the address it answers at, and a link that opens setup in a browser. In the app, Connect's "Set up a new node" takes that address and code. The steps below are the same founding with no app, answered by `ducktape-found` (app's `crates/found`), which runs the founding library the app runs.
 
 ## 1. Download the release
 

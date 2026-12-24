@@ -31,7 +31,7 @@ pub use logs::{Logs, RING};
 pub use open_files::raise_open_file_limit;
 pub use signal::{signalled, stop_asked, was_asked};
 pub use sockets::settle_sockets;
-pub use web::{Page, Pairing, Placement, Web};
+pub use web::{Pairing, Placement, Web};
 pub use workspace::{Descriptor, HaloNode, HaloOwner, RUNTIME, Workspace, coordinators_in};
 
 const PREFLIGHT_KEPT: std::time::Duration = std::time::Duration::from_secs(2 * 60 * 60);

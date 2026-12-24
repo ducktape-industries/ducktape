@@ -95,6 +95,10 @@ impl Online {
         }))
     }
 
+    pub fn release(&self) -> String {
+        self.0.release()
+    }
+
     pub fn fetch(&self) -> watch::Receiver<Fetch> {
         self.0.fetch.subscribe()
     }
@@ -296,6 +300,10 @@ impl Inner {
         aside
     }
 
+    fn release(&self) -> String {
+        format!("{}/{RELEASE}", self.published)
+    }
+
     async fn read(self: &Arc<Self>) -> Result<Arc<Release>, Refusal> {
         let inner = self.clone();
         let reading = async move {
@@ -308,7 +316,7 @@ impl Inner {
     }
 
     async fn released(&self) -> Result<Release, Refusal> {
-        let url = format!("{}/{RELEASE}", self.published);
+        let url = self.release();
         let unread = |what: &str, error: &dyn std::fmt::Display| {
             refused(format!("the release channel's {url}: {what}: {error}"))
         };

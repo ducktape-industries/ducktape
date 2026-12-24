@@ -46,21 +46,34 @@ pub fn unpacked(dir: &Path, name: &str) -> Option<String> {
     Some(kept.trim().to_owned())
 }
 
+pub fn removed(folder: &Path) {
+    std::fs::remove_file(folder.join(UNPACKED_SUM)).ok();
+    std::fs::remove_dir_all(folder).ok();
+}
+
 pub async fn unpacked_once(
     bytes: bytes::Bytes,
     sum: String,
     part: PathBuf,
     folder: PathBuf,
 ) -> Result<()> {
-    let unpacked = tokio::task::spawn_blocking(move || unpack_once(&bytes, &sum, &part, &folder));
+    let unpacked =
+        tokio::task::spawn_blocking(move || unpack_once(&bytes, &sum, &part, &folder, |_| Ok(())));
     unpacked
         .await
         .map_err(|error| Error::Setup(error.to_string()))?
 }
 
-pub fn unpack_once(archive: &[u8], sum: &str, part: &Path, folder: &Path) -> Result<()> {
+pub fn unpack_once(
+    archive: &[u8],
+    sum: &str,
+    part: &Path,
+    folder: &Path,
+    finish: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
     std::fs::remove_dir_all(part).ok();
     let unpacked = unpack_into(archive, sum, part)
+        .and_then(|()| finish(part))
         .and_then(|()| whole::place(part, folder));
     std::fs::remove_dir_all(part).ok();
     let whole =

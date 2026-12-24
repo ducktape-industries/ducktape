@@ -156,6 +156,43 @@ fn a_put_is_staged_from_the_catalog_code_it_names_and_refused_for_any_other() {
 }
 
 #[test]
+fn the_pack_lists_every_blob_it_holds_under_the_kind_it_names_and_stages_it_as_that_kind() {
+    let named = "[[blobs]]\nname = \"pictures\"\nkind = \"picture\"\nfile = \"pictures.tar\"\n";
+    let dir = folder(&format!("{CATALOG}{named}"));
+    std::fs::write(dir.path().join("pictures.tar"), b"pictures").unwrap();
+    std::fs::write(dir.path().join("compute.halo.wasm"), b"guest").unwrap();
+    let shelf = super::Shelf::read(dir.path()).unwrap();
+    let ask = |after: Option<String>, limit| crate::wire::CatalogAsk { after, limit };
+    let first = shelf.pack(&ask(None, 6)).unwrap();
+    assert_eq!(first.next.as_deref(), Some("lens"));
+    let rest = shelf.pack(&ask(first.next, 100)).unwrap();
+    let packed: Vec<_> = (rest.packed.iter())
+        .map(|held| held.read().unwrap())
+        .collect();
+    let listed: Vec<(&str, &str)> = (packed.iter())
+        .map(|held| (held.name.as_str(), held.kind.as_str()))
+        .collect();
+    let pictures = ("pictures", "picture");
+    assert_eq!(listed, [("compute.halo.wasm", host::CODE_KIND), pictures]);
+    assert_eq!(rest.next, None);
+    let framed = blob::frame("picture", b"pictures").unwrap();
+    let entry = blob::contract::Entry::of(&framed).unwrap();
+    assert_eq!(packed[1].blob, entry.id);
+    assert_eq!(
+        shelf.framed_for(std::slice::from_ref(&entry)).unwrap(),
+        framed
+    );
+    let as_code = blob::contract::Entry {
+        kind: host::CODE_KIND.to_owned(),
+        ..entry
+    };
+    assert_eq!(
+        shelf.framed_for(&[as_code]).unwrap_err().reason,
+        abi::reason::NOT_FOUND
+    );
+}
+
+#[test]
 fn the_catalog_answers_a_page_at_a_time_in_its_own_order() {
     let dir = folder(CATALOG);
     let shelf = super::Shelf::read(dir.path()).unwrap();

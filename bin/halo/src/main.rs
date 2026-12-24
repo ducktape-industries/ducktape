@@ -9,7 +9,7 @@ use clap::{Parser, Subcommand};
 use halo_node::process::{Bootstrap, Ended, RunBy};
 use node_home::adopted::{self, Role};
 use node_home::service::{self, LOG, Unit};
-use node_home::{Holder, Page, Settings, Workspace};
+use node_home::{Holder, Settings, Workspace};
 
 #[derive(Parser)]
 #[command(
@@ -180,7 +180,6 @@ fn execute(cli: Cli) -> Result<(), Ended> {
             halo_node::process::coordinate(&workspace, &flags, &hold)
         }
         None => {
-            let page = cli.web.map(Page::Folder);
             let handed = service::handed()?;
             let hold = match handed.hold {
                 Some(hold) => workspace.handed_hold(hold),
@@ -189,7 +188,7 @@ fn execute(cli: Cli) -> Result<(), Ended> {
             .map_err(said)?;
             halo_node::process::run(
                 &workspace,
-                page.as_ref(),
+                cli.web.as_deref(),
                 &flags,
                 &bootstrap,
                 handed.http,

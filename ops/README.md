@@ -20,9 +20,12 @@ folder's contents as a zstd tar named by its sha256,
 platform's check builds `ducktape` with `DUCKTAPE_PUBLISHED`
 (`https://dl.ducktape.industries/ducktape`) naming the channel it founds from, and stamps `ducktape` and `halo` with `DUCKTAPE_COMMIT` and `DUCKTAPE_COMMIT_TIME`,
 the core commit it builds, which their `--version` and the node's `/v1/health`
-name. The `web` check packs the web app as a zstd tar named by
-its sha256, `web-<sha256>.tar.zst`, and each build names it in `DUCKTAPE_WEB_URL`
-and `DUCKTAPE_WEB_SHA256`. `ops/release-ducktape.sh` is each step. It makes
+name. No build carries the web app or names one: the `web` check packs it as a
+zstd tar named by its sha256, `web-<sha256>.tar.zst`, and the `programs` check,
+which waits on it, puts that archive in the pack as `web.tar.zst`, where a
+founding finds it (README § Found a network). A running network takes a new web
+app by its validators' vote, with no release here.
+`ops/release-ducktape.sh` is each step. It makes
 one mktemp folder under `TMPDIR` (named in its template: macOS's bare `mktemp -d`
 ignores `TMPDIR` for the user temp folder) before any step runs, points `CARGO_TARGET_DIR` and
 `ZIG_GLOBAL_CACHE_DIR` into it and uses Forge's checkouts under `$WORK`,
@@ -30,10 +33,9 @@ so every release compiles cold and rests on no build another check left in the
 compute machine's build cache, which keeps one line per requester. It removes
 that folder when it exits, passed or failed, so no step leaves its build in the
 machine's `TMPDIR`; only `<out>` keeps what it made.
-Each platform step checks that its pinned app matches the commit the `web`
-check wrote to `app.commit` and builds `ducktape-found`, the
-founding CLI (app `crates/found`), from it, so the CLI and the web app a
-release carries come from one app commit. The node they found on comes from
+Each platform step builds `ducktape-found`, the founding CLI (app
+`crates/found`), from the app commit Forge pinned for the whole run, the one the
+`web` check packs. The node they found on comes from
 core's commit and the programs it founds from programs' commit, so `founds`
 founds a network with the three the release built, to the founding's end: when
 it does not finish, nothing is published. It never takes the pack the channel
@@ -53,8 +55,8 @@ changing what is built.
 
 | check | runs on | output |
 |---|---|---|
-| `programs` | a compute machine (forge's CI, toolchain `rust-1.96.1`) | `programs-<sha256>.tar.zst`, `programs.sha256`, `release.json` (this core commit and its time, the programs commit and pack name of the pack it made, and the commit and time of the repository whose files name the networks the pack recommends and its coordinators, `anchors` and `anchors_time`: the workflow's `ANCHORS` and `COORDINATORS`, tools `release/anchors.toml` and `release/coordinators.toml`) |
-| `web` | a compute machine, with the host's `brotli` | `web-<sha256>.tar.zst` (app `ops/web/build.sh` at the pinned app commit), `web.sha256`, `app.time` (its commit time), `app.commit` (the app commit it packed, which each platform check builds `ducktape-found` from) |
+| `programs` | a compute machine (forge's CI, toolchain `rust-1.96.1`) | `programs-<sha256>.tar.zst`, `programs.sha256`, `release.json` (this core commit and its time, the programs commit and pack name of the pack it made, the commit and time of the repository whose files name the networks the pack recommends and its coordinators, `anchors` and `anchors_time`: the workflow's `ANCHORS` and `COORDINATORS`, tools `release/anchors.toml` and `release/coordinators.toml`, and the app commit and time its web app was built from, `page` and `page_time`) |
+| `web` | a compute machine, with the host's `brotli` | `web-<sha256>.tar.zst` (app `ops/web/build.sh` and `ops/web/pack.sh` at the pinned app commit), `web.sha256`, `app.time` (its commit time), `app.commit` (the app commit it packed) |
 | `linux-x86_64` | a compute machine, linked by the toolchain's zig against glibc 2.28 (`<toolchain>/bin/x86_64-linux-gnu.2.28-cc`, `toolchain/install`), so it runs on any glibc from 2.28 on | `ducktape-linux-x86_64` and `halo-linux-x86_64` (the halo binary, `halo-bin`), each with its `.sha256`, either of which runs as git-remote-duck when called by that name; `ducktape-found-linux-x86_64` (the founding CLI, app `crates/found`) with its `.sha256` |
 | `linux-aarch64` | a compute machine, built the same way against glibc 2.28 (`<toolchain>/bin/aarch64-linux-gnu.2.28-cc`) | `ducktape-linux-aarch64`, `halo-linux-aarch64` and `ducktape-found-linux-aarch64`, each with its `.sha256` |
 | `macos-aarch64` | a Mac: a compute run confined by Seatbelt, wanting `mac-release` for stable and `mac-development` for development, so no stable waits behind a development build | `ducktape-macos-aarch64`, `halo-macos-aarch64` and `ducktape-found-macos-aarch64`, each with its `.sha256` |
@@ -65,11 +67,14 @@ The four Linux checks that build name no label: forge asks compute for a run wit
 
 A compute run reads none of its machine user's home, so a host's `git duck login` is invisible to it. Each of those four checks names, in its own env instead (`GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_0`, `GIT_CONFIG_VALUE_0`), the node app's and programs' `duck://` dependencies come from, which git-remote-duck reads for cargo, so any compute machine builds a release with no git config of its own.
 
-`mirror` records core (`commit`, `time`), app (`app`, `app_time`) and what the
-pack was made from: programs (`programs`, `programs_time`) and the networks it
-recommends and its coordinators (`anchors`, `anchors_time`). Stable never mixes a stale input with a newer one.
-An advance of either core or app replaces the web pack and platform binaries
-together, and an advance of either programs or the repository that names those networks and coordinators replaces the pack. Only those two replace just the founding pack. `ducktape.industries/start` links
+`mirror` records what the binaries were built from, core (`commit`, `time`) and app
+(`app`, `app_time`), and what the pack was made from: programs (`programs`,
+`programs_time`), the networks it recommends and its coordinators (`anchors`, `anchors_time`) and the app its
+web app was built from (`page`, `page_time`). Stable never mixes a stale input with a newer one.
+An advance of either core or app replaces the platform binaries. An advance of programs,
+the repository that names those networks and coordinators or the page replaces the pack and uploads the web archive it
+holds beside it. Every web archive stays published by its sha256, so a network can vote
+for an earlier one. `ducktape.industries/start` links
 each binary at `DUCKTAPE_PUBLISHED` by those names.
 
 The stable release's `mirror` runs with `CHANNEL` `stable` and uploads under
@@ -88,7 +93,7 @@ programs' `main` and builds the node for each platform, as the stable release
 does, with `DUCKTAPE_PUBLISHED` naming that channel, and mirrors with `CHANNEL`
 `development`. A change that lands in programs alone reaches the channel with
 core's next push. The mirror puts each part up only over an older one: the pack by
-`release.json`'s `programs_time` and `anchors_time` together, the binaries by `time` and `app_time` together. Its `release.json`
+`release.json`'s `programs_time`, `anchors_time` and `page_time` together, the binaries by `time` and `app_time` together. Its `release.json`
 keeps the newer of each, so a node build never puts back an older pack.
 
 ## A network's node on Kubernetes
@@ -101,9 +106,8 @@ A network's move to a new core follows `node-roll/README.md`: what is published,
   release is of core `COMMIT`, fetches its `linux-x86_64` ducktape, checks it
   against the sha256 the record names, and builds `k8s/Containerfile`, which
   puts that binary on Debian trixie. The node runs exactly what every other
-  downloader of the release runs, and the web app archive its build names
-  (`DUCKTAPE_WEB_URL`) is the one it serves, so a core commit reaches the
-  cluster only once a release of it is published. It pushes the image to
+  downloader of the release runs, so a core commit reaches the cluster only
+  once a release of it is published. It pushes the image to
   the registry on the cluster node (`DEPLOY_NODE`, the `user@host` ssh
   reaches it at, whose registry listens at its `127.0.0.1:5000`), and applies
   `k8s/network.yaml`: the namespace `NETWORK` and the claim `home`, whose

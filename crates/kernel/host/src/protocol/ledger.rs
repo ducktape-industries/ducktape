@@ -2,6 +2,7 @@
 //! back to the trusted decision. A running node already checked the previous link. A ledger
 //! founded before a founding wrote its start takes the import its validators vote as it is written.
 use abi::protocol::{Adoption, CORES, Core, LATEST, START, Start, change_key, core_key};
+use abi::web::{WEB, Web};
 use state::{View, Writes};
 
 use super::{Activation, Error, Founding, Result, Schedule, Settlement, Verified};
@@ -288,6 +289,19 @@ pub(crate) fn adopts_core(view: &View<'_>, writes: &Writes) -> Result<bool> {
     Ok(written.keys().any(|key| key.starts_with(cores)))
 }
 
+pub(crate) fn adopted_web(view: &View<'_>) -> Result<Option<abi::open::Open<Web>>> {
+    let place = place(view)?;
+    Ok(view
+        .get(&place, WEB.as_bytes())?
+        .map(abi::open::Open::carried))
+}
+
+pub(crate) fn adopts_web(view: &View<'_>, writes: &Writes) -> Result<bool> {
+    let place = place(view)?;
+    let written = writes.programs.get(&place);
+    Ok(written.is_some_and(|written| written.contains_key(WEB.as_bytes())))
+}
+
 fn change(view: &View<'_>, place: &str, from: u64) -> Result<Adoption> {
     let bytes = view
         .get(place, &change_key(from))?
@@ -335,8 +349,53 @@ fn linked(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use abi::{BlobId, Roles};
+    use state::{Overlay, Storage};
+
     use super::*;
     use abi::protocol::Upgrade;
+
+    #[test]
+    fn the_web_app_a_vote_adopted_is_read_and_heard_at_the_place_the_validators_program_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(dir.path()).unwrap();
+        let mut overlay = Overlay::default();
+        let roles: Roles = [(abi::role::VALIDATORS, "validators-now")]
+            .into_iter()
+            .collect();
+        overlay.set(NETWORK, namespace::ROLES.to_vec(), abi::encode(&roles));
+        overlay.set(
+            NETWORK,
+            namespace::place("validators-now"),
+            b"valset".to_vec(),
+        );
+        assert_eq!(
+            adopted_web(&View::new(&storage, vec![&overlay])).unwrap(),
+            None
+        );
+        let web = Web {
+            archive: BlobId::Sha256([2; 32]),
+            before: Some(BlobId::Sha256([1; 32])),
+        };
+        let grown = [abi::encode(&web), abi::encode(&7u64)].concat();
+        overlay.set("valset", WEB.as_bytes().to_vec(), grown);
+        let view = View::new(&storage, vec![&overlay]);
+        let named = adopted_web(&view).unwrap().unwrap();
+        assert_eq!(named.read(), Some(web));
+        let wrote = |program: &str, key: &str| {
+            let written = BTreeMap::from([(key.as_bytes().to_vec(), Some(Vec::new()))]);
+            let writes = Writes {
+                programs: BTreeMap::from([(program.to_owned(), written)]),
+                local: BTreeMap::new(),
+            };
+            adopts_web(&view, &writes).unwrap()
+        };
+        assert!(wrote("valset", WEB));
+        assert!(!wrote("valset", LATEST));
+        assert!(!wrote("chat", WEB));
+    }
 
     #[test]
     fn inherited_history_changes_at_the_decision_not_the_network_name() {

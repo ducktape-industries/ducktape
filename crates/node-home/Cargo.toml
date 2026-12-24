@@ -9,10 +9,12 @@ abi = { workspace = true }
 arc-swap = { workspace = true }
 axum = { version = "0.8" }
 borsh = { workspace = true }
+brotli-decompressor = "6"
 bytes = "1"
 commonware-codec = { workspace = true }
 commonware-cryptography = { workspace = true }
 ducklink = { workspace = true }
+flate2 = "1"
 hex = "0.4"
 libc = "0.2"
 node-client = { workspace = true }

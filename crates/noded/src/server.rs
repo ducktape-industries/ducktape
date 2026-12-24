@@ -39,8 +39,8 @@ use crate::turns::Asker;
 use crate::wire::{
     Admin, BlockAsk, Blocks, CORE_KIND, CatalogAsk, CatalogPage, ConsentAsk, Consented, CoreAsk,
     CoreOffer, FactsAsk, FactsPage, Finalized, Follow, Located, MissingAsk, MissingPage, Network,
-    Page, PartPut, Play, Query, SOCKET_PROTOCOL, SUBMIT_BODY_BYTES, Submit, Submitted, TxAsk,
-    TxFind, TxFound, TxPage, TxRange, Writes, route,
+    PackPage, Page, PartPut, Play, Query, SOCKET_PROTOCOL, SUBMIT_BODY_BYTES, Submit, Submitted,
+    TxAsk, TxFind, TxFound, TxPage, TxRange, Writes, route,
 };
 use crate::{Context, Daemon};
 
@@ -246,6 +246,7 @@ fn api<E: Context>(daemon: &Arc<Daemon<E>>) -> Router<Arc<Daemon<E>>> {
         .route(route::BLOBS_ZSTD, post(blobs_zstd::<E>))
         .route(route::BLOBS_HELD, post(blobs_held::<E>))
         .route(route::BLOBS_MISSING, post(blobs_missing::<E>))
+        .route(route::PACK, post(pack::<E>))
         .route(route::CORE, post(core_offered::<E>));
     let blob_reads = judged_blobs(daemon, blob_reads);
     let chain_reads = Router::new()
@@ -1229,13 +1230,36 @@ async fn catalog<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<Catalog
         Ok(asked) => asked,
         Err(refusal) => return Reply::Refused(refusal),
     };
-    let shelf = match &asked.after {
-        None => ctx.catalog().newest().await,
-        Some(_) => ctx.catalog().listed().await,
-    };
-    match shelf.and_then(|shelf| shelf.page(&asked)) {
+    match shelf_for(&ctx, &asked)
+        .await
+        .and_then(|shelf| shelf.page(&asked))
+    {
         Ok(page) => Reply::Answered(page),
         Err(refusal) => Reply::Refused(refusal),
+    }
+}
+
+async fn pack<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<PackPage> {
+    let asked: CatalogAsk = match abi::decode(&body) {
+        Ok(asked) => asked,
+        Err(refusal) => return Reply::Refused(refusal),
+    };
+    match shelf_for(&ctx, &asked)
+        .await
+        .and_then(|shelf| shelf.pack(&asked))
+    {
+        Ok(page) => Reply::Answered(page),
+        Err(refusal) => Reply::Refused(refusal),
+    }
+}
+
+async fn shelf_for<E: Context>(
+    ctx: &Ctx<E>,
+    asked: &CatalogAsk,
+) -> Result<Arc<crate::catalog::Shelf>, Refusal> {
+    match &asked.after {
+        None => ctx.catalog().newest().await,
+        Some(_) => ctx.catalog().listed().await,
     }
 }
 

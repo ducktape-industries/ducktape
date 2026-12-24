@@ -1566,6 +1566,14 @@ where
         self.protocol.voted(&self.view(Layer::Confirmed))
     }
 
+    pub fn adopted_web(&self) -> Result<Option<abi::open::Open<abi::web::Web>>> {
+        protocol::adopted_web(&self.view(Layer::Confirmed))
+    }
+
+    pub fn adopts_web(&self, writes: &Writes) -> Result<bool> {
+        protocol::adopts_web(&self.view(Layer::Confirmed), writes)
+    }
+
     pub fn adopts_core(&self, writes: &Writes) -> Result<bool> {
         protocol::adopts_core(&self.view(Layer::Confirmed), writes)
     }

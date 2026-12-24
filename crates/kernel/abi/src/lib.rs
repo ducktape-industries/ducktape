@@ -16,6 +16,7 @@ pub mod section;
 pub mod session;
 pub mod version;
 pub mod view_sign;
+pub mod web;
 
 pub type ProgramId = String;
 

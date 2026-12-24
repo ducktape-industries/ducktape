@@ -2,6 +2,7 @@
 //! API on its HTTP port, in a process of its own (`key <hex>`, then `http <url>`, on stdout) or in a
 //! host's process; or `halo coordinate`, a coordinator on its UDP port alone.
 use std::net::{SocketAddr, TcpListener, UdpSocket};
+use std::path::Path;
 use std::sync::Arc;
 
 use commonware_cryptography::Signer as _;
@@ -10,7 +11,7 @@ use commonware_runtime::tokio::{Config, Runner};
 use futures::channel::oneshot;
 use futures::future::BoxFuture;
 use node_home::adopted::{self, Role, Stayed};
-use node_home::{End, HaloNode, Hold, Holder, Logs, Page, Settings, Workspace};
+use node_home::{End, HaloNode, Hold, Holder, Logs, Settings, Workspace};
 
 use crate::reach::Source;
 
@@ -238,7 +239,7 @@ fn said(error: impl std::fmt::Display) -> String {
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     workspace: &Workspace,
-    page: Option<&Page>,
+    page: Option<&Path>,
     flags: &Settings,
     bootstrap: &Bootstrap,
     http: Option<TcpListener>,
@@ -261,7 +262,7 @@ pub fn run(
 #[allow(clippy::too_many_arguments)]
 fn served(
     workspace: &Workspace,
-    page: Option<&Page>,
+    page: Option<&Path>,
     flags: &Settings,
     bootstrap: &Bootstrap,
     http: Option<TcpListener>,

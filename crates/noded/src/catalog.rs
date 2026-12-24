@@ -1,16 +1,17 @@
 //! The programs a programs archive offers (`catalog.toml` beside its founding file): what each
 //! needs, which ones a network does not run without, the founding a founder's picks make of
-//! them, and each one's code as the blob a later Set names.
+//! them, and everything the archive holds as the blobs a network keeps it as, each under its kind.
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use abi::Refusal;
+use abi::open::Open;
 use serde::Deserialize;
 
 use crate::founding::{Blob, Founding, Listed, Program};
 use crate::wire::{
-    CatalogAsk, CatalogPage, Offered, OnboardingAsk, OnboardingFile, OnboardingPage, Shape,
-    ShapesAsk,
+    CatalogAsk, CatalogPage, Offered, OnboardingAsk, OnboardingFile, OnboardingPage, PackPage,
+    Packed, Shape, ShapesAsk,
 };
 use crate::{Error, Result};
 
@@ -24,6 +25,8 @@ const MANIFESTS: [&str; 2] = ["agent-ready.toml", "founding.toml"];
 #[derive(Debug, Deserialize)]
 pub struct Catalog {
     programs: Vec<Entry>,
+    #[serde(default)]
+    blobs: Vec<Beside>,
     #[serde(skip)]
     base: PathBuf,
 }
@@ -41,6 +44,40 @@ struct Entry {
     needs: Vec<String>,
     #[serde(default)]
     view: bool,
+}
+
+/// A file of the archive that is no program's code, by the name and the kind the archive gives it.
+#[derive(Clone, Debug, Deserialize)]
+struct Beside {
+    name: String,
+    kind: String,
+    file: PathBuf,
+}
+
+struct Held {
+    name: String,
+    entry: blob::contract::Entry,
+    path: PathBuf,
+}
+
+impl Held {
+    fn of(name: String, kind: &str, path: PathBuf) -> Result<Held> {
+        let bytes = std::fs::read(&path)
+            .map_err(|error| Error::Setup(format!("{}: {error}", path.display())))?;
+        let framed = blob::frame(kind, &bytes).map_err(Error::Refused)?;
+        let entry = blob::contract::Entry::of(&framed)
+            .ok_or_else(|| Error::Setup(format!("{name}'s framed bytes do not parse")))?;
+        Ok(Held { name, entry, path })
+    }
+
+    fn packed(&self) -> Packed {
+        Packed {
+            name: self.name.clone(),
+            kind: self.entry.kind.clone(),
+            blob: self.entry.id,
+            len: self.entry.len,
+        }
+    }
 }
 
 impl Entry {
@@ -82,21 +119,23 @@ pub fn shapes_in(folder: &Path, asked: &ShapesAsk) -> Result<Vec<Shape>> {
 pub struct Shelf {
     folder: PathBuf,
     offered: Vec<Offered>,
-    codes: Vec<(blob::contract::Entry, PathBuf)>,
+    held: Vec<Held>,
     onboarding: Vec<OnboardingFile>,
 }
 
 impl Shelf {
     pub fn read(folder: &Path) -> Result<Shelf> {
         let listed = Listed::read(&manifest(folder)?)?;
-        let shelved = Catalog::read(folder)?.shelved(&listed)?;
-        let (offered, mut codes): (Vec<Offered>, Vec<_>) = shelved.into_iter().unzip();
-        codes.extend(guests(folder)?);
+        let catalog = Catalog::read(folder)?;
+        let shelved = catalog.shelved(&listed)?;
+        let (offered, mut held): (Vec<Offered>, Vec<Held>) = shelved.into_iter().unzip();
+        held.extend(guests(folder)?);
+        held.extend(catalog.beside()?);
         let onboarding = crate::onboarding::read(folder)?;
         Ok(Shelf {
             folder: folder.to_owned(),
             offered,
-            codes,
+            held,
             onboarding,
         })
     }
@@ -106,29 +145,15 @@ impl Shelf {
     }
 
     pub fn page(&self, asked: &CatalogAsk) -> std::result::Result<CatalogPage, Refusal> {
-        let start = match &asked.after {
-            Some(after) => {
-                let at = (self.offered.iter())
-                    .position(|offered| offered.id == *after)
-                    .ok_or_else(|| {
-                        Refusal::new(
-                            abi::reason::STALE,
-                            format!(
-                                "the catalog this node offers now lists no {after}: list it again from its first page"
-                            ),
-                        )
-                    })?;
-                at + 1
-            }
-            None => 0,
-        };
-        let offered: Vec<Offered> = (self.offered.iter().skip(start))
-            .take(asked.limit as usize)
-            .cloned()
-            .collect();
-        let more = start + offered.len() < self.offered.len();
-        let next = offered.last().filter(|_| more).map(|last| last.id.clone());
+        let (listed, next) = paged(&self.offered, |offered| &offered.id, asked)?;
+        let offered = listed.to_vec();
         Ok(CatalogPage { offered, next })
+    }
+
+    pub fn pack(&self, asked: &CatalogAsk) -> std::result::Result<PackPage, Refusal> {
+        let (listed, next) = paged(&self.held, |held| &held.name, asked)?;
+        let packed = listed.iter().map(|held| Open::of(&held.packed())).collect();
+        Ok(PackPage { packed, next })
     }
 
     pub fn onboarding(&self, asked: &OnboardingAsk) -> OnboardingPage {
@@ -148,42 +173,62 @@ impl Shelf {
     ) -> std::result::Result<Vec<Vec<u8>>, Refusal> {
         let mut framed = Vec::new();
         for wanted in asked {
-            let Some((_, path)) = self.codes.iter().find(|(entry, _)| entry == wanted) else {
+            let Some(held) = self.held.iter().find(|held| held.entry == *wanted) else {
                 return Err(Refusal::new(
                     abi::reason::NOT_FOUND,
-                    format!("the catalog holds no code {:?}", wanted.id),
+                    format!("this node's pack holds no {} {:?}", wanted.kind, wanted.id),
                 ));
             };
-            let code = std::fs::read(path).map_err(|error| {
+            let bytes = std::fs::read(&held.path).map_err(|error| {
                 Refusal::new(
                     abi::reason::NOT_FOUND,
-                    format!("{}: {error}", path.display()),
+                    format!("{}: {error}", held.path.display()),
                 )
             })?;
-            framed.push(blob::frame(host::CODE_KIND, &code)?);
+            framed.push(blob::frame(&held.entry.kind, &bytes)?);
         }
         Ok(framed)
     }
 }
 
-fn guests(folder: &Path) -> Result<Vec<(blob::contract::Entry, PathBuf)>> {
+fn paged<'a, T>(
+    listed: &'a [T],
+    named: impl Fn(&T) -> &String,
+    asked: &CatalogAsk,
+) -> std::result::Result<(&'a [T], Option<String>), Refusal> {
+    let rest = match &asked.after {
+        Some(after) => {
+            let at = listed
+                .iter()
+                .position(|one| named(one) == after)
+                .ok_or_else(|| {
+                    Refusal::new(
+                        abi::reason::STALE,
+                        format!(
+                            "the catalog this node offers now lists no {after}: list it again from its first page"
+                        ),
+                    )
+                })?;
+            &listed[at + 1..]
+        }
+        None => listed,
+    };
+    let page = &rest[..rest.len().min(asked.limit as usize)];
+    let more = page.len() < rest.len();
+    let next = page.last().filter(|_| more).map(|last| named(last).clone());
+    Ok((page, next))
+}
+
+fn guests(folder: &Path) -> Result<Vec<Held>> {
     let mut guests = Vec::new();
     for entry in std::fs::read_dir(folder)? {
-        let path = entry?.path();
-        let guest = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.ends_with(GUEST));
-        if !guest {
-            continue;
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(GUEST) {
+            guests.push(Held::of(name, host::CODE_KIND, entry.path())?);
         }
-        let framed =
-            blob::frame(host::CODE_KIND, &std::fs::read(&path)?).map_err(Error::Refused)?;
-        let code = blob::contract::Entry::of(&framed).ok_or_else(|| {
-            Error::Setup(format!("{}'s framed code does not parse", path.display()))
-        })?;
-        guests.push((code, path));
     }
+    guests.sort_by(|one, other| one.name.cmp(&other.name));
     Ok(guests)
 }
 
@@ -193,6 +238,7 @@ impl Catalog {
         if !path.exists() {
             return Ok(Catalog {
                 programs: Vec::new(),
+                blobs: Vec::new(),
                 base: folder.to_path_buf(),
             });
         }
@@ -234,17 +280,19 @@ impl Catalog {
         needed
     }
 
-    fn shelved(&self, listed: &Listed) -> Result<Vec<(Offered, (blob::contract::Entry, PathBuf))>> {
+    fn beside(&self) -> Result<Vec<Held>> {
+        let blobs = self.blobs.iter();
+        blobs
+            .map(|blob| Held::of(blob.name.clone(), &blob.kind, self.base.join(&blob.file)))
+            .collect()
+    }
+
+    fn shelved(&self, listed: &Listed) -> Result<Vec<(Offered, Held)>> {
         self.programs
             .iter()
             .map(|entry| {
                 let path = self.base.join(&entry.code);
-                let framed =
-                    blob::frame(host::CODE_KIND, &std::fs::read(&path)?).map_err(Error::Refused)?;
-                let code = blob::contract::Entry::of(&framed).ok_or_else(|| {
-                    Error::Setup(format!("{}'s framed code does not parse", entry.id))
-                })?;
-                let shelved = (code.clone(), path);
+                let held = Held::of(entry.id.clone(), host::CODE_KIND, path)?;
                 let params = match &entry.params {
                     Some(path) => std::fs::read(self.base.join(path))?,
                     None => Vec::new(),
@@ -265,11 +313,11 @@ impl Catalog {
                     required: entry.required(),
                     needs: self.needs_of(&entry.id).into_iter().collect(),
                     needed_by,
-                    code: code.id,
-                    code_len: code.len,
+                    code: held.entry.id,
+                    code_len: held.entry.len,
                     params,
                 };
-                Ok((offered, shelved))
+                Ok((offered, held))
             })
             .collect()
     }

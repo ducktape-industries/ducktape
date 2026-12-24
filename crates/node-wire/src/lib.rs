@@ -82,6 +82,7 @@ pub mod route {
     pub const PROGRAMS: &str = "/v1/programs";
     pub const CATALOG: &str = "/v1/catalog";
     pub const CATALOG_PUT: &str = "/v1/catalog/put";
+    pub const PACK: &str = "/v1/pack";
     pub const CORE: &str = "/v1/core";
     pub const CONSENT: &str = "/v1/consent";
     /// `/v1/changes/<program>[?keys]`: a websocket of each block's writes
@@ -592,6 +593,21 @@ pub struct Offered {
     pub code: abi::BlobId,
     pub code_len: u64,
     pub params: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct PackPage {
+    pub packed: Vec<abi::open::Open<Packed>>,
+    pub next: Option<String>,
+}
+
+/// One blob the node's programs pack holds, by the pack's name for it and under the kind a network keeps it as.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct Packed {
+    pub name: String,
+    pub kind: String,
+    pub blob: abi::BlobId,
+    pub len: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]

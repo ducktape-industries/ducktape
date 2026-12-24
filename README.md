@@ -896,13 +896,21 @@ after founding, with
 its brotli and gzip copies: a path beneath `/app` that names no file reads
 `index.html`, `/app/artifact/` answers nothing, and every answer carries
 `Cache-Control: no-cache`. It is `--web DIR`, else `web` beside the binary,
-else the web app archive the build names (`DUCKTAPE_WEB_URL` and
-`DUCKTAPE_WEB_SHA256`, a zstd tar). The node listens first and fetches that
-archive beside its start into the workspace's `web-<sha256>` folder, which a
-later start finds in place; until it is placed, `/app` answers 503 with where
-it is fetched from, and once a fetch fails, 503 with why, until the next start
-fetches it again. The node never serves a folder another sha256 names, and
-removes the older ones. `--artifact-origin URL` and `--artifact-page URL`, once
+else the archive the network's validators voted for (valset's `web`, a blob of
+kind `web`), which every node takes from the network's blobs and serves with no
+restart, so a new web app needs no node release. A node of a network that voted
+for none, and one waiting to be set up, takes `web.tar.zst` each time it starts
+from the programs pack a founding would read (`--programs`, else the release
+channel's newest), and serves the page it had until then; the founding votes
+for that same page. An archive is a zstd tar holding a brotli copy of
+each file (`<file>.br`), of which the node makes the file and its gzip copy, and
+holds no link. The node listens first and unpacks it into the workspace's
+`web-<digest>` folder, which a later start finds in place. The page before stays
+up until the next one is unpacked whole, so an archive that never arrives, or
+holds no `index.html`, takes no page down. The log says which page is served and
+where it came from (`web_placed`), and which was not placed and why
+(`web_unplaced`); a node with no page answers `/app` 503 with the same words.
+`--artifact-origin URL` and `--artifact-page URL`, once
 for each page (`node.toml` `[artifact]` `origin` and `pages`), pair an artifact
 origin with the pages that open artifacts: a request naming the artifact
 origin's host gets only the artifact loader, `/`, `/index.html` and `/sw.js`
@@ -910,7 +918,7 @@ from the web app's `artifact/` and `/pages`, the page origins as JSON, each answ
 under the Content-Security-Policy in that folder's `policy`, which the web app's build
 writes; a page with no such file has nothing of its loader served, and `GET /v1/artifact` answers the pairing
 (borsh `Option<Artifact>`), which the page reads to open artifacts only where
-its own origin is paired. While a web app is named, the node prints
+its own origin is paired. The node prints
 `<URL>/#setup=<code>`, which opens setup in the browser. The code is kept in the
 workspace's `setup-code` (readable by its owner alone) until the node is founded or
 joined, so a restart waits under the same code. Each ask and answer there is
@@ -1280,6 +1288,9 @@ validator votes that same file before the height it requests (`--requested`, by
 default past the next two epoch openings). `ducktape vote protocol upgrade
 --previous-version <v> --previous-from <height> --next-version <v> --next-from
 <height>` adopts the next version over the activation in force.
+`ducktape vote motion [<file>]` votes for any motion the live valset declares, given as JSON
+in the file or on stdin and read by that schema, so a motion valset gains needs
+no newer `ducktape`: `{"web": {"archive": {"sha256": "<id>"}}}` puts up a web app.
 A node supports a block at height h only from the schedule the decisions that
 can govern h left. Valset's lead puts a decision taken at block a in force no
 earlier than the block after the next epoch opening, so the node waits until its
@@ -1360,7 +1371,7 @@ prints the op's hex, encoded through the node's live programs schema, and sends
 nothing). Before it signs a programs vote that Sets
 or Publishes a program, `ducktape vote` reads live Sources and refuses code whose stamped commit
 does not descend from the one live under that name, as the Compare of the program in the `forge` role tells;
-`--rollback` (on `vote role` and `vote programs schedule-over`) also passes code
+`--rollback` (on `vote role`, `vote motion` and `vote programs schedule-over`) also passes code
 built from an ancestor of it, and never divergent or unprovable code. A network
 that binds no program to the `forge` role, or whose forge holds no repository of the
 stamped name (one founded with another network's builds), can't read that lineage, so
@@ -1892,11 +1903,15 @@ and, unless the workspace's `apps` folder already holds it, downloads the
 `programs-<sha256>.tar.zst` it names, refusing one whose bytes are not that
 sha256; later pages read the same pack. So every node, founded, joined or
 started from a genesis, offers the apps its channel publishes, and a halo
-answers them from its source, as every `/v1` read. `/v1/catalog/put` takes a
+answers them from its source, as every `/v1` read. `/v1/pack` takes the same ask and answers a
+`PackPage { packed, next }` of every blob that pack holds, each an `Open<Packed>` (`docs/growing-shapes.md`) with
+its name, its kind, its id and its framed length: each program's and view's code and each halo guest's (`*.halo.wasm`), of kind `program`,
+then what `catalog.toml` lists under `[[blobs]]` (`name`, `kind`, `file`), such as the web app, of kind
+`web`. `/v1/catalog/put` takes a
 signed blobs `Put` as `/v1/blob/put` does, without the bytes: the node stages
-each named blob from the code of the pack it last listed, or one of kind `core`
-from what `/v1/core` took, refusing a blob it does not hold and a put that names
-one twice, and pools the frame. `/v1/consent` takes a frame addressed to `$consent`
+each named blob from the pack it last listed, or one of kind `core`
+from what `/v1/core` took, refusing one it does not hold under the kind named and
+a put that names one twice, and pools the frame. `/v1/consent` takes a frame addressed to `$consent`
 carrying a borsh `ConsentAsk { account, generation, expires_at }`, signed by the
 node's own key (any other key refused `unauthorized`), and
 answers `Consented { key, proof }`: the consent (identity's `Admission` under its

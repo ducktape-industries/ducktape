@@ -352,7 +352,8 @@ fn placed_in(dir: &std::path::Path, code: &str) -> (String, String) {
     let name = named(&packed);
     let sum = name["programs-".len()..name.len() - ".tar.zst".len()].to_owned();
     let part = dir.join(format!("{sum}.part9"));
-    crate::archive::unpack_once(&packed, &sum, &part, &dir.join(&sum)).unwrap();
+    let folder = dir.join(&sum);
+    crate::archive::unpack_once(&packed, &sum, &part, &folder, |_| Ok(())).unwrap();
     (name, sum)
 }
 
@@ -381,9 +382,13 @@ fn an_unpack_of_a_pack_already_whole_drops_its_own_part_and_keeps_the_folder() {
     let dir = workspace.path();
     let packed = pack("code of chat");
     let folder = dir.join("sum");
-    crate::archive::unpack_once(&packed, "sum", &dir.join("sum.part0"), &folder).unwrap();
+    let unpack = |part: &str| {
+        let part = dir.join(part);
+        crate::archive::unpack_once(&packed, "sum", &part, &folder, |_| Ok(())).unwrap();
+    };
+    unpack("sum.part0");
     std::fs::write(folder.join("first"), "").unwrap();
-    crate::archive::unpack_once(&packed, "sum", &dir.join("sum.part1"), &folder).unwrap();
+    unpack("sum.part1");
     assert!(folder.join("first").is_file());
     assert!(folder.join("chat.wasm").is_file());
     assert!(!dir.join("sum.part0").exists());
