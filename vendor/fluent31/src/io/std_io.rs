@@ -7,6 +7,8 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 
+#[cfg(target_os = "linux")]
+use super::ReadReq;
 use super::{DbFile, Io};
 use crate::error::Result;
 
@@ -31,6 +33,20 @@ impl DbFile for StdFile {
 
     fn read_exact_at(&self, off: u64, buf: &mut [u8]) -> Result<()> {
         Ok(self.f.read_exact_at(buf, off)?)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_many(&self, reqs: &mut [ReadReq]) -> Result<()> {
+        use std::os::fd::AsRawFd;
+        for r in reqs.iter() {
+            let (off, len) = (r.off as i64, r.buf.len() as i64);
+            // SAFETY: the call names a range of a file this holds open and takes no memory.
+            unsafe { libc::posix_fadvise(self.f.as_raw_fd(), off, len, libc::POSIX_FADV_WILLNEED) };
+        }
+        for r in reqs {
+            self.read_exact_at(r.off, &mut r.buf)?;
+        }
+        Ok(())
     }
 
     fn append(&self, data: &[u8]) -> Result<u64> {

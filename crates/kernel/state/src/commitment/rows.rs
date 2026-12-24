@@ -85,12 +85,25 @@ impl Index {
     }
 
     pub fn chain(&self, key: u64) -> Result<Option<Vec<u64>>> {
-        let row = self.reads.raw(&self.key(CHAIN, key))?;
-        let row = row.unwrap_or_default();
-        let (places, rest) = row.as_chunks::<8>();
-        let reads = rest.is_empty();
-        Ok(reads.then(|| places.iter().copied().map(u64::from_le_bytes).collect()))
+        Ok(places(self.reads.raw(&self.key(CHAIN, key))?))
     }
+
+    fn chains(&self, keys: &[u64]) -> Result<Option<Vec<Vec<u64>>>> {
+        let keys: Vec<Vec<u8>> = keys.iter().map(|key| self.key(CHAIN, *key)).collect();
+        Ok(self
+            .reads
+            .raw_many(&keys)?
+            .into_iter()
+            .map(places)
+            .collect())
+    }
+}
+
+fn places(row: Option<Vec<u8>>) -> Option<Vec<u64>> {
+    let row = row.unwrap_or_default();
+    let (places, rest) = row.as_chunks::<8>();
+    let reads = rest.is_empty();
+    reads.then(|| places.iter().copied().map(u64::from_le_bytes).collect())
 }
 
 #[derive(Clone)]
@@ -119,9 +132,9 @@ impl Rows {
         self.index.header()
     }
 
-    pub fn chain(&self, key: u64) -> Result<Vec<u64>> {
-        let chain = self.index.chain(key)?;
-        chain.ok_or_else(|| self.unread("a key's row ends inside a place"))
+    pub fn chains(&self, keys: &[u64]) -> Result<Vec<Vec<u64>>> {
+        let chains = self.index.chains(keys)?;
+        chains.ok_or_else(|| self.unread("a key's row ends inside a place"))
     }
 
     pub fn unread(&self, why: &str) -> Error {

@@ -28,7 +28,7 @@ use crate::io::{self, Io};
 use crate::iter::DbIterator;
 use crate::manifest::{self, ManifestData, PinInfo, RunMeta};
 use crate::memtable::Memtable;
-use crate::table::{Table, TableBuilder};
+use crate::table::{Found, Table, TableBuilder};
 use crate::txn::Txn;
 use crate::types::{
     decode_repr, encode_inline, encode_ptr, make_ikey, validate_user_key, ReprRef, SeqNo,
@@ -380,10 +380,29 @@ impl DbInner {
     pub fn get_at_seq(&self, key: &[u8], seq: SeqNo) -> Result<Option<Vec<u8>>> {
         let view = self.read_view();
         let seq = seq.min(view.visible);
-        match view.get_versioned(key, seq)? {
-            None => Ok(None),
-            Some((ValueKind::Delete, _, _)) => Ok(None),
-            Some((ValueKind::Put, _, repr)) => Ok(Some(self.resolve_repr(&view, key, &repr)?)),
+        let found = view.get_versioned(key, seq)?;
+        self.value_of(&view, key, found)
+    }
+
+    pub fn get_many_at_seq(&self, keys: &[&[u8]], seq: SeqNo) -> Result<Vec<Option<Vec<u8>>>> {
+        let view = self.read_view();
+        let seq = seq.min(view.visible);
+        let found = view.get_many_versioned(keys, seq)?;
+        keys.iter()
+            .zip(found)
+            .map(|(key, found)| self.value_of(&view, key, found))
+            .collect()
+    }
+
+    fn value_of(
+        &self,
+        view: &ReadView,
+        key: &[u8],
+        found: Option<Found>,
+    ) -> Result<Option<Vec<u8>>> {
+        match found {
+            None | Some((ValueKind::Delete, _, _)) => Ok(None),
+            Some((ValueKind::Put, _, repr)) => Ok(Some(self.resolve_repr(view, key, &repr)?)),
         }
     }
 
@@ -1539,6 +1558,11 @@ impl Db {
         self.inner.get_at_seq(key, MAX_SEQNO)
     }
 
+    pub fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Vec<u8>>>> {
+        keys.iter().try_for_each(|key| validate_user_key(key))?;
+        self.inner.get_many_at_seq(keys, MAX_SEQNO)
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             db: self.inner.clone(),
@@ -1574,6 +1598,11 @@ impl Db {
     pub fn get_at(&self, key: &[u8], snap: &Snapshot) -> Result<Option<Vec<u8>>> {
         validate_user_key(key)?;
         self.inner.get_at_seq(key, snap.seq)
+    }
+
+    pub fn get_many_at(&self, keys: &[&[u8]], snap: &Snapshot) -> Result<Vec<Option<Vec<u8>>>> {
+        keys.iter().try_for_each(|key| validate_user_key(key))?;
+        self.inner.get_many_at_seq(keys, snap.seq)
     }
 
     /// Forward or reverse iterator over `[lo, hi)` at the current visible

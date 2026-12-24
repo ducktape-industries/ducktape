@@ -169,9 +169,8 @@ fn an_index_cut_between_two_steps_names_no_size_and_the_next_is_the_one_never_cu
         let open = |context| Engine::open(context, config("cut"));
         let held = |rows: &Rows| {
             let header = rows.header().unwrap().unwrap();
-            let keys = 0..HEIGHTS * 4;
-            let chains = keys.map(|key| rows.chain(prefix(&apart(key))).unwrap());
-            let chains: Vec<_> = chains.collect();
+            let keys: Vec<u64> = (0..HEIGHTS * 4).map(|key| prefix(&apart(key))).collect();
+            let chains = rows.chains(&keys).unwrap();
             (header, rows.chunks(header).unwrap(), chains)
         };
         let mut engine = open(context.child("source")).await.unwrap();

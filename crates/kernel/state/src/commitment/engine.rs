@@ -296,11 +296,12 @@ impl<E: Context> Engine<E> {
             };
             floor = last + 1;
             let read = self.log.read_many(&hinted).await?;
+            let held = active.held(&hinted, &read)?;
             for (at, op) in hinted.into_iter().zip(read) {
                 let Op::Update(key, value) = op else {
                     continue;
                 };
-                let still = !moves.contains_key(&key) && active.holds(&key, at)?;
+                let still = !moves.contains_key(&key) && held.contains(&at);
                 if !still {
                     continue;
                 }
@@ -333,6 +334,7 @@ impl<E: Context> Engine<E> {
         let size = self.log.size();
         let active = self.active.as_mut().ok_or(Error::Unindexed)?;
         active.extend_to(size);
+        active.touch(planned.moves.keys())?;
         for (key, moved) in &planned.moves {
             active.moved(key, moved.from, moved.to)?;
         }

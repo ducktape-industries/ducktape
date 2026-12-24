@@ -16,7 +16,7 @@ use crate::error::Result;
 use crate::iter::InternalIterator;
 use crate::manifest::RunMeta;
 use crate::memtable::Memtable;
-use crate::table::{Table, TableIter, TableStats};
+use crate::table::{Found, Table, TableIter, TableStats};
 use crate::types::{cmp_ikey, SeqNo, ValueKind, MAX_SEQNO};
 use crate::vlog::VlogFileHandle;
 
@@ -94,11 +94,28 @@ impl Run {
         Ok(starts_by_ukey.then_some(t))
     }
 
-    pub fn get(&self, ukey: &[u8], seq: SeqNo) -> Result<Option<(ValueKind, SeqNo, Vec<u8>)>> {
+    pub fn get(&self, ukey: &[u8], seq: SeqNo) -> Result<Option<Found>> {
         match self.fragment_for(ukey)? {
             Some(t) => t.table.get(ukey, seq),
             None => Ok(None),
         }
+    }
+
+    pub fn get_many(&self, ukeys: &[&[u8]], seq: SeqNo) -> Result<Vec<Option<Found>>> {
+        let mut asked: BTreeMap<u64, (&Arc<TableHandle>, Vec<usize>)> = BTreeMap::new();
+        for (at, ukey) in ukeys.iter().enumerate() {
+            if let Some(t) = self.fragment_for(ukey)? {
+                asked.entry(t.id).or_insert((t, Vec::new())).1.push(at);
+            }
+        }
+        let mut found = vec![None; ukeys.len()];
+        for (t, places) in asked.into_values() {
+            let of_table: Vec<&[u8]> = places.iter().map(|at| ukeys[*at]).collect();
+            for (at, hit) in places.iter().zip(t.table.get_many(&of_table, seq)?) {
+                found[*at] = hit;
+            }
+        }
+        Ok(found)
     }
 
     pub fn may_contain_ukey(&self, ukey: &[u8]) -> Result<bool> {
@@ -255,7 +272,7 @@ impl Version {
         self.levels.iter().flat_map(|l| l.iter())
     }
 
-    pub fn get(&self, ukey: &[u8], seq: SeqNo) -> Result<Option<(ValueKind, SeqNo, Vec<u8>)>> {
+    pub fn get(&self, ukey: &[u8], seq: SeqNo) -> Result<Option<Found>> {
         for run in self.runs_newest_first() {
             if let Some(hit) = run.get(ukey, seq)? {
                 return Ok(Some(hit));
@@ -291,20 +308,33 @@ impl ReadView {
     }
 
     /// Newest version of `ukey` with `seqno <= seq` across the whole view.
-    pub fn get_versioned(
-        &self,
-        ukey: &[u8],
-        seq: SeqNo,
-    ) -> Result<Option<(ValueKind, SeqNo, Vec<u8>)>> {
-        if let Some(hit) = self.mem.get(ukey, seq) {
-            return Ok(Some(hit));
+    pub fn get_versioned(&self, ukey: &[u8], seq: SeqNo) -> Result<Option<Found>> {
+        match self.in_memory(ukey, seq) {
+            Some(hit) => Ok(Some(hit)),
+            None => self.version.get(ukey, seq),
         }
-        for imm in &self.imms {
-            if let Some(hit) = imm.get(ukey, seq) {
-                return Ok(Some(hit));
+    }
+
+    pub fn get_many_versioned(&self, ukeys: &[&[u8]], seq: SeqNo) -> Result<Vec<Option<Found>>> {
+        let mut found: Vec<Option<Found>> =
+            ukeys.iter().map(|ukey| self.in_memory(ukey, seq)).collect();
+        for run in self.version.runs_newest_first() {
+            let left: Vec<usize> = (0..ukeys.len()).filter(|at| found[*at].is_none()).collect();
+            if left.is_empty() {
+                break;
+            }
+            let asked: Vec<&[u8]> = left.iter().map(|at| ukeys[*at]).collect();
+            for (at, hit) in left.into_iter().zip(run.get_many(&asked, seq)?) {
+                found[at] = hit;
             }
         }
-        self.version.get(ukey, seq)
+        Ok(found)
+    }
+
+    fn in_memory(&self, ukey: &[u8], seq: SeqNo) -> Option<Found> {
+        self.mem
+            .get(ukey, seq)
+            .or_else(|| self.imms.iter().find_map(|imm| imm.get(ukey, seq)))
     }
 
     pub fn may_point_at_or_behind(&self, vlog_file: u64, offset: u64) -> Result<bool> {

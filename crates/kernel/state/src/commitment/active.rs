@@ -1,7 +1,6 @@
 //! Which operations of a commitment's log are active: where each key's latest write lies, and a bit
 //! per location the log holds. A key's place is found in the store's rows by its digest's first
 //! eight bytes, so the log tells apart keys that share them.
-use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use commonware_cryptography::sha256::Digest;
@@ -132,25 +131,39 @@ impl Active {
         }
     }
 
-    fn chain(&self, key: &Digest) -> Result<Vec<u64>> {
-        let prefix = prefix(key);
-        match self.changed.get(&prefix) {
-            Some(chain) => Ok(chain.now.clone()),
-            None => self.rows.chain(prefix),
+    fn written<'a>(
+        &self,
+        keys: impl IntoIterator<Item = &'a Digest>,
+    ) -> Result<Vec<(u64, Vec<u64>)>> {
+        let prefixes: BTreeSet<u64> = keys
+            .into_iter()
+            .map(prefix)
+            .filter(|prefix| !self.changed.contains_key(prefix))
+            .collect();
+        let prefixes: Vec<u64> = prefixes.into_iter().collect();
+        let chains = self.rows.chains(&prefixes)?;
+        Ok(prefixes.into_iter().zip(chains).collect())
+    }
+
+    fn places<'a>(&self, keys: impl Iterator<Item = &'a Digest> + Clone) -> Result<BTreeSet<u64>> {
+        let written = self.written(keys.clone())?;
+        let changed = keys.filter_map(|key| self.changed.get(&prefix(key)));
+        let changed = changed.flat_map(|chain| chain.now.iter().copied());
+        let written = written.into_iter().flat_map(|(_, places)| places);
+        Ok(changed.chain(written).collect())
+    }
+
+    pub fn touch<'a>(&mut self, keys: impl IntoIterator<Item = &'a Digest>) -> Result<()> {
+        for (prefix, written) in self.written(keys)? {
+            let now = written.clone();
+            self.changed.insert(prefix, Chain { written, now });
         }
+        Ok(())
     }
 
     fn touched(&mut self, key: &Digest) -> Result<&mut Vec<u64>> {
-        let prefix = prefix(key);
-        let chain = match self.changed.entry(prefix) {
-            Entry::Occupied(held) => held.into_mut(),
-            Entry::Vacant(empty) => {
-                let written = self.rows.chain(prefix)?;
-                let now = written.clone();
-                empty.insert(Chain { written, now })
-            }
-        };
-        Ok(&mut chain.now)
+        let chain = self.changed.get_mut(&prefix(key));
+        Ok(&mut chain.ok_or(Error::Unindexed)?.now)
     }
 
     pub async fn locate<E: Context>(
@@ -158,11 +171,7 @@ impl Active {
         log: &Log<E>,
         keys: &BTreeSet<Digest>,
     ) -> Result<BTreeMap<u64, Digest>> {
-        let mut candidates = BTreeSet::new();
-        for key in keys {
-            candidates.extend(self.chain(key)?);
-        }
-        let candidates: Vec<u64> = candidates.into_iter().collect();
+        let candidates: Vec<u64> = self.places(keys.iter())?.into_iter().collect();
         let ops = log.read_many(&candidates).await?;
         let located = candidates.into_iter().zip(ops);
         Ok(located
@@ -173,8 +182,17 @@ impl Active {
             .collect())
     }
 
-    pub fn holds(&self, key: &Digest, at: u64) -> Result<bool> {
-        Ok(self.chain(key)?.contains(&at))
+    pub fn held(&self, places: &[u64], ops: &[Op]) -> Result<BTreeSet<u64>> {
+        let keys = ops.iter().filter_map(|op| match op {
+            Op::Update(key, _) => Some(key),
+            Op::Delete(_) | Op::Commit(..) => None,
+        });
+        let named = self.places(keys)?;
+        Ok(places
+            .iter()
+            .copied()
+            .filter(|at| named.contains(at))
+            .collect())
     }
 
     pub fn hinted(&self, from: u64) -> impl Iterator<Item = u64> + '_ {
@@ -230,6 +248,10 @@ impl Active {
         mut keys: Option<&mut Keys>,
     ) -> Result<()> {
         self.extend_to(start + ops.len() as u64);
+        self.touch(ops.iter().filter_map(|op| match op {
+            Op::Update(key, _) | Op::Delete(key) => Some(key),
+            Op::Commit(..) => None,
+        }))?;
         let mut places = BTreeSet::new();
         for op in ops {
             if let Op::Update(key, _) | Op::Delete(key) = op {

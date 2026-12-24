@@ -158,8 +158,9 @@ impl Reads {
 
     fn moved(&self, program: &str, keys: &BTreeMap<Vec<u8>, Slot>) -> Result<Moved> {
         let mut moved = Moved::default();
-        for (key, slot) in keys {
-            if let Some(before) = self.get(program, key)? {
+        let names: Vec<Vec<u8>> = keys.keys().map(|key| namespaced(program, key)).collect();
+        for ((key, slot), before) in keys.iter().zip(self.raw_many(&names)?) {
+            if let Some(before) = before {
                 moved.went.came(key, &before);
             }
             if let Some(value) = slot {
@@ -175,6 +176,15 @@ impl Reads {
             At::Pinned(snapshot) => self.db.get_at(key, snapshot)?,
         };
         Ok(value)
+    }
+
+    pub(crate) fn raw_many(&self, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
+        let keys: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+        let values = match &self.at {
+            At::Latest => self.db.get_many(&keys)?,
+            At::Pinned(snapshot) => self.db.get_many_at(&keys, snapshot)?,
+        };
+        Ok(values)
     }
 
     pub fn iter(

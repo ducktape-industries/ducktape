@@ -12,7 +12,7 @@ pub(crate) mod builder;
 pub(crate) mod reader;
 
 pub(crate) use builder::TableBuilder;
-pub(crate) use reader::{Table, TableIter};
+pub(crate) use reader::{Found, Table, TableIter};
 
 use crate::coding::{crc32, Reader};
 use crate::error::{corrupt, Result};
@@ -97,11 +97,15 @@ impl Footer {
 /// Read a block (payload without trailer, decompressed) directly from the
 /// file, verifying its CRC.
 pub(crate) fn read_block_verified(file: &dyn DbFile, r: BlockRef) -> Result<Vec<u8>> {
-    if (r.len as usize) < BLOCK_TRAILER_LEN {
-        return Err(corrupt("block shorter than trailer"));
-    }
     let mut buf = vec![0u8; r.len as usize];
     file.read_exact_at(r.off, &mut buf)?;
+    verified(buf)
+}
+
+pub(crate) fn verified(mut buf: Vec<u8>) -> Result<Vec<u8>> {
+    if buf.len() < BLOCK_TRAILER_LEN {
+        return Err(corrupt("block shorter than trailer"));
+    }
     let payload_end = buf.len() - 4;
     let stored_crc = u32::from_le_bytes(buf[payload_end..].try_into().unwrap());
     if crc32(&buf[..payload_end]) != stored_crc {

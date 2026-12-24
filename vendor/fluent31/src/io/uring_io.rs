@@ -8,7 +8,7 @@
 //! - single positioned reads, appends and fsyncs use plain syscalls (pread /
 //!   pwrite / fdatasync are as fast as uring for single ops and never contend);
 //! - `read_many` — compaction readahead, scan block prefetch, batched vlog
-//!   value resolution — grabs a ring from a small pool and submits the whole
+//!   value resolution, the blocks of a many-key lookup — grabs a ring from a small pool and submits the whole
 //!   batch in one `io_uring_enter`, reaping all completions before releasing
 //!   the ring. Each ring serves exactly one batch at a time, so no dispatcher
 //!   is needed and batches from different threads proceed in parallel.
@@ -30,7 +30,8 @@ const RING_ENTRIES: u32 = 128;
 const POOL_SIZE: usize = 4;
 
 pub(super) struct RingPool {
-    rings: Vec<Mutex<IoUring>>,
+    /// `None` once a ring failed with reads in flight: its batches are then read in turn.
+    rings: Vec<Mutex<Option<IoUring>>>,
     next: AtomicUsize,
 }
 
@@ -38,7 +39,8 @@ impl RingPool {
     fn new() -> Result<Self> {
         let mut rings = Vec::with_capacity(POOL_SIZE);
         for _ in 0..POOL_SIZE {
-            rings.push(Mutex::new(IoUring::new(RING_ENTRIES).map_err(Error::Io)?));
+            let ring = IoUring::new(RING_ENTRIES).map_err(Error::Io)?;
+            rings.push(Mutex::new(Some(ring)));
         }
         Ok(RingPool {
             rings,
@@ -46,7 +48,7 @@ impl RingPool {
         })
     }
 
-    fn acquire(&self) -> parking_lot::MutexGuard<'_, IoUring> {
+    fn acquire(&self) -> parking_lot::MutexGuard<'_, Option<IoUring>> {
         // Try each ring once without blocking, then block on our round-robin
         // slot. Batches are short-lived, so contention resolves quickly.
         let start = self.next.fetch_add(1, Ordering::Relaxed);
@@ -91,17 +93,23 @@ impl DbFile for UringFile {
             return Ok(());
         }
         let fd = types::Fd(self.file.as_raw_fd());
-        let mut ring = self.pool.acquire();
+        let mut slot = self.pool.acquire();
 
         let mut start = 0usize;
         while start < reqs.len() {
             let chunk_len = (reqs.len() - start).min(RING_ENTRIES as usize);
             let chunk = &mut reqs[start..start + chunk_len];
+            let Some(ring) = slot.as_mut() else {
+                self.inner.read_many(chunk)?;
+                start += chunk_len;
+                continue;
+            };
 
             // SAFETY: the SQEs hold raw pointers into `chunk`'s buffers. The
             // buffers live in the caller's slice, which cannot move or drop
             // while this function holds `&mut` to it, and we do not return
-            // before reaping exactly `chunk_len` completions.
+            // before reaping exactly `chunk_len` completions, or leaking the
+            // buffers with the ring given up when it can no longer be asked.
             {
                 let mut sq = ring.submission();
                 for (i, r) in chunk.iter_mut().enumerate() {
@@ -117,11 +125,21 @@ impl DbFile for UringFile {
 
             let mut completed = 0usize;
             let mut short: Vec<(usize, usize)> = Vec::new(); // (idx, bytes already read)
+            let mut failed: Option<std::io::Error> = None;
             while completed < chunk_len {
-                match ring.submit_and_wait(1) {
-                    Ok(_) => {}
-                    Err(e) if e.raw_os_error() == Some(libc::EINTR) => continue,
-                    Err(e) => return Err(Error::Io(e)),
+                let entered = ring.submit_and_wait(1);
+                let lost = entered.err().filter(|e| {
+                    let code = e.raw_os_error();
+                    ![libc::EINTR, libc::EAGAIN, libc::EBUSY]
+                        .map(Some)
+                        .contains(&code)
+                });
+                if let Some(e) = lost {
+                    for r in chunk.iter_mut() {
+                        std::mem::forget(std::mem::take(&mut r.buf));
+                    }
+                    *slot = None;
+                    return Err(Error::Io(e));
                 }
                 let cq = ring.completion();
                 for cqe in cq {
@@ -129,13 +147,17 @@ impl DbFile for UringFile {
                     let idx = cqe.user_data() as usize;
                     let res = cqe.result();
                     if res < 0 {
-                        return Err(Error::Io(std::io::Error::from_raw_os_error(-res)));
+                        failed.get_or_insert_with(|| std::io::Error::from_raw_os_error(-res));
+                        continue;
                     }
                     let got = res as usize;
                     if got < chunk[idx].buf.len() {
                         short.push((idx, got));
                     }
                 }
+            }
+            if let Some(e) = failed {
+                return Err(Error::Io(e));
             }
             // Finish any short reads synchronously; simpler than resubmission
             // and vanishingly rare on regular files.
@@ -189,5 +211,53 @@ impl Io for UringIo {
             file: f,
             pool: self.pool.clone(),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::OpenOptions;
+
+    use super::*;
+
+    fn batch() -> Vec<ReadReq> {
+        (0..RING_ENTRIES as u64 + 7)
+            .map(|n| ReadReq {
+                off: n * 8,
+                buf: vec![0; 8],
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_batch_after_a_failed_one_reads_its_own_bytes() {
+        let Ok(pool) = RingPool::new() else {
+            return;
+        };
+        let pool = Arc::new(pool);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("numbers");
+        let numbers = (0..RING_ENTRIES as u64 + 7).flat_map(u64::to_le_bytes);
+        std::fs::write(&path, numbers.collect::<Vec<u8>>()).unwrap();
+        let open = |options: &OpenOptions| {
+            let file = options.open(&path).unwrap();
+            UringFile {
+                inner: StdFile::new(file.try_clone().unwrap(), 0),
+                file,
+                pool: pool.clone(),
+            }
+        };
+        let unreadable = open(OpenOptions::new().write(true));
+        let readable = open(OpenOptions::new().read(true));
+        for _ in 0..POOL_SIZE {
+            assert!(unreadable.read_many(&mut batch()).is_err());
+        }
+        for _ in 0..POOL_SIZE {
+            let mut read = batch();
+            readable.read_many(&mut read).unwrap();
+            for (n, r) in (0u64..).zip(&read) {
+                assert_eq!(r.buf, n.to_le_bytes());
+            }
+        }
     }
 }

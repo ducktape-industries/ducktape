@@ -2,15 +2,16 @@
 //! bloom, are read, verified and pinned the first time a read needs them; data
 //! blocks go through the shared block cache.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
-use super::{read_block_verified, BlockRef, Footer, TableStats, FOOTER_LEN};
+use super::{read_block_verified, verified, BlockRef, Footer, TableStats, FOOTER_LEN};
 use crate::block::{Block, BlockIter};
 use crate::bloom;
 use crate::cache::BlockCache;
 use crate::coding::Reader;
 use crate::error::{corrupt, Result};
-use crate::io::DbFile;
+use crate::io::{DbFile, ReadReq};
 use crate::iter::InternalIterator;
 use crate::types::{cmp_ikey, ikey_kind, ikey_seqno, ikey_ukey, make_seek_ikey, SeqNo, ValueKind};
 
@@ -92,6 +93,28 @@ struct Described {
     filter_at: BlockRef,
     index_at: BlockRef,
     stats: TableStats,
+}
+
+pub(crate) type Found = (ValueKind, SeqNo, Vec<u8>);
+
+/// Where a table would hold a key's newest version: the entry to seek, and the block it is in.
+struct Place {
+    target: Vec<u8>,
+    block: usize,
+}
+
+impl Place {
+    fn found(&self, block: &Block, ukey: &[u8]) -> Result<Option<Found>> {
+        let i = block.lower_bound(&self.target)?;
+        if i >= block.count() {
+            return Ok(None);
+        }
+        let (ik, repr) = block.entry(i)?;
+        if ikey_ukey(ik) != ukey {
+            return Ok(None);
+        }
+        Ok(Some((ikey_kind(ik)?, ikey_seqno(ik), repr.to_vec())))
+    }
 }
 
 pub(crate) struct Table {
@@ -195,30 +218,80 @@ impl Table {
         if outside_key_range {
             return Ok(false);
         }
-        Ok(bloom::may_contain(&self.pinned()?.filter, bloom::hash64(ukey)))
+        Ok(bloom::may_contain(
+            &self.pinned()?.filter,
+            bloom::hash64(ukey),
+        ))
     }
 
     /// Newest version of `ukey` with `seqno <= seq` in this table.
-    pub fn get(&self, ukey: &[u8], seq: SeqNo) -> Result<Option<(ValueKind, SeqNo, Vec<u8>)>> {
+    pub fn get(&self, ukey: &[u8], seq: SeqNo) -> Result<Option<Found>> {
+        match self.place(ukey, seq)? {
+            Some(place) => place.found(&*self.load_block(place.block)?, ukey),
+            None => Ok(None),
+        }
+    }
+
+    pub fn get_many(&self, ukeys: &[&[u8]], seq: SeqNo) -> Result<Vec<Option<Found>>> {
+        let places = ukeys
+            .iter()
+            .map(|ukey| self.place(ukey, seq))
+            .collect::<Result<Vec<_>>>()?;
+        let blocks =
+            self.load_blocks(places.iter().flatten().map(|place| place.block).collect())?;
+        places
+            .iter()
+            .zip(ukeys)
+            .map(|(place, ukey)| match place {
+                Some(place) => place.found(&blocks[&place.block], ukey),
+                None => Ok(None),
+            })
+            .collect()
+    }
+
+    fn place(&self, ukey: &[u8], seq: SeqNo) -> Result<Option<Place>> {
         if !self.may_contain_ukey(ukey)? {
             return Ok(None);
         }
         let target = make_seek_ikey(ukey, seq);
         let index = &self.pinned()?.index;
-        let bi = index.lower_bound(&target);
-        if bi >= index.len() {
-            return Ok(None);
+        let block = index.lower_bound(&target);
+        Ok((block < index.len()).then_some(Place { target, block }))
+    }
+
+    fn load_blocks(&self, wanted: BTreeSet<usize>) -> Result<BTreeMap<usize, Block>> {
+        if wanted.is_empty() {
+            return Ok(BTreeMap::new());
         }
-        let block = self.load_block(bi)?;
-        let i = block.lower_bound(&target)?;
-        if i >= block.count() {
-            return Ok(None);
+        let index = &self.pinned()?.index;
+        let mut payloads = BTreeMap::new();
+        let mut missed = Vec::new();
+        for at in wanted {
+            let r = index.block(at);
+            match self.cache.get(self.id, r.off) {
+                Some(payload) => {
+                    payloads.insert(at, payload);
+                }
+                None => missed.push((at, r)),
+            }
         }
-        let (ik, repr) = block.entry(i)?;
-        if ikey_ukey(ik) != ukey {
-            return Ok(None);
+        let mut reads: Vec<ReadReq> = missed
+            .iter()
+            .map(|(_, r)| ReadReq {
+                off: r.off,
+                buf: vec![0u8; r.len as usize],
+            })
+            .collect();
+        self.file.read_many(&mut reads)?;
+        for ((at, r), read) in missed.into_iter().zip(reads) {
+            let payload = Arc::new(verified(read.buf)?);
+            self.cache.insert(self.id, r.off, payload.clone());
+            payloads.insert(at, payload);
         }
-        Ok(Some((ikey_kind(ik)?, ikey_seqno(ik), repr.to_vec())))
+        payloads
+            .into_iter()
+            .map(|(at, payload)| Ok((at, Block::new(payload)?)))
+            .collect()
     }
 
     pub fn iter(self: &Arc<Self>) -> TableIter {
