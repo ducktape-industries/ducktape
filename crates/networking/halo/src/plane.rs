@@ -617,10 +617,19 @@ async fn open_stream<T: Transport>(
         return Err(Error::NoLane(name.to_owned()));
     };
     let called = shared.called_at(to, &lane).await?;
-    let mut stream = shared.transport.connect(to).await?;
-    write_hello(&mut stream, &called, class, meta, relayed).await?;
-    stream.flush().await?;
-    match stream.read_u8().await? {
+    let (stream, told) = loop {
+        let mut stream = shared.transport.connect(to).await?;
+        match asked(&mut stream, &called, class, meta, relayed).await {
+            Ok(told) => break (stream, told),
+            Err(error) => {
+                let outlived = shared.transport.outlived(to, stream).await;
+                if !outlived {
+                    return Err(error);
+                }
+            }
+        }
+    };
+    match told {
         TAKEN => Ok(shared.pacer.pace(stream, capped(class, lane.cap))),
         told => match Refusal::told(told) {
             Some(reason) => Err(Error::Refused {
@@ -633,6 +642,18 @@ async fn open_stream<T: Transport>(
             }),
         },
     }
+}
+
+async fn asked<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    called: &Called,
+    class: Class,
+    meta: &[u8],
+    relayed: bool,
+) -> Result<u8, Error> {
+    write_hello(stream, called, class, meta, relayed).await?;
+    stream.flush().await?;
+    Ok(stream.read_u8().await?)
 }
 
 pub struct Streams<T: Transport> {

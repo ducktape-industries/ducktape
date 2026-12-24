@@ -37,6 +37,7 @@ use crate::relay::{self, Pipe, Session};
 use crate::transport::{Ends, Error, Transport};
 use crate::{Admission, LaneId, UNNUMBERED, Verdict};
 
+const REPLACED: &[u8] = b"direct";
 const INBOUND: NonZeroUsize = NonZeroUsize::new(256).expect("nonzero");
 const DATAGRAMS: NonZeroUsize = NonZeroUsize::new(1024).expect("nonzero");
 
@@ -495,7 +496,7 @@ impl Peer {
         let direct = held.iter().any(|link| link.path == Path::Direct);
         if direct {
             for relayed in held.iter().filter(|link| link.path == Path::Relayed) {
-                relayed.connection.close(0u32.into(), b"direct");
+                relayed.connection.close(0u32.into(), REPLACED);
             }
         }
         drop(held);
@@ -1173,11 +1174,11 @@ impl Links {
         }
         let dialed = async {
             let mut told = peer.told.subscribe();
-            let targets = self.targets(to, &peer).await;
-            match self.dial(to, &peer, targets, &mut told).await {
-                Attempt::Linked => peer.live().ok_or_else(|| Error::Unreachable(to.clone())),
-                Attempt::Unreached | Attempt::Told | Attempt::Refused => {
-                    Err(Error::Unreachable(to.clone()))
+            loop {
+                let targets = self.targets(to, &peer).await;
+                let attempt = self.dial(to, &peer, targets, &mut told).await;
+                if attempt != Attempt::Told {
+                    return peer.live().ok_or_else(|| Error::Unreachable(to.clone()));
                 }
             }
         };
@@ -1188,6 +1189,20 @@ impl Links {
             Either::Right((Some(connection), _)) => Ok(connection),
             Either::Right((None, dialed)) => dialed.await,
         }
+    }
+
+    async fn instead(
+        self: &Arc<Self>,
+        to: &PublicKey,
+        ended: &quinn::Connection,
+    ) -> Result<quinn::Connection, Error> {
+        if let Some(standing) = self.known(to).and_then(|peer| peer.live()) {
+            return Ok(standing);
+        }
+        if !let_go(ended) {
+            return Err(Error::Unreachable(to.clone()));
+        }
+        self.connection(to).await
     }
 
     async fn targets(&self, key: &PublicKey, peer: &Peer) -> Vec<SocketAddr> {
@@ -1806,6 +1821,13 @@ impl Drop for Links {
     }
 }
 
+fn let_go(ended: &quinn::Connection) -> bool {
+    let Some(quinn::ConnectionError::ApplicationClosed(close)) = ended.close_reason() else {
+        return false;
+    };
+    close.reason.is_empty() || close.reason == REPLACED
+}
+
 fn over_relay(session: &Session, error: quic::Error) -> quic::Error {
     session.end().map_or(error, quic::Error::Relay)
 }
@@ -2213,21 +2235,28 @@ impl Transport for Arc<Links> {
     type Stream = Carried;
 
     async fn connect(&self, to: &PublicKey) -> Result<Carried, Error> {
-        let connection = self.connection(to).await?;
-        let counted = self.known(to).and_then(|peer| peer.counted(&connection));
-        let held = counted.ok_or_else(|| Error::Unreachable(to.clone()))?;
-        let (send, recv) = connection
-            .open_bi()
-            .await
-            .map_err(|_| Error::Unreachable(to.clone()))?;
-        self.opened.inc();
-        Ok(Carried {
-            send,
-            recv,
-            link: connection,
-            held,
-            _open: None,
-        })
+        let mut connection = self.connection(to).await?;
+        loop {
+            let counted = self.known(to).and_then(|peer| peer.counted(&connection));
+            if let Some(held) = counted
+                && let Ok((send, recv)) = connection.open_bi().await
+            {
+                self.opened.inc();
+                return Ok(Carried {
+                    send,
+                    recv,
+                    link: connection,
+                    held,
+                    _open: None,
+                });
+            }
+            connection = self.instead(to, &connection).await?;
+        }
+    }
+
+    async fn outlived(&self, to: &PublicKey, stream: Carried) -> bool {
+        let ended = stream.link.close_reason().is_some();
+        ended && self.instead(to, &stream.link).await.is_ok()
     }
 
     async fn accept(&self) -> Option<(PublicKey, Carried)> {
@@ -2264,10 +2293,8 @@ impl Transport for Arc<Links> {
     }
 
     async fn lane_of(&self, to: &PublicKey, name: &str) -> Result<LaneId, Error> {
-        let connection = self.connection(to).await?;
+        let mut connection = self.connection(to).await?;
         let mut theirs = self.peer(to).theirs.subscribe();
-        let closed = connection.closed();
-        futures::pin_mut!(closed);
         loop {
             let told = theirs
                 .borrow_and_update()
@@ -2278,13 +2305,19 @@ impl Transport for Arc<Links> {
                 Some(None) => return Err(Error::NoLane(name.to_owned())),
                 None => {}
             }
-            let heard = theirs.changed();
-            futures::pin_mut!(heard);
-            match futures::future::select(heard, closed.as_mut()).await {
-                Either::Left((Ok(()), _)) => {}
-                Either::Left((Err(_), _)) | Either::Right(_) => {
-                    return Err(Error::Unreachable(to.clone()));
+            let ended = {
+                let heard = theirs.changed();
+                let closed = connection.closed();
+                futures::pin_mut!(heard, closed);
+                match futures::future::select(heard, closed).await {
+                    Either::Left((Ok(()), _)) => false,
+                    Either::Left((Err(_), _)) => return Err(Error::Unreachable(to.clone())),
+                    Either::Right(_) => true,
                 }
+            };
+            if ended {
+                connection = self.instead(to, &connection).await?;
+                theirs = self.peer(to).theirs.subscribe();
             }
         }
     }
@@ -2963,6 +2996,214 @@ mod tests {
             here.unlink(&far);
             told_lost.ended().await;
             drop(kept);
+        });
+    }
+
+    fn at(links: &Arc<Links>) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], links.udp().unwrap().port()))
+    }
+
+    async fn doubly_linked(
+        context: &runtime::Context,
+    ) -> (Arc<Links>, Arc<Links>, PublicKey, quinn::Connection) {
+        let near = PrivateKey::from_seed(1).public_key();
+        let far = PrivateKey::from_seed(2).public_key();
+        let here = started(
+            &context.child("here"),
+            1,
+            vec![seat(near.clone(), 1), seat(far.clone(), 1)],
+        );
+        let there = started(&context.child("there"), 2, vec![seat(near, 1)]);
+        for _ in 0..2 {
+            let link = here.quic.dial(&far, at(&there)).await.unwrap();
+            let held = here.connections.open(0);
+            here.carry(&far, link, Side::Dialed, Path::Direct, None, held);
+        }
+        let later = here.known(&far).unwrap().live().unwrap();
+        (here, there, far, later)
+    }
+
+    #[test]
+    fn a_lane_asked_for_over_a_link_that_ends_is_heard_of_over_the_one_that_remains() {
+        runtime::Runner::default().start(|context| async move {
+            let (here, there, far, later) = doubly_linked(&context).await;
+            let asked = here.lane_of(&far, "ducktape/crosspond");
+            futures::pin_mut!(asked);
+            assert!(futures::poll!(asked.as_mut()).is_pending());
+            later.close(0u32.into(), b"");
+            assert!(
+                futures::poll!(asked.as_mut()).is_pending(),
+                "a key another link holds is not unreachable"
+            );
+            there.served(vec![("ducktape/crosspond".to_owned(), 5)]);
+            assert_eq!(asked.await.unwrap(), 5);
+        });
+    }
+
+    #[test]
+    fn a_lane_asked_for_is_unreachable_once_no_link_holds_its_key() {
+        runtime::Runner::default().start(|context| async move {
+            let (here, _there, far, later) = doubly_linked(&context).await;
+            let asked = here.lane_of(&far, "ducktape/crosspond");
+            futures::pin_mut!(asked);
+            assert!(futures::poll!(asked.as_mut()).is_pending());
+            later.close(0u32.into(), b"");
+            here.unlink(&far);
+            assert!(matches!(asked.await, Err(Error::Unreachable(_))));
+        });
+    }
+
+    async fn called_by(
+        here: &Arc<Links>,
+        there: &Arc<Links>,
+    ) -> (quinn::Connection, quinn::Connection) {
+        let near = PrivateKey::from_seed(1).public_key();
+        let far = PrivateKey::from_seed(2).public_key();
+        let dialed = there.quic.dial(&near, at(here)).await.unwrap();
+        here.linked(&far).await;
+        let taken = here.known(&far).unwrap().live().unwrap();
+        (dialed, taken)
+    }
+
+    #[test]
+    fn a_lane_asked_for_over_a_dial_that_was_let_go_is_heard_of_over_the_next_link_that_lands() {
+        runtime::Runner::default().start(|context| async move {
+            let near = PrivateKey::from_seed(1).public_key();
+            let far = PrivateKey::from_seed(2).public_key();
+            let seats = vec![seat(near.clone(), 1), seat(far.clone(), 1)];
+            let here = started(&context.child("here"), 1, seats);
+            let there = started(&context.child("there"), 2, vec![seat(near, 1)]);
+            let (dialed, taken) = called_by(&here, &there).await;
+            let peer = here.known(&far).unwrap();
+            let asked = here.lane_of(&far, "ducktape/crosspond");
+            futures::pin_mut!(asked);
+            assert!(futures::poll!(asked.as_mut()).is_pending());
+            let _dialing = peer.dialing.lock().await;
+            drop(dialed);
+            taken.closed().await;
+            assert!(
+                futures::poll!(asked.as_mut()).is_pending(),
+                "a dial is let go because another link stands"
+            );
+            let landed = here.quic.dial(&far, at(&there)).await.unwrap();
+            let held = here.connections.open(0);
+            here.carry(&far, landed, Side::Dialed, Path::Relayed, None, held);
+            there.served(vec![("ducktape/crosspond".to_owned(), 5)]);
+            assert_eq!(asked.await.unwrap(), 5);
+        });
+    }
+
+    #[test]
+    fn a_lane_asked_for_over_a_dial_that_was_let_go_is_heard_of_at_an_address_told_meanwhile() {
+        runtime::Runner::default().start(|context| async move {
+            let near = PrivateKey::from_seed(1).public_key();
+            let far = PrivateKey::from_seed(2).public_key();
+            let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let unanswered = silent.local_addr().unwrap().port();
+            let seats = vec![seat(near.clone(), 1), seat(far.clone(), unanswered)];
+            let here = started(&context.child("here"), 1, seats);
+            let there = started(&context.child("there"), 2, vec![seat(near, 1)]);
+            let (dialed, _taken) = called_by(&here, &there).await;
+            there.served(vec![("ducktape/crosspond".to_owned(), 5)]);
+            let telling = async {
+                drop(dialed);
+                silent.recv_from(&mut [0u8; 1]).await.unwrap();
+                assert!(here.peer(&far).told(vec![at(&there)]));
+                Ok(())
+            };
+            let asked = here.lane_of(&far, "ducktape/crosspond");
+            let (id, ()) = futures::future::try_join(asked, telling).await.unwrap();
+            assert_eq!(id, 5);
+        });
+    }
+
+    #[test]
+    fn a_lane_asked_for_over_a_link_its_far_end_refused_is_unreachable_at_once() {
+        runtime::Runner::default().start(|context| async move {
+            let near = PrivateKey::from_seed(1).public_key();
+            let far = PrivateKey::from_seed(2).public_key();
+            let seats = vec![seat(near.clone(), 1), seat(far.clone(), 1)];
+            let here = started(&context.child("here"), 1, seats);
+            let there = started(&context.child("there"), 2, vec![seat(near, 1)]);
+            let (dialed, taken) = called_by(&here, &there).await;
+            let asked = here.lane_of(&far, "ducktape/crosspond");
+            futures::pin_mut!(asked);
+            assert!(futures::poll!(asked.as_mut()).is_pending());
+            dialed.close(0u32.into(), b"unadmitted");
+            taken.closed().await;
+            let answered = futures::poll!(asked.as_mut());
+            assert!(matches!(answered, Poll::Ready(Err(Error::Unreachable(_)))));
+        });
+    }
+
+    #[test]
+    fn a_stream_that_waits_on_a_link_that_ends_is_opened_on_the_one_that_remains() {
+        runtime::Runner::default().start(|context| async move {
+            let (here, _there, far, later) = doubly_linked(&context).await;
+            let mut held = Vec::new();
+            for _ in 0..quic::STREAMS_A_LINK_STARTS_WITH {
+                held.push(later.open_bi().await.unwrap());
+            }
+            let opening = here.connect(&far);
+            futures::pin_mut!(opening);
+            assert!(futures::poll!(opening.as_mut()).is_pending());
+            later.close(0u32.into(), b"");
+            let opened = opening.await.unwrap();
+            assert_ne!(opened.link.stable_id(), later.stable_id());
+        });
+    }
+
+    #[test]
+    fn a_stream_whose_link_ends_before_it_is_taken_is_asked_for_over_the_one_that_remains() {
+        runtime::Runner::default().start(|context| async move {
+            use tokio::io::AsyncWriteExt as _;
+            let (here, there, far, later) = doubly_linked(&context).await;
+            let plane = crate::Plane::new(
+                Arc::new(here.clone()),
+                here.members.clone(),
+                crate::Pacer::unlimited(),
+            );
+            plane.lanes(vec![crate::Lane {
+                name: "asked".into(),
+                id: 9,
+                cap: crate::Class::Member,
+                enabled: true,
+                pinned: false,
+                since: 0,
+            }]);
+            let answering = async {
+                let (_, _unanswered) = there.accept().await.unwrap();
+                later.close(0u32.into(), b"");
+                let (_, mut asked) = there.accept().await.unwrap();
+                asked.write_u8(0).await.unwrap();
+                Ok(asked)
+            };
+            let opening = plane.open("asked", &far, crate::Class::Member, b"hi");
+            let taken = futures::future::try_join(opening, answering).await;
+            assert!(taken.is_ok(), "{:?}", taken.err());
+        });
+    }
+
+    #[test]
+    fn a_dial_that_hears_of_another_address_goes_on_there() {
+        runtime::Runner::default().start(|context| async move {
+            let near = PrivateKey::from_seed(1).public_key();
+            let far = PrivateKey::from_seed(2).public_key();
+            let there = started(&context.child("there"), 2, vec![seat(near.clone(), 1)]);
+            let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let unanswered = silent.local_addr().unwrap().port();
+            let here = started(
+                &context.child("here"),
+                1,
+                vec![seat(near, 1), seat(far.clone(), unanswered)],
+            );
+            let telling = async {
+                silent.recv_from(&mut [0u8; 1]).await.unwrap();
+                assert!(here.peer(&far).told(vec![at(&there)]));
+                Ok(())
+            };
+            let opened = futures::future::try_join(here.connect(&far), telling).await;
+            assert!(opened.is_ok(), "{:?}", opened.err());
         });
     }
 

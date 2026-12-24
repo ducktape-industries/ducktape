@@ -1,5 +1,6 @@
 //! What halo needs from the medium under it: authenticated byte streams, each telling when its far end
-//! has gone, datagrams, whether a key links now or is forgotten, and the lane ids a linked key told.
+//! has gone, datagrams, whether a key links now, outlives a stream's link or is forgotten, and the
+//! lane ids a linked key told.
 //! Links (QUIC) is the real medium; the sim medium serves tests, with no peers.
 
 use std::future::Future;
@@ -57,6 +58,14 @@ pub trait Transport: Send + Sync + 'static {
 
     fn holds_link(&self, _to: &PublicKey) -> bool {
         false
+    }
+
+    fn outlived(
+        &self,
+        _to: &PublicKey,
+        _stream: Self::Stream,
+    ) -> impl Future<Output = bool> + Send {
+        async { false }
     }
 
     fn lane_of(
