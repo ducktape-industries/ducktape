@@ -143,7 +143,7 @@ impl Confining {
     }
 }
 
-/// The ends one run of a placed program was told, each let go of once that run ended well.
+/// The ends one ask answered, or one run was handed, each let go of once that run ended well.
 #[derive(Default)]
 pub struct Told(Mutex<Vec<Key>>);
 
@@ -247,6 +247,14 @@ impl<T: Named> Held<T> {
             self.named.insert((key.0.clone(), name.to_owned()), key.1);
         }
         self.runs.insert(key, run);
+    }
+
+    fn mark_a_named_one_told(&self, key: &Key) -> bool {
+        let named = self.get(key).filter(|run| run.name().is_some());
+        if let Some(run) = named {
+            run.told().store(true, Ordering::Release);
+        }
+        named.is_some()
     }
 
     fn remove(&mut self, key: &Key) -> Option<Arc<T>> {
@@ -808,9 +816,10 @@ impl Processes {
         };
         let started = self.kept_launched(service, dir, starting, Carrying::Nothing);
         let id = started.await?.id;
-        let unnamed = Told::default();
-        let ended = self.next(service, id, None, made.kept_as(), &unnamed);
-        match ended.await? {
+        let told = Told::default();
+        let ended = self.next(service, id, None, made.kept_as(), &told).await;
+        self.let_go_told(told);
+        match ended? {
             Waited::Ended(ended) => Ok(ended),
             _ => Err(failed(format!("command {id} answered no end"))),
         }
@@ -1050,7 +1059,6 @@ impl Processes {
         match now {
             Heard::Phase(phase) => Ok(Waited::Phase(phase)),
             Heard::Kept(kept) => {
-                run.told.store(true, Ordering::Release);
                 told.also(key);
                 Ok(answered(kept))
             }
@@ -1085,17 +1093,18 @@ impl Processes {
             .map_err(|_| failed(format!("command {id} was let go before it ended")))?
             .clone();
         let end = said.ok_or_else(|| failed(format!("command {id} ended unread")))?;
-        self.end_told((service.to_owned(), id), &run, told);
+        told.also((service.to_owned(), id));
         end.map(Waited::Ended).map_err(failed)
     }
 
-    fn end_told(&self, key: Key, run: &Commanded, told: &Told) {
-        match run.name() {
-            Some(_found_again_by_it) => {
-                run.told.store(true, Ordering::Release);
-                told.also(key);
+    pub fn handed(&self, told: Told, run: &Told) {
+        for key in told.keys() {
+            let command = self.commands().mark_a_named_one_told(&key);
+            let confined = self.confining().mark_a_named_one_told(&key);
+            match command || confined {
+                true => run.also(key),
+                false => self.let_go_of(&key),
             }
-            None => self.let_go_of(&key),
         }
     }
 
@@ -1235,7 +1244,7 @@ impl Processes {
         }
         let mut ended = run.ended.clone();
         let said = ended.wait_for(Option::is_some).await.ok()?.clone()?;
-        self.end_told((service.to_owned(), id), &run, told);
+        told.also((service.to_owned(), id));
         let (exit_code, signal) = match said {
             Ok(ended) => (ended.exit_code, ended.signal),
             Err(_) => (None, None),

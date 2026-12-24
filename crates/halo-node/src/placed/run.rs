@@ -4,11 +4,13 @@
 mod carry;
 mod catalog;
 mod changes;
+mod flying;
 #[cfg(test)]
 mod tests;
 
 use carry::Fate;
 pub(crate) use carry::carry_taken;
+use flying::Flying;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroUsize;
@@ -381,6 +383,12 @@ struct Own<'a, 'h> {
     let_go: &'a LetGo,
     node: &'a Client,
     acts: &'a Acts,
+}
+
+/// What a run lends an ask of its processes: the reading it places at, and the ends it answers.
+struct Lent<'a> {
+    placing: Option<retain::Reading>,
+    told: &'a process::Told,
 }
 
 struct Hosted<'a> {
@@ -1130,7 +1138,7 @@ async fn run(
         acts,
     };
     let (own, at) = (&own, &woken);
-    let mut flying = FuturesUnordered::new();
+    let mut flying = Flying::new();
     loop {
         let suspended = match ran {
             Ok(Ran::Done(Ok(()))) => return Ok(()),
@@ -1144,13 +1152,18 @@ async fn run(
             called(placement, begun, &target);
             flying.push(async move {
                 let asked = Instant::now();
-                let answer = answered(served, placed, at, own, &target, &payload, placing).await;
-                (ticket, target, asked, answer, reads)
+                let told = process::Told::default();
+                let lent = Lent {
+                    placing,
+                    told: &told,
+                };
+                let answer = answered(served, placed, at, own, &target, &payload, lent).await;
+                (ticket, target, asked, answer, reads, told)
             });
         }
         let in_flight = Arc::downgrade(&reading);
         drop(reading);
-        let Some((ticket, target, asked, answer, reads)) = flying.next().await else {
+        let Some((ticket, target, asked, answer, reads, told)) = flying.next().await else {
             return Err("the program parked with nothing awaited".to_owned());
         };
         returned(placement, begun, &target, asked, &answer);
@@ -1158,8 +1171,8 @@ async fn run(
         let newest = (*served.newest.borrow()).map_or(floor, |head| head.height);
         reading = served.reads.resumed(reads, &in_flight, newest);
         floor = floor.max(reading.height());
-        let pinned = served
-            .pinned(node, floor)
+        let pinned = flying
+            .beside(served.pinned(node, floor))
             .await
             .map_err(|refusal| refusal.sentence)?;
         floor = pinned.pinned.head.height;
@@ -1176,8 +1189,9 @@ async fn run(
                 node,
             },
         };
-        ran = runtime
-            .resume(suspended, resumed, &mut step, &mut fuel)
+        served.processes.handed(told, &own.acts.told);
+        ran = flying
+            .beside(runtime.resume(suspended, resumed, &mut step, &mut fuel))
             .await;
         drop(pinned);
         let_go.held()?;
@@ -1199,7 +1213,7 @@ async fn answered(
     own: &Own<'_, '_>,
     target: &str,
     payload: &[u8],
-    placing: Option<retain::Reading>,
+    lent: Lent<'_>,
 ) -> Result<Vec<u8>, Refusal> {
     let reader = Reader {
         served,
@@ -1209,7 +1223,7 @@ async fn answered(
         HTTP => http::fetched(&placed.http, payload).await,
         HTTP_OPEN => http::opened(&placed.http, payload, own.streams).await,
         HTTP_NEXT => http::next_chunk(payload, own.streams).await,
-        PROCESS => process_asked(served, placed, payload, placing, &own.acts.told).await,
+        PROCESS => process_asked(served, placed, payload, lent).await,
         WORKDIR => workdir_asked(served, placed, payload).await,
         SECRETS => {
             let node =
@@ -1264,8 +1278,7 @@ async fn process_asked(
     served: &Served,
     placed: &Placed,
     payload: &[u8],
-    placing: Option<retain::Reading>,
-    told: &process::Told,
+    Lent { placing, told }: Lent<'_>,
 ) -> Result<Vec<u8>, Refusal> {
     let ask: ProcessAsk = abi::decode(payload)?;
     let placing = match &ask {

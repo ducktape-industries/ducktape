@@ -1815,7 +1815,10 @@ frame landed is such a request: its one answer names the blocks it was read
 from, so it needs no other answer from the same connection. A session whose
 socket ends fails the asks waiting on it as a node that is away does, and the
 next ask opens a new one; a pin made on the lost one is gone with it, and a read
-at it is refused `stale` as above. A `land` submits its frame, then asks its
+at it is refused `stale` as above. Whatever a run awaits goes on while the run
+itself waits for its node (`crates/halo-node/src/placed/run/flying.rs`), so an ask that
+is opening the session ends opening it though the run's next pin waits for that
+same session. A `land` submits its frame, then asks its
 node where that frame's submission id landed (`/v1/tx/find`) at each head the
 halo hears until a block holds it. An answer that finds nothing names the blocks
 it read: once they hold the whole anchor window, the frame is in no block and is
@@ -2836,8 +2839,9 @@ whose ask or end does not read, is stopped and cleared. The end of a named comma
 of a confined run is let go only once a run that was told it ended well, its
 frames landed: until then `Held` finds it and `Next` answers it again, across a
 change of code and a restart, a confined run's end being all its folder still
-holds. A stop reaches a confined run whatever it is doing: one stopped while
-it places its inputs, waits on its node or puts what it left ends `Cancelled`
+holds. An end is told as its answer is handed to the program, so one that came
+only as the run ended was told to no one. A stop reaches a confined run whatever
+it is doing: one stopped while it places its inputs, waits on its node or puts what it left ends `Cancelled`
 and keeps nothing. A command that ends is answered whole (`Next`, its stdout and stderr
 apart), or a background one writes both into its log as they come; it answers
 the `pid` its keeper started it as, written in its folder, and is stopped by its

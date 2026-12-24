@@ -1,6 +1,11 @@
 // What a placed program's host asks of its grants before it takes an awaited call: a sandboxed run
 // needs Process, a command or a scoped file ask Shell, a plain file ask Workdir, and a target it
 // serves no grant for is refused.
+use axum::extract::State;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::routing::{get, post};
+use node_client::wire::{SessionAsk, SessionAsked, SessionRoute, SessionTold, Told, route};
+
 use super::super::tenancy::Runs;
 use super::*;
 
@@ -637,6 +642,123 @@ fn located(receipt: Option<abi::Receipt>) -> Located {
         time: 0,
         tx,
     }
+}
+
+/// A node that closes the session its second pin is asked on, and opens one only while told to.
+struct Restarting {
+    opens: watch::Receiver<bool>,
+    pins: AtomicU64,
+}
+
+fn pinned_4() -> Vec<u8> {
+    let pinned = abi::encode(&pinned_at(4));
+    let framed = [&(pinned.len() as u32).to_le_bytes()[..], &pinned];
+    framed.concat()
+}
+
+async fn sessioned(
+    State(node): State<Arc<Restarting>>,
+    upgrade: WebSocketUpgrade,
+) -> axum::response::Response {
+    let mut opens = node.opens.clone();
+    opens.wait_for(|opens| *opens).await.unwrap();
+    upgrade.on_upgrade(|socket| answering(node, socket))
+}
+
+async fn answering(node: Arc<Restarting>, mut socket: WebSocket) {
+    while let Some(Ok(message)) = socket.recv().await {
+        let Message::Binary(ask) = message else {
+            continue;
+        };
+        let SessionAsk { id, asked, .. } = abi::decode(&ask).unwrap();
+        let SessionAsked::Route { route, .. } = asked else {
+            continue;
+        };
+        let body = match route {
+            SessionRoute::Submit => abi::encode(&node_client::wire::Submitted::Pooled),
+            SessionRoute::Pin => match node.pins.fetch_add(1, Ordering::SeqCst) {
+                1 => return,
+                _ => pinned_4(),
+            },
+            other => panic!("the run asked {other:?}"),
+        };
+        for told in [Told::Status(200), Told::Body(body), Told::Ended] {
+            let told = abi::encode(&SessionTold { id, told });
+            socket.send(Message::Binary(told.into())).await.unwrap();
+        }
+    }
+}
+
+async fn located_at_once() -> Vec<u8> {
+    let held = located(Some(kept(Outcome::Applied { output: vec![7] })));
+    abi::encode(&found(held).unwrap())
+}
+
+async fn restarting(opens: watch::Receiver<bool>) -> Client {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    let pins = AtomicU64::new(0);
+    let node = axum::Router::new()
+        .route(route::SESSION, get(sessioned))
+        .route(route::TX_FIND, post(located_at_once))
+        .with_state(Arc::new(Restarting { opens, pins }));
+    tokio::spawn(axum::serve(listener, node).into_future());
+    Client::new(format!("http://{at}")).sessioned()
+}
+
+async fn landing(
+    node: &Client,
+    newest: &watch::Sender<Option<Head>>,
+    rejoined: &watch::Sender<u64>,
+) -> Result<Vec<u8>, Refusal> {
+    let (mut heads, mut rejoins) = (newest.subscribe(), rejoined.subscribe());
+    let post = || async {
+        let send = || node.submit(vec![7], Preconfirm::Off);
+        state::posted(send, &mut newest.subscribe()).await
+    };
+    let find = || async {
+        let (hash, most) = ([7; 32], 0);
+        let find = || node.tx_find(TxFind { hash, most });
+        state::asked(find, &mut newest.subscribe(), "tx_find").await
+    };
+    pooled(post().await)?;
+    let locating = located_in(&mut heads, 3, find);
+    let located = posted_until(locating, &mut rejoins, post).await?;
+    verdict(located.expect("the next block holds the frame"))
+}
+
+#[tokio::test]
+async fn landings_in_flight_as_their_node_restarts_all_end_and_let_the_runs_reading_go() {
+    let (opens, opening) = watch::channel(true);
+    let node = restarting(opening).await;
+    let (newest, rejoined) = (watch::channel(at(4)).0, watch::channel(0).0);
+    let reads = Arc::new(retain::Reads::default());
+    let reading = Arc::new(reads.begin(4));
+    drop(node.pin().await.unwrap());
+    let mut flying = Flying::new();
+    for _ in 0..3 {
+        let (landing, reading) = (landing(&node, &newest, &rejoined), reading.clone());
+        flying.push(async move { (landing.await, reading) });
+    }
+    drop(reading);
+    assert!(futures::poll!(std::pin::pin!(flying.next())).is_pending());
+    let the_node_stopped = flying.beside(node.pin()).await;
+    assert!(the_node_stopped.is_err());
+    assert_eq!(reads.lowest(), Some(4));
+
+    opens.send_replace(false);
+    newest.send_replace(at(5));
+    rejoined.send_modify(|streams| *streams += 1);
+    let (landed, _) = flying.next().await.unwrap();
+    assert_eq!(landed, Ok(vec![7]));
+    opens.send_replace(true);
+    drop(flying.beside(node.pin()).await.unwrap());
+    for _ in 0..2 {
+        let (landed, _) = flying.next().await.unwrap();
+        assert_eq!(landed, Ok(vec![7]));
+    }
+    assert!(flying.next().await.is_none());
+    assert_eq!(reads.lowest(), None);
 }
 
 #[test]

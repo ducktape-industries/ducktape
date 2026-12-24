@@ -168,10 +168,9 @@ async fn an_unnamed_command_that_ends_answers_its_output_and_errors_apart_and_le
         .commands_found("workspace", 1, dir.path())
         .await
         .unwrap();
-    let waited = processes
-        .next("workspace", 3, None, None, &Told::default())
-        .await
-        .unwrap();
+    let told = Told::default();
+    let waited = processes.next("workspace", 3, None, None, &told);
+    let waited = waited.await.unwrap();
     keeper.join().unwrap();
     let ended = Ended {
         exit_code: Some(3),
@@ -180,7 +179,43 @@ async fn an_unnamed_command_that_ends_answers_its_output_and_errors_apart_and_le
         stderr: b"err\n".to_vec(),
     };
     assert_eq!(waited, Waited::Ended(ended));
+    processes.handed(told, &Told::default());
     assert!(!dir.path().join(KEPT).join("3").exists());
+}
+
+#[tokio::test]
+async fn an_end_answered_to_an_ask_its_program_was_not_handed_is_answered_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let kept = |id: u64| dir.path().join(KEPT).join(id.to_string());
+    for (id, name) in [(3, Some("9-1")), (4, None)] {
+        let keeper = command_kept(dir.path(), id, name, &["/bin/sh", "-c", "exit 3"]);
+        keeper.join().unwrap();
+    }
+    let processes = Processes::new(ready(), None);
+    processes
+        .commands_found("workspace", 1, dir.path())
+        .await
+        .unwrap();
+    let mut answers = Vec::new();
+    for id in [3, 4] {
+        let unhanded = Told::default();
+        let waited = processes.next("workspace", id, None, None, &unhanded);
+        answers.push(waited.await.unwrap());
+    }
+    assert!(processes.commands().free("workspace", "9-1").is_err());
+    assert!(kept(3).exists());
+    assert!(kept(4).exists());
+    let run = Told::default();
+    for (id, answer) in [3, 4].into_iter().zip(answers) {
+        let told = Told::default();
+        let waited = processes.next("workspace", id, None, None, &told);
+        assert_eq!(waited.await.unwrap(), answer);
+        processes.handed(told, &run);
+    }
+    assert!(kept(3).exists());
+    assert!(!kept(4).exists());
+    processes.let_go_told(run);
+    assert!(!kept(3).exists());
 }
 
 #[tokio::test]
@@ -318,9 +353,10 @@ async fn a_name_whose_end_was_told_starts_again_and_the_told_one_is_let_go_alone
     let (run, driving) = confining(1);
     processes.confining().insert(("compute".into(), 7), run);
     driving.said.send_replace(Heard::Kept(kept_files("first")));
-    let told = Told::default();
-    let first = processes.waited("compute", 7, None, Waited::KeptFiles, &told);
+    let (answered, told) = (Told::default(), Told::default());
+    let first = processes.waited("compute", 7, None, Waited::KeptFiles, &answered);
     assert_eq!(first.await.unwrap(), Waited::KeptFiles(kept_files("first")));
+    processes.handed(answered, &told);
     let replaced = processes.confining().free("compute", "run-1").unwrap();
     assert!(replaced.is_some());
     let (again, _driving) = confining(1);
