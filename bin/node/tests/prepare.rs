@@ -14,7 +14,7 @@ fn job(functions: usize, memory_bytes: u64) -> Job {
         Runtime::bounded(1, 1 << 20),
     ];
     Job {
-        code: "aa".to_owned(),
+        code: format!("of-{functions}-functions"),
         engines: engines.iter().map(Runtime::recipe).collect(),
         memory_bytes,
         wasm: wat::parse_str(format!("(module {})", one.repeat(functions))).unwrap(),

@@ -27,7 +27,7 @@ impl Job {
     /// Whether each engine kept what it made of the code, whichever process had it do so.
     pub fn is_kept(&self, images: &Path) -> bool {
         let mut engines = self.engines.iter();
-        engines.all(|recipe| Runtime::of(*recipe).holds_image(&self.wasm, images, &self.code))
+        engines.all(|recipe| Runtime::of(*recipe).holds_image(images, &self.code))
     }
 
     pub fn run(&self, images: &Path) -> io::Result<()> {

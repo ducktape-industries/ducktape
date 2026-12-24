@@ -15,6 +15,8 @@ use wasmparser::{
     Operator, Parser, Payload, TypeRef, ValidPayload, Validator, ValidatorResources,
 };
 
+use crate::kept;
+
 pub const DEPTH_UNITS: u32 = 65_536;
 pub(crate) const EXHAUSTED_MODULE: &str = "ducktape";
 pub(crate) const EXHAUSTED_NAME: &str = "stack_exhausted";
@@ -22,6 +24,8 @@ pub(crate) const MOVED_NAME: &str = "bytes_moved";
 const UNCHARGED_BYTES: i64 = 256;
 const PAGE_BYTES: i64 = 64 << 10;
 const ELEMENT_BYTES: i64 = 8;
+const THIS_FILE: &str = include_str!("depth.rs");
+const MANIFEST: &str = include_str!("../Cargo.toml");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Bulk {
@@ -246,6 +250,13 @@ struct Counter {
     global_pending: bool,
     code: Option<(CodeSection, u32)>,
     defined_at: usize,
+}
+
+pub(crate) fn rewriting(bulk: Option<Bulk>) -> String {
+    match bulk {
+        None => "whole".to_owned(),
+        Some(bulk) => kept::digest(format!("{THIS_FILE}{MANIFEST}{bulk:?}").as_bytes()),
+    }
 }
 
 pub(crate) fn counted(bytes: &[u8], bulk: Bulk) -> Result<Vec<u8>, Unreadable> {
@@ -611,5 +622,27 @@ fn refund(function: &mut Function, left: u32, charge: i32) {
         Instruction::End,
     ] {
         function.instruction(&instruction);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Bulk, MANIFEST, rewriting};
+
+    #[test]
+    fn the_manifest_a_rewriting_is_named_by_pins_each_release_that_rewrites_a_code() {
+        for release in ["wasm-encoder", "wasmparser"] {
+            let mut lines = MANIFEST.lines();
+            let pinned = lines.any(|line| line.starts_with(release) && line.contains("\"="));
+            assert!(pinned, "{release}");
+        }
+    }
+
+    #[test]
+    fn what_rewrites_a_code_differently_has_a_name_of_its_own() {
+        let names = [None, Some(Bulk::Free), Some(Bulk::Charged)].map(rewriting);
+        assert_ne!(names[0], names[1]);
+        assert_ne!(names[1], names[2]);
+        assert_ne!(names[0], names[2]);
     }
 }

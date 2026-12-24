@@ -595,8 +595,10 @@ fn founding_compiles_every_program_before_it_runs_one() {
                 let files = std::fs::read_dir(engine.unwrap().path()).unwrap();
                 let modules = files.filter(|file| {
                     let path = file.as_ref().unwrap().path();
-                    let is_a_sum = path.extension().is_some_and(|kind| kind == "sum");
-                    !is_a_sum
+                    let beside_an_image = path
+                        .extension()
+                        .is_some_and(|kind| kind == "sum" || kind == "rewritten");
+                    !beside_an_image
                 });
                 modules.count()
             })

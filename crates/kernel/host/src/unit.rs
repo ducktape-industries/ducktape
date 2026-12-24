@@ -667,10 +667,17 @@ fn compiled_once(
     if let Some(compiled) = &*compiled {
         return Ok(Some(compiled.clone()));
     }
+    if blobs.stat(id)?.is_none() {
+        return Ok(None);
+    }
+    let code = blob::name_of(id);
+    if let Some(kept) = runtime.kept(Side::Chain, images, &code) {
+        return Ok(Some(compiled.insert(kept).clone()));
+    }
     let Some(body) = code_body(id, blobs)? else {
         return Ok(None);
     };
-    let loaded = runtime.load_kept(&body, Side::Chain, images, &blob::name_of(id));
+    let loaded = runtime.load_kept(&body, Side::Chain, images, &code);
     Ok(Some(compiled.insert(loaded).clone()))
 }
 
@@ -2099,6 +2106,7 @@ mod tests {
     use blob::{Blobs, Layered, Stage};
 
     const EMPTY_MODULE: &[u8] = b"\0asm\x01\0\0\0";
+    const EXPORTS_ITS_MEMORY: &[u8] = b"\0asm\x01\0\0\0\x05\x03\x01\0\x01\x07\x05\x01\x01m\x02\0";
     const COUNTED_FROM: u64 = 5;
     const METERED_FROM: u64 = 9;
 
@@ -2264,6 +2272,37 @@ mod tests {
     }
 
     #[test]
+    fn a_start_reads_no_code_whose_module_is_kept_and_runs_none_whose_code_it_lacks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (blobs, code) = held(&dir);
+        let lacked = abi::BlobId::Sha256([7; 32]);
+        let mut loaded = limited(&dir);
+        for kept in [code, lacked] {
+            let job = runtime::prepare::Job {
+                code: blob::name_of(&kept),
+                engines: loaded.recipes(METERED_FROM),
+                memory_bytes: u64::MAX,
+                wasm: EXPORTS_ITS_MEMORY.to_vec(),
+            };
+            job.run(&loaded.images).unwrap();
+        }
+        let wanted = BTreeMap::from([("a".to_owned(), code), ("b".to_owned(), lacked)]);
+        loaded
+            .sync(&wanted, &BTreeMap::new(), METERED_FROM, &blobs)
+            .unwrap();
+        let stage = Stage::default();
+        let ran = loaded.module_at("a", METERED_FROM, &blobs, &stage);
+        let Ok(Some(Ok(ran))) = ran else {
+            panic!("the kept module does not run");
+        };
+        assert!(ran.exports("m"), "the code was read and compiled");
+        assert!(matches!(
+            loaded.programs.get("b"),
+            Some(Slot::Awaiting { .. })
+        ));
+    }
+
+    #[test]
     fn a_restart_reads_the_kept_modules_and_a_sweep_drops_codes_no_longer_run() {
         let dir = tempfile::tempdir().unwrap();
         let (blobs, code) = held(&dir);
@@ -2274,8 +2313,8 @@ mod tests {
         let kept_first = kept(&images);
         assert_eq!(
             kept_first.len(),
-            4,
-            "a module and its digest for each engine"
+            6,
+            "a module, its digest and what the code was rewritten to, for each engine"
         );
         let stamped = stamps(&images);
         let mut again = limited(&dir);

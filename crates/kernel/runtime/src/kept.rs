@@ -1,7 +1,7 @@
 //! What compiling left, kept on disk: under a root, one folder per engine named by its fingerprint,
 //! and in it, named by the code and the sha256 of the wasm compiled for it, the image with its own
-//! digest beside it, or that the compiler refused the code. An image that is not its digest's is
-//! compiled again, never run.
+//! digest beside it, or that the compiler refused the code. A note beside them says which wasm the
+//! code was rewritten to. An image that is not its digest's is compiled again, never run.
 use std::collections::BTreeSet;
 use std::fs;
 use std::hash::{Hash, Hasher};
@@ -14,8 +14,10 @@ use wasmtime::{Engine, Module};
 
 use crate::compile;
 
+pub(crate) const UNREAD: &str = "unread";
 const PART: &str = ".part";
 const REFUSED: &str = ".refused";
+const REWRITTEN: &str = ".rewritten";
 const SUM: &str = ".sum";
 
 static PARTS: AtomicU64 = AtomicU64::new(0);
@@ -28,6 +30,17 @@ pub(crate) enum Kept {
     Refused,
 }
 
+impl Kept {
+    fn module(&self, engine: &Engine) -> Option<Option<Module>> {
+        match self {
+            Kept::Image(path) => unsafe { Module::deserialize_file(engine, path) }
+                .ok()
+                .map(Some),
+            Kept::Refused => Some(None),
+        }
+    }
+}
+
 pub(crate) fn engine_name(engine: &Engine) -> String {
     let mut fingerprint = Fingerprint(Sha256::new());
     engine
@@ -36,80 +49,119 @@ pub(crate) fn engine_name(engine: &Engine) -> String {
     hex(&fingerprint.0.finalize())
 }
 
-pub(crate) fn module(
-    engine: &Engine,
-    engine_name: &str,
-    wasm: &[u8],
-    root: &Path,
-    code: &str,
-) -> Option<Module> {
-    let read = || match held(engine_name, wasm, root, code)? {
-        Kept::Image(path) => unsafe { Module::deserialize_file(engine, &path) }
-            .ok()
-            .map(Some),
-        Kept::Refused => Some(None),
-    };
-    if let Some(kept) = read() {
-        return kept;
-    }
-    let made = compile::image(engine, wasm);
-    if let Err(error) = keep(engine_name, wasm, root, code, &made) {
-        tracing::warn!(target: "ducktape::runtime", event = "module_unkept", root = %root.display(), %error, "what compiling a module left could not be kept on disk; the module runs from memory and the next start compiles it again");
-    }
-    read().unwrap_or_else(|| unsafe { Module::deserialize(engine, made.ok()?) }.ok())
+pub(crate) fn digest(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes))
 }
 
-fn image_name(wasm: &[u8], code: &str) -> String {
-    format!("{code}.{}", hex(&Sha256::digest(wasm)))
+/// Where one engine keeps what it made of one code; `rewriting` names what turns that code into the
+/// wasm the engine compiles, so a note another rewriting left is not read.
+#[derive(Clone, Copy)]
+pub(crate) struct Place<'a> {
+    pub root: &'a Path,
+    pub engine: &'a str,
+    pub rewriting: &'a str,
+    pub code: &'a str,
 }
 
-pub(crate) fn held(engine_name: &str, wasm: &[u8], root: &Path, code: &str) -> Option<Kept> {
-    let folder = root.join(engine_name);
-    let name = image_name(wasm, code);
-    if folder.join(format!("{name}{REFUSED}")).exists() {
-        return Some(Kept::Refused);
+impl Place<'_> {
+    fn folder(&self) -> PathBuf {
+        self.root.join(self.engine)
     }
-    let path = folder.join(&name);
-    let image = fs::read(&path).ok()?;
-    let sum = fs::read(folder.join(format!("{name}{SUM}"))).ok()?;
-    let intact = Sha256::digest(&image)[..] == sum[..];
-    intact.then_some(Kept::Image(path))
-}
 
-pub(crate) fn keep(
-    engine_name: &str,
-    wasm: &[u8],
-    root: &Path,
-    code: &str,
-    made: &wasmtime::Result<Vec<u8>>,
-) -> io::Result<()> {
-    let folder = root.join(engine_name);
-    fs::create_dir_all(&folder)?;
-    let name = image_name(wasm, code);
-    let kept = match made {
-        Ok(image) => {
-            let sum = format!("{name}{SUM}");
-            replace(&folder, &sum, &Sha256::digest(image))?;
-            replace(&folder, &name, image)?;
-            vec![sum, name]
-        }
-        Err(refusal) => {
-            let refused = format!("{name}{REFUSED}");
-            replace(&folder, &refused, refusal.to_string().as_bytes())?;
-            vec![refused]
-        }
-    };
-    let older = format!("{code}.");
-    for entry in fs::read_dir(&folder)? {
-        let other = entry?.file_name();
-        let other = other.to_string_lossy();
-        let of_this_code = other.starts_with(&older) && !other.ends_with(PART);
-        let replaced = of_this_code && !kept.iter().any(|name| *name == other);
-        if replaced {
-            removed(fs::remove_file(folder.join(&*other)))?;
+    fn image_name(&self, digest: &str) -> String {
+        format!("{}.{digest}", self.code)
+    }
+
+    fn note_name(&self) -> String {
+        format!("{}.{}{REWRITTEN}", self.code, self.rewriting)
+    }
+
+    pub(crate) fn known(&self) -> Option<Kept> {
+        let note = self.folder().join(self.note_name());
+        let rewritten = fs::read_to_string(note).ok()?;
+        match rewritten == UNREAD {
+            true => Some(Kept::Refused),
+            false => self.held(&rewritten),
         }
     }
-    Ok(())
+
+    pub(crate) fn known_module(&self, engine: &Engine) -> Option<Option<Module>> {
+        self.known()?.module(engine)
+    }
+
+    pub(crate) fn module(&self, engine: &Engine, wasm: &[u8]) -> Option<Module> {
+        let rewritten = digest(wasm);
+        let read = || self.held(&rewritten)?.module(engine);
+        if let Some(kept) = read() {
+            self.warn_unkept(self.note(&rewritten));
+            return kept;
+        }
+        let made = compile::image(engine, wasm);
+        self.warn_unkept(self.keep(&rewritten, &made));
+        read().unwrap_or_else(|| unsafe { Module::deserialize(engine, made.ok()?) }.ok())
+    }
+
+    pub(crate) fn held(&self, digest: &str) -> Option<Kept> {
+        let folder = self.folder();
+        let name = self.image_name(digest);
+        if folder.join(format!("{name}{REFUSED}")).exists() {
+            return Some(Kept::Refused);
+        }
+        let path = folder.join(&name);
+        let image = fs::read(&path).ok()?;
+        let sum = fs::read(folder.join(format!("{name}{SUM}"))).ok()?;
+        let intact = Sha256::digest(&image)[..] == sum[..];
+        intact.then_some(Kept::Image(path))
+    }
+
+    pub(crate) fn keep(&self, digest: &str, made: &wasmtime::Result<Vec<u8>>) -> io::Result<()> {
+        let folder = self.folder();
+        fs::create_dir_all(&folder)?;
+        let name = self.image_name(digest);
+        match made {
+            Ok(image) => {
+                let sum = Sha256::digest(image);
+                replace(&folder, &format!("{name}{SUM}"), &sum)?;
+                replace(&folder, &name, image)?;
+            }
+            Err(refusal) => {
+                let refusal = refusal.to_string();
+                replace(&folder, &format!("{name}{REFUSED}"), refusal.as_bytes())?;
+            }
+        }
+        self.note(digest)
+    }
+
+    pub(crate) fn note(&self, digest: &str) -> io::Result<()> {
+        let folder = self.folder();
+        fs::create_dir_all(&folder)?;
+        let note = self.note_name();
+        replace(&folder, &note, digest.as_bytes())?;
+        let name = self.image_name(digest);
+        let kept = [
+            note,
+            format!("{name}{SUM}"),
+            format!("{name}{REFUSED}"),
+            name,
+        ];
+        let this_code = format!("{}.", self.code);
+        for entry in fs::read_dir(&folder)? {
+            let other = entry?.file_name();
+            let other = other.to_string_lossy();
+            let of_this_code = other.starts_with(&this_code) && !other.ends_with(PART);
+            let replaced = of_this_code && !kept.iter().any(|name| *name == other);
+            if replaced {
+                removed(fs::remove_file(folder.join(&*other)))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn warn_unkept(&self, kept: io::Result<()>) {
+        if let Err(error) = kept {
+            tracing::warn!(target: "ducktape::runtime", event = "module_unkept", root = %self.root.display(), %error, "what this node made of a code could not be kept on disk; the next start makes it again");
+        }
+    }
 }
 
 fn replace(folder: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
@@ -191,6 +243,7 @@ mod tests {
         0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60, 0x00, 0x00, 0x03,
         0x02, 0x01, 0x00, 0x0a, 0x04, 0x01, 0x02, 0x00, 0x0b,
     ];
+    const REWRITING: &str = "rewriting";
 
     fn names(folder: &Path) -> Vec<String> {
         let mut names: Vec<String> = fs::read_dir(folder)
@@ -202,21 +255,28 @@ mod tests {
     }
 
     fn kept_name(code: &str) -> String {
-        format!("{code}.{}", hex(&Sha256::digest(ONE_EMPTY_FUNCTION)))
+        format!("{code}.{}", digest(&ONE_EMPTY_FUNCTION))
     }
 
     fn kept_names(code: &str) -> Vec<String> {
-        vec![kept_name(code), format!("{}{SUM}", kept_name(code))]
+        vec![
+            kept_name(code),
+            format!("{}{SUM}", kept_name(code)),
+            format!("{code}.{REWRITING}{REWRITTEN}"),
+        ]
+    }
+
+    fn place<'a>(root: &'a Path, engine: &'a str, code: &'a str) -> Place<'a> {
+        Place {
+            root,
+            engine,
+            rewriting: REWRITING,
+            code,
+        }
     }
 
     fn load(engine: &Engine, root: &Path, code: &str) -> Option<Module> {
-        module(
-            engine,
-            &engine_name(engine),
-            &ONE_EMPTY_FUNCTION,
-            root,
-            code,
-        )
+        place(root, &engine_name(engine), code).module(engine, &ONE_EMPTY_FUNCTION)
     }
 
     #[test]
@@ -245,6 +305,56 @@ mod tests {
     }
 
     #[test]
+    fn another_rewriting_reads_no_note_of_the_one_before_and_compiles_the_same_wasm_once() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = Engine::default();
+        let name = engine_name(&engine);
+        let before = place(root.path(), &name, "aa");
+        let after = Place {
+            rewriting: "another",
+            ..before
+        };
+        assert_eq!(before.known(), None);
+        load(&engine, root.path(), "aa").unwrap();
+        let path = root.path().join(&name).join(kept_name("aa"));
+        assert_eq!(before.known(), Some(Kept::Image(path.clone())));
+        assert_eq!(after.known(), None);
+        let written = fs::metadata(&path).unwrap().modified().unwrap();
+        after.module(&engine, &ONE_EMPTY_FUNCTION).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), written);
+        assert_eq!(after.known(), Some(Kept::Image(path)));
+        assert_eq!(before.known(), None);
+    }
+
+    #[test]
+    fn a_note_whose_image_is_gone_or_that_a_disk_garbled_makes_nothing_known() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = Engine::default();
+        let name = engine_name(&engine);
+        let place = place(root.path(), &name, "aa");
+        load(&engine, root.path(), "aa").unwrap();
+        let note = place.folder().join(place.note_name());
+        let good = fs::read(&note).unwrap();
+        for garbled in [&good[1..], b"", b"\xff"] {
+            fs::write(&note, garbled).unwrap();
+            assert_eq!(place.known(), None);
+        }
+        fs::write(&note, good).unwrap();
+        assert!(place.known().is_some());
+        fs::remove_file(place.folder().join(kept_name("aa"))).unwrap();
+        assert_eq!(place.known(), None);
+    }
+
+    #[test]
+    fn a_code_no_rewriting_reads_is_known_as_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let place = place(root.path(), "engine", "aa");
+        place.note(UNREAD).unwrap();
+        assert_eq!(place.known(), Some(Kept::Refused));
+        assert_eq!(names(&place.folder()), [place.note_name()]);
+    }
+
+    #[test]
     fn keeping_a_code_replaces_what_its_folder_held_for_that_code_alone() {
         let root = tempfile::tempdir().unwrap();
         let engine = Engine::default();
@@ -254,14 +364,10 @@ mod tests {
         fs::write(folder.join("bb.other"), b"x").unwrap();
         fs::write(folder.join(format!("aa.older.0{PART}")), b"x").unwrap();
         load(&engine, root.path(), "aa").unwrap();
-        assert_eq!(
-            names(&folder),
-            [
-                kept_names("aa"),
-                vec![format!("aa.older.0{PART}"), "bb.other".to_owned()]
-            ]
-            .concat()
-        );
+        let mut left = kept_names("aa");
+        left.extend([format!("aa.older.0{PART}"), "bb.other".to_owned()]);
+        left.sort();
+        assert_eq!(names(&folder), left);
     }
 
     #[test]
@@ -290,17 +396,18 @@ mod tests {
         let engine = Engine::default();
         let name = engine_name(&engine);
         let wasm = b"not a module";
-        let refused = || module(&engine, &name, wasm, root.path(), "aa").is_none();
-        assert!(refused());
-        let refusal = format!("aa.{}{REFUSED}", hex(&Sha256::digest(wasm)));
+        let place = place(root.path(), &name, "aa");
+        assert!(place.module(&engine, wasm).is_none());
+        let refusal = format!("aa.{}{REFUSED}", digest(wasm));
         let folder = root.path().join(&name);
-        assert_eq!(names(&folder), vec![refusal.clone()]);
+        assert_eq!(names(&folder), vec![refusal.clone(), place.note_name()]);
         let written = fs::metadata(folder.join(&refusal))
             .unwrap()
             .modified()
             .unwrap();
-        assert!(refused());
-        assert_eq!(held(&name, wasm, root.path(), "aa"), Some(Kept::Refused));
+        assert!(place.module(&engine, wasm).is_none());
+        assert_eq!(place.held(&digest(wasm)), Some(Kept::Refused));
+        assert_eq!(place.known(), Some(Kept::Refused));
         let again = fs::metadata(folder.join(&refusal)).unwrap();
         assert_eq!(again.modified().unwrap(), written);
         sweep(
@@ -329,7 +436,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let engine = Engine::default();
         let name = engine_name(&engine);
-        let is_held = || held(&name, &ONE_EMPTY_FUNCTION, root.path(), "aa").is_some();
+        let is_known = || place(root.path(), &name, "aa").known().is_some();
         load(&engine, root.path(), "aa").unwrap();
         let path = root.path().join(&name).join(kept_name("aa"));
         let good = fs::read(&path).unwrap();
@@ -338,9 +445,9 @@ mod tests {
             bytes[at] ^= 1;
             fs::remove_file(&path).unwrap();
             fs::write(&path, bytes).unwrap();
-            assert!(!is_held(), "the byte at {at}");
+            assert!(!is_known(), "the byte at {at}");
             load(&engine, root.path(), "aa").unwrap();
-            assert!(is_held());
+            assert!(is_known());
             assert_eq!(fs::read(&path).unwrap(), good, "the byte at {at}");
         }
     }

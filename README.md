@@ -3962,9 +3962,13 @@ A node keeps each program's compiled module under `images/` in the workspace,
 in a folder named by the fingerprint of the wasmtime engine that compiled it
 (`Engine::precompile_compatibility_hash`), as a file named by the code's blob id
 and the sha256 of the wasm it compiled, with its own sha256 beside it in a
-`.sum` file. A start maps the kept module instead of
-compiling it again, so only a code the node has not run before compiles. A kept
-module that does not read, or whose bytes are not its digest's, is compiled
+`.sum` file. An engine that counts a run's depth compiles the code rewritten, so
+a `.rewritten` file beside them says which wasm that was, by its sha256. It is
+named by the source of the rewriting (`crates/kernel/runtime/src/depth.rs`) and
+the exact releases of the crates that do it, so a build that rewrites a code
+differently reads none of an earlier one's. A start finds the module by that note
+and maps it: it neither reads nor rewrites the code, and only a code the node has
+not run before compiles. A kept module that does not read, or whose bytes are not its digest's, is compiled
 again and replaced, and a folder that takes no file (`module_unkept`) leaves the
 module running from memory. A
 founding compiles all its codes at once, before its first block. After that it

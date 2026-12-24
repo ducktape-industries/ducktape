@@ -14,8 +14,8 @@ rustix = { workspace = true, features = ["mm", "param", "process"] }
 sha2 = { workspace = true }
 tokio = { workspace = true, features = ["sync"] }
 tracing = { workspace = true }
-wasm-encoder = { version = "0.262", features = ["wasmparser"] }
-wasmparser = "0.262"
+wasm-encoder = { version = "=0.262.0", features = ["wasmparser"] }
+wasmparser = "=0.262.0"
 wasmtime = { workspace = true }
 zstd = { workspace = true }
 zstd-safe = { workspace = true }

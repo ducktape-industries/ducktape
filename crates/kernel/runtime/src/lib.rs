@@ -130,6 +130,7 @@ impl core::fmt::Debug for Suspended {
 pub struct Runtime {
     engine: Engine,
     engine_name: Arc<str>,
+    rewriting: Arc<str>,
     limits: Limits,
     rules: Rules,
     ending: Ending,
@@ -164,6 +165,16 @@ enum Rules {
     Native,
     Counted,
     Bounded,
+}
+
+impl Rules {
+    fn bulk(self) -> Option<Bulk> {
+        match self {
+            Rules::Native => None,
+            Rules::Counted => Some(Bulk::Free),
+            Rules::Bounded => Some(Bulk::Charged),
+        }
+    }
 }
 
 const COUNTED_NATIVE_STACK: usize = 256 << 20;
@@ -334,6 +345,7 @@ impl Runtime {
         };
         Runtime {
             engine_name: engine_name.into(),
+            rewriting: depth::rewriting(rules.bulk()).into(),
             engine,
             limits,
             rules,
@@ -362,29 +374,55 @@ impl Runtime {
         root: &Path,
         code: &str,
     ) -> Result<Code, Fault> {
-        let wasm = self.compiled_wasm(bytes)?;
-        let module = kept::module(&self.engine, &self.engine_name, &wasm, root, code)
-            .ok_or_else(|| Fault::Load(NOT_A_MODULE.into()))?;
+        if let Some(kept) = self.kept(side, root, code) {
+            return kept;
+        }
+        let place = self.place(root, code);
+        let Ok(wasm) = self.compiled_wasm(bytes) else {
+            place.warn_unkept(place.note(kept::UNREAD));
+            return self.loaded(None, side, code);
+        };
+        self.loaded(place.module(&self.engine, &wasm), side, code)
+    }
+
+    pub fn kept(&self, side: Side, root: &Path, code: &str) -> Option<Result<Code, Fault>> {
+        let module = self.place(root, code).known_module(&self.engine)?;
+        Some(self.loaded(module, side, code))
+    }
+
+    fn loaded(&self, module: Option<Module>, side: Side, code: &str) -> Result<Code, Fault> {
+        let module = module.ok_or_else(|| Fault::Load(NOT_A_MODULE.into()))?;
         perf::note(&module, &self.perf_name(code));
         Ok(self.code(module, side))
     }
 
-    fn keep_image(&self, bytes: &[u8], root: &Path, code: &str) -> io::Result<()> {
-        let Ok(wasm) = self.compiled_wasm(bytes) else {
-            return Ok(());
-        };
-        if kept::held(&self.engine_name, &wasm, root, code).is_some() {
-            return Ok(());
+    fn place<'a>(&'a self, root: &'a Path, code: &'a str) -> kept::Place<'a> {
+        kept::Place {
+            root,
+            engine: &self.engine_name,
+            rewriting: &self.rewriting,
+            code,
         }
-        let made = compile::image_on_one_thread(&self.engine, &wasm);
-        kept::keep(&self.engine_name, &wasm, root, code, &made)
     }
 
-    fn holds_image(&self, bytes: &[u8], root: &Path, code: &str) -> bool {
+    fn keep_image(&self, bytes: &[u8], root: &Path, code: &str) -> io::Result<()> {
+        let place = self.place(root, code);
+        if place.known().is_some() {
+            return Ok(());
+        }
         let Ok(wasm) = self.compiled_wasm(bytes) else {
-            return true;
+            return place.note(kept::UNREAD);
         };
-        kept::held(&self.engine_name, &wasm, root, code).is_some()
+        let rewritten = kept::digest(&wasm);
+        if place.held(&rewritten).is_some() {
+            return place.note(&rewritten);
+        }
+        let made = compile::image_on_one_thread(&self.engine, &wasm);
+        place.keep(&rewritten, &made)
+    }
+
+    fn holds_image(&self, root: &Path, code: &str) -> bool {
+        self.place(root, code).known().is_some()
     }
 
     fn perf_name(&self, code: &str) -> String {
@@ -406,10 +444,8 @@ impl Runtime {
     }
 
     fn compiled_wasm<'b>(&self, bytes: &'b [u8]) -> Result<Cow<'b, [u8]>, Fault> {
-        let bulk = match self.rules {
-            Rules::Native => return Ok(Cow::Borrowed(bytes)),
-            Rules::Counted => Bulk::Free,
-            Rules::Bounded => Bulk::Charged,
+        let Some(bulk) = self.rules.bulk() else {
+            return Ok(Cow::Borrowed(bytes));
         };
         depth::counted(bytes, bulk)
             .map(Cow::Owned)

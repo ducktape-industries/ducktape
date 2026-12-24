@@ -991,8 +991,10 @@ fn the_counted_runtime_loads_what_the_native_one_loads() {
 fn only_entry(folder: &std::path::Path) -> std::path::PathBuf {
     let entries = std::fs::read_dir(folder).unwrap();
     let mut entries = entries.map(|entry| entry.unwrap().path()).filter(|path| {
-        let is_a_sum = path.extension().is_some_and(|kind| kind == "sum");
-        !is_a_sum
+        let beside_an_image = path
+            .extension()
+            .is_some_and(|kind| kind == "sum" || kind == "rewritten");
+        !beside_an_image
     });
     let entry = entries.next().unwrap();
     assert!(entries.next().is_none());
@@ -1018,6 +1020,35 @@ fn no_runtime_compiles_a_module_whose_functions_enter_the_process_wide_unwind_ta
             .windows(REGISTERED_SECTION.len())
             .any(|bytes| bytes == REGISTERED_SECTION);
         assert!(!registers, "the {name} runtime");
+    }
+}
+
+#[test]
+fn a_code_whose_module_is_kept_is_neither_read_nor_rewritten_to_load_it() {
+    const NOT_WASM: &[u8] = b"not a module";
+    let runtimes = [
+        ("native", Runtime::new(Limits::default())),
+        ("counted", Runtime::counted(Limits::default())),
+        ("bounded", Runtime::bounded(u64::MAX, u64::MAX)),
+    ];
+    for (name, runtime) in runtimes {
+        let images = tempfile::tempdir().unwrap();
+        let load = |bytes: &[u8], code: &str| {
+            runtime
+                .load_kept(bytes, Side::Chain, images.path(), code)
+                .is_ok()
+        };
+        let kept = |code: &str| {
+            runtime
+                .kept(Side::Chain, images.path(), code)
+                .map(|kept| kept.is_ok())
+        };
+        assert_eq!(kept("probe"), None, "{name}");
+        assert!(load(PROBE, "probe"), "{name}");
+        assert_eq!(kept("probe"), Some(true), "{name}");
+        assert!(load(NOT_WASM, "probe"), "{name}");
+        assert!(!load(NOT_WASM, "refused"), "{name}");
+        assert_eq!(kept("refused"), Some(false), "{name}");
     }
 }
 
