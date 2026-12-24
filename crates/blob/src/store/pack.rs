@@ -1,6 +1,6 @@
 // The pack pass: off the apply path, on the tidy thread, records are read a bounded batch at a time,
-// fingerprinted, and rewritten as a zstd delta against a similar held record where that saves a
-// tenth; a delta lands only once it rebuilds the frame exactly, so a read trusts what it rebuilds.
+// fingerprinted, and rewritten as a zstd delta where that saves a tenth, on bases in proportion to it, for a
+// run pays by a blob's length; it lands only once it rebuilds the frame exactly, so a read trusts it.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -35,8 +35,7 @@ pub struct Packer {
     pub(super) exhausted: bool,
     pub(super) seen: HashSet<BlobId>,
     pub(super) budget: Option<u64>,
-    /// The longest frame a call packs; `MAX_LEN` when none.
-    pub(super) max_len: Option<usize>,
+    pub(super) fit: Fit,
     slots: Vec<BlobId>,
     index: HashMap<u64, Vec<u32>>,
 }
@@ -52,6 +51,37 @@ pub struct Packed {
     pub replaced: u64,
     /// Whether records remain for the next call.
     pub more: bool,
+}
+
+/// Which blobs are kept as deltas: none longer than `longest`, nor on over `times` their own bytes.
+#[derive(Clone, Copy)]
+pub(super) struct Fit {
+    pub(super) longest: u64,
+    pub(super) times: u64,
+}
+
+impl Default for Fit {
+    fn default() -> Fit {
+        Fit {
+            longest: MAX_LEN as u64,
+            times: u64::from(READ_DEPTH),
+        }
+    }
+}
+
+impl Fit {
+    pub(super) fn takes(self, len: u64, bytes_under: u64) -> bool {
+        let short = len <= self.longest;
+        let in_proportion = bytes_under <= self.times.saturating_mul(len);
+        short && in_proportion
+    }
+}
+
+/// What one call laid whole, and whether it left copies it has not judged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Refitted {
+    pub(super) whole: u64,
+    pub(super) more: bool,
 }
 
 impl Packer {

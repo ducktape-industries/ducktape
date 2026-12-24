@@ -631,8 +631,8 @@ fn a_refill_takes_a_bounded_page_and_goes_on_from_its_cursor() {
     let mut all = Vec::new();
     loop {
         let page = blobs.log().packable(&mut cursor, 7).unwrap();
-        assert!(page.ids.len() <= 7 && page.examined <= 14);
-        all.extend(page.ids);
+        assert!(page.held.len() <= 7 && page.examined <= 14);
+        all.extend(page.held.into_iter().map(|(id, _)| id));
         if page.ended {
             break;
         }
@@ -643,8 +643,9 @@ fn a_refill_takes_a_bounded_page_and_goes_on_from_its_cursor() {
     assert_eq!(all, held, "the pages cover the log once");
     let more = put_versions(&blobs, 32);
     let page = blobs.log().packable(&mut cursor, 100).unwrap();
+    let since: Vec<BlobId> = page.held.into_iter().map(|(id, _)| id).collect();
     assert_eq!(
-        page.ids,
+        since,
         vec![more[30].0, more[31].0],
         "only what was written since"
     );
@@ -759,7 +760,7 @@ fn an_idle_refill_visits_only_each_streams_newest_segment() {
     let mut pages = 0;
     loop {
         let page = blobs.log().packable(&mut cursor, 1).unwrap();
-        assert!(page.examined <= 2 && page.ids.len() <= 1, "{page:?}");
+        assert!(page.examined <= 2 && page.held.len() <= 1, "{page:?}");
         pages += 1;
         assert!(
             pages < 100_000,
@@ -771,7 +772,7 @@ fn an_idle_refill_visits_only_each_streams_newest_segment() {
     }
     for _ in 0..3 {
         let page = blobs.log().packable(&mut cursor, 4).unwrap();
-        assert!(page.ids.is_empty() && page.ended);
+        assert!(page.held.is_empty() && page.ended);
         assert!(
             page.examined <= 2,
             "an idle refill visited {} segments",
@@ -817,6 +818,15 @@ fn large(v: u64) -> Vec<u8> {
     body
 }
 
+fn pack_as_an_older_build(blobs: &Blobs) {
+    let mut older = Packer::new();
+    older.fit = pack::Fit {
+        longest: u64::MAX,
+        times: u64::MAX,
+    };
+    while blobs.pack(&mut older).unwrap().more {}
+}
+
 fn roomy(dir: &Path) -> Blobs {
     Blobs::sized(
         dir,
@@ -847,9 +857,7 @@ fn a_large_blob_stays_whole_and_a_large_delta_goes_back_whole() {
         "a blob over MAX_LEN stays whole"
     );
 
-    let mut older = Packer::new();
-    older.max_len = Some(usize::MAX);
-    while blobs.pack(&mut older).unwrap().more {}
+    pack_as_an_older_build(&blobs);
     let packed = deltas(&blobs, &versions);
     assert!(packed > 0, "a build without the bound packed them");
     reads(&blobs, &versions);
@@ -875,18 +883,18 @@ fn a_large_blob_stays_whole_and_a_large_delta_goes_back_whole() {
 
     let mut calls = Vec::new();
     loop {
-        let rewrote = blobs.unpack_large().unwrap();
-        if rewrote == 0 {
+        let refitted = blobs.refit().unwrap();
+        calls.push(refitted.whole);
+        if !refitted.more {
             break;
         }
-        calls.push(rewrote);
     }
     let frames_over_max_len_one_budget_holds = pack::BUDGET.div_ceil(pack::MAX_LEN as u64 + 1);
     assert!(
         calls
             .iter()
             .all(|&rewrote| rewrote <= frames_over_max_len_one_budget_holds),
-        "a call stops once it has rewritten BUDGET frame bytes: {calls:?}"
+        "a call stops once it has read BUDGET bytes: {calls:?}"
     );
     assert_eq!(calls.iter().sum::<u64>() as usize, packed);
     assert_eq!(deltas(&blobs, &versions), 0);
@@ -901,6 +909,78 @@ fn a_large_blob_stays_whole_and_a_large_delta_goes_back_whole() {
     reads(&blobs, &versions);
     blobs.tidy().unwrap();
     reads(&blobs, &versions);
+}
+
+fn put_chunk(blobs: &Blobs, body: &[u8]) -> (BlobId, Vec<u8>) {
+    let mut stage = Stage::default();
+    let id = stage.put(HashKind::Sha256, "chunk", body).unwrap();
+    blobs.promote(stage).unwrap();
+    (id, body.to_vec())
+}
+
+fn a_few_lines(v: u64) -> Vec<u8> {
+    version(v)
+        .split_inclusive(|byte| *byte == b'\n')
+        .take(pack::PACK_DEPTH as usize)
+        .collect::<Vec<_>>()
+        .concat()
+}
+
+#[test]
+fn a_blob_is_a_delta_only_on_bases_in_proportion_to_it() {
+    let lines = a_few_lines(0);
+    for (times_as_long, packed) in [(2, 1), (pack::READ_DEPTH as usize + 1, 0)] {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = roomy(dir.path());
+        for body in [lines.repeat(times_as_long), lines.clone()] {
+            put_chunk(&blobs, &body);
+        }
+        assert_eq!(packed_all(&blobs).packed, packed, "{times_as_long}");
+    }
+}
+
+#[test]
+fn a_delta_an_older_build_wrote_out_of_proportion_goes_back_whole_and_packs_again_in_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let blobs = roomy(dir.path());
+    let lines = a_few_lines(0);
+    let kept: Vec<_> = put_versions(&blobs, 4);
+    let fit = packed_all(&blobs).packed;
+    assert!(fit > 0, "versions of one length are deltas on each other");
+    assert_eq!(blobs.refit().unwrap(), Refitted::default());
+    assert_eq!(deltas(&blobs, &kept) as u64, fit, "a fit delta stays one");
+
+    let far = lines.repeat(pack::READ_DEPTH as usize + 1);
+    let far = put_chunk(&blobs, &far);
+    let short = [put_chunk(&blobs, &lines)];
+    pack_as_an_older_build(&blobs);
+    assert_eq!(
+        deltas(&blobs, &short),
+        1,
+        "a build without the bound packed it"
+    );
+    drop(blobs);
+
+    let blobs = roomy(dir.path());
+    let refitted = Refitted {
+        whole: 1,
+        more: false,
+    };
+    assert_eq!(blobs.refit().unwrap(), refitted);
+    assert_eq!(deltas(&blobs, &short), 0);
+    reads(&blobs, &short);
+    reads(&blobs, &[far]);
+    drop(blobs);
+
+    let blobs = roomy(dir.path());
+    assert_eq!(blobs.refit().unwrap(), Refitted::default());
+    let twin = [lines.as_slice(), b"a line the short one lacks\n"].concat();
+    put_chunk(&blobs, &twin);
+    assert!(packed_all(&blobs).packed > 0);
+    assert_eq!(deltas(&blobs, &short), 1, "a pack judges it again");
+    assert_eq!(blobs.refit().unwrap().whole, 0);
+    assert_eq!(deltas(&blobs, &short), 1);
+    reads(&blobs, &short);
 }
 
 /// BLOB_BENCH_FILES=<files>: twelve versions of each are put and packed into chains, then a block

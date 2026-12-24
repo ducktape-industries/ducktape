@@ -37,6 +37,7 @@ use lacks::Lacks;
 use rows::Writer;
 use segments::{Copier, Flush, Hit, Left, Log, Plan, Round};
 
+use pack::Refitted;
 pub use pack::{Packed, Packer};
 use retention::Claim;
 pub use retention::{Names, Retaining, Retention};
@@ -280,8 +281,6 @@ struct Shared {
     framed: Mutex<FramedFiles>,
     copier: Mutex<Copier>,
     moving: Mutex<Moving>,
-    /// Large deltas still to rewrite whole, listed by one walk of the log the first time.
-    large: Mutex<Option<Vec<BlobId>>>,
     partials: AtomicU64,
     stored: watch::Sender<()>,
     held: DirLock,
@@ -365,6 +364,12 @@ pub struct Unpacked {
     pub unread: u64,
 }
 
+struct Unfit {
+    logged: segments::Logged,
+    framed: Vec<u8>,
+    read: u64,
+}
+
 impl Blobs {
     pub fn open(dir: &Path) -> Result<Blobs> {
         let sizes = Sizes {
@@ -435,7 +440,6 @@ impl Blobs {
             framed: Mutex::new(FramedFiles::listed(&dir.join(FRAMED))?),
             copier: Mutex::new(copier),
             moving: Mutex::default(),
-            large: Mutex::default(),
             partials: AtomicU64::new(0),
             held,
             stored: watch::Sender::new(()),
@@ -1700,77 +1704,91 @@ impl Blobs {
         Ok(framed)
     }
 
-    pub fn unpack_large(&self) -> Result<u64> {
-        let mut large = self
-            .shared
-            .large
-            .lock()
-            .expect("the large deltas are never poisoned");
-        if large.is_none() {
-            *large = Some(self.reading().large_deltas()?);
-        }
-        let queue = large.as_mut().expect("the queue is filled above");
-        if queue.is_empty() {
-            return Ok(0);
-        }
+    fn refit(&self) -> Result<Refitted> {
         let mut copier = self
             .shared
             .copier
             .lock()
             .expect("the copy stream is never poisoned");
-        let mut round = Round::default();
-        let mut unpacked = 0;
-        let batch = self.unpack_batch(queue, &mut copier, &mut round, &mut unpacked);
-        if let Err(error) = batch.and_then(|()| copier.sync()) {
-            self.log().strays(round, &mut copier)?;
-            return Err(error);
+        let from = self.reading().judged()?;
+        let mut reached = from;
+        let page = self.reading().copied(&mut reached, pack::REFILL)?;
+        if reached == from {
+            return Ok(Refitted::default());
         }
+        let mut round = Round::default();
+        let mut whole = 0;
+        let batch = self.refit_batch(&page.held, &mut copier, &mut round, &mut whole);
+        let stopped = match batch.and_then(|stopped| copier.sync().map(|()| stopped)) {
+            Ok(stopped) => stopped,
+            Err(error) => {
+                self.log().strays(round, &mut copier)?;
+                return Err(error);
+            }
+        };
         self.copied();
         self.landed(round, &mut copier)?;
+        self.log().judge_from(&stopped.unwrap_or(reached));
         self.sync(Writer::Store)?;
         drop(copier);
-        Ok(unpacked)
+        Ok(Refitted {
+            whole,
+            more: stopped.is_some() || !page.ended,
+        })
     }
 
-    fn unpack_batch(
+    fn refit_batch(
         &self,
-        queue: &mut Vec<BlobId>,
+        held: &[(BlobId, segments::Cursor)],
         copier: &mut Copier,
         round: &mut Round,
-        unpacked: &mut u64,
-    ) -> Result<()> {
-        let mut rewritten = 0u64;
-        while rewritten < pack::BUDGET {
-            let Some(id) = queue.pop() else {
-                break;
-            };
-            let hit = self.reading().hit(&id);
-            let Some(Some(Hit::Logged {
-                file,
-                logged,
-                kind,
-                chain,
-            })) = self.undamaged(hit)?
-            else {
+        whole: &mut u64,
+    ) -> Result<Option<segments::Cursor>> {
+        let mut read = 0;
+        for (id, past) in held {
+            let Some(unfit) = self.unfit(id)? else {
                 continue;
             };
-            if logged.base().is_none() {
-                continue;
+            round.whole(copier, *id, unfit.logged, &unfit.framed)?;
+            *whole += 1;
+            read += unfit.read;
+            if read >= pack::BUDGET {
+                return Ok(Some(*past));
             }
-            let framed = self.rebuild(&id, &file, &logged, &kind, &chain);
-            let framed = match self.undamaged(framed) {
-                Ok(Some(framed)) => framed,
-                Ok(None) => continue,
-                Err(error) => {
-                    queue.push(id);
-                    return Err(error);
-                }
-            };
-            round.whole(copier, id, logged, &framed)?;
-            rewritten += framed.len() as u64;
-            *unpacked += 1;
         }
-        Ok(())
+        Ok(None)
+    }
+
+    fn unfit(&self, id: &BlobId) -> Result<Option<Unfit>> {
+        let record = self.reading().record(id)?;
+        let delta = record.is_some_and(|logged| logged.base().is_some());
+        if !delta {
+            return Ok(None);
+        }
+        let hit = self.reading().hit(id);
+        let Some(Some(Hit::Logged {
+            file,
+            logged,
+            kind,
+            chain,
+        })) = self.undamaged(hit)?
+        else {
+            return Ok(None);
+        };
+        let under: u64 = chain.iter().map(|link| link.logged.len()).sum();
+        let rebuilds = chain
+            .last()
+            .is_some_and(|link| link.logged.base().is_none());
+        let fits = rebuilds && pack::Fit::default().takes(logged.len(), under);
+        if fits {
+            return Ok(None);
+        }
+        let framed = self.rebuild(id, &file, &logged, &kind, &chain);
+        Ok(self.undamaged(framed)?.map(|framed| Unfit {
+            logged,
+            framed,
+            read: logged.len() + under,
+        }))
     }
 
     /// One bounded pass of packing: see `pack.rs`. Records it rewrites land as a tidy round's
@@ -1781,8 +1799,9 @@ impl Blobs {
             let page = self.reading().packable(&mut packer.cursor, pack::REFILL)?;
             packer.exhausted = page.ended;
             packer.queue = page
-                .ids
+                .held
                 .into_iter()
+                .map(|(id, _)| id)
                 .filter(|id| !packer.seen.contains(id))
                 .collect();
         }
@@ -1849,7 +1868,7 @@ impl Blobs {
             packed.read += framed.len() as u64;
             let prints = pack::prints(&kind, &framed);
             let whole = logged.base().is_none();
-            let small = framed.len() <= packer.max_len.unwrap_or(pack::MAX_LEN);
+            let small = packer.fit.takes(framed.len() as u64, 0);
             let wanted = whole
                 && small
                 && framed.len() >= pack::MIN_LEN
@@ -1860,15 +1879,18 @@ impl Blobs {
                     let usable = {
                         let log = self.reading();
                         let mut at = base;
-                        let mut ahead = 0;
+                        let mut ahead = segments::Rebuild::default();
                         while let Some(next) = pending.get(&at) {
-                            ahead += 1;
+                            ahead.depth += 1;
+                            ahead.bytes += log.header(&at)?.map_or(0, |header| header.len);
                             at = *next;
                         }
-                        let shallow = log
-                            .depth(&at, pack::PACK_DEPTH)?
-                            .is_some_and(|depth| ahead + depth < pack::PACK_DEPTH);
-                        base != id && shallow && !log.doomed(&base)?
+                        let rebuilt = log.rebuild(&at, pack::PACK_DEPTH)?.is_some_and(|held| {
+                            let shallow = ahead.depth + held.depth < pack::PACK_DEPTH;
+                            let under = ahead.bytes + held.bytes;
+                            shallow && packer.fit.takes(logged.len(), under)
+                        });
+                        base != id && rebuilt && !log.doomed(&base)?
                     };
                     if !usable {
                         continue;

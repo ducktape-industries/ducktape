@@ -1345,6 +1345,9 @@ refuses `Ran` the outcome alone.
 already running once as it begins, and cancels only the runs the replaced code left waiting.
 `Version::Replied` takes the reply of a read in the frame that answers it (`Reply`), and resumes the
 read's caller in that block. Below it the frame is refused, and no node sends one.
+`Version::BytesDecoded` has a run pay for a blob by the bytes it makes a node decode ("What a run may
+spend"). Below it a run in a block pays for every piece as for a full one, while a query pays by the
+bytes at any version, since no block holds what it spent.
 `ducktape vote programs schedule-over --program <name> --code <id> --expected
 <id>|none --at <height> --params <hex>` builds the programs op from its flags: a
 Set of the program to the code and params at that height, refused unless the
@@ -1408,7 +1411,10 @@ nanosecond each. So a full block of the default limits is seconds of ordinary wo
 the worst a program can be written to do. A run also pays for what an instruction or the host does
 beyond that one, before it is done: bytes copied, filled or
 grown, its instance, each host call by what it reads, writes, verifies or sends, each row a scan
-passes, each piece of a blob, and below `Version::Prepared` a program's code compiled as it is admitted. The prices are one table,
+passes, each piece of a blob, and below `Version::Prepared` a program's code compiled as it is admitted. A
+piece is up to 1 MiB of a blob, the least a node decodes of it, and costs its opening and its bytes: 50,000 for a
+commit of a few hundred bytes, 2,000,000 for a full one, however little of it the run asked for. The next read in the
+piece it read last costs neither. The prices are one table,
 `crates/kernel/runtime/src/price.rs`; new work a run can ask for gets its price there. A run that
 cannot pay is refused as a `trap`, "the run spent its fuel", and undoes its own writes. Tables count
 against `memory_bytes`, a length a run names is checked against its memory before a byte of it is
@@ -3887,7 +3893,12 @@ started again after one lays its rows anew.
 With `DUCKTAPE_BLOB_PACK=1` the tidy thread also packs the segments, 2 MiB of
 records a round whatever the machine's speed: it rewrites a record as a zstd delta against a similar
 record of the same kind already held (chosen by its lines' smallest hashes,
-never more than 10 deltas from a whole record) where that saves a tenth. A
+never more than 10 deltas from a whole record) where that saves a tenth. A run pays for a blob by its
+length, so a blob is kept as a delta only while it is at most 1 MiB and the blobs a read decodes under it are at
+most 16 times its bytes. The tidy thread of every node, packing or not, looks once at each record a tidy or a
+pack wrote, a bounded batch a round, and lays whole a delta that is past either bound, as an older build's may
+be. A row keeps how far it has looked, so what an older build writes after that is looked at when a newer one
+runs again. A
 blob's id, kind and bytes never change: a delta is written only once it rebuilds
 its record's frame exactly, and a read rebuilds the frame through its own chain;
 a reader (a program's query or op, or one `/v1/blobs/ranges` request) holds the

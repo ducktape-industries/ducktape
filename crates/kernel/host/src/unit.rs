@@ -748,6 +748,13 @@ where
         self.runtime().charge(fuel, price)
     }
 
+    fn pays_for_blobs_by_bytes(&self) -> bool {
+        match self.runs {
+            Runs::Query => true,
+            Runs::Chain => self.version >= Version::BytesDecoded as u64,
+        }
+    }
+
     fn waiting(&self, op: &HostOp) -> Option<Entered<'a>> {
         Wait::of(op).and_then(|wait| self.entered(Owner::Wait(wait)))
     }
@@ -797,16 +804,28 @@ struct Pieces {
     paid: Mutex<Option<(BlobId, u64)>>,
 }
 
+/// What a read makes a node decode of a blob: how many pieces, and the bytes in them.
+#[derive(Default)]
+struct Unpaid {
+    pieces: u64,
+    bytes: u64,
+}
+
 impl Pieces {
-    fn price(&self, id: &BlobId, blob_len: u64, offset: u64, len: u64) -> u64 {
+    fn unpaid(&self, id: &BlobId, blob_len: u64, offset: u64, len: u64) -> Unpaid {
         let end = offset.saturating_add(len).min(blob_len);
         if offset >= end {
-            return 0;
+            return Unpaid::default();
         }
         let (first, last) = (offset / blob::FRAME_BYTES, (end - 1) / blob::FRAME_BYTES);
         let mut paid = locked(&self.paid);
         let kept = paid.replace((*id, last)) == Some((*id, first));
-        (last - first + 1 - u64::from(kept)).saturating_mul(price::BLOB_FRAME_READ)
+        let from = first + u64::from(kept);
+        let decoded_to = (last + 1).saturating_mul(blob::FRAME_BYTES).min(blob_len);
+        Unpaid {
+            pieces: last + 1 - from,
+            bytes: decoded_to.saturating_sub(from * blob::FRAME_BYTES),
+        }
     }
 }
 
@@ -877,7 +896,11 @@ where
         (blob_len, offset, len): (u64, u64, u64),
         fuel: &mut Option<u64>,
     ) -> bool {
-        let price = self.kept.price(id, blob_len, offset, len);
+        let Unpaid { pieces, bytes } = self.kept.unpaid(id, blob_len, offset, len);
+        let price = match self.world.pays_for_blobs_by_bytes() {
+            true => price::decoded(pieces, bytes, blob::FRAME_BYTES),
+            false => price::frames_read(pieces),
+        };
         self.world.pays(fuel, price)
     }
 

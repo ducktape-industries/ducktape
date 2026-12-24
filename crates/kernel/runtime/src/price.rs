@@ -12,6 +12,7 @@ const ROW_SCANNED: u64 = 2_000;
 pub const ROW_WRITTEN: u64 = 100_000;
 pub const RELEASED: u64 = ROW_SCANNED + 3 * ROW_WRITTEN;
 pub const BLOB_FRAME_READ: u64 = 2_000_000;
+const BLOB_PIECE_OPENED: u64 = 50_000;
 const CODE_BYTE_COMPILED: u64 = 1_000;
 const MESSAGE: u64 = 20_000;
 
@@ -25,6 +26,18 @@ pub(crate) fn answered(bytes: usize) -> u64 {
 
 pub fn scanned(key: &[u8], value: &[u8]) -> u64 {
     ROW_SCANNED + BYTE_ANSWERED * (key.len() + value.len()) as u64
+}
+
+pub fn frames_read(frames: u64) -> u64 {
+    BLOB_FRAME_READ.saturating_mul(frames)
+}
+
+pub fn decoded(pieces: u64, bytes: u64, frame_bytes: u64) -> u64 {
+    let of_a_whole_frame = BLOB_FRAME_READ - BLOB_PIECE_OPENED;
+    let by_bytes = of_a_whole_frame.saturating_mul(bytes) / frame_bytes;
+    BLOB_PIECE_OPENED
+        .saturating_mul(pieces)
+        .saturating_add(by_bytes)
 }
 
 pub fn compiled(code_bytes: u64) -> u64 {
@@ -79,5 +92,20 @@ fn verified(scheme: Scheme) -> u64 {
         Scheme::Bls12381 => 3_000_000,
         Scheme::MlDsa65 => 400_000,
         Scheme::SlhDsaSha2_192s => 3_000_000,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FRAME: u64 = 1 << 20;
+
+    #[test]
+    fn a_full_piece_costs_what_a_frame_did_and_a_small_one_little_more_than_its_opening() {
+        assert_eq!(decoded(3, 3 * FRAME, FRAME), frames_read(3));
+        assert_eq!(decoded(0, 0, FRAME), 0);
+        let commit = decoded(1, 300, FRAME);
+        assert!((BLOB_PIECE_OPENED..BLOB_PIECE_OPENED + ROW_READ).contains(&commit));
     }
 }

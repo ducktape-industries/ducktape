@@ -54,6 +54,8 @@ versions! {
     Replied,
     /// New code runs once a quorum of the validators signed that they prepared it.
     Prepared,
+    /// A run pays for a blob by the bytes a node decodes for it, not by the piece.
+    BytesDecoded,
 }
 
 impl Version {
@@ -87,6 +89,7 @@ mod tests {
             (15, "Upgraded"),
             (16, "Replied"),
             (17, "Prepared"),
+            (18, "BytesDecoded"),
         ]
         .map(|(number, name)| (number, name.to_owned()));
         assert_eq!(numbered, given);

@@ -1,6 +1,7 @@
 use super::*;
 use abi::protocol::Upgrade;
 
+mod decoded;
 mod unanswered;
 mod untold;
 mod untried;

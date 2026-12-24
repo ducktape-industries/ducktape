@@ -452,6 +452,10 @@ impl Logged {
         self.encoded
     }
 
+    pub(super) fn len(&self) -> u64 {
+        self.len
+    }
+
     /// The blob this record's body is a delta against, or none for a whole record.
     pub(super) fn base(&self) -> Option<BlobId> {
         self.base
@@ -481,6 +485,13 @@ impl Logged {
             false => 0,
         }
     }
+}
+
+/// What a read decodes of a chain: how many deltas, and the bytes of every blob in it.
+#[derive(Default)]
+pub(super) struct Rebuild {
+    pub(super) depth: u32,
+    pub(super) bytes: u64,
 }
 
 /// One record of a delta's base chain, as the lock that found the delta saw it.
@@ -970,17 +981,17 @@ fn filled(reader: &mut impl Read, bytes: &mut [u8]) -> io::Result<bool> {
     }
 }
 
-/// What one refill took: the records, how many segments it visited, and whether it reached
-/// both streams' ends.
+/// What one walk took: each record with the cursor past it, how many segments it visited, and
+/// whether it reached its streams' ends.
 #[derive(Debug, Default)]
 pub(super) struct Page {
-    pub(super) ids: Vec<BlobId>,
+    pub(super) held: Vec<(BlobId, Cursor)>,
     pub(super) examined: usize,
     pub(super) ended: bool,
 }
 
-/// Where packing has read each stream to.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Where a walk has read each stream to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub(super) struct Cursor {
     applied: Option<(u64, u64)>,
     copied: Option<(u64, u64)>,

@@ -23,7 +23,7 @@ const ROW_KEPT: u8 = b'o';
 const ROW_TARGETED: u8 = b'g';
 const ROW_LEFT: u8 = b'l';
 const ROW_WORN: u8 = b'w';
-const ROW_LARGE: u8 = b'd';
+const ROW_JUDGED: &[u8] = b"j";
 const ROW_KIND: u8 = b'k';
 const ROW_STREAM: u8 = b'r';
 const ROW_OPEN: u8 = b'x';
@@ -979,13 +979,6 @@ impl Log {
         if awaiting.is_some() {
             self.await_base(&id, 0);
         }
-        let large = logged.base.is_some() && logged.len > super::super::pack::MAX_LEN as u64;
-        match large {
-            true => self
-                .rows()
-                .put(key(ROW_LARGE, &[&encoded(&id)]), Vec::new()),
-            false => self.rows().delete(key(ROW_LARGE, &[&encoded(&id)])),
-        }
         if let Some(old) = old {
             self.dropped(&id, &old.logged)?;
             if old.logged.origin == logged.origin {
@@ -1046,10 +1039,7 @@ impl Log {
                 .delete(key(ROW_LEFT, &[&n.to_be_bytes(), &encoded(id)]));
         }
         self.pins.remove(id);
-        let mut rows = self.rows();
-        rows.delete(key(ROW_BLOB, &[&encoded(id)]));
-        rows.delete(key(ROW_LARGE, &[&encoded(id)]));
-        drop(rows);
+        self.rows().delete(key(ROW_BLOB, &[&encoded(id)]));
         let rested_on = row.dependents > 0;
         if rested_on {
             self.await_base(id, row.dependents);
@@ -1330,18 +1320,23 @@ impl Log {
         self.rows.has(&key(ROW_DOOMED, &[&encoded(id)]))
     }
 
-    pub(in crate::store) fn depth(&self, id: &BlobId, limit: u32) -> Result<Option<u32>> {
+    pub(in crate::store) fn rebuild(&self, id: &BlobId, limit: u32) -> Result<Option<Rebuild>> {
         let mut at = *id;
-        let mut depth = 0;
+        let mut rebuild = Rebuild::default();
         loop {
             let Some(row) = self.blob(&at)? else {
-                return Ok(self.framed(&at)?.map(|_| depth));
+                let framed = self.framed(&at)?;
+                return Ok(framed.map(|(_, len)| Rebuild {
+                    bytes: rebuild.bytes + len,
+                    ..rebuild
+                }));
             };
+            rebuild.bytes += row.logged.len;
             let Some(base) = row.logged.base else {
-                return Ok(Some(depth));
+                return Ok(Some(rebuild));
             };
-            depth += 1;
-            if depth > limit {
+            rebuild.depth += 1;
+            if rebuild.depth > limit {
                 return Ok(None);
             }
             at = base;
@@ -1349,16 +1344,32 @@ impl Log {
     }
 
     pub(in crate::store) fn packable(&self, cursor: &mut Cursor, limit: usize) -> Result<Page> {
+        self.walk(&[Stream::Applied, Stream::Copied], cursor, limit)
+    }
+
+    pub(in crate::store) fn copied(&self, cursor: &mut Cursor, limit: usize) -> Result<Page> {
+        self.walk(&[Stream::Copied], cursor, limit)
+    }
+
+    pub(in crate::store) fn judged(&self) -> Result<Cursor> {
+        let row = self.rows.get(ROW_JUDGED)?;
+        row.map_or(Ok(Cursor::default()), |row| decoded(&row))
+    }
+
+    pub(in crate::store) fn judge_from(&self, cursor: &Cursor) {
+        self.rows().put(ROW_JUDGED.to_vec(), encoded(cursor));
+    }
+
+    fn walk(&self, streams: &[Stream], cursor: &mut Cursor, limit: usize) -> Result<Page> {
         let mut page = Page::default();
-        for stream in [Stream::Applied, Stream::Copied] {
+        for stream in streams.iter().copied() {
             let prefix = key(ROW_STREAM, &[&[stream_tag(stream)]]);
             let newest = self
                 .rows
                 .range(&prefix, &end_of(&prefix), Some(1), true)?
                 .first()
                 .map(|(row, _)| u64::from_be_bytes(row[2..10].try_into().expect("a segment")));
-            let place = Log::place(cursor, stream);
-            let from = match *place {
+            let from = match *Log::place(cursor, stream) {
                 None => 0,
                 Some((segment, u64::MAX)) => segment + 1,
                 Some((segment, _)) => segment,
@@ -1374,24 +1385,25 @@ impl Log {
                 }
                 page.examined += 1;
                 let segment = key(ROW_HELD, &[&n.to_be_bytes()]);
-                let first = match *place {
+                let first = match *Log::place(cursor, stream) {
                     Some((at_segment, at)) if at_segment == n && at < u64::MAX => {
                         key(ROW_HELD, &[&n.to_be_bytes(), &(at + 1).to_be_bytes()])
                     }
                     _ => segment.clone(),
                 };
-                let want = limit - page.ids.len();
+                let want = limit - page.held.len();
                 let held = self
                     .rows
                     .range(&first, &end_of(&segment), Some(want + 1), false)?;
                 for (row, id) in held {
-                    if page.ids.len() >= limit {
+                    if page.held.len() >= limit {
                         return Ok(page);
                     }
                     let at = u64::from_be_bytes(row[9..17].try_into().expect("an offset"));
-                    page.ids.push(decoded(&id)?);
-                    *place = Some((n, at));
+                    *Log::place(cursor, stream) = Some((n, at));
+                    page.held.push((decoded(&id)?, *cursor));
                 }
+                let place = Log::place(cursor, stream);
                 let reached = place.is_none_or(|(at_segment, _)| at_segment < n);
                 match Some(n) == newest {
                     false => *place = Some((n, u64::MAX)),
@@ -1707,15 +1719,6 @@ impl Log {
             records: totals.records,
             ..Usage::default()
         })
-    }
-
-    pub(in crate::store) fn large_deltas(&self) -> Result<Vec<BlobId>> {
-        let rows = self
-            .rows
-            .range(&[ROW_LARGE], &[ROW_LARGE + 1], None, false)?;
-        rows.into_iter()
-            .map(|(row, _)| decoded::<BlobId>(&row[1..]))
-            .collect()
     }
 
     /// The segment blocks append to: it is drained once it is full and another takes its place.

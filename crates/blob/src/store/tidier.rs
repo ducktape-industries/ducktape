@@ -6,6 +6,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use super::pack::Refitted;
 use super::{Blobs, Packer, Result};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -212,20 +213,20 @@ fn tidying(
             bell.state().due = true;
             continue;
         }
-        // Large deltas go back whole whether or not this node packs, a bounded batch per wake.
-        match blobs.unpack_large() {
-            Ok(0) => {}
-            Ok(unpacked) => tracing::info!(
+        match blobs.refit() {
+            Ok(Refitted { whole: 0, .. }) => {}
+            Ok(Refitted { whole, more }) => tracing::info!(
                 target: "ducktape::blobs",
-                event = "blob_unpacked",
-                unpacked,
-                "the blob store rewrote large deltas whole, so a range read takes one frame"
+                event = "blob_refitted",
+                whole,
+                more,
+                "the blob store rewrote deltas whole that decode more than their blobs may ask for"
             ),
             Err(error) => tracing::warn!(
                 target: "ducktape::blobs",
-                event = "blob_unpack_failed",
+                event = "blob_refit_failed",
                 %error,
-                "the blob store kept its large deltas this round; the next wake tries again"
+                "the blob store kept its unfit deltas this round; the next wake tries again"
             ),
         }
         // One pack call per wake and no more: the host rings the bell once a block commits, so

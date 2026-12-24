@@ -3086,10 +3086,11 @@ fn a_client_s_query_burns_the_node_s_query_fuel_and_a_program_s_read_or_a_frame_
 #[test]
 fn a_query_pays_for_each_row_it_scans_and_each_piece_of_a_blob_it_reads() {
     const ROWS: u64 = 100;
+    const TAIL: u64 = 4;
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();
         let mut host = found(context, "net", dir.path(), standard()).await;
-        let body = b"body".to_vec();
+        let body = vec![b'b'; blob::FRAME_BYTES as usize + TAIL as usize];
         let id = blob::id_of(HashKind::Sha256, &blob::frame("page", &body).unwrap()).unwrap();
         let mut steps: Vec<Step> = (0..ROWS).map(|row| set(&row.to_be_bytes(), b"v")).collect();
         steps.push(op(HostOp::BlobPutAlone {
@@ -3107,21 +3108,61 @@ fn a_query_pays_for_each_row_it_scans_and_each_piece_of_a_blob_it_reads() {
         let all = queried(&host, vec![scan(0)]).await.fuel;
         let row = runtime::price::scanned(&0u64.to_be_bytes(), b"v");
         assert!(all - none >= ROWS * row, "{all} {none}");
-        let read = || {
-            op(HostOp::BlobRead {
-                id,
-                offset: 0,
-                len: 4,
-            })
-        };
-        let once = queried(&host, vec![read()]).await.fuel;
-        let twice = queried(&host, vec![read(), read()]).await.fuel;
-        let piece = runtime::price::BLOB_FRAME_READ;
-        assert!(once >= piece, "{once}");
-        assert!(twice - once < piece, "{twice} {once}");
+        let read = |offset| op(HostOp::BlobRead { id, offset, len: 4 });
+        let full = runtime::price::BLOB_FRAME_READ;
+        let tail = runtime::price::decoded(1, TAIL, blob::FRAME_BYTES);
+        assert!(tail < full / 10, "{tail}");
+        let nothing = queried(&host, Vec::new()).await.fuel;
+        for (offset, piece) in [(0, full), (blob::FRAME_BYTES, tail)] {
+            let once = queried(&host, vec![read(offset)]).await.fuel;
+            let twice = queried(&host, vec![read(offset), read(offset)]).await.fuel;
+            let cost = once - nothing;
+            assert!((piece..piece + tail).contains(&cost), "{cost} {piece}");
+            assert!(twice - once < tail, "{twice} {once}");
+        }
         host.meter_queries(Some(all - row));
         let cut = queried(&host, vec![scan(0)]).await;
         assert_eq!(cut.answer, Err(spent()));
+    });
+}
+
+#[test]
+fn a_page_of_a_long_history_is_read_within_the_limits_a_network_founds_with() {
+    const PAGE: usize = 1_024;
+    const COMMIT_BYTES: usize = 1_400;
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context, "net", dir.path(), standard()).await;
+        let commits: Vec<Vec<u8>> = (0..PAGE)
+            .map(|n| format!("{n:0COMMIT_BYTES$}").into_bytes())
+            .collect();
+        let puts = commits.iter().map(|body| {
+            op(HostOp::BlobPutAlone {
+                hash: HashKind::Sha1,
+                kind: "commit".into(),
+                body: body.clone(),
+            })
+        });
+        let pushed = submit("probe", script(puts.collect()));
+        let applied = host.apply(block(1, vec![pushed])).await.unwrap();
+        output(&applied.submissions[0]);
+        let ids: Vec<BlobId> = commits
+            .iter()
+            .map(|body| {
+                let framed = blob::frame("commit", body).unwrap();
+                blob::id_of(HashKind::Sha1, &framed).unwrap()
+            })
+            .collect();
+        let read = || -> Vec<Step> {
+            ids.iter()
+                .flat_map(|id| [op(HostOp::BlobStat(*id)), op(HostOp::BlobGet(*id))])
+                .collect()
+        };
+        let cloned = queried(&host, read()).await;
+        assert_eq!(answers(&cloned.answer.unwrap()).len(), 2 * PAGE);
+        let pushed = submit("probe", script(read()));
+        let applied = host.apply(block(2, vec![pushed])).await.unwrap();
+        assert_eq!(replies(&applied.submissions[0]).len(), 2 * PAGE);
     });
 }
 
