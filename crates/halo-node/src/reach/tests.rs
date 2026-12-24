@@ -161,7 +161,8 @@ fn a_node_behind_a_router_is_reached_with_the_text_its_app_shows() {
         );
         answering(&member);
         member.coordinate(coordinator_seats(&listed_in(&pass)));
-        member.linked(&meeting.public_key()).await;
+        let mut seen = member.reached_at();
+        seen.wait_for(|at| !at.is_empty()).await.unwrap();
 
         let dir = tempfile::tempdir().unwrap();
         let Ok(Source::Access(shown)) = Source::read(&pass.write()) else {

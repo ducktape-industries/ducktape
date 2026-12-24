@@ -329,6 +329,10 @@ what it does not decide fails by chance, and takes whatever change is staged out
   write was taken says nothing, so assert what the peer does next.
 - What a component's own task can also cause is not the test's to claim. Assert that it happened,
   not that this call was the one that did it.
+- One end holding a link does not say the other end has taken it. A test whose next step needs the
+  far end to know waits for word the far end sends once it does (`reached_at` in
+  `crates/halo-node/src/reach/tests.rs`: a coordinator says where it sees a node only over a link it
+  holds).
 - A wait has no limit, so one whose event never comes holds the line until somebody looks. Where the
   code going wrong would keep the event away, assert inside the wait what must hold meanwhile, so
   the test fails there (`settled` in `crates/networking/connections/tests/files.rs`).
