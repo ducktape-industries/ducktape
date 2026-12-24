@@ -27,6 +27,7 @@ const LENT: &str = "lent";
 
 pub const NODE: &str = "DUCKTAPE_NODE";
 pub const NETWORK: &str = "DUCKTAPE_NETWORK";
+pub const HOST_GIT_UNREAD: (&str, &str) = ("GIT_CONFIG_NOSYSTEM", "1");
 const NETWORK_MARK: &str = "${DUCKTAPE_NETWORK}";
 
 const TREE_MARK: &str = "${TREE}";
@@ -526,6 +527,8 @@ fn prepared(
     env.push(("HOME".into(), tmp.clone()));
     env.push(("TMPDIR".into(), tmp));
     env.push(("RES_OPTIONS".into(), "use-vc".into()));
+    let (unread, yes) = HOST_GIT_UNREAD;
+    env.push((unread.into(), yes.into()));
     if let Some(xcode) = xcode {
         env.push(("DEVELOPER_DIR".into(), xcode.developer.clone().into()));
         env.push(("SDKROOT".into(), xcode.sdk.clone().into()));

@@ -2932,7 +2932,8 @@ profile allowing `userns`, as bubblewrap's has. Without pasta a run shares the
 host's network and binds nothing.
 
 A step's environment is only `TREE` (its tree's path), `TMPDIR` and `HOME`
-(both the tree's `tmp`), `RES_OPTIONS=use-vc`, `DUCKTAPE_NODE` (below),
+(both the tree's `tmp`), `RES_OPTIONS=use-vc`, `GIT_CONFIG_NOSYSTEM=1` and
+`DUCKTAPE_NODE` (both below),
 `DUCKTAPE_NETWORK` (the `<label>-<salt>` link id of the chain the halo's node
 serves, its name salted with its genesis digest, so a step names forge's
 repositories as `duck://${DUCKTAPE_NETWORK}/...`), `PATH`
@@ -2948,8 +2949,13 @@ directly avoids a fresh lookup through the OS user's shared temp folder.
 A cross build still finds its own SDK, since `cc-rs` and `rustc` pass over an
 `SDKROOT` naming another platform's. A halo that finds no Xcode logs
 `xcode_unfound` and its runs get neither.
+Git in a run reads no setting of the computer it runs on: `HOME` is the run's
+own, and `GIT_CONFIG_NOSYSTEM=1` keeps the computer's `/etc/gitconfig` out, in a
+fully confined env too. So a build is the same whichever computer takes it, and a
+`duck.<network>.node` someone once put there never outranks what the halo hands
+the run.
 `DUCKTAPE_NODE` is what the run asks for its node, which git-remote-duck does
-after any node `git duck login` recorded, so a fetch from forge and a `duck://`
+after any node the run's own git config names, so a fetch from forge and a `duck://`
 dependency a build's cache lacks need nothing set first. It is set where a
 member's chain address is a `ws://` or `wss://` one on a port `connect` lists,
 and nobody configures it:

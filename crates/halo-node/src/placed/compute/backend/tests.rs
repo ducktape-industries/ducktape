@@ -325,6 +325,7 @@ fn a_steps_env_names_its_tree_where_it_asks_and_a_toolchain_keeps_its_marks() {
     assert_eq!(value("CARGO_TARGET_DIR"), Some(tree.join("cache/target")));
     assert_eq!(value("OUT"), Some(tree.join("out")));
     assert_eq!(value("GREETING"), Some(PathBuf::from("hi")));
+    assert_eq!(value("GIT_CONFIG_NOSYSTEM"), Some(PathBuf::from("1")));
     assert!(!env.contains_key(OsStr::new(NODE)));
     assert_eq!(
         launched[0].get_current_dir(),

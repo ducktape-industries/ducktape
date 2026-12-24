@@ -283,7 +283,9 @@ fn kept_env(folder: &Path) -> Vec<(String, OsString)> {
     let kept =
         (KEPT_ENV.iter()).filter_map(|name| Some(((*name).to_owned(), std::env::var_os(name)?)));
     let home = ["HOME", "TMPDIR"].map(|name| (name.to_owned(), folder.as_os_str().to_owned()));
-    kept.chain(home).collect()
+    let (unread, yes) = backend::HOST_GIT_UNREAD;
+    let git = (unread.to_owned(), OsString::from(yes));
+    kept.chain(home).chain([git]).collect()
 }
 
 fn full_rules(folder_rules: &Rules, connect: Vec<u16>) -> Rules {

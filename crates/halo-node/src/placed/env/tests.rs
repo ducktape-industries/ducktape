@@ -238,6 +238,14 @@ fn a_full_env_asks_the_halos_own_api_while_there_is_one_and_else_a_member_and_re
 }
 
 #[test]
+fn a_full_env_has_a_home_of_its_own_and_reads_none_of_the_computers_git_settings() {
+    let env = kept_env(Path::new("/placement/21"));
+    let said = |name: &str, value: &str| env.contains(&(name.to_owned(), value.into()));
+    assert!(said("HOME", "/placement/21"), "{env:?}");
+    assert!(said("GIT_CONFIG_NOSYSTEM", "1"), "{env:?}");
+}
+
+#[test]
 fn a_fully_confined_commands_keeper_starts_it_under_confine_with_no_reach_of_its_own() {
     let (dir, logs, kept) = (folder(), folder(), folder());
     let located = located_folder(dir.path(), logs.path(), Vec::new());
