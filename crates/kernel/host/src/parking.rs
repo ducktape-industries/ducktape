@@ -18,7 +18,7 @@ use crate::Source;
 use crate::clock::{Owner, Wait};
 use crate::parked::{self, Owed, Parked, Waiter};
 use crate::unit::{self, Called, Frame, Resumed, refusal_of};
-use crate::{NETWORK, Result, corrupt, deepest_nesting, namespace, rejected};
+use crate::{Error, NETWORK, Result, corrupt, deepest_nesting, namespace, rejected};
 
 pub const PAGE_FUEL: u64 = 4_096;
 
@@ -713,7 +713,12 @@ where
             stage: &*stage,
             blobs: self.blobs,
         };
-        let Some((record, image)) = parked::load(&view, &layered, id)? else {
+        let mut kept = parked::load(&view, &layered, id);
+        if let Err(Error::BlobUnavailable(lacked)) = kept {
+            unit::brought(self.brings, lacked).await?;
+            kept = parked::load(&view, &layered, id);
+        }
+        let Some((record, image)) = kept? else {
             let gone = Refusal::new(reason::NOT_FOUND, format!("frame {id} is not parked"));
             return Ok(rejected(self.role(role::AWAITS)?, gone));
         };

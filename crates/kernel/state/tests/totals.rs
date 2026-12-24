@@ -4,7 +4,7 @@
 mod common;
 
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
-use state::{Storage, Store, Totals, Writes};
+use state::{Storage, Store, Totals};
 
 use common::{BLOCKS, block, programs, storage};
 
@@ -162,26 +162,6 @@ fn a_store_an_older_release_wrote_since_is_counted_again() {
         store.commit(6, block(6)).await.unwrap();
         agrees(store.storage());
     });
-}
-
-#[test]
-fn an_install_and_an_advance_leave_the_totals_of_what_they_wrote() {
-    let dir = tempfile::tempdir().unwrap();
-    let storage = storage(dir.path());
-    let written = |height: u64| {
-        let mut writes: Writes = block(height);
-        for keys in writes.programs.values_mut() {
-            keys.retain(|_, value| value.is_some());
-        }
-        writes
-    };
-    storage.install(5, &written(5)).unwrap();
-    agrees(&storage);
-    let replaced = ["program2".to_owned()].into();
-    storage.advance(6, &block(6), &replaced).unwrap();
-    agrees(&storage);
-    storage.install(9, &written(9)).unwrap();
-    agrees(&storage);
 }
 
 #[test]

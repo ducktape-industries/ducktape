@@ -1,6 +1,7 @@
 // The blobs blocks marked released, and the holds that keep their bytes: a signed one, a row until the
 // block it lapses past, or one of this process, until it is dropped. The sweep claims what no hold keeps
-// and the oldest of what outgrows the disk's room; a block naming a claimed blob waits for it.
+// and the oldest of what outgrows the disk's room, and deletes it a blob at a time: a block, a hold or a
+// takeover takes back what it has not come to and waits for the one it is deleting, never for a page.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -41,9 +42,15 @@ struct Committed {
     names: Names,
 }
 
+/// The blobs a claim took and still has, and the one it is deleting.
 struct Leaving {
-    ids: BTreeSet<BlobId>,
-    newest: u64,
+    ids: BTreeMap<BlobId, Claimed>,
+    hand: Option<BlobId>,
+}
+
+struct Claimed {
+    mark: Mark,
+    reached: bool,
 }
 
 /// A released blob, and the bytes it takes on the disk once the sweep has weighed it.
@@ -60,11 +67,12 @@ struct Weighed {
     bytes: u64,
 }
 
-/// A page of released blobs the sweep has in hand until it drops.
+/// A page of released blobs the sweep goes through, and the marks of those it came to.
 pub(super) struct Claim<'a> {
     marks: Vec<Mark>,
     names: Names,
     retention: &'a Retention,
+    reached: Vec<Mark>,
     unmarked: bool,
 }
 
@@ -119,7 +127,7 @@ pub struct Retaining {
 impl Blobs {
     pub fn hold(&self, from: u64, lapses_past: u64) -> Retaining {
         let floor = (from, lapses_past);
-        let mut index = self.retention().once_left(|leaving| leaving.newest > from);
+        let mut index = self.retention().taken_back(|mark| mark.released > from);
         *index.floors.entry(floor).or_default() += 1;
         drop(index);
         Retaining {
@@ -199,11 +207,11 @@ impl Retention {
     }
 
     /// The blobs a block names, told before it writes their bytes: no claim takes one from here until
-    /// claims read the state it commits, and it waits for the one claim that may have some in hand.
+    /// claims read the state it commits, and the one claim there may be gives back those it has not
+    /// deleted.
     pub fn naming(&self, ids: BTreeSet<BlobId>) {
         self.index().naming.extend(ids.iter().copied());
-        let taken = |leaving: &Leaving| ids.iter().any(|id| leaving.ids.contains(id));
-        drop(self.once_left(taken));
+        drop(self.taken_back(|mark| ids.contains(&mark.id)));
     }
 
     /// A block committed this state and marked what it released: claims read it from here on.
@@ -213,10 +221,27 @@ impl Retention {
         index.naming.clear();
     }
 
-    /// The state last committed is about to be replaced: once this returns no claim reads it, and
-    /// none is taken until a block commits.
+    /// The state last committed is about to be replaced: once this returns no claim deletes what it
+    /// says, and none is taken until a block commits.
     pub fn uncommitted(&self) {
-        self.once_left(|_| true).committed = None;
+        self.taken_back(|_| true).committed = None;
+    }
+
+    /// Blobs that came only after a block named them, once they are in the store: marks those the state
+    /// last committed names no more, since the block that released them had nothing here to mark. While no
+    /// state is committed it marks them all, for the sweep asks the state again before one goes.
+    pub fn came(&self, ids: &[BlobId]) -> Result<()> {
+        let committed = self.index().committed.clone();
+        let (height, named) = match committed {
+            Some(Committed { height, names }) => (height, names(ids).map_err(Error::Unread)?),
+            None => (0, BTreeSet::new()),
+        };
+        let unnamed: Vec<BlobId> = ids
+            .iter()
+            .filter(|id| !named.contains(id))
+            .copied()
+            .collect();
+        self.keep(&unnamed, height)
     }
 
     /// Takes the next marked blobs, then the `freed`: their marks went while a delta still needed them,
@@ -288,9 +313,13 @@ impl Retention {
         let newest = marks.iter().map(|mark| mark.released).max()?;
         let weighed = marks.iter().map(|mark| index.weighed.holds(mark)).sum();
         index.weighed.bytes = index.weighed.bytes.saturating_sub(weighed);
+        let claimed = |mark: &Mark| Claimed {
+            mark: *mark,
+            reached: false,
+        };
         index.leaving = Some(Leaving {
-            ids: marks.iter().map(|mark| mark.id).collect(),
-            newest,
+            ids: marks.iter().map(|mark| (mark.id, claimed(mark))).collect(),
+            hand: None,
         });
         self.leaves(newest);
         drop(index);
@@ -298,6 +327,7 @@ impl Retention {
             marks,
             names,
             retention: self,
+            reached: Vec::new(),
             unmarked: false,
         })
     }
@@ -392,7 +422,7 @@ impl Retention {
     /// disk has the room, and answers how far back that reaches: to `from`, or only to the height past
     /// which none has left yet.
     pub fn hold_until(&self, from: u64, lapses_past: u64) -> Result<u64> {
-        let mut index = self.once_left(|leaving| leaving.newest > from);
+        let mut index = self.taken_back(|mark| mark.released > from);
         let covered = |held: &u64| *held <= from;
         if !index.signed.get(&lapses_past).is_some_and(covered) {
             let mut batch = WriteBatch::new();
@@ -440,7 +470,7 @@ impl Retention {
     /// What a mark adds to the bytes weighed: nothing while a claim has it in hand, which took it out.
     fn counted(&self, index: &Index, released: u64, id: &BlobId) -> Result<u64> {
         let leaving = index.leaving.as_ref();
-        if leaving.is_some_and(|leaving| leaving.ids.contains(id)) {
+        if leaving.is_some_and(|leaving| leaving.ids.contains_key(id)) {
             return Ok(0);
         }
         let key = kept_key(released, id);
@@ -527,11 +557,12 @@ impl Retention {
         self.index.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The index, once no claim in hand is one `taken` names.
-    fn once_left(&self, taken: impl Fn(&Leaving) -> bool) -> MutexGuard<'_, Index> {
+    /// The index, once no claim deletes a blob `kept` names: one it has not come to is its no more, and
+    /// the one it is deleting is waited for.
+    fn taken_back(&self, kept: impl Fn(&Mark) -> bool) -> MutexGuard<'_, Index> {
         self.left
             .wait_while(self.index(), |index| {
-                let waits = index.leaving.as_ref().is_some_and(&taken);
+                let waits = index.gives_back(&kept);
                 #[cfg(test)]
                 {
                     index.waited |= waits;
@@ -560,6 +591,25 @@ impl Retention {
 }
 
 impl Index {
+    /// Takes from the claim every blob `kept` names that it has not come to; whether it is deleting one.
+    fn gives_back(&mut self, kept: impl Fn(&Mark) -> bool) -> bool {
+        let Index {
+            leaving, weighed, ..
+        } = self;
+        let Some(Leaving { ids, hand }) = leaving else {
+            return false;
+        };
+        ids.retain(|_, claimed| {
+            let back = !claimed.reached && kept(&claimed.mark);
+            if back {
+                weighed.bytes += weighed.holds(&claimed.mark);
+            }
+            !back
+        });
+        hand.and_then(|id| ids.get(&id))
+            .is_some_and(|claimed| kept(&claimed.mark))
+    }
+
     /// Of two holds that lapse together, the one the lower covers.
     fn sign(&mut self, from: u64, lapses_past: u64) -> Option<(u64, u64)> {
         let held = self.signed.entry(lapses_past).or_insert(from);
@@ -615,8 +665,39 @@ impl Claim<'_> {
         Ok(ids.into_iter().partition(|id| named.contains(id)))
     }
 
+    /// These of its blobs, each in hand until the next is asked for, but for those taken back since.
+    pub(super) fn going<'c>(&'c mut self, ids: &'c [BlobId]) -> impl Iterator<Item = &'c BlobId> {
+        let mut ids = ids.iter();
+        std::iter::from_fn(move || {
+            loop {
+                let id = ids.next();
+                let in_hand = self.reaches(id);
+                if in_hand || id.is_none() {
+                    return id;
+                }
+            }
+        })
+    }
+
+    /// Lets go of the blob in hand and takes this one, unless it was taken back.
+    fn reaches(&mut self, id: Option<&BlobId>) -> bool {
+        let mut index = self.retention.index();
+        let reached = index.leaving.as_mut().and_then(|Leaving { ids, hand }| {
+            *hand = None;
+            let claimed = ids.get_mut(id?)?;
+            claimed.reached = true;
+            *hand = Some(claimed.mark.id);
+            Some(claimed.mark)
+        });
+        drop(index);
+        self.retention.left.notify_all();
+        self.reached.extend(reached);
+        reached.is_some()
+    }
+
+    /// Drops the marks of the blobs it came to.
     pub(super) fn unmark(mut self) -> Result<()> {
-        self.retention.unmark(&self.marks)?;
+        self.retention.unmark(&self.reached)?;
         self.unmarked = true;
         Ok(())
     }

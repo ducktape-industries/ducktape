@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use abi::Scan;
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 use commonware_utils::probability;
-use state::{Commitment, Storage, Store, Writes, commitment_name};
+use state::{Commitment, Rows, Storage, Store, Writes, commitment_name};
 
 const APP: &str = "app";
 const KEYS: u32 = 64;
@@ -45,8 +45,11 @@ fn settle(live: &mut Live, height: u64) {
     }
 }
 
-async fn unpruned(context: Ctx) -> Commitment<Ctx> {
-    let reference = Commitment::open(context, "reference").await.unwrap();
+async fn unpruned(context: Ctx, storage: &Storage) -> Commitment<Ctx> {
+    let rows = Rows::of(storage, "reference");
+    let (reference, _) = Commitment::reopen(context, "reference", rows)
+        .await
+        .unwrap();
     reference.keep_until_held();
     reference
 }
@@ -76,7 +79,8 @@ fn a_commit_prunes_the_log_to_its_floor_and_keeps_the_root_and_every_value() {
         let mut store = Store::open(context.child("store"), "s", storage(&dir), [APP.to_owned()])
             .await
             .unwrap();
-        let mut reference = unpruned(context.child("reference")).await;
+        let beside = tempfile::tempdir().unwrap();
+        let mut reference = unpruned(context.child("reference"), &storage(&beside)).await;
         let mut live = Live::new();
         let mut starts = Vec::new();
         for height in 0..BLOCKS {
@@ -145,7 +149,8 @@ fn crash_inside_a_prune(seed: u64) {
                 Store::open(context.child("store"), "s", storage(dir), [APP.to_owned()])
                     .await
                     .unwrap();
-            let mut reference = unpruned(context.child("reference")).await;
+            let beside = tempfile::tempdir().unwrap();
+            let mut reference = unpruned(context.child("reference"), &storage(&beside)).await;
             let mut live = Live::new();
             for height in 0..BLOCKS {
                 store.commit(height, block(height)).await.unwrap();

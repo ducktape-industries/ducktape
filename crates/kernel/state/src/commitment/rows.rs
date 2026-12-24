@@ -1,8 +1,12 @@
 //! A commitment's snapshot index in its store's database: a row per translated key's chain, a row
 //! per activity chunk, and a header naming the log size they stand at, written as each commit lands.
 
-use crate::{Error, Result, Storage, storage::Reads};
+use std::ops::Range;
 
+use crate::storage::{Change, Reads};
+use crate::{Error, Result, Storage};
+
+const PREFIX: &[u8] = b"\xffindex\0";
 const LAYOUT: u8 = 1;
 const HEADER: u8 = b'h';
 const CHAIN: u8 = b'k';
@@ -34,7 +38,7 @@ pub struct Index {
 
 impl Index {
     pub fn of(reads: &Reads, name: &str) -> Index {
-        let mut prefix = b"\xffindex\0".to_vec();
+        let mut prefix = PREFIX.to_vec();
         prefix.extend_from_slice(name.as_bytes());
         prefix.push(0);
         Index {
@@ -48,6 +52,11 @@ impl Index {
             reads: self.reads.pinned(),
             prefix: self.prefix.clone(),
         }
+    }
+
+    fn name(&self) -> std::borrow::Cow<'_, str> {
+        let name = &self.prefix[PREFIX.len()..self.prefix.len() - 1];
+        String::from_utf8_lossy(name)
     }
 
     fn key(&self, kind: u8, n: u64) -> Vec<u8> {
@@ -116,6 +125,13 @@ impl Rows {
     }
 
     pub fn unread(&self, why: &str) -> Error {
+        tracing::warn!(
+            target: "ducktape::state",
+            event = "commitment_index_unread",
+            commitment = %self.index.name(),
+            why,
+            "a commitment's index does not read; the node builds it again from the log"
+        );
         match self.forget() {
             Ok(()) => Error::Index(why.to_owned()),
             Err(error) => error,
@@ -123,11 +139,12 @@ impl Rows {
     }
 
     pub fn chunks(&self, header: Header) -> Result<Vec<(u64, Chunk)>> {
-        let mut end = self.index.prefix.clone();
-        end.push(CHUNK + 1);
         let at = self.index.prefix.len() + 1;
         self.storage
-            .rows(&self.key(CHUNK, header.pruned_chunks), &end)?
+            .rows(
+                &self.key(CHUNK, header.pruned_chunks),
+                &self.kind(CHUNK + 1),
+            )?
             .map(|row| {
                 let (key, value) = row?;
                 let index = key
@@ -142,61 +159,56 @@ impl Rows {
             .collect()
     }
 
-    /// Writes what a commit changed since `last` in one batch, so the header and the rows it
-    /// names land together.
-    pub fn write(&self, taken: Taken, header: Header, last: Header) -> Result<()> {
-        let mut puts = Vec::new();
-        let mut deletes = Vec::new();
+    pub(crate) fn stage(&self, change: &mut Change, taken: Taken, pruned: Range<u64>) {
         for (key, chain) in taken.chains {
             let row = self.key(CHAIN, key);
             match chain.is_empty() {
-                true => deletes.push(row),
-                false => puts.push((row, encoded(&chain))),
+                true => change.deletes.push(row),
+                false => change.puts.push((row, encoded(&chain))),
             }
         }
         for (n, chunk) in taken.chunks {
-            puts.push((self.key(CHUNK, n), chunk.to_vec()));
+            change.puts.push((self.key(CHUNK, n), chunk.to_vec()));
         }
-        deletes.extend((last.pruned_chunks..header.pruned_chunks).map(|n| self.key(CHUNK, n)));
-        puts.push((self.key(HEADER, 0), encode(header)));
-        self.storage.write_rows(puts, deletes)
+        change.deletes.extend(pruned.map(|n| self.key(CHUNK, n)));
     }
 
-    pub fn replace(
-        &self,
-        header: Header,
-        chunks: Vec<(u64, Chunk)>,
-        chains: impl Iterator<Item = (u64, Vec<u64>)>,
-    ) -> Result<()> {
-        self.forget()?;
-        let mut rows = self.storage.rewrite_rows(&self.index.prefix, &self.end())?;
-        for (n, chunk) in chunks {
-            rows.put(self.key(CHUNK, n), chunk.to_vec())?;
-        }
-        for (key, chain) in chains {
-            rows.put(self.key(CHAIN, key), encoded(&chain))?;
-        }
-        rows.put(self.key(HEADER, 0), encode(header))?;
-        rows.write()
+    pub(crate) fn name(&self, change: &mut Change, header: Header) {
+        change.puts.push((self.key(HEADER, 0), encode(header)));
+    }
+
+    pub(crate) fn unname(&self, change: &mut Change) {
+        change.deletes.push(self.key(HEADER, 0));
+    }
+
+    pub(crate) fn write(&self, change: Change) -> Result<()> {
+        self.storage.write_rows(change)
     }
 
     pub(crate) fn forget(&self) -> Result<()> {
-        self.storage
-            .write_rows(Vec::new(), vec![self.key(HEADER, 0)])
+        let mut change = Change::default();
+        self.unname(&mut change);
+        self.write(change)
+    }
+
+    /// Removes every row but the header.
+    pub(crate) fn empty(&self) -> Result<()> {
+        for kind in [CHAIN, CHUNK] {
+            self.storage
+                .delete_rows(&self.kind(kind), &self.kind(kind + 1))?;
+        }
+        Ok(())
     }
 
     pub fn clear(&self) -> Result<()> {
         self.forget()?;
-        self.storage
-            .rewrite_rows(&self.index.prefix, &self.end())?
-            .write()
+        self.empty()
     }
 
-    fn end(&self) -> Vec<u8> {
-        let mut end = self.index.prefix.clone();
-        let last = end.len() - 1;
-        end[last] = 1;
-        end
+    fn kind(&self, kind: u8) -> Vec<u8> {
+        let mut from = self.index.prefix.clone();
+        from.push(kind);
+        from
     }
 }
 

@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::task::Poll;
 
 use abi::Receipt;
 use abi::role::halo::{Class, Lane, LaneId};
@@ -2703,6 +2705,239 @@ fn a_preconfirmed_blob_reads_in_the_preconfirmed_layer_before_its_block_commits(
             host.blob(&id, TIME).await.unwrap(),
             Some(blob::frame("page", b"body").unwrap())
         );
+    });
+}
+
+/// Puts what a host lacks into its store as a run waits for it, and keeps what was asked for.
+struct Carrier {
+    blobs: blob::Blobs,
+    framed: BTreeMap<BlobId, Vec<u8>>,
+    asked: Mutex<Vec<BlobId>>,
+}
+
+impl Carrier {
+    fn to(host: &Host<Ctx>, framed: BTreeMap<BlobId, Vec<u8>>) -> Arc<Carrier> {
+        Arc::new(Carrier {
+            blobs: host.blobs().clone(),
+            framed,
+            asked: Mutex::default(),
+        })
+    }
+
+    fn asked(&self) -> Vec<BlobId> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+impl host::Brings for Carrier {
+    fn brings(&self, id: BlobId) -> host::Bringing<'_> {
+        Box::pin(async move {
+            self.asked.lock().unwrap().push(id);
+            let mut slept = false;
+            std::future::poll_fn(|cx| {
+                if std::mem::replace(&mut slept, true) {
+                    return Poll::Ready(());
+                }
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            })
+            .await;
+            let Some(framed) = self.framed.get(&id) else {
+                return false;
+            };
+            self.blobs.write(&id, framed).unwrap();
+            true
+        })
+    }
+}
+
+/// Three pages the state names, which only a host that `had` them holds the bytes of.
+struct Pages {
+    ids: [BlobId; 3],
+    framed: BTreeMap<BlobId, Vec<u8>>,
+}
+
+impl Pages {
+    fn new() -> Pages {
+        let framed = ["first page", "second page", "third page"]
+            .map(|body| blob::frame("page", body.as_bytes()).unwrap());
+        let ids = framed
+            .each_ref()
+            .map(|framed| blobs::Entry::of(framed).unwrap().id);
+        Pages {
+            ids,
+            framed: ids.into_iter().zip(framed).collect(),
+        }
+    }
+
+    async fn named_by(&self, context: Ctx, name: &str, dir: &Path) -> Host<Ctx> {
+        let mut host = found(context, name, dir, standard()).await;
+        let entries = self.ids.iter().map(|id| &self.framed[id]);
+        let put = blobs::Op::Put {
+            blobs: entries
+                .map(|framed| blobs::Entry::of(framed).unwrap())
+                .collect(),
+        };
+        host.apply(block(1, vec![submit("blobs", abi::encode(&put))]))
+            .await
+            .unwrap();
+        let receipt = Submission {
+            signer: b"v1".to_vec(),
+            ..submit("blobs", abi::encode(&blobs::Op::Receipt { bundle: 0 }))
+        };
+        host.apply(block(2, vec![receipt])).await.unwrap();
+        host
+    }
+
+    async fn had_by(&self, context: Ctx, name: &str, dir: &Path) -> Host<Ctx> {
+        let host = self.named_by(context, name, dir).await;
+        for (id, framed) in &self.framed {
+            host.blobs().write(id, framed).unwrap();
+        }
+        host
+    }
+
+    fn read(&self) -> Block {
+        let [first, second, third] = self.ids;
+        let piece = HostOp::BlobRead {
+            id: second,
+            offset: 2,
+            len: 5,
+        };
+        let between_writes = script(vec![
+            set(b"k", b"before"),
+            op(HostOp::BlobStat(first)),
+            op(HostOp::BlobGet(first)),
+            op(piece),
+            set(b"k", b"after"),
+        ]);
+        let again = script(vec![
+            get(b"k"),
+            op(HostOp::BlobGet(third)),
+            op(HostOp::BlobGet(first)),
+        ]);
+        block(
+            3,
+            vec![submit("probe", between_writes), submit("probe", again)],
+        )
+    }
+}
+
+#[test]
+fn a_block_waits_at_each_blob_it_lacks_and_ends_as_one_that_had_them() {
+    deterministic::Runner::default().start(|context| async move {
+        let pages = Pages::new();
+        let [had_dir, lacked_dir] = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let mut had = pages
+            .had_by(context.child("had"), "had", had_dir.path())
+            .await;
+        let mut lacked = pages
+            .named_by(context.child("lacked"), "lacked", lacked_dir.path())
+            .await;
+
+        let whole = had.apply(pages.read()).await.unwrap();
+        let carrier = Carrier::to(&lacked, pages.framed.clone());
+        let waited = lacked
+            .apply_bringing(pages.read(), carrier.clone())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            carrier.asked(),
+            pages.ids,
+            "each once, where the block stood: it never began again"
+        );
+        for receipt in &waited.submissions {
+            assert!(
+                matches!(receipt.outcome, Outcome::Applied { .. }),
+                "{receipt:?}"
+            );
+        }
+        assert_eq!(waited.submissions, whole.submissions);
+        assert_eq!(waited.admissions, whole.admissions);
+        assert_eq!(waited.unbegun, whole.unbegun);
+        assert_eq!(waited.records, whole.records);
+        assert_eq!(waited.writes, whole.writes);
+        assert_eq!(waited.root, whole.root);
+        assert_eq!(lacked.root().unwrap(), had.root().unwrap());
+    });
+}
+
+#[test]
+fn a_block_whose_blob_does_not_come_commits_nothing_and_applies_once_it_is_here() {
+    deterministic::Runner::default().start(|context| async move {
+        let pages = Pages::new();
+        let [had_dir, lacked_dir] = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let mut had = pages
+            .had_by(context.child("had"), "had", had_dir.path())
+            .await;
+        let mut lacked = pages
+            .named_by(context.child("lacked"), "lacked", lacked_dir.path())
+            .await;
+        let before = lacked.root().unwrap();
+        let [first, second, _] = pages.ids;
+
+        let mut without_the_second = pages.framed.clone();
+        without_the_second.remove(&second);
+        let carrier = Carrier::to(&lacked, without_the_second);
+        let ended = lacked.apply_bringing(pages.read(), carrier.clone()).await;
+        assert!(
+            matches!(ended, Err(Error::BlobUnavailable(missing)) if missing == second),
+            "{ended:?}"
+        );
+        assert_eq!(carrier.asked(), [first, second]);
+        assert_eq!(lacked.root().unwrap(), before);
+        assert_eq!(lacked.height().unwrap(), 2);
+
+        let unasked = lacked.apply(pages.read()).await;
+        assert!(
+            matches!(unasked, Err(Error::BlobUnavailable(missing)) if missing == second),
+            "{unasked:?}"
+        );
+        assert_eq!(carrier.asked().len(), 2, "one apply's waits end with it");
+
+        for (id, framed) in &pages.framed {
+            lacked.blobs().write(id, framed).unwrap();
+        }
+        let applied = lacked.apply(pages.read()).await.unwrap();
+        let whole = had.apply(pages.read()).await.unwrap();
+        assert_eq!(applied.submissions, whole.submissions);
+        assert_eq!(applied.root, whole.root);
+    });
+}
+
+#[test]
+fn a_query_waits_at_each_blob_it_lacks_and_burns_and_reads_what_one_that_had_them_does() {
+    deterministic::Runner::default().start(|context| async move {
+        let pages = Pages::new();
+        let [had_dir, lacked_dir] = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let had = pages
+            .had_by(context.child("had"), "had", had_dir.path())
+            .await;
+        let lacked = pages
+            .named_by(context.child("lacked"), "lacked", lacked_dir.path())
+            .await;
+        let carrier = Carrier::to(&lacked, pages.framed.clone());
+        let (had, lacked) = (had.snapshot().unwrap(), lacked.snapshot().unwrap());
+        let asked = script(pages.ids.map(|id| op(HostOp::BlobGet(id))).into());
+        let origin = || Origin::External(SIGNER.to_vec());
+
+        let (whole, whole_reads) = had
+            .source()
+            .recorded(Layer::Confirmed, TIME, origin(), "probe", asked.clone())
+            .await
+            .unwrap();
+        let (waited, waited_reads) = lacked
+            .source()
+            .bringing(&*carrier)
+            .recorded(Layer::Confirmed, TIME, origin(), "probe", asked)
+            .await
+            .unwrap();
+        assert_eq!(carrier.asked(), pages.ids);
+        assert!(whole.answer.is_ok(), "{:?}", whole.answer);
+        assert_eq!(waited.answer, whole.answer);
+        assert_eq!(waited.fuel, whole.fuel);
+        assert_eq!(waited_reads, whole_reads);
     });
 }
 

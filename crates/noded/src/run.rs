@@ -1,3 +1,5 @@
+mod bringing;
+
 use node_client::seats;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -8,7 +10,6 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use abi::Outcome;
-use abi::Scan;
 use abi::carrier::valset::{Grant, INVITE_NAMESPACE, Invite};
 use abi::carrier::{self, valset};
 use abi::role;
@@ -56,6 +57,7 @@ use crate::view::{Current, Facts, View, Views};
 use crate::writer::{Command, Inbox, Writer};
 use crate::{Client, Context, Daemon, Error, Logs, Result};
 use crate::{Descriptor, DescriptorChain as _, Founding, Workspace};
+use bringing::{Bringing, Hearing, Raced};
 
 const ROLE: adopted::Role = adopted::Role::Node;
 
@@ -390,10 +392,6 @@ pub(crate) fn listed_before(workspace: &Workspace) -> abi::role::halo::Coordinat
         );
         abi::role::halo::Coordinators::default()
     })
-}
-
-fn joined(workspace: &Workspace) -> Result<bool> {
-    Ok(kept_source(workspace)?.is_some())
 }
 
 pub(crate) fn kept_source(workspace: &Workspace) -> Result<Option<Kept>> {
@@ -930,7 +928,7 @@ async fn start<E: Context>(
         move || crate::snapshot::Removals::start(dir)
     })??;
     let activity = crate::cores::beside_blocks(rpc_cpus.clone(), move || {
-        crate::activity::Index::open(&indexed, lag, move || seed_of(&seeding))
+        crate::activity::Index::open(&indexed, lag, move || Ok(seed_of(seeding)))
     })??;
 
     // the live door opens on its socket here, beside halo's, before consensus does any work
@@ -1218,7 +1216,8 @@ async fn start<E: Context>(
         &mut core,
         &mut runs_next,
     )?;
-    let (following, filling) = futures::channel::oneshot::channel();
+    let fills = watch::Sender::new(true);
+    let may_fill = fills.subscribe();
     let pump = context.child("pump").spawn({
         let writing = Writing {
             daemon: daemon.clone(),
@@ -1237,10 +1236,12 @@ async fn start<E: Context>(
             core,
             runs_next,
             streams: Arc::default(),
+            fills,
+            taken_over: None,
             workspace: workspace.clone(),
             housekeeping: Housekeeping::Owed,
         };
-        move |_| write(writing, deliveries, filling)
+        move |_| write(writing, deliveries)
     });
     let relayed = context.child("relay").spawn({
         let daemon = daemon.clone();
@@ -1262,9 +1263,7 @@ async fn start<E: Context>(
     )?;
     if let (Some(source), Some(handle)) = (source, rpc.handle()) {
         handle.spawn(crate::retain::hold(daemon.clone(), source.clone()));
-        if joined(workspace)? {
-            handle.spawn(crate::fill::fill(daemon.clone(), source, following));
-        }
+        handle.spawn(crate::fill::filling(daemon.clone(), source, may_fill));
     }
     if let Some(handle) = rpc.handle() {
         crate::halo::spawn(daemon.clone(), handle);
@@ -1539,19 +1538,18 @@ fn loopback_only(listeners: &Listeners) -> Result<()> {
     )))
 }
 
-fn seed_of<E: Context>(view: &View<E>) -> Result<crate::activity::Seed> {
-    let source = view.source();
-    let place = source
+fn seed_of<E: Context>(view: Arc<View<E>>) -> crate::activity::Seed {
+    let place = view
+        .source()
         .place_of(crate::activity::PROGRAM)
         .unwrap_or_else(|| crate::activity::PROGRAM.to_owned());
-    let rows = source
-        .view(Layer::Confirmed)
-        .scan(&place, &Scan::prefix(b""))
-        .map_err(host::Error::from)?;
-    Ok(crate::activity::Seed {
+    crate::activity::Seed {
         height: view.tip().height,
-        rows,
-    })
+        rows: Box::new(move |scan| {
+            let confirmed = view.source().view(Layer::Confirmed);
+            Ok(confirmed.scan(&place, scan).map_err(host::Error::from)?)
+        }),
+    }
 }
 
 fn recorded_bundles<E: Context>(
@@ -1930,6 +1928,10 @@ struct Writing<E: Context> {
     core: Option<Lacked>,
     runs_next: bool,
     streams: Arc<crate::fill::Streams>,
+    /// Whether the filler runs: not while the node takes another state over.
+    fills: watch::Sender<bool>,
+    /// The height of the state taken over last: a block below it is part of that state.
+    taken_over: Option<u64>,
     workspace: Workspace,
     housekeeping: Housekeeping,
 }
@@ -1957,6 +1959,10 @@ impl Ended {
 }
 
 impl<E: Context> Writing<E> {
+    fn past(&self, block: &Block) -> bool {
+        self.taken_over.is_some_and(|height| block.height < height)
+    }
+
     fn ends_by(&mut self, event: &'static str, height: Option<u64>, error: Error) {
         let ended = Ended::of(error);
         match &ended {
@@ -2267,7 +2273,6 @@ fn slow_of(
 }
 
 enum Event<D = Delivery, C = Command> {
-    Filled,
     Delivered(D),
     /// The core the vote recorded landed, or the network runs something else by now, named here.
     CoreLanded(Option<Now>),
@@ -2286,20 +2291,16 @@ enum Flow {
 
 enum Held {
     Sequenced(Sequenced),
+    /// The node took over a state past the block.
+    TakenOver,
     Closing(Closer),
     Unasked,
 }
 
-async fn write<E: Context>(
-    mut writing: Writing<E>,
-    deliveries: mpsc::UnboundedReceiver<Delivery>,
-    filling: futures::channel::oneshot::Receiver<()>,
-) {
-    let mut filling = Some(filling);
+async fn write<E: Context>(mut writing: Writing<E>, deliveries: mpsc::UnboundedReceiver<Delivery>) {
     let mut deliveries = Some(deliveries);
     loop {
         let mut feeding = Feeding {
-            filling: &mut filling,
             deliveries: &mut deliveries,
             core: writing.core.as_mut().map(|lacked| &mut lacked.landed),
             held: !writing.runs_next,
@@ -2308,7 +2309,6 @@ async fn write<E: Context>(
             .next(&mut writing.commands, writing.housekeeping)
             .await;
         let flow = match event {
-            Event::Filled => filled(&mut filling),
             Event::Delivered(delivery) => delivered(&mut writing, &mut deliveries, delivery).await,
             Event::CoreLanded(since) => core_landed(&mut writing, &mut deliveries, since),
             Event::Unfed => unfed(&mut deliveries),
@@ -2324,7 +2324,6 @@ async fn write<E: Context>(
 }
 
 struct Feeding<'a, D> {
-    filling: &'a mut Option<futures::channel::oneshot::Receiver<()>>,
     deliveries: &'a mut Option<mpsc::UnboundedReceiver<D>>,
     core: Option<&'a mut futures::channel::oneshot::Receiver<Option<Now>>>,
     /// The next height runs a protocol this binary does not, so it waits for the core that does.
@@ -2338,13 +2337,6 @@ impl<D> Feeding<'_, D> {
         housekeeping: Housekeeping,
     ) -> Event<D, C> {
         let core = landed(self.core.as_deref_mut());
-        if let Some(waiting) = self.filling {
-            return tokio::select! {
-                _ = waiting => Event::Filled,
-                since = core => Event::CoreLanded(since),
-                command = commands.next() => Event::Asked(command),
-            };
-        }
         let held = self.held;
         let Some(fed) = self.deliveries.as_mut().filter(|_| !held) else {
             return tokio::select! {
@@ -2376,11 +2368,6 @@ async fn landed(
         Ok(since) => since,
         Err(_) => std::future::pending().await,
     }
-}
-
-fn filled(filling: &mut Option<futures::channel::oneshot::Receiver<()>>) -> Flow {
-    *filling = None;
-    Flow::Writing
 }
 
 fn core_landed<E: Context>(
@@ -2946,35 +2933,46 @@ async fn holding<E: Context>(writing: &mut Writing<E>, block: &Block) -> Result<
         crate::fill::landing(&writing.daemon, source, block, &writing.streams);
     }
     loop {
-        let applied = writing.node.apply(block).await;
-        let Err(node::Error::Host(host::Error::BlobUnavailable(id))) = applied else {
-            return Ok(Held::Sequenced(applied?));
-        };
-        tracing::warn!(
-            target: "ducktape::node",
-            event = "blob_unavailable",
-            height = block.height,
-            ?id,
-            reason = "blob_missing",
-            "the block reads a blob this node lacks; the node fetches it and applies again"
-        );
         let daemon = writing.daemon.clone();
         let source = writing.source.clone();
         let streams = writing.streams.clone();
         let past = writing.node.tip()?.height;
-        let unblocking = Box::pin(unblocked(&daemon, source.as_ref(), id, &streams, past));
-        match racing(writing, unblocking).await {
-            Raced::Done(unblocked) => match unblocked? {
-                Unblocked::Landed => continue,
-                Unblocked::Passed => {}
-            },
-            Raced::Held(held) => return Ok(held),
+        let fetch = |id| unblocked(&daemon, source.as_ref(), id, &streams, past);
+        let (brings, asks) = Bringing::new();
+        let mut hearing = Hearing {
+            commands: &mut writing.commands,
+            tally: &mut writing.tally,
+            clock: &daemon.context,
+        };
+        let applying = writing.node.apply_bringing(block, brings);
+        let (applied, unbrought) = hearing.carrying(block.height, applying, asks, fetch).await;
+        let unblocked = match unbrought {
+            Some(Raced::Held(held)) => return Ok(held),
+            Some(Raced::Done(unblocked)) => Some(unblocked?),
+            None => None,
+        };
+        let Err(node::Error::Host(host::Error::BlobUnavailable(id))) = applied else {
+            return Ok(Held::Sequenced(applied?));
+        };
+        let unblocked = match unblocked {
+            Some(unblocked) => unblocked,
+            None => {
+                bringing::lacks(block.height, id);
+                match hearing.racing(Box::pin(fetch(id))).await {
+                    Raced::Done(unblocked) => unblocked?,
+                    Raced::Held(held) => return Ok(held),
+                }
+            }
+        };
+        if matches!(unblocked, Unblocked::Landed) {
+            continue;
         }
         let Some(source) = source else {
             continue;
         };
         let pause = daemon.block_time();
         let recovery = writing.node.recovery().clone();
+        writing.fills.send_replace(false);
         let (parts, adoption) = writing.node.release().await?;
         writing.unmarked = Some(past);
         let adopting = Box::pin(statesync::readopt(
@@ -2988,7 +2986,12 @@ async fn holding<E: Context>(writing: &mut Writing<E>, block: &Block) -> Result<
             past,
             recovery,
         ));
-        let joined = match racing(writing, adopting).await {
+        let mut hearing = Hearing {
+            commands: &mut writing.commands,
+            tally: &mut writing.tally,
+            clock: &daemon.context,
+        };
+        let joined = match hearing.racing(adopting).await {
             Raced::Done(joined) => joined?,
             Raced::Held(held) => return Ok(held),
         };
@@ -2996,19 +2999,18 @@ async fn holding<E: Context>(writing: &mut Writing<E>, block: &Block) -> Result<
         known::anchored(&writing.workspace, &joined.anchor)?;
         writing.unmarked = None;
         let tip = writing.node.tip()?;
-        let head = match racing(writing, Box::pin(head_at(source.client(), tip))).await {
+        let head = match hearing
+            .racing(Box::pin(head_at(source.client(), tip)))
+            .await
+        {
             Raced::Done(head) => head,
             Raced::Held(held) => return Ok(held),
         };
         Box::pin(readopted(writing, joined.anchor, head, past, block, id)).await?;
-        let (following, filling) = futures::channel::oneshot::channel();
-        let filler = daemon.clone();
-        daemon
-            .context
-            .child("refill")
-            .spawn(move |_| crate::fill::fill(filler, source, following));
-        if let Raced::Held(held) = racing(writing, filling).await {
-            return Ok(held);
+        writing.taken_over = Some(tip.height);
+        writing.fills.send_replace(true);
+        if writing.past(block) {
+            return Ok(Held::TakenOver);
         }
     }
 }
@@ -3075,30 +3077,6 @@ async fn head_at(source: Client, tip: host::Tip) -> Option<crate::wire::Head> {
     })
 }
 
-enum Raced<T> {
-    Done(T),
-    Held(Held),
-}
-
-async fn racing<E: Context, T>(
-    writing: &mut Writing<E>,
-    work: impl Future<Output = T>,
-) -> Raced<T> {
-    let clock = writing.daemon.clone();
-    futures::pin_mut!(work);
-    loop {
-        let command = tokio::select! {
-            done = &mut work => return Raced::Done(done),
-            command = writing.commands.next() => command,
-        };
-        match asked(&mut writing.tally, &clock.context, command).await {
-            Flow::Writing => {}
-            Flow::Closing(closer) => return Raced::Held(Held::Closing(closer)),
-            Flow::Unasked => return Raced::Held(Held::Unasked),
-        }
-    }
-}
-
 async fn readopted<E: Context>(
     writing: &mut Writing<E>,
     anchor: Anchor,
@@ -3152,6 +3130,7 @@ async fn readopted<E: Context>(
     let Some(consensus) = consensus.as_mut() else {
         return Ok(());
     };
+    consensus.membership.anchored(anchor.clone());
     let epoch = daemon.network.epoch_after(tip.height);
     let crossed = epoch != daemon.network.epoch_after(past);
     if crossed {
@@ -3164,7 +3143,6 @@ async fn readopted<E: Context>(
         )))?;
         daemon.pool.seated(seated.as_ref().to_vec());
         tracker.track(epoch, &members);
-        consensus.membership.anchored(anchor);
         let cadence = cadence_in_force(node, &daemon.descriptor, consensus.timeouts)?;
         consensus
             .membership
@@ -3172,6 +3150,9 @@ async fn readopted<E: Context>(
             .await?;
     } else {
         votes_again(&daemon, node, consensus, tip).await?;
+    }
+    if let Anchor::Finalized(certificate) = anchor {
+        consensus.anchors.set_floor(certificate);
     }
     Ok(())
 }
@@ -3260,9 +3241,13 @@ async fn applied<E: Context>(
 ) -> Result<Flow> {
     let clock = writing.daemon.clone();
     let mut lap = Lap::start(&clock.context);
+    if writing.past(block) {
+        return Ok(Flow::Writing);
+    }
     vouched(writing, block)?;
     let sequenced = match holding(writing, block).await? {
         Held::Sequenced(sequenced) => sequenced,
+        Held::TakenOver => return Ok(Flow::Writing),
         Held::Closing(closer) => return Ok(Flow::Closing(closer)),
         Held::Unasked => return Ok(Flow::Unasked),
     };
@@ -3642,13 +3627,11 @@ mod tests {
     use crate::view::tests::hosted;
 
     async fn fed_next(
-        filling: &mut Option<futures::channel::oneshot::Receiver<()>>,
         deliveries: &mut Option<mpsc::UnboundedReceiver<u32>>,
         asked: &mut mpsc::UnboundedReceiver<u32>,
         housekeeping: Housekeeping,
     ) -> Event<u32, u32> {
         let mut feeding = Feeding {
-            filling,
             deliveries,
             core: None,
             held: false,
@@ -3842,7 +3825,6 @@ mod tests {
         commands.unbounded_send(0).unwrap();
         let mut deliveries = Some(fed);
         let mut feeding = Feeding {
-            filling: &mut None,
             deliveries: &mut deliveries,
             core: Some(&mut landed),
             held: true,
@@ -4066,10 +4048,10 @@ mod tests {
         }
         let mut deliveries = Some(fed);
         for turn in 0..turns {
-            let event = fed_next(&mut None, &mut deliveries, &mut asked, Housekeeping::Done).await;
+            let event = fed_next(&mut deliveries, &mut asked, Housekeeping::Done).await;
             assert!(matches!(event, Event::Delivered(block) if block == turn));
         }
-        let event = fed_next(&mut None, &mut deliveries, &mut asked, Housekeeping::Done).await;
+        let event = fed_next(&mut deliveries, &mut asked, Housekeeping::Done).await;
         assert!(matches!(event, Event::Asked(Some(0))));
     }
 
@@ -4081,73 +4063,15 @@ mod tests {
         commands.unbounded_send(0).unwrap();
         let mut deliveries = Some(fed);
         let owed = Housekeeping::Owed;
-        let event = fed_next(&mut None, &mut deliveries, &mut asked, owed).await;
+        let event = fed_next(&mut deliveries, &mut asked, owed).await;
         assert!(matches!(event, Event::Housekeeping));
         let spare = Housekeeping::Spare;
-        let event = fed_next(&mut None, &mut deliveries, &mut asked, spare).await;
+        let event = fed_next(&mut deliveries, &mut asked, spare).await;
         assert!(matches!(event, Event::Delivered(7)));
-        let event = fed_next(&mut None, &mut deliveries, &mut asked, spare).await;
+        let event = fed_next(&mut deliveries, &mut asked, spare).await;
         assert!(matches!(event, Event::Asked(Some(0))));
-        let event = fed_next(&mut None, &mut deliveries, &mut asked, spare).await;
+        let event = fed_next(&mut deliveries, &mut asked, spare).await;
         assert!(matches!(event, Event::Housekeeping));
-    }
-
-    #[tokio::test]
-    async fn no_block_is_delivered_before_the_fill_ends_while_commands_are_answered() {
-        let (blocks, fed) = mpsc::unbounded();
-        let (commands, mut asked) = mpsc::unbounded();
-        let (following, waiting) = futures::channel::oneshot::channel();
-        blocks.unbounded_send(7).unwrap();
-        commands.unbounded_send(0).unwrap();
-        let mut deliveries = Some(fed);
-        let mut filling = Some(waiting);
-        let event = fed_next(
-            &mut filling,
-            &mut deliveries,
-            &mut asked,
-            Housekeeping::Done,
-        )
-        .await;
-        assert!(matches!(event, Event::Asked(Some(0))));
-        following.send(()).unwrap();
-        let event = fed_next(
-            &mut filling,
-            &mut deliveries,
-            &mut asked,
-            Housekeeping::Done,
-        )
-        .await;
-        assert!(matches!(event, Event::Filled));
-        let mut filled = None;
-        let event = fed_next(&mut filled, &mut deliveries, &mut asked, Housekeeping::Done).await;
-        assert!(matches!(event, Event::Delivered(7)));
-    }
-
-    #[tokio::test]
-    async fn only_a_node_that_joined_waits_for_a_fill_before_its_blocks() {
-        use commonware_cryptography::Signer as _;
-        use halo_node::Kept;
-        let dir = tempfile::tempdir().unwrap();
-        let workspace = crate::Workspace::at(dir.path());
-        assert!(!super::joined(&workspace).unwrap());
-        let (following, waiting) = futures::channel::oneshot::channel();
-        drop(following);
-        let (blocks, fed) = mpsc::unbounded();
-        let (_commands, mut asked) = mpsc::unbounded();
-        blocks.unbounded_send(7).unwrap();
-        let (mut filling, mut deliveries) = (Some(waiting), Some(fed));
-        let done = Housekeeping::Done;
-        let event = fed_next(&mut filling, &mut deliveries, &mut asked, done).await;
-        assert!(matches!(event, Event::Filled));
-        super::filled(&mut filling);
-        let event = fed_next(&mut filling, &mut deliveries, &mut asked, done).await;
-        assert!(matches!(event, Event::Delivered(7)));
-        let member = super::PrivateKey::from_seed(2).public_key();
-        let address = Kept::Address("http://a.example".to_owned());
-        for source in [address, Kept::Member(member)] {
-            workspace.write_source(&source.to_string()).unwrap();
-            assert!(super::joined(&workspace).unwrap());
-        }
     }
 
     #[test]

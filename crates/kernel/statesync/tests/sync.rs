@@ -2038,16 +2038,12 @@ fn a_definite_failure_ends_the_join_at_once() {
     });
 }
 
-struct Kept(Vec<BlobId>, u64);
+struct Kept(Vec<BlobId>);
 
 impl statesync::Install for Kept {
     async fn install(&mut self, id: BlobId, _: Vec<u8>) -> statesync::Result<()> {
         self.0.push(id);
         Ok(())
-    }
-
-    fn cut(&mut self) {
-        self.1 += 1;
     }
 }
 
@@ -2061,7 +2057,7 @@ fn a_fill_cut_mid_way_asks_for_what_it_lacks_and_installs_each_blob_once() {
         assert!(ids.len() > 1, "the network names {} blobs", ids.len());
         let transient = Failure::Transient("source_down");
         let (broken, mut told) = cut(&network, past_the_first_blob, transient);
-        let mut kept = Kept(Vec::new(), 0);
+        let mut kept = Kept(Vec::new());
         let filling = statesync::fill(
             context.child("fill"),
             PAUSE,
@@ -2078,7 +2074,6 @@ fn a_fill_cut_mid_way_asks_for_what_it_lacks_and_installs_each_blob_once() {
         let (filled, ()) = futures::join!(filling, restoring);
         assert_eq!(filled.unwrap(), Vec::<BlobId>::new());
         assert_eq!(kept.0, ids);
-        assert!(kept.1 > 0, "the installer heard of no cut");
     });
 }
 
@@ -3081,6 +3076,12 @@ impl Read {
 
     async fn readopts(mut self, context: &Ctx, network: &Network, exchange: impl Exchange) {
         let read = self.first_ops().await;
+        self.readopt(context, exchange).await;
+        self.stands_where_the_source_does(context, network, read)
+            .await;
+    }
+
+    async fn readopt(&mut self, context: &Ctx, exchange: impl Exchange) {
         let past = self.node.tip().unwrap().height;
         let recovery = self.node.recovery().clone();
         let (parts, adoption) = self.node.release().await.unwrap();
@@ -3096,8 +3097,6 @@ impl Read {
             recovery,
         );
         self.node = readopting.await.unwrap().node;
-        self.stands_where_the_source_does(context, network, read)
-            .await;
     }
 
     async fn stands_where_the_source_does(
@@ -3129,6 +3128,24 @@ fn a_node_readopts_the_state_while_a_reader_holds_what_it_published_before() {
 }
 
 #[test]
+fn a_view_of_the_state_before_a_readopted_one_never_lists_what_the_new_one_lacks() {
+    deterministic::Runner::default().start(|context| async move {
+        let mut network = found(&context).await;
+        let mut read = Read::joined(&context, &mut network).await;
+        let put = vec![put_part(b"put since")];
+        network.advance(vec![frame(&key(11), put)]).await;
+        let before = read.node.host().snapshot().unwrap();
+        read.readopt(&context, network.exchange()).await;
+
+        let asked = before.source().missing_blobs();
+        let replaced = matches!(&asked, Err(host::Error::Blobs(blob::Error::Replaced)));
+        assert!(replaced, "{asked:?}");
+        let missing = read.node.host().missing_blobs().unwrap();
+        assert_eq!(missing, [part(b"put since")]);
+    });
+}
+
+#[test]
 fn a_read_node_readopts_the_state_again_when_the_sources_hold_ends() {
     deterministic::Runner::default().start(|context| async move {
         let mut network = found(&context).await;
@@ -3137,6 +3154,94 @@ fn a_read_node_readopts_the_state_again_when_the_sources_hold_ends() {
         let exchange = unholding.clone();
         read.readopts(&context, &network, exchange).await;
         assert_eq!(unholding.holds.load(Ordering::SeqCst), 3);
+    });
+}
+
+/// A source that holds nothing for whoever asks, and counts the operations it answered.
+#[derive(Clone)]
+struct Unheld {
+    source: Loopback,
+    answered: Arc<AtomicUsize>,
+}
+
+impl Exchange for Unheld {
+    type Error = Infallible;
+
+    async fn exchange(&self, request: Request) -> Result<Response, Infallible> {
+        let response = self.source.exchange(request).await?;
+        if let Response::Sync(bytes) = &response {
+            let answer = state::SyncResponse::decode_cfg(bytes.clone(), &usize::MAX).unwrap();
+            if let state::SyncResponse::Operations { operations, .. } = answer {
+                self.answered.fetch_add(operations.len(), Ordering::SeqCst);
+            }
+        }
+        Ok(response)
+    }
+
+    async fn trusted(&self) -> Result<Followed, Infallible> {
+        self.source.trusted().await
+    }
+
+    async fn hold(&self, _: Option<u64>) -> Result<statesync::Held, Infallible> {
+        Ok(statesync::Held::unheld(self.exchange(Request::Head).await?))
+    }
+
+    fn stream_blobs(
+        &self,
+        ids: Vec<BlobId>,
+    ) -> impl Stream<Item = Result<Option<Vec<u8>>, Infallible>> + Send {
+        self.source.stream_blobs(ids)
+    }
+}
+
+#[test]
+fn a_node_its_source_holds_nothing_for_takes_over_only_what_changed_since_until_it_follows() {
+    deterministic::Runner::default().start(|context| async move {
+        let mut network = found(&context).await;
+        network.advance(churn(0)).await;
+        let unheld = Unheld {
+            source: network.exchange(),
+            answered: Arc::default(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let joining = join(
+            context.child("joiner"),
+            "joiner",
+            dir.path(),
+            NETWORK.to_vec(),
+            PAUSE,
+            unheld.clone(),
+        );
+        let mut node = joining.await.unwrap().node;
+        let whole = unheld.answered.swap(0, Ordering::SeqCst);
+        for value in 1..4u8 {
+            let past = node.tip().unwrap().height;
+            let step = set(b"moving", &[value]);
+            network.advance(vec![frame(&key(11), vec![step])]).await;
+            let recovery = node.recovery().clone();
+            let (parts, adoption) = node.release().await.unwrap();
+            let readopting = statesync::readopt(
+                context.child("readopted"),
+                "joiner",
+                parts,
+                adoption,
+                NETWORK.to_vec(),
+                PAUSE,
+                unheld.clone(),
+                past,
+                recovery,
+            );
+            node = readopting.await.unwrap().node;
+            let changed = unheld.answered.swap(0, Ordering::SeqCst);
+            assert!(
+                changed < whole,
+                "a takeover was answered {changed} operations and the join {whole}"
+            );
+        }
+        let step = set(b"moving", b"followed");
+        network.advance(vec![frame(&key(11), vec![step])]).await;
+        caught_up(&mut node, &network.source).await;
+        assert_eq!(node.host().root().unwrap(), network.root().await);
     });
 }
 

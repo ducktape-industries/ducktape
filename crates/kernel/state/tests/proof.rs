@@ -10,13 +10,23 @@ use commonware_codec::{Copying, Decode as _, Encode as _};
 use commonware_cryptography::sha256::Digest;
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 use commonware_storage::merkle::{Location, MAX_PROOF_DIGESTS_PER_ELEMENT, Proof};
-use state::{Commitment, Family, Op, OpProof, Slot, digest};
+use state::{Commitment, Family, Op, OpProof, Rows, Slot, Storage, digest};
 use state_proof::tree::Tree;
 
 const KEY: &[u8] = b"out/packet";
 const VALUE: &[u8] = b"a packet";
 const KEYS: u32 = 64;
 const BLOCKS: u64 = 120;
+
+async fn indexed(
+    context: deterministic::Context,
+    storage: &Storage,
+    name: &str,
+) -> Commitment<deterministic::Context> {
+    let rows = Rows::of(storage, name);
+    let (commitment, _) = Commitment::reopen(context, name, rows).await.unwrap();
+    commitment
+}
 
 fn churn(height: u64) -> BTreeMap<Vec<u8>, Slot> {
     (0..KEYS)
@@ -56,9 +66,9 @@ fn held_by_clients(root: &Root, proven: &OpProof, key: &[u8], value: &[u8]) -> b
 #[test]
 fn a_proof_at_a_recorded_size_verifies_after_more_blocks_and_a_prune_finds_it_later() {
     deterministic::Runner::default().start(|context| async move {
-        let mut commitment = Commitment::open(context.child("crosspond"), "proof")
-            .await
-            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(dir.path()).unwrap();
+        let mut commitment = indexed(context.child("crosspond"), &storage, "proof").await;
         let written = BTreeMap::from([(KEY.to_vec(), Some(VALUE.to_vec()))]);
         commitment.apply(1, &written).await.unwrap();
         let recorded = commitment.log().size();
@@ -109,9 +119,9 @@ fn a_proof_at_a_recorded_size_verifies_after_more_blocks_and_a_prune_finds_it_la
 #[test]
 fn a_clients_check_holds_a_proof_exactly_where_the_proof_verifies() {
     deterministic::Runner::default().start(|context| async move {
-        let mut commitment = Commitment::open(context.child("crosspond"), "holds")
-            .await
-            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(dir.path()).unwrap();
+        let mut commitment = indexed(context.child("crosspond"), &storage, "holds").await;
         commitment.apply(1, &churn(1)).await.unwrap();
         let written = BTreeMap::from([(KEY.to_vec(), Some(VALUE.to_vec()))]);
         commitment.apply(2, &written).await.unwrap();

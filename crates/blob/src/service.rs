@@ -18,7 +18,7 @@ use tokio::task::{AbortHandle, JoinSet};
 
 use crate::contract::storage::{COPIES, Page, STANDINGS, STORAGES, STOWING};
 use crate::contract::{Bundle, Entry, Op, bundle_of};
-use crate::{Blobs, Error, names, size_of};
+use crate::{Blobs, Error, Named, names, size_of};
 
 mod bundles;
 mod fetching;
@@ -130,7 +130,7 @@ struct State {
     /// The open bundles each blob this node lacks holds open.
     awaiting: HashMap<BlobId, BTreeSet<u64>>,
     naming: HashMap<BlobId, BTreeSet<u64>>,
-    /// Blobs that landed since the block before, for due to look at.
+    /// Awaited blobs that landed since the block before, for due to look at.
     arrived: BTreeSet<BlobId>,
     wanted: Wants,
     senders: HashMap<BlobId, SentBy>,
@@ -225,7 +225,7 @@ impl Miss {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Kept {
+enum Kept {
     Landed,
     Elsewhere,
 }
@@ -555,8 +555,20 @@ impl Service {
         self.inner.state().naming.contains_key(id)
     }
 
-    pub async fn keep(&self, id: BlobId, framed: Vec<u8>) -> Result<Kept, &'static str> {
-        self.inner.keep(id, framed, Class::Client).await
+    /// Keeps a page of blobs in one write, begun at once, and answers how many this node lacked. A
+    /// page with bytes that are not the blob they are named as is refused whole.
+    pub fn land(
+        &self,
+        page: Vec<(BlobId, Vec<u8>)>,
+        named: Named,
+    ) -> impl Future<Output = crate::Result<usize>> + Send + use<> {
+        let inner = self.inner.clone();
+        let landing = tokio::task::spawn_blocking(move || -> crate::Result<usize> {
+            let landed = inner.store.land(page, named)?;
+            inner.came(&landed);
+            Ok(landed.len())
+        });
+        async move { landing.await.map_err(std::io::Error::from)? }
     }
 
     pub async fn stage(
@@ -1191,16 +1203,40 @@ impl Inner {
         let absent_ids: Vec<BlobId> = absent.iter().map(|entry| entry.id).collect();
         let named: Vec<BlobId> = bundle.blobs.iter().map(|entry| entry.id).collect();
         let mut state = self.state();
-        for entry in absent {
-            state.wanted.want(entry.id, entry);
+        for entry in &absent {
+            state.wanted.want(entry.id, entry.clone());
         }
         state.track(n, bundle, missing);
         state.wanted.named(&named);
         drop(state);
+        self.look_again(&absent);
         for id in self.staged_among(&absent_ids) {
             self.adopt_for_its_want(id);
         }
         self.work.notify_waiters();
+    }
+
+    /// A landing tells only the bundles that await its blob by then, so one between a bundle's look
+    /// at the store and its saying what it awaits told nobody.
+    fn look_again(&self, absent: &[Entry]) {
+        for entry in absent {
+            if self.local(entry) == Local::Matches {
+                self.state().arrived(entry.id);
+            }
+        }
+    }
+
+    fn came(&self, landed: &[BlobId]) {
+        if landed.is_empty() {
+            return;
+        }
+        let mut state = self.state();
+        for id in landed {
+            state.arrived(*id);
+        }
+        drop(state);
+        self.landed
+            .send_modify(|before| *before += landed.len() as u64);
     }
 
     fn staged_among(&self, ids: &[BlobId]) -> Vec<BlobId> {
@@ -1295,14 +1331,17 @@ impl Inner {
         if gone.is_empty() {
             return due;
         }
+        let mut absent = Vec::new();
         let mut state = self.state();
         for (n, entry, local) in gone {
             state.lacks(n, entry.id);
             if local == Local::Absent {
-                state.wanted.want(entry.id, entry);
+                state.wanted.want(entry.id, entry.clone());
+                absent.push(entry);
             }
         }
         drop(state);
+        self.look_again(&absent);
         self.work.notify_waiters();
         due
     }
@@ -1721,8 +1760,7 @@ impl Inner {
         adopted(&self.store, id, partial)
             .await
             .map_err(TransferFailure::Unstored)?;
-        self.state().arrived(*id);
-        self.landed.send_modify(|landed| *landed += 1);
+        self.came(&[*id]);
         Ok(Pulled::Landed)
     }
 
@@ -1773,8 +1811,7 @@ impl Inner {
             return Ok(Kept::Elsewhere);
         }
         adopted(&self.store, id, file).await?;
-        self.state().arrived(*id);
-        self.landed.send_modify(|landed| *landed += 1);
+        self.came(&[*id]);
         Ok(Kept::Landed)
     }
 
@@ -1984,7 +2021,8 @@ async fn checked(path: &Path, id: &BlobId, declared: Option<&Entry>) -> Checked 
                 | Error::Misnamed(_)
                 | Error::Index(_)
                 | Error::IndexBroken(_)
-                | Error::Unread(_),
+                | Error::Unread(_)
+                | Error::Replaced,
             ) => {
                 return Checked::Misnamed;
             }

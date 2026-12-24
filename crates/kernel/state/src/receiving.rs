@@ -139,14 +139,12 @@ impl<E: Context + Spawner> Receiving<E> {
     }
 }
 
+/// A log whose tree is open belonged to a store that adopts again: it keeps every operation its
+/// index names until the store took in what came since.
 async fn resumed<E: Context>(files: Files<E>, start: u64) -> Result<Files<E>> {
+    if files.nodes.is_some() {
+        return Ok(files);
+    }
     let (log, _) = files.log.prune(start).await?;
-    let nodes = match files.nodes {
-        Some(nodes) if *nodes.leaves() < log.bounds().start => {
-            nodes.destroy().await?;
-            None
-        }
-        nodes => nodes,
-    };
-    Ok(Files { log, nodes })
+    Ok(Files { log, nodes: None })
 }

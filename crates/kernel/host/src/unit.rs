@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -697,6 +698,22 @@ pub(crate) fn code_body(id: &BlobId, blobs: &Layered<'_>) -> Result<Option<Vec<u
     Ok(Some(body.to_vec()))
 }
 
+/// Whether a blob is here once its fetch has ended.
+pub type Bringing<'a> = Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
+
+/// Fetches a blob the state names and this node lacks, while the run that reads it waits.
+pub trait Brings: Send + Sync {
+    fn brings(&self, id: BlobId) -> Bringing<'_>;
+}
+
+pub(crate) async fn brought(brings: Option<&dyn Brings>, id: BlobId) -> Result<()> {
+    let here = match brings {
+        Some(brings) => brings.brings(id).await,
+        None => false,
+    };
+    here.then_some(()).ok_or(Error::BlobUnavailable(id))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Runs {
     Chain,
@@ -719,6 +736,7 @@ where
     pub height: u64,
     pub time: u64,
     pub recorder: Option<&'a Recorder>,
+    pub brings: Option<&'a dyn Brings>,
     pub runs: Runs,
     pub clock: Option<&'a Clock>,
     pub kernel_from: u64,
@@ -985,8 +1003,9 @@ where
         }
     }
 
-    /// What this node keeps of a blob, or else what was lent to this query.
-    fn given<T>(
+    /// What this node keeps of a blob, what was lent to this query, or else what is brought. Nothing
+    /// is waited for where no block reads the body, since every member may have let go of it.
+    async fn given<T>(
         &self,
         id: &BlobId,
         read: impl Fn(&Layered<'r>) -> blob::Result<Option<T>>,
@@ -997,7 +1016,16 @@ where
         let blobs = self.world.blobs;
         let lent = self.world.lent.map(|stage| Layered { stage, blobs });
         let lent = lent.as_ref().map(&read).transpose()?.flatten();
-        lent.ok_or(Error::BlobUnavailable(*id))
+        if let Some(lent) = lent {
+            return Ok(lent);
+        }
+        let roster = self.roster(id)?;
+        let unread = stowed::refused(roster.as_deref())?.is_some();
+        if unread {
+            return Err(Error::BlobUnavailable(*id));
+        }
+        brought(self.world.brings, *id).await?;
+        read(&self.blobs())?.ok_or(Error::BlobUnavailable(*id))
     }
 
     async fn stat(&self, id: &BlobId, fuel: &mut Option<u64>) -> Result<Option<abi::BlobHeader>> {
@@ -1023,7 +1051,10 @@ where
         };
         match kept {
             Some(header) => Ok(Some(header)),
-            None => self.given(id, |layered| layered.stat(id)).map(Some),
+            None => {
+                let header = self.given(id, |layered| layered.stat(id)).await?;
+                Ok(Some(header))
+            }
         }
     }
 
@@ -1061,7 +1092,7 @@ where
         if !self.pays_for_blob(id, (header.len, 0, header.len), fuel) {
             return Ok(unpaid());
         }
-        let blob = self.given(id, |layered| layered.get(id))?;
+        let blob = self.given(id, |layered| layered.get(id)).await?;
         Ok(HostReply::Blob(Some(blob)))
     }
 
@@ -1081,7 +1112,8 @@ where
             return Ok(unpaid());
         }
         let decoded = &self.kept.decoded;
-        let bytes = self.given(id, |layered| layered.read(id, offset, len, decoded))?;
+        let read = |layered: &Layered<'r>| layered.read(id, offset, len, decoded);
+        let bytes = self.given(id, read).await?;
         Ok(HostReply::Value(Some(bytes)))
     }
 
@@ -1130,7 +1162,7 @@ where
         Ok(Err(HostReply::Refused(refused)))
     }
 
-    fn compiled(&self, code: &BlobId, len: u64, fuel: &mut Option<u64>) -> Result<Replaying> {
+    async fn compiled(&self, code: &BlobId, len: u64, fuel: &mut Option<u64>) -> Result<Replaying> {
         if !self.world.pays(fuel, price::compiled(len)) {
             return Ok(Err(unpaid()));
         }
@@ -1138,8 +1170,8 @@ where
             true => session::bounded(),
             false => self.world.loaded.runtime(self.env.height).clone(),
         };
-        let body = code_body(code, &self.blobs())?.ok_or(Error::BlobUnavailable(*code))?;
-        Ok(match runtime.load(&body) {
+        let kept = self.given(code, |layered| layered.get(code)).await?;
+        Ok(match runtime.load(&kept.body) {
             Ok(code) => Ok((runtime, code)),
             Err(fault) => Err(HostReply::Refused(Refusal::new(
                 reason::INVALID_INPUT,
@@ -1172,7 +1204,7 @@ where
         let prepared = self.world.version >= Version::Prepared as u64;
         let replaying = match prepared {
             true => self.taken_in(&replay)?,
-            false => self.compiled(&replay.code, header.len, fuel)?,
+            false => self.compiled(&replay.code, header.len, fuel).await?,
         };
         let (runtime, code) = match replaying {
             Ok(replaying) => replaying,

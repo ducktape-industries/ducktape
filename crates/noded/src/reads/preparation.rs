@@ -1,4 +1,5 @@
 use super::*;
+use crate::offload;
 use abi::HashKind;
 use abi::role::reads::{Preparation, PreparationRow, Prepared, Product};
 

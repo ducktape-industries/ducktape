@@ -12,7 +12,7 @@ use commonware_cryptography::{Digestible as _, Signer as _, ed25519};
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 use commonware_utils::ordered::Set;
 use node::{Block, Settled as Sealed};
-use state::{Commitment, RowAt, Slot};
+use state::{Commitment, RowAt, Rows, Slot, Storage};
 
 use super::*;
 
@@ -124,12 +124,14 @@ fn proved(signed: Signed<'static>) -> Proved {
 fn stamped(signed: Signed<'static>, height: u64, settles: u64) -> Proved {
     let seated = abi::encode(&seat_keys(signed.validators));
     deterministic::Runner::default().start(|context| async move {
-        let mut network = Commitment::open(context.child("network"), "network")
-            .await
-            .unwrap();
-        let mut egress = Commitment::open(context.child("egress"), "egress")
-            .await
-            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(dir.path()).unwrap();
+        let opened = async |context, name| {
+            let opened = Commitment::reopen(context, name, Rows::of(&storage, name));
+            opened.await.unwrap().0
+        };
+        let mut network = opened(context.child("network"), "network").await;
+        let mut egress = opened(context.child("egress"), "egress").await;
         let validators_key = format!("validators/{}", signed.epoch).into_bytes();
         let seats: BTreeMap<Vec<u8>, Slot> =
             [(validators_key.clone(), Some(seated.clone()))].into();

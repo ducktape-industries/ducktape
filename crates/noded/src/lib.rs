@@ -64,6 +64,7 @@ mod page;
 mod writer;
 
 use std::sync::Arc;
+use std::task::{self, Poll, Wake, Waker};
 use std::time::Duration;
 
 use abi::{ProgramId, Refusal, reason};
@@ -515,4 +516,34 @@ pub(crate) async fn offload<T: Send + 'static>(
     tokio::task::spawn_blocking(work)
         .await
         .map_err(|error| Error::Offloaded(error.to_string()))
+}
+
+struct Wakes(tokio::sync::Notify);
+
+impl Wake for Wakes {
+    fn wake(self: Arc<Self>) {
+        self.0.notify_one();
+    }
+}
+
+/// Runs work that computes and waits by turns: it computes where [`offload`] does, and holds no
+/// thread there while it waits.
+pub(crate) async fn offload_waiting<T: Send + 'static>(
+    work: impl Future<Output = T> + Send + 'static,
+) -> Result<T> {
+    let wakes = Arc::new(Wakes(tokio::sync::Notify::new()));
+    let mut work = Box::pin(work);
+    loop {
+        let waker = Waker::from(wakes.clone());
+        let (polled, begun) = offload(move || {
+            let polled = work.as_mut().poll(&mut task::Context::from_waker(&waker));
+            (polled, work)
+        })
+        .await?;
+        if let Poll::Ready(done) = polled {
+            return Ok(done);
+        }
+        work = begun;
+        wakes.0.notified().await;
+    }
 }

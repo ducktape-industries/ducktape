@@ -353,26 +353,56 @@ fn due_reads_which_blobs_are_kept_from_their_rows_alone() {
 }
 
 #[test]
-fn a_block_waits_for_the_claim_in_hand_and_no_later_claim_takes_a_blob_it_names() {
+fn a_block_waits_for_the_blob_in_hand_alone_and_no_claim_takes_one_it_names() {
     let dir = tempfile::tempdir().unwrap();
     let retention = opened(&dir);
-    let (in_hand, still_due) = (id(1), id(2));
-    retention.keep(&[in_hand], 1).unwrap();
+    let claimed = [id(1), id(2), id(3)];
+    let [in_hand, not_come_to, last] = claimed;
+    let still_due = id(4);
+    retention.keep(&claimed, 1).unwrap();
     retention.keep(&[still_due], 2).unwrap();
     let nothing = |_: &[BlobId]| Ok(BTreeSet::new());
     retention.committed(2, Arc::new(nothing));
-    let claim = retention.claim(1, &[]).unwrap().unwrap();
-    std::thread::scope(|block| {
-        block.spawn(|| retention.naming(BTreeSet::from([in_hand, still_due])));
-        while !retention.index().waited {
+    let mut claim = retention.claim(claimed.len(), &[]).unwrap().unwrap();
+    let mut going = claim.going(&claimed);
+    assert_eq!(going.next(), Some(&in_hand));
+    retention.naming(BTreeSet::from([not_come_to]));
+    let (waited, next_claim, went_on) = std::thread::scope(|threads| {
+        let block = threads.spawn(|| retention.naming(BTreeSet::from([in_hand, still_due])));
+        while !retention.index().waited && !block.is_finished() {
             std::thread::yield_now();
         }
-        assert!(
-            due(&retention, 2).is_empty(),
-            "the next claim takes none of what a waiting block names"
-        );
-        drop(claim);
+        let waited = !block.is_finished();
+        (waited, due(&retention, 2), going.next())
     });
+    assert!(waited, "the block waits for the one in hand");
+    assert_eq!(next_claim, [last], "no claim takes what a block names");
+    assert_eq!(went_on, Some(&last), "the block took back the second");
+    assert_eq!(going.next(), None);
+    drop(going);
+    claim.unmark().unwrap();
+    retention.committed(3, Arc::new(nothing));
+    assert_eq!(due(&retention, 3), vec![not_come_to, still_due]);
+}
+
+#[test]
+fn a_blob_taken_back_from_a_claim_counts_among_those_kept_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let retention = opened(&dir);
+    let claimed = [id(1), id(2)];
+    retention.keep(&claimed, 1).unwrap();
+    let nothing = |_: &[BlobId]| Ok(BTreeSet::new());
+    retention.committed(2, Arc::new(nothing));
+    retention.weigh(claimed.len() + 1, |_| Ok(10)).unwrap();
+    let mut claim = retention.claim_over(0, claimed.len()).unwrap().unwrap();
+    assert_eq!(retention.index().weighed.bytes, 0);
+    retention.naming(BTreeSet::from([claimed[1]]));
+    assert_eq!(retention.index().weighed.bytes, 10);
+    assert_eq!(claim.going(&claimed).count(), 1);
+    claim.unmark().unwrap();
+    assert_eq!(retention.index().weighed.bytes, 10);
+    assert!(!retention.kept(&claimed[0]).unwrap());
+    assert!(retention.kept(&claimed[1]).unwrap());
 }
 
 #[test]

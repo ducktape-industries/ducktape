@@ -9,7 +9,7 @@ use abi::{BlobId, HashKind};
 
 use super::retention::Names;
 use super::rows::Writer;
-use super::{Blobs, SEGMENTS, SWEEP_PAGE, Sizes, Stage, on_disk, on_landing, segments};
+use super::{Blobs, Named, SEGMENTS, SWEEP_PAGE, Sizes, Stage, on_disk, on_landing, segments};
 use crate::{frame, id_of};
 
 pub(super) fn names(ids: &[BlobId]) -> Names {
@@ -28,6 +28,11 @@ pub(super) fn put(blobs: &Blobs, body: &[u8]) -> BlobId {
     let id = id_of(HashKind::Sha256, &framed).unwrap();
     blobs.write(&id, &framed).unwrap();
     id
+}
+
+fn framed_of(body: &[u8]) -> (BlobId, Vec<u8>) {
+    let framed = frame("part", body).unwrap();
+    (id_of(HashKind::Sha256, &framed).unwrap(), framed)
 }
 
 fn opened() -> (tempfile::TempDir, Blobs) {
@@ -67,10 +72,11 @@ fn a_blob_the_committed_state_names_loses_its_mark_and_keeps_its_bytes() {
 }
 
 #[test]
-fn a_block_naming_a_blob_the_sweep_has_in_hand_waits_and_writes_it_anew() {
+fn a_block_takes_back_a_blob_the_sweep_claimed_and_goes_on_before_the_page_does() {
     let (_dir, blobs) = opened();
     let id = put(&blobs, b"named as it leaves");
-    blobs.retention().keep(&[id], 1).unwrap();
+    let other = put(&blobs, b"in the same page");
+    blobs.retention().keep(&[id, other], 1).unwrap();
     blobs.retention().committed(1, names(&[]));
     let gate = blobs.gate_sweeps();
     let sweeping = std::thread::spawn({
@@ -78,23 +84,107 @@ fn a_block_naming_a_blob_the_sweep_has_in_hand_waits_and_writes_it_anew() {
         move || blobs.sweep().unwrap()
     });
     gate.reached();
-    let block = std::thread::spawn({
-        let blobs = blobs.clone();
-        move || {
-            blobs.retention().naming(BTreeSet::from([id]));
-            let left_over = blobs.has(&id).unwrap();
-            put(&blobs, b"named as it leaves");
-            left_over
-        }
-    });
+    blobs.retention().naming(BTreeSet::from([id]));
     drop(gate);
     sweeping.join().unwrap();
-    let left_over = block.join().unwrap();
-    assert!(!left_over, "the block goes on once the blob has left");
-    blobs.sweep().unwrap();
+    assert!(blobs.has(&id).unwrap(), "the block took it back");
+    assert!(!blobs.has(&other).unwrap(), "the page went on without it");
     blobs.retention().committed(2, names(&[id]));
     blobs.sweep().unwrap();
-    assert!(blobs.has(&id).unwrap(), "what the block wrote stays");
+    assert!(blobs.has(&id).unwrap());
+    assert!(!blobs.retention().kept(&id).unwrap());
+}
+
+#[test]
+fn a_state_about_to_be_replaced_takes_back_a_whole_page_the_sweep_claimed() {
+    let (_dir, blobs) = opened();
+    let ids: Vec<BlobId> = (0..SWEEP_PAGE)
+        .map(|n| put(&blobs, &n.to_be_bytes()))
+        .collect();
+    blobs.retention().keep(&ids, 1).unwrap();
+    blobs.retention().committed(1, names(&[]));
+    let gate = blobs.gate_sweeps();
+    let sweeping = std::thread::spawn({
+        let blobs = blobs.clone();
+        move || blobs.sweep().unwrap()
+    });
+    gate.reached();
+    blobs.retention().uncommitted();
+    drop(gate);
+    sweeping.join().unwrap();
+    assert!(ids.iter().all(|id| blobs.has(id).unwrap()));
+    blobs.retention().committed(2, names(&[]));
+    blobs.sweep().unwrap();
+    assert!(!ids.iter().any(|id| blobs.has(id).unwrap()));
+}
+
+#[test]
+fn a_blob_that_comes_after_the_block_that_released_it_goes_with_the_next_sweep() {
+    let (_dir, blobs) = opened();
+    blobs.retention().committed(4, names(&[]));
+    let late = framed_of(b"released before it came");
+    assert_eq!(
+        blobs.land(vec![late.clone()], Named::Before).unwrap(),
+        [late.0]
+    );
+    assert!(blobs.has(&late.0).unwrap());
+    blobs.sweep().unwrap();
+    assert!(!blobs.has(&late.0).unwrap());
+}
+
+#[test]
+fn a_blob_that_comes_while_no_state_is_committed_stays_where_the_next_one_names_it() {
+    let (_dir, blobs) = opened();
+    let (named, unnamed) = (framed_of(b"named"), framed_of(b"unnamed"));
+    let ids = [named.0, unnamed.0];
+    let landed = blobs.land(vec![named, unnamed], Named::Before).unwrap();
+    assert_eq!(landed, ids);
+    blobs.retention().committed(9, names(&ids[..1]));
+    blobs.sweep().unwrap();
+    assert!(blobs.has(&ids[0]).unwrap());
+    assert!(!blobs.has(&ids[1]).unwrap());
+}
+
+#[test]
+fn blobs_landed_for_a_block_to_come_are_left_to_it() {
+    let (_dir, blobs) = opened();
+    blobs.retention().committed(4, names(&[]));
+    let early = framed_of(b"the next block puts it");
+    let id = early.0;
+    blobs.land(vec![early], Named::Next).unwrap();
+    blobs.sweep().unwrap();
+    assert!(blobs.has(&id).unwrap());
+}
+
+#[test]
+fn a_page_lands_with_one_sync_of_its_segment_and_one_write_of_the_index() {
+    let (dir, blobs) = opened();
+    put(&blobs, b"the first blob makes the segment");
+    let page: Vec<(BlobId, Vec<u8>)> = (0..100u32).map(|n| framed_of(&n.to_be_bytes())).collect();
+    let disk = Rc::new(RefCell::new(Vec::new()));
+    on_disk({
+        let disk = disk.clone();
+        move |file| disk.borrow_mut().push(file.is_some())
+    });
+    let landed = blobs.land(page.clone(), Named::Next).unwrap();
+    assert_eq!(landed.len(), page.len());
+    assert_eq!(*disk.borrow(), [true, false]);
+    assert!(blobs.land(page.clone(), Named::Next).unwrap().is_empty());
+    drop(blobs);
+    let blobs = Blobs::open(dir.path()).unwrap();
+    for (id, framed) in page {
+        assert_eq!(blobs.framed(&id).unwrap(), Some(framed));
+    }
+}
+
+#[test]
+fn a_page_with_a_blob_whose_bytes_are_not_its_own_keeps_nothing() {
+    let (_dir, blobs) = opened();
+    let (sound, (id, _)) = (framed_of(b"sound"), framed_of(b"asked for"));
+    let page = vec![sound.clone(), (id, sound.1.clone())];
+    assert!(blobs.land(page, Named::Next).is_err());
+    assert!(!blobs.has(&sound.0).unwrap());
+    assert!(!blobs.has(&id).unwrap());
 }
 
 #[test]
@@ -151,7 +241,7 @@ fn a_mark_past_the_state_the_sweep_reads_waits_for_the_state_that_left_it() {
 }
 
 #[test]
-fn a_hold_returns_once_nothing_it_keeps_is_still_leaving() {
+fn a_hold_keeps_what_the_sweep_claimed_and_has_not_come_to() {
     let (_dir, blobs) = opened();
     let leaving = put(&blobs, b"leaving");
     let later = put(&blobs, b"later");
@@ -163,21 +253,14 @@ fn a_hold_returns_once_nothing_it_keeps_is_still_leaving() {
         move || blobs.sweep().unwrap()
     });
     gate.reached();
-    let holder = std::thread::spawn({
-        let blobs = blobs.clone();
-        move || {
-            blobs.retention().hold_until(1, 100).unwrap();
-            blobs.has(&leaving).unwrap()
-        }
-    });
+    blobs.retention().hold_until(1, 100).unwrap();
     drop(gate);
     sweeping.join().unwrap();
-    let still_there = holder.join().unwrap();
-    assert!(!still_there, "what was leaving left before the hold began");
+    assert!(blobs.has(&leaving).unwrap());
     blobs.retention().keep(&[later], 4).unwrap();
     blobs.retention().committed(4, names(&[]));
     blobs.sweep().unwrap();
-    assert!(blobs.has(&later).unwrap());
+    assert!(blobs.has(&leaving).unwrap() && blobs.has(&later).unwrap());
 }
 
 #[test]
@@ -520,7 +603,7 @@ fn a_blob_a_block_names_and_the_store_lacks_stays_listed_after_a_stop_in_the_swe
         frame: 512,
     };
     let (blobs, _) = released(dir.path(), roomy, 800);
-    blobs.list_lacked(&[]).unwrap();
+    blobs.list_lacked(blobs.listing(), &[]).unwrap();
     let (reached, at_the_write) = mpsc::sync_channel(0);
     let (go, going) = mpsc::sync_channel::<()>(0);
     let sweeping = std::thread::spawn({
@@ -550,8 +633,8 @@ fn a_blob_a_block_names_and_the_store_lacks_stays_listed_after_a_stop_in_the_swe
     go.send(()).unwrap();
     sweeping.join().unwrap();
     let blobs = Blobs::sized(left.path(), roomy).unwrap();
-    let listed = blobs.lacked_among(None, u64::MAX).unwrap().unwrap();
-    assert_eq!(listed.ids, [lacked]);
+    let listed = blobs.lacked_among(blobs.listing(), None, u64::MAX);
+    assert_eq!(listed.unwrap().unwrap().ids, [lacked]);
 }
 
 #[cfg(unix)]
@@ -561,12 +644,12 @@ fn a_blob_left_off_the_list_as_held_is_held_after_a_stop_whoever_was_still_to_sy
 
     type Step = fn(&Blobs, BlobId);
     let nothing: Step = |_, _| {};
-    let listed_empty: Step = |blobs, _| blobs.list_lacked(&[]).unwrap();
-    let listed_as_lacked: Step = |blobs, id| blobs.list_lacked(&[id]).unwrap();
+    let listed_empty: Step = |blobs, _| blobs.list_lacked(blobs.listing(), &[]).unwrap();
+    let listed_as_lacked: Step = |blobs, id| blobs.list_lacked(blobs.listing(), &[id]).unwrap();
     let a_block_names_it: Step = |blobs, id| blobs.renamed(&[id], &[]).unwrap();
     let a_page_takes_it_off: Step = |blobs, _| {
-        let page = blobs.lacked_among(None, u64::MAX).unwrap().unwrap();
-        assert!(page.ids.is_empty());
+        let page = blobs.lacked_among(blobs.listing(), None, u64::MAX);
+        assert!(page.unwrap().unwrap().ids.is_empty());
     };
     let cases = [
         ("a block names it", listed_empty, a_block_names_it),
@@ -598,8 +681,8 @@ fn a_blob_left_off_the_list_as_held_is_held_after_a_stop_whoever_was_still_to_sy
         on_disk(|_| {});
         let left = stopped(dir.path(), &synced.borrow());
         let blobs = Blobs::sized(left.path(), SMALL).unwrap();
-        let listed = blobs.lacked_among(None, u64::MAX).unwrap().unwrap();
-        assert!(listed.ids.is_empty(), "{case}");
+        let listed = blobs.lacked_among(blobs.listing(), None, u64::MAX);
+        assert!(listed.unwrap().unwrap().ids.is_empty(), "{case}");
         assert!(blobs.has(&id).unwrap(), "{case}: it is lost and unlisted");
     }
 }

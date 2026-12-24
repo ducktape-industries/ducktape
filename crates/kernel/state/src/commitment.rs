@@ -1,6 +1,6 @@
 //! A program's authenticated state: its log of operations, the tree whose root the chain agrees
 //! on, and the proofs and copies other nodes and clients take of it.
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::num::{NonZeroU16, NonZeroU64, NonZeroUsize};
 use std::ops::Range;
 use std::pin::pin;
@@ -27,6 +27,7 @@ use futures::{Stream, TryStreamExt as _};
 use sha2::Digest as _;
 use state_proof::tree::Tree;
 
+use crate::keys::Keys;
 use crate::sync::{Proof, Source, SyncRequest, SyncResponse, SyncTarget};
 use crate::{Error, Op, Receiving, Result, Slot, SyncFailure, damage};
 
@@ -509,72 +510,63 @@ where
     closes: Mutex<VecDeque<u64>>,
     held: AtomicU64,
     kept_whole: AtomicBool,
-    rows: Option<(Rows, Header)>,
-    recorded: u64,
 }
 
 impl<E> Commitment<E>
 where
     E: Context + Spawner,
 {
-    /// Opens the commitment `name` as it was left, its index built from the log and held in
-    /// memory alone until [Self::attach] writes it into rows.
+    /// Opens the commitment `name` as it was left, to be served or adopted by a store. It has no
+    /// index, and takes no block.
     pub async fn open(context: E, name: &str) -> Result<Commitment<E>> {
-        let engine = Engine::open(context, config(name), None).await?;
+        removed(&context, &format!("{}kept", partition_prefix(name))).await?;
+        let engine = Engine::open(context, config(name)).await?;
         Self::over(name.to_owned(), engine).await
     }
 
-    /// Reopens the commitment `name`: over the index `rows` hold, replaying only the log past
-    /// the size they were written at, or, when they hold none, building it from the log and
-    /// writing it whole.
+    /// Opens the commitment `name` with its index in `rows`.
     pub async fn reopen(context: E, name: &str, rows: Rows) -> Result<(Commitment<E>, Reopened)> {
-        removed(&context, &format!("{}kept", partition_prefix(name))).await?;
-        let header = rows.header()?;
-        let kept = header.map(|header| (rows.clone(), header));
-        let opened = Engine::open(context.child("indexed"), config(name), kept).await;
-        let mut engine = match opened {
-            Err(Error::Index(why)) => {
-                tracing::warn!(
-                    target: "ducktape::state",
-                    event = "commitment_index_unread",
-                    commitment = name,
-                    why,
-                    "a commitment's index does not read; the node builds it again from the log"
-                );
-                Engine::open(context.child("unindexed"), config(name), None).await?
-            }
-            opened => opened?,
-        };
-        let recorded = header.map_or(0, |header| header.size);
-        let short = engine.bounds().end < recorded;
-        let (kept, reopened) = match header.filter(|_| engine.indexed()) {
-            Some(header) => (Some(header), Reopened::Persisted),
-            None if short => (None, Reopened::Short),
-            None => (Some(engine.keep(&rows)?), Reopened::Built),
-        };
-        let mut commitment = Self::over(name.to_owned(), engine).await?;
-        commitment.recorded = recorded;
-        commitment.rows = kept.map(|header| (rows, header));
+        let mut commitment = Self::open(context, name).await?;
+        let reopened = commitment.index(rows).await?;
         Ok((commitment, reopened))
     }
 
-    pub(crate) fn recorded(&self) -> u64 {
-        self.recorded
+    /// Keeps the index in `rows` from now on: over what they hold, taking in only the log past the
+    /// size they were written at, or, when they hold none, built from the log.
+    pub(crate) async fn index(&mut self, rows: Rows) -> Result<Reopened> {
+        let header = rows.header()?;
+        self.followed(rows, header, None).await
     }
 
-    /// Writes a commitment whose index lives in memory alone, as a sync leaves it, into `rows`,
-    /// whole, and keeps it there from then on.
-    pub fn attach(&mut self, rows: Rows) -> Result<()> {
-        if self.rows.is_some() {
-            return Ok(());
-        }
-        let engine = self
-            .engine
-            .as_mut()
-            .ok_or_else(|| Error::Lost(self.name.clone()))?;
-        let header = engine.keep(&rows)?;
-        self.rows = Some((rows, header));
-        Ok(())
+    /// Has a store take in this commitment, `keys` in the one batch as `rows` at every step: what
+    /// the log holds past `from`, where the rows still stand there, or else all of it.
+    pub(crate) async fn adopt(
+        &mut self,
+        rows: Rows,
+        keys: Keys,
+        from: Option<u64>,
+    ) -> Result<Reopened> {
+        let header = rows.header()?.filter(|header| Some(header.size) == from);
+        let reached = self.size()?;
+        let header = header.filter(|header| header.size <= reached);
+        self.followed(rows, header, Some(keys)).await
+    }
+
+    async fn followed(
+        &mut self,
+        rows: Rows,
+        header: Option<Header>,
+        keys: Option<Keys>,
+    ) -> Result<Reopened> {
+        let mut engine = self.taken()?;
+        let reopened = engine.index(rows, header, keys).await?;
+        self.engine = Some(engine);
+        Ok(reopened)
+    }
+
+    /// The size this commitment's index had reached where its log ends before it.
+    pub(crate) fn past(&self) -> Result<Option<u64>> {
+        Ok(self.engine()?.past())
     }
 
     pub(crate) async fn over(name: String, engine: Engine<E>) -> Result<Self> {
@@ -586,8 +578,6 @@ where
             closes: Mutex::new(VecDeque::new()),
             kept_whole: AtomicBool::new(false),
             held: AtomicU64::new(u64::MAX),
-            rows: None,
-            recorded: 0,
         })
     }
 
@@ -720,8 +710,8 @@ where
     }
 
     pub fn log(&self) -> Log<E> {
-        let index = self.rows.as_ref().map(|(rows, _)| rows.index().pinned());
-        Log::new(self.serving(), index)
+        let index = self.engine.as_ref().and_then(Engine::rows);
+        Log::new(self.serving(), index.map(Index::pinned))
     }
 
     pub async fn apply(&mut self, height: u64, writes: &BTreeMap<Vec<u8>, Slot>) -> Result<Steps> {
@@ -742,11 +732,7 @@ where
         let applied = Instant::now();
         let mut engine = engine.settled().await?;
         let committed = Instant::now();
-        if let Some((rows, last)) = &mut self.rows {
-            let header = engine.header();
-            rows.write(engine.take(last.size), header, *last)?;
-            *last = header;
-        }
+        engine.persist()?;
         let persisted = Instant::now();
         let engine = self.pruned(engine).await?;
         let pruned = Instant::now();
@@ -795,93 +781,29 @@ where
         Ok(engine)
     }
 
+    /// Every key and its value, all of them in memory.
     pub async fn entries(&self) -> Result<BTreeMap<Vec<u8>, Vec<u8>>> {
-        Ok(self
-            .indexed()
-            .await?
-            .into_iter()
-            .filter_map(|(key, slot)| slot.map(|value| (key, value)))
-            .collect())
-    }
-
-    pub(crate) async fn indexed(&self) -> Result<BTreeMap<Vec<u8>, Slot>> {
-        let from = self.floor()?;
-        let (keys, _) = self.replay(from).await?;
-        Ok(keys
-            .into_iter()
-            .filter(|(_, slot)| slot.is_some())
-            .collect())
-    }
-
-    pub(crate) async fn changes(
-        &self,
-        from: u64,
-    ) -> Result<Option<(BTreeMap<Vec<u8>, Slot>, HashSet<Digest>)>> {
-        let bounds = self.bounds()?;
-        let held = bounds.start <= from && from <= bounds.end;
-        if !held {
-            return Ok(None);
-        }
-        self.replay(from).await.map(Some)
-    }
-
-    pub(crate) async fn named(
-        &self,
-        index: &Index,
-        end: u64,
-        name: &Digest,
-    ) -> Result<Option<Vec<u8>>> {
-        let of_that_size = index.header()?.is_some_and(|header| header.size == end);
-        if !of_that_size {
-            return Ok(None);
-        }
-        let start = self.bounds()?.start;
-        let locations = index.chain(active::prefix(name))?;
-        for location in locations.unwrap_or_default() {
-            let held = start <= location && location < end;
-            if !held {
-                continue;
-            }
-            let Op::Update(digest, leaf) = self.serving.op(location).await? else {
-                continue;
-            };
-            if digest == *name {
-                let entry: Entry =
-                    abi::decode(&leaf).map_err(|refusal| Error::Corrupt(refusal.sentence))?;
-                return Ok(Some(entry.key));
-            }
-        }
-        Ok(None)
-    }
-
-    async fn replay(&self, from: u64) -> Result<(BTreeMap<Vec<u8>, Slot>, HashSet<Digest>)> {
-        let end = self.size()?;
-        let mut names: HashMap<Digest, Vec<u8>> = HashMap::new();
-        let mut unnamed = HashSet::new();
-        let mut keys = BTreeMap::new();
-        let mut read = pin!(self.serving.replay(from..end).await?);
+        let mut leaves = HashMap::new();
+        let mut read = pin!(self.serving.replay(self.floor()?..self.size()?).await?);
         while let Some(ops) = read.try_next().await? {
             for op in ops {
                 match op {
                     Op::Update(name, leaf) => {
-                        let entry: Entry = abi::decode(&leaf)
-                            .map_err(|refusal| Error::Corrupt(refusal.sentence))?;
-                        names.insert(name, entry.key.clone());
-                        keys.insert(entry.key, Some(entry.value));
+                        leaves.insert(name, leaf);
                     }
-                    Op::Delete(name) => match names.get(&name) {
-                        Some(key) => {
-                            keys.insert(key.clone(), None);
-                        }
-                        None => {
-                            unnamed.insert(name);
-                        }
-                    },
+                    Op::Delete(name) => {
+                        leaves.remove(&name);
+                    }
                     Op::Commit(..) => {}
                 }
             }
         }
-        Ok((keys, unnamed))
+        let entries = leaves.into_values().map(|leaf| {
+            let entry: Entry =
+                abi::decode(&leaf).map_err(|refusal| Error::Corrupt(refusal.sentence))?;
+            Ok((entry.key, entry.value))
+        });
+        entries.collect()
     }
 }
 

@@ -1,6 +1,7 @@
 //! A node whose state went back to an earlier block than its marshal and its votes had reached. The
 //! marshal hands it every block after its own once more, and the node votes in no epoch before it is
-//! past what it had finalized and what it had voted on.
+//! past what it had finalized and what it had voted on. A node that took over a later state is handed
+//! that state's block next, and none between.
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,8 +25,12 @@ const EPOCH_LENGTH: u64 = 4;
 
 type Ctx = deterministic::Context;
 
+/// Tells a test of each block handed on and of each height the network finalized.
 #[derive(Clone)]
-struct Taking(mpsc::UnboundedSender<(Arc<Block>, Exact)>);
+struct Taking {
+    blocks: mpsc::UnboundedSender<(Arc<Block>, Exact)>,
+    heights: mpsc::UnboundedSender<u64>,
+}
 
 impl Chain for Taking {
     async fn supports(&self, _: u64) -> bool {
@@ -42,7 +47,11 @@ impl Chain for Taking {
     }
 
     fn deliver(&mut self, block: Arc<Block>, ack: Exact) {
-        let _ = self.0.unbounded_send((block, ack));
+        let _ = self.blocks.unbounded_send((block, ack));
+    }
+
+    fn finalized(&mut self, height: u64) {
+        let _ = self.heights.unbounded_send(height);
     }
 }
 
@@ -72,8 +81,24 @@ struct Ran {
     processed: Option<u64>,
 }
 
-async fn ran(context: Ctx, stores: Stores, anchor: Anchor, tip: &Block, until: u64) -> Ran {
-    let network = network();
+type Peer = ed25519::PublicKey;
+
+type Seats = Membership<
+    Ctx,
+    simulated::Sender<Peer, Ctx>,
+    simulated::Receiver<Peer>,
+    simulated::Control<Peer, Ctx>,
+    Taking,
+>;
+
+struct Running {
+    marshal: Marshal,
+    membership: Seats,
+    taken: mpsc::UnboundedReceiver<(Arc<Block>, Exact)>,
+    finalized: mpsc::UnboundedReceiver<u64>,
+}
+
+async fn running(context: &Ctx, stores: Stores, anchor: Anchor, reached: u64) -> Running {
     let (simulated, oracle) = simulated::Network::new_with_peers(
         context.child("network"),
         simulated::Config {
@@ -87,16 +112,17 @@ async fn ran(context: Ctx, stores: Stores, anchor: Anchor, tip: &Block, until: u
     .await;
     simulated.start();
     let mesh = SimMesh::new(oracle, key().public_key(), Quota::per_second(NZU32!(1024)));
-    let reached = network.epoch_after(tip.height);
     let roster = Roster::new(NETWORK.to_vec(), Some(key()), move |epoch| {
         let recorded = epoch <= reached;
         recorded.then(|| Set::try_from(vec![key().public_key()]).unwrap())
     });
-    let (taking, mut taken) = mpsc::unbounded();
+    let (blocks, taken) = mpsc::unbounded();
+    let (heights, finalized) = mpsc::unbounded();
+    let taking = Taking { blocks, heights };
     let marshal = Marshal::start(
         context.child("marshal"),
         stores,
-        &network,
+        &network(),
         roster.clone(),
         anchor,
         Transport {
@@ -105,7 +131,7 @@ async fn ran(context: Ctx, stores: Stores, anchor: Anchor, tip: &Block, until: u
             blocker: mesh.blocker(),
             lanes: mesh.marshal_lanes().await,
         },
-        Taking(taking.clone()),
+        taking.clone(),
     )
     .await
     .unwrap();
@@ -114,21 +140,40 @@ async fn ran(context: Ctx, stores: Stores, anchor: Anchor, tip: &Block, until: u
         mesh.engine_channels().await,
         mesh.blocker(),
     );
-    let mut membership = Membership::new(
+    let membership = Membership::new(
         context.child("membership"),
         NAME.to_owned(),
-        network.clone(),
+        network(),
         roster,
         mux,
         &marshal,
-        Taking(taking),
+        taking,
     );
-    let validators = vec![key().public_key().as_ref().to_vec()];
+    Running {
+        marshal,
+        membership,
+        taken,
+        finalized,
+    }
+}
+
+async fn seated(membership: &mut Seats, tip: &Block) -> Standing {
+    let validators = [key().public_key().as_ref().to_vec()];
     let root = abi::Root([0; 32]);
-    let first = membership
-        .seat(tip.tip(), root, &validators, cadence())
-        .await
-        .unwrap();
+    let seating = membership.seat(tip.tip(), root, &validators, cadence());
+    seating.await.unwrap()
+}
+
+async fn ran(context: Ctx, stores: Stores, anchor: Anchor, tip: &Block, until: u64) -> Ran {
+    let network = network();
+    let reached = network.epoch_after(tip.height);
+    let Running {
+        marshal,
+        mut membership,
+        mut taken,
+        ..
+    } = running(&context, stores, anchor, reached).await;
+    let first = seated(&mut membership, tip).await;
     let mut ran = Ran {
         first,
         seated: Vec::new(),
@@ -148,10 +193,7 @@ async fn ran(context: Ctx, stores: Stores, anchor: Anchor, tip: &Block, until: u
         at = block.height;
         let seats = network.closes_an_epoch(at) || membership.caught_up(at);
         if seats {
-            let standing = membership
-                .seat(block.tip(), root, &validators, cadence())
-                .await;
-            ran.seated.push((at, standing.unwrap()));
+            ran.seated.push((at, seated(&mut membership, &block).await));
         }
         if network.opens_an_epoch(at) {
             ran.opened = marshal.certificate(at).await;
@@ -212,6 +254,47 @@ fn a_marshal_that_lost_its_stores_goes_on_from_a_state_before_the_epoch_it_was_a
             "the votes of epoch 0 are gone"
         );
         assert_eq!(emptied.processed, Some(2));
+    });
+}
+
+#[test]
+fn a_marshal_told_of_a_later_state_the_node_took_over_hands_on_that_states_block_next() {
+    deterministic::Runner::default().start(|context| async move {
+        let stores = Stores::alone(NAME, 0);
+        let Running {
+            marshal,
+            mut membership,
+            mut taken,
+            finalized,
+        } = running(&context, stores, Anchor::Genesis(genesis()), 0).await;
+        assert_eq!(
+            seated(&mut membership, &genesis()).await,
+            Standing::Validator
+        );
+        let (mut stands_at, mut unacknowledged) = taken.next().await.unwrap();
+        if stands_at.height == 0 {
+            unacknowledged.acknowledge();
+            (stands_at, unacknowledged) = taken.next().await.unwrap();
+        }
+        assert_eq!(stands_at.height, 1);
+
+        let later = EPOCH_LENGTH - 1;
+        let went_on = finalized
+            .any(|height| std::future::ready(height == later))
+            .await;
+        assert!(went_on, "the network finalizes past where the node stands");
+        let taken_over = marshal.certificate(later).await.unwrap();
+        marshal.mailbox().set_floor(taken_over);
+        let (next, ack) = taken.next().await.unwrap();
+        assert_eq!(next.height, later);
+        drop(unacknowledged);
+
+        seated(&mut membership, &next).await;
+        ack.acknowledge();
+        let (after, _last) = taken.next().await.unwrap();
+        assert_eq!(after.height, later + 1);
+        membership.stop().await;
+        marshal.stop().await;
     });
 }
 

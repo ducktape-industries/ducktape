@@ -106,10 +106,13 @@ impl State {
         let_go(&mut self.awaiting, id, n);
     }
 
-    /// Notes that blob id landed, for the next block to look at.
+    /// Notes that blob id landed, for the next block to look at where an open bundle awaits it.
     pub(super) fn arrived(&mut self, id: BlobId) {
         self.wanted.remove(&id);
-        self.arrived.insert(id);
+        let awaited = self.awaiting.contains_key(&id);
+        if awaited {
+            self.arrived.insert(id);
+        }
     }
 
     /// Takes the blobs noted as landed: each open bundle that lacks one, with its entry for it.

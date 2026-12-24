@@ -1,72 +1,99 @@
-// When a node that joined starts, run fetches the blobs its state names and it lacks before a
-// block: one streamed /v1/blobs from the node the join read its state from, installed several at
-// once on the rpc runtime. A block missing a blob waits on the stream carrying it, then asks halo.
+// How a node fetches the blobs its state names and it lacks while it applies blocks: a page of them at
+// a time, in one stream from the node it follows, from its start and again from each state it takes
+// over. A block that lacks a blob asks for it in a stream of its own, then asks halo.
 
 use std::collections::{BTreeMap, BTreeSet, btree_map};
-use std::num::NonZeroUsize;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
-use futures::stream::{FuturesUnordered, StreamExt as _};
+use futures::stream::StreamExt as _;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 use abi::BlobId;
-use blob::service::{Kept, Service};
+use blob::{Named, SEGMENT_BYTES};
 use statesync::{Exchange as _, Install as _};
 
 use crate::source::Source;
-use crate::{Context, Daemon, Result, View, offload};
+use crate::{Context, Daemon, Result, offload};
 
-pub(crate) async fn fill<E: Context>(
+/// As many ids as weigh what a block may.
+const PAGE: u64 = (abi::BLOCK_BYTES / size_of::<BlobId>()) as u64;
+
+/// Fills for the state the node starts on and each one it takes over. While it takes one over
+/// `may_fill` is false: the takeover has the disk and the source to itself, and the state it brings is
+/// looked through from its first blob.
+pub(crate) async fn filling<E: Context>(
     daemon: Arc<Daemon<E>>,
     source: Source,
-    following: futures::channel::oneshot::Sender<()>,
+    may_fill: watch::Receiver<bool>,
 ) {
-    let missing = match missing(&daemon).await {
-        Ok(missing) => missing,
-        Err(error) => return unfilled("missing_unread", &error),
-    };
-    if missing.is_empty() {
-        return;
+    passes(may_fill, || fill(&daemon, &source)).await;
+}
+
+async fn passes<F: Future<Output = ()>>(mut may_fill: watch::Receiver<bool>, pass: impl Fn() -> F) {
+    loop {
+        let fills = *may_fill.borrow_and_update();
+        let moved = match fills {
+            true => tokio::select! {
+                moved = may_fill.changed() => moved,
+                () = pass() => may_fill.changed().await,
+            },
+            false => may_fill.changed().await,
+        };
+        if moved.is_err() {
+            return;
+        }
     }
-    let blobs = missing.len();
+}
+
+async fn fill<E: Context>(daemon: &Daemon<E>, source: &Source) {
     let began = Instant::now();
-    let pause = daemon.block_time();
-    let mut held = Held {
-        blobs: &daemon.blobs,
-        landed: BTreeSet::new(),
-        keeping: FuturesUnordered::new(),
-        width: width(),
-        following: Some(following),
-        streams: None,
+    let (arriving, arrived) = arriving();
+    let mut lacked = 0;
+    let mut unserved = 0;
+    let asking = async {
+        let mut arriving = arriving;
+        let mut after = None;
+        loop {
+            let view = daemon.view()?;
+            let page = offload(move || view.source().missing_among(after, PAGE));
+            let (missing, next) = page.await??;
+            lacked += missing.len();
+            if !missing.is_empty() {
+                let context = daemon.context.child("fill");
+                let pause = daemon.block_time();
+                let source = source.clone();
+                let asked = statesync::fill(context, pause, source, missing, &mut arriving);
+                unserved += asked.await?.len();
+            }
+            after = match next {
+                Some(next) => Some(next),
+                None => return Ok(()),
+            };
+        }
     };
-    if !source.reachable() {
-        held.follow();
-    }
-    let context = daemon.context.child("fill");
-    let streamed = statesync::fill(context, pause, source.clone(), missing, &mut held).await;
-    let drained = held.drained().await;
-    let filled = streamed.and_then(|unserved| drained.map(|()| unserved));
-    held.follow();
-    match &filled {
-        Ok(unserved) => tracing::info!(
+    let land = |page| daemon.blobs.land(page, Named::Before);
+    let filled = landed_beside(asking, arrived, land).await;
+    match filled {
+        Ok(_) if lacked == 0 => {}
+        Ok(landed) => tracing::info!(
             target: "ducktape::sync",
             event = "blobs_filled",
-            blobs,
-            unserved = unserved.len(),
+            blobs = lacked,
+            landed,
+            unserved,
             elapsed_s = began.elapsed().as_secs(),
-            "the node fetched every blob its state named when it started that its source still served; it applies blocks from now"
+            "the node asked its source for every blob its state names that it lacked"
         ),
-        Err(error) => unfilled("fill_failed", error),
-    }
-    if let Err(error) = settled(&daemon, held.landed).await {
-        tracing::warn!(
+        Err(error) => tracing::warn!(
             target: "ducktape::sync",
-            event = "blobs_unsettled",
+            event = "blobs_unfilled",
+            blobs = lacked,
+            unserved,
             %error,
-            reason = "unnamed_unread",
-            "the node keeps the blobs it fetched without knowing that its state still names each"
-        );
+            "the node stopped fetching the blobs it lacks; it fetches each when a block or a reader first needs it"
+        ),
     }
 }
 
@@ -222,42 +249,35 @@ async fn streamed<E: Context>(
 ) {
     let Claimed { stream, ids } = claimed;
     let asked = ids.len();
-    let mut held = Held {
-        blobs: &daemon.blobs,
-        landed: BTreeSet::new(),
-        keeping: FuturesUnordered::new(),
-        width: width(),
-        following: None,
-        streams: Some((streams, stream)),
-    };
-    let answers = source.stream_blobs(ids.clone());
-    futures::pin_mut!(answers);
-    let mut failed: Option<String> = None;
-    for id in ids.iter().copied() {
-        let answer = match answers.next().await {
-            Some(Ok(answer)) => answer,
-            Some(Err(error)) => {
-                failed = Some(error.to_string());
+    let (arriving, arrived) = arriving();
+    let asking = async {
+        let mut arriving = arriving;
+        let answers = source.stream_blobs(ids.clone());
+        futures::pin_mut!(answers);
+        for id in ids.iter().copied() {
+            let Some(answer) = answers.next().await else {
                 break;
+            };
+            match answer? {
+                Some(framed) => arriving.install(id, framed).await?,
+                None => streams.answered(stream, &[id]),
             }
-            None => break,
-        };
-        let Some(framed) = answer else {
-            streams.answered(stream, &[id]);
-            continue;
-        };
-        if let Err(error) = held.install(id, framed).await {
-            failed = Some(error.to_string());
-            break;
         }
-    }
-    if let Err(error) = held.drained().await {
-        failed.get_or_insert(error.to_string());
-    }
+        Ok(())
+    };
+    let land = |page: Page| {
+        let ids: Vec<BlobId> = page.iter().map(|(id, _)| *id).collect();
+        let landing = daemon.blobs.land(page, Named::Next);
+        async move {
+            let landed = landing.await?;
+            streams.answered(stream, &ids);
+            Ok::<_, blob::Error>(landed)
+        }
+    };
+    let batched = landed_beside(asking, arrived, land).await;
     streams.answered(stream, &ids);
-    let landed = held.landed.len();
-    match failed {
-        None => tracing::info!(
+    match batched {
+        Ok(landed) => tracing::info!(
             target: "ducktape::sync",
             event = "blobs_batched",
             cause,
@@ -265,142 +285,215 @@ async fn streamed<E: Context>(
             landed,
             "the node asked its source in one stream for blobs a block put or read that it lacks, with every blob it still wants"
         ),
-        Some(error) => tracing::warn!(
+        Err(error) => tracing::warn!(
             target: "ducktape::sync",
             event = "blobs_unbatched",
             cause,
             asked,
-            landed,
             %error,
             "the source did not stream every blob the node asked for, or one did not install; each block still fetches what it reads on its own"
         ),
     }
 }
 
-fn width() -> usize {
-    std::thread::available_parallelism().map_or(1, NonZeroUsize::get)
+type Page = Vec<(BlobId, Vec<u8>)>;
+
+struct Arrived {
+    blob: (BlobId, Vec<u8>),
+    room: OwnedSemaphorePermit,
 }
 
-fn unfilled(reason: &'static str, error: &dyn std::fmt::Display) {
-    tracing::warn!(
-        target: "ducktape::sync",
-        event = "blobs_unfilled",
-        %error,
-        reason,
-        "the node stopped fetching the blobs it lacks; it applies blocks and fetches each when it is first read"
-    );
+/// What a stream brought and no landing has taken yet, a segment of bytes at most: a stream faster
+/// than this node's disk waits for it.
+struct Arriving {
+    room: Arc<Semaphore>,
+    arrived: UnboundedSender<Arrived>,
 }
 
-async fn missing<E: Context>(daemon: &Daemon<E>) -> Result<Vec<BlobId>> {
-    let view = daemon.view()?;
-    Ok(offload(move || view.source().missing_blobs()).await??)
+fn arriving() -> (Arriving, UnboundedReceiver<Arrived>) {
+    let (sent, arrived) = unbounded_channel();
+    let arriving = Arriving {
+        room: Arc::new(Semaphore::new(SEGMENT_BYTES as usize)),
+        arrived: sent,
+    };
+    (arriving, arrived)
 }
 
-type Keep = (BlobId, std::result::Result<Kept, &'static str>);
-
-struct Held<'a> {
-    blobs: &'a Service,
-    landed: BTreeSet<BlobId>,
-    keeping: FuturesUnordered<Pin<Box<dyn Future<Output = Keep> + Send + 'a>>>,
-    width: usize,
-    following: Option<futures::channel::oneshot::Sender<()>>,
-    streams: Option<(&'a Streams, u64)>,
-}
-
-impl Held<'_> {
-    fn follow(&mut self) -> bool {
-        let Some(following) = self.following.take() else {
-            return false;
-        };
-        let _ = following.send(());
-        true
-    }
-
-    fn kept(&mut self, (id, kept): Keep) -> statesync::Result<()> {
-        if let Some((streams, stream)) = self.streams {
-            streams.answered(stream, &[id]);
-        }
-        match kept {
-            Ok(Kept::Landed) => {
-                self.landed.insert(id);
-                Ok(())
-            }
-            Ok(Kept::Elsewhere) => Ok(()),
-            Err(reason) => Err(statesync::Error::Install(id, reason.into())),
-        }
-    }
-
-    async fn drained(&mut self) -> statesync::Result<()> {
-        let mut first = Ok(());
-        while let Some(keep) = self.keeping.next().await {
-            let kept = self.kept(keep);
-            first = first.and(kept);
-        }
-        first
-    }
-}
-
-impl statesync::Install for Held<'_> {
+impl statesync::Install for Arriving {
     async fn install(&mut self, id: BlobId, framed: Vec<u8>) -> statesync::Result<()> {
-        let blobs = self.blobs;
-        self.keeping
-            .push(Box::pin(async move { (id, blobs.keep(id, framed).await) }));
-        let full = self.keeping.len() >= self.width;
-        if !full {
-            return Ok(());
-        }
-        match self.keeping.next().await {
-            Some(keep) => self.kept(keep),
-            None => Ok(()),
-        }
-    }
-
-    fn cut(&mut self) {
-        let released = self.follow();
-        if released {
-            tracing::warn!(
-                target: "ducktape::sync",
-                event = "blobs_deferred",
-                reason = "source_cut",
-                "the source did not answer the whole fill; the node applies blocks while it keeps asking"
-            );
-        }
+        let bytes = (framed.len() as u64).min(SEGMENT_BYTES) as u32;
+        let taken = self.room.clone().acquire_many_owned(bytes).await;
+        let room = taken.expect("the room of what arrived is never closed");
+        let blob = (id, framed);
+        let sent = self.arrived.send(Arrived { blob, room });
+        sent.map_err(|_| statesync::Error::Install(id, "nothing lands what arrives".into()))
     }
 }
 
-async fn settled<E: Context>(daemon: &Arc<Daemon<E>>, landed: BTreeSet<BlobId>) -> Result<()> {
-    if landed.is_empty() {
-        return Ok(());
+/// Lands what `asking` brings while it asks, all that came during one landing in the next, so a blob
+/// waits for one sync of the disk however many come. What came is landed even where the asking
+/// failed; where a landing fails, nothing more is asked.
+async fn landed_beside<L>(
+    asking: impl Future<Output = Result<()>>,
+    mut arrived: UnboundedReceiver<Arrived>,
+    land: impl Fn(Page) -> L,
+) -> Result<usize>
+where
+    L: Future<Output = std::result::Result<usize, blob::Error>>,
+{
+    let landing = async {
+        let mut landed = 0;
+        while let Some(first) = arrived.recv().await {
+            let mut came = vec![first];
+            while let Ok(next) = arrived.try_recv() {
+                came.push(next);
+            }
+            let came = came.into_iter().map(|came| (came.room, came.blob));
+            let (rooms, page): (Vec<_>, Page) = came.unzip();
+            landed += land(page).await?;
+            drop(rooms);
+        }
+        Ok(landed)
+    };
+    futures::pin_mut!(asking, landing);
+    tokio::select! {
+        asked = &mut asking => {
+            let landed = landing.await;
+            asked.and(landed)
+        }
+        landed = &mut landing => {
+            let landed = landed?;
+            asking.await.map(|()| landed)
+        }
     }
-    let stopped = daemon.tips.subscribe().changed().await.is_err();
-    if stopped {
-        return Ok(());
-    }
-    let view = daemon.view()?;
-    let now = daemon.now();
-    let blobs = daemon.blobs.store().clone();
-    offload(move || {
-        let unnamed = unnamed_in(&view, &landed, now)?;
-        Ok(blobs.retention().keep(&unnamed, view.tip().height)?)
-    })
-    .await?
-}
-
-fn unnamed_in<E: Context>(view: &View<E>, ids: &BTreeSet<BlobId>, now: u64) -> Result<Vec<BlobId>> {
-    let source = view.source();
-    let unnamed = tokio::runtime::Handle::current().block_on(source.unnamed(ids, now))?;
-    Ok(unnamed)
 }
 
 #[cfg(test)]
 mod tests {
-    use abi::BlobId;
     use futures::FutureExt as _;
+    use futures::future::BoxFuture;
+    use tokio::sync::oneshot;
 
-    use super::Streams;
+    use super::*;
+
+    type Landed = std::result::Result<usize, blob::Error>;
+
+    struct Landing {
+        ids: Vec<BlobId>,
+        ends: oneshot::Sender<Landed>,
+    }
+
+    /// A disk whose landings end when the test says so.
+    fn disk() -> (
+        impl Fn(Page) -> BoxFuture<'static, Landed>,
+        UnboundedReceiver<Landing>,
+    ) {
+        let (began, landings) = unbounded_channel();
+        let land = move |page: Page| {
+            let (ends, ended) = oneshot::channel();
+            let ids = page.into_iter().map(|(id, _)| id).collect();
+            began.send(Landing { ids, ends }).ok().unwrap();
+            async move { ended.await.unwrap() }.boxed()
+        };
+        (land, landings)
+    }
 
     fn id(n: u8) -> BlobId {
         BlobId::Sha256([n; 32])
+    }
+
+    #[tokio::test]
+    async fn a_takeover_drops_the_pass_it_finds_and_the_state_it_brings_is_filled_from_the_start() {
+        let (began, mut passed) = unbounded_channel();
+        let fills = watch::Sender::new(true);
+        let filling = passes(fills.subscribe(), || {
+            let (runs, dropped) = oneshot::channel::<()>();
+            began.send(dropped).unwrap();
+            async move {
+                let _runs = runs;
+                std::future::pending().await
+            }
+        });
+        let taking_over = async move {
+            let before = passed.recv().await.unwrap();
+            fills.send_replace(false);
+            assert!(before.await.is_err());
+            assert!(passed.try_recv().is_err());
+            fills.send_replace(true);
+            passed.recv().await.unwrap();
+        };
+        futures::join!(filling, taking_over);
+    }
+
+    #[tokio::test]
+    async fn a_blob_lands_while_its_stream_is_open_and_all_that_came_meanwhile_land_next() {
+        let (mut arriving, arrived) = arriving();
+        let (land, mut landings) = disk();
+        let asking = async move {
+            arriving.install(id(1), vec![1]).await?;
+            let first = landings.recv().await.unwrap();
+            assert_eq!(first.ids, [id(1)]);
+            arriving.install(id(2), vec![2]).await?;
+            arriving.install(id(3), vec![3]).await?;
+            first.ends.send(Ok(1)).unwrap();
+            let next = landings.recv().await.unwrap();
+            assert_eq!(next.ids, [id(2), id(3)]);
+            next.ends.send(Ok(2)).unwrap();
+            Ok(())
+        };
+        assert_eq!(landed_beside(asking, arrived, land).await.unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_stream_waits_once_a_segment_of_bytes_has_not_landed() {
+        let (mut arriving, arrived) = arriving();
+        let (land, mut landings) = disk();
+        let asking = async move {
+            let segment = vec![0; SEGMENT_BYTES as usize];
+            arriving.install(id(1), segment).await?;
+            let first = landings.recv().await.unwrap();
+            let mut second = Box::pin(arriving.install(id(2), vec![2]));
+            assert!(second.as_mut().now_or_never().is_none());
+            first.ends.send(Ok(1)).unwrap();
+            second.await?;
+            let next = landings.recv().await.unwrap();
+            next.ends.send(Ok(1)).unwrap();
+            Ok(())
+        };
+        assert_eq!(landed_beside(asking, arrived, land).await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_fails_still_lands_what_it_brought() {
+        let (mut arriving, arrived) = arriving();
+        let (land, mut landings) = disk();
+        let asking = async move {
+            arriving.install(id(1), vec![1]).await?;
+            Err(crate::Error::Corrupt("the stream was cut".to_owned()))
+        };
+        let ending = async move {
+            let landing = landings.recv().await.unwrap();
+            landing.ends.send(Ok(1)).unwrap();
+            landing.ids
+        };
+        let landing = landed_beside(asking, arrived, land);
+        let (landed, ids) = futures::join!(landing, ending);
+        assert!(landed.is_err());
+        assert_eq!(ids, [id(1)]);
+    }
+
+    #[tokio::test]
+    async fn a_landing_that_fails_ends_the_asking() {
+        let (mut arriving, arrived) = arriving();
+        let (land, mut landings) = disk();
+        let asking = async move {
+            arriving.install(id(1), vec![1]).await?;
+            let landing = landings.recv().await.unwrap();
+            let full = blob::Error::Io(std::io::ErrorKind::StorageFull.into());
+            landing.ends.send(Err(full)).ok().unwrap();
+            std::future::pending().await
+        };
+        assert!(landed_beside(asking, arrived, land).await.is_err());
     }
 
     #[test]

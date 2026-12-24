@@ -16,6 +16,7 @@ pub fn damage(error: &Error) -> Damage {
         Error::Unopened { source, .. } => log_damage(source),
         Error::Sync(_)
         | Error::Lost(_)
+        | Error::Unindexed
         | Error::Corrupt(_)
         | Error::Index(_)
         | Error::SyncRange { .. }

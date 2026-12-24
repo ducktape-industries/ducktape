@@ -304,10 +304,13 @@ fn a_node_lets_go_of_a_body_a_storage_has_and_a_query_reads_the_one_it_is_lent()
 
         let origin = || Origin::External(SIGNER.to_vec());
         let request = || script(read_blob(id));
-        let lacked = (host.source())
+        let framed = blob::frame("chunk", b"a").unwrap();
+        let members = Carrier::to(&host, BTreeMap::from([(id, framed)]));
+        let lacked = (host.source().bringing(&*members))
             .queried(Layer::Confirmed, TIME, origin(), "probe", request())
             .await;
         assert!(matches!(lacked, Err(Error::BlobUnavailable(lacked)) if lacked == id));
+        assert!(members.asked().is_empty(), "no member need have it");
         let mut lent = blob::Stage::default();
         lent.lend(id, blob::frame("chunk", b"a").unwrap());
         let read = (host.source())

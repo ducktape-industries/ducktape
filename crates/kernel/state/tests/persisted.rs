@@ -143,7 +143,8 @@ fn rows_blocks_behind_an_unpruned_log_take_only_the_log_past_them_to_the_whole_r
     deterministic::Runner::default().start(|context| async move {
         let behind = Storage::open(behind).unwrap();
         let ahead = Storage::open(ahead).unwrap();
-        let mut reference = Commitment::open(context.child("reference"), "reference")
+        let rows = Rows::of(&behind, "reference");
+        let (mut reference, _) = Commitment::reopen(context.child("reference"), "reference", rows)
             .await
             .unwrap();
 
@@ -327,9 +328,12 @@ fn an_index_with_torn_rows_is_built_again_from_the_log_to_the_same_roots() {
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path();
         deterministic::Runner::default().start(|context| async move {
-            let mut reference = Commitment::open(context.child("reference"), "reference")
-                .await
-                .unwrap();
+            let beside = tempfile::tempdir().unwrap();
+            let rows = Rows::of(&Storage::open(beside.path()).unwrap(), "reference");
+            let (mut reference, _) =
+                Commitment::reopen(context.child("reference"), "reference", rows)
+                    .await
+                    .unwrap();
             let storage = Storage::open(dir).unwrap();
             let (mut commitment, _) =
                 Commitment::reopen(context.child("first"), "c", Rows::of(&storage, "c"))

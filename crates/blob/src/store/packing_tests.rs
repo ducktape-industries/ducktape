@@ -455,7 +455,7 @@ fn a_removal_walks_no_rows_of_the_index_however_many_went_before() {
     let ids: Vec<BlobId> = versions.iter().map(|(id, _)| *id).collect();
     let walked = blobs.log().walks();
     for page in ids.chunks(10) {
-        assert!(blobs.remove_page(page).unwrap().is_empty());
+        assert!(blobs.remove_page(page.iter()).unwrap().is_empty());
     }
     swept(&blobs, &[]);
     assert_eq!(blobs.log().walks(), walked);

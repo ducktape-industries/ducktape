@@ -1,7 +1,8 @@
 //! Frames that await: a call answered at once resumes the frame in the same submission, a deferred
 //! call parks it until the called program resolves the ticket or a code change ends it.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use abi::Receipt;
 use abi::kernel::awaits::{self, Answer, Ticket, TicketRow};
@@ -140,14 +141,17 @@ fn submit(target: &str, payload: Vec<u8>) -> Submission {
     }
 }
 
-async fn apply(host: &mut Host<Ctx>, height: u64, submissions: Vec<Submission>) -> Applied {
-    let block = Block {
+fn block(height: u64, submissions: Vec<Submission>) -> Block {
+    Block {
         height,
         id: block_id(height),
         time: TIME + height,
         submissions,
-    };
-    host.apply(block).await.unwrap()
+    }
+}
+
+async fn apply(host: &mut Host<Ctx>, height: u64, submissions: Vec<Submission>) -> Applied {
+    host.apply(block(height, submissions)).await.unwrap()
 }
 
 fn plan(target: &str, asks: Vec<Vec<u8>>, together: bool, fail: bool) -> Vec<u8> {
@@ -1023,6 +1027,20 @@ fn a_renamed_program_loses_its_frames_when_its_code_changes_or_it_is_removed() {
     }
 }
 
+struct Carrier {
+    blobs: blob::Blobs,
+    framed: BTreeMap<BlobId, Vec<u8>>,
+    asked: Mutex<Vec<BlobId>>,
+}
+
+impl host::Brings for Carrier {
+    fn brings(&self, id: BlobId) -> host::Bringing<'_> {
+        self.asked.lock().unwrap().push(id);
+        self.blobs.write(&id, &self.framed[&id]).unwrap();
+        Box::pin(std::future::ready(true))
+    }
+}
+
 #[test]
 fn a_joiner_that_syncs_while_a_frame_waits_resumes_it_as_the_network_does() {
     deterministic::Runner::default().start(|context| async move {
@@ -1087,12 +1105,26 @@ fn a_joiner_that_syncs_while_a_frame_waits_resumes_it_as_the_network_does() {
         )
         .await
         .unwrap();
-        for (id, bytes) in &framed {
+        let codes: BTreeSet<BlobId> = joiner.programs().unwrap().into_values().collect();
+        let (codes, lacked): (BTreeMap<_, _>, BTreeMap<_, _>) =
+            framed.into_iter().partition(|(id, _)| codes.contains(id));
+        for (id, bytes) in &codes {
             joiner.install(*id, bytes).unwrap();
         }
         assert_eq!(frames(&joiner), 1);
+        let image: Vec<BlobId> = lacked.keys().copied().collect();
+        assert_eq!(image.len(), 1, "what the frame waits as");
 
-        let applied = apply(&mut joiner, 2, blocks(2)).await;
+        let carrier = Arc::new(Carrier {
+            blobs: joiner.blobs().clone(),
+            framed: lacked,
+            asked: Mutex::default(),
+        });
+        let applied = joiner
+            .apply_bringing(block(2, blocks(2)), carrier.clone())
+            .await
+            .unwrap();
+        assert_eq!(*carrier.asked.lock().unwrap(), image);
         apply(&mut twin, 2, blocks(2)).await;
         let finished = finished_in(&applied.submissions[0], "awaiter");
         assert_eq!(finished.answers, vec![Ok(b"A".to_vec())]);

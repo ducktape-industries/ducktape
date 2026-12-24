@@ -1,6 +1,7 @@
 //! The blob store's index as rows of a database of its own. Rows a segment says again are staged
-//! until it is synced, then written in that order by one thread at a time, and others at once, with
-//! the rows unlocked as for a lookup. The store's thread leaves no rows to a block.
+//! until it is synced, then written in that order by one thread at a time, all that are ready in one
+//! write, and others at once, with the rows unlocked as for a lookup. The store's thread leaves no
+//! rows to a block.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -47,7 +48,8 @@ pub(super) enum Writer {
 /// after one failed, and a thread left to wait for that write holds up every block and says nothing.
 enum Disk {
     Idle,
-    Writing,
+    /// The first this many of the sent batches are being written.
+    Writing(usize),
     Broken(String),
 }
 
@@ -55,6 +57,7 @@ struct Sent {
     seq: u64,
     by: Writer,
     batch: Arc<Batch>,
+    bytes: usize,
     synced: bool,
 }
 
@@ -218,6 +221,16 @@ impl Shared {
         write_all(&db, bound, rows)
     }
 
+    /// Deletes the rows of a range that were stored as they were said.
+    pub(super) fn clear_stored(&self, from: &[u8], to: &[u8]) -> Result<()> {
+        let (db, bound) = {
+            let rows = self.lock();
+            (rows.db.clone(), rows.bound)
+        };
+        index_writing();
+        clear_range(&db, bound, Some(from), Some(to))
+    }
+
     /// The segments of these rows did not sync: stages them again.
     pub(super) fn restore(&self, token: Token) {
         self.lock().restore(token);
@@ -234,17 +247,20 @@ impl Shared {
         loop {
             let idle = match &rows.disk {
                 Disk::Idle => true,
-                Disk::Writing => false,
+                Disk::Writing(_) => false,
                 Disk::Broken(why) => return Err(Error::IndexBroken(why.clone())),
             };
-            let ready = rows.ready(by).filter(|_| idle);
-            if let Some(batch) = ready {
-                rows.disk = Disk::Writing;
+            let ready = match idle {
+                true => rows.ready(by),
+                false => Vec::new(),
+            };
+            if !ready.is_empty() {
+                rows.disk = Disk::Writing(ready.len());
                 let db = rows.db.clone();
                 drop(rows);
                 let unwound = Unwound(self);
                 index_writing();
-                let wrote = db.write(batch_of(&batch));
+                let wrote = db.write(batch_of(&ready));
                 rows = self.lock();
                 std::mem::forget(unwound);
                 rows.disk = match &wrote {
@@ -252,7 +268,7 @@ impl Shared {
                     Err(error) => Disk::Broken(error.to_string()),
                 };
                 if wrote.is_ok() {
-                    rows.landed();
+                    rows.landed(ready.len());
                 }
                 self.open.landed.notify_all();
                 wrote?;
@@ -349,11 +365,14 @@ impl Rows {
     fn send(&mut self, by: Writer, at: usize, batch: Batch, synced: bool) -> u64 {
         let seq = self.next;
         self.next += 1;
-        let batch = Arc::new(batch);
+        let bytes = |(key, value): (&Vec<u8>, &Option<Vec<u8>>)| {
+            key.len() + value.as_ref().map_or(0, Vec::len)
+        };
         let sent = Sent {
             seq,
             by,
-            batch,
+            bytes: batch.iter().map(bytes).sum(),
+            batch: Arc::new(batch),
             synced,
         };
         self.sent.insert(at, sent);
@@ -361,7 +380,10 @@ impl Rows {
     }
 
     fn stage_first(&mut self, by: Writer, puts: Vec<Row>, bumps: &[Bump<'_>]) -> Result<u64> {
-        let at = usize::from(matches!(self.disk, Disk::Writing));
+        let at = match self.disk {
+            Disk::Writing(sent) => sent,
+            Disk::Idle | Disk::Broken(_) => 0,
+        };
         let mut first: Batch = puts
             .into_iter()
             .map(|(key, value)| (key, Some(value)))
@@ -380,23 +402,32 @@ impl Rows {
         Ok(self.send(by, at, first, true))
     }
 
-    /// The next batch to write, if this writer may: a block that wrote the store's rows would wait for
-    /// a deletion.
-    fn ready(&self, by: Writer) -> Option<Arc<Batch>> {
-        let first = self.sent.front().filter(|sent| sent.synced)?;
-        let may = by == Writer::Store || first.by == Writer::Block;
-        may.then(|| first.batch.clone())
+    /// The batches this writer may write next, one or as many more as stay within the database's bound:
+    /// one write for each would let those that come meanwhile pile up, and every lookup reads through
+    /// what is piled up. A block that wrote the store's rows would wait for a deletion.
+    fn ready(&self, by: Writer) -> Vec<Arc<Batch>> {
+        let may = |sent: &&Sent| sent.synced && (by == Writer::Store || sent.by == Writer::Block);
+        let mut bytes = 0;
+        self.sent
+            .iter()
+            .take_while(may)
+            .take_while(|sent| {
+                let fits = bytes == 0 || bytes + sent.bytes <= self.bound;
+                bytes += sent.bytes;
+                fits
+            })
+            .map(|sent| sent.batch.clone())
+            .collect()
     }
 
-    fn landed(&mut self) {
-        let Some(sent) = self.sent.pop_front() else {
-            return;
-        };
-        let watched = |(row, value): &(&Vec<u8>, &Option<Vec<u8>>)| {
-            row.first() == Some(&self.watched) && value.is_some()
-        };
-        let stored = sent.batch.iter().filter(watched);
-        self.stored.extend(stored.map(|(row, _)| row.clone()));
+    fn landed(&mut self, count: usize) {
+        for sent in self.sent.drain(..count) {
+            let watched = |(row, value): &(&Vec<u8>, &Option<Vec<u8>>)| {
+                row.first() == Some(&self.watched) && value.is_some()
+            };
+            let stored = sent.batch.iter().filter(watched);
+            self.stored.extend(stored.map(|(row, _)| row.clone()));
+        }
     }
 
     fn restore(&mut self, token: Token) {
@@ -436,20 +467,23 @@ impl Rows {
         self.staged.clear();
         self.staged_bytes = 0;
         self.sent.clear();
-        let mut batch = WriteBatch::new();
-        let mut bytes = 0;
-        for row in self.db.iter(None, None, false)? {
-            let (key, _) = row?;
-            bytes += key.len();
-            batch.delete(key);
-            if bytes >= self.bound {
-                self.db
-                    .write(std::mem::replace(&mut batch, WriteBatch::new()))?;
-                bytes = 0;
-            }
-        }
-        Ok(self.db.write(batch)?)
+        clear_range(&self.db, self.bound, None, None)
     }
+}
+
+fn clear_range(db: &Table, bound: usize, from: Option<&[u8]>, to: Option<&[u8]>) -> Result<()> {
+    let mut batch = WriteBatch::new();
+    let mut bytes = 0;
+    for row in db.iter(from, to, false)? {
+        let (key, _) = row?;
+        bytes += key.len();
+        batch.delete(key);
+        if bytes >= bound {
+            db.write(std::mem::replace(&mut batch, WriteBatch::new()))?;
+            bytes = 0;
+        }
+    }
+    Ok(db.write(batch)?)
 }
 
 fn write_all(
@@ -473,7 +507,12 @@ fn write_all(
     Ok(db.write(batch)?)
 }
 
-fn batch_of(rows: &Batch) -> WriteBatch {
+/// These batches as one, a row as the last of them has it.
+fn batch_of(sent: &[Arc<Batch>]) -> WriteBatch {
+    let mut rows: BTreeMap<&Vec<u8>, &Option<Vec<u8>>> = BTreeMap::new();
+    for batch in sent {
+        rows.extend(batch.iter());
+    }
     let mut batch = WriteBatch::new();
     for (key, value) in rows {
         match value {
@@ -643,6 +682,36 @@ mod tests {
         assert_eq!(stored(&open, b"c"), Some(vec![12]));
         assert!(open.lock().stored.contains(&b"zeta"[..]));
         assert!(open.lock().sent.is_empty());
+    }
+
+    #[test]
+    fn every_batch_that_comes_while_one_is_written_is_written_with_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = shared(&dir);
+        let writes = std::rc::Rc::new(std::cell::Cell::new(0));
+        super::super::on_disk({
+            let (open, writes) = (open.clone(), writes.clone());
+            move |_| {
+                writes.set(writes.get() + 1);
+                let first = writes.get() == 1;
+                if !first {
+                    return;
+                }
+                for n in 0..100u8 {
+                    open.lock().put(vec![b'k', n], vec![n]);
+                    open.lock().put(b"newest".to_vec(), vec![n]);
+                    let token = open.lock().take(Writer::Block);
+                    open.commit(token).unwrap();
+                }
+            }
+        });
+        open.lock().put(b"first".to_vec(), Vec::new());
+        let first = open.lock().take(Writer::Block);
+        open.commit(first).unwrap();
+        assert_eq!(writes.get(), 2, "the first alone, then a hundred at once");
+        assert!(open.lock().sent.is_empty());
+        assert_eq!(stored(&open, &[b'k', 42]), Some(vec![42]));
+        assert_eq!(stored(&open, b"newest"), Some(vec![99]));
     }
 
     #[test]

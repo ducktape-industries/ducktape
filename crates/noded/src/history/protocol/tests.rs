@@ -9,7 +9,7 @@ use commonware_cryptography::certificate::Signers;
 use commonware_cryptography::{Signer as _, ed25519};
 use commonware_runtime::{Runner as _, Supervisor as _, tokio as runtime};
 use commonware_utils::ordered::Set;
-use state::Commitment;
+use state::{Commitment, Rows, Storage};
 
 const NETWORK: &str = "sample";
 const PLACE: &str = "original-validators-log";
@@ -91,10 +91,13 @@ fn only_the_signed_child_releases_the_written_proof_and_pruning_cannot_replace_i
         let start = imported(2);
         let value = abi::encode(&start);
         let at = target(&start, EPOCH).unwrap();
-        let mut network = Commitment::open(context.child("network"), "network")
-            .await
-            .unwrap();
-        let mut log = Commitment::open(context.child("log"), "log").await.unwrap();
+        let storage = Storage::open(&path.join("rows")).unwrap();
+        let opened = async |context, name| {
+            let opened = Commitment::reopen(context, name, Rows::of(&storage, name));
+            opened.await.unwrap().0
+        };
+        let mut network = opened(context.child("network"), "network").await;
+        let mut log = opened(context.child("log"), "log").await;
         network
             .apply(
                 at.close,

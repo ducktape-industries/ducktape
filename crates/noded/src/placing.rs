@@ -111,7 +111,6 @@ pub(crate) async fn with_bodies<T, A, R>(
     ask: impl Fn(blob::Stage) -> A,
 ) -> Result<std::result::Result<T, Refusal>>
 where
-    A: FnOnce() -> host::Result<T> + Send + 'static,
     R: Future<Output = Result<host::Result<T>>>,
 {
     let mut lent = blob::Stage::default();

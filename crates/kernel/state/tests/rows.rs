@@ -7,11 +7,21 @@ use std::num::{NonZeroU64, NonZeroUsize};
 
 use abi::Root;
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
-use state::{Commitment, Log, OpProof, RowAt, Slot, Storage, Store, Writes};
+use state::{Commitment, Log, OpProof, RowAt, Rows, Slot, Storage, Store, Writes};
 
 const KEY: &[u8] = b"sender/1";
 const FIRST: &[u8] = b"first";
 const SECOND: &[u8] = b"second";
+
+async fn indexed(
+    context: deterministic::Context,
+    storage: &Storage,
+    name: &str,
+) -> Commitment<deterministic::Context> {
+    let rows = Rows::of(storage, name);
+    let (commitment, _) = Commitment::reopen(context, name, rows).await.unwrap();
+    commitment
+}
 
 fn one(value: Option<&[u8]>) -> BTreeMap<Vec<u8>, Slot> {
     BTreeMap::from([(KEY.to_vec(), value.map(<[u8]>::to_vec))])
@@ -41,9 +51,9 @@ fn written(read: RowAt, root: Root, value: &[u8]) {
 #[test]
 fn the_latest_write_at_each_recorded_size_is_proven_under_that_sizes_root() {
     deterministic::Runner::default().start(|context| async move {
-        let mut commitment = Commitment::open(context.child("egress"), "rows")
-            .await
-            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(dir.path()).unwrap();
+        let mut commitment = indexed(context.child("egress"), &storage, "rows").await;
         commitment.apply(1, &one(Some(FIRST))).await.unwrap();
         let (first, first_root) = (commitment.log().size(), commitment.root().unwrap());
         commitment.apply(2, &one(Some(SECOND))).await.unwrap();
@@ -94,9 +104,9 @@ fn the_latest_write_at_each_recorded_size_is_proven_under_that_sizes_root() {
 #[test]
 fn a_proof_of_one_value_does_not_hold_another_or_under_another_root() {
     deterministic::Runner::default().start(|context| async move {
-        let mut commitment = Commitment::open(context.child("egress"), "rows")
-            .await
-            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(dir.path()).unwrap();
+        let mut commitment = indexed(context.child("egress"), &storage, "rows").await;
         commitment.apply(1, &one(Some(FIRST))).await.unwrap();
         let (size, root) = (commitment.log().size(), commitment.root().unwrap());
         commitment.apply(2, &one(Some(SECOND))).await.unwrap();
@@ -116,9 +126,9 @@ fn a_proof_of_one_value_does_not_hold_another_or_under_another_root() {
 #[test]
 fn a_size_outside_the_log_is_unheld() {
     deterministic::Runner::default().start(|context| async move {
-        let mut commitment = Commitment::open(context.child("egress"), "rows")
-            .await
-            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(dir.path()).unwrap();
+        let mut commitment = indexed(context.child("egress"), &storage, "rows").await;
         commitment.apply(1, &one(Some(FIRST))).await.unwrap();
         let log = commitment.log();
         let past = log.size() + 1;
@@ -132,15 +142,15 @@ fn a_size_outside_the_log_is_unheld() {
 #[test]
 fn a_spent_page_budget_names_where_the_next_ask_goes_on_until_the_write() {
     deterministic::Runner::default().start(|context| async move {
-        let mut commitment = Commitment::open(context.child("egress"), "rows")
-            .await
-            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(dir.path()).unwrap();
+        let mut commitment = indexed(context.child("egress"), &storage, "rows").await;
         commitment.apply(1, &one(Some(FIRST))).await.unwrap();
         for height in 2..40 {
             commitment.apply(height, &filler(height)).await.unwrap();
         }
         let (size, root) = (commitment.log().size(), commitment.root().unwrap());
-        let log = commitment.log();
+        let log = Log::new(commitment.serving(), None);
         let page = Some(NonZeroU64::MIN);
         let unwritten = log.row_at(size, b"never", None, None, page).await.unwrap();
         assert!(matches!(unwritten, RowAt::Before(_)), "{unwritten:?}");
@@ -189,17 +199,15 @@ async fn deleted_and_churned(
 #[test]
 fn a_held_close_still_proves_a_row_deleted_and_pruned_past_since() {
     deterministic::Runner::default().start(|context| async move {
-        let mut held = Commitment::open(context.child("held"), "held")
-            .await
-            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(dir.path()).unwrap();
+        let mut held = indexed(context.child("held"), &storage, "held").await;
         let (size, root) = deleted_and_churned(&mut held, true).await;
         let log = held.log();
         let read = log.row_at(size, KEY, Some(FIRST), None, None);
         written(read.await.unwrap(), root, FIRST);
 
-        let mut unheld = Commitment::open(context.child("unheld"), "unheld")
-            .await
-            .unwrap();
+        let mut unheld = indexed(context.child("unheld"), &storage, "unheld").await;
         let (size, _) = deleted_and_churned(&mut unheld, false).await;
         let log = unheld.log();
         let read = log.row_at(size, KEY, Some(FIRST), None, None);
@@ -235,15 +243,15 @@ async fn deleted_then_closed_twice(
 fn a_row_deleted_before_a_close_still_proves_at_a_newer_close_within_the_proven_closes() {
     deterministic::Runner::default().start(|context| async move {
         let four = NonZeroUsize::new(4).unwrap();
-        let mut kept = Commitment::open(context.child("kept"), "kept")
-            .await
-            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(dir.path()).unwrap();
+        let mut kept = indexed(context.child("kept"), &storage, "kept").await;
         let (size, root) = deleted_then_closed_twice(&mut kept, four).await;
         let log = kept.log();
         let read = log.row_at(size, KEY, Some(FIRST), None, None);
         written(read.await.unwrap(), root, FIRST);
 
-        let mut one_close = Commitment::open(context.child("one"), "one").await.unwrap();
+        let mut one_close = indexed(context.child("one"), &storage, "one").await;
         let (size, _) = deleted_then_closed_twice(&mut one_close, NonZeroUsize::MIN).await;
         let log = one_close.log();
         let read = log.row_at(size, KEY, Some(FIRST), None, None);
@@ -254,18 +262,19 @@ fn a_row_deleted_before_a_close_still_proves_at_a_newer_close_within_the_proven_
 
 async fn reopened_after_a_delete(
     context: &deterministic::Context,
+    storage: &Storage,
     name: &'static str,
     kept_until_held: bool,
 ) -> (Commitment<deterministic::Context>, u64, Root) {
     let four = NonZeroUsize::new(4).unwrap();
-    let mut commitment = Commitment::open(context.child(name), name).await.unwrap();
+    let mut commitment = indexed(context.child(name), storage, name).await;
     commitment.apply(1, &one(Some(FIRST))).await.unwrap();
     commitment.hold(four).unwrap();
     commitment.apply(2, &one(None)).await.unwrap();
     let next = churned_from(&mut commitment, 3).await;
     commitment.sync().await.unwrap();
     drop(commitment);
-    let mut commitment = Commitment::open(context.child(name), name).await.unwrap();
+    let mut commitment = indexed(context.child(name), storage, name).await;
     if kept_until_held {
         commitment.keep_until_held();
     }
@@ -279,12 +288,14 @@ async fn reopened_after_a_delete(
 #[test]
 fn a_reopened_log_kept_until_held_still_proves_a_row_deleted_before_it_reopened() {
     deterministic::Runner::default().start(|context| async move {
-        let (kept, size, root) = reopened_after_a_delete(&context, "kept", true).await;
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(dir.path()).unwrap();
+        let (kept, size, root) = reopened_after_a_delete(&context, &storage, "kept", true).await;
         let log = kept.log();
         let read = log.row_at(size, KEY, Some(FIRST), None, None).await;
         written(read.unwrap(), root, FIRST);
 
-        let (bare, size, _) = reopened_after_a_delete(&context, "bare", false).await;
+        let (bare, size, _) = reopened_after_a_delete(&context, &storage, "bare", false).await;
         let log = bare.log();
         let read = log.row_at(size, KEY, Some(FIRST), None, None).await;
         let read = read.unwrap();

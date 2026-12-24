@@ -1103,8 +1103,9 @@ does not answer (no connection, a dropped answer, 429 or 5xx) is asked again a
 block time later, the enrollment as the sync (`enroll_unanswered`,
 `join_unanswered`); enrolling a member again only rewrites its addresses, so a
 join cut off anywhere starts over cleanly. The join syncs every program's
-commitment at once, then reads each one's keys into the store
-(`state_indexed`, then `state_adopted` with how long each part took). It asks its
+commitment at once, then follows each one's log into the store a step at a time
+(`state_indexed` for each program with its keys and how long it took, then
+`state_adopted`). It asks its
 source for a snapshot first: it downloads it into `joining/` in its workspace
 (a cut download resumes), moves each program's commitment files into its
 runtime storage, opens each and compares the root and op range it opens at
@@ -3236,7 +3237,9 @@ past that point, one a turn, until it reaches the blobs program's next number:
 from the first bundle on a first start, and again after each block. `--wait` follows the blobs program's confirmed writes until then.
 Consensus never waits on a blob: a program reads a blob that a program put
 or a held bundle names (`ctx.blob_get`), and a node that lacks one when a
-block reads it fetches it over halo before it applies the block. When a round
+block reads it fetches it over halo while the block waits at that read, then goes on
+from there: the same receipts, fuel, reads and root as on a node that had it. A `$reads`
+read that a validator runs waits at such a blob the same way. When a round
 over every member brings nothing, the node asks its source for it on `/v1/blobs`:
 any member it holds a halo link to now, over the `ducktape/halo` lane, or, while
 it holds no link, the address it joined at, if it joined at one (the workspace's
@@ -3261,9 +3264,10 @@ state at that head through the join's own sync (each program's op log
 resumes from what the node holds, so only what changed is fetched, and in the
 files it already has open, since a reader of an earlier view may still hold
 them and no file opens twice), logs
-`state_readopted` with the height, the block and the blob, and goes on: the
-blocks up to that head are replayed, not applied. So that a follower behind
-its source replays such blocks instead, a node holds at its source
+`state_readopted` with the height, the block and the blob, and goes on at that
+head: its marshal hands on that block next and none of those before it, as it does
+after a restart. So that a follower behind
+its source applies such blocks instead, a node holds at its source
 the blobs released past its own tip: `POST /v1/blobs/hold` takes a
 frame the node signs with its node key, naming the height it has applied and
 anchored to a recent block of the source. The source admits it only for a
@@ -3278,7 +3282,9 @@ had let some go. It speaks only of what its own process saw, so it names no heig
 the state it opened on: an earlier process may have deleted what blocks before that
 released, or the node that gave the state never sent it. The node renews
 the hold at its tip once half that window has passed and logs
-`blobs_retained` when its first hold opens, or `blobs_retained_from_later`. While
+`blobs_retained` when its first hold opens, or `blobs_retained_from_later`. A hold
+it lost it asks for again as the network finalizes a block, so a node that stands
+still over a blob, or re-adopts a state, gets its hold back too. While
 a hold is open, the source keeps the bytes of each blob a block above the
 hold's height releases and still answers them on `/v1/blobs`, though no
 program holds them.
@@ -3297,15 +3303,23 @@ the host's next open. Three things keep the two apart (`blob::Retention`):
 
 - A block tells the store the blobs it names before it writes their bytes
   (`naming`). From then the sweep takes none of them until it reads the state
-  that block committed. If the page in its hand has one, the block waits for
-  that page to end, and for no later one, and writes the blob anew. The bytes a
+  that block committed. The sweep deletes the page it took one blob after another:
+  the block takes back those it has not come to, waits at most for the one in its
+  hand, and writes that one anew. The bytes a
   blobs put brings do not come in the block: they were uploaded before it, and
   the upload stays on disk until the last block that could land its put has
   passed, even while the store holds the same blob, since the store may let go
   of it before the put lands.
 - The sweep reads no mark newer than the state it asks, and drops only the mark
   it read, so a blob released again meanwhile keeps its newer mark.
-- A hold returns once nothing it keeps is still in the sweep's hand.
+- A hold takes back what the sweep has not come to, and returns once the blob in
+  the sweep's hand is none it keeps. So neither a block, a hold nor a re-adoption
+  waits for a page of deletions.
+
+Every blob that lands and every one that goes writes rows of the blob index, and each
+such write syncs the disk. All that wait when one ends go together in the next, so
+however many blobs a fetch lands at once, whoever writes the index waits for the write
+under way and its own.
 
 **What a node keeps for others never outweighs the room its disk has left.** Any
 account can list a node of its own with the halo role and place a program on it, a
@@ -3321,7 +3335,10 @@ holder chooses. Two owners go by it, each for what it keeps:
   follower near the tip nothing. A hold that reached its height and no longer does
   ends its answer, so its holder asks again and is told how far back it goes now.
   Then a follower that reads a blob its source let go of re-adopts the state, and a
-  halo's run that does ends and is run again, both as above.
+  halo's run that does ends and is run again, both as above. What goes is released: a
+  source never lets go of a blob its head names. So a follower that no source holds
+  anything for stands at its source's head after each re-adoption, and the next one
+  fetches only what changed since, until it follows.
 - **Replaced state** (`noded::loans`). Whatever answers a `/v1` request reads the
   state of one block, and what later blocks replace of it stays on the disk until
   the request ends: a pin, a join's hold, a snapshot download, the seed of a watch, or
@@ -3535,7 +3552,10 @@ so the node stops and says so instead. Beside the state a node keeps:
 `history/` takes a block applied once more as it did the first time, and `activity/`
 passes over the ones it holds. An activity index that itself lost its newest blocks is
 filled by nothing: it says that it holds history from the next block on
-(`activity_gap`).
+(`activity_gap`), as one does on a node that re-adopted a state past the blocks it
+had indexed. A joined node seeds its own from the activity program's rows in the state
+it joined at, a page of them at a time, and says it is seeded only once it holds them
+all (`activity_seeded`), so a seeding cut short is taken again from the start.
 
 No node depends on the one it joined at, and the founder is no exception. Beside
 its state, in `known-network`, each node keeps what it last read of its network
@@ -3640,20 +3660,21 @@ and notes any its source no longer serves. If any is noted and the source's
 head has moved, it syncs to the new head, holding it as it holds the first,
 writes only the keys that changed since it last adopted (a program whose log
 no longer reaches back that far, or one admitted or dropped since, is
-rewritten whole), and fetches only the code it still lacks. It writes the
-adopted keys in pieces, each kept under the store's own limit on one write,
-after clearing the store's height, and writes the height last: a join cut off
+rewritten whole), and fetches only the code it still lacks. After clearing the
+store's height it takes in every program's log at once, each a step at a time: one
+write holds a step's keys and their index rows, the last one the totals too, so a join holds a
+step of each program in memory, however large the state is. It writes the height last:
+a join cut off
 part way leaves a store with no height, which a node never runs, and the next
 join clears it and writes it again. Once it has all
 of it, it deletes each blob it fetched that the state it ends at no longer
 names. A source that refuses code its own tip names ends the join. Every other
-blob comes after: when a joined node starts, `run` asks a member it is linked
-to (the address it joined at while it is linked to none) for every blob its state names and it
-lacks, in one stream on the RPC threads, and applies no block until that stream
-ends or the source first fails to answer it (`blobs_deferred`; an answer cut
-part way is gone on from the byte held, and is no such failure), after which it
-goes on beside the blocks: a joined node holds the blobs its state names before it follows, so
-catching up never waits on them one at a time, and a restart fetches only the
+blob comes beside the blocks, which a node follows from its start: `run` asks a member
+it is linked to (the address it joined at while it is linked to none) for the blobs its
+state names and it lacks, as many ids at a time as weigh what a block may, each page of
+them in one stream on the RPC threads. A block waits only for the blobs it reads itself
+(below). An answer cut
+part way is gone on from the byte held, and a restart fetches only the
 remainder. The blob store keeps the ids it lacks, save one no block reads, which a storage may have in
 its place ("Stowed blobs"): a block adds each blob it first
 names that is not here and drops each it stops naming, and the state store's
@@ -3661,9 +3682,14 @@ write of that block says the height the list stands at. A blob the disk damaged 
 the list before the store lets go of it. A blob is left off the list as
 here only once its bytes are synced, so a power cut loses none unlisted. So a start reads the whole
 roster only when the list does not stand at the store's height: after a join, a
-rebuilt blob index, or blocks an older release applied (`blobs_filled` logs how
-many it asked for and the seconds it took).
-A re-adoption is followed by the same fill before the next block. A follower
+rebuilt blob index, or blocks an older release applied. It writes that list a batch at
+a time and says that it is whole last (`lacked_blobs_listed`). The list is of one state: one
+taken over begins it again, and whoever still looks the state before it through adds nothing
+to it, never says that it is whole, and is told to ask again. `blobs_filled` logs how
+many blobs the node asked for, how many landed, how many the source did not have
+(`unserved`; whatever needs one of those asks the members for it) and the seconds it took.
+A node that re-adopts a state drops the fill it was in, so the re-adoption has the disk
+and the source to itself, and then fills the state it brought from its first blob. A follower
 asks its source in one stream for every blob a block's puts name that it lacks as
 the block arrives, before it applies it (`blobs_batched` with `cause=put_landed`),
 so a bundle's bytes move from the block that puts it on. A source still fetching a
@@ -3675,21 +3701,26 @@ the node still lacks asks the source in one
 stream for it, every other blob of the open bundle that names it, and every blob
 the node still wants from the bundles it applied and does not hold
 (`cause=block_missed`); a blob already in a stream is not asked again. The block
-then waits until every blob of that bundle still in a stream has been answered,
+waits at that read until every blob of that bundle still in a stream has been answered,
 so a block that reads a whole bundle waits once for the bytes still in flight, not
 a round trip per blob, and a blob a stream already carries is never fetched a
 second time; the source's own hold ends each stream. Only a blob that answer
 leaves unheld (the source did not serve it, the stream failed or the blob did not
 install) is then fetched over halo and from the source, as a node with no source
-fetches every blob. The node's connection to the address it joined at has OS TCP keepalive on
+fetches every blob. Once the blob is here the block goes on from that read, so it runs
+once however many blobs it lacks. The node logs the first one a block waits for
+(`blob_unavailable`) and, as the block ends, how many there were and how long they took
+(`blobs_awaited`), and it hears its commands meanwhile. A program's code is read before the
+block's first frame: a block that lacks one, and one a state was taken over for, begins
+again. The node's connection to the address it joined at has OS TCP keepalive on
 (45 s idle, 45 s between probes), so a source that dies without closing fails its
 stream and the block goes on to halo. A hold the source failed to answer is asked
 again every block time.
-It writes as many blobs at once as the machine has threads, each through the same per-blob owner a fetch over halo takes, so it leaves a
-blob another fetch is pulling to that fetch, and a block that needs a blob
-takes it over. It goes past each blob the source no longer serves. Once the
-stream ends and the next block has applied, it finds each blob it fetched
-that the state no longer names and marks it as a block marks what it releases:
+What a stream brings lands while the stream goes on, all that came during one landing in
+the next with one sync of the disk, and a stream faster than the disk waits once 16 MiB
+of it have not landed. A blob another fetch is still pulling lands too, and ends that
+fetch. The fill goes past each blob the source no longer serves. As it lands a blob
+that the state no longer names, it marks it as a block marks what it releases:
 the store's own thread deletes those the state still leaves unnamed. So a release that
 landed while a blob was on its way leaves no file, and a block that put the
 same bytes again keeps it. `POST /v1/blobs/missing` takes a borsh
@@ -3698,9 +3729,8 @@ blobs the state names, and answers the ones this node lacks and the `next` to re
 holds every blob once every page to the last (`next` none) lists none missing. A source that does
 not answer is asked again every block time (`join_unanswered`, logged on the first try and every
 tenth), and one whose link ends gives way to the next member that holds one. While no member is
-linked and the node joined at no address, it fills nothing and applies its blocks. A node that did
-not join fills nothing either and begins its blocks at once, whatever its roster holds: its blocks
-brought it each blob its state names, and one it lacks is fetched when a block reads it. New program
+linked and the node joined at no address, it fills nothing and applies its blocks: a founder alone
+in its network has no one to ask. New program
 code is a bundle of kind `program`: the programs role schedules only code the
 blobs program reports held. `POST /v1/blobs/held` answers, for a list of ids,
 one bool each, whether the network holds each blob (a `$blobs` roster row, else
@@ -3919,9 +3949,9 @@ and `/v1/blocks/facts` list from the window's bottom (`listed_from`), `/v1/txs`
 reads nothing below it, and `/v1/block` and `/v1/tx` answer not found below it. A node keeps a
 block it applies in that history before its status, tips or change streams announce the block's
 height, so every height it announces for a block it applied is one its `/v1/block` answers. A node
-that re-adopts a state from another source announces that state's head without keeping the head's
-block or the blocks it skipped, and `/v1/block` answers not found for those heights; `listed_from`
-then starts above the skipped blocks, so every block from it to the newest is kept. The same store keeps crosspond's epoch-close and
+that re-adopts a state from another source announces that state's head before it keeps the head's
+block, and never keeps the blocks it skipped, so `/v1/block` answers not found for those heights; `listed_from`
+then starts at that head, so every block from it to the newest is kept. The same store keeps crosspond's epoch-close and
 epoch-opening records, which the window does not drop: the block writer deletes
 the ones a node with no linked network no longer needs, and the crosspond relay
 deletes the ones no linked network needs. The block read routes read it from
@@ -4348,7 +4378,9 @@ blocks an older release applied, drops them and counts nothing: neither a start 
 a block ever waits for a count. The first ask for a namespace with no totals counts
 it from a snapshot, beside the blocks, one namespace at a time; what blocks move
 meanwhile is added as it ends, so that answer is what the newest block leaves, and
-the row stands from then on. An ask given up goes on counting. Framed files count only
+the row stands from then on. An ask given up goes on counting. A join and a state taken over move
+the totals with the keys they write; a count one of them cuts answers what it read and leaves no
+row, and a namespace that had none has none after it. Framed files count only
 when they hold a blob the store holds, never a write in flight. The reply holds
 one observation with its time and tip height. The node keeps no storage history:
 growth needs two observations, and a reader that has none earlier has no growth

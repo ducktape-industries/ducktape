@@ -171,8 +171,6 @@ pub trait Exchange: Clone + Send + Sync + 'static {
 
 pub trait Install: Send {
     fn install(&mut self, id: BlobId, framed: Vec<u8>) -> impl Future<Output = Result<()>> + Send;
-
-    fn cut(&mut self) {}
 }
 
 pub trait Place: Send {
@@ -940,7 +938,6 @@ async fn installed<E: Context, X: Exchange>(
         missing.drain(..streamed.answered);
         unserved.extend(streamed.unserved);
         if let Some(error) = streamed.cut {
-            install.cut();
             asking.again(error, &mut attempts).await?;
         }
     }

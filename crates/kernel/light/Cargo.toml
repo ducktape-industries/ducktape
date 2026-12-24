@@ -28,3 +28,4 @@ commonware-utils = { workspace = true }
 consensus = { workspace = true }
 node = { workspace = true }
 state = { workspace = true }
+tempfile = { workspace = true }

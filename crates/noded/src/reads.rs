@@ -19,7 +19,7 @@ use state::Writes;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::{Context, Daemon, Error, Result, offload};
+use crate::{Context, Daemon, Error, Result, offload_waiting};
 
 const TARGET: &str = "ducktape::reads";
 
@@ -459,6 +459,15 @@ async fn here<E: Context>(daemon: &Daemon<E>, blob: BlobId) -> bool {
     fetched == Fetched::Landed
 }
 
+/// What fetches the blobs a read waits at.
+struct Here<E: Context>(Arc<Daemon<E>>);
+
+impl<E: Context> host::Brings for Here<E> {
+    fn brings(&self, id: BlobId) -> host::Bringing<'_> {
+        Box::pin(here(&self.0, id))
+    }
+}
+
 fn ask<E: Context>(
     daemon: &Arc<Daemon<E>>,
     id: u64,
@@ -473,7 +482,7 @@ fn ask<E: Context>(
     })
 }
 
-async fn said<E: Context>(daemon: &Daemon<E>, id: u64, row: Row) -> Option<Said> {
+async fn said<E: Context>(daemon: &Arc<Daemon<E>>, id: u64, row: Row) -> Option<Said> {
     let at = daemon.view().ok()?.tip().height;
     let mut brought = BTreeSet::new();
     loop {
@@ -506,7 +515,7 @@ fn unrun(id: u64, error: &Error) -> Refusal {
     Refusal::new(reason::CORRUPT, failed)
 }
 
-async fn answer<E: Context>(daemon: &Daemon<E>, id: u64, row: Row) -> Result<Said> {
+async fn answer<E: Context>(daemon: &Arc<Daemon<E>>, id: u64, row: Row) -> Result<Said> {
     let view = daemon.view()?;
     let at = view.tip().height;
     let next_block = at.saturating_add(1);
@@ -518,20 +527,15 @@ async fn answer<E: Context>(daemon: &Daemon<E>, id: u64, row: Row) -> Result<Sai
         query,
         ..
     } = row;
-    let queried = crate::placing::with_bodies(&daemon.blobs, offload, |lent| {
+    let queried = crate::placing::with_bodies(&daemon.blobs, offload_waiting, |lent| {
         let (view, target, query) = (view.clone(), target.clone(), query.clone());
-        let requester = requester.clone();
-        move || {
-            let source = view.source();
+        let (here, requester) = (Here(daemon.clone()), requester.clone());
+        async move {
+            let source = view.source().bringing(&here);
             let origin = Origin::Program(source.runs_as(&requester, at).to_owned());
-            tokio::runtime::Handle::current().block_on(source.read_for_program(
-                &lent,
-                Layer::Confirmed,
-                time,
-                origin,
-                &target,
-                query,
-            ))
+            source
+                .read_for_program(&lent, Layer::Confirmed, time, origin, &target, query)
+                .await
         }
     });
     let queried = match queried.await? {

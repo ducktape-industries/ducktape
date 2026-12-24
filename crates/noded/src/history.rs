@@ -12,6 +12,7 @@ pub(crate) use summary::Summary;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use arc_swap::ArcSwapOption;
 use disk::Table;
@@ -47,6 +48,8 @@ pub(crate) struct Found {
 pub(crate) struct History {
     db: Arc<Table>,
     span: Arc<ArcSwapOption<(u64, u64)>>,
+    /// No block below this height is kept. The span may start above it, past blocks this node skipped.
+    oldest: Arc<AtomicU64>,
     changed: Arc<ArcSwapOption<changes::Newest>>,
 }
 
@@ -67,10 +70,12 @@ impl History {
         };
         let db = Arc::new(Table::open(dir, options)?);
         let span = spanned(&db)?.map(Arc::new);
+        let oldest = oldest(&db)?;
         let changed = changes::newest(&db)?.map(Arc::new);
         Ok(History {
             db,
             span: Arc::new(ArcSwapOption::new(span)),
+            oldest: Arc::new(AtomicU64::new(oldest)),
             changed: Arc::new(ArcSwapOption::new(changed)),
         })
     }
@@ -108,17 +113,15 @@ impl History {
         }
         batch.put([ID, summary.id().as_slice()].concat(), height.to_be_bytes());
         batch.put(summary_key(height), stored::encode(&summary));
-        let below = height.checked_sub(WINDOW + 1);
-        let forgot = match below {
-            Some(below) => self.forgetting(&mut batch, below)?.then_some(below),
-            None => None,
-        };
-        if let Some((forgot, (lowest, newest))) = forgot.zip(self.span()) {
-            let above_the_forgotten = lowest.max(forgot + 1);
+        let oldest = self.oldest.load(Ordering::Relaxed).min(height);
+        let window = height.saturating_sub(WINDOW);
+        self.forgetting(&mut batch, oldest, window)?;
+        if let Some((lowest, newest)) = self.span() {
             self.span
-                .store(Some(Arc::new((above_the_forgotten, newest))));
+                .store(Some(Arc::new((lowest.max(window), newest))));
         }
         self.db.write(batch)?;
+        self.oldest.store(oldest.max(window), Ordering::Relaxed);
         once_written();
         let (lowest, newest) = match self.span() {
             Some((lowest, newest)) if adjoins(height, lowest, newest) => {
@@ -130,11 +133,22 @@ impl History {
         Ok(())
     }
 
-    fn forgetting(&self, batch: &mut WriteBatch, height: u64) -> Result<bool> {
-        let Some(summary) = self.db.get(&summary_key(height))? else {
-            return Ok(false);
-        };
-        let summary: Summary = stored::decode(&summary)?;
+    /// Every block kept below the window and not only the one this block moves out of it: a node that
+    /// took a later state goes on past the heights it skipped.
+    fn forgetting(&self, batch: &mut WriteBatch, oldest: u64, window: u64) -> Result<()> {
+        if oldest >= window {
+            return Ok(());
+        }
+        let (from, to) = (summary_key(oldest), summary_key(window));
+        for row in self.db.iter(Some(&from), Some(&to), false)? {
+            let (_, summary) = row?;
+            self.forget(batch, &stored::decode(&summary)?)?;
+        }
+        Ok(())
+    }
+
+    fn forget(&self, batch: &mut WriteBatch, summary: &Summary) -> Result<()> {
+        let height = summary.height();
         for (hash, position) in summary.landed() {
             let placed_here = self.place(hash)? == Some((height, position));
             if placed_here {
@@ -144,7 +158,7 @@ impl History {
         }
         batch.delete([ID, summary.id().as_slice()].concat());
         batch.delete(summary_key(height));
-        Ok(true)
+        Ok(())
     }
 
     pub(crate) fn summary(&self, height: u64) -> Result<Option<Summary>> {
@@ -263,6 +277,14 @@ fn adjoins(height: u64, lowest: u64, newest: u64) -> bool {
     (lowest.saturating_sub(1)..=newest.saturating_add(1)).contains(&height)
 }
 
+fn oldest(db: &Table) -> Result<u64> {
+    let end = abi::prefix_end(SUMMARY);
+    match db.iter(Some(SUMMARY), end.as_deref(), false)?.next() {
+        Some(entry) => height_of(&entry?.0[SUMMARY.len()..]),
+        None => Ok(u64::MAX),
+    }
+}
+
 fn spanned(db: &Table) -> Result<Option<(u64, u64)>> {
     let end = abi::prefix_end(SUMMARY);
     let mut run = None;
@@ -360,6 +382,30 @@ mod tests {
         drop(history);
         let reopened = History::open(dir.path()).unwrap();
         assert_eq!(reopened.span(), Some((90, 91)));
+    }
+
+    #[test]
+    fn a_node_that_skipped_blocks_keeps_none_from_before_its_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows = |history: &History| history.db.iter(None, None, false).unwrap().count();
+        let history = History::open(dir.path()).unwrap();
+        history.keep(row(4, vec![[4; 32]])).unwrap();
+        let of_one_block = rows(&history);
+        for height in [5, 90, 91] {
+            history.keep(row(height, vec![[height as u8; 32]])).unwrap();
+        }
+        history.close().unwrap();
+        drop(history);
+        let reopened = History::open(dir.path()).unwrap();
+        let within = 89 + WINDOW;
+        reopened.keep(row(within, vec![[1; 32]])).unwrap();
+        assert!(reopened.summary(5).unwrap().is_none());
+        assert!(reopened.summary(90).unwrap().is_some());
+        assert_eq!(rows(&reopened), 3 * of_one_block);
+        let past = within + WINDOW + 3;
+        reopened.keep(row(past, vec![[2; 32]])).unwrap();
+        assert_eq!(rows(&reopened), of_one_block);
+        assert_eq!(reopened.span(), Some((past, past)));
     }
 
     #[test]

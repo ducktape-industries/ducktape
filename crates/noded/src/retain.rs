@@ -1,7 +1,8 @@
 // A follower holds at its source the blobs released past the tip it held from, and a halo node those
 // its placed reads name. A hold is signed by the node's key, admitted for a member or a node the halo
-// role places a slot on, and lapses once its anchor leaves the window; its node renews it. Any account
-// can have such a node, so `blob::Retention` bounds what all holds keep, not who may take one.
+// role places a slot on, and lapses once its anchor leaves the window; its node renews it, and takes
+// one it lost again as its network goes on, whether or not it does itself. Any account can have such a
+// node, so `blob::Retention` bounds what all holds keep, not who may take one.
 
 #[cfg(test)]
 mod tests;
@@ -18,7 +19,8 @@ use host::{ANCHOR_WINDOW, Layer, Snapshot, Submission};
 use crate::source::Source;
 use crate::turns::Asker;
 use crate::{Context, Daemon};
-use node_client::{Holder, Holding, Wanted};
+use node_client::{HoldSource, Holder, Holding, Wanted};
+use tokio::sync::watch;
 
 pub(crate) struct Admitted {
     pub(crate) from: u64,
@@ -167,13 +169,25 @@ pub(crate) async fn hold<E: Context>(daemon: Arc<Daemon<E>>, source: Source) {
             }
         }
     };
-    let wanted = |tip: &u64| {
+    let finalized = daemon.finalized.clone();
+    held_from(holder, daemon.tips.subscribe(), finalized, told).await;
+}
+
+/// Holds from this node's own tip, and asks for a hold it lost as the network finalizes a block: the
+/// tip stands still while the node waits for a blob or takes a state over, and it needs its hold then.
+async fn held_from<S: HoldSource>(
+    holder: Holder<'_, S>,
+    tips: watch::Receiver<u64>,
+    finalized: watch::Receiver<u64>,
+    told: impl FnMut(Holding<'_>),
+) {
+    let wanted = |finalized: &u64| {
         Some(Wanted {
-            at: *tip,
-            from: *tip,
+            at: *finalized,
+            from: *tips.borrow(),
         })
     };
-    holder.hold(daemon.tips.subscribe(), wanted, told).await;
+    holder.hold(finalized, wanted, told).await;
 }
 
 fn retained(from: u64) {
@@ -201,6 +215,6 @@ fn unheld(from: u64, error: &node_client::Error) {
         event = "blobs_unretained",
         from,
         %error,
-        "the source did not hold the blobs released past this node's tip; it asks again on its next block while the source does not answer, next epoch when it refuses, and a block that reads a blob the source let go re-adopts the state"
+        "the source did not hold the blobs released past this node's tip; it asks again as the network finalizes its next block while the source does not answer, next epoch when it refuses, and a block that reads a blob the source let go re-adopts the state"
     );
 }

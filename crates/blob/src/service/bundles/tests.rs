@@ -51,7 +51,7 @@ fn a_bundle_lacking_a_blob_is_looked_at_only_once_that_blob_lands() {
     assert!(state.landed().is_empty());
     assert!(owed(&mut state).is_empty());
     state.arrived(entries(3)[2].id);
-    assert!(state.landed().is_empty(), "a blob no open bundle lacks");
+    assert!(state.arrived.is_empty(), "a blob no open bundle lacks");
     state.arrived(blobs[1].id);
     assert_eq!(state.landed(), vec![(7, blobs[1].clone())]);
     assert!(state.landed().is_empty(), "a landing is looked at once");

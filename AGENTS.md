@@ -161,9 +161,11 @@ under `ops/`.
   believed.
 - A reader that keeps an answer reads it again only when a block wrote a row it
   was read from (`host::ReadSet`).
-- A write or a delete with no bound on its size goes to the store through
-  `Chunks`: the store refuses a batch past its record limit, and a block that
-  makes one stops every node.
+- A write or a delete with no bound on its size goes to the store in batches of a
+  bounded size, whose source is bounded too (a page of a scan, a step of a log):
+  the store refuses a batch past its record limit, and what one holds in memory
+  would grow with the network. The mark that says such a write is whole goes in
+  its last batch, so one cut short is cleared and written again.
 - A whole read is left only where nothing that stands is kept: a join, a rebuilt
   index, or a store an older release wrote. Every network pays that last one on
   the day it takes the release, and the largest pays most, so neither a start nor

@@ -1,34 +1,42 @@
 //! Which operations of a commitment's log are active: where each key's latest write lies, and a bit
-//! per location the log holds. A key's place is found by its digest's first eight bytes where the
-//! index lives in rows, so the log tells apart keys that share them.
+//! per location the log holds. A key's place is found in the store's rows by its digest's first
+//! eight bytes, so the log tells apart keys that share them.
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::ops::Range;
 
 use commonware_cryptography::sha256::Digest;
+use commonware_storage::Context;
 use commonware_storage::journal::contiguous::Contiguous as _;
 use commonware_utils::bitmap::Prunable;
 
 use super::engine::Log;
-use super::rows::{CHUNK_BYTES, Chunk, Header, Rows, Taken};
+use super::rows::{CHUNK_BYTES, Header, Index, Rows, Taken};
+use crate::keys::Keys;
+use crate::storage::Change;
 use crate::{Error, Op, Result};
 
 const CHUNK_BITS: u64 = CHUNK_BYTES as u64 * 8;
 const TORN: &str = "the activity rows do not reach the size their header names";
+const PRUNED: &str = "the log starts past a place the rows name";
 
 pub struct Active {
-    index: Index,
+    rows: Rows,
+    changed: HashMap<u64, Chain>,
     bits: Prunable<CHUNK_BYTES>,
     keys: u64,
     commit: Option<u64>,
+    written: Header,
+    head: Head,
 }
 
-enum Index {
-    Built(HashMap<Digest, u64>),
-    Kept {
-        rows: Rows,
-        changed: HashMap<u64, Chain>,
-    },
+/// What the rows' header says of them. Rows without one are built again from the log.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Head {
+    /// The size the rows were last written at, less than the log's by what rests in memory.
+    Names,
+    Missing,
+    /// A size the log no longer reaches: it rests as it was, to tell that the log lost its end.
+    Past(u64),
 }
 
 struct Chain {
@@ -37,18 +45,35 @@ struct Chain {
 }
 
 impl Active {
-    pub fn from(start: u64, floor: u64) -> Result<Active> {
-        let mut bits = pruned(start / CHUNK_BITS)?;
+    /// The index of a log that starts at `start` before any operation from `floor` on is taken in.
+    pub fn empty(rows: Rows, start: u64, floor: u64, past: Option<u64>) -> Result<Active> {
+        let head = match past {
+            Some(size) => Head::Past(size),
+            None => {
+                rows.forget()?;
+                Head::Missing
+            }
+        };
+        rows.empty()?;
+        let pruned_chunks = start / CHUNK_BITS;
+        let mut bits = pruned(pruned_chunks)?;
         bits.extend_to(floor);
         Ok(Active {
-            index: Index::Built(HashMap::new()),
+            rows,
+            changed: HashMap::new(),
             bits,
             keys: 0,
             commit: None,
+            written: Header {
+                size: start,
+                active_keys: 0,
+                pruned_chunks,
+            },
+            head,
         })
     }
 
-    pub fn restored(rows: Rows, header: Header) -> Result<Active> {
+    pub fn restored(rows: Rows, header: Header, start: u64) -> Result<Active> {
         let mut bits = pruned(header.pruned_chunks)?;
         for (expected, (n, chunk)) in (header.pruned_chunks..).zip(rows.chunks(header)?) {
             if n != expected {
@@ -60,26 +85,46 @@ impl Active {
             return Err(rows.unread(TORN));
         }
         bits.truncate(header.size);
-        Ok(Active {
-            index: Index::Kept {
-                rows,
-                changed: HashMap::new(),
-            },
+        let active = Active {
+            rows,
+            changed: HashMap::new(),
             bits,
             keys: header.active_keys,
             commit: header.size.checked_sub(1),
-        })
+            written: header,
+            head: Head::Names,
+        };
+        let first = active.hinted(header.pruned_chunks * CHUNK_BITS).next();
+        if first.is_some_and(|first| first < start) {
+            return Err(active.rows.unread(PRUNED));
+        }
+        Ok(active)
+    }
+
+    pub fn index(&self) -> &Index {
+        self.rows.index()
     }
 
     pub fn keys(&self) -> u64 {
         self.keys
     }
 
-    pub fn kept(&self) -> bool {
-        matches!(self.index, Index::Kept { .. })
+    pub fn size(&self) -> u64 {
+        self.bits.len()
     }
 
-    pub fn header(&self) -> Header {
+    pub fn named(&self) -> bool {
+        self.head == Head::Names
+    }
+
+    pub fn past(&self) -> Option<u64> {
+        match self.head {
+            Head::Past(size) => Some(size),
+            Head::Names | Head::Missing => None,
+        }
+    }
+
+    fn header(&self) -> Header {
         Header {
             size: self.bits.len(),
             active_keys: self.keys,
@@ -87,20 +132,35 @@ impl Active {
         }
     }
 
-    pub async fn locate<E: commonware_storage::Context>(
+    fn chain(&self, key: &Digest) -> Result<Vec<u64>> {
+        let prefix = prefix(key);
+        match self.changed.get(&prefix) {
+            Some(chain) => Ok(chain.now.clone()),
+            None => self.rows.chain(prefix),
+        }
+    }
+
+    fn touched(&mut self, key: &Digest) -> Result<&mut Vec<u64>> {
+        let prefix = prefix(key);
+        let chain = match self.changed.entry(prefix) {
+            Entry::Occupied(held) => held.into_mut(),
+            Entry::Vacant(empty) => {
+                let written = self.rows.chain(prefix)?;
+                let now = written.clone();
+                empty.insert(Chain { written, now })
+            }
+        };
+        Ok(&mut chain.now)
+    }
+
+    pub async fn locate<E: Context>(
         &self,
         log: &Log<E>,
         keys: &BTreeSet<Digest>,
     ) -> Result<BTreeMap<u64, Digest>> {
-        if let Index::Built(places) = &self.index {
-            let placed = keys
-                .iter()
-                .filter_map(|key| Some((*places.get(key)?, *key)));
-            return Ok(placed.collect());
-        }
         let mut candidates = BTreeSet::new();
         for key in keys {
-            candidates.extend(self.index.chain(key)?);
+            candidates.extend(self.chain(key)?);
         }
         let candidates: Vec<u64> = candidates.into_iter().collect();
         let ops = log.read_many(&candidates).await?;
@@ -114,10 +174,7 @@ impl Active {
     }
 
     pub fn holds(&self, key: &Digest, at: u64) -> Result<bool> {
-        match &self.index {
-            Index::Built(places) => Ok(places.get(key) == Some(&at)),
-            Index::Kept { .. } => Ok(self.index.chain(key)?.contains(&at)),
-        }
+        Ok(self.chain(key)?.contains(&at))
     }
 
     pub fn hinted(&self, from: u64) -> impl Iterator<Item = u64> + '_ {
@@ -142,7 +199,9 @@ impl Active {
     }
 
     pub fn moved(&mut self, key: &Digest, from: Option<u64>, to: Option<u64>) -> Result<()> {
-        self.index.moved(key, from, to)?;
+        let places = self.touched(key)?;
+        places.retain(|at| Some(*at) != from);
+        places.extend(to);
         if let Some(from) = from {
             self.bits.set_bit(from, false);
             self.keys -= 1;
@@ -161,19 +220,64 @@ impl Active {
         self.bits.set_bit(at, true);
     }
 
+    /// Takes in the log's operations `ops`, the first of them at `start`, and has `keys` take in
+    /// what each one changed.
+    pub async fn follow<E: Context>(
+        &mut self,
+        log: &Log<E>,
+        start: u64,
+        ops: &[Op],
+        mut keys: Option<&mut Keys>,
+    ) -> Result<()> {
+        self.extend_to(start + ops.len() as u64);
+        let mut places = BTreeSet::new();
+        for op in ops {
+            if let Op::Update(key, _) | Op::Delete(key) = op {
+                places.extend(self.touched(key)?.iter().copied());
+            }
+        }
+        let places: Vec<u64> = places.into_iter().collect();
+        let read = log.read_many(&places).await?;
+        let earlier: HashMap<u64, Op> = places.into_iter().zip(read).collect();
+        for (at, op) in (start..).zip(ops) {
+            let (key, leaf) = match op {
+                Op::Update(key, leaf) => (key, Some(leaf)),
+                Op::Delete(key) => (key, None),
+                Op::Commit(..) => {
+                    self.committed(at);
+                    continue;
+                }
+            };
+            let before = self.touched(key)?.iter().find_map(|place| {
+                let op = match place.checked_sub(start) {
+                    Some(own) => ops.get(own as usize),
+                    None => earlier.get(place),
+                };
+                match op {
+                    Some(Op::Update(name, leaf)) if name == key => Some((*place, leaf)),
+                    _ => None,
+                }
+            });
+            let (from, before) = before.unzip();
+            self.moved(key, from, leaf.map(|_| at))?;
+            if let Some(keys) = &mut keys {
+                keys.moved(before.map(Vec::as_slice), leaf.map(Vec::as_slice))?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn prune(&mut self, to: u64) {
         self.bits.prune_to_bit(to);
     }
 
-    pub fn take(&mut self, since: u64) -> Taken {
+    fn taken(&mut self) -> Taken {
         let mut taken = Taken::default();
-        let Index::Kept { changed, .. } = &mut self.index else {
-            return taken;
-        };
         let first = self.bits.pruned_chunks() as u64;
         let last = self.bits.len().saturating_sub(1) / CHUNK_BITS;
-        let mut touched: BTreeSet<u64> = (since.saturating_sub(1) / CHUNK_BITS..=last).collect();
-        for (key, chain) in changed.drain() {
+        let since = self.written.size.saturating_sub(1) / CHUNK_BITS;
+        let mut touched: BTreeSet<u64> = (since..=last).collect();
+        for (key, chain) in self.changed.drain() {
             if chain.now == chain.written {
                 continue;
             }
@@ -181,73 +285,33 @@ impl Active {
             touched.extend(left.map(|at| at / CHUNK_BITS));
             taken.chains.push((key, chain.now));
         }
-        taken.chunks = self.chunks(touched.into_iter().filter(|n| *n >= first));
+        let held = touched.into_iter().filter(|n| *n >= first);
+        taken.chunks = held
+            .map(|n| (n, *self.bits.get_chunk(n as usize)))
+            .collect();
         taken
     }
 
-    pub fn keep(&mut self, rows: &Rows) -> Result<Header> {
-        let Index::Built(places) = &self.index else {
-            return Ok(self.header());
-        };
-        let mut placed: Vec<(u64, u64)> =
-            places.iter().map(|(key, at)| (prefix(key), *at)).collect();
-        placed.sort_unstable();
-        let chains = placed
-            .chunk_by(|(one, _), (other, _)| one == other)
-            .map(|chain| (chain[0].0, chain.iter().map(|(_, at)| *at).collect()));
+    /// Writes what moved since the last write in one batch with `change`. Only a write at the
+    /// log's end leaves a header, so rows cut short of it are built again.
+    pub fn write(&mut self, mut change: Change, at_the_end: bool) -> Result<()> {
         let header = self.header();
-        let chunks = self.chunks(self.held());
-        rows.replace(header, chunks, chains)?;
-        self.index = Index::Kept {
-            rows: rows.clone(),
-            changed: HashMap::new(),
-        };
-        Ok(header)
-    }
-
-    fn held(&self) -> Range<u64> {
-        let first = self.bits.pruned_chunks() as u64;
-        first..self.bits.len().div_ceil(CHUNK_BITS)
-    }
-
-    fn chunks(&self, of: impl Iterator<Item = u64>) -> Vec<(u64, Chunk)> {
-        of.map(|n| (n, *self.bits.get_chunk(n as usize))).collect()
-    }
-}
-
-impl Index {
-    fn chain(&self, key: &Digest) -> Result<Vec<u64>> {
-        match self {
-            Index::Built(places) => Ok(places.get(key).copied().into_iter().collect()),
-            Index::Kept { rows, changed } => match changed.get(&prefix(key)) {
-                Some(chain) => Ok(chain.now.clone()),
-                None => rows.chain(prefix(key)),
-            },
-        }
-    }
-
-    fn moved(&mut self, key: &Digest, from: Option<u64>, to: Option<u64>) -> Result<()> {
-        let (rows, changed) = match self {
-            Index::Built(places) => {
-                match to {
-                    Some(to) => places.insert(*key, to),
-                    None => places.remove(key),
-                };
-                return Ok(());
+        let taken = self.taken();
+        let pruned = self.written.pruned_chunks..header.pruned_chunks;
+        self.rows.stage(&mut change, taken, pruned);
+        self.head = match self.head {
+            Head::Past(size) if header.size < size => Head::Past(size),
+            _ if at_the_end => {
+                self.rows.name(&mut change, header);
+                Head::Names
             }
-            Index::Kept { rows, changed } => (rows, changed),
-        };
-        let prefix = prefix(key);
-        let chain = match changed.entry(prefix) {
-            Entry::Occupied(held) => held.into_mut(),
-            Entry::Vacant(empty) => {
-                let written = rows.chain(prefix)?;
-                let now = written.clone();
-                empty.insert(Chain { written, now })
+            _ => {
+                self.rows.unname(&mut change);
+                Head::Missing
             }
         };
-        chain.now.retain(|at| Some(*at) != from);
-        chain.now.extend(to);
+        self.rows.write(change)?;
+        self.written = header;
         Ok(())
     }
 }

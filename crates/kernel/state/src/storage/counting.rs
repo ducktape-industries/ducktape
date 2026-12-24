@@ -1,7 +1,8 @@
 //! Counting what a namespace holds while blocks go on. The count reads one snapshot, and whatever
 //! blocks move meanwhile is kept beside it and joins it as it ends, so no start and no block waits
 //! for one. One namespace is counted at a time.
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use abi::ProgramId;
 
@@ -10,9 +11,9 @@ use crate::Result;
 
 /// What writes brought to a namespace's rows, and what they took from them.
 #[derive(Clone, Copy, Debug, Default)]
-pub(super) struct Moved {
-    pub(super) came: Totals,
-    pub(super) went: Totals,
+pub(crate) struct Moved {
+    pub(crate) came: Totals,
+    pub(crate) went: Totals,
 }
 
 impl Moved {
@@ -29,31 +30,34 @@ struct Count {
     moved: Moved,
 }
 
-/// The count under way, if one is.
+/// The count under way, if one is, and the namespaces an op log is followed into.
 #[derive(Default)]
-pub(super) struct Now(Option<Count>);
+pub(super) struct Now {
+    count: Option<Count>,
+    followed: BTreeSet<ProgramId>,
+}
 
 impl Now {
     pub(super) fn counts(&self, program: &str) -> bool {
-        self.0
+        self.count
             .as_ref()
             .is_some_and(|count| count.program == program)
     }
 
     pub(super) fn follow(&mut self, moved: Moved) {
-        if let Some(count) = &mut self.0 {
+        if let Some(count) = &mut self.count {
             count.moved = count.moved.and(moved);
         }
     }
 
     pub(super) fn give_up(&mut self, program: &str) {
         if self.counts(program) {
-            self.0 = None;
+            self.count = None;
         }
     }
 
     pub(super) fn give_up_any(&mut self) {
-        self.0 = None;
+        self.count = None;
     }
 }
 
@@ -65,7 +69,8 @@ pub(super) struct Counting {
 
 impl Counting {
     /// Whoever moves rows holds this while it does, so a count begins and ends between two writes
-    /// and misses no part of one.
+    /// and misses no part of one. An op log followed into a namespace is `Followed` instead: its
+    /// programs write their steps at once, and one lock over them all would sync each alone.
     pub(super) fn now(&self) -> MutexGuard<'_, Now> {
         self.now.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -75,7 +80,30 @@ impl Counting {
     }
 }
 
+/// A namespace while an op log is followed into it. A count of it answers what it read and leaves
+/// no row, so none ever stands for rows half followed.
+pub(crate) struct Followed {
+    counting: Arc<Counting>,
+    program: ProgramId,
+}
+
+impl Drop for Followed {
+    fn drop(&mut self) {
+        self.counting.now().followed.remove(&self.program);
+    }
+}
+
 impl Reads {
+    pub(crate) fn followed(&self, program: &str) -> Followed {
+        let mut now = self.counting.now();
+        now.give_up(program);
+        now.followed.insert(program.to_owned());
+        Followed {
+            counting: self.counting.clone(),
+            program: program.to_owned(),
+        }
+    }
+
     /// What a namespace holds, read in one row. One no release counted yet is counted here, as
     /// the newest block leaves it, and its row stands from then on.
     pub fn totals(&self, program: &str) -> Result<Totals> {
@@ -93,19 +121,20 @@ impl Reads {
 
     pub(super) fn begin(&self, program: &str) -> Reads {
         let mut now = self.counting.now();
-        now.0 = Some(Count {
+        let followed = now.followed.contains(program);
+        now.count = (!followed).then(|| Count {
             program: program.to_owned(),
             moved: Moved::default(),
         });
         self.pinned()
     }
 
-    /// A count the store gave up meanwhile, since the namespace was cleared or written whole,
-    /// answers what it read and leaves no row.
+    /// A count the store gave up meanwhile, since the namespace was cleared or is followed from a
+    /// log, answers what it read and leaves no row.
     pub(super) fn finish(&self, program: &str, from: &Reads) -> Result<Totals> {
         let read = from.read_whole(program);
         let mut now = self.counting.now();
-        let count = now.0.take();
+        let count = now.count.take();
         let read = read?;
         let Some(count) = count else {
             return Ok(read);

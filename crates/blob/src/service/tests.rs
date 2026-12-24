@@ -21,7 +21,7 @@ use super::{
     generation_path, read_answer, seed, write_answer,
 };
 use crate::contract::{Bundle, Custody, Entry, LANE, bundle_key};
-use crate::{Blobs, Tidier, frame, id_of};
+use crate::{Blobs, Named, Tidier, frame, id_of};
 
 mod fetching;
 mod recovery;
@@ -515,10 +515,8 @@ fn a_blob_names_every_other_blob_of_its_open_bundle_the_node_lacks() {
             custody: Custody::Held { since: 1 },
         };
         let service = Service::start(asker, store, vec![(7, bundle)], Config::default()).unwrap();
-        assert_eq!(
-            service.keep(entries[2].id, framed[2].clone()).await,
-            Ok(Kept::Landed)
-        );
+        let page = vec![(entries[2].id, framed[2].clone())];
+        assert_eq!(service.land(page, Named::Next).await.unwrap(), 1);
         let mut absent = vec![entries[0].id, entries[1].id];
         absent.sort();
         assert_eq!(service.bundled(&entries[1].id).unwrap(), absent);
@@ -535,7 +533,8 @@ fn a_kept_blob_lands_under_its_id_and_leaves_no_partial() {
         let (service, _dir) = quiet(&context);
         let framed = frame("part", b"kept").unwrap();
         let id = id_of(abi::HashKind::Sha256, &framed).unwrap();
-        assert_eq!(service.keep(id, framed.clone()).await, Ok(Kept::Landed));
+        let kept = service.inner.keep(id, framed.clone(), Class::Client).await;
+        assert_eq!(kept, Ok(Kept::Landed));
         assert_eq!(service.store().framed(&id).unwrap(), Some(framed));
         assert_eq!(partials_left(&service), 0);
     });
@@ -547,7 +546,8 @@ fn bytes_a_keep_offers_that_do_not_hash_to_the_id_are_refused_and_leave_nothing(
         let (service, _dir) = quiet(&context);
         let id = id_of(abi::HashKind::Sha256, &frame("part", b"named").unwrap()).unwrap();
         let offered = frame("part", b"offered").unwrap();
-        assert_eq!(service.keep(id, offered).await, Err("misnamed"));
+        let kept = service.inner.keep(id, offered, Class::Client).await;
+        assert_eq!(kept, Err("misnamed"));
         assert!(!service.store().has(&id).unwrap());
         assert_eq!(partials_left(&service), 0);
     });
@@ -561,10 +561,53 @@ fn a_keep_leaves_a_blob_another_pull_owns_to_that_pull() {
         let id = id_of(abi::HashKind::Sha256, &framed).unwrap();
         let pulling = service.inner.turn(&id, Class::Client);
         assert!(matches!(pulling, Turn::Mine(_)));
-        assert_eq!(service.keep(id, framed).await, Ok(Kept::Elsewhere));
+        let kept = service.inner.keep(id, framed, Class::Client).await;
+        assert_eq!(kept, Ok(Kept::Elsewhere));
         assert!(!service.store().has(&id).unwrap());
         assert_eq!(partials_left(&service), 0);
         drop(pulling);
+    });
+}
+
+#[test]
+fn a_page_lands_whoever_else_pulls_one_of_its_blobs_and_counts_what_this_node_lacked() {
+    runtime::Runner::default().start(|context| async move {
+        let (service, _dir) = quiet(&context);
+        let page: Vec<(abi::BlobId, Vec<u8>)> = (0..3u8)
+            .map(|n| frame("part", &[n]).unwrap())
+            .map(|framed| (id_of(abi::HashKind::Sha256, &framed).unwrap(), framed))
+            .collect();
+        service.store().write(&page[0].0, &page[0].1).unwrap();
+        let pulling = service.inner.turn(&page[1].0, Class::Client);
+        let landings = service.landed();
+        let landed = service.land(page.clone(), Named::Next).await.unwrap();
+        assert_eq!((landed, *landings.borrow()), (2, 2));
+        for (id, framed) in page {
+            assert_eq!(service.store().framed(&id).unwrap(), Some(framed));
+        }
+        drop(pulling);
+    });
+}
+
+#[test]
+fn a_blob_that_lands_before_its_bundle_says_it_awaits_it_is_looked_at_all_the_same() {
+    runtime::Runner::default().start(|context| async move {
+        let (service, _dir) = quiet(&context);
+        let framed = frame("part", b"between").unwrap();
+        let entry = Entry::of(&framed).unwrap();
+        let page = vec![(entry.id, framed)];
+        service.land(page, Named::Next).await.unwrap();
+        let bundle = Bundle {
+            putter: 63,
+            height: 1,
+            blobs: vec![entry.clone()],
+            custody: Custody::Receipted(Vec::new()),
+        };
+        let missed = BTreeSet::from([entry.id]);
+        service.inner.state().track(7, bundle, missed);
+        assert!(service.inner.state().landed().is_empty());
+        service.inner.look_again(std::slice::from_ref(&entry));
+        assert_eq!(service.inner.state().landed(), vec![(7, entry)]);
     });
 }
 
@@ -712,7 +755,8 @@ fn a_fetch_ends_once_another_brings_the_blob_its_source_never_answers_for() {
         };
         let brought = async {
             source.asked.notified().await;
-            assert_eq!(service.keep(id, framed.clone()).await, Ok(Kept::Landed));
+            let page = vec![(id, framed.clone())];
+            assert_eq!(service.land(page, Named::Next).await.unwrap(), 1);
         };
         tokio::join!(
             service

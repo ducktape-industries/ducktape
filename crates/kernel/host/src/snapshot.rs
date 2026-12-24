@@ -10,21 +10,21 @@ use std::sync::Arc;
 
 use abi::kernel::validators;
 use abi::stowed::Stowed;
-use abi::{BlobId, Origin, ProgramId, Refusal, Roles, Root, Scan, reason};
-use blob::{Blobs, LackedPage, Retaining, Stage};
+use abi::{BlobId, Origin, ProgramId, Refusal, Roles, Root, reason};
+use blob::{Blobs, LackedPage, Listing, Retaining, Stage};
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
-use state::{Committed, Overlay, Pinned, Totals, View};
+use state::{Committed, Overlay, Pinned, Reads, Totals, View};
 
 use crate::clock::{Clock, Entered, Owner};
 use crate::limits::{Limits, Meter};
 use crate::reads::{ReadSet, Recorder};
 use crate::stowed;
-use crate::unit::{self, Loaded, Runs, World};
+use crate::unit::{self, Brings, Loaded, Runs, World};
 use crate::{
-    Accounts, BLOBS, Error, Flush, Layer, NETWORK, Preconfirmed, Predicted, RECENT, Result,
-    Submission, Tip, block_time_ms_of, bound, corrupt, fresh, namespace, programs_of, runnable,
-    sync_code,
+    Accounts, BLOBS, BLOCK_BYTES, Error, Flush, Layer, NETWORK, Preconfirmed, Predicted, RECENT,
+    Result, Submission, Tip, block_time_ms_of, bound, corrupt, fresh, namespace, programs_of,
+    runnable, sync_code,
 };
 
 /// The blobs of a page of rosters, each with what was asked of it, and the last blob looked at, or
@@ -39,6 +39,7 @@ where
     pub(crate) clock: Option<&'a Clock>,
     pub(crate) meter: Option<&'a Meter>,
     pub(crate) blobs: &'a Blobs,
+    pub(crate) listing: Listing,
     pub(crate) loaded: &'a Loaded,
     pub(crate) network: &'a [u8],
     pub(crate) roles: &'a Roles,
@@ -52,12 +53,22 @@ where
     pub(crate) kernel_from: u64,
     pub(crate) schedule: crate::protocol::Schedule,
     pub(crate) recorder: Option<&'a Recorder>,
+    pub(crate) brings: Option<&'a dyn Brings>,
 }
 
 impl<'a, E> Source<'a, E>
 where
     E: Context + Spawner,
 {
+    /// A query over it waits at each blob it reads and this node lacks, and goes on once `brings`
+    /// has it.
+    pub fn bringing(self, brings: &'a dyn Brings) -> Source<'a, E> {
+        Source {
+            brings: Some(brings),
+            ..self
+        }
+    }
+
     pub fn height(&self) -> Result<u64> {
         self.committed.reads().height()?.ok_or(Error::Unfounded)
     }
@@ -266,7 +277,7 @@ where
         most: u64,
     ) -> Result<(Vec<BlobId>, Option<BlobId>)> {
         let view = self.committed.view(Vec::new());
-        let LackedPage { ids, next } = self.lacked_among(&view, after, most)?;
+        let LackedPage { ids, next } = self.lacked_among(after, most)?;
         let mut missing = BTreeSet::new();
         for id in ids {
             if stowed::is_expected(&view, &id)? {
@@ -285,33 +296,22 @@ where
         Ok((missing.into_iter().collect(), next))
     }
 
-    fn lacked_among(
-        &self,
-        view: &View<'_>,
-        after: Option<BlobId>,
-        most: u64,
-    ) -> Result<LackedPage> {
+    fn lacked_among(&self, after: Option<BlobId>, most: u64) -> Result<LackedPage> {
         loop {
-            if let Some(page) = self.blobs.lacked_among(after, most)? {
+            let page = self.blobs.lacked_among(self.listing, after, most)?;
+            if let Some(page) = page {
                 return Ok(page);
             }
-            self.blobs.list_lacked(&self.lacked_in_the_roster(view)?)?;
+            let reads = self.committed.reads();
+            let listed = list_lacked(reads, self.blobs, self.listing, BLOCK_BYTES)?;
+            tracing::info!(
+                target: "ducktape::host",
+                event = "lacked_blobs_listed",
+                blobs = listed.blobs,
+                largest_batch = listed.largest,
+                "the node looked through every blob its state names and listed those it lacks"
+            );
         }
-    }
-
-    fn lacked_in_the_roster(&self, view: &View<'_>) -> Result<Vec<BlobId>> {
-        let mut lacked = Vec::new();
-        let ids = Scan::range(Vec::new(), Some(namespace::LINES.to_vec()));
-        for entry in view.scan(BLOBS, &ids)? {
-            if !stowed::expects(&entry.value)? {
-                continue;
-            }
-            let id = abi::decode::<BlobId>(&entry.key).map_err(corrupt)?;
-            if !self.blobs.has(&id)? {
-                lacked.push(id);
-            }
-        }
-        Ok(lacked)
     }
 
     pub async fn readable(&self, id: &BlobId, time: u64) -> Result<bool> {
@@ -447,6 +447,7 @@ where
             height,
             time,
             recorder: self.recorder,
+            brings: self.brings,
             runs: Runs::Chain,
             clock: self.clock,
             kernel_from: self.kernel_from,
@@ -705,6 +706,7 @@ pub struct Snapshot<E> {
     pub(crate) schedule: crate::protocol::Schedule,
     pub(crate) pinned: Pinned,
     pub(crate) blobs: Blobs,
+    pub(crate) listing: Listing,
     pub(crate) retaining: Arc<Retaining>,
     pub(crate) loaded: Loaded,
     pub(crate) network: Vec<u8>,
@@ -725,6 +727,7 @@ impl<E> Clone for Snapshot<E> {
         Snapshot {
             pinned: self.pinned.clone(),
             blobs: self.blobs.clone(),
+            listing: self.listing,
             retaining: self.retaining.clone(),
             loaded: self.loaded.clone(),
             network: self.network.clone(),
@@ -753,12 +756,14 @@ where
             clock: None,
             meter: None,
             blobs: &self.blobs,
+            listing: self.listing,
             loaded: &self.loaded,
             network: &self.network,
             roles: &self.roles,
             preconfirmed: Some(&self.preconfirmed),
             schedule: self.schedule,
             recorder: None,
+            brings: None,
             layout_from: self.layout_from,
             reads_from: self.reads_from,
             preparation_responder: self.preparation_responder.clone(),
@@ -838,12 +843,90 @@ where
     }
 }
 
+struct Listed {
+    blobs: usize,
+    largest: usize,
+}
+
+fn list_lacked(
+    reads: &Reads,
+    blobs: &Blobs,
+    listing: Listing,
+    most_bytes: usize,
+) -> Result<Listed> {
+    let mut listed = Listed {
+        blobs: 0,
+        largest: 0,
+    };
+    let mut batch: Vec<BlobId> = Vec::new();
+    for row in reads.iter(BLOBS, b"", Some(namespace::LINES), false)? {
+        let (key, roster) = row?;
+        if !stowed::expects(&roster)? {
+            continue;
+        }
+        let id = abi::decode::<BlobId>(&key).map_err(corrupt)?;
+        if blobs.has(&id)? {
+            continue;
+        }
+        let past = (batch.len() + 1) * size_of::<BlobId>() > most_bytes;
+        if past {
+            blobs.lacks(listing, &batch)?;
+            batch.clear();
+        }
+        batch.push(id);
+        listed.blobs += 1;
+        listed.largest = listed.largest.max(batch.len());
+    }
+    blobs.list_lacked(listing, &batch)?;
+    Ok(listed)
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use abi::carrier::{Read, halo, valset};
     use abi::version::Version;
+    use abi::{BlobId, HashKind};
+    use blob::Blobs;
+    use state::{Storage, Writes};
 
-    use super::Reached;
+    use super::{BLOBS, Reached, list_lacked, namespace, stowed};
+
+    #[test]
+    fn the_roster_is_looked_through_in_batches_and_the_list_counts_only_once_it_is_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(&dir.path().join("state")).unwrap();
+        let blobs = Blobs::open(&dir.path().join("blobs")).unwrap();
+        let framed = |n: u32| blob::frame("file", &n.to_be_bytes()).unwrap();
+        let named = |n: u32| blob::id_of(HashKind::Sha256, &framed(n)).unwrap();
+        let no_block_reads = namespace::Body {
+            kind: "file".into(),
+            len: 4,
+            since: 7,
+        };
+        let let_go = stowed::uploaded("blobs", no_block_reads);
+        let rows = (0..1000).map(|n| (namespace::blob(&named(n)), Some(Vec::new())));
+        let rows = rows.chain([(namespace::blob(&named(1000)), Some(let_go))]);
+        let writes = Writes {
+            programs: BTreeMap::from([(BLOBS.to_owned(), rows.collect())]),
+            local: BTreeMap::new(),
+        };
+        storage.commit(7, &writes).unwrap();
+        blobs.write(&named(3), &framed(3)).unwrap();
+        let mut wanted: Vec<BlobId> = (0..1000).filter(|n| *n != 3).map(named).collect();
+        wanted.sort();
+
+        let listing = blobs.listing();
+        blobs.lacks(listing, &wanted[..10]).unwrap();
+        let cut = blobs.lacked_among(listing, None, u64::MAX).unwrap();
+        assert!(cut.is_none(), "a listing cut short is no list");
+        let most = 100 * size_of::<BlobId>();
+        let listed = list_lacked(&storage, &blobs, listing, most).unwrap();
+        assert_eq!((listed.blobs, listed.largest), (999, 100));
+        let page = blobs.lacked_among(listing, None, u64::MAX).unwrap();
+        assert_eq!(page.unwrap().ids, wanted);
+    }
 
     #[test]
     fn what_a_process_runs_is_read_only_where_the_network_takes_it() {

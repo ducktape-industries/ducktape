@@ -55,6 +55,19 @@ async fn a_query_runs_again_over_the_body_it_was_given() {
 }
 
 #[tokio::test]
+async fn a_read_that_waits_at_its_blobs_runs_again_over_the_body_it_was_given() {
+    let (id, framed) = chunk();
+    let gives = Given::of(Ok(Some(framed)));
+    let read = with_bodies(&gives, crate::offload_waiting, |lent| async move {
+        tokio::task::yield_now().await;
+        let kept = lent.get(&id).map(|framed| framed.len());
+        kept.ok_or(host::Error::BlobUnavailable(id))
+    });
+    assert_eq!(read.await.unwrap(), Ok(chunk().1.len()));
+    assert_eq!(gives.asked(), [id], "once");
+}
+
+#[tokio::test]
 async fn a_body_nothing_has_stays_unavailable_and_one_not_given_says_why() {
     let unavailable = |read| {
         matches!(

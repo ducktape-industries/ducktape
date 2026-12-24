@@ -30,7 +30,7 @@ use abi::{
 };
 use blob::contract::storage::STOWING;
 use blob::stows::Stows;
-use blob::{Blobs, Layered, Stage, Tidier};
+use blob::{Blobs, Layered, Listing, Stage, Tidier};
 use commonware_runtime::Spawner;
 use commonware_runtime::telemetry::metrics::{MetricsExt as _, histogram::Buckets};
 use commonware_storage::Context;
@@ -64,7 +64,7 @@ pub use reads::{ReadSet, Written, written};
 pub use runtime::OUT_OF_FUEL;
 pub use snapshot::{Queried, Reached, Snapshot, Source};
 pub use state::{LOCAL, Steps, Totals, Wrote};
-pub use unit::Places;
+pub use unit::{Bringing, Brings, Places};
 
 pub const STATE_DIR: &str = "state";
 pub const BLOBS_DIR: &str = "blobs";
@@ -429,6 +429,7 @@ where
 {
     store: Store<E>,
     blobs: Blobs,
+    listing: Listing,
     tidier: Tidier,
     network: Vec<u8>,
     parent: Option<Vec<u8>>,
@@ -442,6 +443,7 @@ where
     settled: Settled,
     hooked: Vec<ProgramId>,
     reading: Option<Recorder>,
+    brings: Option<Arc<dyn Brings>>,
     spent: Spent,
     clock: Clock,
     meter: Meter,
@@ -874,6 +876,7 @@ where
         let mut host = Host {
             protocol,
             store,
+            listing: blobs.listing(),
             blobs,
             tidier,
             network: genesis.network,
@@ -899,6 +902,7 @@ where
             settled: Settled::Stale,
             hooked: Vec::new(),
             reading: None,
+            brings: None,
         };
         let mut receipts = Vec::new();
         for entry in role_entries {
@@ -1140,9 +1144,10 @@ where
         } = protocol.activations()?;
         blobs.retention().opened(height);
         let tidier = tidier_of(&store, &blobs)?;
-        let host = Host {
+        let mut host = Host {
             protocol,
             store,
+            listing: blobs.listing(),
             blobs,
             tidier,
             network,
@@ -1168,9 +1173,10 @@ where
             settled: Settled::Stale,
             hooked: Vec::new(),
             reading: None,
+            brings: None,
         };
         host.index()?;
-        host.unlist_stale_lacks()?;
+        host.listing = host.listing_of_its_state()?;
         Ok(host)
     }
 
@@ -1243,18 +1249,19 @@ where
         Ok(())
     }
 
-    fn unlist_stale_lacks(&self) -> Result<()> {
+    fn listing_of_its_state(&self) -> Result<Listing> {
         let at = namespace::height(self.height()?);
         let listed = self
             .store
             .view(Vec::new())
             .get(LOCAL, namespace::LACKED_AT)?;
         if listed.as_ref() == Some(&at) {
-            return Ok(());
+            return Ok(self.blobs.listing());
         }
-        self.blobs.unlist_lacked()?;
+        let listing = self.blobs.unlist_lacked()?;
         let stamp = (namespace::LACKED_AT.to_vec(), Some(at));
-        Ok(self.store.storage().write_local([stamp])?)
+        self.store.storage().write_local([stamp])?;
+        Ok(listing)
     }
 
     fn sync_code(&mut self) -> Result<()> {
@@ -1290,11 +1297,13 @@ where
             clock: Some(&self.clock),
             meter: Some(&self.meter),
             blobs: &self.blobs,
+            listing: self.listing,
             loaded: &self.loaded,
             network: &self.network,
             roles: &self.roles,
             preconfirmed: None,
             recorder: self.reading.as_ref(),
+            brings: self.brings.as_deref(),
             schedule: self.protocol.schedule,
             layout_from: self.layout_from,
             reads_from: self.reads_from,
@@ -1344,6 +1353,7 @@ where
         Ok(Snapshot {
             pinned: self.store.pin()?,
             blobs: self.blobs.clone(),
+            listing: self.listing,
             retaining: Arc::new(self.blobs.hold(height, u64::MAX)),
             loaded: self.loaded.clone(),
             network: self.network.clone(),
@@ -1569,6 +1579,19 @@ where
 
     pub fn adopts_core(&self, writes: &Writes) -> Result<bool> {
         protocol::adopts_core(&self.view(Layer::Confirmed), writes)
+    }
+
+    /// Applies a block that waits at each blob it reads and this node lacks, and goes on from there
+    /// once `brings` has it. A lacked code still ends it: a block reads those before its first frame.
+    pub async fn apply_bringing(
+        &mut self,
+        block: Block,
+        brings: Arc<dyn Brings>,
+    ) -> Result<Applied> {
+        self.brings = Some(brings);
+        let applied = self.apply(block).await;
+        self.brings = None;
+        applied
     }
 
     pub async fn apply(&mut self, block: Block) -> Result<Applied> {

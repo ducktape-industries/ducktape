@@ -18,8 +18,10 @@ use state_proof::tree::Tree;
 
 use super::active::Active;
 use super::joined::Joined;
-use super::rows::{Header, Rows, Taken};
-use super::{Tuning, runtime};
+use super::rows::{Header, Index, Rows};
+use super::{Reopened, Tuning, runtime};
+use crate::keys::Keys;
+use crate::storage::Change;
 use crate::{Cut, Error, Family, Location, Op, Result, SyncTarget};
 
 pub type Log<E> = variable::Journal<Joined<E>, Op>;
@@ -33,7 +35,7 @@ pub struct Config {
 pub struct Engine<E: Context> {
     log: Log<E>,
     nodes: Nodes<E>,
-    active: Active,
+    active: Option<Active>,
     commit: Commit,
     root: Digest,
 }
@@ -73,14 +75,16 @@ pub struct Planned {
 }
 
 impl<E: Context> Engine<E> {
-    pub async fn open(context: E, config: Config, rows: Option<(Rows, Header)>) -> Result<Self> {
+    /// Opens the log and its tree as they were left, with no index: they serve, and take no block
+    /// before [Self::index].
+    pub async fn open(context: E, config: Config) -> Result<Self> {
         let log = committed_log(&context, config.log).await?;
         let leaves = Location::new(log.size());
         let files = Joined(context.child("merkle"));
         let nodes = Nodes::init_at_most(files, &Tree::new(), config.nodes, leaves).await?;
         let nodes = grown(nodes, &log).await?;
         let commit = last_commit(&log).await?;
-        Self::over(log, nodes, commit, rows).await
+        Self::over(log, nodes, commit)
     }
 
     pub async fn received(
@@ -115,7 +119,7 @@ impl<E: Context> Engine<E> {
             }
         };
         let nodes = nodes.prune(Location::new(log.bounds().start)).await?;
-        Self::over(log, nodes, commit, None).await
+        Self::over(log, nodes, commit)
     }
 
     pub async fn kept(
@@ -138,27 +142,54 @@ impl<E: Context> Engine<E> {
         Ok(Some(nodes.pinned_nodes_at(start).await?))
     }
 
-    async fn over(
-        log: Log<E>,
-        nodes: Nodes<E>,
-        commit: Commit,
-        rows: Option<(Rows, Header)>,
-    ) -> Result<Self> {
-        let bounds = log.bounds();
-        let reached = rows.filter(|(_, header)| (bounds.start..=bounds.end).contains(&header.size));
-        let (mut active, from) = match reached {
-            Some((rows, header)) => (Active::restored(rows, header)?, header.size),
-            None => (Active::from(bounds.start, *commit.floor)?, *commit.floor),
-        };
-        replay(&log, from, &mut active).await?;
+    fn over(log: Log<E>, nodes: Nodes<E>, commit: Commit) -> Result<Self> {
         let root = root(&nodes, commit.floor)?;
         Ok(Engine {
             log,
             nodes,
-            active,
+            active: None,
             commit,
             root,
         })
+    }
+
+    /// Brings the index in `rows` to the log's end a step at a time, and `keys` with it: on from
+    /// the size `header` names, or from nothing where the log does not go on from there.
+    pub async fn index(
+        &mut self,
+        rows: Rows,
+        header: Option<Header>,
+        mut keys: Option<Keys>,
+    ) -> Result<Reopened> {
+        let Range { start, end } = self.bounds();
+        let goes_on = header.filter(|header| start < header.size && header.size <= end);
+        if let Some(header) = goes_on {
+            let followed = match Active::restored(rows.clone(), header, start) {
+                Ok(active) => follow(&self.log, active, keys.as_mut()).await,
+                Err(error) => Err(error),
+            };
+            match followed {
+                Err(Error::Index(_)) => {}
+                followed => {
+                    self.active = Some(followed?);
+                    return Ok(Reopened::Persisted);
+                }
+            }
+        }
+        if let Some(keys) = &mut keys {
+            keys.clear()?;
+        }
+        let past = header.map(|header| header.size).filter(|size| *size > end);
+        let empty = Active::empty(rows, start, *self.commit.floor, past)?;
+        self.active = Some(follow(&self.log, empty, keys.as_mut()).await?);
+        Ok(match past {
+            Some(_) => Reopened::Short,
+            None => Reopened::Built,
+        })
+    }
+
+    fn active(&self) -> Result<&Active> {
+        self.active.as_ref().ok_or(Error::Unindexed)
     }
 
     pub fn root(&self) -> Digest {
@@ -177,20 +208,18 @@ impl<E: Context> Engine<E> {
         self.commit.metadata.as_deref()
     }
 
-    pub fn header(&self) -> Header {
-        self.active.header()
+    pub fn rows(&self) -> Option<&Index> {
+        self.active.as_ref().map(Active::index)
     }
 
-    pub fn indexed(&self) -> bool {
-        self.active.kept()
+    /// The size the index had reached where the log no longer reaches it.
+    pub fn past(&self) -> Option<u64> {
+        self.active.as_ref().and_then(Active::past)
     }
 
-    pub fn keep(&mut self, rows: &Rows) -> Result<Header> {
-        self.active.keep(rows)
-    }
-
-    pub fn take(&mut self, since: u64) -> Taken {
-        self.active.take(since)
+    pub fn persist(&mut self) -> Result<()> {
+        let active = self.active.as_mut().ok_or(Error::Unindexed)?;
+        active.write(Change::default(), true)
     }
 
     pub async fn plan(
@@ -199,12 +228,13 @@ impl<E: Context> Engine<E> {
         metadata: Vec<u8>,
     ) -> Result<Planned> {
         let base = self.log.size();
+        let index = self.active()?;
         let keys: BTreeSet<Digest> = writes.keys().copied().collect();
-        let located = self.active.locate(&self.log, &keys).await?;
+        let located = index.locate(&self.log, &keys).await?;
         let steps = located.len() + 1;
         let mut ops = Vec::new();
         let mut moves = BTreeMap::new();
-        let mut active = self.active.keys();
+        let mut active = index.keys();
         for (from, key) in located {
             let written = writes.remove(&key).flatten();
             let to = written.is_some().then_some(base + ops.len() as u64);
@@ -232,7 +262,7 @@ impl<E: Context> Engine<E> {
         }
         let floor = match active {
             0 => base + ops.len() as u64,
-            _ => self.raised(steps, &mut ops, &mut moves).await?,
+            _ => self.raised(index, steps, &mut ops, &mut moves).await?,
         };
         let commit = Commit {
             metadata: Some(metadata),
@@ -250,6 +280,7 @@ impl<E: Context> Engine<E> {
 
     async fn raised(
         &self,
+        active: &Active,
         steps: usize,
         ops: &mut Vec<Op>,
         moves: &mut BTreeMap<Digest, Moved>,
@@ -259,7 +290,7 @@ impl<E: Context> Engine<E> {
         let mut floor = *self.commit.floor;
         let mut left = steps;
         while left > 0 {
-            let hinted: Vec<u64> = self.active.hinted(floor).take(left).collect();
+            let hinted: Vec<u64> = active.hinted(floor).take(left).collect();
             let Some(last) = hinted.last() else {
                 break;
             };
@@ -269,7 +300,7 @@ impl<E: Context> Engine<E> {
                 let Op::Update(key, value) = op else {
                     continue;
                 };
-                let still = !moves.contains_key(&key) && self.active.holds(&key, at)?;
+                let still = !moves.contains_key(&key) && active.holds(&key, at)?;
                 if !still {
                     continue;
                 }
@@ -300,11 +331,12 @@ impl<E: Context> Engine<E> {
         (self.log, _) = self.log.append_many(Many::Flat(&planned.ops)).await?;
         self.nodes = self.nodes.apply_batch(&planned.nodes)?;
         let size = self.log.size();
-        self.active.extend_to(size);
+        let active = self.active.as_mut().ok_or(Error::Unindexed)?;
+        active.extend_to(size);
         for (key, moved) in &planned.moves {
-            self.active.moved(key, moved.from, moved.to)?;
+            active.moved(key, moved.from, moved.to)?;
         }
-        self.active.committed(size - 1);
+        active.committed(size - 1);
         self.root = root(&self.nodes, planned.commit.floor)?;
         self.commit = planned.commit;
         Ok(self)
@@ -330,7 +362,9 @@ impl<E: Context> Engine<E> {
         (self.log, _) = self.log.prune(to).await?;
         let start = Location::new(self.log.bounds().start);
         self.nodes = self.nodes.prune(start).await?;
-        self.active.prune(*start);
+        if let Some(active) = &mut self.active {
+            active.prune(*start);
+        }
         Ok(self)
     }
 
@@ -483,33 +517,39 @@ fn root<E: Context>(nodes: &Nodes<E>, floor: Location) -> Result<Digest> {
     Ok(nodes.root(&Tree::new(), inactive)?)
 }
 
-async fn replay<E: Context>(log: &Log<E>, from: u64, active: &mut Active) -> Result<()> {
-    let end = log.size();
-    active.extend_to(end);
-    if from == end {
-        return Ok(());
-    }
-    let buffer = Tuning::default().replay_buffer;
+async fn follow<E: Context>(
+    log: &Log<E>,
+    mut active: Active,
+    mut keys: Option<&mut Keys>,
+) -> Result<Active> {
+    let (from, end) = (active.size(), log.size());
+    let tuning = Tuning::default();
+    let page = tuning.sync_apply_batch.get() as usize;
     let read = log
-        .replay(from..end, buffer, ReadOptions::default())
+        .replay(from..end, tuning.replay_buffer, ReadOptions::default())
         .await?;
     let mut read = pin!(read);
     while let Some(batch) = read.next().await {
-        for (at, op) in batch? {
-            let (key, to) = match op {
-                Op::Update(key, _) => (key, Some(at)),
-                Op::Delete(key) => (key, None),
-                Op::Commit(..) => {
-                    active.committed(at);
-                    continue;
-                }
-            };
-            let located = active.locate(log, &BTreeSet::from([key])).await?;
-            let from = located.into_keys().next();
-            active.moved(&key, from, to)?;
+        let batch = batch?;
+        for (start, ops) in (batch.start..).step_by(page).zip(batch.items.chunks(page)) {
+            let keys = keys.as_deref_mut();
+            active.follow(log, start, ops, keys).await?;
+        }
+        if active.size() < end {
+            active.write(staged(&mut keys, false), false)?;
         }
     }
-    Ok(())
+    let rests_until_the_next_block = keys.is_none() && active.named();
+    if !rests_until_the_next_block {
+        active.write(staged(&mut keys, true), true)?;
+    }
+    Ok(active)
+}
+
+fn staged(keys: &mut Option<&mut Keys>, at_the_end: bool) -> Change {
+    keys.as_mut()
+        .map(|keys| keys.staged(at_the_end))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

@@ -6,6 +6,7 @@ use borsh::{BorshDeserialize, BorshSerialize};
 use commonware_runtime::Spawner;
 
 use crate::commitment::Commitment;
+use crate::storage::Change;
 use crate::{Context, Cut, Error, Result, Storage, commitment_name};
 
 const REACHED: &[u8] = b"\xffreached";
@@ -48,10 +49,8 @@ where
 {
     let mut witness = Witness::read(storage, name)?;
     witness.programs.extend(behind.programs.iter().cloned());
-    storage.write_rows(
-        vec![(REACHED.to_vec(), stored::encode(&witness))],
-        Vec::new(),
-    )?;
+    let row = (REACHED.to_vec(), stored::encode(&witness));
+    storage.write_rows(Change::puts(vec![row]))?;
     for Reached { program, .. } in &behind.programs {
         let context = context.child("behind").with_attribute("program", program);
         Commitment::cut_back(&context, &commitment_name(name, program), behind.at).await?;
@@ -96,7 +95,7 @@ impl Witness {
             }
         }
         if at >= last {
-            storage.write_rows(Vec::new(), vec![REACHED.to_vec()])?;
+            storage.write_rows(Change::deletes(vec![REACHED.to_vec()]))?;
             self.programs.clear();
         }
         Ok(())

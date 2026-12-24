@@ -1,6 +1,7 @@
 mod behind;
 mod commitment;
 mod damage;
+mod keys;
 mod overlay;
 mod place;
 mod receiving;
@@ -8,12 +9,12 @@ mod storage;
 mod sync;
 mod view;
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use abi::{ProgramId, ProgramRoot, Root};
 use borsh::{BorshDeserialize, BorshSerialize};
-use commonware_runtime::{Clock, Spawner};
+use commonware_runtime::Spawner;
 use commonware_storage::Context;
 
 use behind::Witness;
@@ -23,6 +24,7 @@ pub use commitment::{
     Steps, Tuning, digest, partition_prefix,
 };
 pub use damage::damage;
+use keys::Keys;
 pub use overlay::{Checkpoint, Entry, Overlay, Slot};
 pub use place::{commitments, discard, unreadable};
 pub use receiving::Receiving;
@@ -41,6 +43,8 @@ pub enum Error {
     Sync(String),
     #[error("the commitment of {0} was lost to a failed apply")]
     Lost(String),
+    #[error("a commitment takes no block before a store opens or adopts it")]
+    Unindexed,
     #[error("the task opening the commitment of {program} ended without opening it: {source}")]
     Unopened {
         program: ProgramId,
@@ -137,7 +141,7 @@ pub fn commitment_name(store: &str, program: &str) -> String {
 /// What a store that adopts again goes on from: how far each program's keys were adopted, and the
 /// files its commitments hold open.
 pub struct Adoption<E: Context> {
-    adopted: BTreeMap<ProgramId, Adopted>,
+    adopted: BTreeMap<ProgramId, u64>,
     replaced: BTreeSet<ProgramId>,
     pub files: BTreeMap<ProgramId, Files<E>>,
 }
@@ -150,10 +154,6 @@ impl<E: Context> Default for Adoption<E> {
             files: BTreeMap::new(),
         }
     }
-}
-
-struct Adopted {
-    end: u64,
 }
 
 impl<E: Context> Adoption<E> {
@@ -173,45 +173,6 @@ impl Indexes {
     pub fn of(&self, program: &str) -> Index {
         Index::of(&self.reads, &commitment_name(&self.name, program))
     }
-}
-
-async fn deleted_by_digest<E>(
-    storage: &Storage,
-    program: &str,
-    earlier: &Index,
-    end: u64,
-    commitment: &Commitment<E>,
-    unnamed: HashSet<commonware_cryptography::sha256::Digest>,
-    keys: &mut BTreeMap<Vec<u8>, Slot>,
-) -> Result<()>
-where
-    E: Context + Spawner,
-{
-    let mut unheld = HashSet::new();
-    for name in unnamed {
-        match commitment.named(earlier, end, &name).await? {
-            Some(key) => {
-                keys.entry(key).or_insert(None);
-            }
-            None => {
-                unheld.insert(name);
-            }
-        }
-    }
-    if unheld.is_empty() {
-        return Ok(());
-    }
-    for entry in storage.iter(program, b"", None, false)? {
-        if unheld.is_empty() {
-            break;
-        }
-        let (key, _) = entry?;
-        let deleted = unheld.remove(&digest(&key));
-        if deleted {
-            keys.entry(key).or_insert(None);
-        }
-    }
-    Ok(())
 }
 
 pub struct Store<E>
@@ -249,6 +210,7 @@ where
         store.commitments = store
             .open_commitments(programs.into_iter().collect(), fresh)
             .await?;
+        store.index_commitments().await?;
         Box::pin(store.reconcile()).await?;
         store.whole()?;
         Ok(store)
@@ -277,18 +239,13 @@ where
     }
 
     fn whole(&mut self) -> Result<()> {
-        if let Some(at) = self.storage.height()? {
-            self.reaches_its_logs(at)?;
-        }
-        for (program, commitment) in &mut self.commitments {
-            let (size, recorded) = (commitment.size()?, commitment.recorded());
-            if size < recorded {
+        for (program, commitment) in &self.commitments {
+            if let Some(reached) = commitment.past()? {
+                let size = commitment.size()?;
                 return Err(Error::Cut(Cut(format!(
-                    "the op log of {program} ends at {size}, before the {recorded} it had reached"
+                    "the op log of {program} ends at {size}, before the {reached} it had reached"
                 ))));
             }
-            let name = commitment_name(&self.name, program);
-            commitment.attach(Rows::of(&self.storage, &name))?;
         }
         self.witness = Witness::read(&self.storage, &self.name)?;
         match self.storage.height()? {
@@ -308,39 +265,38 @@ where
         programs: BTreeSet<ProgramId>,
         fresh: bool,
     ) -> Result<BTreeMap<ProgramId, Commitment<E>>> {
-        let opening: Vec<_> = programs
-            .into_iter()
-            .map(|program| {
-                let context = self.context(&program);
-                let name = commitment_name(&self.name, &program);
-                let rows = Rows::of(&self.storage, &name);
-                let id = program.clone();
-                let storage = self.storage.clone();
-                let thread = self.context.child("opening").dedicated();
-                let task = thread.spawn(move |clock| async move {
-                    if fresh {
-                        storage.recount(&id)?;
-                    }
-                    open_commitment(&clock, context, &id, &name, rows, fresh).await
-                });
-                (program, task)
-            })
-            .collect();
-        let mut outcomes = Vec::with_capacity(opening.len());
-        for (program, task) in opening {
-            let outcome = match task.await {
-                Ok(outcome) => outcome,
-                Err(source) => Err(Error::Unopened {
-                    program: program.clone(),
-                    source,
-                }),
+        let opening = programs.into_iter().map(|program| {
+            let context = self.context(&program);
+            let name = commitment_name(&self.name, &program);
+            let rows = Rows::of(&self.storage, &name);
+            let storage = self.storage.clone();
+            let id = program.clone();
+            let opened = async move {
+                if fresh {
+                    storage.recount(&id)?;
+                }
+                open_commitment(context, &id, &name, rows, fresh).await
             };
-            outcomes.push((program, outcome));
+            (program, opened)
+        });
+        each(&self.context, opening).await
+    }
+
+    /// Takes each commitment's index on to the end of its log, once no log is known to end past the
+    /// store's block. A store that refuses its logs has written nothing of what they hold past it,
+    /// so they can still be cut back to that block.
+    async fn index_commitments(&mut self) -> Result<()> {
+        if let Some(at) = self.storage.height()? {
+            self.reaches_its_logs(at)?;
         }
-        outcomes
-            .into_iter()
-            .map(|(program, outcome)| outcome.map(|commitment| (program, commitment)))
-            .collect()
+        let opened = std::mem::take(&mut self.commitments);
+        let indexing = opened.into_iter().map(|(program, commitment)| {
+            let rows = Rows::of(&self.storage, &commitment_name(&self.name, &program));
+            let indexed = indexed(program.clone(), commitment, rows);
+            (program, indexed)
+        });
+        self.commitments = each(&self.context, indexing).await?;
+        Ok(())
     }
 
     pub async fn adopt_from(
@@ -351,80 +307,43 @@ where
         commitments: BTreeMap<ProgramId, Commitment<E>>,
         adoption: &mut Adoption<E>,
     ) -> Result<Store<E>> {
-        let first = adoption.adopted.is_empty();
-        let mut earlier = std::mem::take(&mut adoption.adopted);
         let started = Instant::now();
-        let reads = commitments.iter().map(|(program, commitment)| {
-            let end = earlier.remove(program).map(|adopted| adopted.end);
-            let storage = &storage;
-            let index = Index::of(storage, &commitment_name(name, program));
-            async move {
-                let changed = match end {
-                    Some(end) => commitment
-                        .changes(end)
-                        .await?
-                        .map(|(keys, unnamed)| (keys, unnamed, end)),
-                    None => None,
-                };
-                let (keys, whole) = match changed {
-                    Some((mut keys, unnamed, end)) => {
-                        deleted_by_digest(
-                            storage, program, &index, end, commitment, unnamed, &mut keys,
-                        )
-                        .await?;
-                        (keys, false)
-                    }
-                    None => (commitment.indexed().await?, true),
-                };
-                if whole {
-                    tracing::info!(
-                        target: "ducktape::state",
-                        event = "state_indexed",
-                        program = program.as_str(),
-                        keys = keys.len(),
-                        "the node read every key of a synced program's commitment"
-                    );
-                }
-                Ok::<_, Error>((program, keys, whole, commitment.size()?))
-            }
+        let mut earlier = std::mem::take(&mut adoption.adopted);
+        storage.unmark()?;
+        if earlier.is_empty() {
+            storage.empty()?;
+        }
+        let adopting = commitments.into_iter().map(|(program, commitment)| {
+            let from = earlier.remove(&program);
+            let rows = Rows::of(&storage, &commitment_name(name, &program));
+            let adopted = adopted(storage.clone(), program.clone(), commitment, rows, from);
+            (program, adopted)
         });
-        let reads = futures::future::try_join_all(reads).await?;
-        let read_ms = started.elapsed().as_millis();
-        let mut writes = Writes::default();
-        let mut replaced = BTreeSet::new();
-        for (program, keys, whole, end) in reads {
-            if whole {
+        let adopting: Vec<_> = adopting.collect();
+        for program in earlier.keys() {
+            storage.clear(program)?;
+            Rows::of(&storage, &commitment_name(name, program)).clear()?;
+        }
+        let adopted = each(&context, adopting).await?;
+        storage.mark(height)?;
+        let mut replaced: BTreeSet<ProgramId> = earlier.into_keys().collect();
+        let mut commitments = BTreeMap::new();
+        for (program, (commitment, reopened)) in adopted {
+            if reopened != Reopened::Persisted {
                 replaced.insert(program.clone());
             }
-            writes.programs.insert(program.clone(), keys);
-            adoption.adopted.insert(program.clone(), Adopted { end });
-        }
-        replaced.extend(earlier.into_keys());
-        let keys: usize = writes.programs.values().map(BTreeMap::len).sum();
-        for program in commitments.keys() {
-            Rows::of(&storage, &commitment_name(name, program)).forget()?;
-        }
-        let installing = Instant::now();
-        if first {
-            storage.install(height, &writes)?;
-        } else {
-            storage.advance(height, &writes, &replaced)?;
+            commitments.insert(program, commitment);
         }
         tracing::info!(
             target: "ducktape::state",
             event = "state_adopted",
             height,
             programs = commitments.len(),
-            keys,
-            read_ms,
-            install_ms = installing.elapsed().as_millis(),
+            rewritten = replaced.len(),
+            elapsed_ms = started.elapsed().as_millis(),
             "the node wrote the synced commitments' keys into its store"
         );
         adoption.replaced = replaced;
-        let mut commitments = commitments;
-        for (program, commitment) in commitments.iter_mut() {
-            commitment.attach(Rows::of(&storage, &commitment_name(name, program)))?;
-        }
         let mut store = Store {
             context,
             name: name.to_owned(),
@@ -444,15 +363,9 @@ where
         }
         let name = commitment_name(&self.name, program);
         let rows = Rows::of(&self.storage, &name);
-        let commitment = open_commitment(
-            &self.context,
-            self.context(program),
-            program,
-            &name,
-            rows,
-            true,
-        )
-        .await?;
+        let context = self.context(program);
+        let opened = open_commitment(context, program, &name, rows.clone(), true).await?;
+        let commitment = indexed(program.to_owned(), opened, rows).await?;
         self.storage.recount(program)?;
         self.commitments.insert(program.to_owned(), commitment);
         Ok(())
@@ -542,7 +455,7 @@ where
         let mut adoption = Adoption::default();
         for (program, commitment) in std::mem::take(&mut self.commitments) {
             let end = commitment.size()?;
-            adoption.adopted.insert(program.clone(), Adopted { end });
+            adoption.adopted.insert(program.clone(), end);
             adoption.files.insert(program, commitment.into_files()?);
         }
         Ok(adoption)
@@ -653,8 +566,67 @@ pub struct Wrote {
     pub slowest: Option<(ProgramId, Steps)>,
 }
 
+/// Runs each program's task on a thread of its own and waits for them all.
+async fn each<E, T, F>(
+    context: &E,
+    tasks: impl IntoIterator<Item = (ProgramId, F)>,
+) -> Result<BTreeMap<ProgramId, T>>
+where
+    E: Context + Spawner,
+    T: Send + 'static,
+    F: Future<Output = Result<T>> + Send + 'static,
+{
+    let running: Vec<_> = tasks
+        .into_iter()
+        .map(|(program, task)| {
+            let thread = context.child("opening").dedicated();
+            (program, thread.spawn(move |_| task))
+        })
+        .collect();
+    let mut outcomes = Vec::with_capacity(running.len());
+    for (program, task) in running {
+        let outcome = match task.await {
+            Ok(outcome) => outcome,
+            Err(source) => Err(Error::Unopened {
+                program: program.clone(),
+                source,
+            }),
+        };
+        outcomes.push((program, outcome));
+    }
+    outcomes
+        .into_iter()
+        .map(|(program, outcome)| outcome.map(|opened| (program, opened)))
+        .collect()
+}
+
+async fn adopted<E>(
+    storage: Storage,
+    program: ProgramId,
+    mut commitment: Commitment<E>,
+    rows: Rows,
+    from: Option<u64>,
+) -> Result<(Commitment<E>, Reopened)>
+where
+    E: Context + Spawner,
+{
+    let started = Instant::now();
+    let keys = Keys::of(&storage, &program)?;
+    let reopened = commitment.adopt(rows, keys, from).await?;
+    let counted = storage.counted(&program)?;
+    tracing::info!(
+        target: "ducktape::state",
+        event = "state_indexed",
+        program = program.as_str(),
+        whole = reopened != Reopened::Persisted,
+        keys = counted.map(|totals| totals.keys),
+        elapsed_ms = started.elapsed().as_millis(),
+        "the node wrote a synced program's keys and their index into its store"
+    );
+    Ok((commitment, reopened))
+}
+
 async fn open_commitment<E>(
-    clock: &impl Clock,
     context: E,
     program: &str,
     name: &str,
@@ -664,20 +636,41 @@ async fn open_commitment<E>(
 where
     E: Context + Spawner,
 {
+    let clock = context.child("clock");
     let started = clock.current();
     if fresh {
         Commitment::destroy_named(&context, name).await?;
         rows.clear()?;
     }
-    let (commitment, reopened) = Box::pin(Commitment::reopen(context, name, rows)).await?;
+    let commitment = Box::pin(Commitment::open(context, name)).await?;
     let elapsed = clock.current().duration_since(started).unwrap_or_default();
     tracing::info!(
         target: "ducktape::state",
         event = "commitment_opened",
         program,
-        index = reopened.name(),
         elapsed_ms = elapsed.as_millis(),
         "the node opened a program's commitment"
+    );
+    Ok(commitment)
+}
+
+async fn indexed<E>(
+    program: ProgramId,
+    mut commitment: Commitment<E>,
+    rows: Rows,
+) -> Result<Commitment<E>>
+where
+    E: Context + Spawner,
+{
+    let started = Instant::now();
+    let reopened = Box::pin(commitment.index(rows)).await?;
+    tracing::info!(
+        target: "ducktape::state",
+        event = "commitment_indexed",
+        program = program.as_str(),
+        index = reopened.name(),
+        elapsed_ms = started.elapsed().as_millis(),
+        "the node took a program's index on to the end of its log"
     );
     Ok(commitment)
 }

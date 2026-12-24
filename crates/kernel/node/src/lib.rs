@@ -7,6 +7,7 @@ mod verified;
 use std::collections::BTreeMap;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::Path;
+use std::sync::Arc;
 
 use abi::Receipt;
 use abi::{BlobId, Origin, ProgramId, Refusal, kernel::validators};
@@ -14,7 +15,7 @@ use commonware_cryptography::Digestible as _;
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
 use host::protocol::Recovery;
-use host::{Applied, Genesis, Host, Layer, Snapshot, Submission, SubmissionId, Tip};
+use host::{Applied, Brings, Genesis, Host, Layer, Snapshot, Submission, SubmissionId, Tip};
 use state::{Commitment, Storage, View};
 
 pub use chain_frame::{admissible, block, frame, played};
@@ -307,6 +308,23 @@ where
     }
 
     pub async fn apply(&mut self, block: &Block) -> Result<Sequenced> {
+        self.sequenced(block, None).await
+    }
+
+    /// Applies a block as [`Host::apply_bringing`] does.
+    pub async fn apply_bringing(
+        &mut self,
+        block: &Block,
+        brings: Arc<dyn Brings>,
+    ) -> Result<Sequenced> {
+        self.sequenced(block, Some(brings)).await
+    }
+
+    async fn sequenced(
+        &mut self,
+        block: &Block,
+        brings: Option<Arc<dyn Brings>>,
+    ) -> Result<Sequenced> {
         let tip = self.host.tip()?;
         let is_the_tip = block.height == tip.height && block.digest().0 == tip.id;
         let is_below_the_tip = block.height < tip.height;
@@ -327,15 +345,16 @@ where
                 (Carried { frame, id }, submission)
             })
             .unzip();
-        let applied = self
-            .host
-            .apply(host::Block {
-                height: block.height,
-                id: block.digest().0,
-                time: block.time,
-                submissions,
-            })
-            .await?;
+        let block = host::Block {
+            height: block.height,
+            id: block.digest().0,
+            time: block.time,
+            submissions,
+        };
+        let applied = match brings {
+            Some(brings) => self.host.apply_bringing(block, brings).await?,
+            None => self.host.apply(block).await?,
+        };
         for unbegun in applied.unbegun.iter().rev() {
             carried.remove(*unbegun);
         }

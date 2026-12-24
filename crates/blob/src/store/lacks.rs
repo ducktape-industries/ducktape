@@ -6,34 +6,48 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use abi::BlobId;
 
-use super::Result;
 use super::rows::Shared;
 use super::segments::{ROW_LACKED, ROW_LACKS_LISTED};
+use super::{Error, Result};
+
+/// Which state the list is of. A state's readers are given one as the state is opened, and list what it
+/// lacks with it. It ends as the list is begun again for another state: a reader that still holds the
+/// one before would add that one's blobs to the list, and say that it is whole.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Listing(u64);
 
 pub(super) struct Lacks {
     rows: Shared,
-    turn: Mutex<()>,
+    listing: Mutex<Listing>,
 }
 
 /// One writer's turn at the list. What the store holds is looked up within it: a row that says a blob
 /// is lacked would be taken off by whoever saw it held before.
 pub(super) struct Turn<'a> {
     rows: &'a Shared,
-    _alone: MutexGuard<'a, ()>,
+    listing: MutexGuard<'a, Listing>,
 }
 
 impl Lacks {
     pub(super) fn new(rows: Shared) -> Lacks {
         Lacks {
             rows,
-            turn: Mutex::default(),
+            listing: Mutex::default(),
         }
     }
 
     pub(super) fn turn(&self) -> Turn<'_> {
         Turn {
             rows: &self.rows,
-            _alone: self.turn.lock().unwrap_or_else(PoisonError::into_inner),
+            listing: self.listing.lock().unwrap_or_else(PoisonError::into_inner),
+        }
+    }
+
+    pub(super) fn turn_of(&self, listing: Listing) -> Result<Turn<'_>> {
+        let turn = self.turn();
+        match turn.listing() == listing {
+            true => Ok(turn),
+            false => Err(Error::Replaced),
         }
     }
 
@@ -54,6 +68,10 @@ impl Lacks {
 }
 
 impl Turn<'_> {
+    pub(super) fn listing(&self) -> Listing {
+        *self.listing
+    }
+
     pub(super) fn holds(&self, id: &BlobId) -> Result<bool> {
         self.rows.has(&row(id))
     }
@@ -64,13 +82,11 @@ impl Turn<'_> {
         self.rows.store(rows.chain([listed]))
     }
 
-    pub(super) fn unlist(&self) -> Result<()> {
-        let unlisted = (ROW_LACKS_LISTED.to_vec(), None);
-        let rows = self
-            .rows
-            .range(&[ROW_LACKED], &[ROW_LACKED + 1], None, false)?;
-        let rows = rows.into_iter().map(|(row, _)| (row, None));
-        self.rows.store([unlisted].into_iter().chain(rows))
+    pub(super) fn unlist(&mut self) -> Result<Listing> {
+        self.listing.0 += 1;
+        self.rows.store([(ROW_LACKS_LISTED.to_vec(), None)])?;
+        self.rows.clear_stored(&[ROW_LACKED], &[ROW_LACKED + 1])?;
+        Ok(self.listing())
     }
 
     pub(super) fn move_rows(&self, on: &[BlobId], off: &[BlobId]) -> Result<()> {

@@ -5,7 +5,17 @@ use std::{collections::BTreeMap, num::NonZeroU64, ops::Range};
 use abi::{Entry, Root};
 use commonware_cryptography::sha256::Digest;
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
-use state::{Adoption, Commitment, Error, Op, Storage, Store, commitment_name, digest};
+use state::{Adoption, Commitment, Error, Op, Rows, Storage, Store, commitment_name, digest};
+
+async fn indexed(
+    context: deterministic::Context,
+    storage: &Storage,
+    name: &str,
+) -> Commitment<deterministic::Context> {
+    let rows = Rows::of(storage, name);
+    let (commitment, _) = Commitment::reopen(context, name, rows).await.unwrap();
+    commitment
+}
 
 fn writes(height: u64) -> BTreeMap<Vec<u8>, Option<Vec<u8>>> {
     (0..32u64)
@@ -21,9 +31,9 @@ fn writes(height: u64) -> BTreeMap<Vec<u8>, Option<Vec<u8>>> {
 #[test]
 fn a_cut_resumes_at_the_next_operation_and_adopts_the_held_root() {
     deterministic::Runner::default().start(|context| async move {
-        let mut source = Commitment::open(context.child("source"), "source")
-            .await
-            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(dir.path()).unwrap();
+        let mut source = indexed(context.child("source"), &storage, "source").await;
         for height in 0..128 {
             source.apply(height, &writes(height)).await.unwrap();
         }
@@ -107,9 +117,9 @@ fn a_cut_resumes_at_the_next_operation_and_adopts_the_held_root() {
 #[test]
 fn an_altered_operation_is_refused_instead_of_becoming_an_adoptable_commitment() {
     deterministic::Runner::default().start(|context| async move {
-        let mut source = Commitment::open(context.child("source"), "source")
-            .await
-            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(dir.path()).unwrap();
+        let mut source = indexed(context.child("source"), &storage, "source").await;
         source.apply(0, &writes(0)).await.unwrap();
         let serving = source.serving();
         let target = serving.target.clone();
@@ -145,9 +155,9 @@ fn an_altered_operation_is_refused_instead_of_becoming_an_adoptable_commitment()
 #[test]
 fn a_dropped_tail_is_refused_before_building_the_database() {
     deterministic::Runner::default().start(|context| async move {
-        let mut source = Commitment::open(context.child("source"), "source")
-            .await
-            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(dir.path()).unwrap();
+        let mut source = indexed(context.child("source"), &storage, "source").await;
         source.apply(0, &writes(0)).await.unwrap();
         let serving = source.serving();
         let target = serving.target.clone();
@@ -172,9 +182,9 @@ fn a_dropped_tail_is_refused_before_building_the_database() {
 #[test]
 fn an_untrusted_target_root_is_refused() {
     deterministic::Runner::default().start(|context| async move {
-        let mut source = Commitment::open(context.child("source"), "source")
-            .await
-            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(dir.path()).unwrap();
+        let mut source = indexed(context.child("source"), &storage, "source").await;
         source.apply(0, &writes(0)).await.unwrap();
         let serving = source.serving();
         let mut target = serving.target.clone();
@@ -214,12 +224,10 @@ async fn applied_past(source: &mut Commitment<deterministic::Context>, end: u64)
 #[test]
 fn a_sync_goes_on_in_open_files_while_readers_hold_them() {
     deterministic::Runner::default().start(|context| async move {
-        let mut source = Commitment::open(context.child("source"), "source")
-            .await
-            .unwrap();
-        let mut other = Commitment::open(context.child("other"), "other")
-            .await
-            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(dir.path()).unwrap();
+        let mut source = indexed(context.child("source"), &storage, "source").await;
+        let mut other = indexed(context.child("other"), &storage, "other").await;
         applied(&mut source, 0..8).await;
         applied(&mut other, 100..101).await;
         let mut synced = Commitment::sync_from(

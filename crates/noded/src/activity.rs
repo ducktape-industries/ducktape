@@ -12,7 +12,7 @@ use std::sync::mpsc;
 
 use abi::AccountNumber;
 use abi::hook::Record;
-use abi::{Entry, Outcome, Receipt, Refusal, reason};
+use abi::{Entry, Outcome, Receipt, Refusal, Scan, reason};
 use borsh::{BorshDeserialize, BorshSerialize};
 use disk::Table;
 use fluent31::{Options, Snapshot, WriteBatch};
@@ -47,9 +47,12 @@ pub(crate) struct Lag {
     pub(crate) epoch: u64,
 }
 
+/// Answers a page of the rows a seed holds, as the scan asks.
+type Paged = Box<dyn Fn(&Scan) -> Result<Vec<Entry>>>;
+
 pub(crate) struct Seed {
     pub(crate) height: u64,
-    pub(crate) rows: Vec<Entry>,
+    pub(crate) rows: Paged,
 }
 
 enum Event {
@@ -210,7 +213,21 @@ impl Writer {
         if let Some(span) = span_at(&self.db, &snapshot)? {
             return Ok(span);
         }
-        seeded(&self.db, seed()?)
+        let Seeded {
+            span,
+            rows,
+            largest_batch,
+        } = seeded(&self.db, seed()?, options().memtable_size)?;
+        tracing::info!(
+            target: "ducktape::activity",
+            event = "activity_seeded",
+            height = span.height,
+            from = span.from,
+            rows,
+            largest_batch,
+            "the activity index opened"
+        );
+        Ok(span)
     }
 
     fn took(&self, block: Block) -> Flow {
@@ -454,34 +471,94 @@ fn counted(db: &Table, key: &[u8]) -> Result<u64> {
     decoded(&bytes)
 }
 
-fn seeded(db: &Table, seed: Seed) -> Result<Indexed> {
-    let kept: Vec<Entry> = seed
-        .rows
-        .into_iter()
-        .filter(|entry| TABLES.iter().any(|table| entry.key.starts_with(table)))
-        .collect();
-    let oldest = kept.iter().filter_map(|entry| framed_at(&entry.key)).min();
+struct Seeded {
+    span: Indexed,
+    rows: u64,
+    largest_batch: usize,
+}
+
+/// A seeding takes the seed a page at a time into batches of about `bound` bytes. The span comes last and
+/// is what says the index holds its seed, so one cut before it is cleared and taken again.
+fn seeded(db: &Table, seed: Seed, bound: usize) -> Result<Seeded> {
+    let mut batches = Batches::of(db, bound);
+    for row in db.iter(None, None, false)? {
+        batches.delete(row?.0)?;
+    }
+    let mut from = seed.height + 1;
+    let mut rows: u64 = 0;
+    for table in TABLES {
+        let mut scan = Scan::prefix(table).limit(u64::from(MOST_LISTED));
+        loop {
+            let page = (seed.rows)(&scan)?;
+            let Some(last) = page.last() else {
+                break;
+            };
+            scan = scan.after(&last.key);
+            rows += page.len() as u64;
+            for Entry { key, value } in page {
+                from = from.min(framed_at(&key).unwrap_or(from));
+                batches.put(key, value)?;
+            }
+        }
+    }
     let span = Indexed {
-        from: oldest.unwrap_or(seed.height + 1),
+        from,
         height: seed.height,
     };
-    let rows = kept.len();
-    let mut batch = WriteBatch::new();
-    for entry in kept {
-        batch.put(entry.key, entry.value);
-    }
-    batch.put(HEIGHT, abi::encode(&span.height));
-    batch.put(FROM, abi::encode(&span.from));
-    db.write(batch)?;
-    tracing::info!(
-        target: "ducktape::activity",
-        event = "activity_seeded",
-        height = span.height,
-        from = span.from,
+    batches.put(HEIGHT.to_vec(), abi::encode(&span.height))?;
+    batches.put(FROM.to_vec(), abi::encode(&span.from))?;
+    Ok(Seeded {
+        span,
         rows,
-        "the activity index opened"
-    );
-    Ok(span)
+        largest_batch: batches.end()?,
+    })
+}
+
+struct Batches<'a> {
+    db: &'a Table,
+    bound: usize,
+    batch: WriteBatch,
+    bytes: usize,
+    largest: usize,
+}
+
+impl<'a> Batches<'a> {
+    fn of(db: &'a Table, bound: usize) -> Self {
+        Batches {
+            db,
+            bound,
+            batch: WriteBatch::new(),
+            bytes: 0,
+            largest: 0,
+        }
+    }
+
+    fn put(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<()> {
+        let bytes = key.len() + value.len();
+        self.batch.put(key, value);
+        self.took(bytes)
+    }
+
+    fn delete(&mut self, key: Vec<u8>) -> Result<()> {
+        let bytes = key.len();
+        self.batch.delete(key);
+        self.took(bytes)
+    }
+
+    fn took(&mut self, bytes: usize) -> Result<()> {
+        self.bytes += bytes;
+        self.largest = self.largest.max(self.bytes);
+        if self.bytes < self.bound {
+            return Ok(());
+        }
+        self.bytes = 0;
+        Ok(self.db.write(std::mem::take(&mut self.batch))?)
+    }
+
+    fn end(self) -> Result<usize> {
+        self.db.write(self.batch)?;
+        Ok(self.largest)
+    }
 }
 
 fn framed_at(key: &[u8]) -> Option<u64> {
@@ -490,14 +567,17 @@ fn framed_at(key: &[u8]) -> Option<u64> {
     Some(u64::MAX - u64::from_be_bytes(newest.try_into().ok()?))
 }
 
-fn spanned(dir: &Path) -> Result<Table> {
-    let options = || Options {
+fn options() -> Options {
+    Options {
         wasm_enabled: false,
         max_key_size: usize::MAX,
         max_value_size: usize::MAX,
         max_txn_write_bytes: usize::MAX,
         ..Options::default()
-    };
+    }
+}
+
+fn spanned(dir: &Path) -> Result<Table> {
     let db = Table::open(dir, options)?;
     span_at(&db, &db.snapshot())?;
     Ok(db)

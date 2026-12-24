@@ -35,6 +35,7 @@ use tokio::sync::watch;
 use crate::contract::Entry;
 use crate::{Collision, Hasher, frame, header, id_of, is_kind, name_of, parse, parse_header};
 use lacks::Lacks;
+pub use lacks::Listing;
 use rows::Writer;
 use segments::{Copier, Flush, Hit, Left, Log, Plan, Round};
 use stows::Stows;
@@ -62,6 +63,8 @@ pub enum Error {
     IndexBroken(String),
     #[error("the state a block committed does not say what it names: {0}")]
     Unread(String),
+    #[error("another state took the place of the one this read is of; ask again")]
+    Replaced,
 }
 
 impl From<fluent31::Error> for Error {
@@ -85,7 +88,8 @@ fn index_error(error: &Error) -> Option<&fluent31::Error> {
         | Error::Misnamed(_)
         | Error::Collision(_)
         | Error::IndexBroken(_)
-        | Error::Unread(_) => None,
+        | Error::Unread(_)
+        | Error::Replaced => None,
     }
 }
 
@@ -97,8 +101,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 pub const SEGMENT_BYTES: u64 = 16 << 20;
 pub const FRAME_BYTES: u64 = 1 << 20;
-/// How many released blobs one round of the sweep takes, and so how many a block that names one of
-/// them again may wait for.
+/// How many released blobs one round of the sweep takes and syncs together.
 const SWEEP_PAGE: usize = 256;
 
 const SEGMENTS: &str = "seg";
@@ -231,6 +234,15 @@ impl Stage {
     pub fn is_empty(&self) -> bool {
         self.framed.is_empty()
     }
+}
+
+/// Which block names the blobs a store lands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Named {
+    /// One before: a block since may have released them, before there was anything here to mark.
+    Before,
+    /// One to come: no state names them yet, and it is no reason to let them go.
+    Next,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -601,7 +613,12 @@ impl Blobs {
         Ok(here(self.known(id))?.is_some())
     }
 
-    pub fn lacked_among(&self, after: Option<BlobId>, most: u64) -> Result<Option<LackedPage>> {
+    pub fn lacked_among(
+        &self,
+        listing: Listing,
+        after: Option<BlobId>,
+        most: u64,
+    ) -> Result<Option<LackedPage>> {
         let lacks = &self.shared.lacks;
         if !lacks.listed()? {
             return Ok(None);
@@ -610,8 +627,8 @@ impl Blobs {
         let named = lacks.among(after.as_ref(), most)?;
         let next = named.last().copied().filter(|_| named.len() == most);
         let (came, ids) = self.held_among(&named)?;
+        let turn = lacks.turn_of(listing)?;
         if !came.is_empty() {
-            let turn = lacks.turn();
             let (kept, _) = self.kept_among(&came)?;
             turn.move_rows(&[], &kept)?;
         }
@@ -638,12 +655,23 @@ impl Blobs {
         Ok((held, lacked))
     }
 
-    pub fn list_lacked(&self, lacked: &[BlobId]) -> Result<()> {
-        self.sync(Writer::Block)?;
-        self.shared.lacks.turn().list(lacked)
+    /// Lists some of the blobs the state names and this store lacks, before the rest.
+    pub fn lacks(&self, listing: Listing, lacked: &[BlobId]) -> Result<()> {
+        self.shared.lacks.turn_of(listing)?.move_rows(lacked, &[])
     }
 
-    pub fn unlist_lacked(&self) -> Result<()> {
+    /// Lists the last of them, and says that the list is whole.
+    pub fn list_lacked(&self, listing: Listing, lacked: &[BlobId]) -> Result<()> {
+        self.sync(Writer::Block)?;
+        self.shared.lacks.turn_of(listing)?.list(lacked)
+    }
+
+    pub fn listing(&self) -> Listing {
+        self.shared.lacks.turn().listing()
+    }
+
+    /// Begins the list again, for another state, and ends every listing of the one before.
+    pub fn unlist_lacked(&self) -> Result<Listing> {
         self.shared.lacks.turn().unlist()
     }
 
@@ -707,6 +735,33 @@ impl Blobs {
         self.sync(Writer::Block)
     }
 
+    /// Keeps the blobs of a page this store lacks and answers which those were. A block goes on beside
+    /// it, so the log is locked for one at a time; a sync for each would make each wait for a disk, so
+    /// they are synced together.
+    pub fn land(&self, page: Vec<(BlobId, Vec<u8>)>, named: Named) -> Result<Vec<BlobId>> {
+        for (id, framed) in &page {
+            let its_own = id_of(id.kind(), framed)? == *id;
+            if !its_own {
+                return Err(Error::Misnamed(*id));
+            }
+        }
+        let mut landed = Vec::new();
+        for (id, framed) in page {
+            if self.sound(&id)? {
+                self.log().undoom(&id)?;
+                continue;
+            }
+            self.keep(id, &framed)?;
+            landed.push(id);
+        }
+        match named {
+            Named::Before => self.retention().came(&landed)?,
+            Named::Next => {}
+        }
+        self.sync(Writer::Block)?;
+        Ok(landed)
+    }
+
     fn keep(&self, id: BlobId, framed: &[u8]) -> Result<()> {
         let over = framed.len() as u64 > self.shared.sizes.segment;
         if over {
@@ -738,13 +793,13 @@ impl Blobs {
     /// deletes blobs in use, and nothing brings them back. A blob another is stored as a delta of stays
     /// until the last such one goes, and then the state is asked again. A blob whose bytes read leaves
     /// the store here and nowhere else.
-    fn let_go(&self, claim: Claim<'_>) -> Result<bool> {
+    fn let_go(&self, mut claim: Claim<'_>) -> Result<bool> {
         let (named, unnamed) = claim.asked()?;
         self.decided();
-        for id in &named {
+        for id in claim.going(&named) {
             self.log().undoom(id)?;
         }
-        for (id, error) in self.remove_page(&unnamed)? {
+        for (id, error) in self.remove_page(claim.going(&unnamed))? {
             tracing::warn!(
                 target: "ducktape::blobs",
                 event = "blob_unlink_failed",
@@ -761,7 +816,7 @@ impl Blobs {
 
     #[cfg(any(test, feature = "testkit"))]
     pub fn remove(&self, id: &BlobId) -> Result<()> {
-        match self.remove_page(&[*id])?.pop() {
+        match self.remove_page([id].into_iter())?.pop() {
             Some((_, error)) => Err(error),
             None => Ok(()),
         }
@@ -769,10 +824,12 @@ impl Blobs {
 
     /// Deletes these and returns once a stop brings none back: a file whose folder was not synced can
     /// return after its mark is dropped, and then nothing deletes it any more.
-    fn remove_page(&self, ids: &[BlobId]) -> Result<Vec<(BlobId, Error)>> {
+    fn remove_page<'a>(
+        &self,
+        ids: impl Iterator<Item = &'a BlobId>,
+    ) -> Result<Vec<(BlobId, Error)>> {
         let mut left = BTreeSet::new();
         let failed = ids
-            .iter()
             .filter_map(|id| {
                 let taken = self.take_out(id, &mut left);
                 taken.err().map(|error| (*id, error))
@@ -2377,19 +2434,20 @@ mod tests {
         let ids: Vec<BlobId> = (0..4).map(|i| put(&mut unkept, i)).collect();
         blobs.renamed(&ids[..1], &[]).unwrap();
         let listed = |blobs: &Blobs| {
-            let page = blobs.lacked_among(None, u64::MAX).unwrap();
+            let page = blobs.lacked_among(blobs.listing(), None, u64::MAX).unwrap();
             page.map(|page| page.ids)
         };
         assert_eq!(listed(&blobs), None, "nobody listed them all yet");
-        blobs.list_lacked(&ids[1..3]).unwrap();
+        let listing = blobs.listing();
+        blobs.list_lacked(listing, &ids[1..3]).unwrap();
         let sorted = |ids: &[BlobId]| {
             let mut ids = ids.to_vec();
             ids.sort();
             Some(ids)
         };
         assert_eq!(listed(&blobs), sorted(&ids[..3]));
-        let first = blobs.lacked_among(None, 2).unwrap().unwrap();
-        let rest = blobs.lacked_among(first.next, 2).unwrap().unwrap();
+        let first = blobs.lacked_among(listing, None, 2).unwrap().unwrap();
+        let rest = blobs.lacked_among(listing, first.next, 2).unwrap().unwrap();
         assert_eq!(first.next, first.ids.last().copied(), "a full page says where the next starts");
         assert_eq!(rest.next, None);
         assert_eq!(Some([first.ids, rest.ids].concat()), sorted(&ids[..3]));
@@ -2401,10 +2459,36 @@ mod tests {
         drop(blobs);
         let blobs = Blobs::open(dir.path()).unwrap();
         assert_eq!(listed(&blobs), sorted(&ids[2..3]), "one came, one is named no more");
-        blobs.unlist_lacked().unwrap();
+        let listing = blobs.unlist_lacked().unwrap();
         assert_eq!(listed(&blobs), None);
-        blobs.list_lacked(&[]).unwrap();
+        blobs.list_lacked(listing, &[]).unwrap();
         assert_eq!(listed(&blobs), Some(Vec::new()));
+    }
+
+    #[test]
+    fn a_listing_of_a_state_that_was_replaced_adds_nothing_and_never_says_the_list_is_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = Blobs::open(dir.path()).unwrap();
+        let mut unkept = Stage::default();
+        let ids: Vec<BlobId> = (0..3)
+            .map(|i| unkept.put(HashKind::Sha256, "part", &text(i)).unwrap())
+            .collect();
+        let before = blobs.listing();
+        blobs.lacks(before, &ids[..1]).unwrap();
+
+        let now = blobs.unlist_lacked().unwrap();
+        let replaced = |told: Result<()>| {
+            assert!(matches!(told, Err(Error::Replaced)), "{told:?}");
+        };
+        replaced(blobs.lacks(before, &ids[1..2]));
+        replaced(blobs.list_lacked(before, &ids[1..2]));
+        let page = blobs.lacked_among(now, None, u64::MAX).unwrap();
+        assert!(page.is_none(), "nobody looked the new state through yet");
+
+        blobs.list_lacked(now, &ids[2..]).unwrap();
+        let page = blobs.lacked_among(now, None, u64::MAX).unwrap().unwrap();
+        assert_eq!(page.ids, ids[2..], "the list is the new state's alone");
+        replaced(blobs.lacked_among(before, None, u64::MAX).map(drop));
     }
 
     #[test]
@@ -2441,12 +2525,15 @@ mod tests {
                 id
             };
             let id = put(&blobs);
-            blobs.list_lacked(&[]).unwrap();
+            blobs.list_lacked(blobs.listing(), &[]).unwrap();
             let blobs = damage(blobs, dir.path(), &id);
             assert_eq!(blobs.framed(&id).unwrap(), None, "{case}");
             drop(blobs);
             let blobs = Blobs::open(dir.path()).unwrap();
-            let listed = || blobs.lacked_among(None, u64::MAX).unwrap().unwrap().ids;
+            let listed = || {
+                let page = blobs.lacked_among(blobs.listing(), None, u64::MAX);
+                page.unwrap().unwrap().ids
+            };
             assert_eq!(listed(), [id], "{case}");
             assert_eq!(put(&blobs), id);
             assert!(listed().is_empty(), "{case}");
@@ -4202,7 +4289,7 @@ mod tests {
             })
             .collect();
         blobs.promote(stage).unwrap();
-        blobs.remove_page(&ids).unwrap();
+        blobs.remove_page(ids.iter()).unwrap();
         let worn = blobs.log().worn(usize::MAX);
         assert!(worn.len() > SWEEP_PAGE, "each removal wore a segment");
 

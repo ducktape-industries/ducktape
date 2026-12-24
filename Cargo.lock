@@ -4235,6 +4235,7 @@ dependencies = [
  "node",
  "state",
  "state-proof",
+ "tempfile",
  "thiserror 2.0.18",
 ]
 

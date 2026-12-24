@@ -432,3 +432,24 @@ fn a_reply_of_one_piece_goes_in_the_answer_s_frame_and_any_other_as_a_blob_besid
         assert_eq!(named.id, beside.entries[0].id);
     }
 }
+
+#[test]
+fn work_that_waits_holds_no_thread_of_the_ones_that_compute() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (stands, stood) = oneshot::channel();
+        let (brings, brought) = oneshot::channel();
+        let waiting = tokio::spawn(offload_waiting(async move {
+            stands.send(()).unwrap();
+            let first: u64 = brought.await.unwrap();
+            first + 1
+        }));
+        stood.await.unwrap();
+        let beside = crate::offload(|| 41).await.unwrap();
+        brings.send(beside).unwrap();
+        assert_eq!(waiting.await.unwrap().unwrap(), 42);
+    });
+}

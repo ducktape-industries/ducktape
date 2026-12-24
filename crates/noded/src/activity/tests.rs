@@ -60,11 +60,29 @@ where
     Index::open(dir, LAG, seed)
 }
 
-fn empty() -> Result<Seed> {
-    Ok(Seed {
-        height: 0,
-        rows: Vec::new(),
+fn seed(height: u64, rows: Vec<Entry>) -> Seed {
+    let page = move |scan: &Scan| {
+        let most = scan.limit.unwrap() as usize;
+        let rows = rows.iter().filter(|row| scan.admits(&row.key));
+        Ok(rows.take(most).cloned().collect())
+    };
+    Seed {
+        height,
+        rows: Box::new(page),
+    }
+}
+
+fn rows_of(index: &Index) -> Vec<Entry> {
+    let rows = index.reads().db.iter(None, None, false).unwrap();
+    rows.map(|row| {
+        let (key, value) = row.unwrap();
+        Entry { key, value }
     })
+    .collect()
+}
+
+fn empty() -> Result<Seed> {
+    Ok(seed(0, Vec::new()))
 }
 
 fn indexed_to(index: &Index, height: u64) -> Indexed {
@@ -257,20 +275,8 @@ fn a_cursor_stays_in_its_listing() {
 fn a_seeded_index_answers_as_the_one_it_was_seeded_from_and_goes_on_alike() {
     let root = tempfile::tempdir().unwrap();
     let fed_one = fed(&root.path().join("fed"), chain());
-    let rows: Vec<Entry> = fed_one
-        .reads()
-        .db
-        .iter(None, None, false)
-        .unwrap()
-        .map(|entry| {
-            let (key, value) = entry.unwrap();
-            Entry { key, value }
-        })
-        .collect();
-    let seeded_one = opened(&root.path().join("seeded"), move || {
-        Ok(Seed { height: 4, rows })
-    })
-    .unwrap();
+    let rows = rows_of(&fed_one);
+    let seeded_one = opened(&root.path().join("seeded"), move || Ok(seed(4, rows))).unwrap();
     indexed_to(&seeded_one, 4);
     let fifth = || {
         block(
@@ -301,15 +307,66 @@ fn a_seeded_index_answers_as_the_one_it_was_seeded_from_and_goes_on_alike() {
 }
 
 #[test]
+fn a_seed_is_taken_a_page_and_a_batch_at_a_time_however_much_it_holds() {
+    let root = tempfile::tempdir().unwrap();
+    let frames = 2 * MOST_LISTED + 1;
+    let records = (0..frames).map(|position| record(1, position, 1, Some(1), "chat"));
+    let whole = rows_of(&fed(
+        &root.path().join("fed"),
+        vec![block(1, records.collect())],
+    ));
+    let sizes = whole.iter().map(|row| row.key.len() + row.value.len());
+    let largest_row = sizes.max().unwrap();
+    let bound = 1 << 10;
+    let db = spanned(&root.path().join("seeded")).unwrap();
+    let seeded = seeded(&db, seed(1, whole.clone()), bound).unwrap();
+    assert_eq!(seeded.span, Indexed { from: 1, height: 1 });
+    assert_eq!(seeded.rows, u64::from(frames) + 1);
+    assert!(
+        seeded.largest_batch < bound + largest_row,
+        "{}",
+        seeded.largest_batch
+    );
+    let taken = db.iter(None, None, false).unwrap().map(|row| {
+        let (key, value) = row.unwrap();
+        Entry { key, value }
+    });
+    assert_eq!(taken.collect::<Vec<_>>(), whole);
+}
+
+#[test]
+fn a_seeding_cut_between_batches_is_taken_again_and_leaves_no_row_behind() {
+    let root = tempfile::tempdir().unwrap();
+    let mut longer = chain();
+    longer.push(block(5, vec![record(5, 0, 1, Some(7), "chat")]));
+    let gone = rows_of(&fed(&root.path().join("gone"), longer));
+    let dir = root.path().join("seeded");
+    let db = spanned(&dir).unwrap();
+    let whole = seed(5, gone);
+    let cut = Seed {
+        height: whole.height,
+        rows: Box::new(move |scan| {
+            if scan.lo.starts_with(USED) {
+                return Err(Error::Corrupt("the seed was cut".to_owned()));
+            }
+            (whole.rows)(scan)
+        }),
+    };
+    assert!(seeded(&db, cut, 1).is_err());
+    assert!(db.iter(None, None, false).unwrap().next().is_some());
+    db.flush().unwrap();
+    drop(db);
+    let whole = rows_of(&fed(&root.path().join("whole"), chain()));
+    let taken = whole.clone();
+    let index = opened(&dir, move || Ok(seed(4, taken))).unwrap();
+    assert_eq!(indexed_to(&index, 4), Indexed { from: 1, height: 4 });
+    assert_eq!(rows_of(&index), whole);
+}
+
+#[test]
 fn an_index_seeded_with_no_rows_holds_history_from_the_next_block() {
     let dir = tempfile::tempdir().unwrap();
-    let index = opened(dir.path(), || {
-        Ok(Seed {
-            height: 9,
-            rows: Vec::new(),
-        })
-    })
-    .unwrap();
+    let index = opened(dir.path(), || Ok(seed(9, Vec::new()))).unwrap();
     assert_eq!(
         indexed_to(&index, 9),
         Indexed {
