@@ -305,7 +305,9 @@ fn a_source_whose_link_goes_fails_the_request_it_had_taken() {
         let reached = over(own, node.public_key(), dir.path()).unwrap();
         let client = reached.client.clone();
         let asking = tokio::spawn(async move { client.status().await.is_err() });
-        let _taken = lane.accept().await.unwrap();
+        let taken = lane.accept().await.unwrap();
+        let mut request = Box::pin(taken.stream);
+        request.read_u8().await.unwrap();
         member.seat([]);
         member.unlink(&joined.public_key());
         assert!(asking.await.unwrap());
