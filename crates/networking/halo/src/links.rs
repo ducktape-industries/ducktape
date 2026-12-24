@@ -212,6 +212,8 @@ struct Link {
     path: Path,
     since_ms: u64,
     piped: Option<Piped>,
+    /// Where its far end asked for this node from instead, so another link is dialed beside it.
+    left: Option<Vec<SocketAddr>>,
     answers: mpsc::Sender<Said>,
     held: Held,
 }
@@ -332,6 +334,12 @@ struct Told {
     unmet: HashMap<PublicKey, Unmet>,
 }
 
+impl Told {
+    fn asked_from(&self, asked: &[SocketAddr]) -> bool {
+        self.introduced.values().any(|at| at == asked)
+    }
+}
+
 fn replaced(held: &mut Vec<SocketAddr>, addrs: Vec<SocketAddr>) -> bool {
     let fresh = *held != addrs;
     if fresh {
@@ -378,7 +386,52 @@ impl Peer {
     fn best(held: &[Link]) -> Option<&Link> {
         held.iter()
             .filter(|link| link.open())
-            .max_by_key(|link| (link.path == Path::Direct, link.preferred))
+            .max_by_key(|link| {
+                (
+                    link.left.is_none(),
+                    link.path == Path::Direct,
+                    link.preferred,
+                )
+            })
+    }
+
+    fn stands(&self) -> bool {
+        Peer::best(&self.held()).is_some_and(|link| link.left.is_none())
+    }
+
+    fn left(&self, asked: &[SocketAddr]) {
+        let mut left = false;
+        for link in self.held().iter_mut() {
+            let there = asked.contains(&canonical(link.connection.remote_address()));
+            let leaves = link.path == Path::Direct && !there;
+            if leaves {
+                link.left = Some(asked.to_vec());
+                left = true;
+            }
+        }
+        if left {
+            self.changed.send_replace(());
+        }
+    }
+
+    /// Nothing came up where `heard` was dialed, so the links left for there are as good as any.
+    fn stays(&self, heard: &Told) {
+        for link in self.held().iter_mut() {
+            link.left.take_if(|asked| heard.asked_from(asked));
+        }
+    }
+
+    fn unasked(&self, over: impl Fn(&[SocketAddr]) -> bool) {
+        self.tell(|told| {
+            let held = told.introduced.len();
+            told.introduced.retain(|_, asked| !over(asked));
+            told.introduced.len() < held
+        });
+    }
+
+    /// Neither a link nor an open ask is left of it.
+    fn stranded(&self) -> bool {
+        self.live().is_none() && self.told.borrow().introduced.is_empty()
     }
 
     fn live(&self) -> Option<quinn::Connection> {
@@ -477,7 +530,8 @@ impl Peer {
     }
 
     fn direct(&self) -> bool {
-        self.path() == Some(Path::Direct)
+        Peer::best(&self.held())
+            .is_some_and(|link| link.path == Path::Direct && link.left.is_none())
     }
 
     async fn linked_directly(&self) {
@@ -493,8 +547,8 @@ impl Peer {
         let mut held = self.held();
         held.retain(Link::open);
         held.push(link);
-        let direct = held.iter().any(|link| link.path == Path::Direct);
-        if direct {
+        let direct = |link: &Link| link.path == Path::Direct && link.left.is_none();
+        if held.iter().any(direct) {
             for relayed in held.iter().filter(|link| link.path == Path::Relayed) {
                 relayed.connection.close(0u32.into(), REPLACED);
             }
@@ -1263,7 +1317,7 @@ impl Links {
                 .boxed()
             })
             .collect();
-        let https = self.members.https(to).filter(|_| peer.live().is_none());
+        let https = self.members.https(to).filter(|_| !peer.stands());
         if let Some(https) = https {
             attempts.push(async move { self.relay(to, &https).await }.boxed());
         }
@@ -1313,7 +1367,7 @@ impl Links {
             return;
         }
         let kept = self.members.kept(key);
-        let unlinked = kept && peer.live().is_none() && self.members.https(key).is_none();
+        let unlinked = kept && !peer.stands() && self.members.https(key).is_none();
         let proof = self.proof(key);
         let carriers = match unlinked {
             true => self.members.kept_keys().into_iter().collect(),
@@ -1519,8 +1573,8 @@ impl Links {
         reply: bool,
     ) {
         self.members.link(&who);
+        self.take(from, who.clone(), addrs, reply);
         self.tend(&who);
-        self.take(from, who, addrs, reply);
     }
 
     fn declined(&self, from: &PublicKey, link: usize, who: &PublicKey) {
@@ -1534,19 +1588,19 @@ impl Links {
     fn take(&self, from: &PublicKey, who: PublicKey, addrs: Vec<SocketAddr>, reply: bool) {
         let withdrawn = addrs.is_empty();
         let introduced = self.peer(&who);
-        introduced.introduced(from, addrs);
+        introduced.introduced(from, addrs.clone());
+        if reply && !withdrawn {
+            introduced.left(&addrs);
+        }
         let carrier = self.peer(from);
         let told = self.told_through(from, carrier.live().as_ref());
-        if reply && !told.is_empty() && !introduced.direct() {
+        if reply && !told.is_empty() {
             let mut carriers = self.carriers();
             carriers.hold(&who, from);
             carrier.post(|outbox| outbox.answer(who.clone(), told));
         }
-        let stranded = withdrawn
-            && !self.members.kept(&who)
-            && introduced.live().is_none()
-            && introduced.told.borrow().introduced.is_empty();
-        if stranded {
+        let forgotten = withdrawn && !self.members.kept(&who) && introduced.stranded();
+        if forgotten {
             self.members.unlink(&who);
             self.let_go(&who);
         }
@@ -1644,6 +1698,7 @@ impl Links {
             path,
             since_ms: unix_ms(),
             piped,
+            left: None,
             answers: answers.clone(),
             held: held.clone(),
         };
@@ -1660,6 +1715,11 @@ impl Links {
         let called = !self.members.kept(key);
         let peer = peers.entry(key.clone()).or_default().clone();
         peer.adopt(link);
+        let asked_for = called && path == Path::Direct;
+        if asked_for {
+            let there = canonical(connection.remote_address());
+            peer.unasked(|asked| asked.contains(&there));
+        }
         drop(peers);
         match called {
             true => self.tend(key),
@@ -1694,7 +1754,8 @@ impl Links {
             }
             peer.live().is_none()
         });
-        if unlinked {
+        let stranded = peers.get(key).is_some_and(|peer| peer.stranded());
+        if stranded {
             self.members.unlink(key);
         }
         let carriers = self.carriers();
@@ -1752,6 +1813,17 @@ impl Links {
         }
     }
 
+    fn unmet_where_asked(&self, key: &PublicKey, peer: &Peer, heard: &Told) {
+        peer.stays(heard);
+        if self.members.kept(key) {
+            return;
+        }
+        peer.unasked(|asked| heard.asked_from(asked));
+        if peer.stranded() {
+            self.release(key, None);
+        }
+    }
+
     async fn keep(
         self: &Arc<Self>,
         key: &PublicKey,
@@ -1779,6 +1851,7 @@ impl Links {
         let targets = self.targets(key, &peer).await;
         let unaddressed = targets.is_empty() && self.members.https(key).is_none();
         if unaddressed {
+            self.unmet_where_asked(key, &peer, &heard);
             peer.ended.send_replace(Some(heard));
             return match halo {
                 Some(_) => Attempt::Unreached.next(began, self.hears()),
@@ -1795,6 +1868,9 @@ impl Links {
             }
         };
         let ended = matches!(attempt, Attempt::Unreached | Attempt::Refused);
+        if ended {
+            self.unmet_where_asked(key, &peer, &heard);
+        }
         peer.ended.send_replace(ended.then_some(heard));
         match attempt {
             Attempt::Linked => *tries = 0,
@@ -3920,6 +3996,96 @@ mod tests {
                 !node.members.dialable(&device) && !node.welcomes(&device),
                 "a key admitted for an introduction taken back before it linked is let go"
             );
+        });
+    }
+
+    #[test]
+    fn a_link_is_left_once_its_far_end_asks_from_elsewhere_and_every_ask_is_answered() {
+        runtime::Runner::default().start(|context| async move {
+            let (here, there, far, _) = doubly_linked(&context).await;
+            let coordinator = PrivateKey::from_seed(3).public_key();
+            here.members.coordinate([seat(coordinator.clone(), 1)]);
+            here.mine
+                .send_replace(vec!["198.51.100.9:9100".parse().unwrap()]);
+            let direct = || here.known(&far).unwrap().direct();
+            let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let elsewhere = silent.local_addr().unwrap();
+            here.take(&coordinator, far.clone(), vec![at(&there)], true);
+            assert!(direct(), "it asks from where its link is");
+            let answered = here.peer(&coordinator).said();
+            assert_eq!(answered.len(), 1, "it asks since it holds no link");
+            here.take(&coordinator, far.clone(), vec![elsewhere], false);
+            assert!(direct(), "an answer is no ask");
+            assert_eq!(here.peer(&coordinator).said(), answered);
+            here.take(&coordinator, far.clone(), vec![elsewhere], true);
+            assert!(!direct(), "it asks from elsewhere");
+            assert!(here.peer(&coordinator).said() != answered);
+            assert_eq!(
+                here.path(&far),
+                Some(Path::Direct),
+                "the link left carries on until another is up"
+            );
+            let peer = here.known(&far).unwrap();
+            peer.stays(&Told::default());
+            assert!(!direct(), "a dial that began before the ask says nothing of it");
+            let heard = peer.told.borrow().clone();
+            peer.stays(&heard);
+            assert!(direct(), "nothing came up where it asked from");
+        });
+    }
+
+    #[test]
+    fn a_device_opened_again_is_linked_where_it_asks_from_while_its_dead_link_still_stands() {
+        runtime::Runner::default().start(|context| async move {
+            let me = PrivateKey::from_seed(1).public_key();
+            let device = PrivateKey::from_seed(4).public_key();
+            let coordinator = PrivateKey::from_seed(3).public_key();
+            let node = started(&context.child("node"), 1, vec![seat(me.clone(), 1)]);
+            node.members.coordinate([seat(coordinator.clone(), 1)]);
+            let gone = started(&context.child("gone"), 4, vec![seat(me.clone(), 1)]);
+            let dead = gone.quic.dial(&me, at(&node)).await.unwrap();
+            node.linked(&device).await;
+            let back = started(&context.child("back"), 4, vec![seat(me.clone(), 1)]);
+            node.take(&coordinator, device.clone(), vec![at(&back)], true);
+            back.linked(&me).await;
+            node.direct(&device).await;
+            let live = node.known(&device).unwrap().live().unwrap();
+            assert_eq!(live.remote_address(), at(&back));
+            assert!(dead.close_reason().is_none(), "its old link ends by itself");
+            let peer = node.known(&device).unwrap();
+            assert!(peer.told.borrow().introduced.is_empty(), "its ask is over");
+            let mut changed = peer.changed.subscribe();
+            node.unlink(&device);
+            while node.known(&device).is_some() {
+                changed.changed().await.unwrap();
+            }
+            assert!(!node.members.dialable(&device));
+        });
+    }
+
+    #[test]
+    fn a_device_whose_link_ends_is_kept_until_the_dial_it_asked_for_has_ended() {
+        runtime::Runner::default().start(|context| async move {
+            let me = PrivateKey::from_seed(1).public_key();
+            let device = PrivateKey::from_seed(4).public_key();
+            let coordinator = PrivateKey::from_seed(3).public_key();
+            let node = started(&context.child("node"), 1, vec![seat(me.clone(), 1)]);
+            node.members.coordinate([seat(coordinator.clone(), 1)]);
+            let gone = started(&context.child("gone"), 4, vec![seat(me.clone(), 1)]);
+            let dead = gone.quic.dial(&me, at(&node)).await.unwrap();
+            node.linked(&device).await;
+            let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let asked = vec![silent.local_addr().unwrap()];
+            node.take(&coordinator, device.clone(), asked.clone(), true);
+            dead.close(0u32.into(), b"");
+            node.unlinked(&device).await;
+            assert!(node.members.dialable(&device));
+            assert_eq!(node.targets(&device, &node.peer(&device)).await, asked);
+            let peer = node.known(&device).unwrap();
+            let heard = peer.told.borrow().clone();
+            node.unmet_where_asked(&device, &peer, &heard);
+            assert!(!node.members.dialable(&device));
+            assert!(node.known(&device).is_none());
         });
     }
 

@@ -2203,8 +2203,10 @@ the far end refuses the stream (`no_lane`) if it serves no such lane; a node tol
 none takes a lane it was not told as not served. It takes
 the address any linked key tells it and tells every linked key its own, dials
 a key it does not keep only while that key holds a link and only at the IP
-the key's WebSocket came from, and forgets an unseated key once its last
-connection ends. It passes an introduction on only from a key that holds a
+the key's WebSocket came from, or where a coordinator introduced it, and forgets
+an unseated key once its last connection has ended and no ask of it is open. An
+ask of such a key is over when a direct link from an address it named comes up,
+or when the dial to those addresses ends with nothing. It passes an introduction on only from a key that holds a
 link to it and only to a key it keeps or that holds a link, and drops it when
 the asker's last link ends. It keeps, with each key, the peers it said something
 of that key to, and a link that comes or goes reaches those alone: every key
@@ -2328,7 +2330,11 @@ That IP is the socket's own peer, never a header: a node whose WebSocket
 arrives through a proxy or a tunnel sees the proxy there, so a key it does not
 keep stays on the relayed link, while the keys it keeps punch through as
 before. A key asked to answer an introduction answers each ask afresh, whether
-or not its address moved.
+or not its address moved and whether or not it holds a link to the asker: a key
+asks only while it holds none, so an app killed without a word and opened again
+is answered while its dead link still counts as open here. Where the ask comes
+from another address than the direct link's, the asker is dialed there at once,
+and the link it left carries on until it ends by itself.
 The `/v1/seen` answer is not authenticated: someone on the path can rewrite
 it, and the member then tells a wrong address. That costs reachability, not
 data. Its members' direct dials miss and it stays on the relayed link, while
