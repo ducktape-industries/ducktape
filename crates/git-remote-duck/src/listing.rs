@@ -619,7 +619,7 @@ mod tests {
         let id = Oid::from_hex(Hash::Sha1, hex).unwrap();
         let body = store.get(&id).unwrap().unwrap().body;
         let commit = Commit::parse(&body, Hash::Sha1).unwrap();
-        gitcore::walk::held_without_parents(store, &commit).unwrap()
+        gitcore::walk::held_without_parents(store, &commit.parents).unwrap()
     }
 
     fn answered(

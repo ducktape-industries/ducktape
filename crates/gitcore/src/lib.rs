@@ -17,4 +17,4 @@ pub use error::{Error, Result};
 pub use object::{Commit, Kind, Mode, Object, Signature, Tag, Tree, TreeEntry};
 pub use oid::{Hash, Oid, oid_of};
 pub use pack::Limits;
-pub use store::{MemoryObjects, Objects, WriteObjects};
+pub use store::{CommitLink, Link, MemoryObjects, Objects, WriteObjects};

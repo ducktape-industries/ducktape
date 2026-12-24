@@ -21,6 +21,11 @@ means both sides inserted at an empty base span; other text groups are
 `BothChanged`. Nontext `Clash` values carry no hunks. Coordinates never refer to
 marker lines.
 
+A history walk, a merge base, a push's fast-forward check and the peeled tags of `ls-refs` ask
+the store for `Objects::link` alone: a commit's tree, parents and time, or the object a tag names.
+By default a link is read out of the object; a host that keeps links of its own answers these
+questions without reading one object.
+
 A question that walks a history more than once (`walk::apart`, `walk::squash_base`) reads
-through `walk::ReadOnce`, so it reads each commit once. A caller asking several questions of
+through `walk::ReadOnce`, so it asks for each commit once. A caller asking several questions of
 the same histories hands them all one `ReadOnce`.

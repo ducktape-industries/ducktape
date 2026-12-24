@@ -1,13 +1,57 @@
 // The Objects trait the host supplies, and MemoryObjects, a BTreeMap-backed store for tests and small uses.
 
 use crate::error::{Error, Result};
-use crate::object::{Kind, Object};
+use crate::object::{Commit, Kind, Object, Tag};
 use crate::oid::{Hash, Oid, oid_of};
 use std::collections::BTreeMap;
 
+// What a commit names and when it was committed: all a history walk reads of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitLink {
+    pub tree: Oid,
+    pub parents: Vec<Oid>,
+    pub time: i64,
+}
+
+// What an object leads a walk of commits and tags to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Link {
+    Commit(CommitLink),
+    Tag(Oid),
+    Tree,
+    Blob,
+}
+
+impl Link {
+    pub fn of(object: &Object, hash: Hash) -> Result<Link> {
+        Ok(match object.kind {
+            Kind::Commit => {
+                let commit = Commit::parse(&object.body, hash)?;
+                Link::Commit(CommitLink {
+                    tree: commit.tree,
+                    parents: commit.parents,
+                    time: commit.committer.time,
+                })
+            }
+            Kind::Tag => Link::Tag(Tag::parse(&object.body, hash)?.object),
+            Kind::Tree => Link::Tree,
+            Kind::Blob => Link::Blob,
+        })
+    }
+}
+
+// Walks of history and peeled refs ask `link` alone, so a host that keeps links apart from the
+// objects answers them without reading one.
 pub trait Objects {
     fn get(&self, id: &Oid) -> Result<Option<Object>>;
     fn has(&self, id: &Oid) -> Result<bool>;
+
+    fn link(&self, id: &Oid) -> Result<Option<Link>> {
+        let object = self.get(id)?;
+        object
+            .map(|object| Link::of(&object, id.hash()))
+            .transpose()
+    }
 }
 
 pub trait WriteObjects: Objects {
@@ -21,6 +65,10 @@ impl<S: Objects + ?Sized> Objects for &S {
 
     fn has(&self, id: &Oid) -> Result<bool> {
         (**self).has(id)
+    }
+
+    fn link(&self, id: &Oid) -> Result<Option<Link>> {
+        (**self).link(id)
     }
 }
 
@@ -78,6 +126,10 @@ impl WriteObjects for MemoryObjects {
 
 pub(crate) fn load<S: Objects + ?Sized>(store: &S, id: &Oid) -> Result<Object> {
     store.get(id)?.ok_or(Error::MissingObject(*id))
+}
+
+pub(crate) fn load_link<S: Objects + ?Sized>(store: &S, id: &Oid) -> Result<Link> {
+    store.link(id)?.ok_or(Error::MissingObject(*id))
 }
 
 pub(crate) fn load_kind<S: Objects + ?Sized>(store: &S, id: &Oid, kind: Kind) -> Result<Object> {

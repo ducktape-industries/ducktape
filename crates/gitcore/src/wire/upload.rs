@@ -2,10 +2,10 @@
 
 use super::{pktline, sideband};
 use crate::error::{Error, Result};
-use crate::object::{Kind, Object, Tag};
+use crate::object::Object;
 use crate::oid::{Hash, Oid};
 use crate::pack::{PackWriter, entry};
-use crate::store::Objects;
+use crate::store::{Link, Objects, load_link};
 use std::collections::BTreeMap;
 
 pub fn capability_advertisement(hash: Hash, agent: &[u8]) -> Vec<u8> {
@@ -193,14 +193,10 @@ fn peel_tag<S: Objects + ?Sized>(store: &S, id: &Oid, cap: usize) -> Result<Opti
     let mut current = *id;
     let mut peeled = false;
     for _ in 0..=cap {
-        let Some(object) = store.get(&current)? else {
-            return Err(Error::MissingObject(current));
-        };
-        let is_tag = object.kind == Kind::Tag;
-        if !is_tag {
+        let Link::Tag(target) = load_link(store, &current)? else {
             return Ok(peeled.then_some(current));
-        }
-        current = Tag::parse(&object.body, current.hash())?.object;
+        };
+        current = target;
         peeled = true;
     }
     Err(Error::CapReached)

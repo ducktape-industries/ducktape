@@ -68,7 +68,7 @@ fn seeded(line: &Line) -> MemoryObjects {
 fn is_boundary(store: &MemoryObjects, id: &Oid) -> bool {
     let body = store.get(id).unwrap().unwrap().body;
     let commit = Commit::parse(&body, Hash::Sha1).unwrap();
-    held_without_parents(store, &commit).unwrap()
+    held_without_parents(store, &commit.parents).unwrap()
 }
 
 #[test]

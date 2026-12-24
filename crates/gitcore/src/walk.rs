@@ -3,9 +3,9 @@
 // a depth for a shallow fetch), path lookup.
 
 use super::error::{Error, Result};
-use crate::object::{Commit, Kind, Mode, Object, Tag, Tree, TreeEntry};
+use crate::object::{Kind, Mode, Object, Tree, TreeEntry};
 use crate::oid::Oid;
-use crate::store::{Objects, load, load_kind};
+use crate::store::{CommitLink, Link, Objects, load_kind, load_link};
 use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
@@ -17,11 +17,11 @@ pub enum Verdict {
     CapReached,
 }
 
-// The store as one question about histories reads it: each commit once, and each object asked for
-// once, whichever of the question's walks comes back to it.
+// The store as one question about histories reads it: each object's link once, and each object
+// asked for once, whichever of the question's walks comes back to it.
 pub struct ReadOnce<S> {
     store: S,
-    commits: RefCell<BTreeMap<Oid, Object>>,
+    links: RefCell<BTreeMap<Oid, Option<Link>>>,
     held: RefCell<BTreeMap<Oid, bool>>,
 }
 
@@ -29,7 +29,7 @@ impl<S: Objects> ReadOnce<S> {
     pub fn of(store: S) -> ReadOnce<S> {
         ReadOnce {
             store,
-            commits: RefCell::default(),
+            links: RefCell::default(),
             held: RefCell::default(),
         }
     }
@@ -37,21 +37,22 @@ impl<S: Objects> ReadOnce<S> {
 
 impl<S: Objects> Objects for ReadOnce<S> {
     fn get(&self, id: &Oid) -> Result<Option<Object>> {
-        let known = self.commits.borrow().get(id).cloned();
-        if known.is_some() {
-            return Ok(known);
+        self.store.get(id)
+    }
+
+    fn link(&self, id: &Oid) -> Result<Option<Link>> {
+        let known = self.links.borrow().get(id).cloned();
+        if let Some(link) = known {
+            return Ok(link);
         }
-        let read = self.store.get(id)?;
-        let commit = read.as_ref().filter(|object| object.kind == Kind::Commit);
-        if let Some(commit) = commit {
-            self.commits.borrow_mut().insert(*id, commit.clone());
-        }
-        Ok(read)
+        let link = self.store.link(id)?;
+        self.links.borrow_mut().insert(*id, link.clone());
+        Ok(link)
     }
 
     fn has(&self, id: &Oid) -> Result<bool> {
-        let read = self.commits.borrow().contains_key(id);
-        if read {
+        let linked = matches!(self.links.borrow().get(id), Some(Some(_)));
+        if linked {
             return Ok(true);
         }
         let known = self.held.borrow().get(id).copied();
@@ -64,8 +65,8 @@ impl<S: Objects> Objects for ReadOnce<S> {
     }
 }
 
-pub fn held_without_parents<S: Objects + ?Sized>(store: &S, commit: &Commit) -> Result<bool> {
-    for parent in &commit.parents {
+pub fn held_without_parents<S: Objects + ?Sized>(store: &S, parents: &[Oid]) -> Result<bool> {
+    for parent in parents {
         let held = store.has(parent)?;
         if !held {
             return Ok(true);
@@ -74,18 +75,27 @@ pub fn held_without_parents<S: Objects + ?Sized>(store: &S, commit: &Commit) -> 
     Ok(false)
 }
 
-pub fn commit_walked<S: Objects + ?Sized>(store: &S, id: &Oid, body: &[u8]) -> Result<Commit> {
-    let mut commit = Commit::parse(body, id.hash())?;
-    let shallow_boundary = held_without_parents(store, &commit)?;
+// A commit as a walk sees it: one at a shallow boundary has no parents.
+fn walked_commit<S: Objects + ?Sized>(store: &S, mut commit: CommitLink) -> Result<CommitLink> {
+    let shallow_boundary = held_without_parents(store, &commit.parents)?;
     if shallow_boundary {
         commit.parents.clear();
     }
     Ok(commit)
 }
 
-pub(crate) fn commit_of<S: Objects + ?Sized>(store: &S, id: &Oid) -> Result<Commit> {
-    let object = load_kind(store, id, Kind::Commit)?;
-    commit_walked(store, id, &object.body)
+pub(crate) fn commit_of<S: Objects + ?Sized>(store: &S, id: &Oid) -> Result<CommitLink> {
+    let Link::Commit(commit) = load_link(store, id)? else {
+        return Err(Error::WrongKind {
+            id: *id,
+            expected: Kind::Commit,
+        });
+    };
+    walked_commit(store, commit)
+}
+
+fn is_a_commit<S: Objects + ?Sized>(store: &S, id: &Oid) -> Result<bool> {
+    Ok(matches!(store.link(id)?, Some(Link::Commit(_))))
 }
 
 pub(crate) fn tree_of<S: Objects + ?Sized>(store: &S, id: &Oid) -> Result<Tree> {
@@ -103,10 +113,7 @@ pub fn is_ancestor<S: Objects + ?Sized>(
     if trivial {
         return Ok(Verdict::Yes);
     }
-    let is_a_commit = store
-        .get(ancestor)?
-        .is_some_and(|object| object.kind == Kind::Commit);
-    if !is_a_commit {
+    if !is_a_commit(store, ancestor)? {
         return Ok(Verdict::No);
     }
     let mut lineage = Lineage {
@@ -216,11 +223,11 @@ impl<S: Objects + ?Sized> Frontier<'_, S> {
             Mark {
                 uninteresting,
                 popped: false,
-                time: commit.committer.time,
+                time: commit.time,
                 parents: commit.parents,
             },
         );
-        self.queue.push((commit.committer.time, Reverse(id)));
+        self.queue.push((commit.time, Reverse(id)));
         if !uninteresting {
             self.pending_interesting += 1;
         }
@@ -231,11 +238,7 @@ impl<S: Objects + ?Sized> Frontier<'_, S> {
         let mut stack = vec![id];
         while let Some(current) = stack.pop() {
             let Some(mark) = self.marks.get_mut(&current) else {
-                let held_commit = self
-                    .store
-                    .get(&current)?
-                    .is_some_and(|object| object.kind == Kind::Commit);
-                if held_commit {
+                if is_a_commit(self.store, &current)? {
                     self.enqueue(current, true)?;
                 }
                 continue;
@@ -352,7 +355,7 @@ fn reach<S: Objects + ?Sized>(
         return Err(Error::CapReached);
     }
     let commit = commit_of(store, &id)?;
-    queue.push((commit.committer.time, Reverse(id)));
+    queue.push((commit.time, Reverse(id)));
     parents.insert(id, commit.parents);
     Ok(())
 }
@@ -435,22 +438,6 @@ struct Expansion {
     rest: Option<Pending>,
 }
 
-struct Info {
-    time: i64,
-    tree: Oid,
-    parents: Vec<Oid>,
-}
-
-impl Info {
-    fn of(commit: &Commit) -> Info {
-        Info {
-            time: commit.committer.time,
-            tree: commit.tree,
-            parents: commit.parents.clone(),
-        }
-    }
-}
-
 struct CommitMark {
     time: i64,
     uninteresting: bool,
@@ -465,7 +452,7 @@ struct Page<'a, S: ?Sized> {
     marks: BTreeMap<Oid, CommitMark>,
     queue: BinaryHeap<(i64, Reverse<Oid>)>,
     interesting: usize,
-    infos: BTreeMap<Oid, Option<Info>>,
+    infos: BTreeMap<Oid, Option<CommitLink>>,
     listed: Vec<Listed>,
     seen: BTreeSet<Oid>,
     most: usize,
@@ -643,23 +630,19 @@ impl<'a, S: Objects + ?Sized> Page<'a, S> {
     }
 
     // A commit as this walk sees it: a cut one (a shallow boundary) has no parents.
-    fn info_of(&self, id: &Oid, body: &[u8]) -> Result<Info> {
-        let mut info = Info::of(&commit_walked(self.store, id, body)?);
+    fn info_of(&self, id: &Oid, commit: CommitLink) -> Result<CommitLink> {
+        let mut info = walked_commit(self.store, commit)?;
         if self.cut.contains(id) {
             info.parents.clear();
         }
         Ok(info)
     }
 
-    fn info(&mut self, id: &Oid) -> Result<Option<&Info>> {
+    fn info(&mut self, id: &Oid) -> Result<Option<&CommitLink>> {
         if !self.infos.contains_key(id) {
-            let commit = self
-                .store
-                .get(id)?
-                .filter(|object| object.kind == Kind::Commit);
-            let info = match commit {
-                Some(object) => Some(self.info_of(id, &object.body)?),
-                None => None,
+            let info = match self.store.link(id)? {
+                Some(Link::Commit(commit)) => Some(self.info_of(id, commit)?),
+                _ => None,
             };
             self.infos.insert(*id, info);
         }
@@ -677,22 +660,20 @@ impl<'a, S: Objects + ?Sized> Page<'a, S> {
         if known {
             return Ok(());
         }
-        let object = load(self.store, &id)?;
-        match object.kind {
-            Kind::Commit => {
-                let info = self.info_of(&id, &object.body)?;
+        match load_link(self.store, &id)? {
+            Link::Commit(commit) => {
+                let info = self.info_of(&id, commit)?;
                 let time = info.time;
                 self.infos.insert(id, Some(info));
                 self.enqueue(id, time, false);
             }
-            Kind::Tag => {
-                let target = Tag::parse(&object.body, id.hash())?.object;
+            Link::Tag(target) => {
                 self.list(id, Kind::Tag);
                 self.objects.push_back(target);
             }
-            Kind::Tree if self.expand => self.trees.push(Pending::of(id, Vec::new())),
-            Kind::Tree => self.list(id, Kind::Tree),
-            Kind::Blob => self.list(id, Kind::Blob),
+            Link::Tree if self.expand => self.trees.push(Pending::of(id, Vec::new())),
+            Link::Tree => self.list(id, Kind::Tree),
+            Link::Blob => self.list(id, Kind::Blob),
         }
         Ok(())
     }
@@ -879,16 +860,10 @@ impl Depths {
         if walked {
             return Ok(());
         }
-        let object = load(store, &id)?;
-        match object.kind {
-            Kind::Tag => {
-                let target = Tag::parse(&object.body, id.hash())?.object;
-                self.frontier.push_back((target, depth));
-            }
-            Kind::Commit => {
-                let commit = Commit::parse(&object.body, id.hash())?;
-                let shallow_boundary = held_without_parents(store, &commit)?;
-                let parents = commit.parents;
+        match load_link(store, &id)? {
+            Link::Tag(target) => self.frontier.push_back((target, depth)),
+            Link::Commit(CommitLink { parents, .. }) => {
+                let shallow_boundary = held_without_parents(store, &parents)?;
                 let depth_seen = match shallow_boundary {
                     true => deepen,
                     false => depth,
@@ -915,7 +890,7 @@ impl Depths {
                     }
                 }
             }
-            Kind::Tree | Kind::Blob => {}
+            Link::Tree | Link::Blob => {}
         }
         Ok(())
     }
@@ -1258,7 +1233,7 @@ impl<S: Objects + ?Sized> Paint<'_, S> {
             return Err(Error::CapReached);
         }
         let commit = commit_of(self.store, &id)?;
-        let info = (commit.committer.time, commit.parents);
+        let info = (commit.time, commit.parents);
         self.commits.insert(id, info.clone());
         Ok(info)
     }

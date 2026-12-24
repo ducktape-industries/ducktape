@@ -4,7 +4,7 @@ use crate::error::{Error, Result};
 use crate::object::{Commit, Kind, Mode, Object, Tag, Tree};
 use crate::oid::{Hash, Oid};
 use crate::pack::{self, Limits};
-use crate::store::{Objects, WriteObjects};
+use crate::store::{Link, Objects, WriteObjects};
 use crate::walk::{Verdict, is_ancestor};
 use crate::wire::receive::{RefCommand, parse_request, report_status};
 use std::collections::{BTreeMap, BTreeSet};
@@ -192,14 +192,14 @@ fn decide<S: Objects + ?Sized>(
         }
         return Ok(Ok(RefUpdate::Delete));
     }
-    let Some(target) = store.get(&command.new)? else {
+    let Some(target) = store.link(&command.new)? else {
         return Ok(Err(Refusal::NotHeld));
     };
     let is_branch = command.name.starts_with(b"refs/heads/");
     if !is_branch {
         return Ok(Ok(RefUpdate::Set(command.new)));
     }
-    let points_at_commit = target.kind == Kind::Commit;
+    let points_at_commit = matches!(target, Link::Commit(_));
     if !points_at_commit {
         return Ok(Err(Refusal::NotACommit));
     }
