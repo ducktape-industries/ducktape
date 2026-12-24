@@ -120,7 +120,7 @@ impl Push<'_> {
         if account.is_none() {
             return Err(format!(
                 "this machine's git key ({}) is on no account of {}: `git duck login {}` puts it on yours",
-                crate::link::fingerprint(&key),
+                device_code::fingerprint(&key),
                 self.remote.chain,
                 self.node.base()
             ));

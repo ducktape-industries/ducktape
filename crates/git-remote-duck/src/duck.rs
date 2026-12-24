@@ -66,11 +66,9 @@ enum Verb {
         #[arg(
             long,
             conflicts_with = "read_only",
-            help = "the scheme of a key made now, ed25519 or ml_dsa65 [default: ed25519]; an app from before ml_dsa65 cannot approve one"
+            help = "the scheme of a key made now, ed25519 or ml_dsa65 [default: ml_dsa65]"
         )]
         scheme: Option<Kind>,
-        #[arg(long, env = "DUCKTAPE_AUTH_PAGE", default_value = link::AUTH_PAGE, hide = true)]
-        auth_page: String,
     },
     #[command(about = "each chain git knows a node of: the node, its key here, the account")]
     Status,
@@ -116,8 +114,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             read_only,
             agent,
             scheme,
-            auth_page,
-        } => login(&node_url, &scope, read_only, agent, scheme, &auth_page).await,
+        } => login(&node_url, &scope, read_only, agent, scheme).await,
         Verb::Status => status().await,
         Verb::Logout {
             chain,
@@ -134,7 +131,6 @@ async fn login(
     read_only: bool,
     agent: Option<u64>,
     scheme: Option<Kind>,
-    auth_page: &str,
 ) -> Result<(), String> {
     let base = url.trim_end_matches('/');
     let status = crate::node::client(base)?
@@ -165,7 +161,7 @@ async fn login(
         return Ok(());
     }
     let node = Node::of(&chain, keys::open_or_make(&chain, scheme)?).await?;
-    let fingerprint = link::fingerprint(&node.key());
+    let fingerprint = device_code::fingerprint(&node.key());
     if let Some(account) = link::account_of(&node, node.key()).await? {
         println!("this machine's git key ({fingerprint}) is on account {account} already");
         return Ok(());
@@ -175,23 +171,35 @@ async fn login(
         let request = link::agent_request(&node, agent, &label).await?;
         println!("In the app, Settings, Agents, paste this key request for agent {agent}:");
         println!();
-        println!("{}", request.line);
+        println!("{request}");
         println!();
-        println!("Waiting up to 5 minutes for the key to be on agent {agent}…");
-        link::await_account(&node, agent, &request).await?;
+        println!("Waiting for the key to be on agent {agent}…");
+        link::await_account(&node, agent).await?;
         println!("this machine's git key ({fingerprint}) is on agent {agent} as \"{label}\"");
         return Ok(());
     }
-    let code = link::new_code();
+    let request = link::Request::make(&node).await?;
     println!("On a device already on your account, add another device and type:");
     println!();
-    println!("    {code}");
+    println!("    {}", request.code());
     println!();
     println!("Check that it shows this key's fingerprint: {fingerprint}");
-    println!("Waiting up to 5 minutes for the approval…");
+    println!("Waiting for the approval. The code works for as long as this waits…");
     let label = link::label();
-    let account = link::join(&node, auth_page, &code, &label).await?;
+    let asked = request.number();
+    let ended = tokio::select! {
+        joined = request.join(&label) => joined,
+        Ok(()) = tokio::signal::ctrl_c() => Err("stopped before a device approved the key".into()),
+    };
+    let account = match ended {
+        Ok(account) => link::called(&node, account).await,
+        Err(sentence) => {
+            link::stop_asking(&node, asked).await;
+            return Err(sentence);
+        }
+    };
     println!("this machine's git key is on account {account} as \"{label}\"");
+    println!("If that account is not yours, take the key off: git duck logout --remove {chain}");
     Ok(())
 }
 
@@ -217,7 +225,7 @@ async fn status() -> Result<(), String> {
         let key = keys::open(&chain);
         match &key {
             Ok(Some(key)) => {
-                println!("  key      {}", link::fingerprint(&key.public_key()))
+                println!("  key      {}", device_code::fingerprint(&key.public_key()))
             }
             Ok(None) => println!("  key      none here (read only): git duck login {base}"),
             Err(sentence) => println!("  key      {sentence}"),
@@ -281,7 +289,7 @@ async fn logout(chain: &str, scope: &Scope, remove: bool) -> Result<(), String> 
              (identity's RemoveKey: a key removes itself or one added after it); the app has \
              no control for that yet, so `git duck logout --remove` takes a key off before \
              forgetting it.",
-            link::fingerprint(&key.public_key())
+            device_code::fingerprint(&key.public_key())
         );
     }
     Ok(())

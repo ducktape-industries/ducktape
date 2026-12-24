@@ -14,13 +14,13 @@ chain-frame = { workspace = true }
 node-client = { workspace = true }
 node-home = { workspace = true }
 ducktape-home = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["signal"] }
 tempfile = { workspace = true }
 borsh-json = { workspace = true }
-base64 = { workspace = true }
 clap = { workspace = true, features = ["env"] }
 commonware-codec = { workspace = true }
 commonware-cryptography = { workspace = true }
+device-code = { workspace = true }
 flate2 = "1"
 futures = { workspace = true }
 rand = "0.8"

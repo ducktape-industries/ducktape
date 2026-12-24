@@ -15,7 +15,7 @@ use chain_frame::frame::{Frame, Signing as _};
 use futures::stream::BoxStream;
 use futures::{Stream, StreamExt as _};
 use keyscheme::Signer;
-use node_client::wire::{Change, Head, Served};
+use node_client::wire::{Change, Served};
 use node_client::{Client, Keepalive, Upload};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -97,21 +97,11 @@ impl Node {
         self.forge.as_deref()
     }
 
-    pub fn http(&self) -> &reqwest::Client {
-        self.client.http()
-    }
-
     pub async fn changes(
         &self,
         program: &str,
     ) -> node_client::Result<impl Stream<Item = node_client::Result<Change>> + Unpin + use<>> {
         self.client.changes(program).await
-    }
-
-    pub async fn heads(
-        &self,
-    ) -> node_client::Result<impl Stream<Item = node_client::Result<Head>> + Unpin> {
-        self.client.heads().await
     }
 
     pub fn key(&self) -> Vec<u8> {
@@ -272,6 +262,22 @@ impl Node {
         op: &impl Serialize,
     ) -> Result<(u64, Vec<u8>), Failure> {
         let payload = self.encoded(program, op).await?;
+        self.landed(program, payload).await
+    }
+
+    pub async fn returned<R>(&self, program: &str, op: &impl Serialize) -> Result<R, Failure>
+    where
+        R: DeserializeOwned,
+    {
+        let payload = self.encoded(program, op).await?;
+        let (_, output) = self.landed(program, payload.clone()).await?;
+        let interface = self.interface(program).await?;
+        let mut answer = interface.returned(program, &payload, &output);
+        serde_json::from_value(answer["returned"].take())
+            .map_err(|error| Failure::Host(format!("what program {program} returned: {error}")))
+    }
+
+    async fn landed(&self, program: &str, payload: Vec<u8>) -> Result<(u64, Vec<u8>), Failure> {
         let frame = self.frame(program, payload).await?;
         let (height, receipt) = self.client.land(&frame).await.map_err(failure)?;
         Ok((height, applied(receipt.outcome)?))

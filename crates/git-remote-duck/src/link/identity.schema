@@ -8,6 +8,115 @@
    }
   ],
   [
+   "Asked",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "request",
+        "u64"
+       ],
+       [
+        "place",
+        "u64"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Asking",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "request",
+        "u64"
+       ],
+       [
+        "key",
+        "Vec<u8>"
+       ],
+       [
+        "scheme",
+        "Scheme"
+       ],
+       [
+        "hello",
+        "Vec<u8>"
+       ],
+       [
+        "answered",
+        "u32"
+       ],
+       [
+        "takes",
+        "u32"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "AskingAnswer",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "hello",
+        "Vec<u8>"
+       ],
+       [
+        "sealed",
+        "Vec<u8>"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Category",
+   {
+    "enum": {
+     "tag_width": 1,
+     "variants": [
+      [
+       0,
+       "Agent",
+       "Category__Agent"
+      ],
+      [
+       255,
+       "Other",
+       "Category__Other"
+      ]
+     ]
+    }
+   }
+  ],
+  [
+   "Category__Agent",
+   {
+    "struct": {
+     "fields": "empty"
+    }
+   }
+  ],
+  [
+   "Category__Other",
+   {
+    "struct": {
+     "fields": "empty"
+    }
+   }
+  ],
+  [
    "Consent",
    {
     "struct": {
@@ -62,6 +171,102 @@
    }
   ],
   [
+   "Kind",
+   {
+    "enum": {
+     "tag_width": 1,
+     "variants": [
+      [
+       0,
+       "User",
+       "Kind__User"
+      ],
+      [
+       1,
+       "Program",
+       "Kind__Program"
+      ],
+      [
+       2,
+       "System",
+       "Kind__System"
+      ],
+      [
+       3,
+       "Foreign",
+       "Kind__Foreign"
+      ]
+     ]
+    }
+   }
+  ],
+  [
+   "Kind__Foreign",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "link",
+        "u64"
+       ],
+       [
+        "account",
+        "u64"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Kind__Program",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "manager",
+        "u64"
+       ],
+       [
+        "category",
+        "Category"
+       ],
+       [
+        "standing",
+        "Standing"
+       ],
+       [
+        "script",
+        "Option<Script>"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Kind__System",
+   {
+    "struct": {
+     "fields": {
+      "unnamed_fields": [
+       "String"
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Kind__User",
+   {
+    "struct": {
+     "fields": "empty"
+    }
+   }
+  ],
+  [
    "Op",
    {
     "enum": {
@@ -76,6 +281,16 @@
        4,
        "RemoveKey",
        "Op__RemoveKey"
+      ],
+      [
+       36,
+       "AskToJoin",
+       "Op__AskToJoin"
+      ],
+      [
+       37,
+       "StopAsking",
+       "Op__StopAsking"
       ]
      ]
     }
@@ -105,6 +320,25 @@
    }
   ],
   [
+   "Op__AskToJoin",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "scheme",
+        "Scheme"
+       ],
+       [
+        "hello",
+        "Vec<u8>"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
    "Op__RemoveKey",
    {
     "struct": {
@@ -120,6 +354,107 @@
        ]
       ]
      }
+    }
+   }
+  ],
+  [
+   "Op__StopAsking",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "request",
+        "u64"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Open<Asking>",
+   {
+    "sequence": {
+     "elements": "u8",
+     "length_range": {
+      "end": 4294967295,
+      "start": 0
+     },
+     "length_width": 4
+    }
+   }
+  ],
+  [
+   "Open<AskingAnswer>",
+   {
+    "sequence": {
+     "elements": "u8",
+     "length_range": {
+      "end": 4294967295,
+      "start": 0
+     },
+     "length_width": 4
+    }
+   }
+  ],
+  [
+   "Option<Open<Asking>>",
+   {
+    "enum": {
+     "tag_width": 1,
+     "variants": [
+      [
+       0,
+       "None",
+       "()"
+      ],
+      [
+       1,
+       "Some",
+       "Open<Asking>"
+      ]
+     ]
+    }
+   }
+  ],
+  [
+   "Option<Profile>",
+   {
+    "enum": {
+     "tag_width": 1,
+     "variants": [
+      [
+       0,
+       "None",
+       "()"
+      ],
+      [
+       1,
+       "Some",
+       "Profile"
+      ]
+     ]
+    }
+   }
+  ],
+  [
+   "Option<Script>",
+   {
+    "enum": {
+     "tag_width": 1,
+     "variants": [
+      [
+       0,
+       "None",
+       "()"
+      ],
+      [
+       1,
+       "Some",
+       "Script"
+      ]
+     ]
     }
    }
   ],
@@ -164,6 +499,29 @@
    }
   ],
   [
+   "Profile",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "number",
+        "u64"
+       ],
+       [
+        "name",
+        "String"
+       ],
+       [
+        "kind",
+        "Kind"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
    "Query",
    {
     "enum": {
@@ -175,11 +533,64 @@
        "Query__OfKey"
       ],
       [
+       2,
+       "Profile",
+       "Query__Profile"
+      ],
+      [
        6,
        "Generation",
        "Query__Generation"
+      ],
+      [
+       45,
+       "Asking",
+       "Query__Asking"
+      ],
+      [
+       46,
+       "AskingAnswers",
+       "Query__AskingAnswers"
       ]
      ]
+    }
+   }
+  ],
+  [
+   "Query__Asking",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "place",
+        "u64"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Query__AskingAnswers",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "request",
+        "u64"
+       ],
+       [
+        "from",
+        "u32"
+       ],
+       [
+        "limit",
+        "u32"
+       ]
+      ]
+     }
     }
    }
   ],
@@ -214,6 +625,21 @@
    }
   ],
   [
+   "Query__Profile",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "number",
+        "u64"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
    "Reply",
    {
     "enum": {
@@ -225,11 +651,50 @@
        "Reply__Number"
       ],
       [
+       1,
+       "Profile",
+       "Reply__Profile"
+      ],
+      [
        4,
        "Generation",
        "Reply__Generation"
+      ],
+      [
+       33,
+       "Asking",
+       "Reply__Asking"
+      ],
+      [
+       34,
+       "AskingAnswers",
+       "Reply__AskingAnswers"
       ]
      ]
+    }
+   }
+  ],
+  [
+   "Reply__Asking",
+   {
+    "struct": {
+     "fields": {
+      "unnamed_fields": [
+       "Option<Open<Asking>>"
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Reply__AskingAnswers",
+   {
+    "struct": {
+     "fields": {
+      "unnamed_fields": [
+       "Vec<Open<AskingAnswer>>"
+      ]
+     }
     }
    }
   ],
@@ -258,11 +723,28 @@
    }
   ],
   [
+   "Reply__Profile",
+   {
+    "struct": {
+     "fields": {
+      "unnamed_fields": [
+       "Option<Profile>"
+      ]
+     }
+    }
+   }
+  ],
+  [
    "Returns<Op>",
    {
     "struct": {
      "fields": {
-      "named_fields": []
+      "named_fields": [
+       [
+        "AskToJoin",
+        "Asked"
+       ]
+      ]
      }
     }
    }
@@ -356,10 +838,91 @@
    }
   ],
   [
+   "Script",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "calls",
+        "String"
+       ],
+       [
+        "config",
+        "String"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Standing",
+   {
+    "enum": {
+     "tag_width": 1,
+     "variants": [
+      [
+       0,
+       "Active",
+       "Standing__Active"
+      ],
+      [
+       1,
+       "Suspended",
+       "Standing__Suspended"
+      ],
+      [
+       2,
+       "Revoked",
+       "Standing__Revoked"
+      ]
+     ]
+    }
+   }
+  ],
+  [
+   "Standing__Active",
+   {
+    "struct": {
+     "fields": "empty"
+    }
+   }
+  ],
+  [
+   "Standing__Revoked",
+   {
+    "struct": {
+     "fields": "empty"
+    }
+   }
+  ],
+  [
+   "Standing__Suspended",
+   {
+    "struct": {
+     "fields": "empty"
+    }
+   }
+  ],
+  [
    "String",
    {
     "sequence": {
      "elements": "u8",
+     "length_range": {
+      "end": 4294967295,
+      "start": 0
+     },
+     "length_width": 4
+    }
+   }
+  ],
+  [
+   "Vec<Open<AskingAnswer>>",
+   {
+    "sequence": {
+     "elements": "Open<AskingAnswer>",
      "length_range": {
       "end": 4294967295,
       "start": 0
@@ -379,6 +942,12 @@
      },
      "length_width": 4
     }
+   }
+  ],
+  [
+   "u32",
+   {
+    "primitive": 4
    }
   ],
   [

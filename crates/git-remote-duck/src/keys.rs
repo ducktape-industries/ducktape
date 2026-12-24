@@ -95,7 +95,7 @@ fn open_in(places: &[Place]) -> Result<Option<Arc<dyn Signer>>, String> {
 fn open_or_make_in(places: &[Place; 2], asked: Option<Kind>) -> Result<Arc<dyn Signer>, String> {
     let Some(key) = open_in(places)? else {
         let [classical, quantum] = places;
-        let place = match asked.unwrap_or(Kind::Ed25519) {
+        let place = match asked.unwrap_or(Kind::MlDsa65) {
             Kind::Ed25519 => classical,
             Kind::MlDsa65 => quantum,
         };
@@ -131,9 +131,9 @@ mod tests {
     }
 
     #[test]
-    fn a_new_git_key_is_one_any_app_can_approve_unless_told_and_one_kept_stays_what_it_is() {
+    fn a_new_git_key_is_ml_dsa65_unless_told_and_one_kept_stays_what_it_is() {
         for (asked, made) in [
-            (None, KeyScheme::Ed25519),
+            (None, KeyScheme::MlDsa65),
             (Some(Kind::MlDsa65), KeyScheme::MlDsa65),
             (Some(Kind::Ed25519), KeyScheme::Ed25519),
         ] {
