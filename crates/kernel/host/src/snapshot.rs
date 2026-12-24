@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use abi::kernel::validators;
+use abi::stowed::Stowed;
 use abi::{BlobId, Origin, ProgramId, Refusal, Roles, Root, Scan, reason};
 use blob::{Blobs, LackedPage, Retaining, Stage};
 use commonware_runtime::Spawner;
@@ -18,12 +19,17 @@ use state::{Committed, Overlay, Pinned, Totals, View};
 use crate::clock::{Clock, Entered, Owner};
 use crate::limits::{Limits, Meter};
 use crate::reads::{ReadSet, Recorder};
+use crate::stowed;
 use crate::unit::{self, Loaded, Runs, World};
 use crate::{
     Accounts, BLOBS, Error, Flush, Layer, NETWORK, Preconfirmed, Predicted, RECENT, Result,
     Submission, Tip, block_time_ms_of, bound, corrupt, fresh, namespace, programs_of, runnable,
     sync_code,
 };
+
+/// The blobs of a page of rosters, each with what was asked of it, and the last blob looked at, or
+/// none past the end.
+pub type Looked<T> = (Vec<(BlobId, T)>, Option<BlobId>);
 
 pub struct Source<'a, E>
 where
@@ -263,8 +269,7 @@ where
         let LackedPage { ids, next } = self.lacked_among(&view, after, most)?;
         let mut missing = BTreeSet::new();
         for id in ids {
-            let named = view.get(BLOBS, &namespace::blob(&id))?.is_some();
-            if named {
+            if stowed::is_expected(&view, &id)? {
                 missing.insert(id);
             }
         }
@@ -298,6 +303,9 @@ where
         let mut lacked = Vec::new();
         let ids = Scan::range(Vec::new(), Some(namespace::LINES.to_vec()));
         for entry in view.scan(BLOBS, &ids)? {
+            if !stowed::expects(&entry.value)? {
+                continue;
+            }
             let id = abi::decode::<BlobId>(&entry.key).map_err(corrupt)?;
             if !self.blobs.has(&id)? {
                 lacked.push(id);
@@ -328,6 +336,58 @@ where
             }
         }
         Ok(unnamed)
+    }
+
+    /// What the network keeps of a stowed blob, or none for one that is not.
+    pub fn stowed(&self, id: &BlobId) -> Result<Option<Stowed>> {
+        stowed::of(&self.committed.view(Vec::new()), id)
+    }
+
+    /// What the network keeps of the stowed blobs among the `limit` rosters past `after`, and the
+    /// last blob looked at, or none past the end.
+    pub fn stowed_past(&self, after: Option<&BlobId>, limit: u32) -> Result<Looked<Stowed>> {
+        let view = self.committed.view(Vec::new());
+        let rows = view.scan(BLOBS, &stowed::rosters(after, limit))?;
+        let whole = rows.len() as u64 == u64::from(limit);
+        let mut page = Vec::new();
+        let mut last = None;
+        for row in rows {
+            let id = abi::decode::<BlobId>(&row.key).map_err(corrupt)?;
+            page.extend(stowed::told(Some(&row.value))?.map(|stowed| (id, stowed)));
+            last = Some(id).filter(|_| whole);
+        }
+        Ok((page, last))
+    }
+
+    pub fn kinds_unread(&self) -> Result<u64> {
+        stowed::said(&self.committed.view(Vec::new()))
+    }
+
+    /// The blobs among them that are not stowed for each holder that said a kind, with the kinds
+    /// those holders said, and the last blob looked at, or none past the end.
+    pub fn unstowed_past(&self, after: Option<&BlobId>, limit: u32) -> Result<Looked<Vec<String>>> {
+        let view = self.committed.view(Vec::new());
+        let rows = view.scan(BLOBS, &stowed::rosters(after, limit))?;
+        let whole = rows.len() as u64 == u64::from(limit);
+        let mut said: BTreeMap<ProgramId, Vec<String>> = BTreeMap::new();
+        let mut unstowed = Vec::new();
+        let mut last = None;
+        for row in rows {
+            let id = abi::decode::<BlobId>(&row.key).map_err(corrupt)?;
+            last = Some(id).filter(|_| whole);
+            let holders = namespace::holders(&row.value)?.unwrap_or_default();
+            let mut kinds = Vec::new();
+            for (holder, _) in holders.iter().filter(|(_, held)| held.unread().is_none()) {
+                if !said.contains_key(holder) {
+                    said.insert(holder.clone(), stowed::kinds_of(&view, holder)?);
+                }
+                kinds.extend(said.get(holder).into_iter().flatten().cloned());
+            }
+            if !kinds.is_empty() {
+                unstowed.push((id, kinds));
+            }
+        }
+        Ok((unstowed, last))
     }
 
     pub(crate) async fn readable_in(
@@ -379,6 +439,8 @@ where
         World {
             store: self.committed,
             blobs: self.blobs,
+            lent: None,
+            seen: None,
             loaded: self.loaded,
             network: self.network,
             roles: self.roles,
@@ -483,23 +545,41 @@ where
         program: &str,
         request: Vec<u8>,
     ) -> Result<Queried> {
-        let budget = self.loaded.query_budget();
-        self.queried_into(layer, time, origin, program, request, budget, self.recorder)
+        self.queried_with(&Stage::default(), layer, time, origin, program, request)
             .await
     }
 
-    /// A query a program asked through `$reads`. Its answer goes on the chain, so it runs on what
-    /// the network lets a frame spend and never on what this node lets a client's query burn.
-    pub async fn read_for_program(
+    /// A query that reads bodies this node keeps none of from the ones `lent` to it.
+    pub async fn queried_with(
         &self,
+        lent: &Stage,
         layer: Layer,
         time: u64,
         origin: Origin,
         program: &str,
         request: Vec<u8>,
     ) -> Result<Queried> {
+        let asked = (origin, program, request);
+        let budget = self.loaded.query_budget();
+        self.queried_into(lent, layer, time, asked, budget, self.recorder)
+            .await
+    }
+
+    /// A query a program asked through `$reads`, over the bodies `lent` to it. Its answer goes on the
+    /// chain, so it runs on what the network lets a frame spend and never on what this node lets a
+    /// client's query burn.
+    pub async fn read_for_program(
+        &self,
+        lent: &Stage,
+        layer: Layer,
+        time: u64,
+        origin: Origin,
+        program: &str,
+        request: Vec<u8>,
+    ) -> Result<Queried> {
+        let asked = (origin, program, request);
         let budget = self.loaded.frame_fuel();
-        self.queried_into(layer, time, origin, program, request, budget, self.recorder)
+        self.queried_into(lent, layer, time, asked, budget, self.recorder)
             .await
     }
 
@@ -512,14 +592,14 @@ where
         request: Vec<u8>,
     ) -> Result<(Queried, ReadSet)> {
         let recorder = Recorder::default();
+        let asked = (origin, program, request);
         let budget = self.loaded.query_budget();
         let queried = self
             .queried_into(
+                &Stage::default(),
                 layer,
                 time,
-                origin,
-                program,
-                request,
+                asked,
                 budget,
                 Some(&recorder),
             )
@@ -527,14 +607,12 @@ where
         Ok((queried, recorder.into_reads()))
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn queried_into(
         &self,
+        lent: &Stage,
         layer: Layer,
         time: u64,
-        origin: Origin,
-        program: &str,
-        request: Vec<u8>,
+        (origin, program, request): (Origin, &str, Vec<u8>),
         budget: Option<u64>,
         recorder: Option<&Recorder>,
     ) -> Result<Queried> {
@@ -549,6 +627,7 @@ where
         let world = World {
             recorder,
             runs: Runs::Query,
+            lent: Some(lent),
             ..self.world(height, time)
         };
         let version = self.schedule.version(height.saturating_add(1));

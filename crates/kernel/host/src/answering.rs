@@ -27,7 +27,7 @@ use crate::parked::Waiter;
 use crate::parking::{Run, Status};
 use crate::protocol::Schedule;
 use crate::unit::{self, Frame};
-use crate::{BLOBS, Error, NETWORK, PARKED, Result, Source, corrupt, namespace, rejected};
+use crate::{BLOBS, Error, NETWORK, PARKED, Result, Source, corrupt, namespace, rejected, stowed};
 
 fn row_key(id: Ticket) -> Vec<u8> {
     [namespace::READ_ROWS, &id.to_be_bytes()].concat()
@@ -943,7 +943,8 @@ where
         let roster = self.committed.view(vec![&*overlay]).get(BLOBS, &key)?;
         overlay.set(BLOBS, namespace::line(&place, line), namespace::blob(blob));
         overlay.set(BLOBS, namespace::on(blob, &place, line), Vec::new());
-        match namespace::changed(roster.as_deref(), &place, namespace::Change::List)? {
+        let listed = namespace::Change::List(stowed::refused(roster.as_deref())?);
+        match namespace::changed(roster.as_deref(), &place, listed)? {
             namespace::Roster::Unchanged => {}
             namespace::Roster::Written(value) => overlay.set(BLOBS, key, value),
             namespace::Roster::Dropped => overlay.delete(BLOBS, key),

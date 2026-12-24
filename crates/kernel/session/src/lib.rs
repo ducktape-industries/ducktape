@@ -376,7 +376,12 @@ impl Host for Overlay<'_> {
             | HostOp::Client
             | HostOp::BlobHold { .. }
             | HostOp::Replay(_)
-            | HostOp::Carry { .. } => {
+            | HostOp::Carry { .. }
+            | HostOp::BlobUnread { .. }
+            | HostOp::BlobStowed(_)
+            | HostOp::BlobStow { .. }
+            | HostOp::BlobStowage
+            | HostOp::BlobReaders => {
                 HostReply::Refused(Refusal::new(reason::UNSUPPORTED, OUTSIDE_THE_SESSION))
             }
         }

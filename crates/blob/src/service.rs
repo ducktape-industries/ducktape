@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use abi::{BlobId, Refusal, reason};
 use borsh::{BorshDeserialize, BorshSerialize};
@@ -16,17 +16,22 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::{Notify, Semaphore, watch};
 use tokio::task::{AbortHandle, JoinSet};
 
-use crate::contract::{Bundle, Entry, bundle_of};
+use crate::contract::storage::{COPIES, Page, STANDINGS, STORAGES, STOWING};
+use crate::contract::{Bundle, Entry, Op, bundle_of};
 use crate::{Blobs, Error, names, size_of};
 
 mod bundles;
 mod fetching;
 mod filling;
+mod stored;
+mod stowing;
 mod transfers;
 mod wants;
 pub use fetching::Fetching;
 use fetching::held;
 use filling::{Filled, Filling, misnamed};
+pub use stored::{Kinded, Places, Walked};
+use stowing::Stowing;
 use transfers::{Outcome, TransferFailure, TransferLog};
 pub use transfers::{TransferCounts, Transfers};
 use wants::{Missed, Wake, Wants};
@@ -53,9 +58,26 @@ impl Default for Config {
     }
 }
 
+/// What a validator's node says to the blobs program by its own key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Says {
+    Receipt(u64),
+    Stow(Page),
+}
+
+impl From<Says> for Op {
+    fn from(says: Says) -> Op {
+        match says {
+            Says::Receipt(bundle) => Op::Receipt { bundle },
+            Says::Stow(page) => Op::Stow { page },
+        }
+    }
+}
+
+/// What this node owes to say, and the frame it sent that says it, if one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Due {
-    pub bundle: u64,
+    pub says: Says,
     pub posted: Option<Vec<u8>>,
 }
 
@@ -248,6 +270,8 @@ struct Inner {
     halo: Arc<Halo>,
     lane: Streams<Arc<Links>>,
     store: Blobs,
+    places: OnceLock<Arc<dyn Places>>,
+    stowing: Stowing,
     state: Mutex<State>,
     work: Notify,
     pulls: Mutex<Pulls>,
@@ -307,6 +331,8 @@ impl Service {
             halo,
             lane,
             store,
+            places: OnceLock::new(),
+            stowing: Stowing::default(),
             state: Mutex::default(),
             work: Notify::new(),
             pulls: Mutex::new(Pulls {
@@ -339,11 +365,27 @@ impl Service {
             tokio::spawn(serving(inner.clone(), config.serving)).abort_handle(),
             tokio::spawn(waking(inner.clone(), heard)).abort_handle(),
             tokio::spawn(unstaging(inner.clone(), inner.applied.subscribe())).abort_handle(),
+            tokio::spawn(stowing::weighing(inner.clone())).abort_handle(),
         ];
         for _ in 0..config.gatherers.get() {
             tasks.push(tokio::spawn(gathering(inner.clone())).abort_handle());
         }
         Ok(Service { inner, tasks })
+    }
+
+    /// Tells the service where to read what the network's state says of the bodies no block reads.
+    pub fn place(&self, places: Arc<dyn Places>) {
+        let first = self.inner.places.set(places).is_ok();
+        if first {
+            self.inner.wake(&Wake::Storages);
+            self.inner.stowing.anew();
+        }
+    }
+
+    /// The framed body of a blob no block reads: from a storage and kept nowhere here, or from a
+    /// member where this node is to have it and has not. None for one that members keep.
+    pub async fn stored(&self, id: BlobId) -> Result<Option<Vec<u8>>, Refusal> {
+        self.inner.from_elsewhere(id, Class::Client).await
     }
 
     pub fn transfers(&self) -> Transfers {
@@ -367,6 +409,24 @@ impl Service {
                 continue;
             };
             self.inner.record(n, bundle);
+        }
+        let wrote = |row: &[u8]| writes.keys().any(|key| key.starts_with(row));
+        let rule_changed = wrote(STORAGES) || wrote(COPIES);
+        let page_stowed = wrote(STOWING);
+        let found_otherwise = self.inner.heard_pages(writes);
+        if rule_changed {
+            self.inner.store.stows().review()?;
+        }
+        if page_stowed {
+            self.inner.stowing.moved();
+        }
+        let storages_changed = rule_changed || wrote(STANDINGS);
+        if storages_changed {
+            self.inner.wake(&Wake::Storages);
+        }
+        let stirred = self.inner.store.stows().stirred();
+        if storages_changed || page_stowed || found_otherwise || stirred {
+            self.inner.stowing.anew();
         }
         self.settled(height)
     }
@@ -427,8 +487,8 @@ impl Service {
         }
     }
 
-    pub fn posted(&self, bundle: u64, receipt: Vec<u8>) {
-        self.inner.posted(bundle, receipt);
+    pub fn posted(&self, says: &Says, frame: Vec<u8>) {
+        self.inner.posted(says, frame);
     }
 
     pub fn posts(&self) -> Posts {
@@ -750,8 +810,8 @@ pub struct Posts {
 }
 
 impl Posts {
-    pub fn posted(&self, bundle: u64, receipt: Vec<u8>) {
-        self.inner.posted(bundle, receipt);
+    pub fn posted(&self, says: &Says, frame: Vec<u8>) {
+        self.inner.posted(says, frame);
     }
 }
 
@@ -989,14 +1049,22 @@ impl Inner {
             .expect("the blob state lock is never poisoned")
     }
 
-    fn posted(&self, bundle: u64, receipt: Vec<u8>) {
-        if let Some(open) = self.state().open.get_mut(&bundle) {
-            open.posted = Some(receipt);
+    fn posted(&self, says: &Says, frame: Vec<u8>) {
+        match says {
+            Says::Receipt(bundle) => {
+                if let Some(open) = self.state().open.get_mut(bundle) {
+                    open.posted = Some(frame);
+                }
+            }
+            Says::Stow(page) => self.stowing.posted(page, frame),
         }
     }
 
     fn local(&self, entry: &Entry) -> Local {
-        held_here(&self.store, entry)
+        match held_here(&self.store, entry) {
+            Local::Absent if self.unread(&entry.id) => Local::Matches,
+            local => local,
+        }
     }
 
     /// Adopts the upload staged for id, off the block thread.
@@ -1205,9 +1273,12 @@ impl Inner {
             }
             state.settle(me.as_ref(), &validators)
         };
-        let mut due = Vec::new();
+        let mine: &[u8] = me.as_ref();
+        let validates = validators.iter().any(|key| key == mine);
+        let page = validates.then(|| self.stowing.due(&validators)).flatten();
+        let mut due = Vec::from_iter(page);
         let mut gone = Vec::new();
-        for (owes, blobs) in owed {
+        for (n, owes, blobs) in owed {
             let lacking: Vec<(Entry, Local)> = blobs
                 .into_iter()
                 .map(|entry| {
@@ -1218,11 +1289,7 @@ impl Inner {
                 .collect();
             match lacking.is_empty() {
                 true => due.push(owes),
-                false => gone.extend(
-                    lacking
-                        .into_iter()
-                        .map(|(entry, local)| (owes.bundle, entry, local)),
-                ),
+                false => gone.extend(lacking.into_iter().map(|(entry, local)| (n, entry, local))),
             }
         }
         if gone.is_empty() {
@@ -1310,9 +1377,24 @@ impl Inner {
         state.naming(id).any(|(open, _)| !open.bundle.held())
     }
 
-    /// Asks each candidate member in turn until one gives the blob; failing that, the reason
-    /// the round names.
+    /// Asks the storages for a body no block reads, then each candidate member in turn until one
+    /// gives the blob; failing that, the reason the round names.
     async fn round(
+        self: &Arc<Self>,
+        id: &BlobId,
+        declared: Option<&Entry>,
+        class: Class,
+    ) -> Result<(), Missed> {
+        if let Ok(Some(framed)) = self.given_by_storages(*id, class).await {
+            return match self.keep(*id, framed, class).await {
+                Ok(Kept::Landed | Kept::Elsewhere) => Ok(()),
+                Err(_) => Err(Missed::Unstored),
+            };
+        }
+        self.round_of_members(id, declared, class).await
+    }
+
+    async fn round_of_members(
         self: &Arc<Self>,
         id: &BlobId,
         declared: Option<&Entry>,
@@ -1932,9 +2014,12 @@ async fn gathering(inner: Arc<Inner>) {
             continue;
         };
         let adopter = inner.clone();
-        let adopted = tokio::task::spawn_blocking(move || adopter.adopt_staged(&id)).await;
-        let held = adopted.unwrap_or(false) && matches!(inner.store.has(&id), Ok(true));
-        if held {
+        let held = tokio::task::spawn_blocking(move || {
+            let unread = adopter.unread(&id);
+            let adopted = !unread && adopter.adopt_staged(&id);
+            unread || (adopted && matches!(adopter.store.has(&id), Ok(true)))
+        });
+        if held.await.unwrap_or(false) {
             inner.landed_staged(&id);
             continue;
         }
@@ -2007,7 +2092,7 @@ async fn waking(inner: Arc<Inner>, mut heard: Heard) {
         };
         match &wake {
             Wake::Members => heard.offers = hearing_offers(&inner),
-            Wake::Served | Wake::Member(_) => {}
+            Wake::Served | Wake::Storages | Wake::Member(_) => {}
         }
         inner.wake(&wake);
     }
@@ -2036,7 +2121,7 @@ async fn serving(inner: Arc<Inner>, serving: NonZeroUsize) {
         tokio::spawn(async move {
             let from = inbound.from.clone();
             adopter.adopt_asked(&inbound.meta).await;
-            let answered = answer(&store, inbound).await;
+            let answered = answer(&store, inbound, |id| adopter.passed_on(id)).await;
             let outcome = match &answered {
                 Ok(()) => Outcome::Completed,
                 Err(error) => error.outcome(),
@@ -2072,10 +2157,15 @@ async fn write_answer<S: AsyncWrite + Unpin>(
     stream.write_all(&bytes).await.map_err(|_| "broken")
 }
 
-async fn answer<S: AsyncRead + AsyncWrite + Unpin>(
+async fn answer<S, F>(
     store: &Blobs,
     inbound: Inbound<S>,
-) -> Result<(), TransferFailure> {
+    elsewhere: impl FnOnce(BlobId) -> F,
+) -> Result<(), TransferFailure>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: Future<Output = Option<Vec<u8>>>,
+{
     let Inbound {
         meta, mut stream, ..
     } = inbound;
@@ -2085,8 +2175,7 @@ async fn answer<S: AsyncRead + AsyncWrite + Unpin>(
     let opened = tokio::task::spawn_blocking(move || reading.reader(&id, offset)).await;
     let opened = opened.map_err(|_| "unread")?.map_err(|_| "unread")?;
     let Some(mut reader) = opened else {
-        write_answer(&mut stream, &Answer::Lacks).await?;
-        return Err(TransferFailure::Unserved);
+        return passed_on(&mut stream, offset, elsewhere(id).await).await;
     };
     let len = reader.framed_len();
     if offset > len {
@@ -2106,6 +2195,30 @@ async fn answer<S: AsyncRead + AsyncWrite + Unpin>(
         };
         stream.write_all(&piece).await.map_err(|_| "broken")?;
     }
+    stream
+        .shutdown()
+        .await
+        .map_err(|_| TransferFailure::Failed("broken"))
+}
+
+/// Gives a member a body this node keeps none of, as it got it, or says it lacks it.
+async fn passed_on<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    offset: u64,
+    framed: Option<Vec<u8>>,
+) -> Result<(), TransferFailure> {
+    let Some(framed) = framed else {
+        write_answer(stream, &Answer::Lacks).await?;
+        return Err(TransferFailure::Unserved);
+    };
+    let len = framed.len() as u64;
+    let rest = usize::try_from(offset).ok().and_then(|at| framed.get(at..));
+    let Some(rest) = rest else {
+        write_answer(stream, &Answer::Lacks).await?;
+        return Err(TransferFailure::OffsetPastEnd);
+    };
+    write_answer(stream, &Answer::Have { len }).await?;
+    stream.write_all(rest).await.map_err(|_| "broken")?;
     stream
         .shutdown()
         .await

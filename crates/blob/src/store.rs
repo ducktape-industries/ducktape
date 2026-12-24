@@ -12,6 +12,7 @@ mod rows;
 mod segments;
 #[cfg(test)]
 mod sweep_tests;
+pub mod stows;
 mod tidier;
 mod unsettled;
 
@@ -36,6 +37,7 @@ use crate::{Collision, Hasher, frame, header, id_of, is_kind, name_of, parse, pa
 use lacks::Lacks;
 use rows::Writer;
 use segments::{Copier, Flush, Hit, Left, Log, Plan, Round};
+use stows::Stows;
 
 use pack::Refitted;
 pub use pack::{Packed, Packer};
@@ -209,6 +211,11 @@ impl Stage {
         self.framed.get(id).map(|framed| &framed[..])
     }
 
+    /// Adds a body read from a storage for one query; its reader checked it against its id.
+    pub fn lend(&mut self, id: BlobId, framed: Vec<u8>) {
+        self.framed.insert(id, framed.into());
+    }
+
     pub fn retain(&mut self, keep: impl Fn(&BlobId) -> bool) {
         self.framed = self
             .framed
@@ -273,6 +280,7 @@ struct Shared {
     dir: PathBuf,
     retention: Retention,
     unsettled: Unsettled,
+    stows: Arc<Stows>,
     sizes: Sizes,
     /// Whose turn at the log is next.
     turn: Mutex<()>,
@@ -429,10 +437,12 @@ impl Blobs {
         })?;
         let retention = Retention::open(&dir)?;
         let unsettled = Unsettled::open(&dir)?;
+        let stows = Arc::new(Stows::open(&dir)?);
         let shared = Arc::new(Shared {
             dir: dir.clone(),
             retention,
             unsettled,
+            stows,
             sizes,
             turn: Mutex::default(),
             lacks: Lacks::new(log.index()),
@@ -520,7 +530,8 @@ impl Blobs {
         let appended = self.reading().appended();
         Blobs::linked(self.dir(), to, &appended)?;
         self.retention().fork_to(to)?;
-        self.shared.unsettled.fork_to(to)
+        self.shared.unsettled.fork_to(to)?;
+        self.shared.stows.fork_to(to)
     }
 
     fn linked(from: &Path, to: &Path, appended: &[PathBuf]) -> Result<()> {
@@ -531,7 +542,8 @@ impl Blobs {
             let skipped = name.to_string_lossy().starts_with('.')
                 || name == INDEX
                 || name == retention::DIR
-                || name == unsettled::DIR;
+                || name == unsettled::DIR
+                || name == stows::DIR;
             if skipped {
                 continue;
             }
@@ -635,6 +647,10 @@ impl Blobs {
 
     pub fn unsettled(&self) -> &Unsettled {
         &self.shared.unsettled
+    }
+
+    pub fn stows(&self) -> &Arc<Stows> {
+        &self.shared.stows
     }
 
     pub fn has(&self, id: &BlobId) -> Result<bool> {
@@ -2847,9 +2863,11 @@ mod tests {
             for entry in fs::read_dir(&at).unwrap() {
                 let entry = entry.unwrap();
                 let meta = entry.metadata().unwrap();
-                let index = entry.file_name() == INDEX;
+                let rows = [INDEX, stows::DIR]
+                    .iter()
+                    .any(|dir| entry.file_name() == *dir);
                 match meta.is_dir() {
-                    true if !index => dirs.push(entry.path()),
+                    true if !rows => dirs.push(entry.path()),
                     true => {}
                     false => {
                         files.insert(entry.path(), meta.len());

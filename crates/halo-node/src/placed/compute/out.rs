@@ -302,10 +302,10 @@ async fn held(talk: &Talk, bundle: u64) -> Result<bool, Unsaid> {
         .await
         .map_err(Unsaid::of)?;
     let reply = abi::decode::<blob::contract::Reply>(&answer);
-    let why = "blobs answered Bundle with a Held reply";
+    let why = "blobs answered Bundle with another reply";
     match reply.map_err(|refusal| Unsaid::Refused(refusal.sentence))? {
         blob::contract::Reply::Bundle(found) => Ok(found.is_some_and(|found| found.held())),
-        blob::contract::Reply::Held(_) => Err(Unsaid::Refused(why.into())),
+        _ => Err(Unsaid::Refused(why.into())),
     }
 }
 

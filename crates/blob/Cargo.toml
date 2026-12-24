@@ -18,6 +18,7 @@ store = [
 ]
 node = [
     "store",
+    "dep:commonware-codec",
     "dep:commonware-cryptography",
     "dep:halo",
     "dep:tokio",
@@ -36,6 +37,7 @@ imbl = { workspace = true }
 sha1-checked = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true, optional = true }
+commonware-codec = { workspace = true, optional = true }
 commonware-cryptography = { workspace = true, optional = true }
 halo = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, features = ["fs", "io-util", "macros", "rt", "sync", "time"] }

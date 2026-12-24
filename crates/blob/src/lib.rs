@@ -16,6 +16,8 @@ use sha2::Digest as _;
 #[cfg(feature = "testkit")]
 pub use store::CopyGate;
 #[cfg(feature = "store")]
+pub use store::stows;
+#[cfg(feature = "store")]
 pub use store::{
     Blobs, Decoded, Error, FRAME_BYTES, LackedPage, Layered, Listed, Names, Packed, Packer,
     Promoted, Reader, Result, Retaining, Retention, SEGMENT_BYTES, Stage, Tidied, Tidier, Unpacked,
@@ -42,6 +44,14 @@ pub fn frame(kind: &str, body: &[u8]) -> std::result::Result<Vec<u8>, Refusal> {
 
 pub fn header(kind: &str, len: u64) -> Vec<u8> {
     format!("{kind} {len}\0").into_bytes()
+}
+
+/// The length of a body of `kind` that is `framed` bytes with its header, or none where no body is.
+pub fn body_len(kind: &str, framed: u64) -> Option<u64> {
+    let around = header(kind, 0).len() as u64 - 1;
+    let most_digits = u64::from(u64::MAX.ilog10()) + 1;
+    let mut lens = (1..=most_digits).filter_map(|digits| framed.checked_sub(around + digits));
+    lens.find(|len| header(kind, *len).len() as u64 + len == framed)
 }
 
 pub fn begun(framed: &[u8]) -> Option<(BlobHeader, &[u8])> {
@@ -205,6 +215,17 @@ mod tests {
             assert!(refusal.sentence.contains(shared), "{}", refusal.sentence);
         }
         assert!(id_of(HashKind::Sha256, first).is_ok());
+    }
+
+    #[test]
+    fn a_body_s_length_is_told_from_its_framed_length_or_none_where_no_body_is_framed_so() {
+        for len in [0, 9, 10, 99, 100, 65_536, u64::MAX / 2] {
+            let framed = header("chunk", len).len() as u64 + len;
+            assert_eq!(body_len("chunk", framed), Some(len));
+        }
+        assert_eq!(body_len("chunk", 7), None);
+        let of_nine = header("chunk", 9).len() as u64 + 9;
+        assert_eq!(body_len("chunk", of_nine + 1), None);
     }
 
     #[test]

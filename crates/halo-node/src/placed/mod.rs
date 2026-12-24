@@ -70,6 +70,8 @@ use tenancy::{Tenancy, Work};
 
 pub(crate) const TARGET: &str = "ducktape::placed";
 const FOLDERS: &str = "placed";
+/// Where the computer's operator sets a name of a placement's folder elsewhere: no code of one writes here.
+const OUTSIDE: &str = "outside";
 const LOGS: &str = "process-logs";
 const UNDISPLAYED: &str = "this computer's halo was handed no display";
 
@@ -249,6 +251,7 @@ impl Host {
             network,
             processes: process::Processes::new(ready, run_cpus),
             logs: home.join(LOGS),
+            home: home.to_path_buf(),
             plane: halo.plane().clone(),
             peering: halo.peering(),
             light,
@@ -1207,6 +1210,10 @@ fn current(found: &Sought, told: &[u8]) -> bool {
 
 pub(crate) fn folder(home: &Path, program: &str, named: Option<&str>) -> std::io::Result<PathBuf> {
     std::path::absolute(home.join(FOLDERS).join(named.unwrap_or(program)))
+}
+
+pub(crate) fn outside(home: &Path, program: &str, named: Option<&str>) -> std::io::Result<PathBuf> {
+    std::path::absolute(home.join(OUTSIDE).join(named.unwrap_or(program)))
 }
 
 fn slot_key(node: &[u8], id: PlacementId) -> Vec<u8> {

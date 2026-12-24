@@ -237,8 +237,9 @@ impl<E: Context> Ctx<E> {
             Ok(verified) => verified,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let layer = query.layer;
-        let answering = crate::query::answer(self.chain(), layer, asked, &asker, || self.now());
+        let (blobs, layer) = (&self.daemon.blobs, query.layer);
+        let now = || self.now();
+        let answering = crate::query::answer(blobs, self.chain(), layer, asked, &asker, now);
         Ok(told(answering.await?, &asker))
     }
 

@@ -10,6 +10,7 @@ pub mod protocol;
 mod reads;
 mod scheduling;
 mod snapshot;
+pub mod stowed;
 pub mod trial;
 mod unit;
 
@@ -20,12 +21,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub use abi::Roles;
+use abi::stowed::Stowed;
 use abi::{
     AccountNumber, BlobId, Cause, Env, HashKind, Invocation, ItemRef, Origin, Outcome, Principal,
     ProgramCall, ProgramId, Receipt, Refusal, Root, Scan, bulk, carrier, hook,
     kernel::{access, identity::Founder, ownership, programs, validators},
     reason, rename, role,
 };
+use blob::contract::storage::STOWING;
+use blob::stows::Stows;
 use blob::{Blobs, Layered, Stage, Tidier};
 use commonware_runtime::Spawner;
 use commonware_runtime::telemetry::metrics::{MetricsExt as _, histogram::Buckets};
@@ -3718,13 +3722,14 @@ where
         let mut named = Vec::new();
         let mut unnamed = Vec::new();
         for (key, slot) in writes.programs.get(BLOBS).into_iter().flatten() {
-            if namespace::is_index(key) {
+            if stowed::names_no_blob(key) {
                 continue;
             }
             let id = abi::decode::<BlobId>(key).map_err(corrupt)?;
-            match slot {
-                Some(_) => named.push(id),
-                None => unnamed.push(id),
+            let expected = slot.as_deref().map(stowed::expects).transpose()?;
+            match expected.unwrap_or(false) {
+                true => named.push(id),
+                false => unnamed.push(id),
             }
         }
         Ok(self.blobs.renamed(&named, &unnamed)?)
@@ -3831,8 +3836,13 @@ where
             },
         };
         let reads = self.store.storage().pinned();
+        let stows = self.blobs.stows();
+        if let Err(error) = stowed_by(&reads, claims_at.as_deref(), stows, applied) {
+            kept_on_disk("stowed_unwritten", &error.to_string());
+        }
+        let stows = stows.clone();
         let names = move |ids: &[BlobId]| {
-            named_in(&reads, claims_at.as_deref(), ids).map_err(|error| error.to_string())
+            named_in(&reads, claims_at.as_deref(), &stows, ids).map_err(|error| error.to_string())
         };
         retention.committed(applied.height, Arc::new(names));
     }
@@ -3861,7 +3871,7 @@ where
     fn blobs_in(&self, writes: &Writes, named: bool) -> BTreeSet<BlobId> {
         let mut ids = BTreeSet::new();
         for (key, _) in rows_in(writes, BLOBS, named) {
-            if namespace::is_index(key) {
+            if stowed::names_no_blob(key) {
                 continue;
             }
             match abi::decode::<BlobId>(key) {
@@ -3956,14 +3966,25 @@ fn rows_in<'w>(
 
 /// Which of the blobs the state behind `reads` names: in the roster, in the index the blobs program
 /// keeps at `claims_at`, or as the code a program runs or ran just before.
-fn named_in(reads: &Reads, claims_at: Option<&str>, ids: &[BlobId]) -> Result<BTreeSet<BlobId>> {
+fn named_in(
+    reads: &Reads,
+    claims_at: Option<&str>,
+    stows: &Stows,
+    ids: &[BlobId],
+) -> Result<BTreeSet<BlobId>> {
     let view = View::new(reads, Vec::new());
     let mut named: BTreeSet<BlobId> = programs_of(&view)?.into_values().collect();
     named.extend(before_in(&view)?.into_values());
     for id in ids {
-        let rostered = view.get(BLOBS, &namespace::blob(id))?.is_some();
-        if rostered {
-            named.insert(*id);
+        let roster = view.get(BLOBS, &namespace::blob(id))?;
+        if let Some(roster) = roster {
+            let let_go = match stowed::told(Some(&roster))?.filter(Stowed::unread) {
+                Some(stowed) => stows.let_go(id, stowed.since)?,
+                None => false,
+            };
+            if !let_go {
+                named.insert(*id);
+            }
             continue;
         }
         let Some(place) = claims_at else {
@@ -3976,6 +3997,32 @@ fn named_in(reads: &Reads, claims_at: Option<&str>, ids: &[BlobId]) -> Result<BT
         }
     }
     Ok(named)
+}
+
+/// Tells this node's own rows what the block's rosters say of the blobs no block reads.
+fn stowed_by(
+    reads: &Reads,
+    blobs_at: Option<&str>,
+    stows: &Stows,
+    applied: &Applied,
+) -> Result<()> {
+    let view = View::new(reads, Vec::new());
+    let stowing = match blobs_at {
+        Some(place) => view.get(place, STOWING)?.is_some(),
+        None => false,
+    };
+    if !stowing {
+        return Ok(());
+    }
+    let mut told = Vec::new();
+    for (key, roster) in applied.writes.programs.get(BLOBS).into_iter().flatten() {
+        if stowed::names_no_blob(key) {
+            continue;
+        }
+        let id = abi::decode::<BlobId>(key).map_err(corrupt)?;
+        told.push((id, stowed::told(roster.as_deref())?));
+    }
+    Ok(stows.wrote(applied.height, &told)?)
 }
 
 fn kept_on_disk(reason: &'static str, error: &str) {

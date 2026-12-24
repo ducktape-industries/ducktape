@@ -58,6 +58,7 @@ pub(crate) struct Served {
     pub(crate) network: String,
     pub(crate) processes: process::Processes,
     pub(crate) logs: PathBuf,
+    pub(crate) home: PathBuf,
     pub(crate) plane: Plane<Arc<Links>>,
     pub(crate) peering: halo::Peering,
     pub(crate) light: Arc<LightNode>,
@@ -539,9 +540,11 @@ fn needed(target: &str, payload: &[u8]) -> Result<Needs, Refusal> {
 
 fn workdir_needs(ask: &WorkdirAsk) -> Needs {
     match ask {
-        WorkdirAsk::Read { .. } | WorkdirAsk::Write { .. } | WorkdirAsk::Walk { .. } => {
-            Needs::AnyOf(&[Capability::Workdir])
-        }
+        WorkdirAsk::Read { .. }
+        | WorkdirAsk::Write { .. }
+        | WorkdirAsk::Walk { .. }
+        | WorkdirAsk::Keep { .. }
+        | WorkdirAsk::Delete { .. } => Needs::AnyOf(&[Capability::Workdir]),
         WorkdirAsk::ReadWithin { .. }
         | WorkdirAsk::WriteWithin { .. }
         | WorkdirAsk::WalkWithin { .. } => Needs::AnyOf(&[Capability::Shell]),
@@ -1436,7 +1439,14 @@ async fn workdir_asked(
     payload: &[u8],
 ) -> Result<Vec<u8>, Refusal> {
     let ask = abi::decode(payload)?;
-    let reach = Reach::of(&placed.tenancy.grants());
+    let placement = &placed.placement;
+    let outside = super::outside(
+        &served.home,
+        &placement.program,
+        placement.folder.as_deref(),
+    )
+    .map_err(|error| Refusal::new(reason::WRONG_STATE, error.to_string()))?;
+    let reach = Reach::of(&placed.tenancy.grants(), outside);
     let (dir, logs) = (placed.folder.clone(), logs_of(served, placed));
     workdir::asked(dir, logs, reach, placed.placement.id, ask).await
 }

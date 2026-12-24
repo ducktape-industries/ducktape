@@ -11,6 +11,14 @@ use crate::turns::tests::{Flood, stranger};
 use crate::view::tests::{Founded, NETWORK, TIME, founded};
 use crate::view::{Speculative, View};
 
+struct Nothing;
+
+impl crate::placing::Gives for Nothing {
+    async fn stored(&self, _: abi::BlobId) -> std::result::Result<Option<Vec<u8>>, Refusal> {
+        Ok(None)
+    }
+}
+
 fn pinned_at<'a, E: Context>(
     current: &'a Current<E>,
     finalized: &'a watch::Receiver<u64>,
@@ -66,10 +74,12 @@ fn a_query_anchored_at_the_newest_tip_is_answered_over_a_layer_a_block_behind() 
         let (_tips, tipped) = watch::channel(anchor.height);
         let (_finalized, known) = watch::channel(anchor.height);
         let (chain, layer) = (chain(&current, tipped, &known), Layer::Preconfirmed);
-        let (_, queried) = answer(chain, layer, verified(frame), &stranger(), || TIME)
-            .await
-            .unwrap()
-            .unwrap();
+        let (_, queried) = answer(&Nothing, chain, layer, verified(frame), &stranger(), || {
+            TIME
+        })
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(
             abi::decode::<carrier::Answer>(&queried.answer.unwrap()).unwrap(),
             carrier::Answer::Valset(valset::Answer::QueryPolicy(QueryPolicy::Signed))
@@ -90,6 +100,7 @@ fn a_signed_query_waits_for_its_finalized_anchor_and_reads_the_view_published_af
         let mut checking = current.checking_anchors.arm();
         let asker = stranger();
         let mut answered = std::pin::pin!(answer(
+            &Nothing,
             chain(&current, tipped, &known),
             Layer::Confirmed,
             query,
@@ -130,7 +141,7 @@ fn a_signed_query_anchored_beyond_known_finalization_is_refused_without_waiting(
         let (_tips, tipped) = watch::channel(founded.first.tip().height);
         let (_finalized, known) = watch::channel(founded.first.tip().height);
         let (chain, layer) = (chain(&current, tipped, &known), Layer::Confirmed);
-        let refused = answer(chain, layer, query, &stranger(), || TIME)
+        let refused = answer(&Nothing, chain, layer, query, &stranger(), || TIME)
             .await
             .unwrap();
         let Err(refused) = refused else {
@@ -151,7 +162,7 @@ fn a_signed_query_with_the_wrong_id_for_a_finalized_anchor_is_refused_after_the_
         let (_tips, tipped) = watch::channel(anchor.height);
         let (_finalized, known) = watch::channel(anchor.height);
         let (chain, layer) = (chain(&current, tipped, &known), Layer::Confirmed);
-        let refused = answer(chain, layer, query, &stranger(), || TIME)
+        let refused = answer(&Nothing, chain, layer, query, &stranger(), || TIME)
             .await
             .unwrap();
         let Err(refused) = refused else {
@@ -171,7 +182,7 @@ fn a_signed_query_wait_ends_when_the_applied_tip_stream_closes() {
         let (_finalized, known) = watch::channel(founded.next.tip().height);
         drop(tips);
         let (chain, layer) = (chain(&current, tipped, &known), Layer::Confirmed);
-        let answered = answer(chain, layer, query, &stranger(), || TIME).await;
+        let answered = answer(&Nothing, chain, layer, query, &stranger(), || TIME).await;
         assert!(matches!(answered, Err(crate::Error::Stopped)));
     });
 }
@@ -262,7 +273,7 @@ fn a_query_with_a_standing_is_answered_while_a_flood_of_strangers_fills_the_room
         let asked = |asker: Asker| {
             let chain = chain(&current, tipped.clone(), &known);
             let query = query_at(&founded, anchor);
-            async move { answer(chain, Layer::Confirmed, query, &asker, || TIME).await }
+            async move { answer(&Nothing, chain, Layer::Confirmed, query, &asker, || TIME).await }
         };
         let refused = asked(flood.stranger()).await;
         assert!(matches!(refused, Err(crate::Error::Full)));

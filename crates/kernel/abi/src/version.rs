@@ -56,6 +56,8 @@ versions! {
     Prepared,
     /// A run pays for a blob by the bytes a node decodes for it, not by the piece.
     BytesDecoded,
+    /// A body no block reads, which a member may let go of once storages have it.
+    Stowed,
 }
 
 impl Version {
@@ -90,6 +92,7 @@ mod tests {
             (16, "Replied"),
             (17, "Prepared"),
             (18, "BytesDecoded"),
+            (19, "Stowed"),
         ]
         .map(|(number, name)| (number, name.to_owned()));
         assert_eq!(numbered, given);

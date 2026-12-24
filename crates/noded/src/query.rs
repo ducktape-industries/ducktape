@@ -14,6 +14,7 @@ use crate::turns::Asker;
 use crate::view::{Current, Reading, View};
 use crate::wire::MOST_LISTED;
 
+#[derive(Clone)]
 pub(crate) enum VerifiedAsk {
     Signed(Submission),
     Unsigned { target: ProgramId, payload: Vec<u8> },
@@ -119,6 +120,7 @@ fn pinned<E: Context>(view: std::sync::Arc<View<E>>, layer: Layer) -> Result<Rea
 }
 
 pub(crate) async fn answer<E: Context>(
+    blobs: &impl crate::placing::Gives,
     chain: Chain<'_, E>,
     layer: Layer,
     ask: VerifiedAsk,
@@ -129,18 +131,13 @@ pub(crate) async fn answer<E: Context>(
         Ok(prepared) => prepared,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    let answering = asker.offload(move || {
-        let Prepared {
-            reading,
-            judging,
-            asking,
-            layer,
-            time,
-        } = prepared;
-        let source = reading.source();
-        tokio::runtime::Handle::current().block_on(asked(&source, &judging, layer, asking, time))
+    let prepared = std::sync::Arc::new(prepared);
+    let in_turn = |asking| asker.offload(asking);
+    let answered = crate::placing::with_bodies(blobs, in_turn, |lent| {
+        let prepared = prepared.clone();
+        move || tokio::runtime::Handle::current().block_on(asked(&prepared, &lent))
     });
-    answering.await?.map_err(crate::Error::from)
+    Ok(answered.await?.and_then(|answer| answer))
 }
 
 pub(crate) async fn scan<E: Context>(
@@ -194,12 +191,18 @@ async fn admitted<E: Context>(
 }
 
 async fn asked<E: Context>(
-    source: &Source<'_, E>,
-    judging: &View<E>,
-    layer: Layer,
-    ask: VerifiedAsk,
-    time: u64,
+    prepared: &Prepared<E>,
+    lent: &blob::Stage,
 ) -> host::Result<Result<(ProgramId, host::Queried), Refusal>> {
+    let Prepared {
+        reading,
+        judging,
+        asking,
+        layer,
+        time,
+    } = prepared;
+    let (source, layer, time) = (&reading.source(), *layer, *time);
+    let ask = asking.clone();
     let Asking {
         reader,
         target,
@@ -215,7 +218,7 @@ async fn asked<E: Context>(
     };
     let origin = Origin::External(reader);
     let queried = source
-        .queried(layer, time, origin, &target, payload)
+        .queried_with(lent, layer, time, origin, &target, payload)
         .await?;
     Ok(Ok((target, queried)))
 }

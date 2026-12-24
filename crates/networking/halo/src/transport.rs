@@ -22,6 +22,8 @@ pub enum Error {
     NoDatagrams(PublicKey),
     #[error("the datagram is {0} bytes, past what the path carries")]
     Oversized(usize),
+    #[error("the answer passed {0} bytes")]
+    Overlong(u64),
     #[error("{member} refused the stream: {reason}")]
     Refused { member: PublicKey, reason: Refusal },
     #[error("{member} answered the stream's hello with {told}, which this build does not know")]

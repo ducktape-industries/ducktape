@@ -859,6 +859,7 @@ async fn blob_get<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<Option
         Ok(Read::Bytes(framed)) => Reply::Answered(Some(framed)),
         Ok(Read::Unnamed) => Reply::Answered(None),
         Ok(Read::Fetching) => Reply::Refused(unheld(id)),
+        Ok(Read::Unstored(refusal)) => Reply::Refused(refusal),
         Err(error) => failed(error),
     }
 }
@@ -926,10 +927,7 @@ async fn blobs_ranges<E: Context>(
         let ctx = ctx.clone();
         let kept = kept.clone();
         async move {
-            let read = served_with(&ctx, id, move |store| {
-                body_range(&store, id, offset, len, &kept)
-            })
-            .await;
+            let read = served_part(&ctx, id, Part::Range { offset, len, kept }).await;
             Ok(ranged(records.of(outcome(id, read)?)))
         }
     });
@@ -938,25 +936,52 @@ async fn blobs_ranges<E: Context>(
     (StatusCode::OK, Body::from_stream(answer)).into_response()
 }
 
-fn body_range(
-    store: &blob::Blobs,
-    id: BlobId,
-    offset: u64,
-    len: u64,
-    kept: &blob::Decoded,
-) -> crate::Result<Option<Vec<u8>>> {
-    let Some(header) = store.stat(&id)? else {
-        return Ok(None);
-    };
-    let within = offset.checked_add(len).is_some_and(|end| end <= header.len);
-    if !within {
-        return Err(std::io::Error::new(
+/// What a read of a blob asks for: its framed bytes, or a range of its body.
+enum Part {
+    Framed,
+    Range {
+        offset: u64,
+        len: u64,
+        kept: Arc<blob::Decoded>,
+    },
+}
+
+impl Part {
+    fn held(self, store: &blob::Blobs, id: &BlobId) -> crate::Result<Option<Vec<u8>>> {
+        let (offset, len, kept) = match self {
+            Part::Framed => return Ok(store.framed_once(id)?),
+            Part::Range { offset, len, kept } => (offset, len, kept),
+        };
+        let Some(header) = store.stat(id)? else {
+            return Ok(None);
+        };
+        within(header.len, offset, len)?;
+        Ok(store.read(id, offset, len, &kept)?)
+    }
+
+    fn of(self, framed: Vec<u8>) -> crate::Result<Option<Vec<u8>>> {
+        let (offset, len) = match self {
+            Part::Framed => return Ok(Some(framed)),
+            Part::Range { offset, len, .. } => (offset, len),
+        };
+        let Some((_, body)) = blob::parse(&framed) else {
+            return Ok(None);
+        };
+        let range = within(body.len() as u64, offset, len)?;
+        Ok(body.get(range).map(<[u8]>::to_vec))
+    }
+}
+
+fn within(body: u64, offset: u64, len: u64) -> std::io::Result<std::ops::Range<usize>> {
+    let beyond = || {
+        std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "blob range extends beyond its body",
         )
-        .into());
-    }
-    Ok(store.read(&id, offset, len, kept)?)
+    };
+    let end = offset.checked_add(len).filter(|end| *end <= body);
+    let end = end.ok_or_else(beyond)?;
+    Ok(offset as usize..end as usize)
 }
 
 fn pieces<E: Context>(
@@ -1107,17 +1132,15 @@ pub(crate) enum Read {
     Bytes(Vec<u8>),
     Unnamed,
     Fetching,
+    /// No block reads it, this node has not its body, and neither a storage nor a member gave it.
+    Unstored(Refusal),
 }
 
 pub(crate) async fn served<E: Context>(ctx: &Ctx<E>, id: BlobId) -> crate::Result<Read> {
-    served_with(ctx, id, move |store| Ok(store.framed_once(&id)?)).await
+    served_part(ctx, id, Part::Framed).await
 }
 
-async fn served_with<E: Context>(
-    ctx: &Ctx<E>,
-    id: BlobId,
-    read: impl FnOnce(blob::Blobs) -> crate::Result<Option<Vec<u8>>> + Send + 'static,
-) -> crate::Result<Read> {
+async fn served_part<E: Context>(ctx: &Ctx<E>, id: BlobId, part: Part) -> crate::Result<Read> {
     let view = ctx.view().clone();
     let now = ctx.now();
     let readable = ctx.asker().offload(move || {
@@ -1130,12 +1153,21 @@ async fn served_with<E: Context>(
     if unserved {
         return Ok(Read::Unnamed);
     }
-    let held = store.has(&id)? || ctx.blobs().seek(id).await;
-    if !held {
-        return Ok(Read::Fetching);
+    if !store.has(&id)? {
+        match ctx.blobs().stored(id).await {
+            Ok(Some(framed)) => return Ok(part.of(framed)?.map_or(Read::Unnamed, Read::Bytes)),
+            Ok(None) => {}
+            Err(refusal) => return Ok(Read::Unstored(refusal)),
+        }
+        if !ctx.blobs().seek(id).await {
+            return Ok(Read::Fetching);
+        }
     }
-    let framed = ctx.asker().offload(move || read(store)).await??;
-    Ok(framed.map_or(Read::Unnamed, Read::Bytes))
+    let read = ctx
+        .asker()
+        .offload(move || part.held(&store, &id))
+        .await??;
+    Ok(read.map_or(Read::Unnamed, Read::Bytes))
 }
 
 /// What a record says of a blob, but where this node had no room to read it, which says nothing of it.
@@ -1149,6 +1181,7 @@ pub(crate) fn outcome(
         Ok(Read::Bytes(framed)) => Served::Held(framed),
         Ok(Read::Unnamed) => Served::Absent,
         Ok(Read::Fetching) => Served::Failed(unheld(id)),
+        Ok(Read::Unstored(refusal)) => Served::Failed(refusal),
         Err(crate::Error::Io(error)) if error.kind() == std::io::ErrorKind::InvalidInput => {
             Served::Failed(Refusal::new(reason::INVALID_INPUT, error.to_string()))
         }
@@ -1567,9 +1600,15 @@ fn put_entries(
         blob::contract::Op::Receipt { .. }
         | blob::contract::Op::Taken { .. }
         | blob::contract::Op::Release { .. }
-        | blob::contract::Op::Index { .. } => Err(Refusal::new(
+        | blob::contract::Op::Index { .. }
+        | blob::contract::Op::List { .. }
+        | blob::contract::Op::Unlist { .. }
+        | blob::contract::Op::Copies { .. }
+        | blob::contract::Op::Stow { .. }
+        | blob::contract::Op::Stand { .. }
+        | blob::contract::Op::Offer { .. } => Err(Refusal::new(
             reason::INVALID_INPUT,
-            "an upload carries a put, not a receipt, a Taken, a Release or an Index",
+            "an upload carries a put, and this op of the blobs program is none",
         )),
     }
 }

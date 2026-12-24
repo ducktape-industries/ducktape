@@ -1,15 +1,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use abi::AccountNumber;
 use abi::kernel::awaits::{Answer, FrameId, Ticket};
 use abi::kernel::ownership::{self, Write};
+use abi::open::Open;
+use abi::stowed::{Readers, Stowed, Unstowed};
 use abi::version::Version;
 use abi::{
     BlobId, Cause, Env, HostOp, HostReply, Invocation, ItemRef, Message, Origin, Outcome,
     ProgramCall, ProgramId, Receipt, Refusal, Roles, reason, role,
 };
+use blob::contract::Holding;
+use blob::contract::storage::STOWING;
 use blob::{Blobs, Decoded, Layered, Stage};
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
@@ -18,8 +23,9 @@ use state::{Committed, Overlay, Reads, View};
 
 use crate::clock::{Clock, Entered, Owner, Wait};
 use crate::limits::{Allowance, Limits};
+use crate::namespace::Body;
 use crate::reads::{ReadSet, Recorder};
-use crate::{Error, Result, crypto, namespace, parked};
+use crate::{Error, Result, crypto, namespace, parked, stowed};
 
 #[derive(Clone)]
 pub struct Loaded {
@@ -703,6 +709,10 @@ where
 {
     pub store: Committed<'a, E>,
     pub blobs: &'a Blobs,
+    /// Bodies a storage gave for this one query.
+    pub lent: Option<&'a Stage>,
+    /// Told where the run this serves reads a body every holder of which says no block does.
+    pub seen: Option<&'a AtomicBool>,
     pub loaded: &'a Loaded,
     pub network: &'a [u8],
     pub roles: &'a Roles,
@@ -738,6 +748,12 @@ where
         if let Some(recorder) = self.recorder {
             recorder.note(note);
         }
+    }
+
+    /// Where the blobs program keeps its rows.
+    fn blobs_at(&self) -> Option<&'a str> {
+        let program = self.roles.get(role::BLOBS)?;
+        self.loaded.places().of(program)
     }
 
     fn entered(&self, owner: Owner) -> Option<Entered<'a>> {
@@ -863,23 +879,103 @@ where
     }
 
     async fn readable(&self, id: &BlobId, fuel: &mut Option<u64>) -> Result<bool> {
-        let rostered = self
-            .view()
-            .get(namespace::BLOBS, &namespace::blob(id))?
-            .is_some();
+        Ok(self.roster(id)?.is_some() || self.in_custody(id, fuel).await?.is_some())
+    }
+
+    fn roster(&self, id: &BlobId) -> Result<Option<Vec<u8>>> {
+        let key = namespace::blob(id);
+        self.world.note(|reads| reads.point(namespace::BLOBS, &key));
+        Ok(self.view().get(namespace::BLOBS, &key)?)
+    }
+
+    /// What an upload the network holds says of the blob, or none where no such upload names it.
+    async fn in_custody(&self, id: &BlobId, fuel: &mut Option<u64>) -> Result<Option<Holding>> {
+        let told = custody(
+            self.world,
+            self.layers.clone(),
+            self.stage,
+            self.stack,
+            id,
+            fuel,
+        );
+        Ok(told.await?.ok().flatten())
+    }
+
+    fn stowed(&self, id: &BlobId) -> Result<Option<Stowed>> {
         self.world
             .note(|reads| reads.point(namespace::BLOBS, &namespace::blob(id)));
-        let readable = rostered
-            || held(
-                self.world,
-                self.layers.clone(),
-                self.stage,
-                self.stack,
-                id,
-                fuel,
+        stowed::of(&self.view(), id)
+    }
+
+    /// Why a block is refused a blob's body: members may have let go of it, and a block waits on no
+    /// storage.
+    fn refused(&self, id: &BlobId, roster: Option<&[u8]>) -> Result<Option<Refusal>> {
+        let in_a_block = self.world.runs == Runs::Chain;
+        if !in_a_block {
+            return Ok(None);
+        }
+        let unread = stowed::refused(roster)?.is_some();
+        Ok(unread.then(|| {
+            Refusal::new(
+                reason::WRONG_STATE,
+                format!(
+                    "{id:?} is held as one no block reads: read it outside a block, through $reads"
+                ),
             )
-            .await?;
-        Ok(readable)
+        }))
+    }
+
+    /// The header of a body this run is to read, none where the network has no such blob, or why the
+    /// run is refused it.
+    async fn read_header(
+        &self,
+        id: &BlobId,
+        fuel: &mut Option<u64>,
+    ) -> Result<std::result::Result<Option<abi::BlobHeader>, Refusal>> {
+        let roster = self.roster(id)?;
+        if let Some(refusal) = self.refused(id, roster.as_deref())? {
+            return Ok(Err(refusal));
+        }
+        let header = self.header(id, roster.as_deref(), fuel).await?;
+        if let (Some(seen), Some(roster), Some(header)) = (self.world.seen, roster, &header) {
+            let to_be_refused = stowed::no_block_reads(&self.view(), &roster, &header.kind)?;
+            seen.fetch_or(to_be_refused, Ordering::Relaxed);
+        }
+        Ok(Ok(header))
+    }
+
+    /// The programs whose blocks read such a body by the code they run now.
+    fn readers(&self) -> Result<HostReply> {
+        let (view, scan) = (self.view(), stowed::readers());
+        let rows = view.scan(namespace::BLOBS, &scan)?;
+        self.world
+            .note(|reads| reads.scanned(namespace::BLOBS, &scan, &rows));
+        let mut programs = Vec::new();
+        for row in rows {
+            let place = stowed::reads_at(&row.key)?;
+            let program = self.world.loaded.runs_at(&place);
+            let runs = view.get(namespace::PROGRAMS, program.as_bytes())?;
+            self.world
+                .note(|reads| reads.point(namespace::PROGRAMS, program.as_bytes()));
+            if runs.as_ref() == Some(&row.value) {
+                programs.push(program.to_owned());
+            }
+        }
+        let readers = Open::of(&Readers { programs });
+        Ok(HostReply::Value(Some(abi::encode(&readers))))
+    }
+
+    /// What this node's own rows say, which no two nodes' need to agree on.
+    fn stowage(&self) -> Result<HostReply> {
+        let in_a_block = self.world.runs == Runs::Chain;
+        if in_a_block {
+            return Ok(HostReply::Refused(Refusal::new(
+                reason::WRONG_STATE,
+                "how a node is with the bodies no block reads is its own word, which no block hears",
+            )));
+        }
+        let stowage = self.world.blobs.stows().stowage()?;
+        Ok(HostReply::Value(Some(abi::encode(&Open::of(&stowage)))))
     }
 
     fn blobs(&self) -> Layered<'r> {
@@ -889,12 +985,57 @@ where
         }
     }
 
-    async fn stat(&self, id: &BlobId, fuel: &mut Option<u64>) -> Result<Option<abi::BlobHeader>> {
-        if !self.readable(id, fuel).await? {
-            return Ok(None);
+    /// What this node keeps of a blob, or else what was lent to this query.
+    fn given<T>(
+        &self,
+        id: &BlobId,
+        read: impl Fn(&Layered<'r>) -> blob::Result<Option<T>>,
+    ) -> Result<T> {
+        if let Some(held) = read(&self.blobs())? {
+            return Ok(held);
         }
-        let header = self.blobs().stat(id)?;
-        header.map(Some).ok_or(Error::BlobUnavailable(*id))
+        let blobs = self.world.blobs;
+        let lent = self.world.lent.map(|stage| Layered { stage, blobs });
+        let lent = lent.as_ref().map(&read).transpose()?.flatten();
+        lent.ok_or(Error::BlobUnavailable(*id))
+    }
+
+    async fn stat(&self, id: &BlobId, fuel: &mut Option<u64>) -> Result<Option<abi::BlobHeader>> {
+        self.header(id, self.roster(id)?.as_deref(), fuel).await
+    }
+
+    /// The header of a blob of this roster: what the network keeps of it, or else what its body says.
+    async fn header(
+        &self,
+        id: &BlobId,
+        roster: Option<&[u8]>,
+        fuel: &mut Option<u64>,
+    ) -> Result<Option<abi::BlobHeader>> {
+        let kept = match roster {
+            Some(_) => stowed::told(roster)?.map(|stowed| abi::BlobHeader {
+                kind: stowed.kind,
+                len: stowed.len,
+            }),
+            None => match self.in_custody(id, fuel).await? {
+                Some(custody) => self.receipted(custody),
+                None => return Ok(None),
+            },
+        };
+        match kept {
+            Some(header) => Ok(Some(header)),
+            None => self.given(id, |layered| layered.stat(id)).map(Some),
+        }
+    }
+
+    /// The header an upload gave a blob, which a quorum of the validators read in its body before
+    /// they receipted it: a block needs no body for it, which may be gone from every member since.
+    fn receipted(&self, custody: Holding) -> Option<abi::BlobHeader> {
+        let began = self.world.version >= Version::Stowed as u64;
+        let len = blob::body_len(&custody.kind, custody.len).filter(|_| began)?;
+        Some(abi::BlobHeader {
+            kind: custody.kind,
+            len,
+        })
     }
 
     fn pays_for_blob(
@@ -912,13 +1053,15 @@ where
     }
 
     async fn blob(&self, id: &BlobId, fuel: &mut Option<u64>) -> Result<HostReply> {
-        let Some(header) = self.stat(id, fuel).await? else {
-            return Ok(HostReply::Blob(None));
+        let header = match self.read_header(id, fuel).await? {
+            Ok(Some(header)) => header,
+            Ok(None) => return Ok(HostReply::Blob(None)),
+            Err(refusal) => return Ok(HostReply::Refused(refusal)),
         };
         if !self.pays_for_blob(id, (header.len, 0, header.len), fuel) {
             return Ok(unpaid());
         }
-        let blob = self.blobs().get(id)?.ok_or(Error::BlobUnavailable(*id))?;
+        let blob = self.given(id, |layered| layered.get(id))?;
         Ok(HostReply::Blob(Some(blob)))
     }
 
@@ -929,14 +1072,16 @@ where
         len: u64,
         fuel: &mut Option<u64>,
     ) -> Result<HostReply> {
-        let Some(header) = self.stat(id, fuel).await? else {
-            return Ok(HostReply::Value(None));
+        let header = match self.read_header(id, fuel).await? {
+            Ok(Some(header)) => header,
+            Ok(None) => return Ok(HostReply::Value(None)),
+            Err(refusal) => return Ok(HostReply::Refused(refusal)),
         };
         if !self.pays_for_blob(id, (header.len, offset, len), fuel) {
             return Ok(unpaid());
         }
-        let read = self.blobs().read(id, offset, len, &self.kept.decoded)?;
-        let bytes = read.ok_or(Error::BlobUnavailable(*id))?;
+        let decoded = &self.kept.decoded;
+        let bytes = self.given(id, |layered| layered.read(id, offset, len, decoded))?;
         Ok(HostReply::Value(Some(bytes)))
     }
 
@@ -1014,11 +1159,15 @@ where
                 "only the program bound to the sessions role replays a session's tick",
             )));
         }
-        let Some(header) = self.stat(&replay.code, fuel).await? else {
-            return Ok(HostReply::Refused(Refusal::new(
-                reason::NOT_FOUND,
-                "the session's code is no blob this network holds",
-            )));
+        let header = match self.read_header(&replay.code, fuel).await? {
+            Ok(Some(header)) => header,
+            Ok(None) => {
+                return Ok(HostReply::Refused(Refusal::new(
+                    reason::NOT_FOUND,
+                    "the session's code is no blob this network holds",
+                )));
+            }
+            Err(refusal) => return Ok(HostReply::Refused(refusal)),
         };
         let prepared = self.world.version >= Version::Prepared as u64;
         let replaying = match prepared {
@@ -1077,6 +1226,12 @@ where
             HostOp::BlobGet(id) => self.blob(&id, fuel).await?,
             HostOp::BlobStat(id) => HostReply::BlobHeader(self.stat(&id, fuel).await?),
             HostOp::BlobRead { id, offset, len } => self.blob_range(&id, offset, len, fuel).await?,
+            HostOp::BlobStowed(id) => {
+                let stowed = self.stowed(&id)?;
+                HostReply::Value(stowed.map(|stowed| abi::encode(&Open::of(&stowed))))
+            }
+            HostOp::BlobStowage => self.stowage()?,
+            HostOp::BlobReaders => self.readers()?,
             HostOp::Root(program) => HostReply::Root(self.rooted(&program)?),
             HostOp::Query { program, request } => HostReply::Query(
                 query(
@@ -1118,6 +1273,8 @@ where
             | HostOp::BlobPut { .. }
             | HostOp::BlobReleaseLines { .. }
             | HostOp::BlobHold { .. }
+            | HostOp::BlobUnread { .. }
+            | HostOp::BlobStow { .. }
             | HostOp::Emit(_)
             | HostOp::Event(_)
             | HostOp::Output(_)
@@ -1414,7 +1571,7 @@ where
     E: Context + Spawner,
 {
     let told = custody(world, layers, stage, stack, id, fuel).await?;
-    Ok(told.unwrap_or(false))
+    Ok(told.is_ok_and(|holding| holding.is_some()))
 }
 
 pub(crate) async fn custody<'a, E>(
@@ -1424,7 +1581,7 @@ pub(crate) async fn custody<'a, E>(
     stack: &[ProgramId],
     id: &BlobId,
     fuel: &mut Option<u64>,
-) -> Result<std::result::Result<bool, Refusal>>
+) -> Result<std::result::Result<Option<Holding>, Refusal>>
 where
     E: Context + Spawner,
 {
@@ -1441,7 +1598,7 @@ where
     )
     .await?;
     Ok(answer.and_then(|bytes| match abi::decode(&bytes)? {
-        blob::contract::Reply::Held(holding) => Ok(holding.is_some()),
+        blob::contract::Reply::Held(holding) => Ok(holding),
         _ => Err(Refusal::new(
             reason::UNEXPECTED_REPLY,
             "the blobs program answered Held with another reply",
@@ -1603,7 +1760,8 @@ where
             Ok(id) => id,
             Err(refusal) => return Ok(HostReply::Refused(refusal)),
         };
-        self.change(&id, namespace::Change::Alone)?;
+        let unread = self.put_unread(&id, kind, body.len() as u64)?;
+        self.change(&id, namespace::Change::Alone(unread))?;
         Ok(HostReply::BlobId(id))
     }
 
@@ -1618,22 +1776,23 @@ where
             Ok(id) => id,
             Err(refusal) => return Ok(HostReply::Refused(refusal)),
         };
-        self.hold_on(id, line)?;
+        let unread = self.put_unread(&id, kind, body.len() as u64)?;
+        self.hold_on(id, line, unread)?;
         Ok(HostReply::BlobId(id))
     }
 
-    fn hold_on(&mut self, id: BlobId, line: &[u8]) -> Result<()> {
+    fn hold_on(&mut self, id: BlobId, line: &[u8], unread: Option<Body>) -> Result<()> {
         let me = self.place();
         let key = namespace::line(&me, line);
         let before = namespace::latest(self.roster(&key)?.as_deref())?;
         if before == Some(id) {
-            return Ok(());
+            return self.change(&id, namespace::Change::Relist(unread));
         }
         self.overlay
             .set(namespace::BLOBS, key, namespace::blob(&id));
         self.overlay
             .set(namespace::BLOBS, namespace::on(&id, &me, line), Vec::new());
-        self.change(&id, namespace::Change::List)?;
+        self.change(&id, namespace::Change::List(unread))?;
         if let Some(old) = before {
             self.overlay
                 .delete(namespace::BLOBS, namespace::on(&old, &me, line));
@@ -1657,7 +1816,8 @@ where
                 "no readable blob",
             )));
         }
-        self.hold_on(id, line)?;
+        let unread = self.held_unread(&id, fuel).await?;
+        self.hold_on(id, line, unread)?;
         Ok(HostReply::Done)
     }
 
@@ -1711,9 +1871,138 @@ where
         match namespace::changed(row.as_deref(), &self.place(), change)? {
             namespace::Roster::Unchanged => {}
             namespace::Roster::Written(value) => self.overlay.set(namespace::BLOBS, key, value),
-            namespace::Roster::Dropped => self.overlay.delete(namespace::BLOBS, key),
+            namespace::Roster::Dropped => match self.left_to_an_upload(id, row.as_deref())? {
+                Some(value) => self.overlay.set(namespace::BLOBS, key, value),
+                None => self.overlay.delete(namespace::BLOBS, key),
+            },
         }
         Ok(())
+    }
+
+    /// The roster of a stowed blob no program holds any more, while an upload still names it: what
+    /// it names stays readable, and members may have let go of the body.
+    fn left_to_an_upload(&self, id: &BlobId, roster: Option<&[u8]>) -> Result<Option<Vec<u8>>> {
+        let (Some(body), Some(blobs)) = (stowed::refused(roster)?, self.world.blobs_at()) else {
+            return Ok(None);
+        };
+        let uploads = abi::Scan::prefix(blob::contract::index_prefix(id)).limit(1);
+        let named = !self.written().scan(blobs, &uploads)?.is_empty();
+        Ok(named.then(|| stowed::uploaded(blobs, body)))
+    }
+
+    /// Whether blocks are refused the bodies their holders say no block reads.
+    fn stowing(&self) -> Result<bool> {
+        let began = self.world.version >= Version::Stowed as u64;
+        let Some(blobs) = self.world.blobs_at().filter(|_| began) else {
+            return Ok(false);
+        };
+        Ok(self.written().get(blobs, STOWING)?.is_some())
+    }
+
+    /// What is kept of a body this program put, where it says none of its blocks read the kind.
+    fn put_unread(&self, id: &BlobId, kind: &str, len: u64) -> Result<Option<Body>> {
+        if !self.stowing()? {
+            return Ok(None);
+        }
+        let says_unread = self.roster(&stowed::kind(&self.place(), kind))?.is_some();
+        if !says_unread {
+            return Ok(None);
+        }
+        let stowed = stowed::of(&self.written(), id)?;
+        Ok(Some(Body {
+            kind: kind.to_owned(),
+            len,
+            since: stowed.map_or(self.env.height, |stowed| stowed.since),
+        }))
+    }
+
+    /// What is kept of a body this program holds without putting its bytes. One that blocks are
+    /// refused stays so whoever holds it: members may have let go of it. No body is read for it, so
+    /// one another program holds and that is not stowed is left to a pass over such blobs, and where
+    /// the last pass is done every member keeps it.
+    async fn held_unread(&self, id: &BlobId, fuel: &mut Option<u64>) -> Result<Option<Body>> {
+        if !self.stowing()? {
+            return Ok(None);
+        }
+        let roster = self.roster(&namespace::blob(id))?;
+        let refused = stowed::refused(roster.as_deref())?;
+        if refused.is_some() {
+            return Ok(refused);
+        }
+        let unknown = roster.is_some() && stowed::told(roster.as_deref())?.is_none();
+        if unknown {
+            return Ok(None);
+        }
+        let Some(header) = self.reader().stat(id, fuel).await? else {
+            return Ok(None);
+        };
+        self.put_unread(id, &header.kind, header.len)
+    }
+
+    fn say_unread(&mut self, kind: &str) -> Result<HostReply> {
+        let key = stowed::kind(&self.place(), kind);
+        if self.roster(&key)?.is_none() {
+            self.overlay.set(namespace::BLOBS, key, Vec::new());
+        }
+        Ok(HostReply::Done)
+    }
+
+    /// Each roster's entry of a holder whose blocks do not read the blob's kind says so from here on.
+    fn stow(&mut self, blobs: Vec<Unstowed>) -> Result<HostReply> {
+        let keeps_the_blobs = self.env.roles.get(role::BLOBS) == Some(&self.env.me);
+        if !keeps_the_blobs {
+            return Ok(HostReply::Refused(Refusal::new(
+                reason::UNAUTHORIZED,
+                "only the program bound to the blobs role stows what others hold",
+            )));
+        }
+        for Unstowed { id, kind, len } in blobs {
+            let key = namespace::blob(&id);
+            let Some(roster) = self.roster(&key)? else {
+                continue;
+            };
+            let Some(mut holders) = namespace::holders(&roster)? else {
+                continue;
+            };
+            let stowed = stowed::told(Some(&roster))?;
+            let body = Body {
+                kind,
+                len,
+                since: stowed.map_or(self.env.height, |stowed| stowed.since),
+            };
+            let mut restowed = false;
+            for (holder, held) in &mut holders {
+                let to_say = held
+                    .unread()
+                    .is_none()
+                    .then(|| self.roster(&stowed::kind(holder, &body.kind)))
+                    .transpose()?;
+                if to_say.flatten().is_some() {
+                    *held = held.stowed(body.clone());
+                    restowed = true;
+                }
+            }
+            if restowed {
+                self.overlay
+                    .set(namespace::BLOBS, key, abi::encode(&holders));
+            }
+        }
+        Ok(HostReply::Done)
+    }
+
+    fn reader(&self) -> Reader<'_, E> {
+        Reader {
+            world: self.world,
+            layers: vec![&*self.overlay],
+            stage: &*self.stage,
+            env: &self.env,
+            stack: &[],
+            kept: &self.kept,
+        }
+    }
+
+    fn written(&self) -> View<'_> {
+        View::new(self.world.store.reads(), vec![&*self.overlay])
     }
 
     fn roster(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -1834,6 +2123,8 @@ where
             } => self.keep(hash, &kind, &body, &line),
             HostOp::BlobReleaseLines { prefix } => self.release_lines(&prefix, fuel),
             HostOp::BlobHold { id, line } => self.hold(id, &line, fuel).await,
+            HostOp::BlobUnread { kind } => self.say_unread(&kind),
+            HostOp::BlobStow { blobs } => self.stow(blobs),
             HostOp::Emit(message) => {
                 *fuel = fuel.map(|left| left.saturating_sub(EMIT_FUEL));
                 Ok(self.emit(message))
@@ -1895,6 +2186,23 @@ where
     }
 }
 
+/// Keeps that a program's block read a body no block is to read, by the code it runs.
+fn reads_unread<E>(world: World<'_, E>, overlay: &mut Overlay, program: &str) -> Result<()>
+where
+    E: Context + Spawner,
+{
+    let Some(code) = world.loaded.code(program) else {
+        return Ok(());
+    };
+    let key = stowed::reader(world.loaded.place(program));
+    let code = abi::encode(&code);
+    let kept = View::new(world.store.reads(), vec![&*overlay]).get(namespace::BLOBS, &key)?;
+    if kept.as_ref() != Some(&code) {
+        overlay.set(namespace::BLOBS, key, code);
+    }
+    Ok(())
+}
+
 pub async fn execute<E>(
     world: World<'_, E>,
     overlay: &mut Overlay,
@@ -1908,6 +2216,12 @@ where
     E: Context + Spawner,
 {
     let height = invocation.env.height;
+    let read_unread = AtomicBool::new(false);
+    let notes = world.version >= Version::Stowed as u64;
+    let world = World {
+        seen: Some(&read_unread).filter(|_| notes),
+        ..world
+    };
     let loading = world.entered(Owner::Wait(Wait::Loading));
     let module = match world
         .loaded
@@ -1996,6 +2310,11 @@ where
         }
         Err(fault) => Outcome::Rejected(refusal_of(fault)),
     };
+    let applied = matches!(outcome, Outcome::Applied { .. });
+    let read_unread = applied && read_unread.load(Ordering::Relaxed);
+    if read_unread {
+        reads_unread(world, overlay, program)?;
+    }
     let effects = match &outcome {
         Outcome::Applied { .. } => Effects {
             writes: written(

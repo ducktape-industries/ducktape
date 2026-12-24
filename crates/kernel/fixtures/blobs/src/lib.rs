@@ -8,6 +8,7 @@ mod program {
     use abi::kernel::validators;
     use abi::role;
     use abi::{Env, HostOp, HostReply, Origin, Principal, Refusal, Scan, reason};
+    use blob::contract::storage::{STOWING, Stowing};
     use blob::contract::{
         Bundle, Custody, Entry, Holding, NEXT, Op, Query as Ask, Reply, bundle_key, index_key,
         index_prefix, indexed_bundle, quorum,
@@ -212,6 +213,10 @@ mod program {
         Ok(None)
     }
 
+    fn unsupported() -> Refusal {
+        Refusal::new(reason::UNSUPPORTED, "this fixture lists no storages")
+    }
+
     impl Program for Blobs {
         fn execute(ctx: &mut Execute, env: &Env, payload: &[u8]) -> Result<(), Refusal> {
             match abi::decode(payload)? {
@@ -220,6 +225,19 @@ mod program {
                 Op::Taken { blobs } => taken(ctx, env, blobs),
                 Op::Release { from, to, kind } => release(ctx, env, from, to, kind),
                 Op::Index { .. } => indexed(ctx),
+                Op::List { .. } => {
+                    let first = Stowing::Past {
+                        after: None,
+                        kinds: 0,
+                    };
+                    ctx.put(STOWING, &first);
+                    Ok(())
+                }
+                Op::Unlist { .. }
+                | Op::Copies { .. }
+                | Op::Stow { .. }
+                | Op::Stand { .. }
+                | Op::Offer { .. } => Err(unsupported()),
             }
         }
 
@@ -235,6 +253,9 @@ mod program {
             let reply = match abi::decode(request)? {
                 Ask::Held { blob } => Reply::Held(held(ctx, blob)?),
                 Ask::Bundle { n } => Reply::Bundle(bundle(ctx, n)?),
+                Ask::Storages | Ask::Stowed { .. } | Ask::Offers | Ask::Stowage | Ask::Readers => {
+                    return Err(unsupported());
+                }
             };
             ctx.respond(abi::encode(&reply));
             Ok(())

@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use super::super::{
-    Adopting, Ask, Due, Local, State, Temp, Upload, Uploads, adopt_unlocked, held_here,
+    Adopting, Ask, Due, Local, Says, State, Temp, Upload, Uploads, adopt_unlocked, held_here,
     staged_asked, unlandable,
 };
 use super::Tally;
@@ -39,7 +39,7 @@ fn owed(state: &mut State) -> Vec<u64> {
     state
         .settle(ME, &four_validators())
         .into_iter()
-        .map(|(due, _)| due.bundle)
+        .map(|(n, _, _)| n)
         .collect()
 }
 
@@ -88,12 +88,12 @@ fn a_whole_bundle_closes_once_held_and_is_owed_until_this_node_receipted_it() {
     state.track(4, bundle(&blobs, held()), BTreeSet::from([blobs[0].id]));
     let owed = state.settle(ME, &four_validators());
     let first = Due {
-        bundle: 1,
+        says: Says::Receipt(1),
         posted: None,
     };
     assert_eq!(
         owed,
-        vec![(first, blobs.clone())],
+        vec![(1, first, blobs.clone())],
         "an unposted receipt looks once more"
     );
     let open: Vec<u64> = state.open.keys().copied().collect();
@@ -104,11 +104,11 @@ fn a_whole_bundle_closes_once_held_and_is_owed_until_this_node_receipted_it() {
     );
     state.open.get_mut(&1).unwrap().posted = Some(b"receipt".to_vec());
     let posted = Due {
-        bundle: 1,
+        says: Says::Receipt(1),
         posted: Some(b"receipt".to_vec()),
     };
     let owed = state.settle(ME, &four_validators());
-    assert_eq!(owed, vec![(posted, Vec::new())]);
+    assert_eq!(owed, vec![(1, posted, Vec::new())]);
 }
 
 #[test]
@@ -120,10 +120,10 @@ fn a_receipt_is_owed_again_once_validators_left_and_those_who_stay_sent_enough()
     assert!(owed(&mut state).is_empty(), "two of four are not enough");
     let who_stay = [ME.to_vec(), b"b".to_vec()];
     let again = Due {
-        bundle: 1,
+        says: Says::Receipt(1),
         posted: None,
     };
-    assert_eq!(state.settle(ME, &who_stay), vec![(again, blobs.clone())]);
+    assert_eq!(state.settle(ME, &who_stay), vec![(1, again, blobs.clone())]);
     let held = Custody::Held { since: 9 };
     state.track(1, bundle(&blobs, held), BTreeSet::new());
     assert!(state.settle(ME, &who_stay).is_empty());

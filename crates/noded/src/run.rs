@@ -1157,6 +1157,7 @@ async fn start<E: Context>(
         halo_lane,
         solo: solo_handle,
     });
+    crate::placing::place(&daemon);
     let first = steered.as_ref().map(|(marshal, _, _)| marshal.anchor());
     if let Some(Anchor::Genesis(genesis)) = first
         && tip.height == 0
@@ -3222,11 +3223,11 @@ fn receipts_for<E: Context>(
             node.tip()?,
             Some(height),
             &role,
-            abi::encode(&blob::contract::Op::Receipt { bundle: due.bundle }),
+            abi::encode(&blob::contract::Op::from(due.says.clone())),
         )
         .encode();
         daemon.pool.receipt(pool::Receipt {
-            bundle: due.bundle,
+            says: due.says,
             posted: due.posted,
             fresh,
             reseated,

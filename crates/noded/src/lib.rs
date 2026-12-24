@@ -33,6 +33,7 @@ mod network;
 mod newest_core;
 mod node_halo;
 mod onboarding;
+mod placing;
 mod pool;
 mod preparing;
 mod query;

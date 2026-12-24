@@ -10,6 +10,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use abi::chain::Layer;
 use abi::kernel::programs;
+use abi::open::Open;
 use abi::role::halo::{QueryAs, QueryAsk, QueryAt, Row};
 use abi::{
     Blob, BlobHeader, BlobId, Cause, Entry, Env, HostOp, HostReply, Invocation, Origin,
@@ -363,12 +364,12 @@ struct Reading<'a> {
 }
 
 impl Reading<'_> {
-    async fn got(&self, key: Vec<u8>) -> Result<Option<Vec<u8>>, Refusal> {
+    async fn got(&self, program: &str, key: Vec<u8>) -> Result<Option<Vec<u8>>, Refusal> {
         let row = Seek { key, value: None };
         let sought = self
             .reader
             .served
-            .sought_at(self.pinned, &self.me, &[row])
+            .sought_at(self.pinned, program, &[row])
             .await?;
         Ok(match sought.into_iter().next() {
             Some(Sought::Written(value)) => Some(value),
@@ -397,6 +398,13 @@ impl Reading<'_> {
             .into_iter()
             .map(|Row { key, value }| Entry { key, value })
             .collect())
+    }
+
+    async fn stowed(&self, id: &BlobId) -> Result<Option<Vec<u8>>, Refusal> {
+        let roster = self.got(host::BLOBS, abi::encode(id)).await?;
+        let stowed = host::stowed::told(roster.as_deref())
+            .map_err(|error| Refusal::new(reason::CORRUPT, error.to_string()))?;
+        Ok(stowed.map(|stowed| abi::encode(&Open::of(&stowed))))
     }
 
     async fn nested(&self, program: ProgramId, call: ProgramCall) -> Result<Vec<u8>, Refusal> {
@@ -448,7 +456,7 @@ impl Host for Reading<'_> {
                 HostReply::Done
             }
             HostOp::Get(key) | HostOp::CommittedGet(key) => {
-                replied(self.got(key).await, HostReply::Value)
+                replied(self.got(&self.me, key).await, HostReply::Value)
             }
             HostOp::Scan(scan) | HostOp::CommittedScan(scan) => {
                 replied(self.scanned(scan).await, HostReply::Entries)
@@ -468,6 +476,7 @@ impl Host for Reading<'_> {
                     HostReply::Value(sliced(blob, offset, len))
                 })
             }
+            HostOp::BlobStowed(id) => replied(self.stowed(&id).await, HostReply::Value),
             HostOp::Client => HostReply::Client(None),
             HostOp::Crypto(op) => host::serve_crypto(op),
             other => HostReply::Refused(unserved(&other)),

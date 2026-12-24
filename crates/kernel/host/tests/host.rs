@@ -2232,10 +2232,7 @@ fn an_epoch_is_recorded_as_the_block_ending_the_one_before_commits() {
         let enacted = ok(&abi::encode(&fixture_valset::Voted::Enacted));
         assert_eq!(outcomes, vec![ok(b""), ok(b""), enacted]);
         assert_eq!(host.epoch_members(0).unwrap(), Some(founding.clone()));
-        assert_eq!(
-            host.epoch_validators(0).unwrap(),
-            Some(vec![v1.clone()])
-        );
+        assert_eq!(host.epoch_validators(0).unwrap(), Some(vec![v1.clone()]));
         assert_eq!(host.epoch_members(1).unwrap(), None);
         assert_eq!(host.epoch_validators(1).unwrap(), None);
 
@@ -3050,6 +3047,7 @@ fn a_client_s_query_burns_the_node_s_query_fuel_and_a_program_s_read_or_a_frame_
         let read = host
             .source()
             .read_for_program(
+                &blob::Stage::default(),
                 Layer::Confirmed,
                 TIME,
                 Origin::Program("other".into()),
@@ -3325,12 +3323,7 @@ fn a_joiner_adopts_synced_commitments_and_installs_the_blobs_it_lacks() {
             .store()
             .programs()
             .map(|name| {
-                let target = upstream
-                    .store()
-                    .commitment(name)
-                    .unwrap()
-                    .target()
-                    .unwrap();
+                let target = upstream.store().commitment(name).unwrap().target().unwrap();
                 (name.clone(), target)
             })
             .collect();
@@ -5198,6 +5191,8 @@ fn a_host_opens_again_while_something_else_still_has_its_blob_store() {
 
 #[path = "host/blob_hold.rs"]
 mod blob_hold;
+#[path = "host/blob_stow.rs"]
+mod blob_stow;
 
 #[test]
 fn a_blob_released_again_past_a_lapsed_release_keeps_its_bytes_for_the_newer_hold() {

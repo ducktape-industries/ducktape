@@ -910,6 +910,7 @@ dependencies = [
  "abi",
  "blob",
  "borsh",
+ "commonware-codec",
  "commonware-cryptography",
  "commonware-runtime",
  "crc32fast",

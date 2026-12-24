@@ -17,7 +17,7 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::sync::watch;
 
 use super::{
-    Answer, Ask, Config, Due, Kept, Parted, Service, Source, TransferFailure, Turn, answer,
+    Answer, Ask, Config, Due, Kept, Parted, Says, Service, Source, TransferFailure, Turn,
     generation_path, read_answer, seed, write_answer,
 };
 use crate::contract::{Bundle, Custody, Entry, LANE, bundle_key};
@@ -25,7 +25,16 @@ use crate::{Blobs, Tidier, frame, id_of};
 
 mod fetching;
 mod recovery;
+mod storages;
 mod transfers;
+
+/// Answers from the store alone, as a node of a network that lists no storage.
+async fn answer<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    store: &Blobs,
+    inbound: halo::Inbound<S>,
+) -> Result<(), TransferFailure> {
+    super::answer(store, inbound, |_| std::future::ready(None)).await
+}
 
 fn blobs_lane() -> Lane {
     Lane {
@@ -1328,7 +1337,7 @@ fn a_staged_upload_its_bundle_names_lands_and_is_owed_while_every_gatherer_is_he
         assert!(service.store().has(&staged[0].id).unwrap());
         let owed = service.applied(3, &BTreeMap::new()).unwrap();
         let receipt = Due {
-            bundle: 2,
+            says: Says::Receipt(2),
             posted: None,
         };
         assert_eq!(owed, vec![receipt]);
@@ -1493,7 +1502,7 @@ fn an_upload_that_arrives_while_a_gatherer_pulls_its_want_lands_and_is_owed() {
         assert!(service.store().has(&late[0].id).unwrap());
         let owed = service.applied(2, &BTreeMap::new()).unwrap();
         let receipt = Due {
-            bundle: 1,
+            says: Says::Receipt(1),
             posted: None,
         };
         assert_eq!(owed, vec![receipt]);

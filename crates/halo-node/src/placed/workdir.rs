@@ -1,9 +1,10 @@
 //! The files a placed program reads and writes through `workdir`: each path taken inside its
-//! placement's folder, secrets left out, anywhere once it is granted Shell, or by a child of this
-//! program a shell's scope confines; a write landed by a file renamed over it, a walk as ripgrep's.
+//! placement's folder, secrets left out, or in what the computer's operator set outside for its first
+//! name; anywhere once it is granted Shell, or by a child of this program a shell's scope confines.
 #[cfg(test)]
 mod tests;
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::os::unix::fs::PermissionsExt;
@@ -22,19 +23,26 @@ use super::compute::keep;
 use super::env;
 use super::secrets::SECRETS;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Reach {
-    Folder,
+    /// The placement's folder, and each name the computer's operator set outside it, in this one.
+    Folder(PathBuf),
     Anywhere,
 }
 
 impl Reach {
-    pub(crate) fn of(grants: &[Capability]) -> Reach {
+    pub(crate) fn of(grants: &[Capability], outside: PathBuf) -> Reach {
         match grants.contains(&Capability::Shell) {
             true => Reach::Anywhere,
-            false => Reach::Folder,
+            false => Reach::Folder(outside),
         }
     }
+}
+
+/// A file an ask names, and the folder its path was taken in.
+struct At {
+    root: PathBuf,
+    path: PathBuf,
 }
 
 fn invalid(why: String) -> Refusal {
@@ -56,7 +64,7 @@ fn io_refused(path: &Path, error: std::io::Error) -> Refusal {
     }
 }
 
-fn outside(path: &str) -> Refusal {
+fn refused(path: &str) -> Refusal {
     Refusal::new(
         reason::UNAUTHORIZED,
         format!("{path} is outside the placement's folder, and the placement grants no shell"),
@@ -72,39 +80,63 @@ fn existing(path: &Path) -> Option<&Path> {
         .find(|ancestor| fs::symlink_metadata(ancestor).is_ok())
 }
 
-fn confined(dir: &Path, path: &str) -> Result<PathBuf, Refusal> {
+/// The folder a path's first name is taken in: one the computer's operator set under it, where no
+/// code of a placement writes, or else the placement's own, by none.
+fn set(outside: &Path, first: Option<&OsStr>) -> Result<Option<PathBuf>, Refusal> {
+    let Some(set) = first.map(|name| outside.join(name)) else {
+        return Ok(None);
+    };
+    let found = fs::symlink_metadata(&set).map(|_| set.is_dir());
+    match found {
+        Ok(true) => Ok(Some(set)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(io_refused(&set, error)),
+        Ok(false) => Err(failed(format!(
+            "{} leads to no folder now: the disk it is on may not be there",
+            set.display()
+        ))),
+    }
+}
+
+fn confined(dir: &Path, outside: &Path, path: &str) -> Result<At, Refusal> {
     let asked = Path::new(path);
     let plain = asked
         .components()
         .all(|part| matches!(part, Component::Normal(_) | Component::CurDir));
-    let first = asked.components().find_map(|part| match part {
+    let mut names = asked.components().filter_map(|part| match part {
         Component::Normal(name) => Some(name),
         _ => None,
     });
+    let first = names.next();
     let into_secrets = first.is_some_and(|name| name == SECRETS);
     if !plain || into_secrets {
-        return Err(outside(path));
+        return Err(refused(path));
     }
-    let joined = asked
-        .components()
-        .fold(dir.to_path_buf(), |joined, part| match part {
-            Component::Normal(name) => joined.join(name),
-            _ => joined,
-        });
-    let root = fs::canonicalize(dir).map_err(|error| io_refused(dir, error))?;
-    let found = existing(&joined).unwrap_or(dir);
-    let found = fs::canonicalize(found).map_err(|error| io_refused(found, error))?;
-    let inside = found.starts_with(&root) && !found.starts_with(root.join(SECRETS));
-    match inside {
-        true => Ok(joined),
-        false => Err(outside(path)),
+    let (root, first) = match set(outside, first)? {
+        Some(set) => (set, None),
+        None => (dir.to_path_buf(), first),
+    };
+    let joined = first
+        .into_iter()
+        .chain(names)
+        .fold(root.clone(), |joined, name| joined.join(name));
+    let real = |path: &Path| fs::canonicalize(path).map_err(|error| io_refused(path, error));
+    let found = real(existing(&joined).unwrap_or(&root))?;
+    let secret = found.starts_with(real(dir)?.join(SECRETS));
+    let inside = found.starts_with(real(&root)?);
+    match inside && !secret {
+        true => Ok(At { root, path: joined }),
+        false => Err(refused(path)),
     }
 }
 
-fn reached(dir: &Path, reach: Reach, path: &str) -> Result<PathBuf, Refusal> {
+fn reached(dir: &Path, reach: &Reach, path: &str) -> Result<At, Refusal> {
     match reach {
-        Reach::Folder => confined(dir, path),
-        Reach::Anywhere => Ok(dir.join(path)),
+        Reach::Folder(outside) => confined(dir, outside, path),
+        Reach::Anywhere => Ok(At {
+            root: dir.to_path_buf(),
+            path: dir.join(path),
+        }),
     }
 }
 
@@ -141,6 +173,33 @@ fn landed(path: &Path, bytes: &[u8], id: u64) -> Result<(), Refusal> {
         let _ = fs::remove_file(&beside);
         io_refused(path, error)
     })
+}
+
+fn synced(path: &Path) -> Result<(), Refusal> {
+    let sync = |at: &Path| fs::File::open(at).and_then(|file| file.sync_all());
+    sync(path).map_err(|error| io_refused(path, error))
+}
+
+/// Syncs a file and each folder down to it, so none of them is lost with the power.
+fn kept(At { root, path }: At, bytes: &[u8], id: u64) -> Result<Vec<u8>, Refusal> {
+    let answer = written(path.clone(), bytes, id)?;
+    synced(&path)?;
+    for folder in path.ancestors().skip(1) {
+        synced(folder)?;
+        if folder == root {
+            break;
+        }
+    }
+    Ok(answer)
+}
+
+fn deleted(path: &Path) -> Result<Vec<u8>, Refusal> {
+    let was = match fs::remove_file(path) {
+        Ok(()) => true,
+        Err(error) if error.kind() == ErrorKind::NotFound => false,
+        Err(error) => return Err(io_refused(path, error)),
+    };
+    Ok(abi::encode(&was))
 }
 
 fn modified_ms(entry: &ignore::DirEntry) -> u64 {
@@ -213,10 +272,12 @@ fn listed(walk: Walk<'_>) -> Result<Vec<u8>, Refusal> {
     Ok(abi::encode(&walked(walk)?))
 }
 
-fn answered(dir: &Path, reach: Reach, id: u64, ask: WorkdirAsk) -> Result<Vec<u8>, Refusal> {
+fn answered(dir: &Path, reach: &Reach, id: u64, ask: WorkdirAsk) -> Result<Vec<u8>, Refusal> {
     match ask {
-        WorkdirAsk::Read { path } => contents(reached(dir, reach, &path)?),
-        WorkdirAsk::Write { path, bytes } => written(reached(dir, reach, &path)?, &bytes, id),
+        WorkdirAsk::Read { path } => contents(reached(dir, reach, &path)?.path),
+        WorkdirAsk::Write { path, bytes } => written(reached(dir, reach, &path)?.path, &bytes, id),
+        WorkdirAsk::Keep { path, bytes } => kept(reached(dir, reach, &path)?, &bytes, id),
+        WorkdirAsk::Delete { path } => deleted(&reached(dir, reach, &path)?.path),
         WorkdirAsk::Walk {
             path,
             glob,
@@ -224,11 +285,11 @@ fn answered(dir: &Path, reach: Reach, id: u64, ask: WorkdirAsk) -> Result<Vec<u8
             limit,
         } => {
             let root = match path {
-                Some(path) => reached(dir, reach, &path)?,
+                Some(path) => reached(dir, reach, &path)?.path,
                 None => dir.to_owned(),
             };
             let skipped = match reach {
-                Reach::Folder => Some(dir.join(SECRETS)),
+                Reach::Folder(_) => Some(dir.join(SECRETS)),
                 Reach::Anywhere => None,
             };
             listed(Walk {
@@ -274,7 +335,7 @@ fn unscoped(ask: WorkdirAsk) -> (Option<Scope>, WorkdirAsk) {
 
 fn child_answer(folder: &Path, asked: &[u8]) -> Vec<u8> {
     let answer = abi::decode::<(u64, WorkdirAsk)>(asked)
-        .and_then(|(id, ask)| answered(folder, Reach::Anywhere, id, ask));
+        .and_then(|(id, ask)| answered(folder, &Reach::Anywhere, id, ask));
     abi::encode(&answer)
 }
 
@@ -336,7 +397,7 @@ pub async fn asked(
     match unscoped(ask) {
         (Some(scope), ask) => confined_asked(dir, logs, scope, id, ask).await,
         (None, ask) => {
-            let done = tokio::task::spawn_blocking(move || answered(&dir, reach, id, ask)).await;
+            let done = tokio::task::spawn_blocking(move || answered(&dir, &reach, id, ask)).await;
             done.map_err(|error| failed(error.to_string()))?
         }
     }

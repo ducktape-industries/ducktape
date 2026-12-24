@@ -63,8 +63,15 @@ pub(crate) fn of(op: &HostOp) -> u64 {
         | HostOp::BlobStat(_)
         | HostOp::BlobRead { .. }
         | HostOp::Resume { .. }
-        | HostOp::Replay(_) => ROW_READ,
-        HostOp::Set { .. } | HostOp::SetOwned { .. } | HostOp::Delete(_) => ROW_WRITTEN,
+        | HostOp::Replay(_)
+        | HostOp::BlobStowed(_)
+        | HostOp::BlobStowage
+        | HostOp::BlobReaders => ROW_READ,
+        HostOp::Set { .. }
+        | HostOp::SetOwned { .. }
+        | HostOp::Delete(_)
+        | HostOp::BlobUnread { .. } => ROW_WRITTEN,
+        HostOp::BlobStow { blobs } => (ROW_READ + ROW_WRITTEN).saturating_mul(blobs.len() as u64),
         HostOp::BlobPutAlone { .. }
         | HostOp::BlobPut { .. }
         | HostOp::BlobHold { .. }

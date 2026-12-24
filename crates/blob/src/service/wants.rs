@@ -45,6 +45,8 @@ pub(super) enum Wake<'a> {
     Members,
     /// This node's lane table changed.
     Served,
+    /// The network's storages changed, or one started or stopped.
+    Storages,
     /// A member's link or the lanes it serves changed.
     Member(&'a PublicKey),
 }
@@ -113,6 +115,7 @@ fn wakes_a_round(wake: &Wake) -> bool {
     match wake {
         Wake::Members => true,
         Wake::Served => true,
+        Wake::Storages => true,
         Wake::Member(_) => false,
     }
 }
@@ -121,6 +124,7 @@ fn wakes_a_rest(missed: &Missed, wake: &Wake) -> bool {
     match wake {
         Wake::Members => true,
         Wake::Served => *missed == Missed::Unlaned,
+        Wake::Storages => true,
         Wake::Member(key) => match missed {
             Missed::Unreached(seen) | Missed::Unanswered(seen) => seen.contains_key(*key),
             Missed::Unlaned | Missed::Unheld | Missed::Unstored => false,

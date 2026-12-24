@@ -14,6 +14,7 @@ pub mod protocol;
 pub mod prove;
 pub mod section;
 pub mod session;
+pub mod stowed;
 pub mod version;
 pub mod view_sign;
 pub mod web;
@@ -567,6 +568,23 @@ pub enum HostOp {
         payload: Vec<u8>,
         account: AccountNumber,
     } = 29,
+    /// Says that no block of this program reads the bodies of this kind it holds, for good.
+    BlobUnread {
+        kind: String,
+    } = 30,
+    /// Answers an `Open<Stowed>`, or none for a blob that is not stowed.
+    BlobStowed(BlobId) = 31,
+    /// Stows what programs held before their network kept bodies in storages: each of these, whose
+    /// kind and length the sender vouches for, as no block reads a body for it. For the blobs role alone.
+    BlobStow {
+        blobs: Vec<stowed::Unstowed>,
+    } = 32,
+    /// How this node is with the bodies no block reads, an `Open<Stowage>`: a node's own word, so
+    /// a block is refused it.
+    BlobStowage = 33,
+    /// The programs a network's first storage would refuse bodies their blocks read, an
+    /// `Open<Readers>`.
+    BlobReaders = 34,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -635,7 +653,12 @@ impl HostOp {
             | HostOp::Client
             | HostOp::BlobHold { .. }
             | HostOp::Replay(_)
-            | HostOp::Carry { .. } => None,
+            | HostOp::Carry { .. }
+            | HostOp::BlobUnread { .. }
+            | HostOp::BlobStowed(_)
+            | HostOp::BlobStow { .. }
+            | HostOp::BlobStowage
+            | HostOp::BlobReaders => None,
         }
     }
 }
@@ -1916,6 +1939,15 @@ pub mod role {
                 after: Option<u64>,
                 limit: u64,
             } = 5,
+            /// Writes a file that outlives the computer losing power once it answers.
+            Keep {
+                path: String,
+                bytes: Vec<u8>,
+            } = 6,
+            /// Deletes a file and answers whether there was one.
+            Delete {
+                path: String,
+            } = 7,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]

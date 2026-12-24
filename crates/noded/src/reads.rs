@@ -518,18 +518,26 @@ async fn answer<E: Context>(daemon: &Daemon<E>, id: u64, row: Row) -> Result<Sai
         query,
         ..
     } = row;
-    let queried = offload(move || {
-        let source = view.source();
-        let origin = Origin::Program(source.runs_as(&requester, at).to_owned());
-        tokio::runtime::Handle::current().block_on(source.read_for_program(
-            Layer::Confirmed,
-            time,
-            origin,
-            &target,
-            query,
-        ))
-    })
-    .await??;
+    let queried = crate::placing::with_bodies(&daemon.blobs, offload, |lent| {
+        let (view, target, query) = (view.clone(), target.clone(), query.clone());
+        let requester = requester.clone();
+        move || {
+            let source = view.source();
+            let origin = Origin::Program(source.runs_as(&requester, at).to_owned());
+            tokio::runtime::Handle::current().block_on(source.read_for_program(
+                &lent,
+                Layer::Confirmed,
+                time,
+                origin,
+                &target,
+                query,
+            ))
+        }
+    });
+    let queried = match queried.await? {
+        Ok(queried) => queried,
+        Err(refusal) => return Ok(refused(id, at, refusal)),
+    };
     match queried.answer {
         Ok(reply) => given(id, at, reply, replies),
         Err(refusal) => Ok(refused(id, at, refusal)),

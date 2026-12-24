@@ -387,7 +387,7 @@ fn hold(
         namespace::blob(&held),
     );
     overlay.set(BLOBS, namespace::on(&held, PARKED, &line), Vec::new());
-    roster(storage, overlay, &held, namespace::Change::List)?;
+    roster(storage, overlay, &held, namespace::Change::List(None))?;
     overlay.set(PARKED, blob_key(id), abi::encode(&held));
     Ok(())
 }

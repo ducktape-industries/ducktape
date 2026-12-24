@@ -1363,6 +1363,9 @@ read's caller in that block. Below it the frame is refused, and no node sends on
 `Version::BytesDecoded` has a run pay for a blob by the bytes it makes a node decode ("What a run may
 spend"). Below it a run in a block pays for every piece as for a full one, while a query pays by the
 bytes at any version, since no block holds what it spent.
+`Version::Stowed` lets a program say that its blocks never read a kind of blob it holds (`BlobUnread`),
+and a node let go of such bodies once storages have them (`BlobStowed`, `BlobStow`, `BlobStowage`,
+`BlobReaders`; "Stowed blobs" below).
 `ducktape vote programs schedule-over --program <name> --code <id> --expected
 <id>|none --at <height> --params <hex>` builds the programs op from its flags: a
 Set of the program to the code and params at that height, refused unless the
@@ -1716,7 +1719,13 @@ the program's own view statement, the bytes a view's `key.sign` makes for it,
 and `Key`: an Ed25519 key made once under a name, kept where no secret ask
 reads it and answered with its public half),
 `process` (a run confined by the sandbox: landlock or seatbelt), `workdir`
-(files inside the placement's folder, its `secrets/` left out), `submit` (a
+(files inside the placement's folder, its `secrets/` left out: `Read`, `Write`, `Walk`, `Delete`, and
+`Keep`, a write synced to the disk with its folders before it is answered. A link leading out of the
+folder is refused, whoever made it. The computer's operator sets a name elsewhere, on another disk say,
+with a folder or a link of that name in `<halo home>/outside/<the placement's folder name, or else its
+program>`, where nothing a placement runs writes: a path that begins with the name is taken there and
+stays there, and is refused `wrong_state` while it leads to no folder. A placement granted `shell`
+reaches anywhere), `submit` (a
 frame signed with the halo's key at its newest head, addressed to the
 placement's own program, a name a rename moved it from, or a target its grants
 row names, any other refused
@@ -3644,7 +3653,8 @@ ends or the source first fails to answer it (`blobs_deferred`; an answer cut
 part way is gone on from the byte held, and is no such failure), after which it
 goes on beside the blocks: a joined node holds the blobs its state names before it follows, so
 catching up never waits on them one at a time, and a restart fetches only the
-remainder. The blob store keeps the ids it lacks: a block adds each blob it first
+remainder. The blob store keeps the ids it lacks, save one no block reads, which a storage may have in
+its place ("Stowed blobs"): a block adds each blob it first
 names that is not here and drops each it stops naming, and the state store's
 write of that block says the height the list stands at. A blob the disk damaged joins
 the list before the store lets go of it. A blob is left off the list as
@@ -4157,6 +4167,68 @@ I/O polls. Active streams are metered handles: dropping one or taking its
 `into_inner()` ends accounting, not necessarily its underlying connection.
 Connection health and validator signed-height lag are separate observations.
 
+
+### Stowed blobs
+
+A network may keep the bodies no block reads in storages, places of its choosing, so a validator's
+disk holds little more than the state. Whether a block reads a blob is its holder's to say, once and for
+good for each kind it holds (`HostOp::BlobUnread`, a row under `unread/` in `$blobs`): a program's code
+or a git object is read by blocks, a file's chunk is not.
+
+Saying so changes nothing until the validators' vote lists a storage, which writes the blobs program's
+`stowing` row. From then on, at `Version::Stowed`, a hold of such a kind is written into the blob's
+roster as `Held::Unread`, with the kind, the length and the block its custody began (`since`): the
+same bytes let go of by all and held again are another custody. That is the only thing the chain
+writes of it: which storage has which body, and which node let go of it, are never on chain. A blob
+every holder's entry says it of is refused to blocks (`wrong_state`) on every node alike, whether
+that node still has the body, `BlobStat` answers from the roster, and a query or a `$reads` reads it
+as before. A program that holds one without putting its bytes gets such an entry whatever it said,
+since the body may be gone from every member; one that puts the bytes has them in that block, and
+blocks read them again. When the last program lets go of one that an upload still names, the entry
+left is the blobs program's own (`Held::Uploaded`), until that upload's custody ends.
+
+No block needs such a body, not even one a node replays after the network let go of the body for good.
+A hold takes the kind and the length from the upload's custody, which a quorum of the validators
+checked against the body before they receipted it. One that another program holds and that is not
+stowed gets a plain entry, and waits for the pass below.
+
+A program that reads such a body in a block would lose it at the first listing. So from
+`Version::Stowed` on the kernel keeps, under `reader/` in `$blobs`, the code of each program whose
+block read one every holder says no block reads. `HostOp::BlobReaders` names those that still run that
+code, and the blobs program refuses the first listing while there is any. A program is updated to read
+outside a block, or removed, and is named no more. One that read none since that version is not known.
+
+What was held before the first storage is stowed in pages of at most `blob::contract::storage::PAGE`
+blobs (`Op::Stow`). Each validator's node finds the next page itself: the blobs of a kind their holder
+says no block reads, with the kind and the length it read in each body. It says the page, of which the
+blobs program keeps the id under `said/`, and once a quorum said the same one the page is stowed
+(`HostOp::BlobStow`) with no body read. A node that hears another page than its own looks again, and
+says one page once. A blob whose body no member has is left out and stays as it was. Such a pass covers
+the kinds said before it began, whose number its pages carry, and a kind said since has the validators
+begin another.
+
+The rest is each node's own, outside consensus. A block tells the node's rows (`blob::stows`) what the
+rosters it wrote say. A worker (`blob/src/service/stowing.rs`) asks each listed storage to have every
+such body, tells it which custodies are over, lets go of a body once as many listed storages as the
+voted `copies` said they have it (0, the default, for never), and brings back the ones it is to have
+again: where `copies` rose or a block may read one. It works when a block changed a roster, the list, the
+copies or how a storage does, and rests at the first ask a storage does not answer; a block it was
+not told of, as after a crash or a state sync, has it walk the state's rosters and weigh every
+row once more. `HostOp::BlobStowage` answers a query how the node it is asked of is with them, and
+is refused to a block. A node receipts a bundle naming a body it let go of as one it has.
+
+What a storage is, and what it answers, is `blob::contract::storage`: a listed `Storage` (its name,
+the label written in its own place, the program that runs it, its halo node and lane), how it does
+(`Standing`), and `Ask` and `Answer` on its lane. A storage takes and deletes by the chain's own word, at
+the block the asker saw or later, so whoever asks changes nothing it should not. A row, an ask and an
+answer may each gain a field at its end (`docs/growing-shapes.md`), and a reason is `REASON` bytes at
+most: the blobs program refuses a longer one. The kernel and the node know no kind of storage. A node
+that serves a body it has not (`/v1/blob`, `/v1/blobs` and its siblings, a member's sync), or runs a
+query or a `$reads` that reads one, asks each listed storage (`noded::placing`), then the members
+unless it let go of it itself, checks the bytes against the id, and keeps no copy; the query runs again
+over the body it was lent. A body nothing gives is refused `wrong_state`, naming each storage and why
+it did not give it. A member asked by another for a body it has not asks the storages by its own state
+and passes the body on, since the one that asks may stand at a block before the network had storages.
 
 ### Blob transfer outcomes
 

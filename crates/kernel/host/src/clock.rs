@@ -40,7 +40,12 @@ impl Wait {
             | HostOp::BlobRelease(_)
             | HostOp::BlobPut { .. }
             | HostOp::BlobReleaseLines { .. }
-            | HostOp::BlobHold { .. } => Some(Wait::Blobs),
+            | HostOp::BlobHold { .. }
+            | HostOp::BlobUnread { .. }
+            | HostOp::BlobStowed(_)
+            | HostOp::BlobStow { .. }
+            | HostOp::BlobStowage
+            | HostOp::BlobReaders => Some(Wait::Blobs),
             HostOp::Query { .. } | HostOp::Resource { .. } => Some(Wait::Queries),
             HostOp::Emit(_)
             | HostOp::Event(_)

@@ -245,14 +245,37 @@ pub fn epoch(number: u64) -> Vec<u8> {
     [EPOCHS, number.to_string().as_bytes()].concat()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+/// What the network keeps of a body, whoever still has it. `since` is the block its custody began.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct Body {
+    pub kind: String,
+    pub len: u64,
+    pub since: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub enum Held {
     Alone,
-    Lines { alone: bool, lines: NonZeroU32 },
+    Lines {
+        alone: bool,
+        lines: NonZeroU32,
+    },
+    /// By a program none of whose blocks read the body.
+    Unread {
+        alone: bool,
+        lines: u32,
+        body: Body,
+    },
+    /// By no program: the blobs program's entry, while an upload still names the blob.
+    Uploaded(Body),
 }
 
 impl Held {
-    fn of(alone: bool, lines: u32) -> Option<Held> {
+    fn of(alone: bool, lines: u32, unread: Option<Body>) -> Option<Held> {
+        let held = alone || lines > 0;
+        if let Some(body) = unread.filter(|_| held) {
+            return Some(Held::Unread { alone, lines, body });
+        }
         match (alone, NonZeroU32::new(lines)) {
             (false, None) => None,
             (true, None) => Some(Held::Alone),
@@ -260,17 +283,35 @@ impl Held {
         }
     }
 
-    fn parts(self) -> (bool, u32) {
+    fn parts(&self) -> (bool, u32) {
         match self {
             Held::Alone => (true, 0),
-            Held::Lines { alone, lines } => (alone, lines.get()),
+            Held::Lines { alone, lines } => (*alone, lines.get()),
+            Held::Unread { alone, lines, .. } => (*alone, *lines),
+            Held::Uploaded(_) => (false, 0),
         }
+    }
+
+    /// What is kept of the body, where this holder's blocks do not read it.
+    pub(crate) fn unread(&self) -> Option<&Body> {
+        match self {
+            Held::Alone | Held::Lines { .. } => None,
+            Held::Unread { body, .. } | Held::Uploaded(body) => Some(body),
+        }
+    }
+
+    pub(crate) fn stowed(&self, body: Body) -> Held {
+        let (alone, lines) = self.parts();
+        Held::Unread { alone, lines, body }
     }
 }
 
+/// What a holder does with a blob; a hold says what is kept of a body its blocks do not read.
 pub enum Change {
-    Alone,
-    List,
+    Alone(Option<Body>),
+    List(Option<Body>),
+    /// Holds it on the line it was on already.
+    Relist(Option<Body>),
     Unlist,
     Release,
 }
@@ -281,9 +322,9 @@ pub enum Roster {
     Dropped,
 }
 
-type Holders = BTreeMap<ProgramId, Held>;
+pub(crate) type Holders = BTreeMap<ProgramId, Held>;
 
-fn holders(value: &[u8]) -> Result<Option<Holders>> {
+pub(crate) fn holders(value: &[u8]) -> Result<Option<Holders>> {
     let unknown = value.is_empty();
     if unknown {
         return Ok(None);
@@ -299,15 +340,17 @@ pub fn changed(row: Option<&[u8]>, program: &str, change: Change) -> Result<Rost
             None => return Ok(Roster::Unchanged),
         },
     };
-    let before = held.get(program).copied();
-    let (alone, lines) = before.map_or((false, 0), Held::parts);
-    let (alone, lines) = match change {
-        Change::Alone => (true, lines),
-        Change::List => (alone, one_more(program, lines)?),
-        Change::Unlist => (alone, lines.saturating_sub(1)),
-        Change::Release => (false, 0),
+    let before = held.get(program).cloned();
+    let (alone, lines) = before.as_ref().map_or((false, 0), Held::parts);
+    let unread = before.as_ref().and_then(Held::unread).cloned();
+    let (alone, lines, unread) = match change {
+        Change::Alone(unread) => (true, lines, unread),
+        Change::List(unread) => (alone, one_more(program, lines)?, unread),
+        Change::Relist(unread) => (alone, lines, unread),
+        Change::Unlist => (alone, lines.saturating_sub(1), unread),
+        Change::Release => (false, 0, None),
     };
-    let after = Held::of(alone, lines);
+    let after = Held::of(alone, lines, unread);
     if after == before {
         return Ok(Roster::Unchanged);
     }

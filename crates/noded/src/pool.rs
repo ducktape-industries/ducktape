@@ -30,7 +30,7 @@ pub(crate) struct Submit {
 }
 
 pub(crate) struct Receipt {
-    pub(crate) bundle: u64,
+    pub(crate) says: blob::service::Says,
     pub(crate) posted: Option<Vec<u8>>,
     pub(crate) fresh: Vec<u8>,
     pub(crate) reseated: bool,
@@ -447,7 +447,7 @@ async fn own<E: Context>(pool: &mut Pool<E>, frame: Vec<u8>) -> Answer {
 
 async fn receipted<E: Context>(pool: &mut Pool<E>, receipt: Receipt) -> Flow {
     let Receipt {
-        bundle,
+        says,
         posted,
         fresh,
         reseated,
@@ -461,14 +461,14 @@ async fn receipted<E: Context>(pool: &mut Pool<E>, receipt: Receipt) -> Flow {
     }
     match own(pool, fresh.clone()).await {
         Ok(Ok(Taken::New(_))) => {
-            pool.posts.posted(bundle, fresh);
+            pool.posts.posted(&says, fresh);
         }
         Ok(Ok(Taken::Held(_) | Taken::Unanchored)) | Err(_) => {}
         Ok(Err(refusal)) => tracing::debug!(
             target: "ducktape::blob",
-            bundle,
+            ?says,
             reason = refusal.reason,
-            "the node did not take its own receipt"
+            "the node did not take its own word to the blobs program"
         ),
     }
     Flow::Pooling
@@ -585,7 +585,7 @@ mod tests {
         tips.send_replace(1);
         receipts
             .send(Receipt {
-                bundle: 0,
+                says: blob::service::Says::Receipt(0),
                 posted: None,
                 fresh: Vec::new(),
                 reseated: false,
@@ -618,7 +618,7 @@ mod tests {
         tips.send_replace(1);
         receipts
             .send(Receipt {
-                bundle: 0,
+                says: blob::service::Says::Receipt(0),
                 posted: None,
                 fresh: Vec::new(),
                 reseated: false,

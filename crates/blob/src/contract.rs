@@ -3,9 +3,12 @@
 
 use abi::AccountNumber;
 use abi::BlobId;
+use abi::open::Open;
 use borsh::{BorshDeserialize, BorshSchema, BorshSerialize};
 
 use crate::{Collision, id_of, parse};
+
+pub mod storage;
 
 /// The halo lane a node gathers and serves blobs on, as the halo role's table names it.
 pub const LANE: &str = "ducktape/blobs";
@@ -66,12 +69,56 @@ pub enum Op {
     Index {
         limit: u64,
     },
+    /// Lists a storage, or changes what the one of this name is. The validators' vote alone.
+    List {
+        storage: storage::Storage,
+    },
+    /// Takes a storage off the list; what it has stays in its place. The validators' vote alone.
+    Unlist {
+        name: String,
+    },
+    /// How many storages have a body before a node lets go of it, 0 for never. The validators'
+    /// vote alone.
+    Copies {
+        copies: u32,
+    },
+    /// Says the next page of the pass over what programs held before the network's first storage,
+    /// with the header each body has. Its blobs are stowed once a quorum of the validators said the
+    /// same page, so no block reads a body for it. Said by a validator's key.
+    Stow {
+        page: storage::Page,
+    },
+    /// Why a listed storage stopped, or none as it starts working, said by the program that runs it.
+    Stand {
+        label: storage::Label,
+        stopped: Option<String>,
+    },
+    /// Says the sender is a program that runs storages, under this title; no title takes it back.
+    Offer {
+        title: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
 pub enum Query {
-    Held { blob: BlobId },
-    Bundle { n: u64 },
+    Held {
+        blob: BlobId,
+    },
+    Bundle {
+        n: u64,
+    },
+    /// The storages, and how each does.
+    Storages,
+    /// What the network keeps of each of these blobs, or none for one that is not stowed.
+    Stowed {
+        blobs: Vec<BlobId>,
+    },
+    /// The programs that run storages, each with its title.
+    Offers,
+    /// How the node that answers is with the bodies no block reads.
+    Stowage,
+    /// The programs whose blocks read bodies that the network's first storage would refuse them.
+    Readers,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -126,6 +173,12 @@ pub struct Released {
 pub enum Reply {
     Held(Option<Holding>),
     Bundle(Option<Bundle>),
+    Storages(Open<storage::Storages>),
+    /// What the network keeps of each blob asked of, in order.
+    Stowed(Vec<Option<Open<abi::stowed::Stowed>>>),
+    Offers(Vec<Open<storage::Offered>>),
+    Stowage(Open<abi::stowed::Stowage>),
+    Readers(Open<abi::stowed::Readers>),
 }
 
 pub fn held_since(stored: Option<&[u8]>) -> Option<u64> {

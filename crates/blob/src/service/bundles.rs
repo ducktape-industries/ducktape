@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use abi::BlobId;
 
-use super::{Due, Open, State};
+use super::{Due, Open, Says, State};
 use crate::contract::{Bundle, Custody, Entry, quorum};
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -152,7 +152,11 @@ impl State {
     /// Closes each bundle this node holds whole that the network holds, and, on a validator,
     /// answers each other whole one `me` owes a receipt, or owes it again: with the receipt
     /// posted for it, or, none posted yet, its blobs to look at once more before it is owed.
-    pub(super) fn settle(&mut self, me: &[u8], validators: &[Vec<u8>]) -> Vec<(Due, Vec<Entry>)> {
+    pub(super) fn settle(
+        &mut self,
+        me: &[u8],
+        validators: &[Vec<u8>],
+    ) -> Vec<(u64, Due, Vec<Entry>)> {
         let validator = validators.iter().any(|key| key == me);
         let mut settled = Vec::new();
         let mut owed = Vec::new();
@@ -174,10 +178,10 @@ impl State {
                 None => open.bundle.blobs.clone(),
             };
             let due = Due {
-                bundle: *n,
+                says: Says::Receipt(*n),
                 posted: open.posted.clone(),
             };
-            owed.push((due, blobs));
+            owed.push((*n, due, blobs));
         }
         for n in settled {
             self.close(n);

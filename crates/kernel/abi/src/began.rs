@@ -89,7 +89,21 @@ pub const LATER: &[Later] = &[
         name: "Prepared",
         version: Version::Prepared,
     },
+    stowed("HostOp", 30, "BlobUnread"),
+    stowed("HostOp", 31, "BlobStowed"),
+    stowed("HostOp", 32, "BlobStow"),
+    stowed("HostOp", 33, "BlobStowage"),
+    stowed("HostOp", 34, "BlobReaders"),
 ];
+
+const fn stowed(kind: &'static str, tag: u8, name: &'static str) -> Later {
+    Later {
+        kind,
+        tag,
+        name,
+        version: Version::Stowed,
+    }
+}
 
 pub fn began(kind: &str, tag: u8) -> u64 {
     began_in(LATER, kind, tag)

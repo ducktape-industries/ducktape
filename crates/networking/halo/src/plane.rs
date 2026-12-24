@@ -175,8 +175,7 @@ struct Shared<T: Transport> {
 
 impl<T: Transport> Shared<T> {
     fn meter(&self, lane: &str, peer: &PublicKey) -> crate::traffic::Meter {
-        self.traffic
-            .at(lane, peer, || self.members.dialable(peer))
+        self.traffic.at(lane, peer, || self.members.dialable(peer))
     }
 
     fn served(&self, serves: impl Fn(&Lane) -> bool) -> Option<Lane> {
@@ -452,6 +451,31 @@ impl<T: Transport> Plane<T> {
         meta: &[u8],
     ) -> Result<Paced<T::Stream>, Error> {
         opened(&self.shared, name, to, class, meta, true).await
+    }
+
+    /// One request of another's on the lane `name`: `body` whole, then what the far end writes back,
+    /// refused past `most` bytes.
+    pub async fn asked_relayed(
+        &self,
+        name: &str,
+        to: &PublicKey,
+        class: Class,
+        meta: &[u8],
+        body: &[u8],
+        most: u64,
+    ) -> Result<Vec<u8>, Error> {
+        let mut stream = self.open_relayed(name, to, class, meta).await?;
+        stream.write_all(body).await?;
+        stream.shutdown().await?;
+        let mut answer = Vec::new();
+        (&mut stream)
+            .take(most.saturating_add(1))
+            .read_to_end(&mut answer)
+            .await?;
+        match answer.len() as u64 > most {
+            true => Err(Error::Overlong(most)),
+            false => Ok(answer),
+        }
     }
 
     fn unlisted(&self, name: &str) {

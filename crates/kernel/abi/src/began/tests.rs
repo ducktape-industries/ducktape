@@ -9,7 +9,7 @@ use crate::role::halo::Capability;
 use crate::session::{Event, Input, Log, Replay, Sent, Session, Tick};
 use crate::{BlobId, CryptoOp, encode};
 
-const TAGS: [(Version, &[&str]); 11] = [
+const TAGS: [(Version, &[&str]); 12] = [
     (
         Version::First,
         &[
@@ -103,6 +103,16 @@ const TAGS: [(Version, &[&str]); 11] = [
     (
         Version::Prepared,
         &["carrier::Act 3 Programs", "programs::Act 0 Prepared"],
+    ),
+    (
+        Version::Stowed,
+        &[
+            "HostOp 30 BlobUnread",
+            "HostOp 31 BlobStowed",
+            "HostOp 32 BlobStow",
+            "HostOp 33 BlobStowage",
+            "HostOp 34 BlobReaders",
+        ],
     ),
 ];
 
@@ -233,7 +243,8 @@ fn the_oldest_version_refuses_an_unnamed_word_as_the_last_stable_release_does() 
 #[test]
 fn a_request_is_walked_only_where_it_can_hold_a_tag_its_version_leaves_out() {
     let at = |later, version| Reads { later, version };
-    assert!(at(LATER, OLD).whole(&HOST_OP));
+    assert!(!at(LATER, OLD).whole(&HOST_OP));
+    assert!(at(LATER, Version::NEWEST as u64).whole(&HOST_OP));
     assert!(!at(LATER, OLD).whole(&SESSIONS_ACT));
     assert!(!at(LATER, OLD).whole(&HALO_ACT));
     assert!(!at(LATER, Version::OpenWords as u64).whole(&HALO_ACT));
