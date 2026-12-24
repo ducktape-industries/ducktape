@@ -5,18 +5,18 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use abi::BlobId;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
+use futures::Stream;
 use futures::stream::{FuturesUnordered, StreamExt as _};
-use futures::{Stream, TryFutureExt as _};
 use halo::Halo;
-use halo_node::{Kept, Members};
+use halo_node::{Ask, Kept, Members, Unopened};
 use light::Followed;
 use node_client::wire::Status;
 use node_client::{HoldSource, Keepalive};
 use statesync::{Exchange, Held, Response};
 use tokio::sync::watch;
 
-use crate::exchange::{at_or_below, opened};
-use crate::{Client, Result, Workspace};
+use crate::exchange::held_past;
+use crate::{Client, Error, Result, Workspace};
 
 const KEEPALIVE: Keepalive = Keepalive {
     idle: std::time::Duration::from_secs(45),
@@ -72,17 +72,41 @@ impl Source {
         *through = next.asking_as(self.key.clone());
     }
 
-    async fn first(&self) -> Option<PublicKey> {
-        let only_members = self.joined_at.is_none();
-        if only_members {
-            self.members.turn_past(&[]).await;
-        }
-        self.members.asked()
-    }
-
-    async fn goes_on_at(&self, passed: Option<PublicKey>) {
-        if let Some(member) = passed {
-            self.members.turn_to(&member).await;
+    async fn first_past(&self, past: Option<u64>) -> Result<(Option<PublicKey>, Option<Held>)> {
+        let asked = |of: Option<Ask>, client: Client| async move {
+            let held = held_past(&client, past).await;
+            (of, held)
+        };
+        let unlinked = !self.members.linked();
+        let joined_at = self.joined_at.clone().filter(|_| unlinked);
+        let mut asks = FuturesUnordered::new();
+        asks.extend(joined_at.map(|client| asked(None, client)));
+        let mut tried = Vec::new();
+        let mut refused = None;
+        loop {
+            while past.is_some() || asks.is_empty() {
+                let Some(way) = self.members.untried(&tried) else {
+                    break;
+                };
+                let ask = self.members.ask(&way)?;
+                let client = ask.client()?.asking_as(self.key.clone());
+                asks.push(asked(Some(ask), client));
+                tried.push(way);
+            }
+            let unheld = asks.is_empty();
+            if let Some(error) = refused.take_if(|_| unheld) {
+                return Err(error);
+            }
+            tokio::select! {
+                Some((ask, held)) = asks.next() => {
+                    match (held, ask.as_ref().and_then(Ask::unopened)) {
+                        (Err(error), Some(Unopened::Refused)) => refused = Some(error),
+                        (Err(_), Some(Unopened::Unlinked)) => {}
+                        (held, _) => return Ok((ask.map(|ask| ask.member().clone()), held?)),
+                    }
+                }
+                () = self.members.links_past(&tried), if past.is_some() || unheld => {}
+            }
         }
     }
 
@@ -119,46 +143,21 @@ fn asked(linked: bool, joined_at: Option<&Client>) -> Asked<'_> {
 }
 
 impl Exchange for Source {
-    type Error = crate::Error;
+    type Error = Error;
 
     async fn exchange(&self, request: statesync::Request) -> Result<Response> {
         crate::exchange::answered(&self.client(), &request).await
     }
 
     async fn hold(&self, past: Option<u64>) -> Result<Held> {
-        let mut behind = FuturesUnordered::new();
-        let mut asked = Vec::new();
         loop {
-            self.turned();
-            let member = self.first().await;
-            let client = self.client();
-            let opened = tokio::select! {
-                opened = opened(&client) => Some(opened?),
-                Some(passed) = behind.next() => {
-                    self.goes_on_at(passed?).await;
-                    None
-                }
-            };
-            let Some((held, applied)) = opened else {
-                behind.clear();
-                asked.clear();
-                continue;
-            };
-            let Some(past) = past.filter(|past| at_or_below(&held.head, *past)) else {
-                return Ok(applied.under(held));
-            };
-            let still_first = self.members.asked() == member;
-            if still_first {
-                asked.extend(member.clone());
-                behind.push(applied.above(past).map_ok(|()| member));
+            let (member, held) = self.first_past(past).await?;
+            if let Some(member) = member {
+                self.members.turn_to(&member).await;
             }
-            tokio::select! {
-                Some(passed) = behind.next() => {
-                    self.goes_on_at(passed?).await;
-                    behind.clear();
-                    asked.clear();
-                }
-                () = self.members.turn_past(&asked) => {}
+            if let Some(held) = held {
+                self.turned();
+                return Ok(held);
             }
         }
     }
@@ -470,6 +469,43 @@ mod tests {
     fn a_node_waiting_for_a_block_hears_it_while_another_member_leaves_its_ask_unanswered() {
         runtime::Runner::default().start(|context| async move {
             assert_eq!(waited(context, false, |[first, _]| first).await, 9);
+        });
+    }
+
+    #[test]
+    fn a_node_waiting_for_a_block_asks_a_member_that_refused_it_once_that_one_is_back() {
+        runtime::Runner::default().start(|context| async move {
+            let (own, seat) = member(&context.child("own"), 1);
+            let (refuses, refusing) = member(&context.child("refuses"), 2);
+            let mut behind = holding(&context.child("behind"), 3, true);
+            let dir = tempfile::tempdir().unwrap();
+            let workspace = Workspace::at(dir.path());
+            let source = Source::of(&own, &workspace, PrivateKey::from_seed(1)).unwrap();
+            let mut held = tokio::spawn(async move { source.hold(Some(4)).await });
+            let mut seats = vec![seat, behind.seat.clone()];
+            for halo in [&own, &behind.halo] {
+                halo.seat(seats.clone());
+            }
+            heard(&mut behind.asks, &mut held).await;
+            let key = refusing.key.clone();
+            seats.push(refusing);
+            for halo in [&own, &refuses] {
+                halo.seat(seats.clone());
+            }
+            own.linked(&key).await;
+            refuses.stopped().await;
+            let mut back = holding(&context.child("back"), 2, true);
+            seats.pop();
+            seats.push(back.seat.clone());
+            for halo in [&own, &back.halo] {
+                halo.seat(seats.clone());
+            }
+            heard(&mut back.asks, &mut held).await;
+            back.at.send_replace(9);
+            let Response::Head(head) = held.await.unwrap().unwrap().head else {
+                panic!("the hold gave no head");
+            };
+            assert_eq!(head.tip.height, 9);
         });
     }
 

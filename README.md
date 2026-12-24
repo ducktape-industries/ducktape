@@ -3460,8 +3460,10 @@ pass has asked the members (whether or not each answered), and the source
 answers that it does not serve it, the blob was released after the block that reads it: the
 node waits until a source has applied that block (it holds the head of every member it
 is linked to on `/v1/sync/hold`, or of the address it joined at while it is linked to
-none, and reads the line each sends for a block it applies, so it asks an idle one once
-and goes on at the first to pass), re-adopts the
+none, and reads the line each sends for a block it applies, so it asks an idle one once,
+again where its link ended meanwhile, and goes on at the first to pass; one that took no ask, as
+a member that is rejoining, holds none and is asked again once its link ended and came back; when every
+linked member refuses, the wait fails and starts over), re-adopts the
 state at that head through the join's own sync (each program's op log
 resumes from what the node holds, so only what changed is fetched, and in the
 files it already has open, since a reader of an earlier view may still hold

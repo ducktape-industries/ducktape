@@ -25,7 +25,7 @@ use node_home::{CpuList, HaloNode, Workspace};
 
 pub use join::LocalMember;
 pub use light::{LightNode, Seek, Sought};
-pub use members::Members;
+pub use members::{Ask, Members};
 pub use reach::{Kept, Reached, Source, lanes_told_by, reached};
 
 pub const LISTED: &str = node_client::wire::route::LISTED;
@@ -36,7 +36,7 @@ pub use placed::{
     Captured, Desktop, Doors, FILE_CHILD, KEEP, Registration, adopted_last, answer_confined,
     confine, delegated, door_routes, enter, keep, lead, unsplit_here,
 };
-pub use tunnel::Tunnel;
+pub use tunnel::{Tunnel, Unopened, Way};
 pub use verb::{CHILD_VERBS, child_verb};
 
 #[derive(Debug, thiserror::Error)]

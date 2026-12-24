@@ -1,11 +1,13 @@
 //! A member node's way to the other members of its network: a client whose every request goes over
 //! halo to one of them that holds a link now, and waits for the first link while none does. Which
-//! member is asked turns only when its link ends or the node asks for another.
+//! member is asked turns only when its link ends or the node asks for another. An ask of one member
+//! has a client of its own, whose every request goes to that member or fails.
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use commonware_cryptography::ed25519::PublicKey;
-use halo::{Class, Halo};
+use halo::{Class, Halo, Links, Plane};
 use node_client::Client;
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
@@ -17,6 +19,9 @@ pub const SOCKET: &str = "members.sock";
 
 pub struct Members {
     socket: PathBuf,
+    dir: PathBuf,
+    plane: Plane<Arc<Links>>,
+    asks: AtomicU64,
     order: Arc<watch::Sender<Vec<PublicKey>>>,
     linked: watch::Receiver<Vec<Way>>,
     moves: Arc<watch::Sender<u64>>,
@@ -56,6 +61,58 @@ impl Guide for EachLinked {
             self.linked.changed().await.ok()?;
             self.untried = self.linked.borrow_and_update().clone().into_iter();
         }
+    }
+}
+
+#[derive(Clone)]
+struct ToOne {
+    member: PublicKey,
+    linked: watch::Receiver<Vec<Way>>,
+    unopened: Arc<watch::Sender<Option<Unopened>>>,
+}
+
+impl Guide for ToOne {
+    async fn next(&mut self, before: Option<Unopened>) -> Option<PublicKey> {
+        let unlinked = || {
+            let ways = self.linked.borrow();
+            let linked = ways.iter().any(|way| way.member == self.member);
+            (!linked).then_some(Unopened::Unlinked)
+        };
+        match before.or_else(unlinked) {
+            Some(why) => {
+                self.unopened.send_replace(Some(why));
+                None
+            }
+            None => Some(self.member.clone()),
+        }
+    }
+}
+
+pub struct Ask {
+    member: PublicKey,
+    socket: PathBuf,
+    unopened: watch::Receiver<Option<Unopened>>,
+    accepting: AbortHandle,
+}
+
+impl Ask {
+    pub fn member(&self) -> &PublicKey {
+        &self.member
+    }
+
+    pub fn client(&self) -> node_client::Result<Client> {
+        Client::over_unix(self.socket.clone())
+    }
+
+    pub fn unopened(&self) -> Option<Unopened> {
+        *self.unopened.borrow()
+    }
+}
+
+impl Drop for Ask {
+    fn drop(&mut self) {
+        self.accepting.abort();
+        let _ = std::fs::remove_file(&self.socket);
     }
 }
 
@@ -108,6 +165,9 @@ impl Members {
         ];
         Ok(Members {
             socket,
+            dir: dir.to_owned(),
+            plane: halo.plane().clone(),
+            asks: AtomicU64::new(0),
             order,
             linked,
             moves,
@@ -119,13 +179,46 @@ impl Members {
         Client::over_unix(self.socket.clone())
     }
 
+    pub fn ask(&self, way: &Way) -> std::io::Result<Ask> {
+        let nth = self.asks.fetch_add(1, Ordering::Relaxed);
+        let socket = self.dir.join(format!("ask-{nth}.sock"));
+        let tunnel = Tunnel::bind(&socket, Class::Member)?;
+        let (telling, unopened) = watch::channel(None);
+        let guide = ToOne {
+            member: way.member.clone(),
+            linked: self.linked.clone(),
+            unopened: Arc::new(telling),
+        };
+        let accepting = tunnel.serve(self.plane.clone(), guide)?;
+        Ok(Ask {
+            member: way.member.clone(),
+            socket,
+            unopened,
+            accepting,
+        })
+    }
+
+    pub fn untried(&self, tried: &[Way]) -> Option<Way> {
+        untried(&self.linked.borrow(), tried)
+    }
+
+    pub async fn links_past(&self, tried: &[Way]) {
+        let mut linked = self.linked.clone();
+        let links = linked.wait_for(|ways| untried(ways, tried).is_some());
+        let ended = links.await.is_err();
+        if ended {
+            std::future::pending().await
+        }
+    }
+
     pub fn linked(&self) -> bool {
         !self.linked.borrow().is_empty()
     }
 
     pub async fn turn(&self) {
         let mut linked = self.linked.clone();
-        let Some(asked) = self.asked() else {
+        let leading = linked.borrow().first().map(|way| way.member.clone());
+        let Some(asked) = leading else {
             return;
         };
         self.order.send_modify(|order| turned(order, &asked));
@@ -137,41 +230,15 @@ impl Members {
         let _ = turned.await;
     }
 
-    pub fn asked(&self) -> Option<PublicKey> {
-        self.linked.borrow().first().map(|way| way.member.clone())
-    }
-
-    pub async fn turn_past(&self, asked: &[PublicKey]) {
-        let mut linked = self.linked.clone();
-        loop {
-            let unasked = linked
-                .wait_for(|ways| next_after(ways, asked).is_some())
-                .await
-                .map(|ways| next_after(&ways, asked));
-            let Ok(Some(next)) = unasked else {
-                return std::future::pending().await;
-            };
-            match self.leads(&next).await {
-                Some(true) => return,
-                Some(false) => {}
-                None => return std::future::pending().await,
-            }
-        }
-    }
-
     pub async fn turn_to(&self, member: &PublicKey) {
-        self.leads(member).await;
-    }
-
-    async fn leads(&self, member: &PublicKey) -> Option<bool> {
         self.order.send_modify(|order| led(order, member));
         let mut linked = self.linked.clone();
-        let first = |ways: &[Way]| ways.first().is_some_and(|way| way.member == *member);
         let turned = linked.wait_for(|ways| {
+            let leads = ways.first().is_some_and(|way| way.member == *member);
             let unlinked = !ways.iter().any(|way| way.member == *member);
-            first(ways) || unlinked
+            leads || unlinked
         });
-        turned.await.map(|ways| first(&ways)).ok()
+        let _ = turned.await;
     }
 
     pub fn moves(&self) -> watch::Receiver<u64> {
@@ -179,9 +246,8 @@ impl Members {
     }
 }
 
-fn next_after(ways: &[Way], asked: &[PublicKey]) -> Option<PublicKey> {
-    let unasked = ways.iter().find(|way| !asked.contains(&way.member));
-    unasked.map(|way| way.member.clone())
+fn untried(ways: &[Way], tried: &[Way]) -> Option<Way> {
+    ways.iter().find(|way| !tried.contains(way)).cloned()
 }
 
 fn reseated(order: &mut Vec<PublicKey>, seated: Vec<PublicKey>, me: &PublicKey) {
@@ -286,35 +352,38 @@ mod tests {
     }
 
     #[test]
-    fn a_member_that_links_after_every_other_was_asked_is_turned_to() {
-        let [first, gone, later] = [0, 1, 2].map(|n| keys()[n].clone());
-        let (order, _dialing) = watch::channel(vec![first.clone()]);
-        let (linking, linked) = watch::channel(ways_of(std::slice::from_ref(&first)));
-        let members = Members {
-            socket: PathBuf::new(),
-            order: Arc::new(order),
+    fn every_connection_of_an_ask_goes_to_its_member_and_none_to_another() {
+        let [asked, other] = [0, 1].map(|n| keys()[n].clone());
+        let (linking, linked) = watch::channel(ways_of(&[other.clone(), asked.clone()]));
+        let (telling, unopened) = watch::channel(None);
+        let mut first = ToOne {
+            member: asked.clone(),
             linked,
-            moves: Arc::new(watch::Sender::new(0)),
-            tasks: Vec::new(),
+            unopened: Arc::new(telling),
         };
-        let asked = [first.clone()];
-        let mut turning = Box::pin(members.turn_past(&asked));
-        assert!(turning.as_mut().now_or_never().is_none());
-
-        let links = |member: &PublicKey| {
-            members
-                .order
-                .send_modify(|order| order.push(member.clone()));
-            linking.send_replace(ways_of(&[first.clone(), member.clone()]));
-        };
-        for joins in [&gone, &later] {
-            links(joins);
-            assert!(turning.as_mut().now_or_never().is_none());
-            assert_eq!(members.order.borrow()[0], *joins);
+        let mut second = first.clone();
+        for connection in [&mut first, &mut second] {
+            let next = connection.next(None).now_or_never();
+            assert_eq!(next, Some(Some(asked.clone())));
         }
-        linking.send_replace(ways_of(&[later.clone(), first.clone()]));
-        assert!(turning.as_mut().now_or_never().is_some());
-        assert_eq!(members.asked(), Some(later));
+        assert_eq!(*unopened.borrow(), None);
+        let refused = Some(Unopened::Refused);
+        assert_eq!(second.next(refused).now_or_never(), Some(None));
+        assert_eq!(*unopened.borrow(), refused);
+        linking.send_replace(ways_of(&[other]));
+        assert_eq!(first.next(None).now_or_never(), Some(None));
+        assert_eq!(*unopened.borrow(), Some(Unopened::Unlinked));
+    }
+
+    #[test]
+    fn a_member_is_tried_once_and_again_only_once_its_link_ended_and_came_back() {
+        let ways = ways_of(&keys()[..2]);
+        assert_eq!(untried(&ways, &[]), Some(ways[0].clone()));
+        assert_eq!(untried(&ways, &ways[..1]), Some(ways[1].clone()));
+        assert_eq!(untried(&ways, &ways), None);
+        let mut back = ways.clone();
+        back[0].ended += 1;
+        assert_eq!(untried(&back, &ways), Some(back[0].clone()));
     }
 
     #[test]

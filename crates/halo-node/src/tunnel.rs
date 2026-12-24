@@ -95,7 +95,7 @@ impl Drop for Accepting {
 
 /// The links a member is reached over: another way once one of them ended, which may have cut an ask.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Way {
+pub struct Way {
     pub(crate) member: PublicKey,
     pub(crate) since_ms: u64,
     pub(crate) ended: u64,
@@ -123,7 +123,7 @@ pub(crate) trait Guide: Clone + Send + 'static {
 
 /// Why a member took no connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Unopened {
+pub enum Unopened {
     /// No link carried the ask to it.
     Unlinked,
     /// It answered and did not take it.

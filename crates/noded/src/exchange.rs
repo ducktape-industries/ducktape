@@ -40,11 +40,9 @@ impl Exchange for Synced {
 
     async fn hold(&self, past: Option<u64>) -> Result<Held> {
         loop {
-            let (held, applied) = opened(&self.client).await?;
-            let Some(past) = past.filter(|past| at_or_below(&held.head, *past)) else {
-                return Ok(applied.under(held));
-            };
-            applied.above(past).await?;
+            if let Some(held) = held_past(&self.client, past).await? {
+                return Ok(held);
+            }
         }
     }
 
@@ -87,13 +85,13 @@ fn unurled(error: node_client::Error) -> Error {
     Error::Client(error.without_url())
 }
 
-pub(crate) fn at_or_below(head: &Response, past: u64) -> bool {
+fn at_or_below(head: &Response, past: u64) -> bool {
     matches!(head, Response::Head(head) if head.tip.height <= past)
 }
 
 type Body = Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>>;
 
-pub(crate) struct Applied {
+struct Applied {
     body: Body,
     read: Vec<u8>,
 }
@@ -112,7 +110,7 @@ impl Applied {
         }
     }
 
-    pub(crate) async fn above(mut self, past: u64) -> Result<()> {
+    async fn above(mut self, past: u64) -> Result<()> {
         loop {
             let line = self.framed().await?;
             let Some(line) = line else {
@@ -125,14 +123,23 @@ impl Applied {
         }
     }
 
-    pub(crate) fn under(mut self, held: Held) -> Held {
+    fn under(mut self, held: Held) -> Held {
         let ending: Ending =
             Box::pin(async move { while let Some(Ok(_)) = self.body.next().await {} });
         Held { ending, ..held }
     }
 }
 
-pub(crate) async fn opened(client: &Client) -> Result<(Held, Applied)> {
+pub(crate) async fn held_past(client: &Client, past: Option<u64>) -> Result<Option<Held>> {
+    let (held, applied) = opened(client).await?;
+    let Some(past) = past.filter(|past| at_or_below(&held.head, *past)) else {
+        return Ok(Some(applied.under(held)));
+    };
+    applied.above(past).await?;
+    Ok(None)
+}
+
+async fn opened(client: &Client) -> Result<(Held, Applied)> {
     let response = client
         .opened(route::SYNC_HOLD, Vec::new())
         .await
