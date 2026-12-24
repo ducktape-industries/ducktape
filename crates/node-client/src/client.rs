@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use abi::Receipt;
 use abi::chain::{ANCHOR_WINDOW, Layer, Preconfirm, RECENT, SubmissionId, Tip};
+use abi::open::Open;
 use abi::{BlobId, Entry, ProgramId, Refusal, Scan, reason};
 use borsh::{BorshDeserialize, BorshSerialize};
 use chain_frame::frame::{Frame, Signing as _};
@@ -18,9 +19,9 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::wire::{
     self, Ask, BlockAsk, BlockRef, Blocks, Change, FactsAsk, FactsPage, Finalized, Follow,
-    HaloSelf, Head, Located, MissingAsk, MissingPage, Network, Page, PartPut, PinClose, Pinned,
-    PinnedScan, Play, Pushed, Query, READ_HEADER, SessionRoute, Status, Submit, Submitted, TxAsk,
-    TxFind, TxFound, TxPage, TxRange, TxRef, activity, route,
+    HaloDoor, HaloSelf, Head, Located, MissingAsk, MissingPage, Network, Page, PartPut, PinClose,
+    Pinned, PinnedScan, Play, Pushed, Query, READ_HEADER, SessionRoute, Status, Submit, Submitted,
+    TxAsk, TxFind, TxFound, TxPage, TxRange, TxRef, activity, route,
 };
 use crate::{Error, Result};
 
@@ -291,6 +292,11 @@ impl Client {
         self.fetch(route::HALO_SELF).await
     }
 
+    pub async fn halo_door(&self) -> Result<Option<HaloDoor>> {
+        let door: Option<Open<HaloDoor>> = self.fetch(route::HALO_DOOR).await?;
+        Ok(door.and_then(|door| door.read()))
+    }
+
     pub async fn listed(&self) -> Result<Option<Vec<u8>>> {
         let response = self.http.get(self.url(route::LISTED)).send().await?;
         let status = response.status();
@@ -462,14 +468,8 @@ impl Client {
             abi::encode(&PinnedScan { pin, query })
         };
         let asker = self.asker.as_ref();
-        self.signed(
-            asker,
-            route::SCAN_PINNED,
-            target,
-            abi::encode(scan),
-            pinned,
-        )
-        .await
+        self.signed(asker, route::SCAN_PINNED, target, abi::encode(scan), pinned)
+            .await
     }
 
     async fn signed<T: BorshDeserialize>(

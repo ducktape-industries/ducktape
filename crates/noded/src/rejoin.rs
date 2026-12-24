@@ -96,7 +96,7 @@ fn linking<E: Context>(
     let halo = Halo::start(
         &context.child("rejoin_halo"),
         workspace.identity()?,
-        config.on(socket.try_clone()?, None),
+        config.on(socket.try_clone()?, None, None),
     )
     .map_err(|error| Error::Address(format!("--halo {:?}: {error}", socket.local_addr())))?;
     halo.seat(seats);

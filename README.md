@@ -1991,6 +1991,7 @@ live = "0.0.0.0:9200"         # --live; default none: desktop clients take the w
 log = "info"                  # --log; default info
 block_cpus = "0-5"            # --block-cpus; default none: block and rpc threads share every CPU
 own_halo = true               # default true: the node runs its own halo from <workspace>/halo
+router_port = true            # default true: ask the home router for one UDP port to the node's door ("The door" below); false asks it nothing
 follow_core = true            # default true: run the core the network's vote adopts; false stays on the file it was started as
 halo_owner = 7                # --owner; the account that halo asks to own it at its first join
 
@@ -2170,7 +2171,8 @@ reach, because nothing answers or a hop on the way answers for it (a reset, or
 the HTTPS relay's gateway answering an error while the member restarts), is
 dialed again once QUIC's idle timeout has passed since the dial began; a change
 of its seat or address, or a coordinator's introduction, dials it at once. This
-is the one thing halo does because time passed: a member that comes back dials
+is the one thing halo does because time passed (the port a router opened is renewed on
+the clock too, as its lease is one; "The door" below): a member that comes back dials
 its members itself, but when a broken path between two running nodes heals,
 nothing says so to either of them (with no coordinator between them they hear of
 each other from no one, and a coordinator both still hold has nothing new to
@@ -2187,6 +2189,50 @@ not route a host back to its own public address fails that dial while members
 still reach the node directly. `GET /v1/halo/self` answers `Unregistered`,
 `Unaddressed` (it cleared its address), `Dialing { at }`, `Reached { at }`
 or `Unreachable { at, reason }`.
+
+### The door
+
+Beside a `--halo` socket bound to every address (`0.0.0.0:<port>`) a node binds a second UDP
+socket, its door, which a phone or another computer comes in by from outside the node's network:
+by IPv6, or by one IPv4 port its router opens onto it. So a phone reaches the node where the
+punch below does not get through, as behind a carrier that maps each remote apart. A node whose
+`--halo` names one address has no door, since its operator chose where it is reached.
+
+The door takes a key this node keeps a link to, one a coordinator introduced and the node's
+admission let in, or one that holds a link to the node already, and no other. It turns any other
+away inside the TLS handshake, so a stranger never holds a connection, opens a stream or reads a
+route there; no handshake resumes an earlier one, so a key let go of is a stranger again. A stranger
+learns the node's key, and costs the node one handshake, counted with everything else that has proved nothing ("Connections
+hold no more than the computer has left"). The `--halo` socket takes any key, as halo nodes and
+joining computers need, so nothing sends the internet there: the router is asked for the door's
+port alone, and no one is told an IPv6 address of the `--halo` socket's.
+
+The door's port follows from `--halo`'s, so it is the same at each start: one of those above 49151,
+which no service is given and no other node here was told to listen at (50060 for 9100), or any
+free one where that is taken. A firewall on the computer has to let UDP in there, as at `--halo`.
+
+A node whose computer has no IPv4 address of its own outside asks its router for that one port as
+it starts: by UPnP, else by PCP or NAT-PMP, whichever the router says it speaks. The router lends
+it for two hours, and the node renews it once half of that is over, asks again when the computer
+moves to another network, when a renewal is refused, or when others see it at an outside address the
+router did not name, as once an outage is over, and gives it back as it stops; one killed leaves it
+to end with its lease or be its own again at its next start, since it asks by a number made from its
+key, the same each time and told to nobody else, and on the few routers that lend a port only for
+good it stays until the node next starts and stops. A router that has none of these, refuses, or is
+itself behind another one (whose outside address is no one's on the internet) changes nothing else.
+With `router_port = false` the node asks nothing. Such a node, or one its router refused, is reached
+as well through a port forwarded to the door by hand, where it has the same number outside as in, at
+any IPv4 address others see the node at.
+
+`GET /v1/halo/door` answers the door's port and what the router said: `Unasked`, `Asking`,
+`Unneeded` (the computer's own address is one of the internet's), `Open { port }`, `Behind` (the
+router is itself behind another one) or `Refused { why }`; or nothing, on a node with no door. It
+names no address, since whoever reads the node's status reads it too. With `?settled` it answers once
+the router has. `ducktape status` prints it in words, and the log says `router_port_open` (at which
+address), `router_port_behind` or `router_port_refused`.
+
+Any other halo a computer runs, a node's before its founding, a halo node's or one that joins, has
+a door for IPv6 and asks no router for a port.
 
 A node offers and dials halo's QUIC under one ALPN, `ducktape-halo`, whatever its
 network, since it also links to a linked network's peers. What a link is with is the
@@ -2214,9 +2260,10 @@ a key it does not keep only while that key holds a link and only at the IP
 the key's WebSocket came from, or where a coordinator introduced it, and forgets
 an unseated key once its last connection has ended and no ask of it is open. An
 ask of such a key is over when a direct link from an address it named comes up,
-or when the dial to those addresses ends with nothing. It passes an introduction on only from a key that holds a
-link to it and only to a key it keeps or that holds a link, and drops it when
-the asker's last link ends. It keeps, with each key, the peers it said something
+or when the dial to those addresses ends with nothing, and one said again once
+its link is up opens none. It passes an introduction on only from a key that
+holds a link to it and only to a key it keeps or that holds a link, and drops it
+when the asker's last link ends. It keeps, with each key, the peers it said something
 of that key to, and a link that comes or goes reaches those alone: every key
 without a direct link is introduced again only when the node's own address
 moves, a key it keeps links, or its last link ends; an introduction naming no
@@ -2233,7 +2280,8 @@ end reaches the coordinator later finds the other there. A
 coordinator (`halo coordinate`: the same binary under its workspace's key,
 joining no network) takes any key's link, passes an ask on with the address it
 saw the link the ask came over at in place of the written one, keeping beside it only the
-written private addresses, and carries no traffic. One key may hold several links, one for each
+written private addresses, one other port at that same address and one IPv6 address of the
+internet's, and carries no traffic. One key may hold several links, one for each
 network its device reaches, so an ask never takes another link's address. It lets go of a link
 whose far end moves to another address, and the key links again and learns where it is seen now. A node writes to a
 coordinator, beside the addresses it is reached at, the inside address its link
@@ -2241,14 +2289,33 @@ to that coordinator leaves from, as its host's routing picks it toward the
 coordinator (QUIC names a link's local address only to the side that was
 dialed, and a node is the side that dials). A node dials the addresses a coordinator
 introduces for any key it would let link (one it keeps, or one linked in), so
-two nodes behind NATs or a tunnel each send to the other and both NATs open;
+two nodes behind NATs or a tunnel each send to the other and both NATs open. Where it takes
+any key, knowing nothing of this one, it dials only the address the coordinator saw and private
+ones, so no stranger has it send packets to somebody else's;
 an introduced private address written beside a public one it dials only when
 that public address shares an IP a direct link has seen it leave from (any
 port), for then both sit behind one NAT, which need not carry a packet back to
 its own outside address, and the address names a host on its own network; an
 introduction holding no public address is what the coordinator itself saw and
 is dialed whole. Where that fails the relayed link
-stays.
+stays. A dial counts once the far end has said its first word over it, for one that turns the
+key away does so after the handshake looks done to the dialer; each introduction dials anew, so a
+phone turned away a moment before it was let in tries again on the node's own word.
+
+A link goes between two addresses, and a computer or a phone that moves to another network has left
+the one it went from. Each end hears its own system say that its routes changed, and dials again, at
+once, whatever it held from an address it no longer has, or had dialed from one its packets no
+longer leave, asking the coordinators for an introduction from where it is now, and starting over
+any dial under way, which would else wait out its own silence (a host that let its coordinators go
+while it was linked hears `Halo::strayed` and names them again); the other end hears that ask, sees
+it name another address than its link has, and dials too. What it held from an address it no longer
+has carries on until the far end speaks over the new link and is closed then, so a phone that was
+only between two networks loses nothing, and what was being opened over it goes on over the new one.
+A computer that only sends from another of its addresses, as IPv6 has it do about once a day, ends
+no link: one the far end dialed goes on answering from the address it came to, and one dialed from
+here is asked at once whether the far end followed, and goes on as it was when that answers. An ask
+is over once a direct link is up, and a link to a coordinator made later says it without asking
+again.
 A program placed with Lane keeps keys of its own with `LaneAsk::Keep`: the peers it
 names, each at its halo address or with none, and the coordinators those peers meet
 at, held for the placement's life and replaced whole by its next Keep. A node links to
@@ -2325,11 +2392,14 @@ port it bound. Once a direct link is up each end says the address it sees the
 other at, and a node tells what its open direct links see in place of that guess, each
 counted until that link ends: an
 IP they see at two ports is told to no one, and an address seen from inside a
-private network is not counted. Both then dial those addresses at once, which most home
+private network is not counted. Beside that it tells its own IPv6 address and the port its router
+opened at the door, or, where none was, the door's own port at the outside address, which is right
+where a person forwarded it by hand. Both then dial those addresses at once, which most home
 routers let through, so a node behind a router or a tunnel needs no port
 forward. The direct link is preferred, and the relayed one closes once it is
 up. Behind a router that maps each remote apart (symmetric or carrier-grade
-NAT) the punch fails and halo stays on the relayed link. Two keys with no
+NAT) the punch fails, and the node is reached at its door where both ends have IPv6 or its router
+opened a port; else halo stays on the relayed link. Two keys with no
 `ws://` or `wss://` address that keep a link to each other, members or peers of
 a linked network, learn where the other is reached from a key both keep a link
 to. A node tells its address to every key linked to it, seated or not, and
@@ -2994,7 +3064,7 @@ key/value get or range scan endpoint. Blob upload waiting reads the blobs
 program's Bundle query with the uploader's signer and re-asks on change events.
 
 ```sh
-ducktape status                         # height, tip, root, epoch, identity, role bindings
+ducktape status                         # height, tip, root, epoch, identity, the door and what the router said of it, role bindings
 ducktape wallet new alice               # a user key, ML-DSA-65 unless --scheme ed25519; its password from DUCKTAPE_PASSWORD or a prompt that asks twice; prints its public key, then the 24 recovery words, once. The first one signs; a later one, new or imported, says which wallet stays active
 ducktape wallet import alice --scheme ml_dsa65  # the key its 12 or 24 words are, under the scheme `wallet new` said; the words from a prompt or stdin, never an argument
 ducktape schema                         # every program the network runs, and what each is for
@@ -3447,7 +3517,7 @@ it waits, the first to come first.
 node, stop halfway through what they send, or never take what they asked for, and the node
 holds it all meanwhile. So the crate `connections` counts it, for the connection it is held
 for, whichever door that came through: HTTP and its websockets, halo's links with the streams
-on them, the live door, the mesh's own port and its TLS door. It counts what a connection sent
+on them, by either of its sockets, the live door, the mesh's own port and its TLS door. It counts what a connection sent
 that nobody took yet, a body as it comes in, an answer until it is taken, the buffers of a
 websocket, the changes a watch has not read, and `REQUEST_HEAD_BYTES` for one that says nothing
 at all. It counts its files too: its socket, and the one each upload on it is staged in. A put
@@ -4203,7 +4273,7 @@ once.
 | Disk | `crates/disk/` | `disk`: how much room the disk has, and what a failed read says of the disk, for every store a node keeps: a database's errors, and the rows it lays again once damaged (feature `table`), and the errors of the logs under the commitments and the marshal (feature `logs`) |
 | Blobs | `crates/blob/` | `blob`: the framing a blob's id hashes and the blobs program's contract (wasm32, no features); the content-addressed store (feature `store`), of which a process has one for each directory: an open answers the one still open there, a hold keeps it open, and one still closing on another thread is waited for; and the service a node gathers, serves and receipts blobs with over halo (feature `node`) |
 | Readers | `crates/borsh-json/`, `crates/program-client/`, `crates/ducklink/`, `crates/gitcore/` | What anything outside a program reads one by: `borsh-json`, a program's ops, queries and replies as JSON by the schema its code carries; `program-client`, which reads a live program's code from a node and speaks to it that way, so core links no program's crate; `ducklink`, the one grammar of `duck://`; `gitcore`, git's objects, packs, walks and merges |
-| Network | `crates/networking/` | `halo`, the network between members off consensus: QUIC on UDP at each member's registered halo address, admission of current members by node key, lanes bound by name over the halo role's table, the egress pacer and its priority classes; `live-wire`, the messages a desktop client and a node speak to publish and subscribe to live tracks, which a client links on its own; `connections`, what every connection to the computer has it hold, and which is let go once that is more than it has left (its HTTP side is the feature `http`); `seating`, whom halo seats, read from the chain through a client; `stated-delivery`, a message on the mesh whose sender is told its fate ([docs/mesh-frames.md](docs/mesh-frames.md)) |
+| Network | `crates/networking/` | `halo`, the network between members off consensus: QUIC on UDP at each member's registered halo address, admission of current members by node key, lanes bound by name over the halo role's table, the egress pacer and its priority classes; `live-wire`, the messages a desktop client and a node speak to publish and subscribe to live tracks, which a client links on its own; `connections`, what every connection to the computer has it hold, and which is let go once that is more than it has left (its HTTP side is the feature `http`); `seating`, whom halo seats, read from the chain through a client; `routes`, the address this computer's packets leave from and each time that changes; `router-port`, the port a node asks its router for, renews and gives back; `stated-delivery`, a message on the mesh whose sender is told its fate ([docs/mesh-frames.md](docs/mesh-frames.md)) |
 | Wire | `crates/node-wire/` | Every route and message of `/v1` once, over `abi`, borsh and serde alone, so the node, its clients (`crates/node-client/`) and the app, in a browser too, link one copy; its tests hold the bytes |
 | Daemon | `crates/noded/`, `bin/node/` | The `/v1` HTTP and WebSocket surface, the lookup mesh, the workspace on disk, the client, and the `ducktape` binary |
 

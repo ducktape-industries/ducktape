@@ -122,6 +122,7 @@ pub struct HaloConfig {
     pub inbound_streams: NonZeroUsize,
     pub datagrams: NonZeroUsize,
     pub own: crate::OwnHalo,
+    pub router_port: bool,
 }
 
 impl Default for HaloConfig {
@@ -132,6 +133,7 @@ impl Default for HaloConfig {
             inbound_streams: queues.inbound,
             datagrams: queues.datagrams,
             own: crate::OwnHalo::On { owner: None },
+            router_port: true,
         }
     }
 }
@@ -140,11 +142,13 @@ impl HaloConfig {
     pub(crate) fn on(
         &self,
         socket: std::net::UdpSocket,
+        door: Option<halo::Door>,
         admission: Option<Arc<dyn halo::Admission>>,
     ) -> halo::Config {
         halo::Config {
             egress_bytes_per_sec: self.egress_bytes_per_sec,
             udp: socket.into(),
+            door,
             reach: halo::Https::shared(),
             queues: self.queues(),
             admission,
@@ -241,6 +245,7 @@ pub struct Running<E: Context> {
     pump: Handle<()>,
     tasks: Vec<Handle<()>>,
     rpc: crate::server::Rpc,
+    router_port: Option<router_port::RouterPort>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -289,8 +294,10 @@ impl<E: Context> Running<E> {
             pump,
             tasks,
             rpc,
+            router_port,
             ..
         } = self;
+        let giving_back = router_port.map(|port| tokio::spawn(port.given_back()));
         daemon.shutdown.send_replace(true);
         daemon.live.gone().await;
         stopping("sessions_gone");
@@ -312,6 +319,9 @@ impl<E: Context> Running<E> {
         stopping("activity_closed");
         let flushed = daemon.history.close();
         stopping("history_closed");
+        if let Some(giving_back) = giving_back {
+            giving_back.abort();
+        }
         let height = closed?;
         flushed?;
         tracing::info!(
@@ -857,8 +867,11 @@ async fn start<E: Context>(
         turns: turns.clone(),
         node: this.identity.public_key().as_ref().to_vec(),
     };
-    let config = halo.on(listeners.halo, Some(Arc::new(admission)));
+    let (door, beside) = crate::door::opened(udp, halo.router_port)?.unzip();
+    let config = halo.on(listeners.halo, door, Some(Arc::new(admission)));
     let halo = halo_started(&context, &this, config, udp)?;
+    let asked = beside.map(|beside| beside.asked(&this.identity, halo.outside()));
+    let (halo_door, router_port) = asked.unzip();
     keys.seating(halo.members().clone());
     halo.seat(seats.clone());
     tabled(&halo, lanes.clone(), tip.height);
@@ -1078,7 +1091,9 @@ async fn start<E: Context>(
         let mut founding = context.child("founding");
         crate::founder::Open::read(&context, workspace, rand_core::Rng::next_u64(&mut founding))?
     };
-    let founder = founding_open.as_ref().map(|(_, record)| record.founder().to_vec());
+    let founder = founding_open
+        .as_ref()
+        .map(|(_, record)| record.founder().to_vec());
     let halo_cpus = rpc_cpus.clone();
     let node_halo = watch::Sender::new(crate::node_halo::NodeHalo::Unlisted);
     let halo_lane = crate::halo::bind(&halo, load.halo_lane_backlog)?;
@@ -1146,6 +1161,7 @@ async fn start<E: Context>(
         founding: founding_open.as_ref().map(|(open, _)| open.clone()),
         mesh: carrying,
         halo_self,
+        halo_door,
         node_halo,
         doors: halo_node::Doors::default(),
         halo_lane,
@@ -1333,6 +1349,7 @@ async fn start<E: Context>(
         pump,
         tasks,
         rpc,
+        router_port: router_port.flatten(),
     })
 }
 

@@ -564,6 +564,10 @@ impl<E: Context> Ctx<E> {
         self.daemon.halo_self.borrow().clone()
     }
 
+    pub(crate) fn halo_door(&self) -> Option<&crate::door::Told> {
+        self.daemon.halo_door.as_ref()
+    }
+
     pub(crate) fn node_halo(&self) -> tokio::sync::watch::Receiver<crate::node_halo::NodeHalo> {
         self.daemon.node_halo.subscribe()
     }

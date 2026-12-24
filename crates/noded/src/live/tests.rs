@@ -377,6 +377,7 @@ fn node_in(
     let config = halo::Config {
         egress_bytes_per_sec: Some(1 << 30),
         udp: std::net::UdpSocket::bind("127.0.0.1:0").unwrap().into(),
+        door: None,
         reach: halo::Https::shared(),
         queues: halo::Queues::default(),
         admission: None,
@@ -2741,6 +2742,7 @@ fn stranger(context: &Context, seed: u64, to: &Node) -> Arc<Halo> {
     let config = halo::Config {
         egress_bytes_per_sec: Some(1 << 30),
         udp: std::net::UdpSocket::bind("127.0.0.1:0").unwrap().into(),
+        door: None,
         reach: halo::Https::shared(),
         queues: halo::Queues::default(),
         admission: None,

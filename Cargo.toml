@@ -31,7 +31,10 @@
 #                        client speaks to a node before it is founded;
 #                        seating: who halo seats, read from the chain through
 #                        a client; stated-delivery: a message on the mesh whose
-#                        sender is told its fate, called by the vendored p2p
+#                        sender is told its fate, called by the vendored p2p;
+#                        routes: the address this computer's packets leave from,
+#                        and each time that changes; router-port: the port a
+#                        node has its router open, and gives back
 #   crates/node-wire/  — the /v1 wire: every route and message once, for the
 #                        node, its clients and the app
 #   crates/node-client/ — the client a node's clients speak that wire with,
@@ -95,6 +98,8 @@ members = [
     "crates/networking/halo-lane",
     "crates/networking/seating",
     "crates/networking/stated-delivery",
+    "crates/networking/routes",
+    "crates/networking/router-port",
     "bin/node",
     "bin/halo",
     "bin/target-used",
@@ -232,6 +237,8 @@ halo = { path = "crates/networking/halo" }
 halo-lane = { path = "crates/networking/halo-lane" }
 # who halo seats, read from the chain through a client: for a node and a halo node, never a client.
 seating = { path = "crates/networking/seating" }
+routes = { path = "crates/networking/routes" }
+router-port = { path = "crates/networking/router-port" }
 # the live wire: what a client and a node say over QUIC or a websocket to
 # publish and subscribe to tracks; a client links this and nothing of the node.
 live-wire = { path = "crates/networking/live-wire" }

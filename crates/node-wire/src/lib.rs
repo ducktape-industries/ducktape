@@ -115,6 +115,8 @@ pub mod route {
     pub const SNAPSHOT: &str = "/v1/snapshot";
     pub const NETWORK: &str = "/v1/network";
     pub const HALO_SELF: &str = "/v1/halo/self";
+    pub const HALO_DOOR: &str = "/v1/halo/door";
+    pub const HALO_DOOR_SETTLED: &str = "/v1/halo/door?settled";
     pub const LISTED: &str = "/v1/listed";
     pub const LANE_CALL: &str = "/v1/lane/call";
     pub const FORK_AS: &str = "/v1/fork/as";
@@ -873,6 +875,31 @@ pub enum HaloSelf {
     },
     /// The node is seated with no direct halo address, so it dials none.
     Unaddressed,
+}
+
+/// The UDP port of this computer that only keys the node knows come in by, over IPv6 or through a port
+/// its router opened.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct HaloDoor {
+    pub port: u16,
+    pub router: abi::open::Open<OnRouter>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub enum OnRouter {
+    /// `router_port = false`: a person may still open the port by hand.
+    Unasked,
+    Asking,
+    /// This computer has an address of the internet's own, so no router stands before it.
+    Unneeded,
+    Open {
+        port: u16,
+    },
+    Refused {
+        why: String,
+    },
+    /// The router is itself behind another one, so no port of its own leads to it from outside.
+    Behind,
 }
 
 pub mod activity {

@@ -8,7 +8,7 @@ use abi::role::halo::{Coordinator, Coordinators};
 use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
-use halo::{Class, Halo, Lane, Seat, Udp, Unmet};
+use halo::{Class, Door, Halo, Lane, Seat, Udp, Unmet};
 use node_client::Client;
 use node_seal::reach::{Pass, Unread};
 
@@ -142,13 +142,11 @@ pub async fn reached<E: commonware_runtime::Metrics>(
         Source::Address(base) => Ok(Reached::at(Client::new(base.clone()))),
         Source::Access(pass) => {
             let meeting = Meeting::invited(pass, &key.public_key())?;
-            introduced(context, key, meeting, dir, any_socket()?).await
+            let udp = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+            let door = halo::door::beside(udp.local_addr()?)?.map(Door::from);
+            introduced(context, key, meeting, dir, udp.into(), door).await
         }
     }
-}
-
-fn any_socket() -> Result<Udp> {
-    Ok(UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?.into())
 }
 
 async fn introduced<E: commonware_runtime::Metrics>(
@@ -157,6 +155,7 @@ async fn introduced<E: commonware_runtime::Metrics>(
     meeting: Meeting,
     dir: &Path,
     udp: Udp,
+    door: Option<Door>,
 ) -> Result<Reached> {
     let Meeting {
         node,
@@ -166,6 +165,7 @@ async fn introduced<E: commonware_runtime::Metrics>(
     let config = halo::Config {
         egress_bytes_per_sec: None,
         udp,
+        door,
         queues: halo::Queues::default(),
         reach: halo::Https::shared(),
         admission: None,

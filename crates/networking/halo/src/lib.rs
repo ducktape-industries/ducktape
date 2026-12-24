@@ -1,10 +1,11 @@
 //! halo: the network between members, off consensus. It carries lanes over QUIC to and from any
 //! key that links, a lane capped `Critical` from seated members alone, keeping links to seated
 //! members, held peers and coordinators; a key a coordinator introduces that it keeps no link to is
-//! dialed once the host's `Admission` admits it. A `Coordinator` serves introductions, no lane.
+//! dialed once the host's `Admission` lets it in. A `Coordinator` serves introductions, no lane.
 
 pub mod class;
 mod control;
+pub mod door;
 pub mod links;
 pub mod members;
 #[cfg(feature = "sim")]
@@ -32,11 +33,12 @@ use connections::{Connections, Held};
 
 pub use abi::role::halo::{Lane, LaneId, UNNUMBERED};
 pub use class::Class;
+pub use door::Door;
 pub use links::{Carried, Linked, Links, Path, Queues, Unintroduced, Unmet};
 pub use members::{Members, Seat, Seated};
 pub use pacer::{Paced, Pacer};
 pub use plane::{Datagrams, Inbound, Plane, Refusal, Streams, Taken, tells};
-pub use quic::Udp;
+pub use quic::{Routes, Udp};
 pub use reach::{Https, RELAY_ROUTE, Reach, Reached, SEEN_ROUTE};
 pub use relay::Pipe;
 #[cfg(feature = "http")]
@@ -50,6 +52,7 @@ type StartPlane = fn(Arc<Arc<Links>>, Arc<Members>, Pacer) -> Plane<Arc<Links>>;
 pub struct Config {
     pub egress_bytes_per_sec: Option<u64>,
     pub udp: Udp,
+    pub door: Option<Door>,
     /// Every connection to this computer, this halo's links among them.
     pub connections: Arc<Connections>,
     pub queues: Queues,
@@ -72,7 +75,10 @@ pub trait Admission: Send + Sync {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
+    /// The host knows the key, so it is dialed wherever it says it is.
     Admitted,
+    /// The host takes any key and knows nothing of this one, dialed only where a coordinator saw it.
+    LetIn,
     Refused,
     Unread,
 }
@@ -170,6 +176,7 @@ impl Halo {
             identity,
             members.clone(),
             config.udp,
+            config.door,
             config.queues,
             config.reach,
             config.admission,
@@ -199,10 +206,14 @@ impl Halo {
     }
 
     pub async fn stopped(self) {
-        let endpoint = self.links.endpoint();
+        let endpoints = self.links.endpoints();
         drop(self);
-        endpoint.close(0u32.into(), b"halo stopped");
-        endpoint.wait_idle().await;
+        for endpoint in &endpoints {
+            endpoint.close(0u32.into(), b"halo stopped");
+        }
+        for endpoint in &endpoints {
+            endpoint.wait_idle().await;
+        }
     }
 
     pub fn seat(&self, seats: impl IntoIterator<Item = Seat>) {
@@ -261,6 +272,10 @@ impl Halo {
         self.links.unlinked(key).await;
     }
 
+    pub async fn strayed(&self, key: &PublicKey) {
+        self.links.strayed(key).await;
+    }
+
     pub fn path(&self, member: &PublicKey) -> Option<Path> {
         self.links.path(member)
     }
@@ -278,6 +293,15 @@ impl Halo {
         key: &PublicKey,
     ) -> tokio::sync::watch::Receiver<Option<std::collections::HashMap<String, LaneId>>> {
         self.links.told_lanes(key)
+    }
+
+    pub fn outside(&self) -> tokio::sync::watch::Receiver<Vec<IpAddr>> {
+        self.links.seen_outside()
+    }
+
+    #[cfg(feature = "sim")]
+    pub fn standing(&self, key: &PublicKey) -> Option<SocketAddr> {
+        self.links.standing(key)
     }
 
     #[cfg(feature = "sim")]

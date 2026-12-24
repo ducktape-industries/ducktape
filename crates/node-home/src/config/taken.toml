@@ -9,6 +9,7 @@ live = "0.0.0.0:9200"  # --live
 log = "info"  # --log
 block_cpus = "0-5"  # --block-cpus
 own_halo = true
+router_port = true
 follow_core = true
 halo_owner = 7  # --owner
 

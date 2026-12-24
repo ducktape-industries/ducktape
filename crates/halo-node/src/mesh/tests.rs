@@ -442,10 +442,10 @@ async fn a_halo_node_admits_every_key_a_coordinator_introduces_as_it_takes_any_d
     let stranger = commonware_cryptography::ed25519::PrivateKey::from_seed(7).public_key();
     let admission = super::Introduced;
     assert!(admission.strangers());
-    let admitted = halo::Verdict::Admitted;
-    assert_eq!(admission.admits(stranger.clone(), None).await, admitted);
+    let let_in = halo::Verdict::LetIn;
+    assert_eq!(admission.admits(stranger.clone(), None).await, let_in);
     let proof = Some(b"any proof".to_vec());
-    assert_eq!(admission.admits(stranger, proof).await, admitted);
+    assert_eq!(admission.admits(stranger, proof).await, let_in);
 }
 
 #[test]
@@ -556,6 +556,7 @@ fn node(context: &runtime::Context, seed: u64, udp: std::net::UdpSocket) -> Halo
     let config = halo::Config {
         egress_bytes_per_sec: None,
         udp: udp.into(),
+        door: None,
         queues: halo::Queues::default(),
         reach: halo::Https::shared(),
         admission: Some(Arc::new(Introduced)),

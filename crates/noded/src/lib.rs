@@ -9,6 +9,7 @@ mod config;
 mod cores;
 mod crosspond;
 mod ctx;
+mod door;
 mod exchange;
 pub use exchange::{Synced, streamed_blobs};
 pub use snapshot::fetch as fetch_snapshot;
@@ -329,6 +330,7 @@ pub struct Daemon<E: Context> {
     /// Each validator's newest finalize vote, as a height (`network.rs`).
     votes: Votes,
     halo_self: watch::Sender<wire::HaloSelf>,
+    halo_door: Option<door::Told>,
     node_halo: watch::Sender<node_halo::NodeHalo>,
     doors: halo_node::Doors,
     solo: Option<fork::Solo>,

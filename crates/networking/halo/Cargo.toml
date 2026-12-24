@@ -21,7 +21,9 @@ futures = { workspace = true }
 quinn = { workspace = true }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 reqwest = { workspace = true }
+routes = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+socket2 = "0.6"
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["net", "io-util", "rt", "sync", "time"] }
 tokio-tungstenite = { workspace = true }

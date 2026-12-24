@@ -247,6 +247,7 @@ mod tests {
         let config = halo::Config {
             egress_bytes_per_sec: None,
             udp: std::net::UdpSocket::bind("127.0.0.1:0").unwrap().into(),
+            door: None,
             reach: halo::Https::shared(),
             queues: Queues::default(),
             admission: None,

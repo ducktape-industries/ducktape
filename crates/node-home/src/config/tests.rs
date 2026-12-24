@@ -20,6 +20,7 @@ fn every_key_this_build_takes_is_written_where_no_key_is_taken_out() {
         tls: Some(_),
         halo: Some(_),
         own_halo: Some(_),
+        router_port: Some(_),
         follow_core: Some(_),
         halo_owner: Some(_),
         live: Some(_),

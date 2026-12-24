@@ -33,7 +33,7 @@ use node::{Frame, Preconfirm, Signing as _, Steady};
 use node_home::adopted::{self, Role, Stayed};
 use node_home::{End, Hold, Holder};
 use noded::signalled;
-use noded::wire::{Admin, Status, Submitted};
+use noded::wire::{Admin, HaloDoor, OnRouter, Status, Submitted};
 use noded::{
     ArtifactSettings, Client, ConsensusSettings, CpuList, Endpoint, HaloConfig, LoadConfig,
     LoadSettings, Logs, NodeConfig, Pass, Settings, Source, Upload, Workspace, runtime_config,
@@ -169,7 +169,9 @@ enum Verb {
         about = "a throwaway fork of a stopped network's state, run alone with no consensus: it takes any signer's ops with no proof, and makes blocks on its parent's block time or by hand"
     )]
     Fork(ForkVerb),
-    #[command(about = "print the node's height, tip, root, epoch and identity")]
+    #[command(
+        about = "print the node's height, tip, root, epoch and identity, and what its router opened to it"
+    )]
     Status,
     #[command(
         about = "submit a signed frame to the pool; the payload is borsh bytes, from a file or \
@@ -761,6 +763,7 @@ impl RunArgs {
             tls: self.tls,
             halo: self.halo,
             own_halo: None,
+            router_port: None,
             follow_core: None,
             halo_owner: self.owner,
             live: self.live,
@@ -946,6 +949,31 @@ impl ProtocolVote {
                 "next": { "version": next_version, "from": next_from },
             } }),
         })
+    }
+}
+
+fn entrance(door: &HaloDoor) -> String {
+    let port = door.port;
+    let Some(router) = door.router.read() else {
+        return format!(
+            "udp {port}; the node is newer than this command and says of the router what it can't read"
+        );
+    };
+    match router {
+        OnRouter::Unasked => {
+            format!("udp {port}; router_port = false, so the router is asked nothing")
+        }
+        OnRouter::Asking => format!("udp {port}; asking the router to open a port to it"),
+        OnRouter::Unneeded => {
+            format!("udp {port}; this computer has an address of its own outside")
+        }
+        OnRouter::Open { port: outside } => {
+            format!("udp {port}, which the router opened at its port {outside}")
+        }
+        OnRouter::Behind => {
+            format!("udp {port}; the router is itself behind another one, so it was left shut")
+        }
+        OnRouter::Refused { why } => format!("udp {port}; the router opened no port to it: {why}"),
     }
 }
 
@@ -1500,6 +1528,9 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
             );
             println!("identity  {}", hex::encode(&status.identity));
             println!("contract  {}", status.contract);
+            if let Ok(Some(door)) = client.halo_door().await {
+                println!("door      {}", entrance(&door));
+            }
             let roles: Vec<String> = status
                 .roles
                 .iter()
@@ -3441,6 +3472,7 @@ mod tests {
                 log: Some("debug".into()),
                 block_cpus: Some(CpuList::parse("0-5").unwrap()),
                 own_halo: None,
+                router_port: None,
                 follow_core: None,
                 halo_owner: None,
                 load: LoadSettings {

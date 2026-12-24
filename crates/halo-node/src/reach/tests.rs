@@ -45,7 +45,7 @@ fn udp() -> Udp {
 
 fn behind(kind: Kind, public: Ipv4Addr, internet: &Internet) -> Udp {
     let router = Router::new(kind, public, internet);
-    Udp::Abstract(router.behind(HALO).unwrap())
+    router.behind(HALO).unwrap().into()
 }
 
 fn lanes() -> Vec<Lane> {
@@ -79,6 +79,7 @@ fn laneless(
     let config = halo::Config {
         egress_bytes_per_sec: None,
         udp,
+        door: None,
         queues: halo::Queues::default(),
         reach: halo::Https::shared(),
         admission,
@@ -175,6 +176,7 @@ fn a_node_behind_a_router_is_reached_with_the_text_its_app_shows() {
             Meeting::invited(&shown, &joining.public_key()).unwrap(),
             dir.path(),
             behind(Kind::Cone, OTHER_HOME, &internet),
+            None,
         )
         .await
         .unwrap();

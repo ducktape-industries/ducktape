@@ -267,6 +267,7 @@ fn api<E: Context>(daemon: &Arc<Daemon<E>>) -> Router<Arc<Daemon<E>>> {
         .route(route::CAPABILITIES, get(capabilities))
         .route(route::NETWORK, get(network::<E>))
         .route(route::HALO_SELF, get(halo_self::<E>))
+        .route(route::HALO_DOOR, get(halo_door::<E>))
         .route(route::LISTED, get(listed::<E>))
         .route(route::LANE_CALL, post(lane_call::<E>))
         .route(route::BLOBS_HOLD, post(blobs_hold::<E>))
@@ -2360,6 +2361,21 @@ async fn live_port<E: Context>(ctx: Ctx<E>) -> Reply<Option<u16>> {
 
 async fn halo_self<E: Context>(ctx: Ctx<E>) -> Reply<crate::wire::HaloSelf> {
     Reply::Answered(ctx.halo_self())
+}
+
+async fn halo_door<E: Context>(
+    ctx: Ctx<E>,
+    RawQuery(query): RawQuery,
+) -> Reply<Option<abi::open::Open<crate::wire::HaloDoor>>> {
+    let Some(told) = ctx.halo_door() else {
+        return Reply::Answered(None);
+    };
+    let settled = query.as_deref() == Some("settled");
+    let door = match settled {
+        true => told.settled().await,
+        false => told.now(),
+    };
+    Reply::Answered(Some(door.into()))
 }
 
 async fn listed<E: Context>(ctx: Ctx<E>) -> (axum::http::StatusCode, String) {

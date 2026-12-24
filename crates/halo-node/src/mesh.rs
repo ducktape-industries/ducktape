@@ -60,7 +60,7 @@ pub(crate) struct Mesh {
     introducing: FuturesUnordered<BoxFuture<'static, Introduction>>,
 }
 
-/// A halo node punches to every key a coordinator introduces, as it takes any key's direct link.
+/// A halo node lets in every key a coordinator introduces, as it takes any key's direct link.
 pub(crate) struct Introduced;
 
 impl halo::Admission for Introduced {
@@ -69,7 +69,7 @@ impl halo::Admission for Introduced {
         _key: PublicKey,
         _proof: Option<Vec<u8>>,
     ) -> BoxFuture<'static, halo::Verdict> {
-        Box::pin(futures::future::ready(halo::Verdict::Admitted))
+        Box::pin(futures::future::ready(halo::Verdict::LetIn))
     }
 
     fn strangers(&self) -> bool {
@@ -92,9 +92,11 @@ impl Mesh {
         reach: &Reaching,
         connections: Arc<Connections>,
     ) -> Result<Mesh> {
+        let door = halo::door::beside(udp.local_addr()?)?.map(halo::Door::from);
         let config = halo::Config {
             egress_bytes_per_sec: None,
             udp: udp.into(),
+            door,
             queues: halo::Queues::default(),
             reach: halo::Https::shared(),
             admission: Some(Arc::new(Introduced)),

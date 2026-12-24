@@ -1,0 +1,15 @@
+[package]
+name = "router-port"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+futures = { workspace = true }
+igd-next = { version = "0.18", default-features = false, features = ["aio_tokio"] }
+routes = { workspace = true }
+tokio = { workspace = true, features = ["net", "process", "rt", "macros", "sync", "time"] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util"] }

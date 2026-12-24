@@ -1,11 +1,10 @@
-// Members behind simulated NATs: a box punches through to a node it first reaches over the node's
-// https, and the relay closes with the streams on it; two nodes and two boxes punch through, even
-// when the relay drops what it carried, and to a node seated with no halo address; behind a
-// symmetric router the relayed link carries it all; a coordinator drops a caller that moved.
+// Members behind simulated NATs: which pairs punch through and which stay on the relay, what a home's
+// door lets in over IPv6 or an opened port, and how an end that moved or went without a word is linked
+// to again.
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,11 +12,12 @@ use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use commonware_runtime::{Runner as _, Supervisor as _, tokio as runtime};
 use futures::StreamExt as _;
-use halo::nat::{Internet, Kind, Router};
+use futures::future::BoxFuture;
+use halo::nat::{Host, Internet, Kind, Router};
 use halo::quic::Quic;
 use halo::{
-    Class, Config, Halo, Lane, Links, Members, Path, Pipe, Queues, Reach, Reached, Seat, Streams,
-    Udp,
+    Admission, Class, Config, Coordinator, Door, Halo, Lane, Links, Members, Path, Pipe, Queues,
+    Reach, Reached, Seat, Streams, Verdict,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::watch;
@@ -125,6 +125,7 @@ struct Member {
     halo: Arc<Halo>,
     https: Option<String>,
     router: Arc<Router>,
+    host: Arc<Host>,
     bulk: Arc<Streams<Arc<Links>>>,
     at: SocketAddr,
 }
@@ -137,20 +138,43 @@ fn member(
     https: Option<&str>,
     web: &Web,
 ) -> Member {
+    let router = Router::new(kind, public, &web.internet);
+    let https = https.map(str::to_owned);
+    let member = Member {
+        https: https.clone(),
+        ..placed(context, seed, &router, None, None, web)
+    };
+    if let Some(https) = https {
+        web.served
+            .lock()
+            .unwrap()
+            .insert(https, member.halo.clone());
+    }
+    member
+}
+
+fn placed(
+    context: &Context,
+    seed: u64,
+    router: &Arc<Router>,
+    door: Option<Door>,
+    admission: Option<Arc<dyn Admission>>,
+    web: &Web,
+) -> Member {
     let identity = PrivateKey::from_seed(seed);
     let key = identity.public_key();
-    let router = Router::new(kind, public, &web.internet);
     let port = router.free_port().unwrap();
     let host = router.behind(port).unwrap();
     let config = Config {
         egress_bytes_per_sec: None,
-        udp: Udp::Abstract(host),
+        udp: host.clone().into(),
+        door,
         queues: Queues::default(),
         reach: Arc::new(Caller {
             web: web.clone(),
-            public: public.into(),
+            public: router.public(),
         }),
-        admission: None,
+        admission,
         connections: Arc::default(),
         lanes: Some(vec![Lane {
             name: BULK.into(),
@@ -168,20 +192,14 @@ fn member(
             .unwrap_or_else(|_| unreachable!()),
     );
     serve_bulk(bulk.clone());
-    let https = https.map(str::to_owned);
-    if let Some(https) = &https {
-        web.served
-            .lock()
-            .unwrap()
-            .insert(https.clone(), halo.clone());
-    }
     Member {
         key,
         halo,
-        https,
-        router,
+        https: None,
+        router: router.clone(),
+        host,
         bulk,
-        at: SocketAddr::new(public.into(), port),
+        at: SocketAddr::new(router.public(), port),
     }
 }
 
@@ -258,6 +276,7 @@ async fn dropped_some(router: &Router) {
 const NODE: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 2);
 const BOX: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 3);
 const OTHER_BOX: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 4);
+const OTHER_NODE: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 5);
 
 #[test]
 fn a_halo_node_learns_a_nodes_key_over_its_wss_address_and_says_why_one_failed() {
@@ -329,9 +348,7 @@ fn a_stream_held_on_the_relay_ends_when_the_punch_lands_and_the_websocket_closes
         let mut first = [0u8; 1];
         held.read_exact(&mut first).await.unwrap();
         web.seeing.send_replace(true);
-        boxed.halo.direct(&node.key).await;
-        let paths = boxed.halo.paths(&node.key);
-        assert!(!paths.contains(&Path::Relayed), "{paths:?}");
+        unrelayed(&boxed, &node.key).await;
         let mut rest = Vec::new();
         assert!(held.read_to_end(&mut rest).await.is_err());
         web.pipes
@@ -568,6 +585,271 @@ fn behind_a_firewall_refusing_every_udp_send_a_halo_node_reads_through_the_relay
     });
 }
 
+const MEETING: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+const NODE_SIX: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 2, 0, 0, 0, 0, 2);
+const BOX_SIX: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 3, 0, 0, 0, 0, 3);
+const DOOR: u16 = 50060;
+
+struct LetsIn;
+
+impl Admission for LetsIn {
+    fn admits(&self, _: PublicKey, _: Option<Vec<u8>>) -> BoxFuture<'static, Verdict> {
+        Box::pin(futures::future::ready(Verdict::Admitted))
+    }
+
+    fn strangers(&self) -> bool {
+        true
+    }
+}
+
+fn door(router: &Arc<Router>) -> (Arc<Host>, Door) {
+    let host = router.behind_both(DOOR).unwrap();
+    let door = Door {
+        udp: host.clone().into(),
+        opened: None,
+    };
+    (host, door)
+}
+
+struct Met {
+    phone: Member,
+    phones_door: Arc<Host>,
+    home: Member,
+    homes_door: Arc<Host>,
+    meeting: PublicKey,
+    _coordinator: Coordinator,
+}
+
+type Opened = watch::Receiver<Option<SocketAddr>>;
+
+fn meets_at(member: &Member, meeting: &PublicKey) {
+    member.halo.coordinate([Seat {
+        key: meeting.clone(),
+        halo: Some(format!("{MEETING}:9100")),
+        https: None,
+        validator: false,
+    }]);
+}
+
+fn calling(
+    context: &Context,
+    router: &Arc<Router>,
+    meeting: &PublicKey,
+    home: &PublicKey,
+    web: &Web,
+) -> (Member, Arc<Host>) {
+    let (host, door) = door(router);
+    let phone = placed(context, 2, router, Some(door), None, web);
+    meets_at(&phone, meeting);
+    phone.halo.peer([Seat {
+        key: home.clone(),
+        halo: None,
+        https: None,
+        validator: false,
+    }]);
+    (phone, host)
+}
+
+async fn met(
+    context: &Context,
+    phone: &Arc<Router>,
+    home: &Arc<Router>,
+    opened: Option<Opened>,
+    web: &Web,
+) -> Met {
+    let coordinating = PrivateKey::from_seed(9);
+    let meeting = coordinating.public_key();
+    let met_at = Router::new(Kind::Open, MEETING, &web.internet);
+    let udp = met_at.behind(9100).unwrap().into();
+    let coordinator = Coordinator::start(&context.child("meeting"), coordinating, udp).unwrap();
+    let (homes_door, entrance) = door(home);
+    let entrance = Door { opened, ..entrance };
+    let admission = Some(Arc::new(LetsIn) as Arc<dyn Admission>);
+    let home = placed(
+        &context.child("home"),
+        1,
+        home,
+        Some(entrance),
+        admission,
+        web,
+    );
+    meets_at(&home, &meeting);
+    let outside = home.router.public();
+    let mut learned = home.halo.reached_at();
+    learned
+        .wait_for(|at| at.iter().any(|at| at.ip() == outside))
+        .await
+        .unwrap();
+    let (phone, phones_door) = calling(&context.child("phone"), phone, &meeting, &home.key, web);
+    Met {
+        phone,
+        phones_door,
+        home,
+        homes_door,
+        meeting,
+        _coordinator: coordinator,
+    }
+}
+
+async fn links(met: &Met) {
+    let sought = met.phone.halo.sought(&met.home.key).await;
+    assert!(sought.is_ok(), "{sought:?}");
+    assert_eq!(met.phone.halo.path(&met.home.key), Some(Path::Direct));
+    met.home.halo.direct(&met.phone.key).await;
+}
+
+#[test]
+fn a_phone_behind_a_symmetric_router_reaches_home_over_ipv6() {
+    runtime::Runner::default().start(|context| async move {
+        let web = Web::new();
+        let phone = Router::with_six(Kind::Symmetric, BOX, BOX_SIX, &web.internet);
+        let home = Router::with_six(Kind::Cone, NODE, NODE_SIX, &web.internet);
+        links(&met(&context, &phone, &home, None, &web).await).await;
+    });
+}
+
+#[test]
+fn a_phone_behind_a_symmetric_router_reaches_home_at_the_port_its_router_opened() {
+    runtime::Runner::default().start(|context| async move {
+        let web = Web::new();
+        let phone = Router::new(Kind::Symmetric, BOX, &web.internet);
+        let home = Router::new(Kind::Symmetric, NODE, &web.internet);
+        let (says, opened) = watch::channel(None);
+        let met = met(&context, &phone, &home, Some(opened), &web).await;
+        dropped_some(&phone).await;
+        dropped_some(&home).await;
+        assert_eq!(met.phone.halo.path(&met.home.key), None);
+        home.opens(DOOR);
+        says.send_replace(Some(SocketAddr::new(NODE.into(), DOOR)));
+        links(&met).await;
+    });
+}
+
+#[test]
+fn a_phone_behind_a_symmetric_router_reaches_home_at_the_port_a_person_opened() {
+    runtime::Runner::default().start(|context| async move {
+        let web = Web::new();
+        let phone = Router::new(Kind::Symmetric, BOX, &web.internet);
+        let home = Router::new(Kind::Cone, NODE, &web.internet);
+        let nothing_opened = watch::channel(None).1;
+        home.opens(DOOR);
+        links(&met(&context, &phone, &home, Some(nothing_opened), &web).await).await;
+    });
+}
+
+#[test]
+fn a_stranger_is_turned_away_at_the_door_whatever_the_main_socket_takes() {
+    runtime::Runner::default().start(|context| async move {
+        let web = Web::new();
+        let phone = Router::new(Kind::Cone, BOX, &web.internet);
+        let home = Router::new(Kind::Cone, NODE, &web.internet);
+        let met = met(&context, &phone, &home, None, &web).await;
+        links(&met).await;
+        home.opens(DOOR);
+        home.opens(met.home.at.port());
+        let stranger = PrivateKey::from_seed(3);
+        let known = Arc::new(Members::default());
+        known.seat([Seat {
+            key: met.home.key.clone(),
+            halo: None,
+            https: None,
+            validator: false,
+        }]);
+        let elsewhere = Router::new(Kind::Open, OTHER_BOX, &web.internet);
+        let dialing = Quic::bind(elsewhere.behind(9100).unwrap(), &stranger, known).unwrap();
+        let taken = async |port: u16| {
+            let at = SocketAddr::new(NODE.into(), port);
+            match dialing.dial(&met.home.key, at).await {
+                Ok(link) => link.accept_uni().await.is_ok(),
+                Err(_) => false,
+            }
+        };
+        let linked = || {
+            let connected = met.home.halo.connected();
+            connected.iter().any(|to| to.key == stranger.public_key())
+        };
+        assert!(!taken(DOOR).await);
+        assert!(!linked());
+        assert!(taken(met.home.at.port()).await);
+    });
+}
+
+async fn leads_to(member: &Member, peer: &PublicKey, there: SocketAddr) {
+    let mut changes = member.halo.link_changes(peer);
+    while member.halo.standing(peer) != Some(there) {
+        let holds = !member.halo.paths(peer).is_empty();
+        assert!(holds, "the old link went before another stood");
+        changes.changed().await.unwrap();
+    }
+}
+
+#[test]
+fn a_phone_or_a_home_that_moves_is_linked_to_where_it_is_before_its_old_link_ends() {
+    runtime::Runner::default().start(|context| async move {
+        let web = Web::new();
+        let first = Router::new(Kind::Cone, BOX, &web.internet);
+        let home = Router::new(Kind::Cone, NODE, &web.internet);
+        let met = met(&context, &first, &home, None, &web).await;
+        links(&met).await;
+        let (phone, home) = (&met.phone, &met.home);
+        let nowhere = Router::new(Kind::Cone, MEETING, &Internet::default());
+        let moves = [
+            (phone, &met.phones_door, home, OTHER_BOX),
+            (home, &met.homes_door, phone, OTHER_NODE),
+        ];
+        for (mover, door, far, public) in moves {
+            let there = Router::new(Kind::Cone, public, &web.internet);
+            for behind in [&nowhere, &there] {
+                door.moves_behind(behind).unwrap();
+                mover.host.moves_behind(behind).unwrap();
+            }
+            let there = SocketAddr::new(public.into(), mover.at.port());
+            leads_to(far, &mover.key, there).await;
+            mover.halo.direct(&far.key).await;
+        }
+    });
+}
+
+#[test]
+fn a_phone_that_let_its_coordinators_go_hears_that_it_moved_and_names_them_again() {
+    runtime::Runner::default().start(|context| async move {
+        let web = Web::new();
+        let phone = Router::new(Kind::Cone, BOX, &web.internet);
+        let home = Router::new(Kind::Cone, NODE, &web.internet);
+        let met = met(&context, &phone, &home, None, &web).await;
+        links(&met).await;
+        met.phone.halo.coordinate([]);
+        let router = Router::new(Kind::Cone, OTHER_BOX, &web.internet);
+        met.phones_door.moves_behind(&router).unwrap();
+        met.phone.host.moves_behind(&router).unwrap();
+        met.phone.halo.strayed(&met.home.key).await;
+        meets_at(&met.phone, &met.meeting);
+        let there = SocketAddr::new(OTHER_BOX.into(), met.phone.at.port());
+        leads_to(&met.home, &met.phone.key, there).await;
+    });
+}
+
+#[test]
+fn a_phone_gone_without_a_word_and_back_is_linked_to_before_its_old_link_ends() {
+    runtime::Runner::default().start(|context| async move {
+        let web = Web::new();
+        let router = Router::new(Kind::Cone, BOX, &web.internet);
+        let home = Router::new(Kind::Cone, NODE, &web.internet);
+        let met = met(&context, &router, &home, None, &web).await;
+        links(&met).await;
+        let (gone, home) = (&met.phone, &met.home);
+        let nowhere = Router::new(Kind::Cone, BOX, &Internet::default());
+        met.phones_door.moves_behind(&nowhere).unwrap();
+        gone.host.moves_behind(&nowhere).unwrap();
+        let _its_port = router.behind(gone.at.port()).unwrap();
+        let back = context.child("back");
+        let (phone, _door) = calling(&back, &router, &met.meeting, &home.key, &web);
+        let there = SocketAddr::new(BOX.into(), phone.at.port());
+        leads_to(home, &phone.key, there).await;
+        phone.halo.direct(&home.key).await;
+    });
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_coordinator_lets_go_of_the_link_of_a_caller_that_moved_to_another_router() {
     let internet = Internet::default();
@@ -577,7 +859,7 @@ async fn a_coordinator_lets_go_of_the_link_of_a_caller_that_moved_to_another_rou
     };
     let coordinating = PrivateKey::from_seed(9);
     let coordinator = Quic::coordinating(
-        Udp::Abstract(behind(Kind::Open, NODE)),
+        behind(Kind::Open, NODE),
         &coordinating,
         Arc::new(Members::default()),
     )
@@ -590,12 +872,7 @@ async fn a_coordinator_lets_go_of_the_link_of_a_caller_that_moved_to_another_rou
         https: None,
         validator: false,
     }]);
-    let caller = Quic::bind(
-        Udp::Abstract(phone.clone()),
-        &PrivateKey::from_seed(2),
-        members,
-    )
-    .unwrap();
+    let caller = Quic::bind(phone.clone(), &PrivateKey::from_seed(2), members).unwrap();
     let key = coordinating.public_key();
     let dialed = caller.dial(&key, SocketAddr::new(NODE.into(), 9100));
     let answered = async {
@@ -637,12 +914,12 @@ async fn a_dial_whose_first_packets_are_lost_links_by_itself_once_they_pass() {
         https: None,
         validator: false,
     }]);
-    let phone = Udp::Abstract(behind(BOX));
+    let phone = behind(BOX);
     let caller = Quic::bind(phone, &PrivateKey::from_seed(2), members).unwrap();
     let dialed = caller.dial(&key, SocketAddr::new(NODE.into(), 9100));
     let passed = async {
         tokio::time::sleep(Duration::from_secs(10)).await;
-        let node = Udp::Abstract(behind(NODE));
+        let node = behind(NODE);
         let node = Quic::coordinating(node, &called, Arc::new(Members::default())).unwrap();
         let answered = node.endpoint().accept().await.unwrap().await;
         (node, answered.unwrap())

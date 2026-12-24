@@ -28,6 +28,7 @@ const EVERY_KEY: &str = "listen = \"127.0.0.1:9000\"\n\
                          log = \"debug\"\n\
                          block_cpus = \"0-5\"\n\
                          follow_core = false\n\
+                         router_port = false\n\
                          [load]\n\
                          halo_egress = 1000000\n\
                          halo_inbound_streams = 32\n\
@@ -64,6 +65,7 @@ fn every_key() -> Settings {
         log: Some("debug".into()),
         block_cpus: Some(CpuList::parse("0-5").unwrap()),
         own_halo: None,
+        router_port: Some(false),
         follow_core: Some(false),
         halo_owner: None,
         unread: Vec::new(),
@@ -180,6 +182,7 @@ fn file_only_settings_reach_the_config() {
             inbound_streams: count(32),
             datagrams: count(128),
             own: crate::OwnHalo::On { owner: None },
+            router_port: false,
         }
     );
     assert_eq!(

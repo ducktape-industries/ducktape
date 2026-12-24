@@ -64,6 +64,7 @@ struct Old {
     lane: Lane,
     says: Stream,
     hears: Stream,
+    known_up: Vec<Track>,
 }
 
 /// The next stream the lane takes that an old node knows, and what opened it.
@@ -118,6 +119,7 @@ impl Old {
             lane,
             says,
             hears,
+            known_up: Vec::new(),
         }
     }
 
@@ -132,14 +134,27 @@ impl Old {
         abi::decode(&bytes).expect("an old node reads every message it is sent")
     }
 
-    /// What it hears next past the ends of resyncs, which a stream may open with more than once.
     async fn told(&mut self) -> OldForward {
         loop {
             let heard = self.hears().await;
-            if heard != OldForward::Resynced {
+            let news = match &heard {
+                OldForward::Resynced => false,
+                OldForward::Announce { track, up, .. } => self.learns(track, *up),
+                _ => true,
+            };
+            if news {
                 return heard;
             }
         }
+    }
+
+    fn learns(&mut self, track: &Track, up: bool) -> bool {
+        let known = self.known_up.contains(track);
+        self.known_up.retain(|known| known != track);
+        if up {
+            self.known_up.push(track.clone());
+        }
+        known != up
     }
 }
 

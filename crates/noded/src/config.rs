@@ -33,6 +33,7 @@ impl Resolve for Settings {
         let p2p = self.listen.ok_or(Error::NoListen)?;
         let halo = self.halo.ok_or(Error::NoHalo)?;
         let timeouts = timeouts(self.consensus).sound()?;
+        let default = HaloConfig::default();
         Ok(NodeConfig {
             listen: Listen {
                 p2p,
@@ -42,7 +43,11 @@ impl Resolve for Settings {
                 live: self.live,
             },
             log: self.log.unwrap_or_else(|| DEFAULT_LOG.to_string()),
-            halo: halo_config(self.load, OwnHalo::of(self.own_halo, self.halo_owner)),
+            halo: HaloConfig {
+                own: OwnHalo::of(self.own_halo, self.halo_owner),
+                router_port: self.router_port.unwrap_or(default.router_port),
+                ..halo_config(self.load)
+            },
             load: load_config(self.load),
             timeouts,
             block_cpus: self.block_cpus,
@@ -58,13 +63,13 @@ impl NodeConfig {
     }
 }
 
-fn halo_config(load: LoadSettings, own: OwnHalo) -> HaloConfig {
+fn halo_config(load: LoadSettings) -> HaloConfig {
     let default = HaloConfig::default();
     HaloConfig {
         egress_bytes_per_sec: load.halo_egress.or(default.egress_bytes_per_sec),
         inbound_streams: load.halo_inbound_streams.unwrap_or(default.inbound_streams),
         datagrams: load.halo_datagrams.unwrap_or(default.datagrams),
-        own,
+        ..default
     }
 }
 

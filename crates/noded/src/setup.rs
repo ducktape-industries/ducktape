@@ -440,6 +440,7 @@ fn reaching<E: Context>(
     listed: &Coordinators,
 ) -> Result<Arc<Halo>> {
     let udp = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))?;
+    let door = ::halo::door::beside(udp.local_addr()?)?.map(::halo::Door::from);
     let admission = crate::admission::Unfounded {
         code: code.clone(),
         node: identity.public_key().as_ref().to_vec(),
@@ -447,6 +448,7 @@ fn reaching<E: Context>(
     let config = ::halo::Config {
         egress_bytes_per_sec: None,
         udp: udp.into(),
+        door,
         reach: ::halo::Https::shared(),
         queues: ::halo::Queues::default(),
         admission: Some(Arc::new(admission)),

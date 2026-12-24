@@ -3303,7 +3303,9 @@ dependencies = [
  "quinn",
  "rcgen",
  "reqwest 0.12.28",
+ "routes",
  "rustls",
+ "socket2",
  "thiserror 2.0.18",
  "tokio",
  "tokio-tungstenite 0.24.0",
@@ -3779,6 +3781,27 @@ checksum = "cb68373c0d6620ef8105e855e7745e18b0d00d3bdb07fb532e434244cdb9a714"
 dependencies = [
  "icu_normalizer",
  "icu_properties",
+]
+
+[[package]]
+name = "igd-next"
+version = "0.18.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c71312255fdc5364bff7eec0adf68146bc4e72aba85075261af40d234c11be99"
+dependencies = [
+ "bytes",
+ "futures",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "log",
+ "rand 0.10.2",
+ "thiserror 2.0.18",
+ "tokio",
+ "url",
+ "xml-rs",
+ "xmltree",
 ]
 
 [[package]]
@@ -4671,6 +4694,7 @@ dependencies = [
  "rand_core 0.10.1",
  "rcgen",
  "reqwest 0.12.28",
+ "router-port",
  "runtime",
  "rustix",
  "rustls",
@@ -6022,6 +6046,28 @@ checksum = "bb919243f34364b6bd2fc10ef797edbfa75f33c252e7998527479c6d6b47e1ec"
 dependencies = [
  "bytes",
  "rustc-hex",
+]
+
+[[package]]
+name = "router-port"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "igd-next",
+ "routes",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "routes"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "libc",
+ "rustix",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -8648,6 +8694,21 @@ checksum = "32e45ad4206f6d2479085147f02bc2ef834ac85886624a23575ae137c8aa8156"
 dependencies = [
  "libc",
  "rustix",
+]
+
+[[package]]
+name = "xml-rs"
+version = "0.8.29"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
+
+[[package]]
+name = "xmltree"
+version = "0.10.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d7d8a75eaf6557bb84a65ace8609883db44a29951042ada9b393151532e41fcb"
+dependencies = [
+ "xml-rs",
 ]
 
 [[package]]

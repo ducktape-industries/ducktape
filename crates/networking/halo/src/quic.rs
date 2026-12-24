@@ -1,10 +1,9 @@
-//! halo over QUIC. Each node presents a self-signed certificate made from its ed25519 node key and
-//! offers `ducktape-halo` whatever its network, since a node also links to a linked network's peers; a
-//! coordinator and its dialers offer `ducktape-coordinator` alone. A server takes any key's
-//! certificate; a dialer takes only the seated key it meant to reach.
+//! halo over QUIC: an endpoint that offers `ducktape-halo`, or `ducktape-coordinator` toward and as a
+//! coordinator, by a certificate made from its ed25519 node key. The main socket takes any key, the door
+//! only one it is to know; a dial takes only the key it meant to reach, IPv6's from the door.
 
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -50,7 +49,7 @@ pub enum Error {
     Connect(#[from] quinn::ConnectError),
     #[error("quic: {0}")]
     Connection(#[from] quinn::ConnectionError),
-    #[error("halo bound no udp of the peer's family")]
+    #[error("this computer has no way to an address of the peer's family")]
     OtherFamily,
     #[error("the peer named no node key")]
     Unkeyed,
@@ -75,7 +74,45 @@ impl Error {
 
 pub enum Udp {
     Bound(std::net::UdpSocket),
-    Abstract(Arc<dyn quinn::AsyncUdpSocket>),
+    Abstract(Arc<dyn quinn::AsyncUdpSocket>, Arc<dyn Routes>),
+}
+
+/// The routes a halo's packets take: the address they leave from, whether this computer still has one,
+/// and each time those change.
+pub trait Routes: Send + Sync {
+    fn leaves(&self, bound: IpAddr, toward: SocketAddr) -> Option<IpAddr>;
+
+    fn holds(&self, ip: IpAddr) -> bool;
+
+    fn moves(&self) -> routes::Moves;
+}
+
+struct System;
+
+impl Routes for System {
+    fn leaves(&self, bound: IpAddr, toward: SocketAddr) -> Option<IpAddr> {
+        routes::leaves(bound, toward)
+    }
+
+    fn holds(&self, ip: IpAddr) -> bool {
+        routes::holds(ip)
+    }
+
+    fn moves(&self) -> routes::Moves {
+        routes::moves()
+    }
+}
+
+pub(crate) fn canonical(at: SocketAddr) -> SocketAddr {
+    SocketAddr::new(at.ip().to_canonical(), at.port())
+}
+
+pub(crate) fn far(connection: &quinn::Connection) -> SocketAddr {
+    canonical(connection.remote_address())
+}
+
+pub(crate) fn global(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V6(ip) if ip.segments()[0] & 0xe000 == 0x2000)
 }
 
 impl From<std::net::UdpSocket> for Udp {
@@ -121,17 +158,23 @@ pub fn peer_of(connection: &quinn::Connection) -> Option<PublicKey> {
     key_of(certs.first()?)
 }
 
+/// Whose certificate a handshake takes: any node key's, one this node may dial, or one alone.
+#[derive(Clone, Debug)]
+enum Takes {
+    Any,
+    Known,
+    Only(PublicKey),
+}
+
 struct Admit {
     members: Arc<Members>,
-    expected: Option<PublicKey>,
+    takes: Takes,
     algorithms: WebPkiSupportedAlgorithms,
 }
 
 impl fmt::Debug for Admit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Admit")
-            .field("expected", &self.expected)
-            .finish()
+        f.debug_struct("Admit").field("takes", &self.takes).finish()
     }
 }
 
@@ -142,13 +185,14 @@ impl Admit {
                 "the certificate holds no node key".into(),
             ));
         };
-        let Some(expected) = &self.expected else {
-            return Ok(());
+        let taken = match &self.takes {
+            Takes::Any => true,
+            Takes::Known => self.members.dialable(&key),
+            Takes::Only(dialed) => *dialed == key && self.members.dialable(&key),
         };
-        let reached = *expected == key && self.members.dialable(&key);
-        if !reached {
+        if !taken {
             return Err(rustls::Error::General(
-                "the node key is not the seated member dialed".into(),
+                "the node key is not one taken here".into(),
             ));
         }
         Ok(())
@@ -307,11 +351,12 @@ pub async fn counted(connection: quinn::Connection, held: Held) {
 fn server(
     certified: &Certified,
     members: &Arc<Members>,
+    takes: Takes,
     alpn: &[u8],
 ) -> Result<quinn::ServerConfig, Error> {
     let admit = Admit {
         members: members.clone(),
-        expected: None,
+        takes,
         algorithms: provider().signature_verification_algorithms,
     };
     let mut crypto = rustls::ServerConfig::builder_with_provider(provider())
@@ -322,14 +367,46 @@ fn server(
             PrivateKeyDer::Pkcs8(certified.key.clone_key()),
         )?;
     crypto.alpn_protocols = vec![alpn.to_vec()];
+    crypto.send_tls13_tickets = 0;
     let crypto = QuicServerConfig::try_from(crypto)?;
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(crypto));
     server.transport_config(transport(IDLE, KEEP_ALIVE));
     Ok(server)
 }
 
+fn listening(
+    udp: Udp,
+    server: quinn::ServerConfig,
+) -> Result<(quinn::Endpoint, Arc<dyn Routes>), Error> {
+    let runtime = quinn::default_runtime()
+        .ok_or_else(|| std::io::Error::other("halo runs QUIC on no async runtime"))?;
+    let (socket, routes) = match udp {
+        Udp::Bound(socket) => (
+            runtime.wrap_udp_socket(socket)?,
+            Arc::new(System) as Arc<dyn Routes>,
+        ),
+        Udp::Abstract(socket, routes) => (socket, routes),
+    };
+    let endpoint = quinn::Endpoint::new_with_abstract_socket(
+        quinn::EndpointConfig::default(),
+        Some(server),
+        socket,
+        runtime,
+    )?;
+    Ok((endpoint, routes))
+}
+
+fn carries(endpoint: &quinn::Endpoint, at: &SocketAddr) -> bool {
+    endpoint.local_addr().is_ok_and(|local| {
+        let every = local.ip() == IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+        every || local.is_ipv4() == at.is_ipv4()
+    })
+}
+
 pub struct Quic {
     endpoint: quinn::Endpoint,
+    door: Option<quinn::Endpoint>,
+    routes: Arc<dyn Routes>,
     certified: Arc<Certified>,
     members: Arc<Members>,
     alpn: &'static [u8],
@@ -342,7 +419,7 @@ impl Quic {
         members: Arc<Members>,
     ) -> Result<Quic, Error> {
         let certified = Arc::new(certified(identity)?);
-        let server = server(&certified, &members, NAME.as_bytes())?;
+        let server = server(&certified, &members, Takes::Any, NAME.as_bytes())?;
         Quic::on(udp.into(), certified, members, NAME.as_bytes(), server)
     }
 
@@ -352,7 +429,7 @@ impl Quic {
         members: Arc<Members>,
     ) -> Result<Quic, Error> {
         let certified = Arc::new(certified(identity)?);
-        let mut server = server(&certified, &members, COORDINATING)?;
+        let mut server = server(&certified, &members, Takes::Any, COORDINATING)?;
         server.migration(false);
         Quic::on(udp.into(), certified, members, COORDINATING, server)
     }
@@ -364,33 +441,31 @@ impl Quic {
         alpn: &'static [u8],
         server: quinn::ServerConfig,
     ) -> Result<Quic, Error> {
-        let runtime = quinn::default_runtime()
-            .ok_or_else(|| std::io::Error::other("halo runs QUIC on no async runtime"))?;
-        let socket = match udp {
-            Udp::Bound(socket) => runtime.wrap_udp_socket(socket)?,
-            Udp::Abstract(socket) => socket,
-        };
-        let endpoint = quinn::Endpoint::new_with_abstract_socket(
-            quinn::EndpointConfig::default(),
-            Some(server),
-            socket,
-            runtime,
-        )?;
+        let (endpoint, routes) = listening(udp, server)?;
         Ok(Quic {
             endpoint,
+            door: None,
+            routes,
             certified,
             members,
             alpn,
         })
     }
 
+    pub(crate) fn with_door(mut self, udp: Udp) -> Result<Quic, Error> {
+        let server = server(&self.certified, &self.members, Takes::Known, self.alpn)?;
+        let (door, _) = listening(udp, server)?;
+        self.door = Some(door);
+        Ok(self)
+    }
+
     pub(crate) fn beside(&self, socket: Arc<dyn quinn::AsyncUdpSocket>) -> Result<Quic, Error> {
         Quic::on(
-            Udp::Abstract(socket),
+            Udp::Abstract(socket, Arc::new(System)),
             self.certified.clone(),
             self.members.clone(),
             self.alpn,
-            server(&self.certified, &self.members, self.alpn)?,
+            server(&self.certified, &self.members, Takes::Any, self.alpn)?,
         )
     }
 
@@ -398,22 +473,79 @@ impl Quic {
         &self.endpoint
     }
 
+    pub(crate) fn door(&self) -> Option<&quinn::Endpoint> {
+        self.door.as_ref()
+    }
+
+    pub(crate) fn endpoints(&self) -> Vec<quinn::Endpoint> {
+        let main = Some(&self.endpoint);
+        main.into_iter().chain(self.door()).cloned().collect()
+    }
+
+    pub(crate) fn close(&self, reason: &[u8]) {
+        for endpoint in self.endpoints() {
+            endpoint.close(0u32.into(), reason);
+        }
+    }
+
     pub fn local(&self) -> std::io::Result<SocketAddr> {
         self.endpoint.local_addr()
     }
 
+    fn through(&self, at: &SocketAddr) -> Option<&quinn::Endpoint> {
+        let main = Some(&self.endpoint);
+        let by_turn = match at {
+            SocketAddr::V4(_) => [main, self.door()],
+            SocketAddr::V6(_) => [self.door(), main],
+        };
+        let mut endpoints = by_turn.into_iter().flatten();
+        endpoints.find(|endpoint| carries(endpoint, at))
+    }
+
+    pub(crate) fn by_door(&self, at: &SocketAddr) -> bool {
+        let through = self.through(at).and_then(|by| by.local_addr().ok());
+        let door = self.door().and_then(|door| door.local_addr().ok());
+        door.is_some() && through == door
+    }
+
+    pub(crate) fn leaves(&self, toward: SocketAddr) -> Option<IpAddr> {
+        let local = self.through(&toward)?.local_addr().ok()?;
+        self.routes.leaves(local.ip(), toward)
+    }
+
+    pub(crate) fn near(&self, connection: &quinn::Connection) -> Option<IpAddr> {
+        let dialed = connection.local_ip().map(|ip| ip.to_canonical());
+        dialed.or_else(|| self.leaves(far(connection)))
+    }
+
+    pub(crate) fn holds(&self, ip: IpAddr) -> bool {
+        self.routes.holds(ip)
+    }
+
+    pub(crate) fn moves(&self) -> routes::Moves {
+        self.routes.moves()
+    }
+
+    pub(crate) fn from(&self) -> [Option<IpAddr>; 2] {
+        routes::ELSEWHERE.map(|there| self.leaves(there))
+    }
+
+    pub(crate) fn own(&self) -> Option<SocketAddr> {
+        let [_, there] = routes::ELSEWHERE;
+        self.inside(there).filter(|at| global(at.ip()))
+    }
+
     pub fn inside(&self, toward: SocketAddr) -> Option<SocketAddr> {
-        let local = self.local().ok()?;
-        let routed = std::net::UdpSocket::bind(SocketAddr::new(local.ip(), 0))
-            .and_then(|route| route.connect(toward).map(|()| route))
-            .and_then(|route| route.local_addr())
-            .ok()?;
-        Some(SocketAddr::new(routed.ip().to_canonical(), local.port()))
+        let port = self.through(&toward)?.local_addr().ok()?.port();
+        let from = self.leaves(toward)?;
+        Some(SocketAddr::new(from.to_canonical(), port))
     }
 
     pub fn reaches(&self, at: &SocketAddr) -> bool {
-        self.local()
-            .is_ok_and(|local| local.is_ipv4() == at.is_ipv4())
+        match at {
+            SocketAddr::V4(_) => self.through(at).is_some(),
+            SocketAddr::V6(_) => self.leaves(*at).is_some(),
+        }
     }
 
     pub async fn dial(&self, peer: &PublicKey, at: SocketAddr) -> Result<quinn::Connection, Error> {
@@ -432,16 +564,17 @@ impl Quic {
         expected: Option<PublicKey>,
         at: SocketAddr,
     ) -> Result<quinn::Connection, Error> {
-        if !self.reaches(&at) {
+        let through = self.through(&at).filter(|_| self.reaches(&at));
+        let Some(endpoint) = through else {
             return Err(Error::OtherFamily);
-        }
+        };
         let alpn = match &expected {
             Some(key) if self.members.coordinating(key) => COORDINATING,
             _ => self.alpn,
         };
         let admit = Admit {
             members: self.members.clone(),
-            expected,
+            takes: expected.map_or(Takes::Any, Takes::Only),
             algorithms: provider().signature_verification_algorithms,
         };
         let mut crypto = rustls::ClientConfig::builder_with_provider(provider())
@@ -456,7 +589,7 @@ impl Quic {
         let crypto = QuicClientConfig::try_from(crypto)?;
         let mut client = quinn::ClientConfig::new(Arc::new(crypto));
         client.transport_config(transport(IDLE, KEEP_ALIVE));
-        let connecting = self.endpoint.connect_with(client, at, NAME)?;
+        let connecting = endpoint.connect_with(client, at, NAME)?;
         Ok(connecting.await?)
     }
 }
@@ -468,10 +601,10 @@ mod tests {
 
     use super::*;
 
-    fn admit(members: &Arc<Members>, expected: Option<u64>) -> Admit {
+    fn admit(members: &Arc<Members>, takes: Takes) -> Admit {
         Admit {
             members: members.clone(),
-            expected: expected.map(|seed| PrivateKey::from_seed(seed).public_key()),
+            takes,
             algorithms: provider().signature_verification_algorithms,
         }
     }
@@ -481,7 +614,7 @@ mod tests {
     }
 
     #[test]
-    fn a_dial_admits_only_the_seated_key_it_dialed_and_an_answer_any_node_key() {
+    fn a_dial_takes_only_the_seated_key_it_dialed_the_door_any_known_and_the_main_socket_any() {
         let members = Arc::new(Members::default());
         members.seat([crate::members::Seat {
             key: PrivateKey::from_seed(1).public_key(),
@@ -489,18 +622,22 @@ mod tests {
             https: None,
             validator: true,
         }]);
-        let dialing = admit(&members, Some(1));
+        let only = |seed| Takes::Only(PrivateKey::from_seed(seed).public_key());
+        let dialing = admit(&members, only(1));
         assert!(dialing.admitted(&cert(1)).is_ok());
         assert!(
             dialing.admitted(&cert(2)).is_err(),
             "another key than the one dialed"
         );
-        let unseated = admit(&members, Some(3));
+        let unseated = admit(&members, only(3));
         assert!(
             unseated.admitted(&cert(3)).is_err(),
             "a key no member holds"
         );
-        let answering = admit(&members, None);
+        let door = admit(&members, Takes::Known);
+        assert!(door.admitted(&cert(1)).is_ok());
+        assert!(door.admitted(&cert(4)).is_err(), "a stranger at the door");
+        let answering = admit(&members, Takes::Any);
         assert!(answering.admitted(&cert(4)).is_ok());
         let keyless = CertificateDer::from(vec![1, 2, 3]);
         assert!(answering.admitted(&keyless).is_err(), "no node key in it");
