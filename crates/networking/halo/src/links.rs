@@ -5064,6 +5064,7 @@ mod tests {
             coordinator.heard(&asking, link.stable_id(), ask);
             assert_eq!(carried.said().len(), 1);
             assert_eq!(carried.askers().len(), 1);
+            asker.quic.endpoint().close(0u32.into(), b"gone");
             coordinator.unlink(&asking);
             while !carried.said().is_empty() {
                 told.changed().await.unwrap();
