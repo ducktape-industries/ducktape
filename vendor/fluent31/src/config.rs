@@ -97,8 +97,8 @@ pub struct Options {
     /// most `tier_width` fragments of this size per run it merges, or the
     /// first table of each run where those are larger.
     pub target_file_size: u64,
-    /// Input bytes a compaction may process before the scheduler rechecks
-    /// higher-priority levels. The current user key is always finished, so
+    /// Input bytes a level's compaction may process before the next level's
+    /// takes its turn. The current user key is always finished, so
     /// one key with many versions may exceed this soft bound. Defaults to
     /// 1 MiB.
     pub compaction_slice_bytes: u64,

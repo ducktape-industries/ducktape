@@ -311,8 +311,8 @@ pub(crate) struct DbInner {
     #[cfg(test)]
     pub relocation_read: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Serializes the compaction scheduler: background maintenance and
-    /// user-invoked `compact_all` share one priority picker. Rewrite jobs may
-    /// be suspended between bounded slices, but never run concurrently.
+    /// user-invoked `compact_all` share it. The levels' jobs take turns, a
+    /// bounded slice each, but never run concurrently.
     pub compaction_mu: Mutex<()>,
 
     /// Replication stream subscribers (see the replication-surface section
@@ -1626,8 +1626,8 @@ impl Db {
     }
 
     /// Run compaction until no trigger fires (test/CLI helper). Manual work
-    /// uses the same bounded priority scheduler as automatic maintenance, so
-    /// newly eligible upper levels are serviced between deep-job slices.
+    /// uses the same scheduler as automatic maintenance, one level after
+    /// another from the top, so everything ends in one run.
     pub fn compact_all(&self) -> Result<()> {
         crate::compaction::compact_until_quiet(&self.inner)
     }

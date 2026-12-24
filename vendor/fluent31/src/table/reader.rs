@@ -148,6 +148,11 @@ impl Table {
         Ok(self.pinned.get_or_init(|| Pinned { index, filter }))
     }
 
+    #[cfg(test)]
+    pub fn has_read_its_filter(&self) -> bool {
+        self.pinned.get().is_some()
+    }
+
     #[allow(dead_code)] // debugging/inspection helper, kept intentionally
     pub fn block_count(&self) -> Result<usize> {
         Ok(self.pinned()?.index.len())
