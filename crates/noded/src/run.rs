@@ -15,7 +15,6 @@ use abi::role;
 use blob::contract::Bundle;
 use blob::service::Fetched;
 use chain_frame::finalized::{Anchor, Certificate, validators_of};
-use commonware_codec::Encode as _;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use commonware_cryptography::{Digestible as _, Signer as _};
 use commonware_p2p::authenticated::lookup::{Oracle, Receiver};
@@ -3233,6 +3232,18 @@ fn vouched<E: Context>(writing: &Writing<E>, block: &Block) -> Result<()> {
     })
 }
 
+async fn finalized_by<E: Context>(
+    writing: &mut Writing<E>,
+    block: &Block,
+) -> Result<Option<Certificate>> {
+    let behind = block.height < writing.node.tip()?.height;
+    let consensus = writing.consensus.as_mut().filter(|_| !behind);
+    let Some(consensus) = consensus else {
+        return Ok(None);
+    };
+    Ok(consensus.finalized.certificate(block.height).await)
+}
+
 async fn applied<E: Context>(
     writing: &mut Writing<E>,
     block: &Block,
@@ -3244,6 +3255,12 @@ async fn applied<E: Context>(
         return Ok(Flow::Writing);
     }
     vouched(writing, block)?;
+    let certificate = finalized_by(writing, block).await?;
+    let opened = match &certificate {
+        Some(certificate) => writing.daemon.crosspond.opened_by(block, certificate)?,
+        None => None,
+    };
+    phases.publishing = lap.lap();
     let sequenced = match holding(writing, block).await? {
         Held::Sequenced(sequenced) => sequenced,
         Held::TakenOver => return Ok(Flow::Writing),
@@ -3265,9 +3282,10 @@ async fn applied<E: Context>(
     } = writing;
     let daemon: &Daemon<E> = daemon;
     let consenting = consensus.is_some();
-    let anchor = match consensus.as_mut() {
-        Some(consensus) => consensus.finalized.anchor(node.tip()?).await,
-        None => None,
+    let anchor = match (certificate, consensus.as_mut()) {
+        (Some(certificate), _) => Some(Anchor::Finalized(certificate)),
+        (None, Some(consensus)) => consensus.finalized.anchor(node.tip()?).await,
+        (None, None) => None,
     };
     let finalization = match &anchor {
         Some(Anchor::Finalized(certificate)) => Some(certificate.clone()),
@@ -3311,12 +3329,8 @@ async fn applied<E: Context>(
         remember_close(daemon, node, block.height, state_view.clone())?;
     }
     let opening = daemon.network.opens_an_epoch(block.height);
-    let carried = block.records().last().map(|(_, settled)| settled.height);
-    if let Some(carried) = carried {
-        let opened = record_opening(daemon, node, block, carried, finalization.as_ref())?;
-        if let Some((closed, opened)) = opened {
-            keep_change(daemon, node, closed, opened).await;
-        }
+    if let Some((closed, opened)) = opened {
+        keep_change(daemon, node, closed, opened).await;
     }
     let protocol_opening = opening && consenting;
     if protocol_opening {
@@ -3343,7 +3357,7 @@ async fn applied<E: Context>(
         floor,
         node.host().schedule(),
     );
-    phases.publishing = lap.lap();
+    phases.publishing += lap.lap();
     let (wrote, in_history) = match sequenced {
         Sequenced::Applied {
             mut applied,
@@ -3484,32 +3498,6 @@ fn remember_close<E: Context>(
     daemon
         .crosspond
         .remember(node, &daemon.network, height, view)
-}
-
-type OpenedClose = (Arc<crate::crosspond::Closed>, Arc<crate::crosspond::Opened>);
-
-fn record_opening<E: Context>(
-    daemon: &Daemon<E>,
-    node: &Node<E>,
-    block: &Block,
-    height: u64,
-    finalization: Option<&Certificate>,
-) -> Result<Option<OpenedClose>> {
-    let at_the_tip = node.tip()?.height == block.height;
-    let Some(certificate) = finalization.filter(|_| at_the_tip) else {
-        return Ok(None);
-    };
-    let opened = daemon.crosspond.open(crate::crosspond::Opened {
-        height,
-        block: block.encode().to_vec(),
-        certificate: certificate.encode().to_vec(),
-    })?;
-    if !opened {
-        return Ok(None);
-    }
-    daemon.crosspond.forget_before(height)?;
-    let closed = daemon.crosspond.at(height);
-    Ok(closed.zip(daemon.crosspond.opening(height)))
 }
 
 async fn keep_change<E: Context>(

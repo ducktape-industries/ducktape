@@ -343,6 +343,14 @@ pub struct PinnedScan {
     pub query: Query,
 }
 
+/// What `/v1/pin/close` may carry, read with `abi::open::read`: the lowest height the close it is
+/// answered with may be at. An empty body names none, and a node from before it reads no body, so
+/// a reader checks the head it is answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct PinClose {
+    pub floor: u64,
+}
+
 /// A head a node pins for a reader: every read naming the pin sees that block's state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct Pinned {

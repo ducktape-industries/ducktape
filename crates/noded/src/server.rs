@@ -786,8 +786,17 @@ async fn pin<E: Context>(ctx: Ctx<E>) -> Response {
     held_pin(ctx.pin().await)
 }
 
-async fn pin_close<E: Context>(ctx: Ctx<E>) -> Response {
-    held_pin(ctx.pin_close().await)
+async fn pin_close<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Response {
+    let floor = match abi::open::read::<crate::wire::PinClose>(&body) {
+        Some(asked) => Some(asked.floor),
+        None if body.is_empty() => None,
+        None => {
+            let unread = "the body is neither empty nor a `PinClose`";
+            let refused = Refusal::new(reason::INVALID_INPUT, unread);
+            return Reply::<()>::Refused(refused).into_response();
+        }
+    };
+    held_pin(ctx.pin_close(floor).await)
 }
 
 fn held_pin<E: Context>(pinned: crate::ctx::PinAnswer<E>) -> Response {

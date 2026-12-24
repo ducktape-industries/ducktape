@@ -1788,7 +1788,8 @@ sends them to whatever halo it stands on. A confined env's workdir asks are answ
 own program under its folder's rules, and a command it starts is read and stopped
 only within that env). Every placement may read its own `Placement` and the `process` asks its
 halo takes (`process.takes`, their tags in ascending order), ask for a proof at
-its run's close (`prove`), read blobs by id in one ask of its node (`blobs.read`,
+its run's close (`prove`), wait until its node proves a close at a height it names
+(`prove.from`, below), read blobs by id in one ask of its node (`blobs.read`,
 each answered as its kind and bytes, or none where its node holds none), read its
 node's release offers (`catalog`, a borsh `halo::CatalogAsk` with a positive limit,
 paged at `halo::MAX_PAGE`, answered by the linked member over the halo lane
@@ -1825,7 +1826,13 @@ first `prove` pins the newest close a block stamped (`/v1/pin/close`, below),
 every one is proven at exactly that close (`/v1/prove/pinned`) and checked by
 the halo's light node under the trust it held when the close was pinned (a trust
 that moves on at an epoch boundary never refuses a read pinned before it), and the pin ends when the run ends, so the rows a run
-pages back through prove at the close its first page did. Its own rows it reads directly: its query
+pages back through prove at the close its first page did. A run woken by what a
+block wrote asks first `prove.from`, a borsh `u64` height: it is answered, with the
+height of the close, as soon as the node proves one at that height or past it, and
+every `prove` asked from then on is made at that close. The run's earlier close, if
+it is below that height, is let go once no proof is being made at it. The block's own
+head reaches a halo a block before its close is provable, so a run that asked
+`prove` alone would prove the block before and wait for the next head. Its own rows it reads directly: its query
 is a borsh `abi::Scan` of a program's rows, which the halo pages at
 `halo::MAX_PAGE`, asks its node's `/v1/scan/pinned` for at the step's pin, and answers as `halo::Rows`
 holding only the rows in the range its light node proves, with where the next
@@ -1836,8 +1843,8 @@ hands the step an `Env` whose height and
 time are that block's; every row the step reads is read at the pinned head, so
 the step's env and its reads are one head, and the pin ends when the step ends.
 A halo whose light node verifies then pins the newest close a block stamped at
-or past that head (`/v1/pin/close`, below), pinning again at each head its node
-tells until one is: the step's env is that close, its rows are listed from the
+or past that head (`/v1/pin/close`, below, which waits for one at the head it is
+asked with), pinning again at each head its node tells until one is: the step's env is that close, its rows are listed from the
 close's state and each is proven at exactly that close (`/v1/prove/pinned`) under the trust taken
 with the pin, so
 its env, its list and its values are one proven close, never below a head the
@@ -1912,7 +1919,8 @@ the program roots, the commitments' log sizes and the validators of the epoch
 after it. It keeps that close, and the block whose record names it, its
 opening, with that block's certificate, in its block history (`history/` in the
 workspace), so they survive a restart; `POST /v1/prove` answers proofs from
-them. The node holds its view of each close until a later height is stamped, and
+them. A proof needs that block to be final and nothing it does, so the node opens
+the close as it takes the block up, before it executes it, however long that takes. The node holds its view of each close until a later height is stamped, and
 keeps the newest stamped close's view for close pins; when the node stops it
 lets these go with its other views. Carrying packets between linked networks is crosspond's placed code
 (programs `crates/halo-extension-crosspond`), on a halo lane.
@@ -3050,7 +3058,11 @@ pin's age never bears on its reader's anchor. A pin the node does not hold is
 refused `stale`: its reader pins again and reads anew. `POST /v1/pin/close` pins the newest close a later block stamped the
 same way: its `head` is that close's block and its pinned scans read that
 close's state; it is refused until the node has stamped a close since it
-started. `/v1/prove/pinned` takes a borsh `wire::PinnedProve { pin, prove }`
+started. Its body is empty, or a borsh `wire::PinClose { floor }`, a height the node
+waits for: it answers once its newest close is at the floor or past it, and at once
+where the floor is past the node's own tip. A node from before the floor reads no
+body and answers its newest close, so the reader looks at the `head` it is told and,
+where that is below its floor, pins again at the node's next head. `/v1/prove/pinned` takes a borsh `wire::PinnedProve { pin, prove }`
 and answers as `/v1/prove` does, at the close the pin holds even once a newer
 one is stamped; a head's pin is refused `invalid_input`, and a pin the node does
 not hold `stale`. A halo's placed reads go through

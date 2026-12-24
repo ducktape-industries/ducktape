@@ -125,8 +125,9 @@ impl Session {
         client: &Client,
         route: SessionRoute,
         pass: Option<String>,
+        body: Vec<u8>,
     ) -> Result<PinnedHead> {
-        let (held, answer) = self.asking(client, route, pass, Vec::new()).await?;
+        let (held, answer) = self.asking(client, route, pass, body).await?;
         let mut heard = answer.await.map_err(|_| Error::Closed)??;
         if heard.status != StatusCode::OK {
             return Err(unanswered(heard.status, &heard.body));

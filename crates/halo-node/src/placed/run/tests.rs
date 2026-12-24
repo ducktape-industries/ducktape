@@ -169,6 +169,7 @@ fn every_placement_reads_its_placement_and_proves() {
     assert_eq!(needed(CATALOG, &[]).unwrap(), Needs::Every);
     assert!(needed(node_client::wire::route::CATALOG_PUT, &[]).is_err());
     assert_eq!(needed(PROVE, &[]).unwrap(), Needs::Every);
+    assert_eq!(needed(PROVE_FROM, &[]).unwrap(), Needs::Every);
     assert_eq!(needed(PROVE_CHANGES, &[]).unwrap(), Needs::Every);
     assert_eq!(needed(HOLD, &[]).unwrap(), Needs::Every);
     assert_eq!(needed(LOCK, &[]).unwrap(), Needs::Every);
@@ -850,7 +851,9 @@ fn a_call_on_the_computer_a_server_a_peer_or_another_run_waits_on_other_than_the
     for target in elsewhere {
         assert!(waits_on_other_than_the_node(target, &[]), "{target}");
     }
-    for target in [QUERY, QUERY_AT, QUERY_AS, BLOBS_READ, PROVE, SUBMIT, LAND] {
+    for target in [
+        QUERY, QUERY_AT, QUERY_AS, BLOBS_READ, PROVE, PROVE_FROM, SUBMIT, LAND,
+    ] {
         assert!(!waits_on_other_than_the_node(target, &[]), "{target}");
     }
 }
@@ -969,6 +972,10 @@ async fn an_unverified_placement_reads_a_pinned_row_through_the_scan_it_is_given
     assert_eq!(scanned.into_inner().unwrap(), asked);
 }
 
+fn at_or_past(floor: u64) -> impl Fn(&Pinned) -> bool {
+    move |close| close.head.height >= floor
+}
+
 #[tokio::test]
 async fn every_prove_of_a_run_is_answered_at_the_close_its_first_prove_pinned() {
     let newest = AtomicU64::new(9);
@@ -978,24 +985,42 @@ async fn every_prove_of_a_run_is_answered_at_the_close_its_first_prove_pinned() 
         pins.fetch_add(1, Ordering::Relaxed);
         Ok::<Pinned, Refusal>(pinned_at(newest.load(Ordering::Relaxed)))
     };
-    let held = |close: &Pinned| *close;
     let proving = Proving::unpinned();
-    let first = proving.close(pin, held).await.unwrap();
+    let first = proving.close(at_or_past(0), pin).await.unwrap();
     newest.store(12, Ordering::Relaxed);
-    let again = proving.close(pin, held).await.unwrap();
+    let again = proving.close(at_or_past(0), pin).await.unwrap();
     assert_eq!((first.head.height, again.head.height), (9, 9));
     assert_eq!(pins.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test]
+async fn a_run_that_asks_from_a_height_proves_at_a_close_there_and_lets_the_one_below_go() {
+    let newest = AtomicU64::new(9);
+    let newest = &newest;
+    let pin =
+        move || async move { Ok::<Pinned, Refusal>(pinned_at(newest.load(Ordering::Relaxed))) };
+    let proving = Proving::unpinned();
+    let proof_begun = proving.close(at_or_past(0), pin).await.unwrap();
+    newest.store(12, Ordering::Relaxed);
+    let from = proving.close(at_or_past(11), pin).await.unwrap();
+    let later = proving.close(at_or_past(0), pin).await.unwrap();
+    assert_eq!((from.head.height, later.head.height), (12, 12));
+    assert_eq!(proof_begun.head.height, 9);
+    assert_eq!(
+        Arc::strong_count(&proof_begun),
+        1,
+        "only the proof begun at it keeps the earlier close pinned"
+    );
+}
+
+#[tokio::test]
 async fn a_run_whose_close_pin_was_refused_pins_again_at_its_next_prove() {
-    let held = |close: &Pinned| *close;
     let proving = Proving::unpinned();
     let unstamped =
         || async { Err::<Pinned, Refusal>(Refusal::new(reason::NOT_YET, "no close stamped yet")) };
-    assert!(proving.close(unstamped, held).await.is_err());
+    assert!(proving.close(at_or_past(0), unstamped).await.is_err());
     let stamped = || async { Ok::<Pinned, Refusal>(pinned_at(9)) };
-    let close = proving.close(stamped, held).await.unwrap();
+    let close = proving.close(at_or_past(0), stamped).await.unwrap();
     assert_eq!(close.head.height, 9);
 }
 

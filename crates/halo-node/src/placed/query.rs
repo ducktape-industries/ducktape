@@ -190,7 +190,7 @@ pub(super) async fn floored<T, F, G>(
     newest: &mut watch::Receiver<Option<Head>>,
     floor: u64,
     head: impl Fn() -> F,
-    close: Option<impl Fn() -> G>,
+    close: Option<impl Fn(u64) -> G>,
     pinned_at: impl Fn(&T) -> u64 + Copy,
 ) -> Result<T, Refusal>
 where
@@ -203,10 +203,10 @@ where
     };
     let floor = pinned_at(&pinned);
     drop(pinned);
-    reaching(newest, floor, close, pinned_at).await
+    reaching(newest, floor, || close(floor), pinned_at).await
 }
 
-async fn reaching<T, F>(
+pub(super) async fn reaching<T, F>(
     newest: &mut watch::Receiver<Option<Head>>,
     height: u64,
     pin: impl Fn() -> F,

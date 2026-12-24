@@ -270,8 +270,16 @@ impl<E: Context> Ctx<E> {
         self.pinned(height, held).await
     }
 
-    pub(crate) async fn pin_close(&self) -> PinAnswer<E> {
-        let Some(close) = self.daemon.crosspond.newest() else {
+    /// It waits for the floor outside its asker's turn and holds no view meanwhile.
+    pub(crate) async fn pin_close(self, floor: Option<u64>) -> PinAnswer<E> {
+        let Ctx {
+            view,
+            daemon,
+            asker,
+        } = self;
+        let tip = view.tip().height;
+        drop(view);
+        let Some(close) = daemon.crosspond.reaching(floor, tip).await else {
             let unstamped = "this node holds no close a later block stamped since it started";
             return Ok(Err(Refusal::new(
                 abi::reason::NOT_YET,
@@ -279,7 +287,8 @@ impl<E: Context> Ctx<E> {
             )));
         };
         let height = close.closed.height;
-        self.pinned(height, crate::view::Held::Close(close)).await
+        let held = crate::view::Held::Close(close);
+        Ctx::of(&daemon, asker)?.pinned(height, held).await
     }
 
     async fn pinned(&self, height: u64, held: crate::view::Held<E>) -> PinAnswer<E> {

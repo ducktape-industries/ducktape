@@ -24,8 +24,9 @@ use abi::kernel::awaits::Ticket;
 use abi::role::halo::{
     Arrived, BLOBS, BLOBS_PUT, BLOBS_READ, BlobsAsk, BlobsPut, BlobsRead, CATALOG, Capability,
     Event, FOLLOW, FollowAsk, HOLD, HTTP, HTTP_NEXT, HTTP_OPEN, Heads, INPUT, LAND, LANE, LOCK,
-    MAX_PAGE, PLACEMENT, PROCESS, PROCESS_TAKES, PROVE, PROVE_CHANGES, Placement, ProcessAsk,
-    QUERY, QUERY_AS, QUERY_AT, Row, Rows, SCREEN, SECRETS, SUBMIT, Seeding, WORKDIR, WorkdirAsk,
+    MAX_PAGE, PLACEMENT, PROCESS, PROCESS_TAKES, PROVE, PROVE_CHANGES, PROVE_FROM, Placement,
+    ProcessAsk, QUERY, QUERY_AS, QUERY_AT, Row, Rows, SCREEN, SECRETS, SUBMIT, Seeding, WORKDIR,
+    WorkdirAsk,
 };
 use abi::{
     Blob, BlobId, Cause, Entry, Env, HostOp, HostReply, Invocation, Origin, Outcome, ProgramCall,
@@ -399,27 +400,28 @@ struct Hosted<'a> {
     tickets: Ticket,
 }
 
-struct Proving<P>(Mutex<Option<P>>);
+/// The close a run's proofs are made at; a proof being made keeps the one it began at.
+struct Proving<P>(Mutex<Option<Arc<P>>>);
 
 impl<P> Proving<P> {
     fn unpinned() -> Self {
         Self(Mutex::new(None))
     }
 
-    async fn close<F, T>(
+    async fn close<F>(
         &self,
+        serves: impl Fn(&P) -> bool,
         pin: impl FnOnce() -> F,
-        pinned: impl Fn(&P) -> T,
-    ) -> Result<T, Refusal>
+    ) -> Result<Arc<P>, Refusal>
     where
         F: std::future::Future<Output = Result<P, Refusal>>,
     {
         let mut held = self.0.lock().await;
-        if let Some(close) = held.as_ref() {
-            return Ok(pinned(close));
+        if let Some(close) = held.as_ref().filter(|close| serves(close)) {
+            return Ok(close.clone());
         }
         let close = pin().await?;
-        Ok(pinned(held.insert(close)))
+        Ok(held.insert(Arc::new(close)).clone())
     }
 }
 
@@ -493,6 +495,12 @@ pub(crate) struct Pinning {
     _held: PinnedHead,
 }
 
+impl Pinning {
+    fn height(&self) -> u64 {
+        self.pinned.head.height
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct AtPin<'a> {
     pub(crate) pinned: Pinned,
@@ -518,8 +526,8 @@ enum Needs {
 
 fn needed(target: &str, payload: &[u8]) -> Result<Needs, Refusal> {
     let needs = match target {
-        PLACEMENT | PROCESS_TAKES | PROVE | PROVE_CHANGES | QUERY | QUERY_AT | HOLD | LOCK
-        | BLOBS_READ | FOLLOW | CATALOG => Needs::Every,
+        PLACEMENT | PROCESS_TAKES | PROVE | PROVE_FROM | PROVE_CHANGES | QUERY | QUERY_AT
+        | HOLD | LOCK | BLOBS_READ | FOLLOW | CATALOG => Needs::Every,
         HTTP | HTTP_OPEN | HTTP_NEXT => Needs::AnyOf(&[Capability::Http]),
         SECRETS | QUERY_AS => Needs::AnyOf(&[Capability::Secrets]),
         PROCESS => process_needs(&abi::decode(payload)?),
@@ -1245,6 +1253,7 @@ async fn answered(
         }
         LOCK => own.taken.asked(payload),
         PROVE => proved(served, own, payload).await,
+        PROVE_FROM => proves_from(served, own, payload).await,
         PROVE_CHANGES => changes::asked(served, own.node, payload).await,
         BLOBS_READ => blobs_read(served, own, at.height, payload).await,
         SCREEN => super::desktop::shot(&served.desktop, payload).await,
@@ -1402,22 +1411,34 @@ fn outlived(placement: &Placement, begun: Begun) {
 
 async fn proved(served: &Served, own: &Own<'_, '_>, payload: &[u8]) -> Result<Vec<u8>, Refusal> {
     let asked: light::Prove = abi::decode(payload)?;
-    let pin = || served.pin(own.node, Pin::Close);
-    let held = |close: &Pinning| (close.pinned, close.trust.clone());
-    let (pinned, trust) = own.proving.close(pin, held).await?;
+    let pin = || served.pin(own.node, Pin::Close(None));
+    let close = own.proving.close(|_| true, pin).await?;
+    let trust = &close.trust;
     let close = AtPin {
-        pinned,
-        trust: &trust,
+        pinned: close.pinned,
+        trust,
         let_go: own.let_go,
         node: own.node,
     };
     let prove = |asked: light::Prove| served.proved_at(close, asked);
     let proof = match prove(asked.clone()).await {
-        Ok(proved) => served.light.proof(&trust, &asked, proved, prove).await,
+        Ok(proved) => served.light.proof(trust, &asked, proved, prove).await,
         Err(why) => Err(why),
     };
     let proof = proof.map_err(|why| Refusal::new(reason::WRONG_STATE, why))?;
     Ok(abi::encode(&proof))
+}
+
+async fn proves_from(
+    served: &Served,
+    own: &Own<'_, '_>,
+    payload: &[u8],
+) -> Result<Vec<u8>, Refusal> {
+    let floor: u64 = abi::decode(payload)?;
+    let serves = |close: &Pinning| close.height() >= floor;
+    let pin = || served.pinned_close(own.node, floor);
+    let close = own.proving.close(serves, pin).await?;
+    Ok(abi::encode(&close.height()))
 }
 
 async fn lane_asked(
@@ -1625,9 +1646,14 @@ impl Served {
         let mut heads = self.newest.subscribe();
         let head = || self.pin(node, Pin::Head);
         let verifies = self.light.verifies();
-        let close = verifies.then_some(|| self.pin(node, Pin::Close));
-        let at = |pinned: &Pinning| pinned.pinned.head.height;
-        super::query::floored(&mut heads, floor, head, close, at).await
+        let close = verifies.then_some(|floor| self.pin(node, Pin::Close(Some(floor))));
+        super::query::floored(&mut heads, floor, head, close, Pinning::height).await
+    }
+
+    async fn pinned_close(&self, node: &Client, floor: u64) -> Result<Pinning, Refusal> {
+        let mut heads = self.newest.subscribe();
+        let close = || self.pin(node, Pin::Close(Some(floor)));
+        super::query::reaching(&mut heads, floor, close, Pinning::height).await
     }
 
     async fn pin(&self, node: &Client, pin: Pin) -> Result<Pinning, Refusal> {
@@ -1636,7 +1662,7 @@ impl Served {
         let pinning = || async move {
             match pin {
                 Pin::Head => node.pin().await,
-                Pin::Close => node.pin_close().await,
+                Pin::Close(floor) => node.pin_close(floor).await,
             }
         };
         let pinned = self.asked("pin", pinning).await;
@@ -1757,7 +1783,8 @@ impl Served {
 #[derive(Clone, Copy)]
 enum Pin {
     Head,
-    Close,
+    /// The newest close its node proves, which the node waits for up to the height named.
+    Close(Option<u64>),
 }
 
 enum Sent {

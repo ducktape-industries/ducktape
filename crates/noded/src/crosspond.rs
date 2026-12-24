@@ -1,17 +1,20 @@
 //! What the node records at each epoch close and each height a later block stamps, with that block,
-//! the view of each close until a later height is stamped, and the proofs it builds from them.
-//! Written where `run.rs` applies blocks; read by `/v1/prove`, close pins and `/v1/prove/pinned`.
+//! the view of each close until a later height is stamped, and the proofs it builds from them. `run.rs`
+//! writes a close as it applies its block and opens it as the block that stamps it is final.
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use abi::prove::{CertificateKind, Header, StateProof};
 use abi::{ProgramId, ProgramRoot, Root};
-use arc_swap::{ArcSwap, ArcSwapOption};
+use arc_swap::ArcSwap;
 use borsh::{BorshDeserialize, BorshSerialize};
+use chain_frame::finalized::Certificate;
+use commonware_codec::Encode as _;
 use consensus::Network;
-use node::Node;
+use node::{Block, Node};
 use state::{Log, OpProof, RowAt};
+use tokio::sync::watch;
 
 use crate::history::History;
 use crate::{Context, Error, Result};
@@ -65,10 +68,12 @@ pub struct Close<V> {
     pub view: V,
 }
 
+pub(crate) type OpenedClose = (Arc<Closed>, Arc<Opened>);
+
 pub struct Closes<V> {
     recent: std::sync::Mutex<BTreeMap<u64, Closed>>,
     viewed: std::sync::Mutex<BTreeMap<u64, V>>,
-    newest: ArcSwapOption<Close<V>>,
+    newest: watch::Sender<Option<Arc<Close<V>>>>,
     closed: ArcSwap<BTreeMap<u64, Arc<Closed>>>,
     opened: ArcSwap<BTreeMap<u64, Arc<Opened>>>,
     kept: History,
@@ -90,7 +95,7 @@ impl<V> Closes<V> {
         Ok(Closes {
             recent: std::sync::Mutex::default(),
             viewed: std::sync::Mutex::default(),
-            newest: ArcSwapOption::empty(),
+            newest: watch::Sender::new(None),
             closed: ArcSwap::from_pointee(closed),
             opened: ArcSwap::from_pointee(opened),
             kept,
@@ -222,7 +227,28 @@ impl<V> Closes<V> {
         self.kept.forget_closes(&between)
     }
 
-    pub(crate) fn open(&self, opened: Opened) -> Result<bool> {
+    pub(crate) fn opened_by(
+        &self,
+        block: &Block,
+        certificate: &Certificate,
+    ) -> Result<Option<OpenedClose>> {
+        let Some((_, settled)) = block.records().last() else {
+            return Ok(None);
+        };
+        let height = settled.height;
+        let opened = self.open(Opened {
+            height,
+            block: block.encode().to_vec(),
+            certificate: certificate.encode().to_vec(),
+        })?;
+        if !opened {
+            return Ok(None);
+        }
+        self.forget_before(height)?;
+        Ok(self.at(height).zip(self.opening(height)))
+    }
+
+    fn open(&self, opened: Opened) -> Result<bool> {
         let recalled = self.recall(opened.height);
         let closed = recalled.is_some() || self.at(opened.height).is_some();
         if !closed {
@@ -258,16 +284,30 @@ impl<V> Closes<V> {
             opened,
             view,
         };
-        self.newest.store(Some(Arc::new(close)));
+        self.newest.send_replace(Some(Arc::new(close)));
     }
 
     pub(crate) fn newest(&self) -> Option<Arc<Close<V>>> {
-        self.newest.load_full()
+        self.newest.borrow().clone()
+    }
+
+    /// The newest close once it is at `floor` or past it, and none as soon as the node holds none.
+    /// A floor past the node's `tip` may never come, so it is waited for by nobody.
+    pub(crate) async fn reaching(&self, floor: Option<u64>, tip: u64) -> Option<Arc<Close<V>>> {
+        let floor = floor.filter(|floor| *floor <= tip).unwrap_or_default();
+        let mut newest = self.newest.subscribe();
+        let answers = |close: &Option<Arc<Close<V>>>| {
+            close
+                .as_ref()
+                .is_none_or(|close| close.closed.height >= floor)
+        };
+        let reached = newest.wait_for(answers).await.ok()?;
+        reached.clone()
     }
 
     pub(crate) fn withdraw(&self) {
         self.views().clear();
-        self.newest.store(None);
+        self.newest.send_replace(None);
     }
 
     pub(crate) fn opening(&self, height: u64) -> Option<Arc<Opened>> {
@@ -289,7 +329,7 @@ impl<V> Closes<V> {
         self.closed.load().get(&height).cloned()
     }
 
-    pub(crate) fn forget_before(&self, floor: u64) -> Result<()> {
+    fn forget_before(&self, floor: u64) -> Result<()> {
         let closes = self.closed.load();
         let openings = self.opened.load();
         let mut forgotten: Vec<u64> = closes.range(..floor).map(|(height, _)| *height).collect();

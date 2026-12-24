@@ -1,5 +1,6 @@
 // Source lint: the modules an RPC request runs through name no lock and never read marshal's
-// blocks, and a handler takes the request context, never the daemon.
+// blocks, a handler takes the request context, never the daemon, and the writer opens a close
+// before it executes the block that stamps it.
 
 const REQUEST_PATH: [&str; 28] = [
     "server.rs",
@@ -188,5 +189,19 @@ fn every_owner_task_dispatches_its_events_in_one_match_of_named_handlers() {
     assert!(
         broken.is_empty(),
         "dispatches that are not one match of named handlers: {broken:?}"
+    );
+}
+
+#[test]
+fn the_writer_opens_a_close_before_it_executes_the_block_that_stamps_it() {
+    let applied = body_after(
+        &source("run.rs"),
+        "phases: &mut Phases,\n) -> Result<Flow> {",
+    );
+    let opens = applied.find(".opened_by(block, ").unwrap();
+    let executes = applied.find("holding(writing, block)").unwrap();
+    assert!(
+        opens < executes,
+        "a close is provable only once the block after it is executed"
     );
 }

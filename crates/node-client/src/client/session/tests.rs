@@ -6,7 +6,7 @@ use tokio_tungstenite::tungstenite::protocol::Role;
 
 use super::*;
 use crate::client::tests::status_at;
-use crate::wire::{CatalogAsk, CatalogPage, Head, Pinned, SESSION_MESSAGE_BYTES, Served};
+use crate::wire::{CatalogAsk, CatalogPage, Head, PinClose, Pinned, SESSION_MESSAGE_BYTES, Served};
 
 type Node = WebSocketStream<DuplexStream>;
 
@@ -149,13 +149,36 @@ async fn a_pin_is_read_from_the_session_and_let_go_when_its_handle_drops() {
         tell(&mut node, ask.id, Told::Ended).await;
         ask.id
     };
-    let pinning = session.pinned(&client, SessionRoute::Pin, None);
+    let pinning = session.pinned(&client, SessionRoute::Pin, None, Vec::new());
     let (held, pinned_by) = tokio::join!(pinning, node_tells);
     let held = held.unwrap();
     assert_eq!(held.pinned, PINNED);
     drop(held);
     let let_go = heard(&mut node).await;
     assert_eq!(let_go.asked, SessionAsked::Release(pinned_by));
+}
+
+#[tokio::test]
+async fn a_close_pin_carries_its_floor_and_a_node_that_reads_no_body_answers_its_newest() {
+    let (session, mut node) = opened().await;
+    let client = Client {
+        session: Some(session),
+        ..Client::new("http://unasked".to_owned())
+    };
+    let older_node = async {
+        let ask = heard(&mut node).await;
+        tell(&mut node, ask.id, Told::Status(200)).await;
+        tell(&mut node, ask.id, Told::Body(framed(&PINNED))).await;
+        tell(&mut node, ask.id, Told::Ended).await;
+        ask.asked
+    };
+    let (held, asked) = tokio::join!(client.pin_close(Some(12)), older_node);
+    let carried = SessionAsked::Route {
+        route: SessionRoute::PinClose,
+        body: abi::encode(&PinClose { floor: 12 }),
+    };
+    assert_eq!(asked, carried);
+    assert_eq!(held.unwrap().pinned, PINNED);
 }
 
 #[tokio::test]

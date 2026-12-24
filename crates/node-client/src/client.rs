@@ -18,9 +18,9 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::wire::{
     self, Ask, BlockAsk, BlockRef, Blocks, Change, FactsAsk, FactsPage, Finalized, Follow,
-    HaloSelf, Head, Located, MissingAsk, MissingPage, Network, Page, PartPut, Pinned, PinnedScan,
-    Play, Pushed, Query, READ_HEADER, SessionRoute, Status, Submit, Submitted, TxAsk, TxFind,
-    TxFound, TxPage, TxRange, TxRef, activity, route,
+    HaloSelf, Head, Located, MissingAsk, MissingPage, Network, Page, PartPut, PinClose, Pinned,
+    PinnedScan, Play, Pushed, Query, READ_HEADER, SessionRoute, Status, Submit, Submitted, TxAsk,
+    TxFind, TxFound, TxPage, TxRange, TxRef, activity, route,
 };
 use crate::{Error, Result};
 
@@ -431,19 +431,24 @@ impl Client {
     }
 
     pub async fn pin(&self) -> Result<PinnedHead> {
-        self.pinned_by(SessionRoute::Pin).await
+        self.pinned_by(SessionRoute::Pin, Vec::new()).await
     }
 
-    pub async fn pin_close(&self) -> Result<PinnedHead> {
-        self.pinned_by(SessionRoute::PinClose).await
+    pub async fn pin_close(&self, floor: Option<u64>) -> Result<PinnedHead> {
+        let body = floor.map(|floor| abi::encode(&PinClose { floor }));
+        self.pinned_by(SessionRoute::PinClose, body.unwrap_or_default())
+            .await
     }
 
-    async fn pinned_by(&self, pinning: SessionRoute) -> Result<PinnedHead> {
+    async fn pinned_by(&self, pinning: SessionRoute, body: Vec<u8>) -> Result<PinnedHead> {
         let own = || Arc::new(Session::new());
         let session = &self.session.clone().unwrap_or_else(own);
-        let pinned = move |used: Used| async move {
-            let pass = self.passed(&used).await?;
-            session.pinned(self, pinning, pass).await
+        let pinned = move |used: Used| {
+            let body = body.clone();
+            async move {
+                let pass = self.passed(&used).await?;
+                session.pinned(self, pinning, pass, body).await
+            }
         };
         self.answering(pinned).await
     }
@@ -1290,7 +1295,7 @@ pub struct BlobsHeld {
 /// A head the node pinned for this client, held until this value is dropped.
 pub struct PinnedHead {
     pub pinned: Pinned,
-    _held: Box<dyn Send>,
+    _held: Box<dyn Send + Sync>,
 }
 
 fn framed_pinned(read: &mut Vec<u8>) -> Option<Result<Pinned>> {
