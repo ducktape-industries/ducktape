@@ -1549,7 +1549,8 @@ way the run records how it ended in its workspace's hold. Whatever program hosts
 a halo answers first, through `halo_node::child_verb`, the verbs the halo starts
 its own program with (`keep`, `confine`, `enter`, `lead`, the confined file call, git's
 duck remote, and a placed run's `ducktape` asks, told apart from the host's own
-`ducktape` by the asks folder the run's environment names): the `halo` and
+`ducktape` by the asks folder the run's environment names), and `unsplit`, which its
+systemd service runs as a halo ends (below): the `halo` and
 `ducktape` binaries do, and so must any other host. A host that serves calls
 `halo_node::delegated` before it takes the sockets it was handed, so on Linux it
 runs in a cgroup delegated to it however it was started (below). Each release
@@ -2606,13 +2607,22 @@ On Linux the halo and its runs live in sibling cgroups of one delegated to it.
 Installed as a service, that is its service's (`Delegate=yes`, which
 `halo service install` writes), and the service starts the halo in the `halo` leaf of
 that cgroup (`DelegateSubgroup=halo`, which `halo service install` writes too), so its
-cgroup never holds a process of its own and a new halo always has its leaf to
-start in, even while the keepers of an earlier one still run in `keepers` after a
-restart or a crash. Started any other way (`ducktape start`, the app, a shell),
+cgroup holds no process of its own once the halo runs. A new halo starts even while the
+keepers of an earlier one still run in `keepers` after a restart or a crash. For that the
+service undoes the split below after every end of the halo and before the next start:
+`halo service install` writes `ExecStopPost` with the halo's own program and `unsplit`,
+which turns every controller off in `keepers` and then in the service's cgroup. From version
+258 systemd starts a service's process in the service's own cgroup before it moves it into
+the leaf, and the kernel takes no process into a cgroup that hands a controller down.
+systemd turns those off by itself from version 260.2, but only in the service's own cgroup,
+and the kernel keeps on there what `keepers` still hands down. Until the new halo splits the
+cgroup again, the keepers share the CPU by thread. A service written by hand needs the same
+four lines: `Delegate=yes`, `DelegateSubgroup=halo`, `KillMode=process` and that
+`ExecStopPost`. Started any other way (`ducktape start`, the app, a shell),
 a node or halo that serves finds itself outside a `halo` leaf, and
 `halo_node::delegated` asks the user's systemd for a scope with its cgroup
 delegated (`systemd-run --user --scope --collect -p Delegate=yes`, tried once
-with `true` first). systemd-run runs the process's own image again as the same
+with `true` first), a new scope at each start. systemd-run runs the process's own image again as the same
 process, so its pid, descriptors and environment stay, under `lead`, which makes
 the scope's `halo` leaf, moves into it and runs the line the process was started
 with; there `delegated` finds the leaf and returns. A scope, like a `--user`

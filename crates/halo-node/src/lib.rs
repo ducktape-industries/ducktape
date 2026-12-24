@@ -34,7 +34,7 @@ pub const TAKEN_OFF: &str = "the network took this halo off its list: start it a
 pub const EXECUTES: u64 = host::protocol::CURRENT;
 pub use placed::{
     Captured, Desktop, Doors, FILE_CHILD, KEEP, Registration, adopted_last, answer_confined,
-    confine, delegated, door_routes, enter, keep, lead,
+    confine, delegated, door_routes, enter, keep, lead, unsplit_here,
 };
 pub use tunnel::Tunnel;
 pub use verb::{CHILD_VERBS, child_verb};

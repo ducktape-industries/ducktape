@@ -11,6 +11,7 @@ use std::process::Command;
 use commonware_cryptography::{Hasher as _, Sha256};
 
 pub const LOG: &str = "service.log";
+pub const UNSPLIT: &str = "unsplit";
 #[cfg(any(target_os = "macos", test))]
 const SOCKET: &str = "http";
 
@@ -326,11 +327,12 @@ fn systemd_service(unit: &Unit) -> String {
         .map(|argument| systemd_quoted(argument))
         .collect();
     let command = quoted.join(" ");
+    let program = &quoted[0];
     let log = unit.log.display();
     let socket = systemd_socket_name(&unit.id);
     format!(
         "[Unit]\nDescription=the ducktape node\nRequires={socket}\nAfter={socket}\nStartLimitIntervalSec=0\n\n\
-         [Service]\nExecStart={command}\nRestart=on-failure\nRestartSec=10\nDelegate=yes\nDelegateSubgroup=halo\nKillMode=process\n\
+         [Service]\nExecStart={command}\nExecStopPost={program} {UNSPLIT}\nRestart=on-failure\nRestartSec=10\nDelegate=yes\nDelegateSubgroup=halo\nKillMode=process\n\
          StandardOutput=append:{log}\nStandardError=append:{log}\n\n\
          [Install]\nWantedBy=default.target\n"
     )
@@ -815,6 +817,8 @@ mod tests {
         assert!(service.contains("\nDelegate=yes\n"), "{service}");
         assert!(service.contains("\nDelegateSubgroup=halo\n"), "{service}");
         assert!(service.contains("\nKillMode=process\n"), "{service}");
+        let undone = "\nExecStopPost=\"/Users/a b/.local/bin/ducktape\" unsplit\n";
+        assert!(service.contains(undone), "{service}");
     }
 
     #[test]

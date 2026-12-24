@@ -19,6 +19,7 @@ pub(crate) const OOM_SCORE_ADJ: &str = "/proc/self/oom_score_adj";
 const OOM_SCORE_ADJ_MAX: &str = "1000";
 const HALO: &str = "halo";
 const KEEPERS: &str = "keepers";
+const CONTROL: &str = ".control";
 const PROCS: &str = "cgroup.procs";
 const SUBTREE_CONTROL: &str = "cgroup.subtree_control";
 const DELEGATE: &str = "start it where systemd's user manager runs, or as its service with \
@@ -111,6 +112,45 @@ pub(crate) fn split(mount: &Path, own: &Path) -> Result<PathBuf, String> {
 pub(crate) fn split_here() -> Result<PathBuf, String> {
     let listed = std::fs::read_to_string(OWN).map_err(|error| format!("{OWN}: {error}"))?;
     split(Path::new(MOUNT), &own(&listed)?)
+}
+
+fn handed_down_no_more(cgroup: &Path) -> Result<(), String> {
+    let control = cgroup.join(SUBTREE_CONTROL);
+    let on = std::fs::read_to_string(&control)
+        .map_err(|error| format!("{}: {error}", control.display()))?;
+    let off: Vec<String> = on
+        .split_whitespace()
+        .map(|controller| format!("-{controller}"))
+        .collect();
+    if off.is_empty() {
+        return Ok(());
+    }
+    taken(&control, &off.join(" "))
+}
+
+fn unsplit(mount: &Path, own: &Path) -> Result<(), String> {
+    let stop_post = at(mount, own);
+    let in_control_leaf = own.file_name().is_some_and(|name| name == CONTROL);
+    let delegated = match (in_control_leaf, stop_post.parent()) {
+        (true, Some(delegated)) => delegated,
+        _ => {
+            return Err(format!(
+                "unsplit started in {}, not in a {CONTROL} leaf; it is the ExecStopPost of a \
+                 service with Delegate=yes",
+                own.display()
+            ));
+        }
+    };
+    let keepers = delegated.join(KEEPERS);
+    if keepers.is_dir() {
+        handed_down_no_more(&keepers)?;
+    }
+    handed_down_no_more(delegated)
+}
+
+pub fn unsplit_here() -> Result<(), String> {
+    let listed = std::fs::read_to_string(OWN).map_err(|error| format!("{OWN}: {error}"))?;
+    unsplit(Path::new(MOUNT), &own(&listed)?)
 }
 
 fn delegated_scope(image: &Path, line: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
@@ -288,6 +328,55 @@ mod tests {
         assert_eq!(split(mount.path(), own).unwrap(), unit.join("keepers"));
         assert_eq!(read(&unit.join(SUBTREE_CONTROL)), "+memory");
         assert_eq!(read(&unit.join("halo/memory.min")), "max");
+    }
+
+    #[test]
+    fn a_halo_that_ended_beside_a_live_keeper_leaves_a_cgroup_that_takes_the_next_one() {
+        let mount = tempfile::tempdir().unwrap();
+        let unit = mount.path().join("system.slice/halo-f2.service");
+        let keepers = unit.join(KEEPERS);
+        let living = holding(&keepers, "11");
+        std::fs::write(keepers.join(SUBTREE_CONTROL), "cpu\n").unwrap();
+        std::fs::write(unit.join(SUBTREE_CONTROL), "cpu memory\n").unwrap();
+        let own = Path::new("/system.slice/halo-f2.service/.control");
+        unsplit(mount.path(), own).unwrap();
+        assert_eq!(read(&keepers.join(SUBTREE_CONTROL)), "-cpu");
+        assert_eq!(read(&unit.join(SUBTREE_CONTROL)), "-cpu -memory");
+        assert_eq!(read(&living.join(PROCS)), "11");
+    }
+
+    #[test]
+    fn a_cgroup_is_unsplit_from_its_keepers_up_as_the_kernel_takes_it() {
+        let mount = tempfile::tempdir().unwrap();
+        let unit = mount.path().join("system.slice/halo-f2.service");
+        std::fs::create_dir_all(unit.join(KEEPERS).join(SUBTREE_CONTROL)).unwrap();
+        std::fs::write(unit.join(SUBTREE_CONTROL), "cpu memory\n").unwrap();
+        let own = Path::new("/system.slice/halo-f2.service/.control");
+        assert!(unsplit(mount.path(), own).is_err());
+        assert_eq!(read(&unit.join(SUBTREE_CONTROL)), "cpu memory\n");
+    }
+
+    #[test]
+    fn a_halo_that_ended_before_it_split_leaves_nothing_to_undo() {
+        let mount = tempfile::tempdir().unwrap();
+        let unit = mount.path().join("system.slice/halo-f2.service");
+        std::fs::create_dir_all(&unit).unwrap();
+        std::fs::write(unit.join(SUBTREE_CONTROL), "\n").unwrap();
+        let own = Path::new("/system.slice/halo-f2.service/.control");
+        unsplit(mount.path(), own).unwrap();
+        assert_eq!(read(&unit.join(SUBTREE_CONTROL)), "\n");
+    }
+
+    #[test]
+    fn unsplit_outside_a_services_control_leaf_turns_nothing_off() {
+        let mount = tempfile::tempdir().unwrap();
+        let slice = mount.path().join("system.slice");
+        std::fs::create_dir_all(slice.join("halo-f2.service")).unwrap();
+        std::fs::write(slice.join(SUBTREE_CONTROL), "cpu memory\n").unwrap();
+        let own = Path::new("/system.slice/halo-f2.service");
+        let refused = unsplit(mount.path(), own).unwrap_err();
+        assert!(refused.contains("ExecStopPost"), "{refused}");
+        assert_eq!(read(&slice.join(SUBTREE_CONTROL)), "cpu memory\n");
     }
 
     #[test]

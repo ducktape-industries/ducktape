@@ -1,6 +1,7 @@
 //! The verbs a halo runs its own program image with, answered before the program that hosts the
 //! halo reads its own command line: git's duck remote for a placed run, a run's keeper, a confined
-//! command, a cgroup's entry, a delegated scope's lead, a confined file call and a run's asks.
+//! command, a cgroup's entry, a delegated scope's lead, the undoing of a service's cgroup split, a
+//! confined file call and a run's asks.
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -8,6 +9,7 @@ use std::process::ExitCode;
 use clap::Parser;
 #[cfg(target_os = "linux")]
 use node_home::CpuList;
+use node_home::service::UNSPLIT;
 
 #[derive(Parser)]
 #[command(name = "halo confine")]
@@ -54,7 +56,14 @@ const CONFINE: &str = "confine";
 const ENTER: &str = "enter";
 pub(crate) const LEAD: &str = "lead";
 
-pub const CHILD_VERBS: [&str; 5] = [crate::KEEP, CONFINE, ENTER, LEAD, crate::FILE_CHILD];
+pub const CHILD_VERBS: [&str; 6] = [
+    crate::KEEP,
+    CONFINE,
+    ENTER,
+    LEAD,
+    UNSPLIT,
+    crate::FILE_CHILD,
+];
 
 pub fn child_verb() -> Option<ExitCode> {
     if let Some(code) = git_remote_duck::helped() {
@@ -71,6 +80,8 @@ pub fn child_verb() -> Option<ExitCode> {
         ENTER => entered(Enter::parse_from(std::env::args_os().skip(1))),
         #[cfg(target_os = "linux")]
         LEAD => crate::lead(Lead::parse_from(std::env::args_os().skip(1)).command),
+        #[cfg(target_os = "linux")]
+        UNSPLIT => crate::unsplit_here(),
         crate::FILE_CHILD => crate::answer_confined(),
         _ => return None,
     };
