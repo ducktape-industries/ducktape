@@ -54,8 +54,17 @@ pub trait Objects {
     }
 }
 
+// `CapReached` from a store ends a run of `take_pack` before the object in hand.
 pub trait WriteObjects: Objects {
     fn keep(&mut self, id: Oid, object: Object) -> Result<()>;
+
+    fn may_inflate(&mut self, _bytes: usize) -> Result<()> {
+        Ok(())
+    }
+
+    fn may_make(&mut self, _bytes: usize) -> Result<()> {
+        Ok(())
+    }
 }
 
 impl<S: Objects + ?Sized> Objects for &S {

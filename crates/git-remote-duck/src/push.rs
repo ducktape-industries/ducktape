@@ -1,23 +1,24 @@
-// A git push to forge: git's pack put on the network in parts of at most [`SLICE`] bytes, each held
-// before a `Stage` names it but the last, which the `Push` that moves the refs names; a branch past
-// forge's `push_walk` steps along its first parents.
+// A git push to forge: git's pack put on the network in parts of at most [`SLICE`] bytes, the refs
+// moved with the last, each taken in as many runs of forge as it answers (a forge from before
+// `Receive` takes each whole); a branch past forge's `push_walk` steps along its first parents.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, Read as _, Write};
 use std::process::Command;
 
+use abi::{Refusal, reason};
 use gitcore::wire::pktline;
-use gitcore::wire::receive::{PushRequest, RefStatus, parse_request, report_status};
+use gitcore::wire::receive::{PushRequest, RefCommand, RefStatus, parse_request, report_status};
 use gitcore::wire::sideband::{self, Band};
 use gitcore::{Hash, Oid};
 use tokio::runtime::Runtime;
 
 use crate::Failure;
 use crate::chain::Remote;
-use crate::forge::{Blob, Op, PACK_KIND, Service};
+use crate::forge::{Blob, Op, PACK_KIND, PackFrom, Received, RefMove, Service};
 use crate::node::Node;
 use crate::remote::{advertisement, hash_of, io, read_request, repository, say};
-use crate::split::{Split, split};
+use crate::split::split;
 
 pub const SLICE: usize = 16 << 20;
 
@@ -49,8 +50,9 @@ pub fn receive_pack(
         hash,
         allow_force: repo.settings.allow_force,
         walk: usize::try_from(bounds.push_walk).unwrap_or(usize::MAX),
+        in_runs: takes_runs(runtime, node, remote)?,
     }
-    .push(&read, &request, input);
+    .push(&request, input);
     let report = match pushed {
         Ok(report) => report,
         Err(sentence) => {
@@ -72,46 +74,35 @@ struct Push<'a> {
     hash: Hash,
     allow_force: bool,
     walk: usize,
+    in_runs: bool,
 }
 
-enum Objects {
-    None,
-    One(Vec<u8>),
-    Parts(Split),
+fn takes_runs(runtime: &Runtime, node: &Node, remote: &Remote) -> Result<bool, String> {
+    let nothing = Op::Receive {
+        repo: remote.repo.clone(),
+        pack: None,
+        shallow: Vec::new(),
+        refs: Vec::new(),
+    };
+    runtime
+        .block_on(node.takes(&remote.program, &nothing))
+        .map_err(|failure| failure.to_string())
 }
 
-impl Objects {
-    fn count(&self) -> usize {
-        match self {
-            Objects::None => 0,
-            Objects::One(_) => 1,
-            Objects::Parts(split) => split.parts.len(),
-        }
-    }
-
-    fn part(&mut self, n: usize) -> Result<Vec<u8>, String> {
-        match self {
-            Objects::None => Ok(Vec::new()),
-            Objects::One(pack) => Ok(pack.clone()),
-            Objects::Parts(split) => split.pack(n),
-        }
-    }
+struct Landed {
+    height: u64,
+    refs: Vec<RefStatus>,
 }
 
 impl Push<'_> {
-    fn push(
-        &self,
-        commands: &[u8],
-        request: &PushRequest,
-        input: &mut impl BufRead,
-    ) -> Result<Vec<u8>, String> {
+    fn push(&self, request: &PushRequest, input: &mut impl BufRead) -> Result<Vec<u8>, String> {
         let brings_objects = request
             .commands
             .iter()
             .any(|command| !command.new.is_zero());
         let taken = match brings_objects {
             true => take(input)?,
-            false => Taken::Nothing,
+            false => None,
         };
         let key = self.node.key();
         let account = self
@@ -125,46 +116,55 @@ impl Push<'_> {
                 self.node.base()
             ));
         }
-        let mut objects = self.objects(taken)?;
+        let mut objects = match taken {
+            Some((dir, len)) => Some(split(dir, len, self.hash, SLICE)?),
+            None => None,
+        };
         let steps = match self.allow_force {
             true => Vec::new(),
             false => self.steps(request)?,
         };
-        let count = objects.count();
+        let count = objects.as_ref().map_or(0, |split| split.parts.len());
         let staged = match steps.is_empty() {
             true => count.saturating_sub(1),
             false => count,
         };
+        let mut part = |n| match &mut objects {
+            Some(split) if n < count => split.pack(n).map(Some),
+            _ => Ok(None),
+        };
         for n in 0..staged {
-            let pack = objects.part(n)?;
-            let bytes = pack.len();
+            let pack = part(n)?;
+            let bytes = pack.as_ref().map_or(0, Vec::len);
             let started = std::time::Instant::now();
-            let height = self
-                .stage(&pack)
+            let landed = self
+                .land(&request.shallow, &[], pack.as_deref())
                 .map_err(|failure| format!("part {} of {count}: {failure}", n + 1))?;
             eprintln!(
-                "duck: staged part {} of {count} ({} KiB) at block {height} in {:.1} s",
+                "duck: staged part {} of {count} ({} KiB) at block {} in {:.1} s",
                 n + 1,
                 bytes >> 10,
+                landed.height,
                 started.elapsed().as_secs_f64()
             );
         }
-        let mut olds: Vec<Oid> = request.commands.iter().map(|command| command.old).collect();
+        let mut moves = request.commands.clone();
         let mut said = Vec::new();
         for (index, stops) in &steps {
-            let command = &request.commands[*index];
+            let command = &mut moves[*index];
             let mut taken = 0;
             for stop in stops {
-                let step = [(olds[*index], *stop, command.name.as_slice())];
-                let request_step = commands_of(&request.shallow, &step, b"report-status");
-                let report = self.land_push(&request_step, None)?;
-                if !report_lines(&report)
-                    .iter()
-                    .any(|line| line.starts_with("ok "))
-                {
+                let step = RefCommand {
+                    new: *stop,
+                    ..command.clone()
+                };
+                let landed = self
+                    .land(&request.shallow, &[step], None)
+                    .map_err(|failure| failure.to_string())?;
+                if landed.refs.iter().any(|(_, status)| status.is_err()) {
                     break;
                 }
-                olds[*index] = *stop;
+                command.old = *stop;
                 taken += 1;
             }
             if taken == 0 {
@@ -177,23 +177,9 @@ impl Push<'_> {
                 self.walk
             ));
         }
-        let last = match steps.is_empty() {
-            true => commands.to_vec(),
-            false => {
-                let moves: Vec<(Oid, Oid, &[u8])> = request
-                    .commands
-                    .iter()
-                    .zip(&olds)
-                    .map(|(command, old)| (*old, command.new, command.name.as_slice()))
-                    .collect();
-                commands_of(&request.shallow, &moves, &request.capabilities.join(&b' '))
-            }
-        };
-        let carries_the_last_part = staged < count;
-        let pack = carries_the_last_part
-            .then(|| objects.part(count - 1))
-            .transpose()?;
-        let report = self.land_push(&last, pack.as_deref())?;
+        let landed = self
+            .land(&request.shallow, &moves, part(staged)?.as_deref())
+            .map_err(|failure| failure.to_string())?;
         let sideband = request.has_capability(b"side-band-64k");
         let mut out = Vec::new();
         for sentence in said {
@@ -204,21 +190,8 @@ impl Push<'_> {
                 false => eprintln!("duck: {sentence}"),
             }
         }
-        out.extend_from_slice(&report);
+        out.extend_from_slice(&report_status(None, &landed.refs, sideband));
         Ok(out)
-    }
-
-    fn objects(&self, taken: Taken) -> Result<Objects, String> {
-        let (dir, len) = match taken {
-            Taken::Nothing => return Ok(Objects::None),
-            Taken::Whole(pack) => return Ok(Objects::One(pack)),
-            Taken::Spooled(dir, len) => (dir, len),
-        };
-        eprintln!(
-            "duck: git's pack is {} KiB, more than a part: splitting it",
-            len >> 10
-        );
-        Ok(Objects::Parts(split(dir, len, self.hash, SLICE)?))
     }
 
     fn steps(&self, request: &PushRequest) -> Result<Vec<(usize, Vec<Oid>)>, String> {
@@ -263,21 +236,38 @@ impl Push<'_> {
         Ok(steps)
     }
 
-    fn land(&self, op: &Op) -> Result<(u64, Vec<u8>), Failure> {
-        let landed = self.node.land(&self.remote.program, op);
-        self.runtime.block_on(landed)
-    }
-
-    fn land_pack(
+    fn land(
         &self,
-        pack: &[u8],
-        op: impl FnOnce(Blob) -> Op,
-    ) -> Result<(u64, Vec<u8>), Failure> {
-        let kind = PACK_KIND;
-        let put = self.runtime.block_on(self.node.put(kind, pack))?;
-        let landed = self.land(&op(put.id.into()));
-        if matches!(landed, Ok(_) | Err(Failure::Refused(_))) {
-            let released = self.node.release(kind, put.bundle);
+        shallow: &[Oid],
+        moves: &[RefCommand],
+        pack: Option<&[u8]>,
+    ) -> Result<Landed, Failure> {
+        let put = pack
+            .map(|pack| self.runtime.block_on(self.node.put(PACK_KIND, pack)))
+            .transpose()?;
+        let named = put.as_ref().map(|put| put.id.into());
+        let landed = match self.in_runs {
+            true => {
+                let len = pack.map_or(0, <[u8]>::len);
+                let run = |op: &Op| {
+                    let ran = self.node.returned::<Received>(&self.remote.program, op);
+                    let (height, received) = self.runtime.block_on(ran)?;
+                    if let Some(next) = received.next {
+                        eprintln!(
+                            "duck: forge took {} of a part's {} KiB at block {height}",
+                            next >> 10,
+                            len >> 10
+                        );
+                    }
+                    Ok((height, received))
+                };
+                in_runs(run, &self.remote.repo, shallow, moves, named)
+            }
+            false => self.whole(shallow, moves, named),
+        };
+        let is_over = matches!(landed, Ok(_) | Err(Failure::Refused(_)));
+        if let Some(put) = put.filter(|_| is_over) {
+            let released = self.node.release(PACK_KIND, put.bundle);
             if let Err(failure) = self.runtime.block_on(released) {
                 eprintln!("duck: the network still keeps this push's upload: {failure}");
             }
@@ -285,70 +275,109 @@ impl Push<'_> {
         landed
     }
 
-    fn stage(&self, pack: &[u8]) -> Result<u64, Failure> {
+    fn whole(
+        &self,
+        shallow: &[Oid],
+        moves: &[RefCommand],
+        pack: Option<Blob>,
+    ) -> Result<Landed, Failure> {
         let repo = self.remote.repo.clone();
-        let (height, _) = self.land_pack(pack, |pack| Op::Stage { repo, pack })?;
-        Ok(height)
-    }
-
-    fn land_push(&self, request: &[u8], pack: Option<&[u8]>) -> Result<Vec<u8>, String> {
-        let push = |pack| Op::Push {
-            repo: self.remote.repo.clone(),
-            request: request.to_vec(),
-            pack,
+        let op = match pack {
+            Some(pack) if moves.is_empty() => Op::Stage { repo, pack },
+            pack => Op::Push {
+                repo,
+                request: commands_of(shallow, moves),
+                pack,
+            },
         };
-        let landed = match pack {
-            Some(pack) => self.land_pack(pack, |pack| push(Some(pack))),
-            None => self.land(&push(None)),
-        };
-        let (_, report) = landed.map_err(|failure| failure.to_string())?;
-        Ok(report)
+        let landed = self.node.land(&self.remote.program, &op);
+        let (height, report) = self.runtime.block_on(landed)?;
+        Ok(Landed {
+            height,
+            refs: reported(moves, &report)?,
+        })
     }
 }
 
-enum Taken {
-    Nothing,
-
-    Whole(Vec<u8>),
-
-    Spooled(tempfile::TempDir, u64),
+fn in_runs(
+    mut run: impl FnMut(&Op) -> Result<(u64, Received), Failure>,
+    repo: &str,
+    shallow: &[Oid],
+    moves: &[RefCommand],
+    pack: Option<Blob>,
+) -> Result<Landed, Failure> {
+    let named = |oid: &Oid| (!oid.is_zero()).then(|| oid.to_hex());
+    let mut pack = pack.map(|pack| PackFrom { pack, from: 0 });
+    let mut landed = Landed {
+        height: 0,
+        refs: Vec::with_capacity(moves.len()),
+    };
+    loop {
+        let left = moves.get(landed.refs.len()..).unwrap_or_default();
+        let op = Op::Receive {
+            repo: repo.to_owned(),
+            pack: pack.clone(),
+            shallow: shallow.iter().map(Oid::to_hex).collect(),
+            refs: left
+                .iter()
+                .map(|command| RefMove {
+                    name: command.name.clone(),
+                    old: named(&command.old),
+                    new: named(&command.new),
+                })
+                .collect(),
+        };
+        let (height, received) = match run(&op) {
+            Err(failure) if !landed.refs.is_empty() => {
+                let why = failure.to_string().into_bytes();
+                let left = left.iter();
+                let unmoved = left.map(|command| (command.name.clone(), Err(why.clone())));
+                landed.refs.extend(unmoved);
+                return Ok(landed);
+            }
+            ran => ran?,
+        };
+        landed.height = height;
+        landed.refs.extend(received.refs.into_iter().map(|decided| {
+            let status = match decided.refused {
+                Some(why) => Err(why.into_bytes()),
+                None => Ok(()),
+            };
+            (decided.name, status)
+        }));
+        if let Some(from) = received.next {
+            pack = pack.map(|pack| PackFrom { from, ..pack });
+            continue;
+        }
+        if landed.refs.len() >= moves.len() {
+            return Ok(landed);
+        }
+        pack = None;
+    }
 }
 
-fn take(input: &mut impl BufRead) -> Result<Taken, String> {
-    let mut head = Vec::new();
-    input
-        .by_ref()
-        .take(SLICE as u64 + 1)
-        .read_to_end(&mut head)
-        .map_err(io)?;
-    let count = head
-        .get(8..12)
-        .map(|count| u32::from_be_bytes(count.try_into().expect("4 bytes")));
-    if count == Some(0) {
-        return Ok(Taken::Nothing);
-    }
-    if head.len() <= SLICE {
-        return Ok(Taken::Whole(head));
-    }
+fn take(input: &mut impl BufRead) -> Result<Option<(tempfile::TempDir, u64)>, String> {
     let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
     let mut file =
         std::fs::File::create(dir.path().join("git.pack")).map_err(|error| error.to_string())?;
+    let mut head = Vec::new();
+    input.by_ref().take(12).read_to_end(&mut head).map_err(io)?;
     file.write_all(&head).map_err(io)?;
     let rest = std::io::copy(input, &mut file).map_err(io)?;
-    Ok(Taken::Spooled(dir, head.len() as u64 + rest))
+    let is_empty = head.get(8..12) == Some(&[0; 4]);
+    Ok((!is_empty).then(|| (dir, head.len() as u64 + rest)))
 }
 
-fn commands_of(shallow: &[Oid], moves: &[(Oid, Oid, &[u8])], capabilities: &[u8]) -> Vec<u8> {
+fn commands_of(shallow: &[Oid], moves: &[RefCommand]) -> Vec<u8> {
     let mut request = Vec::new();
     for id in shallow {
         pktline::push(&mut request, format!("shallow {id}").as_bytes());
     }
-    for (at, (old, new, name)) in moves.iter().enumerate() {
-        let mut line = format!("{old} {new} ").into_bytes();
-        line.extend_from_slice(name);
+    for (at, command) in moves.iter().enumerate() {
+        let mut line = format!("{} {} ", command.old, command.new).into_bytes();
+        line.extend_from_slice(&command.name);
         if at == 0 {
-            line.push(0);
-            line.extend_from_slice(capabilities);
+            line.extend_from_slice(b"\0report-status");
         }
         pktline::push(&mut request, &line);
     }
@@ -356,15 +385,31 @@ fn commands_of(shallow: &[Oid], moves: &[(Oid, Oid, &[u8])], capabilities: &[u8]
     request
 }
 
-fn report_lines(report: &[u8]) -> Vec<String> {
-    gitcore::wire::pktline::Reader::new(report)
+fn reported(moves: &[RefCommand], report: &[u8]) -> Result<Vec<RefStatus>, Failure> {
+    let lines: Vec<&[u8]> = pktline::Reader::new(report)
         .filter_map(|pkt| match pkt {
-            Ok(gitcore::wire::pktline::Pkt::Data(line)) => {
-                Some(String::from_utf8_lossy(pktline::strip_newline(line)).into_owned())
-            }
+            Ok(pktline::Pkt::Data(line)) => Some(pktline::strip_newline(line)),
             _ => None,
         })
-        .collect()
+        .collect();
+    let unpacked = lines.iter().find_map(|line| line.strip_prefix(b"unpack "));
+    if let Some(why) = unpacked.filter(|said| *said != b"ok") {
+        let why = String::from_utf8_lossy(why);
+        return Err(Failure::Refused(Refusal::new(reason::INVALID_INPUT, why)));
+    }
+    let refs = moves.iter().map(|command| {
+        let ok = [&b"ok "[..], &command.name].concat();
+        let ng = [&b"ng "[..], &command.name, b" "].concat();
+        let status = lines
+            .iter()
+            .find_map(|line| match line.strip_prefix(&ng[..]) {
+                Some(why) => Some(Err(why.to_vec())),
+                None => (*line == ok).then_some(Ok(())),
+            });
+        let unsaid = || Err(b"forge's report does not name it".to_vec());
+        (command.name.clone(), status.unwrap_or_else(unsaid))
+    });
+    Ok(refs.collect())
 }
 
 fn descendants(old: &str, new: &str) -> HashSet<String> {
@@ -454,6 +499,7 @@ impl Graph {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::forge::RefDecided;
 
     fn graph() -> Graph {
         Graph::from_lines("e m\nm c d\nd x\nx b\nc b\nb a\na\n")
@@ -479,29 +525,126 @@ mod tests {
         assert_eq!(graph.first_parents_from("x", "e", &from_x), ["m"]);
     }
 
-    #[test]
-    fn a_step_names_its_move_and_the_report_reads_back() {
-        let zero = Hash::Sha1.zero();
-        let one = Oid::from_hex(Hash::Sha1, "1".repeat(40)).unwrap();
-        let request = commands_of(&[], &[(zero, one, b"refs/heads/main")], b"report-status");
-        let parsed = parse_request(&request, Hash::Sha1).unwrap();
-        assert_eq!(parsed.commands[0].new, one);
-        assert!(parsed.has_capability(b"report-status"));
-        let report = report_status(None, &[(b"refs/heads/main".to_vec(), Ok(()))], false);
-        assert_eq!(report_lines(&report), ["unpack ok", "ok refs/heads/main"]);
+    fn oid(digit: &str) -> Oid {
+        Oid::from_hex(Hash::Sha1, digit.repeat(40)).unwrap()
+    }
+
+    fn command(old: Oid, new: Oid, name: &str) -> RefCommand {
+        RefCommand {
+            old,
+            new,
+            name: name.into(),
+        }
     }
 
     #[test]
-    fn a_shallow_clones_boundary_lines_go_to_forge_with_every_move() {
-        let zero = Hash::Sha1.zero();
-        let one = Oid::from_hex(Hash::Sha1, "1".repeat(40)).unwrap();
-        let two = Oid::from_hex(Hash::Sha1, "2".repeat(40)).unwrap();
-        let moves = [(zero, one, b"refs/heads/main".as_slice())];
-        let request = commands_of(&[two], &moves, b"report-status");
+    fn a_push_to_a_forge_that_takes_it_whole_reads_back_and_so_does_its_report() {
+        let moves = [
+            command(oid("0"), oid("1"), "refs/heads/main"),
+            command(oid("3"), oid("0"), "refs/heads/main-old"),
+        ];
+        let request = commands_of(&[oid("2")], &moves);
         let parsed = parse_request(&request, Hash::Sha1).unwrap();
-        assert_eq!(parsed.shallow, [two]);
-        assert_eq!(parsed.commands[0].new, one);
-        let step = commands_of(&parsed.shallow, &moves, b"report-status");
-        assert_eq!(step, request);
+        assert_eq!(parsed.shallow, [oid("2")]);
+        assert_eq!(parsed.commands, moves);
+        assert!(parsed.has_capability(b"report-status"));
+        let said = vec![
+            (moves[0].name.clone(), Ok(())),
+            (moves[1].name.clone(), Err(b"it is protected".to_vec())),
+        ];
+        let report = report_status(None, &said, false);
+        assert_eq!(reported(&moves, &report).unwrap(), said);
+    }
+
+    #[test]
+    fn a_pack_such_a_forge_refuses_fails_the_push_with_its_reason() {
+        let moves = [command(oid("0"), oid("1"), "refs/heads/main")];
+        let unsaid = b"n/a (unpacker error)".to_vec();
+        let refused = vec![(moves[0].name.clone(), Err(unsaid))];
+        let report = report_status(Some(b"an object is too large"), &refused, false);
+        let Err(Failure::Refused(refusal)) = reported(&moves, &report) else {
+            panic!("a refused pack is a refused push");
+        };
+        assert_eq!(refusal.sentence, "an object is too large");
+    }
+
+    fn decided(name: &str, refused: Option<&str>) -> RefDecided {
+        RefDecided {
+            name: name.into(),
+            refused: refused.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn a_part_goes_on_from_where_forge_ended_and_the_refs_a_run_left_go_again_without_it() {
+        let moves = [
+            command(oid("0"), oid("1"), "refs/heads/a"),
+            command(oid("2"), oid("0"), "refs/heads/b"),
+            command(oid("3"), oid("4"), "refs/heads/c"),
+        ];
+        let mut answers = vec![
+            (Vec::new(), Some(700)),
+            (vec![decided("refs/heads/a", None)], None),
+            (
+                vec![
+                    decided("refs/heads/b", Some("it is protected")),
+                    decided("refs/heads/c", None),
+                ],
+                None,
+            ),
+        ]
+        .into_iter();
+        let mut asked = Vec::new();
+        let run = |op: &Op| {
+            let Op::Receive {
+                pack,
+                shallow,
+                refs,
+                ..
+            } = op
+            else {
+                panic!("{op:?}");
+            };
+            assert_eq!(*shallow, [oid("5").to_hex()]);
+            asked.push((pack.as_ref().map(|pack| pack.from), refs.len()));
+            let (refs, next) = answers.next().unwrap();
+            Ok((asked.len() as u64, Received { refs, next }))
+        };
+        let pack = Blob::Sha256("ab".into());
+        let landed = in_runs(run, "app", &[oid("5")], &moves, Some(pack)).unwrap();
+        assert_eq!(landed.height, 3);
+        assert_eq!(
+            landed.refs,
+            [
+                (moves[0].name.clone(), Ok(())),
+                (moves[1].name.clone(), Err(b"it is protected".to_vec())),
+                (moves[2].name.clone(), Ok(())),
+            ]
+        );
+        assert_eq!(asked, [(Some(0), 3), (Some(700), 3), (None, 2)]);
+    }
+
+    #[test]
+    fn a_push_that_breaks_after_a_ref_moved_says_which_did_and_one_that_moved_none_fails() {
+        let moves = [
+            command(oid("0"), oid("1"), "refs/heads/a"),
+            command(oid("0"), oid("1"), "refs/heads/b"),
+        ];
+        let gone = || Failure::Host("the node is gone".into());
+        let mut answers = vec![Ok(vec![decided("refs/heads/a", None)]), Err(gone())].into_iter();
+        let run = |_: &Op| {
+            let refs = answers.next().unwrap()?;
+            Ok((1, Received { refs, next: None }))
+        };
+        let landed = in_runs(run, "app", &[], &moves, None).unwrap();
+        assert_eq!(landed.refs[0].1, Ok(()));
+        let left = landed.refs[1].1.clone().unwrap_err();
+        assert!(
+            String::from_utf8(left)
+                .unwrap()
+                .contains("the node is gone")
+        );
+        let broken = in_runs(|_: &Op| Err(gone()), "app", &[], &moves, None);
+        assert!(matches!(broken, Err(Failure::Host(_))));
     }
 }

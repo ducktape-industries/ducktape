@@ -81,7 +81,7 @@ impl<'a> Request<'a> {
             scheme: scheme.scheme(),
             key: node.key(),
         });
-        let asked: Asked = node
+        let (_, asked): (u64, Asked) = node
             .returned(node.identity(), &ask_to_join(scheme, &asker.hello()))
             .await
             .map_err(unasked)?;

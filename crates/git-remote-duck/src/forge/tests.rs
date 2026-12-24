@@ -97,12 +97,54 @@ fn each_query_and_op_is_one_forge_takes_and_reads_back_the_same() {
             request: Vec::new(),
             pack: None,
         },
+        Op::Receive {
+            repo: repo(),
+            pack: Some(PackFrom {
+                pack: Blob::from(BlobId::Sha256([7; 32])),
+                from: 12,
+            }),
+            shallow: vec!["aa".into()],
+            refs: vec![RefMove {
+                name: vec![b'r', 0xff],
+                old: None,
+                new: Some("bb".into()),
+            }],
+        },
     ];
     for op in ops {
         let said = serde_json::to_value(&op).unwrap();
         let heard = forge.decode_op(&forge.encode_op(&said).unwrap()).unwrap();
         assert_eq!(serde_json::from_value::<Op>(heard).unwrap(), op);
     }
+}
+
+#[test]
+fn what_a_receive_returns_reads() {
+    let forge = carried(include_str!("forge.schema"));
+    let said = json!({
+        "refs": [
+            { "name": "72ff", "refused": null },
+            { "name": "73", "refused": "it is protected" },
+        ],
+        "next": 700,
+    });
+    let returns = forge.returns.as_ref().unwrap();
+    let (_, of) = returns.iter().find(|(op, _)| op == "Receive").unwrap();
+    let output = borsh_json::encode(&forge.schema, of, "returned", &said).unwrap();
+    let op = Op::Receive {
+        repo: "app".into(),
+        pack: None,
+        shallow: Vec::new(),
+        refs: Vec::new(),
+    };
+    let payload = forge
+        .encode_op(&serde_json::to_value(&op).unwrap())
+        .unwrap();
+    let mut told = forge.returned("forge", &payload, &output);
+    let received: Received = serde_json::from_value(told["returned"].take()).unwrap();
+    assert_eq!(received.next, Some(700));
+    assert_eq!(received.refs[0].name, [b'r', 0xff]);
+    assert_eq!(received.refs[1].refused.as_deref(), Some("it is protected"));
 }
 
 #[test]

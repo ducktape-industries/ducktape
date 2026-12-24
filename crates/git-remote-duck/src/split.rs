@@ -1,5 +1,5 @@
-// git's push pack as packs that each fit a part, split at object boundaries, so forge admits
-// each one with every object it names held.
+// git's push pack as packs that each fit a part: each entry comes after every object it names and
+// after the base of its delta, which it names by its id, so forge admits them one by one.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, HashMap};

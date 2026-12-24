@@ -97,7 +97,7 @@ fn verify_checksum(bytes: &[u8], hash: Hash) -> Result<&[u8]> {
 }
 
 fn parse_header(body: &[u8]) -> Result<usize> {
-    let has_header = body.len() >= 12;
+    let has_header = body.len() >= FIRST_ENTRY;
     if !has_header {
         return Err(Error::Truncated);
     }
@@ -146,7 +146,7 @@ impl<'a> Cursor<'a> {
 fn parse_entries(body: &[u8], count: usize, hash: Hash, limits: &Limits) -> Result<Vec<Entry>> {
     let mut cursor = Cursor {
         bytes: body,
-        pos: 12,
+        pos: FIRST_ENTRY,
     };
     // grown as entries are read: the header only claims the count
     let mut entries = Vec::new();
@@ -190,6 +190,48 @@ fn parse_entries(body: &[u8], count: usize, hash: Hash, limits: &Limits) -> Resu
         return Err(Error::BadPackHeader);
     }
     Ok(entries)
+}
+
+pub(crate) fn unchecked_body(pack: &[u8], hash: Hash) -> Result<&[u8]> {
+    let end = pack
+        .len()
+        .checked_sub(hash.size())
+        .ok_or(Error::Truncated)?;
+    let body = &pack[..end];
+    parse_header(body)?;
+    Ok(body)
+}
+
+pub(crate) const FIRST_ENTRY: usize = 12;
+
+pub(crate) enum Made {
+    Whole(Kind),
+    From(Oid),
+}
+
+// An entry as its header tells it, before a byte of it is inflated.
+pub(crate) struct Opened {
+    pub made: Made,
+    pub size: usize,
+    pub stream: usize,
+}
+
+pub(crate) fn open(entries: &[u8], at: usize, hash: Hash) -> Result<Opened> {
+    let mut cursor = Cursor {
+        bytes: entries,
+        pos: at,
+    };
+    let (type_code, size) = read_entry_header(&mut cursor)?;
+    let made = match type_code {
+        OFS_DELTA => return Err(Error::BaseByOffset),
+        REF_DELTA => Made::From(Oid::from_bytes(hash, cursor.take(hash.size())?)?),
+        other => Made::Whole(kind_from_code(other).ok_or(Error::UnknownObjectKind)?),
+    };
+    Ok(Opened {
+        made,
+        size,
+        stream: cursor.pos,
+    })
 }
 
 pub fn stored(entry: &[u8], hash: Hash, max_object_size: usize) -> Result<Stored> {

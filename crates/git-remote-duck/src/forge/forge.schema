@@ -379,6 +379,11 @@
        10,
        "Stage",
        "Op__Stage"
+      ],
+      [
+       58,
+       "Receive",
+       "Op__Receive"
       ]
      ]
     }
@@ -427,6 +432,33 @@
    }
   ],
   [
+   "Op__Receive",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "repo",
+        "String"
+       ],
+       [
+        "pack",
+        "Option<PackFrom>"
+       ],
+       [
+        "shallow",
+        "Vec<String>"
+       ],
+       [
+        "refs",
+        "Vec<RefMove>"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
    "Op__Stage",
    {
     "struct": {
@@ -460,6 +492,26 @@
        1,
        "Some",
        "BlobId"
+      ]
+     ]
+    }
+   }
+  ],
+  [
+   "Option<PackFrom>",
+   {
+    "enum": {
+     "tag_width": 1,
+     "variants": [
+      [
+       0,
+       "None",
+       "()"
+      ],
+      [
+       1,
+       "Some",
+       "PackFrom"
       ]
      ]
     }
@@ -502,6 +554,45 @@
        "u32"
       ]
      ]
+    }
+   }
+  ],
+  [
+   "Option<u64>",
+   {
+    "enum": {
+     "tag_width": 1,
+     "variants": [
+      [
+       0,
+       "None",
+       "()"
+      ],
+      [
+       1,
+       "Some",
+       "u64"
+      ]
+     ]
+    }
+   }
+  ],
+  [
+   "PackFrom",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "pack",
+        "BlobId"
+       ],
+       [
+        "from",
+        "u64"
+       ]
+      ]
+     }
     }
    }
   ],
@@ -807,6 +898,67 @@
    }
   ],
   [
+   "Received",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "refs",
+        "Vec<RefDecided>"
+       ],
+       [
+        "next",
+        "Option<u64>"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "RefDecided",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "name",
+        "Vec<u8>"
+       ],
+       [
+        "refused",
+        "Option<String>"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "RefMove",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "name",
+        "Vec<u8>"
+       ],
+       [
+        "old",
+        "Option<String>"
+       ],
+       [
+        "new",
+        "Option<String>"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
    "Reply",
    {
     "enum": {
@@ -1035,7 +1187,12 @@
    {
     "struct": {
      "fields": {
-      "named_fields": []
+      "named_fields": [
+       [
+        "Receive",
+        "Received"
+       ]
+      ]
      }
     }
    }
@@ -1381,6 +1538,32 @@
    {
     "sequence": {
      "elements": "QueuedCommit",
+     "length_range": {
+      "end": 4294967295,
+      "start": 0
+     },
+     "length_width": 4
+    }
+   }
+  ],
+  [
+   "Vec<RefDecided>",
+   {
+    "sequence": {
+     "elements": "RefDecided",
+     "length_range": {
+      "end": 4294967295,
+      "start": 0
+     },
+     "length_width": 4
+    }
+   }
+  ],
+  [
+   "Vec<RefMove>",
+   {
+    "sequence": {
+     "elements": "RefMove",
      "length_range": {
       "end": 4294967295,
       "start": 0

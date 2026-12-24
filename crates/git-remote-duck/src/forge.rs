@@ -86,6 +86,39 @@ pub enum Op {
         request: Vec<u8>,
         pack: Option<Blob>,
     },
+    Receive {
+        repo: String,
+        pack: Option<PackFrom>,
+        shallow: Vec<String>,
+        refs: Vec<RefMove>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackFrom {
+    pub pack: Blob,
+    pub from: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefMove {
+    #[serde(with = "hexed")]
+    pub name: Vec<u8>,
+    pub old: Option<String>,
+    pub new: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Received {
+    pub refs: Vec<RefDecided>,
+    pub next: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefDecided {
+    #[serde(with = "hexed")]
+    pub name: Vec<u8>,
+    pub refused: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

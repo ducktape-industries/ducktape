@@ -256,22 +256,28 @@ impl Node {
         self.landed(program, payload).await
     }
 
-    pub async fn returned<R>(&self, program: &str, op: &impl Serialize) -> Result<R, Failure>
-    where
-        R: DeserializeOwned,
-    {
-        let payload = self.encoded(program, op).await?;
-        let (_, output) = self.landed(program, payload.clone()).await?;
-        let interface = self.interface(program).await?;
-        let mut answer = interface.returned(program, &payload, &output);
-        serde_json::from_value(answer["returned"].take())
-            .map_err(|error| Failure::Host(format!("what program {program} returned: {error}")))
-    }
-
     async fn landed(&self, program: &str, payload: Vec<u8>) -> Result<(u64, Vec<u8>), Failure> {
         let frame = self.frame(program, payload).await?;
         let (height, receipt) = self.client.land(&frame).await.map_err(failure)?;
         Ok((height, applied(receipt.outcome)?))
+    }
+
+    pub async fn returned<R>(&self, program: &str, op: &impl Serialize) -> Result<(u64, R), Failure>
+    where
+        R: DeserializeOwned,
+    {
+        let payload = self.encoded(program, op).await?;
+        let (height, output) = self.landed(program, payload.clone()).await?;
+        let interface = self.interface(program).await?;
+        let mut answer = interface.returned(program, &payload, &output);
+        let returned = serde_json::from_value(answer["returned"].take())
+            .map_err(|error| Failure::Host(format!("what program {program} returned: {error}")))?;
+        Ok((height, returned))
+    }
+
+    pub async fn takes(&self, program: &str, op: &impl Serialize) -> Result<bool, Failure> {
+        let interface = self.interface(program).await?;
+        Ok(interface.encode_op(&spoken(op)?).is_ok())
     }
 }
 

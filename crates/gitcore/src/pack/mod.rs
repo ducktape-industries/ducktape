@@ -5,6 +5,8 @@ mod read;
 mod write;
 
 pub use delta::apply as apply_delta;
+pub(crate) use delta::result_size;
+pub(crate) use read::{FIRST_ENTRY, Made, inflate, open, unchecked_body};
 pub use read::{Indexed, Stored, index, read, standalone, stored};
 pub use write::{PackWriter, entry, write};
 

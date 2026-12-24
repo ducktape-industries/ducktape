@@ -3,7 +3,7 @@
 use crate::error::{Error, Result};
 use crate::object::{Commit, Kind, Mode, Object, Tag, Tree};
 use crate::oid::{Hash, Oid};
-use crate::pack::{self, Limits};
+use crate::pack::{self, Limits, Made};
 use crate::store::{Link, Objects, WriteObjects};
 use crate::walk::{Verdict, is_ancestor};
 use crate::wire::receive::{RefCommand, parse_request, report_status};
@@ -28,28 +28,7 @@ pub fn admit_pack_with_boundaries<S: WriteObjects + ?Sized>(
     let objects = pack::read(pack, hash, limits, |id| store.get(id))?;
     let mut held: BTreeSet<Oid> = objects.iter().map(|(id, _)| *id).collect();
     for (id, object) in &objects {
-        let right_hash = id.hash() == hash;
-        if !right_hash {
-            return Err(Error::WrongHash {
-                expected: hash,
-                actual: id.hash(),
-            });
-        }
-        for referenced in references(object, hash)? {
-            if held.contains(&referenced) {
-                continue;
-            }
-            if store.has(&referenced)? {
-                held.insert(referenced);
-                continue;
-            }
-            let named_shallow = shallow.contains(id);
-            let at_named_boundary =
-                named_shallow && parents_of(object, hash)?.contains(&referenced);
-            if !at_named_boundary {
-                return Err(Error::MissingObject(referenced));
-            }
-        }
+        connected(store, &mut held, shallow, id, object)?;
     }
     let mut stored = Vec::with_capacity(objects.len());
     for (id, object) in objects {
@@ -57,6 +36,108 @@ pub fn admit_pack_with_boundaries<S: WriteObjects + ?Sized>(
         stored.push(id);
     }
     Ok(stored)
+}
+
+// What one run took of a pack, and the byte the next one goes on from.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Taken {
+    pub stored: Vec<Oid>,
+    pub next: Option<usize>,
+}
+
+pub fn take_pack<S: WriteObjects + ?Sized>(
+    store: &mut S,
+    pack: &[u8],
+    from: usize,
+    shallow: &BTreeSet<Oid>,
+    hash: Hash,
+    limits: &Limits,
+) -> Result<Taken> {
+    let entries = pack::unchecked_body(pack, hash)?;
+    let mut held = BTreeSet::new();
+    let mut stored = Vec::new();
+    let mut at = from.max(pack::FIRST_ENTRY);
+    let past_the_end = at > entries.len();
+    if past_the_end {
+        return Err(Error::Truncated);
+    }
+    while at < entries.len() {
+        match take_entry(store, entries, at, &mut held, shallow, hash, limits) {
+            Ok((id, end)) => {
+                stored.push(id);
+                at = end;
+            }
+            Err(Error::CapReached) => {
+                return Ok(Taken {
+                    stored,
+                    next: Some(at),
+                });
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(Taken { stored, next: None })
+}
+
+fn take_entry<S: WriteObjects + ?Sized>(
+    store: &mut S,
+    entries: &[u8],
+    at: usize,
+    held: &mut BTreeSet<Oid>,
+    shallow: &BTreeSet<Oid>,
+    hash: Hash,
+    limits: &Limits,
+) -> Result<(Oid, usize)> {
+    let opened = pack::open(entries, at, hash)?;
+    let too_large = opened.size > limits.max_object_size;
+    if too_large {
+        return Err(Error::ObjectTooLarge);
+    }
+    let is_whole = matches!(opened.made, Made::Whole(_));
+    if is_whole {
+        store.may_make(opened.size)?;
+    }
+    store.may_inflate(opened.size)?;
+    let (bytes, consumed) = pack::inflate(&entries[opened.stream..], opened.size)?;
+    let object = match opened.made {
+        Made::Whole(kind) => Object::new(kind, bytes),
+        Made::From(base) => {
+            store.may_make(pack::result_size(&bytes)?)?;
+            let base = store.get(&base)?.ok_or(Error::MissingBase(base))?;
+            let body = pack::apply_delta(&base.body, &bytes, limits.max_object_size)?;
+            Object::new(base.kind, body)
+        }
+    };
+    let id = object.id(hash)?;
+    connected(store, held, shallow, &id, &object)?;
+    store.keep(id, object)?;
+    held.insert(id);
+    Ok((id, opened.stream + consumed))
+}
+
+fn connected<S: Objects + ?Sized>(
+    store: &S,
+    held: &mut BTreeSet<Oid>,
+    shallow: &BTreeSet<Oid>,
+    id: &Oid,
+    object: &Object,
+) -> Result<()> {
+    let hash = id.hash();
+    for referenced in references(object, hash)? {
+        if held.contains(&referenced) {
+            continue;
+        }
+        if store.has(&referenced)? {
+            held.insert(referenced);
+            continue;
+        }
+        let named_shallow = shallow.contains(id);
+        let at_named_boundary = named_shallow && parents_of(object, hash)?.contains(&referenced);
+        if !at_named_boundary {
+            return Err(Error::MissingObject(referenced));
+        }
+    }
+    Ok(())
 }
 
 fn parents_of(object: &Object, hash: Hash) -> Result<Vec<Oid>> {
@@ -149,7 +230,7 @@ pub fn apply_commands<S: Objects + ?Sized>(
     for command in commands {
         let first = seen.insert(&command.name);
         let decision = if first {
-            decide(store, current_refs, command, policy, cap)?
+            decide(store, current_refs.get(&command.name), command, policy, cap)?
         } else {
             Err(Refusal::Duplicate)
         };
@@ -158,9 +239,9 @@ pub fn apply_commands<S: Objects + ?Sized>(
     Ok(decided)
 }
 
-fn decide<S: Objects + ?Sized>(
+pub fn decide<S: Objects + ?Sized>(
     store: &S,
-    current_refs: &BTreeMap<Vec<u8>, Oid>,
+    current: Option<&Oid>,
     command: &RefCommand,
     policy: &Policy,
     cap: usize,
@@ -173,7 +254,6 @@ fn decide<S: Objects + ?Sized>(
     if only_merges_move_it {
         return Ok(Err(Refusal::MovedOnlyByMerges));
     }
-    let current = current_refs.get(&command.name);
     let old_matches = match current {
         Some(id) => *id == command.old,
         None => command.old.is_zero(),

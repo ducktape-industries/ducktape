@@ -2,8 +2,8 @@
 
 git as a library over one `Objects` trait: objects, packs (read, delta, write), walks,
 diffs, three-way tree and text merges, and the server side of the wire
-(receive-pack verification, upload-pack). A program that holds repositories links it into
-its wasm, and `git-remote-duck` into the helper git runs.
+(receive-pack verification, a pack taken whole or a run at a time, upload-pack). A program that
+holds repositories links it into its wasm, and `git-remote-duck` into the helper git runs.
 
 A file both sides changed is merged between the base lines both kept. Where equal lines stand
 around an edit, a diff can place it at more than one line, so an addition both sides made may
@@ -29,3 +29,12 @@ questions without reading one object.
 A question that walks a history more than once (`walk::apart`, `walk::squash_base`) reads
 through `walk::ReadOnce`, so it asks for each commit once. A caller asking several questions of
 the same histories hands them all one `ReadOnce`.
+
+A store takes a pack in one of two ways. `server::push` and `server::admit_pack` take it whole, in
+any order, and check it before they store any of it. `server::take_pack` takes its entries one by
+one from a byte on, until the store answers `CapReached`, and says at which byte the next call
+goes on. It asks the store before each piece of work on an entry: to inflate so many bytes
+(`WriteObjects::may_inflate`), to make an object of so many (`may_make`), to read a delta's base,
+and to keep the object (`keep`). A store that has kept nothing yet in a run refuses none, so each
+run gets on. The next call knows of the entries before that byte only the objects they stored, so
+each entry comes after every object it names and after its delta's base, which it names by its id.

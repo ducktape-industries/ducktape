@@ -56,6 +56,12 @@ pub fn apply(base: &[u8], delta: &[u8], max_result_size: usize) -> Result<Vec<u8
     Ok(out)
 }
 
+pub(crate) fn result_size(delta: &[u8]) -> Result<usize> {
+    let mut cursor = 0;
+    read_size(delta, &mut cursor)?;
+    read_size(delta, &mut cursor)
+}
+
 fn read_size(delta: &[u8], cursor: &mut usize) -> Result<usize> {
     let mut value: usize = 0;
     let mut shift = 0;
