@@ -3513,9 +3513,16 @@ the state it opened on: an earlier process may have deleted what blocks before t
 released, or the node that gave the state never sent it. The node renews
 the hold at its tip once half that window has passed and logs
 `blobs_retained` when its first hold opens, or `blobs_retained_from_later`. A hold
-it lost it asks for again as the network finalizes a block, so a node that stands
-still over a blob, or re-adopts a state, gets its hold back too. While
-a hold is open, the source keeps the bytes of each blob a block above the
+it lost it asks for again as the network finalizes a block or a member's link moves, so a
+node that stands still over a blob, re-adopts a state or is too far behind to hear of
+new blocks gets its hold back too. A join holds too (`noded::retain::joining`), and so
+does a node that takes its state anew before it runs: the blocks after that state read
+blobs the source releases while the node still takes it. It has no height to name yet,
+so it names 0, every blob the source still has, reads the source's head only once the
+source has answered, and asks for a hold it lost with each later head. It logs
+`join_blobs_retained`, or `join_blobs_unretained` where the source refuses or does not
+answer, and goes on either way.
+While a hold is open, the source keeps the bytes of each blob a block above the
 hold's height releases and still answers them on `/v1/blobs`, though no
 program holds them.
 

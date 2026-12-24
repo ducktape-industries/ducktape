@@ -120,8 +120,8 @@ impl HoldSource for Answers {
     }
 }
 
-#[tokio::test]
-async fn a_node_that_stands_still_asks_again_for_a_hold_it_lost_as_its_network_goes_on() {
+/// A node whose source did not answer its hold, and answers the one it asks for after `wakes`.
+async fn asks_again_after(wakes: impl FnOnce(&watch::Sender<u64>, &watch::Sender<u64>)) {
     let heights = futures::stream::pending().boxed();
     let held = BlobsHeld {
         reaches: None,
@@ -136,6 +136,7 @@ async fn a_node_that_stands_still_asks_again_for_a_hold_it_lost_as_its_network_g
     };
     let (_stands, tips) = watch::channel(TIP);
     let (goes_on, finalized) = watch::channel(TIP);
+    let (links, moves) = watch::channel(0);
     let (tell, mut told) = mpsc::unbounded_channel();
     let tell = |holding: Holding<'_>| {
         let said = match holding {
@@ -146,11 +147,21 @@ async fn a_node_that_stands_still_asks_again_for_a_hold_it_lost_as_its_network_g
     };
     let script = async {
         assert_eq!(told.recv().await, Some(None), "the source did not answer");
-        goes_on.send(TIP + 1).unwrap();
+        wakes(&goes_on, &links);
         assert_eq!(told.recv().await, Some(Some(TIP)));
     };
     tokio::select! {
-        () = super::held_from(holder, tips, finalized, tell) => panic!("the network went on"),
+        () = super::held_from(holder, tips, finalized, moves, tell) => panic!("the network went on"),
         () = script => {}
     }
+}
+
+#[tokio::test]
+async fn a_node_that_stands_still_asks_again_for_a_hold_it_lost_as_its_network_goes_on() {
+    asks_again_after(|goes_on, _| goes_on.send(TIP + 1).unwrap()).await;
+}
+
+#[tokio::test]
+async fn a_node_that_hears_of_no_block_asks_again_for_a_hold_it_lost_as_a_members_link_moves() {
+    asks_again_after(|_, links| links.send(1).unwrap()).await;
 }

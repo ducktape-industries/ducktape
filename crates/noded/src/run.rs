@@ -509,18 +509,21 @@ async fn adopt<E: Context>(
     };
     let placing =
         crate::snapshot::Placing::new(member.clone(), workspace.dir(), workspace.runtime_dir());
-    let exchange = crate::exchange::Synced::at(member, identity, workspace, status.time);
+    let exchange = crate::exchange::Synced::at(member, identity.clone(), workspace, status.time);
     let kept = source.kept().map_err(crate::node_halo::halo_failed)?;
     let listed = source.listed();
-    adopted(
-        context,
-        workspace,
-        &descriptor,
-        &kept,
-        &listed,
-        exchange,
-        placing,
-    )
+    let network = descriptor.id();
+    crate::retain::joining(exchange, &identity, &network, |exchange| {
+        adopted(
+            context,
+            workspace,
+            &descriptor,
+            &kept,
+            &listed,
+            exchange,
+            placing,
+        )
+    })
     .await
 }
 

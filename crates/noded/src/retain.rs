@@ -1,9 +1,10 @@
 // A follower holds at its source the blobs released past the tip it held from, and a halo node those
 // its placed reads name. A hold is signed by the node's key, admitted for a member or a node the halo
 // role places a slot on, and lapses once its anchor leaves the window; its node renews it, and takes
-// one it lost again as its network goes on, whether or not it does itself. Any account can have such a
-// node, so `blob::Retention` bounds what all holds keep, not who may take one.
+// one it lost again as its network goes on or a member's link moves, whether or not it goes on itself.
+// Any account can have such a node, so `blob::Retention` bounds what all holds keep, not who may take one.
 
+mod joining;
 #[cfg(test)]
 mod tests;
 
@@ -11,6 +12,7 @@ use std::sync::Arc;
 
 use abi::carrier;
 use abi::{Origin, Refusal, reason};
+use blob::service::Source as _;
 use bytes::Bytes;
 use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::ed25519::PublicKey;
@@ -21,6 +23,8 @@ use crate::turns::Asker;
 use crate::{Context, Daemon};
 use node_client::{HoldSource, Holder, Holding, Wanted};
 use tokio::sync::watch;
+
+pub(crate) use joining::joining;
 
 pub(crate) struct Admitted {
     pub(crate) from: u64,
@@ -170,24 +174,47 @@ pub(crate) async fn hold<E: Context>(daemon: Arc<Daemon<E>>, source: Source) {
         }
     };
     let finalized = daemon.finalized.clone();
-    held_from(holder, daemon.tips.subscribe(), finalized, told).await;
+    held_from(
+        holder,
+        daemon.tips.subscribe(),
+        finalized,
+        source.moves(),
+        told,
+    )
+    .await;
 }
 
-/// Holds from this node's own tip, and asks for a hold it lost as the network finalizes a block: the
-/// tip stands still while the node waits for a blob or takes a state over, and it needs its hold then.
+/// Holds from this node's own tip, and asks for a hold it lost as the network finalizes a block or a
+/// member's link moves: the tip stands still while the node waits for a blob or takes a state over, a
+/// node epochs behind hears of no block finalized, and it needs its hold then.
 async fn held_from<S: HoldSource>(
     holder: Holder<'_, S>,
     tips: watch::Receiver<u64>,
     finalized: watch::Receiver<u64>,
+    mut moves: watch::Receiver<u64>,
     told: impl FnMut(Holding<'_>),
 ) {
-    let wanted = |finalized: &u64| {
+    let (woken, wakes) = watch::channel(());
+    let mut goes_on = finalized.clone();
+    let waking = async move {
+        loop {
+            let changed = tokio::select! {
+                changed = goes_on.changed() => changed,
+                changed = moves.changed() => changed,
+            };
+            if changed.is_err() {
+                return;
+            }
+            woken.send_replace(());
+        }
+    };
+    let wanted = |(): &()| {
         Some(Wanted {
-            at: *finalized,
+            at: *finalized.borrow(),
             from: *tips.borrow(),
         })
     };
-    holder.hold(finalized, wanted, told).await;
+    tokio::join!(holder.hold(wakes, wanted, told), waking);
 }
 
 fn retained(from: u64) {
@@ -215,6 +242,6 @@ fn unheld(from: u64, error: &node_client::Error) {
         event = "blobs_unretained",
         from,
         %error,
-        "the source did not hold the blobs released past this node's tip; it asks again as the network finalizes its next block while the source does not answer, next epoch when it refuses, and a block that reads a blob the source let go re-adopts the state"
+        "the source did not hold the blobs released past this node's tip; it asks again as the network finalizes its next block or a member's link moves while the source does not answer, next epoch when it refuses, and a block that reads a blob the source let go re-adopts the state"
     );
 }

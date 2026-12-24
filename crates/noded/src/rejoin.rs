@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use chain_frame::finalized::OwnBlocks;
 use commonware_cryptography::Signer as _;
+use commonware_cryptography::ed25519::PrivateKey;
 use consensus::Finalized;
 use halo::{Halo, Seat};
 use halo_node::Kept;
@@ -35,7 +36,8 @@ pub(crate) async fn rejoined<E: Context>(
         context: context.child("rejoin"),
         workspace,
         descriptor,
-        source: Source::of(&halo, workspace, identity)?,
+        source: Source::of(&halo, workspace, identity.clone())?,
+        identity,
         own: None,
     };
     let mut joined = Box::pin(given_by_one(&joining, members)).await;
@@ -62,6 +64,7 @@ struct Joining<'a, E: Context> {
     workspace: &'a Workspace,
     descriptor: &'a Descriptor,
     source: Source,
+    identity: PrivateKey,
     own: Option<&'a Finalized<E>>,
 }
 
@@ -69,15 +72,19 @@ impl<E: Context> Givers for Joining<'_, E> {
     type Given = Joined<E>;
 
     async fn ask(&self) -> Result<Joined<E>> {
-        let joined = Box::pin(statesync::rejoin(
-            self.context.child("member"),
-            &self.descriptor.network,
-            self.workspace.dir(),
-            self.descriptor.id(),
-            Duration::from_millis(self.descriptor.block_time_ms),
-            self.source.clone(),
-            self.own.map(|own| own as &dyn OwnBlocks),
-        ));
+        let network = self.descriptor.id();
+        let source = self.source.clone();
+        let joined = crate::retain::joining(source, &self.identity, &network, |source| {
+            Box::pin(statesync::rejoin(
+                self.context.child("member"),
+                &self.descriptor.network,
+                self.workspace.dir(),
+                network.clone(),
+                Duration::from_millis(self.descriptor.block_time_ms),
+                source,
+                self.own.map(|own| own as &dyn OwnBlocks),
+            ))
+        });
         Ok(joined.await?)
     }
 

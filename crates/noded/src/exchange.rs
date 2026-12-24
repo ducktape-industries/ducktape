@@ -5,8 +5,8 @@ use bytes::Bytes;
 use commonware_cryptography::ed25519::PrivateKey;
 use futures::{Stream, StreamExt as _};
 use light::Followed;
-use node_client::wire::{HOLD_HEADER, route};
-use node_client::{Client, Unfollowed};
+use node_client::wire::{HOLD_HEADER, Status, route};
+use node_client::{BlobsHeld, Client, HoldSource, Unfollowed};
 use statesync::{Ending, Exchange, Failure, Fault, Held, Response};
 
 use crate::{Error, Result, Workspace};
@@ -56,6 +56,16 @@ impl Exchange for Synced {
 
     fn founded(&self) -> Option<u64> {
         Some(self.founded)
+    }
+}
+
+impl HoldSource for Synced {
+    async fn status(&self) -> node_client::Result<Status> {
+        self.client.status().await
+    }
+
+    async fn hold_blobs(&self, hold: &node::Frame) -> node_client::Result<BlobsHeld> {
+        self.client.hold_blobs(hold).await
     }
 }
 
