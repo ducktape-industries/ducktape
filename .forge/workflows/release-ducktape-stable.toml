@@ -10,7 +10,7 @@ supersede = "waiting"
 [[jobs]]
 id = "web"
 inputs = [{path = "app", forge = {repo = "app", rev = "main"}}]
-runs-on = ["pods"]
+runs-on = ["after-landing"]
 image = "rust-1.96.1"
 steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.sh web \"$OUT\""]
 
@@ -20,7 +20,7 @@ DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape"
 [[jobs]]
 id = "founding"
 inputs = [{path = "programs", forge = {repo = "programs", rev = "main"}}, {path = "tools", forge = {repo = "tools", rev = "main"}}]
-runs-on = ["pods"]
+runs-on = ["after-landing"]
 image = "rust-1.96.1"
 steps = ["git config --global --add safe.directory '*'", "ANCHORS=\"$WORK/tools/release/anchors.toml\" ops/release-ducktape.sh founding \"$OUT\""]
 
@@ -30,7 +30,7 @@ DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape"
 [[jobs]]
 id = "programs"
 inputs = [{path = "programs", forge = {repo = "programs", rev = "main"}}, {path = "tools", forge = {repo = "tools", rev = "main"}}]
-runs-on = ["pods"]
+runs-on = ["after-landing"]
 needs = ["founding", "web"]
 image = "rust-1.96.1"
 steps = ["git config --global --add safe.directory '*'", "ANCHORS=\"$WORK/tools/release/anchors.toml\" COORDINATORS=\"$WORK/tools/release/coordinators.toml\" ops/release-ducktape.sh programs \"$OUT\""]
@@ -38,7 +38,7 @@ steps = ["git config --global --add safe.directory '*'", "ANCHORS=\"$WORK/tools/
 [[jobs]]
 id = "linux-x86_64"
 inputs = [{path = "app", forge = {repo = "app", rev = "main"}}]
-runs-on = ["pods"]
+runs-on = ["after-landing"]
 image = "rust-1.96.1"
 steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.sh x86_64-unknown-linux-gnu \"$OUT\""]
 
@@ -48,7 +48,7 @@ DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape"
 [[jobs]]
 id = "linux-aarch64"
 inputs = [{path = "app", forge = {repo = "app", rev = "main"}}]
-runs-on = ["pods"]
+runs-on = ["after-landing"]
 image = "rust-1.96.1"
 steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.sh aarch64-unknown-linux-gnu \"$OUT\""]
 
@@ -67,7 +67,7 @@ DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape"
 
 [[jobs]]
 id = "founds"
-runs-on = ["udp"]
+runs-on = ["udp", "after-landing"]
 needs = ["programs", "linux-x86_64"]
 image = "rust-1.96.1"
 steps = ["ops/release-ducktape.sh founds \"$OUT\""]
