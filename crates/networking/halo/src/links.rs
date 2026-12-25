@@ -1551,25 +1551,26 @@ impl Links {
                 .boxed()
             })
             .collect();
-        let https = self.members.https(to).filter(|_| !peer.stands());
-        if let Some(https) = https {
-            attempts.push(async move { self.relay(to, &https).await }.boxed());
-        }
-        if attempts.is_empty() {
-            return Attempt::Refused;
-        }
+        let mut https = self.members.https(to);
+        let mut links = peer.changed.subscribe();
         let mut unreached = false;
         loop {
+            if let Some(https) = https.take_if(|_| !peer.stands()) {
+                attempts.push(async move { self.relay(to, &https).await }.boxed());
+            }
             let heard = told.changed();
-            futures::pin_mut!(heard);
-            match futures::future::select(attempts.next(), heard).await {
+            let linked = links.changed();
+            futures::pin_mut!(heard, linked);
+            let moved = futures::future::select(heard, linked);
+            match futures::future::select(attempts.next(), moved).await {
                 Either::Left((None, _)) => break,
                 Either::Left((Some(Ok(())), _)) => return Attempt::Linked,
                 Either::Left((Some(Err(error)), _)) => {
                     tracing::debug!(target: "ducktape::halo", peer = %to, %error, reason = "undialed", "one of halo's dials to a member failed");
                     unreached |= error.unreached();
                 }
-                Either::Right(_) => return Attempt::Told,
+                Either::Right((Either::Left(_), _)) => return Attempt::Told,
+                Either::Right((Either::Right(_), _)) => {}
             }
         }
         match unreached {
@@ -4920,6 +4921,66 @@ mod tests {
             match futures::future::select(dialed, moves).await {
                 Either::Left((attempt, _)) => assert!(matches!(attempt, Attempt::Told)),
                 Either::Right(_) => unreachable!("it moves once"),
+            }
+        });
+    }
+
+    struct Relay(mpsc::UnboundedSender<String>);
+
+    impl Reach for Relay {
+        fn relay(&self, https: &str) -> crate::reach::Reached<Pipe> {
+            self.0.send(https.to_owned()).unwrap();
+            Box::pin(std::future::pending())
+        }
+
+        fn seen(&self, _: &str, _: SocketAddr) -> crate::reach::Reached<IpAddr> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    #[test]
+    fn a_dial_under_way_takes_the_relay_once_the_link_over_it_is_lost() {
+        runtime::Runner::default().start(|context| async move {
+            let near = PrivateKey::from_seed(1).public_key();
+            let far = PrivateKey::from_seed(2).public_key();
+            let there = started(&context.child("there"), 2, vec![seat(near, 1)]);
+            let (relay, mut relays) = mpsc::unbounded_channel();
+            let reach = Arc::new(Relay(relay));
+            let here = reaching(&context.child("here"), 1, vec![], reach);
+            assert!(here.members.link(&far));
+            let link = here.quic.dial(&far, at(&there)).await.unwrap();
+            let pipe = Way::Piped(Piped {
+                _endpoint: here.quic.endpoint().clone(),
+                session: piped(Box::pin(futures::stream::pending())),
+                from: None,
+            });
+            let held = here.connections.open(0);
+            here.carry(&far, link.clone(), Side::Accepted, pipe, held, None);
+            let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let port = silent.local_addr().unwrap().port();
+            let holder = here.members.holder();
+            let seated = Seat {
+                https: Some("https://far.example".to_owned()),
+                ..seat(far.clone(), port)
+            };
+            here.peered(here.members.peer(holder, [seated]));
+            silent.recv_from(&mut [0u8; 1]).await.unwrap();
+            assert!(
+                relays.try_recv().is_err(),
+                "a link over the relay stands, so the dial leaves the relay alone"
+            );
+            let mut ended = here.known(&far).unwrap().ended.subscribe();
+            link.close(0u32.into(), b"relay ended");
+            let relayed = relays.recv();
+            let undialed = ended.changed();
+            futures::pin_mut!(relayed, undialed);
+            match futures::future::select(relayed, undialed).await {
+                Either::Left((https, _)) => {
+                    assert_eq!(https.as_deref(), Some("https://far.example"));
+                }
+                Either::Right(_) => {
+                    panic!("the dial kept off the relay until its own silence ended")
+                }
             }
         });
     }

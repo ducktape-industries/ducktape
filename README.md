@@ -2544,7 +2544,9 @@ opened at the door, or, where none was, the door's own port at the outside addre
 where a person forwarded it by hand. Both then dial those addresses at once, which most home
 routers let through, so a node behind a router or a tunnel needs no port
 forward. The direct link is preferred, and the relayed one closes once it is
-up. Behind a router that maps each remote apart (symmetric or carrier-grade
+up. Until then a node goes on dialing directly beside it, and once no link to the member
+stands the dial under way takes the relay as well, without waiting for its direct dials to
+fall silent. Behind a router that maps each remote apart (symmetric or carrier-grade
 NAT) the punch fails, and the node is reached at its door where both ends have IPv6 or its router
 opened a port; else halo stays on the relayed link. Two keys with no
 `ws://` or `wss://` address that keep a link to each other, members or peers of
