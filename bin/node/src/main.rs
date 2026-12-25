@@ -3296,7 +3296,7 @@ mod tests {
         let said = unlisted.unwrap_err();
         assert!(said.contains("no coordinator is listed"), "{said}");
         let started = super::NodeConfig::load(&workspace, Settings::default()).unwrap();
-        assert!(started.listen.p2p.ip().is_loopback());
+        assert!(started.listen.p2p.ip().is_unspecified());
     }
 
     #[test]

@@ -982,7 +982,7 @@ keeps the hold as `start` until the node it hands it to writes its own record.
 Or found it from the app: `ducktape run` on a workspace that founded and
 joined no network, with no `--join`, sets the node up first. It keeps in
 `node.toml` a socket for each of `listen`, `http` and `halo` that neither a flag
-nor the file names (`listen` and `http` on 127.0.0.1, `halo` on every address,
+nor the file names (`listen` and `halo` on every address, `http` on 127.0.0.1,
 each on a port the system picks), prints a setup code (32 of the letters A to
 Z and digits 2 to 7, in groups of four) and the URL it answers at, and answers
 nothing but `POST /v1/setup/ask`, `GET /v1/access` and its web app until it is founded; it
@@ -2139,7 +2139,7 @@ A flag an earlier build read and this one does not is taken and does nothing, be
 service may still start the node with it.
 
 ```toml
-listen = "127.0.0.1:9000"     # --listen; no default
+listen = "0.0.0.0:9000"       # --listen; no default
 http = "127.0.0.1:8844"       # --http; default 127.0.0.1:0
 tls = "127.0.0.1:9443"        # --tls; default none
 halo = "0.0.0.0:9100"         # --halo; no default
