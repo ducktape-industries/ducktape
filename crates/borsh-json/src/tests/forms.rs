@@ -263,6 +263,8 @@ fn a_struct_of_nothing_but_fields_that_may_be_left_out_may_be_left_out_itself() 
         json!({ "folder": 7, "listing": {} }),
         json!({ "folder": 7, "listing": { "page": {} } }),
         json!({ "folder": 7, "listing": { "order": null } }),
+        json!({ "folder": 7, "listing": { "page": null } }),
+        json!({ "folder": 7, "listing": null }),
     ] {
         assert_eq!(
             bytes_of::<Within>(written.clone()),

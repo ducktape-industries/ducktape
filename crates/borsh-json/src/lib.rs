@@ -19,6 +19,8 @@ use std::ops::RangeInclusive;
 use abi::open;
 use borsh::schema::{BorshSchemaContainer, Declaration, Definition, Fields};
 
+use crate::discover::Side;
+
 pub use abi::section::schema::SECTION;
 pub use decode::decode;
 pub use encode::{encode, fits};
@@ -43,6 +45,11 @@ pub enum Fault {
         at: String,
         variant: String,
         known: Vec<String>,
+    },
+    OtherSide {
+        at: String,
+        variant: String,
+        is: Side,
     },
     UnknownField {
         at: String,
@@ -125,6 +132,9 @@ impl fmt::Display for Fault {
                 "at {at}: there is no variant named {variant}; the variants are {}",
                 known.join(", ")
             ),
+            Fault::OtherSide { at, variant, is } => {
+                write!(f, "at {at}: {}", is.not_the_other(variant))
+            }
             Fault::UnknownField { at, field, known } => write!(
                 f,
                 "at {at}: there is no field {field}; the fields are {}",

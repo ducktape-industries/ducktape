@@ -244,7 +244,9 @@ impl<'s> Writer<'s> {
     }
 
     fn fields(&mut self, fields: &'s Fields, value: &Value, at: &At) -> Result<(), Fault> {
+        let says_nothing = value.is_null() && self.unwritten_fields(fields, at)?.is_some();
         match fields {
+            Fields::NamedFields(named) if says_nothing => self.named(named, &json!({}), at),
             Fields::NamedFields(named) => self.named(named, value, at),
             Fields::UnnamedFields(unnamed) => match unnamed.as_slice() {
                 [only] => self.value(only, value, at),

@@ -7,7 +7,8 @@ use borsh::schema::{BorshSchemaContainer, Declaration};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::{Fault, declared_at, decode, encode, fits, shape, spelled, variant};
+use crate::discover::Side;
+use crate::{Fault, declared_at, decode, encode, fits, shape, spelled, variant, variant_named};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Interface {
@@ -69,20 +70,35 @@ impl Interface {
     }
 
     pub fn encode_op(&self, op: &Value) -> Result<Vec<u8>, Fault> {
-        encode(&self.schema, &self.op, "op", op)
+        encode(&self.schema, &self.op, "op", op).map_err(|fault| self.sided(Side::Op, fault))
     }
 
     pub fn encode_query(&self, query: &Value) -> Result<Vec<u8>, Fault> {
         encode(&self.schema, &self.query, "query", query)
+            .map_err(|fault| self.sided(Side::Query, fault))
     }
 
     // What `encode_op` would refuse in `op`, each value `hole` takes standing for any value.
     pub fn op_fits(&self, op: &Value, hole: fn(&Value) -> bool) -> Result<(), Fault> {
-        fits(&self.schema, &self.op, "op", op, hole)
+        fits(&self.schema, &self.op, "op", op, hole).map_err(|fault| self.sided(Side::Op, fault))
     }
 
     pub fn query_fits(&self, query: &Value, hole: fn(&Value) -> bool) -> Result<(), Fault> {
         fits(&self.schema, &self.query, "query", query, hole)
+            .map_err(|fault| self.sided(Side::Query, fault))
+    }
+
+    fn sided(&self, side: Side, fault: Fault) -> Fault {
+        let is = side.other();
+        match fault {
+            Fault::UnknownVariant { at, variant, .. }
+                if at == side.word()
+                    && variant_named(&self.schema, is.declaration(self), &variant).is_some() =>
+            {
+                Fault::OtherSide { at, variant, is }
+            }
+            fault => fault,
+        }
     }
 
     pub fn decode_op(&self, op: &[u8]) -> Result<Value, Fault> {

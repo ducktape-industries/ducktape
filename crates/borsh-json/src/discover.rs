@@ -235,14 +235,28 @@ pub fn guide_section(program: &str, guide: Option<&[u8]>, asked: &str) -> Result
     }))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
     Op,
     Query,
 }
 
 impl Side {
-    fn word(self) -> &'static str {
+    pub(crate) fn other(self) -> Side {
+        match self {
+            Side::Op => Side::Query,
+            Side::Query => Side::Op,
+        }
+    }
+
+    pub(crate) fn not_the_other(self, name: &str) -> String {
+        match self {
+            Side::Op => format!("{name} is an op, not a query: it is sent, not asked"),
+            Side::Query => format!("{name} is a query, not an op: it is asked, not sent"),
+        }
+    }
+
+    pub(crate) fn word(self) -> &'static str {
         match self {
             Side::Op => "op",
             Side::Query => "query",
@@ -256,7 +270,7 @@ impl Side {
         }
     }
 
-    fn declaration(self, interface: &Interface) -> &str {
+    pub(crate) fn declaration(self, interface: &Interface) -> &str {
         match self {
             Side::Op => &interface.op,
             Side::Query => &interface.query,
@@ -313,6 +327,13 @@ pub fn unfold(
     let schema = &interface.schema;
     let declaration = side.declaration(interface);
     let Some(variant) = variant_named(schema, declaration, name) else {
+        let other = side.other();
+        if variant_named(schema, other.declaration(interface), name).is_some() {
+            return Err(Refusal::Asked(format!(
+                "in program {program}, {}",
+                other.not_the_other(name)
+            )));
+        }
         let known: Vec<String> = variants(schema, declaration)
             .iter()
             .map(String::as_str)

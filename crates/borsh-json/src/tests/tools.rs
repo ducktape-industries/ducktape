@@ -425,7 +425,34 @@ fn an_unfolded_variant_is_asked_and_answered_in_snake_case_over_a_section_packed
     };
     assert_eq!(
         why,
-        "program poll has no query open; its queries are poll, polls"
+        "in program poll, open is an op, not a query: it is sent, not asked"
+    );
+    let Err(Refusal::Asked(why)) = unfold("poll", &poll, &told, Side::Op, "polls") else {
+        panic!("an op poll lacks is refused")
+    };
+    assert_eq!(
+        why,
+        "in program poll, polls is a query, not an op: it is asked, not sent"
+    );
+}
+
+#[test]
+fn an_op_asked_as_a_query_and_a_query_sent_as_an_op_are_told_which_they_are() {
+    let poll = poll();
+    let sent = poll.encode_query(&json!({ "close": 3 })).unwrap_err();
+    assert_eq!(
+        sent.to_string(),
+        "at query: close is an op, not a query: it is sent, not asked"
+    );
+    let asked = poll.encode_op(&json!({ "polls": {} })).unwrap_err();
+    assert_eq!(
+        asked.to_string(),
+        "at op: polls is a query, not an op: it is asked, not sent"
+    );
+    let unknown = poll.encode_op(&json!({ "shut": 3 })).unwrap_err();
+    assert_eq!(
+        unknown.to_string(),
+        "at op: there is no variant named shut; the variants are open, close, vote"
     );
 }
 
