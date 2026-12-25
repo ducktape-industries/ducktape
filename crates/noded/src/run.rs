@@ -46,7 +46,7 @@ use crate::known::{self, Known};
 use crate::leaving::{self, Turn};
 use crate::live;
 use crate::mesh::{Mesh, Outbound, Tracker};
-use crate::newest_core::{self, CoreSource, Named, Now};
+use crate::newest_core::{self, Named, Now};
 use crate::pool::{self, Pooling};
 use crate::relay::{self, Relay};
 use crate::source;
@@ -2715,8 +2715,7 @@ async fn core_fetched<E: Context>(
     };
     let after = proving.as_ref().map(|proving| proving.after);
     let runs_now = proving.map(|proving| move || proving.clone().runs_now());
-    let core = CoreSource::new(source.clone(), runs_now);
-    let fetched = newest_core::fetched(&daemon.blobs, blob, &core);
+    let fetched = newest_core::fetched(&daemon.blobs, blob, source.clone(), runs_now);
     let Some(after) = after else {
         return fetched.await;
     };

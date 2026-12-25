@@ -94,8 +94,13 @@ enum Step {
     Missing,
 }
 
-fn step(found: Option<&Found>, closed_after: bool) -> Step {
+/// What a close says of a row. One read `whole`, as it stands at a height, is told by no close
+/// before that height, since a later write may have changed it; a write asked for by its value holds
+/// whenever its close was.
+fn step(found: Option<&Found>, whole: bool, closed_after: bool) -> Step {
+    let may_have_changed = whole && !closed_after;
     match found {
+        _ if may_have_changed => Step::Wait,
         Some(Found::Written { value, .. }) => Step::Found(value.clone()),
         Some(Found::Before(end)) => Step::Page(*end),
         Some(Found::Unheld) => Step::Wait,

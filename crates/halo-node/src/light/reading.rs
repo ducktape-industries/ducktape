@@ -267,7 +267,8 @@ impl LightNode {
                 }
                 let size = started[at];
                 let found = proved.rows.iter().find(|row| &row.key == key);
-                let stepped = match step(found.map(|row| &row.found), accepted.height >= after) {
+                let closed_after = accepted.height >= after;
+                let stepped = match step(found.map(|row| &row.found), whole, closed_after) {
                     Step::Page(end) if whole => match self.recall(program, key, end, size) {
                         Some(value) => Step::Found(value),
                         None => Step::Page(end),

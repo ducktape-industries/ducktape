@@ -17,40 +17,48 @@ fn written(value: &[u8]) -> Found {
 }
 
 #[test]
-fn a_proven_write_is_found_whenever_its_close_was() {
-    assert_eq!(
-        step(Some(&written(b"row")), false),
-        Step::Found(b"row".to_vec())
-    );
-    assert_eq!(
-        step(Some(&written(b"row")), true),
-        Step::Found(b"row".to_vec())
-    );
+fn a_write_asked_for_by_its_value_is_found_whenever_its_close_was() {
+    for closed_after in [false, true] {
+        let found = step(Some(&written(b"row")), false, closed_after);
+        assert_eq!(found, Step::Found(b"row".to_vec()));
+    }
+}
+
+#[test]
+fn a_row_read_whole_is_told_by_no_close_before_the_height() {
+    let writes = [written(b"row"), Found::Before(9), Found::Absent];
+    for found in &writes {
+        assert_eq!(step(Some(found), true, false), Step::Wait);
+    }
+    let found = step(Some(&written(b"row")), true, true);
+    assert_eq!(found, Step::Found(b"row".to_vec()));
 }
 
 #[test]
 fn a_spent_page_goes_on_where_it_stopped() {
-    assert_eq!(step(Some(&Found::Before(9)), true), Step::Page(9));
-    assert_eq!(step(Some(&Found::Before(9)), false), Step::Page(9));
+    let before = Found::Before(9);
+    assert_eq!(step(Some(&before), true, true), Step::Page(9));
+    assert_eq!(step(Some(&before), false, false), Step::Page(9));
 }
 
 #[test]
 fn a_close_before_the_height_that_holds_no_such_write_waits_for_the_next() {
     for found in [None, Some(Found::Absent), Some(Found::Unheld)] {
-        assert_eq!(step(found.as_ref(), false), Step::Wait);
+        assert_eq!(step(found.as_ref(), false, false), Step::Wait);
     }
 }
 
 #[test]
 fn a_close_at_or_after_the_height_that_holds_no_such_write_misses_it() {
     for found in [None, Some(Found::Absent)] {
-        assert_eq!(step(found.as_ref(), true), Step::Missing);
+        assert_eq!(step(found.as_ref(), true, true), Step::Missing);
+        assert_eq!(step(found.as_ref(), false, true), Step::Missing);
     }
 }
 
 #[test]
 fn a_close_the_source_does_not_hold_waits_for_the_next_and_never_misses() {
-    assert_eq!(step(Some(&Found::Unheld), true), Step::Wait);
+    assert_eq!(step(Some(&Found::Unheld), true, true), Step::Wait);
 }
 
 #[test]
@@ -276,7 +284,26 @@ fn proof_in(epoch: u64, roots: Vec<abi::ProgramRoot>, key: &[u8], found: Found) 
     Proof::At(Box::new((accepted, Proved { header, rows })))
 }
 
-async fn sought_through(answers: Vec<Proof>) -> (Result<Vec<Sought>, String>, Vec<u64>, usize) {
+fn closed_at(height: u64, proof: Proof) -> Proof {
+    let Proof::At(mut proven) = proof else {
+        panic!("an early proof has no close to move");
+    };
+    let block = height + 1;
+    proven.0 = Accepted {
+        height,
+        block,
+        ..proven.0
+    };
+    Proof::At(proven)
+}
+
+type SoughtThrough = (Result<Vec<Sought>, String>, Vec<u64>, usize);
+
+async fn sought_through(answers: Vec<Proof>) -> SoughtThrough {
+    sought_after(0, answers).await
+}
+
+async fn sought_after(after: u64, answers: Vec<Proof>) -> SoughtThrough {
     let dir = tempfile::tempdir().unwrap();
     let workspace = Workspace::at(dir.path());
     let first = Client::new("http://127.0.0.1:9");
@@ -297,9 +324,21 @@ async fn sought_through(answers: Vec<Proof>) -> (Result<Vec<Sought>, String>, Ve
         key: b"row".to_vec(),
         value: None,
     }];
-    let sought = (light.seeking("halo", &rows, 0, proved, past).await).map(|read| read.sought);
+    let sought = (light.seeking("halo", &rows, after, proved, past).await).map(|read| read.sought);
     let waited = waited.into_inner().unwrap();
     (sought, waited, asked.into_inner().unwrap())
+}
+
+#[tokio::test]
+async fn a_row_written_again_after_the_newest_close_is_read_at_the_next() {
+    let answers = vec![
+        closed_at(447, found(b"row", b"waits")),
+        closed_at(511, found(b"row", b"signed")),
+    ];
+    let (sought, waited, asked) = sought_after(470, answers).await;
+    assert_eq!(sought.unwrap(), [Sought::Written(b"signed".to_vec())]);
+    assert_eq!(waited, [448]);
+    assert_eq!(asked, 2);
 }
 
 #[tokio::test]

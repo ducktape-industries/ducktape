@@ -856,8 +856,8 @@ start runs, and starts the newer file. Once the node has caught up they take
 (`Unrunnable`).
 
 A halo on its own takes the `halo` beside it, into `core/<version>/halo`, only as
-its light node proves the validators' records at a closed epoch, whatever `[light]
-verify` says, since that program runs outside every grant; a node's own halo moves
+its light node proves the validators' records at the first epoch close after they
+moved, whatever `[light] verify` says, since that program runs outside every grant; a node's own halo moves
 with its node. A halo with no `[light]` proves nothing and stays on the file it was
 started as.
 
