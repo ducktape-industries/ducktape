@@ -3,6 +3,7 @@
 // asks for it in a stream of its own, then halo, and those on the lines beside it come in another.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -23,6 +24,51 @@ const PAGE: u64 = (abi::BLOCK_BYTES / size_of::<BlobId>()) as u64;
 
 const READ_AHEAD_BYTES: u64 = abi::BLOCK_BYTES as u64;
 
+const LAST_SHA256: BlobId = BlobId::Sha256([u8::MAX; 32]);
+
+/// A stretch of the list of the ids a node lacks, past `after` and up to `last` where there is one, and
+/// how many streams it comes in. The list says no more of a blob than its id, so a SHA-1 id is taken for
+/// a git object's, and the objects of a SHA-256 repository are in the other stretch.
+#[derive(Clone, Copy)]
+struct Part {
+    after: Option<BlobId>,
+    last: Option<BlobId>,
+    streams: NonZeroUsize,
+}
+
+fn git_objects_first(at_once: NonZeroUsize) -> [Part; 2] {
+    [
+        Part {
+            after: Some(LAST_SHA256),
+            last: None,
+            streams: at_once,
+        },
+        Part {
+            after: None,
+            last: Some(LAST_SHA256),
+            streams: NonZeroUsize::MIN,
+        },
+    ]
+}
+
+impl Part {
+    fn its_own_and_the_rest_past(
+        self,
+        mut missing: Vec<BlobId>,
+        next: Option<BlobId>,
+    ) -> (Vec<BlobId>, Option<Part>) {
+        let is_its_own = |id: &BlobId| self.last.is_none_or(|last| *id <= last);
+        missing.retain(is_its_own);
+        let after = next.filter(is_its_own);
+        let left = after.is_some().then_some(Part { after, ..self });
+        (missing, left)
+    }
+
+    fn shares(self, missing: &[BlobId]) -> impl Iterator<Item = &[BlobId]> {
+        missing.chunks(missing.len().div_ceil(self.streams.get()).max(1))
+    }
+}
+
 /// Fills for the state the node starts on and each one it takes over. While it takes one over
 /// `may_fill` is false: the takeover has the disk and the source to itself, and the state it brings is
 /// looked through from its first blob.
@@ -30,13 +76,14 @@ pub(crate) async fn filling<E: Context>(
     daemon: Arc<Daemon<E>>,
     source: Source,
     streams: Arc<Streams>,
+    at_once: NonZeroUsize,
     may_fill: watch::Receiver<bool>,
 ) {
     let pass = || async {
         let missed_last = streams.missed_last.subscribe();
         let beside = |id| read_ahead_beside(&daemon, &source, &streams, id);
         let ahead = reading_ahead(missed_last, beside);
-        futures::join!(fill(&daemon, &source), ahead);
+        futures::join!(fill(&daemon, &source, at_once), ahead);
     };
     passes(may_fill, pass).await;
 }
@@ -57,31 +104,41 @@ async fn passes<F: Future<Output = ()>>(mut may_fill: watch::Receiver<bool>, pas
     }
 }
 
-async fn fill<E: Context>(daemon: &Daemon<E>, source: &Source) {
+async fn fill<E: Context>(daemon: &Daemon<E>, source: &Source, at_once: NonZeroUsize) {
     let began = Instant::now();
     let (arriving, arrived) = arriving();
     let mut lacked = 0;
     let mut unserved = 0;
     let asking = async {
-        let mut arriving = arriving;
-        let mut after = None;
-        loop {
-            let view = daemon.view()?;
-            let page = offload(move || view.source().missing_among(after, PAGE));
-            let (missing, next) = page.await??;
-            lacked += missing.len();
-            if !missing.is_empty() {
-                let context = daemon.context.child("fill");
-                let pause = daemon.block_time();
-                let source = source.clone();
-                let asked = statesync::fill(context, pause, source, missing, &mut arriving);
-                unserved += asked.await?.len();
+        let arriving = arriving;
+        for whole in git_objects_first(at_once) {
+            let mut left = Some(whole);
+            while let Some(part) = left {
+                let view = daemon.view()?;
+                let page = offload(move || view.source().missing_among(part.after, PAGE));
+                let (listed, next) = page.await??;
+                let (missing, rest) = part.its_own_and_the_rest_past(listed, next);
+                left = rest;
+                if missing.is_empty() {
+                    continue;
+                }
+                lacked += missing.len();
+                let shares = part.shares(&missing);
+                let streamed =
+                    shares.map(|share| {
+                        let context = daemon.context.child("fill");
+                        let pause = daemon.block_time();
+                        let (source, share) = (source.clone(), share.to_vec());
+                        let mut arriving = arriving.clone();
+                        async move {
+                            statesync::fill(context, pause, source, share, &mut arriving).await
+                        }
+                    });
+                let unserved_by_each = futures::future::try_join_all(streamed).await?;
+                unserved += unserved_by_each.iter().map(Vec::len).sum::<usize>();
             }
-            after = match next {
-                Some(next) => Some(next),
-                None => return Ok(()),
-            };
         }
+        Ok(())
     };
     let land = |page| daemon.blobs.land(page, Named::Before, || {});
     let filled = landed_beside(asking, arrived, land).await;
@@ -429,8 +486,9 @@ struct Arrived {
     room: OwnedSemaphorePermit,
 }
 
-/// What a stream brought and no landing has taken yet, a segment of bytes at most: a stream faster
-/// than this node's disk waits for it.
+/// What streams brought and no landing has taken yet, a segment of bytes at most over all that share
+/// it: streams faster than this node's disk wait for it.
+#[derive(Clone)]
 struct Arriving {
     room: Arc<Semaphore>,
     arrived: UnboundedSender<Arrived>,
@@ -571,14 +629,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_stream_waits_once_a_segment_of_bytes_has_not_landed() {
+    async fn streams_wait_once_a_segment_of_bytes_over_all_of_them_has_not_landed() {
         let (mut arriving, arrived) = arriving();
+        let mut beside = arriving.clone();
         let (land, mut landings) = disk();
         let asking = async move {
             let segment = vec![0; SEGMENT_BYTES as usize];
             arriving.install(id(1), segment).await?;
             let first = landings.recv().await.unwrap();
-            let mut second = Box::pin(arriving.install(id(2), vec![2]));
+            let mut second = Box::pin(beside.install(id(2), vec![2]));
             assert!(second.as_mut().now_or_never().is_none());
             first.ends.send(Ok(1)).unwrap();
             second.await?;
@@ -620,6 +679,34 @@ mod tests {
             std::future::pending().await
         };
         assert!(landed_beside(asking, arrived, land).await.is_err());
+    }
+
+    #[test]
+    fn a_fill_asks_for_every_git_object_first_and_in_as_many_streams_as_it_may() {
+        let git = |n: u8| BlobId::Sha1([n; 20]);
+        let lacked = BTreeSet::from([id(1), id(2), id(255), git(0), git(1), git(255)]);
+        let at_once = NonZeroUsize::new(2).unwrap();
+        for most in 1..=lacked.len() + 1 {
+            let mut asked = Vec::new();
+            for whole in git_objects_first(at_once) {
+                let mut left = Some(whole);
+                while let Some(part) = left {
+                    let past = lacked.iter().filter(|id| Some(**id) > part.after);
+                    let page: Vec<BlobId> = past.take(most).copied().collect();
+                    let next = page.last().copied().filter(|_| page.len() == most);
+                    let (missing, rest) = part.its_own_and_the_rest_past(page, next);
+                    let shares: Vec<&[BlobId]> = part.shares(&missing).collect();
+                    assert_eq!(shares.concat(), missing, "{most} to a page");
+                    let is_git = matches!(missing.first(), Some(BlobId::Sha1(_)));
+                    let streams = if is_git { at_once.get() } else { 1 };
+                    assert_eq!(shares.len(), missing.len().min(streams), "{most} to a page");
+                    asked.extend(missing);
+                    left = rest;
+                }
+            }
+            let git_first = [git(0), git(1), git(255), id(1), id(2), id(255)];
+            assert_eq!(asked, git_first, "{most} to a page");
+        }
     }
 
     fn missed(streams: &Arc<Streams>, ids: impl IntoIterator<Item = u8>) -> Claimed {

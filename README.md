@@ -2139,7 +2139,7 @@ live_lane_backlog = 64        # --live-lane-backlog
 live_lane_per_sender = 256    # --live-lane-per-sender
 live_linger_ms = 5000         # --live-linger-ms
 halo_lane_backlog = 64        # --halo-lane-backlog
-asks_at_once = 6              # --asks-at-once; default the CPUs that answer requests: how many asks of one account run at once
+asks_at_once = 6              # --asks-at-once; default the CPUs that answer requests: how many asks of one account run at once, and how many streams the git objects this node lacks come in, which are its blobs of a SHA-1 id
 query_fuel = 1000000000       # --query-fuel; default the network's fuel for one frame
 proven_closes = 4             # --proven-closes; default 4: how many closes back a deleted row still proves at the newest close
 
@@ -3971,9 +3971,15 @@ of it, it deletes each blob it fetched that the state it ends at no longer
 names. A source that refuses code its own tip names ends the join. Every other
 blob comes beside the blocks, which a node follows from its start: `run` asks a member
 it is linked to (the address it joined at while it is linked to none) for the blobs its
-state names and it lacks, as many ids at a time as weigh what a block may, each page of
-them in one stream on the RPC threads. A block waits only for the blobs it reads itself
-(below). An answer cut
+state names and it lacks, as many ids at a time as weigh what a block may, on the RPC
+threads. The git objects come first: a block learns each it reads from the one before, and
+no line it could be read ahead along names one, so it waits a round trip to the source for
+each the node lacks. The list says no more of a blob than its id, so an id of SHA-1 is taken
+for a git object's, and the objects of a SHA-256 repository come with the rest. A source reads
+the blobs of one stream one after another and runs an asker's streams beside each other, so each page of git objects goes in as many streams as
+this node itself runs of one asker at once (`asks_at_once`). Every other blob comes in one
+stream, which leaves the source its room. What the streams bring waits in one segment's room
+for the disk. A block waits only for the blobs it reads itself (below). An answer cut
 part way is gone on from the byte held, and a restart fetches only the
 remainder. The blob store keeps the ids it lacks, save one no block reads, which a storage may have in
 its place ("Stowed blobs"): a block adds each blob it first

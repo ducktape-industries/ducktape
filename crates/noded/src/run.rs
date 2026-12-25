@@ -863,10 +863,8 @@ async fn start<E: Context>(
     } = halo_standing(&this, udp).await?;
     let views = Arc::new(Views::new(current.clone(), context.child("views")));
     let keys = Arc::new(Keys::new(views.clone()));
-    let turns = Arc::new(Turns::new(
-        asks_at_once(&load, &this.rpc_cpus),
-        keys.clone(),
-    ));
+    let at_once = asks_at_once(&load, &this.rpc_cpus);
+    let turns = Arc::new(Turns::new(at_once, keys.clone()));
     let admission = crate::admission::Founded {
         views: views.clone(),
         turns: turns.clone(),
@@ -1291,6 +1289,7 @@ async fn start<E: Context>(
             daemon.clone(),
             source,
             streams,
+            at_once,
             may_fill,
         ));
     }

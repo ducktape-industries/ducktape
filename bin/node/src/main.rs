@@ -709,7 +709,8 @@ struct RunArgs {
         help = defaulted(
             "the asks of one account, one member or all strangers together this node works on at \
              once; the rest of theirs wait in their own line, and what waits is held to the room \
-             this many of the largest asks take",
+             this many of the largest asks take. The git objects this node lacks, its blobs of a \
+             SHA-1 id, come in as many streams",
             "load.asks_at_once",
             "as many as the CPUs asks run on"
         )
