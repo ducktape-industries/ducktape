@@ -208,7 +208,9 @@ pub struct Tip {
 /// What the sessions role keeps for one session: its declaration, the node key leading it, the
 /// height it was last claimed, committed, failed or, with a failure standing, declared again at,
 /// how many commits it holds, where the standing ones end, the voided commits still to be
-/// committed again, in order, and whether its program ended it.
+/// committed again (`redo`), and whether its program ended it. The first in `redo` is committed
+/// again next; one there may stand for the voided ones in a row after it too, and none is left
+/// once `redo` is empty.
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
 pub struct Row {
     pub declared: Declared,
