@@ -29,8 +29,7 @@ const ASKED_WRITING: &str = "asked.new";
 const ENDED: &str = "ended";
 const ENDED_WRITING: &str = "ended.new";
 const ASKING: &str = "asking the node where its members answer";
-const CONNECTS_NOWHERE: &str = "it may connect to no port";
-const NO_WAY_TO_ONE: &str = "no member names a web address on a port it may connect to, and the halo's own API does not answer at 127.0.0.1";
+const NO_NODE: &str = "this run is handed no node: the halo's own API does not answer at 127.0.0.1, and no member names a web address on a port the offer's connect lists";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Heard {
@@ -256,30 +255,18 @@ fn let_be(ending: Ending) -> Result<KeptFiles, LetGo> {
     }
 }
 
-async fn node(talk: &Talk, connect: Option<&[u16]>, log: &Log) -> Result<Reached, String> {
+async fn node(talk: &Talk, connect: &[u16], log: &Log) -> Result<Reached, String> {
     let _ = log.line(ASKING);
     let (members, network) = members(talk).await?;
     let node = node_of(&talk.own_api, &members, connect);
-    if let Err(why) = &node {
-        let _ = log.line(&format!("this run is handed no node: {why}"));
+    if node.is_none() {
+        let _ = log.line(NO_NODE);
     }
-    Ok(Reached {
-        node: node.ok(),
-        network,
-    })
+    Ok(Reached { node, network })
 }
 
-fn node_of(
-    own: &OwnApi,
-    members: &[String],
-    connect: Option<&[u16]>,
-) -> Result<Node, &'static str> {
-    let connects_nowhere = connect.is_some_and(<[u16]>::is_empty);
-    if connects_nowhere {
-        return Err(CONNECTS_NOWHERE);
-    }
-    let public = reached(members, connect.unwrap_or_default());
-    own.node(public).ok_or(NO_WAY_TO_ONE)
+fn node_of(own: &OwnApi, members: &[String], connect: &[u16]) -> Option<Node> {
+    own.node(reached(members, connect))
 }
 
 pub(crate) async fn members(talk: &Talk) -> Result<(Vec<String>, Option<String>), String> {
@@ -581,7 +568,8 @@ async fn finished(
             return kept_end(asked, heard, stop, waited, held, closed, handed).await;
         }
     };
-    let asking = node(talk, machine.connect.as_deref(), &log);
+    let connect = machine.connect.as_deref().unwrap_or_default();
+    let asking = node(talk, connect, &log);
     let reached = match decide::unless_ended(stop, asking).await {
         Ok(Ok(reached)) => reached,
         Ok(Err(why)) => {
@@ -849,35 +837,27 @@ mod tests {
     }
 
     #[test]
-    fn a_run_that_may_connect_out_is_handed_its_node_though_no_member_names_a_web_address() {
+    fn a_run_is_handed_its_node_whatever_ports_it_may_connect_to_and_whoever_names_an_address() {
         let named = ["wss://pond.example:443".to_owned()];
         let api = |bound: &str, path| OwnApi::new(bound.parse().unwrap(), move || Some(path));
         let direct = api("127.0.0.1:9180", halo::Path::Direct);
         let relayed = api("127.0.0.1:9180", halo::Path::Relayed);
         let elsewhere = api("192.168.75.48:9180", halo::Path::Direct);
-        let own = Ok(Node::Own("127.0.0.1:9180".parse().unwrap()));
-        let public = Ok(Node::Public("https://pond.example:443".to_owned()));
-        for connect in [None, Some(&[443, 53][..]), Some(&[4873][..])] {
+        let own = Some(Node::Own("127.0.0.1:9180".parse().unwrap()));
+        let public = Some(Node::Public("https://pond.example:443".to_owned()));
+        for connect in [&[][..], &[4873], &[443, 53]] {
             for members in [&named[..], &[]] {
                 assert_eq!(node_of(&direct, members, connect), own, "{connect:?}");
             }
             assert_eq!(node_of(&relayed, &[], connect), own, "{connect:?}");
-            assert_eq!(node_of(&elsewhere, &[], connect), Err(NO_WAY_TO_ONE));
+            assert_eq!(node_of(&elsewhere, &[], connect), None, "{connect:?}");
         }
-        assert_eq!(node_of(&relayed, &named, Some(&[4873])), own);
-        assert_eq!(node_of(&relayed, &named, Some(&[443])), public);
-        assert_eq!(node_of(&elsewhere, &named, Some(&[443])), public);
-    }
-
-    #[test]
-    fn a_run_whose_owner_lets_it_connect_nowhere_is_handed_no_node_however_one_is_reached() {
-        let named = ["wss://pond.example:443".to_owned()];
-        for path in [halo::Path::Direct, halo::Path::Relayed] {
-            let own = OwnApi::new("127.0.0.1:9180".parse().unwrap(), move || Some(path));
-            for members in [&named[..], &[]] {
-                assert_eq!(node_of(&own, members, Some(&[])), Err(CONNECTS_NOWHERE));
-            }
+        for unreached in [&[][..], &[4873]] {
+            assert_eq!(node_of(&relayed, &named, unreached), own, "{unreached:?}");
+            assert_eq!(node_of(&elsewhere, &named, unreached), None);
         }
+        assert_eq!(node_of(&relayed, &named, &[443]), public);
+        assert_eq!(node_of(&elsewhere, &named, &[443]), public);
     }
 
     fn asked(root: &Path, name: &str) -> Asked {
@@ -1149,7 +1129,7 @@ mod tests {
         let dir = folder(&asked);
         let log = backend::opened(&dir).await.unwrap();
         let reached = tokio::select! {
-            _ = node(&asked.talk, None, &log) => unreachable!("the node never answers"),
+            _ = node(&asked.talk, &[], &log) => unreachable!("the node never answers"),
             reached = listener.accept() => reached.unwrap(),
         };
         log.closed().await.unwrap();

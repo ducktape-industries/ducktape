@@ -3026,12 +3026,13 @@ members names an address on the chain needs none for it:
 - While that link is relayed and no member names such an address, it is the door
   all the same, over the relayed link.
 
-Whether a run is handed a node at all is `connect`'s to say, by listing a port or
-none, not by which port: `[]` lets a run connect nowhere, so it is handed no node.
-A run handed the door may connect to its port beside those `connect` lists, and one
-with no list (`null`) to that port alone. A fully confined env is handed a node
-whatever its ports, since it always reaches its node: the door's port, or the
-member's where its ports lack it, is opened to it too.
+A run is handed its node whatever `connect` lists, since its steps fetch its forge
+inputs from there. `connect` says what else it reaches: a run handed the door may
+connect to its port beside those `connect` lists, and one whose offer lists none
+(`[]`, or `null`) to that port alone. Only a run whose halo's door does not answer at
+`127.0.0.1`, on a network no member of which names an address on a port `connect`
+lists, is handed none. A fully confined env is handed a node by the same rule, but
+for the port: where its ports lack the member's, that one is opened to it too.
 
 The halo decides as the run starts, and a run keeps what it was handed: the
 door's address is the same after the halo restarts, and it answers over
