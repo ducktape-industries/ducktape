@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The node and halo a network votes on: `ops/build-core.sh <out> [<platform>...]` leaves ducktape-<platform> and halo-<platform> in <out>, for every platform this computer builds unless some are named, and source.json, the newest protocol version they execute and what the build read beside the code (--inputs prints the names).
-# One commit and one set of inputs give the same bytes on any computer, so `ducktape core check` runs the voted commit's own copy of this script. The compilers are TOOLCHAIN's, a folder ops/toolchain installed, or without one the same installed into <out>, each with the variables its env file names, which a caller that brings the toolchain may have set already; Apple's clang, linker and SDK are the Mac's own, so where DUCKTAPE_APPLE_TOOLS names others nothing is built.
+# One commit and one set of inputs give the same bytes on any computer, so `ducktape core check` runs the voted commit's own copy of this script. The compilers are TOOLCHAIN's, a folder ops/toolchain installed, or without one the same installed into <out>, each with the variables its env file names, which a caller that brings the toolchain may have set already; Apple's clang, linker and SDK are the Mac's own, so where DUCKTAPE_APPLE_TOOLS names others nothing is built, and that linker writes no debug map (-S): it names each object by the folder it was built in, and the binary's LC_UUID is taken over it, so it would differ from folder to folder even with the map stripped afterwards.
 set -euo pipefail
 if [[ "${1:-}" == --inputs ]]; then
   printf '%s\n' DUCKTAPE_PUBLISHED DUCKTAPE_APPLE_TOOLS
@@ -56,7 +56,10 @@ for platform in "$@"; do
   case "$platform" in
     linux-x86_64) target=x86_64-unknown-linux-gnu ;;
     linux-aarch64) target=aarch64-unknown-linux-gnu ;;
-    macos-aarch64) target=aarch64-apple-darwin ;;
+    macos-aarch64)
+      target=aarch64-apple-darwin
+      RUSTFLAGS="$RUSTFLAGS -Clink-arg=-Wl,-S"
+      ;;
     *) echo "no core is built for $platform" >&2; exit 1 ;;
   esac
   if [[ "$target" == *-linux-gnu ]]; then

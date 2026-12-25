@@ -1,4 +1,4 @@
-"""On a Mac, build-core.sh builds with the SDK that Mac's xcrun names, whatever SDKROOT its caller had, and builds nothing with other Apple tools than the ones asked for."""
+"""On a Mac, build-core.sh builds with the SDK that Mac's xcrun names, whatever SDKROOT its caller had, tells the linker to write no debug map, whose paths would reach the binary's LC_UUID, and builds nothing with other Apple tools than the ones asked for."""
 import json
 import os
 import pathlib
@@ -22,6 +22,7 @@ esac
     "cargo": """#!/bin/sh
 if [ "$1" = run ]; then echo 9; exit 0; fi
 echo "$SDKROOT" >> "$TMPDIR/built"
+echo "$RUSTFLAGS" >> "$TMPDIR/flags"
 mkdir -p "$CARGO_TARGET_DIR/aarch64-apple-darwin/release"
 for binary in ducktape halo; do echo "$binary" > "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/$binary"; done
 """,
@@ -44,7 +45,8 @@ def builds(**asked):
         }
         ran = subprocess.run([SCRIPT, str(out)], env=env, capture_output=True, text=True)
         assert ran.returncode == 0, ran.stderr
-        built = root / "built"
+        built, flags = root / "built", root / "flags"
+        assert not flags.exists() or "-Clink-arg=-Wl,-S" in flags.read_text().split(), flags.read_text()
         source = out / "source.json"
         return built.read_text() if built.exists() else None, json.loads(source.read_text()) if source.exists() else None
 

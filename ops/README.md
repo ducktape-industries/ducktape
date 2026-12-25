@@ -29,7 +29,9 @@ app by its validators' vote, with no release here.
 `ops/release-ducktape.sh` is each step, and `ops/build-core.sh` in it builds the
 node and halo alone, so whoever votes a core runs the same script
 (`ducktape core check`); beside them it leaves `source.json`, the newest protocol
-version they execute and what the build read beside the code. The release step makes
+version they execute and what the build read beside the code. On a Mac its linker
+writes no debug map, since the paths in one reach the binary's `LC_UUID` and two
+folders would then give two files from one commit. The release step makes
 one mktemp folder under `TMPDIR` (named in its template: macOS's bare `mktemp -d`
 ignores `TMPDIR` for the user temp folder) before any step runs, points `CARGO_TARGET_DIR` and
 `ZIG_GLOBAL_CACHE_DIR` into it and uses Forge's checkouts under `$WORK`,
