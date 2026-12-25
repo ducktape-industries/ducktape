@@ -6,11 +6,12 @@ use std::collections::BTreeMap;
 use borsh::schema::{BorshSchemaContainer, Declaration};
 use serde_json::{Map, Value, json};
 
+use crate::decode::decode_editable;
 use crate::encode::encode_packed;
 use crate::tools::{Described, Told};
 use crate::{
-    Fault, Interface, Kind, Variants, decode, kind, named, shape, spelled, variant_example,
-    variant_named, variant_shape, variants,
+    Fault, Interface, Kind, Variants, kind, named, shape, spelled, variant_example, variant_named,
+    variant_shape, variants,
 };
 
 pub const SCHEMA: &str = "network_schema";
@@ -389,7 +390,7 @@ fn respelled(
     example: Value,
 ) -> Value {
     let read = encode_packed(schema, declaration, root, &example)
-        .and_then(|bytes| decode(schema, declaration, root, &bytes));
+        .and_then(|bytes| decode_editable(schema, declaration, root, &bytes));
     read.unwrap_or(example)
 }
 

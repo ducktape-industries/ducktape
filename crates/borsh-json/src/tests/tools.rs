@@ -495,3 +495,37 @@ fn a_deprecated_variant_carries_its_note_and_no_example_and_leaves_the_index() {
     assert_eq!(unfolded["deprecated"], json!("Switch toggles a lamp now."));
     assert!(unfolded.get("example").is_none());
 }
+
+#[derive(Debug, BorshSerialize, BorshDeserialize, BorshSchema)]
+enum RefOp {
+    Point {
+        name: Vec<u8>,
+        digest: [u8; 4],
+        pack: Vec<u8>,
+    },
+}
+
+#[test]
+fn an_example_shows_bytes_that_are_text_as_that_text_and_a_digest_as_hex() {
+    let point = RefOp::Point {
+        name: b"refs/heads/dev".to_vec(),
+        digest: *b"dev!",
+        pack: vec![0, 1],
+    };
+    let tools = Tools {
+        about: "Names of commits.",
+        ops: vec![tool("Point", "Point a name.", Some(abi::encode(&point)))],
+        queries: poll_queries(),
+        ..Tools::default()
+    };
+    let schema = interface::<RefOp, PollQuery, PollReply>("refs", &[], &[]);
+    let refs = Interface::read(&abi::encode(&schema)).unwrap();
+    let written = read(&section(&refs, &tools).unwrap()).unwrap();
+    let side = crate::discover::Side::Op;
+    let unfolded = crate::discover::unfold("refs", &refs, &written, side, "point").unwrap();
+    let example = json!({
+        "point": { "name": { "utf8": "refs/heads/dev" }, "digest": "64657621", "pack": "0001" }
+    });
+    assert_eq!(unfolded["example"], example);
+    assert_eq!(refs.encode_op(&example).unwrap(), abi::encode(&point));
+}

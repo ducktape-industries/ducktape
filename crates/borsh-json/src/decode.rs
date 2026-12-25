@@ -14,9 +14,37 @@ pub fn decode(
     name: &str,
     bytes: &[u8],
 ) -> Result<Value, Fault> {
+    read(schema, declaration, name, bytes, Spelling::Hex)
+}
+
+/// As `decode`, with bytes of any length that are readable text written as that text, for an example
+/// somebody edits: hex hides that a git ref is a name. A fixed length is a hash or a key, hex still.
+pub(crate) fn decode_editable(
+    schema: &BorshSchemaContainer,
+    declaration: &str,
+    name: &str,
+    bytes: &[u8],
+) -> Result<Value, Fault> {
+    read(schema, declaration, name, bytes, Spelling::Text)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Spelling {
+    Hex,
+    Text,
+}
+
+fn read(
+    schema: &BorshSchemaContainer,
+    declaration: &str,
+    name: &str,
+    bytes: &[u8],
+    spelling: Spelling,
+) -> Result<Value, Fault> {
     let mut reader = Reader {
         schema,
         rest: bytes,
+        spelling,
     };
     let value = reader.value(declaration, &At::root(name))?;
     match reader.rest.len() {
@@ -28,6 +56,7 @@ pub fn decode(
 struct Reader<'s, 'b> {
     schema: &'s BorshSchemaContainer,
     rest: &'b [u8],
+    spelling: Spelling,
 }
 
 impl<'s, 'b> Reader<'s, 'b> {
@@ -62,6 +91,7 @@ impl<'s, 'b> Reader<'s, 'b> {
         let mut held = Reader {
             schema: self.schema,
             rest: bytes,
+            spelling: self.spelling,
         };
         let value = held.value(inner, at);
         Ok(match (value, held.rest) {
@@ -157,7 +187,15 @@ impl<'s, 'b> Reader<'s, 'b> {
     fn bytes(&mut self, length: Length, at: &At) -> Result<Value, Fault> {
         let count = self.length(length, at)?;
         let bytes = self.take(count, at)?;
-        Ok(Value::String(abi::hex(bytes)))
+        let may_be_text =
+            self.spelling == Spelling::Text && matches!(length, Length::Prefixed { .. });
+        let text = std::str::from_utf8(bytes)
+            .ok()
+            .filter(|text| may_be_text && !text.is_empty() && !text.contains(char::is_control));
+        Ok(match text {
+            Some(text) => json!({ "utf8": text }),
+            None => Value::String(abi::hex(bytes)),
+        })
     }
 
     fn option(&mut self, inner: &'s str, at: &At) -> Result<Value, Fault> {
