@@ -17,7 +17,7 @@ fn script(ops: Vec<HostOp>) -> Vec<u8> {
 }
 
 async fn read_in_a_block(context: Ctx, version: Version) -> Outcome {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = fixture_wasm::home();
     let mut genesis = genesis();
     genesis.limits = Some(Limits::default());
     let mut host = founded_at(context, dir.path(), genesis, version).await;

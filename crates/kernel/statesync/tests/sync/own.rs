@@ -9,7 +9,7 @@ use super::*;
 const LONE: &str = "lone";
 
 struct Lone {
-    dir: tempfile::TempDir,
+    dir: fixture_wasm::Home,
     blocks: Vec<Block>,
     roots: Vec<abi::Root>,
 }
@@ -42,7 +42,7 @@ fn copied(from: &Path, to: &Path) {
 async fn taken_back_by_its_disk(context: &Ctx) -> Lone {
     let members: Vec<_> = (1..=3).map(|seed| member(&key(seed))).collect();
     let mut lone = Lone {
-        dir: tempfile::tempdir().unwrap(),
+        dir: fixture_wasm::home(),
         blocks: Vec::new(),
         roots: Vec::new(),
     };
@@ -151,7 +151,7 @@ fn a_state_older_than_the_node_trusts_is_taken_only_at_a_block_the_node_itself_f
             own(&context, "another", &carrying(blocks.clone(), another)).await,
             own(&context, "with", &carrying(blocks, root)).await,
         ];
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut taken = Vec::new();
         for own in &kept {
             let joined = rejoin(
@@ -216,7 +216,7 @@ fn a_state_the_nodes_own_blocks_vouch_for_is_taken_from_a_source_that_proves_no_
         let mut blocks = network.source.blocks.lock().unwrap().clone();
         blocks.push(Block::next(first, TIME + 9, Vec::new()));
         let kept = own(&context, "with", &carrying(blocks, root)).await;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut taken = Vec::new();
         for own in [None, Some(&kept as &dyn chain_frame::finalized::OwnBlocks)] {
             let joined = rejoin(
@@ -249,7 +249,7 @@ fn a_state_the_nodes_own_blocks_vouch_for_is_kept_though_the_source_went_on_past
         let mut blocks = network.source.blocks.lock().unwrap().clone();
         blocks.push(Block::next(first, TIME + 9, Vec::new()));
         let kept = own(&context, "with", &carrying(blocks, root)).await;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let joined = rejoin(
             context.child("joiner"),
             "joiner",

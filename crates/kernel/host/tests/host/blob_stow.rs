@@ -114,7 +114,7 @@ fn let_go(host: &Host<Ctx>, said: &[Kept]) {
 #[test]
 fn a_kind_no_block_reads_is_refused_to_blocks_once_the_network_lists_a_storage() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, "net", dir.path(), scripted()).await;
         let before = blob_id("chunk", b"a");
         let said = vec![unread("chunk"), put_blob("chunk", b"a")];
@@ -147,7 +147,7 @@ fn a_kind_no_block_reads_is_refused_to_blocks_once_the_network_lists_a_storage()
 #[test]
 fn what_was_held_before_the_first_storage_is_stowed_by_the_blobs_program_alone_and_no_body_read() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, "net", dir.path(), scripted()).await;
         let bodies: [&[u8]; 3] = [b"a", b"b", b"c"];
         let mut ids = bodies.map(|body| blob_id("chunk", body)).to_vec();
@@ -204,7 +204,7 @@ fn what_was_held_before_the_first_storage_is_stowed_by_the_blobs_program_alone_a
 #[test]
 fn a_node_that_never_had_a_body_holds_it_by_what_its_upload_says() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, "net", dir.path(), standard()).await;
         let framed = blob::frame("chunk", b"a").unwrap();
         let entry = blobs::Entry::of(&framed).unwrap();
@@ -239,7 +239,7 @@ fn a_node_that_never_had_a_body_holds_it_by_what_its_upload_says() {
 fn a_program_whose_blocks_read_what_a_storage_would_refuse_them_is_named_until_it_runs_other_code()
 {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut founded = standard();
         founded
             .programs
@@ -287,7 +287,7 @@ fn a_program_whose_blocks_read_what_a_storage_would_refuse_them_is_named_until_i
 #[test]
 fn a_node_lets_go_of_a_body_a_storage_has_and_a_query_reads_the_one_it_is_lent() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, "net", dir.path(), scripted()).await;
         act(&mut host, 1, "blobs", vec![first_storage()]).await;
         let id = blob_id("chunk", b"a");
@@ -324,7 +324,7 @@ fn a_node_lets_go_of_a_body_a_storage_has_and_a_query_reads_the_one_it_is_lent()
 #[test]
 fn how_a_node_is_with_its_bodies_is_answered_to_a_query_and_refused_to_a_block() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, "net", dir.path(), scripted()).await;
         act(&mut host, 1, "blobs", vec![first_storage()]).await;
         let id = blob_id("chunk", b"a");
@@ -350,7 +350,7 @@ fn how_a_node_is_with_its_bodies_is_answered_to_a_query_and_refused_to_a_block()
 #[test]
 fn a_body_members_may_have_let_go_of_is_read_by_blocks_again_only_where_its_bytes_are_put() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, "net", dir.path(), scripted()).await;
         act(&mut host, 1, "blobs", vec![first_storage()]).await;
         let id = blob_id("chunk", b"a");
@@ -379,7 +379,7 @@ fn a_body_members_may_have_let_go_of_is_read_by_blocks_again_only_where_its_byte
 #[test]
 fn a_body_an_upload_still_names_outlives_its_last_holder_until_that_upload_ends() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, "net", dir.path(), scripted()).await;
         let id = blob_id("chunk", b"a");
         let index = blobs::index_key(&id, 0);

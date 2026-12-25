@@ -430,7 +430,7 @@ fn fill(role: &str, program: Option<&str>) -> Submission {
 #[test]
 fn founding_admits_every_program_and_the_host_reopens() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut founded = standard();
         // a blob has no program behind it: it is stored, never admitted
         founded.blobs.push(FoundingBlob {
@@ -553,7 +553,7 @@ fn founding_admits_every_program_and_the_host_reopens() {
 #[test]
 fn founding_opens_every_programs_commitment_together_as_a_restart_does() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let founding = context.child("found");
         let founded = Host::found(founding, "net", dir.path(), block_id(0), standard()).await;
         drop(founded.unwrap());
@@ -611,10 +611,37 @@ fn founding_compiles_every_program_before_it_runs_one() {
 }
 
 #[test]
+fn a_tests_node_compiles_no_fixture_that_an_earlier_ones_compiled() {
+    deterministic::Runner::default().start(|context| async move {
+        let first = fixture_wasm::home();
+        drop(found(context.child("first"), "first", first.path(), standard()).await);
+        drop(first);
+        let later = fixture_wasm::home();
+        drop(found(context.child("later"), "later", later.path(), standard()).await);
+        let engines = std::fs::read_dir(later.path().join(host::IMAGES_DIR)).unwrap();
+        let made: Vec<_> = engines
+            .flat_map(|engine| std::fs::read_dir(engine.unwrap().path()).unwrap())
+            .map(Result::unwrap)
+            .filter(|kept| {
+                kept.path()
+                    .extension()
+                    .is_none_or(|kind| kind != "rewritten")
+            })
+            .collect();
+        assert!(!made.is_empty());
+        let again: Vec<_> = made
+            .iter()
+            .filter(|kept| !kept.file_type().unwrap().is_symlink())
+            .collect();
+        assert!(again.is_empty(), "compiled once more: {again:?}");
+    });
+}
+
+#[test]
 fn founding_refuses_a_role_two_programs_fill() {
     deterministic::Runner::default().start(|context| async move {
         for twice in [role::IDENTITY, role::ACCESS, role::EGRESS] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = fixture_wasm::home();
             let mut doubled = standard();
             doubled
                 .programs
@@ -645,7 +672,7 @@ fn founding_refuses_a_role_two_programs_fill() {
 fn founding_refuses_a_roster_that_leaves_a_kernel_role_unfilled() {
     deterministic::Runner::default().start(|context| async move {
         for lacking in role::REQUIRED {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = fixture_wasm::home();
             let mut short = standard();
             for founding in &mut short.programs {
                 founding.roles.retain(|role| role != lacking);
@@ -671,7 +698,7 @@ fn founding_refuses_a_roster_that_leaves_a_kernel_role_unfilled() {
 #[test]
 fn founding_keeps_a_role_row_the_kernel_never_calls() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut extra = standard();
         for founding in &mut extra.programs {
             if founding.program == "probe" {
@@ -731,7 +758,7 @@ fn pinned(lane: Lane) -> Lane {
 #[test]
 fn the_halo_role_opens_a_lane_on_the_validators_vote_alone() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, "net", dir.path(), standard()).await;
         let founded = vec![
             pinned(lane("first", 0, Class::Critical, 0)),
@@ -773,7 +800,7 @@ async fn vote(host: &mut Host<Ctx>, height: u64, motion: fixture_valset::Motion)
 #[test]
 fn a_role_motion_runs_its_op_on_the_program_bound_to_the_role() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), "net", dir.path(), standard()).await;
         let relay = host.programs().unwrap()["ping"];
         let motion = fixture_valset::Motion::Role {
@@ -797,7 +824,7 @@ fn a_role_motion_runs_its_op_on_the_program_bound_to_the_role() {
 #[test]
 fn the_roster_moves_a_role_at_its_height_and_refuses_a_table_it_cannot_run() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), "net", dir.path(), standard()).await;
         let relay = host.programs().unwrap()["ping"];
         let bound = |host: &Host<Ctx>, role: &str| host.roles().get(role).cloned();
@@ -875,7 +902,7 @@ fn the_roster_moves_a_role_at_its_height_and_refuses_a_table_it_cannot_run() {
 #[test]
 fn dropping_a_program_drops_every_role_it_filled_in_the_same_block() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), "net", dir.path(), standard()).await;
         let relay = host.programs().unwrap()["ping"];
         host.apply(block(
@@ -948,7 +975,7 @@ async fn halo_vote(host: &mut Host<Ctx>, height: u64, op: &halo::Op) -> Receipt 
 #[test]
 fn a_pinned_lane_is_never_paused_or_closed_and_an_unpinned_one_is() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, "net", dir.path(), standard()).await;
         let first = pinned(lane("first", 0, Class::Critical, 0));
         let second = lane("second", 1, Class::Client, 0);
@@ -1030,7 +1057,7 @@ async fn plant(context: &Ctx, name: &str, dir: &Path) {
 #[test]
 fn a_refused_founding_removes_the_dirs_it_made() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let refused = Host::found(
             context.child("refused"),
             "net",
@@ -1052,7 +1079,7 @@ fn a_refused_founding_removes_the_dirs_it_made() {
         assert!(committed(&context, "net", "valset").await);
         assert!(committed(&context, "net", NETWORK).await);
 
-        let clean = tempfile::tempdir().unwrap();
+        let clean = fixture_wasm::home();
         let clean = found(context.child("clean"), "clean", clean.path(), standard())
             .await
             .root()
@@ -1063,7 +1090,7 @@ fn a_refused_founding_removes_the_dirs_it_made() {
         restart(context.child("restart"), dir.path(), host).await;
 
         // blobs that were there stay; the state the founding made goes
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         std::fs::create_dir(dir.path().join("blobs")).unwrap();
         std::fs::write(dir.path().join("blobs").join("kept"), b"kept").unwrap();
         let refused = Host::found(
@@ -1086,7 +1113,7 @@ fn a_refused_founding_removes_the_dirs_it_made() {
         );
 
         // a state that was there is left as the refused founding leaves it
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         std::fs::create_dir(dir.path().join("state")).unwrap();
         let refused = Host::found(
             context.child("state_kept"),
@@ -1112,7 +1139,7 @@ fn a_refused_founding_removes_the_dirs_it_made() {
 #[test]
 fn an_unfounded_store_is_refused_before_its_commitments_open() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("founded"), "net", dir.path(), standard()).await;
         // a block past genesis, so the last block's writes cannot rebuild
         // the reserved commitments on their own
@@ -1140,12 +1167,12 @@ fn an_unfounded_store_is_refused_before_its_commitments_open() {
 #[test]
 fn a_corrected_founding_over_a_refused_one_founds_the_clean_root() {
     deterministic::Runner::default().start(|context| async move {
-        let clean = tempfile::tempdir().unwrap();
+        let clean = fixture_wasm::home();
         let clean = found(context.child("clean"), "clean", clean.path(), standard())
             .await
             .root()
             .unwrap();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         plant(&context, "net", dir.path()).await;
         let refused = Host::found(
             context.child("refused"),
@@ -1168,12 +1195,12 @@ fn a_corrected_founding_over_a_refused_one_founds_the_clean_root() {
 #[test]
 fn a_fresh_founding_destroys_the_commitments_left_under_its_name() {
     deterministic::Runner::default().start(|context| async move {
-        let clean = tempfile::tempdir().unwrap();
+        let clean = fixture_wasm::home();
         let clean = found(context.child("clean"), "clean", clean.path(), standard())
             .await
             .root()
             .unwrap();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         plant(&context, "net", dir.path()).await;
         let host = found(context.child("over"), "net", dir.path(), standard()).await;
         assert_eq!(host.root().unwrap(), clean);
@@ -1183,7 +1210,7 @@ fn a_fresh_founding_destroys_the_commitments_left_under_its_name() {
 #[test]
 fn founding_refuses_a_program_that_does_not_admit() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let Err(Error::Genesis { program, refusal }) = Host::found(
             context.child("refusing"),
             "a",
@@ -1198,7 +1225,7 @@ fn founding_refuses_a_program_that_does_not_admit() {
         assert_eq!(program, "probe");
         assert_eq!(refusal, Refusal::new("probe", "no"));
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let twice = genesis(vec![
             founding("ping", RELAY, Vec::new()),
             founding("ping", RELAY, Vec::new()),
@@ -1213,7 +1240,7 @@ fn founding_refuses_a_program_that_does_not_admit() {
         assert!(!dir.path().join("state").exists());
         assert!(!dir.path().join("blobs").exists());
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let reserved = genesis(vec![founding("$ping", RELAY, Vec::new())]);
         let Err(Error::Genesis { program, .. }) = Host::found(
             context.child("reserved"),
@@ -1230,7 +1257,7 @@ fn founding_refuses_a_program_that_does_not_admit() {
         assert!(!dir.path().join("state").exists());
         assert!(!dir.path().join("blobs").exists());
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         assert!(matches!(
             Host::open(context.child("empty"), "d", dir.path(), TIME).await,
             Err(Error::Unfounded)
@@ -1241,7 +1268,7 @@ fn founding_refuses_a_program_that_does_not_admit() {
 #[test]
 fn blocks_apply_in_sequence_only() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, "net", dir.path(), standard()).await;
         assert!(matches!(
             host.apply(block(2, Vec::new())).await,
@@ -1265,7 +1292,7 @@ fn blocks_apply_in_sequence_only() {
 #[test]
 fn a_message_runs_in_the_frame_that_emits_it_and_replies_there() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, "net", dir.path(), standard()).await;
         let first = item("ping", 0);
 
@@ -1327,7 +1354,7 @@ fn a_message_runs_in_the_frame_that_emits_it_and_replies_there() {
 #[test]
 fn messages_run_in_emit_order_depth_first() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, "net", dir.path(), standard()).await;
         // ping: [pong: [ping: a], pong: b]
         let inner = Script::Send(vec![message("ping", note(b"a"), false)]);
@@ -1364,7 +1391,7 @@ fn messages_run_in_emit_order_depth_first() {
 #[test]
 fn a_message_sees_who_emitted_it() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, "net", dir.path(), standard()).await;
         let probe_script = script(vec![Step::Env]);
         let applied = host
@@ -1408,7 +1435,7 @@ fn a_message_sees_who_emitted_it() {
 #[test]
 fn a_message_acts_as_an_account_only_when_identity_says_its_program_runs_it() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         const AGENT: u64 = 77;
         let mut genesis = standard();
         let held = vec![(SIGNER.to_vec(), ACCOUNT), (b"#runs/ping".to_vec(), AGENT)];
@@ -1460,7 +1487,7 @@ fn a_message_acts_as_an_account_only_when_identity_says_its_program_runs_it() {
 #[test]
 fn no_program_sends_as_the_account_that_signed_its_frame() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let founded = genesis(vec![
             filling(role::APPROVALS, founding("ping", RELAY, Vec::new())),
             founding("pong", RELAY, Vec::new()),
@@ -1521,7 +1548,7 @@ fn no_program_sends_as_the_account_that_signed_its_frame() {
 #[test]
 fn a_message_emitted_from_init_carries_the_program_account() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut founding_file = standard();
         let emit = op(HostOp::Emit(Message {
             target: "probe".into(),
@@ -1562,7 +1589,7 @@ fn a_message_emitted_from_init_carries_the_program_account() {
 #[test]
 fn a_rejected_message_without_a_reply_undoes_the_frame() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, "net", dir.path(), standard()).await;
         let applied = host
             .apply(block(
@@ -1624,7 +1651,7 @@ fn a_rejected_message_without_a_reply_undoes_the_frame() {
 #[test]
 fn a_rejected_reply_undoes_the_target_and_the_sender_absorbs_or_propagates() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, "net", dir.path(), standard()).await;
         // pong writes, then fails without a reply: its frame is undone and
         // ping, which wanted the reply, absorbs the rejection and goes on
@@ -1741,7 +1768,7 @@ fn innermost(receipt: &Receipt) -> (u32, &Receipt) {
 #[test]
 fn messages_nest_as_deep_as_the_measured_stack_allows() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, "net", dir.path(), standard()).await;
         let applied = host
             .apply(block(
@@ -1768,7 +1795,7 @@ fn messages_nest_as_deep_as_the_measured_stack_allows() {
 #[test]
 fn a_frame_as_deep_as_a_merge_notice_that_asks_a_model_applies() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, "net", dir.path(), standard()).await;
         let deep = chain(MERGE_NOTICE_TO_MODEL_CALL_DEPTH);
         let applied = host
@@ -1785,7 +1812,7 @@ fn a_frame_as_deep_as_a_merge_notice_that_asks_a_model_applies() {
 #[test]
 fn a_new_founding_uses_measured_depth_regardless_of_its_name() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let genesis = Genesis {
             network: b"duckpond".to_vec(),
             ..standard()
@@ -1813,7 +1840,7 @@ fn budget_label(fuel: u64) -> &'static str {
 }
 
 async fn one_round_trip_applies_on(context: Ctx, fuel: u64) -> bool {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = fixture_wasm::home();
     let founded = Host::found(context, "net", dir.path(), block_id(0), metered_on(fuel)).await;
     let Ok((mut host, _)) = founded else {
         return false;
@@ -1840,7 +1867,7 @@ fn a_frame_runs_on_one_fuel_budget() {
                 false => short = middle,
             }
         }
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, "net", dir.path(), metered_on(enough)).await;
         let applied = host
             .apply(block(
@@ -1891,7 +1918,7 @@ fn metered_on(fuel: u64) -> Genesis {
 #[test]
 fn a_query_inside_a_frame_runs_on_the_frame_budget() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, "net", dir.path(), metered()).await;
         // each spin would burn a whole budget of its own: the first spends
         // the frame's, and the handler traps on what is left, nothing
@@ -1909,7 +1936,7 @@ fn a_query_inside_a_frame_runs_on_the_frame_budget() {
 #[test]
 fn a_spent_frame_starts_no_further_run() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, "net", dir.path(), metered()).await;
         let spend = Message {
             target: "probe".into(),
@@ -1947,7 +1974,7 @@ fn rejected_receipt(program: &str, refusal: Refusal) -> Receipt {
 #[test]
 fn a_submission_acts_as_the_account_its_signer_holds() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("net"), "net", dir.path(), standard()).await;
         let stranger = |target: &str, payload| Submission {
             signer: b"stranger".to_vec(),
@@ -1985,7 +2012,7 @@ fn a_submission_acts_as_the_account_its_signer_holds() {
 
         // an identity that does not give programs their accounts founds
         // nothing
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut broken = standard();
         broken.programs[2].code = PROBE.to_vec();
         let founded = Host::found(
@@ -2007,7 +2034,7 @@ fn a_submission_acts_as_the_account_its_signer_holds() {
 #[test]
 fn a_rejected_unit_leaves_no_writes_and_no_blobs() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, "net", dir.path(), standard()).await;
         let put = || {
             op(HostOp::BlobPutAlone {
@@ -2133,7 +2160,7 @@ fn a_rejected_unit_leaves_no_writes_and_no_blobs() {
 #[test]
 fn a_program_reads_a_put_blob_only_once_a_quorum_holds_its_bundle() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, "net", dir.path(), standard()).await;
         let framed = blob::frame("page", b"held").unwrap();
         let entry = blobs::Entry::of(&framed).unwrap();
@@ -2205,7 +2232,7 @@ fn a_program_reads_a_put_blob_only_once_a_quorum_holds_its_bundle() {
 #[test]
 fn an_epoch_is_recorded_as_the_block_ending_the_one_before_commits() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let [v1, v2, r3] = [1, 2, 3].map(|seed| {
             let key = ed25519::PrivateKey::from_seed(seed).public_key();
             key.as_ref().to_vec()
@@ -2264,7 +2291,7 @@ fn an_epoch_is_recorded_as_the_block_ending_the_one_before_commits() {
 #[test]
 fn the_roster_admits_swaps_and_drops_programs() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), "net", dir.path(), standard()).await;
         let programs = host.programs().unwrap();
         let relay = programs["ping"];
@@ -2430,7 +2457,7 @@ fn the_roster_admits_swaps_and_drops_programs() {
 #[test]
 fn a_program_identity_gives_no_account_is_not_admitted() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), "net", dir.path(), standard()).await;
         let relay = host.programs().unwrap()["ping"];
         let closed =
@@ -2507,7 +2534,7 @@ fn a_program_identity_gives_no_account_is_not_admitted() {
 #[test]
 fn queries_read_layers_and_the_preconfirmed_layer_dies_at_commit() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, "net", dir.path(), standard()).await;
         host.apply(block(
             1,
@@ -2647,7 +2674,7 @@ fn no_blob_reply() -> Vec<Reply> {
 #[test]
 fn a_preconfirmed_blob_reads_in_the_preconfirmed_layer_before_its_block_commits() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, "net", dir.path(), standard()).await;
         let id = blob_id("page", b"body");
         let put = submit("probe", script(vec![put_blob("page", b"body")]));
@@ -2827,7 +2854,7 @@ impl Pages {
 fn a_block_waits_at_each_blob_it_lacks_and_ends_as_one_that_had_them() {
     deterministic::Runner::default().start(|context| async move {
         let pages = Pages::new();
-        let [had_dir, lacked_dir] = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let [had_dir, lacked_dir] = [(); 2].map(|()| fixture_wasm::home());
         let mut had = pages
             .had_by(context.child("had"), "had", had_dir.path())
             .await;
@@ -2867,7 +2894,7 @@ fn a_block_waits_at_each_blob_it_lacks_and_ends_as_one_that_had_them() {
 fn a_block_whose_blob_does_not_come_commits_nothing_and_applies_once_it_is_here() {
     deterministic::Runner::default().start(|context| async move {
         let pages = Pages::new();
-        let [had_dir, lacked_dir] = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let [had_dir, lacked_dir] = [(); 2].map(|()| fixture_wasm::home());
         let mut had = pages
             .had_by(context.child("had"), "had", had_dir.path())
             .await;
@@ -2910,7 +2937,7 @@ fn a_block_whose_blob_does_not_come_commits_nothing_and_applies_once_it_is_here(
 fn a_query_waits_at_each_blob_it_lacks_and_burns_and_reads_what_one_that_had_them_does() {
     deterministic::Runner::default().start(|context| async move {
         let pages = Pages::new();
-        let [had_dir, lacked_dir] = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let [had_dir, lacked_dir] = [(); 2].map(|()| fixture_wasm::home());
         let had = pages
             .had_by(context.child("had"), "had", had_dir.path())
             .await;
@@ -2944,7 +2971,7 @@ fn a_query_waits_at_each_blob_it_lacks_and_burns_and_reads_what_one_that_had_the
 #[test]
 fn a_failed_preconfirm_keeps_what_was_preconfirmed_before_it_and_nothing_of_its_own() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, "net", dir.path(), standard()).await;
         let lacking =
             blobs::Entry::of(&blob::frame("page", b"held, never gathered").unwrap()).unwrap();
@@ -3041,7 +3068,7 @@ fn a_failed_preconfirm_keeps_what_was_preconfirmed_before_it_and_nothing_of_its_
 #[test]
 fn the_flushed_layer_holds_the_writes_of_only_the_frames_that_flush() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let host = found(context, "net", dir.path(), standard()).await;
         let mut speculative = host.snapshot().unwrap();
         let hidden = submit("probe", script(vec![set(b"a", b"1")]));
@@ -3076,7 +3103,7 @@ fn the_flushed_layer_holds_the_writes_of_only_the_frames_that_flush() {
 #[test]
 fn sibling_queries_route_by_id_and_a_cycle_is_refused() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let twins = genesis(vec![
             founding("ping", RELAY, Vec::new()),
             founding("probe", PROBE, script(Vec::new())),
@@ -3170,7 +3197,7 @@ fn sibling_queries_route_by_id_and_a_cycle_is_refused() {
 #[test]
 fn crypto_verifies_every_scheme() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let host = found(context, "net", dir.path(), standard()).await;
         let namespace = b"ducktape:test".to_vec();
         let message = b"the message".to_vec();
@@ -3257,7 +3284,7 @@ async fn queried(host: &Host<Ctx>, steps: Vec<Step>) -> Queried {
 #[test]
 fn a_client_s_query_burns_the_node_s_query_fuel_and_a_program_s_read_or_a_frame_never_does() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut genesis = standard();
         genesis
             .programs
@@ -3323,7 +3350,7 @@ fn a_query_pays_for_each_row_it_scans_and_each_piece_of_a_blob_it_reads() {
     const ROWS: u64 = 100;
     const TAIL: u64 = 4;
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, "net", dir.path(), standard()).await;
         let body = vec![b'b'; blob::FRAME_BYTES as usize + TAIL as usize];
         let id = blob::id_of(HashKind::Sha256, &blob::frame("page", &body).unwrap()).unwrap();
@@ -3366,7 +3393,7 @@ fn a_page_of_a_long_history_is_read_within_the_limits_a_network_founds_with() {
     const PAGE: usize = 1_024;
     const COMMIT_BYTES: usize = 1_400;
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, "net", dir.path(), standard()).await;
         let commits: Vec<Vec<u8>> = (0..PAGE)
             .map(|n| format!("{n:0COMMIT_BYTES$}").into_bytes())
@@ -3404,7 +3431,7 @@ fn a_page_of_a_long_history_is_read_within_the_limits_a_network_founds_with() {
 #[test]
 fn frames_a_block_has_no_room_for_are_not_begun_and_run_whole_in_a_later_one() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), "net", dir.path(), tight()).await;
         let writes = |key: &[u8]| submit("probe", script(vec![set(key, b"v")]));
         let mut waiting = vec![writes(b"a"), writes(b"b"), writes(b"c")];
@@ -3423,7 +3450,7 @@ fn frames_a_block_has_no_room_for_are_not_begun_and_run_whole_in_a_later_one() {
 #[test]
 fn a_query_runs_in_the_block_after_its_program_s_code_is_set() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, "net", dir.path(), standard()).await;
         let code = blob::id_of(HashKind::Sha1, &blob::frame("program", PROBE).unwrap()).unwrap();
         let put = op(HostOp::BlobPutAlone {
@@ -3463,7 +3490,7 @@ fn a_query_runs_in_the_block_after_its_program_s_code_is_set() {
 #[test]
 fn fuel_is_a_network_parameter() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut metered = standard();
         metered.limits = Some(Limits {
             fuel: 10,
@@ -3483,7 +3510,7 @@ fn fuel_is_a_network_parameter() {
         assert_eq!(program, "programs");
         assert_eq!(refusal.reason, reason::TRAP);
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let limits = Some(Limits {
             fuel: 50_000_000,
             memory_bytes: 64 << 20,
@@ -3516,7 +3543,7 @@ fn fuel_is_a_network_parameter() {
 #[test]
 fn a_joiner_adopts_synced_commitments_and_installs_the_blobs_it_lacks() {
     deterministic::Runner::default().start(|context| async move {
-        let upstream_dir = tempfile::tempdir().unwrap();
+        let upstream_dir = fixture_wasm::home();
         let mut upstream = found(
             context.child("upstream"),
             "up",
@@ -3581,7 +3608,7 @@ fn a_joiner_adopts_synced_commitments_and_installs_the_blobs_it_lacks() {
             synced.insert(name, commitment);
         }
 
-        let joiner_dir = tempfile::tempdir().unwrap();
+        let joiner_dir = fixture_wasm::home();
         let mut joiner = Host::adopt_from(
             context.child("joiner"),
             "join",
@@ -3662,7 +3689,7 @@ fn a_joiner_adopts_synced_commitments_and_installs_the_blobs_it_lacks() {
 #[test]
 fn a_block_runs_a_frame_once_and_a_rejected_run_spends_it() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, "net", dir.path(), standard()).await;
         let first = || submit("probe", script(vec![set(b"k", b"first")]));
         let fails = || submit("probe", script(vec![Step::Fail("no".into())]));
@@ -3748,7 +3775,7 @@ fn a_block_runs_a_frame_once_and_a_rejected_run_spends_it() {
 #[test]
 fn a_frame_runs_only_while_its_anchor_is_one_of_the_recent_blocks() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, "net", dir.path(), standard()).await;
         let write = |key: &[u8]| submit("probe", script(vec![set(key, b"v")]));
         let forged = Submission {
@@ -3822,7 +3849,7 @@ fn a_frame_runs_only_while_its_anchor_is_one_of_the_recent_blocks() {
 #[test]
 fn a_program_admitted_again_under_its_id_starts_empty() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), "net", dir.path(), standard()).await;
         let probe = host.programs().unwrap()["probe"];
         let set = op(HostOp::Set {
@@ -3877,7 +3904,7 @@ fn a_program_admitted_again_under_its_id_starts_empty() {
 
 #[test]
 fn a_block_that_drops_a_program_and_tears_leaves_it_nothing_once_reopened() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = fixture_wasm::home();
     let runner = deterministic::Runner::default();
     let (probe, checkpoint) = runner.start_and_recover(|context| {
         let dir = &dir;
@@ -3954,7 +3981,7 @@ fn a_block_that_drops_a_program_and_tears_leaves_it_nothing_once_reopened() {
 #[test]
 fn an_epoch_seats_every_member_the_validators_program_answers() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let founding = Genesis {
             validators: vec![member(&node_key(1), "v1:1")],
             member_cap: 2,
@@ -3989,7 +4016,7 @@ fn millis(host: &Host<Ctx>) -> u64 {
 #[test]
 fn a_voted_block_time_is_in_force_once_its_epoch_closes_and_after_a_restart() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut founding = standard();
         founding.block_time_ms = std::num::NonZeroU64::new(1_000).unwrap();
         let mut host = found(context.child("found"), "net", dir.path(), founding).await;
@@ -4016,7 +4043,7 @@ fn a_voted_block_time_is_in_force_once_its_epoch_closes_and_after_a_restart() {
 #[test]
 fn a_block_time_the_kernel_cannot_read_leaves_the_one_in_force() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, "net", dir.path(), standard()).await;
         let before = millis(&host);
         let unread = settings(&[
@@ -4043,7 +4070,7 @@ fn a_block_time_the_kernel_cannot_read_leaves_the_one_in_force() {
 #[test]
 fn an_epoch_seating_more_members_than_a_message_carries_keeps_the_seats_before_it() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let alone = vec![member(&node_key(1), "v1:1")];
         let founding = Genesis {
             validators: alone.clone(),
@@ -4069,7 +4096,7 @@ fn limits_of(host: &Host<Ctx>) -> Option<Limits> {
 #[test]
 fn a_vote_on_the_limits_holds_from_the_next_epoch_on_and_after_a_restart() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), "net", dir.path(), standard()).await;
         let tight = Some(Limits {
             memory_bytes: Limits::LEAST.memory_bytes,
@@ -4110,7 +4137,7 @@ fn a_vote_on_the_limits_holds_from_the_next_epoch_on_and_after_a_restart() {
 fn a_network_founded_without_limits_runs_what_the_default_ones_refuse() {
     deterministic::Runner::default().start(|context| async move {
         for (limits, label) in [(Some(Limits::default()), "limited"), (None, "unlimited")] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = fixture_wasm::home();
             let genesis = Genesis {
                 limits,
                 ..standard()
@@ -4138,7 +4165,7 @@ fn a_network_founded_without_limits_runs_what_the_default_ones_refuse() {
 #[test]
 fn a_setting_the_kernel_does_not_know_or_cannot_run_a_vote_on_leaves_the_rest_in_force() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, "net", dir.path(), standard()).await;
         let founded = Some(Limits::default());
         let short = Some(Limits {
@@ -4241,7 +4268,7 @@ fn a_hook_is_told_of_every_carried_frame_after_it_runs_and_changes_none() {
                 },
             ]
         };
-        let plain_dir = tempfile::tempdir().unwrap();
+        let plain_dir = fixture_wasm::home();
         let mut plain = found(
             context.child("plain"),
             "plain",
@@ -4251,7 +4278,7 @@ fn a_hook_is_told_of_every_carried_frame_after_it_runs_and_changes_none() {
         .await;
         let unhooked = plain.apply(block(1, frames())).await.unwrap();
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(
             context.child("hooked"),
             "net",
@@ -4335,7 +4362,7 @@ fn a_hook_that_fails_keeps_none_of_its_writes_and_the_block_goes_on() {
         .flat_map(|code| runs().into_iter().map(move |run| (code, run)));
     for (code, (steps, kept)) in each {
         deterministic::Runner::default().start(|context| async move {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = fixture_wasm::home();
             let genesis = hook_runs(probe_code(hooked(metered(), &["probe"]), code), steps);
             let mut host = found(context, "net", dir.path(), genesis).await;
             let applied = host
@@ -4363,7 +4390,7 @@ fn a_hook_that_fails_keeps_none_of_its_writes_and_the_block_goes_on() {
 #[test]
 fn the_programs_role_hooks_and_unhooks_a_program_from_the_next_block() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, "net", dir.path(), standard()).await;
         let ping = |bytes: &[u8]| submit("ping", abi::encode(&note(bytes)));
         host.apply(block(
@@ -4397,7 +4424,7 @@ fn the_programs_role_hooks_and_unhooks_a_program_from_the_next_block() {
 #[test]
 fn the_kernel_hooks_only_what_the_programs_role_answers() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut silent = hooked(standard(), &["probe"]);
         silent.programs[0].code = RELAY.to_vec();
         let mut host = found(context, "net", dir.path(), silent).await;
@@ -4422,7 +4449,7 @@ fn a_hook_that_takes_batches_is_told_once_after_the_frames_with_the_same_records
         let mut rows = Vec::new();
         let mut records = Vec::new();
         for (name, code) in [("frames", PROBE), ("batch", PROBE_BATCH)] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = fixture_wasm::home();
             let genesis = probe_code(hooked(standard(), &["probe"]), code);
             let mut host = found(context.child(name), name, dir.path(), genesis).await;
             let applied = host.apply(block(1, frames())).await.unwrap();
@@ -4447,7 +4474,7 @@ fn a_hook_that_takes_batches_is_told_once_after_the_frames_with_the_same_records
 #[test]
 fn a_refused_batch_is_told_again_a_frame_at_a_time() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let genesis = probe_code(hooked(standard(), &["probe"]), PROBE_BATCH);
         let mut host = found(context, "net", dir.path(), genesis).await;
         let untold = Submission {
@@ -4475,7 +4502,7 @@ fn a_refused_batch_is_told_again_a_frame_at_a_time() {
 #[test]
 fn a_hook_is_told_a_frame_at_a_time_until_its_code_takes_batches() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let genesis = hooked(standard(), &["probe"]);
         let mut host = found(context, "net", dir.path(), genesis).await;
         let framed = blob::frame("program", PROBE_BATCH).unwrap();
@@ -4513,7 +4540,7 @@ fn a_hook_is_told_a_frame_at_a_time_until_its_code_takes_batches() {
 #[test]
 fn founding_refuses_a_hook_it_does_not_found() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let refused = Host::found(
             context,
             "net",
@@ -4533,7 +4560,7 @@ fn founding_refuses_a_hook_it_does_not_found() {
 #[test]
 fn an_op_reads_the_client_its_frame_names_and_a_query_reads_none() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let founded = genesis(vec![founding("probe", PROBE, script(Vec::new()))]);
         let mut host = found(context, "net", dir.path(), founded).await;
         let asked = || script(vec![op(HostOp::Client)]);
@@ -4566,7 +4593,7 @@ fn an_op_reads_the_client_its_frame_names_and_a_query_reads_none() {
 #[test]
 fn a_blob_is_released_once_no_program_that_put_it_holds_it() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let founded = genesis(vec![
             founding("probe", PROBE, script(Vec::new())),
             founding("other", PROBE, script(Vec::new())),
@@ -4691,7 +4718,7 @@ fn a_blob_is_released_once_no_program_that_put_it_holds_it() {
 #[test]
 fn what_an_ended_hold_kept_is_deleted_unless_a_later_block_named_it_again() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let founded = genesis(vec![founding("probe", PROBE, script(Vec::new()))]);
         let mut host = found(context, "net", dir.path(), founded).await;
         let run = |steps: Vec<Step>, salt: u64| Submission {
@@ -4744,7 +4771,7 @@ fn what_an_ended_hold_kept_is_deleted_unless_a_later_block_named_it_again() {
 #[test]
 fn a_block_deletes_nothing_it_releases_and_waits_on_nothing_that_does() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let founded = genesis(vec![founding("probe", PROBE, script(Vec::new()))]);
         let mut host = found(context, "net", dir.path(), founded).await;
         let run = |steps: Vec<Step>, salt: u64| Submission {
@@ -4787,7 +4814,7 @@ fn a_block_deletes_nothing_it_releases_and_waits_on_nothing_that_does() {
 #[test]
 fn a_put_holds_its_blob_on_its_line_until_a_newer_put_there_lets_it_go() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let founded = genesis(vec![
             founding("probe", PROBE, script(Vec::new())),
             founding("other", PROBE, script(Vec::new())),
@@ -4885,7 +4912,7 @@ fn a_put_holds_its_blob_on_its_line_until_a_newer_put_there_lets_it_go() {
 #[test]
 fn a_list_of_lacked_blobs_an_older_release_wrote_past_is_read_from_the_roster_again() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), "net", dir.path(), standard()).await;
         assert!(host.missing_blobs().unwrap().is_empty());
         let entry = blobs::Entry::of(&blob::frame("file", b"held, never gathered").unwrap());
@@ -4929,7 +4956,7 @@ fn a_list_of_lacked_blobs_an_older_release_wrote_past_is_read_from_the_roster_ag
 #[test]
 fn the_lacked_blobs_beside_one_are_those_on_its_holders_lines_around_it_the_nearest_first() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let founded = genesis(vec![
             founding("probe", PROBE, script(Vec::new())),
             founding("other", PROBE, script(Vec::new())),
@@ -4990,7 +5017,7 @@ fn the_lacked_blobs_beside_one_are_those_on_its_holders_lines_around_it_the_near
 #[test]
 fn a_blob_held_for_several_reasons_stays_until_the_last_one_goes_or_a_release() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let founded = genesis(vec![founding("probe", PROBE, script(Vec::new()))]);
         let mut host = found(context, "net", dir.path(), founded).await;
         let run = |steps: Vec<Step>, salt: u64| Submission {
@@ -5082,7 +5109,7 @@ fn a_blob_held_for_several_reasons_stays_until_the_last_one_goes_or_a_release() 
 #[test]
 fn a_release_leaves_no_line_behind_and_a_put_keeps_a_blobs_lines() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let founded = genesis(vec![founding("probe", PROBE, script(Vec::new()))]);
         let mut host = found(context, "net", dir.path(), founded).await;
         let run = |steps: Vec<Step>, salt: u64| Submission {
@@ -5148,7 +5175,7 @@ fn a_release_leaves_no_line_behind_and_a_put_keeps_a_blobs_lines() {
 #[test]
 fn a_release_by_line_prefix_lets_go_of_the_callers_lines_under_it_and_no_others() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let founded = genesis(vec![
             founding("probe", PROBE, script(Vec::new())),
             founding("other", PROBE, script(Vec::new())),
@@ -5286,7 +5313,7 @@ fn a_release_by_line_prefix_lets_go_of_the_callers_lines_under_it_and_no_others(
 #[test]
 fn a_released_blob_whose_file_will_not_go_leaves_its_block_applied() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let founded = genesis(vec![founding("probe", PROBE, script(Vec::new()))]);
         let mut host = found(context, "net", dir.path(), founded).await;
         let run = |steps: Vec<Step>, salt: u64| Submission {
@@ -5340,7 +5367,7 @@ async fn watched(host: &Host<Ctx>, steps: Vec<Step>) -> host::ReadSet {
 #[test]
 fn a_watched_query_records_each_key_it_read_each_range_its_scans_covered_and_the_code_it_ran() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut genesis = standard();
         genesis
             .programs
@@ -5411,7 +5438,7 @@ fn a_watched_query_records_each_key_it_read_each_range_its_scans_covered_and_the
 #[test]
 fn a_query_is_not_watched_where_neither_the_node_nor_the_network_caps_its_fuel() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let unlimited = Genesis {
             limits: None,
             ..standard()
@@ -5435,7 +5462,7 @@ fn a_query_is_not_watched_where_neither_the_node_nor_the_network_caps_its_fuel()
 #[test]
 fn a_watched_query_that_never_ends_is_spent_where_the_node_names_no_budget() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let host = found(context, "net", dir.path(), metered()).await;
         let snapshot = host.snapshot().unwrap();
         let origin = Origin::External(SIGNER.to_vec());
@@ -5458,7 +5485,7 @@ fn a_watched_query_that_never_ends_is_spent_where_the_node_names_no_budget() {
 #[test]
 fn a_blob_marked_released_is_not_found_unnamed_a_second_time() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, "net", dir.path(), standard()).await;
         let framed = blob::frame("part", b"fetched and named no more").unwrap();
         let id = blob::id_of(abi::HashKind::Sha256, &framed).unwrap();
@@ -5477,7 +5504,7 @@ fn a_blob_marked_released_is_not_found_unnamed_a_second_time() {
 #[test]
 fn a_blob_that_lands_behind_the_sweep_is_marked_though_its_old_mark_still_stands() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, "net", dir.path(), standard()).await;
         let framed = blob::frame("part", b"fetched as the sweep passes").unwrap();
         let id = blob::id_of(abi::HashKind::Sha256, &framed).unwrap();
@@ -5498,7 +5525,7 @@ fn a_blob_that_lands_behind_the_sweep_is_marked_though_its_old_mark_still_stands
 #[test]
 fn a_host_opens_again_while_something_else_still_has_its_blob_store() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), "net", dir.path(), standard()).await;
         host.apply(block(1, Vec::new())).await.unwrap();
         let blobs = host.blobs().clone();
@@ -5519,7 +5546,7 @@ mod blob_stow;
 #[test]
 fn a_blob_released_again_past_a_lapsed_release_keeps_its_bytes_for_the_newer_hold() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let founded = genesis(vec![founding("probe", PROBE, script(Vec::new()))]);
         let mut host = found(context, "net", dir.path(), founded).await;
         let run = |steps: Vec<Step>, salt: u64| Submission {
@@ -5563,7 +5590,7 @@ fn a_blob_released_again_past_a_lapsed_release_keeps_its_bytes_for_the_newer_hol
 #[test]
 fn a_blob_a_snapshot_names_keeps_its_bytes_until_the_snapshot_drops() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let founded = genesis(vec![founding("probe", PROBE, script(Vec::new()))]);
         let mut host = found(context, "net", dir.path(), founded).await;
         let run = |steps: Vec<Step>, salt: u64| Submission {
@@ -5646,7 +5673,7 @@ fn kept_rows(host: &Host<Ctx>, prefix: &[u8]) -> usize {
 #[test]
 fn a_role_waits_for_its_program_and_no_later_change_goes_before_the_ones_that_wait() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), "net", dir.path(), tight()).await;
         let (put_probe, probe) = recoded(PROBE);
         let (put_relay, relay) = recoded(RELAY);
@@ -5706,7 +5733,7 @@ fn a_role_waits_for_its_program_and_no_later_change_goes_before_the_ones_that_wa
 #[test]
 fn a_program_that_is_removed_runs_on_while_the_one_that_takes_its_role_waits() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, "net", dir.path(), tight()).await;
         let relay = host.programs().unwrap()["ping"];
         let filled = fill(role::EGRESS, Some("ping"));
@@ -5736,7 +5763,7 @@ fn a_program_that_is_removed_runs_on_while_the_one_that_takes_its_role_waits() {
 #[test]
 fn what_a_block_has_no_room_for_lands_in_the_order_it_came_renames_included() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, "net", dir.path(), tight()).await;
         let relay = host.programs().unwrap()["ping"];
         let listed = |name: &str| submit("programs", change(name, relay, Vec::new()));
@@ -5788,7 +5815,7 @@ fn told_to_wait(host: &Host<Ctx>, height: u64) -> Option<Vec<String>> {
 #[test]
 fn programs_is_told_at_each_block_what_still_waits_and_at_the_one_that_ends_the_last_wait() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), "net", dir.path(), tight()).await;
         let relay = host.programs().unwrap()["ping"];
         let listed = |name: &str| submit("programs", change(name, relay, Vec::new()));
@@ -5825,7 +5852,7 @@ fn programs_is_told_at_each_block_what_still_waits_and_at_the_one_that_ends_the_
 }
 
 async fn unbegun(context: Ctx, restarts: bool) -> (Vec<usize>, [u8; 32]) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = fixture_wasm::home();
     let mut genesis = standard();
     genesis.limits = Some(Limits {
         block_fuel: 200_000_000,
@@ -5857,7 +5884,7 @@ fn a_node_that_restarted_finds_the_room_in_a_block_the_others_find() {
 #[test]
 fn a_program_whose_first_run_never_ends_does_not_stop_the_network() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, "net", dir.path(), standard()).await;
         host.apply(block(1, endless("probe", "endless")))
             .await

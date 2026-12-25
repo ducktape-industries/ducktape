@@ -24,7 +24,7 @@ async fn act(host: &mut Host<Ctx>, height: u64, program: &str, steps: Vec<Step>)
 #[test]
 fn existing_blob_holds_share_replace_release_and_rollback_on_the_callers_lines() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let founded = genesis(vec![
             founding("probe", PROBE, script(Vec::new())),
             founding("other", PROBE, script(Vec::new())),
@@ -102,7 +102,7 @@ fn existing_blob_holds_share_replace_release_and_rollback_on_the_callers_lines()
 #[test]
 fn a_held_upload_can_gain_path_custody_without_rewriting_its_bundle() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, "net", dir.path(), standard()).await;
         let entry = blobs::Entry::of(&blob::frame("chunk", b"uploaded").unwrap()).unwrap();
         let id = entry.id;
@@ -171,7 +171,7 @@ fn a_held_upload_can_gain_path_custody_without_rewriting_its_bundle() {
 #[test]
 fn a_bundle_its_putter_took_once_a_program_holds_its_blob_lets_that_programs_release_drop_it() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let stranger: &[u8] = b"stranger";
         let mut founded = standard();
         for program in &mut founded.programs {
@@ -247,7 +247,7 @@ fn a_bundle_its_putter_took_once_a_program_holds_its_blob_lets_that_programs_rel
 #[test]
 fn a_putters_release_of_a_kind_drops_its_bundles_claims_and_the_blobs_no_program_holds() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let stranger: &[u8] = b"stranger";
         let mut founded = standard();
         for program in &mut founded.programs {
@@ -373,7 +373,7 @@ fn a_putters_release_of_a_kind_drops_its_bundles_claims_and_the_blobs_no_program
 #[test]
 fn an_unreadable_id_is_not_adopted_and_queries_cannot_create_custody() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, "net", dir.path(), standard()).await;
         let id = blob_id("chunk", b"not held");
         let applied = act(&mut host, 1, "probe", vec![hold(id, b"file/chunk")]).await;

@@ -166,7 +166,7 @@ fn a_release_on_a_line_logs_no_blob_unlink_failed() {
     let subscriber = tracing_subscriber::registry().with(unlinks.clone());
     tracing::subscriber::set_global_default(subscriber).unwrap();
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = Host::found(context, "net", dir.path(), block_id(0), genesis())
             .await
             .unwrap()

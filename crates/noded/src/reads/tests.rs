@@ -163,7 +163,7 @@ fn mine(reading: &Reading) -> Vec<u64> {
 #[test]
 fn the_worker_takes_each_read_a_block_opens_and_lets_go_of_each_one_a_block_closes() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path(), &[V1]).await;
         let mut reading = Reading::default();
         let first = apply(&mut host, 1, vec![read(b"first")]).await;
@@ -187,7 +187,7 @@ fn the_worker_takes_each_read_a_block_opens_and_lets_go_of_each_one_a_block_clos
 #[test]
 fn the_worker_learns_a_block_s_reads_from_its_writes_and_reads_the_rows_only_after_a_gap() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path(), &[V1]).await;
         let mut reading = Reading::default();
         let first = apply(&mut host, 1, Vec::new()).await;
@@ -226,7 +226,7 @@ fn the_worker_learns_a_block_s_reads_from_its_writes_and_reads_the_rows_only_aft
 #[test]
 fn the_worker_keeps_a_read_another_member_answers_open_and_does_not_take_it() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path(), &[V1]).await;
         let mut reading = Reading::default();
         let first = apply(&mut host, 1, vec![read(b"another member's")]).await;
@@ -239,7 +239,7 @@ fn the_worker_keeps_a_read_another_member_answers_open_and_does_not_take_it() {
 #[test]
 fn the_worker_keeps_its_reads_across_an_epoch_and_reads_who_answers_once_for_it() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path(), &[V1]).await;
         let mut reading = Reading::default();
         let first = apply(&mut host, 1, Vec::new()).await;
@@ -266,7 +266,7 @@ fn the_worker_keeps_its_reads_across_an_epoch_and_reads_who_answers_once_for_it(
 #[test]
 fn a_read_passes_to_the_next_validator_once_a_block_shows_the_one_before_it_stopped_signing() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path(), &[V1, V2]).await;
         let asked = apply(&mut host, 1, vec![read(b"whose turn")]).await;
         let mut readings = [(V1, Reading::default()), (V2, Reading::default())];

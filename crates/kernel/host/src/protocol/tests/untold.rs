@@ -25,7 +25,7 @@ fn stored(host: &Host<Ctx>, program: &str, key: &[u8]) -> Option<Vec<u8>> {
 #[test]
 fn programs_is_told_nothing_when_its_change_is_refused() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let founded = founded_at(
             context.child("founded"),
             dir.path(),
@@ -45,7 +45,7 @@ fn programs_is_told_nothing_when_its_change_is_refused() {
 #[test]
 fn a_scheduler_that_refuses_a_receipt_keeps_the_entry_without_one() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut genesis = genesis();
         let scheduler = founding("scheduler", SCHEDULER, Vec::new(), &[role::SCHEDULER]);
         genesis.programs.push(scheduler);

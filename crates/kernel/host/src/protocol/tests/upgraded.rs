@@ -39,7 +39,7 @@ fn told<'a>(applied: &'a Applied, program: &str) -> Vec<&'a Receipt> {
 }
 
 async fn begun(context: Ctx, restarts: bool) -> Vec<[u8; 32]> {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = fixture_wasm::home();
     let mut host = founded(context.child("founded"), dir.path()).await;
     let half = vec![write(MOVED, b"half".to_vec()), Step::Fail("no room".into())];
     let sent = vec![
@@ -106,7 +106,7 @@ fn every_program_that_runs_is_told_once_as_the_version_begins_restarted_or_not()
 #[test]
 fn a_network_founded_at_the_version_tells_nobody() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let founding = founded_at(
             context.child("founded"),
             dir.path(),
@@ -124,7 +124,7 @@ fn a_network_founded_at_the_version_tells_nobody() {
 #[test]
 fn a_program_the_block_has_no_room_for_is_told_in_the_next_one() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut genesis = genesis();
         genesis.limits = Some(Limits {
             block_fuel: ONE_PIECE_A_STEP,

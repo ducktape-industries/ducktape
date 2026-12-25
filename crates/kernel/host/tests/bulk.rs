@@ -121,7 +121,7 @@ async fn found(context: Ctx, dir: &Path) -> Host<Ctx> {
 #[test]
 fn a_later_step_takes_an_earlier_steps_whole_output_where_its_fill_says() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, dir.path()).await;
         let first = set(b"first", b"one".to_vec());
         let alone = host
@@ -162,7 +162,7 @@ fn a_later_step_takes_an_earlier_steps_whole_output_where_its_fill_says() {
 #[test]
 fn a_refused_step_leaves_nothing_of_the_bulk_and_names_itself() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, dir.path()).await;
         let refusing = abi::encode(&vec![Script::Fail("no".into())]);
         let bulked = Bulk {
@@ -188,7 +188,7 @@ fn a_refused_step_leaves_nothing_of_the_bulk_and_names_itself() {
 #[test]
 fn a_step_naming_the_kernel_is_refused_before_any_program_runs() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, dir.path()).await;
         let bulked = Bulk {
             steps: vec![

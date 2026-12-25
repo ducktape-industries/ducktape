@@ -126,7 +126,7 @@ fn runs(host: &Host<Ctx>, program: &str) -> bool {
 #[test]
 fn a_change_the_programs_role_says_lands_is_taken_at_its_height() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
 
         host.apply(block(1, vec![leave("probe", 4, true)]))
@@ -147,7 +147,7 @@ fn a_change_the_programs_role_says_lands_is_taken_at_its_height() {
 #[test]
 fn a_change_the_programs_role_does_not_say_lands_waits_for_the_roles_next_write() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
 
         host.apply(block(1, vec![leave("probe", 3, false)]))

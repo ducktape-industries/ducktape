@@ -197,7 +197,7 @@ fn owned_by(number: u64) -> Resource {
 #[test]
 fn an_owner_lists_who_writes_and_the_kernel_refuses_everyone_else_before_the_op_runs() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let probed = probe(vec![Need::write("doc/page")], vec![("doc", owned_by(1))]);
         let mut host = found(context, dir.path(), probed).await;
 
@@ -238,7 +238,7 @@ fn an_owner_lists_who_writes_and_the_kernel_refuses_everyone_else_before_the_op_
 #[test]
 fn a_program_that_sends_a_message_acts_as_itself() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let probed = probe(vec![Need::write("doc")], vec![("doc", owned_by(1))]);
         let mut host = found(context, dir.path(), probed).await;
         apply(
@@ -273,7 +273,7 @@ fn a_program_that_sends_a_message_acts_as_itself() {
 #[test]
 fn a_default_holds_until_the_owner_sets_a_list() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let note = Resource {
             owner: Some(Party::Account(1)),
             default: Some(Ownership::Owner),
@@ -304,7 +304,7 @@ fn a_default_holds_until_the_owner_sets_a_list() {
 #[test]
 fn a_delete_drops_the_lists_beneath_it_and_falls_with_its_op() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let probed = probe(vec![Need::delete("doc")], vec![("doc/page", owned_by(1))]);
         let mut host = found(context, dir.path(), probed).await;
         apply(
@@ -332,7 +332,7 @@ fn a_delete_drops_the_lists_beneath_it_and_falls_with_its_op() {
 #[test]
 fn a_signed_frame_cannot_send_the_kernels_check_and_an_op_touching_nothing_runs() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, dir.path(), probe(Vec::new(), Vec::new())).await;
         let check = abi::kernel::access::Ask::Check {
             program: "probe".into(),
@@ -359,7 +359,7 @@ fn with_no_access_role_bound_the_kernel_asks_no_target_what_an_op_touches() {
     deterministic::Runner::default().start(|context| async move {
         let unreadable = script(vec![set(NEEDS, vec![0xff])]);
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut checked = found(context.child("checked"), dir.path(), unreadable.clone()).await;
         let refused = apply(&mut checked, 1, vec![write(OTHER, 1, b"checked")]).await;
         assert!(
@@ -369,7 +369,7 @@ fn with_no_access_role_bound_the_kernel_asks_no_target_what_an_op_touches() {
         assert_eq!(written(&checked), None);
         drop(checked);
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let child = context.child("unchecked");
         let unbound = unchecked(unreadable);
         let founded = Host::found(child, "net", dir.path(), block_id(0), unbound).await;
@@ -384,7 +384,7 @@ fn with_no_access_role_bound_the_kernel_asks_no_target_what_an_op_touches() {
 #[test]
 fn unbinding_access_lifts_every_check_and_binding_it_again_brings_each_list_back() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let probed = probe(vec![Need::write("doc")], vec![("doc", owned_by(1))]);
         let mut host = found(context, dir.path(), probed).await;
         let closed = apply(

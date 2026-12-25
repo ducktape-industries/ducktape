@@ -278,7 +278,7 @@ async fn ticket(host: &Host<Ctx>, ticket: Ticket) -> Option<TicketRow> {
 #[test]
 fn a_call_answered_at_once_resumes_the_frame_in_the_same_submission() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         let asks = vec![note(b"first"), note(b"second")];
         let applied = apply(
@@ -301,7 +301,7 @@ fn a_call_answered_at_once_resumes_the_frame_in_the_same_submission() {
 #[test]
 fn a_call_acts_as_an_account_only_when_identity_says_its_program_runs_it() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         let asking = |acting| {
             let plan = Plan {
@@ -341,7 +341,7 @@ fn a_call_acts_as_an_account_only_when_identity_says_its_program_runs_it() {
 #[test]
 fn a_carried_call_acts_as_the_account_and_shows_its_target_no_program() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         let asking = |account, carried, ask: &Ask| {
             let plan = Plan {
@@ -383,7 +383,7 @@ fn a_carried_call_acts_as_the_account_and_shows_its_target_no_program() {
 #[test]
 fn a_deferred_call_parks_the_frame_until_the_called_program_answers() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         let asks = vec![later(), later()];
         let applied = apply(
@@ -443,7 +443,7 @@ fn a_deferred_call_parks_the_frame_until_the_called_program_answers() {
 #[test]
 fn a_frame_parked_below_the_layout_height_keeps_its_image_row_until_it_parks_again() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         host.set_layout_from(2);
         let kept = |host: &Host<Ctx>| {
@@ -479,7 +479,7 @@ fn a_frame_parked_below_the_layout_height_keeps_its_image_row_until_it_parks_aga
 #[test]
 fn a_resumed_frame_reads_the_client_of_the_op_that_parked_it() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         let parking = Submission {
             client: Some("ducktape-app/1".into()),
@@ -542,7 +542,7 @@ fn a_resumed_frame_reads_the_client_of_the_op_that_parked_it() {
 #[test]
 fn calls_awaited_together_park_once_and_resume_in_any_order() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         let now = abi::encode(&Ask::Now(b"now".to_vec()));
         let refuse = abi::encode(&Ask::Refuse("no".into()));
@@ -574,7 +574,7 @@ fn calls_awaited_together_park_once_and_resume_in_any_order() {
 #[test]
 fn only_the_called_program_resolves_its_ticket_and_only_the_kernel_parks() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         apply(
             &mut host,
@@ -619,7 +619,7 @@ fn only_the_called_program_resolves_its_ticket_and_only_the_kernel_parks() {
 #[test]
 fn a_parked_frame_replies_to_the_message_that_started_it_once_it_finishes() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         let message = Message {
             target: "awaiter".into(),
@@ -647,7 +647,7 @@ fn a_parked_frame_replies_to_the_message_that_started_it_once_it_finishes() {
 #[test]
 fn a_called_frame_that_parks_answers_its_caller_once_it_finishes() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         let inner = plan("oracle", vec![later()], false, false);
         apply(
@@ -669,7 +669,7 @@ fn a_called_frame_that_parks_answers_its_caller_once_it_finishes() {
 #[test]
 fn a_rejected_resume_keeps_what_earlier_submissions_wrote_and_ends_the_frame() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         apply(
             &mut host,
@@ -694,7 +694,7 @@ fn a_rejected_resume_keeps_what_earlier_submissions_wrote_and_ends_the_frame() {
 #[test]
 fn a_program_that_changes_code_cancels_its_parked_frames() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         let message = Message {
             target: "awaiter".into(),
@@ -745,7 +745,7 @@ async fn park(host: &mut Host<Ctx>, height: u64) {
 #[test]
 fn a_resumed_frame_that_spends_all_it_has_still_answers_its_caller() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         let spins = Plan {
             target: "oracle".into(),
@@ -776,7 +776,7 @@ fn a_resumed_frame_that_spends_all_it_has_still_answers_its_caller() {
 #[test]
 fn a_changed_programs_frames_are_cancelled_a_block_at_a_time_where_a_block_has_no_room() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let founding = Host::found(
             context.child("found"),
             "net",
@@ -814,7 +814,7 @@ fn cancelling(host: &Host<Ctx>) -> usize {
 #[test]
 fn a_rename_that_lands_while_frames_are_still_being_cancelled_leaves_no_caller_waiting() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found_from(context.child("found"), "net", dir.path(), tight()).await;
         let waits = || ("awaiter", plan("oracle", vec![later()], false, false), true);
         let send = sending((0..4).map(|_| waits()).collect());
@@ -845,7 +845,7 @@ fn a_rename_that_lands_while_frames_are_still_being_cancelled_leaves_no_caller_w
 #[test]
 fn a_frame_still_to_be_cancelled_takes_no_answer_though_its_code_came_back() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found_from(context.child("found"), "net", dir.path(), tight()).await;
         let waits = || ("awaiter", plan("oracle", vec![later()], false, false), true);
         let send = sending((0..6).map(|_| waits()).collect());
@@ -877,7 +877,7 @@ fn a_frame_still_to_be_cancelled_takes_no_answer_though_its_code_came_back() {
 #[test]
 fn a_reply_left_to_a_later_block_reaches_its_emitter_though_who_replied_was_renamed() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found_from(context.child("found"), "net", dir.path(), tight()).await;
         let waits = || ("awaiter", plan("oracle", vec![later()], false, false), true);
         let send = sending(vec![waits(), waits()]);
@@ -928,7 +928,7 @@ fn setting(program: &str, code: BlobId) -> Submission {
 #[test]
 fn a_renamed_programs_frames_go_on_waiting_and_answer_whoever_waits_on_them() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         let waits = || plan("oracle", vec![later()], false, false);
         let asked = vec![
@@ -965,7 +965,7 @@ fn a_renamed_programs_frames_go_on_waiting_and_answer_whoever_waits_on_them() {
 #[test]
 fn a_program_that_takes_a_renamed_programs_old_id_takes_none_of_its_frames() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         let waits = plan("oracle", vec![later()], false, false);
         apply(&mut host, 1, vec![submit("awaiter", waits)]).await;
@@ -997,7 +997,7 @@ fn a_renamed_program_loses_its_frames_when_its_code_changes_or_it_is_removed() {
 
     for end in [End::CodeWithTheRename, End::CodeLater, End::Removed] {
         deterministic::Runner::default().start(|context| async move {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = fixture_wasm::home();
             let mut host = found(context.child("found"), dir.path()).await;
             let waits = plan("oracle", vec![later()], false, false);
             let send = submit("ping", sending(vec![("awaiter", waits, true)]));
@@ -1051,9 +1051,9 @@ fn a_joiner_that_syncs_while_a_frame_waits_resumes_it_as_the_network_does() {
             )],
             _ => vec![answer(0, b"A")],
         };
-        let twin_dir = tempfile::tempdir().unwrap();
+        let twin_dir = fixture_wasm::home();
         let mut twin = found_as(context.child("twin"), "twin", twin_dir.path()).await;
-        let upstream_dir = tempfile::tempdir().unwrap();
+        let upstream_dir = fixture_wasm::home();
         let mut upstream = found_as(context.child("upstream"), "up", upstream_dir.path()).await;
         apply(&mut twin, 1, blocks(1)).await;
         apply(&mut upstream, 1, blocks(1)).await;
@@ -1094,7 +1094,7 @@ fn a_joiner_that_syncs_while_a_frame_waits_resumes_it_as_the_network_does() {
                     .unwrap();
             synced.insert(name, commitment);
         }
-        let joiner_dir = tempfile::tempdir().unwrap();
+        let joiner_dir = fixture_wasm::home();
         let mut joiner = Host::adopt_from(
             context.child("joiner"),
             "join",
@@ -1136,7 +1136,7 @@ fn a_joiner_that_syncs_while_a_frame_waits_resumes_it_as_the_network_does() {
 #[test]
 fn a_call_by_a_renamed_programs_old_id_follows_it_from_the_calls_activation() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         host.set_calls_follow_from(5);
         let rename = Change::Rename {
@@ -1203,7 +1203,7 @@ fn a_call_by_a_renamed_programs_old_id_follows_it_from_the_calls_activation() {
 #[test]
 fn a_chain_of_waits_longer_than_the_nesting_limit_ends_whole_on_one_answer() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         let waiting = u64::from(MAX_DEPTH) - 1;
         let applied = apply(
@@ -1231,7 +1231,7 @@ fn an_answerer_that_spends_its_fuel_leaves_no_caller_and_no_emitter_waiting() {
     const MORE_THAN_THE_FUEL_NOTES: usize = 1 << 23;
 
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let metered = Genesis {
             limits: Some(Limits {
                 fuel: FUEL,
@@ -1297,7 +1297,7 @@ fn an_answerer_that_spends_its_fuel_leaves_no_caller_and_no_emitter_waiting() {
 #[test]
 fn two_answers_in_one_submission_both_reach_the_frame_that_waits_on_them() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         let asks = vec![later(), later()];
         apply(
@@ -1323,7 +1323,7 @@ fn two_answers_in_one_submission_both_reach_the_frame_that_waits_on_them() {
 #[test]
 fn an_answer_whose_submission_is_refused_is_never_given() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         apply(&mut host, 1, vec![submit("awaiter", waits_in_a_chain(1))]).await;
         let fails = Script::Fail {
@@ -1354,7 +1354,7 @@ fn a_frame_answered_again_while_answers_are_settled_moves_again_at_the_blocks_en
     const SECOND_OF_OUTER: Ticket = 3;
 
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         let outer = plan("oracle", vec![later(), later()], false, false);
         let answers_outer = sending(vec![("oracle", answering(SECOND_OF_OUTER, b"B"), false)]);
@@ -1398,7 +1398,7 @@ fn given_block_by_block(limits: Option<Limits>) -> Vec<(usize, Vec<Answer>)> {
     const GIVEN: [(Ticket, &[u8]); 3] = [(1, b"first"), (0, b"second"), (2, b"third")];
 
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let genesis = Genesis {
             limits,
             ..genesis()

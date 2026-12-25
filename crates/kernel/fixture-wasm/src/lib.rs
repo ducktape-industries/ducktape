@@ -1,6 +1,10 @@
 //! The kernel fixture programs as wasm32 bytes, compiled from crates/kernel/fixtures and packed
 //! with the interface each declares by this crate's build script whenever a test suite that loads
-//! them builds, and the code no compiler finishes.
+//! them builds, the folder a test opens a node of them in, and the code no compiler finishes.
+mod home;
+
+pub use home::{Home, home};
+
 macro_rules! fixtures {
     ($($name:ident => $file:literal),* $(,)?) => {
         $(pub const $name: &[u8] = include_bytes!(concat!(env!("FIXTURE_WASM"), "/", $file, ".wasm"));)*

@@ -235,7 +235,7 @@ fn filling<'a>(host: &'a Host<Ctx>, role: &str) -> Option<&'a str> {
 #[test]
 fn an_upgrade_whose_code_the_network_does_not_hold_leaves_the_running_program_and_its_calls() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         host.apply(block(1, vec![wait(), set("awaiter", b"held by nobody")]))
             .await
@@ -257,7 +257,7 @@ struct Unloadable {
 }
 
 async fn unloadable(context: Ctx, restarts: bool) -> Unloadable {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = fixture_wasm::home();
     let mut host = found(context.child("found"), dir.path()).await;
     host.apply(block(1, vec![put(NO_WASM), wait()]))
         .await
@@ -303,7 +303,7 @@ fn an_upgrade_whose_code_does_not_load_cancels_no_waiting_call_and_says_so_in_st
 #[test]
 fn a_refused_upgrade_is_forgotten_once_the_roster_names_code_that_runs() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         for (height, code) in [(2, AWAITER), (5, ORACLE)] {
             host.apply(block(
@@ -332,7 +332,7 @@ fn the_code_a_program_stops_running_is_deleted_once_nothing_names_it() {
         ];
         for (label, mut stops) in stops {
             let last = stops.pop().unwrap();
-            let dir = tempfile::tempdir().unwrap();
+            let dir = fixture_wasm::home();
             let mut host = found(context.child(label), dir.path()).await;
             let code = code_of(RELAY);
             host.apply(block(1, vec![put(RELAY), set("fresh", RELAY)]))
@@ -377,7 +377,7 @@ async fn network_goes_on(host: &mut Host<Ctx>, height: u64) {
 }
 
 async fn holds_its_code(context: Ctx, program: &str, code: &[u8]) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = fixture_wasm::home();
     let mut host = found(context.child("found"), dir.path()).await;
     let running = runs(&host, program);
     host.apply(block(1, vec![set(program, code)]))
@@ -428,7 +428,7 @@ fn a_halo_build_that_does_not_answer_does_not_land() {
 #[test]
 fn code_held_after_its_landing_height_lands_with_no_other_change() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         host.apply(block(1, vec![set("awaiter", RELAY), set("fresh", RELAY)]))
             .await
@@ -449,7 +449,7 @@ fn code_held_after_its_landing_height_lands_with_no_other_change() {
 #[test]
 fn a_build_refused_for_a_role_lands_once_the_role_has_moved() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         let moves = vec![
             set("awaits", PROBE),
@@ -474,7 +474,7 @@ fn a_role_stays_with_the_program_that_answers_for_it() {
             ("validators", role::VALIDATORS, "valset"),
             ("identity", role::IDENTITY, "identity"),
         ] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = fixture_wasm::home();
             let mut host = found(context.child(label), dir.path()).await;
             let roles = host.roles().clone();
             let moved = vec![fill(role, "probe"), remove(program)];
@@ -490,7 +490,7 @@ fn a_role_stays_with_the_program_that_answers_for_it() {
 #[test]
 fn a_role_moves_to_a_program_that_runs_and_answers_for_it() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         let moves = vec![
             set("custody", BLOBS_PROGRAM),
@@ -509,7 +509,7 @@ fn a_role_moves_to_a_program_that_runs_and_answers_for_it() {
 #[test]
 fn a_role_given_to_a_program_that_does_not_run_stays_with_the_one_that_does() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         let moves = vec![
             put(NO_WASM),
@@ -539,7 +539,7 @@ fn a_role_given_to_a_program_that_does_not_run_stays_with_the_one_that_does() {
 #[test]
 fn a_program_takes_a_role_only_with_the_code_named_for_it() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         let moves = vec![
             put(NO_WASM),
@@ -562,7 +562,7 @@ fn a_program_takes_a_role_only_with_the_code_named_for_it() {
 #[test]
 fn a_program_takes_the_roles_newly_given_to_it_together_or_not_at_all() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         let roles = host.roles().clone();
         let moves = vec![fill(role::ACCESS, "probe"), fill(role::VALIDATORS, "probe")];
@@ -575,7 +575,7 @@ fn a_program_takes_the_roles_newly_given_to_it_together_or_not_at_all() {
 #[test]
 fn a_role_that_stays_keeps_no_other_program_from_taking_its_own() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         let moves = vec![
             fill(role::VALIDATORS, "probe"),
@@ -602,7 +602,7 @@ fn an_epoch_whose_seats_cannot_be_used_keeps_the_ones_before_it() {
     let nobody = vec![remove(key(1))];
     deterministic::Runner::default().start(|context| async move {
         for (label, ops) in [("undecodable", undecodable), ("nobody", nobody)] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = fixture_wasm::home();
             let mut host = found(context.child(label), dir.path()).await;
             let ops = ops.iter().map(|op| ("valset", abi::encode(op))).collect();
             let voted = host.apply(block(1, ops)).await.unwrap();
@@ -645,7 +645,7 @@ fn on_upgrade(steps: Vec<Step>) -> (&'static str, Vec<u8>) {
 #[test]
 fn new_code_moves_its_data_before_any_frame_of_the_block_it_lands_in() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         let sent = vec![
             put(PROBE_BATCH),
@@ -681,7 +681,7 @@ fn new_code_moves_its_data_before_any_frame_of_the_block_it_lands_in() {
 #[test]
 fn a_call_the_new_code_makes_as_it_lands_waits_on_and_only_the_old_codes_calls_are_cancelled() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         let empty_section = [0, 2, 1, b'n'];
         let newer = [AWAITER, &empty_section].concat();
@@ -712,7 +712,7 @@ fn a_call_the_new_code_makes_as_it_lands_waits_on_and_only_the_old_codes_calls_a
 }
 
 async fn cannot_move(context: Ctx, restarts: bool) -> Vec<[u8; 32]> {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = fixture_wasm::home();
     let mut host = found(context.child("found"), dir.path()).await;
     let half = vec![write(MOVED, b"half"), Step::Fail("no room".into())];
     let sent = vec![
@@ -786,7 +786,7 @@ async fn reopened(context: Ctx, dir: &std::path::Path, host: Host<Ctx>) -> Host<
 }
 
 async fn waits_for_its_quorum(context: Ctx, restarts: bool) -> Vec<[u8; 32]> {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = fixture_wasm::home();
     let mut host = found(context.child("found"), dir.path()).await;
     let sent = vec![
         tells(),
@@ -840,7 +840,7 @@ fn code_waits_for_a_quorum_that_prepared_it_and_every_node_waits_alike() {
 #[test]
 fn a_block_that_lands_code_no_compiler_finishes_ends_and_the_network_goes_on() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         let endless = fixture_wasm::endless();
         let sent = vec![tells(), put(&endless), set("awaiter", &endless)];
@@ -859,7 +859,7 @@ fn a_block_that_lands_code_no_compiler_finishes_ends_and_the_network_goes_on() {
 #[test]
 fn a_program_goes_back_at_once_to_the_code_it_ran_just_before_and_to_no_older_one() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         let sent = vec![tells(), set("probe", ACCESS)];
         host.apply(block(1, sent)).await.unwrap();
@@ -902,7 +902,7 @@ async fn lose(host: &Host<Ctx>, id: BlobId) {
 #[test]
 fn the_code_a_program_ran_just_before_stays_with_every_node_once_no_one_holds_it() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         let relay = code_of(RELAY);
         let sent = block(1, vec![tells(), put(RELAY), set("awaiter", RELAY)]);
@@ -942,7 +942,7 @@ fn the_code_a_program_ran_just_before_stays_with_every_node_once_no_one_holds_it
 #[test]
 fn a_programs_build_that_counts_no_preparation_takes_code_in_as_it_did() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         let sent = vec![tells_of(None), put(RELAY), set("awaiter", RELAY)];
         host.apply(block(1, sent)).await.unwrap();
@@ -954,7 +954,7 @@ fn a_programs_build_that_counts_no_preparation_takes_code_in_as_it_did() {
 #[test]
 fn a_programs_build_that_does_not_know_who_prepared_a_code_fills_the_role_no_more() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         let newer = another(PROGRAMS);
         let sent = vec![tells_of(None), put(&newer), set("programs", &newer)];
@@ -976,7 +976,7 @@ fn a_programs_build_that_does_not_know_who_prepared_a_code_fills_the_role_no_mor
 #[test]
 fn a_code_whose_signatures_cannot_be_read_waits_and_no_other_waits_with_it() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         let codes = [another(ORACLE), another(RELAY), another(AWAITER)];
         let programs = ["awaiter", "fresh", "young"];
@@ -1004,7 +1004,7 @@ fn a_code_whose_signatures_cannot_be_read_waits_and_no_other_waits_with_it() {
 #[test]
 fn the_validators_of_the_epoch_a_code_would_run_in_are_the_ones_counted() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         let valset = |op: fixture_valset::Op| ("valset", abi::encode(&op));
         let vote = |motion| valset(fixture_valset::Op::Vote(motion));
@@ -1032,7 +1032,7 @@ fn the_validators_of_the_epoch_a_code_would_run_in_are_the_ones_counted() {
 #[test]
 fn a_role_whose_next_program_waits_stays_with_the_one_that_fills_it_until_the_next_runs() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         let guard = another(ACCESS);
         let sent = vec![
@@ -1068,7 +1068,7 @@ fn wanted(code: &[u8], first: bool) -> Wanted {
 #[test]
 fn a_node_is_told_each_code_that_waits_once_and_asks_who_signed_for_one() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         let guard = another(ACCESS);
         let more = [another(ORACLE), another(PROBE)];
@@ -1128,7 +1128,7 @@ fn a_node_is_told_each_code_that_waits_once_and_asks_who_signed_for_one() {
 #[test]
 fn a_node_prepares_code_that_runs_now_since_it_may_run_no_more_when_its_change_lands() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         let sent = vec![tells(), set("fresh", ORACLE)];
         host.apply(block(1, sent)).await.unwrap();
@@ -1145,7 +1145,7 @@ fn a_node_prepares_code_that_runs_now_since_it_may_run_no_more_when_its_change_l
 #[test]
 fn a_node_is_told_again_what_waits_once_another_program_fills_a_role() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         let (guard, next) = (another(ACCESS), another(ORACLE));
         let sent = vec![tells(), put(&guard), put(&next), set("guard", &guard)];
@@ -1173,7 +1173,7 @@ fn a_node_is_told_again_what_waits_once_another_program_fills_a_role() {
 #[test]
 fn a_node_prepares_what_a_programs_build_that_counts_no_preparation_names() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         let sent = vec![put(RELAY), set("awaiter", RELAY)];
         host.apply(block(1, sent)).await.unwrap();
@@ -1202,7 +1202,7 @@ fn a_node_prepares_what_a_programs_build_that_counts_no_preparation_names() {
 #[test]
 fn programs_is_told_at_its_block_what_the_kernel_did_with_the_roster() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         let sent = vec![
             put(NO_WASM),
@@ -1248,7 +1248,7 @@ fn programs_is_told_at_its_block_what_the_kernel_did_with_the_roster() {
 #[test]
 fn programs_is_told_why_a_role_stayed_and_why_a_whole_roster_was_refused() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         let moves = vec![
             fill(role::VALIDATORS, "probe"),
@@ -1280,7 +1280,7 @@ fn programs_is_told_why_a_role_stayed_and_why_a_whole_roster_was_refused() {
 #[test]
 fn a_rename_onto_an_id_that_runs_is_refused_and_its_program_runs_on() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         let onto = change(Change::Rename {
             from: "probe".into(),
@@ -1301,7 +1301,7 @@ fn a_rename_onto_an_id_that_runs_is_refused_and_its_program_runs_on() {
 #[test]
 fn a_program_under_an_id_renamed_twice_over_can_be_removed() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         let rename = |from: &str, to: &str| {
             change(Change::Rename {
@@ -1331,7 +1331,7 @@ fn a_program_under_an_id_renamed_twice_over_can_be_removed() {
 #[test]
 fn a_roster_whose_renames_cannot_be_read_is_refused_and_drops_nothing() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         let before = host.programs().unwrap();
         let renamed = change(Change::Rename {

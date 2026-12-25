@@ -32,4 +32,3 @@ fixture-relay = { path = "../fixtures/relay" }
 fixture-valset = { path = "../fixtures/valset" }
 fixture-wasm = { workspace = true }
 keyscheme = { workspace = true, features = ["testkit"] }
-tempfile = { workspace = true }

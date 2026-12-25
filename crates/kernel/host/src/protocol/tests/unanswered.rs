@@ -133,7 +133,7 @@ fn kept(host: &Host<Ctx>, program: &str) -> Kept {
 #[test]
 fn a_read_and_a_preparation_nobody_answers_are_refused_to_their_callers_when_due() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let founding = founded(context.child("founded"), dir.path(), Limits::default());
         let mut host = founding.await.unwrap();
         let prepare = Op::Prepare {
@@ -166,7 +166,7 @@ fn a_read_and_a_preparation_nobody_answers_are_refused_to_their_callers_when_due
 #[test]
 fn a_pinned_member_answers_alone_and_an_answer_is_never_given_again() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let founding = founded(context.child("founded"), dir.path(), Limits::default());
         let mut host = founding.await.unwrap();
         host.set_read_responder(Some(Responder {
@@ -201,7 +201,7 @@ fn a_pinned_member_answers_alone_and_an_answer_is_never_given_again() {
 fn a_read_asked_before_the_version_is_answered_by_its_rules_once_it_runs_and_still_expires() {
     const { assert!(ASKED_AT == VOTED && ACTIVE < DUE) };
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let founding = founded(context.child("founded"), dir.path(), Limits::default());
         let mut host = founding.await.unwrap();
         host.set_read_responder(Some(Responder {
@@ -245,7 +245,7 @@ fn a_read_asked_before_the_version_is_answered_by_its_rules_once_it_runs_and_sti
 #[test]
 fn a_reply_in_a_frame_is_no_answer_until_its_version_runs() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let founding = founded(context.child("founded"), dir.path(), Limits::default());
         let mut host = founding.await.unwrap();
         let vote = submission(VOTED, "valset", upgrade(Version::Limits as u64));
@@ -275,7 +275,7 @@ fn a_reply_in_a_frame_is_no_answer_until_its_version_runs() {
 #[test]
 fn reads_a_block_has_no_room_to_expire_expire_in_the_next_ones() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let limits = Limits {
             block_fuel: ONE_PIECE_A_STEP,
             ..Limits::default()
@@ -296,7 +296,7 @@ fn reads_a_block_has_no_room_to_expire_expire_in_the_next_ones() {
 
 fn expired_together(fuel: u64, callers: usize) -> Vec<(u64, Kept)> {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let limits = Limits {
             fuel,
             ..Limits::default()

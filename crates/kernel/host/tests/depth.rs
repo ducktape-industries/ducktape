@@ -149,7 +149,7 @@ async fn deepest_frame(context: deterministic::Context, dir: &Path) -> Receipt {
 
 #[test]
 fn a_frame_as_deep_as_the_cap_fits_the_worker_stack_budget() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = fixture_wasm::home();
     let path = dir.path().to_owned();
     let receipt = std::thread::Builder::new()
         .stack_size(FRAME_THREAD_STACK)

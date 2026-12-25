@@ -113,7 +113,7 @@ fn worn(blobs: &blob::Blobs) -> BlobId {
 #[test]
 fn the_node_counts_what_its_tidy_rounds_did() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = Host::found(
             context.child("host"),
             "net",
@@ -152,7 +152,7 @@ fn the_node_counts_what_its_tidy_rounds_did() {
 #[test]
 fn a_block_applies_while_a_tidy_round_is_held_mid_copy() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = Host::found(context, "net", dir.path(), block_id(0), genesis())
             .await
             .unwrap()

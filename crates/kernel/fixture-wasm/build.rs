@@ -1,6 +1,6 @@
-//! Compiles the kernel fixture programs in crates/kernel/fixtures for wasm32 into a target directory
-//! of its own under OUT_DIR, then runs that workspace's fixture-pack to pack the interface each
-//! declares, so fixture-wasm hands the test suites fresh bytes that name no path of their build.
+//! Compiles the kernel fixture programs in crates/kernel/fixtures for wasm32 into a target directory of
+//! its own under OUT_DIR, runs that workspace's fixture-pack to pack the interface each declares, and
+//! drops the images kept of the bytes before: the suites get fresh bytes that name no path of their build.
 use std::env::{self, VarError};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -10,6 +10,7 @@ use serde::Deserialize;
 
 const TARGET: &str = "wasm32-unknown-unknown";
 const PACK: &str = "fixture-pack";
+const IMAGES: &str = "images";
 const BUILD: &[&str] = &[
     "build",
     "--workspace",
@@ -44,8 +45,8 @@ enum Error {
         #[source]
         source: VarError,
     },
-    #[error("could not run cargo")]
-    Spawn(#[from] io::Error),
+    #[error("could not run cargo or write beside its output")]
+    Io(#[from] io::Error),
     #[error("cargo {step} on the fixtures workspace exited with {status}")]
     Cargo {
         step: &'static str,
@@ -72,6 +73,7 @@ fn main() -> Result<(), Error> {
     let fixtures = PathBuf::from(var("CARGO_MANIFEST_DIR")?).join("../fixtures");
     let manifest = fixtures.join("Cargo.toml");
 
+    removed(std::fs::remove_dir_all(out.join(IMAGES)))?;
     watch(&manifest);
     watch(&fixtures.join("Cargo.lock"));
     for dir in source_dirs(&cargo, &manifest)? {
@@ -157,6 +159,13 @@ fn nested(cargo: &str) -> Command {
         command.env_remove(setting);
     }
     command
+}
+
+fn removed(removal: io::Result<()>) -> io::Result<()> {
+    match removal {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
 }
 
 fn watch(path: &Path) {

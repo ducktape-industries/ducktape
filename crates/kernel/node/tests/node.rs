@@ -235,7 +235,7 @@ fn rejected(receipt: &abi::Receipt) -> &str {
 #[test]
 fn founding_seals_the_genesis_block_as_the_tip() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let (node, block) = found(context, dir.path()).await;
         assert_eq!(
             block,
@@ -260,7 +260,7 @@ fn founding_seals_the_genesis_block_as_the_tip() {
 #[test]
 fn a_frame_is_preconfirmed_built_and_applied_once() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let (mut node, genesis) = found(context, dir.path()).await;
         let signer = key(7);
 
@@ -368,7 +368,7 @@ fn env_height(receipt: &abi::Receipt) -> u64 {
 #[test]
 fn a_frame_not_preconfirmed_first_runs_in_the_block_that_carries_it() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let (mut node, _) = found(context, dir.path()).await;
         let pooled = frame(&key(7), "probe", script(vec![set(b"k", b"v")]));
         let taken = node
@@ -408,7 +408,7 @@ fn a_frame_not_preconfirmed_first_runs_in_the_block_that_carries_it() {
 #[test]
 fn a_heavy_frame_not_preconfirmed_waits_in_the_pool_unrun() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut metered = genesis(vec![member(&key(1), "v1:1")]);
         metered.limits = Some(Limits {
             fuel: 50_000_000,
@@ -442,7 +442,7 @@ fn a_heavy_frame_not_preconfirmed_waits_in_the_pool_unrun() {
 #[test]
 fn a_preconfirmed_frame_runs_at_submit_and_again_after_each_block() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let (mut node, _) = found(context, dir.path()).await;
         let previewed = frame(&key(7), "probe", script(vec![Step::Env, set(b"k", b"v")]));
         let taken = node
@@ -470,7 +470,7 @@ fn a_preconfirmed_frame_runs_at_submit_and_again_after_each_block() {
 #[test]
 fn a_block_without_the_pending_frame_keeps_it_pending_and_preconfirmed() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let (mut node, _) = found(context, dir.path()).await;
         let signer = key(7);
         node.submit(
@@ -513,7 +513,7 @@ fn a_block_without_the_pending_frame_keeps_it_pending_and_preconfirmed() {
 #[test]
 fn a_rejected_frame_rides_the_block_and_never_runs_again() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let (mut node, _) = found(context, dir.path()).await;
         let signer = key(7);
         let failing = frame(&signer, "probe", script(vec![Step::Fail("no".into())]));
@@ -550,7 +550,7 @@ fn a_rejected_frame_rides_the_block_and_never_runs_again() {
 #[test]
 fn a_leader_leaves_out_what_the_blocks_it_has_not_applied_already_carry() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let (mut node, _) = found(context, dir.path()).await;
         let alice = key(7);
         let bob = key(8);
@@ -606,7 +606,7 @@ fn a_leader_leaves_out_what_the_blocks_it_has_not_applied_already_carry() {
 #[test]
 fn a_relayed_frame_anchored_at_a_block_not_applied_here_yet_is_held_once_it_is() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let (mut node, _) = found(context, dir.path()).await;
         let tip = node.tip().unwrap();
         let next = Block::next(tip, TIME + tip.height + 1, Vec::new());
@@ -639,7 +639,7 @@ fn a_relayed_frame_anchored_at_a_block_not_applied_here_yet_is_held_once_it_is()
 #[test]
 fn a_second_proof_of_one_body_is_the_same_frame() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let (mut node, _) = found(context, dir.path()).await;
         let passkey = keyscheme::testkit::passkey(5);
         let body = Body {
@@ -708,7 +708,7 @@ fn a_second_proof_of_one_body_is_the_same_frame() {
 #[test]
 fn a_salt_makes_a_repeated_body_another_frame() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let (mut node, _) = found(context, dir.path()).await;
         let signer = key(7);
         let salted = |salt| {
@@ -738,7 +738,7 @@ fn a_salt_makes_a_repeated_body_another_frame() {
 #[test]
 fn a_node_refuses_a_frame_whose_anchor_is_not_a_recent_block() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let (mut node, _) = found(context, dir.path()).await;
         let signer = key(7);
         let anchored = |anchor: Tip| {
@@ -772,7 +772,7 @@ fn a_node_refuses_a_frame_whose_anchor_is_not_a_recent_block() {
 #[test]
 fn only_a_frame_the_pool_takes_counts_as_verified_and_it_leaves_once_a_block_carries_it() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let (mut node, _) = found(context, dir.path()).await;
         let verified = node.node.verified();
         let signer = key(7);
@@ -821,7 +821,7 @@ fn only_a_frame_the_pool_takes_counts_as_verified_and_it_leaves_once_a_block_car
 #[test]
 fn a_held_frame_leaves_the_pool_when_its_anchor_ages_out() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let (mut node, _) = found(context, dir.path()).await;
         let signer = key(7);
         let aging = frame(&signer, "probe", script(vec![set(b"k", b"v")]));
@@ -858,7 +858,7 @@ fn a_held_frame_leaves_the_pool_when_its_anchor_ages_out() {
 #[test]
 fn a_frame_is_refused_when_it_names_another_network_lies_about_its_signer_or_outgrows_a_block() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let (mut node, _) = found(context, dir.path()).await;
         let signer = key(7);
 
@@ -952,7 +952,7 @@ fn a_frame_signs_the_client_it_names_and_its_submission_carries_it() {
 #[test]
 fn a_query_frame_is_refused_as_an_op_and_an_op_frame_as_a_query() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let (mut node, _) = found(context, dir.path()).await;
         let signer = key(7);
 
@@ -1029,7 +1029,7 @@ fn an_egress_read_frame_verifies_only_as_an_egress_read() {
 #[test]
 fn a_block_applies_only_the_frames_that_verify() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let (mut node, _) = found(context, dir.path()).await;
         let signer = key(7);
         let good = frame(&signer, "probe", script(vec![set(b"k", b"v")]));
@@ -1056,7 +1056,7 @@ fn a_block_applies_only_the_frames_that_verify() {
 #[test]
 fn a_block_must_link_to_the_tip() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let (mut node, genesis) = found(context, dir.path()).await;
         let tip = node.tip().unwrap();
 
@@ -1093,7 +1093,7 @@ fn a_block_must_link_to_the_tip() {
 #[test]
 fn a_message_lands_in_the_block_that_carries_its_frame() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let (mut node, _) = found(context, dir.path()).await;
         let signer = key(7);
         node.submit(
@@ -1121,7 +1121,7 @@ fn a_message_lands_in_the_block_that_carries_its_frame() {
 #[test]
 fn a_frame_answered_while_a_block_applies_is_dropped_at_the_recheck_when_that_block_carries_it() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let (mut node, _) = found(context, dir.path()).await;
         let given = frame(&key(7), "probe", script(vec![set(b"k", b"v")]));
         let block = Block::next(node.tip().unwrap(), TIME + 1, vec![given.clone()]);
@@ -1151,8 +1151,8 @@ fn a_frame_answered_while_a_block_applies_is_dropped_at_the_recheck_when_that_bl
 #[test]
 fn a_branch_reopens_with_its_own_genesis_and_rejects_a_changed_parent_record() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
-        let child = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
+        let child = fixture_wasm::home();
         let (mut parent, _) = found(context.child("first"), dir.path()).await;
         let (block, _) = seal(&mut parent).await;
         let record = host::protocol::Recovery::read(dir.path()).unwrap();
@@ -1183,7 +1183,7 @@ fn a_branch_reopens_with_its_own_genesis_and_rejects_a_changed_parent_record() {
 #[test]
 fn a_restart_reopens_at_the_tip() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let signer = key(7);
         let (mut node, _) = found(context.child("first"), dir.path()).await;
         node.submit(
@@ -1242,7 +1242,7 @@ fn a_restart_reopens_at_the_tip() {
 #[test]
 fn an_epoch_seats_the_validators_the_boundary_block_leaves() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let (mut node, _) = found(context, dir.path()).await;
         let signer = key(7);
         let founding = vec![member(&key(1), "v1:1")];

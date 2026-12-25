@@ -141,7 +141,7 @@ fn refused_by(receipt: &Receipt) -> (&str, &str) {
 #[test]
 fn a_carrier_read_reaches_the_program_its_role_names_and_any_other_read_its_target() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let host = found(context.child("found"), dir.path()).await;
         let source = host.source();
         let account = carrier::Read::Identity(carrier::identity::Read::Account(SIGNER.to_vec()));
@@ -179,7 +179,7 @@ async fn read(host: &Host<Ctx>, request: Vec<u8>) -> Result<carrier::Answer, Str
 #[test]
 fn a_carried_act_reaches_the_role_program_as_the_frame_s_own_signer() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         host.apply(block(1, carrier::PROGRAM, register(ACCOUNT)))
             .await
@@ -195,7 +195,7 @@ fn a_carried_act_reaches_the_role_program_as_the_frame_s_own_signer() {
 #[test]
 fn a_carried_act_for_an_account_the_signer_does_not_hold_is_refused() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         let applied = host
             .apply(block(1, carrier::PROGRAM, register(ACCOUNT + 1)))
@@ -209,7 +209,7 @@ fn a_carried_act_for_an_account_the_signer_does_not_hold_is_refused() {
 #[test]
 fn a_payload_that_is_no_carrier_act_runs_no_program() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         let root = host.store().root("halo").unwrap();
         let applied = host
@@ -224,7 +224,7 @@ fn a_payload_that_is_no_carrier_act_runs_no_program() {
 #[test]
 fn a_carried_act_goes_through_the_access_check_as_an_op_does() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let access = founding("access", ACCESS, Vec::new(), &[role::ACCESS]);
         let genesis = genesis_with(vec![access]);
         let mut host = found_with(context.child("found"), dir.path(), genesis).await;
@@ -246,7 +246,7 @@ fn the_role_program_s_own_op_bytes_are_not_a_carrier_act() {
 #[test]
 fn a_carrier_read_answers_from_the_role_program() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         host.apply(block(1, carrier::PROGRAM, register(ACCOUNT)))
             .await
@@ -267,7 +267,7 @@ fn a_carrier_read_answers_from_the_role_program() {
 #[test]
 fn what_a_role_answers_the_node_is_moved_by_the_rows_it_read_and_by_no_other() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         let asked = carrier::Read::Halo(carrier::halo::Read::Node {
             key: SIGNER.to_vec(),

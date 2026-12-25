@@ -207,7 +207,7 @@ fn write(key: &[u8], claimed: Option<&str>, existed: bool, kept: bool) -> Write 
 #[test]
 fn a_refused_replacement_keeps_the_blob_written_earlier_in_the_same_block() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, dir.path(), Vec::new()).await;
         let blob = |body: &[u8]| {
             blob::id_of(abi::HashKind::Sha256, &blob::frame("tree", body).unwrap()).unwrap()
@@ -265,7 +265,7 @@ fn a_refused_replacement_keeps_the_blob_written_earlier_in_the_same_block() {
 #[test]
 fn a_claimed_create_asks_once_and_its_record_guards_every_later_write() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, dir.path(), Vec::new()).await;
         let steps = vec![
             claim(b"o/a"),
@@ -307,7 +307,7 @@ fn a_claimed_create_asks_once_and_its_record_guards_every_later_write() {
 #[test]
 fn a_record_kept_under_an_id_the_program_follows_from_guards_its_writes() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, dir.path(), Vec::new()).await;
         let record = Op::Record {
             program: "older".into(),
@@ -340,7 +340,7 @@ fn a_record_kept_under_an_id_the_program_follows_from_guards_its_writes() {
 #[test]
 fn a_follows_chain_that_comes_back_on_itself_ends_with_no_record() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, dir.path(), Vec::new()).await;
         let follows = |salt, program: &str, from: &str| {
             let op = Op::Follows {
@@ -365,7 +365,7 @@ fn a_follows_chain_that_comes_back_on_itself_ends_with_no_record() {
 #[test]
 fn a_claim_on_a_key_that_holds_a_value_is_an_ordinary_write() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, dir.path(), Vec::new()).await;
         applied(&apply(&mut host, 1, vec![probe(1, vec![set(b"s/k")])]).await[0]);
         applied(&apply(&mut host, 2, vec![probe(2, vec![claim(b"s/k")])]).await[0]);
@@ -377,7 +377,7 @@ fn a_claim_on_a_key_that_holds_a_value_is_an_ordinary_write() {
 #[test]
 fn with_no_ownership_role_bound_nothing_is_guarded() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let unbound = network(None);
         let founded = Host::found(context, "net", dir.path(), block_id(0), unbound).await;
         let (mut host, _) = founded.unwrap();
@@ -397,7 +397,7 @@ fn with_no_ownership_role_bound_nothing_is_guarded() {
 #[test]
 fn the_kernels_runs_and_shared_writes_make_no_call() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, dir.path(), vec![claim(b"o/init")]).await;
         assert!(stored(&host, "probe", b"o/init").is_some());
         assert!(!recorded(&host, "probe", b"o/init"));
@@ -413,7 +413,7 @@ fn the_kernels_runs_and_shared_writes_make_no_call() {
 #[test]
 fn a_refusal_undoes_the_run_and_nothing_it_emitted_runs() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, dir.path(), Vec::new()).await;
         let deny = Op::Deny {
             program: "probe".into(),
@@ -441,7 +441,7 @@ fn a_refusal_undoes_the_run_and_nothing_it_emitted_runs() {
 #[test]
 fn a_guard_that_sends_a_message_is_refused() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, dir.path(), Vec::new()).await;
         applied(&apply(&mut host, 1, vec![ownership(1, &Op::Chatty)]).await[0]);
 
@@ -460,7 +460,7 @@ fn a_guard_that_sends_a_message_is_refused() {
 #[test]
 fn a_message_run_is_guarded_as_the_program_that_sent_it() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, dir.path(), Vec::new()).await;
         let relayed = probe(1, vec![emit("probe", script(vec![claim(b"o/m")]))]);
         applied(&apply(&mut host, 1, vec![relayed]).await[0]);
@@ -478,7 +478,7 @@ fn a_message_run_is_guarded_as_the_program_that_sent_it() {
 #[test]
 fn a_frame_that_awaits_is_guarded_after_it_resumes() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, dir.path(), Vec::new()).await;
         let record = Op::Record {
             program: "awaiter".into(),
@@ -673,7 +673,7 @@ fn setups(shape: &Shape, salts: std::ops::Range<u64>) -> Vec<Submission> {
 }
 
 async fn fits(context: &Ctx, attempt: u64, guard: Option<&[u8]>, fuel: u64, shape: &Shape) -> Fit {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = fixture_wasm::home();
     let mut metered = network(guard);
     metered.limits = Some(Limits {
         fuel,
@@ -708,7 +708,7 @@ async fn wall(
     guard: Option<&[u8]>,
     shape: &Shape,
 ) -> std::time::Duration {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = fixture_wasm::home();
     let name = format!("wall{attempt}");
     let (mut host, _) = Host::found(
         context.child("wall"),

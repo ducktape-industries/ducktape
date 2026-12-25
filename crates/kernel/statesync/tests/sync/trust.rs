@@ -8,8 +8,8 @@ use super::*;
 async fn joining(
     context: &Ctx,
     exchange: impl Exchange,
-) -> Result<(Node<Ctx>, tempfile::TempDir), Error> {
-    let dir = tempfile::tempdir().unwrap();
+) -> Result<(Node<Ctx>, fixture_wasm::Home), Error> {
+    let dir = fixture_wasm::home();
     let joined = join(
         context.child("joiner"),
         "joiner",
@@ -170,7 +170,7 @@ fn a_join_whose_trust_is_past_the_head_it_read_reads_the_next_one_before_it_adop
     deterministic::Runner::default().start(|context| async move {
         let mut network = found(&context).await;
         network.advance_to(1).await;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let joined = join(
             context.child("joiner"),
             "joiner",
@@ -192,7 +192,7 @@ fn a_join_whose_trust_is_past_its_snapshot_syncs_what_changed_since_before_it_ad
         network.advance_to(1).await;
         let snapshot = snapshot_of(&context, &network, "joiner", None).await;
         let discards = snapshot.discards.clone();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let joined = join_with(
             context.child("joiner"),
             "joiner",

@@ -573,7 +573,7 @@ pub(crate) mod tests {
         F: FnOnce(Hosted) -> R,
         R: Future<Output = ()>,
     {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let path = dir.path().to_owned();
         let config = runtime::Config::new().with_storage_directory(path.join("runtime"));
         runtime::Runner::new(config).start(|context| async move {
@@ -598,7 +598,7 @@ pub(crate) mod tests {
         F: FnOnce(Founded) -> R,
         R: Future<Output = ()>,
     {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let path = dir.path().to_owned();
         let config = runtime::Config::new().with_storage_directory(path.join("runtime"));
         runtime::Runner::new(config).start(|context| async move {

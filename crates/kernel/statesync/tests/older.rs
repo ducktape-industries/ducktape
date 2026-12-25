@@ -41,8 +41,8 @@ const PAUSE: Duration = Duration::from_millis(1);
 
 type Ctx = Steady<tokio::Context>;
 
-fn older() -> tempfile::TempDir {
-    let home = tempfile::tempdir().unwrap();
+fn older() -> fixture_wasm::Home {
+    let home = fixture_wasm::home();
     let packed = zstd::decode_all(LEDGER).unwrap();
     let mut ledger = tar::Archive::new(packed.as_slice());
     ledger.unpack(home.path()).unwrap();
@@ -242,7 +242,7 @@ fn a_ledger_without_a_record_opens_only_under_an_import_of_the_history_it_ran() 
 fn a_fork_of_it_opens_by_its_own_record_alone() {
     let home = older();
     let home = home.path();
-    let child = tempfile::tempdir().unwrap();
+    let child = fixture_wasm::home();
     let child = child.path();
     running(home, |context| async move {
         let node = opened(&context, home).await.unwrap();
@@ -366,7 +366,7 @@ fn a_node_joins_it_before_and_after_its_import_through_a_member_of_either_releas
         for (height, names) in (KEPT..).zip(names) {
             for (knows_rules, name) in [true, false].into_iter().zip(names) {
                 let source = Source::at_the_tip(node.clone(), knows_rules).await;
-                let joiner = tempfile::tempdir().unwrap();
+                let joiner = fixture_wasm::home();
                 let network = NETWORK.as_bytes().to_vec();
                 let joining = context.child(name);
                 let joined = join(joining, name, joiner.path(), network, PAUSE, source).await;
@@ -400,7 +400,7 @@ fn a_member_that_does_not_know_the_rules_nor_when_the_network_was_founded_refuse
         let node = Arc::new(Mutex::new(opened(&context, home).await.unwrap()));
         let mut source = Source::at_the_tip(node, false).await;
         source.founded = None;
-        let joiner = tempfile::tempdir().unwrap();
+        let joiner = fixture_wasm::home();
         let network = NETWORK.as_bytes().to_vec();
         let joining = context.child("joiner");
         let joined = join(joining, "joiner", joiner.path(), network, PAUSE, source).await;
@@ -421,7 +421,7 @@ fn a_member_that_says_its_ledger_recorded_nothing_is_not_believed_over_an_import
             let source = Source::at_the_tip(Arc::new(Mutex::new(node)), true).await;
             let network = NETWORK.as_bytes().to_vec();
 
-            let joiner = tempfile::tempdir().unwrap();
+            let joiner = fixture_wasm::home();
             let (joining, asked) = (context.child("joiner"), source.clone());
             let joined = join(
                 joining,
@@ -437,7 +437,7 @@ fn a_member_that_says_its_ledger_recorded_nothing_is_not_believed_over_an_import
             ));
             assert!(!Recovery::installed(joiner.path()));
 
-            let member = tempfile::tempdir().unwrap();
+            let member = fixture_wasm::home();
             said.install(member.path()).unwrap();
             let again = context.child("member");
             let joined = rejoin(again, "member", member.path(), network, PAUSE, source, None);
@@ -466,7 +466,7 @@ fn a_record_made_from_a_ledgers_rows_gives_way_to_the_one_a_member_answers() {
         let node = Arc::new(Mutex::new(node));
         for (knows_rules, name, expected) in [(true, "asked", &theirs), (false, "kept", &own)] {
             let source = Source::at_the_tip(node.clone(), knows_rules).await;
-            let member = tempfile::tempdir().unwrap();
+            let member = fixture_wasm::home();
             own.install(member.path()).unwrap();
             let network = NETWORK.as_bytes().to_vec();
             let joining = context.child(name);

@@ -36,7 +36,7 @@ impl Answering for host::Source<'_, Ctx> {
 #[test]
 fn preparation_pin_names_who_prepares_first_but_not_who_reads() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let members = [V1.to_vec(), V2.to_vec(), b"v3".to_vec()];
         let mut host = found(context, dir.path(), &[V1, V2, b"v3"]).await;
         pin(&mut host, 1, V1);
@@ -90,7 +90,7 @@ fn preparation_pin_names_who_prepares_first_but_not_who_reads() {
 #[test]
 fn preparation_pin_keeps_pre_cutover_asked_and_putting_rows_completable() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let members = [V1.to_vec(), V2.to_vec()];
         let mut host = found(context.child("found"), dir.path(), &[V1, V2]).await;
         pin(&mut host, 3, b"missing");
@@ -143,7 +143,7 @@ fn preparation_pin_keeps_pre_cutover_asked_and_putting_rows_completable() {
 #[test]
 fn a_pin_that_names_no_validator_leaves_who_answers_as_it_was() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let members = [V1.to_vec(), V2.to_vec()];
         let mut host = found(context, dir.path(), &[V1, V2]).await;
         pin(&mut host, 1, b"absent");
@@ -169,8 +169,8 @@ fn a_pin_that_names_no_validator_leaves_who_answers_as_it_was() {
 #[test]
 fn preparation_pin_does_not_change_pre_cutover_replay_roots() {
     deterministic::Runner::default().start(|context| async move {
-        let old_dir = tempfile::tempdir().unwrap();
-        let new_dir = tempfile::tempdir().unwrap();
+        let old_dir = fixture_wasm::home();
+        let new_dir = fixture_wasm::home();
         let mut old = Host::found(
             context.child("old"),
             "old",
@@ -227,7 +227,7 @@ fn preparation_pin_does_not_change_pre_cutover_replay_roots() {
 #[test]
 fn a_pinned_validator_that_does_not_answer_leaves_it_to_the_others() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, dir.path(), &[V1, V2]).await;
         pin(&mut host, 1, V1);
         apply(&mut host, 1, vec![prepare(b"its first worker stopped", 4)]).await;
@@ -246,7 +246,7 @@ fn a_pinned_validator_that_does_not_answer_leaves_it_to_the_others() {
 #[test]
 fn read_pin_names_who_answers_first_the_reads_made_from_its_height() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let members = [V1.to_vec(), V2.to_vec(), b"v3".to_vec()];
         let mut host = found(context, dir.path(), &[V1, V2, b"v3"]).await;
         host.set_read_responder(Some(Responder {

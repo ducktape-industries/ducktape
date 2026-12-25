@@ -544,7 +544,7 @@ pub(super) async fn reopened(context: Ctx, dir: &Path) -> Host<Ctx> {
 }
 
 async fn chain(context: Ctx, restarts: &[(u64, &'static str)]) -> Vec<[u8; 32]> {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = fixture_wasm::home();
     let mut host = founded(context.child("founded"), dir.path()).await;
     runs_every_height_its_decisions_govern(&host);
     let mut roots = Vec::new();
@@ -591,7 +591,7 @@ fn copied(from: &Path, to: &Path) {
 }
 
 async fn taken_back_to(context: Ctx, at: u64) -> Vec<[u8; 32]> {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = fixture_wasm::home();
     let earlier = tempfile::tempdir().unwrap();
     let database = dir.path().join(STATE_DIR);
     let mut host = founded(context.child("founded"), dir.path()).await;

@@ -270,7 +270,7 @@ fn renamings(applied: &Applied) -> Vec<&Receipt> {
 #[test]
 fn a_renamed_program_answers_under_its_new_id_over_the_same_state_and_account() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         let number = account(&host, "probe").await;
         assert!(number.is_some(), "probe has an account before the rename");
@@ -326,7 +326,7 @@ fn a_renamed_program_answers_under_its_new_id_over_the_same_state_and_account() 
 #[test]
 fn a_blob_the_renamed_blobs_program_claims_outlives_the_last_program_that_held_it() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, dir.path()).await;
         rename_the_blobs_program(&mut host, Vec::new(), BLOBS_RENAMED).await;
         host.apply(block(4, vec![let_go()])).await.unwrap();
@@ -338,7 +338,7 @@ fn a_blob_the_renamed_blobs_program_claims_outlives_the_last_program_that_held_i
 #[test]
 fn a_blob_the_blobs_program_claims_stays_while_its_rename_is_refused() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         rename_the_blobs_program(&mut host, vec![closes("blobs", 1)], "blobs").await;
         assert!(host.programs().unwrap().contains_key("blobs"));
@@ -365,7 +365,7 @@ fn a_blob_the_blobs_program_claims_stays_while_its_rename_is_refused() {
 #[test]
 fn a_host_reopened_while_a_rename_is_refused_finds_the_rows_and_keeps_a_claimed_blob_due() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         let body = UPLOAD.to_vec();
         let keep = Step::Op(HostOp::put(HashKind::Sha256, "chunk".into(), body, None));
@@ -403,7 +403,7 @@ fn a_host_reopened_while_a_rename_is_refused_finds_the_rows_and_keeps_a_claimed_
 #[test]
 fn the_last_claim_the_renamed_blobs_program_drops_takes_the_blob_with_it() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, dir.path()).await;
         rename_the_blobs_program(&mut host, vec![let_go()], BLOBS_RENAMED).await;
         host.apply(block(4, vec![unclaimed()])).await.unwrap();
@@ -415,7 +415,7 @@ fn the_last_claim_the_renamed_blobs_program_drops_takes_the_blob_with_it() {
 #[test]
 fn a_renamed_programs_rows_and_writes_are_read_by_its_id() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, dir.path()).await;
         host.apply(block(1, vec![rename()])).await.unwrap();
         host.apply(block(2, Vec::new())).await.unwrap();
@@ -435,7 +435,7 @@ fn a_renamed_programs_rows_and_writes_are_read_by_its_id() {
 #[test]
 fn identity_refusing_a_rename_holds_both_ids_and_says_why_at_each_height() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, dir.path()).await;
         host.apply(block(1, vec![closed(1), rename()]))
             .await
@@ -467,7 +467,7 @@ fn identity_refusing_a_rename_holds_both_ids_and_says_why_at_each_height() {
 #[test]
 fn a_role_names_the_id_its_program_runs_under_while_the_rename_is_held() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let genesis = Genesis {
             epoch_length: 4,
             ..genesis()
@@ -512,7 +512,7 @@ fn a_role_names_the_id_its_program_runs_under_while_the_rename_is_held() {
 #[test]
 fn an_admission_under_a_live_place_gets_a_place_of_its_own() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, dir.path()).await;
         host.apply(block(1, vec![rename()])).await.unwrap();
         host.apply(block(2, Vec::new())).await.unwrap();
@@ -554,7 +554,7 @@ fn an_old_id_another_program_now_holds_as_its_place_answers_nothing() {
 #[test]
 fn the_old_id_of_a_followed_rename_reads_the_renamed_programs_place() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         host.apply(block(1, vec![rename()])).await.unwrap();
         let applied = host.apply(block(2, Vec::new())).await.unwrap();
@@ -568,7 +568,7 @@ fn the_old_id_of_a_followed_rename_reads_the_renamed_programs_place() {
 #[test]
 fn a_program_that_follows_renames_is_told_in_the_rename_block() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
 
         host.apply(block(1, vec![follow(Vec::new()), rename()]))
@@ -594,7 +594,7 @@ fn a_program_that_follows_renames_is_told_in_the_rename_block() {
 #[test]
 fn a_follower_refusing_loses_its_own_writes_and_the_rename_lands() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         let number = account(&host, "probe").await;
 
@@ -631,7 +631,7 @@ fn a_program_that_fills_a_role_holds_a_rename_it_refuses_and_one_that_fills_none
             ("egress", Some(role::EGRESS)),
             ("none", None),
         ] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = fixture_wasm::home();
             let mut host = found(context.child(label), dir.path()).await;
             let refuse = follow(vec![Step::Fail("not yet".into())]);
             let bind = role.map(|role| filled(role, "probe"));
@@ -661,7 +661,7 @@ fn a_program_that_fills_a_role_holds_a_rename_it_refuses_and_one_that_fills_none
 #[test]
 fn a_follower_that_never_ends_spends_neither_the_block_nor_what_another_follows_on() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut genesis = genesis();
         genesis
             .programs
@@ -699,7 +699,7 @@ fn a_follower_that_never_ends_spends_neither_the_block_nor_what_another_follows_
 #[test]
 fn a_frame_and_a_query_to_the_old_id_reach_the_renamed_program() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         host.apply(block(1, vec![rename()])).await.unwrap();
         host.apply(block(2, Vec::new())).await.unwrap();

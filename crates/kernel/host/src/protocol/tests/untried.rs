@@ -37,7 +37,7 @@ pub(super) async fn apply(
 #[test]
 fn a_validators_build_that_answers_nothing_lands_and_no_block_closes_the_epoch() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = founded(context.child("founded"), dir.path()).await;
         let probe = host.programs().unwrap()["probe"];
         let set = Change::Set(Entry {
@@ -65,7 +65,7 @@ fn refuse_renames() -> Step {
 #[test]
 fn a_blob_the_blobs_program_claims_stays_while_the_role_names_the_id_its_rename_waits_for() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = founded(context.child("founded"), dir.path()).await;
         let body = b"uploaded".to_vec();
         let upload = blobs::Entry::of(&blob::frame("chunk", &body).unwrap()).unwrap();
@@ -107,7 +107,7 @@ fn a_blob_the_blobs_program_claims_stays_while_the_role_names_the_id_its_rename_
 #[test]
 fn a_rename_ends_the_frames_the_program_had_parked() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = founded(context.child("founded"), dir.path()).await;
         let waits = Plan {
             target: "oracle".into(),
@@ -145,7 +145,7 @@ fn a_rename_ends_the_frames_the_program_had_parked() {
 #[test]
 fn a_program_that_refuses_to_follow_a_rename_holds_it() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = founded(context.child("founded"), dir.path()).await;
         let rename = Change::Rename {
             from: "probe".into(),
@@ -170,7 +170,7 @@ fn new_code_is_told_of_its_upgrade_only_from_the_version_that_tells_it() {
             ("untold", Version::Told, false),
             ("told", Version::Upgraded, true),
         ] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = fixture_wasm::home();
             let founding = founded_at(context.child(label), dir.path(), genesis(), version);
             let mut host = founding.await;
             let steps = vec![

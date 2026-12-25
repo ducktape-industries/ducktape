@@ -510,7 +510,7 @@ struct Network {
     keys: Vec<ed25519::PrivateKey>,
     members: Vec<validators::Member>,
     source: Arc<Source>,
-    _dir: tempfile::TempDir,
+    _dir: fixture_wasm::Home,
 }
 
 async fn found(context: &Ctx) -> Network {
@@ -552,7 +552,7 @@ async fn found_by(
 ) -> Network {
     let members: Vec<_> = keys.iter().map(member).collect();
     let followed = Mutex::new(founding(&members));
-    let dir = tempfile::tempdir().unwrap();
+    let dir = fixture_wasm::home();
     let (node, genesis, _) = Node::found(
         context.child(name),
         name,
@@ -649,7 +649,7 @@ fn a_joiner_adopts_the_state_at_a_finalized_tip() {
             .await;
         assert_eq!(tip.height, 2);
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let joined = join(
             context.child("joiner"),
             "joiner",
@@ -703,7 +703,7 @@ fn a_joined_node_applies_the_next_block_like_the_source() {
         network
             .advance(vec![frame(&alice, vec![set(b"a", b"1")])])
             .await;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut joined = join(
             context.child("joiner"),
             "joiner",
@@ -764,7 +764,7 @@ fn a_joined_node_finds_the_rows_of_a_program_whose_rename_is_refused() {
         network.advance(vec![rename.encode()]).await;
         network.advance(Vec::new()).await;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let joined = join(
             context.child("joiner"),
             "joiner",
@@ -786,7 +786,7 @@ fn a_joined_node_finds_the_rows_of_a_program_whose_rename_is_refused() {
 fn a_joiner_at_genesis_starts_from_the_genesis_block() {
     deterministic::Runner::default().start(|context| async move {
         let network = found(&context).await;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let joined = join(
             context.child("joiner"),
             "joiner",
@@ -820,7 +820,7 @@ fn a_certificate_from_strangers_is_rejected() {
             .unwrap()
             .insert(tip.height, forged);
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let error = join(
             context.child("joiner"),
             "joiner",
@@ -866,7 +866,7 @@ fn a_tip_certificate_verifies_against_the_validators_not_the_members() {
             tip = network.advance(Vec::new()).await;
         }
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let joined = join(
             context.child("joiner"),
             "joiner",
@@ -900,7 +900,7 @@ fn a_certificate_naming_an_unrecorded_epoch_is_rejected() {
             .unwrap()
             .insert(tip.height, forged);
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let error = join(
             context.child("joiner"),
             "joiner",
@@ -919,7 +919,7 @@ fn a_certificate_naming_an_unrecorded_epoch_is_rejected() {
 #[test]
 fn a_refusal_ends_the_join() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let error = join(
             context.child("joiner"),
             "joiner",
@@ -945,7 +945,7 @@ fn a_retry_after_a_cut_off_join_reads_what_the_source_reads() {
         network
             .advance(vec![frame(&alice, vec![set(b"gone", b"1")])])
             .await;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         cut_off(
             &context,
             "joiner",
@@ -987,7 +987,7 @@ fn a_retried_join_resumes_the_programs_it_synced() {
         let tip = network
             .advance(vec![frame(&key(11), vec![set(b"a", b"1")])])
             .await;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         cut_off(
             &context,
             "joiner",
@@ -1021,7 +1021,7 @@ fn a_join_resyncs_what_another_chain_left_under_its_name() {
         other
             .advance(vec![frame(&alice, vec![set(b"a", b"other")])])
             .await;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         cut_off(
             &context,
             "joiner",
@@ -1061,7 +1061,7 @@ fn a_join_reads_nothing_another_chains_failed_join_adopted() {
         other
             .advance(vec![frame(&alice, vec![set(b"other", b"1")])])
             .await;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let error = join(
             context.child("other"),
             "joiner",
@@ -1111,7 +1111,7 @@ fn a_founding_after_a_cut_off_join_founds_the_clean_root() {
         network
             .advance(vec![frame(&key(11), vec![set(b"a", b"1")])])
             .await;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         cut_off(
             &context,
             "joiner",
@@ -1120,7 +1120,7 @@ fn a_founding_after_a_cut_off_join_founds_the_clean_root() {
         )
         .await;
 
-        let clean = tempfile::tempdir().unwrap();
+        let clean = fixture_wasm::home();
         let (clean, _, _) = Node::found(
             context.child("clean"),
             "clean",
@@ -1129,7 +1129,7 @@ fn a_founding_after_a_cut_off_join_founds_the_clean_root() {
         )
         .await
         .unwrap();
-        let fresh = tempfile::tempdir().unwrap();
+        let fresh = fixture_wasm::home();
         let (node, _, _) = Node::found(
             context.child("founded"),
             "joiner",
@@ -1151,7 +1151,7 @@ fn a_founding_over_a_joined_dir_is_refused() {
         network
             .advance(vec![frame(&key(11), vec![set(b"a", b"1")])])
             .await;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         drop(
             join(
                 context.child("joined"),
@@ -1206,7 +1206,7 @@ fn a_join_a_source_refused_mid_sync_resumes_when_retried() {
         let fetch = answered(&network, some_operations).await.0.len();
         let serves = 1 + 2 * section / fetch + 1;
         let whole = Arc::new(AtomicUsize::new(0));
-        let elsewhere = tempfile::tempdir().unwrap();
+        let elsewhere = fixture_wasm::home();
         join(
             context.child("whole"),
             "whole",
@@ -1220,7 +1220,7 @@ fn a_join_a_source_refused_mid_sync_resumes_when_retried() {
         let whole = whole.load(Ordering::SeqCst);
         assert!(whole > serves, "a whole sync of probe asks {whole} times");
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let refused = Arc::new(AtomicUsize::new(0));
         let error = join(
             context.child("refused"),
@@ -1281,7 +1281,7 @@ fn a_join_asks_for_each_gap_whole_and_the_sources_byte_bound_decides_how_much_on
             "one answer holds all {wanted} operations"
         );
         let asked = Arc::new(AtomicUsize::new(0));
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let joined = join(
             context.child("joiner"),
             "joiner",
@@ -1313,7 +1313,7 @@ fn a_dropped_program_left_half_synced_is_removed() {
         network
             .advance(vec![frame(&key(11), vec![set(b"a", b"1")])])
             .await;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         cut_off(
             &context,
             "joiner",
@@ -1512,7 +1512,7 @@ fn a_join_the_source_prunes_past_reads_the_head_again_and_adopts_the_later_root(
         let first = network.advance(churn(CHURN_ROUNDS)).await;
         let pruning = pruning_source(&network, Hold::Unheld, Vec::new());
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let joined = join(
             context.child("joiner"),
             "joiner",
@@ -1678,7 +1678,7 @@ fn a_fill_whose_blobs_are_released_while_it_streams_goes_past_them_and_keeps_no_
         let mut network = found(&context).await;
         let parts = vec![put_part(b"a"), put_part(b"b"), put_part(b"c")];
         network.advance(vec![frame(&key(11), parts)]).await;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut joined = join(
             context.child("joiner"),
             "joiner",
@@ -1926,14 +1926,14 @@ fn goes_on_after_an_outage(cuts: fn(Asked<'_>) -> bool, heads: usize) {
             .await;
         let transient = Failure::Transient("source_down");
         let (unbroken, told) = cut(&network, never, transient);
-        let elsewhere = tempfile::tempdir().unwrap();
+        let elsewhere = fixture_wasm::home();
         join_through(&context, "unbroken", elsewhere.path(), &unbroken, told, 0)
             .await
             .unwrap();
         assert_eq!(unbroken.streams.load(Ordering::SeqCst), 1);
 
         let (broken, told) = cut(&network, cuts, transient);
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let joined = join_through(
             &context,
             "joiner",
@@ -2039,7 +2039,7 @@ fn a_join_leaves_a_member_that_never_answers_for_the_one_beside_it() {
                     broken,
                     turns: Arc::default(),
                 };
-                let dir = tempfile::tempdir().unwrap();
+                let dir = fixture_wasm::home();
                 let joined = join(
                     context.child("joiner"),
                     "joiner",
@@ -2063,7 +2063,7 @@ fn a_definite_failure_ends_the_join_at_once() {
             .advance(vec![frame(&key(11), vec![set(b"a", b"1")])])
             .await;
         let (broken, told) = cut(&network, probe_sync, Failure::Definite);
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let error = join_through(&context, "joiner", dir.path(), &broken, told, 1)
             .await
             .err()
@@ -2118,7 +2118,7 @@ fn a_join_holding_its_head_adopts_it_while_the_source_prunes_past_it() {
         let first = network.advance(churn(CHURN_ROUNDS)).await;
         let holding = pruning_source(&network, Hold::Held, Vec::new());
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let joined = join(
             context.child("joiner"),
             "joiner",
@@ -2164,7 +2164,7 @@ fn a_join_that_passes_again_holds_each_head_it_syncs_while_the_source_prunes_pas
         let first = network.advance(churn(CHURN_ROUNDS)).await;
         let holding = pruning_source(&network, Hold::Held, Vec::new());
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let joined = join(
             context.child("joiner"),
             "joiner",
@@ -2189,7 +2189,7 @@ fn a_join_whose_source_restarts_mid_sync_holds_the_new_head_and_finishes() {
         let first = network.advance(churn(CHURN_ROUNDS)).await;
         let restarting = pruning_source(&network, Hold::Restarted, Vec::new());
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let joined = join(
             context.child("joiner"),
             "joiner",
@@ -2284,7 +2284,7 @@ fn a_join_whose_hold_ends_while_a_request_waits_asks_again_under_a_new_hold_and_
         let network = found(&context).await;
         let unholding = unholding(&network, 1);
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let joined = join(
             context.child("joiner"),
             "joiner",
@@ -2313,7 +2313,7 @@ fn a_join_whose_holds_keep_ending_reads_the_head_once_a_pause() {
         let network = found(&context).await;
         let unholding = unholding(&network, ENDED_HOLDS);
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let started = context.current();
         let joined = join(
             context.child("joiner"),
@@ -2425,7 +2425,7 @@ fn a_join_lets_go_of_each_program_it_synced_and_holds_the_rest() {
             asked_again: Arc::new(Mutex::new(Some(asked_again))),
         };
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let joined = join(
             context.child("joiner"),
             "joiner",
@@ -2525,7 +2525,7 @@ async fn joined_from_unreleasing(context: &Ctx, unknown: Unknown) -> UnboundedRe
         unknown,
         released,
     };
-    let dir = tempfile::tempdir().unwrap();
+    let dir = fixture_wasm::home();
     let joined = join(
         context.child("joiner"),
         "joiner",
@@ -2595,7 +2595,7 @@ fn a_release_that_lands_while_a_join_holds_its_head_leaves_the_join_on_that_head
         let release = vec![Step::Op(HostOp::BlobRelease(part(b"released")))];
         let holding = pruning_source(&network, Hold::Held, vec![frame(&key(11), release)]);
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut joined = join(
             context.child("joiner"),
             "joiner",
@@ -2683,7 +2683,7 @@ async fn snapshot_of(
     name: &'static str,
     short: Option<&str>,
 ) -> Snapshot {
-    let elsewhere = tempfile::tempdir().unwrap();
+    let elsewhere = fixture_wasm::home();
     let statesync::Joined { node, anchor, .. } = join(
         context.child("snapshot"),
         name,
@@ -2736,7 +2736,7 @@ fn a_join_adopts_a_snapshot_that_opens_at_its_head_with_no_proof_and_applies_the
         assert!(tip.height > placed.height);
 
         let proofs = Arc::new(AtomicUsize::new(0));
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut joined = join_with(
             context.child("joiner"),
             "joiner",
@@ -2797,7 +2797,7 @@ fn a_join_refuses_a_snapshot_short_of_its_newest_log_section_and_syncs_the_state
         let discards = snapshot.discards.clone();
 
         let proofs = Arc::new(AtomicUsize::new(0));
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let joined = join_with(
             context.child("joiner"),
             "joiner",
@@ -2853,7 +2853,7 @@ fn a_join_refuses_a_snapshot_whose_copy_opens_cleanly_at_an_older_root_than_its_
         let discards = snapshot.discards.clone();
 
         let proofs = Arc::new(AtomicUsize::new(0));
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let joined = join_with(
             context.child("joiner"),
             "joiner",
@@ -2987,7 +2987,7 @@ fn a_join_from_a_source_answering_one_operation_at_a_time_asks_again_from_where_
         let alice = key(11);
         let tip = network.advance(vec![frame(&alice, bounded_steps())]).await;
         let asked = Arc::new(AtomicUsize::new(0));
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let joined = join(
             context.child("joiner"),
             "joiner",
@@ -3013,7 +3013,7 @@ fn a_joiner_keeps_the_protocol_record_its_source_runs_on() {
         network
             .advance(vec![frame(&key(11), vec![set(b"a", b"1")])])
             .await;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let joined = join(
             context.child("joiner"),
             "joiner",
@@ -3048,7 +3048,7 @@ fn a_joiner_whose_directory_keeps_another_ledgers_protocol_record_is_refused() {
             host::protocol::CURRENT,
             other.epoch_length,
         );
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         host::protocol::Recovery::founding(&other, block.digest().0)
             .unwrap()
             .install(dir.path())
@@ -3093,7 +3093,7 @@ fn the_protocol_record_pages_by_cursor_to_the_bytes_its_hash_names() {
 }
 
 struct Read {
-    dir: tempfile::TempDir,
+    dir: fixture_wasm::Home,
     node: Node<Ctx>,
     before: statesync::Published<Ctx>,
 }
@@ -3103,7 +3103,7 @@ impl Read {
         network
             .advance(vec![frame(&key(11), vec![set(b"moving", b"0")])])
             .await;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let joining = join(
             context.child("joiner"),
             "joiner",
@@ -3262,7 +3262,7 @@ fn a_node_its_source_holds_nothing_for_takes_over_only_what_changed_since_until_
             source: network.exchange(),
             answered: Arc::default(),
         };
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let joining = join(
             context.child("joiner"),
             "joiner",

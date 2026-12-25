@@ -21,14 +21,14 @@ const WRITTEN_OVER: usize = 64;
 /// went on by a block since.
 struct Behind {
     network: Network,
-    dir: tempfile::TempDir,
+    dir: fixture_wasm::Home,
     tip: Tip,
 }
 
 async fn behind(context: &Ctx) -> Behind {
     let mut network = found(context).await;
     let tip = network.advance(churn(0)).await;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = fixture_wasm::home();
     drop(joined(context, "first", &dir, &network).await);
     let mut behind = Behind { network, dir, tip };
     behind.goes_on(b"2").await;
@@ -38,7 +38,7 @@ async fn behind(context: &Ctx) -> Behind {
 async fn joined(
     context: &Ctx,
     label: &'static str,
-    dir: &tempfile::TempDir,
+    dir: &fixture_wasm::Home,
     network: &Network,
 ) -> Node<Ctx> {
     let joined = join(

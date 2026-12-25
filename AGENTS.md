@@ -138,6 +138,11 @@ under `ops/`.
   with `program::schema`) as its `ducktape.schema` section the way a
   founding packs a program's; its constants include those fresh files. No
   `.wasm` is committed, and no test includes a checked-in blob.
+- A test opens a node of fixtures in the folder `fixture_wasm::home()` gives. It
+  starts with the images earlier tests' nodes compiled and gives back what its
+  own node had to compile, so a suite compiles each fixture about once; in an
+  empty `tempfile::tempdir()` every test compiles all of them. An empty one is
+  for a test of the images or of compiling itself.
 
 ## No Invented Restrictions (an invented limit is an invented cap)
 

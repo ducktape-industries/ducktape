@@ -297,7 +297,7 @@ fn assigned(host: &Host<Ctx>, id: u64) -> Vec<u8> {
 #[test]
 fn a_read_parks_its_caller_and_its_query_never_runs_in_the_block() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path(), &[V1]).await;
         let block = apply(&mut host, 1, vec![read(b"grep /shared")]).await;
         applied(&block.submissions[0]);
@@ -360,7 +360,7 @@ fn a_renamed_program_gets_the_read_and_the_preparation_it_asked_under_its_old_id
     const RENAMED: &str = "owner/awaiter";
 
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path(), &[V1]).await;
         let asked = vec![read(b"grep /shared"), prepare(b"captured bytes", 4)];
         apply(&mut host, ASKED_AT, asked).await;
@@ -415,8 +415,8 @@ fn a_renamed_program_gets_the_read_and_the_preparation_it_asked_under_its_old_id
 #[test]
 fn the_answer_and_its_resume_write_the_same_for_ten_kilobytes_and_ten_megabytes() {
     deterministic::Runner::default().start(|context| async move {
-        let small_dir = tempfile::tempdir().unwrap();
-        let large_dir = tempfile::tempdir().unwrap();
+        let small_dir = fixture_wasm::home();
+        let large_dir = fixture_wasm::home();
         let (small_answer, small_resume) =
             answered_and_resumed(context.child("small"), small_dir.path(), entry(1, 10 << 10))
                 .await;
@@ -431,7 +431,7 @@ fn the_answer_and_its_resume_write_the_same_for_ten_kilobytes_and_ten_megabytes(
 #[test]
 fn with_no_member_seated_a_read_is_refused_at_once() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path(), &[]).await;
         let block = apply(&mut host, 1, vec![read(b"grep /shared")]).await;
         let done = finished(&block.submissions[0]);
@@ -444,7 +444,7 @@ fn with_no_member_seated_a_read_is_refused_at_once() {
 #[test]
 fn any_validator_answers_a_read_and_nobody_else_does() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path(), &[V1, V2]).await;
         apply(&mut host, 1, vec![read(b"grep /shared")]).await;
         let (id, _) = one_read(&host);
@@ -471,7 +471,7 @@ fn a_member_that_joined_by_invite_answers_no_read() {
     const EPOCH: u64 = 4;
     let seated = PrivateKey::from_seed(1).public_key();
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut founding = genesis(&[seated.as_ref()]);
         founding.epoch_length = EPOCH;
         let founded = Host::found(context, "net", dir.path(), block_id(0), founding);
@@ -508,7 +508,7 @@ fn a_member_that_joined_by_invite_answers_no_read() {
 #[test]
 fn an_answer_read_before_its_ask_or_after_its_own_block_is_refused() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path(), &[V1]).await;
         apply(&mut host, 1, vec![read(b"grep /shared")]).await;
         let (id, _) = one_read(&host);
@@ -527,7 +527,7 @@ fn an_answer_read_before_its_ask_or_after_its_own_block_is_refused() {
 #[test]
 fn a_read_waits_for_its_answer_however_many_blocks_pass() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path(), &[V1]).await;
         apply(&mut host, ASKED_AT, vec![read(b"grep /shared")]).await;
         let (id, row) = one_read(&host);
@@ -548,7 +548,7 @@ fn a_read_waits_for_its_answer_however_many_blocks_pass() {
 #[test]
 fn an_answer_whose_bytes_nobody_holds_is_given_again_until_the_validators_hold_one() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path(), &[V1]).await;
         apply(&mut host, ASKED_AT, vec![read(b"grep /shared")]).await;
         let (id, _) = one_read(&host);
@@ -582,7 +582,7 @@ fn an_answer_whose_bytes_nobody_holds_is_given_again_until_the_validators_hold_o
 #[test]
 fn a_read_leaves_nothing_in_custody_once_its_caller_holds_the_reply() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, dir.path(), &[V1]).await;
         apply(&mut host, ASKED_AT, vec![read(b"grep /shared")]).await;
         let (id, _) = one_read(&host);
@@ -598,7 +598,7 @@ fn a_read_leaves_nothing_in_custody_once_its_caller_holds_the_reply() {
 #[test]
 fn an_answer_another_takes_the_place_of_leaves_custody_as_the_other_lands() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, dir.path(), &[V1]).await;
         apply(&mut host, ASKED_AT, vec![read(b"grep /shared")]).await;
         let (id, _) = one_read(&host);
@@ -625,7 +625,7 @@ fn an_answer_another_takes_the_place_of_leaves_custody_as_the_other_lands() {
 #[test]
 fn a_reply_in_its_answer_s_frame_resumes_the_caller_in_that_block() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, dir.path(), &[V1]).await;
         apply(&mut host, ASKED_AT, vec![read(b"grep /shared")]).await;
         let (id, _) = one_read(&host);
@@ -656,7 +656,7 @@ fn a_reply_in_its_answer_s_frame_resumes_the_caller_in_that_block() {
 #[test]
 fn a_reply_in_a_frame_is_taken_from_whom_and_when_an_answer_is() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, dir.path(), &[V1]).await;
         let asks = vec![read(b"grep /shared"), prepare(b"captured bytes", 4)];
         apply(&mut host, ASKED_AT, asks).await;
@@ -687,7 +687,7 @@ fn a_reply_in_a_frame_is_taken_from_whom_and_when_an_answer_is() {
 #[test]
 fn a_reply_in_a_frame_takes_the_place_of_an_answer_whose_bytes_nobody_holds() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, dir.path(), &[V1]).await;
         apply(&mut host, ASKED_AT, vec![read(b"grep /shared")]).await;
         let (id, _) = one_read(&host);
@@ -704,7 +704,7 @@ fn a_reply_in_a_frame_takes_the_place_of_an_answer_whose_bytes_nobody_holds() {
 #[test]
 fn a_query_the_member_refuses_answers_the_caller_with_that_refusal() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path(), &[V1]).await;
         apply(&mut host, 1, vec![read(b"grep /shared")]).await;
         let (id, _) = one_read(&host);
@@ -720,7 +720,7 @@ fn a_query_the_member_refuses_answers_the_caller_with_that_refusal() {
 #[test]
 fn a_program_cannot_answer_or_ready_a_read_and_a_frame_cannot_ask_one() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path(), &[V1]).await;
         let asked = Op::Read {
             target: "oracle".into(),
@@ -760,7 +760,7 @@ fn a_program_cannot_answer_or_ready_a_read_and_a_frame_cannot_ask_one() {
 #[test]
 fn before_the_activation_height_reads_is_no_target_at_all() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path(), &[V1]).await;
         host.set_reads_from(u64::MAX);
         let block = apply(&mut host, 1, vec![read(b"grep /shared")]).await;
@@ -781,7 +781,7 @@ fn before_the_activation_height_reads_is_no_target_at_all() {
 #[test]
 fn a_block_s_writes_name_each_read_it_opened_moved_and_closed() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path(), &[V1]).await;
         let asked = apply(&mut host, ASKED_AT, vec![read(b"grep /shared")]).await;
         let (id, row) = one_read(&host);

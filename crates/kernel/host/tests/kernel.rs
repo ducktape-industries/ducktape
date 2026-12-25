@@ -105,7 +105,7 @@ async fn applied(host: &mut Host<Ctx>) -> Vec<Receipt> {
 
 fn run(kernel_from: Option<u64>) -> (Vec<Receipt>, Root) {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path()).await;
         if let Some(height) = kernel_from {
             host.set_kernel_from(height);

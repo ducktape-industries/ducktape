@@ -187,7 +187,7 @@ fn told(applied: &host::Applied) -> Vec<String> {
 #[test]
 fn each_frame_acts_as_the_account_its_key_holds_when_it_runs() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let (mut host, _): (Host<Ctx>, _) =
             Host::found(context, "net", dir.path(), block_id(0), genesis())
                 .await

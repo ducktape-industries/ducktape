@@ -52,7 +52,7 @@ pub(super) fn prepared(
 #[test]
 fn preparation_is_its_own_record_and_only_a_validator_can_complete_it() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, dir.path(), &[V1, V2]).await;
         apply(&mut host, 1, vec![prepare(b"captured bytes", 4)]).await;
         assert!(open_reads(&host).is_empty());
@@ -102,7 +102,7 @@ fn preparation_is_its_own_record_and_only_a_validator_can_complete_it() {
 #[test]
 fn a_preheld_reply_does_not_bypass_the_new_preparation_bundle_custody() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, dir.path(), &[V1]).await;
         let reply = entry(8, 30);
         let put = blob::contract::Op::Put {
@@ -156,7 +156,7 @@ fn a_preheld_reply_does_not_bypass_the_new_preparation_bundle_custody() {
 #[test]
 fn preparation_refuses_zero_chunks_and_waits_for_its_answer_however_many_blocks_pass() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, dir.path(), &[V1]).await;
         let invalid = apply(&mut host, 1, vec![prepare(b"bytes", 0)]).await;
         let nested = find(&invalid.submissions[0], reads::PROGRAM);
@@ -180,7 +180,7 @@ fn preparation_refuses_zero_chunks_and_waits_for_its_answer_however_many_blocks_
 #[test]
 fn a_product_whose_bytes_nobody_holds_is_given_again_until_the_validators_hold_one() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, dir.path(), &[V1, V2]).await;
         apply(&mut host, 1, vec![prepare(b"captured bytes", 4)]).await;
         let (id, _) = one_preparation(&host);
@@ -209,7 +209,7 @@ fn a_product_whose_bytes_nobody_holds_is_given_again_until_the_validators_hold_o
 #[test]
 fn a_preparation_stays_in_custody_for_its_caller_and_one_given_again_does_not() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, dir.path(), &[V1]).await;
         let chunk = |seed| Entry {
             kind: "chunk".into(),
@@ -255,7 +255,7 @@ fn chunks(numbered: std::ops::Range<u64>) -> Vec<Entry> {
 #[test]
 fn an_answer_given_again_has_a_frame_as_whole_as_the_first() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let limits = Limits {
             fuel: Limits::LEAST.fuel,
             ..Limits::default()
@@ -294,7 +294,7 @@ fn an_answer_given_again_has_a_frame_as_whole_as_the_first() {
 #[test]
 fn an_answer_whose_chunks_spend_the_frame_that_records_them_still_reaches_who_waits() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let limits = Limits {
             fuel: Limits::LEAST.fuel,
             ..Limits::default()
@@ -322,7 +322,7 @@ fn an_answer_whose_chunks_spend_the_frame_that_records_them_still_reaches_who_wa
 #[test]
 fn a_preparation_whose_caller_is_gone_leaves_nothing_in_custody() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, dir.path(), &[V1]).await;
         apply(&mut host, 1, vec![prepare(b"bytes", 4)]).await;
         let (id, _) = one_preparation(&host);

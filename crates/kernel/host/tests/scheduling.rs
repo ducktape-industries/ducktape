@@ -222,7 +222,7 @@ async fn account_of(host: &Host<Ctx>, program: &str) -> abi::AccountNumber {
 #[test]
 fn an_entry_runs_at_the_end_of_its_block_as_the_program_that_scheduled_it() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path(), true).await;
         let steps = vec![Step::Env, set(b"ran", b"yes")];
         apply(
@@ -267,7 +267,7 @@ fn an_entry_runs_at_the_end_of_its_block_as_the_program_that_scheduled_it() {
 #[test]
 fn a_height_not_later_than_now_is_refused() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path(), true).await;
         let now = schedule(1, "probe", vec![set(b"ran", b"now")]);
         let past = schedule(0, "probe", vec![set(b"ran", b"past")]);
@@ -292,7 +292,7 @@ fn a_height_not_later_than_now_is_refused() {
 #[test]
 fn only_the_scheduling_program_cancels_and_a_cancelled_entry_never_runs() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path(), true).await;
         let steps = vec![set(b"ran", b"yes")];
         apply(
@@ -329,7 +329,7 @@ fn only_the_scheduling_program_cancels_and_a_cancelled_entry_never_runs() {
 #[test]
 fn a_cancel_after_the_run_is_refused() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path(), true).await;
         apply(
             &mut host,
@@ -358,7 +358,7 @@ fn a_cancel_after_the_run_is_refused() {
 #[test]
 fn entries_due_at_one_height_run_in_the_order_they_were_made() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path(), true).await;
         let ordered = |index: u8| {
             let steps = vec![
@@ -391,7 +391,7 @@ fn entries_due_at_one_height_run_in_the_order_they_were_made() {
 #[test]
 fn a_refused_run_undoes_only_its_own_writes_and_its_receipt_records_the_refusal() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path(), true).await;
         let refusing = schedule(
             2,
@@ -422,7 +422,7 @@ fn a_refused_run_undoes_only_its_own_writes_and_its_receipt_records_the_refusal(
 #[test]
 fn a_scheduled_run_can_schedule_a_later_entry() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path(), true).await;
         let later = Message {
             target: "scheduler".into(),
@@ -474,7 +474,7 @@ fn owed(host: &Host<Ctx>) -> Vec<abi::kernel::awaits::Ticket> {
 #[test]
 fn a_scheduled_run_parks_on_a_call_and_resumes_when_it_is_answered() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path(), true).await;
         let waits = Plan {
             target: "oracle".into(),
@@ -516,7 +516,7 @@ fn a_scheduled_run_parks_on_a_call_and_resumes_when_it_is_answered() {
 #[test]
 fn a_scheduled_run_cannot_schedule_its_own_height() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path(), true).await;
         let again = Message {
             target: "scheduler".into(),
@@ -541,7 +541,7 @@ fn a_scheduled_run_cannot_schedule_its_own_height() {
 #[test]
 fn with_no_scheduler_row_bound_nothing_runs() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path(), false).await;
         let steps = vec![set(b"ran", b"yes")];
         apply(
@@ -562,7 +562,7 @@ fn with_no_scheduler_row_bound_nothing_runs() {
 #[test]
 fn an_entry_an_earlier_run_of_its_block_cancels_does_not_run() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path(), true).await;
         let emit = |payload: Vec<u8>| {
             Step::Op(HostOp::Emit(Message {
@@ -599,7 +599,7 @@ fn an_entry_an_earlier_run_of_its_block_cancels_does_not_run() {
 #[test]
 fn entries_a_block_has_no_room_for_run_in_the_next_ones_and_none_runs_twice() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut tight = genesis(true);
         tight.limits = Some(Limits {
             block_fuel: ONE_PIECE_A_STEP,
@@ -640,7 +640,7 @@ fn entries_a_block_has_no_room_for_run_in_the_next_ones_and_none_runs_twice() {
 #[test]
 fn an_entry_whose_receipt_the_scheduler_cannot_take_counts_as_run_and_runs_once() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), dir.path(), true).await;
         let long = vec![7; 2 * fixture_scheduler::MOST_KEPT];
         let read = Step::Op(HostOp::Get(b"long".to_vec()));

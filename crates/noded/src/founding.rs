@@ -528,7 +528,7 @@ pub(crate) mod tests {
     #[test]
     fn a_founding_cut_off_before_its_mark_is_founded_again_in_the_same_folder() {
         let packed = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
+        let home = fixture_wasm::home();
         let workspace = Workspace::at(home.path());
         let cuts: [(&str, &[&str]); 3] = [
             ("first", &["network"]),
@@ -626,7 +626,7 @@ pub(crate) mod tests {
     fn a_folder_whose_founding_was_cut_off_joins_a_network_that_already_runs() {
         let packed = tempfile::tempdir().unwrap();
         let kept = tempfile::tempdir().unwrap();
-        let homes = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let homes = [fixture_wasm::home(), fixture_wasm::home()];
         let runtime = Config::new().with_storage_directory(kept.path().join("runtime"));
         Runner::new(runtime).start(|context| async move {
             let mut context = node::Steady::new(context);

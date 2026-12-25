@@ -223,7 +223,7 @@ fn replace_local(dir: &Path, height: Option<u64>, ids: &[Vec<u8>]) {
 #[test]
 fn the_spent_root_below_the_switch_is_the_one_the_layout_by_anchor_gave() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, "net", dir.path(), b"net").await;
         host.set_layout_from(BLOCKS + 1);
         let outcomes = run(&mut host, 1..=BLOCKS).await;
@@ -247,7 +247,7 @@ fn the_spent_root_below_the_switch_is_the_one_the_layout_by_anchor_gave() {
 #[test]
 fn from_the_switch_each_block_is_one_row_and_the_rows_by_anchor_expire_as_before() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, "net", dir.path(), b"net").await;
         host.set_layout_from(SWITCH);
         run(&mut host, 1..=SWITCH + 1).await;
@@ -266,7 +266,7 @@ fn from_the_switch_each_block_is_one_row_and_the_rows_by_anchor_expire_as_before
 #[test]
 fn an_index_at_another_height_is_rebuilt_and_one_at_the_storage_height_is_kept() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), "net", dir.path(), b"net").await;
         host.set_layout_from(SWITCH);
         run(&mut host, 1..=SWITCH + 100).await;
@@ -297,7 +297,7 @@ fn an_index_at_another_height_is_rebuilt_and_one_at_the_storage_height_is_kept()
 #[test]
 fn a_rebuild_cut_before_it_marks_its_height_finishes_at_the_next_open() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context.child("found"), "net", dir.path(), b"net").await;
         host.set_layout_from(SWITCH);
         run(&mut host, 1..=SWITCH + 100).await;
@@ -324,7 +324,7 @@ fn a_rebuild_cut_before_it_marks_its_height_finishes_at_the_next_open() {
 #[test]
 fn a_program_sees_none_of_the_index() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let mut host = found(context, "net", dir.path(), b"net").await;
         run(&mut host, 1..=BLOCKS).await;
         assert!(!indexed(&host).is_empty());
@@ -384,7 +384,7 @@ fn a_program_sees_none_of_the_index() {
 fn all_new_foundings_have_the_same_layout_regardless_of_network_name() {
     deterministic::Runner::default().start(|context| async move {
         for name in ["net", "duckpond", "sealpond"] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = fixture_wasm::home();
             let mut host = found(context.child(name), name, dir.path(), name.as_bytes()).await;
             run(&mut host, 1..=8).await;
             assert_eq!(shapes(&host), BTreeSet::from([8]), "{name}");
@@ -397,7 +397,7 @@ fn all_new_foundings_have_the_same_layout_regardless_of_network_name() {
 fn a_carried_frame_is_a_duplicate_until_its_anchor_leaves_the_window_in_either_layout() {
     deterministic::Runner::default().start(|context| async move {
         for (name, layout_from) in [("anchored", u64::MAX), ("rows", 0)] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = fixture_wasm::home();
             let mut host = found(context.child(name), name, dir.path(), b"net").await;
             host.set_layout_from(layout_from);
             let carried = Submission {
@@ -471,7 +471,7 @@ fn bench_spent_commit_forget_and_rebuild() {
         .and_then(|frames| frames.parse().ok())
         .unwrap_or(FLOOD);
     for (layout, layout_from) in [("anchored", u64::MAX), ("rows", 0)] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
         let path = dir.path().to_owned();
         let config = tokio::Config::new().with_storage_directory(path.join("runtime"));
         tokio::Runner::new(config).start(|context| async move {

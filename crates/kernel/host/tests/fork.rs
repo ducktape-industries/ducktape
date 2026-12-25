@@ -191,8 +191,8 @@ fn spent_shapes(host: &Host<Ctx>) -> BTreeSet<usize> {
 
 #[test]
 fn a_fork_keeps_the_rows_and_the_tip_under_its_own_id_with_every_commitment_empty() {
-    let dir = tempfile::tempdir().unwrap();
-    let child = tempfile::tempdir().unwrap();
+    let dir = fixture_wasm::home();
+    let child = fixture_wasm::home();
     let from = dir.path();
     let (parent, tip, identity) = deterministic::Runner::default().start(|context| async move {
         let host = founded(context, "net", from).await;
@@ -227,8 +227,8 @@ fn a_fork_keeps_the_rows_and_the_tip_under_its_own_id_with_every_commitment_empt
 #[test]
 fn the_parent_name_cannot_override_the_inherited_layout() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
-        let child = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
+        let child = fixture_wasm::home();
         let host = founded(context.child("found"), "duckpond", dir.path()).await;
         assert_eq!(spent_shapes(&host), BTreeSet::from([8]));
         host.fork_parent(record("duckpond"))
@@ -252,10 +252,10 @@ fn the_parent_name_cannot_override_the_inherited_layout() {
 #[test]
 fn a_fork_of_a_fork_names_the_first_parent_and_a_fork_under_its_own_id_is_refused() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
-        let first = tempfile::tempdir().unwrap();
-        let second = tempfile::tempdir().unwrap();
-        let again = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
+        let first = fixture_wasm::home();
+        let second = fixture_wasm::home();
+        let again = fixture_wasm::home();
         let host = founded(context.child("found"), "net", dir.path()).await;
         host.fork_parent(record("net"))
             .unwrap()
@@ -290,8 +290,8 @@ fn a_fork_of_a_fork_names_the_first_parent_and_a_fork_under_its_own_id_is_refuse
 #[test]
 fn a_fork_inherits_the_new_foundings_measured_depth() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
-        let child = tempfile::tempdir().unwrap();
+        let dir = fixture_wasm::home();
+        let child = fixture_wasm::home();
         let host = founded(context.child("found"), "duckpond", dir.path()).await;
         host.fork_parent(record("duckpond"))
             .unwrap()
