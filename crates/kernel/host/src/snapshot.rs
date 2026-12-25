@@ -496,13 +496,6 @@ where
         program: &str,
         request: Vec<u8>,
     ) -> Result<(std::result::Result<Vec<u8>, Refusal>, ReadSet)> {
-        let Some(budget) = self.loaded.query_budget() else {
-            let refused = Refusal::new(
-                reason::UNSUPPORTED,
-                "neither this node (`load.query_fuel`) nor its network's limits cap a query's fuel, so a standing query could run forever",
-            );
-            return Ok((Err(refused), ReadSet::default()));
-        };
         if let Some(code) = self.loaded.awaiting(program) {
             return Err(Error::BlobUnavailable(code));
         }
@@ -521,7 +514,7 @@ where
             origin,
             program.to_owned(),
             request,
-            &mut Some(budget),
+            &mut Some(self.loaded.standing_budget()),
         )
         .await?;
         Ok((answer, recorder.into_reads()))

@@ -318,6 +318,10 @@ impl Loaded {
         self.query_fuel.or(self.limits.map(|limits| limits.fuel))
     }
 
+    pub fn standing_budget(&self) -> u64 {
+        self.query_budget().unwrap_or(Limits::default().fuel)
+    }
+
     pub fn meter_queries(&mut self, query_fuel: Option<u64>) {
         self.query_fuel = query_fuel;
     }
@@ -2590,8 +2594,9 @@ mod tests {
         }
         assert!(std::ptr::eq(free.queries(), &free.bounded));
         assert_eq!((free.frame_fuel(), free.query_budget()), (None, None));
-        let limited = limited(&dir);
         let fuel = Limits::default().fuel;
+        assert_eq!(free.standing_budget(), fuel);
+        let limited = limited(&dir);
         assert!(std::ptr::eq(
             limited.runtime(METERED_FROM),
             &limited.bounded
@@ -2638,6 +2643,9 @@ mod tests {
             (loaded.frame_fuel(), loaded.query_budget()),
             (Some(7), Some(7))
         );
+        assert_eq!(loaded.standing_budget(), 7);
+        loaded.meter_queries(Some(5));
+        assert_eq!(loaded.standing_budget(), 5);
         let runtime = loaded.runtime(METERED_FROM);
         assert_eq!(runtime.limits().memory_bytes, Some(1 << 20));
         assert_eq!(compiled(&loaded, "a"), vec![Rules::Counted, Rules::Bounded]);

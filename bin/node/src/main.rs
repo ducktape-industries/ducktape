@@ -721,7 +721,8 @@ struct RunArgs {
             "the fuel one query this node answers off the chain may burn, the queries it makes \
              included; past it the query is refused as out of fuel. Frames never take it",
             "load.query_fuel",
-            "no cap: every query is metered and counted"
+            "what the network lets one frame burn, or no cap on a network without limits; a \
+             standing query is capped there too, at what a new network lets one frame burn"
         )
     )]
     query_fuel: Option<NonZeroU64>,

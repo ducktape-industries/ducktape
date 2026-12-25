@@ -5436,49 +5436,33 @@ fn a_watched_query_records_each_key_it_read_each_range_its_scans_covered_and_the
 }
 
 #[test]
-fn a_query_is_not_watched_where_neither_the_node_nor_the_network_caps_its_fuel() {
+fn a_query_stands_and_an_endless_one_is_spent_whether_or_not_a_budget_is_named() {
     deterministic::Runner::default().start(|context| async move {
-        let dir = fixture_wasm::home();
-        let unlimited = Genesis {
+        let uncapped = || Genesis {
             limits: None,
             ..standard()
         };
-        let mut host = found(context, "net", dir.path(), unlimited).await;
-        for (query_fuel, refused) in [(None, true), (Some(FRAME_FUEL), false)] {
+        for (capped_by, genesis, query_fuel) in [
+            ("neither", uncapped(), None),
+            ("node", uncapped(), Some(FRAME_FUEL)),
+            ("network", metered(), None),
+        ] {
+            let dir = fixture_wasm::home();
+            let mut host = found(context.child(capped_by), "net", dir.path(), genesis).await;
             host.meter_queries(query_fuel);
             let snapshot = host.snapshot().unwrap();
-            let origin = Origin::External(SIGNER.to_vec());
             let source = snapshot.source();
-            let asked = script(vec![get(b"a")]);
-            let watching = source.watch(Layer::Confirmed, TIME, origin, "probe", asked);
-            let (answer, reads) = watching.await.unwrap();
-            let unsupported = matches!(&answer, Err(no) if no.reason == reason::UNSUPPORTED);
-            assert_eq!(unsupported, refused, "{answer:?}");
-            assert_eq!(reads == host::ReadSet::default(), refused);
+            let watch = |steps| {
+                let origin = Origin::External(SIGNER.to_vec());
+                source.watch(Layer::Confirmed, TIME, origin, "probe", script(steps))
+            };
+            let (answer, reads) = watch(vec![get(b"a")]).await.unwrap();
+            assert!(answer.is_ok(), "capped by {capped_by}: {answer:?}");
+            assert!(reads.touched(&wrote_one("probe", "a")));
+            let (answer, reads) = watch(vec![get(b"a"), Step::Spin]).await.unwrap();
+            assert_eq!(answer, Err(spent()), "capped by {capped_by}");
+            assert!(reads.touched(&wrote_one("probe", "a")));
         }
-    });
-}
-
-#[test]
-fn a_watched_query_that_never_ends_is_spent_where_the_node_names_no_budget() {
-    deterministic::Runner::default().start(|context| async move {
-        let dir = fixture_wasm::home();
-        let host = found(context, "net", dir.path(), metered()).await;
-        let snapshot = host.snapshot().unwrap();
-        let origin = Origin::External(SIGNER.to_vec());
-        let (answer, reads) = snapshot
-            .source()
-            .watch(
-                Layer::Confirmed,
-                TIME,
-                origin,
-                "probe",
-                script(vec![get(b"a"), Step::Spin]),
-            )
-            .await
-            .unwrap();
-        assert_eq!(answer, Err(spent()));
-        assert!(reads.touched(&wrote_one("probe", "a")));
     });
 }
 

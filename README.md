@@ -2595,7 +2595,8 @@ answers off the chain may burn (`/v1/query` and the node's own reads), the queri
 included; past it the query is refused as a `trap`, "the run spent its fuel". Frames never
 take it, nor does a read a program asks through `$reads`, whose answer goes on the chain: both run
 on the network's limits. Without it such a query gets what a frame gets, and burns
-what it will on a network without limits. As each epoch ends the node logs one `query_fuel` line
+what it will on a network without limits; a standing one is capped there too
+(`/v1/watch`). As each epoch ends the node logs one `query_fuel` line
 (`ducktape::query`): how
 many `/v1/query` asks it answered over the epoch, how many ran out, the most fuel one burned
 and its program, and the p50 and p99 as the power of two at or above them, the measure to set
@@ -4122,9 +4123,13 @@ no standing ask is also a transaction), and `Drop { id }`. The node checks the f
 anchor once, runs the query on the confirmed layer as the frame's signer and
 answers `Pushed::Answer { id, height, outcome }`; an ask that is refused does
 not stand. A follow stands at most `MOST_LISTED` queries, whose payloads together
-are at most what one submission carries, and refuses the next `capacity`. Where
-neither the node (`load.query_fuel`) nor the network's limits cap a query's fuel,
-every ask is refused as `unsupported`, since a query there could run forever. While the query runs, the host records what it read: each key it
+are at most what one submission carries, and refuses the next `capacity`. A
+standing query always runs on a budget, so one that never ends cannot hold the
+node: `load.query_fuel`, else the network's fuel for one frame, else, on a network
+without limits, the fuel `Limits::default()` founds a network with. One that
+spends it is `Outcome::Moved`, so a node that serves this route stands every
+query it admits and no network leaves its clients to ask each one again at every
+block. While the query runs, the host records what it read: each key it
 got (a missing one too), the range each scan covered (up to the last key when
 the scan filled its limit), each program it read whole (`Root`), what every
 query it asked read, and the code of each program it ran. For each block that
