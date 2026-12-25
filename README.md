@@ -816,8 +816,13 @@ one that does not becomes the newest program held. So whoever installs a file
 decides what runs only where the vote decided nothing, or where they say so:
 after `ducktape core use-installed` the workspace runs the file it is started with,
 in place of the core that worked there last, until it becomes a voted core again.
-It works on a stopped node too, and keeps a core that failed there from being
-tried again for the same vote.
+It works on a stopped node too, keeps a core that failed there from being tried
+again for the same vote, and takes back every `ducktape core accept` said there
+before. A core that did not fail by itself, one that hangs or
+that proved bad later, is still the voted one, and a node that follows the vote
+becomes it again at its next block. To leave such a core, first set
+`follow_core = false` (below), then say `ducktape core use-installed`, then start the
+node again. Setting it back to follow takes the core the network voted last.
 
 `follow_core = false` in `node.toml` keeps a workspace's node or halo on the core
 it runs until its operator takes the next one: `ducktape core accept` lets both

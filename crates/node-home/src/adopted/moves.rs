@@ -184,6 +184,7 @@ fn steps(workspace: &Path, role: Role, step: Step) -> Result<()> {
 }
 
 pub fn runs_the_file_it_is_started_with(workspace: &Path, role: Role) -> Result<()> {
+    accepts_none(workspace)?;
     let tries = went_back(workspace, role)?;
     let worked = None;
     write(workspace, role, &Moves { worked, tries })
@@ -219,6 +220,14 @@ pub fn accept(workspace: &Path, cores: &[BlobId]) -> Result<()> {
     std::fs::create_dir_all(&folder).on(folder.display())?;
     let bytes = stored::encode(&Accepted(accepted));
     placed(&folder.join("accepted"), &bytes, READS)
+}
+
+fn accepts_none(workspace: &Path) -> Result<()> {
+    let path = workspace.join(FOLDER).join("accepted");
+    match std::fs::remove_file(&path) {
+        Err(error) if error.kind() != ErrorKind::NotFound => Err(Error::io(path.display(), error)),
+        _ => Ok(()),
+    }
 }
 
 #[derive(BorshSerialize, BorshDeserialize)]

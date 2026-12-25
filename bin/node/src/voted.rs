@@ -29,7 +29,9 @@ pub enum CoreVerb {
     #[command(
         about = "let this workspace's node and halo run the file they are started with from the \
                  next start on, in place of the core that worked here last, until they become a \
-                 voted core again. The way on for a computer whose core cannot run the next block \
+                 voted core again, which one that follows the vote does at its next block unless \
+                 that core failed here by itself: set follow_core = false in node.toml first to \
+                 stay on the file. It takes back every accept said here before. The way on for a computer whose core cannot run the next block \
                  and that finds the newer one nowhere: say this, then start the newer file"
     )]
     UseInstalled,

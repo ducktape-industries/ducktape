@@ -784,6 +784,22 @@ mod tests {
     }
 
     #[test]
+    fn whoever_goes_back_to_the_installed_file_takes_back_the_cores_they_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::at(dir.path());
+        let dir = dir.path();
+        std::fs::write(workspace.settings_file(), "follow_core = false\n").unwrap();
+        moves::accept(dir, &[blob(1), blob(2)]).unwrap();
+        moves::runs_the_file_it_is_started_with(dir, Role::Node).unwrap();
+        moves::runs_the_file_it_is_started_with(dir, Role::Halo).unwrap();
+        assert!(!follows(&workspace, blob(1)).unwrap());
+        assert!(!follows(&workspace, blob(2)).unwrap());
+        moves::accept(dir, &[blob(2)]).unwrap();
+        assert!(follows(&workspace, blob(2)).unwrap());
+        assert!(!follows(&workspace, blob(1)).unwrap());
+    }
+
+    #[test]
     fn why_a_core_was_left_is_told_within_what_a_network_keeps() {
         let failed = |why: &str| {
             Some(Try {
