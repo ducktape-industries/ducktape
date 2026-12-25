@@ -18,10 +18,11 @@ use tokio_tungstenite::tungstenite::handshake::client::Request;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::wire::{
-    self, Ask, BlockAsk, BlockRef, Blocks, Change, FactsAsk, FactsPage, Finalized, Follow,
-    HaloDoor, HaloSelf, Head, Located, MissingAsk, MissingPage, Network, Page, PartPut, PinClose,
-    Pinned, PinnedScan, Play, Pushed, Query, READ_HEADER, SessionRoute, Status, Submit, Submitted,
-    TxAsk, TxFind, TxFound, TxPage, TxRange, TxRef, activity, route,
+    self, Ask, BlockAsk, BlockRef, Blocks, Change, CoreAsk, CoreOffer, CoreSource, FactsAsk,
+    FactsPage, Finalized, Follow, HaloDoor, HaloSelf, Head, Located, MissingAsk, MissingPage,
+    Network, Page, PartPut, PinClose, Pinned, PinnedScan, Play, Pushed, Query, READ_HEADER,
+    SessionRoute, Status, Submit, Submitted, TxAsk, TxFind, TxFound, TxPage, TxRange, TxRef,
+    activity, route,
 };
 use crate::{Error, Result};
 
@@ -531,6 +532,25 @@ impl Client {
             });
         }
         self.put_pieces(frame, &pieces, &entry_ends).await
+    }
+
+    pub async fn core_offered(&self, take: Vec<BlobId>) -> Result<CoreOffer> {
+        self.post(route::CORE, &CoreAsk { take }).await
+    }
+
+    pub async fn core_source(&self) -> Result<CoreSource> {
+        self.fetch(route::CORE_SOURCE).await
+    }
+
+    /// Lands a put of blobs the node keeps itself, an app of its catalog or a file of the core its release
+    /// channel offers, so none of their bytes are sent.
+    pub async fn land_kept(&self, frame: &Frame) -> Result<(u64, Receipt)> {
+        let blocks = self.changes(RECENT).await?;
+        let frame_bytes = frame.encode();
+        let opening = (frame_bytes.len() as u32).to_le_bytes();
+        let asked = [&opening[..], &frame_bytes].concat();
+        known(self.post_raw::<Submitted>(route::CATALOG_PUT, asked).await)?;
+        self.landed(frame, blocks).await
     }
 
     pub async fn put_framed(&self, frame: &Frame, framed: Vec<Vec<u8>>) -> Result<Submitted> {

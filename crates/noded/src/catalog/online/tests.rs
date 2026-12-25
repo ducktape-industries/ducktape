@@ -476,6 +476,15 @@ async fn put_from_disk(online: &Online, asked: &[blob::contract::Entry]) -> Opti
 }
 
 fn published_core(served: &Served, url: &str, halo_blob: Option<&str>) -> (BlobId, BlobId) {
+    published_core_signed(&signer(), served, url, halo_blob)
+}
+
+fn published_core_signed(
+    signer: &SigningKey,
+    served: &Served,
+    url: &str,
+    halo_blob: Option<&str>,
+) -> (BlobId, BlobId) {
     let kept = |bytes: &[u8]| {
         let framed = blob::frame(CORE_KIND, bytes).unwrap();
         blob::contract::Entry::of(&framed).unwrap()
@@ -501,7 +510,7 @@ fn published_core(served: &Served, url: &str, halo_blob: Option<&str>) -> (BlobI
             "inputs": { "DUCKTAPE_PUBLISHED": "ab" },
         },
     });
-    publish(served, signed(&signer(), RELEASE_NS, &manifest.to_string()));
+    publish(served, signed(signer, RELEASE_NS, &manifest.to_string()));
     let mut files = served.files.lock().unwrap();
     files.push(("node".to_owned(), node.to_vec()));
     files.push(("halo".to_owned(), b"another halo".to_vec()));
@@ -561,6 +570,23 @@ async fn the_channels_core_is_offered_as_blobs_and_put_from_what_was_taken() {
         .err()
         .unwrap();
     assert!(swapped.sentence.contains("sha256"), "{}", swapped.sentence);
+}
+
+#[tokio::test]
+async fn a_core_the_release_key_did_not_sign_is_neither_offered_nor_put() {
+    let served = Served::default();
+    let url = channel(&served).await;
+    let stranger = SigningKey::from_bytes(&[8; 32]);
+    let (node, _) = published_core_signed(&stranger, &served, &url, None);
+    let workspace = tempfile::tempdir().unwrap();
+    let online = Online::new(url, &release_key(), workspace.path());
+    for take in [Vec::new(), vec![node]] {
+        assert!(online.core(&take, Some(BUILT), held_none).await.is_err());
+    }
+    assert!(online.core_source().await.is_err());
+    let framed = blob::frame(CORE_KIND, b"a node").unwrap();
+    let asked = [blob::contract::Entry::of(&framed).unwrap()];
+    assert_eq!(put_from_disk(&online, &asked).await, None);
 }
 
 #[tokio::test]

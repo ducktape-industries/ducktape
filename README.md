@@ -876,9 +876,9 @@ halo's `Running` answer them for every member and every listed halo. A vote for 
 core names no version, and no app has to be updated before it (`AGENTS.md`, Live
 contracts): the network goes on by the version it runs.
 
-The versions a core brings begin by a second vote (`Upgrade`), one press in the
-network's settings (valset's view). valset takes it only once a quorum of the validators runs a
-core that executes the version, and until the version begins it refuses what would
+The versions a core brings begin by a second vote (valset's `Begin`, or `Upgrade` at a block it names),
+which Software version in the network's settings asks the validators for. valset takes it only once a quorum
+of the validators runs a core that executes the version, and until the version begins it refuses what would
 leave less than that quorum: a promotion, a demotion, a removal, a validator that
 leaves, or a core that does not execute the version. A voted core goes on under
 the version that begins, so a node away meanwhile still finds it.
@@ -906,7 +906,9 @@ platform, so no network is offered the way back. It answers once each binary in
 release names, or is the network's already. Each ask leaves in that folder only
 the binaries the release names now and the network does not hold.
 `/v1/catalog/put` puts them from there. Software version in Network settings
-does both, then votes.
+does both, then has valset ask each validator's owner for a vote (`Ask`).
+`ducktape core put <commit>` does both for the core of that commit alone and prints
+the motion the vote names, for whoever asks from a command line or a script.
 
 A halo joins a network by itself and is kept running the same way:
 `halo --workspace <workspace> --join <member> --owner <account> service

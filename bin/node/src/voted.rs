@@ -1,20 +1,23 @@
 //! `ducktape core`: the core a network votes on or adopted last and where this computer is with it,
-//! the operator's word for a workspace that does not follow by itself, and whether the voted files
-//! are what the voted source builds here.
+//! the operator's word for a workspace that does not follow by itself, whether the voted files are
+//! what the voted source builds here, and the files of a newer core put up for a vote.
 use std::ffi::OsStr;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use abi::open::Open;
+use abi::protocol::Source;
 use abi::{BlobId, HashKind, role};
+use blob::contract::Entry;
 use clap::Subcommand;
 use host::Layer;
 use node_home::adopted::{self, Role, moves};
-use noded::wire::CORE_KIND;
+use noded::wire::{CORE_KIND, CoreBinary, CoreOffer};
 use noded::{Client, Workspace};
 use serde_json::{Value, json};
 
-use crate::{Sentence as _, blob_id, blob_json};
+use crate::{Put, Sentence as _, blob_id, blob_json};
 
 const PAGE: u32 = 100;
 const GIT_REMOTE: &str = "git-remote-duck";
@@ -50,6 +53,18 @@ pub enum CoreVerb {
             help = "a folder ops/toolchain installed, to build with [default: install one for this check]"
         )]
         toolchain: Option<PathBuf>,
+    },
+    #[command(
+        about = "put on the network the node and halo of each platform that the connected node's \
+                 release channel offers, and print the motion that names them, as JSON for the \
+                 validators program's vote or, where it has one, its ask. The node reads the \
+                 channel, so only a core the release key signed gets this far. It fails before it \
+                 puts anything where the channel offers another commit, or a core older than the \
+                 node's own"
+    )]
+    Put {
+        #[arg(help = "the commit the core was built from, whole, as it was tried")]
+        commit: String,
     },
 }
 
@@ -198,7 +213,81 @@ pub async fn talk(
             };
             each_checked(&cores, check, printed)
         }
+        Some(CoreVerb::Put { commit }) => {
+            let tried = adopted::commit(&commit).ok_or("a core is named by its whole commit id")?;
+            let previous = valset.asked(&json!("decisions")).await?;
+            let previous = previous
+                .ok_or("this network's validators program is from before it could move to a core by vote: update it first")?;
+            let offer = client.core_offered(Vec::new()).await.sentence()?;
+            let source = client.core_source().await.sentence()?.source;
+            let motion = motion(&previous["decisions"], tried, &offer, source.as_ref())?;
+            for binary in binaries(&offer) {
+                put(workspace, client, binary).await?;
+            }
+            printed(&motion)
+        }
     }
+}
+
+fn binaries(offer: &CoreOffer) -> impl Iterator<Item = &CoreBinary> {
+    let platforms = offer.platforms.iter();
+    platforms.flat_map(|platform| [&platform.node, &platform.halo])
+}
+
+fn motion(
+    previous: &Value,
+    tried: BlobId,
+    offer: &CoreOffer,
+    source: Option<&Open<Source>>,
+) -> Result<Value, String> {
+    if offer.commit != Some(tried) {
+        let offered = offer.commit.map(|commit| hex::encode(commit.digest()));
+        let offered = offered.unwrap_or_else(|| "a core whose commit it does not say".to_owned());
+        return Err(format!(
+            "the release channel offers {offered}, not the core that was tried"
+        ));
+    }
+    if offer.platforms.is_empty() {
+        return Err("the core the release channel offers is older than the node's own, and no network goes back to it".to_owned());
+    }
+    let source = source.and_then(Open::read);
+    let source = source
+        .filter(|source| source.commit == tried)
+        .ok_or("the release channel does not say what this core was built from")?;
+    let named = |binary: &CoreBinary| json!({ "blob": blob_json(&binary.blob), "len": binary.len });
+    let platforms = offer.platforms.iter().map(|platform| {
+        let (node, halo) = (named(&platform.node), named(&platform.halo));
+        json!({ "name": platform.name, "node": node, "halo": halo })
+    });
+    let inputs = source.inputs.iter();
+    let inputs = inputs.map(|input| json!({ "name": input.name, "value": input.value }));
+    Ok(json!({ "core_update": {
+        "previous": previous,
+        "platforms": platforms.collect::<Vec<_>>(),
+        "source": {
+            "repository": source.repository,
+            "commit": blob_json(&source.commit),
+            "inputs": inputs.collect::<Vec<_>>(),
+            "executes": source.executes,
+        },
+    } }))
+}
+
+/// Has the node take a file from its release channel and put it, unless the network holds it.
+async fn put(workspace: &Workspace, client: &Client, binary: &CoreBinary) -> Result<(), String> {
+    if client.blobs_held(&[binary.blob]).await.sentence()? == [true] {
+        return Ok(());
+    }
+    client.core_offered(vec![binary.blob]).await.sentence()?;
+    let framing = blob::header(CORE_KIND, binary.len).len() as u64;
+    let entry = Entry {
+        id: binary.blob,
+        len: framing + binary.len,
+        kind: CORE_KIND.to_owned(),
+    };
+    let put = Put::signed(workspace, client, vec![entry]).await?;
+    let (_, receipt) = client.land_kept(&put.frame).await.sentence()?;
+    put.held(client, Put::bundle(receipt)?).await.map(drop)
 }
 
 fn each_checked(
@@ -412,9 +501,10 @@ fn ran(command: &mut Command) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use abi::open::{Later, Open};
-    use abi::protocol::{Platform, Source};
+    use abi::open::Later;
+    use abi::protocol::{Binary, Input, Platform};
     use borsh::schema::BorshSchemaContainer;
+    use noded::wire::CorePlatform;
 
     use super::*;
 
@@ -511,9 +601,13 @@ mod tests {
     }
 
     fn asked(source: Option<Source>) -> Value {
+        update(Vec::new(), source)
+    }
+
+    fn update(platforms: Vec<Platform>, source: Option<Source>) -> Value {
         let update = Update {
             previous: 3,
-            platforms: Vec::new(),
+            platforms,
             source: Later(source.map(Open::from)),
         };
         let schema = BorshSchemaContainer::for_type::<Update>();
@@ -544,6 +638,61 @@ mod tests {
         assert!(voted_core(&without).unwrap()["source"].is_null());
         let other = json!({ "motion": { "promote": { "key": "aa" } }, "voters": [] });
         assert_eq!(voted_core(&other), None);
+    }
+
+    #[test]
+    fn the_core_that_was_tried_is_put_up_as_the_vote_names_it_and_no_other_is() {
+        let tried = BlobId::Sha1([7; 20]);
+        let (node, halo) = (BlobId::Sha256([1; 32]), BlobId::Sha256([2; 32]));
+        let source = |commit| Source {
+            repository: "duck://net/forge/core".to_owned(),
+            commit,
+            inputs: vec![Input {
+                name: "DUCKTAPE_PUBLISHED".to_owned(),
+                value: "https://channel".to_owned(),
+            }],
+            executes: 12,
+        };
+        let offer = CoreOffer {
+            node: vec![9; 32],
+            executes: 12,
+            commit: Some(tried),
+            platforms: vec![CorePlatform {
+                name: "linux-x86_64".to_owned(),
+                node: CoreBinary { blob: node, len: 4 },
+                halo: CoreBinary { blob: halo, len: 5 },
+            }],
+        };
+        let voted = Platform {
+            name: "linux-x86_64".to_owned(),
+            node: Binary { blob: node, len: 4 },
+            halo: Binary { blob: halo, len: 5 },
+        };
+        let put_up = |offer: &CoreOffer, commit| {
+            let source = Open::from(source(commit));
+            motion(&json!(3), tried, offer, Some(&source))
+        };
+        assert_eq!(
+            put_up(&offer, tried),
+            Ok(json!({ "core_update": update(vec![voted], Some(source(tried))) }))
+        );
+        let another = BlobId::Sha1([8; 20]);
+        let moved_on = CoreOffer {
+            commit: Some(another),
+            ..offer.clone()
+        };
+        let older = CoreOffer {
+            platforms: Vec::new(),
+            ..offer.clone()
+        };
+        for (refused, why) in [
+            (put_up(&moved_on, another), "not the core that was tried"),
+            (put_up(&older, tried), "older than the node's own"),
+            (put_up(&offer, another), "built from"),
+        ] {
+            let refused = refused.unwrap_err();
+            assert!(refused.contains(why), "{refused}");
+        }
     }
 
     #[test]

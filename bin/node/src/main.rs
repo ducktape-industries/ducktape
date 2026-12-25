@@ -27,7 +27,7 @@ use abi::carrier::{
 };
 use abi::protocol::{History, after_opening};
 use abi::version::Version;
-use abi::{BlobId, HashKind, Outcome, Receipt, role};
+use abi::{BlobId, HashKind, Outcome, ProgramId, Receipt, role};
 use borsh_json::discover::Ask;
 use clap::{Args, Parser, Subcommand};
 use commonware_runtime::Runner as _;
@@ -2069,24 +2069,7 @@ async fn put_blobs(
     for file in &files {
         entries.push(blob::file_entry(kind, file).map_err(|refusal| refusal.sentence)?);
     }
-    let status = client.status().await.sentence()?;
-    let role = status
-        .roles
-        .bound(role::BLOBS)
-        .map_err(|refusal| refusal.sentence)?;
-    let key = signer(workspace)?;
-    let put = blob::contract::Op::Put {
-        blobs: entries.clone(),
-    };
-    let frame = Frame::sign_as(
-        CLIENT,
-        &key,
-        status.network.as_bytes(),
-        status.anchor(),
-        Some(salt()),
-        role,
-        abi::encode(&put),
-    );
+    let put = Put::signed(workspace, client, entries.clone()).await?;
     let uploads = files
         .into_iter()
         .map(|path| Upload {
@@ -2100,23 +2083,65 @@ async fn put_blobs(
         }
     };
     if !wait {
-        client.put_blobs(&frame, uploads).await.sentence()?;
+        client.put_blobs(&put.frame, uploads).await.sentence()?;
         ids();
         return Ok(());
     }
-    let (height, receipt) = client.land_blobs(&frame, uploads).await.sentence()?;
+    let (height, receipt) = client.land_blobs(&put.frame, uploads).await.sentence()?;
     ids();
-    let output = match receipt.outcome {
-        Outcome::Applied { output } => output,
-        Outcome::Rejected(refusal) => {
-            return Err(format!("{}: {}", refusal.reason, refusal.sentence));
-        }
-    };
-    let bundle: u64 = abi::decode(&output).map_err(|refusal| refusal.sentence)?;
+    let bundle = Put::bundle(receipt)?;
     println!("bundle {bundle} put at block {height}");
-    let since = client.held(role, bundle, &key).await.sentence()?;
+    let since = put.held(client, bundle).await?;
     println!("bundle {bundle} held since block {since}");
     Ok(())
+}
+
+/// A put of blobs, signed by the workspace's active key.
+struct Put {
+    program: ProgramId,
+    key: Arc<dyn Signer>,
+    frame: Frame,
+}
+
+impl Put {
+    async fn signed(
+        workspace: &Workspace,
+        client: &Client,
+        blobs: Vec<blob::contract::Entry>,
+    ) -> Result<Self, String> {
+        let status = client.status().await.sentence()?;
+        let program = status.roles.bound(role::BLOBS);
+        let program = program.map_err(|refusal| refusal.sentence)?.clone();
+        let key = signer(workspace)?;
+        let frame = Frame::sign_as(
+            CLIENT,
+            &key,
+            status.network.as_bytes(),
+            status.anchor(),
+            Some(salt()),
+            &program,
+            abi::encode(&blob::contract::Op::Put { blobs }),
+        );
+        Ok(Self {
+            program,
+            key,
+            frame,
+        })
+    }
+
+    fn bundle(receipt: Receipt) -> Result<u64, String> {
+        match receipt.outcome {
+            Outcome::Applied { output } => abi::decode(&output).map_err(|refusal| refusal.sentence),
+            Outcome::Rejected(refusal) => Err(format!("{}: {}", refusal.reason, refusal.sentence)),
+        }
+    }
+
+    async fn held(&self, client: &Client, bundle: u64) -> Result<u64, String> {
+        client
+            .held(&self.program, bundle, &self.key)
+            .await
+            .sentence()
+    }
 }
 
 async fn submit_landed(
