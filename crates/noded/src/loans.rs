@@ -19,16 +19,22 @@ use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::{IntoResponse as _, Response};
+use connections::http::Caller;
+use connections::{Held, Owner};
 use futures::channel::oneshot;
 use futures::{FutureExt as _, Stream, StreamExt as _};
 use tokio::sync::watch;
+
+use crate::wire::health::Requests;
 
 const LET_GO: &str = "this node ended the request: it kept what the request read for as long as its \
                       disk had the room, and a new request reads what is there now";
 
 /// Every request a node is answering, and every seed it is sending.
-#[derive(Default)]
-pub(crate) struct Loans(Mutex<Open>);
+pub(crate) struct Loans {
+    open: Mutex<Open>,
+    tips: watch::Receiver<u64>,
+}
 
 #[derive(Default)]
 struct Open {
@@ -39,6 +45,9 @@ struct Open {
 type Pieces = Arc<Mutex<Option<BodyDataStream>>>;
 
 struct Loan {
+    route: String,
+    over: Option<Held>,
+    began_at: u64,
     /// The most room the disk had since the request began.
     roomiest: u64,
     /// The rest of an answer sent piece by piece, with all it reads from. Its reader may have stopped
@@ -59,9 +68,21 @@ struct Answer {
 }
 
 impl Loans {
+    pub(crate) fn new(tips: watch::Receiver<u64>) -> Loans {
+        Loans {
+            open: Mutex::default(),
+            tips,
+        }
+    }
+
     /// Does what reads the node for another, unless its loan ends first.
-    pub(crate) async fn lending<T>(self: &Arc<Self>, reads: impl Future<Output = T>) -> Option<T> {
-        let mut loan = self.lend();
+    pub(crate) async fn lending<T>(
+        self: &Arc<Self>,
+        route: &str,
+        over: Option<Held>,
+        reads: impl Future<Output = T>,
+    ) -> Option<T> {
+        let mut loan = self.lend(route.to_owned(), over);
         tokio::select! {
             biased;
             read = reads => Some(read),
@@ -69,9 +90,12 @@ impl Loans {
         }
     }
 
-    fn lend(self: &Arc<Self>) -> Borrowed {
+    fn lend(self: &Arc<Self>, route: String, over: Option<Held>) -> Borrowed {
         let (ends, ended) = oneshot::channel();
         let loan = Loan {
+            route,
+            over,
+            began_at: *self.tips.borrow(),
             roomiest: 0,
             pieces: Pieces::default(),
             _ends: ends,
@@ -102,6 +126,25 @@ impl Loans {
         ended.len()
     }
 
+    pub(crate) fn under_way(&self) -> Vec<Requests> {
+        let mut rows: BTreeMap<(String, Option<String>), Requests> = BTreeMap::new();
+        for loan in self.open().loans.values() {
+            let halo = loan.over.as_ref().and_then(halo_of);
+            let row = rows.entry((loan.route.clone(), halo.clone()));
+            let row = row.or_insert_with(|| Requests {
+                route: loan.route.clone(),
+                halo,
+                open: 0,
+                oldest_began_at: loan.began_at,
+            });
+            row.open += 1;
+            row.oldest_began_at = row.oldest_began_at.min(loan.began_at);
+        }
+        let mut rows: Vec<Requests> = rows.into_values().collect();
+        rows.sort_by_key(|row| row.oldest_began_at);
+        rows
+    }
+
     /// Ends every request, for a node that is about to throw away what they read.
     pub(crate) fn end_all(&self) {
         let ended = std::mem::take(&mut self.open().loans);
@@ -109,7 +152,14 @@ impl Loans {
     }
 
     fn open(&self) -> MutexGuard<'_, Open> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.open.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+fn halo_of(connection: &Held) -> Option<String> {
+    match connection.known().now_or_never()? {
+        Owner::Node(key) => Some(hex::encode(key)),
+        Owner::Account(_) | Owner::Stranger => None,
     }
 }
 
@@ -166,7 +216,8 @@ pub(crate) async fn lent(
     next: Next,
 ) -> Response {
     let let_go = || (StatusCode::SERVICE_UNAVAILABLE, LET_GO).into_response();
-    let mut loan = loans.lend();
+    let over = Caller::found(request.extensions()).map(|caller| caller.held().clone());
+    let mut loan = loans.lend(crate::server::route_of(&request), over);
     let answer = tokio::select! {
         biased;
         answer = next.run(request) => answer,

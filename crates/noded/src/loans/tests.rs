@@ -6,6 +6,8 @@ use axum::extract::Request;
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::routing::get;
+use connections::http::Caller;
+use connections::{Connections, Owner};
 use futures::StreamExt as _;
 use tokio::sync::watch;
 use tower::ServiceExt as _;
@@ -13,6 +15,11 @@ use tower::ServiceExt as _;
 use super::{Loans, bounded, lent};
 use crate::view::tests::{Founded, founded};
 use crate::view::{Current, Held};
+use crate::wire::health::Requests;
+
+fn loans() -> Arc<Loans> {
+    Arc::new(Loans::new(watch::channel(0).1))
+}
 
 /// Answers that read `state` for as long as they last: one of pieces with no end, one that is never
 /// made, and one that is whole at once.
@@ -61,7 +68,7 @@ struct Asking {
 
 impl Asking {
     fn new() -> Asking {
-        let (loans, state) = (Arc::new(Loans::default()), Arc::new(()));
+        let (loans, state) = (loans(), Arc::new(()));
         let routes = routes(&loans, &state);
         Asking {
             idle: Arc::strong_count(&state),
@@ -109,7 +116,7 @@ async fn a_request_whose_answer_is_never_made_ends_too() {
 fn a_pin_its_reader_never_lets_go_goes_and_a_read_there_hears_it_is_stale() {
     founded(|Founded { next, .. }| async move {
         const PIN: u64 = 7;
-        let (loans, current) = (Arc::new(Loans::default()), Current::new());
+        let (loans, current) = (loans(), Current::new());
         let pins = current.pins.clone();
         let pinned = move || {
             let pinning = pins.pin(PIN, Held::Head(next.clone()));
@@ -129,9 +136,9 @@ fn a_pin_its_reader_never_lets_go_goes_and_a_read_there_hears_it_is_stale() {
 
 #[tokio::test]
 async fn what_a_socket_reads_for_its_client_ends_as_a_request_does() {
-    let (loans, state) = (Arc::new(Loans::default()), Arc::new(()));
+    let (loans, state) = (loans(), Arc::new(()));
     let held = state.clone();
-    let mut seeding = Box::pin(loans.lending(async move {
+    let mut seeding = Box::pin(loans.lending("/v1/watch", None, async move {
         let _held = held;
         std::future::pending::<()>().await
     }));
@@ -140,7 +147,8 @@ async fn what_a_socket_reads_for_its_client_ends_as_a_request_does() {
     loans.measured(49);
     assert_eq!(seeding.await, None);
     assert_eq!(Arc::strong_count(&state), 1);
-    assert_eq!(loans.lending(async { "seeded" }).await, Some("seeded"));
+    let seeded = loans.lending("/v1/watch", None, async { "seeded" });
+    assert_eq!(seeded.await, Some("seeded"));
     assert_eq!(standing(&loans), 0);
 }
 
@@ -201,8 +209,8 @@ async fn a_node_that_throws_its_state_away_ends_every_request() {
 #[tokio::test]
 async fn the_disk_is_measured_at_each_block() {
     let dir = tempfile::tempdir().unwrap();
-    let loans = Arc::new(Loans::default());
-    let _loan = loans.lend();
+    let loans = loans();
+    let _loan = loans.lend("/pieces".to_owned(), None);
     let (tips, heard) = watch::channel(0);
     tips.send(1).unwrap();
     drop(tips);
@@ -210,4 +218,55 @@ async fn the_disk_is_measured_at_each_block() {
     let open = loans.open();
     let measured = open.loans.values().map(|loan| loan.roomiest);
     assert!(measured.min().unwrap() > 0);
+}
+
+#[tokio::test]
+async fn each_request_under_way_is_told_by_its_route_and_the_block_its_oldest_began_at() {
+    let (tips, heard) = watch::channel(7);
+    let loans = Arc::new(Loans::new(heard));
+    let routes = routes(&loans, &Arc::new(()));
+    let told = |route: &str, open, oldest_began_at| Requests {
+        route: route.to_owned(),
+        halo: None,
+        open,
+        oldest_began_at,
+    };
+    let first = asked(&routes, "/pieces").await;
+    tips.send_replace(9);
+    let _second = asked(&routes, "/pieces").await;
+    let mut unmade = Box::pin(asked(&routes, "/unmade"));
+    assert!(futures::poll!(unmade.as_mut()).is_pending());
+    let both = [told("/pieces", 2, 7), told("/unmade", 1, 9)];
+    assert_eq!(loans.under_way(), both);
+    drop(first);
+    let newer = [told("/pieces", 1, 9), told("/unmade", 1, 9)];
+    assert_eq!(loans.under_way(), newer);
+}
+
+#[tokio::test]
+async fn a_request_over_a_halos_link_is_told_by_its_key_and_an_accounts_is_not() {
+    let loans = loans();
+    let routes = routes(&loans, &Arc::new(()));
+    let connections = Arc::new(Connections::default());
+    let mut answers = Vec::new();
+    for owner in [
+        Some(Owner::Node(vec![7; 32])),
+        Some(Owner::Account(5)),
+        None,
+    ] {
+        let connection = connections.open(0);
+        if let Some(owner) = owner {
+            connection.belongs(owner);
+        }
+        let mut request = Request::get("/pieces").body(Body::empty()).unwrap();
+        Caller::of(connection, None).asks(request.extensions_mut());
+        answers.push(routes.clone().oneshot(request).await.unwrap());
+    }
+    let told = loans.under_way();
+    let halos: Vec<(Option<&str>, u64)> = told
+        .iter()
+        .map(|row| (row.halo.as_deref(), row.open))
+        .collect();
+    let key = "07".repeat(32);
+    assert_eq!(halos, [(None, 2), (Some(key.as_str()), 1)]);
 }

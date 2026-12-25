@@ -1,8 +1,7 @@
-// One RPC request's context, built by the server before routing: the newest view, taken once, and
-// the handles a handler may use. Handlers see the node only through it, in its asker's turns, or through
-// an `UnreadCtx`, which takes no view until its handler asks for one.
+// One RPC request's context, built by the server before routing: who asks, and the handles a handler
+// may use. Handlers see the node only through it, in its asker's turns. It keeps no view, since one keeps
+// on the disk all that blocks replace: a handler takes the newest where it reads, never where it waits.
 
-use std::convert::Infallible;
 use std::sync::Arc;
 
 use abi::{ProgramId, Refusal};
@@ -10,7 +9,6 @@ use axum::extract::FromRequestParts;
 use axum::http::StatusCode;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
-use connections::http::Caller;
 use node::{Preconfirm, Source, Taken};
 
 use crate::changes::{Subscription, Watched};
@@ -24,7 +22,6 @@ use crate::wire::{
 use crate::{Context, Daemon, Error, Result};
 
 pub(crate) struct Ctx<E: Context> {
-    view: Arc<View<E>>,
     daemon: Arc<Daemon<E>>,
     asker: Asker,
 }
@@ -32,7 +29,6 @@ pub(crate) struct Ctx<E: Context> {
 impl<E: Context> Clone for Ctx<E> {
     fn clone(&self) -> Self {
         Ctx {
-            view: self.view.clone(),
             daemon: self.daemon.clone(),
             asker: self.asker.clone(),
         }
@@ -59,60 +55,6 @@ impl<E: Context> FromRequestParts<Arc<Daemon<E>>> for Ctx<E> {
     }
 }
 
-/// The context of a request that has read nothing of this node's state yet, and keeps none of it: an
-/// upload comes in as slowly as its sender likes.
-pub(crate) struct UnreadCtx<E: Context> {
-    daemon: Arc<Daemon<E>>,
-    caller: Caller,
-}
-
-impl<E: Context> FromRequestParts<Arc<Daemon<E>>> for UnreadCtx<E> {
-    type Rejection = Infallible;
-
-    async fn from_request_parts(
-        parts: &mut Parts,
-        daemon: &Arc<Daemon<E>>,
-    ) -> std::result::Result<Self, Infallible> {
-        Ok(UnreadCtx {
-            daemon: daemon.clone(),
-            caller: Caller::found(&parts.extensions).unwrap_or_default(),
-        })
-    }
-}
-
-impl<E: Context> UnreadCtx<E> {
-    pub(crate) fn read(&self, asker: Asker) -> Result<Ctx<E>> {
-        Ctx::of(&self.daemon, asker)
-    }
-
-    pub(crate) fn caller(&self) -> &Caller {
-        &self.caller
-    }
-
-    /// Checks the frame an upload opens with, and whose turns the rest of it takes.
-    pub(crate) async fn proven(
-        &self,
-        frame: bytes::Bytes,
-    ) -> Result<std::result::Result<(host::Submission, Asker), Refusal>> {
-        let asker = self.daemon.turns.asked(frame.len());
-        let asker = asker.over(self.caller.held());
-        let check = |frame: bytes::Bytes, network: &[u8]| node::verify(&frame, network);
-        self.daemon.proven(&asker, frame, check).await
-    }
-
-    pub(crate) fn blobs(&self) -> &blob::service::Service {
-        &self.daemon.blobs
-    }
-
-    pub(crate) fn catalog(&self) -> &crate::catalog::online::Online {
-        &self.daemon.catalog
-    }
-
-    pub(crate) fn answered(&self, answered: crate::server::Answered) {
-        let _ = self.daemon.answered.send(answered);
-    }
-}
-
 /// An answered query was fresh, so whoever signed it asks here now.
 fn told<T>(
     answer: std::result::Result<T, Refusal>,
@@ -126,9 +68,8 @@ fn told<T>(
 
 impl<E: Context> Ctx<E> {
     pub(crate) fn of(daemon: &Arc<Daemon<E>>, asker: Asker) -> Result<Ctx<E>> {
-        let view = daemon.view()?;
+        daemon.view().map(drop)?;
         Ok(Ctx {
-            view,
             daemon: daemon.clone(),
             asker,
         })
@@ -161,8 +102,24 @@ impl<E: Context> Ctx<E> {
         self.asker.offload(through).await
     }
 
-    pub(crate) fn view(&self) -> &Arc<View<E>> {
-        &self.view
+    pub(crate) fn view(&self) -> Result<Arc<View<E>>> {
+        self.daemon.view()
+    }
+
+    pub(crate) fn fresh(
+        &self,
+        submission: &host::Submission,
+    ) -> Result<std::result::Result<(), Refusal>> {
+        Ok(self.view()?.source().fresh(submission)?)
+    }
+
+    pub(crate) async fn proven(
+        &self,
+        frame: bytes::Bytes,
+    ) -> Result<std::result::Result<(host::Submission, Asker), Refusal>> {
+        let asker = self.asker.asks(frame.len());
+        let check = |frame: bytes::Bytes, network: &[u8]| node::verify(&frame, network);
+        self.daemon.proven(&asker, frame, check).await
     }
 
     pub(crate) fn consent(
@@ -265,21 +222,15 @@ impl<E: Context> Ctx<E> {
     }
 
     pub(crate) async fn pin(&self) -> PinAnswer<E> {
-        let height = self.view.tip().height;
-        let held = crate::view::Held::Head(self.view.clone());
-        self.pinned(height, held).await
+        let view = self.view()?;
+        let height = view.tip().height;
+        self.pinned(height, crate::view::Held::Head(view)).await
     }
 
     /// It waits for the floor outside its asker's turn and holds no view meanwhile.
-    pub(crate) async fn pin_close(self, floor: Option<u64>) -> PinAnswer<E> {
-        let Ctx {
-            view,
-            daemon,
-            asker,
-        } = self;
-        let tip = view.tip().height;
-        drop(view);
-        let Some(close) = daemon.crosspond.reaching(floor, tip).await else {
+    pub(crate) async fn pin_close(&self, floor: Option<u64>) -> PinAnswer<E> {
+        let tip = self.view()?.tip().height;
+        let Some(close) = self.daemon.crosspond.reaching(floor, tip).await else {
             let unstamped = "this node holds no close a later block stamped since it started";
             return Ok(Err(Refusal::new(
                 abi::reason::NOT_YET,
@@ -287,8 +238,7 @@ impl<E: Context> Ctx<E> {
             )));
         };
         let height = close.closed.height;
-        let held = crate::view::Held::Close(close);
-        Ctx::of(&daemon, asker)?.pinned(height, held).await
+        self.pinned(height, crate::view::Held::Close(close)).await
     }
 
     async fn pinned(&self, height: u64, held: crate::view::Held<E>) -> PinAnswer<E> {
@@ -421,7 +371,7 @@ impl<E: Context> Ctx<E> {
         &self,
         asked: light::Prove,
     ) -> Result<std::result::Result<light::Proved, crate::crosspond::Unbuilt>> {
-        let view = self.view.clone();
+        let view = self.view()?;
         let proved = async move |daemon: Arc<Daemon<E>>| {
             let served = view.sync();
             let close = daemon.crosspond.newest();
@@ -442,7 +392,7 @@ impl<E: Context> Ctx<E> {
             after,
             limit,
         } = asked;
-        let Some(place) = self.view.source().place_of(&program) else {
+        let Some(place) = self.view()?.source().place_of(&program) else {
             return Ok(Err(crate::crosspond::Unbuilt::Unserved(program)));
         };
         let changes = |daemon: Arc<Daemon<E>>| async move {
@@ -472,7 +422,7 @@ impl<E: Context> Ctx<E> {
             Ok(close) => close,
             Err(unheld) => return Ok(Err(unheld)),
         };
-        let view = self.view.clone();
+        let view = self.view()?;
         let proved = async move |_: Arc<Daemon<E>>| {
             let log = |program: &str| view.sync().log(program, close.view.sync());
             let place_of = |program: &str| close.view.source().place_of(program);
@@ -548,6 +498,10 @@ impl<E: Context> Ctx<E> {
 
     pub(crate) fn halo(self) -> Arc<halo::Halo> {
         self.daemon.halo.clone()
+    }
+
+    pub(crate) fn answered(&self, answered: crate::server::Answered) {
+        let _ = self.daemon.answered.send(answered);
     }
 
     pub(crate) fn queried(&self, queried: crate::census::Queried) {

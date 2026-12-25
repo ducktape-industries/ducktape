@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use abi::{BlobId, HashKind};
 
-use super::{Blobs, Mark, Retention};
+use super::{Blobs, Lingering, Mark, Retention};
 use crate::store::sweep_tests::{bytes, names, put};
 use crate::store::{Result, SWEEP_PAGE, on_disk};
 
@@ -561,4 +561,33 @@ fn a_hold_is_told_how_far_back_it_reaches_and_when_blobs_it_kept_leave() {
     let reaches = |from| reopened.hold_until(from, 102).unwrap();
     assert_eq!(reaches(0), 5, "an earlier process may have deleted these");
     assert_eq!(reaches(6), 6);
+}
+
+#[test]
+fn what_lingers_is_told_with_the_height_its_lowest_hold_keeps_from() {
+    let dir = tempfile::tempdir().unwrap();
+    let blobs = Blobs::open(dir.path()).unwrap();
+    let ids: Vec<BlobId> = (1..=3).map(|n| part(&blobs, n)).collect();
+    let retention = blobs.retention();
+    assert_eq!(retention.lingering(), Lingering::default());
+    let oldest = blobs.hold(2, u64::MAX);
+    let _newer = blobs.hold(4, u64::MAX);
+    for (id, height) in ids.iter().zip(3..) {
+        retention.keep(&[*id], height).unwrap();
+    }
+    retention.committed(6, names(&[]));
+    let bytes = weighed(&blobs);
+    let told = |held_from| Lingering { bytes, held_from };
+    assert_eq!(bytes, weights(&blobs, &ids));
+    assert_eq!(retention.lingering(), told(Some(2)));
+    drop(oldest);
+    assert_eq!(retention.lingering(), told(Some(4)));
+    assert_eq!(retention.hold_until(1, 9).unwrap(), 1);
+    assert_eq!(retention.lingering(), told(Some(1)));
+    retention.committed(10, names(&[]));
+    assert_eq!(
+        retention.lingering(),
+        told(Some(4)),
+        "the signed one lapsed"
+    );
 }

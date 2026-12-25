@@ -1,6 +1,6 @@
 // Source lint: the modules an RPC request runs through name no lock and never read marshal's
-// blocks, a handler takes the request context, never the daemon, and the writer opens a close
-// before it executes the block that stamps it.
+// blocks, a handler takes the request context, never the daemon, which keeps no view while it waits,
+// and the writer opens a close before it executes the block that stamps it.
 
 const REQUEST_PATH: [&str; 28] = [
     "server.rs",
@@ -105,6 +105,24 @@ fn every_handler_takes_the_request_context_and_none_takes_the_daemon() {
     assert!(
         unbound.is_empty(),
         "handlers without the context: {unbound:?}"
+    );
+}
+
+#[test]
+fn a_requests_context_keeps_none_of_the_nodes_state() {
+    let ctx = source("ctx.rs");
+    let (_, context) = ctx.split_once("struct Ctx<E: Context> {").unwrap();
+    let (kept, _) = context.split_once('}').unwrap();
+    let kept: Vec<&str> = kept
+        .lines()
+        .filter_map(|line| line.trim().split_once(": "))
+        .map(|(_, held)| held.trim_end_matches(','))
+        .collect();
+    assert_eq!(
+        kept,
+        ["Arc<Daemon<E>>", "Asker"],
+        "a view keeps on the disk all that blocks replace while a request waits, so its handler \
+         takes one where it reads"
     );
 }
 

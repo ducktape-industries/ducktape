@@ -24,6 +24,8 @@ pub struct Health {
     pub roles: BTreeMap<String, String>,
     #[serde(default)]
     pub blob_store: BlobStore,
+    #[serde(default)]
+    pub requests: Vec<Requests>,
     pub activity: Option<Activity>,
 }
 
@@ -176,6 +178,19 @@ pub struct BlobStore {
     pub records: u64,
     pub framed_files: u64,
     pub framed_bytes: u64,
+    #[serde(default)]
+    pub released_bytes: u64,
+    #[serde(default)]
+    pub held_from: Option<u64>,
+}
+
+/// The requests of one route the node is answering, asked by one halo over its link or by all others.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Requests {
+    pub route: String,
+    pub halo: Option<String>,
+    pub open: u64,
+    pub oldest_began_at: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -1129,7 +1129,7 @@ async fn start<E: Context>(
         descriptor: descriptor.clone(),
         network,
         identity: identity_key,
-        loans: Arc::default(),
+        loans: Arc::new(crate::loans::Loans::new(tips.subscribe())),
         turns,
         holds: statesync::Holds::default(),
         holds_ended: Default::default(),

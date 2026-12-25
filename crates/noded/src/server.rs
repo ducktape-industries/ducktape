@@ -32,10 +32,11 @@ use statesync::Request as SyncRequest;
 
 use crate::catalog::online::Framed;
 use crate::changes::{self, Fanout, Newest, Published, Subscription, Watched, Writing};
-use crate::ctx::{Ctx, UnreadCtx};
+use crate::ctx::{Ctx, Stopped};
 use crate::readers::{Pass, Read as Reading};
 use crate::standing::{Watching, shared};
 use crate::turns::Asker;
+use crate::view::View;
 use crate::wire::{
     Admin, BlockAsk, Blocks, CORE_KIND, CatalogAsk, CatalogPage, ConsentAsk, Consented, CoreAsk,
     CoreOffer, CoreSource, FactsAsk, FactsPage, Finalized, Follow, Located, MissingAsk,
@@ -472,9 +473,10 @@ async fn read_judged<E: Context>(
 
 async fn judged<E: Context>(
     ctx: &Ctx<E>,
+    view: Arc<View<E>>,
     reader: Vec<u8>,
 ) -> Result<crate::readers::Judged, Response> {
-    match crate::readers::judge(ctx.asker(), ctx.view().clone(), reader, ctx.now()).await {
+    match crate::readers::judge(ctx.asker(), view, reader, ctx.now()).await {
         Ok(Ok(judged)) => Ok(judged),
         Ok(Err(refusal)) => Err(Reply::<()>::Refused(refusal).into_response()),
         Err(error) => Err(failed::<()>(error).into_response()),
@@ -486,40 +488,43 @@ async fn admitted<E: Context>(
     reader: Vec<u8>,
     read: &Reading<'_>,
 ) -> Result<(), Response> {
-    let judged = judged(ctx, reader).await?;
+    let view = ctx
+        .view()
+        .map_err(|error| failed::<()>(error).into_response())?;
+    let judged = judged(ctx, view, reader).await?;
     judged
         .admitted(read)
         .map_err(|refusal| Reply::<()>::Refused(refusal).into_response())
 }
 
+pub(crate) fn route_of(request: &Request) -> String {
+    let matched = request.extensions().get::<MatchedPath>();
+    matched.map_or("unrouted", MatchedPath::as_str).to_owned()
+}
+
 async fn timed<E: Context>(
-    unread: UnreadCtx<E>,
+    ctx: Result<Ctx<E>, Stopped>,
     request: Request,
     next: axum::middleware::Next,
 ) -> Response {
-    let route = request
-        .extensions()
-        .get::<MatchedPath>()
-        .map(|path| path.as_str().to_owned());
+    let route = route_of(&request);
     let method = request.method().clone();
     let started = Instant::now();
     let response = next.run(request).await;
     let spent = started.elapsed();
-    let route = route.as_deref().unwrap_or("unrouted");
     let status = response.status().as_u16();
     let elapsed_ms = spent.as_millis() as u64;
     tracing::debug!(
         target: "ducktape::http",
-        route,
+        route = route.as_str(),
         %method,
         status,
         elapsed_ms,
         "a request answered its head"
     );
-    unread.answered(Answered {
-        route: route.to_owned(),
-        spent,
-    });
+    if let Ok(ctx) = ctx {
+        ctx.answered(Answered { route, spent });
+    }
     response
 }
 
@@ -708,8 +713,11 @@ impl IntoResponse for Encoded {
     }
 }
 
-async fn status<E: Context>(ctx: Ctx<E>) -> Encoded {
-    Encoded(ctx.view().status())
+async fn status<E: Context>(ctx: Ctx<E>) -> Response {
+    match ctx.view() {
+        Ok(view) => Encoded(view.status()).into_response(),
+        Err(error) => failed::<()>(error).into_response(),
+    }
 }
 
 async fn capabilities() -> Reply<Vec<String>> {
@@ -866,7 +874,11 @@ async fn blob_get<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<Option
         Ok(id) => id,
         Err(refusal) => return Reply::Refused(refusal),
     };
-    match served(&ctx, id).await {
+    let view = match ctx.view() {
+        Ok(view) => view,
+        Err(error) => return failed(error),
+    };
+    match served(&ctx, &view, id).await {
         Ok(Read::Bytes(framed)) => Reply::Answered(Some(framed)),
         Ok(Read::Unnamed) => Reply::Answered(None),
         Ok(Read::Fetching) => Reply::Refused(unheld(id)),
@@ -907,7 +919,11 @@ async fn blobs<E: Context>(
         Ok(ids) => ids,
         Err(refusal) => return Reply::<()>::Refused(refusal).into_response(),
     };
-    let answer = parts(pieces(ctx, ids, Records::asked(&headers)));
+    let view = match ctx.view() {
+        Ok(view) => view,
+        Err(error) => return failed::<()>(error).into_response(),
+    };
+    let answer = parts(pieces(ctx, view, ids, Records::asked(&headers)));
     (StatusCode::OK, Body::from_stream(answer)).into_response()
 }
 
@@ -931,14 +947,18 @@ async fn blobs_ranges<E: Context>(
         Ok(ranges) => ranges,
         Err(refusal) => return Reply::<()>::Refused(refusal).into_response(),
     };
+    let view = match ctx.view() {
+        Ok(view) => view,
+        Err(error) => return failed::<()>(error).into_response(),
+    };
     let records = Records::asked(&headers);
     let count = Bytes::copy_from_slice(&(ranges.len() as u32).to_le_bytes());
     let kept = Arc::new(blob::Decoded::default());
     let reads = futures::stream::iter(ranges).then(move |(id, offset, len)| {
-        let ctx = ctx.clone();
+        let (ctx, view) = (ctx.clone(), view.clone());
         let kept = kept.clone();
         async move {
-            let read = served_part(&ctx, id, Part::Range { offset, len, kept }).await;
+            let read = served_part(&ctx, &view, id, Part::Range { offset, len, kept }).await;
             Ok(ranged(records.of(outcome(id, read)?)))
         }
     });
@@ -997,13 +1017,18 @@ fn within(body: u64, offset: u64, len: u64) -> std::io::Result<std::ops::Range<u
 
 fn pieces<E: Context>(
     ctx: Ctx<E>,
+    view: Arc<View<E>>,
     ids: Vec<BlobId>,
     records: Records,
 ) -> impl futures::Stream<Item = crate::Result<Vec<Bytes>>> + Send + 'static {
     let count = Bytes::copy_from_slice(&(ids.len() as u32).to_le_bytes());
     let reads = futures::stream::iter(ids).then(move |id| {
-        let ctx = ctx.clone();
-        async move { Ok(encoded(records.of(outcome(id, served(&ctx, id).await)?))) }
+        let (ctx, view) = (ctx.clone(), view.clone());
+        async move {
+            Ok(encoded(
+                records.of(outcome(id, served(&ctx, &view, id).await)?),
+            ))
+        }
     });
     futures::stream::once(async move { Ok(vec![count]) }).chain(reads)
 }
@@ -1022,13 +1047,17 @@ async fn blobs_zstd<E: Context>(
         Ok(ids) => ids,
         Err(refusal) => return Reply::<()>::Refused(refusal).into_response(),
     };
+    let view = match ctx.view() {
+        Ok(view) => view,
+        Err(error) => return failed::<()>(error).into_response(),
+    };
     let compressor = match Compressor::new() {
         Ok(compressor) => compressor,
         Err(error) => return failed::<()>(error).into_response(),
     };
     let asker = ctx.asker().clone();
     let answer = compressed(
-        pieces(ctx, ids, Records::asked(&headers)),
+        pieces(ctx, view, ids, Records::asked(&headers)),
         compressor,
         asker,
     );
@@ -1147,12 +1176,17 @@ pub(crate) enum Read {
     Unstored(Refusal),
 }
 
-pub(crate) async fn served<E: Context>(ctx: &Ctx<E>, id: BlobId) -> crate::Result<Read> {
-    served_part(ctx, id, Part::Framed).await
+async fn served<E: Context>(ctx: &Ctx<E>, view: &Arc<View<E>>, id: BlobId) -> crate::Result<Read> {
+    served_part(ctx, view, id, Part::Framed).await
 }
 
-async fn served_part<E: Context>(ctx: &Ctx<E>, id: BlobId, part: Part) -> crate::Result<Read> {
-    let view = ctx.view().clone();
+async fn served_part<E: Context>(
+    ctx: &Ctx<E>,
+    view: &Arc<View<E>>,
+    id: BlobId,
+    part: Part,
+) -> crate::Result<Read> {
+    let view = view.clone();
     let now = ctx.now();
     let readable = ctx.asker().offload(move || {
         tokio::runtime::Handle::current().block_on(view.source().readable(&id, now))
@@ -1242,23 +1276,24 @@ fn ranged(served: node_client::wire::Served) -> Vec<Bytes> {
     }
 }
 
-async fn blob_put<E: Context>(unread: UnreadCtx<E>, request: Request) -> Response {
+async fn blob_put<E: Context>(ctx: Ctx<E>, caller: Caller, request: Request) -> Response {
     let mut upload = Upload::of(request);
-    let reply = put(&unread, &mut upload.body).await;
+    let reply = put(&ctx, &caller, &mut upload.body).await;
     upload.answer(reply)
 }
 
 async fn put<E: Context>(
-    unread: &UnreadCtx<E>,
+    ctx: &Ctx<E>,
+    caller: &Caller,
     body: &mut (impl tokio::io::AsyncRead + Unpin),
 ) -> Reply<Submitted> {
     let mut body = body;
-    let put = match verified_put(unread, &mut body).await {
+    let put = match verified_put(ctx, caller, &mut body).await {
         Ok(put) => put,
         Err(unput) => return unput.reply(),
     };
-    let _staging = unread.caller().held().keeps_files(1);
-    let staged = match unread
+    let _staging = caller.held().keeps_files(1);
+    let staged = match ctx
         .blobs()
         .stage(&put.entries, &mut body, put.last_landing)
         .await
@@ -1266,7 +1301,7 @@ async fn put<E: Context>(
         Ok(staged) => staged,
         Err(refusal) => return Reply::Refused(refusal),
     };
-    submit_staged(unread, put.asker, put.frame, staged).await
+    submit_staged(ctx, put.asker, put.frame, staged).await
 }
 
 async fn catalog<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<CatalogPage> {
@@ -1337,17 +1372,18 @@ async fn core_source<E: Context>(ctx: Ctx<E>) -> Reply<CoreSource> {
     }
 }
 
-async fn catalog_put<E: Context>(unread: UnreadCtx<E>, request: Request) -> Response {
+async fn catalog_put<E: Context>(ctx: Ctx<E>, caller: Caller, request: Request) -> Response {
     let mut upload = Upload::of(request);
-    let reply = catalog_upload(&unread, &mut upload.body).await;
+    let reply = catalog_upload(&ctx, &caller, &mut upload.body).await;
     upload.answer(reply)
 }
 
 async fn catalog_upload<E: Context>(
-    unread: &UnreadCtx<E>,
+    ctx: &Ctx<E>,
+    caller: &Caller,
     body: &mut (impl tokio::io::AsyncRead + Unpin),
 ) -> Reply<Submitted> {
-    let put = match verified_put(unread, body).await {
+    let put = match verified_put(ctx, caller, body).await {
         Ok(put) => put,
         Err(unput) => return unput.reply(),
     };
@@ -1356,22 +1392,22 @@ async fn catalog_upload<E: Context>(
     }
     let of_a_core = put.entries.iter().all(|entry| entry.kind == CORE_KIND);
     let framed = match of_a_core {
-        true => Ok(unread.catalog().framed_core(&put.entries).await),
-        false => framed_apps(unread, &put.asker, put.entries.clone()).await,
+        true => Ok(ctx.catalog().framed_core(&put.entries).await),
+        false => framed_apps(ctx, &put.asker, put.entries.clone()).await,
     };
     let mut framed = match framed {
         Ok(Ok(framed)) => framed,
         Ok(Err(refusal)) => return Reply::Refused(refusal),
         Err(error) => return failed(error),
     };
-    let staged = unread
+    let staged = ctx
         .blobs()
         .stage(&put.entries, &mut framed, put.last_landing);
     let staged = match staged.await {
         Ok(staged) => staged,
         Err(refusal) => return Reply::Refused(refusal),
     };
-    submit_staged(unread, put.asker, put.frame, staged).await
+    submit_staged(ctx, put.asker, put.frame, staged).await
 }
 
 /// A put from the disk carries no bytes, so one that repeated a blob would cost its sender nothing and
@@ -1386,11 +1422,11 @@ fn names_each_once(entries: &[blob::contract::Entry]) -> Result<(), Refusal> {
 }
 
 async fn framed_apps<E: Context>(
-    unread: &UnreadCtx<E>,
+    ctx: &Ctx<E>,
     asker: &Asker,
     entries: Vec<blob::contract::Entry>,
 ) -> crate::Result<Result<Framed, Refusal>> {
-    let shelf = match unread.catalog().listed().await {
+    let shelf = match ctx.catalog().listed().await {
         Ok(shelf) => shelf,
         Err(refusal) => return Ok(Err(refusal)),
     };
@@ -1398,19 +1434,20 @@ async fn framed_apps<E: Context>(
     Ok(framed.map(|framed| -> Framed { Box::new(std::io::Cursor::new(framed)) }))
 }
 
-async fn blob_put_part<E: Context>(unread: UnreadCtx<E>, request: Request) -> Response {
+async fn blob_put_part<E: Context>(ctx: Ctx<E>, caller: Caller, request: Request) -> Response {
     let mut upload = Upload::of(request);
-    let reply = put_part(&unread, &mut upload.body).await;
+    let reply = put_part(&ctx, &caller, &mut upload.body).await;
     upload.answer(reply)
 }
 
 async fn put_part<E: Context>(
-    unread: &UnreadCtx<E>,
+    ctx: &Ctx<E>,
+    caller: &Caller,
     body: &mut (impl tokio::io::AsyncRead + Unpin),
 ) -> Reply<PartPut> {
     use tokio::io::AsyncReadExt as _;
     let mut body = body;
-    let put = match verified_put(unread, &mut body).await {
+    let put = match verified_put(ctx, caller, &mut body).await {
         Ok(put) => put,
         Err(unput) => return unput.reply(),
     };
@@ -1423,8 +1460,8 @@ async fn put_part<E: Context>(
             ));
         }
     };
-    let _staging = unread.caller().held().keeps_files(1);
-    let parted = unread
+    let _staging = caller.held().keeps_files(1);
+    let parted = ctx
         .blobs()
         .stage_part(put.id, &put.entries, from, &mut body, put.last_landing)
         .await;
@@ -1434,7 +1471,7 @@ async fn put_part<E: Context>(
         Ok(blob::service::Parted::Taken(settled)) => return taken_before(settled),
         Err(refusal) => return Reply::Refused(refusal),
     };
-    let submitted = submit_staged(unread, put.asker, put.frame, staged).await;
+    let submitted = submit_staged(ctx, put.asker, put.frame, staged).await;
     settling.settle(submit_outcome(&submitted));
     match submitted {
         Reply::Answered(submitted) => Reply::Answered(PartPut::Submitted(submitted)),
@@ -1527,24 +1564,24 @@ impl Unput {
 /// Takes the node's state only once the put is read, and lets it go before the blobs follow: an
 /// upload comes in as slowly as its sender likes.
 async fn verified_put<E: Context>(
-    unread: &UnreadCtx<E>,
+    ctx: &Ctx<E>,
+    caller: &Caller,
     body: &mut (impl tokio::io::AsyncRead + Unpin),
 ) -> Result<VerifiedPut, Unput> {
-    let held = unread.caller().held();
-    let frame = framed_put(held, body).await.map_err(Unput::Refused)?;
-    let proven = unread.proven(frame.clone()).await;
+    let frame = framed_put(caller.held(), body)
+        .await
+        .map_err(Unput::Refused)?;
+    let proven = ctx.proven(frame.clone()).await;
     let (submission, asker) = proven.map_err(Unput::Failed)?.map_err(Unput::Refused)?;
-    let ctx = unread.read(asker.clone()).map_err(Unput::Failed)?;
-    let role = ctx
-        .view()
+    let view = ctx.view().map_err(Unput::Failed)?;
+    let role = view
         .source()
         .roles()
         .bound(role::BLOBS)
         .cloned()
         .map_err(Unput::Refused)?;
     let entries = put_entries(&role, &submission).map_err(Unput::Refused)?;
-    let fresh = ctx
-        .view()
+    let fresh = view
         .source()
         .fresh(&submission)
         .map_err(|error| Unput::Failed(error.into()))?;
@@ -1560,15 +1597,12 @@ async fn verified_put<E: Context>(
 }
 
 async fn submit_staged<E: Context>(
-    unread: &UnreadCtx<E>,
+    ctx: &Ctx<E>,
     asker: Asker,
     frame: Bytes,
     staged: blob::service::Staged,
 ) -> Reply<Submitted> {
-    let ctx = match unread.read(asker) {
-        Ok(ctx) => ctx,
-        Err(error) => return failed(error),
-    };
+    let ctx = ctx.clone().asked_by(asker);
     let submitted = ctx.submit(frame, Preconfirm::Off).await;
     if let Ok(Err(_)) = &submitted {
         staged.refused();
@@ -1645,7 +1679,7 @@ async fn held_each<E: Context>(
     ctx: &Ctx<E>,
     ids: Vec<BlobId>,
 ) -> crate::Result<host::Result<Vec<bool>>> {
-    let view = ctx.view().clone();
+    let view = ctx.view()?;
     let now = ctx.now();
     let reading = ctx.asker().offload(move || {
         let source = view.source();
@@ -1663,7 +1697,10 @@ async fn blobs_missing<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<M
         Err(refusal) => return Reply::Refused(refusal),
     };
     let most = crate::blocks::listed_limit(limit).max(1) as u64;
-    let view = ctx.view().clone();
+    let view = match ctx.view() {
+        Ok(view) => view,
+        Err(error) => return failed(error),
+    };
     let page = move || {
         let (missing, next) = view.source().missing_among(after, most)?;
         Ok::<_, host::Error>(MissingPage { missing, next })
@@ -1673,11 +1710,14 @@ async fn blobs_missing<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<M
 
 async fn programs<E: Context>(ctx: Ctx<E>, Pass { reader, asker }: Pass) -> Response {
     let ctx = ctx.asked_by(asker);
-    let judged = match judged(&ctx, reader).await {
+    let view = match ctx.view() {
+        Ok(view) => view,
+        Err(error) => return failed::<()>(error).into_response(),
+    };
+    let judged = match judged(&ctx, view.clone(), reader).await {
         Ok(judged) => judged,
         Err(refused) => return refused,
     };
-    let view = ctx.view().clone();
     let reading = move || view.programs_read(judged.unread());
     match ctx.asker().offload(reading).await {
         Ok(Ok(encoded)) => Encoded(encoded).into_response(),
@@ -2113,7 +2153,7 @@ async fn admin<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<()> {
     if !addressed_to_admin {
         return not_ours();
     }
-    let fresh = match ctx.view().source().fresh(&submission) {
+    let fresh = match ctx.fresh(&submission) {
         Ok(fresh) => fresh,
         Err(error) => return failed(error),
     };
@@ -2202,7 +2242,7 @@ fn node_signed<E: Context, T>(
             format!("{what} is addressed to {target}"),
         )));
     }
-    let fresh = match ctx.view().source().fresh(&submission) {
+    let fresh = match ctx.fresh(&submission) {
         Ok(fresh) => fresh,
         Err(error) => return Err(failed(error)),
     };

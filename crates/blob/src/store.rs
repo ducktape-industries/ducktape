@@ -43,7 +43,7 @@ use stows::Stows;
 use pack::Refitted;
 pub use pack::{Packed, Packer};
 use retention::Claim;
-pub use retention::{Names, Retaining, Retention};
+pub use retention::{Lingering, Names, Retaining, Retention};
 pub use tidier::{Tidied, Tidier};
 pub use unsettled::{Listed, Unsettled};
 

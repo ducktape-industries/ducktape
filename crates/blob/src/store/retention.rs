@@ -62,6 +62,13 @@ struct Mark {
     weighs: Option<u64>,
 }
 
+/// The weighed bytes of released blobs still here, and the height the lowest hold keeps from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Lingering {
+    pub bytes: u64,
+    pub held_from: Option<u64>,
+}
+
 /// The bytes of every kept row whose key lies below `to`. The rows from there on wait to be weighed.
 struct Weighed {
     to: Vec<u8>,
@@ -394,6 +401,15 @@ impl Retention {
     /// Every blob a block released past the height this holds is in the store, or marked as to come.
     pub fn let_go(&self) -> watch::Receiver<u64> {
         self.let_go.subscribe()
+    }
+
+    pub fn lingering(&self) -> Lingering {
+        let index = self.index();
+        let height = index.committed.as_ref().map_or(0, |state| state.height);
+        Lingering {
+            bytes: index.weighed.bytes,
+            held_from: index.lowest_live(height),
+        }
     }
 
     #[cfg(test)]

@@ -3673,15 +3673,20 @@ holder chooses. Two owners go by it, each for what it keeps:
   source never lets go of a blob its head names. So a follower that no source holds
   anything for stands, after each re-adoption, at the head its source had as that one's last
   pass began, and the next one fetches only what changed since, until it follows.
-- **Replaced state** (`noded::loans`). Whatever answers a `/v1` request reads the
-  state of one block, and what later blocks replace of it stays on the disk until
-  the request ends: a pin, a join's hold, a snapshot download, the seed of a watch, or
+- **Replaced state** (`noded::loans`). An answer read from the state of one block keeps
+  it: what later blocks replace of it, and the blobs they release, stay on the disk until
+  the request ends. So a pin does, a join's hold, a snapshot download, the seed of a watch, an answer
+  of blobs up to its last one, while the node asks others for one it lacks too, or
   any answer whose reader stopped taking it. At each block the node measures its disk, and ends every
   request since whose beginning the disk has lost more room than it has left, counted
   from the most it had in that time. An answer under way breaks off, one not begun is
   `503`, and what it read goes with it. The reader asks again and reads the state
-  there is then. An upload is no such request: it holds no state while its bytes come
-  in.
+  there is then. A request that waits for something else keeps no state meanwhile: an upload
+  while its bytes come in, `/v1/access?after=` and `/v1/listed` until there is something
+  newer to say, `/v1/lane/call` until the far end answers, and whatever waits for the
+  release channel. What a request is handed (`noded::ctx::Ctx`) holds none, and its handler
+  takes the newest where it reads. `/v1/health` names what is kept, and which requests
+  are under way.
 
 Nothing here ends on a clock. Where something else fills the disk, the node
 keeps less for others, and where the system does not say how much room there is, it
@@ -4161,12 +4166,18 @@ core commit it builds; `ducktape --version` and `halo --version` name it too),
 when the node started and at which
 height, every member with the newest height it signed, the roles, and the
 blob store (`blob_store`: its segments and their bytes, the live and dead bytes
-in them, its records, and the large blobs kept as files of their own with their
-bytes), and the activity index (`activity`: `opening`, `open` with the heights it holds, or
+in them, its records, the large blobs kept as files of their own with their
+bytes, the bytes of released blobs still here as far as the sweep weighed them
+(`released_bytes`), and the height the lowest hold keeps those from (`held_from`), whether
+a signed one or the state of a block somebody still reads), the requests under way
+(`requests`, the one that began first on top: by route, and by the halo that asked over its
+link where one did, how many are open and the tip this node had as the oldest of them began,
+`oldest_began_at`; where `held_from` stands still while the tip moves on, the request that
+keeps it began at that height or soon after), and the activity index (`activity`: `opening`, `open` with the heights it holds, or
 `failed` with `why`); a segment is rewritten once its dead bytes reach its live bytes. Agents
 read it through the egress service that fronts the node's own HTTP. Every
-fact in it but the blob store's counters, which are this node's own disk, is
-public on other routes already.
+fact in it but the blob store's counters, which are this node's own disk, and the requests
+it is answering is public on other routes already.
 
 `/v1/watch/<program>[?keys][&flushed]` is a WebSocket that carries what
 `/v1/changes/<program>[?keys]` carries, plus standing queries. The client

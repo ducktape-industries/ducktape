@@ -1,6 +1,6 @@
 // `/v1/health`: whether the chain is slow and why, in one JSON answer: the tip, the block rate up to
-// now, the slow blocks and each program's time in them, the build, members, roles, the blob store's
-// live and dead bytes and whether the activity index opened.
+// now, the slow blocks and each program's time in them, the build, members, roles, what the blob store
+// keeps and from which block, the requests under way and whether the activity index opened.
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
@@ -67,7 +67,7 @@ pub(crate) struct Started {
     pub(crate) height: u64,
 }
 
-fn blob_store(usage: blob::Usage) -> BlobStore {
+fn blob_store(usage: blob::Usage, lingering: blob::Lingering) -> BlobStore {
     BlobStore {
         segments: usage.segments,
         segment_bytes: usage.segment_bytes,
@@ -76,6 +76,8 @@ fn blob_store(usage: blob::Usage) -> BlobStore {
         records: usage.records,
         framed_files: usage.framed_files,
         framed_bytes: usage.framed_bytes,
+        released_bytes: lingering.bytes,
+        held_from: lingering.held_from,
     }
 }
 
@@ -148,7 +150,8 @@ impl<E: Context> Daemon<E> {
         let slow = answered.iter().map(|kept| kept.slow.clone()).collect();
         let programs = spent(answered);
         let store = self.blobs.store().clone();
-        let usage = crate::offload(move || store.usage()).await??;
+        let kept = move || Ok::<_, blob::Error>((store.usage()?, store.retention().lingering()));
+        let (usage, lingering) = crate::offload(kept).await??;
         Ok(Ok(Health {
             network: self.descriptor.network.clone(),
             contract: NODE_CONTRACT,
@@ -173,7 +176,8 @@ impl<E: Context> Daemon<E> {
             members,
             halo: self.halo.connected().into_iter().map(halo_linked).collect(),
             roles,
-            blob_store: blob_store(usage),
+            blob_store: blob_store(usage, lingering),
+            requests: self.loans.under_way(),
             activity: Some(activity(self.activity.standing())),
         }))
     }
@@ -306,7 +310,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_blob_store_answers_its_segments_live_and_dead_bytes_and_framed_files() {
+    fn the_blob_store_answers_what_it_takes_what_was_released_and_from_when_it_is_held() {
         let usage = blob::Usage {
             segments: 2,
             segment_bytes: 32,
@@ -316,8 +320,12 @@ mod tests {
             framed_files: 1,
             framed_bytes: 7,
         };
+        let lingering = blob::Lingering {
+            bytes: 9,
+            held_from: Some(41),
+        };
         assert_eq!(
-            serde_json::to_value(blob_store(usage)).unwrap(),
+            serde_json::to_value(blob_store(usage, lingering)).unwrap(),
             serde_json::json!({
                 "segments": 2,
                 "segment_bytes": 32,
@@ -326,6 +334,8 @@ mod tests {
                 "records": 3,
                 "framed_files": 1,
                 "framed_bytes": 7,
+                "released_bytes": 9,
+                "held_from": 41,
             })
         );
     }
