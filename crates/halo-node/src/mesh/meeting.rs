@@ -45,7 +45,7 @@ pub(super) trait Members {
 }
 
 /// Whom the halo goes on through: a validator it trusts, or a member it was given, which is this
-/// computer's own node or the one its access text named and need be no validator.
+/// computer's own node or the one it joined through and need be no validator.
 pub(super) struct Relays {
     trust: Option<Trust>,
     given: Vec<PublicKey>,

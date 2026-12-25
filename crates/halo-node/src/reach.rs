@@ -8,16 +8,26 @@ use abi::role::halo::{Coordinator, Coordinators};
 use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
+use futures::future::BoxFuture;
 use halo::{Class, Door, Halo, Lane, Seat, Udp, Unmet};
 use node_client::Client;
-use node_seal::reach::{Pass, Unread};
+use node_seal::reach::{Pass, Proof, Unread};
 
+use crate::mesh::book::{Book, Entry};
 use crate::mesh::{TARGET, joined_lanes};
 use crate::tunnel::{Accepting, Tunnel};
 use crate::{Error, Result};
 
 const SOCKET: &str = "halo-source.sock";
 const MEMBER: &str = "halo:";
+
+/// Has an account vouch for a halo's key to a node, which then lets that key in: asked with the
+/// node's key and the halo's.
+pub type Vouch = Arc<
+    dyn Fn([u8; 32], [u8; 32]) -> BoxFuture<'static, std::result::Result<Proof, String>>
+        + Send
+        + Sync,
+>;
 
 /// The node a network is joined through, as a person gives it.
 pub enum Source {
@@ -112,6 +122,37 @@ impl Meeting {
             proof: pass.invited(device.as_ref()).map(|proof| proof.write()),
         })
     }
+
+    /// The node `pass` names, which lets `device` in by the account that vouches for it, else by
+    /// the invite in `pass`.
+    pub(crate) async fn vouched(
+        pass: &Pass,
+        device: &PublicKey,
+        vouch: Option<&Vouch>,
+    ) -> Result<Meeting> {
+        let invited = Meeting::invited(pass, device)?;
+        let Some(vouch) = vouch else {
+            return Ok(invited);
+        };
+        let device = device
+            .as_ref()
+            .try_into()
+            .expect("an ed25519 key is 32 bytes");
+        let vouched = vouch(pass.signed.access.node, device).await;
+        Ok(Meeting {
+            proof: Some(vouched.map_err(Error::Setup)?.write()),
+            ..invited
+        })
+    }
+
+    /// Keeps the node as the member the halo in `dir` finds its network by at every start.
+    pub(crate) fn keep(&self, dir: &Path) {
+        let entry = Entry {
+            key: self.node.clone(),
+            proof: self.proof.clone(),
+        };
+        Book::open(dir).entered(&entry, &self.coordinators);
+    }
 }
 
 impl Reached {
@@ -142,17 +183,27 @@ pub async fn reached<E: commonware_runtime::Metrics>(
         Source::Address(base) => Ok(Reached::at(Client::new(base.clone()))),
         Source::Access(pass) => {
             let meeting = Meeting::invited(pass, &key.public_key())?;
-            let udp = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
-            let door = halo::door::beside(udp.local_addr()?)?.map(Door::from);
-            introduced(context, key, meeting, dir, udp.into(), door).await
+            met(context, key, &meeting, dir).await
         }
     }
+}
+
+/// Reaches the member of `meeting` as `key`, whose own halo is not running yet.
+pub(crate) async fn met<E: commonware_runtime::Metrics>(
+    context: &E,
+    key: &PrivateKey,
+    meeting: &Meeting,
+    dir: &Path,
+) -> Result<Reached> {
+    let udp = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+    let door = halo::door::beside(udp.local_addr()?)?.map(Door::from);
+    introduced(context, key, meeting, dir, udp.into(), door).await
 }
 
 async fn introduced<E: commonware_runtime::Metrics>(
     context: &E,
     key: &PrivateKey,
-    meeting: Meeting,
+    meeting: &Meeting,
     dir: &Path,
     udp: Udp,
     door: Option<Door>,
@@ -178,9 +229,9 @@ async fn introduced<E: commonware_runtime::Metrics>(
         target: TARGET,
         event = "halo_introducing",
         %node,
-        coordinators = named(&coordinators),
-        invited = proof.is_some(),
-        "the network's coordinators introduce this computer to the node; one that does not know it answers only while the invite in its access text stands"
+        coordinators = named(coordinators),
+        proven = proof.is_some(),
+        "the network's coordinators introduce this computer to the node; one that does not know it answers only on the word of an account there, or while the invite in its access text stands"
     );
     halo.peer([Seat {
         key: node.clone(),
@@ -188,20 +239,27 @@ async fn introduced<E: commonware_runtime::Metrics>(
         https: None,
         validator: false,
     }]);
-    halo.prove(&node, proof);
+    halo.prove(node, proof.clone());
     halo.coordinate(coordinators.iter().cloned());
-    let lanes = lanes_told(&halo, &node, &coordinators).await?;
+    let shown = proof.as_deref().and_then(Proof::read);
+    let lanes = lanes_told(&halo, node, coordinators, shown.as_ref()).await?;
     halo.plane().lanes(lanes);
     let halo = Arc::new(halo);
-    let mut reached = over(halo.clone(), node, dir)?;
+    let mut reached = over(halo.clone(), node.clone(), dir)?;
     if let Some(passage) = &mut reached.passage {
         passage.own = Some(halo);
     }
     Ok(reached)
 }
 
-/// The lane table `node` tells once it is linked, without which a halo opens no stream.
-async fn lanes_told(halo: &Halo, node: &PublicKey, coordinators: &[Seat]) -> Result<Vec<Lane>> {
+/// The lane table `node`, `shown` that proof, tells once it is linked, without which a halo opens no
+/// stream.
+async fn lanes_told(
+    halo: &Halo,
+    node: &PublicKey,
+    coordinators: &[Seat],
+    shown: Option<&Proof>,
+) -> Result<Vec<Lane>> {
     loop {
         let sought = tokio::select! {
             biased;
@@ -211,7 +269,7 @@ async fn lanes_told(halo: &Halo, node: &PublicKey, coordinators: &[Seat]) -> Res
             }
         };
         if let Err(unmet) = sought {
-            return Err(Error::Setup(unreached(coordinators, &unmet)));
+            return Err(Error::Setup(unreached(coordinators, &unmet, shown)));
         }
         if let Some(lanes) = told_over_its_link(halo, node).await {
             return Ok(lanes);
@@ -273,7 +331,7 @@ fn named(coordinators: &[Seat]) -> String {
     at.join(", ")
 }
 
-fn unreached(coordinators: &[Seat], unmet: &[(PublicKey, Unmet)]) -> String {
+fn unreached(coordinators: &[Seat], unmet: &[(PublicKey, Unmet)], shown: Option<&Proof>) -> String {
     if unmet.is_empty() {
         return "the node has no address and no coordinator is listed to reach it through"
             .to_owned();
@@ -287,10 +345,7 @@ fn unreached(coordinators: &[Seat], unmet: &[(PublicKey, Unmet)]) -> String {
             let why = match step {
                 Unmet::Unreached => "did not answer this computer",
                 Unmet::Unlinked => "holds no link to the node, which may be off or away",
-                Unmet::Declined => {
-                    "reached the node, which turned this computer away: an invite that already \
-                     made an account or was withdrawn opens nothing more, so print a new one"
-                }
+                Unmet::Declined => turned_away(shown),
                 Unmet::Undialed { inside: true } => {
                     "introduced the two inside one network, where the node did not answer this computer"
                 }
@@ -302,6 +357,19 @@ fn unreached(coordinators: &[Seat], unmet: &[(PublicKey, Unmet)]) -> String {
         })
         .collect();
     format!("the node was not reached: {}", steps.join("; "))
+}
+
+fn turned_away(shown: Option<&Proof>) -> &'static str {
+    match shown {
+        Some(Proof::Account { .. }) => {
+            "reached the node, which turned this computer away: no account there holds the key that \
+             signed for it"
+        }
+        Some(Proof::Invite { .. } | Proof::Setup(_)) | None => {
+            "reached the node, which turned this computer away: an invite that already made an \
+             account or was withdrawn opens nothing more, so print a new one"
+        }
+    }
 }
 
 #[cfg(test)]

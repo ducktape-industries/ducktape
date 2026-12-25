@@ -13,7 +13,7 @@ use futures::future::BoxFuture;
 use node_home::adopted::{self, Role, Stayed, moves};
 use node_home::{End, HaloNode, Hold, Holder, Logs, Settings, Workspace};
 
-use crate::reach::Source;
+use crate::reach::{Source, Vouch};
 
 #[derive(Clone, Debug, Default)]
 pub struct Bootstrap {
@@ -106,6 +106,9 @@ pub enum RunBy {
         /// Stops the run, a join through `Bootstrap::join` included, once it is sent or its sender
         /// is gone.
         stop: oneshot::Receiver<()>,
+        /// Has the owner's account vouch for the halo's key to the member it joins through, so that
+        /// member lets it in before any account holds that key.
+        vouch: Vouch,
         /// Hears the halo's node key (hex) and the address it serves, once it serves.
         serving: Box<dyn FnOnce(String, String) + Send>,
         /// Hears, once it serves, each time the halo reaches its network or is away from it.
@@ -130,11 +133,11 @@ impl RunBy {
         bootstrap: &Bootstrap,
         hold: &Hold,
     ) -> Result<Joining, Ended> {
-        let stop = match self {
-            RunBy::Process => None,
-            RunBy::Host { stop, .. } => Some(stop),
+        let (stop, vouch) = match self {
+            RunBy::Process => (None, None),
+            RunBy::Host { stop, vouch, .. } => (Some(stop), Some(&*vouch)),
         };
-        joining(workspace, bootstrap, Held::Run(hold), stop)
+        joining(workspace, bootstrap, Held::Run(hold), stop, vouch)
     }
 
     fn off_the_run_cpus(&self, service: &crate::Service) -> Result<(), Ended> {
@@ -183,7 +186,7 @@ pub fn joined(workspace: &Workspace, node: String, owner: Option<u64>) -> Result
         owner,
         ..Bootstrap::default()
     };
-    joining(workspace, &bootstrap, Held::Join, None)
+    joining(workspace, &bootstrap, Held::Join, None, None)
         .map(drop)
         .map_err(|ended| ended.to_string())
 }
@@ -193,6 +196,7 @@ fn joining(
     bootstrap: &Bootstrap,
     held: Held,
     stop: Option<&mut oneshot::Receiver<()>>,
+    vouch: Option<&Vouch>,
 ) -> Result<Joining, Ended> {
     let Some(node) = bootstrap.join.clone() else {
         return Ok(Joining::Joined);
@@ -218,7 +222,7 @@ fn joining(
     let runtime = Config::new().with_storage_directory(workspace.runtime_dir());
     Runner::new(runtime).start(|mut context| async move {
         let key = workspace.identity_or_create(&mut context).map_err(said)?;
-        let joining = crate::join::joined(&context, &workspace, &key, &source, owner, hold);
+        let joining = crate::join::joined(&context, &workspace, &key, &source, owner, hold, vouch);
         let joined = match stop {
             None => joining.await,
             Some(stop) => tokio::select! {
@@ -387,6 +391,10 @@ fn coordinated(workspace: &Workspace, flags: &Settings, hold: &Hold) -> Result<(
 mod tests {
     use super::{End, Ended, RunBy, end_of};
 
+    fn unasked() -> crate::Vouch {
+        std::sync::Arc::new(|_, _| panic!("nothing asked for the account's word"))
+    }
+
     #[test]
     fn a_hosted_run_tells_its_host_it_serves_and_stops_once_the_host_lets_it_go() {
         let (stop, stopping) = futures::channel::oneshot::channel::<()>();
@@ -396,6 +404,7 @@ mod tests {
         });
         let runner = RunBy::Host {
             stop: stopping,
+            vouch: unasked(),
             serving,
             reach: std::sync::Arc::new(|_| {}),
         };
@@ -423,6 +432,7 @@ mod tests {
         let (stop, stopping) = futures::channel::oneshot::channel::<()>();
         let mut runner = RunBy::Host {
             stop: stopping,
+            vouch: unasked(),
             serving: Box::new(|_, _| panic!("a stopped join serves nothing")),
             reach: std::sync::Arc::new(|_| panic!("a stopped join reaches nothing")),
         };

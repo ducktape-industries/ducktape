@@ -49,7 +49,9 @@ struct Introduced {
     proof: Option<Proof>,
 }
 
-/// A device asks in the turns of whoever vouches for it, else in its own.
+/// A device asks in the turns of whoever vouches for it, else in its own. A word whose signer no
+/// account holds takes nothing from the device's own standing: a halo shows the word it joined by at
+/// every start, also once an account holds its key and the signer is gone.
 async fn judged<E: Context>(
     views: Arc<Views<E>>,
     turns: Arc<Turns>,
@@ -60,7 +62,12 @@ async fn judged<E: Context>(
         let (vouched, holder) = (introduced.clone(), key.clone());
         let check = move || vouched.vouched().then_some(()).ok_or(());
         if let Ok(((), asker)) = asked.proving(*scheme, key.clone(), check).await? {
-            return asker.offload(move || held(&views, holder)).await;
+            let own = introduced.clone();
+            let standing = move || match held(&views, holder) {
+                Verdict::Refused => own.judged(&views),
+                verdict => verdict,
+            };
+            return asker.offload(standing).await;
         }
     }
     let asker = asked.of(introduced.device.clone());
@@ -260,6 +267,10 @@ mod tests {
                 let unheld = admission.admits(device.clone(), proof).await;
                 assert_eq!(unheld, Verdict::Refused);
             }
+            let held = person().public_key();
+            let word = Some(vouch(&nobody, &node, &held).write());
+            let own_standing = admission.admits(held, word).await;
+            assert_eq!(own_standing, Verdict::Admitted, "a key an account holds");
         });
     }
 }

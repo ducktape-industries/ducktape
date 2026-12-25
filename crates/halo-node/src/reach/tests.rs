@@ -1,9 +1,11 @@
 use std::future::Future;
 
+use commonware_cryptography::Verifier as _;
+use commonware_cryptography::ed25519::Signature;
 use commonware_runtime::{Runner as _, Supervisor as _, tokio as runtime};
 use futures::FutureExt as _;
 use halo::nat::{Internet, Kind, Router};
-use node_seal::reach::{Access, Coordinator, Proof};
+use node_seal::reach::{Access, Coordinator, Proof, VOUCHED};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use super::*;
@@ -14,9 +16,28 @@ const MEETING: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 1);
 const HOME: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 7);
 const OTHER_HOME: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 9);
 
+/// Lets in a device whose proof `node` takes: of an invite it wrote, or of an account it knows.
 struct Vouching {
     node: PublicKey,
-    invite: [u8; 32],
+    invite: Option<[u8; 32]>,
+    account: Option<PublicKey>,
+}
+
+impl Vouching {
+    fn invited(&self, proof: &Proof, device: &PublicKey) -> bool {
+        let invite = proof.invite(self.node.as_ref(), device.as_ref());
+        invite.is_some() && invite == self.invite
+    }
+
+    fn vouched(&self, proof: &Proof, device: &PublicKey) -> bool {
+        let Proof::Account { key, signature, .. } = proof else {
+            return false;
+        };
+        let known = (self.account.as_ref()).filter(|account| account.as_ref() == key.as_slice());
+        let message = Proof::vouched(self.node.as_ref(), device.as_ref());
+        let signature = Signature::decode(Copying(signature.as_slice()));
+        known.is_some_and(|account| account.verify(VOUCHED, &message, &signature.unwrap()))
+    }
 }
 
 impl halo::Admission for Vouching {
@@ -26,8 +47,9 @@ impl halo::Admission for Vouching {
         proof: Option<Vec<u8>>,
     ) -> futures::future::BoxFuture<'static, halo::Verdict> {
         let proven = proof.as_deref().and_then(Proof::read);
-        let invite = proven.and_then(|proof| proof.invite(self.node.as_ref(), key.as_ref()));
-        let verdict = match invite == Some(self.invite) {
+        let admitted =
+            proven.is_some_and(|proof| self.invited(&proof, &key) || self.vouched(&proof, &key));
+        let verdict = match admitted {
             true => halo::Verdict::Admitted,
             false => halo::Verdict::Refused,
         };
@@ -135,54 +157,136 @@ fn run<F: Future<Output = ()>>(test: impl FnOnce(runtime::Context) -> F) {
     runtime::Runner::default().start(test);
 }
 
+/// Whether a computer behind a router of its own reaches a node behind another, the coordinator
+/// between them, by the text `shown` makes of what the node tells and `vouch`'s word for its key.
+async fn reached_from_another_home(
+    context: runtime::Context,
+    admission: impl FnOnce(&PublicKey, &Pass) -> Vouching,
+    shown: impl FnOnce(node_seal::reach::Signed) -> Pass,
+    vouch: Option<&Vouch>,
+) -> Result<()> {
+    let [meeting, node, joining] = [1, 2, 3].map(PrivateKey::from_seed);
+    let internet = Internet::default();
+    let _coordinator = halo::Coordinator::start(
+        &context.child("meeting"),
+        meeting.clone(),
+        behind(Kind::Open, MEETING, &internet),
+    )
+    .unwrap();
+    let listed = Coordinator {
+        key: meeting.public_key().as_ref().try_into().unwrap(),
+        at: format!("{MEETING}:{HALO}"),
+    };
+    let pass = shown(access(&node, vec![listed]));
+    let member = started(
+        &context.child("node"),
+        &node,
+        behind(Kind::Cone, HOME, &internet),
+        Some(Arc::new(admission(&node.public_key(), &pass))),
+    );
+    answering(&member);
+    member.coordinate(seating::coordinator_seats(&listed_in(&pass)));
+    let mut seen = member.reached_at();
+    seen.wait_for(|at| !at.is_empty()).await.unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let Ok(Source::Access(shown)) = Source::read(&pass.write()) else {
+        panic!("an access text reads as one");
+    };
+    let meeting = Meeting::vouched(&shown, &joining.public_key(), vouch).await?;
+    let reached = introduced(
+        &context.child("joining"),
+        &joining,
+        &meeting,
+        dir.path(),
+        behind(Kind::Cone, OTHER_HOME, &internet),
+        None,
+    )
+    .await?;
+    assert_eq!(said(&reached.client).await, "there");
+    drop(reached);
+    member.unlinked(&joining.public_key()).await;
+    Ok(())
+}
+
 #[test]
 fn a_node_behind_a_router_is_reached_with_the_text_its_app_shows() {
     run(|context| async move {
-        let [meeting, node, joining] = [1, 2, 3].map(PrivateKey::from_seed);
-        let internet = Internet::default();
-        let _coordinator = halo::Coordinator::start(
-            &context.child("meeting"),
-            meeting.clone(),
-            behind(Kind::Open, MEETING, &internet),
-        )
-        .unwrap();
-        let listed = Coordinator {
-            key: meeting.public_key().as_ref().try_into().unwrap(),
-            at: format!("{MEETING}:{HALO}"),
+        let inviting = |node: &PublicKey, pass: &Pass| Vouching {
+            node: node.clone(),
+            invite: pass.invite_key(),
+            account: None,
         };
-        let pass = Pass::inviting(access(&node, vec![listed]));
-        let vouching = Vouching {
-            node: node.public_key(),
-            invite: pass.invite_key().unwrap(),
-        };
-        let member = started(
-            &context.child("node"),
-            &node,
-            behind(Kind::Cone, HOME, &internet),
-            Some(Arc::new(vouching)),
-        );
-        answering(&member);
-        member.coordinate(seating::coordinator_seats(&listed_in(&pass)));
-        let mut seen = member.reached_at();
-        seen.wait_for(|at| !at.is_empty()).await.unwrap();
+        let reached = reached_from_another_home(context, inviting, Pass::inviting, None);
+        reached.await.unwrap();
+    });
+}
 
-        let dir = tempfile::tempdir().unwrap();
-        let Ok(Source::Access(shown)) = Source::read(&pass.write()) else {
-            panic!("an access text reads as one");
+fn uninvited(signed: node_seal::reach::Signed) -> Pass {
+    Pass {
+        signed,
+        invite: None,
+    }
+}
+
+/// What `account` says for a halo's key to the node that asks for it.
+fn word_of(account: &PrivateKey) -> Vouch {
+    let account = account.clone();
+    Arc::new(move |node, halo| {
+        let signature = account.sign(VOUCHED, &Proof::vouched(&node, &halo));
+        let proof = Proof::Account {
+            scheme: abi::Scheme::Ed25519,
+            key: account.public_key().as_ref().to_vec(),
+            signature: signature.as_ref().to_vec(),
         };
-        let reached = introduced(
-            &context.child("joining"),
-            &joining,
-            Meeting::invited(&shown, &joining.public_key()).unwrap(),
-            dir.path(),
-            behind(Kind::Cone, OTHER_HOME, &internet),
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(said(&reached.client).await, "there");
-        drop(reached);
-        member.unlinked(&joining.public_key()).await;
+        futures::future::ready(Ok(proof)).boxed()
+    })
+}
+
+#[test]
+fn a_node_behind_a_router_is_reached_with_no_invite_by_the_word_of_an_account_it_knows() {
+    let account = PrivateKey::from_seed(4);
+    let knowing = |node: &PublicKey, _: &Pass| Vouching {
+        node: node.clone(),
+        invite: None,
+        account: Some(PrivateKey::from_seed(4).public_key()),
+    };
+    run(|context| async move {
+        let word = word_of(&account);
+        let reached = reached_from_another_home(context, knowing, uninvited, Some(&word));
+        reached.await.unwrap();
+    });
+    let refused = [
+        (None, "print a new one"),
+        (
+            Some(word_of(&PrivateKey::from_seed(5))),
+            "no account there holds the key",
+        ),
+    ];
+    for (word, says) in refused {
+        run(|context| async move {
+            let reached = reached_from_another_home(context, knowing, uninvited, word.as_ref());
+            let Err(why) = reached.await else {
+                panic!("a node let in a key no account of it vouched for");
+            };
+            let why = why.to_string();
+            assert!(why.contains("turned this computer away"), "{why}");
+            assert!(why.contains(says), "{why}");
+        });
+    }
+}
+
+#[test]
+fn an_account_that_does_not_vouch_ends_the_join_in_its_own_words() {
+    run(|_| async move {
+        let pass = uninvited(access(&PrivateKey::from_seed(2), Vec::new()));
+        let refusing: Vouch =
+            Arc::new(|_, _| futures::future::ready(Err("the key is locked".to_owned())).boxed());
+        let device = PrivateKey::from_seed(3).public_key();
+        let Err(why) = Meeting::vouched(&pass, &device, Some(&refusing)).await else {
+            panic!("a join went on without its account's word");
+        };
+        assert!(why.to_string().contains("the key is locked"), "{why}");
     });
 }
 
@@ -200,7 +304,7 @@ async fn untold(context: &runtime::Context) -> (Halo, Halo, PublicKey) {
 fn a_join_waits_for_the_lanes_its_node_tells() {
     run(|context| async move {
         let (member, own, node) = untold(&context).await;
-        let told = lanes_told(&own, &node, &[]);
+        let told = lanes_told(&own, &node, &[], None);
         futures::pin_mut!(told);
         assert!(futures::poll!(told.as_mut()).is_pending());
         member.plane().lanes(lanes());
@@ -226,7 +330,7 @@ fn a_join_whose_own_socket_is_gone_says_so() {
         };
         let dir = tempfile::tempdir().unwrap();
         let udp = socket.into();
-        let joined = introduced(&context, &joining, meeting, dir.path(), udp, None);
+        let joined = introduced(&context, &joining, &meeting, dir.path(), udp, None);
         let Err(why) = joined.await else {
             panic!("reached a node with no socket");
         };
@@ -238,7 +342,7 @@ fn a_join_whose_own_socket_is_gone_says_so() {
 fn a_node_that_leaves_before_it_tells_its_lanes_ends_the_join() {
     run(|context| async move {
         let (member, own, node) = untold(&context).await;
-        let told = lanes_told(&own, &node, &[]);
+        let told = lanes_told(&own, &node, &[], None);
         futures::pin_mut!(told);
         assert!(futures::poll!(told.as_mut()).is_pending());
         member.seat([]);
@@ -354,7 +458,7 @@ fn an_access_text_naming_no_coordinator_says_so() {
 fn an_unreached_node_is_told_by_what_each_coordinator_did() {
     let key = PrivateKey::from_seed(9).public_key();
     let coordinators = [seat(key.clone(), Some("meet.example:9100".to_owned()))];
-    let told = |step| unreached(&coordinators, &[(key.clone(), step)]);
+    let told = |step| unreached(&coordinators, &[(key.clone(), step)], None);
     let steps = [
         (Unmet::Unreached, "did not answer this computer"),
         (Unmet::Unlinked, "holds no link to the node"),
@@ -370,5 +474,5 @@ fn an_unreached_node_is_told_by_what_each_coordinator_did() {
         assert!(said.contains("meet.example:9100"), "{said}");
         assert!(said.contains(words), "{said}");
     }
-    assert!(unreached(&[], &[]).contains("no coordinator is listed"));
+    assert!(unreached(&[], &[], None).contains("no coordinator is listed"));
 }

@@ -2,14 +2,15 @@
 //! network by and the validators its light node trusts, read from that member's status and
 //! seating and kept in its workspace, with the account that owns it.
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::path::Path;
 
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use node_client::Client;
 use node_home::{HaloNode, Hold, LightSettings, Workspace};
+use node_seal::reach::Pass;
 
-use crate::mesh::book::{Book, Entry};
-use crate::reach::{self, Meeting, Source};
+use crate::reach::{self, Meeting, Source, Vouch};
 use crate::{Error, Result, Service};
 
 pub async fn joined<E: commonware_runtime::Metrics>(
@@ -19,35 +20,68 @@ pub async fn joined<E: commonware_runtime::Metrics>(
     source: &Source,
     owner: u64,
     hold: &Hold,
+    vouch: Option<&Vouch>,
 ) -> Result<HaloNode> {
-    let reached = reach::reached(context, key, source, workspace.dir()).await?;
-    let without_an_address = match source {
-        Source::Address(_) => Unaddressed::No,
-        Source::Access(pass) => {
-            let meeting = Meeting::invited(pass, &key.public_key())?;
-            let entry = Entry {
-                key: meeting.node,
-                proof: meeting.proof,
-            };
-            Book::open(workspace.dir()).entered(&entry, &meeting.coordinators);
-            Unaddressed::Introduced
+    match source {
+        Source::Address(base) => {
+            let client = Client::new(base.clone());
+            let without_an_address = vouch.map_or(Unaddressed::No, Unaddressed::Vouched);
+            join(workspace, key, &client, owner, hold, without_an_address).await
         }
-    };
-    join(
-        workspace,
-        key,
-        &reached.client,
-        owner,
-        hold,
-        without_an_address,
-    )
-    .await
+        Source::Access(pass) => {
+            let meeting = Meeting::vouched(pass, &key.public_key(), vouch).await?;
+            let reached = reach::met(context, key, &meeting, workspace.dir()).await?;
+            meeting.keep(workspace.dir());
+            let client = &reached.client;
+            join(workspace, key, client, owner, hold, Unaddressed::Introduced).await
+        }
+    }
 }
 
+/// How a halo finds its network at every start where no validator of it names an address.
 enum Unaddressed<'a> {
+    /// It does not.
     No,
+    /// By the member its access text named, kept already.
     Introduced,
+    /// By the member at the address it joined by, met through the coordinators that member tells and
+    /// let in by the account that vouches for it.
+    Vouched(&'a Vouch),
+    /// By this computer's own node.
     Beside(&'a LocalMember<'a>),
+}
+
+impl Unaddressed<'_> {
+    async fn finds(
+        &self,
+        dir: &Path,
+        key: &PrivateKey,
+        client: &Client,
+        network: &str,
+    ) -> Result<()> {
+        let unreachable = |with: &str| {
+            Err(Error::Setup(format!(
+                "no validator of {network} names a halo or wss address to reach it through{with}"
+            )))
+        };
+        match self {
+            Unaddressed::Introduced => Ok(()),
+            Unaddressed::Beside(member) if member.network == network => Ok(()),
+            Unaddressed::Vouched(vouch) => {
+                let told = client.access().await?;
+                let pass = Pass::read(&told).map_err(|unread| Error::Setup(unread.to_string()))?;
+                let meeting = Meeting::vouched(&pass, &key.public_key(), Some(vouch)).await?;
+                if meeting.coordinators.is_empty() {
+                    return unreachable(", and its nodes list no coordinator to meet them through");
+                }
+                meeting.keep(dir);
+                Ok(())
+            }
+            Unaddressed::Beside(_) | Unaddressed::No => {
+                unreachable(": join with the access text of one of its nodes")
+            }
+        }
+    }
 }
 
 pub struct LocalMember<'a> {
@@ -110,12 +144,13 @@ async fn join(
 ) -> Result<HaloNode> {
     let status = client.status().await?;
     let seating = seating::seating(client, key, &status).await?;
-    let found_without_an_address = match without_an_address {
-        Unaddressed::No => false,
-        Unaddressed::Introduced => true,
-        Unaddressed::Beside(member) => member.network == status.network,
-    };
-    let peers = peers_of(&seating.seats, &status.network, found_without_an_address)?;
+    let peers = peers_of(&seating.seats);
+    if peers.is_empty() {
+        let dir = workspace.dir();
+        without_an_address
+            .finds(dir, key, client, &status.network)
+            .await?;
+    }
     let validators: Vec<String> = seating
         .seats
         .iter()
@@ -143,12 +178,8 @@ async fn join(
     Ok(halo_node)
 }
 
-fn peers_of(
-    seats: &[halo::Seat],
-    network: &str,
-    found_without_an_address: bool,
-) -> Result<Vec<String>> {
-    let peers: Vec<String> = seats
+fn peers_of(seats: &[halo::Seat]) -> Vec<String> {
+    seats
         .iter()
         .filter(|seat| seat.validator)
         .flat_map(|seat| {
@@ -158,14 +189,7 @@ fn peers_of(
                 .flat_map(|at| dialed_from_this_host(at, held_by_this_host));
             halo.chain(seat.https.iter().cloned())
         })
-        .collect();
-    let unreachable = peers.is_empty() && !found_without_an_address;
-    if unreachable {
-        return Err(Error::Setup(format!(
-            "no validator of {network} names a halo or wss address to reach it through: join with the access text of one of its nodes"
-        )));
-    }
-    Ok(peers)
+        .collect()
 }
 
 fn held_by_this_host(ip: IpAddr) -> bool {

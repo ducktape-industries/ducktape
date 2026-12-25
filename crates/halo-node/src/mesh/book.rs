@@ -1,6 +1,7 @@
 //! The halo's peer book: every relay it has known, kept on disk and only ever added to, so no
 //! chain row and no restart takes away a relay it could reach, with the last lanes table read,
-//! the network's coordinators and, where an access text named it, the member it entered through.
+//! the network's coordinators and, where it needs one to find its network by, the member it joined
+//! through.
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -49,7 +50,8 @@ struct Entered {
     proof: Option<String>,
 }
 
-/// The member an access text named, and the proof its invite gave this halo's key.
+/// The member the halo joined through, and what lets this halo's key in there: an account's word, or
+/// what an access text's invite gave it.
 pub(crate) struct Entry {
     pub(crate) key: PublicKey,
     pub(crate) proof: Option<Vec<u8>>,

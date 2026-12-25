@@ -26,7 +26,7 @@ use node_home::{CpuList, HaloNode, Workspace};
 pub use join::LocalMember;
 pub use light::{LightNode, Seek, Sought};
 pub use members::{Ask, Members};
-pub use reach::{Kept, Reached, Source, lanes_told_by, reached};
+pub use reach::{Kept, Reached, Source, Vouch, lanes_told_by, reached};
 
 pub const LISTED: &str = node_client::wire::route::LISTED;
 pub const TAKEN_OFF: &str = "the network took this halo off its list: start it again to ask once more, under a new identity.key if its owner had claimed it";

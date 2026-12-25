@@ -949,7 +949,12 @@ This works even when the validator has no public address. While that member is
 seated, its current socket takes precedence over the peer book's hints on each
 link and seating refresh. It neither publishes that route nor changes which
 validators the light node trusts. A separate
-`halo --join` needs a validator's halo address or an access text.
+`halo --join` needs a validator's halo address or an access text. A program that runs a halo in
+its own process (`halo_node::process::RunBy::Host`, as the desktop app does) gives it one thing
+more, `vouch`: the owner's account signs for the halo's key, so the member the halo joins through
+lets that key in before any account holds it, with no invite. Joining so by an HTTP address where
+no validator names one, the halo keeps that member, its coordinators and the account's word as it
+does from an access text, and finds the network by them at every start.
 
 The node's own `GET /v1/listed` waits until that halo is
 listed and answers 200 with its key, in hex, which is not the node's (a client reads it with
@@ -1660,7 +1665,7 @@ On stdout it says `key <hex>` (its node key) and then `http <url>` (the address
 it serves), a line each, for whatever runs it. A program may run
 a halo in its own process instead, through the same `halo_node::process::run`
 with `RunBy::Host`: it stops the halo by the host's `stop`, a first join through
-`Bootstrap::join` included, hears its key and
+`Bootstrap::join` included, gives that join its owner's word (`vouch`), hears its key and
 address there in place of stdout, hears by `reach` each time the halo reaches its
 network or is away from it and why (a halo that is away goes on waiting for a
 member to go through), and its own log takes the halo's lines. Either
