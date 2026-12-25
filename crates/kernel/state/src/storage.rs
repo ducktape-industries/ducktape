@@ -84,7 +84,7 @@ enum At {
 impl Reads {
     pub fn pinned(&self) -> Reads {
         let at = match &self.at {
-            At::Latest => At::Pinned(Arc::new(self.db.snapshot())),
+            At::Latest => At::Pinned(Arc::new(self.db.snapshot_alone())),
             At::Pinned(snapshot) => At::Pinned(snapshot.clone()),
         };
         Reads {
@@ -318,7 +318,7 @@ impl Storage {
     /// Deletes every row between two keys, however many, a step of them at a time.
     fn delete(&self, from: Option<&[u8]>, to: Option<&[u8]>) -> Result<()> {
         let step = Tuning::default().replay_buffer.get();
-        let snapshot = self.db().snapshot();
+        let snapshot = self.db().snapshot_alone();
         let mut batch = WriteBatch::new();
         for entry in self.db().iter_at(from, to, false, &snapshot)? {
             let (key, _) = entry?;
@@ -480,3 +480,6 @@ pub fn valid_program_id(program: &str) -> bool {
 fn decode<T: borsh::BorshDeserialize>(bytes: &[u8]) -> Result<T> {
     abi::decode(bytes).map_err(|refusal| Error::Corrupt(refusal.sentence))
 }
+
+#[cfg(test)]
+mod tests;

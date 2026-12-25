@@ -71,30 +71,75 @@ impl ManifestState {
     }
 }
 
+/// What a registered snapshot keeps from the merges.
+#[derive(Clone, Copy)]
+pub(crate) enum Hold {
+    /// Its state and every state after it.
+    Onward,
+    /// Its state and no other.
+    Alone,
+}
+
 #[derive(Default)]
 pub(crate) struct SnapshotList {
-    counts: BTreeMap<SeqNo, usize>,
+    onward: BTreeMap<SeqNo, usize>,
+    alone: BTreeMap<SeqNo, usize>,
 }
 
 impl SnapshotList {
-    fn register(&mut self, seq: SeqNo) {
-        *self.counts.entry(seq).or_insert(0) += 1;
+    fn counts(&mut self, hold: Hold) -> &mut BTreeMap<SeqNo, usize> {
+        match hold {
+            Hold::Onward => &mut self.onward,
+            Hold::Alone => &mut self.alone,
+        }
     }
-    fn deregister(&mut self, seq: SeqNo) {
-        if let Some(c) = self.counts.get_mut(&seq) {
+
+    fn register(&mut self, seq: SeqNo, hold: Hold) {
+        *self.counts(hold).entry(seq).or_insert(0) += 1;
+    }
+
+    fn deregister(&mut self, seq: SeqNo, hold: Hold) {
+        let counts = self.counts(hold);
+        if let Some(c) = counts.get_mut(&seq) {
             *c -= 1;
             if *c == 0 {
-                self.counts.remove(&seq);
+                counts.remove(&seq);
             }
         }
     }
 
     fn len(&self) -> usize {
-        self.counts.values().sum()
+        self.onward.values().chain(self.alone.values()).sum()
+    }
+
+    fn oldest_onward(&self) -> Option<SeqNo> {
+        self.onward.keys().next().copied()
     }
 
     fn min(&self) -> Option<SeqNo> {
-        self.counts.keys().next().copied()
+        let oldest_alone = self.alone.keys().next().copied();
+        self.oldest_onward().into_iter().chain(oldest_alone).min()
+    }
+}
+
+/// The states a reader may hold or still take: every one from `onward` on, and each of `alone`.
+pub(crate) struct Readable {
+    onward: SeqNo,
+    alone: Vec<SeqNo>,
+}
+
+impl Readable {
+    pub(crate) fn reads(&self, version: SeqNo, the_next_newer: Option<SeqNo>) -> bool {
+        let Some(newer) = the_next_newer else {
+            return true;
+        };
+        let from_the_version_on = self.alone.partition_point(|&state| state < version);
+        let held_alone = self.alone.get(from_the_version_on);
+        newer > self.onward || held_alone.is_some_and(|&state| state < newer)
+    }
+
+    pub(crate) fn every_state_reads_past(&self, version: SeqNo) -> bool {
+        version > self.onward
     }
 }
 
@@ -445,11 +490,15 @@ impl DbInner {
     // ------------------------------------------------------------ snapshots
 
     pub fn register_snapshot(&self) -> SeqNo {
+        self.register_head(Hold::Onward)
+    }
+
+    fn register_head(&self, hold: Hold) -> SeqNo {
         let mut g = self.snapshots.lock();
         // the seqno load MUST happen inside this critical section so the
         // watermark can never race past a snapshot mid-creation
         let seq = self.visible_seqno.load(Ordering::Acquire);
-        g.register(seq);
+        g.register(seq, hold);
         seq
     }
 
@@ -457,18 +506,17 @@ impl DbInner {
     /// forks to pin their cut.
     pub fn register_snapshot_at(&self, seq: SeqNo) {
         debug_assert!(seq <= self.visible_seqno.load(Ordering::Acquire));
-        self.snapshots.lock().register(seq);
+        self.snapshots.lock().register(seq, Hold::Onward);
     }
 
     /// Register a snapshot at `seq` only if the state at `seq` is still
     /// fully materializable, i.e. no GC pass may have dropped versions it
     /// needs. Check and registration are atomic under the snapshots lock,
-    /// so the watermark cannot race past `seq` in between. The state at
-    /// `seq` is intact iff `seq >= watermark` (compaction keeps everything
-    /// above the watermark verbatim plus the newest version at-or-below
-    /// it); `seq == visible` is additionally always safe — with no
-    /// registered snapshots the watermark sits at `visible + 1`, but the
-    /// newest version of every key IS the state at `visible`.
+    /// so no merge can drop the state in between. Every state from the
+    /// oldest onward hold on is intact; `seq == visible` is additionally
+    /// always safe — with no onward hold merges keep nothing older than
+    /// the newest version, but the newest version of every key IS the
+    /// state at `visible`. A state held alone is its holder's only.
     pub fn try_register_snapshot_at(&self, seq: SeqNo) -> Result<()> {
         let mut g = self.snapshots.lock();
         let visible = self.visible_seqno.load(Ordering::Acquire);
@@ -477,22 +525,26 @@ impl DbInner {
                 "seqno {seq} has not been committed yet (visible seqno is {visible})"
             )));
         }
-        let wm = g.min().unwrap_or(visible + 1);
-        if seq < wm && seq != visible {
+        let onward = g.oldest_onward().unwrap_or(visible + 1);
+        if seq < onward && seq != visible {
             return Err(Error::InvalidArgument(format!(
-                "state at seqno {seq} is no longer retained (GC watermark is {wm}); \
+                "state at seqno {seq} is no longer retained (states are kept from {onward} on); \
                  create a pin at the points you want to keep fork-able"
             )));
         }
-        g.register(seq);
+        g.register(seq, Hold::Onward);
         Ok(())
     }
 
     pub fn deregister_snapshot(&self, seq: SeqNo) {
+        self.release(seq, Hold::Onward);
+    }
+
+    fn release(&self, seq: SeqNo, hold: Hold) {
         let (before, after) = {
             let mut snapshots = self.snapshots.lock();
             let before = self.watermark_under(&snapshots);
-            snapshots.deregister(seq);
+            snapshots.deregister(seq, hold);
             (before, self.watermark_under(&snapshots))
         };
         let a_retired_file_may_go = self
@@ -518,9 +570,19 @@ impl DbInner {
     }
 
     fn watermark_under(&self, snapshots: &SnapshotList) -> SeqNo {
-        match snapshots.min() {
-            Some(s) => s,
-            None => self.visible_seqno.load(Ordering::Acquire) + 1,
+        snapshots.min().unwrap_or_else(|| self.past_the_head())
+    }
+
+    fn past_the_head(&self) -> SeqNo {
+        self.visible_seqno.load(Ordering::Acquire) + 1
+    }
+
+    pub(crate) fn readable(&self) -> Readable {
+        let snapshots = self.snapshots.lock();
+        let onward = snapshots.oldest_onward();
+        Readable {
+            onward: onward.unwrap_or_else(|| self.past_the_head()),
+            alone: snapshots.alone.keys().copied().collect(),
         }
     }
 
@@ -1453,6 +1515,7 @@ pub struct Db {
 pub struct Snapshot {
     db: Arc<DbInner>,
     pub(crate) seq: SeqNo,
+    hold: Hold,
 }
 
 impl Snapshot {
@@ -1464,7 +1527,7 @@ impl Snapshot {
 
 impl Drop for Snapshot {
     fn drop(&mut self) {
-        self.db.deregister_snapshot(self.seq);
+        self.db.release(self.seq, self.hold);
     }
 }
 
@@ -1592,22 +1655,36 @@ impl Db {
     }
 
     pub fn snapshot(&self) -> Snapshot {
+        self.snapshot_holding(Hold::Onward)
+    }
+
+    /// A snapshot whose hold is its own state: merges go on dropping the versions that neither it
+    /// nor another held state reads. No later seqno stays addressable because of it.
+    pub fn snapshot_alone(&self) -> Snapshot {
+        self.snapshot_holding(Hold::Alone)
+    }
+
+    fn snapshot_holding(&self, hold: Hold) -> Snapshot {
         Snapshot {
             db: self.inner.clone(),
-            seq: self.inner.register_snapshot(),
+            seq: self.inner.register_head(hold),
+            hold,
         }
     }
 
     /// Pin a read snapshot at an explicit committed seqno — the MVCC state
     /// as of that commit. Refused when `seq` has not been committed yet or
-    /// when the GC watermark has already passed it (same retention rule as
-    /// `fork_at`). Live subscriptions use this to read at the exact commit
+    /// is older than the head and than every hold but a [`snapshot_alone`]
+    /// (same retention rule as `fork_at`). Live subscriptions use this to read at the exact commit
     /// boundary an event belongs to (`StreamEntry::commit_seqno`).
+    ///
+    /// [`snapshot_alone`]: Db::snapshot_alone
     pub fn snapshot_at(&self, seq: SeqNo) -> Result<Snapshot> {
         self.inner.try_register_snapshot_at(seq)?;
         Ok(Snapshot {
             db: self.inner.clone(),
             seq,
+            hold: Hold::Onward,
         })
     }
 
@@ -1615,10 +1692,12 @@ impl Db {
     /// committed state. Capture it to cut deterministic forks of one
     /// version (`fork_at(name, seqno)` for the same seqno yields the same
     /// cut) without creating a pin first. Unlike [`pin`], this holds
-    /// nothing: the point stays fork-able only while no later write moves
-    /// the GC watermark past it — pin it to keep it fork-able.
+    /// nothing: once a later write lands, the point stays fork-able only
+    /// while a hold other than a [`snapshot_alone`] is as old or older —
+    /// pin it to keep it fork-able.
     ///
     /// [`pin`]: Db::pin
+    /// [`snapshot_alone`]: Db::snapshot_alone
     pub fn seqno(&self) -> SeqNo {
         self.inner.visible_seqno.load(Ordering::Acquire)
     }
@@ -1969,10 +2048,13 @@ impl Db {
     }
 
     /// Fork from a specific point: cut at seqno `at`. The point must still
-    /// be materializable — the current head, or a seqno held by a [`pin`]
-    /// (or live snapshot); anything the GC watermark has passed is refused.
+    /// be materializable — the current head, or a seqno from the oldest
+    /// hold on that a [`pin`], a snapshot, a transaction or a subscription
+    /// has. A [`snapshot_alone`] is no such hold: a seqno it alone keeps is
+    /// refused, its own included.
     ///
     /// [`pin`]: Db::pin
+    /// [`snapshot_alone`]: Db::snapshot_alone
     pub fn fork_at(&self, name: &str, at: SeqNo) -> Result<ForkInfo> {
         crate::fork::create(self, name, Some(at))
     }

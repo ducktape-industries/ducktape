@@ -11,7 +11,7 @@ use tracing::{debug, error, info};
 
 use crate::batch::BatchOp;
 use crate::config::Options;
-use crate::db::{DbInner, Placed, RetiredVlog};
+use crate::db::{DbInner, Placed, Readable, RetiredVlog};
 use crate::error::Result;
 use crate::iter::{InternalIterator, MergeIterator};
 use crate::table::TableBuilder;
@@ -259,14 +259,15 @@ struct Installed {
 /// A step in flight, untouched while the other levels' jobs take their turns between two slices.
 struct RunningStep {
     step: Step,
-    watermark: SeqNo,
+    readable: Readable,
     merge: MergeIterator,
     merged: Written,
     past_the_cut: Vec<Written>,
     discard: HashMap<u64, u64>,
     cur_ukey: Vec<u8>,
     have_key: bool,
-    kept_le_w: bool,
+    the_next_newer: Option<SeqNo>,
+    deletes_with_nothing_older_yet: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 /// The single compaction executor. Each level with runs to merge has one job, and the jobs take
@@ -506,14 +507,15 @@ impl RunningStep {
         merge.seek_to_first()?;
         Ok(Some(Self {
             step,
-            watermark: db.watermark(),
+            readable: db.readable(),
             merge,
             merged: Written::default(),
             past_the_cut,
             discard: HashMap::new(),
             cur_ukey: Vec::new(),
             have_key: false,
-            kept_le_w: false,
+            the_next_newer: None,
+            deletes_with_nothing_older_yet: Vec::new(),
         }))
     }
 
@@ -539,40 +541,57 @@ impl RunningStep {
                 processed = processed.saturating_add(entry_bytes);
                 continue;
             }
-            let (keep, is_ptr_drop) = {
-                let ik = self.merge.ikey();
-                if new_user_key {
-                    self.cur_ukey = ikey_ukey(ik).to_vec();
-                    self.have_key = true;
-                    self.kept_le_w = false;
+            if new_user_key {
+                self.end_the_key(db)?;
+                self.cur_ukey = ikey_ukey(self.merge.ikey()).to_vec();
+                self.have_key = true;
+            }
+            let seq = ikey_seqno(self.merge.ikey());
+            let kind = ikey_kind(self.merge.ikey())?;
+            let read = self.readable.reads(seq, self.the_next_newer);
+            let may_delete_nothing =
+                kind == ValueKind::Delete && !self.readable.every_state_reads_past(seq);
+            self.the_next_newer = Some(seq);
+            match (read, kind) {
+                (true, _) if may_delete_nothing => {
+                    let delete = (self.merge.ikey().to_vec(), self.merge.value().to_vec());
+                    self.deletes_with_nothing_older_yet.push(delete);
                 }
-                let seq = ikey_seqno(ik);
-                let kind = ikey_kind(ik)?;
-                if seq > self.watermark {
-                    // still visible to some possible snapshot: keep verbatim
-                    (true, false)
-                } else if !self.kept_le_w {
-                    self.kept_le_w = true;
-                    let is_a_delete_of_nothing_older = kind == ValueKind::Delete
-                        && !self.step.older_may_contain(&self.cur_ukey)?;
-                    (!is_a_delete_of_nothing_older, false)
-                } else {
-                    // shadowed by a kept newer version for every live snapshot
-                    (false, kind == ValueKind::Put)
+                (true, _) => {
+                    self.keep_deletes(db)?;
+                    self.merged.add(db, self.merge.ikey(), self.merge.value())?;
                 }
-            };
-
-            if keep {
-                self.merged.add(db, self.merge.ikey(), self.merge.value())?;
-            } else if is_ptr_drop {
-                if let ReprRef::Ptr(p) = decode_repr(self.merge.value())? {
-                    *self.discard.entry(p.file).or_insert(0) += u64::from(p.len);
+                (false, ValueKind::Put) => {
+                    if let ReprRef::Ptr(p) = decode_repr(self.merge.value())? {
+                        *self.discard.entry(p.file).or_insert(0) += u64::from(p.len);
+                    }
                 }
+                (false, ValueKind::Delete) => {}
             }
             self.merge.next()?;
             processed = processed.saturating_add(entry_bytes);
         }
+        self.end_the_key(db)?;
         Ok(true)
+    }
+
+    fn keep_deletes(&mut self, db: &DbInner) -> Result<()> {
+        for (ikey, value) in self.deletes_with_nothing_older_yet.drain(..) {
+            self.merged.add(db, &ikey, &value)?;
+        }
+        Ok(())
+    }
+
+    fn end_the_key(&mut self, db: &DbInner) -> Result<()> {
+        self.the_next_newer = None;
+        if self.deletes_with_nothing_older_yet.is_empty() {
+            return Ok(());
+        }
+        if self.step.older_may_contain(&self.cur_ukey)? {
+            return self.keep_deletes(db);
+        }
+        self.deletes_with_nothing_older_yet.clear();
+        Ok(())
     }
 
     fn install(self, db: &DbInner, job: &Job, installed: &mut Installed) -> Result<()> {
@@ -2300,6 +2319,85 @@ mod step_tests {
         }
     }
 
+    fn versions_kept_of_a_row_rewritten_after(take: impl Fn(&crate::Db) -> crate::Snapshot) -> u64 {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::Db::open(dir.path(), opts()).unwrap();
+        flush_every(&db, 1, 0, 1, 0);
+        let held = take(&db);
+        for value in 1..=9 {
+            flush_every(&db, 1, 0, 1, value);
+        }
+        db.compact_all().unwrap();
+        assert_eq!(db.get(&key(0)).unwrap(), Some(vec![9; 100]));
+        assert_eq!(db.get_at(&key(0), &held).unwrap(), Some(vec![0; 100]));
+        entries(&db)
+    }
+
+    fn entries(db: &crate::Db) -> u64 {
+        let version = db.inner.state.read().version.clone();
+        let tables = version.levels.iter().flatten().flat_map(|run| &run.tables);
+        let mut entries = 0;
+        for table in tables {
+            let mut of_the_table = RunIter::over(vec![table.clone()]);
+            of_the_table.seek_to_first().unwrap();
+            while of_the_table.valid() {
+                entries += 1;
+                of_the_table.next().unwrap();
+            }
+        }
+        entries
+    }
+
+    #[test]
+    fn a_snapshot_alone_costs_a_rewritten_row_one_version_however_often_it_is_rewritten() {
+        assert_eq!(
+            versions_kept_of_a_row_rewritten_after(crate::Db::snapshot_alone),
+            2
+        );
+        assert_eq!(
+            versions_kept_of_a_row_rewritten_after(crate::Db::snapshot),
+            10
+        );
+    }
+
+    #[test]
+    fn a_delete_stays_while_a_snapshot_alone_reads_what_it_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::Db::open(dir.path(), opts()).unwrap();
+        flush_every(&db, 1, 0, 1, 1);
+        let held = db.snapshot_alone();
+        db.delete(key(0)).unwrap();
+        db.flush().unwrap();
+        db.compact_all().unwrap();
+        assert_eq!(db.get(&key(0)).unwrap(), None);
+        assert_eq!(db.get_at(&key(0), &held).unwrap(), Some(vec![1; 100]));
+        drop(held);
+
+        for _ in 0..2 {
+            db.delete(key(0)).unwrap();
+            db.flush().unwrap();
+        }
+        db.compact_all().unwrap();
+        assert_eq!(entries(&db), 0);
+    }
+
+    #[test]
+    fn only_an_onward_snapshot_keeps_the_seqnos_after_it_addressable() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::Db::open(dir.path(), opts()).unwrap();
+        db.put(key(0), "first").unwrap();
+        let alone = db.snapshot_alone();
+        let onward = db.snapshot();
+        db.put(key(0), "second").unwrap();
+        let second = db.seqno();
+        db.put(key(0), "third").unwrap();
+        assert!(db.snapshot_at(second).is_ok());
+        drop(onward);
+        assert!(db.snapshot_at(second).is_err());
+        assert!(db.snapshot_at(alone.seqno()).is_err());
+        assert!(db.snapshot_at(db.seqno()).is_ok());
+    }
+
     #[test]
     fn reads_and_held_snapshots_answer_as_written_after_every_step() {
         let every_install = usize::MAX;
@@ -2324,6 +2422,9 @@ mod step_tests {
                 write_some(&db, &mut dice, &mut model);
                 if round % 5 == 0 {
                     held.push((db.snapshot(), model.clone()));
+                }
+                if round % 2 == 1 {
+                    held.push((db.snapshot_alone(), model.clone()));
                 }
                 if round % 7 == 6 {
                     held.remove(0);

@@ -142,8 +142,8 @@ pub(crate) fn create(db: &Db, name: &str, at: Option<SeqNo>) -> Result<ForkInfo>
             )));
         }
         if cut < head {
-            // a point cut is only materializable while the GC watermark has
-            // not passed it — checked and registered atomically
+            // a point cut is only materializable while an onward hold is as
+            // old or older — checked and registered atomically
             inner.try_register_snapshot_at(cut)?;
         } else {
             // the head cut is always intact: the pinned view's tables hold
