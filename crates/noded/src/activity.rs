@@ -15,7 +15,7 @@ use abi::hook::Record;
 use abi::{Entry, Outcome, Receipt, Refusal, Scan, reason};
 use borsh::{BorshDeserialize, BorshSerialize};
 use disk::Table;
-use fluent31::{Options, Snapshot, WriteBatch};
+use fluent31::{Options, Snapshot, SyncMode, WriteBatch};
 use tokio::sync::watch;
 
 use crate::wire::MOST_LISTED;
@@ -39,6 +39,7 @@ pub(crate) struct Block {
     pub(crate) time: u64,
     pub(crate) records: Vec<Record>,
     pub(crate) refused: Vec<(u32, Refusal)>,
+    pub(crate) settles: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -92,6 +93,7 @@ pub(crate) struct Index {
     feed: mpsc::Sender<Event>,
     lag: Lag,
     lagging: AtomicBool,
+    held_through_at_open: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -121,7 +123,8 @@ impl Index {
     where
         S: FnOnce() -> Result<Seed> + Send + 'static,
     {
-        let db = Arc::new(disk::reopened(|| spanned(dir), Error::of_a_table)?);
+        let (db, held) = disk::reopened(|| spanned(dir), Error::of_a_table)?;
+        let db = Arc::new(db);
         let (feed, events) = mpsc::channel();
         let (told, standing) = watch::channel(Standing::Opening);
         let writer = Writer {
@@ -136,7 +139,12 @@ impl Index {
             feed,
             lag,
             lagging: AtomicBool::new(false),
+            held_through_at_open: held.map(|span| span.height),
         })
+    }
+
+    pub(crate) fn held_through_at_open(&self) -> Option<u64> {
+        self.held_through_at_open
     }
 
     pub(crate) fn offer(&self, block: Block) {
@@ -433,7 +441,11 @@ fn written(db: &Table, block: &Block, span: Indexed) -> Result<()> {
     }
     batch.put(HEIGHT, abi::encode(&span.height));
     batch.put(FROM, abi::encode(&span.from));
-    Ok(db.write(batch)?)
+    db.write(batch)?;
+    if block.settles {
+        db.sync()?;
+    }
+    Ok(())
 }
 
 fn unframed(db: &Table) -> Result<u64> {
@@ -557,6 +569,7 @@ impl<'a> Batches<'a> {
 
     fn end(self) -> Result<usize> {
         self.db.write(self.batch)?;
+        self.db.sync()?;
         Ok(self.largest)
     }
 }
@@ -569,6 +582,7 @@ fn framed_at(key: &[u8]) -> Option<u64> {
 
 fn options() -> Options {
     Options {
+        sync: SyncMode::Never,
         wasm_enabled: false,
         max_key_size: usize::MAX,
         max_value_size: usize::MAX,
@@ -577,10 +591,10 @@ fn options() -> Options {
     }
 }
 
-fn spanned(dir: &Path) -> Result<Table> {
+fn spanned(dir: &Path) -> Result<(Table, Option<Indexed>)> {
     let db = Table::open(dir, options)?;
-    span_at(&db, &db.snapshot())?;
-    Ok(db)
+    let span = span_at(&db, &db.snapshot())?;
+    Ok((db, span))
 }
 
 fn span_at(db: &Table, snapshot: &Snapshot) -> Result<Option<Indexed>> {

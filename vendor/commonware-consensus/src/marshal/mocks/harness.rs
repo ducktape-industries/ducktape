@@ -972,10 +972,10 @@ pub fn hailstorm<H: TestHarness>(
                     ConstantProvider::new(schemes[idx].clone()),
                 )
                 .await;
-                assert_eq!(
-                    restarted.height,
-                    Some(Height::new(persisted_height)),
-                    "validator {idx} should recover its persisted finalized height before replay"
+                let settled = restarted.height.map_or(0, |height| height.get());
+                assert!(
+                    settled <= persisted_height,
+                    "validator {idx} should recover a height it had processed before replay"
                 );
 
                 let mut restarted = HailstormValidator::<H> {
@@ -986,7 +986,7 @@ pub fn hailstorm<H: TestHarness>(
                     },
                     actor_handle: restarted.actor_handle,
                 };
-                for (_, _, finalization) in canonical.iter().skip(persisted_height as usize) {
+                for (_, _, finalization) in canonical.iter().skip(settled as usize) {
                     H::report_finalization(&mut restarted.handle.mailbox, finalization.clone())
                         .await;
                 }
@@ -1027,6 +1027,13 @@ pub fn hailstorm<H: TestHarness>(
 
         context.auditor().state()
     })
+}
+
+/// Makes what marshal processed durable. A prune settles before it removes anything, and nothing
+/// is below height zero.
+pub async fn settle<V: crate::marshal::core::Variant>(mailbox: &Mailbox<S, V>) {
+    mailbox.prune(Height::zero());
+    mailbox.get_processed().await;
 }
 
 /// Contract: a durable propose handshake (the proposal's sync handle
@@ -1758,8 +1765,9 @@ where
     });
 }
 
-/// Contract: once marshal has delivered a finalized block to the application,
-/// that finalized block and its certificate must already be durable.
+/// Contract: a block marshal delivered to the application survives an immediate crash and
+/// repeated recoveries. Its finalization may not, and once consensus reports it again marshal
+/// delivers the block again.
 pub fn delivery_visibility_implies_recoverable_after_restart<H: TestHarness>(
     seeds: impl IntoIterator<Item = u64>,
 ) {
@@ -1785,6 +1793,7 @@ pub fn delivery_visibility_implies_recoverable_after_restart<H: TestHarness>(
             100,
             NUM_VALIDATORS as u16,
         );
+        let digest = H::digest(&block);
         let finalization = H::make_finalization(
             Proposal::new(round, View::zero(), H::commitment(&block)),
             &schemes,
@@ -1839,12 +1848,12 @@ pub fn delivery_visibility_implies_recoverable_after_restart<H: TestHarness>(
         });
 
         for cycle in 0..recovery_cycles {
-            let expected_round = finalization.round();
             let ((), next_checkpoint) =
                 deterministic::Runner::from(checkpoint).start_and_recover({
                     let participants = participants.clone();
                     let me = me.clone();
                     let provider = provider.clone();
+                    let finalization = finalization.clone();
                     move |context| async move {
                         let mut oracle = setup_network_with_participants(
                             context.child("network"),
@@ -1853,7 +1862,8 @@ pub fn delivery_visibility_implies_recoverable_after_restart<H: TestHarness>(
                             1024 * 1024,
                         )
                         .await;
-                        let restarted = H::setup_validator(
+                        let application = Application::<H::ApplicationBlock>::manual_ack();
+                        let restarted = H::setup_validator_with(
                             context
                                 .child("validator")
                                 .with_attribute("index", 0)
@@ -1861,32 +1871,18 @@ pub fn delivery_visibility_implies_recoverable_after_restart<H: TestHarness>(
                             &mut oracle,
                             me.clone(),
                             provider.clone(),
+                            NZUsize!(1),
+                            application.clone(),
                         )
                         .await;
-                        let recovered = restarted.mailbox.get_block(Height::new(1)).await.expect(
+                        let mut mailbox = restarted.mailbox;
+                        let recovered = mailbox.get_block(&digest).await.expect(
                             "delivered finalized block must be recoverable after restart \
                              (seed={seed}, cycle={cycle})",
                         );
-                        assert_eq!(
-                            recovered.height(),
-                            Height::new(1),
-                            "restart should recover the delivered finalized block by height \
-                         (seed={seed}, cycle={cycle})"
-                        );
-                        assert_eq!(
-                            restarted
-                                .mailbox
-                                .get_finalization(Height::new(1))
-                                .await
-                                .expect(
-                                    "delivered finalization must be recoverable after restart \
-                                 (seed={seed}, cycle={cycle})",
-                                )
-                                .round(),
-                            expected_round,
-                            "restart should recover the delivered finalization by height \
-                         (seed={seed}, cycle={cycle})"
-                        );
+                        assert_eq!(recovered.digest(), digest);
+                        H::report_finalization(&mut mailbox, finalization).await;
+                        while application.acknowledged().await != Height::new(1) {}
                     }
                 });
             checkpoint = next_checkpoint;
@@ -3427,7 +3423,7 @@ pub fn ack_pipeline_backlog_persists_on_restart<H: TestHarness>() {
         );
 
         // Acknowledge all pending blocks without yielding so marshal can drain
-        // them in one ack arm and sync metadata once.
+        // them in one ack arm.
         assert_eq!(application.acknowledge_next(), Some(Height::new(1)));
         assert_eq!(application.acknowledge_next(), Some(Height::new(2)));
         assert_eq!(application.acknowledge_next(), Some(Height::new(3)));
@@ -3441,7 +3437,8 @@ pub fn ack_pipeline_backlog_persists_on_restart<H: TestHarness>() {
             Some(Height::new(3))
         );
 
-        // Restart marshal and confirm the processed height restored from metadata.
+        // Restart marshal and confirm the settled height restored from metadata.
+        settle(&handle.mailbox).await;
         setup.actor_handle.abort();
         let _ = setup.actor_handle.await;
         let restart = H::setup_validator_with(
@@ -3498,7 +3495,7 @@ pub fn genesis_emitted_once<H: TestHarness>() {
         assert!(setup.application.blocks().contains_key(&Height::zero()));
 
         // Let marshal persist the height-zero acknowledgement before restart.
-        context.sleep(Duration::from_millis(10)).await;
+        settle(&setup.mailbox).await;
         setup.actor_handle.abort();
         drop(setup.mailbox);
         drop(setup.extra);
@@ -5614,6 +5611,7 @@ pub fn init_processed_height<H: TestHarness>() {
         }
 
         // Drop the handle to simulate shutdown
+        settle(&handle.mailbox).await;
         drop(handle);
 
         // Second session: create new validator instance, should recover processed height

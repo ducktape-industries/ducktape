@@ -84,6 +84,10 @@ impl Table {
         self.checked(self.db.write(batch))
     }
 
+    pub fn sync(&self) -> Result<()> {
+        self.checked(self.db.sync_wal())
+    }
+
     pub fn begin(&self) -> Together<'_> {
         Together {
             table: self,

@@ -1,7 +1,7 @@
 //! What the marshal keeps on disk: every finalized block with its certificate, the blocks of the
 //! rounds in hand, and how far the application got. Once the disk lost some of it, all of it is
 //! thrown away and asked of the other members again, or kept where none surely holds the blocks.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::num::{NonZeroU16, NonZeroU64, NonZeroUsize};
@@ -19,11 +19,11 @@ use commonware_codec::varint::UInt;
 use commonware_consensus::simplex::scheme::ed25519::Scheme;
 use commonware_consensus::simplex::types::Notarization;
 use commonware_consensus::types::Epoch;
-#[cfg(feature = "sim")]
 use commonware_cryptography::Digestible as _;
 use commonware_cryptography::certificate::Verifier as _;
 use commonware_runtime::buffer::paged::CacheRef;
 use commonware_storage::archive::{self, Archive as _, MultiArchive as _, immutable, prunable};
+use commonware_storage::journal;
 use commonware_storage::metadata::{self, Metadata};
 use commonware_storage::translator::TwoCap;
 use commonware_utils::sequence::U64;
@@ -52,8 +52,7 @@ const FOUND: &str = "found";
 
 type Blocks<E> = immutable::Archive<E, Digest, Arc<Block>>;
 
-/// The marshal's stores under one name, the block the node's state is at, which the marshal goes on
-/// from, and where the stores lie if another member surely holds the blocks.
+/// The marshal's stores by name, the block it goes on from, and their place if they may be thrown away.
 pub struct Stores {
     partition: String,
     applied: u64,
@@ -230,7 +229,7 @@ impl Stores {
             event = "marshal_set_back",
             processed,
             applied = self.applied,
-            "the state is at an earlier block than the marshal had reached; the marshal hands it the ones after once more"
+            "the node keeps less than the marshal had handed it; the marshal hands it the blocks after that once more"
         );
         Ok(())
     }
@@ -242,23 +241,50 @@ impl Stores {
         pages: &CacheRef,
         through: bool,
     ) -> Result<(), archive::Error> {
-        let kept = |name| format!("{}{epoch}-{name}", self.rounds());
+        let partition = |name| format!("{}{epoch}-{name}", self.rounds());
         for name in ["verified", "notarized", "certified"] {
             let context = context.child(name);
-            round_store::<E, Arc<Block>>(context, &kept(name), pages, (), through).await?;
+            let store = round_store::<E, Arc<Block>>(context, &partition(name), pages, ()).await?;
+            reads(&store, through).await?;
         }
         let codec = Scheme::certificate_codec_config_unbounded();
-        let name = "notarizations";
-        round_store::<E, Notarization<Scheme, Digest>>(
+        let (name, kept) = ("notarizations", partition("notarizations"));
+        let store = round_store::<E, Notarization<Scheme, Digest>>(
             context.child(name),
-            &kept(name),
+            &kept,
             pages,
             codec,
-            through,
-        )
-        .await?;
-        let name = "finalizations";
-        round_store::<E, Certificate>(context.child(name), &kept(name), pages, codec, through).await
+        );
+        reads(&store.await?, through).await?;
+        let (name, kept) = ("finalizations", partition("finalizations"));
+        let store = round_store::<E, Certificate>(context.child(name), &kept, pages, codec);
+        reads(&store.await?, through).await
+    }
+
+    async fn in_hand<E: Context>(
+        &self,
+        context: &E,
+        runtime: &Path,
+        pages: &CacheRef,
+    ) -> Result<BTreeMap<u64, BTreeMap<Digest, Arc<Block>>>, archive::Error> {
+        let mut in_hand = BTreeMap::<u64, BTreeMap<Digest, Arc<Block>>>::new();
+        let unread = |error: io::Error| journal::Error::Runtime(error.into());
+        let epochs = self.epochs(runtime).map_err(unread)?;
+        for epoch in epochs {
+            let context = context.child("in_hand").with_attribute("epoch", epoch);
+            for name in ["verified", "notarized"] {
+                let partition = format!("{}{epoch}-{name}", self.rounds());
+                let context = context.child(name);
+                let store = round_store::<E, Arc<Block>>(context, &partition, pages, ()).await?;
+                for view in views(&store) {
+                    for block in store.get_all(view).await?.unwrap_or_default() {
+                        let at = in_hand.entry(block.height).or_default();
+                        at.insert(block.digest(), block);
+                    }
+                }
+            }
+        }
+        Ok(in_hand)
     }
 
     fn rounds(&self) -> String {
@@ -336,8 +362,11 @@ impl Stores {
     }
 }
 
-/// The finalized blocks this node keeps, read before its marshal takes them.
-pub struct Finalized<E: Context>(Blocks<E>);
+/// The blocks this node keeps, finalized or of the rounds in hand, read before its marshal takes them.
+pub struct Finalized<E: Context> {
+    archived: Blocks<E>,
+    in_hand: BTreeMap<u64, BTreeMap<Digest, Arc<Block>>>,
+}
 
 impl<E: Context> Finalized<E> {
     pub async fn open(context: &E, partition: &str, runtime: &Path) -> Option<Finalized<E>> {
@@ -345,17 +374,37 @@ impl<E: Context> Finalized<E> {
         if let Left::Damaged(_) = left {
             return None;
         }
-        let blocks = blocks(context, partition, &page_cache()).await;
-        blocks.map_err(|error| unread(&error)).ok().map(Finalized)
+        let pages = page_cache();
+        let archived = blocks(context, partition, &pages).await;
+        let archived = archived.map_err(|error| unread(&error)).ok()?;
+        let stores = Stores::alone(partition, 0);
+        let in_hand = stores.in_hand(context, runtime, &pages).await;
+        Some(Finalized {
+            archived,
+            in_hand: in_hand.map_err(|error| unread(&error)).unwrap_or_default(),
+        })
     }
 
     async fn block(&self, height: u64) -> Option<Arc<Block>> {
-        let read = self.0.get(archive::Identifier::Index(height)).await;
-        read.map_err(|error| unread(&error)).ok().flatten()
+        let read = self.archived.get(archive::Identifier::Index(height)).await;
+        let archived = read.map_err(|error| unread(&error)).ok()?;
+        archived.or_else(|| self.alone_at(height))
+    }
+
+    fn alone_at(&self, height: u64) -> Option<Arc<Block>> {
+        let blocks = self.in_hand.get(&height)?;
+        let mut blocks = blocks.values();
+        let first = blocks.next()?;
+        blocks.next().is_none().then(|| first.clone())
+    }
+
+    fn newest(&self) -> Option<u64> {
+        let in_hand = self.in_hand.last_key_value().map(|(height, _)| *height);
+        self.archived.last_index().max(in_hand)
     }
 
     async fn settled(&self, height: u64) -> Option<Root> {
-        for later in height + 1..=self.0.last_index()? {
+        for later in height + 1..=self.newest()? {
             let block = self.block(later).await?;
             let newest = block.records().last().map(|(_, settled)| settled);
             match newest.filter(|settled| settled.height >= height) {
@@ -368,27 +417,31 @@ impl<E: Context> Finalized<E> {
     }
 
     pub async fn close(self) {
-        if let Err(error) = self.0.close().await {
+        if let Err(error) = self.archived.close().await {
             unread(&error);
         }
     }
 
     #[cfg(feature = "sim")]
     pub async fn keep(self, kept: &[Block]) -> Finalized<E> {
-        let mut blocks = self.0;
+        let mut blocks = self.archived;
         for block in kept {
             let (height, id, block) = (block.height, block.digest(), Arc::new(block.clone()));
             let put = blocks.put_sync(height, id, &block).await;
             blocks = put.expect("a finalized block is kept");
         }
-        Finalized(blocks)
+        Finalized {
+            archived: blocks,
+            in_hand: self.in_hand,
+        }
     }
 }
 
 impl<E: Context> OwnBlocks for Finalized<E> {
     fn holds(&self, from: u64, to: u64) -> bool {
-        let (held_to, _) = self.0.next_gap(from);
-        held_to.is_some_and(|held_to| held_to >= to)
+        let (held_to, _) = self.archived.next_gap(from);
+        let mut past_the_archive = held_to.map_or(from, |held_to| held_to + 1)..=to;
+        past_the_archive.all(|height| self.in_hand.contains_key(&height))
     }
 
     fn vouched(&self, tip: Tip, root: Root) -> Pin<Box<dyn Future<Output = Vouched> + Send + '_>> {
@@ -509,13 +562,14 @@ pub(super) fn page_cache() -> CacheRef {
     )
 }
 
+type Round<E, V> = prunable::Archive<TwoCap, E, Digest, V>;
+
 async fn round_store<E: Context, V: CodecShared>(
     context: E,
     partition: &str,
     pages: &CacheRef,
     codec_config: V::Cfg,
-    through: bool,
-) -> Result<(), archive::Error> {
+) -> Result<Round<E, V>, archive::Error> {
     let config = prunable::Config {
         translator: TwoCap,
         metadata_partition: format!("{partition}-metadata"),
@@ -529,13 +583,22 @@ async fn round_store<E: Context, V: CodecShared>(
         key_write_buffer: BUFFER,
         value_write_buffer: BUFFER,
     };
-    let store = prunable::Archive::<TwoCap, E, Digest, V>::init(context, config).await?;
+    prunable::Archive::init(context, config).await
+}
+
+fn views<E: Context, V: CodecShared>(store: &Round<E, V>) -> Vec<u64> {
+    store.ranges().flat_map(|(from, to)| from..=to).collect()
+}
+
+async fn reads<E: Context, V: CodecShared>(
+    store: &Round<E, V>,
+    through: bool,
+) -> Result<(), archive::Error> {
     if !through {
         return Ok(());
     }
-    let held: Vec<(u64, u64)> = store.ranges().collect();
-    for index in held.into_iter().flat_map(|(from, to)| from..=to) {
-        store.get_all(index).await?;
+    for view in views(store) {
+        store.get_all(view).await?;
     }
     Ok(())
 }

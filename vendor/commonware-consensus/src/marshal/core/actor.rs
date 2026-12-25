@@ -4,7 +4,7 @@ use super::{
     cache,
     certified::Certified,
     delivery::PendingVerification,
-    durability::{DispatchGate, Durable as _},
+    durability::Durable as _,
     floor::{Cutoff, Floor, Processed, State as FloorState, closed_epoch, retained_from},
     mailbox::{CommitmentFallback, Mailbox, Message},
     staged::Staged,
@@ -71,16 +71,6 @@ struct ResolverDelivery<V: Variant> {
     response: oneshot::Sender<Outcome>,
 }
 
-/// Completion marker for entries in the actor's durability sync pool.
-enum PooledSync {
-    /// A sync that requires no action on completion.
-    Observed,
-    /// A finalized-archive sync batch became durable. Carries the sequence
-    /// assigned by [`Actor::start_finalized_sync`] so the completion arm can
-    /// release every batch the sync covers (see [`DispatchGate::release`]).
-    Finalized(u64),
-}
-
 /// The [Actor] is responsible for receiving uncertified blocks from the broadcast mechanism,
 /// receiving notarizations and finalizations from consensus, and reconstructing a total order
 /// of blocks.
@@ -138,9 +128,6 @@ where
     block_subscriptions: Subscriptions<V>,
     // Commitments known certified above the finalized tip
     certified: Certified<V::Commitment>,
-    // Defers application dispatch of finalized-archive writes until a sync
-    // covering them completes
-    dispatch_gate: DispatchGate,
     // Finalized blocks awaiting dispatch, capped at twice the pending-ack
     // capacity to absorb finalization bursts while earlier blocks are processed
     staged: Staged<V::Block>,
@@ -281,7 +268,6 @@ where
                 tip: Height::zero(),
                 block_subscriptions: Subscriptions::new(),
                 certified: Certified::new(),
-                dispatch_gate: DispatchGate::default(),
                 staged: Staged::new(config.max_pending_acks.get().saturating_mul(2)),
                 cache,
                 finalizations_by_height,
@@ -400,10 +386,10 @@ where
         // Create a local pool for waiter futures.
         let mut waiters = AbortablePool::<Result<V::Block, SubscriptionKeyFor<V>>>::default();
 
-        // Observe durable syncs that no consensus caller awaits (the
-        // notarization and finalization paths), so a failure applies the fatal
-        // policy without waiting for a later archive call or blocking the actor.
-        let mut syncs = Pool::<PooledSync>::default();
+        // Observe durable syncs of blocks that no consensus caller awaits, so a
+        // failure applies the fatal policy without waiting for a later archive
+        // call or blocking the actor.
+        let mut syncs = Pool::<()>::default();
 
         // Anchor all startup work under a single root span. Tip recovery, floor
         // installation, gap repair, and the initial dispatch all run before any
@@ -435,13 +421,9 @@ where
             }
 
             // Attempt to repair any gaps in the finalized blocks archive, if there are any.
-            let repaired;
-            (self, repaired) = self
+            self = self
                 .try_repair_gaps(&mut buffer, &mut resolver, &mut application)
                 .await;
-            if repaired {
-                self = self.sync_finalized().await;
-            }
 
             // Attempt to dispatch the next finalized block to the application, if it is ready.
             self = self.try_dispatch_blocks(&mut application).await;
@@ -454,13 +436,6 @@ where
         select_loop! {
             self.context,
             on_start => {
-                // Every arm that buffers stream metadata syncs it before yielding, so a raised
-                // round floor or acknowledged height is durable before the next event is handled.
-                assert!(
-                    self.stream.is_synced(),
-                    "stream must be synced before the actor handles its next event"
-                );
-
                 // Remove any dropped subscribers. If all subscribers dropped, abort the waiter.
                 self.block_subscriptions.retain_open();
             },
@@ -468,15 +443,8 @@ where
                 debug!("context shutdown, stopping marshal");
             },
             // Drive durability syncs: a real sync failure panics inside the
-            // pooled future (the fatal policy), aborting the actor. A completed
-            // finalized-archive sync additionally releases the dispatch barrier
-            // for the batches it covers and resumes application dispatch.
-            sync = syncs.next_completed() => {
-                if let PooledSync::Finalized(seq) = sync {
-                    self.dispatch_gate.release(seq);
-                    self = self.try_dispatch_blocks(&mut application).await;
-                }
-            },
+            // pooled future (the fatal policy), aborting the actor.
+            _ = syncs.next_completed() => {},
             // Handle waiter completions first
             Ok(completion) = waiters.next_completed() else continue => match completion {
                 Ok(block) => {
@@ -503,7 +471,7 @@ where
                     self.block_subscriptions.remove(&key);
                 }
             },
-            // Handle application acknowledgements (drain all ready acks, sync once)
+            // Handle application acknowledgements (drain all ready acks)
             result = self.pending_acks.current() => {
                 let next = match self
                     .handle_ack(result, &mut application, &mut buffer, &mut resolver)
@@ -543,7 +511,7 @@ where
                     .instrument(span)
                     .await;
             },
-            // Handle resolver messages last (batched up to max_repair, sync once)
+            // Handle resolver messages last (batched up to max_repair)
             Some(message) = resolver_rx.recv() else {
                 debug!("handler closed, shutting down");
                 return;
@@ -553,7 +521,6 @@ where
                         message,
                         &mut resolver_rx,
                         &mut resolver,
-                        &mut syncs,
                         &mut buffer,
                         &mut application,
                     )
@@ -582,7 +549,7 @@ where
             match result {
                 Ok(()) => {
                     // Apply in-memory progress updates for this acknowledged
-                    // block. The metadata sync below makes drained updates durable.
+                    // block. [`Self::settle`] makes them durable.
                     // Only archived blocks are dispatched, so the block is stored.
                     self.update_processed(Processed::Block(height), resolver);
                     self = self
@@ -592,20 +559,12 @@ where
                 Err(e) => return Err((height, e)),
             }
 
-            // Opportunistically drain any additional already-ready acks so we
-            // can persist one metadata sync for the whole batch below.
+            // Opportunistically drain any additional already-ready acks.
             match self.pending_acks.pop_ready() {
                 Some(next) => pending = Some(next),
                 None => break,
             }
         }
-
-        // Persist buffered progress updates once after draining all ready acks.
-        self.stream = self
-            .stream
-            .sync()
-            .await
-            .expect("failed to sync application progress");
 
         // Refill the application dispatch pipeline.
         Ok(self.try_dispatch_blocks(application).await)
@@ -617,7 +576,7 @@ where
         message: Message<P::Scheme, V>,
         resolver: &mut R,
         waiters: &mut AbortablePool<'_, Result<V::Block, SubscriptionKeyFor<V>>>,
-        syncs: &mut Pool<'_, PooledSync>,
+        syncs: &mut Pool<'_, ()>,
         buffer: &mut Buf,
         application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
     ) -> Box<Self>
@@ -741,16 +700,9 @@ where
                         self.cache.put_notarized(round, digest, &block).await;
                 }
 
-                // Hold the certify barrier until the round's notarization
-                // certificate (when one was accepted before this message) is
-                // durable alongside the block.
-                let notarization_sync;
-                (self.cache, notarization_sync) = self.cache.start_sync_notarizations(round).await;
-                let handle = Handle::from_future(async move {
-                    let (notarization, block) = join(notarization_sync, block_sync).await;
-                    notarization.and(block)
-                });
-                ack.send_lossy(handle);
+                // The certify barrier is the block alone: consensus journals the
+                // round's notarization before it votes to finalize.
+                ack.send_lossy(block_sync);
             }
             Message::Certification { notarization, .. } => {
                 // Certification also authenticates the parent commitment
@@ -770,21 +722,12 @@ where
                 let commitment = notarization.proposal.payload;
                 let digest = V::commitment_to_inner(commitment);
 
-                // Persist the notarization; the certify barrier folds in its
-                // durability via `start_sync_notarizations`. The archive keeps a
-                // single notarization per round, so a re-delivery is a no-op whose
-                // handle still covers the original write. No consensus caller
-                // awaits this handle, so the pool observes it (applying the fatal
-                // policy) without blocking the actor.
-                let handle;
-                (self.cache, handle) = self
+                // Cache the notarization. The archive keeps a single notarization
+                // per round, so a re-delivery is a no-op.
+                self.cache = self
                     .cache
                     .put_notarization(round, digest, &notarization)
                     .await;
-                syncs.push(async move {
-                    handle.durable(round, "notarization").await;
-                    PooledSync::Observed
-                });
 
                 // A notarization alone is not enough to fetch missing proposal
                 // data. If the block is not locally available, remember the
@@ -801,7 +744,6 @@ where
                             self.cache.put_notarized(round, digest, &block).await;
                         syncs.push(async move {
                             handle.durable(round, "notarized").await;
-                            PooledSync::Observed
                         });
                     }
                 } else {
@@ -833,13 +775,8 @@ where
 
                     let height = block.height();
                     self = self
-                        .witness_round(height, round, buffer, application, resolver)
+                        .witness_arrival(height, round, buffer, application, resolver)
                         .await;
-                    self.stream = self
-                        .stream
-                        .sync()
-                        .await
-                        .expect("round floor sync must succeed");
                     let stored;
                     (self, stored) = self
                         .store_finalization(height, &block, Some(finalization), application)
@@ -849,8 +786,11 @@ where
 
                         // If a floor anchor is pending, repair and dispatch are
                         // no-ops until the anchor block is stored.
-                        (self, _) = self.try_repair_gaps(buffer, resolver, application).await;
-                        self = self.start_finalized_sync(round, syncs).await;
+                        self = self
+                            .try_repair_gaps(buffer, resolver, application)
+                            .await
+                            .try_dispatch_blocks(application)
+                            .await;
                         debug!(?round, %height, "finalized block stored");
                     }
                 } else {
@@ -983,20 +923,19 @@ where
                     return self;
                 }
 
-                self = self.prune_finalized_archives(height).await;
+                // The recorded height must not fall below what is pruned.
+                self = self.settle().await.prune_finalized_archives(height).await;
             }
         }
         self
     }
 
-    /// Handles a batch of resolver messages, starting one pooled
-    /// finalized-archive sync if any accepted delivery buffered a write.
+    /// Handles a batch of resolver messages.
     async fn handle_resolver_message<Buf, R>(
         mut self: Box<Self>,
         message: handler::Message<V::Commitment>,
         resolver_rx: &mut handler::Receiver<V::Commitment>,
         resolver: &mut R,
-        syncs: &mut Pool<'_, PooledSync>,
         buffer: &mut Buf,
         application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
     ) -> Box<Self>
@@ -1065,14 +1004,11 @@ where
 
         // Attempt to fill gaps before handling produce requests so we can serve
         // data received earlier in the same batch.
-        (self, _) = self.try_repair_gaps(buffer, resolver, application).await;
-
-        // Start a pooled sync so any writes buffered by this batch become
-        // durable without blocking the mailbox. Dispatch of the written
-        // heights resumes when the sync completes. A batch has no single
-        // round, so the label is the newest witnessed finalization round.
-        let round = self.floor.witnessed();
-        self = self.start_finalized_sync(round, syncs).await;
+        self = self
+            .try_repair_gaps(buffer, resolver, application)
+            .await
+            .try_dispatch_blocks(application)
+            .await;
 
         // Handle produce requests in parallel.
         join_all(
@@ -1345,10 +1281,9 @@ where
     /// observable while running because mailbox requests are only served
     /// after the current `select_loop!` arm completes. After an unclean
     /// shutdown, however, a subscriber may hold a block that marshal never
-    /// durably stored. Subscriptions make no durability promise. Durable
-    /// height-ordered delivery is provided by application dispatch, which
-    /// only sends blocks once the finalized archives are durable (see
-    /// [`Self::try_dispatch_blocks`]).
+    /// durably stored. Subscriptions make no durability promise, and nor does
+    /// application dispatch: marshal reports a finalized block again after a
+    /// restart unless [`Self::settle`] recorded it as processed.
     ///
     /// Returns true if the block was consumed as the floor anchor.
     async fn ingest<Buf: Buffer<V>>(
@@ -1392,7 +1327,7 @@ where
 
         // This anchor cannot move the application sync point, but its finalization round can still
         // prune round-bound resolver work. Keep pending acks intact because processed_height is
-        // unchanged. The raised round floor is synced so a restart with the same configured floor
+        // unchanged. The raised round floor is settled so a restart with the same configured floor
         // treats it as superseded, even after its anchor block is pruned and its epoch retired
         // from the provider.
         if height <= self.floor.processed_height() {
@@ -1403,17 +1338,11 @@ where
             );
             self = self
                 .witness_round(height, finalization.round(), buffer, application, resolver)
-                .await;
-            self.stream = self
-                .stream
-                .sync()
                 .await
-                .expect("round floor sync must succeed");
-            let repaired;
-            (self, repaired) = self.try_repair_gaps(buffer, resolver, application).await;
-            if repaired {
-                self = self.sync_finalized().await;
-            }
+                .settle()
+                .await
+                .try_repair_gaps(buffer, resolver, application)
+                .await;
             return self.try_dispatch_blocks(application).await;
         }
 
@@ -1449,12 +1378,9 @@ where
             .witness_round(dispatch_floor, round, buffer, application, resolver)
             .await
             .cover_closed_epoch(height, buffer, application, resolver)
-            .await;
-        self.stream = self
-            .stream
-            .sync()
             .await
-            .expect("failed to sync floor metadata");
+            .settle()
+            .await;
 
         // Drop all pending acknowledgement waiters so any in-flight application
         // acks for blocks below the new floor cannot rewrite the processed floor.
@@ -1466,12 +1392,10 @@ where
         // Keep caller-owned block subscriptions alive across the floor update. Resolver pruning
         // stops obsolete network work, but later local ingress can still satisfy these waiters,
         // and callers do not retry a closed subscription.
-        let repaired;
-        (self, repaired) = self.try_repair_gaps(buffer, resolver, application).await;
-        if repaired {
-            self = self.sync_finalized().await;
-        }
-        self.try_dispatch_blocks(application).await
+        self.try_repair_gaps(buffer, resolver, application)
+            .await
+            .try_dispatch_blocks(application)
+            .await
     }
 
     /// Handle a deliver message from the resolver. Block delivers are handled
@@ -1551,13 +1475,14 @@ where
                 let finalization = self.cache.get_finalization_for(digest).await;
                 if let Some(finalization) = &finalization {
                     self = self
-                        .witness_round(height, finalization.round(), buffer, application, resolver)
+                        .witness_arrival(
+                            height,
+                            finalization.round(),
+                            buffer,
+                            application,
+                            resolver,
+                        )
                         .await;
-                    self.stream = self
-                        .stream
-                        .sync()
-                        .await
-                        .expect("round floor sync must succeed");
                 }
                 if finalization.is_some()
                     || annotations
@@ -1777,13 +1702,8 @@ where
                     }
 
                     self = self
-                        .witness_round(height, round, buffer, application, resolver)
+                        .witness_arrival(height, round, buffer, application, resolver)
                         .await;
-                    self.stream = self
-                        .stream
-                        .sync()
-                        .await
-                        .expect("round floor sync must succeed");
                     (self, _) = self
                         .store_finalization(height, &block, Some(finalization), application)
                         .await;
@@ -1815,23 +1735,18 @@ where
                     let digest = V::commitment_to_inner(commitment);
                     debug!(?round, ?digest, "received notarization");
 
-                    // Cache the notarization and block, blocking until both are
+                    // Cache the notarization and block, blocking until the block is
                     // durable (or the runtime is shutting down) so the repair
                     // bookkeeping below never runs ahead of storage.
                     let height = block.height();
                     let block_sync;
                     (self.cache, block_sync) =
                         self.cache.put_notarized(round, digest, &block).await;
-                    let notarization_sync;
-                    (self.cache, notarization_sync) = self
+                    self.cache = self
                         .cache
                         .put_notarization(round, digest, &notarization)
                         .await;
-                    join(
-                        block_sync.durable(round, "notarized"),
-                        notarization_sync.durable(round, "notarization"),
-                    )
-                    .await;
+                    block_sync.durable(round, "notarized").await;
 
                     // A notarized delivery can carry the pending floor block
                     // after the finalization is cached.
@@ -1849,7 +1764,7 @@ where
                     // and we resolve the notarization request before the block request.
                     if let Some(finalization) = self.cache.get_finalization_for(digest).await {
                         self = self
-                            .witness_round(
+                            .witness_arrival(
                                 height,
                                 finalization.round(),
                                 buffer,
@@ -1857,11 +1772,6 @@ where
                                 resolver,
                             )
                             .await;
-                        self.stream = self
-                            .stream
-                            .sync()
-                            .await
-                            .expect("round floor sync must succeed");
 
                         // SAFETY: `digest` identifies a unique `commitment`, so this
                         // cached finalization payload must match `V::commitment(&block)`.
@@ -1887,37 +1797,22 @@ where
     /// Dispatch finalized blocks to the application until the pipeline is full
     /// or no more blocks are available.
     ///
-    /// This does NOT advance the processed floor height or sync metadata. It only
-    /// sends blocks to the application and enqueues pending acks. Metadata is
-    /// updated later, in a subsequent `select_loop!` iteration, when the ack
-    /// handler updates the processed height.
-    ///
-    /// Blocks are dispatched only once durable. Every buffered
-    /// finalized-archive write freezes dispatch at or above its height until
-    /// a sync covering it completes (see [`DispatchGate`]). Dispatch is
-    /// re-attempted by the pool-completion arm for pooled syncs and by the
-    /// caller itself after a blocking sync. Callers that buffer writes must
-    /// still call [`Self::sync_finalized`] or [`Self::start_finalized_sync`]
-    /// before yielding to the `select_loop!` so the freeze is released.
+    /// This does NOT advance the processed floor height. It only sends blocks to the application
+    /// and enqueues pending acks. The processed height moves later, in a subsequent `select_loop!`
+    /// iteration, when the ack handler hears the block was applied.
     ///
     /// Acks are processed in FIFO order so the processed floor height always
     /// advances sequentially.
     ///
     /// # Crash safety
     ///
-    /// Because `select_loop!` arms run to completion, archive data is always
-    /// durable before the ack handler advances the processed floor height:
-    ///
-    /// ```text
-    /// Iteration N (caller):
-    ///   store_finalization   ->  Archive::put (buffered)
-    ///   sync_finalized       ->  archive durable
-    ///   try_dispatch_blocks  ->  sends durable blocks to app, enqueues pending acks
-    ///
-    /// Iteration M (ack handler, M > N):
-    ///   ack handler       ->  update_processed         ->  metadata buffered
-    ///   stream.sync       ->  metadata durable
-    /// ```
+    /// A dispatched block may be only buffered in the finalized archives. The application makes
+    /// what it applies durable itself, and marshal records a processed height only once every
+    /// archived block at or below it is durable (see [`Self::settle`]). After a crash the recorded
+    /// height is therefore at or below what the application holds: marshal reports the blocks
+    /// after it again, from the archives where they survived, else from the round caches, whose
+    /// blocks were durable before consensus voted to finalize them, else from peers. The first
+    /// block of an epoch and its finalization are durable before it is dispatched.
     async fn try_dispatch_blocks(
         mut self: Box<Self>,
         application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
@@ -1927,17 +1822,10 @@ where
             return self;
         }
 
-        // Durability barrier: buffered writes are readable from the archives
-        // before they are durable. Never dispatch at or above the lowest
-        // write not yet covered by a completed sync.
-        let barrier = self.dispatch_gate.barrier();
         while self.pending_acks.has_capacity() {
             let next_height = self
                 .pending_acks
                 .next_dispatch_height(self.stream.next_height());
-            if barrier.is_some_and(|lowest| next_height >= lowest) {
-                return self;
-            }
 
             // Prefer the staged block and fall back to the archive
             let block = match self.staged.remove(next_height) {
@@ -1949,6 +1837,11 @@ where
             };
             let height = block.height();
             assert_eq!(height, next_height, "finalized block height mismatch");
+
+            let opened = self.epocher.containing(height);
+            if opened.is_some_and(|bounds| bounds.first() == height) {
+                self = self.settle().await;
+            }
 
             let (ack, ack_waiter) = A::handle();
             application.report(Update::Block(V::into_shared(block), ack));
@@ -1963,17 +1856,6 @@ where
 
     /// Sync both finalization archives to durable storage, blocking the actor
     /// until they are durable.
-    ///
-    /// Must be called within the same `select_loop!` arm as any preceding
-    /// [`Self::store_finalization`] / [`Self::try_repair_gaps`] writes, before yielding back
-    /// to the loop. This is the durability barrier for application delivery:
-    /// [`Self::try_dispatch_blocks`] must run only after this sync completes.
-    /// It also ensures archives are durable before the ack handler advances
-    /// the processed floor height. See [`Self::try_dispatch_blocks`] for details.
-    ///
-    /// Blocking the actor stalls every mailbox caller behind the sync.
-    /// Prefer [`Self::start_finalized_sync`] unless work later in the same
-    /// arm requires the writes to already be durable.
     #[tracing::instrument(name = "marshal.actor.sync_finalized", level = "info", skip_all)]
     async fn sync_finalized(mut self: Box<Self>) -> Box<Self> {
         (self.finalized_blocks, self.finalizations_by_height) = try_join!(
@@ -1983,65 +1865,27 @@ where
                 .map_err(BoxedError::from),
         )
         .unwrap_or_else(|e| panic!("failed to sync finalization archives: {e}"));
-
-        // Everything accepted before this sync is now durable, so nothing
-        // remains to gate dispatch.
-        self.dispatch_gate.clear();
         self
     }
 
-    /// Start a non-blocking sync of both finalization archives on the
-    /// durability pool. A no-op if nothing was written since the last sync
-    /// (blocking or pooled) started.
+    /// Makes every archived block durable, and after it the processed height and round floor.
     ///
-    /// The pooled entry resolves to [`PooledSync::Finalized`] once every write
-    /// accepted before this call is durable. The sync adopts every deferred
-    /// write (see [`DispatchGate::adopt`]), and until the pool-completion arm
-    /// observes the completion, [`Self::try_dispatch_blocks`] will not
-    /// dispatch at or above the lowest height a pending batch wrote. This
-    /// preserves the durability barrier described there without blocking the
-    /// mailbox on a sync like [`Self::sync_finalized`].
+    /// The recorded height never names a block the archives could lose, because marshal repairs
+    /// nothing at or below it. It runs where something stops covering the blocks since the last
+    /// time, or starts to rest on them:
     ///
-    /// Like [`Self::sync_finalized`], this must be called within the same
-    /// `select_loop!` arm as the writes it covers, before yielding back to the
-    /// loop. `round` only labels the sync in diagnostics.
-    #[tracing::instrument(name = "marshal.actor.start_finalized_sync", level = "info", skip_all)]
-    async fn start_finalized_sync(
-        mut self: Box<Self>,
-        round: Round,
-        syncs: &mut Pool<'_, PooledSync>,
-    ) -> Box<Self> {
-        // If no write needs syncing, every accepted write is already covered
-        // by a blocking or in-flight sync.
-        let Some(seq) = self.dispatch_gate.adopt() else {
-            return self;
-        };
-
-        let (blocks, finalizations);
-        (
-            (self.finalized_blocks, blocks),
-            (self.finalizations_by_height, finalizations),
-        ) = try_join!(
-            self.finalized_blocks.start_sync().map_err(BoxedError::from),
-            self.finalizations_by_height
-                .start_sync()
-                .map_err(BoxedError::from),
-        )
-        .unwrap_or_else(|e| panic!("failed to start finalization archive sync: {e}"));
-        syncs.push(async move {
-            let (blocks, finalizations) = join(
-                blocks.durable(round, "finalized blocks"),
-                finalizations.durable(round, "finalizations"),
-            )
-            .await;
-            if blocks && finalizations {
-                PooledSync::Finalized(seq)
-            } else {
-                // Runtime shutdown before the sync completed: nothing may be
-                // released for dispatch.
-                PooledSync::Observed
-            }
-        });
+    /// - when an epoch closes, since the closed epoch's validators may be gone;
+    /// - before the first block of an epoch is dispatched, since the application takes the epoch's
+    ///   opening from that block's finalization;
+    /// - before the round caches drop blocks and before the archives are pruned;
+    /// - when a floor is installed, or raised by a finalization of a processed block.
+    async fn settle(mut self: Box<Self>) -> Box<Self> {
+        self = self.sync_finalized().await;
+        self.stream = self
+            .stream
+            .sync()
+            .await
+            .expect("failed to sync application progress");
         self
     }
 
@@ -2125,16 +1969,8 @@ where
 
     /// Add a finalized block, and optionally a finalization, to the archive.
     ///
-    /// After persisting the block, the caller must sync finalized archives
-    /// before dispatching the next contiguous block to the application. The
-    /// buffered archive writes from this method are not a sufficient durability
-    /// guarantee for downstream application state transitions on their own.
-    ///
-    /// Writes for a block above the processed height are buffered and not synced. The caller must
-    /// call [sync_finalized](Self::sync_finalized) (blocking) or
-    /// [start_finalized_sync](Self::start_finalized_sync) (pooled) before yielding to the
-    /// `select_loop!` so that archive data is durable before the ack handler advances the
-    /// processed floor height. See [`Self::try_dispatch_blocks`] for the crash safety invariant.
+    /// Writes for a block above the processed height are buffered and not synced, until
+    /// [`Self::settle`]. See [`Self::try_dispatch_blocks`] for the crash safety invariant.
     ///
     /// A block at or below the processed height is not stored or dispatched. When the archive
     /// holds that block without its finalization, the finalization is stored and synced. A
@@ -2178,9 +2014,7 @@ where
 
             // Every finalization at or below the processed height must be durable, because
             // [`Self::prune_finalized_archives`] keeps the newest one as the round-floor evidence
-            // that restart reads. Syncing only the certificate archive leaves earlier deferred
-            // writes in the dispatch gate, so the caller's sync still covers them and their
-            // dispatch resumes when it completes.
+            // that restart reads.
             let round = finalization.round();
             self.finalizations_by_height = self
                 .finalizations_by_height
@@ -2220,10 +2054,6 @@ where
             }
         )
         .unwrap_or_else(|e| panic!("failed to finalize: {e}"));
-
-        // The write above is buffered and readable before it is durable, so
-        // hold dispatch at or above it until a sync covers it.
-        self.dispatch_gate.defer(height);
 
         // The tip is the newest stored finalization, so a block repaired without its finalization
         // leaves it unchanged.
@@ -2357,22 +2187,20 @@ where
     /// trailing block is anchored first so that backward gap repair can fill
     /// inward from it.
     ///
-    /// Writes are buffered. Returns `true` if this call wrote repaired blocks and
-    /// needs a subsequent [`sync_finalized`](Self::sync_finalized).
+    /// Writes are buffered.
     #[tracing::instrument(name = "marshal.actor.try_repair_gaps", level = "info", skip_all)]
     async fn try_repair_gaps<Buf: Buffer<V>>(
         mut self: Box<Self>,
         buffer: &mut Buf,
         resolver: &mut impl Resolver<Key = ResolverRequestFor<V>, Subscriber = Annotation>,
         application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
-    ) -> (Box<Self>, bool) {
+    ) -> Box<Self> {
         // Gap repair needs a known processed floor. A floor transition may
         // jump the lower bound once its anchor block arrives.
         if self.floor.blocks_progress() {
-            return (self, false);
+            return self;
         }
 
-        let mut wrote = false;
         let start = self.floor.processed_height().next();
 
         // If finalizations extend beyond the last stored block, anchor the
@@ -2391,11 +2219,9 @@ where
                 let commitment = finalization.proposal.payload;
                 if let Some(block) = self.find_block_by_commitment(buffer, commitment).await {
                     // If found, persist the block.
-                    let stored;
-                    (self, stored) = self
+                    (self, _) = self
                         .store_finalization(last_finalized, &block, Some(finalization), application)
                         .await;
-                    wrote |= stored;
                 } else {
                     // Request the missing block.
                     self.floor
@@ -2412,7 +2238,7 @@ where
         'cache_repair: loop {
             let (gap_start, Some(gap_end)) = self.finalized_blocks.next_gap(start) else {
                 // No gaps detected
-                return (self, wrote);
+                return self;
             };
 
             // Attempt to repair the gap backwards from the end of the gap, using
@@ -2440,11 +2266,9 @@ where
                 {
                     let finalization = self.cache.get_finalization_for(parent_digest).await;
                     let next = (block.height(), block.parent(), V::parent_commitment(&block));
-                    let stored;
-                    (self, stored) = self
+                    (self, _) = self
                         .store_finalization(next.0, &block, finalization, application)
                         .await;
-                    wrote |= stored;
                     debug!(height = %next.0, "repaired block");
                     (height, parent_digest, parent_commitment) = next;
                 } else {
@@ -2478,11 +2302,11 @@ where
         self.floor
             .fetch_finalizations_if_permitted(resolver, missing_items)
             .ignore();
-        (self, wrote)
+        self
     }
 
     /// Buffers a processed height update in memory and metrics. Does NOT sync
-    /// to durable storage. Sync metadata after buffered updates to make them durable.
+    /// to durable storage, which [`Self::settle`] does.
     fn update_processed(
         &mut self,
         processed: Processed,
@@ -2625,8 +2449,8 @@ where
 
     /// Raises the round floor to cover every epoch that ends at or below `anchor`.
     ///
-    /// The block at `anchor` must be processed or stored just above the processed height. The new
-    /// floor is buffered like [`Self::raise_cutoff`].
+    /// The block at `anchor` must be processed or stored just above the processed height. An epoch
+    /// covered for the first time is settled.
     async fn cover_closed_epoch<Buf: Buffer<V>>(
         self: Box<Self>,
         anchor: Height,
@@ -2637,16 +2461,20 @@ where
         let Some(epoch) = closed_epoch(&self.epocher, anchor) else {
             return self;
         };
-        self.raise_cutoff(Cutoff::Epoch(epoch), buffer, application, resolver)
+        let cutoff = Cutoff::Epoch(epoch);
+        if cutoff <= self.floor.cutoff() {
+            return self;
+        }
+        self.raise_cutoff(cutoff, buffer, application, resolver)
+            .await
+            .settle()
             .await
     }
 
     /// Witnesses `round` and raises the processed round floor through it, provided `height` is at
     /// or below the processed height. A newer round replaces the witnessed finalization round.
     ///
-    /// The new floor is buffered in the stream metadata. The caller must sync the stream before
-    /// yielding to the `select_loop!`, so a raised floor is durable before the actor handles its
-    /// next event.
+    /// The new floor is buffered in the stream metadata until [`Self::settle`].
     async fn witness_round<Buf: Buffer<V>>(
         mut self: Box<Self>,
         height: Height,
@@ -2664,6 +2492,9 @@ where
         // epochs are counted as one per block height.
         if let Some(previous) = self.floor.witness(round) {
             let retained = retained_from(&self.epocher, previous, self.view_retention);
+            if self.cache.drops_blocks_below(retained) {
+                self = self.settle().await;
+            }
             self.cache = self.cache.prune_by_view(retained).await;
         }
 
@@ -2671,6 +2502,27 @@ where
         // below it.
         self.raise_cutoff(Cutoff::Round(round), buffer, application, resolver)
             .await
+    }
+
+    /// Witnesses the round of a finalization that arrived for a block. When the block is processed
+    /// already and the round raises the floor, no acknowledgement follows to carry it, so it is
+    /// settled before the actor handles its next event.
+    async fn witness_arrival<Buf: Buffer<V>>(
+        mut self: Box<Self>,
+        height: Height,
+        round: Round,
+        buffer: &mut Buf,
+        application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
+        resolver: &mut impl Resolver<Key = ResolverRequestFor<V>, Subscriber = Annotation>,
+    ) -> Box<Self> {
+        let covered = self.floor.cutoff();
+        self = self
+            .witness_round(height, round, buffer, application, resolver)
+            .await;
+        if self.floor.cutoff() == covered {
+            return self;
+        }
+        self.settle().await
     }
 
     /// Raises the processed round floor to `cutoff`, buffers it in the stream metadata, and prunes
@@ -2702,12 +2554,10 @@ where
             Some(pending) if cutoff.covers(pending.round()) => self.floor.clear_pending(),
             _ => return self,
         }
-        let repaired;
-        (self, repaired) = self.try_repair_gaps(buffer, resolver, application).await;
-        if repaired {
-            self = self.sync_finalized().await;
-        }
-        self.try_dispatch_blocks(application).await
+        self.try_repair_gaps(buffer, resolver, application)
+            .await
+            .try_dispatch_blocks(application)
+            .await
     }
 
     /// Prunes finalized blocks below `height` and finalization certificates below the lower of

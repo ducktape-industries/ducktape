@@ -1,7 +1,8 @@
 //! A node whose state went back to an earlier block than its marshal and its votes had reached. The
 //! marshal hands it every block after its own once more, and the node votes in no epoch before it is
 //! past what it had finalized and what it had voted on. A node that took over a later state is handed
-//! that state's block next, and none between.
+//! that state's block next, and none between. A node whose power was cut keeps every block it took,
+//! and makes the next one on them.
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -255,6 +256,57 @@ fn a_marshal_that_lost_its_stores_goes_on_from_a_state_before_the_epoch_it_was_a
             "the votes of epoch 0 are gone"
         );
         assert_eq!(emptied.processed, Some(2));
+    });
+}
+
+#[test]
+fn a_node_whose_power_was_cut_keeps_every_block_it_took_and_goes_on_from_the_newest() {
+    let took = 2 * EPOCH_LENGTH - 2;
+    let runner = deterministic::Runner::default();
+    let (blocks, left) = runner.start_and_recover(|context| async move {
+        let stores = Stores::alone(NAME, 0);
+        let Running {
+            marshal,
+            mut membership,
+            mut taken,
+            ..
+        } = running(&context, stores, Anchor::Genesis(genesis()), 0).await;
+        seated(&mut membership, &genesis()).await;
+        let mut blocks = vec![genesis()];
+        while blocks.len() as u64 <= took {
+            let (block, ack) = taken.next().await.unwrap();
+            if network().closes_an_epoch(block.height) {
+                seated(&mut membership, &block).await;
+            }
+            if block.height > 0 {
+                blocks.push(Block::clone(&block));
+            }
+            ack.acknowledge();
+        }
+        drop(marshal);
+        blocks
+    });
+    deterministic::Runner::from(left).start(|context| async move {
+        let tip = &blocks[took as usize];
+        let stores = Stores::alone(NAME, tip.height);
+        let Running {
+            marshal,
+            mut membership,
+            mut taken,
+            ..
+        } = running(&context, stores, Anchor::Genesis(genesis()), 1).await;
+        assert_eq!(seated(&mut membership, tip).await, Standing::Validator);
+        let settled = marshal.processed().await;
+        assert_eq!(settled, Some(EPOCH_LENGTH - 1), "the epoch's close");
+        for height in EPOCH_LENGTH..=tip.height {
+            let (block, ack) = taken.next().await.unwrap();
+            assert_eq!(*block, blocks[height as usize]);
+            ack.acknowledge();
+        }
+        let (next, _ack) = taken.next().await.unwrap();
+        assert!(next.links_to(tip.tip()));
+        membership.stop().await;
+        marshal.stop().await;
     });
 }
 

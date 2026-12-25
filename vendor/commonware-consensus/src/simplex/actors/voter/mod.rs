@@ -2767,8 +2767,9 @@ mod tests {
                 _ => panic!("unexpected resolver message"),
             }
 
-            // Restart voter
-            handle.abort();
+            // Stop the voter, which syncs its journal
+            drop(mailbox);
+            handle.await.unwrap();
 
             // Initialize voter actor
             let voter_cfg = Config {
@@ -3006,8 +3007,9 @@ mod tests {
                         }
                     }
                 }
-                handle.abort();
-                assert!(handle.await.is_err());
+                // Stop the voter, which syncs its journal.
+                drop(mailbox);
+                handle.await.unwrap();
 
                 // Apply the restarted voter's resolver messages to resolver state
                 // until every journaled certificate the floor leaves usable has
@@ -3223,7 +3225,9 @@ mod tests {
             )
             .await;
 
-            handle.abort();
+            // Stop the voter, which syncs its journal.
+            drop(mailbox);
+            handle.await.unwrap();
 
             // Restart and inject startup timeout hint from first update.
             let cfg = make_cfg(CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE));
@@ -9535,10 +9539,11 @@ mod tests {
                 "pre-crash voter must reach the propose window for the leader-owned view"
             );
 
-            // Crash: abort the voter. Because `propose` never returned, no
-            // `Notarize` (or any other artifact for the target view) reached
-            // the journal.
-            handle.abort();
+            // Stop the voter, which syncs its journal. Because `propose` never
+            // returned, no `Notarize` (or any other artifact for the target
+            // view) reached the journal.
+            drop(mailbox);
+            handle.await.unwrap();
 
             // Post-restart: install a fresh application that also drops
             // `propose` responses, as an automaton whose build fails or whose
@@ -14134,14 +14139,13 @@ mod tests {
                 }
             }
 
-            // Let journal sync.
-            context.sleep(Duration::from_millis(50)).await;
             while let Some(msg) = batcher_receiver.recv().now_or_never().flatten() {
                 if let batcher::Message::Update { .. } = msg {}
             }
 
-            // Abort first voter.
-            handle.abort();
+            // Stop the first voter, which syncs its journal.
+            drop(mailbox);
+            handle.await.unwrap();
 
             // Second run: replay should process Artifact::Nullify and
             // Artifact::Nullification from journal.
@@ -14577,6 +14581,288 @@ mod tests {
                 Floor::Genesis(mocks::application::genesis::<Sha256>(epoch)),
             )
             .await;
+        });
+    }
+
+    /// A certification that ends once the views have moved to the next journal
+    /// section is journaled beside the notarization it certifies, so a prune takes
+    /// both and the voter starts again.
+    #[test_traced("WARN")]
+    fn test_voter_restart_after_late_certification_was_pruned() {
+        let runner = deterministic::Runner::timed(Duration::from_secs(20));
+        runner.start(|mut context| async move {
+            let n = 5;
+            let quorum = quorum(n);
+            let epoch = Epoch::new(333);
+            let namespace = b"voter_restart_late_certification".to_vec();
+            let Fixture {
+                participants,
+                schemes,
+                ..
+            } = ed25519::fixture(&mut context, &namespace, n);
+            let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
+            let partition = "voter_restart_late_certification".to_string();
+            let genesis = mocks::application::genesis::<Sha256>(epoch);
+            let start = |certifier| VoterFloorStart {
+                partition: partition.clone(),
+                epoch,
+                floor: Floor::Genesis(genesis),
+                skip_budget: u64::MAX,
+                page_cache: page_cache.clone(),
+                certifier,
+            };
+
+            // Notarize the last view of the first section and hold its certification
+            let mut first = context.child("first");
+            let oracle =
+                start_test_network_with_peers(first.child("network"), participants.clone(), true)
+                    .await;
+            let held = View::new(9);
+            let requests = CertificationRequests::default();
+            let (mut mailbox, mut batcher, mut resolver, _relay, _reporter, handle) =
+                start_voter_with_floor(
+                    &mut first,
+                    &oracle,
+                    &participants,
+                    &schemes,
+                    RoundRobin::<Sha256>::default(),
+                    start(hold(held, requests.clone())),
+                )
+                .await;
+            let proposal = Proposal::new(
+                Round::new(epoch, held),
+                View::zero(),
+                Sha256::hash(&[b"late-certification"]),
+            );
+            let (_, notarization) = build_notarization(&schemes, &proposal, quorum);
+            mailbox.recovered(Certificate::Notarization(notarization));
+            let certified = take_certification_request(&context, &requests, held).await;
+
+            // Move to the next section, then let the certification end
+            let (_, nullification) =
+                build_nullification(&schemes, Round::new(epoch, View::new(10)), quorum);
+            mailbox.recovered(Certificate::Nullification(nullification));
+            loop {
+                let message = batcher.recv().await.unwrap();
+                if matches!(message, batcher::Message::Update { current, .. } if current == View::new(11))
+                {
+                    break;
+                }
+            }
+            certified.send(true).unwrap();
+            loop {
+                let message = resolver.recv().await.unwrap();
+                if matches!(message, MailboxMessage::Certified { success: true, .. }) {
+                    break;
+                }
+            }
+
+            // Finalize far enough that the first section is pruned
+            let proposal = Proposal::new(
+                Round::new(epoch, View::new(20)),
+                held,
+                Sha256::hash(&[b"past-the-first-section"]),
+            );
+            let (_, finalization) = build_finalization(&schemes, &proposal, quorum);
+            mailbox.recovered(Certificate::Finalization(finalization));
+            loop {
+                let message = batcher.recv().await.unwrap();
+                if matches!(message, batcher::Message::Update { current, .. } if current == View::new(21))
+                {
+                    break;
+                }
+            }
+            drop(mailbox);
+            handle.await.unwrap();
+
+            // Start again over what the prune left
+            let mut restarted = context.child("restarted");
+            let oracle = start_test_network_with_peers(
+                restarted.child("network"),
+                participants.clone(),
+                true,
+            )
+            .await;
+            let (_mailbox, mut batcher, _resolver, _relay, _reporter, _handle) =
+                start_voter_with_floor(
+                    &mut restarted,
+                    &oracle,
+                    &participants,
+                    &schemes,
+                    RoundRobin::<Sha256>::default(),
+                    start(Certifier::Always),
+                )
+                .await;
+            assert!(matches!(
+                batcher.recv().await.unwrap(),
+                batcher::Message::Update { current, .. } if current == View::new(21)
+            ));
+        });
+    }
+
+    /// A finalization far ahead lets the section with our votes be pruned. It is durable
+    /// before they go, so a voter that crashed right after starts past them and signs none
+    /// of those views again.
+    #[test_traced("WARN")]
+    fn test_voter_prune_waits_for_the_finalization_it_rests_on() {
+        let runner = deterministic::Runner::timed(Duration::from_secs(20));
+        runner.start(|mut context| async move {
+            let n = 5;
+            let quorum = quorum(n);
+            let epoch = Epoch::new(333);
+            let namespace = b"voter_prune_rests_on_finalization".to_vec();
+            let Fixture {
+                participants,
+                schemes,
+                ..
+            } = ed25519::fixture(&mut context, &namespace, n);
+            let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
+            let partition = "voter_prune_rests_on_finalization".to_string();
+            let genesis = mocks::application::genesis::<Sha256>(epoch);
+            let start = || VoterFloorStart {
+                partition: partition.clone(),
+                epoch,
+                floor: Floor::Genesis(genesis),
+                skip_budget: u64::MAX,
+                page_cache: page_cache.clone(),
+                certifier: Certifier::Always,
+            };
+
+            // Vote in the first section
+            let mut first = context.child("first");
+            let oracle =
+                start_test_network_with_peers(first.child("network"), participants.clone(), true)
+                    .await;
+            let (mut mailbox, mut batcher, _resolver, _relay, _reporter, handle) =
+                start_voter_with_floor(
+                    &mut first,
+                    &oracle,
+                    &participants,
+                    &schemes,
+                    RoundRobin::<Sha256>::default(),
+                    start(),
+                )
+                .await;
+            loop {
+                let message = batcher.recv().await.unwrap();
+                if matches!(message, batcher::Message::Constructed(_)) {
+                    break;
+                }
+            }
+
+            // Finalize far ahead, and crash once the first section is gone
+            let proposal = Proposal::new(
+                Round::new(epoch, View::new(200)),
+                View::new(199),
+                Sha256::hash(&[b"far-ahead"]),
+            );
+            let (_, finalization) = build_finalization(&schemes, &proposal, quorum);
+            mailbox.recovered(Certificate::Finalization(finalization));
+            let voted = 0u64.to_be_bytes().to_vec();
+            while context.scan(&partition).await.unwrap().contains(&voted) {
+                reschedule().await;
+            }
+            handle.abort();
+            let _ = handle.await;
+
+            // Start again past the finalization
+            let mut restarted = context.child("restarted");
+            let oracle = start_test_network_with_peers(
+                restarted.child("network"),
+                participants.clone(),
+                true,
+            )
+            .await;
+            let (_mailbox, mut batcher, _resolver, _relay, _reporter, _handle) =
+                start_voter_with_floor(
+                    &mut restarted,
+                    &oracle,
+                    &participants,
+                    &schemes,
+                    RoundRobin::<Sha256>::default(),
+                    start(),
+                )
+                .await;
+            assert!(matches!(
+                batcher.recv().await.unwrap(),
+                batcher::Message::Update { current, .. } if current == View::new(201)
+            ));
+        });
+    }
+
+    /// A voter goes on over a journal that holds a section per view, as an earlier
+    /// release wrote it, and still replays a view's certification after its
+    /// notarization.
+    #[test_traced("WARN")]
+    fn test_voter_goes_on_over_a_section_per_view() {
+        let runner = deterministic::Runner::timed(Duration::from_secs(20));
+        runner.start(|mut context| async move {
+            let n = 5;
+            let quorum = quorum(n);
+            let epoch = Epoch::new(333);
+            let namespace = b"voter_section_per_view".to_vec();
+            let Fixture {
+                participants,
+                schemes,
+                ..
+            } = ed25519::fixture(&mut context, &namespace, n);
+            let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
+            let partition = "voter_section_per_view".to_string();
+            let genesis = mocks::application::genesis::<Sha256>(epoch);
+
+            // An earlier release left the notarization of view 5 in section 5, uncertified
+            let view = View::new(5);
+            let proposal = Proposal::new(
+                Round::new(epoch, view),
+                View::zero(),
+                Sha256::hash(&[b"section-per-view"]),
+            );
+            let (_, notarization) = build_notarization(&schemes, &proposal, quorum);
+            seed_voter_journal_artifacts(
+                context.child("seed"),
+                partition.clone(),
+                page_cache.clone(),
+                &schemes[0],
+                view,
+                vec![Artifact::Notarization(notarization)],
+            )
+            .await;
+
+            // Two starts: the first certifies the view, the second replays both
+            for label in ["certifies", "replays"] {
+                let mut started = context.child("started").with_attribute("run", label);
+                let oracle = start_test_network_with_peers(
+                    started.child("network"),
+                    participants.clone(),
+                    true,
+                )
+                .await;
+                let (mailbox, _batcher, mut resolver, _relay, _reporter, handle) =
+                    start_voter_with_floor(
+                        &mut started,
+                        &oracle,
+                        &participants,
+                        &schemes,
+                        RoundRobin::<Sha256>::default(),
+                        VoterFloorStart {
+                            partition: partition.clone(),
+                            epoch,
+                            floor: Floor::Genesis(genesis),
+                            skip_budget: u64::MAX,
+                            page_cache: page_cache.clone(),
+                            certifier: Certifier::Always,
+                        },
+                    )
+                    .await;
+                loop {
+                    let message = resolver.recv().await.unwrap();
+                    if matches!(message, MailboxMessage::Certified { success: true, .. }) {
+                        break;
+                    }
+                }
+                drop(mailbox);
+                handle.await.unwrap();
+            }
         });
     }
 

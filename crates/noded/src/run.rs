@@ -1029,12 +1029,20 @@ async fn start<E: Context>(
         true => None,
         false => {
             let another_votes = validators.iter().any(|key| *key != identity_key);
+            let kept = kept_to(
+                &network,
+                tip.height,
+                [
+                    history.span().map(|(_, newest)| newest),
+                    activity.held_through_at_open(),
+                ],
+            );
             let stores = match another_votes {
                 true => {
                     let runtime = workspace.runtime_dir();
-                    Stores::given_again(&descriptor.network, tip.height, runtime)
+                    Stores::given_again(&descriptor.network, kept, runtime)
                 }
-                false => Stores::alone(&descriptor.network, tip.height),
+                false => Stores::alone(&descriptor.network, kept),
             };
             let marshal = Marshal::start(
                 context.child("marshal"),
@@ -3358,6 +3366,15 @@ async fn readopted<E: Context>(
     Ok(())
 }
 
+fn kept_to(network: &Network, tip: u64, beside_the_state: [Option<u64>; 2]) -> u64 {
+    let given_again = network.anchor(network.epoch_after(tip));
+    let behind = beside_the_state
+        .into_iter()
+        .flatten()
+        .filter(|height| *height >= given_again);
+    behind.fold(tip, u64::min)
+}
+
 async fn votes_again<E: Context>(
     daemon: &Daemon<E>,
     node: &Node<E>,
@@ -3435,16 +3452,34 @@ fn vouched<E: Context>(writing: &Writing<E>, block: &Block) -> Result<()> {
     })
 }
 
-async fn finalized_by<E: Context>(
-    writing: &mut Writing<E>,
-    block: &Block,
-) -> Result<Option<Certificate>> {
-    let behind = block.height < writing.node.tip()?.height;
-    let consensus = writing.consensus.as_mut().filter(|_| !behind);
-    let Some(consensus) = consensus else {
-        return Ok(None);
-    };
-    Ok(consensus.finalized.certificate(block.height).await)
+async fn finalized_by<E: Context>(writing: &Writing<E>, block: &Block) -> Option<Certificate> {
+    let consensus = writing.consensus.as_ref()?;
+    consensus.finalized.certificate(block.height).await
+}
+
+async fn kept_again<E: Context>(writing: &Writing<E>, block: &Block) -> Result<()> {
+    let certificate = finalized_by(writing, block).await;
+    let daemon = &writing.daemon;
+    let id = block.digest();
+    daemon.votes.applied(id, block.height);
+    daemon
+        .record_unrecorded(&writing.node, block, id, certificate)
+        .await?;
+    listed_again(daemon, block);
+    Ok(())
+}
+
+fn listed_again<E: Context>(daemon: &Daemon<E>, block: &Block) {
+    if !block.carries_only_records() {
+        return;
+    }
+    daemon.activity.offer(crate::activity::Block {
+        height: block.height,
+        time: block.time,
+        records: Vec::new(),
+        refused: Vec::new(),
+        settles: false,
+    });
 }
 
 async fn applied<E: Context>(
@@ -3457,8 +3492,13 @@ async fn applied<E: Context>(
     if writing.past(block) {
         return Ok(Flow::Writing);
     }
+    let before_the_tip = block.height < writing.node.tip()?.height;
+    if before_the_tip {
+        kept_again(writing, block).await?;
+        return Ok(Flow::Writing);
+    }
     vouched(writing, block)?;
-    let certificate = finalized_by(writing, block).await?;
+    let certificate = finalized_by(writing, block).await;
     let opened = match &certificate {
         Some(certificate) => writing.daemon.crosspond.opened_by(block, certificate)?,
         None => None,
@@ -3531,6 +3571,16 @@ async fn applied<E: Context>(
         remember_close(daemon, node, block.height, state_view.clone())?;
     }
     let opening = daemon.network.opens_an_epoch(block.height);
+    let opens_a_close = opened
+        .as_ref()
+        .is_some_and(|(closed, _)| daemon.network.closes_an_epoch(closed.height));
+    let settles = [
+        !block.carries_only_records(),
+        closes,
+        opens_a_close,
+        !consenting,
+    ]
+    .contains(&true);
     if let Some((closed, opened)) = opened {
         keep_change(daemon, node, closed, opened).await;
     }
@@ -3580,6 +3630,7 @@ async fn applied<E: Context>(
                 time: block.time,
                 records,
                 refused,
+                settles,
             });
             (Some(applied), recorded.in_history)
         }
@@ -3587,9 +3638,13 @@ async fn applied<E: Context>(
             let in_history = daemon
                 .record_unrecorded(node, block, id, finalization)
                 .await?;
+            listed_again(daemon, block);
             (None, in_history)
         }
     };
+    if settles {
+        daemon.history.settle()?;
+    }
     if let Some(certificate) = opened_on {
         known::anchored(&workspace, &Anchor::Finalized(certificate))?;
     }
@@ -3764,6 +3819,17 @@ mod tests {
         assert!(!older.contains("corrupt"), "{older}");
         let refused = said(abi::reason::UNAUTHORIZED);
         assert!(!refused.contains("Set the newer"), "{refused}");
+    }
+
+    #[test]
+    fn a_node_is_handed_the_blocks_its_tables_lost_since_the_epoch_opened_once_more() {
+        let network = super::Network { epoch_length: 64 };
+        let kept = |history, activity| super::kept_to(&network, 150, [history, activity]);
+        assert_eq!(kept(Some(150), Some(150)), 150);
+        assert_eq!(kept(Some(140), Some(150)), 140);
+        assert_eq!(kept(Some(150), Some(127)), 127);
+        assert_eq!(kept(Some(126), None), 150, "a state taken over since");
+        assert_eq!(super::kept_to(&network, 127, [Some(126), Some(120)]), 127);
     }
 
     #[test]

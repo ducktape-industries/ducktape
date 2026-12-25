@@ -245,7 +245,8 @@ impl History {
                 batch.delete(change_key(replaced));
             }
             batch.put(change_key(epoch), stored::encode(&kept));
-            history.db.write(batch)
+            history.db.write(batch)?;
+            history.settle()
         })
         .await??;
         self.changed.store(Some(Arc::new(Newest {

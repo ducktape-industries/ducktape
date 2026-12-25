@@ -355,6 +355,10 @@ impl Active {
         Ok(())
     }
 
+    pub fn settle(&self) -> Result<()> {
+        self.rows.settle()
+    }
+
     pub fn prune(&mut self, to: u64) {
         self.bits.prune(to);
     }

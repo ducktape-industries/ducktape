@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use borsh::{BorshDeserialize, BorshSerialize};
 
-use fluent31::{Compression, Db, Options, Snapshot, WriteBatch};
+use fluent31::{Compression, Db, Options, Snapshot, SyncMode, WriteBatch};
 use stored::Stored;
 
 use crate::{Error, LOCAL, Pending, Result, Slot, Tuning, Writes};
@@ -219,6 +219,7 @@ impl Storage {
             max_value_size: usize::MAX,
             max_txn_write_bytes: usize::MAX,
             compression: Compression::Lz4,
+            sync: SyncMode::Never,
             ..Options::default()
         };
         Ok(Storage {
@@ -232,6 +233,15 @@ impl Storage {
 
     fn db(&self) -> &Db {
         &self.reads.db
+    }
+
+    fn write_durably(&self, batch: WriteBatch) -> Result<()> {
+        self.db().write(batch)?;
+        self.settle()
+    }
+
+    pub(crate) fn settle(&self) -> Result<()> {
+        Ok(self.db().sync_wal()?)
     }
 
     pub fn commit(&self, height: u64, writes: &Writes) -> Result<()> {
@@ -256,7 +266,7 @@ impl Storage {
         batch.put(TOTALS_AT, abi::encode(&height));
         batch.put(HEIGHT, abi::encode(&height));
         batch.put(PENDING, stored::encode(&Pending::of(height, writes)));
-        self.db().write(batch)?;
+        self.write_durably(batch)?;
         now.follow(meanwhile);
         Ok(())
     }
@@ -301,14 +311,11 @@ impl Storage {
     }
 
     pub(crate) fn write_rows(&self, change: Change) -> Result<()> {
-        let mut batch = WriteBatch::new();
-        for key in change.deletes {
-            batch.delete(key);
-        }
-        for (key, value) in change.puts {
-            batch.put(key, value);
-        }
-        Ok(self.db().write(batch)?)
+        self.write_durably(change.batch())
+    }
+
+    pub(crate) fn write_rebuildable(&self, change: Change) -> Result<()> {
+        Ok(self.db().write(change.batch())?)
     }
 
     pub(crate) fn delete_rows(&self, from: &[u8], to: &[u8]) -> Result<()> {
@@ -328,7 +335,7 @@ impl Storage {
                 self.db().write(full)?;
             }
         }
-        Ok(self.db().write(batch)?)
+        self.write_durably(batch)
     }
 
     pub fn fork_to(&self, dest: &Path, name: &str) -> Result<()> {
@@ -342,7 +349,7 @@ impl Storage {
     pub fn clear_pending(&self) -> Result<()> {
         let mut batch = WriteBatch::new();
         batch.delete(PENDING);
-        Ok(self.db().write(batch)?)
+        self.write_durably(batch)
     }
 
     pub fn clear(&self, program: &str) -> Result<()> {
@@ -367,14 +374,14 @@ impl Storage {
         batch.delete(TOTALS_AT);
         batch.delete(HEIGHT);
         batch.delete(PENDING);
-        Ok(self.db().write(batch)?)
+        self.write_durably(batch)
     }
 
     pub(crate) fn mark(&self, height: u64) -> Result<()> {
         let mut batch = WriteBatch::new();
         batch.put(TOTALS_AT, abi::encode(&height));
         batch.put(HEIGHT, abi::encode(&height));
-        Ok(self.db().write(batch)?)
+        self.write_durably(batch)
     }
 
     pub fn clear_local(&self) -> Result<()> {
@@ -392,7 +399,7 @@ impl Storage {
         if batch.is_empty() {
             return Ok(());
         }
-        Ok(self.db().write(batch)?)
+        self.write_durably(batch)
     }
 }
 
@@ -416,6 +423,17 @@ impl Change {
             puts: Vec::new(),
             deletes,
         }
+    }
+
+    fn batch(self) -> WriteBatch {
+        let mut batch = WriteBatch::new();
+        for key in self.deletes {
+            batch.delete(key);
+        }
+        for (key, value) in self.puts {
+            batch.put(key, value);
+        }
+        batch
     }
 }
 

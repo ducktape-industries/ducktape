@@ -66,6 +66,7 @@ changing what is built.
 | `linux-aarch64` | a compute machine, built the same way against glibc 2.28 (`<toolchain>/bin/aarch64-linux-gnu.2.28-cc`) | `ducktape-linux-aarch64`, `halo-linux-aarch64` and `ducktape-found-linux-aarch64`, each with its `.sha256` |
 | `macos-aarch64` | a Mac: a compute run confined by Seatbelt, wanting `mac-release` for stable and `mac-development` for development, so no stable waits behind a development build | `ducktape-macos-aarch64`, `halo-macos-aarch64` and `ducktape-found-macos-aarch64`, each with its `.sha256` |
 | `founds` | a compute slot labelled `udp`, whose sandbox gives a run UDP and Unix sockets of its own, and `after-landing` | nothing: it passes when `linux-x86_64`'s `ducktape` and `ducktape-found` found a network from the pack of `programs` to its end, answering the model account with `later` (`ducktape-found` ends 0) |
+| `cost` (stable only) | a compute slot labelled `udp` and `after-landing`, so no landing waits behind it | `out/costs.json` beside its log in files: what each stable release so far spends while nobody uses it, this one last (§ What a release costs). `mirror` does not need it, so it never holds a release back |
 | `mirror` | the signer (63), app `ops/signer/ducktape-mirror.sh` | uploads to R2 under `ducktape/`: both packs, each binary and its `.sha256`, `release.signed.json`, then `release.json` |
 
 The four Linux checks that build, and `programs`, want `after-landing`, the label of machines the merge line does not use ([`../README.md`](../README.md) § Develop), so no landing waits behind a release. A compute slot takes another account's run only once the placement ACL or the validators' vote placed it (a slot a node's owner places takes the owner's runs alone), so what validators and every downloader run is built on a machine the network admitted.
@@ -271,6 +272,14 @@ A network's move to a new core follows `node-roll/README.md`: what is published,
   founding grow with cores. What the node writes is counted over the whole run and not over `--seconds`, since it
   swings more than twofold from one half minute to the next. A Mac answers with its own counts (`proc_pid_rusage`): what it calls the footprint
   stands for own memory, and it tells no mapped files.
+- The stable release's `cost` check does this for every release: `release-ducktape.sh cost` measures the binaries and
+  the pack that release built on four cores, with `cost.py --releases FILE`, where `FILE` is the JSON list of the
+  releases measured before. This one joins the list, and the check's log shows one line a release (the node's CPU,
+  memory and the gigabytes it writes to its disk a day, a halo's CPU and memory, the bytes of a coordinator's link) and
+  then this release beside the last one measured on the same processor, cores and filesystem, since the three move the
+  numbers. `earlier-costs.py` finds the list: it asks the node the run reaches for the newest `cost` check of the
+  repository's `stable` dispatches that passed and reads what that check kept. The workflow's `COSTS_*` name the
+  programs, the repository and the dispatch it asks about.
 
 ## The tests' disk
 

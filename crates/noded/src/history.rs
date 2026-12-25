@@ -62,7 +62,7 @@ impl History {
 
     fn read(dir: &Path) -> Result<History> {
         let options = || Options {
-            sync: SyncMode::Always,
+            sync: SyncMode::Never,
             wasm_enabled: false,
             compression: Compression::Lz4,
             max_key_size: usize::MAX,
@@ -85,6 +85,10 @@ impl History {
 
     pub(crate) fn close(&self) -> Result<()> {
         Ok(self.db.flush()?)
+    }
+
+    pub(crate) fn settle(&self) -> Result<()> {
+        Ok(self.db.sync()?)
     }
 
     pub(crate) fn has(&self, height: u64) -> Result<bool> {

@@ -36,6 +36,14 @@ COLUMNS = {
     "start_cpu_s": "CPU to come up, s",
     "disk_kb_per_s": "written, KB a second",
 }
+OF_A_RELEASE = {
+    "node, CPU %": lambda record: record["rows"]["node, founded"]["cpu_percent"],
+    "node, MB": lambda record: record["rows"]["node, founded"]["own_mb"],
+    "node, GB written a day": lambda record: gb_a_day(record),
+    "halo, CPU %": lambda record: record["rows"]["that halo, started again"]["cpu_percent"],
+    "halo, MB": lambda record: record["rows"]["that halo, started again"]["own_mb"],
+    "a coordinator's link, bytes a second": lambda record: record["relay"]["bytes_a_second_a_link"],
+}
 
 
 def said(*command, **kept):
@@ -291,6 +299,10 @@ def measured(release, home, seconds, settle, links):
     return rows, relay, programs
 
 
+def gb_a_day(record):
+    return record["rows"]["node, founded"]["disk_kb_per_s"] * 1024 * 86400 / 1e9
+
+
 def table(record, against):
     named = [name for name in COLUMNS if any(name in row for row in record["rows"].values())]
     lines = ["| | " + " | ".join(COLUMNS[name] for name in named) + " |", "|---" * (len(named) + 1) + "|"]
@@ -298,6 +310,8 @@ def table(record, against):
         was = against["rows"].get(what, {}) if against else {}
         cells = [f"{was[name]:g} → {row[name]:g}" if name in was else f"{row.get(name, '')}" for name in named]
         lines.append(f"| {what} | " + " | ".join(cells) + " |")
+    was = f"{gb_a_day(against):.1f} → " if against else ""
+    lines += ["", f"A node nobody uses writes {was}{gb_a_day(record):.1f} GB to its disk a day."]
     lines += ["", "| a coordinator's link | |", "|---|---|"]
     for name, value in record["relay"].items():
         was = f"{against['relay'][name]:g} → " if against else ""
@@ -305,11 +319,34 @@ def table(record, against):
     return "\n".join(lines)
 
 
+def listed(releases):
+    lines = ["| release | " + " | ".join(OF_A_RELEASE) + " | machine |", "|---" * (len(OF_A_RELEASE) + 2) + "|"]
+    for record in releases:
+        cells = [f"{read(record):.4g}" for read in OF_A_RELEASE.values()]
+        lines.append(f"| {record['version']} | " + " | ".join(cells) + f" | {record['machine']} |")
+    return "\n".join(lines)
+
+
+def joined(releases, record):
+    same = [one for one in releases if one["machine"] == record["machine"]]
+    return [*releases, record], same[-1] if same else None
+
+
+def machine(scratch):
+    usable = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+    if sys.platform == "darwin":
+        return f"{said('sysctl', '-n', 'machdep.cpu.brand_string').strip()}, {usable} cores, macOS"
+    model = re.search(r"^model name\s*:\s*(.+)", Path("/proc/cpuinfo").read_text(), re.M)
+    processor = model[1] if model else platform.machine()
+    return f"{processor}, {usable} cores, {said('stat', '-f', '-c', '%T', scratch).strip()}"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("release", help="stable, development, or a folder holding ducktape, halo, ducktape-found and programs/")
     parser.add_argument("--keep", type=Path, help="write the measurement here as JSON")
     parser.add_argument("--against", type=Path, help="an earlier measurement kept so, shown beside this one")
+    parser.add_argument("--releases", type=Path, help="the releases measured before, a JSON list this one joins")
     parser.add_argument("--seconds", type=int, default=120, help="how long each part is measured")
     parser.add_argument("--settle", type=int, default=60, help="how long each part is left alone first")
     parser.add_argument("--links", type=int, default=8, help="how many more halos the coordinator holds")
@@ -323,10 +360,10 @@ def main():
             published(asked.release, release)
         rows, relay, programs = measured(release.resolve(), scratch.resolve(), asked.seconds, asked.settle, asked.links)
         version = said(release.resolve() / "ducktape", "--version").strip()
-    usable = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+        on = machine(scratch)
     record = {
         "version": version,
-        "machine": f"{platform.system()} {platform.machine()}, {usable} cores",
+        "machine": on,
         "programs": programs,
         "rows": rows,
         "relay": relay,
@@ -334,8 +371,15 @@ def main():
     if asked.keep:
         asked.keep.write_text(json.dumps(record, indent=1) + "\n")
     against = json.loads(asked.against.read_text()) if asked.against else None
-    print(f"{version}, {record['machine']}; placed: {', '.join(programs)}\n")
+    if asked.releases:
+        releases, beside = joined(json.loads(asked.releases.read_text()), record)
+        against = against or beside
+        asked.releases.write_text(json.dumps(releases, indent=1) + "\n")
+        print(f"{listed(releases)}\n")
+    print(f"{version}, {on}; placed: {', '.join(programs)}")
+    print(f"beside {against['version']}\n" if against else "")
     print(table(record, against))
 
 
-main()
+if __name__ == "__main__":
+    main()

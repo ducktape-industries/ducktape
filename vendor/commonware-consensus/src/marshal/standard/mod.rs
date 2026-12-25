@@ -287,6 +287,7 @@ mod tests {
                 }
                 assert_eq!(counter.count(), 3, "{kind:?} ancestry hashing");
                 assert_eq!(setup.application.pending_ack_heights().len(), 3);
+                harness::settle(&marshal).await;
                 drop(marshal);
                 setup.crash().await;
 
@@ -1187,7 +1188,13 @@ mod tests {
             // The digest cache sync and the block archive sync completed before the crash.
             let storage = context.child("storage");
             let cache = init_seed_cache(storage.child("cache"), PARTITION_PREFIX).await;
-            drop(cache.put_finalization(round, digest, &finalization).await);
+            drop(
+                cache
+                    .put_finalization(round, digest, &finalization)
+                    .await
+                    .sync_certificates()
+                    .await,
+            );
             seed_inconsistent_restart_state(
                 storage,
                 PARTITION_PREFIX,
@@ -2172,7 +2179,11 @@ mod tests {
                     (),
                 )
                 .await;
-                let _mgr = mgr.put_finalization(round, digest, &finalization).await;
+                let _mgr = mgr
+                    .put_finalization(round, digest, &finalization)
+                    .await
+                    .sync_certificates()
+                    .await;
             }
 
             let mgr =
@@ -2295,6 +2306,8 @@ mod tests {
                 .await;
                 let _mgr = mgr
                     .put_finalization(far_round, far.digest(), &far_finalization)
+                    .await
+                    .sync_certificates()
                     .await;
             }
 
@@ -2314,10 +2327,11 @@ mod tests {
                 &schemes,
                 QUORUM,
             );
-            let (mgr, synced) = mgr
+            let mgr = mgr
                 .put_notarization(old_round, old.digest(), &notarization)
+                .await
+                .sync_certificates()
                 .await;
-            synced.await.expect("notarization must sync");
             assert!(mgr.get_notarization(old_round).await.is_some());
             assert_eq!(opened_cache_epochs(&context, "reopen"), vec![10, 64]);
             drop(mgr);
@@ -2399,7 +2413,11 @@ mod tests {
                         (),
                     )
                     .await;
-                    let _mgr = mgr.put_finalization(round, digest, &finalization).await;
+                    let _mgr = mgr
+                        .put_finalization(round, digest, &finalization)
+                        .await
+                        .sync_certificates()
+                        .await;
                 }
 
                 // Simulate a destroy cut that leaves one finalizations partition. A cut
@@ -2510,6 +2528,8 @@ mod tests {
                     )
                     .await
                     .put_finalization(round, digest, &finalization)
+                    .await
+                    .sync_certificates()
                     .await;
 
                     // A storage failure is fatal to the cache, so the prune is stopped by
@@ -2562,59 +2582,6 @@ mod tests {
         // Destroying the epoch removes the partitions of each of its archives, so the prune
         // can stop at least once before each.
         assert!(interrupted >= partitions.len() as u64, "{interrupted}");
-    }
-
-    // The certify barrier folds in notarization durability via
-    // `start_sync_notarizations`: the handle it returns covers a notarization
-    // write accepted earlier (whose own handle was dropped unawaited), so
-    // awaiting the barrier guarantees the certificate is recoverable.
-    #[test_traced("WARN")]
-    fn test_cache_start_sync_notarizations_covers_prior_write() {
-        let executor = deterministic::Runner::timed(Duration::from_secs(10));
-        executor.start(|mut context| async move {
-            let Fixture { schemes, .. } =
-                bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
-            let prefix = "test-cache-notarizations";
-            let make_cfg = || cache::Config {
-                partition_prefix: prefix.to_string(),
-                prunable_items_per_section: NZU64!(10),
-                replay_buffer: NonZeroUsize::new(1024).unwrap(),
-                key_write_buffer: NonZeroUsize::new(1024).unwrap(),
-                value_write_buffer: NonZeroUsize::new(1024).unwrap(),
-                key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
-            };
-
-            let block = make_raw_block(Sha256::hash(&[b""]), Height::new(1), 100);
-            let digest = block.digest();
-            let round = Round::new(Epoch::zero(), View::new(1));
-            let notarization = StandardHarness::make_notarization(
-                Proposal::new(round, View::zero(), block.digest()),
-                &schemes,
-                QUORUM,
-            );
-
-            {
-                let mgr = cache::Manager::<_, Standard<B>, S>::init(
-                    context.child("write"),
-                    make_cfg(),
-                    (),
-                )
-                .await;
-                let (mgr, handle) = mgr.put_notarization(round, digest, &notarization).await;
-                drop(handle);
-                let (_mgr, sync) = mgr.start_sync_notarizations(round).await;
-                sync.await.expect("failed to sync notarizations");
-            }
-
-            let mgr =
-                cache::Manager::<_, Standard<B>, S>::init(context.child("read"), make_cfg(), ())
-                    .await;
-            let mgr = mgr.load_persisted_epochs().await;
-            assert!(
-                mgr.get_notarization(round).await.is_some(),
-                "notarization covered by the barrier must be durable"
-            );
-        });
     }
 
     #[test_traced("WARN")]
@@ -6532,68 +6499,6 @@ mod tests {
         });
     }
 
-    // A notarization's durable sync is observed by the actor's sync pool rather than
-    // a consensus caller. The fatal policy must still apply: a sync failure panics
-    // the actor instead of being silently swallowed.
-    #[test_traced("WARN")]
-    #[should_panic(expected = "failed to sync notarization")]
-    fn test_notarization_sync_failure_panics() {
-        let runner = deterministic::Runner::timed(Duration::from_secs(30));
-        runner.start(|mut context| async move {
-            let Fixture {
-                participants,
-                schemes,
-                ..
-            } = bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
-            let mut oracle = setup_network_with_participants(
-                context.child("network"),
-                NZUsize!(1),
-                participants.clone(),
-                1024 * 1024,
-            )
-            .await;
-            let me = participants[0].clone();
-
-            let application = Application::<B>::manual_ack();
-            let setup = StandardHarness::setup_validator_with(
-                context.child("validator").with_attribute("index", 0),
-                &mut oracle,
-                me,
-                ConstantProvider::new(schemes[0].clone()),
-                NZUsize!(1),
-                application.clone(),
-            )
-            .await;
-            let mut mailbox = setup.mailbox;
-            assert_eq!(application.acknowledged().await, Height::zero());
-            context.sleep(Duration::from_millis(10)).await;
-
-            context.storage_fault_config().write().sync_rate = Some(probability!(1.0));
-
-            let genesis = make_raw_block(Sha256::hash(&[b""]), Height::zero(), 0);
-            let round = Round::new(Epoch::zero(), View::new(1));
-            let block = B::new::<Sha256>(
-                Ctx {
-                    round,
-                    leader: default_leader(),
-                    parent: (View::zero(), genesis.digest()),
-                },
-                genesis.digest(),
-                Height::new(1),
-                100,
-            );
-            let notarization = StandardHarness::make_notarization(
-                Proposal::new(round, View::zero(), block.digest()),
-                &schemes,
-                QUORUM,
-            );
-            StandardHarness::report_notarization(&mut mailbox, notarization).await;
-
-            // The failure surfaces asynchronously when the pool observes the sync.
-            context.sleep(Duration::from_secs(5)).await;
-        });
-    }
-
     // Archive read failures are fatal to the actor: a digest lookup whose read
     // fails panics, and `None` is reserved for a block the archive does not hold.
     #[test_traced("WARN")]
@@ -7298,6 +7203,8 @@ mod tests {
                 delivery.await.expect("normal block should be delivered"),
                 Height::new(1)
             );
+
+            harness::settle(&mailbox).await;
 
             // Drop the application first; the pending acknowledgement must stop marshal cleanly.
             application_handle.abort();
@@ -9318,6 +9225,7 @@ mod tests {
                 block.digest()
             );
 
+            harness::settle(&mailbox).await;
             actor_handle.abort();
             drop(mailbox);
             (verifier, block, finalization)
@@ -9338,12 +9246,12 @@ mod tests {
             let recovered_block = mailbox
                 .get_block(Height::new(1))
                 .await
-                .expect("delivered finalized block must be durable");
+                .expect("settled finalized block must be durable");
             assert_eq!(recovered_block.digest(), block.digest());
             let recovered_finalization = mailbox
                 .get_finalization(Height::new(1))
                 .await
-                .expect("delivered finalization must be durable");
+                .expect("settled finalization must be durable");
             assert_eq!(recovered_finalization.proposal, finalization.proposal);
         });
     }
@@ -10159,6 +10067,7 @@ mod tests {
                 Some((Height::new(1), block.digest()))
             );
 
+            harness::settle(&mailbox).await;
             actor_handle.abort();
             let _ = actor_handle.await;
             drop(mailbox);
@@ -10782,89 +10691,6 @@ mod tests {
         });
     }
 
-    /// Regression: application delivery of a finalized block must only happen
-    /// after the finalized archives are durably synced. Otherwise a crash after
-    /// the application observes the block, but before it acknowledges it, can
-    /// expose derived state ahead of marshal's height-indexed finalization.
-    #[test_traced("WARN")]
-    fn test_standard_dispatches_finalized_blocks_after_sync() {
-        let runner = deterministic::Runner::timed(Duration::from_secs(30));
-        runner.start(|mut context| async move {
-            let Fixture {
-                participants,
-                schemes,
-                ..
-            } = bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
-            let me = participants[0].clone();
-            let partition_prefix = format!("validator-{me}");
-            let round = Round::new(Epoch::zero(), View::new(1));
-            let block = make_raw_block(Sha256::hash(&[b""]), Height::new(1), 100);
-            let finalization = StandardHarness::make_finalization(
-                Proposal::new(round, View::zero(), block.digest()),
-                &schemes,
-                QUORUM,
-            );
-
-            let (application, started) = HoldingBlockReporter::new_after(Height::zero());
-            let (mut mailbox, _buffer, _resolver, actor_handle) = start_standard_actor(
-                context.child("validator").with_attribute("index", 0),
-                &partition_prefix,
-                ConstantProvider::new(schemes[0].clone()),
-                application,
-                Some(RecordingBuffer::default()),
-                Start::Genesis(StandardHarness::genesis_block(NUM_VALIDATORS as u16)),
-            )
-            .await;
-
-            assert!(mailbox.verified(round, ready(block.clone())).await);
-            StandardHarness::report_finalization(&mut mailbox, finalization).await;
-
-            select! {
-                height = started => {
-                    assert_eq!(
-                        height.expect("delivery signal missing"),
-                        Height::new(1),
-                        "application should observe the first finalized block"
-                    );
-                },
-                _ = context.sleep(Duration::from_secs(5)) => {
-                    panic!("application should observe block delivery promptly");
-                },
-            }
-
-            actor_handle.abort();
-            let _ = actor_handle.await;
-            drop(mailbox);
-
-            let (mailbox, _buffer, _resolver, _actor_handle) = start_standard_actor(
-                context
-                    .child("validator_restart")
-                    .with_attribute("index", 0),
-                &partition_prefix,
-                ConstantProvider::new(schemes[0].clone()),
-                Application::<B>::manual_ack(),
-                Some(RecordingBuffer::default()),
-                Start::Genesis(StandardHarness::genesis_block(NUM_VALIDATORS as u16)),
-            )
-            .await;
-
-            let recovered = mailbox
-                .get_block(Height::new(1))
-                .await
-                .expect("finalized block must be durable before delivery");
-            assert_eq!(
-                recovered.digest(),
-                block.digest(),
-                "restart should recover the delivered finalized block by height"
-            );
-            assert_eq!(
-                mailbox.get_info(Identifier::Latest).await,
-                Some((Height::new(1), block.digest())),
-                "the delivered finalization must survive restart in the height archive"
-            );
-        });
-    }
-
     /// A finalized-store wrapper that delays durability by `pace` of
     /// deterministic time to model a slow sync: `sync` blocks the caller for
     /// the pace, while `start_sync` returns immediately with a handle that
@@ -11313,33 +11139,22 @@ mod tests {
         });
     }
 
-    /// A slow finalized-archive sync must not block the marshal mailbox.
-    ///
-    /// Processing a finalization requires making the finalized archives
-    /// durable before the block is dispatched to the application, but the
-    /// sync itself must not serialize unrelated mailbox traffic: a
-    /// `get_verified` (a pure prunable-cache read) issued while the sync is in
-    /// flight must be answered immediately.
-    ///
-    /// Paces both finalized stores so sync completion takes 100ms of
-    /// deterministic time, processes a finalization, issues `get_verified` 1ms
-    /// later, and asserts that (1) the read is served while the sync is still
-    /// in flight and (2) the finalized block reaches the application only
-    /// after the paced sync completes (the durability barrier).
+    /// Neither a finalized block's delivery nor the mailbox waits for the finalized archives'
+    /// disk: only [`Actor::settle`] syncs them, and nothing settles a block inside an epoch.
     #[test_traced("WARN")]
-    fn test_standard_finalization_sync_does_not_block_mailbox() {
-        const PACE: Duration = Duration::from_millis(100);
-        let runner = deterministic::Runner::timed(Duration::from_secs(30));
+    fn test_standard_dispatch_does_not_wait_for_finalized_sync() {
+        const PACE: Duration = Duration::from_secs(20);
+        let runner = deterministic::Runner::timed(Duration::from_secs(120));
         runner.start(|mut context| async move {
             let Fixture { schemes, .. } =
                 bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
             let config = test_config(
-                "paced-finalized-sync",
+                "unsynced-dispatch",
                 ConstantProvider::new(schemes[0].clone()),
                 NZUsize!(1),
             );
             let (finalizations_by_height, finalized_blocks) =
-                paced_finalized_stores(&context, "paced-finalized-sync", PACE).await;
+                paced_finalized_stores(&context, "unsynced-dispatch", PACE).await;
             let (actor, mut mailbox, _) = Actor::init(
                 context.child("actor"),
                 finalizations_by_height,
@@ -11352,413 +11167,137 @@ mod tests {
             let _actor_handle =
                 actor.start_unbuffered(application.clone(), (resolver_rx, resolver));
 
-            // Wait for the genesis block to flow through dispatch so the ack
-            // pipeline is idle before the measurement starts.
-            wait_until(
-                &context,
-                Duration::from_secs(1),
-                "genesis dispatched",
-                || application.blocks().contains_key(&Height::zero()),
-            )
-            .await;
-
-            // Store a verified block for round 1 in the (unpaced) prunable cache.
-            let genesis = StandardHarness::genesis_block(NUM_VALIDATORS as u16);
-            let round = Round::new(Epoch::zero(), View::new(1));
-            let block = make_raw_block(genesis.digest(), Height::new(1), 100);
-            assert!(mailbox.verified(round, ready(block.clone())).await);
-
-            // Report the finalization: the actor buffers the block into the
-            // finalized archives and starts the paced 100ms sync.
-            let finalization = StandardHarness::make_finalization(
-                Proposal::new(round, View::zero(), block.digest()),
-                &schemes,
-                QUORUM,
-            );
-            let finalized_at = context.current();
-            StandardHarness::report_finalization(&mut mailbox, finalization).await;
-
-            // Issue a get_verified 1ms later: it must not queue behind the sync.
-            context.sleep(Duration::from_millis(1)).await;
-            let requested_at = context.current();
-            let verified = mailbox.get_verified(round).await;
-            let elapsed = context
-                .current()
-                .duration_since(requested_at)
-                .expect("time went backwards");
-            assert_eq!(
-                verified.expect("verified block missing").digest(),
-                block.digest()
-            );
-            tracing::info!(?elapsed, "get_verified answered");
-            assert!(
-                elapsed < Duration::from_millis(5),
-                "get_verified queued behind the finalized-archive sync: took {elapsed:?}"
-            );
-
-            // Durability barrier: the finalized block must not reach the
-            // application until the paced sync completes.
-            assert!(
-                !application.blocks().contains_key(&Height::new(1)),
-                "block dispatched before the finalized archives were durable"
-            );
-            context.sleep(Duration::from_millis(90)).await;
-            assert!(
-                !application.blocks().contains_key(&Height::new(1)),
-                "block dispatched before the finalized archives were durable"
-            );
-            wait_until(
-                &context,
-                Duration::from_millis(50),
-                "finalized block dispatched",
-                || application.blocks().contains_key(&Height::new(1)),
-            )
-            .await;
-            let dispatched = context
-                .current()
-                .duration_since(finalized_at)
-                .expect("time went backwards");
-            tracing::info!(?dispatched, "finalized block dispatched");
-            assert!(
-                dispatched >= PACE,
-                "block dispatched before the paced sync completed: {dispatched:?}"
-            );
-        });
-    }
-
-    /// A buffered finalized-archive write must freeze dispatch even when a
-    /// stale floor anchor triggers dispatch before the batch's sync starts.
-    ///
-    /// Within one resolver batch, a repair delivery can buffer a block at the
-    /// dispatch frontier and a later delivery can resolve a pending floor
-    /// anchor whose height is at or below the processed height. That anchor
-    /// path calls `try_dispatch_blocks` mid-batch, before the batch-end
-    /// `start_finalized_sync` runs, so dispatch must be gated by the write
-    /// itself (via `DispatchGate::defer`) rather than by a started sync.
-    /// Without the gate, the frontier block reaches the application while its
-    /// archive write is still buffered, and a crash after the application ack
-    /// could durably advance the processed floor past a lost write.
-    ///
-    /// The stale anchor models adversarial input: a verified finalization at
-    /// a round above the round floor naming a block marshal never stored at a
-    /// height it already processed. Marshal cannot cross-check certificates
-    /// against each other, so it must stay crash-safe when one lands in
-    /// `apply_floor`'s stale-anchor branch.
-    ///
-    /// The two repair blocks are delivered in ascending height order, so the
-    /// batch entry must keep the lowest written height. Tracking the latest
-    /// write instead would leave the gate above the first block and let it
-    /// dispatch non-durably.
-    #[test_traced("WARN")]
-    fn test_standard_stale_floor_anchor_holds_dispatch_until_durable() {
-        const PACE: Duration = Duration::from_millis(100);
-        let runner = deterministic::Runner::timed(Duration::from_secs(30));
-        runner.start(|mut context| async move {
-            let Fixture { schemes, .. } =
-                bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
-            let config = test_config(
-                "stale-floor-anchor",
-                ConstantProvider::new(schemes[0].clone()),
-                NZUsize!(4),
-            );
-            let (finalizations_by_height, finalized_blocks) =
-                paced_finalized_stores(&context, "stale-floor-anchor", PACE).await;
-            let (actor, mut mailbox, _) = Actor::init(
-                context.child("actor"),
-                finalizations_by_height,
-                finalized_blocks,
-                config,
-            )
-            .await;
-            let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
-            let application = Application::<B>::default();
-            let _actor_handle =
-                actor.start_unbuffered(application.clone(), (resolver_rx, resolver.clone()));
-
-            // Finalize block 1 and wait until the application has acknowledged
-            // it, so the processed height reaches the anchor height below.
-            let genesis = StandardHarness::genesis_block(NUM_VALIDATORS as u16);
-            let round = Round::new(Epoch::zero(), View::new(1));
-            let block = make_raw_block(genesis.digest(), Height::new(1), 100);
-            assert!(mailbox.verified(round, ready(block.clone())).await);
-            let finalization = StandardHarness::make_finalization(
-                Proposal::new(round, View::zero(), block.digest()),
-                &schemes,
-                QUORUM,
-            );
-            StandardHarness::report_finalization(&mut mailbox, finalization).await;
-            wait_until(
-                &context,
-                Duration::from_secs(5),
-                "block 1 processed",
-                || parse_processed_height(&context.encode()) == Some(1),
-            )
-            .await;
-
-            // Install a pending floor anchor for a forked block at height 1:
-            // a valid certificate at a round above the round floor whose block
-            // is unknown locally, so marshal fetches it. Its height (at or
-            // below the processed height) routes the arriving anchor into the
-            // stale-anchor branch.
-            let fork = make_raw_block(genesis.digest(), Height::new(1), 999);
-            let fork_finalization = StandardHarness::make_finalization(
-                Proposal::new(
-                    Round::new(Epoch::zero(), View::new(5)),
-                    View::new(4),
-                    fork.digest(),
-                ),
-                &schemes,
-                QUORUM,
-            );
-            mailbox.set_floor(fork_finalization);
-            wait_until(&context, Duration::from_secs(5), "anchor fetch", || {
-                resolver.fetches().iter().any(|fetch| {
-                    matches!(
-                        fetch.key,
-                        handler::Key::Block(commitment)
-                            if commitment == fork.digest()
-                    )
-                })
+            // Height zero opens the epoch, so it is settled before it is dispatched
+            wait_until(&context, 3 * PACE, "genesis dispatched", || {
+                application.blocks().contains_key(&Height::zero())
             })
             .await;
-            let anchor_fetch = resolver
-                .fetches()
-                .into_iter()
-                .find(|fetch| {
-                    matches!(
-                        fetch.key,
-                        handler::Key::Block(commitment)
-                            if commitment == fork.digest()
-                    )
-                })
-                .expect("anchor fetch missing");
 
-            // Enqueue all deliveries back-to-back (no intervening await) so
-            // the actor drains them in a single resolver batch: two repair
-            // blocks at and above the dispatch frontier (buffered
-            // finalized-archive writes, ascending), then the stale floor
-            // anchor.
-            let next = make_raw_block(block.digest(), Height::new(2), 200);
-            let (next_response, next_response_rx) = oneshot::channel();
-            assert!(
-                resolver
-                    .enqueue(handler::Message::Deliver {
-                        delivery: Delivery {
-                            key: handler::Key::Block(next.digest()),
-                            subscribers: NonEmptyVec::new((
-                                handler::Annotation::Finalized(handler::Finalized::ByHeight {
-                                    height: Height::new(2),
-                                }),
-                                tracing::Span::none(),
-                            )),
-                        },
-                        value: next.encode(),
-                        response: next_response,
-                    })
-                    .accepted()
+            let started = context.current();
+            let genesis = StandardHarness::genesis_block(NUM_VALIDATORS as u16);
+            let round = Round::new(Epoch::zero(), View::new(1));
+            let block = make_raw_block(genesis.digest(), Height::new(1), 100);
+            assert!(mailbox.verified(round, ready(block.clone())).await);
+            let finalization = StandardHarness::make_finalization(
+                Proposal::new(round, View::zero(), block.digest()),
+                &schemes,
+                QUORUM,
             );
-            let above = make_raw_block(next.digest(), Height::new(3), 300);
-            let (above_response, above_response_rx) = oneshot::channel();
-            assert!(
-                resolver
-                    .enqueue(handler::Message::Deliver {
-                        delivery: Delivery {
-                            key: handler::Key::Block(above.digest()),
-                            subscribers: NonEmptyVec::new((
-                                handler::Annotation::Finalized(handler::Finalized::ByHeight {
-                                    height: Height::new(3),
-                                }),
-                                tracing::Span::none(),
-                            )),
-                        },
-                        value: above.encode(),
-                        response: above_response,
-                    })
-                    .accepted()
-            );
-            let (anchor_response, anchor_response_rx) = oneshot::channel();
-            assert!(
-                resolver
-                    .enqueue(handler::Message::Deliver {
-                        delivery: Delivery {
-                            key: anchor_fetch.key,
-                            subscribers: NonEmptyVec::new((
-                                anchor_fetch.subscriber,
-                                tracing::Span::none()
-                            )),
-                        },
-                        value: fork.encode(),
-                        response: anchor_response,
-                    })
-                    .accepted()
-            );
-            let delivered_at = context.current();
+            StandardHarness::report_finalization(&mut mailbox, finalization).await;
+            while !application.blocks().contains_key(&Height::new(1)) {
+                reschedule().await;
+            }
             assert_eq!(
-                next_response_rx.await.expect("repair response missing"),
-                Outcome::Resolved(Resolution::Complete),
-                "repair block delivery should validate"
+                mailbox
+                    .get_verified(round)
+                    .await
+                    .expect("verified block missing")
+                    .digest(),
+                block.digest()
             );
-            assert_eq!(
-                above_response_rx.await.expect("repair response missing"),
-                Outcome::Resolved(Resolution::Complete),
-                "repair block delivery should validate"
-            );
-            assert_eq!(
-                anchor_response_rx.await.expect("anchor response missing"),
-                Outcome::Resolved(Resolution::Complete),
-                "anchor delivery should validate"
-            );
-
-            // Durability barrier: the stale-anchor branch runs dispatch before
-            // the batch's sync starts, so the repair block at height 2 must
-            // stay held until the paced sync completes.
-            context.sleep(Duration::from_millis(1)).await;
-            assert!(
-                !application.blocks().contains_key(&Height::new(2)),
-                "block dispatched before the finalized archives were durable"
-            );
-            context.sleep(Duration::from_millis(90)).await;
-            assert!(
-                !application.blocks().contains_key(&Height::new(2)),
-                "block dispatched before the finalized archives were durable"
-            );
-            wait_until(
-                &context,
-                Duration::from_millis(50),
-                "repair blocks dispatched",
-                || application.blocks().contains_key(&Height::new(3)),
-            )
-            .await;
-            assert!(application.blocks().contains_key(&Height::new(2)));
-            let dispatched = context
-                .current()
-                .duration_since(delivered_at)
-                .expect("time went backwards");
-            tracing::info!(?dispatched, "repair blocks dispatched");
-            assert!(
-                dispatched >= PACE,
-                "block dispatched before the paced sync completed: {dispatched:?}"
-            );
+            let waited = context.current().duration_since(started).unwrap();
+            assert!(waited < PACE);
         });
     }
 
-    /// Overlapping pooled syncs must release the dispatch gate per batch.
-    ///
-    /// Two finalizations arrive 50ms apart, each starting its own paced 100ms
-    /// sync. The first sync covers only the first write, so block 1 must
-    /// dispatch as soon as that sync completes while block 2 stays held until
-    /// the second sync completes. This pins the batch accounting in
-    /// `start_finalized_sync`: if the second write were folded into the first
-    /// sync's batch, that sync's completion would release a write it never
-    /// covered.
+    /// A restart after an unclean shutdown goes on from the last settled block. The close of an
+    /// epoch settles everything applied up to it, the block that opens the next is settled before
+    /// it is delivered, and a block applied since is delivered again out of the round caches,
+    /// where it was durable before anyone voted to finalize it.
     #[test_traced("WARN")]
-    fn test_standard_overlapping_finalized_syncs_release_per_batch() {
-        const PACE: Duration = Duration::from_millis(100);
-        const STAGGER: Duration = Duration::from_millis(50);
+    fn test_standard_unclean_shutdown_goes_on_from_last_settled() {
+        const PREFIX: &str = "last-settled";
+        const EPOCH: NonZeroU64 = NZU64!(4);
+        let finalize = |schemes: &[S], block: &B| {
+            let height = block.height().get();
+            let (epoch, view) = match height < EPOCH.get() {
+                true => (Epoch::zero(), View::new(height)),
+                false => (Epoch::new(1), View::new(height - EPOCH.get() + 1)),
+            };
+            StandardHarness::make_finalization(
+                Proposal::new(
+                    Round::new(epoch, view),
+                    view.previous().expect("no block is at view zero"),
+                    block.digest(),
+                ),
+                schemes,
+                QUORUM,
+            )
+        };
+        let config = |schemes: &[S]| Config {
+            epocher: FixedEpocher::new(EPOCH),
+            ..test_config(
+                PREFIX,
+                ConstantProvider::new(schemes[0].clone()),
+                NZUsize!(1),
+            )
+        };
+
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
-        runner.start(|mut context| async move {
+        let ((schemes, blocks), checkpoint) = runner.start_and_recover(|mut context| async move {
             let Fixture { schemes, .. } =
                 bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
-            let config = test_config(
-                "overlapping-finalized-syncs",
-                ConstantProvider::new(schemes[0].clone()),
-                NZUsize!(4),
-            );
-            let (finalizations_by_height, finalized_blocks) =
-                paced_finalized_stores(&context, "overlapping-finalized-syncs", PACE).await;
-            let (actor, mut mailbox, _) = Actor::init(
+            let (certificates, finalized) =
+                prunable_finalized_stores::<Arc<B>>(&context, PREFIX).await;
+            let (actor, mut mailbox, _) = Actor::<_, Standard<B>, _, _, _, _, _>::init(
                 context.child("actor"),
-                finalizations_by_height,
-                finalized_blocks,
-                config,
+                certificates,
+                finalized,
+                config(&schemes),
             )
             .await;
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let application = Application::<B>::default();
-            let _actor_handle =
-                actor.start_unbuffered(application.clone(), (resolver_rx, resolver));
-            wait_until(
-                &context,
-                Duration::from_secs(5),
-                "genesis processed",
-                || application.blocks().contains_key(&Height::zero()),
+            let _handle = actor.start_unbuffered(application.clone(), (resolver_rx, resolver));
+
+            let mut parent = StandardHarness::genesis_block(NUM_VALIDATORS as u16).digest();
+            let mut blocks = Vec::new();
+            for height in 1..=5 {
+                let block = make_raw_block(parent, Height::new(height), height * 100);
+                parent = block.digest();
+                let finalization = finalize(&schemes, &block);
+                let round = finalization.round();
+                assert!(mailbox.verified(round, ready(block.clone())).await);
+                StandardHarness::report_finalization(&mut mailbox, finalization).await;
+                while !application.blocks().contains_key(&Height::new(height)) {
+                    reschedule().await;
+                }
+                blocks.push(block);
+            }
+            (schemes, blocks)
+        });
+
+        deterministic::Runner::from(checkpoint).start(|context| async move {
+            let (certificates, finalized) =
+                prunable_finalized_stores::<Arc<B>>(&context, PREFIX).await;
+            let (actor, mut mailbox, _) = Actor::<_, Standard<B>, _, _, _, _, _>::init(
+                context.child("actor"),
+                certificates,
+                finalized,
+                config(&schemes),
             )
             .await;
+            let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
+            let application = Application::<B>::default();
+            let _handle = actor.start_unbuffered(application.clone(), (resolver_rx, resolver));
 
-            // Store both verified blocks, then finalize them one STAGGER
-            // apart so their pooled syncs overlap.
-            let genesis = StandardHarness::genesis_block(NUM_VALIDATORS as u16);
-            let first_round = Round::new(Epoch::zero(), View::new(1));
-            let first = make_raw_block(genesis.digest(), Height::new(1), 100);
-            assert!(mailbox.verified(first_round, ready(first.clone())).await);
-            let second_round = Round::new(Epoch::zero(), View::new(2));
-            let second = make_raw_block(first.digest(), Height::new(2), 200);
-            assert!(mailbox.verified(second_round, ready(second.clone())).await);
-
-            let started_at = context.current();
-            let finalization = StandardHarness::make_finalization(
-                Proposal::new(first_round, View::zero(), first.digest()),
-                &schemes,
-                QUORUM,
-            );
-            StandardHarness::report_finalization(&mut mailbox, finalization).await;
-            context.sleep(STAGGER).await;
-            let finalization = StandardHarness::make_finalization(
-                Proposal::new(second_round, View::new(1), second.digest()),
-                &schemes,
-                QUORUM,
-            );
-            StandardHarness::report_finalization(&mut mailbox, finalization).await;
-
-            // Block 1 dispatches as soon as the first sync completes, without
-            // waiting for the second sync.
-            wait_until(
-                &context,
-                Duration::from_millis(150),
-                "first block dispatched",
-                || application.blocks().contains_key(&Height::new(1)),
-            )
-            .await;
-            let first_dispatched = context
-                .current()
-                .duration_since(started_at)
-                .expect("time went backwards");
-            tracing::info!(?first_dispatched, "first block dispatched");
             assert!(
-                first_dispatched >= PACE,
-                "block dispatched before its sync completed: {first_dispatched:?}"
+                mailbox.get_block(Height::new(3)).await.is_some(),
+                "a settled block must be in the archives"
             );
+            assert!(mailbox.get_finalization(Height::new(3)).await.is_some());
             assert!(
-                first_dispatched < STAGGER + PACE,
-                "first block waited for the second sync: {first_dispatched:?}"
+                mailbox.get_finalization(Height::new(4)).await.is_some(),
+                "an epoch's first finalization must be durable once its block was delivered"
             );
-
-            // Block 2 stays held until its own sync completes.
-            assert!(
-                !application.blocks().contains_key(&Height::new(2)),
-                "block dispatched before its sync completed"
-            );
-            context.sleep(Duration::from_millis(20)).await;
-            assert!(
-                !application.blocks().contains_key(&Height::new(2)),
-                "block dispatched before its sync completed"
-            );
-            wait_until(
-                &context,
-                Duration::from_millis(50),
-                "second block dispatched",
-                || application.blocks().contains_key(&Height::new(2)),
-            )
-            .await;
-            let second_dispatched = context
-                .current()
-                .duration_since(started_at)
-                .expect("time went backwards");
-            tracing::info!(?second_dispatched, "second block dispatched");
-            assert!(
-                second_dispatched >= STAGGER + PACE,
-                "block dispatched before its sync completed: {second_dispatched:?}"
-            );
+            assert!(mailbox.get_finalization(Height::new(5)).await.is_none());
+            StandardHarness::report_finalization(&mut mailbox, finalize(&schemes, &blocks[4]))
+                .await;
+            while !application.blocks().contains_key(&Height::new(5)) {
+                reschedule().await;
+            }
+            let delivered: Vec<Height> = application.blocks().into_keys().collect();
+            assert_eq!(delivered, [Height::new(4), Height::new(5)]);
         });
     }
 
@@ -13919,6 +13458,7 @@ mod tests {
             mailbox.get_processed().await,
             Some(Processed::Block(Height::new(20)))
         );
+        harness::settle(&mailbox).await;
         ReproposalRun {
             handle,
             mailbox,
@@ -14547,7 +14087,7 @@ mod tests {
         });
     }
 
-    /// A boundary block archived with its finalization but not yet acknowledged is the durable
+    /// A boundary block settled with its finalization but not yet acknowledged is the durable
     /// successor of the processed height. A start derives the epoch it closes from that
     /// successor, so a later finalization of it reported before the acknowledgement is covered
     /// after a restart from metadata that holds only the processed height.
@@ -14566,8 +14106,9 @@ mod tests {
                 ..
             } = run;
 
-            // Archive block 21's first finalization, then stop before it is acknowledged.
+            // Settle block 21's first finalization, then stop before it is acknowledged.
             StandardHarness::report_finalization(&mut mailbox, boundary_late).await;
+            harness::settle(&mailbox).await;
             assert_eq!(
                 mailbox.get_processed().await,
                 Some(Processed::Block(Height::new(20)))
@@ -14742,7 +14283,7 @@ mod tests {
             let run = start_reproposal_processed_through_20(&mut context, partition_prefix).await;
             let scheme = run.scheme();
             let first = run.finalize(10, 10);
-            let reproposals: Vec<_> = [40, 60, 80].map(|view| run.finalize(10, view)).into();
+            let reproposals: Vec<_> = [40, 60, 80, 100].map(|view| run.finalize(10, view)).into();
             run.handle.abort();
             let _ = run.handle.await;
 
@@ -14777,7 +14318,8 @@ mod tests {
             // Each re-proposal is cached in epoch zero and becomes the newest finalization round
             // witnessed for a processed block. The cache then prunes views beyond the retention
             // window behind the previously witnessed round while the round floor stays put. The
-            // (0, 10) finalization goes at the second report and the (0, 40) one at the third.
+            // (0, 40) finalization goes at the third report and the (0, 60) one at the fourth. The
+            // (0, 10) one was never synced, so the restart lost it.
             let before = pruned(&context);
             for reproposal in reproposals {
                 StandardHarness::report_finalization(&mut mailbox, reproposal).await;
@@ -14806,6 +14348,7 @@ mod tests {
             let run = start_reproposal_processed_through_20(&mut context, partition_prefix).await;
             let scheme = run.scheme();
             let first = run.finalize(10, 10);
+            let cached = run.block(11);
             let early = run.finalize(11, 11);
             let boundary = run.finalize(21, 50);
             let reproposal = run.finalize(21, 70);
@@ -14816,9 +14359,10 @@ mod tests {
                 ..
             } = run;
 
-            // Archive block 11's finalization at round (1, 11) and block 21's at round (1, 50),
-            // then acknowledge block 21, so the newest finalization round of a processed block
-            // sits a full retention window above the cached (1, 11) finalization.
+            // Cache block 11 at round (1, 11), archive its finalization there and block 21's at
+            // round (1, 50), then acknowledge block 21, so the newest finalization round of a
+            // processed block sits a full retention window above the cached block.
+            assert!(mailbox.verified(early.round(), ready(cached)).await);
             StandardHarness::report_finalization(&mut mailbox, early).await;
             StandardHarness::report_finalization(&mut mailbox, boundary).await;
             assert_eq!(application.acknowledge_next(), Some(Height::new(21)));
@@ -14843,13 +14387,13 @@ mod tests {
             let application = Application::<B>::manual_ack();
             let handle = actor.start_unbuffered(application, (resolver_rx, resolver));
 
-            // Counts the finalization indices pruned from the epoch-one cache.
+            // Counts the verified indices pruned from the epoch-one cache.
             let pruned = |context: &deterministic::Context| -> u64 {
                 context
                     .encode()
                     .lines()
                     .filter(|line| {
-                        line.contains("cache_finalizations_indices_pruned_total")
+                        line.contains("cache_verified_indices_pruned_total")
                             && line.contains("epoch=\"1\"")
                     })
                     .filter_map(|line| line.split_whitespace().last()?.parse::<u64>().ok())
@@ -14858,7 +14402,7 @@ mod tests {
 
             // The re-proposal of block 21 at round (1, 70) is the first finalization witnessed
             // after the restart. The cache prunes the views beyond the retention window behind the
-            // restored round, so the (1, 11) finalization goes.
+            // restored round, so the block cached at (1, 11) goes.
             let before = pruned(&context);
             StandardHarness::report_finalization(&mut mailbox, reproposal).await;
             assert_eq!(
@@ -15202,6 +14746,7 @@ mod tests {
                     .iter()
                     .all(|fetch| fetch.key != handler::Key::Notarized { round: covered })
             );
+            harness::settle(&mailbox).await;
             handle.abort();
             let _ = handle.await;
 

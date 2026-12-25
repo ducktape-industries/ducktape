@@ -258,9 +258,11 @@ pub enum Update<B: Block, A: Acknowledgement = Exact> {
     ///
     /// This update can be reported before the finalized block and finalization archives complete
     /// a durable sync. Applications must not use this update as a storage durability signal.
-    /// [`Update::Block`] provides that guarantee.
     Tip(Round, Height, B::Digest),
     /// A new finalized block and an [Acknowledgement] for the application to signal once processed.
+    ///
+    /// The finalized archives may not hold the block durably yet, so an application makes what it
+    /// derives from the block durable itself before it acknowledges.
     ///
     /// Marshal waits to mark a block as delivered until the application explicitly acknowledges the
     /// update. Dropping an [Acknowledgement] while marshal still waits for it stops marshal.

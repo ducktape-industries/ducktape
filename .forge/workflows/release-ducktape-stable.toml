@@ -73,6 +73,20 @@ image = "rust-1.96.1"
 steps = ["ops/release-ducktape.sh founds \"$OUT\""]
 
 [[jobs]]
+id = "cost"
+runs-on = ["udp", "after-landing"]
+needs = ["programs", "linux-x86_64"]
+image = "rust-1.96.1"
+keep = "files"
+steps = ["ops/release-ducktape.sh cost \"$OUT\""]
+
+[jobs.env]
+COSTS_CI = "ducktape-industries/forge-ci"
+COSTS_FILES = "ducktape-industries/files"
+COSTS_REPO = "core"
+COSTS_DISPATCH = "stable"
+
+[[jobs]]
 id = "mirror"
 runs-on = ["sign:dev.ducktape.app"]
 runners = [63]

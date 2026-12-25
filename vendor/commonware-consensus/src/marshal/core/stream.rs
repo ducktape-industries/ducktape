@@ -90,11 +90,6 @@ impl<E: Context> Stream<E> {
         }
     }
 
-    /// Returns whether every buffered value has been synced.
-    pub(super) const fn is_synced(&self) -> bool {
-        self.synced
-    }
-
     pub(super) const fn processed_height(&self) -> Option<Height> {
         self.state.processed_height()
     }

@@ -34,6 +34,13 @@ fn a_block_digest_is_the_hash_of_its_encoding() {
 }
 
 #[test]
+fn a_block_with_a_frame_of_its_own_beside_the_records_carries_more_than_records() {
+    assert!(Block::next(PARENT, 11, Vec::new()).carries_only_records());
+    assert!(sealed(Vec::new()).carries_only_records());
+    assert!(!sealed(vec![vec![1; 3]]).carries_only_records());
+}
+
+#[test]
 fn shared_frames_encode_as_owned_frames_do() {
     let block = sealed(vec![vec![4; 130], vec![], vec![8; 5]]);
     let owned: Vec<Vec<u8>> = block.frames.iter().map(|frame| frame.to_vec()).collect();

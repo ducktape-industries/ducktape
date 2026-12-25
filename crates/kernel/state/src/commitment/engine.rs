@@ -19,7 +19,7 @@ use state_proof::tree::Tree;
 use super::active::Active;
 use super::joined::Joined;
 use super::rows::{Header, Index, Rows};
-use super::{Reopened, Tuning, runtime};
+use super::{Reopened, Tuning};
 use crate::keys::Keys;
 use crate::storage::Change;
 use crate::{Cut, Error, Family, Location, Op, Result, SyncTarget};
@@ -38,6 +38,7 @@ pub struct Engine<E: Context> {
     active: Option<Active>,
     commit: Commit,
     root: Digest,
+    synced: u64,
 }
 
 pub struct Files<E: Context> {
@@ -145,6 +146,7 @@ impl<E: Context> Engine<E> {
     fn over(log: Log<E>, nodes: Nodes<E>, commit: Commit) -> Result<Self> {
         let root = root(&nodes, commit.floor)?;
         Ok(Engine {
+            synced: log.size(),
             log,
             nodes,
             active: None,
@@ -345,22 +347,27 @@ impl<E: Context> Engine<E> {
     }
 
     pub async fn settled(mut self) -> Result<Self> {
-        let (log, ops) = self.log.start_sync().await?;
-        let (nodes, tree) = self.nodes.start_sync().await?;
-        futures::try_join!(ops, tree).map_err(runtime)?;
-        self.log = log;
-        self.nodes = nodes;
+        let section = Tuning::default().items_per_section.get();
+        let enters_a_section = self.log.size() / section > self.synced / section;
+        if enters_a_section {
+            return self.sync().await;
+        }
+        self.log = self.log.commit().await?;
         Ok(self)
     }
 
     pub async fn sync(mut self) -> Result<Self> {
         self.log = self.log.sync().await?;
         self.nodes = self.nodes.sync().await?;
+        self.synced = self.log.size();
         Ok(self)
     }
 
     pub async fn prune(mut self, to: u64) -> Result<Self> {
         self = self.sync().await?;
+        if let Some(active) = &self.active {
+            active.settle()?;
+        }
         (self.log, _) = self.log.prune(to).await?;
         let start = Location::new(self.log.bounds().start);
         self.nodes = self.nodes.prune(start).await?;

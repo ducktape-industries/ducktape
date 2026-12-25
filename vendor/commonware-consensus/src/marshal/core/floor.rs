@@ -177,16 +177,15 @@ struct Pending<S: Scheme, C: Digest> {
     _aborter: Option<Aborter>,
 }
 
-/// Durable floor state, the configured floor until startup takes it, and any update
-/// awaiting its anchor block.
+/// Floor state, the configured floor until startup takes it, and any update awaiting its
+/// anchor block.
 ///
-/// The processed position and the round floor mirror the stream metadata. The arm that raises
-/// one syncs the stream before the actor handles its next event, so the value here is durable
-/// whenever another arm or a mailbox caller reads it.
+/// The processed position and the round floor mirror the stream metadata, which is synced when
+/// the actor settles, so a restart may begin from lower ones.
 pub(super) struct State<S: Scheme, C: Digest> {
-    /// The durable processed position, if any.
+    /// The processed position, if any.
     processed: Option<Processed>,
-    /// The durable round floor. Start restores it from the stream metadata or derives a higher
+    /// The round floor. Start restores it from the stream metadata or derives a higher
     /// one from the archives and the epocher.
     cutoff: Cutoff,
     /// The newest finalization round witnessed for a processed block or an installed floor anchor.
@@ -252,19 +251,12 @@ impl<S: Scheme, C: Digest> State<S, C> {
         self.cutoff
     }
 
-    /// Returns the newest witnessed finalization round.
-    pub(super) const fn witnessed(&self) -> Round {
-        self.witnessed
-    }
-
-    /// Sets the processed position. The caller buffers the same height in the stream metadata and
-    /// syncs the stream before the actor handles its next event.
+    /// Sets the processed position. The caller buffers the same height in the stream metadata.
     pub(super) const fn set_processed(&mut self, processed: Processed) {
         self.processed = Some(processed);
     }
 
-    /// Sets the round floor. The caller buffers the same cutoff in the stream metadata and syncs
-    /// the stream before the actor handles its next event.
+    /// Sets the round floor. The caller buffers the same cutoff in the stream metadata.
     pub(super) const fn set_cutoff(&mut self, cutoff: Cutoff) {
         self.cutoff = cutoff;
     }

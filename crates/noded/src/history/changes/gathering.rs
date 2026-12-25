@@ -76,6 +76,7 @@ impl History {
             }
         }
         self.db.write(batch)?;
+        self.settle()?;
         Ok(reached)
     }
 

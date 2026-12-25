@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# A ducktape release's builds: `ops/release-ducktape.sh web <out>` packs the web app from the app checkout Forge pinned for this run, `founding <out>` builds the programs a founding unpacks, offering the networks the file ANCHORS names, `programs <out>` builds nothing and packs what those two made, with the file COORDINATORS as the pack's `coordinators.toml`, recording the commit that holds ANCHORS and COORDINATORS and the app commit of the web app, and `<target> <out>` builds the node and halo for one target (ops/build-core.sh, which leaves source.json beside them) and ducktape-found, the founding CLI, from the same app checkout, their paths neutral (ops/neutral-paths.sh) and checked in each binary. `founds <out>` founds a network with the node, the programs and the ducktape-found this release built, and fails when the founding does not finish.
+# A ducktape release's builds: `ops/release-ducktape.sh web <out>` packs the web app from the app checkout Forge pinned for this run, `founding <out>` builds the programs a founding unpacks, offering the networks the file ANCHORS names, `programs <out>` builds nothing and packs what those two made, with the file COORDINATORS as the pack's `coordinators.toml`, recording the commit that holds ANCHORS and COORDINATORS and the app commit of the web app, and `<target> <out>` builds the node and halo for one target (ops/build-core.sh, which leaves source.json beside them) and ducktape-found, the founding CLI, from the same app checkout, their paths neutral (ops/neutral-paths.sh) and checked in each binary. `founds <out>` founds a network with the node, the programs and the ducktape-found this release built, and fails when the founding does not finish. `cost <out>` measures what that same release spends while nobody uses it (ops/cost.py) and adds it to the releases measured before.
 # The release workflows run each in a check of its own; ops/README.md § A ducktape release says where the outputs are published.
 set -euo pipefail
-what=${1:?web, founding, programs, founds, or the target triple to build for}
+what=${1:?web, founding, programs, founds, cost, or the target triple to build for}
 out=${2:?the folder the check keeps}
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 mkdir -p "$out"
@@ -48,13 +48,31 @@ PY
   exit 0
 fi
 
-if [[ "$what" == founds ]]; then
-  needs=${NEEDS:?the outputs of the programs and linux-x86_64 jobs}
-  for binary in ducktape ducktape-found; do
-    install -m 755 "$needs/linux-x86_64/$binary-linux-x86_64" "$scratch/$binary"
+release_into() {
+  local into=$1 needs=${NEEDS:?the outputs of the programs and linux-x86_64 jobs}
+  shift
+  for binary in "$@"; do
+    install -m 755 "$needs/linux-x86_64/$binary-linux-x86_64" "$into/$binary"
   done
-  mkdir "$scratch/programs"
-  zstd -q -dc < "$(echo "$needs"/programs/programs-*.tar.zst)" | tar -xf - -C "$scratch/programs"
+  mkdir "$into/programs"
+  zstd -q -dc < "$(echo "$needs"/programs/programs-*.tar.zst)" | tar -xf - -C "$into/programs"
+}
+
+if [[ "$what" == cost ]]; then
+  release="$scratch/release"
+  mkdir "$release"
+  release_into "$release" ducktape halo ducktape-found
+  "$repo/ops/earlier-costs.py" "$release/ducktape" "${DUCKTAPE_NODE:?the node this run reaches}" \
+    --ci "${COSTS_CI:?the program whose checks measured the releases before}" \
+    --files "${COSTS_FILES:?the program that holds what those checks kept}" \
+    --repo "${COSTS_REPO:?the repository they are checks of}" \
+    --dispatch "${COSTS_DISPATCH:?the event type a release is dispatched as}" > "$out/costs.json"
+  taskset -c 0-3 "$repo/ops/cost.py" "$release" --releases "$out/costs.json"
+  exit 0
+fi
+
+if [[ "$what" == founds ]]; then
+  release_into "$scratch" ducktape ducktape-found
   node=("$scratch/ducktape" --workspace "$scratch/node")
   address=$("${node[@]}" start | python3 -c 'import json, sys; print(json.load(sys.stdin)["address"])')
   found=("$scratch/ducktape-found" --node "$address" --workspace "$scratch/account" --code-file "$scratch/node/setup-code")

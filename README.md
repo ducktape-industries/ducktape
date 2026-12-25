@@ -3424,6 +3424,24 @@ runtime stay, and a join keeps the blobs it already holds) before they write the
 own. Only a marked
 workspace's records are read as its network's.
 
+A node waits for the disk only where a power cut would take what nobody could give back.
+Its votes are on the disk before anyone hears them, or it could vote a second time. A block
+it certifies is, because its vote to finalize says that it holds it. A block it applies
+leaves its writes in the state, with the row its commitments' logs are written again from,
+and in those logs; a block that carried a frame leaves its history, receipts and activity
+as well, which no one can make again. An epoch's close puts everything on the disk, and the
+first block of the next one is there with its certificate before the node applies it,
+because the certificate proves who closed the epoch before. The rest is made again and is
+written without waiting: certificates, the archive of finalized blocks and how far the
+marshal handed them on, the offsets, the tree and the index over each commitment's log, and
+the history of a block that carried nothing. Nothing old is deleted before what stands in
+its place is on the disk: a vote before the certificate that makes it obsolete, or a log's
+section before the index that no longer names it. A block with nothing in it therefore
+costs a few waits, and each wait costs more than what is written: a journaling file system
+writes its own records with every one. A node that starts again is handed the blocks since
+its epoch opened once more, from the archive or from the rounds in hand, applies none it
+applied, and keeps what it lost of them.
+
 A node opens every ledger an earlier published node founded. One founded before a
 founding recorded its protocol version holds no `protocol/start` row and no `protocol`
 record beside it, so the first start here makes the record from the ledger's own rows
@@ -3841,11 +3859,13 @@ so the node stops and says so instead. Beside the state a node keeps:
   node's anchor on, which moves to the first block of each epoch the node reaches. A
   file beside them, `<network>-marshal.mark`, says whether a run is using them and what it
   met; after a run that was cut off, the blocks of the rounds in hand are read through.
-  The marshal goes on from the block the state is at, wherever it had got to itself
-  (`marshal_set_back`), so a state that lost its newest blocks is handed them again. The
-  node takes its seat only once it is past the newest finalized block it holds and the
-  oldest epoch whose votes it still keeps (`state_caught_up`), because under an earlier
-  state it could vote a second time.
+  The marshal goes on from the newest block that the state, `history/` and `activity/` all
+  hold, or from before it, wherever it had got to itself (`marshal_set_back`), so each is
+  handed the newest blocks it lost again. The node's own finalized blocks are those of the
+  rounds in hand too, which hold the ones the archive has yet to put on the disk. The node
+  takes its seat only once it is past the newest finalized block it holds and the oldest epoch
+  whose votes it still keeps (`state_caught_up`), because under an earlier state it could vote
+  a second time.
 - What nobody else can give stays as it is, and the node stops with the reason: the
   votes of the running epoch (a node that forgot them could sign two blocks at one
   height), the `anchor` that says which epoch it was last in, the node's keys and
@@ -3854,10 +3874,10 @@ so the node stops and says so instead. Beside the state a node keeps:
   stops where it lost the same blocks of both.
 
 `history/` takes a block applied once more as it did the first time, and `activity/`
-passes over the ones it holds. An activity index that itself lost its newest blocks is
-filled by nothing: it says that it holds history from the next block on
-(`activity_gap`), as one does on a node that re-adopted a state past the blocks it
-had indexed. A joined node seeds its own from the activity program's rows in the state
+passes over the ones it holds. An activity index that lost a block that carried a frame is
+filled by nothing, since only running the frame says who acted in it: it says that it holds
+history from the next block on (`activity_gap`), as one does on a node that re-adopted a state
+past the blocks it had indexed. A joined node seeds its own from the activity program's rows in the state
 it joined at, a page of them at a time, and says it is seeded only once it holds them
 all (`activity_seeded`), so a seeding cut short is taken again from the start.
 

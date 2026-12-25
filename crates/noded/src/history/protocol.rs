@@ -241,8 +241,11 @@ impl History {
 
     async fn prepare(&self, waiting: Waiting) -> Result<()> {
         let kept = self.clone();
-        offload(move || kept.db.put(WAITING, stored::encode(&waiting))).await??;
-        Ok(())
+        offload(move || {
+            kept.db.put(WAITING, stored::encode(&waiting))?;
+            kept.settle()
+        })
+        .await?
     }
 
     fn waiting(&self) -> Result<Option<Waiting>> {
@@ -318,10 +321,10 @@ impl History {
                 );
             }
             batch.delete(WAITING);
-            kept.db.write(batch)
+            kept.db.write(batch)?;
+            kept.settle()
         })
-        .await??;
-        Ok(())
+        .await?
     }
 
     pub(crate) fn adopt_protocol(&self, descriptor: &Descriptor, dir: &Path) -> Result<()> {

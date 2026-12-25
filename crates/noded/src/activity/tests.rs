@@ -20,6 +20,7 @@ fn block(height: u64, records: Vec<Record>) -> Block {
         time: height * 1000,
         records,
         refused: Vec::new(),
+        settles: false,
     }
 }
 
@@ -318,7 +319,7 @@ fn a_seed_is_taken_a_page_and_a_batch_at_a_time_however_much_it_holds() {
     let sizes = whole.iter().map(|row| row.key.len() + row.value.len());
     let largest_row = sizes.max().unwrap();
     let bound = 1 << 10;
-    let db = spanned(&root.path().join("seeded")).unwrap();
+    let (db, _) = spanned(&root.path().join("seeded")).unwrap();
     let seeded = seeded(&db, seed(1, whole.clone()), bound).unwrap();
     assert_eq!(seeded.span, Indexed { from: 1, height: 1 });
     assert_eq!(seeded.rows, u64::from(frames) + 1);
@@ -341,7 +342,7 @@ fn a_seeding_cut_between_batches_is_taken_again_and_leaves_no_row_behind() {
     longer.push(block(5, vec![record(5, 0, 1, Some(7), "chat")]));
     let gone = rows_of(&fed(&root.path().join("gone"), longer));
     let dir = root.path().join("seeded");
-    let db = spanned(&dir).unwrap();
+    let (db, _) = spanned(&dir).unwrap();
     let whole = seed(5, gone);
     let cut = Seed {
         height: whole.height,
@@ -489,7 +490,15 @@ fn a_closed_index_reopens_where_it_stopped() {
         panic!("an index that holds a height is not seeded")
     })
     .unwrap();
+    assert_eq!(reopened.held_through_at_open(), Some(4));
     assert_eq!(indexed_to(&reopened, 4), Indexed { from: 1, height: 4 });
+}
+
+#[test]
+fn an_index_that_begins_from_a_seed_held_no_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = opened(dir.path(), empty).unwrap();
+    assert_eq!(index.held_through_at_open(), None);
 }
 
 #[test]
@@ -519,6 +528,7 @@ fn a_refused_frame_keeps_why_and_an_applied_one_keeps_nothing() {
             time: 1000,
             records,
             refused,
+            settles: true,
         }],
     );
     let why = |position| {
@@ -627,7 +637,7 @@ fn rows_an_earlier_release_kept_are_listed_and_name_their_refusal() {
 fn an_index_opened_over_frames_kept_network_wide_and_by_signing_key_lets_them_go_and_answers_acted()
 {
     let dir = tempfile::tempdir().unwrap();
-    let db = spanned(dir.path()).unwrap();
+    let (db, _) = spanned(dir.path()).unwrap();
     for block in chain() {
         let span = Indexed {
             from: 1,

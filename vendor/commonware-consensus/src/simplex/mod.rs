@@ -597,11 +597,17 @@
 //! Raw votes from peers are neither journaled nor rebroadcast, though they may be reported as
 //! unverified [`types::Activity`].
 //!
-//! Before broadcasting a vote or certificate, the voter syncs the `Journal` appends of that event
-//! loop iteration in a single sync, so a restart cannot sign a conflicting vote. The proposal
-//! payload relay (see [`Plan::Propose`]), a staged handoff candidate (see [`Plan::Prepare`]), and
-//! a certificate handed to the resolver for serving do not wait for it, since none commits the
-//! node to anything a restart could contradict.
+//! Before broadcasting a vote, the voter syncs the `Journal` through it in a single sync, so a
+//! restart cannot sign a conflicting vote, and nothing the vote rests on is lost while the vote is
+//! kept. Certificates and certification results wait for the next vote's sync: a node that lost one
+//! commits to nothing by it, and receives or asks for it again. One that lets a section be pruned
+//! is synced before that prune, since only it makes the votes in the section obsolete. The proposal
+//! payload relay (see [`Plan::Propose`]) and a staged handoff candidate (see [`Plan::Prepare`]) do
+//! not wait for a sync either.
+//!
+//! The `Journal` holds the views of a whole [`Config::view_retention`] in each section, and one
+//! section is synced before the next append goes to another. Every message about a view is in that
+//! view's section, so pruning a section leaves no message whose evidence it took.
 //!
 //! ## Pending or Final Feedback
 //!

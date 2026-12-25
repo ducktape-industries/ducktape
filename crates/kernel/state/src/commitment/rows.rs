@@ -201,7 +201,11 @@ impl Rows {
     }
 
     pub(crate) fn write(&self, change: Change) -> Result<()> {
-        self.storage.write_rows(change)
+        self.storage.write_rebuildable(change)
+    }
+
+    pub(crate) fn settle(&self) -> Result<()> {
+        self.storage.settle()
     }
 
     pub(crate) fn forget(&self) -> Result<()> {

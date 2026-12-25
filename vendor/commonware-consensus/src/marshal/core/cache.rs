@@ -14,7 +14,7 @@ use commonware_storage::{
 };
 use rand_core::Rng;
 use std::{
-    cmp::max,
+    cmp::{Ordering, max},
     collections::BTreeMap,
     future::Future,
     num::{NonZero, NonZeroUsize},
@@ -499,56 +499,36 @@ where
         (self, handle)
     }
 
-    /// Returns a handle covering every write accepted by the round's notarization
-    /// archive before this call, including writes whose sync is still in flight.
+    /// Add a notarization to the prunable archive.
     ///
-    /// An absent epoch has nothing to observe (it never accepted a write or was
-    /// pruned below the epoch floor), so its handle resolves immediately.
-    pub(crate) async fn start_sync_notarizations(mut self, round: Round) -> (Self, Handle<()>) {
-        let epoch = round.epoch();
-        let Some(mut cache) = self.caches.remove(&epoch) else {
-            return (self, Handle::ready(Ok(())));
-        };
-        let handle;
-        (cache.notarizations, handle) = Self::handle_start_result(
-            cache.notarizations.start_sync().await,
-            round,
-            "notarization",
-        );
-        self.caches.insert(epoch, cache);
-        (self, handle)
-    }
-
-    /// Add a notarization to the prunable archive and start syncing it.
+    /// The write is buffered. Consensus journals the certificates it holds, and a node that lost
+    /// this copy asks its peers for the certificate again.
     pub(crate) async fn put_notarization(
         mut self,
         round: Round,
         digest: <V::Block as Digestible>::Digest,
         notarization: &Notarization<S, V::Commitment>,
-    ) -> (Self, Handle<()>) {
+    ) -> Self {
         let view = round.view().get();
-        let handle;
-        (self, handle) = self
+        (self, _) = self
             .with_epoch(round.epoch(), |mut cache| async move {
-                let result = cache
+                cache.notarizations = cache
                     .notarizations
-                    .put_start_sync(view, digest, notarization)
-                    .await;
-                let handle;
-                (cache.notarizations, handle) =
-                    Self::handle_start_result(result, round, "notarization");
-                (cache, handle)
+                    .put(view, digest, notarization)
+                    .await
+                    .unwrap_or_else(|e| panic!("failed to insert notarization: {e}"));
+                debug!(?round, "cached notarization");
+                (cache, ())
             })
             .await;
-        (self, handle.unwrap_or_else(|| Handle::ready(Ok(()))))
+        self
     }
 
     /// Add a finalization to the prunable archive.
     ///
-    /// The blocking sync is intentional. A downstream application may write to
-    /// an external store once it observes a finalization's effects and then
-    /// assume the certificate is still readable from marshal after a restart.
-    /// Deferring this sync would silently break that recovery pattern.
+    /// The write is buffered. The block it finalizes is durable in the verified or the notarized
+    /// archive, or held by the peers this node had it from, and the next finalization reaches it
+    /// again through its parent links.
     pub(crate) async fn put_finalization(
         mut self,
         round: Round,
@@ -560,7 +540,7 @@ where
             .with_epoch(round.epoch(), |mut cache| async move {
                 cache.finalizations = cache
                     .finalizations
-                    .put_sync(view, digest, finalization)
+                    .put(view, digest, finalization)
                     .await
                     .unwrap_or_else(|e| panic!("failed to insert finalization: {e}"));
                 debug!(?round, "cached finalization");
@@ -698,6 +678,39 @@ where
             }
         }
         None
+    }
+
+    /// Sync the certificates, as a disk does in its own time.
+    #[cfg(test)]
+    pub(crate) async fn sync_certificates(mut self) -> Self {
+        let epochs: Vec<Epoch> = self.caches.keys().copied().collect();
+        for epoch in epochs {
+            (self, _) = self
+                .with_epoch(epoch, |mut cache| async move {
+                    let synced = cache.notarizations.sync().await;
+                    cache.notarizations = synced.expect("notarizations must sync");
+                    let synced = cache.finalizations.sync().await;
+                    cache.finalizations = synced.expect("finalizations must sync");
+                    (cache, ())
+                })
+                .await;
+        }
+        self
+    }
+
+    /// Whether [`Self::prune_by_view`] at `round` would remove a stored block.
+    pub(crate) fn drops_blocks_below(&self, round: Round) -> bool {
+        let sections = self.cfg.prunable_items_per_section.get();
+        let retained = round.view().get() / sections;
+        self.caches.iter().any(|(epoch, cache)| {
+            let stored = [&cache.verified_blocks, &cache.notarized_blocks];
+            let oldest = stored.into_iter().filter_map(|blocks| blocks.first_index());
+            match epoch.cmp(&round.epoch()) {
+                Ordering::Less => true,
+                Ordering::Equal => oldest.min().is_some_and(|view| view / sections < retained),
+                Ordering::Greater => false,
+            }
+        })
     }
 
     /// Prune the view-indexed caches below the given round.

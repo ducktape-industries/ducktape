@@ -803,7 +803,7 @@ impl<S: Scheme, V: Variant> Mailbox<S, V> {
     ///
     /// Delivery makes no durability promise. A delivered block may not have been persisted by
     /// marshal, so it may not be retrievable after an unclean shutdown. Consumers that need
-    /// durable height-ordered delivery should rely on application dispatch instead.
+    /// every block, in height order, should rely on application dispatch instead.
     ///
     /// The oneshot receiver should be dropped to cancel the subscription.
     pub fn subscribe_by_digest(
@@ -837,7 +837,7 @@ impl<S: Scheme, V: Variant> Mailbox<S, V> {
     ///
     /// Delivery makes no durability promise. A delivered block may not have been persisted by
     /// marshal, so it may not be retrievable after an unclean shutdown. Consumers that need
-    /// durable height-ordered delivery should rely on application dispatch instead.
+    /// every block, in height order, should rely on application dispatch instead.
     ///
     /// The oneshot receiver should be dropped to cancel the subscription.
     pub fn subscribe_by_commitment(

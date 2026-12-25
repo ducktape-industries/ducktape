@@ -132,6 +132,10 @@ impl Block {
             .filter_map(|(index, frame)| Some((index, Settled::read(frame)?)))
     }
 
+    pub fn carries_only_records(&self) -> bool {
+        self.records().count() == self.frames.len()
+    }
+
     pub fn tip(&self) -> Tip {
         Tip {
             height: self.height,

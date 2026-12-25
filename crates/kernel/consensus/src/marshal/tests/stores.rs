@@ -3,6 +3,9 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
+use abi::Root;
+use chain_frame::block::Settled;
+use chain_frame::finalized::{OwnBlocks as _, Vouched};
 use clock::Steady;
 use commonware_codec::varint::UInt;
 use commonware_consensus::Reporter as _;
@@ -24,7 +27,7 @@ use commonware_utils::{NZU32, NZUsize};
 use futures::StreamExt as _;
 use futures::channel::mpsc;
 
-use super::super::stores::{Left, Opened, Rounds};
+use super::super::stores::{Finalized, Left, Opened, Rounds};
 use super::*;
 use crate::{Ancestry, SimMesh};
 
@@ -155,20 +158,7 @@ async fn open(
     opened.await.unwrap()
 }
 
-async fn left_behind(context: &Steady<runtime::Context>, stores: &Stores) -> Mark {
-    let Opened { blocks, mark, .. } = open(stores, context.child("opened")).await;
-    let blocks = Blocks::put(blocks, first().digest(), &Arc::new(first())).await;
-    blocks.unwrap().close().await.unwrap();
-    let progress = metadata::Config {
-        partition: format!("{NAME}-marshal-application-metadata"),
-        codec_config: (),
-    };
-    let progress = Metadata::<_, U64, UInt<u64>>::init(context.child("got_to"), progress).await;
-    let mut progress = progress.unwrap();
-    for height in 0..2 {
-        let kept = progress.put_sync(U64::new(0xff), UInt(height)).await;
-        progress = kept.unwrap();
-    }
+async fn verified(context: &Steady<runtime::Context>, blocks: &[Block]) {
     let round = format!("{NAME}-marshal-cache-cache-0-verified");
     let round = prunable::Config {
         translator: TwoCap,
@@ -185,11 +175,29 @@ async fn left_behind(context: &Steady<runtime::Context>, stores: &Stores) -> Mar
     };
     let round =
         prunable::Archive::<TwoCap, _, Digest, Arc<Block>>::init(context.child("round"), round);
-    let round = round.await.unwrap();
-    let block = Arc::new(first());
-    let round = round.put_sync(1, first().digest(), &block).await;
-    let vouched_for = Blocks::sync(round.unwrap()).await;
-    drop(vouched_for.unwrap());
+    let mut round = round.await.unwrap();
+    for (view, block) in (1..).zip(blocks) {
+        let block = Arc::new(block.clone());
+        round = round.put_sync(view, block.digest(), &block).await.unwrap();
+    }
+    drop(Blocks::sync(round).await.unwrap());
+}
+
+async fn left_behind(context: &Steady<runtime::Context>, stores: &Stores) -> Mark {
+    let Opened { blocks, mark, .. } = open(stores, context.child("opened")).await;
+    let blocks = Blocks::put(blocks, first().digest(), &Arc::new(first())).await;
+    blocks.unwrap().close().await.unwrap();
+    let progress = metadata::Config {
+        partition: format!("{NAME}-marshal-application-metadata"),
+        codec_config: (),
+    };
+    let progress = Metadata::<_, U64, UInt<u64>>::init(context.child("got_to"), progress).await;
+    let mut progress = progress.unwrap();
+    for height in 0..2 {
+        let kept = progress.put_sync(U64::new(0xff), UInt(height)).await;
+        progress = kept.unwrap();
+    }
+    verified(context, &[first()]).await;
     mark.unwrap()
 }
 
@@ -267,6 +275,41 @@ fn a_store_that_does_not_open_is_given_again_and_stays_where_this_node_alone_hol
             assert!(!held(&opened).await, "{partition}");
         });
     }
+}
+
+#[test]
+fn a_nodes_own_blocks_are_its_rounds_too_where_the_archive_has_yet_to_reach_the_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    over(dir.path(), async |context| {
+        let second = Block::next(first().tip(), 2, Vec::new());
+        let mut third = Block::next(second.tip(), 3, Vec::new());
+        let root = Root([7; 32]);
+        third.settle(Settled {
+            height: 2,
+            root: root.0,
+        });
+        let another = Block::next(second.tip(), 4, Vec::new());
+        let blocks = [first(), second.clone(), third.clone(), another];
+        verified(&context, &blocks[..3]).await;
+
+        let own = Finalized::open(&context.child("one"), NAME, dir.path()).await;
+        let own = own.unwrap();
+        assert!(own.holds(1, 3));
+        assert!(!own.holds(1, 4));
+        let apart = Root([8; 32]);
+        let said = own.vouched(second.tip(), apart).await;
+        assert_eq!(said, Vouched::Apart { expected: root });
+        assert_eq!(own.vouched(third.tip(), apart).await, Vouched::Held);
+        own.close().await;
+
+        verified(&context.child("again"), &blocks).await;
+        let own = Finalized::open(&context.child("two"), NAME, dir.path()).await;
+        let own = own.unwrap();
+        assert!(own.holds(1, 3));
+        let said = own.vouched(third.tip(), apart).await;
+        assert_eq!(said, Vouched::Unheld, "two blocks of one height");
+        own.close().await;
+    });
 }
 
 #[test]

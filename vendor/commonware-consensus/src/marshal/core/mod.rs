@@ -28,7 +28,7 @@
 //!     blocks_archive,
 //!     config,
 //! ).await;
-//! // `floor.processed()` records durable progress from acknowledgements or an installed floor.
+//! // `floor.processed()` is the progress last settled, from acknowledgements or an installed floor.
 //!
 //! // Start with application and buffer
 //! actor.start(application, buffer, resolver);

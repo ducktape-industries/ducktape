@@ -46,6 +46,7 @@ use core::{
 };
 use rand_core::CryptoRng;
 use std::{
+    collections::BTreeMap,
     num::NonZeroUsize,
     pin::Pin,
     task::{self, Poll},
@@ -128,7 +129,7 @@ enum ProposalState<D> {
     /// certification.
     ///
     /// Once its parent has certified, the select loop consumes the result only
-    /// after the journal sync that follows that certification.
+    /// after that certification is journaled, so the sync before the vote covers it.
     Held(D),
     /// A handoff whose response closed. It forfeits the view once the exact parent
     /// certifies or finalizes, unless a replacement parent supersedes it first.
@@ -166,7 +167,15 @@ pub struct Actor<
     write_buffer: NonZeroUsize,
     page_cache: CacheRef,
     journal: Option<Journal<E, Artifact<S, D>>>,
-    dirty_section: Option<View>,
+    /// How many views a journal section holds, the views the state keeps behind the last
+    /// finalized one.
+    section_views: u64,
+    /// The section each kept run of views is written to, by the run's first view.
+    sections: BTreeMap<u64, u64>,
+    /// The journal section with appends that are not synced yet.
+    dirty_section: Option<u64>,
+    /// Whether a vote of ours is among them.
+    dirty_vote: bool,
 
     mailbox_receiver: mailbox::Receiver<Message<S, D>>,
 
@@ -224,6 +233,7 @@ impl<
             mailbox::new(context.child("mailbox"), cfg.mailbox_size);
         let mailbox = Mailbox::new(mailbox_sender);
         let certificate_config = cfg.scheme.certificate_codec_config();
+        let section_views = cfg.view_retention.get().max(1);
         let state = State::new(
             context.child("state"),
             StateConfig {
@@ -253,7 +263,10 @@ impl<
                 write_buffer: cfg.write_buffer,
                 page_cache: cfg.page_cache,
                 journal: None,
+                section_views,
+                sections: BTreeMap::new(),
                 dirty_section: None,
+                dirty_vote: false,
 
                 mailbox_receiver,
 
@@ -282,6 +295,9 @@ impl<
     }
 
     /// Drops views and journal entries that are below the activity floor.
+    ///
+    /// The certificate that raised the floor makes our votes below it obsolete, so it is synced
+    /// before a journal section with such votes goes.
     async fn prune_views(mut self) -> Self {
         let removed = self.state.prune();
         if removed.is_empty() {
@@ -301,64 +317,93 @@ impl<
                 epoch = self.state.epoch().traced(),
                 min = min_active.traced()
             );
+            let section = self.first_section_of(min_active);
+            if self.sections.range(..section).next().is_some() {
+                self = self.sync_journal().await;
+            }
             rebind(&mut self.journal, |journal| {
-                journal.prune(min_active.get()).instrument(span)
+                journal.prune(section).instrument(span)
             })
             .await
             .expect("unable to prune journal");
+            self.sections = self.sections.split_off(&section);
         }
         self
+    }
+
+    /// Returns the first view of the run of views `view` is in.
+    const fn first_section_of(&self, view: View) -> u64 {
+        view.get() - view.get() % self.section_views
     }
 
     /// Appends a verified message to the journal.
     ///
-    /// The append is not immediately durable. All appends in an event loop
-    /// iteration target the view being processed and are synced together by
-    /// [Self::sync_journal].
+    /// The append is not immediately durable: [Self::sync_votes] makes a vote durable before it
+    /// is published, and everything appended before it. A certificate waits for the next vote,
+    /// since a node that lost one is a node that has yet to receive it, or for the prune that
+    /// rests on it (see [Self::prune_views]).
+    ///
+    /// A section holds the views of a whole retention window, so that a view costs no file of its
+    /// own, and every message about a view goes to that view's section, so that a prune takes all
+    /// of them or none. Where an earlier release wrote a section per view, the newest one of the
+    /// window goes on, so replay still reads a view's messages in the order they were appended.
+    /// One section is synced before the next append goes to another, so nothing durable follows
+    /// something lost.
     ///
     /// Inert until replay attaches the journal, so handlers called during
     /// replay do not re-journal the artifacts they restore.
     async fn append_journal(mut self, artifact: Artifact<S, D>) -> Self {
-        if self.journal.is_some() {
-            let view = artifact.view();
-            rebind(&mut self.journal, |journal| {
-                journal.append(view.get(), &artifact)
-            })
-            .await
-            .expect("unable to append to journal");
-            match self.dirty_section {
-                Some(dirty) => assert_eq!(
-                    dirty, view,
-                    "one voter iteration must append to a single journal section"
-                ),
-                None => self.dirty_section = Some(view),
-            }
+        if self.journal.is_none() {
+            return self;
         }
+        let first = self.first_section_of(artifact.view());
+        let section = *self.sections.entry(first).or_insert(first);
+        if self.dirty_section.is_some_and(|dirty| dirty != section) {
+            self = self.sync_journal().await;
+        }
+        rebind(&mut self.journal, |journal| {
+            journal.append(section, &artifact)
+        })
+        .await
+        .expect("unable to append to journal");
+        self.dirty_section = Some(section);
+        self.dirty_vote |= matches!(
+            artifact,
+            Artifact::Notarize(_) | Artifact::Nullify(_) | Artifact::Finalize(_)
+        );
         self
     }
 
-    /// Syncs the journal section written by this iteration, if any.
+    /// Syncs the journal if a vote of ours waits in it.
     ///
-    /// Called after construction and before publication so every appended artifact
-    /// is durable by the end of the iteration. Proposal builds may start before
-    /// this sync, but the voter consumes their responses and dispatches child
-    /// certification only in the next iteration, so a durable child certification
-    /// implies its parent anchor is durable. A single sync coalesces all appends.
+    /// Called after construction and before publication, so a vote is durable before anyone
+    /// hears it. Proposal builds may start before this sync, but the voter consumes their
+    /// responses only in the next iteration, and the vote for a child syncs the evidence of its
+    /// parent with it. A single sync coalesces all appends.
+    async fn sync_votes(self) -> Self {
+        if !self.dirty_vote {
+            return self;
+        }
+        self.sync_journal().await
+    }
+
+    /// Syncs the journal section with appends that are not durable yet, if any.
     async fn sync_journal(mut self) -> Self {
-        let Some(view) = self.dirty_section else {
+        let Some(section) = self.dirty_section else {
             return self;
         };
         let span = info_span!(
             "simplex.voter.journal.sync",
             epoch = self.state.epoch().traced(),
-            view = view.traced()
+            section
         );
         rebind(&mut self.journal, |journal| {
-            journal.sync(view.get()).instrument(span)
+            journal.sync(section).instrument(span)
         })
         .await
         .expect("unable to sync journal");
         self.dirty_section = None;
+        self.dirty_vote = false;
         self
     }
 
@@ -390,8 +435,8 @@ impl<
 
     /// Send a certificate to every peer.
     ///
-    /// Callers must sync pending journal appends first (via [Self::sync_journal])
-    /// so any state we advertise to the network survives a restart.
+    /// The certificate need not be synced: it proves itself and commits us to nothing, so a
+    /// restart that lost it contradicts no peer that received it.
     fn broadcast_certificate<T: Sender>(
         &mut self,
         sender: &mut WrappedSender<T, Certificate<S, D>>,
@@ -552,9 +597,8 @@ impl<
         // proposal can be recorded there, so no ordinary request follows. A closed response
         // forfeits the view.
         //
-        // Certification and finalization are recorded only in iterations that end with a journal
-        // sync, and responses are polled only in later iterations, so nothing built on the
-        // parent is consumed before its evidence is durable.
+        // Certification and finalization are journaled before the vote for anything built on the
+        // parent, and that vote's sync covers them, so no vote outlives the evidence it rests on.
         if let Some(Request(request, _, state)) = pending_propose.as_ref()
             && matches!(state, ProposalState::Waiting | ProposalState::Closed)
             && self.state.parent_certified(request.context().parent)
@@ -653,9 +697,8 @@ impl<
             return (self, None);
         };
 
-        // Record the certification result for recovery. It is synced before this
-        // iteration's broadcast phase. If lost to a crash before then, certification
-        // is re-requested on restart.
+        // Record the certification result for recovery. The next vote syncs it. If lost to a
+        // crash before then, certification is re-requested on restart.
         let artifact = Artifact::Certification(Rnd::new(self.state.epoch(), view), success);
         self = self.append_journal(artifact).await;
 
@@ -940,7 +983,7 @@ impl<
     /// Builds and records any votes that became available for `view`, and takes
     /// any certificates for `view` not yet broadcast.
     ///
-    /// Returned artifacts must be synced through [Self::sync_journal] before
+    /// Returned votes must be synced through [Self::sync_votes] before
     /// [Self::notify] publishes them.
     ///
     /// We don't need to iterate over all views to check for new actions because messages we receive
@@ -981,10 +1024,7 @@ impl<
         certificate_sender: &mut WrappedSender<Sr, Certificate<S, D>>,
         staged: Staged<S, D>,
     ) {
-        assert!(
-            self.dirty_section.is_none(),
-            "journal must be synced before broadcast"
-        );
+        assert!(!self.dirty_vote, "votes must be synced before broadcast");
 
         if let Some((certified, notarization)) = staged.certification {
             // Always forward certification outcomes to resolver. This can happen
@@ -1111,7 +1151,9 @@ impl<
         let replayed;
         (self, replayed) = async {
             while let Some(artifact) = replay.next().await {
-                let (_, _, _, artifact) = artifact.expect("unable to replay journal");
+                let (section, _, _, artifact) = artifact.expect("unable to replay journal");
+                let first = self.first_section_of(View::new(section));
+                self.sections.insert(first, section);
 
                 // A journaled finalization at or above the floor already anchors later restarts
                 // there, so the configured floor need not be journaled.
@@ -1241,9 +1283,9 @@ impl<
                 //
                 // Even our own proposals are certified through the automaton: that
                 // is the durability barrier that makes a block recoverable before
-                // we cast a finalize vote for it. Because the prior iteration's
-                // journal sync completed before this block runs, a child made
-                // eligible by its parent cannot become durable first.
+                // we cast a finalize vote for it. A child made eligible by its parent
+                // is journaled after it, and what the journal lost follows what it
+                // kept, so the child cannot become durable first.
                 let (candidates, fetches) = self.state.certify_candidates();
                 for CertificateFetch { proposal, view } in fetches {
                     resolver.resolve(proposal, view, Kind::Notarization, None);
@@ -1444,12 +1486,9 @@ impl<
                         &mut pending_verify,
                     ).await;
 
-                    // Sync everything appended this iteration (during message
-                    // processing and construction) in a single coalesced sync.
-                    // This runs even if there is nothing to broadcast (e.g. a
-                    // certification result was recorded) so every artifact is
-                    // durable by the end of the iteration that appended it.
-                    self = self.sync_journal().await;
+                    // Sync everything appended up to a vote of this iteration in
+                    // a single coalesced sync.
+                    self = self.sync_votes().await;
 
                     // Broadcast everything we built (and report it to the application).
                     self.notify(

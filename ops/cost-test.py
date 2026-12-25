@@ -1,0 +1,72 @@
+"""A release's cost is shown beside the newest release measured on the same machine and joins the list of all of them, and that list is read from the newest release whose `cost` check passed, page by page."""
+import importlib.util
+import json
+import pathlib
+import subprocess
+import sys
+import tempfile
+
+OPS = pathlib.Path(__file__).parent
+ANSWERS = """#!{python}
+import json, pathlib, sys
+workspace, does = pathlib.Path(sys.argv[2]), sys.argv[5:]
+if does[0] == "wallet":
+    (workspace / does[2]).touch()
+    sys.exit()
+if not (workspace / "reader").exists():
+    sys.exit("no wallet")
+(asks, asked), = json.loads(does[2]).items()
+page = lambda items, more: {{asks: {{"items": items, "next": more}}}}
+first = not asked.get("page", {{}}).get("after")
+runs = {{1: "aa", 2: "bb", 3: "cc"}}
+checks = {{
+    "aa": [(1, "cost", "passed", "/old/log")],
+    "bb": [(2, "founds", "passed", "/no/log"), (9, "cost", "passed", "/other/log"), (2, "cost", "passed", "/kept/log")],
+    "cc": [(3, "cost", "failed", "/failed/log")],
+}}
+if asks == "runs":
+    some = [1, 2] if first else [3]
+    print(json.dumps(page([{{"id": run, "commit": runs[run]}} for run in some], "02" if first else None)))
+elif asks == "checks":
+    ours = [dict(zip(("run", "job", "state", "log"), check)) for check in checks[asked["commit"]]]
+    print(json.dumps(page(ours[:1] if first else ours[1:], "01" if first else None)))
+else:
+    held = {{"/kept/out/costs.json": b'["measured before"]\\n'}}[asked["path"]]
+    part = held[asked["offset"]:][:7]
+    print(json.dumps({{"contents": {{"bytes": part.hex(), "eof": asked["offset"] + 7 >= len(held)}}}}))
+"""
+
+spec = importlib.util.spec_from_file_location("cost", OPS / "cost.py")
+cost = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cost)
+
+
+def measured(version, machine, disk):
+    spent = {"cpu_percent": 1.5, "own_mb": 200, "disk_kb_per_s": disk}
+    relay = {"links": 8, "bytes_a_second_a_link": 43.2}
+    rows = {"node, founded": spent, "that halo, started again": spent}
+    return {"version": version, "machine": machine, "programs": ["compute"], "rows": rows, "relay": relay}
+
+
+def earlier():
+    with tempfile.TemporaryDirectory() as temp:
+        node = pathlib.Path(temp) / "ducktape"
+        node.write_text(ANSWERS.format(python=sys.executable))
+        node.chmod(0o755)
+        asked = ["--ci", "ci", "--files", "files", "--repo", "core", "--dispatch", "stable"]
+        ran = [sys.executable, OPS / "earlier-costs.py", node, "http://127.0.0.1:1", *asked]
+        return json.loads(subprocess.run(ran, check=True, stdout=subprocess.PIPE).stdout)
+
+
+assert earlier() == ["measured before"]
+
+before = [measured("1", "ours", 1400), measured("2", "another", 90)]
+kept, beside = cost.joined(before, measured("3", "ours", 250))
+assert [one["version"] for one in kept] == ["1", "2", "3"]
+assert beside["version"] == "1"
+assert cost.joined([], measured("1", "ours", 1400))[1] is None
+shown = cost.table(kept[-1], beside)
+assert "A node nobody uses writes 123.9 → 22.1 GB to its disk a day." in shown, shown
+rows = cost.listed(kept).splitlines()
+assert len(rows) == 5, rows
+assert rows[-1] == "| 3 | 1.5 | 200 | 22.12 | 1.5 | 200 | 43.2 | ours |", rows
