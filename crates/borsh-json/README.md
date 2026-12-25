@@ -11,6 +11,12 @@ A program is a stranger's, and so are its types and its bytes: `decode`, `encode
 `example` and `declared_at` all stop at `MAX_DEPTH` values held in one another with
 `Fault::Deep`, so no reply or schema can use up its reader's stack.
 
+What says nothing need not be written: `encode` takes an object without a field that is an option, a
+`Later` field, or a struct of nothing but such fields (a page request with no cursor and no limit),
+and a variant holding such a struct by its bare name. It writes the bytes of `null` or `{}` there,
+and nothing for a `Later` field; a field or a variant's value that has to be written is refused by
+name.
+
 A shape that may grow (`abi::open`, `docs/growing-shapes.md`) reads as what it holds, and what this
 schema has no name for is kept, so every value still writes back to its own bytes:
 

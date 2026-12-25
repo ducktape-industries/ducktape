@@ -103,6 +103,68 @@ fn a_later_field_given_after_one_left_out_is_refused_by_the_one_left_out() {
     );
 }
 
+#[derive(BorshSerialize, BorshSchema)]
+struct Filter {
+    folder: Option<u64>,
+    depth: Later<u64>,
+}
+
+#[derive(BorshSerialize, BorshSchema)]
+enum Search {
+    Every(Open<Filter>),
+    Under { folder: u64, filter: Open<Filter> },
+}
+
+#[test]
+fn a_struct_grown_by_a_later_field_may_still_be_left_out() {
+    let sent_by_an_older_build = || Open::<Filter>::carried(abi::encode(&None::<u64>));
+    for (written, value) in [
+        (json!("every"), Search::Every(sent_by_an_older_build())),
+        (
+            json!({ "under": { "folder": 7 } }),
+            Search::Under {
+                folder: 7,
+                filter: sent_by_an_older_build(),
+            },
+        ),
+    ] {
+        let bytes = abi::encode(&value);
+        assert_eq!(bytes_of::<Search>(written.clone()), Ok(bytes), "{written}");
+    }
+    let whole = Filter {
+        folder: None,
+        depth: Later(3),
+    };
+    let given = json!({ "every": { "depth": 3 } });
+    assert_eq!(
+        bytes_of::<Search>(given),
+        Ok(abi::encode(&Search::Every(Open::of(&whole))))
+    );
+}
+
+#[derive(BorshSerialize, BorshSchema)]
+enum Asked {
+    After { count: u64, depth: Later<u64> },
+}
+
+#[test]
+fn a_bare_name_is_refused_by_what_it_needs_and_by_no_later_field() {
+    let asked = Open::of(&Asked::After {
+        count: 1,
+        depth: Later(2),
+    });
+    assert_eq!(
+        json_of(&asked),
+        json!({ "after": { "count": 1, "depth": 2 } })
+    );
+    assert_eq!(
+        bytes_of::<Open<Asked>>(json!("after"))
+            .unwrap_err()
+            .to_string(),
+        "at value.after: expected {\"after\": {\"count\": value}}, got the string \"after\""
+    );
+}
+
 #[test]
 fn a_word_a_later_build_named_is_its_byte() {
     assert_eq!(json_of(&Grant::Web), json!("web"));
@@ -167,11 +229,8 @@ fn a_type_wrapped_past_the_bound_is_refused_and_not_followed() {
     let byte = ("u8".to_owned(), Definition::Primitive(1));
     let schema = BorshSchemaContainer::new("Holder".to_owned(), [holder, byte].into());
     let written = |value| encode(&schema, "Holder", "value", &value);
-    let left_out = Err(Fault::MissingField {
-        at: "value".into(),
-        field: "held".into(),
-    });
-    assert_eq!(written(json!({})), left_out);
-    let given = written(json!({ "held": 1 }));
-    assert!(matches!(given, Err(Fault::Deep { .. })), "{given:?}");
+    for value in [json!({}), json!({ "held": 1 })] {
+        let refused = written(value);
+        assert!(matches!(refused, Err(Fault::Deep { .. })), "{refused:?}");
+    }
 }

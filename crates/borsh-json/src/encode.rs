@@ -2,11 +2,11 @@
 //! whether a value with holes in it, each standing for a value of any type, would encode.
 use abi::open;
 use borsh::schema::{BorshSchemaContainer, Declaration, Fields};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use super::{
     At, Fault, Kind, LATER, Length, UNREAD, VALUE, Variants, kind, named, nullable, payload,
-    spelled, spelled_all, unit_variant,
+    spelled, spelled_all,
 };
 use crate::discover::packed;
 
@@ -56,6 +56,11 @@ fn written(
     };
     writer.value(declaration, value, &At::root(name))?;
     Ok(writer.out)
+}
+
+enum LeftOut {
+    Unsent,
+    As(Value),
 }
 
 struct Writer<'s> {
@@ -268,43 +273,92 @@ impl<'s> Writer<'s> {
                 known: named.iter().map(|(name, _)| name.clone()).collect(),
             })
             .collect();
+        let missing = |field: &str| Fault::MissingField {
+            at: at.render(),
+            field: field.to_owned(),
+        };
         let mut left_out: Option<&str> = None;
         for (name, declaration) in named {
             let here = at.field(name);
-            let given = object.get(name);
-            let later = open::later(declaration).is_some();
-            let written = match (given, left_out, later) {
-                (Some(_), Some(before), _) => Err(Fault::MissingField {
-                    at: at.render(),
-                    field: before.to_owned(),
-                }),
-                (Some(field), None, _) => self.value(declaration, field, &here),
-                (None, _, true) => {
-                    left_out.get_or_insert(name);
-                    Ok(())
-                }
-                (None, _, false) => self.absent(name, declaration, &here, at),
+            let written = match (object.get(name), left_out) {
+                (Some(_), Some(before)) => Err(missing(before)),
+                (Some(field), None) => self.value(declaration, field, &here),
+                (None, _) => match self.left_out(declaration, &here) {
+                    Ok(Some(LeftOut::Unsent)) => {
+                        left_out.get_or_insert(name);
+                        Ok(())
+                    }
+                    Ok(Some(LeftOut::As(value))) => self.value(declaration, &value, &here),
+                    Ok(None) => Err(missing(name)),
+                    Err(fault) => Err(fault),
+                },
             };
             faults.extend(written.err());
         }
         Fault::all(faults)
     }
 
-    fn absent(
+    fn left_out(&self, declaration: &'s str, at: &At) -> Result<Option<LeftOut>, Fault> {
+        if open::later(declaration).is_some() {
+            return Ok(Some(LeftOut::Unsent));
+        }
+        Ok(self.unwritten(declaration, at)?.map(LeftOut::As))
+    }
+
+    fn unwritten(&self, declaration: &'s str, at: &At) -> Result<Option<Value>, Fault> {
+        let at = &at.deeper()?;
+        match kind(self.schema, declaration)? {
+            Kind::Unit | Kind::Option(_) => Ok(Some(Value::Null)),
+            Kind::Open(inner) | Kind::Later(inner) => self.unwritten(inner, at),
+            Kind::Struct(fields) => self.unwritten_fields(fields, at),
+            _ => Ok(None),
+        }
+    }
+
+    fn unwritten_fields(&self, fields: &'s Fields, at: &At) -> Result<Option<Value>, Fault> {
+        match fields {
+            Fields::Empty => Ok(Some(Value::Null)),
+            Fields::NamedFields(named) => {
+                for (_, declaration) in named {
+                    if self.left_out(declaration, at)?.is_none() {
+                        return Ok(None);
+                    }
+                }
+                Ok(Some(json!({})))
+            }
+            Fields::UnnamedFields(unnamed) => match unnamed.as_slice() {
+                [only] => self.unwritten(only, at),
+                _ => Ok(None),
+            },
+        }
+    }
+
+    fn bare(
         &mut self,
-        name: &str,
-        declaration: &'s str,
-        here: &At,
+        written: &str,
+        fields: Option<&'s Fields>,
+        value: &Value,
         at: &At,
     ) -> Result<(), Fault> {
-        let may_be_left_out = nullable(self.schema, declaration)?;
-        if !may_be_left_out {
-            return Err(Fault::MissingField {
-                at: at.render(),
-                field: name.to_owned(),
-            });
+        let Some(fields) = fields else {
+            return Err(got(at, value, format!("{{\"{written}\": value}}")));
+        };
+        if let Some(body) = self.unwritten_fields(fields, at)? {
+            return self.fields(fields, &body, at);
         }
-        self.value(declaration, &Value::Null, here)
+        let mut needed = Vec::new();
+        if let Fields::NamedFields(named) = fields {
+            for (name, declaration) in named {
+                if self.left_out(declaration, at)?.is_none() {
+                    needed.push(format!("\"{name}\": value"));
+                }
+            }
+        }
+        let body = match needed.is_empty() {
+            true => "value".to_owned(),
+            false => format!("{{{}}}", needed.join(", ")),
+        };
+        Err(got(at, value, format!("{{\"{written}\": {body}}}")))
     }
 
     fn variant(
@@ -335,15 +389,10 @@ impl<'s> Writer<'s> {
             return self.int("u8", 1, false, byte, &here);
         }
         self.tag(tag_width, *tag, at)?;
-        let fields = payload(self.schema, declaration);
-        let unit = unit_variant(fields);
-        match (fields, body) {
+        match (payload(self.schema, declaration), body) {
             (Some(fields), Some(body)) => self.fields(fields, body, &here),
             (None, Some(body)) => self.value(declaration, body, &here),
-            (_, None) => match unit {
-                true => Ok(()),
-                false => Err(got(&here, value, format!("{{\"{written}\": value}}"))),
-            },
+            (fields, None) => self.bare(&written, fields, value, &here),
         }
     }
 

@@ -216,6 +216,108 @@ fn an_option_is_null_or_its_value_and_an_option_of_an_option_names_some() {
     assert!(bytes_of::<Named>(left_out).is_ok());
 }
 
+#[derive(BorshSerialize, BorshSchema)]
+struct Page {
+    after: Option<Vec<u8>>,
+    limit: Option<u64>,
+}
+
+#[derive(BorshSerialize, BorshSchema)]
+struct Listing {
+    page: Page,
+    order: Option<u8>,
+}
+
+#[derive(BorshSerialize, BorshSchema)]
+struct Within {
+    listing: Listing,
+    folder: u64,
+}
+
+#[derive(BorshSerialize, BorshSchema)]
+enum Asked {
+    Scheduled { page: Page },
+    Offers(Page),
+    Newest(Option<u64>),
+    Level { folder: u64, listing: Listing },
+}
+
+const FIRST: Page = Page {
+    after: None,
+    limit: None,
+};
+const UNORDERED: Listing = Listing {
+    page: FIRST,
+    order: None,
+};
+
+#[test]
+fn a_struct_of_nothing_but_fields_that_may_be_left_out_may_be_left_out_itself() {
+    let whole = borsh::to_vec(&Within {
+        listing: UNORDERED,
+        folder: 7,
+    });
+    let whole = whole.unwrap();
+    for written in [
+        json!({ "folder": 7 }),
+        json!({ "folder": 7, "listing": {} }),
+        json!({ "folder": 7, "listing": { "page": {} } }),
+        json!({ "folder": 7, "listing": { "order": null } }),
+    ] {
+        assert_eq!(
+            bytes_of::<Within>(written.clone()),
+            Ok(whole.clone()),
+            "{written}"
+        );
+    }
+    let given = json!({ "folder": 7, "listing": { "page": { "limit": 5 } } });
+    assert_ne!(bytes_of::<Within>(given), Ok(whole));
+    assert_eq!(
+        bytes_of::<Within>(json!({})),
+        Err(Fault::MissingField {
+            at: "value".to_owned(),
+            field: "folder".into()
+        })
+    );
+}
+
+#[test]
+fn a_variant_whose_value_may_be_left_out_is_written_by_its_bare_name() {
+    for (written, value) in [
+        (json!("scheduled"), Asked::Scheduled { page: FIRST }),
+        (json!("offers"), Asked::Offers(FIRST)),
+        (json!("newest"), Asked::Newest(None)),
+        (
+            json!({ "level": { "folder": 7 } }),
+            Asked::Level {
+                folder: 7,
+                listing: UNORDERED,
+            },
+        ),
+    ] {
+        let bytes = borsh::to_vec(&value).unwrap();
+        assert_eq!(bytes_of::<Asked>(written.clone()), Ok(bytes), "{written}");
+    }
+    assert_eq!(
+        bytes_of::<Asked>(json!("level")).unwrap_err().to_string(),
+        "at value.level: expected {\"level\": {\"folder\": value}}, got the string \"level\""
+    );
+}
+
+#[test]
+fn a_struct_that_holds_only_itself_is_refused_where_it_is_left_out() {
+    let named = |field: &str, holds: &str| Definition::Struct {
+        fields: Fields::NamedFields(vec![(field.to_owned(), holds.to_owned())]),
+    };
+    let definitions = [
+        ("Ask".to_owned(), named("held", "Held")),
+        ("Held".to_owned(), named("held", "Held")),
+    ];
+    let schema = BorshSchemaContainer::new("Ask".to_owned(), definitions.into());
+    let left_out = encode(&schema, "Ask", "value", &json!({}));
+    assert!(matches!(left_out, Err(Fault::Deep { .. })), "{left_out:?}");
+}
+
 #[test]
 fn a_recursive_type_reads_as_deep_as_the_bound_and_no_deeper() {
     let tree = Tree::Node(vec![Tree::Leaf(1), Tree::Node(vec![Tree::Leaf(2)])]);
@@ -628,7 +730,11 @@ fn a_refusal_names_what_exists_and_what_was_given() {
     );
     assert_eq!(
         said(bytes_of::<Shape>(json!("point"))),
-        "at value.point: expected {\"point\": value}, got the string \"point\""
+        "at value.point: expected {\"point\": {\"x\": value, \"y\": value}}, got the string \"point\""
+    );
+    assert_eq!(
+        said(bytes_of::<Shape>(json!("both"))),
+        "at value.both: expected {\"both\": value}, got the string \"both\""
     );
     assert_eq!(
         said(bytes_of::<Named>(json!([1, "x"]))),
