@@ -27,6 +27,30 @@ struct Attached {
     source: Client,
 }
 
+/// The node a confined command asks: a member at its public address, or this API on the computer's
+/// loopback, which reaches the member over the halo's link.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Node {
+    Public(String),
+    Own(SocketAddr),
+}
+
+impl Node {
+    pub(crate) fn url(&self) -> String {
+        match self {
+            Node::Public(url) => url.clone(),
+            Node::Own(at) => crate::reachable_base(*at),
+        }
+    }
+
+    pub(crate) fn loopback_port(&self) -> Option<u16> {
+        match self {
+            Node::Public(_) => None,
+            Node::Own(at) => Some(at.port()),
+        }
+    }
+}
+
 /// This API as the commands the halo confines on this computer ask it.
 #[derive(Clone)]
 pub(crate) struct OwnApi {
@@ -47,8 +71,13 @@ impl OwnApi {
         }
     }
 
-    pub(crate) fn while_direct(&self) -> Option<SocketAddr> {
-        self.at.filter(|_| (self.path_in)() == Some(Path::Direct))
+    pub(crate) fn node(&self, public: Option<String>) -> Option<Node> {
+        let own = self.at.map(Node::Own);
+        let public = public.map(Node::Public);
+        match (self.path_in)() {
+            Some(Path::Direct) => own.or(public),
+            Some(Path::Relayed) | None => public.or(own),
+        }
     }
 }
 

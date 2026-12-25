@@ -7,7 +7,6 @@ mod tests;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::ErrorKind;
-use std::net::SocketAddr;
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Component, Path, PathBuf};
@@ -18,8 +17,9 @@ use abi::{Refusal, reason};
 use sandbox::{Net, Rules};
 use seating::endpoint::{Endpoint, Scheme};
 
+use crate::attached::{Node, OwnApi};
+
 use super::asks::Asking;
-use super::compute::backend::Node;
 use super::compute::keep::{self, Within};
 use super::compute::ready::Readiness;
 use super::compute::run as confined_run;
@@ -226,7 +226,7 @@ async fn full(
             "a fully confined env reaches its node, which did not answer: {why}"
         ))
     })?;
-    let node = node_reached(talk.own_api.while_direct(), &members, &mut connect);
+    let node = node_reached(&talk.own_api, &members, &mut connect);
     let mut env = kept_env(&located.folder);
     let url = node.as_ref().map(Node::url);
     env.extend(url.map(|url| (backend::NODE.to_owned(), OsString::from(url))));
@@ -260,23 +260,17 @@ fn wrapper(
     }
 }
 
-fn node_reached(
-    own: Option<SocketAddr>,
-    members: &[String],
-    connect: &mut Vec<u16>,
-) -> Option<Node> {
-    if let Some(at) = own {
-        connect.push(at.port());
-        return Some(Node::Own(at));
-    }
-    if let Some(node) = confined_run::reached(members, connect) {
-        return Some(Node::Public(node));
-    }
+fn node_reached(own: &OwnApi, members: &[String], connect: &mut Vec<u16>) -> Option<Node> {
     let web = (members.iter())
         .filter_map(|address| address.parse::<Endpoint>().ok())
-        .find(|endpoint| matches!(endpoint.scheme, Scheme::Wss | Scheme::Ws))?;
-    connect.push(web.port);
-    confined_run::reached(members, connect).map(Node::Public)
+        .find(|endpoint| matches!(endpoint.scheme, Scheme::Wss | Scheme::Ws))
+        .map(|endpoint| endpoint.port);
+    let listed = confined_run::reached(members, connect);
+    let unlisted = web.filter(|_| listed.is_none());
+    let public = listed.or_else(|| confined_run::reached(members, unlisted.as_slice()));
+    let node = own.node(public)?;
+    connect.extend(node.loopback_port().or(unlisted));
+    Some(node)
 }
 
 fn kept_env(folder: &Path) -> Vec<(String, OsString)> {

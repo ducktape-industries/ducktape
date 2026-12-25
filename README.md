@@ -2835,7 +2835,8 @@ log and out were kept or not). The host opens the run's log before the run asks
 its node anything, and the log says each thing the run waits for as it begins to
 wait: first, only where another run holds its first line's seat (below), that it
 waits for that run to end, then that it asks its node which chain this is and
-where its members answer. The folder holds the run's log, its `steps` and, unless its
+where its members answer. A run handed no node (`DUCKTAPE_NODE`, below) says there
+that it has none and why. The folder holds the run's log, its `steps` and, unless its
 first line seats it (below), its tree. The host writes each of the ask's
 `places` into the tree at its path (one blob's bytes, chunk blobs' bytes
 joined in order, or bytes the ask carries, executable where `exec` says), then
@@ -3005,21 +3006,29 @@ fully confined env too. So a build is the same whichever computer takes it, and 
 the run.
 `DUCKTAPE_NODE` is what the run asks for its node, which git-remote-duck does
 after any node the run's own git config names, so a fetch from forge and a `duck://`
-dependency a build's cache lacks need nothing set first. It is set where a
-member's chain address is a `ws://` or `wss://` one on a port `connect` lists,
-and nobody configures it:
+dependency a build's cache lacks need nothing set first. How this computer's node is
+reached is its halo's to know, so nobody configures it, and a network none of whose
+members names an address on the chain needs none for it:
 
 - While the halo's link to the member it goes through is a direct one, it is the
   halo's own HTTP door (`--http`) on this computer's loopback, which answers the
   node API over that link. So what a run fetches takes the way the halo already
   found to its node, and follows the node wherever it moves; no address inside
-  a house or a datacenter is on the chain or in a run's setup. The run may
-  connect to that port beside those `connect` lists. A fully confined env is
-  handed it whatever its ports, since it always reaches its node.
+  a house or a datacenter is on the chain or in a run's setup.
 - While that link is relayed, or where the door does not answer at `127.0.0.1`
-  (it is bound to another address alone), it is the first such member's address,
-  as `http://` or `https://`. A relayed link is one WebSocket through that same
-  address, which the halo's own work shares, so a run opens its own there instead.
+  (it is bound to another address alone), it is, as `http://` or `https://`, the
+  first member's address that is a `ws://` or `wss://` one on a port `connect`
+  lists. A relayed link is one WebSocket through a member's address, which the
+  halo's own work shares, so a run opens its own there instead.
+- While that link is relayed and no member names such an address, it is the door
+  all the same, over the relayed link.
+
+Whether a run is handed a node at all is `connect`'s to say, by listing a port or
+none, not by which port: `[]` lets a run connect nowhere, so it is handed no node.
+A run handed the door may connect to its port beside those `connect` lists, and one
+with no list (`null`) to that port alone. A fully confined env is handed a node
+whatever its ports, since it always reaches its node: the door's port, or the
+member's where its ports lack it, is opened to it too.
 
 The halo decides as the run starts, and a run keeps what it was handed: the
 door's address is the same after the halo restarts, and it answers over

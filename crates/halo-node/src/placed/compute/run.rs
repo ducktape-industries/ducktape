@@ -2,7 +2,6 @@
 //! its files placed, its steps handed to its keeper and waited on (by any halo that finds its
 //! folder), each line's cache kept as its layer or cleared, its log and kept folders put, and its
 //! end kept in its folder until a run of its program that was told it ended well.
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -10,8 +9,10 @@ use abi::role::halo::{KeptFile, KeptFiles, Output, Phase, RunOutcome, Steps};
 use seating::endpoint::{Endpoint, Scheme};
 use tokio::sync::watch;
 
+use crate::attached::{Node, OwnApi};
+
 use super::ask::KeptAsk;
-use super::backend::{self, Node, Wrapping};
+use super::backend::{self, Wrapping};
 use super::cache::{Cache, Ended, Lease, Leasing, Released, Unadded, removed};
 use super::decide::{self, End, Ending, Outcome, Unsaid};
 use super::end::KeptEnd;
@@ -28,6 +29,8 @@ const ASKED_WRITING: &str = "asked.new";
 const ENDED: &str = "ended";
 const ENDED_WRITING: &str = "ended.new";
 const ASKING: &str = "asking the node where its members answer";
+const CONNECTS_NOWHERE: &str = "it may connect to no port";
+const NO_WAY_TO_ONE: &str = "no member names a web address on a port it may connect to, and the halo's own API does not answer at 127.0.0.1";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Heard {
@@ -253,18 +256,30 @@ fn let_be(ending: Ending) -> Result<KeptFiles, LetGo> {
     }
 }
 
-async fn node(talk: &Talk, connect: &[u16], log: &Log) -> Result<Reached, String> {
+async fn node(talk: &Talk, connect: Option<&[u16]>, log: &Log) -> Result<Reached, String> {
     let _ = log.line(ASKING);
     let (members, network) = members(talk).await?;
+    let node = node_of(&talk.own_api, &members, connect);
+    if let Err(why) = &node {
+        let _ = log.line(&format!("this run is handed no node: {why}"));
+    }
     Ok(Reached {
-        node: node_of(talk.own_api.while_direct(), &members, connect),
+        node: node.ok(),
         network,
     })
 }
 
-fn node_of(own: Option<SocketAddr>, members: &[String], connect: &[u16]) -> Option<Node> {
-    let public = reached(members, connect)?;
-    Some(own.map_or(Node::Public(public), Node::Own))
+fn node_of(
+    own: &OwnApi,
+    members: &[String],
+    connect: Option<&[u16]>,
+) -> Result<Node, &'static str> {
+    let connects_nowhere = connect.is_some_and(<[u16]>::is_empty);
+    if connects_nowhere {
+        return Err(CONNECTS_NOWHERE);
+    }
+    let public = reached(members, connect.unwrap_or_default());
+    own.node(public).ok_or(NO_WAY_TO_ONE)
 }
 
 pub(crate) async fn members(talk: &Talk) -> Result<(Vec<String>, Option<String>), String> {
@@ -566,8 +581,7 @@ async fn finished(
             return kept_end(asked, heard, stop, waited, held, closed, handed).await;
         }
     };
-    let connect = machine.connect.clone().unwrap_or_default();
-    let asking = node(talk, &connect, &log);
+    let asking = node(talk, machine.connect.as_deref(), &log);
     let reached = match decide::unless_ended(stop, asking).await {
         Ok(Ok(reached)) => reached,
         Ok(Err(why)) => {
@@ -835,14 +849,34 @@ mod tests {
     }
 
     #[test]
-    fn a_run_asks_the_halos_own_api_while_there_is_one_and_else_the_member_its_ports_reach() {
-        let members = ["wss://pond.example:443".to_owned()];
-        let own: SocketAddr = "127.0.0.1:9180".parse().unwrap();
-        let public = Node::Public("https://pond.example:443".to_owned());
-        assert_eq!(node_of(None, &members, &[443]), Some(public));
-        assert_eq!(node_of(Some(own), &members, &[443]), Some(Node::Own(own)));
-        for unreached in [Vec::new(), vec![4873]] {
-            assert_eq!(node_of(Some(own), &members, &unreached), None);
+    fn a_run_that_may_connect_out_is_handed_its_node_though_no_member_names_a_web_address() {
+        let named = ["wss://pond.example:443".to_owned()];
+        let api = |bound: &str, path| OwnApi::new(bound.parse().unwrap(), move || Some(path));
+        let direct = api("127.0.0.1:9180", halo::Path::Direct);
+        let relayed = api("127.0.0.1:9180", halo::Path::Relayed);
+        let elsewhere = api("192.168.75.48:9180", halo::Path::Direct);
+        let own = Ok(Node::Own("127.0.0.1:9180".parse().unwrap()));
+        let public = Ok(Node::Public("https://pond.example:443".to_owned()));
+        for connect in [None, Some(&[443, 53][..]), Some(&[4873][..])] {
+            for members in [&named[..], &[]] {
+                assert_eq!(node_of(&direct, members, connect), own, "{connect:?}");
+            }
+            assert_eq!(node_of(&relayed, &[], connect), own, "{connect:?}");
+            assert_eq!(node_of(&elsewhere, &[], connect), Err(NO_WAY_TO_ONE));
+        }
+        assert_eq!(node_of(&relayed, &named, Some(&[4873])), own);
+        assert_eq!(node_of(&relayed, &named, Some(&[443])), public);
+        assert_eq!(node_of(&elsewhere, &named, Some(&[443])), public);
+    }
+
+    #[test]
+    fn a_run_whose_owner_lets_it_connect_nowhere_is_handed_no_node_however_one_is_reached() {
+        let named = ["wss://pond.example:443".to_owned()];
+        for path in [halo::Path::Direct, halo::Path::Relayed] {
+            let own = OwnApi::new("127.0.0.1:9180".parse().unwrap(), move || Some(path));
+            for members in [&named[..], &[]] {
+                assert_eq!(node_of(&own, members, Some(&[])), Err(CONNECTS_NOWHERE));
+            }
         }
     }
 
@@ -850,7 +884,7 @@ mod tests {
         Asked {
             talk: Talk {
                 client: node_client::Client::new("http://127.0.0.1:9"),
-                own_api: crate::attached::OwnApi::new(([127, 0, 0, 1], 9).into(), || None),
+                own_api: OwnApi::new(([127, 0, 0, 1], 9).into(), || None),
                 key: PrivateKey::from_seed(0),
                 placing: None,
                 heads: watch::channel(None).1,
@@ -1115,7 +1149,7 @@ mod tests {
         let dir = folder(&asked);
         let log = backend::opened(&dir).await.unwrap();
         let reached = tokio::select! {
-            _ = node(&asked.talk, &[], &log) => unreachable!("the node never answers"),
+            _ = node(&asked.talk, None, &log) => unreachable!("the node never answers"),
             reached = listener.accept() => reached.unwrap(),
         };
         log.closed().await.unwrap();

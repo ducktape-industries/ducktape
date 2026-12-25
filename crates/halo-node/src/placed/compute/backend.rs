@@ -4,12 +4,13 @@
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::File;
-use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 
 use abi::BlobId;
 use abi::role::halo::{Content, Place, Step, Steps};
 use tokio::sync::watch;
+
+use crate::attached::Node;
 
 use super::decide::{self, Ending, STOPPED};
 use super::wrap::{self, Seen};
@@ -351,30 +352,6 @@ pub fn log_end(log: &Path) -> std::io::Result<(u64, Vec<u8>)> {
     let mut end = Vec::new();
     file.take(super::decide::TAIL_BYTES).read_to_end(&mut end)?;
     Ok((size, end))
-}
-
-/// The node a confined command asks: a member at its public address, or the halo's own API on this
-/// computer's loopback, which reaches the member over the halo's link.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Node {
-    Public(String),
-    Own(SocketAddr),
-}
-
-impl Node {
-    pub fn url(&self) -> String {
-        match self {
-            Node::Public(url) => url.clone(),
-            Node::Own(at) => crate::reachable_base(*at),
-        }
-    }
-
-    pub fn loopback_port(&self) -> Option<u16> {
-        match self {
-            Node::Public(_) => None,
-            Node::Own(at) => Some(at.port()),
-        }
-    }
 }
 
 /// One run as its steps are launched: its folder, its tree, its lines' folders on the host in the

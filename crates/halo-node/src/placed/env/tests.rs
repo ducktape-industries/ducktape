@@ -218,23 +218,28 @@ fn a_full_env_writes_its_folder_and_reaches_the_ports_it_was_given_alone() {
 }
 
 #[test]
-fn a_full_env_asks_the_halos_own_api_while_there_is_one_and_else_a_member_and_reaches_it() {
-    let members = ["wss://pond.example:443".to_owned()];
-    let own: SocketAddr = "127.0.0.1:9180".parse().unwrap();
-    let asked = |own, members: &[String]| {
-        let mut connect = vec![22];
-        let node = node_reached(own, members, &mut connect);
+fn a_full_env_is_handed_its_node_whatever_its_ports_and_connects_to_it_beside_them() {
+    let named = ["wss://pond.example:443".to_owned()];
+    let asked = |bound: &str, path, members: &[String], ports: &[u16]| {
+        let own = OwnApi::new(bound.parse().unwrap(), move || Some(path));
+        let mut connect = ports.to_vec();
+        let node = node_reached(&own, members, &mut connect);
         (node, connect)
     };
-    let public = Node::Public("https://pond.example:443".to_owned());
-    assert_eq!(asked(None, &members), (Some(public), vec![22, 443]));
-    for members in [&members[..], &[]] {
-        assert_eq!(
-            asked(Some(own), members),
-            (Some(Node::Own(own)), vec![22, 9180])
-        );
-    }
-    assert_eq!(asked(None, &[]), (None, vec![22]));
+    let here = "127.0.0.1:9180";
+    let (direct, relayed) = (halo::Path::Direct, halo::Path::Relayed);
+    let own = (Some(Node::Own(here.parse().unwrap())), vec![22, 9180]);
+    let public = Some(Node::Public("https://pond.example:443".to_owned()));
+    assert_eq!(asked(here, direct, &named, &[22]), own);
+    assert_eq!(asked(here, direct, &[], &[22]), own);
+    assert_eq!(asked(here, relayed, &[], &[22]), own);
+    assert_eq!(
+        asked(here, relayed, &named, &[22]),
+        (public.clone(), vec![22, 443])
+    );
+    assert_eq!(asked(here, relayed, &named, &[443]), (public, vec![443]));
+    let elsewhere = "192.168.75.48:9180";
+    assert_eq!(asked(elsewhere, direct, &[], &[22]), (None, vec![22]));
 }
 
 #[test]

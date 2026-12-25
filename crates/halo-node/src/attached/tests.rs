@@ -13,21 +13,32 @@ use tower::ServiceExt as _;
 
 use super::*;
 
+const PUBLIC: &str = "https://pond.example:443";
+
 #[test]
-fn a_command_is_handed_this_api_on_loopback_and_only_while_the_link_in_is_a_direct_one() {
-    let at = |bound: &str, path: Option<Path>| {
-        OwnApi::new(bound.parse().unwrap(), move || path).while_direct()
+fn a_command_is_handed_this_api_over_a_direct_link_and_wherever_no_member_names_an_address() {
+    let handed = |bound: &str, path: Option<Path>, public: Option<&str>| {
+        OwnApi::new(bound.parse().unwrap(), move || path).node(public.map(str::to_owned))
     };
-    let loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, 9180));
+    let own = Some(Node::Own(SocketAddr::from((Ipv4Addr::LOCALHOST, 9180))));
+    let public = Some(Node::Public(PUBLIC.to_owned()));
     let direct = Some(Path::Direct);
     for bound in ["127.0.0.1:9180", "0.0.0.0:9180"] {
-        assert_eq!(at(bound, direct), Some(loopback), "{bound}");
-    }
-    for elsewhere in ["192.168.75.48:9180", "127.0.0.2:9180", "[::1]:9180"] {
-        assert_eq!(at(elsewhere, direct), None, "{elsewhere}");
+        assert_eq!(handed(bound, direct, Some(PUBLIC)), own, "{bound}");
+        assert_eq!(handed(bound, direct, None), own, "{bound}");
     }
     for path in [Some(Path::Relayed), None] {
-        assert_eq!(at("127.0.0.1:9180", path), None, "{path:?}");
+        let bound = "127.0.0.1:9180";
+        assert_eq!(handed(bound, path, Some(PUBLIC)), public, "{path:?}");
+        assert_eq!(handed(bound, path, None), own, "{path:?}");
+    }
+    for elsewhere in ["192.168.75.48:9180", "127.0.0.2:9180", "[::1]:9180"] {
+        assert_eq!(
+            handed(elsewhere, direct, Some(PUBLIC)),
+            public,
+            "{elsewhere}"
+        );
+        assert_eq!(handed(elsewhere, direct, None), None, "{elsewhere}");
     }
 }
 
@@ -41,9 +52,10 @@ fn the_link_in_is_asked_each_time_so_a_command_follows_how_it_stands_now() {
             false => Path::Relayed,
         })
     });
-    assert_eq!(own.while_direct(), None);
+    let handed = || own.node(Some(PUBLIC.to_owned()));
+    assert_eq!(handed(), Some(Node::Public(PUBLIC.to_owned())));
     direct.store(true, Ordering::Relaxed);
-    assert!(own.while_direct().is_some());
+    assert!(matches!(handed(), Some(Node::Own(_))));
 }
 
 async fn served(routes: Router) -> String {
