@@ -1,6 +1,6 @@
 //! A placement shares one HTTP client across whole and streamed requests to public URLs.
-//! HTTP/2 is negotiated over TLS. Response streams belong to the run that opened them. A request no
-//! connection opened for is told apart from one cut after it was sent.
+//! HTTP/2 is negotiated over TLS, and a server that answers no ping on it is gone. Response streams
+//! belong to the run that opened them. A request no connection opened for is told apart from one cut.
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -150,6 +150,8 @@ fn method(method: &http::Method) -> Result<reqwest::Method, Refusal> {
 }
 
 const KEEPALIVE: Duration = Duration::from_secs(45);
+const HTTP2_PING_AFTER_SILENCE: Duration = Duration::from_secs(30);
+const HTTP2_PING_ANSWERED_WITHIN: Duration = Duration::from_secs(15);
 
 fn builder() -> reqwest::ClientBuilder {
     let builder = reqwest::Client::builder()
@@ -158,7 +160,9 @@ fn builder() -> reqwest::ClientBuilder {
         .dns_resolver(Arc::new(PublicOnly))
         .tcp_keepalive(KEEPALIVE)
         .tcp_keepalive_interval(KEEPALIVE)
-        .tcp_keepalive_retries(None::<u32>);
+        .tcp_keepalive_retries(None::<u32>)
+        .http2_keep_alive_interval(HTTP2_PING_AFTER_SILENCE)
+        .http2_keep_alive_timeout(HTTP2_PING_ANSWERED_WITHIN);
     #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
     let builder = builder.tcp_user_timeout(None::<Duration>);
     builder

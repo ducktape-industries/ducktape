@@ -1833,7 +1833,9 @@ grants: `http` (a request through this halo, `http.open` and `http.next` for a
 body a chunk at a time, an open refused as `not_found` having sent nothing; both
 request forms share the placement's connection
 pool, with HTTP/2 negotiated over TLS, but a response stream belongs to the
-run that opened it), `secrets` (files of the placement's own, values
+run that opened it; a request may wait on a silent server for as long as that server
+answers the pings its HTTP/2 connection is sent after 30 s without a frame, and one
+whose connection leaves a ping unanswered for 15 s is refused), `secrets` (files of the placement's own, values
 sealed to this node for the program or a name a rename moved it from, `Seal`: a value sealed as an age file
 to a recipient the program names, with the halo's own randomness, `Make`:
 a secret of the halo's randomness made once under a name and answered from then
@@ -1946,12 +1948,21 @@ head reaches a halo a block before its close is provable, so a run that asked
 is a borsh `abi::Scan` of a program's rows, which the halo pages at
 `halo::MAX_PAGE`, asks its node's `/v1/scan/pinned` for at the step's pin, and answers as `halo::Rows`
 holding only the rows in the range its light node proves, with where the next
-page starts. Before each step of a run, its start and every resume, the halo pins
-its node's head (`/v1/pin`, below) at or past the head that woke the run and the
-previous step's pin, pinning again at each head its node tells until one is, and
+page starts. Each step of a run, its start and every resume, reads at one head its
+node pinned (`/v1/pin`, below), at or past the head that woke the run and the
+previous step's pin; the halo pins again at each head its node tells until one is, and
 hands the step an `Env` whose height and
 time are that block's; every row the step reads is read at the pinned head, so
-the step's env and its reads are one head, and the pin ends when the step ends.
+the step's env and its reads are one head. A halo's runs share that pin
+(`crates/halo-node/src/placed/run/pins.rs`): the first step after the halo hears a head has the
+node pin one, every later step of any run reads at the same one without asking, and
+it ends once the halo hears the next head and no step reads at it. A step resumed
+by an answer that may be of a block the halo has not heard yet (a query, a landing, what a
+process came to, since the blobs it left or was asked to put are landed before it is told, a
+catalog page, a proof, the far end of a lane) has the node pin a head after that
+answer, and the later steps share that one, so a run that a lock or a `hold` let in
+reads what the run before it landed. Steps that ask so while a pin is on its way
+share the one asked once it is there, so a halo has two on their way at most at one head.
 A halo whose light node verifies then pins the newest close a block stamped at
 or past that head (`/v1/pin/close`, below, which waits for one at the head it is
 asked with), pinning again at each head its node tells until one is: the step's env is that close, its rows are listed from the
@@ -1959,21 +1970,24 @@ close's state and each is proven at exactly that close (`/v1/prove/pinned`) unde
 with the pin, so
 its env, its list and its values are one proven close, never below a head the
 run has seen or a write it landed.
-A run asks its node on one session (`/v1/session`, below), opened at its start
-and ended with it: its pins, the scans and proofs at them, its blob reads, its
-catalog reads, the frames it submits and the queries it awaits all go on that
-one socket, each under an id of its own, so a run that reaches its node needs no
-second connection for any of them. An ask of a
+A halo's runs ask its node on one session (`/v1/session`, below), which stands from
+one run to the next and is opened anew once the halo's heads come on another stream:
+their pins, the scans and proofs at them, their blob reads, their
+catalog reads and the frames they submit all go on that
+one socket, each under an id of its own, so no run waits for a connection to open
+for any of them. The socket opens in a task of its own, so a run that computes keeps
+it from no other. The proofs a run asks by `prove` go on a session of the run's own, since
+the close they are made at stays pinned for as long as the run lives and a session
+pins only so many. An ask of a
 route `wire::SessionRoute` does not name goes as a request of its own, off the
 session, so a read added to a run adds its route there. The lookup of where a
 frame landed is such a request: its one answer names the blocks it was read
 from, so it needs no other answer from the same connection. A session whose
 socket ends fails the asks waiting on it as a node that is away does, and the
-next ask opens a new one; a pin made on the lost one is gone with it, and a read
+next ask opens a new one; a pin made on the lost one is gone with it, no later step
+is given it, and a read
 at it is refused `stale` as above. Whatever a run awaits goes on while the run
-itself waits for its node (`crates/halo-node/src/placed/run/flying.rs`), so an ask that
-is opening the session ends opening it though the run's next pin waits for that
-same session. A `land` submits its frame, then asks its
+itself waits for its node (`crates/halo-node/src/placed/run/flying.rs`). A `land` submits its frame, then asks its
 node where that frame's submission id landed (`/v1/tx/find`) at each head the
 halo hears until a block holds it. An answer that finds nothing names the blocks
 it read: once they hold the whole anchor window, the frame is in no block and is
@@ -1984,8 +1998,8 @@ it had only pooled, so each time the halo's head stream comes back a `land`
 still waiting posts the same frame again, as the carried frames of `submit` are;
 one submission id lands at most once. A node that already holds the frame
 refuses the second submit `duplicate`, which goes on to the same lookup.
-A `query` or `query.at` the step awaits pins a head of its own, at or past the one
-it must reach, and is answered at that head, or, as its node answers it whole, at
+A `query` or `query.at` the step awaits is answered at the head a step would read at then, at or
+past the one it must reach, or, as its node answers it whole, at
 the newest that node has then. A node that serves no pins refuses the pin, and the run ends
 with that refusal. A read at a pin its node no longer holds (the node restarted,
 withdrew its views or ran short of disk) is refused `stale`, and that is never the program's
@@ -3288,7 +3302,7 @@ where that is below its floor, pins again at the node's next head. `/v1/prove/pi
 and answers as `/v1/prove` does, at the close the pin holds even once a newer
 one is stamped; a head's pin is refused `invalid_input`, and a pin the node does
 not hold `stale`. A halo's placed reads go through
-these, each run's on one session. `GET /v1/session` upgrades to a WebSocket a
+these, all its runs' on one session. `GET /v1/session` upgrades to a WebSocket a
 reader asks many routes on. Each binary message it sends is a borsh
 `wire::SessionAsk { id, pass, asked }`: `asked` is `Route { route, body }`, one
 of the routes `wire::SessionRoute` names (`/v1/pin`, `/v1/pin/close`,

@@ -1295,7 +1295,13 @@ pub struct BlobsHeld {
 /// A head the node pinned for this client, held until this value is dropped.
 pub struct PinnedHead {
     pub pinned: Pinned,
-    _held: Box<dyn Send + Sync>,
+    held: session::Held,
+}
+
+impl PinnedHead {
+    pub fn stands(&self) -> bool {
+        self.held.stands()
+    }
 }
 
 fn framed_pinned(read: &mut Vec<u8>) -> Option<Result<Pinned>> {

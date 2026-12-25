@@ -28,7 +28,7 @@ use node_client::wire::Head;
 use runtime::Code;
 use tokio::sync::{Mutex, watch};
 
-use super::run::{AtPin, LetGo, Served, fetched, pinned_env};
+use super::run::{AtPin, LetGo, Served, Since, fetched, pinned_env};
 use super::tenancy::Tenancy;
 use crate::mesh::vouched::joined;
 use crate::{Seek, Sought};
@@ -67,7 +67,6 @@ pub(crate) struct Reader<'a> {
 
 pub(crate) async fn asked(
     reader: Reader<'_>,
-    node: &node_client::Client,
     at: &Env,
     let_go: &LetGo,
     payload: &[u8],
@@ -79,12 +78,11 @@ pub(crate) async fn asked(
         program,
         query,
     };
-    answered(reader, node, at, let_go, asking).await
+    answered(reader, at, let_go, asking).await
 }
 
 pub(crate) async fn asked_as(
     reader: Reader<'_>,
-    node: &node_client::Client,
     at: &Env,
     let_go: &LetGo,
     folder: PathBuf,
@@ -102,12 +100,11 @@ pub(crate) async fn asked_as(
         program,
         query,
     };
-    answered(reader, node, at, let_go, asking).await
+    answered(reader, at, let_go, asking).await
 }
 
 pub(crate) async fn asked_at(
     reader: Reader<'_>,
-    node: &node_client::Client,
     at: &Env,
     let_go: &LetGo,
     payload: &[u8],
@@ -123,7 +120,7 @@ pub(crate) async fn asked_at(
         program,
         query,
     };
-    answered(reader, node, at, let_go, asking).await
+    answered(reader, at, let_go, asking).await
 }
 
 struct Asking<'a> {
@@ -135,24 +132,18 @@ struct Asking<'a> {
 
 async fn answered(
     reader: Reader<'_>,
-    node: &node_client::Client,
     at: &Env,
     let_go: &LetGo,
     asking: Asking<'_>,
 ) -> Result<Vec<u8>, Refusal> {
     let served = reader.served;
-    let pinned = served.pinned(node, asking.floor).await?;
+    let pinned = served.pinned(Since::Heard, asking.floor).await?;
+    let read_at = pinned.at(let_go);
     if !served.light.verifies() {
-        let whole = served.asked("query", || whole(node, &asking)).await;
+        let whole = served.asked("query", || whole(read_at.node, &asking)).await;
         return whole.map_err(unanswered);
     }
-    let env = pinned_env(at, &pinned.pinned);
-    let read_at = AtPin {
-        pinned: pinned.pinned,
-        trust: &pinned.trust,
-        let_go,
-        node,
-    };
+    let env = pinned_env(at, &read_at.pinned);
     let origin = asker(asking.key);
     let call = ProgramCall::Query(asking.query);
     let asked = read(

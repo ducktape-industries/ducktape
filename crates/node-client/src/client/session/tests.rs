@@ -33,7 +33,7 @@ async fn opened() -> (Arc<Session>, Node) {
     let (asks, asking) = mpsc::unbounded_channel();
     let driving = tokio::spawn(driven(Box::new(socket), asking)).abort_handle();
     let session = Session {
-        open: tokio::sync::Mutex::new(Some(Open { asks, driving })),
+        open: Mutex::new(Some(Open { asks, driving })),
         asked: AtomicU64::new(1),
     };
     (Arc::new(session), node)
@@ -313,4 +313,75 @@ async fn a_cut_answer_fails_its_ask_with_the_cut() {
     tell(&mut node, 1, Told::Body(vec![1])).await;
     tell(&mut node, 1, Told::Cut("gone".to_owned())).await;
     assert!(matches!(answer.await.unwrap(), Err(Error::Cut)));
+}
+
+async fn listening() -> (tokio::net::TcpListener, Client) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    (listener, Client::new(format!("http://{at}")).sessioned())
+}
+
+async fn pin_told(node: &mut WebSocketStream<tokio::net::TcpStream>) {
+    let Some(Ok(Message::Binary(ask))) = node.next().await else {
+        panic!("the session asks its node");
+    };
+    let id = abi::decode::<SessionAsk>(&ask).unwrap().id;
+    for told in [Told::Status(200), Told::Body(framed(&PINNED)), Told::Ended] {
+        let told = abi::encode(&SessionTold { id, told });
+        node.send(Message::Binary(told)).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn an_asker_that_stands_still_as_the_session_opens_holds_no_other_up() {
+    let (listener, client) = listening().await;
+    let mut standing_still = Box::pin(client.pin());
+    assert!(futures::poll!(&mut standing_still).is_pending());
+    let node = async {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut node = tokio_tungstenite::accept_async(socket).await.unwrap();
+        pin_told(&mut node).await;
+        pin_told(&mut node).await;
+        node
+    };
+    let (pinned, _node) = tokio::join!(client.pin(), node);
+    assert_eq!(pinned.unwrap().pinned, PINNED);
+    assert_eq!(standing_still.await.unwrap().pinned, PINNED);
+}
+
+#[tokio::test]
+async fn a_socket_that_does_not_open_fails_the_asks_that_wait_and_the_next_opens_another() {
+    let (listener, client) = listening().await;
+    let refused = async {
+        let (socket, _) = listener.accept().await.unwrap();
+        drop(socket);
+    };
+    let (first, second, ()) = tokio::join!(client.pin(), client.pin(), refused);
+    assert!(first.is_err());
+    assert!(second.is_err());
+    let node = async {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut node = tokio_tungstenite::accept_async(socket).await.unwrap();
+        pin_told(&mut node).await;
+        node
+    };
+    let (pinned, _node) = tokio::join!(client.pin(), node);
+    assert_eq!(pinned.unwrap().pinned, PINNED);
+}
+
+#[tokio::test]
+async fn a_pin_stands_until_the_socket_it_was_made_on_ends() {
+    let (listener, client) = listening().await;
+    let node = async {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut node = tokio_tungstenite::accept_async(socket).await.unwrap();
+        pin_told(&mut node).await;
+        node
+    };
+    let (pinned, node) = tokio::join!(client.pin(), node);
+    let pinned = pinned.unwrap();
+    assert!(pinned.stands());
+    let (_, answered) = tokio::join!(async { drop(node) }, client.pin());
+    assert!(answered.is_err());
+    assert!(!pinned.stands());
 }

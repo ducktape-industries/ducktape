@@ -73,6 +73,16 @@ fn a_scoped_command_or_file_ask_needs_shell_and_a_plain_file_ask_workdir() {
     assert_eq!(workdir(&within), Needs::AnyOf(&[Capability::Shell]));
 }
 
+#[test]
+fn a_step_reads_past_what_the_answer_that_resumed_it_may_have_landed() {
+    for target in [LAND, BLOBS_PUT, PROCESS, QUERY, LANE] {
+        assert_eq!(since_answered_by(target), Since::Now, "{target}");
+    }
+    for target in [HTTP, HTTP_OPEN, HTTP_NEXT, LOCK] {
+        assert_eq!(since_answered_by(target), Since::Heard, "{target}");
+    }
+}
+
 fn entry(key: &[u8]) -> Entry {
     Entry {
         key: key.to_vec(),

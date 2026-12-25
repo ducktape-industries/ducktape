@@ -173,6 +173,100 @@ async fn a_request_waiting_for_its_answer_is_probed_by_keepalive_and_keeps_no_us
     assert_eq!(asked.await.unwrap().unwrap().status(), 200);
 }
 
+const HTTP2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+const HEADERS: u8 = 1;
+const SETTINGS: u8 = 4;
+const PING: u8 = 6;
+const ACK: u8 = 1;
+const WHOLE: u8 = 5;
+const STATUS_200: &[u8] = &[0x88];
+const A_MOMENT: Duration = Duration::from_millis(1);
+
+/// A server that speaks HTTP/2 frame by frame, asked for one page, on a clock only the test moves.
+struct Asked {
+    server: tokio::net::TcpStream,
+    page: tokio::task::JoinHandle<reqwest::Result<reqwest::Response>>,
+    _clock_held: std::sync::mpsc::Sender<()>,
+}
+
+impl Asked {
+    async fn over_http2() -> Asked {
+        use tokio::io::AsyncReadExt as _;
+
+        let (clock_held, holding) = std::sync::mpsc::channel::<()>();
+        tokio::task::spawn_blocking(move || holding.recv());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = builder().http2_prior_knowledge().build().unwrap();
+        let page = tokio::spawn(client.get(format!("http://{address}/")).send());
+        let (mut server, _) = listener.accept().await.unwrap();
+        let mut preface = vec![0; HTTP2_PREFACE.len()];
+        server.read_exact(&mut preface).await.unwrap();
+        assert_eq!(preface, HTTP2_PREFACE);
+        let mut asked = Asked {
+            server,
+            page,
+            _clock_held: clock_held,
+        };
+        asked.say(SETTINGS, 0, 0, &[]).await;
+        asked.heard(HEADERS, WHOLE).await;
+        asked.settled().await;
+        asked
+    }
+
+    async fn say(&mut self, kind: u8, flags: u8, stream: u8, body: &[u8]) {
+        use tokio::io::AsyncWriteExt as _;
+
+        let len = u8::try_from(body.len()).unwrap();
+        let head = [0, 0, len, kind, flags, 0, 0, 0, stream];
+        self.server.write_all(&[&head, body].concat()).await.unwrap();
+    }
+
+    async fn heard(&mut self, kind: u8, flags: u8) -> Vec<u8> {
+        use tokio::io::AsyncReadExt as _;
+
+        loop {
+            let mut head = [0; 9];
+            self.server.read_exact(&mut head).await.unwrap();
+            let len = u32::from_be_bytes([0, head[0], head[1], head[2]]);
+            let mut body = vec![0; len as usize];
+            self.server.read_exact(&mut body).await.unwrap();
+            if (head[3], head[4]) == (kind, flags) {
+                return body;
+            }
+        }
+    }
+
+    async fn settled(&mut self) {
+        self.say(PING, 0, 0, b"answered").await;
+        assert_eq!(self.heard(PING, ACK).await, b"answered");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_whose_server_answers_pings_waits_on_however_long_it_says_nothing_else() {
+    let mut asked = Asked::over_http2().await;
+    for _ in 0..3 {
+        tokio::time::advance(HTTP2_PING_AFTER_SILENCE + A_MOMENT).await;
+        let ping = asked.heard(PING, 0).await;
+        asked.say(PING, ACK, 0, &ping).await;
+        asked.settled().await;
+        assert!(!asked.page.is_finished());
+    }
+    asked.say(HEADERS, WHOLE, 1, STATUS_200).await;
+    assert_eq!(asked.page.await.unwrap().unwrap().status(), 200);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_whose_connection_answers_no_ping_fails() {
+    let mut asked = Asked::over_http2().await;
+    tokio::time::advance(HTTP2_PING_AFTER_SILENCE + A_MOMENT).await;
+    asked.heard(PING, 0).await;
+    assert!(!asked.page.is_finished());
+    tokio::time::advance(HTTP2_PING_ANSWERED_WITHIN + A_MOMENT).await;
+    assert!(asked.page.await.unwrap().is_err());
+}
+
 #[tokio::test]
 async fn tls_offers_http2_and_http11() {
     use tokio_rustls::{LazyConfigAcceptor, rustls::server::Acceptor};

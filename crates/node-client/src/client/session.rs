@@ -1,12 +1,12 @@
-//! A client's session with its node on one websocket: each ask is answered whole under its id and
-//! what is told an asker that left is dropped, a head it pinned keeps the session and is let go when
-//! its handle drops, and the socket ending fails every ask still waiting, so the next opens another.
+//! A client's session with its node on one websocket, opened and driven in a task apart from every
+//! asker: each ask is answered whole under its id, a pinned head is let go when its handle drops, and
+//! a socket that ends or does not open fails every ask still waiting, so the next opens another.
 #[cfg(test)]
 mod tests;
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use futures::{Sink, SinkExt as _, Stream, StreamExt as _};
 use reqwest::StatusCode;
@@ -19,7 +19,7 @@ use crate::wire::{SessionAsk, SessionAsked, SessionRoute, SessionTold, Told, rou
 use crate::{Error, Result};
 
 pub(super) struct Session {
-    open: tokio::sync::Mutex<Option<Open>>,
+    open: Mutex<Option<Open>>,
     asked: AtomicU64,
 }
 
@@ -58,38 +58,46 @@ impl Drop for Released {
     }
 }
 
+/// A pinned head's hold on the session it was pinned on.
+pub(super) struct Held {
+    pin: Released,
+    _session: Arc<Session>,
+}
+
+impl Held {
+    pub(super) fn stands(&self) -> bool {
+        !self.pin.asks.is_closed()
+    }
+}
+
 impl Session {
     pub(super) fn new() -> Session {
         Session {
-            open: tokio::sync::Mutex::new(None),
+            open: Mutex::new(None),
             asked: AtomicU64::new(1),
         }
     }
 
-    async fn opened(&self, client: &Client) -> Result<mpsc::UnboundedSender<Asking>> {
-        let mut open = self.open.lock().await;
+    fn opened(&self, client: &Client) -> mpsc::UnboundedSender<Asking> {
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
         let held = open.as_ref().filter(|held| !held.asks.is_closed());
         if let Some(held) = held {
-            return Ok(held.asks.clone());
+            return held.asks.clone();
         }
-        let base = client.base.replacen("http", "ws", 1);
-        let unbounded = WebSocketConfig {
-            max_message_size: None,
-            max_frame_size: None,
-            ..WebSocketConfig::default()
-        };
-        let url = format!("{base}{}", route::SESSION);
-        let socket = client.websocket(url, None, Some(unbounded)).await?;
         let (asks, asking) = mpsc::unbounded_channel();
-        let driving = tokio::spawn(driven(socket, asking)).abort_handle();
+        let unsessioned = Client {
+            session: None,
+            ..client.clone()
+        };
+        let driving = tokio::spawn(connected(unsessioned, asking)).abort_handle();
         *open = Some(Open {
             asks: asks.clone(),
             driving,
         });
-        Ok(asks)
+        asks
     }
 
-    async fn asking(
+    fn asking(
         &self,
         client: &Client,
         route: SessionRoute,
@@ -100,7 +108,7 @@ impl Session {
         let asked = SessionAsked::Route { route, body };
         let message = SessionAsk { id, pass, asked }.message();
         let message = message.map_err(Error::Refused)?;
-        let asks = Box::pin(self.opened(client)).await?;
+        let asks = self.opened(client);
         let (asker, answer) = oneshot::channel();
         let sent = asks.send(Asking::Ask((id, asker), message));
         sent.map_err(|_| Error::Closed)?;
@@ -115,7 +123,7 @@ impl Session {
         pass: Option<String>,
         body: Vec<u8>,
     ) -> Result<T> {
-        let (_, answer) = self.asking(client, route, pass, body).await?;
+        let (_, answer) = self.asking(client, route, pass, body)?;
         let heard = answer.await.map_err(|_| Error::Closed)??;
         read_as(heard.status, &heard.body)
     }
@@ -127,7 +135,7 @@ impl Session {
         pass: Option<String>,
         body: Vec<u8>,
     ) -> Result<PinnedHead> {
-        let (held, answer) = self.asking(client, route, pass, body).await?;
+        let (pin, answer) = self.asking(client, route, pass, body)?;
         let mut heard = answer.await.map_err(|_| Error::Closed)??;
         if heard.status != StatusCode::OK {
             return Err(unanswered(heard.status, &heard.body));
@@ -137,7 +145,10 @@ impl Session {
         };
         Ok(PinnedHead {
             pinned: pinned?,
-            _held: Box::new((held, self.clone())),
+            held: Held {
+                pin,
+                _session: self.clone(),
+            },
         })
     }
 }
@@ -180,6 +191,35 @@ impl Answering {
         };
         let _ = self.asker.send(heard);
         None
+    }
+}
+
+async fn connected(client: Client, asks: mpsc::UnboundedReceiver<Asking>) {
+    match opening(client).await {
+        Ok(socket) => driven(socket, asks).await,
+        Err(why) => unopened(why, asks),
+    }
+}
+
+async fn opening(client: Client) -> Result<Socket> {
+    let base = client.base.replacen("http", "ws", 1);
+    let unbounded = WebSocketConfig {
+        max_message_size: None,
+        max_frame_size: None,
+        ..WebSocketConfig::default()
+    };
+    let url = format!("{base}{}", route::SESSION);
+    Ok(client.websocket(url, None, Some(unbounded)).await?)
+}
+
+fn unopened(why: Error, mut asks: mpsc::UnboundedReceiver<Asking>) {
+    asks.close();
+    let mut why = Some(why);
+    while let Ok(asking) = asks.try_recv() {
+        let Asking::Ask((_, asker), _) = asking else {
+            continue;
+        };
+        let _ = asker.send(Err(why.take().unwrap_or(Error::Closed)));
     }
 }
 

@@ -1,6 +1,6 @@
 //! What a run asked its host and was not answered yet. Every ask goes on for as long as the run
 //! lives, while the run waits for its node included: an ask that stood still would keep what it
-//! holds, such as the run's session half opened, from the run and from every other.
+//! holds from the run and from every other.
 #[cfg(test)]
 mod tests;
 

@@ -262,6 +262,8 @@ impl Host {
             roles: tokio::sync::watch::channel(None).0,
             desktop,
             reads: Default::default(),
+            pins: Default::default(),
+            session: Default::default(),
             doors,
         };
         Host {
@@ -425,7 +427,7 @@ impl Host {
     async fn ask_owner(&mut self) -> std::result::Result<(), String> {
         let register = carrier::halo::Act::Register { owner: self.owner };
         let op = abi::encode(&carrier::Act::Halo(register));
-        let node = self.served.client.sessioned();
+        let node = self.served.node();
         match self.served.land(&node, carrier::PROGRAM, op).await {
             Ok(_) => Ok(()),
             Err(refusal) if key_stopped(&refusal) => {
@@ -460,7 +462,7 @@ impl Host {
             accepts: self.accepts.clone(),
         };
         let op = abi::encode(&carrier::Act::Halo(describe));
-        let node = self.served.client.sessioned();
+        let node = self.served.node();
         match self.served.land(&node, carrier::PROGRAM, op).await {
             Ok(_) => {
                 self.description = Description::Told;
@@ -517,7 +519,7 @@ impl Host {
             return Ok(());
         }
         let op = abi::encode(&carrier::Act::Halo(carrier::halo::Act::Runs(runs.clone())));
-        let node = self.served.client.sessioned();
+        let node = self.served.node();
         self.served.land(&node, carrier::PROGRAM, op).await?;
         Ok(())
     }
@@ -526,7 +528,7 @@ impl Host {
         if self.lacked.is_empty() {
             return;
         }
-        let node = self.served.client.sessioned();
+        let node = self.served.node();
         let said = match lacks::told(&node, &self.lacked).await {
             Ok((program, op)) => (self.served.land(&node, &program, op).await)
                 .map(drop)
@@ -555,7 +557,7 @@ impl Host {
             return;
         };
         let op = abi::encode(&carrier::Act::Halo(act));
-        let node = self.served.client.sessioned();
+        let node = self.served.node();
         match self.served.land(&node, carrier::PROGRAM, op).await {
             Ok(_) => unrunnable.answered = Some(Answered::Heard(id)),
             Err(refusal) => {
@@ -1125,6 +1127,7 @@ async fn tracked(
 }
 
 fn handed(served: &Arc<Served>, running: &Running, head: Head) {
+    served.heads_moved();
     for placed in running.placements() {
         placed.reconcile_lanes();
         placed.hand(served, head);
