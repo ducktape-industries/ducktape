@@ -5,7 +5,7 @@ version.workspace = true
 license.workspace = true
 
 # the SLH-DSA-SHA2-192s account key, alone: keyscheme verifies through it and a
-# client signs through it. pure Rust, so an Android build links it.
+# client signs through it. pure Rust, so every client links it.
 [dependencies]
 slh-dsa = { workspace = true }
 
