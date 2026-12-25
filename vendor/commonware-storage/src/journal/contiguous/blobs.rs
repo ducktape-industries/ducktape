@@ -13,7 +13,7 @@ use commonware_formatting::hex;
 use commonware_runtime::{
     Blob as RBlob, Buf as _, Error as RError, Handle, IoBuf, IoBufMut, IoBufs, ReadOptions,
     buffer::paged::{CacheRef, Recovery as PagedRecovery, Replay as PagedReplay, Sealed, Writer},
-    telemetry::metrics::{Counter, Gauge, GaugeExt as _, MetricsExt as _},
+    telemetry::metrics::{Counter, Gauge, GaugeExt as _, GaugeValue, MetricsExt as _},
 };
 use commonware_utils::futures::try_join_all;
 use futures::{
@@ -157,6 +157,22 @@ impl<E: Context> Partition<E> {
         self.context
             .remove(&self.name, Some(&blob.to_be_bytes()))
             .await?;
+        Ok(())
+    }
+
+    /// Remove the given blobs as one durable change.
+    pub(super) async fn remove_many(
+        &self,
+        blobs: impl IntoIterator<Item = u64>,
+    ) -> Result<(), Error> {
+        let names: Vec<Vec<u8>> = blobs
+            .into_iter()
+            .map(|blob| blob.to_be_bytes().to_vec())
+            .collect();
+        if names.is_empty() {
+            return Ok(());
+        }
+        self.context.remove_many(&self.name, &names).await?;
         Ok(())
     }
 
@@ -406,14 +422,18 @@ impl<E: Context> Writable<E> {
         Ok((self, blobs))
     }
 
-    /// Remove a dropped blob's file, first opening it if a snapshot reader still holds it
-    /// closed, so that reader keeps the runtime's read-after-remove contract.
-    async fn release(&self, blob: u64, slot: Arc<Slot<E::Blob>>) -> Result<(), Error> {
-        if Arc::strong_count(&slot) > 1 {
-            let opener: Arc<dyn Opener<E::Blob>> = self.partition.clone();
-            slot.sealed(&opener, blob).await?;
+    /// Remove the files of the dropped blobs from `first` on as one durable change, first opening
+    /// each that a snapshot reader still holds closed, so that reader keeps the runtime's
+    /// read-after-remove contract.
+    async fn release(&self, first: u64, dropped: Vec<Arc<Slot<E::Blob>>>) -> Result<(), Error> {
+        let blobs = first..first + dropped.len() as u64;
+        let opener: Arc<dyn Opener<E::Blob>> = self.partition.clone();
+        for (blob, slot) in blobs.clone().zip(&dropped) {
+            if Arc::strong_count(slot) > 1 {
+                slot.sealed(&opener, blob).await?;
+            }
         }
-        self.partition.remove(blob).await
+        self.partition.remove_many(blobs).await
     }
 
     /// Seal the tail, start syncing it, and open the next blob as the new tail.
@@ -455,13 +475,14 @@ impl<E: Context> Writable<E> {
         Some((blob, blob * items_per_blob))
     }
 
-    /// Drop every blob below `min_blob` and remove its file, oldest-first. Safe with live readers:
-    /// snapshot readers keep their own handles, which the runtime's read-after-remove contract keeps
-    /// valid.
+    /// Drop every blob below `min_blob` and remove their files as one durable change. Safe with live
+    /// readers: snapshot readers keep their own handles, which the runtime's read-after-remove
+    /// contract keeps valid.
     ///
     /// # Invariants
     ///
     /// - `oldest_blob_index < min_blob <= tail_blob_index`
+    /// - The caller staged the prune in its checkpoint, since a crash can bring back any of them.
     pub(super) async fn prune(mut self, min_blob: u64) -> Result<Self, Error> {
         assert!(self.oldest_blob_index < min_blob && min_blob <= self.tail_blob_index());
 
@@ -475,11 +496,9 @@ impl<E: Context> Writable<E> {
         let dropped: Vec<_> = self.sealed.drain(..drop_count).collect();
         self.oldest_blob_index = min_blob;
 
-        for (blob, slot) in (prev_oldest_blob_index..min_blob).zip(dropped) {
-            self.release(blob, slot).await?;
-            self.metrics.tracked.dec();
-            self.metrics.pruned.inc();
-        }
+        self.release(prev_oldest_blob_index, dropped).await?;
+        self.metrics.tracked.dec_by(drop_count as GaugeValue);
+        self.metrics.pruned.inc_by(drop_count as u64);
         Ok(self)
     }
 
@@ -495,9 +514,7 @@ impl<E: Context> Writable<E> {
         let old_tail_blob = self.tail_blob_index();
         self.sealed_snapshot = None;
         let dropped = std::mem::take(&mut self.sealed);
-        for (blob, slot) in (self.oldest_blob_index..old_tail_blob).zip(dropped) {
-            self.release(blob, slot).await?;
-        }
+        self.release(self.oldest_blob_index, dropped).await?;
         self.partition.remove(old_tail_blob).await?;
         let _ = self.metrics.tracked.try_set(0);
         self.tail = self.partition.open(tail_blob).await?;
@@ -552,9 +569,7 @@ impl<E: Context> Writable<E> {
         let tail_blob = blobs.tail_blob_index();
         blobs.sealed_snapshot = None;
         let dropped = std::mem::take(&mut blobs.sealed);
-        for (blob, slot) in (blobs.oldest_blob_index..tail_blob).zip(dropped) {
-            blobs.release(blob, slot).await?;
-        }
+        blobs.release(blobs.oldest_blob_index, dropped).await?;
         drop(blobs.tail);
         blobs.partition.remove(tail_blob).await?;
         Partition::remove_all(&blobs.partition.context, &blobs.partition.name).await

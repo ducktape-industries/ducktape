@@ -1144,7 +1144,10 @@ impl<E: Context, V: CodecShared> Recovery<E, V> {
             cfg.page_cache.clone(),
             cfg.write_buffer,
         );
-        let mut retained = partition.scan().await?;
+        // The prune the offsets carry an intent for covers both partitions. Opening the offsets
+        // finished it there and kept the intent, so finish it here.
+        let (pruned, mut retained) = offsets.split_pruned(partition.scan().await?);
+        partition.remove_many(pruned).await?;
         let discarded = match max_size {
             Some(size) => {
                 let kept =
@@ -1267,7 +1270,7 @@ impl<E: Context, V: CodecShared> Recovery<E, V> {
     /// Reopen the journal without an initialization bound.
     ///
     /// A bounded open removes no data blob and defers logical data truncation to publication,
-    /// except when it completes a staged clear. Before then it trims only bytes beyond the
+    /// except when it completes a staged clear or prune. Before then it trims only bytes beyond the
     /// page-validated prefix of a data or offsets blob, which covers every acknowledged item
     /// under the interrupted-write model, and derived offsets that a reopen rebuilds from the
     /// data, so the reopen recovers every retained item.
@@ -1902,6 +1905,9 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
         self.offsets = self.offsets.commit().await?;
         self.barrier.mark_durable(self.bounds.end);
 
+        // Stage in offsets first: the intent covers the data blobs, which go as one change, and a
+        // crash that brings some of them back is finished on reopen.
+        self.offsets = self.offsets.stage_prune_intent(new_boundary).await?;
         self.blobs = self.blobs.prune(min_blob).await?;
         self.bounds.start = new_boundary;
 
@@ -1910,8 +1916,7 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
             std::future::pending::<()>().await;
         }
 
-        // Prune data before offsets so a crash leaves offsets behind, which init repairs by
-        // pruning offsets to match.
+        // Prune data before offsets: the offsets hold the intent until both are done.
         let (offsets, _) = self.offsets.prune(new_boundary).await?;
         self.offsets = offsets;
         self.metrics.update(
@@ -2358,8 +2363,10 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
 /// * If offsets are ahead of the retained data prefix but the data still reaches the recovery
 ///   watermark, truncate offsets to match the data-backed size. Retained data ending before the
 ///   watermark is corruption because acknowledged data is missing.
-/// * If offsets.bounds().start < the oldest data blob's start: prune offsets to match (this can
-///   happen if we crash after pruning the data blobs but before pruning the offsets journal).
+/// * If the offsets carry the intent of a prune: finish it in both partitions before reading
+///   either, since a crash can bring back any of the blobs it dropped.
+/// * If offsets.bounds().start < the oldest data blob's start: prune offsets to match (a crash
+///   between the two left this in a journal pruned without an intent).
 ///
 /// Offsets may start after the data's blob-aligned start when both are in the same blob, as in a
 /// mid-blob `init_at_size`. Offsets starting in a later blob imply corruption because we
@@ -3296,12 +3303,8 @@ mod tests {
                     (journal, _) = journal.append(&value).await.unwrap();
                 }
                 journal = journal.sync().await.unwrap();
-                journal.0.halt_before_offsets_prune = true;
-                {
-                    let prune = journal.prune(10);
-                    futures::pin_mut!(prune);
-                    assert!(futures::poll!(prune.as_mut()).is_pending());
-                }
+                (journal, _) = journal.test_prune_data(1).await.unwrap();
+                drop(journal);
                 assert_eq!(
                     context.scan(&cfg.data_partition()).await.unwrap(),
                     vec![1u64.to_be_bytes().to_vec()]
@@ -6525,6 +6528,55 @@ mod tests {
                 Err(crate::journal::Error::ItemPruned(_))
             ));
 
+            journal.destroy().await.unwrap();
+        });
+    }
+
+    /// The data and the offsets a prune drops go under one intent, each as one durable change, so a
+    /// crash can bring back any blob of either. Reopening drops what came back in both.
+    #[test_traced]
+    fn test_variable_recovery_prune_crash_drops_what_came_back() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let cfg = Config {
+                partition: "recovery-prune-came-back".into(),
+                items_per_section: NZU64!(10),
+                compression: None,
+                codec_config: (),
+                page_cache: CacheRef::new(LARGE_PAGE_SIZE, NZUsize!(10)),
+                write_buffer: NZUsize!(1024),
+                replay_buffer: NZUsize!(1024),
+            };
+            let mut journal = Journal::<_, u64>::init(context.child("first"), cfg.clone())
+                .await
+                .unwrap();
+            for i in 0..45u64 {
+                (journal, _) = journal.append(&(i * 100)).await.unwrap();
+            }
+            let mut journal = journal.sync().await.unwrap();
+            journal.0.offsets = journal.0.offsets.stage_prune_intent(30).await.unwrap();
+            drop(journal);
+            let offsets = format!("{}-blobs", cfg.offsets_partition());
+            for (partition, gone) in [(cfg.data_partition(), 1u64), (offsets.clone(), 0)] {
+                context
+                    .remove(&partition, Some(&gone.to_be_bytes()))
+                    .await
+                    .unwrap();
+            }
+
+            let journal = Journal::<_, u64>::init(context.child("second"), cfg.clone())
+                .await
+                .unwrap();
+            assert_eq!(journal.bounds(), 30..45);
+            for i in 30..45u64 {
+                assert_eq!(journal.read(i).await.unwrap(), i * 100);
+            }
+            for partition in [cfg.data_partition(), offsets] {
+                assert_eq!(
+                    context.scan(&partition).await.unwrap(),
+                    [3u64, 4].map(|blob| blob.to_be_bytes().to_vec())
+                );
+            }
             journal.destroy().await.unwrap();
         });
     }

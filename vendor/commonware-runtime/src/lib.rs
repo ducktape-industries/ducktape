@@ -818,6 +818,24 @@ stability_scope!(BETA {
             name: Option<&[u8]>,
         ) -> impl Future<Output = Result<(), Error>> + Send;
 
+        /// Remove the blobs of `names` from a given partition as one durable change.
+        ///
+        /// An Ok result indicates every one of them is durably removed. Before that, a crash can
+        /// bring back any of them, whatever the order of `names`, so a caller whose blobs depend
+        /// on each other records what it removes first.
+        fn remove_many(
+            &self,
+            partition: &str,
+            names: &[Vec<u8>],
+        ) -> impl Future<Output = Result<(), Error>> + Send {
+            async move {
+                for name in names {
+                    self.remove(partition, Some(name)).await?;
+                }
+                Ok(())
+            }
+        }
+
         /// Return all blobs in a given partition.
         fn scan(&self, partition: &str)
         -> impl Future<Output = Result<Vec<Vec<u8>>, Error>> + Send;

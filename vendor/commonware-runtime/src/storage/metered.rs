@@ -110,6 +110,10 @@ impl<S: crate::Storage> crate::Storage for Storage<S> {
         self.inner.remove(partition, name).await
     }
 
+    async fn remove_many(&self, partition: &str, names: &[Vec<u8>]) -> Result<(), Error> {
+        self.inner.remove_many(partition, names).await
+    }
+
     async fn scan(&self, partition: &str) -> Result<Vec<Vec<u8>>, Error> {
         self.inner.scan(partition).await
     }

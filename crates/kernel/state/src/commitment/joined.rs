@@ -147,6 +147,14 @@ impl<E: Storage> Storage for Joined<E> {
         self.0.remove(partition, name)
     }
 
+    fn remove_many(
+        &self,
+        partition: &str,
+        names: &[Vec<u8>],
+    ) -> impl Future<Output = Result<(), Error>> + Send {
+        self.0.remove_many(partition, names)
+    }
+
     fn scan(&self, partition: &str) -> impl Future<Output = Result<Vec<Vec<u8>>, Error>> + Send {
         self.0.scan(partition)
     }

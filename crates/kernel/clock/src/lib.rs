@@ -204,6 +204,14 @@ impl<E: Storage> Storage for Steady<E> {
         self.context.remove(partition, name)
     }
 
+    fn remove_many(
+        &self,
+        partition: &str,
+        names: &[Vec<u8>],
+    ) -> impl Future<Output = Result<(), Error>> + Send {
+        self.context.remove_many(partition, names)
+    }
+
     fn scan(&self, partition: &str) -> impl Future<Output = Result<Vec<Vec<u8>>, Error>> + Send {
         self.context.scan(partition)
     }

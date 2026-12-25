@@ -37,7 +37,7 @@
 //!   and its tail writer tracks any started sync of the new tail.
 //!
 //! - `Checkpoint` owns the durable recovery hints (mid-blob pruning boundary, recovery
-//!   watermark, staged clear target) consulted before trusting blob state on startup.
+//!   watermark, staged clear and prune targets) consulted before trusting blob state on startup.
 //!
 //! # Open Blobs
 //!
@@ -50,7 +50,7 @@
 //! otherwise they are stored in `{cfg.partition}-blobs`.
 //!
 //! The checkpoint (the durable recovery record: pruning boundary, recovery watermark, and any
-//! in-progress clear intent) is stored in `{cfg.partition}-metadata`.
+//! in-progress clear or prune intent) is stored in `{cfg.partition}-metadata`.
 //!
 //! # Recovery
 //!
@@ -467,6 +467,10 @@ impl<E: Context, A: CodecFixedShared> Recovery<E, A> {
             cfg.write_buffer,
         );
         let indices = Partition::<E>::indices(names)?;
+
+        // Finish a staged prune first: the blobs a crash brought back need not be contiguous.
+        let (pruned, indices) = checkpoint.split_pruned(indices, items_per_blob);
+        partition.remove_many(pruned).await?;
         let pruning_boundary = Inner::<E, A>::recover_pruning_boundary(
             checkpoint.boundary_hint(),
             indices.first().copied(),
@@ -687,7 +691,7 @@ impl<E: Context, A: CodecFixedShared> Recovery<E, A> {
 
     /// Positions the stored blobs may hold, from blob names and the checkpoint without opening
     /// their contents. The end is an upper bound based on the newest blob's capacity. A staged
-    /// clear has not yet been applied.
+    /// clear has not yet been applied, and what a staged prune drops is left out.
     pub(super) async fn span(
         context: &E,
         cfg: &Config,
@@ -696,6 +700,7 @@ impl<E: Context, A: CodecFixedShared> Recovery<E, A> {
         let per_blob = cfg.items_per_blob.get();
         let (_, names) = Partition::select(context, &cfg.partition).await?;
         let indices = Partition::<E>::indices(names)?;
+        let (_, indices) = checkpoint.split_pruned(indices, per_blob);
         let start = Inner::<E, A>::recover_pruning_boundary(
             checkpoint.boundary_hint(),
             indices.first().copied(),
@@ -706,6 +711,13 @@ impl<E: Context, A: CodecFixedShared> Recovery<E, A> {
             None => start,
         };
         Ok(start..end)
+    }
+
+    /// Split the sorted blob `indices` of a dependent partition with the same positions per blob
+    /// into those a staged prune drops and those it retains.
+    pub(super) fn split_pruned(&self, indices: Vec<u64>) -> (Vec<u64>, Vec<u64>) {
+        self.checkpoint
+            .split_pruned(indices, self.cfg.items_per_blob.get())
     }
 
     /// Exclusive recovered item end.
@@ -1518,7 +1530,11 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
         sync.await?;
         self.barrier.mark_durable(self.bounds.end);
 
+        // Record the intent before the blobs go as one change, so a crash that brings some of them
+        // back is finished on reopen.
+        self.checkpoint = self.checkpoint.stage_prune(new_boundary).await?;
         self.blobs = self.blobs.prune(min_blob).await?;
+        self.checkpoint.finish_prune();
         self.bounds.start = new_boundary;
 
         self.metrics.update(
@@ -1610,6 +1626,18 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
             self.bounds.start,
             self.items_per_blob.get(),
         );
+        Ok(self)
+    }
+
+    /// Durably stage a prune to the blob-aligned `boundary` without completing it.
+    ///
+    /// This records a recoverable intent so a caller can drop dependent sibling state before
+    /// calling `prune` to finish, which re-stages the same target idempotently.
+    pub(super) async fn stage_prune_intent(
+        mut self: Box<Self>,
+        boundary: u64,
+    ) -> Result<Box<Self>, Error> {
+        self.checkpoint = self.checkpoint.stage_prune(boundary).await?;
         Ok(self)
     }
 
@@ -1819,8 +1847,9 @@ impl<E: Context, A: CodecFixedShared> Journal<E, A> {
     /// Readers holding earlier snapshots keep reading pruned blobs through their own handles;
     /// later snapshots observe [Error::ItemPruned].
     ///
-    /// Note that this operation may NOT be atomic, however it's guaranteed not to leave gaps in the
-    /// event of failure as items are always pruned in order from oldest to newest.
+    /// The pruned blobs go as one durable change of their partition, under an intent recorded in the
+    /// checkpoint. If a crash interrupts it, reopening finds the journal as it was or completes the
+    /// prune, and never leaves a gap.
     pub async fn prune(mut self, min_item_pos: u64) -> Result<(Self, bool), Error> {
         let (inner, pruned) = self.0.prune(min_item_pos).await?;
         self.0 = inner;
@@ -7601,6 +7630,58 @@ mod tests {
             for i in 3..8u64 {
                 assert_eq!(journal.read(i).await.unwrap(), test_digest(i));
             }
+            journal.destroy().await.unwrap();
+        });
+    }
+
+    /// The pruned blobs go as one durable change, so a crash can bring back any of them. Reopening
+    /// drops what came back rather than read a gap between them as lost data, and a clear to a
+    /// lower size drops the intent, so it takes nothing written afterwards.
+    #[test_traced]
+    fn test_fixed_journal_prune_crash_drops_what_came_back() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let cfg = test_cfg(NZU64!(3));
+            let mut journal = Journal::<_, Digest>::init(context.child("first"), cfg.clone())
+                .await
+                .unwrap();
+            for i in 0..14u64 {
+                (journal, _) = journal.append(&test_digest(i)).await.unwrap();
+            }
+            let mut journal = journal.sync().await.unwrap();
+            journal.0 = journal.0.stage_prune_intent(9).await.unwrap();
+            drop(journal);
+            context
+                .remove(&blob_partition(&cfg), Some(&1u64.to_be_bytes()))
+                .await
+                .unwrap();
+
+            for label in ["second", "third"] {
+                let journal = Journal::<_, Digest>::init(context.child(label), cfg.clone())
+                    .await
+                    .unwrap();
+                assert_eq!(journal.bounds(), 9..14);
+                for i in 9..14u64 {
+                    assert_eq!(journal.read(i).await.unwrap(), test_digest(i));
+                }
+                assert_eq!(
+                    context.scan(&blob_partition(&cfg)).await.unwrap(),
+                    [3u64, 4].map(|blob| blob.to_be_bytes().to_vec())
+                );
+            }
+
+            let mut journal =
+                Journal::<_, Digest>::init_at_size(context.child("lower"), cfg.clone(), 3)
+                    .await
+                    .unwrap();
+            for i in 3..14u64 {
+                (journal, _) = journal.append(&test_digest(i)).await.unwrap();
+            }
+            drop(journal.sync().await.unwrap());
+            let journal = Journal::<_, Digest>::init(context.child("last"), cfg.clone())
+                .await
+                .unwrap();
+            assert_eq!(journal.bounds(), 3..14);
             journal.destroy().await.unwrap();
         });
     }

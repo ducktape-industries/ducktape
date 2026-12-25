@@ -808,6 +808,10 @@ impl crate::Storage for Context {
         self.storage.remove(partition, name).await
     }
 
+    async fn remove_many(&self, partition: &str, names: &[Vec<u8>]) -> Result<(), Error> {
+        self.storage.remove_many(partition, names).await
+    }
+
     async fn scan(&self, partition: &str) -> Result<Vec<Vec<u8>>, Error> {
         self.storage.scan(partition).await
     }

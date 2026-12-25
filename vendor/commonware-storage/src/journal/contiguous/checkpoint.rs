@@ -3,7 +3,7 @@
 //! A journal's contents are mostly recovered from its blobs: blob indexes give positions and
 //! blob lengths give item counts. Recovery walks the blobs from oldest to newest and stops at
 //! the first one that is missing or too short, since everything after a gap is unreachable.
-//! The [Checkpoint] records the three facts that blob state alone cannot provide:
+//! The [Checkpoint] records the four facts that blob state alone cannot provide:
 //!
 //! - The pruning boundary, when it falls mid-blob (from
 //!   [Journal::init_at_size](super::fixed::Journal::init_at_size)): recovery needs the exact
@@ -14,6 +14,11 @@
 //! - The clear target, while a clear/reset is in progress: the target is recorded before any
 //!   blob is deleted, so a crash mid-clear is finished on reopen instead of being misread as
 //!   corruption.
+//! - The prune target, while a prune is in progress: the pruned blobs go as one durable change of
+//!   their partition, and a crash before it lands can bring back any of them. The target is
+//!   recorded first, so reopening removes what came back instead of reading a gap between them as
+//!   lost data. A completed prune's target may stay recorded: nothing below it is ever written
+//!   again but by a clear, which drops it.
 //!
 //! # Invariants
 //!
@@ -42,6 +47,9 @@ const CLEAR_TARGET_KEY: u64 = 2;
 
 /// Key for the recovery watermark.
 const RECOVERY_WATERMARK_KEY: u64 = 3;
+
+/// Key for the target of a prune in progress.
+const PRUNE_TARGET_KEY: u64 = 4;
 
 /// The journal's durable recovery checkpoint.
 pub(super) struct Checkpoint<E: Context> {
@@ -80,6 +88,22 @@ impl<E: Context> Checkpoint<E> {
     /// The target of an in-progress clear, if one was staged.
     pub(super) fn clear_target(&self) -> Option<u64> {
         self.get(CLEAR_TARGET_KEY)
+    }
+
+    /// The first position a staged prune retains, if one was staged.
+    pub(super) fn prune_target(&self) -> Option<u64> {
+        self.get(PRUNE_TARGET_KEY)
+    }
+
+    /// Split the sorted blob `indices` into those a staged prune drops and those it retains.
+    pub(super) fn split_pruned(
+        &self,
+        mut indices: Vec<u64>,
+        items_per_blob: u64,
+    ) -> (Vec<u64>, Vec<u64>) {
+        let first = super::position_to_blob(self.prune_target().unwrap_or(0), items_per_blob);
+        let retained = indices.split_off(indices.partition_point(|&index| index < first));
+        (indices, retained)
     }
 
     /// Durably record the boundary and watermark, writing only entries that changed.
@@ -154,7 +178,24 @@ impl<E: Context> Checkpoint<E> {
         target: u64,
     ) -> Result<Self, Error> {
         self.metadata.remove(&CLEAR_TARGET_KEY);
+        self.metadata.remove(&PRUNE_TARGET_KEY);
         self.persist(items_per_blob, target, target).await
+    }
+
+    /// Durably record the intent to drop every blob below `target`, a blob-aligned position whose
+    /// blob is durable.
+    pub(super) async fn stage_prune(mut self, target: u64) -> Result<Self, Error> {
+        if self.prune_target() == Some(target) {
+            return Ok(self);
+        }
+        self.metadata.put(PRUNE_TARGET_KEY, target.into());
+        self.sync().await
+    }
+
+    /// Drop the intent of a completed prune. The change is staged in metadata and lands with its
+    /// next sync.
+    pub(super) fn finish_prune(&mut self) {
+        self.metadata.remove(&PRUNE_TARGET_KEY);
     }
 
     /// Make staged entries durable.

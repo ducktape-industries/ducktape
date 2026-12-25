@@ -296,13 +296,15 @@ impl crate::Storage for Storage {
     }
 
     async fn remove(&self, partition: &str, name: Option<&[u8]>) -> Result<(), Error> {
+        if let Some(name) = name {
+            return self.remove_many(partition, &[name.to_vec()]).await;
+        }
         super::validate_partition_name(partition)?;
 
         let path = self.cfg.storage_directory.join(partition);
         let storage_directory = self.cfg.storage_directory.clone();
         let lock = partition;
         let partition = partition.to_string();
-        let name = name.map(<[u8]>::to_vec);
         let pending = self.pending.clone();
 
         // Run the removal to completion: dropping this future must not abandon
@@ -313,29 +315,44 @@ impl crate::Storage for Storage {
             // partition marked durable.
             partitions.invalidate(&path);
 
-            // Make the removal durable in its containing directory. Only a
-            // surviving partition regains its cache entry after a successful sync.
-            if let Some(name) = &name {
-                let blob_path = path.join(hex(name));
-                fs::remove_file(blob_path)
+            // Distinguish missing partitions from other filesystem failures.
+            fs::remove_dir_all(&path).map_err(|error| match error.kind() {
+                ErrorKind::NotFound => Error::PartitionMissing(partition.clone()),
+                _ => Error::Io(error.into()),
+            })?;
+
+            pending.forget(&partition, None);
+
+            // Sync the storage directory to ensure the removal is durable.
+            partitions.sync_root(&storage_directory)
+        })
+        .await
+    }
+
+    async fn remove_many(&self, partition: &str, names: &[Vec<u8>]) -> Result<(), Error> {
+        super::validate_partition_name(partition)?;
+
+        let path = self.cfg.storage_directory.join(partition);
+        let lock = partition;
+        let partition = partition.to_string();
+        let names = names.to_vec();
+        let pending = self.pending.clone();
+
+        // Run the removals to completion: dropping this future must not abandon the sequence
+        // between an unlink and the directory sync that makes it durable.
+        self.dispatch(lock, move |partitions| {
+            // Invalidate before unlinking so a failed removal cannot leave the
+            // partition marked durable.
+            partitions.invalidate(&path);
+            for name in &names {
+                fs::remove_file(path.join(hex(name)))
                     .map_err(|_| Error::BlobMissing(partition.clone(), hex(name)))?;
-
                 pending.forget(&partition, Some(name));
-
-                // Sync the partition directory to ensure the removal is durable.
-                partitions.sync(path, None)
-            } else {
-                // Distinguish missing partitions from other filesystem failures.
-                fs::remove_dir_all(&path).map_err(|error| match error.kind() {
-                    ErrorKind::NotFound => Error::PartitionMissing(partition.clone()),
-                    _ => Error::Io(error.into()),
-                })?;
-
-                pending.forget(&partition, None);
-
-                // Sync the storage directory to ensure the removal is durable.
-                partitions.sync_root(&storage_directory)
             }
+
+            // One sync of the partition directory makes every removal durable. Only then does the
+            // partition regain its cache entry.
+            partitions.sync(path, None)
         })
         .await
     }
@@ -1488,6 +1505,29 @@ mod tests {
         settle(&storage).await;
         drop(storage);
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_remove_many_removes_only_what_it_names() {
+        let storage_directory =
+            env::temp_dir().join(format!("storage_tokio_remove_many_{}", random_suffix()));
+        let storage = Storage::new(Config::new(storage_directory.clone(), Layout::ALL));
+        for name in [b"1", b"2", b"3"] {
+            drop(storage.open("partition", name).await.unwrap());
+        }
+
+        let named = [b"1".to_vec(), b"3".to_vec()];
+        storage.remove_many("partition", &named).await.unwrap();
+        assert_eq!(
+            storage.scan("partition").await.unwrap(),
+            vec![b"2".to_vec()]
+        );
+        assert!(matches!(
+            storage.remove_many("partition", &named).await,
+            Err(Error::BlobMissing(_, _))
+        ));
+
+        let _ = std::fs::remove_dir_all(&storage_directory);
     }
 
     #[cfg(not(target_os = "linux"))]
