@@ -124,7 +124,9 @@ fn a_blob_that_comes_after_the_block_that_released_it_goes_with_the_next_sweep()
     blobs.retention().committed(4, names(&[]));
     let late = framed_of(b"released before it came");
     assert_eq!(
-        blobs.land(vec![late.clone()], Named::Before).unwrap(),
+        blobs
+            .land(vec![late.clone()], Named::Before, || {})
+            .unwrap(),
         [late.0]
     );
     assert!(blobs.has(&late.0).unwrap());
@@ -137,7 +139,9 @@ fn a_blob_that_comes_while_no_state_is_committed_stays_where_the_next_one_names_
     let (_dir, blobs) = opened();
     let (named, unnamed) = (framed_of(b"named"), framed_of(b"unnamed"));
     let ids = [named.0, unnamed.0];
-    let landed = blobs.land(vec![named, unnamed], Named::Before).unwrap();
+    let landed = blobs
+        .land(vec![named, unnamed], Named::Before, || {})
+        .unwrap();
     assert_eq!(landed, ids);
     blobs.retention().committed(9, names(&ids[..1]));
     blobs.sweep().unwrap();
@@ -151,7 +155,7 @@ fn blobs_landed_for_a_block_to_come_are_left_to_it() {
     blobs.retention().committed(4, names(&[]));
     let early = framed_of(b"the next block puts it");
     let id = early.0;
-    blobs.land(vec![early], Named::Next).unwrap();
+    blobs.land(vec![early], Named::Next, || {}).unwrap();
     blobs.sweep().unwrap();
     assert!(blobs.has(&id).unwrap());
 }
@@ -166,10 +170,15 @@ fn a_page_lands_with_one_sync_of_its_segment_and_one_write_of_the_index() {
         let disk = disk.clone();
         move |file| disk.borrow_mut().push(file.is_some())
     });
-    let landed = blobs.land(page.clone(), Named::Next).unwrap();
+    let landed = blobs.land(page.clone(), Named::Next, || {}).unwrap();
     assert_eq!(landed.len(), page.len());
     assert_eq!(*disk.borrow(), [true, false]);
-    assert!(blobs.land(page.clone(), Named::Next).unwrap().is_empty());
+    assert!(
+        blobs
+            .land(page.clone(), Named::Next, || {})
+            .unwrap()
+            .is_empty()
+    );
     drop(blobs);
     let blobs = Blobs::open(dir.path()).unwrap();
     for (id, framed) in page {
@@ -178,11 +187,34 @@ fn a_page_lands_with_one_sync_of_its_segment_and_one_write_of_the_index() {
 }
 
 #[test]
+fn every_blob_of_a_page_is_read_before_the_disk_is_asked_to_keep_one() {
+    let (_dir, blobs) = opened();
+    put(&blobs, b"the first blob makes the segment");
+    let page: Vec<(BlobId, Vec<u8>)> = (0..3u32).map(|n| framed_of(&n.to_be_bytes())).collect();
+    let steps = Rc::new(RefCell::new(Vec::new()));
+    on_disk({
+        let steps = steps.clone();
+        move |file| {
+            let step = file.map_or("indexed", |_| "synced");
+            steps.borrow_mut().push(step);
+        }
+    });
+    let readable = || {
+        for (id, framed) in &page {
+            assert_eq!(blobs.framed(id).unwrap().as_ref(), Some(framed));
+        }
+        steps.borrow_mut().push("readable");
+    };
+    blobs.land(page.clone(), Named::Next, readable).unwrap();
+    assert_eq!(*steps.borrow(), ["readable", "synced", "indexed"]);
+}
+
+#[test]
 fn a_page_with_a_blob_whose_bytes_are_not_its_own_keeps_nothing() {
     let (_dir, blobs) = opened();
     let (sound, (id, _)) = (framed_of(b"sound"), framed_of(b"asked for"));
     let page = vec![sound.clone(), (id, sound.1.clone())];
-    assert!(blobs.land(page, Named::Next).is_err());
+    assert!(blobs.land(page, Named::Next, || {}).is_err());
     assert!(!blobs.has(&sound.0).unwrap());
     assert!(!blobs.has(&id).unwrap());
 }

@@ -753,7 +753,12 @@ impl Blobs {
     /// Keeps the blobs of a page this store lacks and answers which those were. A block goes on beside
     /// it, so the log is locked for one at a time; a sync for each would make each wait for a disk, so
     /// they are synced together.
-    pub fn land(&self, page: Vec<(BlobId, Vec<u8>)>, named: Named) -> Result<Vec<BlobId>> {
+    pub fn land(
+        &self,
+        page: Vec<(BlobId, Vec<u8>)>,
+        named: Named,
+        once_readable: impl FnOnce(),
+    ) -> Result<Vec<BlobId>> {
         for (id, framed) in &page {
             let its_own = id_of(id.kind(), framed)? == *id;
             if !its_own {
@@ -769,6 +774,7 @@ impl Blobs {
             self.keep(id, &framed)?;
             landed.push(id);
         }
+        once_readable();
         match named {
             Named::Before => self.retention().came(&landed)?,
             Named::Next => {}

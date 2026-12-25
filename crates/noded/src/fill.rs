@@ -83,7 +83,7 @@ async fn fill<E: Context>(daemon: &Daemon<E>, source: &Source) {
             };
         }
     };
-    let land = |page| daemon.blobs.land(page, Named::Before);
+    let land = |page| daemon.blobs.land(page, Named::Before, || {});
     let filled = landed_beside(asking, arrived, land).await;
     match filled {
         Ok(_) if lacked == 0 => {}
@@ -301,7 +301,7 @@ impl Streams {
         }
     }
 
-    fn landed(&self, ids: &[BlobId]) {
+    fn readable(&self, ids: &[BlobId]) {
         let mut asked = self.asked();
         for id in ids {
             asked.carrying.remove(id);
@@ -396,13 +396,9 @@ async fn streamed<E: Context>(daemon: &Daemon<E>, source: &Source, claimed: Clai
     let asking = claimed.bring(source.stream_blobs(claimed.ids.clone()), arriving);
     let land = |page: Page| {
         let ids: Vec<BlobId> = page.iter().map(|(id, _)| *id).collect();
-        let landing = daemon.blobs.land(page, claimed.cause.named());
-        let streams = &claimed.streams;
-        async move {
-            let landed = landing.await?;
-            streams.landed(&ids);
-            Ok::<_, blob::Error>(landed)
-        }
+        let streams = claimed.streams.clone();
+        let readable = move || streams.readable(&ids);
+        daemon.blobs.land(page, claimed.cause.named(), readable)
     };
     let batched = landed_beside(asking, arrived, land).await;
     drop(claimed);
@@ -641,7 +637,7 @@ mod tests {
         assert_eq!(first.ids, [id(1), id(2)]);
         assert_eq!(missed(&streams, [2, 3]).ids, [id(3)]);
         assert_eq!(read_ahead(&streams, [2, 4]).ids, [id(4)]);
-        streams.landed(&[id(2)]);
+        streams.readable(&[id(2)]);
         assert_eq!(missed(&streams, [2]).ids, [id(2)]);
     }
 
@@ -667,7 +663,7 @@ mod tests {
         assert_eq!(asked.ids, [id(1)]);
         let mut settled = std::pin::pin!(streams.settled(&read));
         assert_eq!(settled.as_mut().now_or_never(), None);
-        streams.landed(&[id(1)]);
+        streams.readable(&[id(1)]);
         assert_eq!(settled.as_mut().now_or_never(), Some(()));
 
         let asked_again = missed(&streams, [2]);
@@ -738,7 +734,7 @@ mod tests {
     fn a_stream_that_ends_leaves_in_flight_a_blob_another_stream_claimed_since() {
         let streams = Arc::<Streams>::default();
         let first = missed(&streams, [1]);
-        streams.landed(&[id(1)]);
+        streams.readable(&[id(1)]);
         let second = missed(&streams, [1]);
         drop(first);
         assert!(streams.carries(&[id(1)]));
@@ -753,9 +749,9 @@ mod tests {
         let bundle = [id(1), id(2), id(9)];
         let mut settled = std::pin::pin!(streams.settled(&bundle));
         assert_eq!(settled.as_mut().now_or_never(), None);
-        streams.landed(&[id(1)]);
+        streams.readable(&[id(1)]);
         assert_eq!(settled.as_mut().now_or_never(), None);
-        streams.landed(&[id(2)]);
+        streams.readable(&[id(2)]);
         assert_eq!(settled.as_mut().now_or_never(), Some(()));
     }
 

@@ -4004,8 +4004,10 @@ the node answers holds (`cause=read_ahead`). That is a guess, so no block waits 
 that reads a blob on its way there asks for it itself too and goes on with whichever lands
 first. The stream ends once it brought as many bytes as a block may weigh, and the next begins
 at the blob missed last by then; a re-adoption drops it with the fill. So a walk
-over old rows waits a round trip for a run of them, not for each. Once the blob is here
-the block goes on from that read, so it runs
+over old rows waits a round trip for a run of them, not for each. The block goes on once a read
+finds the blob, before the disk has it for good: that sync also takes what a fill has written, and
+a stop that loses the blob finds it still on the list of what the node lacks. It goes on from that
+read, so it runs
 once however many blobs it lacks. The node logs the first one a block waits for
 (`blob_unavailable`) and, as the block ends, how many there were and how long they took
 (`blobs_awaited`), and it hears its commands meanwhile. A program's code is read before the

@@ -517,7 +517,7 @@ fn a_blob_names_every_other_blob_of_its_open_bundle_the_node_lacks() {
         };
         let service = Service::start(asker, store, vec![(7, bundle)], Config::default()).unwrap();
         let page = vec![(entries[2].id, framed[2].clone())];
-        assert_eq!(service.land(page, Named::Next).await.unwrap(), 1);
+        assert_eq!(service.land(page, Named::Next, || {}).await.unwrap(), 1);
         let mut absent = vec![entries[0].id, entries[1].id];
         absent.sort();
         assert_eq!(service.bundled(&entries[1].id).unwrap(), absent);
@@ -581,7 +581,10 @@ fn a_page_lands_whoever_else_pulls_one_of_its_blobs_and_counts_what_this_node_la
         service.store().write(&page[0].0, &page[0].1).unwrap();
         let pulling = service.inner.turn(&page[1].0, Class::Client);
         let landings = service.landed();
-        let landed = service.land(page.clone(), Named::Next).await.unwrap();
+        let landed = service
+            .land(page.clone(), Named::Next, || {})
+            .await
+            .unwrap();
         assert_eq!((landed, *landings.borrow()), (2, 2));
         for (id, framed) in page {
             assert_eq!(service.store().framed(&id).unwrap(), Some(framed));
@@ -597,7 +600,7 @@ fn a_blob_that_lands_before_its_bundle_says_it_awaits_it_is_looked_at_all_the_sa
         let framed = frame("part", b"between").unwrap();
         let entry = Entry::of(&framed).unwrap();
         let page = vec![(entry.id, framed)];
-        service.land(page, Named::Next).await.unwrap();
+        service.land(page, Named::Next, || {}).await.unwrap();
         let bundle = Bundle {
             putter: 63,
             height: 1,
@@ -757,7 +760,7 @@ fn a_fetch_ends_once_another_brings_the_blob_its_source_never_answers_for() {
         let brought = async {
             source.asked.notified().await;
             let page = vec![(id, framed.clone())];
-            assert_eq!(service.land(page, Named::Next).await.unwrap(), 1);
+            assert_eq!(service.land(page, Named::Next, || {}).await.unwrap(), 1);
         };
         tokio::join!(
             service

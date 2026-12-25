@@ -559,14 +559,15 @@ impl Service {
 
     /// Keeps a page of blobs in one write, begun at once, and answers how many this node lacked. A
     /// page with bytes that are not the blob they are named as is refused whole.
-    pub fn land(
+    pub fn land<Readable: FnOnce() + Send + 'static>(
         &self,
         page: Vec<(BlobId, Vec<u8>)>,
         named: Named,
-    ) -> impl Future<Output = crate::Result<usize>> + Send + use<> {
+        once_readable: Readable,
+    ) -> impl Future<Output = crate::Result<usize>> + Send + use<Readable> {
         let inner = self.inner.clone();
         let landing = tokio::task::spawn_blocking(move || -> crate::Result<usize> {
-            let landed = inner.store.land(page, named)?;
+            let landed = inner.store.land(page, named, once_readable)?;
             inner.came(&landed);
             Ok(landed.len())
         });
