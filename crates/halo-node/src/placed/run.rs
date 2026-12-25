@@ -95,6 +95,7 @@ pub(crate) struct Placed {
 }
 
 impl Placed {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         tenancy: Arc<Tenancy>,
         slotted: Slotted,
@@ -103,6 +104,7 @@ impl Placed {
         folder: PathBuf,
         handing: Arc<Handing>,
         lanes: Option<Lanes<Arc<Links>>>,
+        http: http::Pool,
     ) -> Placed {
         let Slotted {
             placement,
@@ -120,7 +122,7 @@ impl Placed {
             handing,
             lanes,
             locks: locks::Locks::default(),
-            http: http::Pool::default(),
+            http,
             follows: std::sync::Mutex::default(),
         }
     }

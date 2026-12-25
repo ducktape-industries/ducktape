@@ -29,6 +29,7 @@ light = { workspace = true }
 async-trait = { workspace = true }
 delivery = { path = "../networking/delivery" }
 disk = { workspace = true }
+routes = { workspace = true }
 runtime = { workspace = true }
 node-client = { workspace = true }
 seating = { workspace = true }

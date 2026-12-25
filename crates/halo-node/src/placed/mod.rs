@@ -983,8 +983,10 @@ impl Host {
             }
             false => (None, None),
         };
+        let peering = self.served.peering.clone();
+        let http = http::Pool::new(Arc::new(move || peering.seen_by_coordinators()));
         Ok((
-            Placed::new(tenancy, slotted, code, heads, folder, handing, lanes),
+            Placed::new(tenancy, slotted, code, heads, folder, handing, lanes, http),
             arrivals,
         ))
     }

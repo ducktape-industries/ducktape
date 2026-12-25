@@ -1607,14 +1607,16 @@ egress role (programs' `egress-contract`): it calls that program with a `Request
 chain elects a node that runs egress's placement (below), and that node's halo
 answers in a later block. A `Request::Http`
 names a service and an `http::Head`: for the reserved `http` service the target
-is a full URL on the public internet, for any other service a path under the
+is a full URL on the public internet, past the answering halo's own computer and
+network, for any other service a path under the
 service's own base. `relay` is the other reserved service: it is answered with
 nothing, a later block's call back. Any other service is registered on chain by
 an account, and answered by nobody until its owner gives it an `Endpoint` and
 says who may answer it: `Servers` admits every node or those of an ownership
 policy, `Assign` the keys it names. No node says what it serves: at each request
 the chain reads from halo which of the nodes admitted run egress now with every
-grant the endpoint needs, and elects the one holding the fewest open requests. A
+grant the endpoint needs and on terms that take the account the request is sent as,
+and elects the one holding the fewest open requests. A
 member node answers nothing itself.
 
 A request waits `wait` blocks for its answer, `DEFAULT_WAIT` (64) when the
@@ -1845,7 +1847,13 @@ request forms share the placement's connection
 pool, with HTTP/2 negotiated over TLS, but a response stream belongs to the
 run that opened it; a request may wait on a silent server for as long as that server
 answers the pings its HTTP/2 connection is sent after 30 s without a frame, and one
-whose connection leaves a ping unanswered for 15 s is refused), `secrets` (files of the placement's own, values
+whose connection leaves a ping unanswered for 15 s is refused; it goes to the public internet alone, past this
+computer and its network, so before anything is sent it refuses a target, or a name, that leads only to a private
+address, to one this computer holds, to one in the `/64` of its own IPv6 address or to one the coordinators the
+network lists see it at, its router's where one stands before it, and an IPv6 address that carries such an IPv4 one,
+as NAT64, 6to4 and Teredo write them. The router's is known only while a coordinator holds a direct link to this
+halo, and nothing tells apart another computer beside this one at a public IPv4 address of its own),
+`secrets` (files of the placement's own, values
 sealed to this node for the program or a name a rename moved it from, `Seal`: a value sealed as an age file
 to a recipient the program names, with the halo's own randomness, `Make`:
 a secret of the halo's randomness made once under a name and answered from then

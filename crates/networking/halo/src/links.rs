@@ -1955,6 +1955,17 @@ impl Links {
         self.outside.subscribe()
     }
 
+    pub fn seen_by_coordinators(&self) -> Vec<IpAddr> {
+        let listed = self.members.listed_coordinators();
+        let mut links = Vec::new();
+        for peer in listed.iter().filter_map(|key| self.known(key)) {
+            links.extend(peer.held().iter().map(|held| held.connection.stable_id()));
+        }
+        let seeing = self.seen.lock().expect("the seen lock is never poisoned");
+        let seen = links.iter().filter_map(|link| seeing.seen.get(link));
+        seen.map(SocketAddr::ip).collect()
+    }
+
     fn unlearned(&self) -> bool {
         let seeing = self.seen.lock().expect("the seen lock is never poisoned");
         seeing.reached().is_empty()
@@ -5321,6 +5332,26 @@ mod tests {
             drop(stream);
             drop(linking);
             mine.wait_for(|mine| mine.is_empty()).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn only_a_listed_coordinators_word_says_where_the_node_is_seen_by_coordinators() {
+        runtime::Runner::default().start(|context| async move {
+            let (_coordinator, key, meeting) = coordinated(&context);
+            let node = started(&context.child("node"), 1, Vec::new());
+            meeting(&node);
+            node.direct(&key).await;
+            let link = node.known(&key).unwrap().live().unwrap().stable_id();
+            let router: SocketAddr = "203.0.113.7:40000".parse().unwrap();
+            node.saw(&key, link, router.to_string());
+            assert_eq!(node.seen_by_coordinators(), [router.ip()]);
+            node.members.coordinate([]);
+            assert_eq!(*node.seen_outside().borrow(), [router.ip()]);
+            assert!(
+                node.seen_by_coordinators().is_empty(),
+                "a key the network does not list as a coordinator is not believed"
+            );
         });
     }
 

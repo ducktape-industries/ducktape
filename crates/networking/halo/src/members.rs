@@ -115,6 +115,14 @@ impl Members {
         replace(&self.coordinators, coordinators)
     }
 
+    pub(crate) fn listed_coordinators(&self) -> Vec<PublicKey> {
+        let listed = self
+            .coordinators
+            .read()
+            .expect("the seats lock is never poisoned");
+        listed.keys().cloned().collect()
+    }
+
     pub(crate) fn coordinator_keys(&self) -> Vec<PublicKey> {
         let listed = self
             .coordinators

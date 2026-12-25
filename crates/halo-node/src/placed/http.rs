@@ -1,5 +1,5 @@
-//! A placement shares one HTTP client across whole and streamed requests to public URLs.
-//! HTTP/2 is negotiated over TLS, and a server that answers no ping on it is gone. Response streams
+//! A placement shares one HTTP client across whole and streamed requests to public URLs, none of them
+//! this computer's or its network's. A server that answers no HTTP/2 ping is gone. Response streams
 //! belong to the run that opened them. A request no connection opened for is told apart from one cut.
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -15,14 +15,28 @@ use url::Url;
 
 type Held = Arc<tokio::sync::Mutex<reqwest::Response>>;
 
-#[derive(Default)]
-pub(crate) struct Pool(tokio::sync::OnceCell<reqwest::Client>);
+/// The addresses this computer is seen at from outside: its router's, where one stands before it.
+pub(crate) type SeenAt = Arc<dyn Fn() -> Vec<IpAddr> + Send + Sync>;
+
+pub(crate) struct Pool {
+    beyond: Beyond,
+    client: tokio::sync::OnceCell<reqwest::Client>,
+}
 
 impl Pool {
+    pub(crate) fn new(seen_at: SeenAt) -> Pool {
+        Pool {
+            beyond: Beyond { seen_at },
+            client: tokio::sync::OnceCell::new(),
+        }
+    }
+
     async fn client(&self) -> Result<&reqwest::Client, Refusal> {
-        self.0
-            .get_or_try_init(|| async { builder().build().map_err(|error| refused(&error)) })
-            .await
+        let built = || async {
+            let client = builder(self.beyond.clone()).build();
+            client.map_err(|error| refused(&error))
+        };
+        self.client.get_or_try_init(built).await
     }
 }
 
@@ -62,34 +76,82 @@ fn with_causes(error: &dyn std::error::Error) -> String {
     told
 }
 
-struct PublicOnly;
-
 #[derive(Debug, thiserror::Error)]
-#[error("{0} has no public address")]
-struct NotPublic(String);
+#[error("{0} has no public address outside this computer's own network")]
+struct NotBeyond(String);
 
-impl Resolve for PublicOnly {
+/// The internet past this computer and the network it stands in.
+#[derive(Clone)]
+struct Beyond {
+    seen_at: SeenAt,
+}
+
+impl Beyond {
+    fn holds(&self, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
+        let carried = carried_v4(ip).map(IpAddr::V4);
+        let mut ends = std::iter::once(ip).chain(carried);
+        ends.all(|ip| public(ip) && !self.is_here(ip))
+    }
+
+    fn is_here(&self, ip: IpAddr) -> bool {
+        let any: IpAddr = match ip {
+            IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+            IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+        };
+        let left_from = routes::leaves(any, SocketAddr::new(ip, DISCARD));
+        let on_this_network = left_from.is_some_and(|own| one_network(own, ip));
+        on_this_network || (self.seen_at)().contains(&ip)
+    }
+}
+
+impl Resolve for Beyond {
     fn resolve(&self, name: Name) -> Resolving {
         let host = name.as_str().to_owned();
+        let beyond = self.clone();
         Box::pin(async move {
             let found = tokio::net::lookup_host((host.as_str(), 0)).await?;
-            let public: Vec<SocketAddr> = found.filter(|address| public(address.ip())).collect();
-            if public.is_empty() {
-                return Err(Box::new(NotPublic(host)) as Box<dyn std::error::Error + Send + Sync>);
+            let there: Vec<SocketAddr> = found.filter(|at| beyond.holds(at.ip())).collect();
+            if there.is_empty() {
+                return Err(Box::new(NotBeyond(host)) as Box<dyn std::error::Error + Send + Sync>);
             }
-            let addresses: Addrs = Box::new(public.into_iter());
+            let addresses: Addrs = Box::new(there.into_iter());
             Ok(addresses)
         })
+    }
+}
+
+const DISCARD: u16 = 9;
+const SIX_TO_FOUR: u16 = 0x2002;
+const TEREDO: [u16; 2] = [0x2001, 0];
+const NAT64: [u16; 6] = [0x64, 0xff9b, 0, 0, 0, 0];
+
+fn carried_v4(ip: IpAddr) -> Option<Ipv4Addr> {
+    let IpAddr::V6(ip) = ip else {
+        return None;
+    };
+    let parts = ip.segments();
+    let [first, second, third, .., seventh, eighth] = parts;
+    let (high, low) = match first {
+        SIX_TO_FOUR => (second, third),
+        _ if parts.starts_with(&TEREDO) => (!seventh, !eighth),
+        _ if parts.starts_with(&NAT64) => (seventh, eighth),
+        _ => return None,
+    };
+    Some(Ipv4Addr::from_bits(u32::from(high) << 16 | u32::from(low)))
+}
+
+fn one_network(own: IpAddr, ip: IpAddr) -> bool {
+    match (own, ip) {
+        (IpAddr::V6(own), IpAddr::V6(ip)) => own.segments()[..4] == ip.segments()[..4],
+        _ => own == ip,
     }
 }
 
 fn public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => public_v4(ip),
-        IpAddr::V6(ip) => match ip.to_ipv4_mapped() {
-            Some(mapped) => public_v4(mapped),
-            None => public_v6(ip),
-        },
+        IpAddr::V6(ip) => public_v6(ip),
     }
 }
 
@@ -107,12 +169,12 @@ fn public_v4(ip: Ipv4Addr) -> bool {
 }
 
 fn public_v6(ip: Ipv6Addr) -> bool {
-    let local = ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local();
-    let unrouted = ip.is_unspecified() || ip.is_multicast();
-    !(local || unrouted)
+    let parts = ip.segments();
+    let given_out = parts[0] & 0xe000 == 0x2000;
+    given_out || parts.starts_with(&NAT64)
 }
 
-fn public_url(target: &str) -> Result<Url, Refusal> {
+fn public_url(beyond: &Beyond, target: &str) -> Result<Url, Refusal> {
     let url = Url::parse(target).map_err(|error| {
         Refusal::new(
             reason::INVALID_INPUT,
@@ -125,10 +187,10 @@ fn public_url(target: &str) -> Result<Url, Refusal> {
             .parse()
             .ok()
     });
-    if literal.is_some_and(|ip: IpAddr| !public(ip)) {
+    if literal.is_some_and(|ip: IpAddr| !beyond.holds(ip)) {
         return Err(Refusal::new(
             reason::INVALID_INPUT,
-            format!("{url} is not a public address"),
+            format!("{url} is not a public address outside this computer's own network"),
         ));
     }
     Ok(url)
@@ -153,11 +215,11 @@ const KEEPALIVE: Duration = Duration::from_secs(45);
 const HTTP2_PING_AFTER_SILENCE: Duration = Duration::from_secs(30);
 const HTTP2_PING_ANSWERED_WITHIN: Duration = Duration::from_secs(15);
 
-fn builder() -> reqwest::ClientBuilder {
+fn builder(beyond: Beyond) -> reqwest::ClientBuilder {
     let builder = reqwest::Client::builder()
         .redirect(redirect::Policy::none())
         .no_proxy()
-        .dns_resolver(Arc::new(PublicOnly))
+        .dns_resolver(Arc::new(beyond))
         .tcp_keepalive(KEEPALIVE)
         .tcp_keepalive_interval(KEEPALIVE)
         .tcp_keepalive_retries(None::<u32>)
@@ -171,7 +233,7 @@ fn builder() -> reqwest::ClientBuilder {
 async fn sent(pool: &Pool, payload: &[u8]) -> Result<reqwest::Response, Refusal> {
     let (head, body): (http::Head, Vec<u8>) = abi::decode(payload)?;
     head.check()?;
-    let url = public_url(&head.target)?;
+    let url = public_url(&pool.beyond, &head.target)?;
     let client = pool.client().await?;
     let mut request = client.request(method(&head.method)?, url);
     for (name, value) in &head.headers {

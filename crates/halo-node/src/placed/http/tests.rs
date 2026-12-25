@@ -1,7 +1,19 @@
 use super::*;
 
+fn beyond(seen_at: &[&str]) -> Beyond {
+    let seen: Vec<IpAddr> = seen_at.iter().map(|ip| ip.parse().unwrap()).collect();
+    Beyond {
+        seen_at: Arc::new(move || seen.clone()),
+    }
+}
+
+fn unasked() -> Pool {
+    Pool::new(Arc::new(Vec::new))
+}
+
 #[test]
-fn only_routed_public_addresses_are_public() {
+fn only_routed_public_addresses_are_beyond_this_computer() {
+    let beyond = beyond(&[]);
     let closed = [
         "127.0.0.1",
         "10.1.2.3",
@@ -16,26 +28,99 @@ fn only_routed_public_addresses_are_public() {
         "fe80::1",
         "::ffff:127.0.0.1",
         "::",
+        "fec0::1",
+        "64:ff9b:1::808:808",
     ];
     for ip in closed {
-        assert!(!public(ip.parse().unwrap()), "{ip} is not public");
+        assert!(!beyond.holds(ip.parse().unwrap()), "{ip} is not public");
     }
-    for ip in ["8.8.8.8", "1.1.1.1", "2001:4860:4860::8888"] {
-        assert!(public(ip.parse().unwrap()), "{ip} is public");
+    for ip in [
+        "8.8.8.8",
+        "1.1.1.1",
+        "2001:4860:4860::8888",
+        "::ffff:8.8.8.8",
+    ] {
+        assert!(beyond.holds(ip.parse().unwrap()), "{ip} is public");
     }
 }
 
 #[test]
+fn an_address_that_carries_an_ipv4_one_is_judged_by_where_it_ends() {
+    let beyond = beyond(&["8.8.4.4"]);
+    let carrying = |ip: &str| {
+        let ip: Ipv4Addr = ip.parse().unwrap();
+        let [a, b] = [ip.to_bits() >> 16, ip.to_bits() & 0xffff];
+        let [not_a, not_b] = [a ^ 0xffff, b ^ 0xffff];
+        [
+            format!("::ffff:{a:x}:{b:x}"),
+            format!("2002:{a:x}:{b:x}::1"),
+            format!("64:ff9b::{a:x}:{b:x}"),
+            format!("2001:0:808:808:0:0:{not_a:x}:{not_b:x}"),
+        ]
+    };
+    for closed in ["127.0.0.1", "10.0.0.5", "169.254.169.254", "8.8.4.4"] {
+        for ip in carrying(closed) {
+            assert!(!beyond.holds(ip.parse().unwrap()), "{ip} ends at {closed}");
+        }
+    }
+    for ip in carrying("1.1.1.1") {
+        assert!(beyond.holds(ip.parse().unwrap()), "{ip} ends at 1.1.1.1");
+    }
+    for unrouted in ["::127.0.0.1", "::ffff:0:127.0.0.1", "::ffff:0:1.1.1.1"] {
+        assert!(!beyond.holds(unrouted.parse().unwrap()), "{unrouted}");
+    }
+}
+
+#[test]
+fn an_address_this_computer_holds_or_is_seen_at_is_here_and_one_it_only_reaches_is_not() {
+    let router = "8.8.4.4";
+    let beyond = beyond(&[router]);
+    for here in ["127.0.0.1", router] {
+        assert!(beyond.is_here(here.parse().unwrap()), "{here} is here");
+    }
+    assert!(!beyond.is_here("8.8.8.8".parse().unwrap()));
+    assert!(!beyond.holds(router.parse().unwrap()));
+    let asked = public_url(&beyond, "http://8.8.4.4:8080/admin").unwrap_err();
+    assert_eq!(asked.reason, reason::INVALID_INPUT);
+    assert_eq!(
+        asked.sentence,
+        "http://8.8.4.4:8080/admin is not a public address outside this computer's own network"
+    );
+}
+
+#[test]
+fn an_ipv6_neighbour_shares_the_network_and_an_ipv4_one_is_told_by_nothing() {
+    let one = |own: &str, ip: &str| one_network(own.parse().unwrap(), ip.parse().unwrap());
+    assert!(one("2a01:4f8:1:2::10", "2a01:4f8:1:2:aaaa::1"));
+    assert!(!one("2a01:4f8:1:2::10", "2a01:4f8:1:3::1"));
+    assert!(one("5.9.0.1", "5.9.0.1"));
+    assert!(!one("5.9.0.1", "5.9.0.2"));
+}
+
+#[test]
+fn a_router_learned_after_the_client_was_built_is_refused_from_then_on() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let told = seen.clone();
+    let pool = Pool::new(Arc::new(move || told.lock().unwrap().clone()));
+    let router: IpAddr = "8.8.4.4".parse().unwrap();
+    let built = pool.beyond.clone();
+    assert!(built.holds(router));
+    seen.lock().unwrap().push(router);
+    assert!(!built.holds(router));
+}
+
+#[test]
 fn a_private_literal_is_refused_before_anything_is_sent() {
+    let beyond = beyond(&[]);
     for target in [
         "http://127.0.0.1:8200/v1/secret",
         "http://[::1]/",
         "https://10.0.0.5/",
     ] {
-        let refusal = public_url(target).unwrap_err();
+        let refusal = public_url(&beyond, target).unwrap_err();
         assert_eq!(refusal.reason, reason::INVALID_INPUT, "{target}");
     }
-    assert!(public_url("https://api.example.com/v1").is_ok());
+    assert!(public_url(&beyond, "https://api.example.com/v1").is_ok());
 }
 
 #[test]
@@ -44,11 +129,14 @@ fn a_name_with_no_public_address_does_not_resolve() {
         .enable_all()
         .build()
         .unwrap();
-    let resolved = runtime.block_on(PublicOnly.resolve("localhost".parse().unwrap()));
+    let resolved = runtime.block_on(beyond(&[]).resolve("localhost".parse().unwrap()));
     let error = resolved
         .err()
         .expect("localhost has only loopback addresses");
-    assert_eq!(error.to_string(), "localhost has no public address");
+    assert_eq!(
+        error.to_string(),
+        "localhost has no public address outside this computer's own network"
+    );
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -154,7 +242,7 @@ async fn a_request_waiting_for_its_answer_is_probed_by_keepalive_and_keeps_no_us
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let pool = Pool::default();
+    let pool = unasked();
     let Ok(client) = pool.client().await else {
         panic!("the placed http client builds");
     };
@@ -197,7 +285,10 @@ impl Asked {
         tokio::task::spawn_blocking(move || holding.recv());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let client = builder().http2_prior_knowledge().build().unwrap();
+        let client = builder(beyond(&[]))
+            .http2_prior_knowledge()
+            .build()
+            .unwrap();
         let page = tokio::spawn(client.get(format!("http://{address}/")).send());
         let (mut server, _) = listener.accept().await.unwrap();
         let mut preface = vec![0; HTTP2_PREFACE.len()];
@@ -273,7 +364,7 @@ async fn tls_offers_http2_and_http11() {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let pool = Pool::default();
+    let pool = unasked();
     let client = pool.client().await.unwrap();
     let asked = tokio::spawn(client.get(format!("https://{address}/")).send());
     let (socket, _) = listener.accept().await.unwrap();
@@ -288,9 +379,9 @@ async fn tls_offers_http2_and_http11() {
 }
 
 fn resolving(address: SocketAddr) -> Pool {
-    let pool = Pool::default();
-    let client = builder().resolve("example.test", address).build().unwrap();
-    pool.0.set(client).unwrap();
+    let pool = unasked();
+    let client = builder(pool.beyond.clone()).resolve("example.test", address);
+    pool.client.set(client.build().unwrap()).unwrap();
     pool
 }
 
@@ -337,7 +428,7 @@ async fn only_a_placement_shares_connections_and_only_a_run_can_read_its_respons
 
 #[tokio::test]
 async fn both_http_calls_refuse_a_private_target_before_building_a_client() {
-    let pool = Pool::default();
+    let pool = unasked();
     let head = http::Head {
         method: http::Method::Get,
         target: "https://127.0.0.1/".into(),
@@ -355,5 +446,5 @@ async fn both_http_calls_refuse_a_private_target_before_building_a_client() {
             .reason,
         reason::INVALID_INPUT
     );
-    assert!(!pool.0.initialized());
+    assert!(!pool.client.initialized());
 }

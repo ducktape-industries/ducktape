@@ -135,6 +135,11 @@ impl Peering {
     pub fn link_changes(&self, key: &PublicKey) -> tokio::sync::watch::Receiver<()> {
         self.links.link_changes(key)
     }
+
+    /// The addresses the network's own coordinators see this node at, which no other key may name.
+    pub fn seen_by_coordinators(&self) -> Vec<IpAddr> {
+        self.links.seen_by_coordinators()
+    }
 }
 
 pub struct Halo {
