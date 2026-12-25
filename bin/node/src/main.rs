@@ -1885,7 +1885,7 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
                 payload: &payload,
             };
             sent.land(client, &frame).await?;
-            println!("{}", pass.copied());
+            println!("{}", pass.linked());
             Ok(())
         }
         Verb::WithdrawInvite { invite } => {

@@ -40,42 +40,53 @@ fn access_info_reads_back_as_written_only_while_the_nodes_signature_holds() {
 }
 
 #[test]
-fn a_copied_text_reads_back_with_its_invite_and_so_does_the_written_one() {
+fn a_link_is_the_letters_alone_in_capitals_and_reads_back_from_where_it_was_pasted() {
     let node = PrivateKey::from_seed(1);
     let pass = Pass::inviting(access(&node, 3).sign(&node));
-    let letters = pass.write().replace("ducktape-access:", "");
-    assert_eq!(pass.copied(), format!("🦆{letters}"));
-    for text in [
-        pass.write(),
-        pass.copied(),
-        format!("  🦆 {letters}\n"),
-        format!("🦆{}", pass.write()),
-    ] {
-        assert_eq!(Pass::read(&text), Ok(pass.clone()), "{text}");
-    }
-    assert_eq!(Pass::read(&letters), Err(Unread::Prefix));
-    assert_eq!(Pass::read("🦆https://a.example.org"), Err(Unread::Letters));
-}
-
-#[test]
-fn a_link_holds_the_text_after_its_hash_in_letters_a_qr_code_writes_short() {
-    let node = PrivateKey::from_seed(1);
-    let page = "https://example.org/link/";
-    let pass = Pass::inviting(access(&node, 3).sign(&node));
-    let link = pass.linked(page);
-    let held = link.strip_prefix("https://example.org/link/#").unwrap();
-    let short = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit() || " $%*+-./:".contains(c);
-    assert!(held.chars().all(short), "{held}");
+    let link = pass.linked();
+    let held = link.strip_prefix("duck://#").unwrap();
+    let is_letter = |c: char| c.is_ascii_uppercase() || ('2'..='7').contains(&c);
+    assert!(held.chars().all(is_letter), "{held}");
     for text in [
         link.clone(),
         format!(" {link}\n"),
-        format!("duck://#{held}"),
-        format!("{page}#{}", pass.write()),
-        format!("{page}#{}", pass.copied()),
+        format!("Join us: {link}"),
+        link.to_ascii_lowercase(),
     ] {
         assert_eq!(Pass::read(&text), Ok(pass.clone()), "{text}");
     }
-    for text in [page, "https://example.org/link/#home", "http://10.0.0.2:26600/#"] {
+    for cut in ["duck://#", &link[..link.len() - 40]] {
+        assert_eq!(Pass::read(cut), Err(Unread::Shape), "{cut}");
+    }
+    for text in ["duck://", "duck://home-725bcad1/chat/general#7", held] {
+        assert_eq!(Pass::read(text), Err(Unread::Prefix), "{text}");
+    }
+}
+
+#[test]
+fn an_invite_an_earlier_app_made_still_opens() {
+    let node = PrivateKey::from_seed(1);
+    let page = "https://example.org/link/";
+    let pass = Pass::inviting(access(&node, 3).sign(&node));
+    let written = pass.write();
+    let letters = written.replace("ducktape-access:", "");
+    let capitals = written.to_ascii_uppercase();
+    for text in [
+        written.clone(),
+        format!("🦆{letters}"),
+        format!("  🦆 {letters}\n"),
+        format!("🦆{written}"),
+        format!("{page}#{capitals}"),
+        format!("duck://#{capitals}"),
+        format!("{page}#{written}"),
+        format!("{page}#🦆{letters}"),
+    ] {
+        assert_eq!(Pass::read(&text), Ok(pass.clone()), "{text}");
+    }
+    assert_eq!(Pass::read("🦆https://a.example.org"), Err(Unread::Letters));
+    let home = format!("{page}#home");
+    let unnamed = format!("{page}#{letters}");
+    for text in [page, &home, &unnamed, "http://10.0.0.2:26600/#"] {
         assert_eq!(Pass::read(text), Err(Unread::Prefix), "{text}");
     }
 }
@@ -131,8 +142,11 @@ fn access_info_a_later_build_grew_is_read_for_what_this_build_knows_and_kept_who
     );
     let pass = Pass::read(&text).unwrap();
     assert_eq!(pass.signed.access, access);
-    let again = Pass::read(&Pass::inviting(pass.signed.clone()).write()).unwrap();
-    assert_eq!(again.signed, pass.signed);
+    let invited = Pass::inviting(pass.signed);
+    assert_eq!(Pass::read(&invited.write()), Ok(invited.clone()));
+    let link = invited.linked();
+    assert!(!link.to_ascii_lowercase().contains("ducktape"), "{link}");
+    assert_eq!(Pass::read(&link), Ok(invited));
 }
 
 #[test]

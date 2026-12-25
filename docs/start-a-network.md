@@ -156,7 +156,7 @@ ducktape --workspace "$ROOT/account" --node "$URL" access
 ducktape --workspace "$ROOT/node" invite
 ```
 
-The first prints a line that begins with 🦆. The app shows the same kind of text for a device it invites, as a link and a QR code, and takes this one in its Connect screen. Whoever holds it may reach this node and make one account here, so hand it over privately. The second prints an invite that seats one node, good for 72 hours. On the second computer, install the release as in step 1 and join once in the foreground, with `ACCESS` and `INVITE` set to the two:
+The first prints one link that begins with `duck://#`. For a device it invites, the app copies the same kind of link and shows it as a QR code; it opens one at a press, or takes it in its Connect screen. Whoever holds it may reach this node and make one account here, so hand it over privately. The second prints an invite that seats one node, good for 72 hours. On the second computer, install the release as in step 1 and join once in the foreground, with `ACCESS` and `INVITE` set to the two:
 
 ```sh
 ducktape --workspace "$ROOT/node" run --join "$ACCESS" --invite "$INVITE"
@@ -173,7 +173,7 @@ ducktape --workspace "$ROOT/account" --node "$URL" op halo '{"claim":{"node":"<i
 
 ### Let another person in
 
-A person who has the app needs only the 🦆 text: their app takes it in its Connect screen and makes their account. A person without the app joins with a computer of their own, as above. Once its `status` answers, they make their account there, with a wallet of their own and `URL` set to the `address` that `service install` printed on that computer:
+A person who has the app needs only the `duck://#` link: their app opens it at a press, or takes it in its Connect screen, and makes their account. A person without the app joins with a computer of their own, as above. Once its `status` answers, they make their account there, with a wallet of their own and `URL` set to the `address` that `service install` printed on that computer:
 
 ```sh
 ducktape --workspace "$ROOT/account" wallet new me

@@ -15,6 +15,7 @@ pub const VOUCHED: &[u8] = b"ducktape account vouches a halo key";
 const PREFIX: &str = "ducktape-access:";
 const OPEN_PREFIX: &str = "ducktape-home:";
 const MARK: &str = "🦆";
+const LINK: &str = "duck://#";
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct Coordinator {
@@ -31,7 +32,7 @@ pub struct Access {
 }
 
 /// The text access info is in: `Strict` is what a node answers and every app reads. `Open` may gain
-/// a field or a way to a coordinator, and is written again only as it came.
+/// a field or a way to a coordinator, and is written again only as it came. Its bytes tell which.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Form {
     Strict,
@@ -104,9 +105,9 @@ pub enum Proof {
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Unread {
-    #[error("access info begins with {MARK} or {PREFIX}")]
+    #[error("access info begins with {LINK}, {MARK} or {PREFIX}")]
     Prefix,
-    #[error("access info is letters A to Z and digits 2 to 7 after its prefix")]
+    #[error("access info is letters A to Z and digits 2 to 7 after what it begins with")]
     Letters,
     #[error("these are not access info's bytes")]
     Shape,
@@ -145,6 +146,26 @@ impl Access {
     }
 }
 
+/// The letters `text` carries as access info: what follows the `#` of a link, less any mark or
+/// prefix written before them. None where nothing says they are access info.
+fn letters_in(text: &str) -> Option<String> {
+    let text = text.trim();
+    let (is_ours, held) = match text.rfind('#') {
+        Some(at) => {
+            let (link, held) = text.split_at(at + 1);
+            let is_ours = link.to_ascii_lowercase().ends_with(LINK);
+            (is_ours, held.to_ascii_lowercase())
+        }
+        None => (false, text.to_owned()),
+    };
+    let held = held.trim();
+    let marked = held.strip_prefix(MARK).map(str::trim_start);
+    let held = marked.unwrap_or(held);
+    let named = (held.strip_prefix(PREFIX)).or_else(|| held.strip_prefix(OPEN_PREFIX));
+    let is_access = is_ours || marked.is_some() || named.is_some();
+    is_access.then(|| named.unwrap_or(held).to_owned())
+}
+
 fn written<T: BorshSerialize>(value: &T) -> Vec<u8> {
     borsh::to_vec(value).expect("borsh writes to memory")
 }
@@ -162,7 +183,8 @@ impl Signed {
 }
 
 impl Pass {
-    pub fn write(&self) -> String {
+    /// The prefix a node and a device write this under, and its letters.
+    fn lettered(&self) -> (&'static str, String) {
         let signature = self.signed.signature.clone();
         let invite = self.invite;
         let (prefix, bytes) = match self.signed.form {
@@ -183,33 +205,25 @@ impl Pass {
                 (PREFIX, written(&text))
             }
         };
-        format!("{prefix}{}", write_letters(&bytes).to_ascii_lowercase())
+        (prefix, write_letters(&bytes))
     }
 
-    pub fn copied(&self) -> String {
-        let written = self.write();
-        format!("{MARK}{}", written.strip_prefix(PREFIX).unwrap_or(&written))
+    pub fn write(&self) -> String {
+        let (prefix, letters) = self.lettered();
+        format!("{prefix}{}", letters.to_ascii_lowercase())
     }
 
-    pub fn linked(&self, page: &str) -> String {
-        format!("{page}#{}", self.write().to_ascii_uppercase())
+    /// The one text a person copies, sends or scans: a press opens it in the app, and a QR code
+    /// writes its capitals short.
+    pub fn linked(&self) -> String {
+        let (_, letters) = self.lettered();
+        format!("{LINK}{letters}")
     }
 
     pub fn read(text: &str) -> Result<Pass, Unread> {
-        let held = (text.rsplit_once('#')).map(|(_, held)| held.to_ascii_lowercase());
-        let text = held.as_deref().unwrap_or(text).trim();
-        let marked = text.strip_prefix(MARK).map(str::trim_start);
-        let text = marked.unwrap_or(text);
-        let open = text.strip_prefix(OPEN_PREFIX);
-        let letters = open
-            .or_else(|| text.strip_prefix(PREFIX))
-            .or(marked)
-            .ok_or(Unread::Prefix)?;
-        let bytes = read_letters(letters).ok_or(Unread::Letters)?;
-        let pass = match open {
-            Some(_) => Pass::told(&bytes),
-            None => Pass::strict(&bytes),
-        };
+        let letters = letters_in(text).ok_or(Unread::Prefix)?;
+        let bytes = read_letters(&letters).ok_or(Unread::Letters)?;
+        let pass = Pass::strict(&bytes).or_else(|| Pass::told(&bytes));
         let pass = pass.ok_or(Unread::Shape)?;
         match pass.signed.holds() {
             true => Ok(pass),
