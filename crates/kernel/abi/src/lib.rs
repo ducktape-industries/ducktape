@@ -1497,6 +1497,9 @@ pub mod role {
                 name: String,
                 value: Vec<u8>,
             } = 1,
+            /// Opens an age file sealed to the halo's own key, whose plain bytes are borsh of the
+            /// program it is for and a value; answered with the value alone, and only to that
+            /// program.
             Open {
                 sealed: Vec<u8>,
             } = 2,

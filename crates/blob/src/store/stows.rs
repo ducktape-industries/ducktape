@@ -25,13 +25,15 @@ const BLOB: u8 = b'b';
 const CHANGED: u8 = b'c';
 /// The bodies to ask a storage to have, by its label.
 const LACKED: u8 = b'l';
-/// The bodies this node is to have and has not.
+/// The bodies this node is to have and has not, each with the bytes it is counted at.
 const MISSING: u8 = b'm';
 /// The custodies to tell a storage are over, by its label.
 const OVER: u8 = b'o';
 /// Why a storage did not answer when last asked, by its label.
 const UNANSWERED: u8 = b'u';
 const COUNTS: &[u8] = b"n";
+/// What the missing bodies come to, which the counts have as here.
+const AWAY: &[u8] = b"a";
 const HEIGHT: &[u8] = b"h";
 const WALK: &[u8] = b"w";
 const REVIEW: &[u8] = b"r";
@@ -43,6 +45,16 @@ struct Counts {
     here: Amount,
     gone: Amount,
     at: BTreeMap<Label, Amount>,
+}
+
+fn more(amount: &mut Amount, bytes: u64) {
+    amount.blobs += 1;
+    amount.bytes += bytes;
+}
+
+fn less(amount: &mut Amount, bytes: u64) {
+    amount.blobs = amount.blobs.saturating_sub(1);
+    amount.bytes = amount.bytes.saturating_sub(bytes);
 }
 
 impl Counts {
@@ -57,17 +69,11 @@ impl Counts {
     }
 
     fn add(&mut self, row: &Row) {
-        self.each_of(row, |amount| {
-            amount.blobs += 1;
-            amount.bytes += row.len;
-        });
+        self.each_of(row, |amount| more(amount, row.len));
     }
 
     fn take(&mut self, row: &Row) {
-        self.each_of(row, |amount| {
-            amount.blobs = amount.blobs.saturating_sub(1);
-            amount.bytes = amount.bytes.saturating_sub(row.len);
-        });
+        self.each_of(row, |amount| less(amount, row.len));
     }
 }
 
@@ -197,6 +203,10 @@ impl Stows {
             Some(row) => {
                 batch.counts.take(&row);
                 let gone = row.gone && unread;
+                let comes_back = row.gone && !gone;
+                if comes_back {
+                    batch.miss(id, Some(row.len));
+                }
                 Row {
                     unread,
                     gone,
@@ -217,7 +227,8 @@ impl Stows {
     }
 
     /// Takes a page of that walk, past `after`, as the block at `height` left it. Answers whether
-    /// it did: not where a later block was told since, whose word is newer than the page.
+    /// it did: not where a later block was told since, whose word is newer than the page. A body the
+    /// walk finds is missing until it is weighed, since a node that just joined has none of them.
     pub fn walked(
         &self,
         after: Option<BlobId>,
@@ -233,7 +244,11 @@ impl Stows {
         }
         let mut batch = Batch::new(self)?;
         for (id, stowed) in page {
+            let knew = self.row(id)?.is_some_and(|row| row.since == stowed.since);
             self.told(&mut batch, id, Some(stowed))?;
+            if !knew && stowed.unread() {
+                batch.miss(id, Some(stowed.len));
+            }
         }
         match next {
             Some(last) => batch.put(WALK, &Some(last)),
@@ -303,10 +318,7 @@ impl Stows {
             let gone = rule.lets_go(&row);
             let has = has(id)?;
             let missing = !gone && !has;
-            match missing {
-                true => batch.put(&key(MISSING, id), &()),
-                false => batch.delete(key(MISSING, id)),
-            }
+            batch.miss(id, missing.then_some(row.len));
             if gone && has {
                 let_go.push(*id);
             }
@@ -384,19 +396,30 @@ impl Stows {
     pub fn missing(&self, after: Option<&BlobId>, most: usize) -> Result<Vec<BlobId>> {
         let _writing = self.writing();
         let mut missing = Vec::new();
+        let mut settled = Vec::new();
         for id in self.ids(&[MISSING], after, most)? {
             match self.row(&id)?.filter(|row| !row.gone) {
                 Some(_) => missing.push(id),
-                None => self.settled(MISSING, &[id])?,
+                None => settled.push(id),
             }
         }
+        self.missing_no_more(&settled)?;
         Ok(missing)
     }
 
     /// These bodies are here again.
     pub fn found(&self, ids: &[BlobId]) -> Result<()> {
         let _writing = self.writing();
-        self.settled(MISSING, ids)
+        self.missing_no_more(ids)
+    }
+
+    /// Said with `writing` held.
+    fn missing_no_more(&self, ids: &[BlobId]) -> Result<()> {
+        let mut batch = Batch::new(self)?;
+        for id in ids {
+            batch.miss(id, None);
+        }
+        batch.write()
     }
 
     /// The next custodies to tell the storage of this label are over.
@@ -427,6 +450,10 @@ impl Stows {
         Ok(self.read(COUNTS)?.unwrap_or_default())
     }
 
+    fn away(&self) -> Result<Amount> {
+        Ok(self.read(AWAY)?.unwrap_or_default())
+    }
+
     /// Keeps why the storage of this label did not answer, or none once it did.
     pub fn answered(&self, label: &Label, unanswered: Option<&str>) -> Result<()> {
         let key = of_label(UNANSWERED, label);
@@ -438,8 +465,12 @@ impl Stows {
         Ok(self.db.write(batch)?)
     }
 
+    /// Counts a body as here only once it is: one still to come back is among the gone, so nobody
+    /// who goes by these takes out a storage that has the only copy.
     pub fn stowage(&self) -> Result<Stowage> {
+        let _writing = self.writing();
         let Counts { here, gone, at } = self.counts()?;
+        let away = self.away()?;
         let unanswered: Vec<Label> = self.named(&[UNANSWERED], None, usize::MAX)?;
         let labels: BTreeSet<Label> = at.keys().copied().chain(unanswered).collect();
         let mut storages = Vec::new();
@@ -451,8 +482,14 @@ impl Stows {
             }));
         }
         Ok(Stowage {
-            here,
-            gone,
+            here: Amount {
+                blobs: here.blobs.saturating_sub(away.blobs),
+                bytes: here.bytes.saturating_sub(away.bytes),
+            },
+            gone: Amount {
+                blobs: gone.blobs + away.blobs,
+                bytes: gone.bytes + away.bytes,
+            },
             storages,
         })
     }
@@ -526,8 +563,10 @@ impl Stows {
 struct Batch<'s> {
     stows: &'s Stows,
     rows: WriteBatch,
-    before: Counts,
+    counts_before: Counts,
     counts: Counts,
+    /// The bodies last said to be missing, by their bytes, or to be no more.
+    missing: BTreeMap<BlobId, Option<u64>>,
 }
 
 impl<'s> Batch<'s> {
@@ -536,8 +575,9 @@ impl<'s> Batch<'s> {
         Ok(Batch {
             stows,
             rows: WriteBatch::new(),
-            before: counts.clone(),
+            counts_before: counts.clone(),
             counts,
+            missing: BTreeMap::new(),
         })
     }
 
@@ -554,6 +594,36 @@ impl<'s> Batch<'s> {
         self.put(&key(BLOB, id), row);
     }
 
+    fn miss(&mut self, id: &BlobId, missing: Option<u64>) {
+        self.missing.insert(*id, missing);
+    }
+
+    /// Writes who is missing with what they come to. A row an earlier release left has no bytes and
+    /// was never counted.
+    fn count_missing(&mut self) -> Result<()> {
+        let before = self.stows.away()?;
+        let mut away = before;
+        for (id, missing) in std::mem::take(&mut self.missing) {
+            let key = key(MISSING, &id);
+            let row = self.stows.db.get(&key)?;
+            let counted = row.and_then(|bytes| abi::decode::<u64>(&bytes).ok());
+            if let Some(bytes) = counted {
+                less(&mut away, bytes);
+            }
+            match missing {
+                Some(bytes) => {
+                    more(&mut away, bytes);
+                    self.put(&key, &bytes);
+                }
+                None => self.delete(key),
+            }
+        }
+        if away != before {
+            self.put(AWAY, &away);
+        }
+        Ok(())
+    }
+
     fn end(&mut self, id: &BlobId, row: &Row) {
         self.counts.take(row);
         let kept = Kept {
@@ -562,7 +632,7 @@ impl<'s> Batch<'s> {
         };
         self.delete(key(BLOB, id));
         self.delete(key(CHANGED, id));
-        self.delete(key(MISSING, id));
+        self.miss(id, None);
         for at in &row.at {
             self.delete(labelled(LACKED, &at.label, id));
             self.put(&labelled(OVER, &at.label, &kept), &());
@@ -570,7 +640,8 @@ impl<'s> Batch<'s> {
     }
 
     fn write(mut self) -> Result<()> {
-        if self.counts != self.before {
+        self.count_missing()?;
+        if self.counts != self.counts_before {
             let counts = std::mem::take(&mut self.counts);
             self.put(COUNTS, &counts);
         }

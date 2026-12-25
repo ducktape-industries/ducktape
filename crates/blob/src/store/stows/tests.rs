@@ -53,6 +53,12 @@ fn amount(blobs: u64) -> Amount {
     }
 }
 
+fn here_and_gone(stows: &Stows) -> (u64, u64) {
+    let Stowage { here, gone, .. } = stows.stowage().unwrap();
+    assert_eq!((here, gone), (amount(here.blobs), amount(gone.blobs)));
+    (here.blobs, gone.blobs)
+}
+
 #[test]
 fn a_body_is_let_go_of_once_as_many_listed_storages_as_asked_said_they_have_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -103,18 +109,39 @@ fn a_body_comes_back_where_the_network_keeps_every_body_or_a_block_reads_it() {
     stows.said(&NAS, &[kept(a, 1), kept(b, 1)]).unwrap();
     assert_eq!(weighed(&stows, &one, &[a, b]).len(), 2);
     assert_eq!(stows.missing(None, 64).unwrap(), Vec::new());
+    assert_eq!(here_and_gone(&stows), (0, 2));
 
     stows.wrote(2, &[(a, stowed(1, HeldAs::Read))]).unwrap();
     assert!(!stows.let_go(&a, 1).unwrap(), "before anything weighs it");
+    assert_eq!(here_and_gone(&stows), (0, 2));
     weighed(&stows, &one, &[]);
     assert_eq!(stows.missing(None, 64).unwrap(), vec![a]);
-    stows.found(&[a]).unwrap();
+    assert_eq!(here_and_gone(&stows), (0, 2), "it is on its way back");
+    for _ in 0..2 {
+        stows.found(&[a]).unwrap();
+        assert_eq!(here_and_gone(&stows), (1, 1));
+    }
     assert_eq!(stows.missing(None, 64).unwrap(), Vec::new());
 
     stows.review().unwrap();
     weighed(&stows, &rule(&[NAS], 0), &[a]);
     assert_eq!(stows.missing(None, 64).unwrap(), vec![b]);
-    assert_eq!(stows.stowage().unwrap().gone, amount(0));
+    assert_eq!(here_and_gone(&stows), (1, 1), "it is on its way back");
+    stows.found(&[b]).unwrap();
+    assert_eq!(here_and_gone(&stows), (2, 0));
+}
+
+#[test]
+fn a_body_on_its_way_back_counts_nowhere_once_its_custody_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let stows = Stows::open(dir.path()).unwrap();
+    let a = id("a");
+    stows.wrote(1, &[(a, stowed(1, HeldAs::Unread))]).unwrap();
+    weighed(&stows, &rule(&[NAS], 0), &[]);
+    assert_eq!(here_and_gone(&stows), (0, 1));
+    stows.wrote(2, &[(a, None)]).unwrap();
+    assert_eq!(here_and_gone(&stows), (0, 0));
+    assert_eq!(stows.missing(None, 64).unwrap(), Vec::new());
 }
 
 #[test]
@@ -178,6 +205,24 @@ fn a_block_this_node_was_not_told_of_has_the_state_walked_and_every_row_weighed_
     assert!(!walk(None, 3, &found, Some(b)), "a page it took already");
     assert!(walk(Some(b), 3, &[], None));
     assert!(stows.row(&b).unwrap().is_some());
+    assert_eq!(here_and_gone(&stows), (1, 1), "no one looked for it yet");
+    weighed(&stows, &rule(&[NAS], 1), &[a, b]);
+    assert_eq!(here_and_gone(&stows), (2, 0));
+}
+
+#[test]
+fn a_body_missing_as_the_same_bytes_start_another_custody_in_a_walk_is_counted_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let stows = Stows::open(dir.path()).unwrap();
+    let a = id("a");
+    stows.wrote(1, &[(a, stowed(1, HeldAs::Unread))]).unwrap();
+    weighed(&stows, &rule(&[NAS], 0), &[]);
+    stows.wrote(3, &[]).unwrap();
+    let again = [(a, stowed(2, HeldAs::Unread).unwrap())];
+    assert!(stows.walked(None, 3, &again, None).unwrap());
+    assert_eq!(here_and_gone(&stows), (0, 1));
+    stows.found(&[a]).unwrap();
+    assert_eq!(here_and_gone(&stows), (1, 0));
 }
 
 #[test]

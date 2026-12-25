@@ -49,8 +49,9 @@ pub struct Amount {
     pub bytes: u64,
 }
 
-/// How the node that answers is with the bodies no block reads: those it has or is to have, those
-/// it let go of, and what each storage told it. Another node may be elsewhere with them.
+/// How the node that answers is with the bodies no block reads: those on its disk (`here`), those
+/// that are not (`gone`), let go of or still to come back, and what each storage told it. Another
+/// node may be elsewhere with them.
 #[derive(Clone, Debug, Default, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
 pub struct Stowage {
     pub here: Amount,

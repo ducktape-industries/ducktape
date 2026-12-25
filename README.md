@@ -4617,7 +4617,8 @@ again: where `copies` rose or a block may read one. It works when a block change
 copies or how a storage does, and rests at the first ask a storage does not answer; a block it was
 not told of, as after a crash or a state sync, has it walk the state's rosters and weigh every
 row once more. `HostOp::BlobStowage` answers a query how the node it is asked of is with them, and
-is refused to a block. A node receipts a bundle naming a body it let go of as one it has.
+is refused to a block: a body counts as `here` only once it is on that node's disk, and one still to
+come back as `gone`, so a storage is safe to take out once nothing is gone. A node receipts a bundle naming a body it let go of as one it has.
 
 What a storage is, and what it answers, is `blob::contract::storage`: a listed `Storage` (its name,
 the label written in its own place, the program that runs it, its halo node and lane), how it does
