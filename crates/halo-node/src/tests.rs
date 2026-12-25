@@ -34,7 +34,10 @@ async fn listed_waits_until_the_halo_is_listed_and_names_it_or_says_why_it_is_no
 fn the_folders_a_halo_opens_to_confined_runs_are_the_absolute_paths_its_file_names() {
     let folder = "/private/var/folders/ab/cdef".to_owned();
     assert_eq!(opened(&[]).unwrap(), Vec::<PathBuf>::new());
-    assert_eq!(opened(&[folder.clone()]).unwrap(), [PathBuf::from(&folder)]);
+    assert_eq!(
+        opened(std::slice::from_ref(&folder)).unwrap(),
+        [PathBuf::from(&folder)]
+    );
     let refused = opened(&[folder, "Library/Caches".to_owned()]).unwrap_err();
     assert!(refused.to_string().contains("opens Library/Caches"));
 }

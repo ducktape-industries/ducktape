@@ -339,6 +339,21 @@ fn a_submit_is_its_frame_then_one_preconfirm_byte() {
 }
 
 #[test]
+fn a_head_is_its_height_its_id_and_its_time_in_48_bytes() {
+    let head = Head {
+        height: 1,
+        id: [2; 32],
+        time: 3,
+    };
+    let bytes = abi::encode(&head);
+    let mut expected = 1u64.to_le_bytes().to_vec();
+    expected.extend([2; 32]);
+    expected.extend(3u64.to_le_bytes());
+    assert_eq!(bytes, expected);
+    assert_eq!(bytes.len(), 48);
+}
+
+#[test]
 fn the_watch_wire_keeps_the_nodes_tags() {
     let ask = Watch::Ask {
         id: 1,

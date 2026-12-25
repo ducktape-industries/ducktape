@@ -182,7 +182,8 @@ fn a_key_of_each_kind_is_kept_as_its_seed_and_signs_as_its_scheme() {
 
 #[test]
 fn a_store_that_refuses_says_which_it_was_and_never_makes_writes_or_forgets() {
-    let acts: [fn(&Place<Said>) -> Refusal<Said>; 2] = [
+    type Act = fn(&Place<Said>) -> Refusal<Said>;
+    let acts: [Act; 2] = [
         |place| made(place).unwrap_err(),
         |place| place.forget().unwrap_err(),
     ];

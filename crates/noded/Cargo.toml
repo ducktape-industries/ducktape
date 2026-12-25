@@ -69,7 +69,6 @@ tokio-util = { version = "0.7", features = ["io"] }
 toml = "0.8"
 tracing = { workspace = true }
 tower = { version = "0.5", features = ["util"] }
-tower-http = { workspace = true, features = ["cors", "fs"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 # the setup channel a client speaks to the node before it is founded

@@ -151,7 +151,13 @@ fn a_ref_is_moved_and_a_tag_peeled_from_links_alone() {
         name: b"refs/heads/main".to_vec(),
     };
     let decided = |store: &dyn Objects| {
-        apply_commands(store, &refs, &[forward.clone()], &Policy::default(), 9)
+        apply_commands(
+            store,
+            &refs,
+            std::slice::from_ref(&forward),
+            &Policy::default(),
+            9,
+        )
     };
     assert_eq!(decided(&links), decided(&store));
 }

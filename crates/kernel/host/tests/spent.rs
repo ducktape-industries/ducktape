@@ -3,12 +3,11 @@
 //! what a program, a reopen and a rebuild of the index see.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::time::{Duration, Instant};
 
 use abi::kernel::validators;
 use abi::role;
 use abi::{Entry, HostOp, HostReply, Outcome, Refusal, Scan, reason};
-use commonware_runtime::{Runner as _, Supervisor as _, deterministic, tokio};
+use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 use fixture_halo as halo;
 use fixture_probe::{Reply, Step};
 use fixture_wasm::{
@@ -26,13 +25,6 @@ const BLOCKS: u64 = ANCHOR_WINDOW + 64;
 const SWITCH: u64 = 40;
 const ACROSS: u64 = SWITCH + ANCHOR_WINDOW + 40;
 const ROOT: &str = "66ab458d1272326bc34aff98984cbf455abe49a7d8c195f48ba773889b552792";
-const FLOOD: u64 = 70_000;
-const STEADY: [u64; 4] = [
-    ANCHOR_WINDOW + 1,
-    ANCHOR_WINDOW + 2,
-    ANCHOR_WINDOW + 3,
-    ANCHOR_WINDOW + 4,
-];
 const ROOT_ACROSS: &str = "148748c1346666c81087f12b640003ba375da4e559cb6879bd794b5049c7c03f";
 
 type Ctx = deterministic::Context;
@@ -439,95 +431,4 @@ fn a_carried_frame_is_a_duplicate_until_its_anchor_leaves_the_window_in_either_l
             assert_indexed(&host);
         }
     });
-}
-
-fn flood(height: u64, frames: u64) -> Block {
-    let anchor = height - 1;
-    let submissions = (0..frames)
-        .map(|n| Submission {
-            signer: SIGNER.to_vec(),
-            anchor: Tip {
-                height: anchor,
-                id: block_id(anchor),
-            },
-            salt: Some(n),
-            target: "probe".to_owned(),
-            payload: abi::encode(&Vec::<Step>::new()),
-            client: None,
-        })
-        .collect();
-    carrying(height, submissions)
-}
-
-fn per_frame(spent: Duration, frames: u64) -> f64 {
-    spent.as_secs_f64() * 1e6 / frames as f64
-}
-
-#[test]
-#[ignore]
-fn bench_spent_commit_forget_and_rebuild() {
-    let frames: u64 = std::env::var("FRAMES")
-        .ok()
-        .and_then(|frames| frames.parse().ok())
-        .unwrap_or(FLOOD);
-    for (layout, layout_from) in [("anchored", u64::MAX), ("rows", 0)] {
-        let dir = fixture_wasm::home();
-        let path = dir.path().to_owned();
-        let config = tokio::Config::new().with_storage_directory(path.join("runtime"));
-        tokio::Runner::new(config).start(|context| async move {
-            let (mut host, _) =
-                Host::found(context.child("found"), "net", &path, block_id(0), genesis(b"net"))
-                    .await
-                    .unwrap();
-            host.set_layout_from(layout_from);
-            let mut filling = Duration::ZERO;
-            for height in 1..=ANCHOR_WINDOW {
-                host.apply(flood(height, frames)).await.unwrap();
-                filling += host.spent().committing;
-            }
-            println!(
-                "BENCH {layout}: {frames} frames a block, commit {:.2} us/frame over the first {ANCHOR_WINDOW} blocks",
-                per_frame(filling, frames * ANCHOR_WINDOW)
-            );
-            for height in STEADY {
-                host.apply(flood(height, frames)).await.unwrap();
-                println!(
-                    "BENCH {layout}: block {height}, commit with forget {:.2} us/frame",
-                    per_frame(host.spent().committing, frames)
-                );
-            }
-            let height = host.height().unwrap();
-            drop(host);
-
-            Storage::open(&path.join("state"))
-                .unwrap()
-                .write_local([(INDEXED_AT.to_vec(), Some(0u64.to_be_bytes().to_vec()))])
-                .unwrap();
-            let started = Instant::now();
-            let host = Host::open(context.child("rebuilt"), "net", &path, TIME)
-                .await
-                .unwrap();
-            let rebuilt = started.elapsed();
-            let ids = host
-                .view(Layer::Confirmed)
-                .scan(LOCAL, &Scan::prefix(b""))
-                .unwrap()
-                .len()
-                - 2;
-            assert_eq!(host.height().unwrap(), height);
-            drop(host);
-            let started = Instant::now();
-            let host = Host::open(context.child("kept"), "net", &path, TIME)
-                .await
-                .unwrap();
-            let kept = started.elapsed();
-            drop(host);
-            let rebuild = rebuilt.saturating_sub(kept);
-            println!(
-                "BENCH {layout}: open with a rebuild {rebuilt:.2?}, open with the index kept {kept:.2?}: {ids} ids rebuilt in {rebuild:.2?}, {:.2} us/id",
-                rebuild.as_secs_f64() * 1e6 / ids as f64
-            );
-        });
-        drop(dir);
-    }
 }

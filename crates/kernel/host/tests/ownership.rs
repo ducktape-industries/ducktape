@@ -7,7 +7,7 @@ use abi::kernel::ownership::{Guard, Write, record_key};
 use abi::kernel::validators;
 use abi::role;
 use abi::{HostOp, Message, Origin, Outcome, Principal, Receipt, Refusal, reason};
-use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
+use commonware_runtime::{Runner as _, deterministic};
 use fixture_awaiter::Plan;
 use fixture_halo as halo;
 use fixture_ownership::{CALLS, LAST, Op, denied};
@@ -108,15 +108,11 @@ fn genesis(init: Vec<u8>) -> Genesis {
     }
 }
 
-fn network(guard: Option<&[u8]>) -> Genesis {
+fn network() -> Genesis {
     let mut genesis = genesis(script(Vec::new()));
     genesis
         .programs
         .retain(|founding| founding.program != "ownership");
-    if let Some(code) = guard {
-        let guard = founding("ownership", code, Vec::new(), &[role::OWNERSHIP]);
-        genesis.programs.push(guard);
-    }
     genesis
 }
 
@@ -378,7 +374,7 @@ fn a_claim_on_a_key_that_holds_a_value_is_an_ordinary_write() {
 fn with_no_ownership_role_bound_nothing_is_guarded() {
     deterministic::Runner::default().start(|context| async move {
         let dir = fixture_wasm::home();
-        let unbound = network(None);
+        let unbound = network();
         let founded = Host::found(context, "net", dir.path(), block_id(0), unbound).await;
         let (mut host, _) = founded.unwrap();
         assert_eq!(host.roles().get(role::OWNERSHIP), None);
@@ -513,223 +509,4 @@ fn a_frame_that_awaits_is_guarded_after_it_resumes() {
         let refused = apply(&mut host, 4, vec![signed(4, "awaiter", abi::encode(&plan))]).await;
         assert_eq!(refusal(&refused[0]).reason, reason::UNAUTHORIZED);
     });
-}
-
-#[test]
-#[ignore = "a measurement: prints the guard's cost per frame; OWNERSHIP_WASM names a real guard"]
-fn the_guards_cost_per_frame() {
-    deterministic::Runner::default().start(|context| async move {
-        let real = std::env::var_os("OWNERSHIP_WASM").map(|path| std::fs::read(path).unwrap());
-        let mut guards = vec![
-            ("no role bound", None),
-            ("the fixture", Some(OWNERSHIP.to_vec())),
-        ];
-        guards.extend(real.map(|code| ("OWNERSHIP_WASM", Some(code))));
-        let mut attempt = 0;
-        for (guard, code) in &guards {
-            eprintln!("guard: {guard}");
-            let mut base = None;
-            for shape in shapes() {
-                let fuel = least_fuel(&context, &mut attempt, code.as_deref(), &shape).await;
-                let over = fuel - *base.get_or_insert(fuel);
-                attempt += 1;
-                let per_frame = wall(&context, attempt, code.as_deref(), &shape).await;
-                let name = shape.name;
-                eprintln!("{name:>36}: {fuel:>9} fuel (+{over:>7}), {per_frame:?} a frame");
-            }
-        }
-    });
-}
-
-const MOST_FUEL: u64 = 1 << 30;
-const FRAMES: u64 = 1_000;
-
-struct Shape {
-    name: &'static str,
-    setup: fn(u64) -> Vec<Step>,
-    frame: fn(u64) -> Vec<Step>,
-}
-
-fn key(table: &str, salt: u64, i: usize) -> Vec<u8> {
-    format!("{table}{salt}/{i}").into_bytes()
-}
-
-fn shared(salt: u64, n: usize) -> Vec<Step> {
-    (0..n).map(|i| set(&key("s/", salt, i))).collect()
-}
-
-fn claims(salt: u64, n: usize) -> Vec<Step> {
-    (0..n).map(|i| claim(&key("o/", salt, i))).collect()
-}
-
-fn earlier_claim(salt: u64) -> Vec<Step> {
-    vec![claim(&key("r/", salt, 0))]
-}
-
-fn shapes() -> Vec<Shape> {
-    let none: fn(u64) -> Vec<Step> = |_| Vec::new();
-    vec![
-        Shape {
-            name: "no write",
-            setup: none,
-            frame: |_| Vec::new(),
-        },
-        Shape {
-            name: "1 shared write",
-            setup: none,
-            frame: |salt| shared(salt, 1),
-        },
-        Shape {
-            name: "10 shared writes",
-            setup: none,
-            frame: |salt| shared(salt, 10),
-        },
-        Shape {
-            name: "100 shared writes",
-            setup: none,
-            frame: |salt| shared(salt, 100),
-        },
-        Shape {
-            name: "1 claim, the owner's first",
-            setup: none,
-            frame: |salt| claims(salt, 1),
-        },
-        Shape {
-            name: "1 claim, the owner's second",
-            setup: earlier_claim,
-            frame: |salt| claims(salt, 1),
-        },
-        Shape {
-            name: "2 claims",
-            setup: earlier_claim,
-            frame: |salt| claims(salt, 2),
-        },
-        Shape {
-            name: "1 write to its owner's recorded key",
-            setup: earlier_claim,
-            frame: |salt| vec![set(&key("r/", salt, 0))],
-        },
-        Shape {
-            name: "1 claim beside 1 recorded write",
-            setup: earlier_claim,
-            frame: |salt| {
-                let recorded = set(&key("r/", salt, 0));
-                claims(salt, 1).into_iter().chain([recorded]).collect()
-            },
-        },
-    ]
-}
-
-fn ballasted(shape: &Shape, salt: u64) -> Vec<u8> {
-    let reads = (0..256).map(|_| Step::Op(HostOp::Get(b"ballast".to_vec())));
-    script(reads.chain((shape.frame)(salt)).collect())
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Fit {
-    Founding,
-    Setup,
-    Frame,
-    Applied,
-}
-
-async fn least_fuel(context: &Ctx, attempt: &mut u64, guard: Option<&[u8]>, shape: &Shape) -> u64 {
-    let (mut spent, mut kept) = (0, MOST_FUEL);
-    *attempt += 1;
-    assert_eq!(
-        fits(context, *attempt, guard, kept, shape).await,
-        Fit::Applied
-    );
-    while kept - spent > 1 {
-        let mid = spent + (kept - spent) / 2;
-        *attempt += 1;
-        match fits(context, *attempt, guard, mid, shape).await {
-            Fit::Applied => kept = mid,
-            Fit::Founding | Fit::Setup | Fit::Frame => spent = mid,
-        }
-    }
-    *attempt += 1;
-    let short = fits(context, *attempt, guard, spent, shape).await;
-    assert_eq!(
-        short,
-        Fit::Frame,
-        "{}: the frame sets the budget",
-        shape.name
-    );
-    kept
-}
-
-fn ran(receipts: &[Receipt]) -> bool {
-    let refused = |receipt: &Receipt| matches!(receipt.outcome, Outcome::Rejected(_));
-    !receipts.iter().any(refused)
-}
-
-fn setups(shape: &Shape, salts: std::ops::Range<u64>) -> Vec<Submission> {
-    salts
-        .map(|salt| (salt, (shape.setup)(salt)))
-        .filter(|(_, steps)| !steps.is_empty())
-        .map(|(salt, steps)| probe(salt, steps))
-        .collect()
-}
-
-async fn fits(context: &Ctx, attempt: u64, guard: Option<&[u8]>, fuel: u64, shape: &Shape) -> Fit {
-    let dir = fixture_wasm::home();
-    let mut metered = network(guard);
-    metered.limits = Some(Limits {
-        fuel,
-        ..Limits::default()
-    });
-    let name = format!("cost{attempt}");
-    let founded = Host::found(
-        context.child("cost"),
-        &name,
-        dir.path(),
-        block_id(0),
-        metered,
-    )
-    .await;
-    let Ok((mut host, _)) = founded else {
-        return Fit::Founding;
-    };
-    let set_up = apply(&mut host, 1, setups(shape, 0..1)).await;
-    if !ran(&set_up) {
-        return Fit::Setup;
-    }
-    let frame = signed(1, "probe", ballasted(shape, 0));
-    match ran(&apply(&mut host, 2, vec![frame]).await) {
-        true => Fit::Applied,
-        false => Fit::Frame,
-    }
-}
-
-async fn wall(
-    context: &Ctx,
-    attempt: u64,
-    guard: Option<&[u8]>,
-    shape: &Shape,
-) -> std::time::Duration {
-    let dir = fixture_wasm::home();
-    let name = format!("wall{attempt}");
-    let (mut host, _) = Host::found(
-        context.child("wall"),
-        &name,
-        dir.path(),
-        block_id(0),
-        network(guard),
-    )
-    .await
-    .unwrap();
-    assert!(ran(&apply(&mut host, 1, setups(shape, 0..2 * FRAMES)).await));
-    let frames = |salts: std::ops::Range<u64>| -> Vec<Submission> {
-        salts
-            .map(|salt| signed(2 * FRAMES + salt, "probe", ballasted(shape, salt)))
-            .collect()
-    };
-    assert!(ran(&apply(&mut host, 2, frames(0..FRAMES)).await));
-    let measured = frames(FRAMES..2 * FRAMES);
-    let started = std::time::Instant::now();
-    let receipts = apply(&mut host, 3, measured).await;
-    let took = started.elapsed();
-    assert!(ran(&receipts));
-    took / FRAMES as u32
 }

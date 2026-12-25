@@ -1,7 +1,6 @@
 //! A program that awaits: a run that cannot finish parks, resumes on its live instance or, frozen
 //! to an image of its changed pages, on a fresh runtime, until the program finishes.
 use std::collections::BTreeMap;
-use std::time::Instant;
 
 use abi::{
     Cause, Env, HostOp, HostReply, Invocation, Origin, Principal, ProgramCall, Refusal, Roles,
@@ -9,7 +8,7 @@ use abi::{
 };
 use fixture_awaiter::{ANSWERS, Finished, Plan};
 use fixture_wasm::AWAITER;
-use runtime::{Fault, Host, Limits, PAGE_BYTES, Ran, Runtime, Suspended};
+use runtime::{Fault, Host, Limits, Ran, Runtime, Suspended};
 
 const LIMITS: Limits = Limits {
     fuel: Some(500_000_000),
@@ -244,41 +243,4 @@ async fn a_run_that_may_not_park_faults_when_its_program_parks() {
         )
         .await;
     assert!(matches!(ran, Err(Fault::Protocol(_))), "{ran:?}");
-}
-
-#[tokio::test]
-#[ignore = "a measurement: run with --ignored --nocapture"]
-async fn measure_what_a_parked_frame_costs() {
-    let (runtime, code) = fresh();
-    for kept in [0u32, 64 << 10, 1 << 20, 8 << 20] {
-        let mut bench = Bench::default();
-        let fuel = &mut LIMITS.fuel.clone();
-        let started = Instant::now();
-        let first = parked(
-            runtime
-                .start(&code, at(1, plan(kept, false)), &mut bench, fuel)
-                .await
-                .unwrap(),
-        );
-        let image = runtime.freeze(&first).await.unwrap();
-        let parked_in = started.elapsed();
-        let fuel = &mut LIMITS.fuel.clone();
-        let resumed_at = Instant::now();
-        let thawed = runtime.thaw(&code, &image, fuel).await.unwrap();
-        let second = parked(
-            runtime
-                .resume(thawed, at(2, answer(1, b"A")), &mut bench, fuel)
-                .await
-                .unwrap(),
-        );
-        let resumed_in = resumed_at.elapsed();
-        let spent_resume = LIMITS.fuel.unwrap() - fuel.unwrap();
-        let image = runtime.freeze(&second).await.unwrap();
-        println!(
-            "kept {kept:>8} B: memory {:>9} B, image {:>5} pages of {PAGE_BYTES} B ({:>9} B); park {parked_in:>8.2?}, resume {resumed_in:>8.2?} ({spent_resume} fuel)",
-            image.length,
-            image.pages.len(),
-            image.kept_bytes(),
-        );
-    }
 }

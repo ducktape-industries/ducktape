@@ -716,7 +716,8 @@ mod tests {
         let asks_boundaries = |query: &Query| matches!(query, Query::Boundaries { .. });
         let whole = fetch_of(&[merge], &[root], None);
         let deep = fetch_of(&[merge], &[], Some(1));
-        let refusing: [(&Fetch, fn(&Query) -> bool); 3] = [
+        type Refuses = fn(&Query) -> bool;
+        let refusing: [(&Fetch, Refuses); 3] = [
             (&whole, asks_history),
             (&deep, asks_shallow),
             (&whole, asks_boundaries),

@@ -249,10 +249,6 @@ impl Runtime {
         Runtime::with(limits, Rules::Bounded, Ending::Never)
     }
 
-    pub fn is_bounded(&self) -> bool {
-        self.rules == Rules::Bounded
-    }
-
     pub fn rebounded(&self, fuel: u64, memory_bytes: u64) -> Runtime {
         Runtime {
             limits: Limits {

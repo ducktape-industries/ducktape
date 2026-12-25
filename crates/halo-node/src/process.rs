@@ -351,6 +351,38 @@ pub fn end_of(ran: &Result<(), Ended>) -> End {
     }
 }
 
+pub fn coordinate(workspace: &Workspace, flags: &Settings, hold: &Hold) -> Result<(), Ended> {
+    let ran = coordinated(workspace, flags, hold);
+    hold.ended(end_of(&ran)).map_err(said)?;
+    ran
+}
+
+fn coordinated(workspace: &Workspace, flags: &Settings, hold: &Hold) -> Result<(), Ended> {
+    let (_, halo) = node_home::settle_sockets(workspace, flags).map_err(said)?;
+    let udp = UdpSocket::bind(halo).map_err(said)?;
+    let log = flags
+        .log
+        .clone()
+        .or(workspace.settings().map_err(said)?.log);
+    let log = log.unwrap_or_else(|| node_home::DEFAULT_LOG.to_string());
+    let workspace = workspace.clone();
+    let runtime = Config::new().with_storage_directory(workspace.runtime_dir());
+    Runner::new(runtime).start(|mut context| async move {
+        Logs::install(&log)?;
+        let signalled = node_home::signalled().map_err(said)?;
+        let key = workspace.identity_or_create(&mut context).map_err(said)?;
+        let coordinator =
+            halo::Coordinator::start(&context, key.clone(), udp.into()).map_err(said)?;
+        println!("key {}", abi::hex(key.public_key().as_ref()));
+        println!("halo {}", coordinator.udp().map_err(said)?);
+        hold.serving().map_err(said)?;
+        tokio::select! {
+            () = coordinator.endpoint_lost() => Err(Ended::EndpointLost),
+            () = signalled => Ok(()),
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{End, Ended, RunBy, end_of};
@@ -428,36 +460,4 @@ mod tests {
             "the halo's QUIC endpoint stopped taking links"
         );
     }
-}
-
-pub fn coordinate(workspace: &Workspace, flags: &Settings, hold: &Hold) -> Result<(), Ended> {
-    let ran = coordinated(workspace, flags, hold);
-    hold.ended(end_of(&ran)).map_err(said)?;
-    ran
-}
-
-fn coordinated(workspace: &Workspace, flags: &Settings, hold: &Hold) -> Result<(), Ended> {
-    let (_, halo) = node_home::settle_sockets(workspace, flags).map_err(said)?;
-    let udp = UdpSocket::bind(halo).map_err(said)?;
-    let log = flags
-        .log
-        .clone()
-        .or(workspace.settings().map_err(said)?.log);
-    let log = log.unwrap_or_else(|| node_home::DEFAULT_LOG.to_string());
-    let workspace = workspace.clone();
-    let runtime = Config::new().with_storage_directory(workspace.runtime_dir());
-    Runner::new(runtime).start(|mut context| async move {
-        Logs::install(&log)?;
-        let signalled = node_home::signalled().map_err(said)?;
-        let key = workspace.identity_or_create(&mut context).map_err(said)?;
-        let coordinator =
-            halo::Coordinator::start(&context, key.clone(), udp.into()).map_err(said)?;
-        println!("key {}", abi::hex(key.public_key().as_ref()));
-        println!("halo {}", coordinator.udp().map_err(said)?);
-        hold.serving().map_err(said)?;
-        tokio::select! {
-            () = coordinator.endpoint_lost() => Err(Ended::EndpointLost),
-            () = signalled => Ok(()),
-        }
-    })
 }

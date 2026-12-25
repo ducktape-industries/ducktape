@@ -235,7 +235,7 @@ fn started(
     start: Start,
 ) -> tokio::task::JoinHandle<Result<Ended, Phrase>> {
     let (founder, fake) = (founder.clone(), fake.clone());
-    tokio::spawn(async move { run(&founder, &*fake, start).await })
+    tokio::spawn(async move { run(&founder, &fake, start).await })
 }
 
 fn start() -> Start {
@@ -608,7 +608,7 @@ async fn a_stopped_founding_starts_again_from_its_start_when_the_founder_restart
         let (founder, fake) = (founder.clone(), fake.clone());
         tokio::spawn(async move {
             loop {
-                match run(&founder, &*fake, start()).await {
+                match run(&founder, &fake, start()).await {
                     Ok(ended) => return ended,
                     Err(why) => founder.restarted(why).await,
                 }
@@ -994,7 +994,7 @@ async fn work_the_procedure_leaves_unnamed_is_named_by_the_node_and_fails_where_
         let (founder, fake) = (founder.clone(), fake.clone());
         tokio::spawn(async move {
             loop {
-                match run(&founder, &*fake, start()).await {
+                match run(&founder, &fake, start()).await {
                     Ok(ended) => return ended,
                     Err(why) => founder.restarted(why).await,
                 }

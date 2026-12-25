@@ -93,7 +93,8 @@ fn a_namespace_cleared_or_followed_from_a_log_leaves_no_row_of_the_count_it_cut(
 
 #[test]
 fn a_count_between_two_steps_of_a_log_leaves_no_row() {
-    let begun: [(fn(&Storage) -> Keys, bool); 3] = [
+    type Begins = fn(&Storage) -> Keys;
+    let begun: [(Begins, bool); 3] = [
         (|storage| Keys::of(storage, PLACE).unwrap(), false),
         (
             |storage| {

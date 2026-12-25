@@ -15,7 +15,6 @@ commonware-consensus = { workspace = true }
 commonware-cryptography = { workspace = true }
 commonware-parallel = { workspace = true }
 commonware-runtime = { workspace = true }
-commonware-storage = { workspace = true }
 disk = { workspace = true }
 futures = { workspace = true }
 host = { workspace = true }

@@ -1168,22 +1168,6 @@ impl Log {
         frames::header(&self.framed.join(crate::name_of(id)), id)
     }
 
-    #[cfg(test)]
-    pub(in crate::store) fn ids(&self) -> Result<Vec<BlobId>> {
-        let rows = self.rows.range(&[ROW_BLOB], &[ROW_BLOB + 1], None, false)?;
-        let mut ids = rows
-            .into_iter()
-            .map(|(row, _)| decoded::<BlobId>(&row[1..]))
-            .collect::<Result<Vec<_>>>()?;
-        for entry in fs::read_dir(&self.framed)? {
-            let name = entry?.file_name();
-            if let Some(id) = name.to_str().and_then(super::super::named) {
-                ids.push(id);
-            }
-        }
-        Ok(ids)
-    }
-
     pub(in crate::store) fn record(&self, id: &BlobId) -> Result<Option<Logged>> {
         Ok(self.blob(id)?.map(|row| row.logged))
     }

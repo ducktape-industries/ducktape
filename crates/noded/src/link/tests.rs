@@ -12,7 +12,7 @@ use commonware_runtime::{
     Clock as _, Error, IoBufs, Listener as _, Network as _, Runner as _, Sink as _, Spawner as _,
     Stream as _, Supervisor as _, deterministic,
 };
-use commonware_stream::{Sender as _, Upgrader as _};
+use commonware_stream::Upgrader as _;
 use connections::Connections;
 use connections::http::{Caller, Listening, Upgrade};
 use futures::{SinkExt as _, StreamExt as _};

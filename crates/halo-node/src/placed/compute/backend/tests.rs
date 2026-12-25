@@ -320,7 +320,7 @@ fn a_steps_env_names_its_tree_where_it_asks_and_a_toolchain_keeps_its_marks() {
     })
     .unwrap();
     let env: BTreeMap<_, _> = launched[0].get_envs().collect();
-    let value = |name: &str| env[OsStr::new(name)].map(|value| PathBuf::from(value));
+    let value = |name: &str| env[OsStr::new(name)].map(PathBuf::from);
     assert_eq!(value("CARGO_HOME"), Some(tree.join("cache/cargo")));
     assert_eq!(value("CARGO_TARGET_DIR"), Some(tree.join("cache/target")));
     assert_eq!(value("OUT"), Some(tree.join("out")));

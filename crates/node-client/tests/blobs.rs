@@ -168,13 +168,13 @@ async fn a_blob_cut_midway_is_gone_on_from_the_byte_held() {
     let len = 1 << 20;
     let whole = framed(len, 0);
     let id = id_of(&whole);
-    let node = Node::holding(&[whole.clone()], vec![Turn::Cut(700_000)]).await;
+    let node = Node::holding(std::slice::from_ref(&whole), vec![Turn::Cut(700_000)]).await;
     let read = node.read(vec![id]).await.unwrap();
     assert!(read == vec![Served::Held(whole.clone())]);
     let held = body_before(700_000, len);
     let rest = Asked::Ranges(vec![(id, held, len as u64 - held)]);
     assert_eq!(node.asked(), vec![Asked::Whole(vec![id]), rest]);
-    let node = Node::holding(&[whole.clone()], vec![Turn::Cut(700_000)]).await;
+    let node = Node::holding(std::slice::from_ref(&whole), vec![Turn::Cut(700_000)]).await;
     assert!(node.client.blob(id).await.unwrap() == Some(whole));
 }
 
@@ -184,7 +184,7 @@ async fn a_blob_cut_again_and_again_is_read_whole_while_each_answer_brings_more(
     let whole = framed(len, 1);
     let id = id_of(&whole);
     let turns = vec![Turn::Cut(400_000), Turn::Cut(300_000), Turn::Cut(6)];
-    let node = Node::holding(&[whole.clone()], turns).await;
+    let node = Node::holding(std::slice::from_ref(&whole), turns).await;
     let read = node.read(vec![id]).await.unwrap();
     assert!(read == vec![Served::Held(whole)]);
     let first = body_before(400_000, len);
@@ -246,7 +246,7 @@ async fn an_answer_that_brings_nothing_more_ends_the_read_with_its_cut() {
     let tag_of_the_range = COUNT + BEFORE_A_RANGE;
     for nothing_more in [0, COUNT, tag_of_the_range] {
         let turns = vec![Turn::Cut(1000), Turn::Cut(nothing_more)];
-        let node = Node::holding(&[whole.clone()], turns).await;
+        let node = Node::holding(std::slice::from_ref(&whole), turns).await;
         let ended = node.client.blob(id).await.unwrap_err();
         assert_eq!(ended.transient(), Some("source_dropped"), "{ended}");
         assert_eq!(node.asked().len(), 2);
@@ -258,7 +258,7 @@ async fn a_blob_the_node_lets_go_of_or_refuses_after_a_cut_is_answered_so() {
     let whole = framed(3000, 8);
     let id = id_of(&whole);
     let turns = vec![Turn::Cut(1000), Turn::Released];
-    let node = Node::holding(&[whole.clone()], turns).await;
+    let node = Node::holding(std::slice::from_ref(&whole), turns).await;
     assert_eq!(node.client.blob(id).await.unwrap(), None);
     let turns = vec![Turn::Cut(1000), Turn::Refuses];
     let node = Node::holding(&[whole], turns).await;

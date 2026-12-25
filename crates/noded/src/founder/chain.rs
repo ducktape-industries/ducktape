@@ -714,7 +714,7 @@ mod records {
         let Opening::Interview(start) = record.opening(genesis(), Action::Continue) else {
             panic!("an existing procedure takes its original Start");
         };
-        assert_eq!(start.halo, [found.halo.clone()]);
+        assert_eq!(start.halo, std::slice::from_ref(&found.halo));
         assert_eq!(start.founded.unwrap().found, found);
     }
 

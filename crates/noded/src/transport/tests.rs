@@ -37,6 +37,7 @@ async fn what_the_mesh_sends_while_the_dial_opens_reaches_the_member() {
 }
 
 #[tokio::test]
+#[allow(clippy::result_large_err)]
 async fn a_member_that_names_no_address_is_met_over_halo_at_its_mesh_route() {
     use commonware_cryptography::Signer as _;
     let member = commonware_cryptography::ed25519::PrivateKey::from_seed(1).public_key();
