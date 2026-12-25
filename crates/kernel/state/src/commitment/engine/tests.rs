@@ -7,6 +7,7 @@ use sha2::Digest as _;
 use std::num::NonZeroU64;
 
 use super::super::active::prefix;
+use super::super::rows::{Chunk, Taken};
 use super::super::{Reopened, config, served};
 use super::*;
 use crate::{Source as _, Storage, SyncRequest};
@@ -41,6 +42,11 @@ fn writes(dice: &mut Dice) -> BTreeMap<Digest, Option<Vec<u8>>> {
             (key, (!deleted).then_some(value))
         })
         .collect()
+}
+
+fn chunks(rows: &Rows, header: Header) -> Vec<(u64, Chunk)> {
+    let chunks = rows.chunks_from(header.pruned_chunks).unwrap();
+    chunks.map(Result::unwrap).collect()
 }
 
 async fn line<E: Context>(engine: Engine<E>, height: u64, past: u64) -> (Engine<E>, String) {
@@ -112,6 +118,54 @@ fn an_index_that_lags_the_log_reaches_the_recorded_run() {
     reaches_the_recorded_run(5, |height| height % 7 != 0, false);
 }
 
+async fn block<E: Context>(engine: Engine<E>, dice: &mut Dice, height: u64) -> Engine<E> {
+    let metadata = height.to_be_bytes().to_vec();
+    let planned = engine.plan(writes(dice), metadata).await.unwrap();
+    let mut engine = engine.land(planned).await.unwrap().settled().await.unwrap();
+    engine.persist().unwrap();
+    engine
+}
+
+#[test]
+fn an_index_opens_and_goes_on_without_the_chunks_no_block_needs() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::open(dir.path()).unwrap();
+    deterministic::Runner::default().start(|context| async move {
+        let mut dice = [(); 2].map(|()| Dice(0x9E37_79B9_7F4A_7C15));
+        let mut engines = Vec::new();
+        for (name, dice) in ["never-closed", "opened-again"].into_iter().zip(&mut dice) {
+            let context = context.child("first").with_attribute("name", name);
+            let mut engine = Engine::open(context, config(name)).await.unwrap();
+            let rows = Rows::of(&storage, name);
+            engine.index(rows, None, None).await.unwrap();
+            for height in 0..HEIGHTS {
+                engine = block(engine, dice, height).await;
+            }
+            engines.push(engine);
+        }
+        let [mut dice, mut again] = dice;
+        let floor = *engines.pop().unwrap().floor();
+        let mut whole = engines.pop().unwrap();
+        let below = floor / 512;
+        assert!(below > 0);
+
+        let rows = Rows::of(&storage, "opened-again");
+        let mut change = Change::default();
+        rows.stage(&mut change, Taken::default(), 0..below);
+        rows.write(change).unwrap();
+        let header = rows.header().unwrap();
+        let context = context.child("again");
+        let mut engine = Engine::open(context, config("opened-again")).await.unwrap();
+        let reopened = engine.index(rows, header, None).await.unwrap();
+        assert_eq!(reopened, Reopened::Persisted);
+        for height in HEIGHTS..2 * HEIGHTS {
+            whole = block(whole, &mut dice, height).await;
+            engine = block(engine, &mut again, height).await;
+            assert_eq!(engine.root(), whole.root());
+        }
+    });
+}
+
 #[test]
 fn a_pruned_index_keeps_every_chunk_its_log_still_holds() {
     let dir = tempfile::tempdir().unwrap();
@@ -138,8 +192,7 @@ fn a_pruned_index_keeps_every_chunk_its_log_still_holds() {
         engine.persist().unwrap();
         let held = || {
             let header = rows.header().unwrap().unwrap();
-            let chunks = rows.chunks(header).unwrap();
-            let held: Vec<u64> = chunks.iter().map(|(n, _)| *n).collect();
+            let held: Vec<u64> = chunks(&rows, header).iter().map(|(n, _)| *n).collect();
             (header, held)
         };
         let (header, chunks) = held();
@@ -171,7 +224,7 @@ fn an_index_cut_between_two_steps_names_no_size_and_the_next_is_the_one_never_cu
             let header = rows.header().unwrap().unwrap();
             let keys: Vec<u64> = (0..HEIGHTS * 4).map(|key| prefix(&apart(key))).collect();
             let chains = rows.chains(&keys).unwrap();
-            (header, rows.chunks(header).unwrap(), chains)
+            (header, chunks(rows, header), chains)
         };
         let mut engine = open(context.child("source")).await.unwrap();
         let rows = Rows::of(&storage, "source");
@@ -208,7 +261,7 @@ fn an_index_cut_between_two_steps_names_no_size_and_the_next_is_the_one_never_cu
             drop(engine);
             let header = rows.header().unwrap();
             assert_eq!(header.is_some(), built);
-            let begun = !rows.chunks(whole.0).unwrap().is_empty();
+            let begun = !chunks(&rows, whole.0).is_empty();
             between_steps += usize::from(begun && !built);
 
             let again = context.child("again").with_attribute("cut", cut);

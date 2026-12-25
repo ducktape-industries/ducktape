@@ -26,6 +26,7 @@ const PAGE_BYTES: i64 = 64 << 10;
 const ELEMENT_BYTES: i64 = 8;
 const THIS_FILE: &str = include_str!("depth.rs");
 const MANIFEST: &str = include_str!("../Cargo.toml");
+const REWRITERS: [&str; 2] = ["wasm-encoder", "wasmparser"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Bulk {
@@ -253,10 +254,25 @@ struct Counter {
 }
 
 pub(crate) fn rewriting(bulk: Option<Bulk>) -> String {
+    named(MANIFEST, bulk)
+}
+
+fn named(manifest: &str, bulk: Option<Bulk>) -> String {
     match bulk {
         None => "whole".to_owned(),
-        Some(bulk) => kept::digest(format!("{THIS_FILE}{MANIFEST}{bulk:?}").as_bytes()),
+        Some(bulk) => {
+            let releases = releases(manifest).join("\n");
+            kept::digest(format!("{THIS_FILE}{releases}{bulk:?}").as_bytes())
+        }
     }
+}
+
+fn releases(manifest: &str) -> Vec<&str> {
+    let names_a_rewriter = |line: &&str| {
+        let name = line.split_once(" = ").map(|(name, _)| name);
+        name.is_some_and(|name| REWRITERS.contains(&name))
+    };
+    manifest.lines().filter(names_a_rewriter).collect()
 }
 
 pub(crate) fn counted(bytes: &[u8], bulk: Bulk) -> Result<Vec<u8>, Unreadable> {
@@ -626,23 +642,4 @@ fn refund(function: &mut Function, left: u32, charge: i32) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{Bulk, MANIFEST, rewriting};
-
-    #[test]
-    fn the_manifest_a_rewriting_is_named_by_pins_each_release_that_rewrites_a_code() {
-        for release in ["wasm-encoder", "wasmparser"] {
-            let mut lines = MANIFEST.lines();
-            let pinned = lines.any(|line| line.starts_with(release) && line.contains("\"="));
-            assert!(pinned, "{release}");
-        }
-    }
-
-    #[test]
-    fn what_rewrites_a_code_differently_has_a_name_of_its_own() {
-        let names = [None, Some(Bulk::Free), Some(Bulk::Charged)].map(rewriting);
-        assert_ne!(names[0], names[1]);
-        assert_ne!(names[1], names[2]);
-        assert_ne!(names[0], names[2]);
-    }
-}
+mod tests;

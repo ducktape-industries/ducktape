@@ -1,15 +1,16 @@
 //! Which operations of a commitment's log are active: where each key's latest write lies, and a bit
 //! per location the log holds. A key's place is found in the store's rows by its digest's first
-//! eight bytes, so the log tells apart keys that share them.
+//! eight bytes, so the log tells apart keys that share them. A chunk of bits is read from its row
+//! when a block first needs it, so opening an index costs the same however many keys it holds.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Range;
 
 use commonware_cryptography::sha256::Digest;
 use commonware_storage::Context;
 use commonware_storage::journal::contiguous::Contiguous as _;
-use commonware_utils::bitmap::Prunable;
 
 use super::engine::Log;
-use super::rows::{CHUNK_BYTES, Header, Index, Rows, Taken};
+use super::rows::{CHUNK_BYTES, Chunk, Header, Index, Rows, Taken};
 use crate::keys::Keys;
 use crate::storage::Change;
 use crate::{Error, Op, Result};
@@ -21,11 +22,47 @@ const PRUNED: &str = "the log starts past a place the rows name";
 pub struct Active {
     rows: Rows,
     changed: HashMap<u64, Chain>,
-    bits: Prunable<CHUNK_BYTES>,
+    bits: Bits,
     keys: u64,
     commit: Option<u64>,
     written: Header,
     head: Head,
+}
+
+/// The chunks in memory: each one that is not as its row has it, and each a block has needed.
+struct Bits {
+    held: BTreeMap<u64, Chunk>,
+    first: u64,
+    size: u64,
+}
+
+impl Bits {
+    fn extend_to(&mut self, size: u64) {
+        let laid = self.size.div_ceil(CHUNK_BITS).max(self.first);
+        let added = laid..size.div_ceil(CHUNK_BITS);
+        self.held.extend(added.map(|n| (n, [0; CHUNK_BYTES])));
+        self.size = self.size.max(size);
+    }
+
+    fn chunk(&self, n: u64) -> Result<Chunk> {
+        self.held.get(&n).copied().ok_or(Error::Unindexed)
+    }
+
+    fn set(&mut self, at: u64, active: bool) -> Result<()> {
+        let chunk = self.held.get_mut(&(at / CHUNK_BITS));
+        let byte = &mut chunk.ok_or(Error::Unindexed)?[(at % CHUNK_BITS / 8) as usize];
+        let bit = 1 << (at % 8);
+        match active {
+            true => *byte |= bit,
+            false => *byte &= !bit,
+        }
+        Ok(())
+    }
+
+    fn prune(&mut self, to: u64) {
+        self.first = self.first.max(to / CHUNK_BITS);
+        self.held = self.held.split_off(&self.first);
+    }
 }
 
 /// What the rows' header says of them. Rows without one are built again from the log.
@@ -55,7 +92,11 @@ impl Active {
         };
         rows.empty()?;
         let pruned_chunks = start / CHUNK_BITS;
-        let mut bits = pruned(pruned_chunks)?;
+        let mut bits = Bits {
+            held: BTreeMap::new(),
+            first: pruned_chunks,
+            size: 0,
+        };
         bits.extend_to(floor);
         Ok(Active {
             rows,
@@ -73,28 +114,23 @@ impl Active {
     }
 
     pub fn restored(rows: Rows, header: Header, start: u64) -> Result<Active> {
-        let mut bits = pruned(header.pruned_chunks)?;
-        for (expected, (n, chunk)) in (header.pruned_chunks..).zip(rows.chunks(header)?) {
-            if n != expected {
-                return Err(rows.unread(TORN));
-            }
-            bits.push_chunk(&chunk);
-        }
-        if bits.len() < header.size {
-            return Err(rows.unread(TORN));
-        }
-        bits.truncate(header.size);
-        let active = Active {
+        let commit = header.size.checked_sub(1);
+        let mut active = Active {
             rows,
             changed: HashMap::new(),
-            bits,
+            bits: Bits {
+                held: BTreeMap::new(),
+                first: header.pruned_chunks,
+                size: header.size,
+            },
             keys: header.active_keys,
-            commit: header.size.checked_sub(1),
+            commit,
             written: header,
             head: Head::Names,
         };
-        let first = active.hinted(header.pruned_chunks * CHUNK_BITS).next();
-        if first.is_some_and(|first| first < start) {
+        active.hold(commit)?;
+        let pruned = active.hinted(header.pruned_chunks * CHUNK_BITS..start, 1)?;
+        if !pruned.is_empty() {
             return Err(active.rows.unread(PRUNED));
         }
         Ok(active)
@@ -109,7 +145,7 @@ impl Active {
     }
 
     pub fn size(&self) -> u64 {
-        self.bits.len()
+        self.bits.size
     }
 
     pub fn named(&self) -> bool {
@@ -125,10 +161,23 @@ impl Active {
 
     fn header(&self) -> Header {
         Header {
-            size: self.bits.len(),
+            size: self.bits.size,
             active_keys: self.keys,
-            pruned_chunks: self.bits.pruned_chunks() as u64,
+            pruned_chunks: self.bits.first,
         }
+    }
+
+    /// Reads into memory the chunks of `places` that are not there yet.
+    fn hold(&mut self, places: impl IntoIterator<Item = u64>) -> Result<()> {
+        let chunks: BTreeSet<u64> = places
+            .into_iter()
+            .map(|at| at / CHUNK_BITS)
+            .filter(|n| !self.bits.held.contains_key(n))
+            .collect();
+        let chunks: Vec<u64> = chunks.into_iter().collect();
+        let read = self.rows.chunks_at(&chunks)?;
+        self.bits.held.extend(chunks.into_iter().zip(read));
+        Ok(())
     }
 
     fn written<'a>(
@@ -154,7 +203,10 @@ impl Active {
     }
 
     pub fn touch<'a>(&mut self, keys: impl IntoIterator<Item = &'a Digest>) -> Result<()> {
-        for (prefix, written) in self.written(keys)? {
+        let written = self.written(keys)?;
+        let places = written.iter().flat_map(|(_, places)| places);
+        self.hold(places.copied())?;
+        for (prefix, written) in written {
             let now = written.clone();
             self.changed.insert(prefix, Chain { written, now });
         }
@@ -195,21 +247,35 @@ impl Active {
             .collect())
     }
 
-    pub fn hinted(&self, from: u64) -> impl Iterator<Item = u64> + '_ {
-        let mut at = from;
-        std::iter::from_fn(move || {
-            while at < self.bits.len() {
-                let chunk = self.bits.get_chunk_containing(at);
-                let byte = chunk[(at % CHUNK_BITS / 8) as usize] >> (at % 8);
-                if byte != 0 {
-                    let found = at + u64::from(byte.trailing_zeros());
-                    at = found + 1;
-                    return Some(found);
+    /// The first `most` places of `within` whose bits are set.
+    pub fn hinted(&self, within: Range<u64>, most: usize) -> Result<Vec<u64>> {
+        let mut found = Vec::new();
+        let mut rows = None;
+        let mut at = within.start;
+        while at < within.end && found.len() < most {
+            let n = at / CHUNK_BITS;
+            let chunk = match (self.bits.held.get(&n), &mut rows) {
+                (Some(chunk), _) => *chunk,
+                (None, Some(rows)) => self.next(rows, n)?,
+                (None, unopened) => {
+                    let rows = unopened.insert(self.rows.chunks_from(n)?);
+                    self.next(rows, n)?
                 }
-                at = (at / 8 + 1) * 8;
-            }
-            None
-        })
+            };
+            let end = within.end.min((n + 1) * CHUNK_BITS);
+            let set = (at..end).filter(|at| is_set(&chunk, *at));
+            found.extend(set.take(most - found.len()));
+            at = end;
+        }
+        Ok(found)
+    }
+
+    fn next(&self, rows: &mut impl Iterator<Item = Result<(u64, Chunk)>>, n: u64) -> Result<Chunk> {
+        let from_n = |row: &Result<(u64, Chunk)>| row.as_ref().map_or(true, |(at, _)| *at >= n);
+        match rows.find(from_n).transpose()? {
+            Some((at, chunk)) if at == n => Ok(chunk),
+            _ => Err(self.rows.unread(TORN)),
+        }
     }
 
     pub fn extend_to(&mut self, size: u64) {
@@ -221,21 +287,21 @@ impl Active {
         places.retain(|at| Some(*at) != from);
         places.extend(to);
         if let Some(from) = from {
-            self.bits.set_bit(from, false);
+            self.bits.set(from, false)?;
             self.keys -= 1;
         }
         if let Some(to) = to {
-            self.bits.set_bit(to, true);
+            self.bits.set(to, true)?;
             self.keys += 1;
         }
         Ok(())
     }
 
-    pub fn committed(&mut self, at: u64) {
+    pub fn committed(&mut self, at: u64) -> Result<()> {
         if let Some(last) = self.commit.replace(at) {
-            self.bits.set_bit(last, false);
+            self.bits.set(last, false)?;
         }
-        self.bits.set_bit(at, true);
+        self.bits.set(at, true)
     }
 
     /// Takes in the log's operations `ops`, the first of them at `start`, and has `keys` take in
@@ -266,7 +332,7 @@ impl Active {
                 Op::Update(key, leaf) => (key, Some(leaf)),
                 Op::Delete(key) => (key, None),
                 Op::Commit(..) => {
-                    self.committed(at);
+                    self.committed(at)?;
                     continue;
                 }
             };
@@ -290,13 +356,12 @@ impl Active {
     }
 
     pub fn prune(&mut self, to: u64) {
-        self.bits.prune_to_bit(to);
+        self.bits.prune(to);
     }
 
-    fn taken(&mut self) -> Taken {
+    fn taken(&mut self) -> Result<Taken> {
         let mut taken = Taken::default();
-        let first = self.bits.pruned_chunks() as u64;
-        let last = self.bits.len().saturating_sub(1) / CHUNK_BITS;
+        let last = self.bits.size.saturating_sub(1) / CHUNK_BITS;
         let since = self.written.size.saturating_sub(1) / CHUNK_BITS;
         let mut touched: BTreeSet<u64> = (since..=last).collect();
         for (key, chain) in self.changed.drain() {
@@ -307,18 +372,18 @@ impl Active {
             touched.extend(left.map(|at| at / CHUNK_BITS));
             taken.chains.push((key, chain.now));
         }
-        let held = touched.into_iter().filter(|n| *n >= first);
-        taken.chunks = held
-            .map(|n| (n, *self.bits.get_chunk(n as usize)))
-            .collect();
-        taken
+        let left = touched.into_iter().filter(|n| *n >= self.bits.first);
+        taken.chunks = left
+            .map(|n| Ok((n, self.bits.chunk(n)?)))
+            .collect::<Result<_>>()?;
+        Ok(taken)
     }
 
     /// Writes what moved since the last write in one batch with `change`. Only a write at the
     /// log's end leaves a header, so rows cut short of it are built again.
     pub fn write(&mut self, mut change: Change, at_the_end: bool) -> Result<()> {
         let header = self.header();
-        let taken = self.taken();
+        let taken = self.taken()?;
         let pruned = self.written.pruned_chunks..header.pruned_chunks;
         self.rows.stage(&mut change, taken, pruned);
         self.head = match self.head {
@@ -343,7 +408,6 @@ pub(super) fn prefix(key: &Digest) -> u64 {
     u64::from_be_bytes([a, b, c, d, e, f, g, h])
 }
 
-fn pruned(chunks: u64) -> Result<Prunable<CHUNK_BYTES>> {
-    Prunable::new_with_pruned_chunks(chunks as usize)
-        .map_err(|error| Error::Corrupt(error.to_string()))
+fn is_set(chunk: &Chunk, at: u64) -> bool {
+    chunk[(at % CHUNK_BITS / 8) as usize] >> (at % 8) & 1 == 1
 }

@@ -11,6 +11,7 @@ const LAYOUT: u8 = 1;
 const HEADER: u8 = b'h';
 const CHAIN: u8 = b'k';
 const CHUNK: u8 = b'c';
+const UNREAD_CHUNK: &str = "an activity chunk's row is missing or does not read";
 
 pub const CHUNK_BYTES: usize = 64;
 
@@ -151,25 +152,30 @@ impl Rows {
         }
     }
 
-    pub fn chunks(&self, header: Header) -> Result<Vec<(u64, Chunk)>> {
+    /// The chunks from the `from`th on, each read as it is taken.
+    pub fn chunks_from(&self, from: u64) -> Result<impl Iterator<Item = Result<(u64, Chunk)>>> {
         let at = self.index.prefix.len() + 1;
-        self.storage
-            .rows(
-                &self.key(CHUNK, header.pruned_chunks),
-                &self.kind(CHUNK + 1),
-            )?
-            .map(|row| {
-                let (key, value) = row?;
-                let index = key
-                    .get(at..)
-                    .and_then(|index| <[u8; 8]>::try_from(index).ok())
-                    .map(u64::from_be_bytes);
-                let chunk = Chunk::try_from(value.as_slice()).ok();
-                index
-                    .zip(chunk)
-                    .ok_or_else(|| self.unread("an activity chunk's row does not read"))
-            })
-            .collect()
+        let rows = self
+            .storage
+            .rows(&self.key(CHUNK, from), &self.kind(CHUNK + 1))?;
+        Ok(rows.map(move |row| {
+            let (key, value) = row?;
+            let index = key
+                .get(at..)
+                .and_then(|index| <[u8; 8]>::try_from(index).ok())
+                .map(u64::from_be_bytes);
+            let chunk = Chunk::try_from(value.as_slice()).ok();
+            index.zip(chunk).ok_or_else(|| self.unread(UNREAD_CHUNK))
+        }))
+    }
+
+    pub fn chunks_at(&self, chunks: &[u64]) -> Result<Vec<Chunk>> {
+        let keys: Vec<Vec<u8>> = chunks.iter().map(|n| self.key(CHUNK, *n)).collect();
+        let rows = self.index.reads.raw_many(&keys)?.into_iter();
+        let chunks: Option<Vec<Chunk>> = rows
+            .map(|row| Chunk::try_from(row?.as_slice()).ok())
+            .collect();
+        chunks.ok_or_else(|| self.unread(UNREAD_CHUNK))
     }
 
     pub(crate) fn stage(&self, change: &mut Change, taken: Taken, pruned: Range<u64>) {

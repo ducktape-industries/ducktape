@@ -4354,8 +4354,9 @@ and the sha256 of the wasm it compiled, with its own sha256 beside it in a
 `.sum` file. An engine that counts a run's depth compiles the code rewritten, so
 a `.rewritten` file beside them says which wasm that was, by its sha256. It is
 named by the source of the rewriting (`crates/kernel/runtime/src/depth.rs`) and
-the exact releases of the crates that do it, so a build that rewrites a code
-differently reads none of an earlier one's. A start finds the module by that note
+the exact releases of the crates that do it, and by nothing else, so a build that
+rewrites a code differently reads none of an earlier one's and any other build
+reads them all. A start finds the module by that note
 and maps it: it neither reads nor rewrites the code, and only a code the node has
 not run before compiles. A kept module that does not read, or whose bytes are not its digest's, is compiled
 again and replaced, and a folder that takes no file (`module_unkept`) leaves the

@@ -290,7 +290,7 @@ impl<E: Context> Engine<E> {
         let mut floor = *self.commit.floor;
         let mut left = steps;
         while left > 0 {
-            let hinted: Vec<u64> = active.hinted(floor).take(left).collect();
+            let hinted = active.hinted(floor..base, left)?;
             let Some(last) = hinted.last() else {
                 break;
             };
@@ -338,7 +338,7 @@ impl<E: Context> Engine<E> {
         for (key, moved) in &planned.moves {
             active.moved(key, moved.from, moved.to)?;
         }
-        active.committed(size - 1);
+        active.committed(size - 1)?;
         self.root = root(&self.nodes, planned.commit.floor)?;
         self.commit = planned.commit;
         Ok(self)
