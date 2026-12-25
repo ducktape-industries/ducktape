@@ -1961,13 +1961,17 @@ time are that block's; every row the step reads is read at the pinned head, so
 the step's env and its reads are one head. A halo's runs share that pin
 (`crates/halo-node/src/placed/run/pins.rs`): the first step after the halo hears a head has the
 node pin one, every later step of any run reads at the same one without asking, and
-it ends once the halo hears the next head and no step reads at it. A step resumed
-by an answer that may be of a block the halo has not heard yet (a query, a landing, what a
-process came to, since the blobs it left or was asked to put are landed before it is told, a
+it ends once the halo hears the next head and no step reads at it. A `land` tells the
+block its frame landed in, so the step it resumes reads at the shared pin where that is at
+or past the block. A step resumed
+by an answer that may be of a block the halo has not heard yet and does not say which (a
+query, what a process came to, since the blobs it left or was asked to put are landed
+before it is told, a
 catalog page, a proof, the far end of a lane) has the node pin a head after that
-answer, and the later steps share that one, so a run that a lock or a `hold` let in
-reads what the run before it landed. Steps that ask so while a pin is on its way
-share the one asked once it is there, so a halo has two on their way at most at one head.
+answer. Steps that ask so while a pin is on its way share the one asked once it is there, so
+a halo has two on their way at most at one head. The other runs' steps read on at the newest
+pin answered, never waiting for one that only another run needs, and at the new one once it is
+there, so a run that a lock or a `hold` let in reads what the run before it landed.
 A halo whose light node verifies then pins the newest close a block stamped at
 or past that head (`/v1/pin/close`, below, which waits for one at the head it is
 asked with), pinning again at each head its node tells until one is: the step's env is that close, its rows are listed from the

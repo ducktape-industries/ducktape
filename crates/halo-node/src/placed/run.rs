@@ -640,10 +640,31 @@ fn waits_on_a_process(ask: &ProcessAsk) -> bool {
     }
 }
 
+/// What a host call came to, and how new a pin the step it resumes reads at.
+struct Answered {
+    answer: Result<Vec<u8>, Refusal>,
+    since: Since,
+}
+
+impl Answered {
+    fn of_landing(landing: Result<Located, Refusal>) -> Answered {
+        match landing {
+            Ok(located) => Answered {
+                since: Since::Block(located.height),
+                answer: verdict(located),
+            },
+            Err(refusal) => Answered {
+                since: Since::Now,
+                answer: Err(refusal),
+            },
+        }
+    }
+}
+
 fn since_answered_by(target: &str) -> Since {
     match target {
         HTTP | HTTP_OPEN | HTTP_NEXT | PROCESS_TAKES | WORKDIR | SCREEN | INPUT | SECRETS
-        | PLACEMENT | FOLLOW | BLOBS_READ | HOLD | LOCK => Since::Heard,
+        | PLACEMENT | FOLLOW | BLOBS_READ | HOLD | LOCK | SUBMIT => Since::Heard,
         _ => Since::Now,
     }
 }
@@ -1191,22 +1212,29 @@ async fn run(
                     placing,
                     told: &told,
                 };
-                let answer = answered(served, placed, at, own, &target, &payload, lent).await;
-                (ticket, target, asked, answer, reads, told)
+                let answered = match target.as_str() {
+                    LAND => landed(served, own.node, placed, &payload).await,
+                    _ => Answered {
+                        since: since_answered_by(&target),
+                        answer: answered(served, placed, at, own, &target, &payload, lent).await,
+                    },
+                };
+                (ticket, target, asked, answered, reads, told)
             });
         }
         let in_flight = Arc::downgrade(&reading);
         drop(reading);
-        let Some((ticket, target, asked, answer, reads, told)) = flying.next().await else {
+        let Some((ticket, target, asked, answered, reads, told)) = flying.next().await else {
             return Err("the program parked with nothing awaited".to_owned());
         };
+        let Answered { answer, since } = answered;
         returned(placement, begun, &target, asked, &answer);
         let_go.held()?;
         let newest = (*served.newest.borrow()).map_or(floor, |head| head.height);
         reading = served.reads.resumed(reads, &in_flight, newest);
         floor = floor.max(reading.height());
         let pinned = flying
-            .beside(served.pinned(since_answered_by(&target), floor))
+            .beside(served.pinned(since, floor))
             .await
             .map_err(|refusal| refusal.sentence)?;
         floor = pinned.height();
@@ -1260,7 +1288,6 @@ async fn answered(
             secrets::asked(placed.folder.clone(), node, payload).await
         }
         SUBMIT => submitted(served, own, placed, payload).await,
-        LAND => landed(served, own.node, placed, payload).await,
         BLOBS => (blobs_put(served, placed, payload).await).map(|(_, ids)| abi::encode(&ids)),
         BLOBS_PUT => (blobs_put(served, placed, payload).await)
             .map(|(bundle, blobs)| abi::encode(&BlobsPut { bundle, blobs })),
@@ -1543,15 +1570,13 @@ async fn submitted(
     submitted.map(|_| Vec::new())
 }
 
-async fn landed(
-    served: &Served,
-    node: &Client,
-    placed: &Placed,
-    payload: &[u8],
-) -> Result<Vec<u8>, Refusal> {
-    let (program, op): (String, Vec<u8>) = abi::decode(payload)?;
-    placed.reaches(&program)?;
-    served.land(node, &program, op).await
+async fn landed(served: &Served, node: &Client, placed: &Placed, payload: &[u8]) -> Answered {
+    let landing = async {
+        let (program, op): (String, Vec<u8>) = abi::decode(payload)?;
+        placed.reaches(&program)?;
+        served.landing(node, &program, op).await
+    };
+    Answered::of_landing(landing.await)
 }
 
 fn unreached(own: &str, earlier: &[String], targets: &[String], target: &str) -> Option<String> {
@@ -1621,6 +1646,10 @@ impl Served {
         program: &str,
         op: Vec<u8>,
     ) -> Result<Vec<u8>, Refusal> {
+        verdict(self.landing(node, program, op).await?)
+    }
+
+    async fn landing(&self, node: &Client, program: &str, op: Vec<u8>) -> Result<Located, Refusal> {
         let mut newest = self.newest.subscribe();
         let mut rejoins = self.rejoined.subscribe();
         loop {
@@ -1630,7 +1659,7 @@ impl Served {
             pooled(self.posted(send).await)?;
             let located = self.located(node, &frame, &mut newest, &mut rejoins);
             if let Some(located) = located.await? {
-                return verdict(located);
+                return Ok(located);
             }
         }
     }
@@ -1665,6 +1694,7 @@ impl Served {
     }
 
     pub(crate) async fn pinned(&self, since: Since, floor: u64) -> Result<Arc<Pinning>, Refusal> {
+        let floor = floor.max(since.floor());
         let mut heads = self.newest.subscribe();
         let serves = |pinning: &Pinning| pinning.held.stands() && pinning.height() >= floor;
         let pin = || {

@@ -63,6 +63,39 @@ async fn a_run_a_lock_let_in_reads_the_write_landed_under_it_before_the_halo_hea
 }
 
 #[tokio::test]
+async fn a_run_reads_on_at_the_pin_answered_while_another_waits_for_a_newer_one() {
+    let (pins, node) = (Pins::default(), Node::at(7));
+    step(&pins, &node, Since::Heard, 7).await;
+    let (answer, answered) = tokio::sync::oneshot::channel::<u64>();
+    let pin = || async move { Ok(answered.await.unwrap()) };
+    let mut newer = pins.pinned(Since::Now, Some(7), |_| true, pin);
+    assert!(futures::poll!(&mut newer).is_pending());
+    for since in [Since::Heard, Since::Block(7)] {
+        let read_at = step(&pins, &node, since, 7).now_or_never();
+        assert_eq!(read_at, Some(7));
+    }
+    answer.send(8).unwrap();
+    assert_eq!(*newer.await.unwrap(), 8);
+    let read_at = step(&pins, &node, Since::Heard, 7).now_or_never();
+    assert_eq!(read_at, Some(8));
+    assert_eq!(node.asked(), 1);
+}
+
+#[tokio::test]
+async fn the_landings_of_a_block_the_halo_has_not_heard_yet_ask_for_one_pin() {
+    let (pins, node) = (Pins::default(), Node::at(7));
+    step(&pins, &node, Since::Heard, 7).await;
+    node.head.store(8, Ordering::SeqCst);
+    let landed = Since::Block(8);
+    for _ in 0..3 {
+        let pin = || node.clone().pin();
+        let read_at = pins.pinned(landed, Some(7), |at| *at >= landed.floor(), pin);
+        assert_eq!(*read_at.await.unwrap(), 8);
+    }
+    assert_eq!(node.asked(), 2);
+}
+
+#[tokio::test]
 async fn a_pin_that_does_not_serve_a_step_or_was_refused_is_asked_again() {
     let (pins, node) = (Pins::default(), Node::at(7));
     let refused = || async { Err::<u64, Refusal>(Refusal::new(reason::WRONG_STATE, "no pin")) };

@@ -75,10 +75,10 @@ fn a_scoped_command_or_file_ask_needs_shell_and_a_plain_file_ask_workdir() {
 
 #[test]
 fn a_step_reads_past_what_the_answer_that_resumed_it_may_have_landed() {
-    for target in [LAND, BLOBS_PUT, PROCESS, QUERY, LANE] {
+    for target in [BLOBS_PUT, PROCESS, QUERY, LANE] {
         assert_eq!(since_answered_by(target), Since::Now, "{target}");
     }
-    for target in [HTTP, HTTP_OPEN, HTTP_NEXT, LOCK] {
+    for target in [HTTP, HTTP_OPEN, HTTP_NEXT, LOCK, SUBMIT] {
         assert_eq!(since_answered_by(target), Since::Heard, "{target}");
     }
 }
@@ -653,6 +653,20 @@ fn located(receipt: Option<abi::Receipt>) -> Located {
         time: 0,
         tx,
     }
+}
+
+#[test]
+fn a_step_that_a_landing_resumes_reads_at_or_past_the_block_it_landed_in() {
+    let applied = Outcome::Applied { output: vec![7] };
+    let rejected = Outcome::Rejected(Refusal::new(reason::WRONG_STATE, "no"));
+    for outcome in [applied, rejected] {
+        let answered = Answered::of_landing(Ok(located(Some(kept(outcome.clone())))));
+        assert_eq!(answered.since, Since::Block(5));
+        assert_eq!(answered.answer, super::applied(outcome));
+    }
+    let refused = Answered::of_landing(Err(headless()));
+    assert_eq!(refused.since, Since::Now);
+    assert_eq!(refused.answer, Err(headless()));
 }
 
 /// A node that closes the session its second pin is asked on, and opens one only while told to.

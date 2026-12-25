@@ -1,5 +1,5 @@
-//! What a halo's runs share to read their network: the head their node pinned for the newest head the
-//! halo heard, until it hears another, and one session with the node for as long as the halo's heads
+//! What a halo's runs share to read their network: the heads their node pinned since the halo heard its
+//! newest one, until it hears another, and one session with the node for as long as the halo's heads
 //! come on the same stream.
 #[cfg(test)]
 mod tests;
@@ -21,22 +21,43 @@ pub(super) type Pinned<P> = Shared<BoxFuture<'static, Result<Arc<P>, Refusal>>>;
 pub(crate) enum Since {
     /// Since the halo heard its newest head.
     Heard,
+    /// Since the halo heard its newest head, at or past this block: what resumes the step is of it.
+    Block(u64),
     /// Since the step asks: what resumes it may be of a head the halo has not heard yet.
     Now,
 }
 
-struct Newest<P> {
-    heard: Option<u64>,
+impl Since {
+    pub(super) fn floor(self) -> u64 {
+        match self {
+            Since::Block(block) => block,
+            Since::Heard | Since::Now => 0,
+        }
+    }
+}
+
+struct Asked<P> {
     pinned: Pinned<P>,
     sent: Arc<AtomicBool>,
 }
 
-/// The pin asked last, which every step shares until the halo hears another head.
-pub(crate) struct Pins<P>(Mutex<Option<Newest<P>>>);
+/// The pins asked since the halo heard this head, oldest first: the newest answered one and any still
+/// on their way.
+struct AtHead<P> {
+    heard: Option<u64>,
+    asked: Vec<Asked<P>>,
+}
+
+/// The pins every step shares until the halo hears another head. A step that needs none newer than
+/// that head reads at the one answered, whatever another run has asked for since.
+pub(crate) struct Pins<P>(Mutex<AtHead<P>>);
 
 impl<P> Default for Pins<P> {
     fn default() -> Pins<P> {
-        Pins(Mutex::new(None))
+        Pins(Mutex::new(AtHead {
+            heard: None,
+            asked: Vec::new(),
+        }))
     }
 }
 
@@ -51,16 +72,21 @@ impl<P: Send + Sync + 'static> Pins<P> {
     where
         F: Future<Output = Result<P, Refusal>> + Send + 'static,
     {
-        let mut newest = self.newest();
-        let at_this_head = newest.as_ref().filter(|newest| newest.heard == heard);
-        let shared = at_this_head.filter(|newest| match since {
-            Since::Heard => newest.serves(serves),
-            Since::Now => !newest.sent.load(Ordering::Acquire),
-        });
+        let mut at_head = self.at_head();
+        at_head.hears(heard);
+        at_head.keeps_the_newest_answered();
+        let asked = &mut at_head.asked;
+        let shared = match since {
+            Since::Heard | Since::Block(_) => asked.iter().find(|asked| asked.serves(&serves)),
+            Since::Now => {
+                let last = asked.last();
+                last.filter(|asked| !asked.sent.load(Ordering::Acquire))
+            }
+        };
         if let Some(shared) = shared {
             return shared.pinned.clone();
         }
-        let on_its_way = at_this_head.map(|newest| newest.pinned.clone());
+        let on_its_way = asked.last().map(|asked| asked.pinned.clone());
         let sent = Arc::new(AtomicBool::new(false));
         let (sending, pin) = (sent.clone(), pin());
         let pinned = apart_from_any_run(async move {
@@ -70,8 +96,7 @@ impl<P: Send + Sync + 'static> Pins<P> {
             sending.store(true, Ordering::Release);
             pin.await
         });
-        *newest = Some(Newest {
-            heard,
+        asked.push(Asked {
             pinned: pinned.clone(),
             sent,
         });
@@ -79,22 +104,43 @@ impl<P: Send + Sync + 'static> Pins<P> {
     }
 
     pub(super) fn heard(&self, heard: Option<u64>) {
-        self.newest().take_if(|newest| newest.heard != heard);
+        self.at_head().hears(heard);
     }
 
     pub(super) fn let_go(&self, gone: impl Fn(&P) -> bool) {
-        self.newest()
-            .take_if(|newest| matches!(newest.pinned.peek(), Some(Ok(pinned)) if gone(pinned)));
+        let let_go = |asked: &Asked<P>| matches!(asked.answer(), Some(Ok(pinned)) if gone(pinned));
+        self.at_head().asked.retain(|asked| !let_go(asked));
     }
 
-    fn newest(&self) -> MutexGuard<'_, Option<Newest<P>>> {
+    fn at_head(&self) -> MutexGuard<'_, AtHead<P>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
-impl<P: Send + Sync + 'static> Newest<P> {
+impl<P: Send + Sync + 'static> AtHead<P> {
+    fn hears(&mut self, heard: Option<u64>) {
+        if self.heard != heard {
+            self.heard = heard;
+            self.asked.clear();
+        }
+    }
+
+    fn keeps_the_newest_answered(&mut self) {
+        self.asked
+            .retain(|asked| !matches!(asked.answer(), Some(Err(_))));
+        let answered = |asked: &Asked<P>| asked.answer().is_some();
+        let newest = self.asked.iter().rposition(answered);
+        self.asked.drain(..newest.unwrap_or(0));
+    }
+}
+
+impl<P: Send + Sync + 'static> Asked<P> {
+    fn answer(&self) -> Option<&Result<Arc<P>, Refusal>> {
+        self.pinned.peek()
+    }
+
     fn serves(&self, serves: impl Fn(&P) -> bool) -> bool {
-        match self.pinned.peek() {
+        match self.answer() {
             None => true,
             Some(Ok(pinned)) => serves(pinned),
             Some(Err(_)) => false,
