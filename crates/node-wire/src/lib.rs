@@ -26,6 +26,8 @@ pub const HOLD_HEADER: &str = "ducktape-hold";
 pub const HOLD_REACHES_HEADER: &str = "ducktape-hold-reaches";
 pub const OUTCOMES_HEADER: &str = "ducktape-blob-outcomes";
 pub const READ_HEADER: &str = "ducktape-read";
+pub const HALO_HEADER: &str = "ducktape-halo";
+pub const NO_HALO: &str = "none";
 pub const SOCKET_PROTOCOL: &str = "ducktape";
 const SOCKET_READ: &str = "ducktape-read.";
 const EARLIER_READ: &str = "read=";

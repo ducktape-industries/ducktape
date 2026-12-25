@@ -1,7 +1,7 @@
 use axum::http::StatusCode;
 
 use super::*;
-use crate::node_halo::{NodeHalo, answered};
+use crate::node_halo::{NodeHalo, RUNS_NONE, answered};
 
 #[tokio::test]
 async fn only_a_confirmed_listing_releases_the_procedure_and_the_http_reader() {
@@ -24,7 +24,8 @@ async fn only_a_confirmed_listing_releases_the_procedure_and_the_http_reader() {
     let genesis = opening.await.unwrap();
     assert_eq!(genesis.node, validator.public_key().as_ref());
     assert_eq!(genesis.halo, halo);
-    assert_eq!(http.await, (StatusCode::OK, crate::wire::listed_as(&halo)));
+    let named = crate::wire::listed_as(&halo);
+    assert_eq!(http.await, (StatusCode::OK, None, named));
     let resumed = genesis_of(&workspace, &validator, listing.subscribe()).await;
     assert_eq!(resumed.unwrap(), genesis);
 }
@@ -43,6 +44,11 @@ async fn failure_or_loss_of_the_node_halo_stops_founding_without_minting_a_recip
         Some(NodeHalo::Ended("lost".into())),
         None,
     ] {
+        let runs_none = matches!(
+            failure,
+            Some(NodeHalo::Off | NodeHalo::Unkeyed | NodeHalo::Unowned)
+        );
+        let set_so = runs_none.then_some(RUNS_NONE);
         let (listing, receiver) = watch::channel(NodeHalo::Unlisted);
         let opening = genesis_of(&workspace, &validator, receiver.clone());
         tokio::pin!(opening);
@@ -56,7 +62,7 @@ async fn failure_or_loss_of_the_node_halo_stops_founding_without_minting_a_recip
         };
         assert_eq!(
             answered(receiver).await,
-            (StatusCode::SERVICE_UNAVAILABLE, why)
+            (StatusCode::SERVICE_UNAVAILABLE, set_so, why)
         );
         assert!(matches!(
             workspace.halo().identity(),

@@ -509,8 +509,17 @@ pub(crate) fn halo_failed(error: halo_node::Error) -> Error {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub(crate) struct NotListed(pub(crate) String);
+#[error("{why}")]
+pub(crate) struct NotListed {
+    pub(crate) why: String,
+    runs_none: bool,
+}
+
+type Header = [(&'static str, &'static str); 1];
+
+pub(crate) type Answer = (StatusCode, Option<Header>, String);
+
+pub(crate) const RUNS_NONE: Header = [(crate::wire::HALO_HEADER, crate::wire::NO_HALO)];
 
 pub(crate) async fn listed(
     mut halo: watch::Receiver<NodeHalo>,
@@ -518,7 +527,10 @@ pub(crate) async fn listed(
     let settled = halo
         .wait_for(|state| *state != NodeHalo::Unlisted)
         .await
-        .map_err(|_| NotListed(NODE_STOPPED.to_owned()))?;
+        .map_err(|_| NotListed {
+            why: NODE_STOPPED.to_owned(),
+            runs_none: false,
+        })?;
     settled.registration()
 }
 
@@ -533,18 +545,24 @@ impl NodeHalo {
             Self::TakenOff => halo_node::TAKEN_OFF,
             Self::Stopped(why) | Self::Ended(why) => why,
         };
-        Err(NotListed(why.to_owned()))
+        Err(NotListed {
+            why: why.to_owned(),
+            runs_none: matches!(self, Self::Off | Self::Unkeyed | Self::Unowned),
+        })
     }
 }
 
-pub(crate) async fn answered(halo: watch::Receiver<NodeHalo>) -> (StatusCode, String) {
+pub(crate) async fn answered(halo: watch::Receiver<NodeHalo>) -> Answer {
     answer(listed(halo).await)
 }
 
-fn answer(registration: std::result::Result<Vec<u8>, NotListed>) -> (StatusCode, String) {
+fn answer(registration: std::result::Result<Vec<u8>, NotListed>) -> Answer {
     match registration {
-        Ok(halo) => (StatusCode::OK, crate::wire::listed_as(&halo)),
-        Err(NotListed(why)) => (StatusCode::SERVICE_UNAVAILABLE, why),
+        Ok(halo) => (StatusCode::OK, None, crate::wire::listed_as(&halo)),
+        Err(NotListed { why, runs_none }) => {
+            let set_so = runs_none.then_some(RUNS_NONE);
+            (StatusCode::SERVICE_UNAVAILABLE, set_so, why)
+        }
     }
 }
 
@@ -605,6 +623,7 @@ mod tests {
             off,
             (
                 axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                Some(super::RUNS_NONE),
                 super::OFF.to_owned()
             )
         );
@@ -685,7 +704,7 @@ mod tests {
         tokio::pin!(running);
         assert!(futures::poll!(&mut running).is_pending());
         let refused = listed(state.subscribe()).await.unwrap_err();
-        assert_eq!(refused.0, "another process holds it");
+        assert_eq!(refused.why, "another process holds it");
         assert!(futures::poll!(&mut running).is_pending());
         assert_eq!(tried(), 1);
         start_again(&state);
@@ -723,12 +742,12 @@ mod tests {
         assert!(futures::poll!(&mut following).is_pending());
         assert_eq!(listed(state.subscribe()).await.unwrap(), HALO);
         let named = answer(state.borrow().registration());
-        let halo = crate::wire::listed_halo(named.1.as_bytes());
+        let halo = crate::wire::listed_halo(named.2.as_bytes());
         assert_eq!((named.0, halo), (axum::http::StatusCode::OK, Some(HALO.to_vec())));
         registers.send_replace(Registration::TakenOff);
         assert!(futures::poll!(&mut following).is_pending());
         let taken_off = listed(state.subscribe()).await.unwrap_err();
-        assert_eq!(taken_off.0, halo_node::TAKEN_OFF);
+        assert_eq!(taken_off.why, halo_node::TAKEN_OFF);
         start_again(&state);
         assert!(matches!(following.await, Served::Again));
     }
@@ -774,6 +793,7 @@ mod tests {
             answer(NodeHalo::Unowned.registration()),
             (
                 axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                Some(super::RUNS_NONE),
                 super::UNOWNED.to_owned()
             )
         );
@@ -804,7 +824,11 @@ mod tests {
         let answered = answer(NodeHalo::Ended(lost.to_owned()).registration());
         assert_eq!(
             answered,
-            (axum::http::StatusCode::SERVICE_UNAVAILABLE, lost.to_owned())
+            (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                None,
+                lost.to_owned()
+            )
         );
     }
 
@@ -819,12 +843,23 @@ mod tests {
             answer(stopped.registration()),
             (
                 axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                None,
                 "the halo could not bind".to_owned()
             )
         );
+        let taken_off = answer(NodeHalo::TakenOff.registration());
         assert_eq!(
-            answer(NodeHalo::Unkeyed.registration()).0,
-            axum::http::StatusCode::SERVICE_UNAVAILABLE
+            (taken_off.0, taken_off.1),
+            (axum::http::StatusCode::SERVICE_UNAVAILABLE, None),
+            "a halo the network took off is still this node's"
+        );
+        let unkeyed = answer(NodeHalo::Unkeyed.registration());
+        assert_eq!(
+            (unkeyed.0, unkeyed.1),
+            (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                Some(super::RUNS_NONE)
+            )
         );
     }
 }

@@ -2448,7 +2448,7 @@ async fn halo_door<E: Context>(
     Reply::Answered(Some(door.into()))
 }
 
-async fn listed<E: Context>(ctx: Ctx<E>) -> (axum::http::StatusCode, String) {
+async fn listed<E: Context>(ctx: Ctx<E>) -> crate::node_halo::Answer {
     crate::node_halo::answered(ctx.node_halo()).await
 }
 

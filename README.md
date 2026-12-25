@@ -960,7 +960,10 @@ The node's own `GET /v1/listed` waits until that halo is
 listed and answers 200 with its key, in hex, which is not the node's (a client reads it with
 `node_wire::listed_halo`, and learns there whose halo stands at the address it talks to), or answers 503 with why it is not: `own_halo = false`,
 the node holds no halo key, the halo has no owner to ask, the halo did not
-start, or the network took it off its list. It follows the halo for as long as it serves,
+start, or the network took it off its list. The first three are a node set to run no halo, until its
+operator sets it otherwise, and its answer says so in the header `ducktape-halo: none`
+(`node_wire::HALO_HEADER`). Any other 503 is of a halo the node does run and that is not listed now, so no
+reader takes it for a computer without one. It follows the halo for as long as it serves,
 so a removal later answers 503 too. Such a halo leaves the node running, whatever kept it
 from starting: a folder another process holds, or a `halo-node.toml` it refuses
 before it serves (a grant misspelt, a CPU in `run_cpus` it may not use). While a founding is open, its Restart

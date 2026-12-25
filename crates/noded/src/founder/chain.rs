@@ -404,7 +404,7 @@ async fn genesis_of(
 ) -> crate::Result<Genesis> {
     crate::node_halo::listed(listing)
         .await
-        .map_err(|why| crate::Error::Setup(why.0))?;
+        .map_err(|unlisted| crate::Error::Setup(unlisted.why))?;
     let (halo, read) = crate::setup::seated(workspace)?;
     let node = key.public_key().as_ref().to_vec();
     Ok(Genesis { node, halo, read })
