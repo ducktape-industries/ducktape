@@ -583,59 +583,59 @@ impl Loaded {
     ) -> Result<()> {
         self.programs
             .retain(|program, _| wanted.contains_key(program));
-        let stale: Vec<(&ProgramId, &BlobId)> = wanted
+        self.before
+            .retain(|program, _| before.contains_key(program));
+        let mut stale: Vec<(&ProgramId, &BlobId)> = wanted
             .iter()
             .filter(|(program, code)| self.running(program) != Some(*code))
             .collect();
-        for (program, slot) in self.slots(stale, height, blobs)? {
-            self.programs.insert(program, slot);
-        }
-        self.before
-            .retain(|program, _| before.contains_key(program));
-        let stale: Vec<(&ProgramId, &BlobId)> = before
-            .iter()
-            .filter(|(program, code)| {
-                let before = self.before.get(*program);
-                before.is_none_or(|slot| slot.runs(code).is_none())
-            })
-            .collect();
-        for (program, slot) in self.slots(stale, height, blobs)? {
-            self.before.insert(program, slot);
-        }
+        let run_now = stale.len();
+        stale.extend(before.iter().filter(|(program, code)| {
+            let before = self.before.get(*program);
+            before.is_none_or(|slot| slot.runs(code).is_none())
+        }));
+        let mut slots = self.slots(stale, height, blobs)?;
+        let ran_before = slots.split_off(run_now);
+        self.programs.extend(slots);
+        self.before.extend(ran_before);
         Ok(())
     }
 
+    /// Each code on each engine is a piece of its own, so the chain, which waits for a start to load
+    /// them all, waits as long as the cores need for all of them and no longer.
     fn slots(
         &self,
         stale: Vec<(&ProgramId, &BlobId)>,
         height: u64,
         blobs: &Blobs,
     ) -> Result<Vec<(ProgramId, Slot)>> {
-        let slots = one_a_core(&stale, |(_, code)| self.slot(code, height, blobs));
-        let programs = stale.into_iter().map(|(program, _)| program.clone());
-        programs
-            .zip(slots)
-            .map(|(program, slot)| Ok((program, slot?)))
-            .collect()
-    }
-
-    fn slot(&self, code: &BlobId, height: u64, blobs: &Blobs) -> Result<Slot> {
-        let stage = Stage::default();
-        let layered = Layered {
-            stage: &stage,
-            blobs,
-        };
-        let compiled = Compiled::default();
-        for rules in self.running_at(height) {
-            let held = self.compile(rules, &compiled, code, &layered)?.is_some();
-            if !held {
-                return Ok(Slot::Awaiting { code: *code });
-            }
+        let running = self.running_at(height);
+        let compiled: Vec<Compiled> = stale.iter().map(|_| Compiled::default()).collect();
+        let mut pieces = Vec::with_capacity(stale.len() * running.len());
+        for ((_, code), compiled) in stale.iter().zip(&compiled) {
+            pieces.extend(running.iter().map(|rules| (*code, compiled, *rules)));
         }
-        Ok(Slot::Running {
-            code: *code,
-            compiled,
-        })
+        let held = one_a_core(&pieces, |(code, compiled, rules)| {
+            let stage = Stage::default();
+            let layered = Layered {
+                stage: &stage,
+                blobs,
+            };
+            let loaded = self.compile(*rules, compiled, code, &layered);
+            loaded.map(|loaded| loaded.is_some())
+        });
+        let held = held.into_iter().collect::<Result<Vec<bool>>>()?;
+        let slots = stale.into_iter().zip(compiled);
+        let slots = slots.zip(held.chunks(running.len()));
+        let slots = slots.map(|(((program, code), compiled), held)| {
+            let code = *code;
+            let slot = match held.iter().all(|held| *held) {
+                true => Slot::Running { code, compiled },
+                false => Slot::Awaiting { code },
+            };
+            (program.clone(), slot)
+        });
+        Ok(slots.collect())
     }
 }
 

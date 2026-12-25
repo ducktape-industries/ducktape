@@ -3668,7 +3668,10 @@ the host's next open. Three things keep the two apart (`blob::Retention`):
   the sweep has come to takes nothing more, though its row stands until the page ends.
 - A hold takes back what the sweep has not come to, and returns once the blob in
   the sweep's hand is none it keeps. So neither a block, a hold nor a re-adoption
-  waits for a page of deletions.
+  waits for a page of deletions. The sweep reads the marks beside all three and then
+  leaves out what one of them marked again, named or holds meanwhile: the first read
+  after a start passes every deleted row the store still has, and a block that waited
+  for it held the chain up.
 
 Every blob that lands and every one that goes writes rows of the blob index, and each
 such write syncs the disk. All that wait when one ends go together in the next, so
@@ -4428,7 +4431,9 @@ the exact releases of the crates that do it, and by nothing else, so a build tha
 rewrites a code differently reads none of an earlier one's and any other build
 reads them all. A start finds the module by that note
 and maps it: it neither reads nor rewrites the code, and only a code the node has
-not run before compiles. A kept module that does not read, or whose bytes are not its digest's, is compiled
+not run before compiles. A start loads the codes the programs run and those they ran just before
+together, each on each engine beside the others, as many at once as the computer has cores.
+A kept module that does not read, or whose bytes are not its digest's, is compiled
 again and replaced, and a folder that takes no file (`module_unkept`) leaves the
 module running from memory. Where a process allocates from the system's
 allocator (every halo, and a node anywhere but on Linux GNU), what a compile

@@ -5,7 +5,7 @@ use abi::{BlobId, HashKind};
 
 use super::{Blobs, Lingering, Mark, Retention};
 use crate::store::sweep_tests::{bytes, names, put};
-use crate::store::{Result, SWEEP_PAGE, on_disk};
+use crate::store::{Result, SWEEP_PAGE, on_disk, on_index_read};
 
 trait ById {
     fn keeps(&self, released: u64) -> bool;
@@ -47,10 +47,24 @@ fn sorted(mut ids: Vec<BlobId>) -> Vec<BlobId> {
 fn due(retention: &Retention, height: u64) -> Vec<BlobId> {
     let mut index = retention.index();
     let lapsed = index.lapse(height);
-    let rows = retention.due(&mut index, height, usize::MAX).unwrap();
+    let to = index.due_below(height);
     drop(index);
     retention.unsign(&lapsed).unwrap();
-    rows.into_iter().map(|mark| mark.id).collect()
+    let marks = retention.first(to, usize::MAX, |_| true).unwrap().1;
+    marks.into_iter().map(|mark| mark.id).collect()
+}
+
+/// Claims what is due, as `meanwhile` runs between the read of the marks and their taking.
+fn claimed(blobs: &Blobs, meanwhile: impl FnOnce(&Blobs) + 'static) -> Vec<BlobId> {
+    let mut lands = Some((blobs.clone(), meanwhile));
+    on_index_read(move || {
+        if let Some((blobs, meanwhile)) = lands.take() {
+            assert!(blobs.retention().unlocked(), "the marks are held");
+            meanwhile(&blobs);
+        }
+    });
+    let claim = blobs.retention().claim(SWEEP_PAGE, &[]).unwrap();
+    claim.map_or(Vec::new(), |claim| claim.asked().unwrap().1)
 }
 
 fn kept_at(retention: &Retention) -> Vec<(u64, usize)> {
@@ -445,6 +459,39 @@ fn a_blob_marked_again_at_the_same_height_as_a_claim_drops_its_mark_keeps_that_m
     claim.unmark().unwrap();
     assert!(blobs.retention().kept(&released).unwrap());
     assert_eq!(due(blobs.retention(), 1), [released]);
+}
+
+#[test]
+fn a_claim_reads_the_marks_beside_a_block_that_marks_names_and_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let blobs = Blobs::open(dir.path()).unwrap();
+    let retention = blobs.retention();
+    let [left_alone, marked_again, named] = [id(1), id(2), id(3)];
+    let ids = [left_alone, marked_again, named];
+    retention.keep(&ids, 1).unwrap();
+    retention.committed(2, names(&[]));
+    let taken = claimed(&blobs, move |blobs| {
+        blobs.retention().keep(&[marked_again], 2).unwrap();
+        blobs.retention().naming(BTreeSet::from([named]));
+    });
+    assert_eq!(taken, [left_alone]);
+    retention.committed(2, names(&[]));
+    assert_eq!(sorted(due(retention, 2)), sorted(ids.to_vec()));
+    let taken = claimed(&blobs, |blobs| std::mem::forget(blobs.hold(0, u64::MAX)));
+    assert!(taken.is_empty(), "a hold keeps what the claim only read");
+}
+
+#[test]
+fn a_mark_that_lands_as_a_claim_reads_none_is_read_by_the_next() {
+    let dir = tempfile::tempdir().unwrap();
+    let blobs = Blobs::open(dir.path()).unwrap();
+    blobs.retention().committed(2, names(&[]));
+    let late = id(1);
+    let taken = claimed(&blobs, move |blobs| {
+        blobs.retention().keep(&[late], 1).unwrap()
+    });
+    assert!(taken.is_empty());
+    assert_eq!(due(blobs.retention(), 2), [late]);
 }
 
 #[test]
