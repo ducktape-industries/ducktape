@@ -17,7 +17,14 @@ use tokio::sync::{mpsc, watch};
 
 use crate::quic::{Routes, Udp};
 
-type Arrived = mpsc::UnboundedSender<(SocketAddr, Bytes)>;
+type Arrived = mpsc::UnboundedSender<Packet>;
+type Sent = Arc<Mutex<HashSet<SocketAddr>>>;
+
+struct Packet {
+    from: SocketAddr,
+    to: IpAddr,
+    contents: Bytes,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -35,6 +42,7 @@ pub struct Internet {
 #[derive(Clone)]
 struct Port {
     filter: Filter,
+    inside: IpAddr,
     arrived: Arrived,
     dropped: Arc<watch::Sender<u64>>,
 }
@@ -44,7 +52,7 @@ enum Filter {
     Everything,
     Nothing,
     Only(SocketAddr),
-    SentTo(Arc<Mutex<HashSet<SocketAddr>>>),
+    SentTo(Sent),
 }
 
 impl Internet {
@@ -59,7 +67,7 @@ impl Internet {
         Ok(at)
     }
 
-    fn send(&self, from: SocketAddr, to: SocketAddr, packet: Bytes) {
+    fn send(&self, from: SocketAddr, to: SocketAddr, contents: Bytes) {
         let Some(port) = self.ports().get(&to).cloned() else {
             return;
         };
@@ -76,7 +84,8 @@ impl Internet {
             port.dropped.send_modify(|dropped| *dropped += 1);
             return;
         }
-        let _ = port.arrived.send((from, packet));
+        let to = port.inside;
+        let _ = port.arrived.send(Packet { from, to, contents });
     }
 }
 
@@ -129,6 +138,11 @@ impl Router {
         })
     }
 
+    fn inside(&self) -> IpAddr {
+        let [_, network, subnet, host] = self.public.octets();
+        Ipv4Addr::new(10, network, subnet, host).into()
+    }
+
     pub fn public(&self) -> IpAddr {
         self.public.into()
     }
@@ -168,15 +182,13 @@ impl Router {
     fn host(self: &Arc<Self>, bound: SocketAddr) -> io::Result<Arc<Host>> {
         let (arrived, inbound) = mpsc::unbounded_channel();
         let host = Arc::new(Host {
-            router: Mutex::new(self.clone()),
             bound,
-            mappings: Mutex::default(),
-            sent: Arc::default(),
+            place: Mutex::new(Place::behind(self)),
             arrived,
             inbound: Mutex::new(inbound),
             moved: watch::channel(()).0,
         });
-        host.settle()?;
+        host.settle(&mut host.place())?;
         Ok(host)
     }
 }
@@ -189,13 +201,29 @@ enum Flow {
     Six,
 }
 
+/// The router a host is behind, what it maps the host to and whom the host sent to from there: one
+/// whole, since a packet sent as the host moves leaves from one place or the other.
+struct Place {
+    router: Arc<Router>,
+    mappings: HashMap<Flow, SocketAddr>,
+    sent: Sent,
+}
+
+impl Place {
+    fn behind(router: &Arc<Router>) -> Place {
+        Place {
+            router: router.clone(),
+            mappings: HashMap::new(),
+            sent: Arc::default(),
+        }
+    }
+}
+
 pub struct Host {
-    router: Mutex<Arc<Router>>,
     bound: SocketAddr,
-    mappings: Mutex<HashMap<Flow, SocketAddr>>,
-    sent: Arc<Mutex<HashSet<SocketAddr>>>,
+    place: Mutex<Place>,
     arrived: Arrived,
-    inbound: Mutex<mpsc::UnboundedReceiver<(SocketAddr, Bytes)>>,
+    inbound: Mutex<mpsc::UnboundedReceiver<Packet>>,
     moved: watch::Sender<()>,
 }
 
@@ -213,48 +241,47 @@ impl From<Arc<Host>> for Udp {
 
 impl Host {
     pub fn moves_behind(&self, router: &Arc<Router>) -> io::Result<()> {
-        let left = std::mem::replace(&mut *self.routed(), router.clone());
-        let mut mappings = self.mappings.lock().unwrap_or_else(PoisonError::into_inner);
-        for (_, mapped) in mappings.drain() {
-            left.internet.ports().remove(&mapped);
+        let mut place = self.place();
+        let left = std::mem::replace(&mut *place, Place::behind(router));
+        for mapped in left.mappings.values() {
+            left.router.internet.ports().remove(mapped);
         }
-        drop(mappings);
-        self.sent
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
-        self.settle()?;
+        self.settle(&mut place)?;
+        drop(place);
         self.moved.send_replace(());
         Ok(())
     }
 
     /// Its socket fails from here on, as one a system took back does.
     pub fn taken_back(&self) {
-        let _ = self.arrived.send((self.bound, Bytes::new()));
+        let _ = self.arrived.send(Packet {
+            from: self.bound,
+            to: self.bound.ip(),
+            contents: Bytes::new(),
+        });
         let mut inbound = self.inbound.lock().unwrap_or_else(PoisonError::into_inner);
         inbound.close();
     }
 
-    fn settle(&self) -> io::Result<()> {
-        self.mapping(Flow::Every)?;
-        let six = self.bound.is_ipv6() && self.routed().six.is_some();
+    fn settle(&self, place: &mut Place) -> io::Result<()> {
+        self.mapping(place, Flow::Every)?;
+        let six = self.bound.is_ipv6() && place.router.six.is_some();
         if six {
-            self.mapping(Flow::Six)?;
+            self.mapping(place, Flow::Six)?;
         }
         Ok(())
     }
 
-    fn routed(&self) -> MutexGuard<'_, Arc<Router>> {
-        self.router.lock().unwrap_or_else(PoisonError::into_inner)
+    fn place(&self) -> MutexGuard<'_, Place> {
+        self.place.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn mapping(&self, flow: Flow) -> io::Result<SocketAddr> {
-        let router = self.routed().clone();
-        let mut mappings = self.mappings.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(mapped) = mappings.get(&flow) {
+    fn mapping(&self, place: &mut Place, flow: Flow) -> io::Result<SocketAddr> {
+        if let Some(mapped) = place.mappings.get(&flow) {
             return Ok(*mapped);
         }
-        let (sent, port) = (Filter::SentTo(self.sent.clone()), self.bound.port());
+        let router = &place.router;
+        let (sent, port) = (Filter::SentTo(place.sent.clone()), self.bound.port());
         let kept = match router.kind {
             _ if router.opened(port) => Filter::Everything,
             Kind::Open => Filter::Everything,
@@ -267,33 +294,38 @@ impl Host {
             Flow::To(remote) => (router.public(), 0, Filter::Only(remote)),
             Flow::Six => (six.ok_or(io::ErrorKind::NetworkUnreachable)?, port, sent),
         };
+        let inside = match flow {
+            Flow::Every | Flow::To(_) => router.inside(),
+            Flow::Six => ip,
+        };
         let bound = Port {
             filter,
+            inside,
             arrived: self.arrived.clone(),
             dropped: router.dropped.clone(),
         };
         let mapped = router.internet.bind(ip, wanted, bound)?;
-        mappings.insert(flow, mapped);
+        place.mappings.insert(flow, mapped);
         Ok(mapped)
     }
 
-    fn seen(&self, to: SocketAddr) -> io::Result<SocketAddr> {
-        let router = self.routed().clone();
-        match (router.kind, to) {
-            (Kind::Firewalled, _) => Err(io::ErrorKind::PermissionDenied.into()),
-            (_, SocketAddr::V6(_)) => self.mapping(Flow::Six),
-            (Kind::Symmetric, _) if !router.opened(self.bound.port()) => self.mapping(Flow::To(to)),
-            (Kind::Open | Kind::Cone | Kind::Symmetric, _) => self.mapping(Flow::Every),
-        }
+    fn seen(&self, place: &mut Place, to: SocketAddr) -> io::Result<SocketAddr> {
+        let opened = place.router.opened(self.bound.port());
+        let flow = match (place.router.kind, to) {
+            (Kind::Firewalled, _) => return Err(io::ErrorKind::PermissionDenied.into()),
+            (_, SocketAddr::V6(_)) => Flow::Six,
+            (Kind::Symmetric, _) if !opened => Flow::To(to),
+            (Kind::Open | Kind::Cone | Kind::Symmetric, _) => Flow::Every,
+        };
+        self.mapping(place, flow)
     }
 }
 
 impl Routes for Host {
     fn leaves(&self, _bound: IpAddr, toward: SocketAddr) -> Option<IpAddr> {
-        let router = self.routed().clone();
-        let [_, network, subnet, host] = router.public.octets();
+        let router = self.place().router.clone();
         match toward {
-            SocketAddr::V4(_) => Some(Ipv4Addr::new(10, network, subnet, host).into()),
+            SocketAddr::V4(_) => Some(router.inside()),
             SocketAddr::V6(_) => router.six.map(IpAddr::V6),
         }
     }
@@ -331,14 +363,17 @@ impl AsyncUdpSocket for Host {
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
         let to = transmit.destination;
         let to = SocketAddr::new(to.ip().to_canonical(), to.port());
-        let seen = self.seen(to)?;
-        self.sent
+        let mut place = self.place();
+        let seen = self.seen(&mut place, to)?;
+        place
+            .sent
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(to);
-        let packet = Bytes::copy_from_slice(transmit.contents);
-        let internet = self.routed().internet.clone();
-        internet.send(seen, to, packet);
+        let internet = place.router.internet.clone();
+        drop(place);
+        let contents = Bytes::copy_from_slice(transmit.contents);
+        internet.send(seen, to, contents);
         Ok(())
     }
 
@@ -352,14 +387,14 @@ impl AsyncUdpSocket for Host {
         let Poll::Ready(arrived) = inbound.poll_recv(cx) else {
             return Poll::Pending;
         };
-        let Some((from, packet)) = arrived else {
+        let Some(Packet { from, to, contents }) = arrived else {
             return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
         };
         let (Some(buf), Some(slot)) = (bufs.first_mut(), meta.first_mut()) else {
             return Poll::Ready(Ok(0));
         };
-        let len = packet.len().min(buf.len());
-        buf[..len].copy_from_slice(&packet[..len]);
+        let len = contents.len().min(buf.len());
+        buf[..len].copy_from_slice(&contents[..len]);
         let from_ip = match (self.bound, from.ip()) {
             (SocketAddr::V6(_), IpAddr::V4(ip)) => ip.to_ipv6_mapped().into(),
             (_, ip) => ip,
@@ -369,7 +404,7 @@ impl AsyncUdpSocket for Host {
             len,
             stride: len,
             ecn: None,
-            dst_ip: None,
+            dst_ip: Some(to),
         };
         Poll::Ready(Ok(1))
     }
@@ -380,5 +415,47 @@ impl AsyncUdpSocket for Host {
 
     fn may_fragment(&self) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+
+    #[test]
+    fn a_host_that_sends_as_it_moves_is_at_the_router_it_moved_behind_and_nowhere_else() {
+        let internet = Internet::default();
+        let behind = |last| {
+            let public = Ipv4Addr::new(203, 0, 113, last);
+            Router::new(Kind::Cone, public, &internet)
+        };
+        let routers = [behind(1), behind(2)];
+        let host = routers[0].behind(9100).unwrap();
+        let packet = Transmit {
+            destination: "198.51.100.2:9100".parse().unwrap(),
+            ecn: None,
+            contents: b"sent",
+            segment_size: None,
+            src_ip: None,
+        };
+        let moves = AtomicBool::new(true);
+        let strayed = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while moves.load(Ordering::Relaxed) {
+                    let _ = host.try_send(&packet);
+                }
+            });
+            let strayed = routers.iter().cycle().take(10_000).find_map(|router| {
+                let moved = host.moves_behind(router);
+                let mapped: Vec<SocketAddr> = internet.ports().keys().copied().collect();
+                let there = SocketAddr::new(router.public(), 9100);
+                (moved.is_err() || mapped != [there]).then_some((there, mapped))
+            });
+            moves.store(false, Ordering::Relaxed);
+            strayed
+        });
+        assert_eq!(strayed, None);
     }
 }

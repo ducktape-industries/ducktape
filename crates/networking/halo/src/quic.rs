@@ -514,9 +514,9 @@ impl Quic {
         self.routes.leaves(local.ip(), toward)
     }
 
-    pub(crate) fn near(&self, connection: &quinn::Connection) -> Option<IpAddr> {
-        let dialed = connection.local_ip().map(|ip| ip.to_canonical());
-        dialed.or_else(|| self.leaves(far(connection)))
+    pub(crate) fn near(&self, came_to: Option<IpAddr>, far: SocketAddr) -> Option<IpAddr> {
+        let came_to = came_to.map(|ip| ip.to_canonical());
+        came_to.or_else(|| self.leaves(canonical(far)))
     }
 
     pub(crate) fn holds(&self, ip: IpAddr) -> bool {

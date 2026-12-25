@@ -2431,19 +2431,22 @@ that turns the key away does so after the handshake looks done to the dialer; ea
 phone turned away a moment before it was let in tries again on the node's own word.
 
 A link goes between two addresses, and a computer or a phone that moves to another network has left
-the one it went from. Each end hears its own system say that its routes changed, and dials again, at
+the one it went from. A link's own address here is the one this computer had as it came up, so one
+that counts only after a move is left with the others. Each end hears its own system say that its routes changed, and dials again, at
 once, whatever it held from an address it no longer has, or had dialed from one its packets no
 longer leave, asking the coordinators for an introduction from where it is now, and starting over
 any dial under way, which would else wait out its own silence (a host that let its coordinators go
 while it was linked hears `Halo::strayed` and names them again); the other end hears that ask, sees
 it name another address than its link has, and dials too. What it held from an address it no longer
-has carries on until the far end speaks over the new link and is closed then, so a phone that was
+has carries on until the far end says that it holds the new link, which its `Seen` does and its first
+word does not, and is closed then, so a phone that was
 only between two networks loses nothing, and what was being opened over it goes on over the new one.
 A computer that only sends from another of its addresses, as IPv6 has it do about once a day, ends
 no link: one the far end dialed goes on answering from the address it came to, and one dialed from
 here is asked at once whether the far end followed, and goes on as it was when that answers. An ask
-is over once a direct link is up, and a link to a coordinator made later says it without asking
-again.
+is over once a direct link is up and not before, so an answer given while this end asks too says
+that it does, and a link to a coordinator made later says it without asking again. A link carries
+a word again only when it has changed, so two ends that both ask hear each other once and fall silent.
 A program placed with Lane keeps keys of its own with `LaneAsk::Keep`: the peers it
 names, each at its halo address or with none, and the coordinators those peers meet
 at, held for the placement's life and replaced whole by its next Keep. A node links to

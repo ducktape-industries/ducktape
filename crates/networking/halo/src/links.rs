@@ -210,12 +210,15 @@ struct Piped {
     from: Option<IpAddr>,
 }
 
-/// What a link goes by: a socket of this node's, or the pipe that relays it.
+/// What a link goes by: a socket of this node's, with the address this computer had as the link came
+/// up, or the pipe that relays it.
 enum Way {
-    Main,
-    Door,
+    Main(Option<IpAddr>),
+    Door(Option<IpAddr>),
     Piped(Piped),
 }
+
+type By = fn(Option<IpAddr>) -> Way;
 
 /// The end a direct link went between from an address it is no longer at.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -322,10 +325,11 @@ impl Outbox {
     fn answer(&mut self, to: PublicKey, mine: Vec<SocketAddr>) {
         self.settled.remove(&to);
         *self.answers.entry(to.clone()).or_default() += 1;
+        let asked = self.introduce.remove(&to).filter(|held| held.reply);
         let answer = Introduction {
             addrs: mine,
-            reply: false,
-            proof: None,
+            reply: asked.is_some(),
+            proof: asked.and_then(|held| held.proof),
         };
         self.introduce.insert(to, answer);
     }
@@ -345,6 +349,20 @@ impl Outbox {
             .chain(self.answers.keys())
             .cloned()
             .collect()
+    }
+}
+
+/// The words of an outbox a link has carried: each goes out once while the outbox holds it.
+#[derive(Default)]
+struct Spoken(HashSet<(u64, Said)>);
+
+impl Spoken {
+    fn fresh(&mut self, held: Vec<(u64, Said)>) -> Vec<Said> {
+        let held: HashSet<(u64, Said)> = held.into_iter().collect();
+        let fresh = held.difference(&self.0).map(|(_, said)| said.clone());
+        let fresh = fresh.collect();
+        self.0 = held;
+        fresh
     }
 }
 
@@ -631,7 +649,7 @@ impl Peer {
         self.changed.send_replace(());
     }
 
-    fn spoken_over(&self, link: usize) {
+    fn held_there(&self, link: usize) {
         let held = self.held();
         let stands = |held: &Link| {
             let direct = held.path == Path::Direct && held.left.is_none();
@@ -1185,7 +1203,7 @@ impl Links {
         let mut listening = self.listening().into_iter();
         listening.any(|(endpoint, way)| match endpoint.accept().now_or_never() {
             Some(Some(incoming)) => {
-                tokio::spawn(arriving(Arc::downgrade(self), incoming, way()));
+                tokio::spawn(arriving(Arc::downgrade(self), incoming, way));
                 false
             }
             Some(None) => true,
@@ -1193,11 +1211,9 @@ impl Links {
         })
     }
 
-    fn listening(&self) -> Vec<(quinn::Endpoint, fn() -> Way)> {
-        let main: fn() -> Way = || Way::Main;
-        let door: fn() -> Way = || Way::Door;
-        let other = self.quic.door().map(|endpoint| (endpoint, door));
-        let both = std::iter::once((self.quic.endpoint(), main)).chain(other);
+    fn listening(&self) -> Vec<(quinn::Endpoint, By)> {
+        let other = self.quic.door().map(|endpoint| (endpoint, Way::Door as By));
+        let both = std::iter::once((self.quic.endpoint(), Way::Main as By)).chain(other);
         both.map(|(endpoint, way)| (endpoint.clone(), way))
             .collect()
     }
@@ -1387,11 +1403,15 @@ impl Links {
         dialed_here.then_some(Left::Beside)
     }
 
+    fn leaves_behind(self: &Arc<Self>, key: &PublicKey, peer: &Peer) {
+        for link in peer.left(|link| self.went(link)) {
+            tokio::spawn(followed(Arc::downgrade(self), key.clone(), link));
+        }
+    }
+
     fn rerouted(self: &Arc<Self>) {
         for (key, peer) in self.all() {
-            for link in peer.left(|link| self.went(link)) {
-                tokio::spawn(followed(Arc::downgrade(self), key.clone(), link));
-            }
+            self.leaves_behind(&key, &peer);
         }
         let from = self.quic.from();
         let was = std::mem::replace(
@@ -1515,14 +1535,15 @@ impl Links {
             .map(|at| {
                 async move {
                     let held = self.dialing(to, 0);
+                    let near = self.quic.leaves(at);
                     let dialed = quic::coming_up(&held, spoken_to(&self.quic, to, at)).await;
                     let (connection, word) = dialed.inspect_err(|error| {
                         tracing::debug!(target: "ducktape::halo", peer = %to, %at, %error, reason = "undialed", "halo's dial to one of a member's addresses failed");
                     })?;
                     tracing::debug!(target: "ducktape::halo", peer = %to, %at, "halo dialed a member directly");
                     let way = match self.quic.by_door(&at) {
-                        true => Way::Door,
-                        false => Way::Main,
+                        true => Way::Door(near),
+                        false => Way::Main(near),
                     };
                     self.carry_dialed(to, connection, word, way, held);
                     Ok(())
@@ -1976,10 +1997,10 @@ impl Links {
         held: Held,
         spoken: Option<quinn::SendStream>,
     ) {
-        let (path, by_door, piped) = match way {
-            Way::Main => (Path::Direct, false, None),
-            Way::Door => (Path::Direct, true, None),
-            Way::Piped(piped) => (Path::Relayed, false, Some(piped)),
+        let (path, by_door, near, piped) = match way {
+            Way::Main(near) => (Path::Direct, false, near, None),
+            Way::Door(near) => (Path::Direct, true, near, None),
+            Way::Piped(piped) => (Path::Relayed, false, None, Some(piped)),
         };
         let session = piped.as_ref().map(|piped| piped.session.clone());
         let (answers, answered) = mpsc::channel(1);
@@ -1990,7 +2011,7 @@ impl Links {
             since_ms: unix_ms(),
             piped,
             by_door,
-            near: self.quic.near(&connection),
+            near,
             left: None,
             answers: answers.clone(),
             held: held.clone(),
@@ -2015,6 +2036,7 @@ impl Links {
             peer.unasked(|asked| asked.contains(&there));
         }
         drop(peers);
+        self.leaves_behind(key, &peer);
         match called {
             true => self.tend(key),
             false => held.belongs(Owner::Node(key.as_ref().to_vec())),
@@ -2034,7 +2056,7 @@ impl Links {
         if unlearned {
             self.relearn.notify_one();
         }
-        if path == Path::Direct {
+        if peer.direct() {
             self.settled(key);
         }
         let introduces = self.members.kept(key);
@@ -2280,7 +2302,8 @@ async fn followed(links: Weak<Links>, key: PublicKey, connection: quinn::Connect
     let Some(peer) = links.known(&key) else {
         return;
     };
-    peer.carries_on(&connection, links.quic.near(&connection));
+    let near = links.quic.near(connection.local_ip(), far(&connection));
+    peer.carries_on(&connection, near);
     if peer.direct() {
         links.settled(&key);
     }
@@ -2359,17 +2382,21 @@ async fn learning(links: Weak<Links>) {
     }
 }
 
-async fn accepting(links: Weak<Links>, endpoint: quinn::Endpoint, way: fn() -> Way) {
+async fn accepting(links: Weak<Links>, endpoint: quinn::Endpoint, way: By) {
     while let Some(incoming) = endpoint.accept().await {
-        tokio::spawn(arriving(links.clone(), incoming, way()));
+        tokio::spawn(arriving(links.clone(), incoming, way));
     }
     if let Some(links) = links.upgrade() {
         links.lost.send_replace(true);
     }
 }
 
-async fn arriving(links: Weak<Links>, incoming: quinn::Incoming, way: Way) {
-    let Some(held) = links.upgrade().map(|links| links.connections.open(0)) else {
+async fn arriving(links: Weak<Links>, incoming: quinn::Incoming, way: By) {
+    let taken = links.upgrade().map(|links| {
+        let (came_to, far) = (incoming.local_ip(), incoming.remote_address());
+        (links.connections.open(0), links.quic.near(came_to, far))
+    });
+    let Some((held, near)) = taken else {
         return;
     };
     let coming = quic::coming_up(&held, incoming.into_future());
@@ -2391,7 +2418,7 @@ async fn arriving(links: Weak<Links>, incoming: quinn::Incoming, way: Way) {
         return;
     };
     if let Some(links) = links.upgrade() {
-        links.carry_accepted(&peer, connection, words, way, held);
+        links.carry_accepted(&peer, connection, words, way(near), held);
     }
 }
 
@@ -2506,9 +2533,6 @@ async fn hearing(
     let Ok(version) = recv.read_u8().await else {
         return;
     };
-    if let Some(peer) = links.upgrade().and_then(|links| links.known(&from)) {
-        peer.spoken_over(link);
-    }
     if version != control::VERSION {
         return;
     }
@@ -2531,6 +2555,9 @@ async fn hearing(
             };
             match said {
                 Said::Seen { addr } => {
+                    if let Some(peer) = links.known(&from) {
+                        peer.held_there(link);
+                    }
                     links.saw(&from, link, addr);
                     None
                 }
@@ -2699,7 +2726,7 @@ async fn telling(
     }
     let mut said_mine: Vec<SocketAddr> = Vec::new();
     let mut said_lanes: Vec<(String, LaneId)> = Vec::new();
-    let mut said: HashSet<(u64, Said)> = HashSet::new();
+    let mut words = Spoken::default();
     loop {
         let lanes = ours.borrow_and_update().clone();
         let tells_lanes = !lanes.is_empty() && lanes != said_lanes;
@@ -2723,13 +2750,11 @@ async fn telling(
             said_mine = current;
         }
         posted.borrow_and_update();
-        let held: HashSet<(u64, Said)> = peer.said().into_iter().collect();
-        for (_, fresh) in held.difference(&said) {
-            if control::write(&mut send, fresh).await.is_err() {
+        for fresh in words.fresh(peer.said()) {
+            if control::write(&mut send, &fresh).await.is_err() {
                 return;
             }
         }
-        said = held;
         let woken = futures::future::select_all([
             mine.changed().boxed(),
             posted.changed().boxed(),
@@ -3521,9 +3546,10 @@ mod tests {
     }
 
     async fn dialed(here: &Arc<Links>, far: &PublicKey, there: &Arc<Links>) -> quinn::Connection {
+        let way = Way::Main(here.quic.leaves(at(there)));
         let link = here.quic.dial(far, at(there)).await.unwrap();
         let held = here.connections.open(0);
-        here.carry(far, link.clone(), Side::Dialed, Way::Main, held, None);
+        here.carry(far, link.clone(), Side::Dialed, way, held, None);
         link
     }
 
@@ -3621,9 +3647,56 @@ mod tests {
                 assert!(!peer.direct(), "another is looked for at once");
                 let other = dialed(&here, &far, &there).await;
                 assert!(peer.direct());
-                peer.spoken_over(other.stable_id());
+                peer.held_there(other.stable_id());
                 assert_eq!(was.close_reason().is_none(), keeps);
             }
+        });
+    }
+
+    #[test]
+    fn a_link_left_behind_ends_only_once_the_far_end_says_it_holds_the_new_one() {
+        runtime::Runner::default().start(|context| async move {
+            let (computer, here, there, far) = on_a_computer(&context).await;
+            let was = dialed(&here, &far, &there).await;
+            let peer = here.known(&far).unwrap();
+            computer.sends_from(ANOTHER, false);
+            assert_eq!(peer.left(|link| here.went(link)).len(), 1);
+            computer.sends_from(at(&here).ip(), true);
+            let newer = there.quic.dial(&here.me, at(&here)).await.unwrap();
+            let mut word = begun(&newer).await.unwrap();
+            let lanes = vec![("ducktape/crosspond".to_owned(), 5)];
+            control::write(&mut word, &Said::Lanes { lanes })
+                .await
+                .unwrap();
+            let mut told = here.told_lanes(&far);
+            let named = |lanes: &Option<HashMap<String, LaneId>>| {
+                lanes.as_ref().is_some_and(|lanes| !lanes.is_empty())
+            };
+            told.wait_for(named).await.unwrap();
+            assert!(was.close_reason().is_none(), "it speaks before it holds");
+            let addr = "192.0.2.1:9100".to_owned();
+            control::write(&mut word, &Said::Seen { addr })
+                .await
+                .unwrap();
+            was.closed().await;
+        });
+    }
+
+    #[test]
+    fn a_link_that_came_up_before_this_computer_moved_is_left_behind_as_it_counts() {
+        runtime::Runner::default().start(|context| async move {
+            let (computer, here, there, far) = on_a_computer(&context).await;
+            let there_at = at(&there);
+            let way = Way::Main(here.quic.leaves(there_at));
+            let link = here.quic.dial(&far, there_at).await.unwrap();
+            let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            there.quic.endpoint().rebind(silent).unwrap();
+            computer.sends_from(ANOTHER, false);
+            let held = here.connections.open(0);
+            here.carry(&far, link, Side::Dialed, way, held, None);
+            let peer = here.known(&far).unwrap();
+            assert!(!peer.direct(), "another is looked for at once");
+            assert_eq!(peer.held()[0].left, Some(super::Left::Near));
         });
     }
 
@@ -3744,7 +3817,8 @@ mod tests {
             );
             let landed = here.quic.dial(&far, at(&there)).await.unwrap();
             let held = here.connections.open(0);
-            here.carry(&far, landed, Side::Dialed, Way::Main, held, None);
+            let way = Way::Main(here.quic.leaves(at(&there)));
+            here.carry(&far, landed, Side::Dialed, way, held, None);
             there.served(vec![("ducktape/crosspond".to_owned(), 5)]);
             assert_eq!(asked.await.unwrap(), 5);
         });
@@ -4230,6 +4304,76 @@ mod tests {
             ..seeing
         };
         assert_eq!(shut.mine(), [at("203.0.113.7:9100")]);
+    }
+
+    #[test]
+    fn an_answer_says_that_this_node_still_asks_until_its_own_ask_came_through() {
+        let to = PrivateKey::from_seed(3).public_key();
+        let left: Vec<SocketAddr> = vec!["203.0.113.7:9100".parse().unwrap()];
+        let now: Vec<SocketAddr> = vec!["198.51.100.2:9100".parse().unwrap()];
+        let asked = Introduction {
+            proof: Some(b"invited".to_vec()),
+            ..asking(&left, true)
+        };
+        let mut outbox = Outbox::default();
+        assert!(outbox.ask(&to, &asked));
+        outbox.answer(to.clone(), now.clone());
+        let still = Introduction {
+            addrs: now.clone(),
+            ..asked
+        };
+        assert_eq!(outbox.introduce.get(&to), Some(&still));
+        assert!(outbox.settle(&to));
+        outbox.answer(to.clone(), now.clone());
+        assert_eq!(outbox.introduce.get(&to), Some(&asking(&now, false)));
+    }
+
+    #[test]
+    fn two_ends_that_both_ask_hear_each_other_once_and_fall_silent() {
+        #[derive(Default)]
+        struct End {
+            outbox: Outbox,
+            to_carrier: Spoken,
+            passed: Outbox,
+            from_carrier: Spoken,
+        }
+
+        let keys = [1, 2].map(|seed| PrivateKey::from_seed(seed).public_key());
+        let at: [Vec<SocketAddr>; 2] =
+            ["203.0.113.7:9100", "198.51.100.2:9100"].map(|at| vec![at.parse().unwrap()]);
+        let mut ends = [End::default(), End::default()];
+        for (from, to) in [(0, 1), (1, 0)] {
+            let asked = asking(&at[from], true);
+            assert!(ends[from].outbox.ask(&keys[to], &asked));
+        }
+        let mut round = || {
+            let mut heard = Vec::new();
+            for (from, to) in [(0, 1), (1, 0)] {
+                let end = &mut ends[from];
+                for said in end.to_carrier.fresh(end.outbox.said()) {
+                    let Said::Introduce { addrs, reply, .. } = said else {
+                        panic!("an end says only where it asks from");
+                    };
+                    let passed = asking(&control::read_addrs(&addrs), reply);
+                    let introduced = &mut ends[to].passed.introduced;
+                    introduced.insert(keys[from].clone(), passed);
+                }
+                let end = &mut ends[to];
+                for said in end.from_carrier.fresh(end.passed.said()) {
+                    let Said::Introduced { reply, .. } = said else {
+                        panic!("a carrier only passes on");
+                    };
+                    heard.push((to, reply));
+                    if reply {
+                        end.outbox.answer(keys[from].clone(), at[to].clone());
+                    }
+                }
+            }
+            heard
+        };
+        assert_eq!(round(), [(1, true), (0, true)]);
+        assert!(round().is_empty(), "a carrier passes on no word twice");
+        assert!(round().is_empty(), "nothing is left to say");
     }
 
     #[test]
@@ -4931,7 +5075,8 @@ mod tests {
             here.members.seat(Vec::new());
             let held = here.connections.open(0);
             let link = connection.clone();
-            here.carry(&far, link, Side::Dialed, Way::Main, held, None);
+            let way = Way::Main(here.quic.leaves(there_at));
+            here.carry(&far, link, Side::Dialed, way, held, None);
             assert!(here.path(&far).is_none(), "the late link is not kept");
             assert!(
                 connection.close_reason().is_some(),
@@ -5164,12 +5309,12 @@ mod tests {
             let answered = carrying.said();
             assert!(answered != standing, "a request already sent is no answer");
             say(&node, &member, asked());
-            assert!(carrying.said() != answered, "each ask is answered");
+            let again = carrying.said();
+            assert!(again != answered, "each ask is answered");
             carrying.ask(&far, &asking(&at, true));
-            let held = carrying.outbox.lock().unwrap().introduce.get(&far).cloned();
             assert_eq!(
-                held,
-                Some(asking(&at, false)),
+                carrying.said(),
+                again,
                 "the standing request does not ask the answered key again"
             );
         });
