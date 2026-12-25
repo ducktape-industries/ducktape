@@ -60,6 +60,9 @@ versions! {
     Stowed,
     /// What a live room's state may grow to and what one of its ticks may spend.
     RoomBounds,
+    /// The id of a network founded with this names its first validators, so no other set is founded
+    /// under it. One that runs already keeps its id, and gains nothing by voting this.
+    Rooted,
 }
 
 impl Version {
@@ -96,6 +99,7 @@ mod tests {
             (18, "BytesDecoded"),
             (19, "Stowed"),
             (20, "RoomBounds"),
+            (21, "Rooted"),
         ]
         .map(|(number, name)| (number, name.to_owned()));
         assert_eq!(numbered, given);

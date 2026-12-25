@@ -8,7 +8,7 @@ use abi::bulk::{self, Bulk};
 use abi::kernel::awaits::Answer;
 use abi::kernel::programs::Entry;
 use abi::kernel::validators;
-use abi::protocol::{Adoption, LATEST, Upgrade, change_key};
+use abi::protocol::{Adoption, Beginning, LATEST, Upgrade, change_key};
 use abi::role::reads::{self, Row};
 use abi::session::{Event, Input, Log, Sent, Session, Tick};
 use abi::version::Version;
@@ -161,7 +161,11 @@ pub(super) fn genesis() -> Genesis {
 }
 
 pub(super) fn genesis_id() -> BlockId {
-    chain_frame::block::Block::founded(NETWORK.as_bytes(), TIME, OLDEST, EPOCH)
+    let beginning = Beginning {
+        version: OLDEST,
+        ..genesis().beginning()
+    };
+    chain_frame::block::Block::founded(NETWORK.as_bytes(), TIME, &beginning)
         .digest()
         .0
 }

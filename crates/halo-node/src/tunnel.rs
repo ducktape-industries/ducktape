@@ -101,6 +101,12 @@ pub struct Way {
     pub(crate) ended: u64,
 }
 
+impl Way {
+    pub fn member(&self) -> &PublicKey {
+        &self.member
+    }
+}
+
 pub(crate) fn ways(dialing: &[PublicKey], connected: &[Linked]) -> Vec<Way> {
     dialing
         .iter()

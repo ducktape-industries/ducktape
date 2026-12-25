@@ -452,6 +452,18 @@ impl<E: Context> Ctx<E> {
         self.reading(changes).await
     }
 
+    pub(crate) async fn kept_changes(
+        &self,
+        asked: crate::wire::KeptAfter,
+    ) -> Result<crate::wire::KeptChanges> {
+        let crate::wire::KeptAfter { after, limit } = asked;
+        let kept = |daemon: Arc<Daemon<E>>| async move {
+            let history = &daemon.history;
+            history.kept_changes(after, limit).await
+        };
+        self.reading(kept).await
+    }
+
     pub(crate) async fn prove_pinned(
         &self,
         asked: crate::wire::PinnedProve,

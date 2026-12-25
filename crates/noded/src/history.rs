@@ -7,6 +7,7 @@ mod protocol;
 mod summary;
 
 pub(crate) use changes::Signing;
+pub(crate) use changes::gathering::gathering;
 pub(crate) use summary::Summary;
 
 use std::collections::HashSet;
@@ -51,6 +52,7 @@ pub(crate) struct History {
     /// No block below this height is kept. The span may start above it, past blocks this node skipped.
     oldest: Arc<AtomicU64>,
     changed: Arc<ArcSwapOption<changes::Newest>>,
+    parted: Arc<tokio::sync::Notify>,
 }
 
 impl History {
@@ -77,6 +79,7 @@ impl History {
             span: Arc::new(ArcSwapOption::new(span)),
             oldest: Arc::new(AtomicU64::new(oldest)),
             changed: Arc::new(ArcSwapOption::new(changed)),
+            parted: Arc::default(),
         })
     }
 

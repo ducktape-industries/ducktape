@@ -14,7 +14,7 @@ use fixture_relay::Script;
 use fixture_wasm::{
     ACCESS, AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, PROBE, PROGRAMS, RELAY, VALSET,
 };
-use host::protocol::{CURRENT, Recovery};
+use host::protocol::Recovery;
 use host::{Block, BlockId, Error, Founding, Genesis, Host, Layer, Limits, SPENT, Submission, Tip};
 
 const SIGNER: &[u8] = b"signer";
@@ -84,7 +84,7 @@ fn genesis(network: &[u8]) -> Genesis {
 }
 
 fn genesis_id(network: &[u8]) -> BlockId {
-    chain_frame::block::Block::founded(network, TIME, CURRENT, EPOCH)
+    chain_frame::block::Block::founded(network, TIME, &genesis(network).beginning())
         .digest()
         .0
 }

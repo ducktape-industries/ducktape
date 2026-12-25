@@ -155,7 +155,8 @@ fn delete(key: &[u8]) -> Step {
 }
 
 fn origin() -> Tip {
-    Block::founded(NETWORK, TIME, host::protocol::CURRENT, EPOCH_LENGTH).tip()
+    let members: Vec<_> = (1..=3).map(|seed| member(&key(seed))).collect();
+    Block::founded(NETWORK, TIME, &genesis(&members).beginning()).tip()
 }
 
 fn frame(key: &ed25519::PrivateKey, steps: Vec<Step>) -> Vec<u8> {
@@ -3042,12 +3043,7 @@ fn a_joiner_whose_directory_keeps_another_ledgers_protocol_record_is_refused() {
             .await;
         let mut other = genesis(&network.members);
         other.time += 1;
-        let block = Block::founded(
-            &other.network,
-            other.time,
-            host::protocol::CURRENT,
-            other.epoch_length,
-        );
+        let block = Block::founded(&other.network, other.time, &other.beginning());
         let dir = fixture_wasm::home();
         host::protocol::Recovery::founding(&other, block.digest().0)
             .unwrap()

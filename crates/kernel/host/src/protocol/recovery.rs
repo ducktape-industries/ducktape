@@ -6,15 +6,13 @@ use std::path::Path;
 use borsh::{BorshDeserialize, BorshSerialize};
 use light::Trust;
 
-use abi::protocol::{History, Start};
+use abi::protocol::{Beginning, History, Start};
 use chain_frame::block::Block;
 use commonware_cryptography::Digestible as _;
 use state::{Storage, View};
 
 use super::ledger;
-use super::{
-    CURRENT, Checkpoint, Error, Fork, Founding, OLDEST, Origin, Result, RulesBundle, Verified,
-};
+use super::{Checkpoint, Error, Fork, Founding, OLDEST, Origin, Result, RulesBundle, Verified};
 use crate::{Genesis, NETWORK, namespace};
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -58,16 +56,17 @@ impl Recovery {
             .iter()
             .find(|entry| entry.roles.iter().any(|role| role == abi::role::VALIDATORS))
             .ok_or(Error::ProtocolHistory)?;
+        let Beginning {
+            version,
+            epoch_length,
+            validators,
+        } = genesis.beginning();
         let trust = Trust {
             network: String::from_utf8(genesis.network.clone())
                 .map_err(|_| Error::ProtocolHistory)?,
             epoch: 0,
-            epoch_length: genesis.epoch_length,
-            validators: genesis
-                .validators
-                .iter()
-                .map(|member| member.key.clone())
-                .collect(),
+            epoch_length,
+            validators,
         };
         let origin = Origin {
             trust,
@@ -77,8 +76,8 @@ impl Recovery {
         };
         let founding = Founding {
             genesis: id,
-            version: CURRENT,
-            epoch_length: genesis.epoch_length,
+            version,
+            epoch_length,
         };
         Ok(Self {
             authority: Authority::First(origin),
@@ -143,6 +142,11 @@ impl Recovery {
     }
 
     pub const FILE: &str = "protocol";
+
+    pub fn began(&self) -> Option<&Trust> {
+        let (Authority::First(origin) | Authority::Later { origin, .. }) = &self.authority;
+        self.fork.is_none().then_some(&origin.trust)
+    }
 
     pub fn installed(dir: &Path) -> bool {
         dir.join(Self::FILE).exists()

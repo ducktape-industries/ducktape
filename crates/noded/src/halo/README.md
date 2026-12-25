@@ -13,8 +13,8 @@ Each halo stream is one HTTP connection to the route table the node's own door s
 - admin verbs carry the node's own signature, and so do consent asks;
 - blob, catalog and chain reads are judged by the same read lists (`server::judged_blobs`,
   `server::judged_chain`), so a halo node or an app reads them with a read pass as any other reader
-  does; `prove` and the kept validator-set changes (`/v1/prove/changes`) answer with proofs a light
-  client checks;
+  does; `prove` and the kept validator-set changes (`/v1/prove/changes`, and `/v1/kept/changes` for a
+  node that lacks them) answer with proofs a light client checks;
 - the access info (`/v1/access`) is the node's own signed word, the same to every asker.
 
 Three things stand at the node's HTTP address and not here; `server::router` adds them for itself.

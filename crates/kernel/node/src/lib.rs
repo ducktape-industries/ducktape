@@ -137,12 +137,7 @@ where
         dir: &Path,
         genesis: Genesis,
     ) -> Result<(Node<E>, Block, Applied)> {
-        let block = Block::founded(
-            &genesis.network,
-            genesis.time,
-            host::protocol::CURRENT,
-            genesis.epoch_length,
-        );
+        let block = Block::founded(&genesis.network, genesis.time, &genesis.beginning());
         let recovery = Recovery::founding(&genesis, block.digest().0)?;
         recovery.verify()?;
         let (host, applied) =

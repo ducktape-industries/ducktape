@@ -1,4 +1,6 @@
 use super::*;
+use abi::protocol::Beginning;
+use abi::version::Version;
 use host::protocol::{Origin, RulesBundle};
 
 pub(super) fn check(proof: &Sealed, trust: &light::Trust, block: &Block) {
@@ -79,6 +81,45 @@ pub(super) fn check(proof: &Sealed, trust: &light::Trust, block: &Block) {
     assert!(later.resume(&unsigned, b"checkpoint", &pin).is_ok());
 }
 
+fn founded(version: u64, validators: &[Vec<u8>]) -> [u8; 32] {
+    let beginning = Beginning {
+        version,
+        epoch_length: EPOCH,
+        validators: validators.to_vec(),
+    };
+    Block::founded(NETWORK.as_bytes(), 0, &beginning).digest().0
+}
+
+#[test]
+fn a_record_that_names_other_first_validators_is_not_that_networks() {
+    let ours = vec![vec![1; 32], vec![2; 32]];
+    let record = |version, validators: &[Vec<u8>]| {
+        let genesis = founded(version, &ours);
+        let origin = Origin {
+            trust: light::Trust {
+                network: NETWORK.into(),
+                epoch: 0,
+                epoch_length: EPOCH,
+                validators: validators.to_vec(),
+            },
+            time: 0,
+            genesis,
+            place: PLACE.into(),
+        };
+        origin.verify(&RulesBundle::Created(Founding {
+            genesis,
+            epoch_length: EPOCH,
+            version,
+        }))
+    };
+    let theirs = [ours[0].clone(), vec![3; 32]];
+    let rooted = Version::Rooted as u64;
+    assert!(record(rooted, &ours).is_ok());
+    assert!(record(rooted, &theirs).is_err());
+    assert!(record(rooted, &ours[..1]).is_err());
+    assert!(record(rooted - 1, &theirs).is_ok(), "its id names none");
+}
+
 #[test]
 fn a_genesis_without_a_version_stands_for_the_first_one_alone() {
     let mut founding = imported(2).founding().clone();
@@ -102,9 +143,7 @@ fn a_genesis_without_a_version_stands_for_the_first_one_alone() {
     founding.version = host::protocol::CURRENT;
     assert_eq!(unrecorded(&origin, &founding), None);
     founding.version = host::protocol::OLDEST;
-    origin.genesis = Block::founded(NETWORK.as_bytes(), 0, founding.version, EPOCH)
-        .digest()
-        .0;
+    origin.genesis = founded(founding.version, &[]);
     founding.genesis = origin.genesis;
     assert_eq!(unrecorded(&origin, &founding), Some(false));
     founding.version = host::protocol::CURRENT + 1;
@@ -113,9 +152,7 @@ fn a_genesis_without_a_version_stands_for_the_first_one_alone() {
             .verify(&RulesBundle::Created(founding.clone()))
             .is_err()
     );
-    origin.genesis = Block::founded(NETWORK.as_bytes(), 0, founding.version, EPOCH)
-        .digest()
-        .0;
+    origin.genesis = founded(founding.version, &[]);
     founding.genesis = origin.genesis;
     assert!(origin.verify(&RulesBundle::Created(founding)).is_err());
 }

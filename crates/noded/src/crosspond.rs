@@ -44,7 +44,7 @@ impl stored::Stored for Opened {
 }
 
 impl Closed {
-    fn programs(&self) -> std::result::Result<Vec<ProgramRoot>, Unbuilt> {
+    pub(crate) fn programs(&self) -> std::result::Result<Vec<ProgramRoot>, Unbuilt> {
         self.roots
             .iter()
             .map(|(program, root)| {

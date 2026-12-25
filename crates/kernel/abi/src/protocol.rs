@@ -1,7 +1,9 @@
 //! A network's protocol record, as the program filling the validators role keeps it and the kernel
 //! reads it: how the network started, each upgrade its vote adopted, the binaries of each version and
-//! whose turn it is to move to them.
+//! whose turn it is to move to them. And what its genesis block says it began with, which its id is
+//! the digest of beside its name and its time.
 use crate::open::Open;
+use crate::version::Version;
 use crate::{BlobId, BorshDeserialize, BorshSchema, BorshSerialize};
 
 pub const START: &str = "protocol/start";
@@ -9,6 +11,7 @@ pub const CHANGES: &str = "protocol/change/";
 pub const LATEST: &str = "protocol/latest";
 pub const CORES: &str = "protocol/core/";
 pub const TURNS: &str = "protocol/turns";
+const BEGINNING: &[u8] = b"\xffducktape:founding";
 
 pub fn change_key(from: u64) -> Vec<u8> {
     [CHANGES.as_bytes(), &from.to_be_bytes()].concat()
@@ -60,6 +63,29 @@ pub struct Founding {
     pub genesis: [u8; 32],
     pub epoch_length: u64,
     pub version: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+pub struct Beginning {
+    pub version: u64,
+    pub epoch_length: u64,
+    pub validators: Vec<Vec<u8>>,
+}
+
+impl Beginning {
+    pub fn names_validators(&self) -> bool {
+        self.version >= Version::Rooted as u64
+    }
+
+    pub fn frame(&self, sha256: impl Fn(&[u8]) -> [u8; 32]) -> Vec<u8> {
+        let mut facts = crate::encode(&(self.version, self.epoch_length));
+        if self.names_validators() {
+            let mut validators = self.validators.clone();
+            validators.sort();
+            facts.extend(crate::encode(&validators));
+        }
+        [BEGINNING, &self.version.to_le_bytes(), &sha256(&facts)].concat()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]

@@ -1471,6 +1471,11 @@ and a node let go of such bodies once storages have them (`BlobStowed`, `BlobSto
 `BlobReaders`; "Stowed blobs" below).
 `Version::RoomBounds` bounds what a live room's state may grow to and what one of its ticks may spend,
 so that anyone can settle whatever tick a leader forges (`abi::session::STATE_BYTES`).
+`Version::Rooted` changes no block after the first: the genesis block of a network founded on it names
+the validators it was founded with (`abi::protocol::Beginning`), so its id, the digest of that block,
+stands for them too and nobody else can found a network under it. A network founded below it keeps the
+id it has, which its name, time, version and epoch length alone make, and voting `Rooted` changes
+nothing there. Whoever holds an id and those facts checks one against the other with `light::genesis`.
 `ducktape vote programs schedule-over --program <name> --code <id> --expected
 <id>|none --at <height> --params <hex>` builds the programs op from its flags: a
 Set of the program to the code and params at that height, refused unless the
@@ -4435,8 +4440,20 @@ kept unlinked: no signature bridges it, and none is made up. A reader accepts
 the headers in order from its own trust (`Trust::accept`), so the node is
 believed in nothing; one that cannot link still needs a new trust anchor.
 A halo or node that slept through every one of its trusted validators being replaced
-walks these pages so, from any member (`node_client::followed`). A node keeps only the changes it saw open: one started from a snapshot holds
-none before it. An older node answers the route 404.
+walks these pages so, from any member (`node_client::followed`). An older node answers the route 404.
+
+A node writes the changes it saw open, so one started from a snapshot writes none before it. It takes those
+from the members it links to (`history::gathering`): where what it keeps does not lead on from the network's
+first validators, it asks each member once by `POST /v1/kept/changes`, a borsh `KeptAfter { after, limit }`
+answered `KeptChanges { changes, next }`, paged as above, each `KeptChange` the change whole, whatever
+program a header is later asked for. It keeps one only where `Trust::accept` takes it from the one before, so
+a member is believed in nothing, and drops a kept one between the two that does not lead to it: a node that
+joined on a new set keeps the first close it saw of it, which may be signed by too few of the set before. It
+asks as it starts and again as it writes a change no kept one links to, all of them side by side, so one that
+never answers holds up no other. An older member, which answers the route 404, is passed by, and a member is
+asked again once its link ended and it is back, as after it was updated. So the way from the first validators to today's outlives the computers the network began on, as
+long as one node that holds it is up beside the next. Nothing leads over a set replaced whole at once, and a
+fork, whose set its owner named, takes none.
 
 A light node is a workspace whose `halo-node.toml` or `node.toml` holds `[light]`: a trust anchor
 (the network's `network` name, its `epoch_length`, an `epoch` and that epoch's

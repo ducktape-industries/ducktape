@@ -896,6 +896,7 @@ async fn start<E: Context>(
         true => None,
         false => Some(source::Source::of(&halo, workspace, this.identity.clone())?),
     };
+    let began = this.node.recovery().began().cloned();
     if !this.solo {
         let trust = trust_of(
             &this.descriptor,
@@ -1282,6 +1283,10 @@ async fn start<E: Context>(
     )?;
     if let (Some(source), Some(handle)) = (source, rpc.handle()) {
         handle.spawn(crate::retain::hold(daemon.clone(), source.clone()));
+        if let Some(first) = began {
+            let history = daemon.history.clone();
+            handle.spawn(crate::history::gathering(history, first, source.clone()));
+        }
         handle.spawn(crate::fill::filling(
             daemon.clone(),
             source,

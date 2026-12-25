@@ -185,7 +185,8 @@ fn set(key: &[u8], value: &[u8]) -> Step {
 }
 
 fn origin() -> Tip {
-    Block::founded(NETWORK, TIME, host::protocol::CURRENT, EPOCH_LENGTH).tip()
+    let genesis = genesis(vec![member(&key(1), "v1:1")]);
+    Block::founded(NETWORK, TIME, &genesis.beginning()).tip()
 }
 
 fn frame(key: &ed25519::PrivateKey, target: &str, payload: Vec<u8>) -> Vec<u8> {
@@ -237,11 +238,15 @@ fn founding_seals_the_genesis_block_as_the_tip() {
     deterministic::Runner::default().start(|context| async move {
         let dir = fixture_wasm::home();
         let (node, block) = found(context, dir.path()).await;
-        assert_eq!(
-            block,
-            Block::founded(NETWORK, TIME, host::protocol::CURRENT, EPOCH_LENGTH)
-        );
+        let other = genesis(vec![member(&key(2), "v1:1")]);
+        let elsewhere = Block::founded(NETWORK, TIME, &other.beginning());
+        assert_eq!(block.tip(), origin());
         assert_ne!(block.digest(), Block::genesis(NETWORK, TIME).digest());
+        assert_ne!(
+            block.digest(),
+            elsewhere.digest(),
+            "founded alike, by another validator"
+        );
         assert_eq!(node.tip().unwrap(), block.tip());
         assert_eq!(node.tip().unwrap().height, 0);
         assert_eq!(node.epoch_length().unwrap(), EPOCH_LENGTH);

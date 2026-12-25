@@ -1,6 +1,7 @@
-//! Each validator-set change this node saw, kept past every pruning as a header a light client
-//! accepts: the first opened close of a new set, or a later one of it whose signers link the set before.
-//! The writer keeps one after an opening; `/v1/prove/changes` reads them in epoch order.
+//! Each validator-set change this node saw or took from a member, kept past every pruning as a header
+//! a light client accepts: the first opened close of a new set, or a later one of it whose signers link
+//! the set before. The writer keeps one after an opening; `/v1/prove/changes` reads them in epoch order.
+pub(crate) mod gathering;
 #[cfg(test)]
 mod tests;
 
@@ -14,6 +15,7 @@ use node::Node;
 
 use super::History;
 use crate::crosspond::{self, Closed, Opened, Unbuilt};
+use crate::wire::{KeptChange, KeptChanges};
 use crate::{Context, Error, Result, offload};
 
 const CHANGE: &[u8] = b"x/";
@@ -87,6 +89,37 @@ impl Kept {
             validators: self.closed.validators,
             validators_proof: self.validators_proof,
         })
+    }
+
+    fn told(self) -> std::result::Result<KeptChange, Unbuilt> {
+        Ok(KeptChange {
+            epoch: self.closed.epoch,
+            height: self.closed.height,
+            programs: self.closed.programs()?,
+            validators: self.closed.validators,
+            validators_proof: self.validators_proof,
+            block: self.block,
+            certificate: self.certificate,
+        })
+    }
+
+    fn of(change: KeptChange, linked: Linked) -> Kept {
+        let programs = &change.programs;
+        let roots = programs.iter().map(|at| (at.program.clone(), at.root));
+        let sizes = programs.iter().map(|at| (at.program.clone(), at.size));
+        Kept {
+            linked,
+            closed: Closed {
+                epoch: change.epoch,
+                height: change.height,
+                roots: roots.collect(),
+                sizes: sizes.collect(),
+                validators: change.validators,
+            },
+            validators_proof: change.validators_proof,
+            block: change.block,
+            certificate: change.certificate,
+        }
     }
 }
 
@@ -165,8 +198,13 @@ impl History {
         let Some(taken) = taken else {
             return Ok(());
         };
+        let follows = matches!(taken.linked, Linked::Bridged);
         self.keep_change(node, signing, taken, &closed, &opened)
-            .await
+            .await?;
+        if !follows {
+            self.parted.notify_one();
+        }
+        Ok(())
     }
 
     async fn keep_change<E: Context>(
@@ -229,44 +267,68 @@ impl History {
         offload(move || history.page(&program, after, limit)).await?
     }
 
+    pub(crate) async fn kept_changes(&self, after: Option<u64>, limit: u32) -> Result<KeptChanges> {
+        let history = self.clone();
+        offload(move || history.told(after, limit)).await?
+    }
+
+    fn told(&self, after: Option<u64>, limit: u32) -> Result<KeptChanges> {
+        let Page { kept, next } = self.kept_after(after, limit)?;
+        let told = kept.into_iter().map(Kept::told);
+        let changes = told.collect::<std::result::Result<_, _>>();
+        let changes = changes.map_err(|unbuilt| {
+            Error::Corrupt(format!(
+                "a kept validator-set change is not whole: {unbuilt}"
+            ))
+        })?;
+        Ok(KeptChanges { changes, next })
+    }
+
     fn page(
         &self,
         program: &str,
         after: Option<u64>,
         limit: u32,
     ) -> Result<std::result::Result<Changes, Unbuilt>> {
+        let Page { kept, next } = self.kept_after(after, limit)?;
+        let mut changes = Vec::with_capacity(kept.len());
+        for kept in kept {
+            let epoch = kept.closed.epoch;
+            match kept.header(program) {
+                Ok(header) => changes.push(Change { epoch, header }),
+                Err(unbuilt) => return Ok(Err(unbuilt)),
+            }
+        }
+        Ok(Ok(Changes { changes, next }))
+    }
+
+    fn kept_after(&self, after: Option<u64>, limit: u32) -> Result<Page> {
         let most = usize::try_from(limit.min(crate::wire::MOST_LISTED)).unwrap_or(usize::MAX);
         let start = match after {
             Some(after) => change_key(after.saturating_add(1)),
             None => CHANGE.to_vec(),
         };
         let end = abi::prefix_end(CHANGE);
-        let mut changes: Vec<Change> = Vec::new();
+        let mut kept: Vec<Kept> = Vec::new();
         let mut bytes = 0;
         for entry in self.db.iter(Some(&start), end.as_deref(), false)? {
             let (_, record) = entry?;
-            let kept = stored::decode::<Kept>(&record)?;
-            let epoch = kept.closed.epoch;
-            let header = match kept.header(program) {
-                Ok(header) => header,
-                Err(unbuilt) => return Ok(Err(unbuilt)),
-            };
-            let change = Change { epoch, header };
-            let size = abi::encode(&change).len();
-            let counted = changes.len() == most;
-            let overweight = !changes.is_empty() && bytes + size > abi::BLOCK_BYTES;
+            let counted = kept.len() == most;
+            let overweight = !kept.is_empty() && bytes + record.len() > abi::BLOCK_BYTES;
             if counted || overweight {
-                let next = changes.last().map(|last| last.epoch);
-                return Ok(Ok(Changes { changes, next }));
+                let next = kept.last().map(|last| last.closed.epoch);
+                return Ok(Page { kept, next });
             }
-            bytes += size;
-            changes.push(change);
+            bytes += record.len();
+            kept.push(stored::decode::<Kept>(&record)?);
         }
-        Ok(Ok(Changes {
-            changes,
-            next: None,
-        }))
+        Ok(Page { kept, next: None })
     }
+}
+
+struct Page {
+    kept: Vec<Kept>,
+    next: Option<u64>,
 }
 
 fn bridged(linked: Linked, from: Seated, kept: u64) -> Option<Taken> {

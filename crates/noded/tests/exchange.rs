@@ -288,7 +288,7 @@ fn framed(bytes: &[u8]) -> Vec<u8> {
 }
 
 fn head_at(height: u64) -> Vec<u8> {
-    let genesis = node::Block::founded(b"net", 0, host::protocol::CURRENT, 1);
+    let genesis = node::Block::genesis(b"net", 0);
     let head = statesync::Head {
         tip: host::Tip {
             height,

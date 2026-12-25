@@ -1,4 +1,5 @@
 use abi::chain::Tip;
+use abi::protocol::Beginning;
 use bytes::Bytes;
 use commonware_codec::{Decode as _, Encode as _, EncodeSize as _};
 use commonware_cryptography::{Digestible as _, Hasher as _, Sha256};
@@ -74,8 +75,13 @@ fn a_block_follows_its_parent_only_dated_no_earlier_and_within_what_a_block_carr
 
 #[test]
 fn the_first_protocol_is_bound_to_the_genesis_id_without_changing_old_blocks() {
+    let beginning = |version, epoch_length| Beginning {
+        version,
+        epoch_length,
+        validators: Vec::new(),
+    };
     let old = Block::genesis(b"ledger", 11);
-    let new = Block::founded(b"ledger", 11, 2, 9);
+    let new = Block::founded(b"ledger", 11, &beginning(2, 9));
     assert!(old.frames.is_empty());
     assert_eq!(new.frames.len(), 1);
     assert!(Settled::read(&new.frames[0]).is_none());
@@ -90,10 +96,10 @@ fn the_first_protocol_is_bound_to_the_genesis_id_without_changing_old_blocks() {
     for other in [
         old,
         altered,
-        Block::founded(b"ledger", 11, 3, 9),
-        Block::founded(b"ledger", 11, 2, 10),
-        Block::founded(b"other", 11, 2, 9),
-        Block::founded(b"ledger", 12, 2, 9),
+        Block::founded(b"ledger", 11, &beginning(3, 9)),
+        Block::founded(b"ledger", 11, &beginning(2, 10)),
+        Block::founded(b"other", 11, &beginning(2, 9)),
+        Block::founded(b"ledger", 12, &beginning(2, 9)),
     ] {
         assert_ne!(new.digest(), other.digest());
     }

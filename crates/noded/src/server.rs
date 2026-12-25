@@ -364,6 +364,7 @@ fn judged_chain<E: Context>(
         .route(route::PROVE, post(prove::<E>))
         .route(route::PROVE_PINNED, post(prove_pinned::<E>))
         .route(route::PROVE_CHANGES, post(prove_changes::<E>))
+        .route(route::KEPT_CHANGES, post(kept_changes::<E>))
         .merge(more)
         .route_layer(axum::middleware::from_fn_with_state(
             daemon.clone(),
@@ -1976,17 +1977,36 @@ async fn prove_changes<E: Context>(
         Ok(asked) => asked,
         Err(refusal) => return Reply::Refused(refusal),
     };
-    if asked.limit == 0 {
-        return Reply::Refused(Refusal::new(
-            reason::INVALID_INPUT,
-            "a page of changes holds at least one".to_owned(),
-        ));
+    if let Some(refusal) = pageless(asked.limit) {
+        return Reply::Refused(refusal);
     }
     match ctx.prove_changes(asked).await {
         Ok(Ok(changes)) => Reply::Answered(changes),
         Ok(Err(unbuilt)) => Reply::Refused(Refusal::new(reason::NOT_FOUND, unbuilt.to_string())),
         Err(error) => failed(error),
     }
+}
+
+async fn kept_changes<E: Context>(
+    ctx: Ctx<E>,
+    Capped(body): Capped,
+) -> Reply<crate::wire::KeptChanges> {
+    let asked: crate::wire::KeptAfter = match abi::decode(&body) {
+        Ok(asked) => asked,
+        Err(refusal) => return Reply::Refused(refusal),
+    };
+    if let Some(refusal) = pageless(asked.limit) {
+        return Reply::Refused(refusal);
+    }
+    match ctx.kept_changes(asked).await {
+        Ok(kept) => Reply::Answered(kept),
+        Err(error) => failed(error),
+    }
+}
+
+fn pageless(limit: u32) -> Option<Refusal> {
+    let sentence = "a page of changes holds at least one";
+    (limit == 0).then(|| Refusal::new(reason::INVALID_INPUT, sentence.to_owned()))
 }
 
 async fn prove_pinned<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<light::Proved> {

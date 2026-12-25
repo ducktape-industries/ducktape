@@ -1,12 +1,14 @@
 //! A light client of a ducktape network: it trusts one epoch's validators, takes a later block that
 //! settles an earlier height, with its finalization and validator set, and checks the rows a node
 //! proves under the roots that block settles, so a reader need not believe the node it asks. Hashes
-//! and signatures are checked by whoever runs it: a program asks its host, a process computes.
+//! and signatures are checked by whoever runs it: a program asks its host, a process computes. It
+//! also makes a network's id from what the network says it was founded with.
 use abi::ProgramRoot;
+use abi::protocol::Beginning;
 pub use abi::prove::{CertificateKind, Header, NETWORK, StateProof};
 use abi::prove::{SETTLED, validators_key};
 use borsh::{BorshDeserialize, BorshSerialize};
-use commonware_codec::{Copying, ReadExt as _, varint::UInt};
+use commonware_codec::{Copying, Encode as _, ReadExt as _, varint::UInt};
 #[cfg(feature = "local")]
 use commonware_cryptography::{Hasher as _, Sha256};
 #[cfg(feature = "local")]
@@ -44,6 +46,26 @@ impl Checks for Local {
     fn ed25519(&self, key: &[u8], namespace: &[u8], message: &[u8], signature: &[u8]) -> bool {
         KeyScheme::Ed25519.verify(key, namespace, message, signature)
     }
+}
+
+/// The digest of a network's genesis block. A network founded before its genesis said what it began
+/// with has no `beginning`.
+pub fn genesis(
+    checks: &impl Checks,
+    network: &[u8],
+    time: u64,
+    beginning: Option<&Beginning>,
+) -> [u8; 32] {
+    let frame = beginning.map(|beginning| beginning.frame(|facts| checks.sha256(facts)));
+    let mut block = UInt(0u64).encode().to_vec();
+    block.extend(checks.sha256(network));
+    block.extend(UInt(time).encode());
+    block.extend(UInt(u32::from(frame.is_some())).encode());
+    if let Some(frame) = frame {
+        block.extend(UInt(frame.len() as u32).encode());
+        block.extend(frame);
+    }
+    checks.sha256(&block)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

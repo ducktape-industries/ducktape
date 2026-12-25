@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub use abi::Roles;
+use abi::protocol::Beginning;
 use abi::stowed::Stowed;
 use abi::{
     AccountNumber, BlobId, Cause, Env, HashKind, Invocation, ItemRef, Origin, Outcome, Principal,
@@ -231,6 +232,20 @@ pub struct Genesis {
     pub block_time_ms: NonZeroU64,
     pub queries: validators::QueryPolicy,
     pub founder: Option<Founder>,
+}
+
+impl Genesis {
+    pub fn beginning(&self) -> Beginning {
+        Beginning {
+            version: protocol::CURRENT,
+            epoch_length: self.epoch_length,
+            validators: self
+                .validators
+                .iter()
+                .map(|member| member.key.clone())
+                .collect(),
+        }
+    }
 }
 
 pub struct Founding {

@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use abi::prove::{CertificateKind, Header, StateProof};
+use abi::version::Version;
 use abi::{ProgramRoot, Root};
 use commonware_codec::Encode as _;
 use commonware_consensus::simplex::scheme::ed25519::Scheme as Simplex;
@@ -413,4 +414,37 @@ fn a_block_past_its_epoch_is_refused() {
     let signed = Signed::by(1, &[1, 2, 3, 4]);
     let refused = trust.read(PROGRAM, &stamped(signed, next, next - 1));
     forged_with(refused, "outside epoch 1");
+}
+
+fn beginning(version: Version, validators: &[u64]) -> Beginning {
+    Beginning {
+        version: version as u64,
+        epoch_length: EPOCH_LENGTH,
+        validators: seat_keys(validators),
+    }
+}
+
+#[test]
+fn a_network_id_made_from_its_facts_is_the_digest_of_the_block_its_node_founds() {
+    let time = 1_790_000_000_000;
+    let id = |beginning: Option<&Beginning>| genesis(&Local, NAME.as_bytes(), time, beginning);
+    let block = Block::genesis(NAME.as_bytes(), time);
+    assert_eq!(id(None), block.digest().0);
+    for version in [Version::First, Version::Stowed, Version::Rooted] {
+        let beginning = beginning(version, &[3, 1, 2]);
+        let block = Block::founded(NAME.as_bytes(), time, &beginning);
+        assert_eq!(id(Some(&beginning)), block.digest().0, "{version:?}");
+    }
+}
+
+#[test]
+fn a_network_id_names_the_validators_it_was_founded_with() {
+    let id = |version, validators: &[u64]| {
+        let beginning = beginning(version, validators);
+        genesis(&Local, NAME.as_bytes(), 7, Some(&beginning))
+    };
+    assert_eq!(id(Version::Rooted, &[1, 2]), id(Version::Rooted, &[2, 1]));
+    assert_ne!(id(Version::Rooted, &[1, 2]), id(Version::Rooted, &[1, 3]));
+    assert_ne!(id(Version::Rooted, &[1, 2]), id(Version::Rooted, &[1]));
+    assert_eq!(id(Version::Stowed, &[1, 2]), id(Version::Stowed, &[1, 3]));
 }

@@ -14,7 +14,8 @@ pub use setup::{
 
 use abi::Receipt;
 use abi::chain::{Body, Layer, Preconfirm, Tip};
-use abi::{ProgramId, Refusal, Root, reason};
+use abi::prove::StateProof;
+use abi::{ProgramId, ProgramRoot, Refusal, Root, reason};
 use borsh::{BorshDeserialize, BorshSerialize};
 
 pub const NODE_CONTRACT: u32 = 13;
@@ -105,6 +106,7 @@ pub mod route {
     pub const PROVE: &str = "/v1/prove";
     pub const PROVE_PINNED: &str = "/v1/prove/pinned";
     pub const PROVE_CHANGES: &str = "/v1/prove/changes";
+    pub const KEPT_CHANGES: &str = "/v1/kept/changes";
     pub const SESSION: &str = "/v1/session";
     pub const ADMIN: &str = "/v1/admin";
     /// What an app before the setup channel took each ask once spoke, answered 426 alone.
@@ -813,6 +815,29 @@ pub struct FactsPage {
 pub struct TxPlace {
     pub height: u64,
     pub position: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct KeptAfter {
+    pub after: Option<u64>,
+    pub limit: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct KeptChange {
+    pub epoch: u64,
+    pub height: u64,
+    pub programs: Vec<ProgramRoot>,
+    pub validators: Vec<Vec<u8>>,
+    pub validators_proof: StateProof,
+    pub block: Vec<u8>,
+    pub certificate: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct KeptChanges {
+    pub changes: Vec<KeptChange>,
+    pub next: Option<u64>,
 }
 
 /// The transactions older than `before` down to block `oldest`, newest first, sent to `target` when it is given.

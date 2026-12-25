@@ -8,7 +8,7 @@ use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use futures::Stream;
 use futures::stream::{FuturesUnordered, StreamExt as _};
 use halo::Halo;
-use halo_node::{Ask, Kept, Members, Unopened};
+use halo_node::{Ask, Kept, Members, Unopened, Way};
 use light::Followed;
 use node_client::wire::Status;
 use node_client::{HoldSource, Keepalive};
@@ -72,6 +72,20 @@ impl Source {
         *through = next.asking_as(self.key.clone());
     }
 
+    fn asking(&self, way: &Way) -> Result<(Ask, Client)> {
+        let ask = self.members.ask(way)?;
+        let client = ask.client()?.asking_as(self.key.clone());
+        Ok((ask, client))
+    }
+
+    pub(crate) fn each(&self) -> Each<'_> {
+        Each {
+            source: self,
+            joined_at: self.joined_at.clone(),
+            tried: Vec::new(),
+        }
+    }
+
     async fn first_past(&self, past: Option<u64>) -> Result<(Option<PublicKey>, Option<Held>)> {
         let asked = |of: Option<Ask>, client: Client| async move {
             let held = held_past(&client, past).await;
@@ -88,8 +102,7 @@ impl Source {
                 let Some(way) = self.members.untried(&tried) else {
                     break;
                 };
-                let ask = self.members.ask(&way)?;
-                let client = ask.client()?.asking_as(self.key.clone());
+                let (ask, client) = self.asking(&way)?;
                 asks.push(asked(Some(ask), client));
                 tried.push(way);
             }
@@ -127,6 +140,32 @@ impl Source {
                 return std::future::pending().await;
             }
         }
+    }
+}
+
+pub(crate) struct Each<'a> {
+    source: &'a Source,
+    joined_at: Option<Client>,
+    tried: Vec<Way>,
+}
+
+impl Each<'_> {
+    pub(crate) async fn next(&mut self) -> Result<(Option<Ask>, Client)> {
+        let members = &self.source.members;
+        let unlinked = !members.linked();
+        if let Some(client) = self.joined_at.take_if(|_| unlinked) {
+            return Ok((None, client));
+        }
+        let way = loop {
+            match members.untried(&self.tried) {
+                Some(way) => break way,
+                None => members.links_past(&self.tried).await,
+            }
+        };
+        self.tried.retain(|tried| tried.member() != way.member());
+        self.tried.push(way.clone());
+        let (ask, client) = self.source.asking(&way)?;
+        Ok((Some(ask), client))
     }
 }
 
@@ -213,7 +252,7 @@ impl blob::service::Source for Source {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
 
     use axum::Router;
@@ -240,7 +279,7 @@ mod tests {
         assert!(matches!(asked(false, None), Asked::AMember));
     }
 
-    fn member(context: &runtime::Context, seed: u64) -> (Halo, Seat) {
+    pub(crate) fn member(context: &runtime::Context, seed: u64) -> (Halo, Seat) {
         let identity = PrivateKey::from_seed(seed);
         let key = identity.public_key();
         let config = halo::Config {
@@ -278,7 +317,10 @@ mod tests {
     }
 
     async fn named(source: &Source) -> Option<u64> {
-        let client = source.client();
+        told(source.client()).await
+    }
+
+    async fn told(client: Client) -> Option<u64> {
         let asked = client.http().get(format!("{}/v1/named", client.base()));
         let answer = asked.send().await.ok()?.text().await.ok()?;
         answer.parse().ok()
@@ -325,6 +367,49 @@ mod tests {
         });
     }
 
+    async fn asked_in_turn(members: &mut Each<'_>, seed: u64) {
+        loop {
+            let (_ask, client) = members.next().await.unwrap();
+            if told(client).await == Some(seed) {
+                return;
+            }
+        }
+    }
+
+    #[test]
+    fn a_member_that_links_later_is_asked_too_and_one_that_was_asked_again_once_it_is_back() {
+        runtime::Runner::default().start(|context| async move {
+            let (own, seat) = member(&context.child("own"), 1);
+            let (second, second_seat) = member(&context.child("second"), 2);
+            answering(&second, 2);
+            let mut seats = vec![seat, second_seat];
+            for halo in [&own, &second] {
+                halo.seat(seats.clone());
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let workspace = Workspace::at(dir.path());
+            let source = Source::of(&own, &workspace, PrivateKey::from_seed(1)).unwrap();
+            let mut members = source.each();
+            asked_in_turn(&mut members, 2).await;
+            let (third, third_seat) = member(&context.child("third"), 3);
+            answering(&third, 3);
+            seats.push(third_seat);
+            for halo in [&own, &second, &third] {
+                halo.seat(seats.clone());
+            }
+            asked_in_turn(&mut members, 3).await;
+            second.stopped().await;
+            let (back, back_seat) = member(&context.child("back"), 2);
+            answering(&back, 2);
+            seats[1] = back_seat;
+            for halo in [&own, &back, &third] {
+                halo.seat(seats.clone());
+            }
+            asked_in_turn(&mut members, 2).await;
+            assert_eq!(members.tried.len(), 2);
+        });
+    }
+
     #[test]
     fn a_node_that_kept_nothing_of_its_network_asks_its_member_over_the_lanes_it_tells() {
         runtime::Runner::default().start(|context| async move {
@@ -362,7 +447,7 @@ mod tests {
         framed(&abi::encode(&Response::Head(head)))
     }
 
-    fn status() -> Vec<u8> {
+    pub(crate) fn status() -> Vec<u8> {
         abi::encode(&Status {
             network: "pond".into(),
             time: 0,

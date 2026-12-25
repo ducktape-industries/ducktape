@@ -1,6 +1,7 @@
 //! A network's independent trust input and the evidence a peer can supply. Only the first
 //! resolution and its exact settlement cross the boundary into execution. The genesis block says
 //! whether the ledger was founded with its version recorded or by a release from before that.
+use abi::protocol::Beginning;
 use borsh::{BorshDeserialize, BorshSerialize};
 use chain_frame::block::Block;
 use commonware_codec::{Copying, Decode as _};
@@ -139,6 +140,14 @@ impl Origin {
         Ok(verified)
     }
 
+    fn beginning(&self, founding: &Founding) -> Beginning {
+        Beginning {
+            version: founding.version,
+            epoch_length: self.trust.epoch_length,
+            validators: self.trust.validators.clone(),
+        }
+    }
+
     fn identify(&self, bundle: &RulesBundle) -> Result<Verified> {
         let network = self.trust.network.as_bytes();
         let length = self.trust.epoch_length;
@@ -152,7 +161,7 @@ impl Origin {
                 unrecorded = founding.version == OLDEST && founding.genesis == older.digest().0;
                 let block = match unrecorded {
                     true => older,
-                    false => Block::founded(network, self.time, founding.version, length),
+                    false => Block::founded(network, self.time, &self.beginning(founding)),
                 };
                 (Start::Created(founding.clone()), None, block)
             }
