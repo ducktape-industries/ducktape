@@ -27,7 +27,6 @@ halo-node = { workspace = true }
 noded = { workspace = true }
 node-client = { workspace = true }
 node-home = { workspace = true }
-light = { workspace = true }
 program-client = { workspace = true }
 rand = { version = "0.10", features = ["sys_rng"] }
 rand_core = { workspace = true }

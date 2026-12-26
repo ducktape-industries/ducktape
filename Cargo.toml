@@ -184,14 +184,14 @@ borsh = { version = "1", default-features = false, features = ["derive", "std", 
 # host. pinned EXACTLY: the runtime IS the program execution semantics, so it
 # is consensus-affecting and every validator must run the identical build;
 # changing it is a binary upgrade, never a live program swap.
-wasmtime = "=48.0.7"
+wasmtime = "=48.0.12"
 wasmparser = "0.251"
-zstd = "=0.13.3"
-zstd-safe = { version = "=7.2.4", default-features = false }
-zstd-sys = { version = "=2.0.16", default-features = false }
+zstd = "=0.13.4"
+zstd-safe = { version = "=7.4.0", default-features = false }
+zstd-sys = { version = "=2.0.17", default-features = false }
 crc32fast = "1.5"
 # persistent maps: a preconfirmed layer published after every frame shares its trees with the next.
-imbl = "6"
+imbl = "7"
 
 # internal — kernel crates (the platform). `keyscheme` is the key schemes a
 # frame's signer may use, the one verification path the node and the host

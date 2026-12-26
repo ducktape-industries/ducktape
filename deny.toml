@@ -1,6 +1,7 @@
 # The supply-chain tripwire. `make audit` runs `cargo deny check advisories`
-# against the committed Cargo.lock: RustSec vulnerability / unsound /
-# unmaintained advisories, plus yanked crates.
+# against the committed Cargo.lock: a known hole, a library unsound at any
+# depth, a direct dependency nobody maintains, plus yanked crates. One nobody
+# maintains deeper down is for the library that takes it to replace.
 #
 # ONLY the advisories check is wired up. `licenses` would need an allowlist
 # nobody has asked for, and `bans`/`sources` police duplicate versions and
@@ -15,8 +16,11 @@
 # A yanked crate is a maintainer saying "do not use this build". The lock is
 # the artifact everything ships from, so it fails the gate rather than warning.
 yanked = "deny"
+unsound = "all"
+unmaintained = "workspace"
 
 ignore = [
-  # ── unmaintained crates nothing here depends on directly ────────────────
-  { id = "RUSTSEC-2024-0436", reason = "paste unmaintained, under commonware-codec. Cleared when commonware-codec drops paste." },
+  { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 leaks secrets through timing. keyscheme's p256 and k256 only verify signatures, over public values. Cleared when p256 and k256 both move to 0.14." },
+  { id = "RUSTSEC-2026-0410", reason = "zstd-sys corrupts memory when an allocation fails on wasm32, which no crate here builds zstd for. Cleared by zstd-sys 2.1.2, whose C library is later than the 1.5.7 a parked image's bytes are held to." },
+  { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4 multiplies wrongly in its AVX-512 backend, which it builds on nightly alone. Cleared when keyscheme, noded and delivery move to ed25519-dalek 3 and device-code to a spake2 on curve25519-dalek 5." },
 ]

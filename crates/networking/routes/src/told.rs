@@ -13,7 +13,9 @@ use tokio::io::unix::AsyncFd;
 use crate::Moves;
 
 pub(crate) fn moves() -> io::Result<Moves> {
-    let socket = AsyncFd::with_interest(listening()?, Interest::READABLE)?;
+    let listening = listening()?;
+    // SAFETY: an OwnedFd names one open descriptor for as long as the AsyncFd holds it.
+    let socket = unsafe { AsyncFd::register_with_interest(listening, Interest::READABLE) }?;
     let moves = stream::unfold(socket, |socket| async move {
         loop {
             let mut ready = socket.readable().await.ok()?;
