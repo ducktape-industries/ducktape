@@ -1,7 +1,8 @@
 //! What a node prepares ahead of the chain: the changes that wait to bring code, told once each in
 //! the order they were asked for, and who signed that they prepared one. Whether a change needs
 //! signatures is settled in the block it lands in, so one is told whatever runs now. A node asks
-//! about the few codes it has in hand, so what others schedule costs it a row each and no more.
+//! about the codes it has in hand and those it keeps modules of that no program runs, so what others
+//! schedule costs it by the codes it compiled and no more.
 use std::collections::BTreeSet;
 
 use abi::kernel::{self, programs, validators};

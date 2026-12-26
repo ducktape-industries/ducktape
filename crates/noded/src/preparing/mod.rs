@@ -2,13 +2,14 @@
 //! bring code, has each code compiled by a process of its own (`process.rs`) in its turn
 //! (`turns.rs`), and signs the ones that finished where this node is seated. The vote's changes and
 //! the code of a program that fills a role wait for no other, so nobody holds up the chain's own
-//! repair.
+//! repair. What was compiled of a code goes once no program runs it or ran it just before and no
+//! change waits to bring it.
 mod process;
 #[cfg(test)]
 mod tests;
 mod turns;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -21,8 +22,8 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use host::{Listed, Preparing};
 use node::{Frame, Preconfirm, Signing as _, Source};
-use runtime::Recipe;
 use runtime::prepare::Job;
+use runtime::{Recipe, Runtime};
 
 use crate::{Context, Daemon, Result};
 
@@ -40,8 +41,9 @@ pub(crate) fn spawn<E: Context>(daemon: Arc<Daemon<E>>, binary: PathBuf) -> Hand
             Ok(view) => view.source().images().to_path_buf(),
             Err(_) => return,
         };
-        let prepare = move |job| process::prepare(binary.clone(), images.clone(), job).boxed();
-        work(daemon, Desk::new(prepare)).await;
+        let under = images.clone();
+        let prepare = move |job| process::prepare(binary.clone(), under.clone(), job).boxed();
+        work(daemon, Desk::new(images, prepare)).await;
     })
 }
 
@@ -158,6 +160,9 @@ trait Chain {
     /// The validators that signed for it, or `None` once no change waits to bring it.
     fn signers(&self, code: &BlobId) -> impl Future<Output = Result<Option<Vec<Vec<u8>>>>> + Send;
 
+    /// Whether a program runs it or ran it just before.
+    fn names(&self, code: &BlobId) -> bool;
+
     fn wasm(&self, code: &BlobId) -> Result<Option<Vec<u8>>>;
 }
 
@@ -172,12 +177,17 @@ impl<E: Context> Chain for Asking<'_, E> {
         Ok(self.source.signers(code, self.time, self.listed).await?)
     }
 
+    fn names(&self, code: &BlobId) -> bool {
+        self.source.names(code)
+    }
+
     fn wasm(&self, code: &BlobId) -> Result<Option<Vec<u8>>> {
         Ok(self.source.code_module(code)?)
     }
 }
 
 struct Desk {
+    images: PathBuf,
     prepare: Box<dyn Fn(Job) -> Preparation + Send>,
     engines: Vec<Recipe>,
     memory_bytes: u64,
@@ -196,8 +206,9 @@ enum Of {
 const LANES: [Of; 2] = [Of::First, Of::Others];
 
 impl Desk {
-    fn new(prepare: impl Fn(Job) -> Preparation + Send + 'static) -> Desk {
+    fn new(images: PathBuf, prepare: impl Fn(Job) -> Preparation + Send + 'static) -> Desk {
         Desk {
+            images,
             prepare: Box::new(prepare),
             engines: Vec::new(),
             memory_bytes: 0,
@@ -266,7 +277,33 @@ impl Desk {
             }
             self.pass(of, preparing.height, chain).await?;
         }
+        if preparing.moved {
+            self.sweep(chain).await?;
+        }
         self.owed(preparing, chain, holds).await
+    }
+
+    /// Removes what was compiled of each code that nothing on the chain names any longer. Such a
+    /// code is prepared no more, so one that is asked for again is compiled again.
+    async fn sweep(&mut self, chain: &impl Chain) -> Result<()> {
+        let images = self.images.clone();
+        let compiled = crate::offload(move || Runtime::kept_codes(&images)).await?;
+        let mut unnamed = BTreeSet::new();
+        for name in compiled {
+            let Some(code) = blob::id_named(&name) else {
+                continue;
+            };
+            let named = chain.names(&code) || chain.signers(&code).await?.is_some();
+            if !named {
+                self.kept.remove(&code);
+                unnamed.insert(name);
+            }
+        }
+        if unnamed.is_empty() {
+            return Ok(());
+        }
+        let images = self.images.clone();
+        crate::offload(move || Runtime::remove_kept(&images, &unnamed)).await
     }
 
     fn hear(&mut self, preparing: &Preparing) {

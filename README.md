@@ -4600,7 +4600,10 @@ a quorum's has compiles the code in the block, which that quorum showed to end. 
 engine whose configuration or wasmtime version differs names another folder and
 compiles its own. Each open removes the folders of engines it does not run and
 the modules of codes that no program runs or ran just before and no schedule
-names.
+names. While the node runs, the preparing worker removes the modules of such a code
+each time the programs program moves, so a node that stays up keeps what its
+programs run, what they ran just before and what waits, however many changes
+landed.
 
 Every engine compiles with `native_unwind_info(false)`. A process keeps the
 native unwind info of all its compiled functions in one table under one lock,

@@ -181,32 +181,62 @@ fn replace(folder: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     placed
 }
 
+fn listed(folder: &Path) -> io::Result<Vec<fs::DirEntry>> {
+    match fs::read_dir(folder) {
+        Ok(entries) => entries.collect(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Each file kept on any engine, with the code it was kept of.
+fn files(root: &Path) -> io::Result<Vec<(String, PathBuf)>> {
+    let mut files = Vec::new();
+    for folder in listed(root)? {
+        let folder = folder.path();
+        if !folder.is_dir() {
+            continue;
+        }
+        for file in listed(&folder)? {
+            let name = file.file_name();
+            let name = name.to_string_lossy();
+            let code = name.split('.').next().unwrap_or_default();
+            files.push((code.to_owned(), file.path()));
+        }
+    }
+    Ok(files)
+}
+
+pub(crate) fn codes(root: &Path) -> io::Result<BTreeSet<String>> {
+    let files = files(root)?.into_iter();
+    Ok(files.map(|(code, _)| code).collect())
+}
+
+pub(crate) fn remove(root: &Path, codes: &BTreeSet<String>) -> io::Result<()> {
+    for (code, file) in files(root)? {
+        if codes.contains(&code) {
+            removed(fs::remove_file(file))?;
+        }
+    }
+    Ok(())
+}
+
+/// Leaves what was kept of `codes` on `engines` and nothing else: what a process is writing now
+/// goes too.
 pub(crate) fn sweep(
     root: &Path,
     engines: &BTreeSet<&str>,
     codes: &BTreeSet<String>,
 ) -> io::Result<()> {
-    let folders = match fs::read_dir(root) {
-        Ok(folders) => folders,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    for folder in folders {
-        let folder = folder?;
-        let engine = folder.file_name();
-        if !engines.contains(&*engine.to_string_lossy()) {
+    for folder in listed(root)? {
+        if !engines.contains(&*folder.file_name().to_string_lossy()) {
             removed(fs::remove_dir_all(folder.path()))?;
-            continue;
         }
-        for file in fs::read_dir(folder.path())? {
-            let file = file?;
-            let name = file.file_name();
-            let name = name.to_string_lossy();
-            let code = name.split('.').next().unwrap_or_default();
-            let kept = codes.contains(code) && !name.ends_with(PART);
-            if !kept {
-                removed(fs::remove_file(file.path()))?;
-            }
+    }
+    for (code, file) in files(root)? {
+        let kept = codes.contains(&code) && !file.to_string_lossy().ends_with(PART);
+        if !kept {
+            removed(fs::remove_file(file))?;
         }
     }
     Ok(())
@@ -391,6 +421,34 @@ mod tests {
         .unwrap();
         assert_eq!(names(root.path()), vec![name]);
         assert_eq!(names(&folder), kept_names("aa"));
+    }
+
+    #[test]
+    fn removing_a_code_takes_all_of_it_on_every_engine_and_nothing_of_another() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(codes(root.path()).unwrap().is_empty());
+        fs::write(root.path().join("no engine's"), b"x").unwrap();
+        let mut left = Vec::new();
+        for engine in ["one", "other"] {
+            let folder = root.path().join(engine);
+            fs::create_dir(&folder).unwrap();
+            for kept in ["", SUM, PART] {
+                fs::write(folder.join(format!("aa.image{kept}")), b"x").unwrap();
+                fs::write(folder.join(format!("bb.image{kept}")), b"x").unwrap();
+            }
+            left.push(folder);
+        }
+        let named = |codes: [&str; 2]| BTreeSet::from(codes.map(str::to_owned));
+        assert_eq!(codes(root.path()).unwrap(), named(["aa", "bb"]));
+        remove(root.path(), &named(["aa", "cc"])).unwrap();
+        assert_eq!(
+            codes(root.path()).unwrap(),
+            BTreeSet::from(["bb".to_owned()])
+        );
+        for folder in left {
+            let whole = ["bb.image", "bb.image.part", "bb.image.sum"];
+            assert_eq!(names(&folder), whole);
+        }
     }
 
     #[test]

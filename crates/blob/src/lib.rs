@@ -148,6 +148,12 @@ pub fn name_of(id: &BlobId) -> String {
     hex(&abi::encode(id))
 }
 
+/// The blob [`name_of`] gave this name, or none for any other text.
+pub fn id_named(name: &str) -> Option<BlobId> {
+    let id = abi::decode(&abi::unhex(name)?).ok()?;
+    (name_of(&id) == name).then_some(id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

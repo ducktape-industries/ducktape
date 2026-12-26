@@ -356,6 +356,11 @@ where
             .await
     }
 
+    /// Whether a program runs `code` or ran it just before.
+    pub fn names(&self, code: &BlobId) -> bool {
+        self.loaded.names(code)
+    }
+
     pub fn images(&self) -> &'a Path {
         self.loaded.images()
     }

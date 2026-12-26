@@ -10,10 +10,11 @@ const ME: &[u8] = b"me";
 
 type Started = Arc<Mutex<VecDeque<(String, oneshot::Sender<Ended>)>>>;
 
-/// The codes a change waits to bring, each with who signed for it.
+/// The codes a change waits to bring, each with who signed for it, and those a program runs.
 #[derive(Default)]
 struct Told {
     signed: BTreeMap<BlobId, Vec<Vec<u8>>>,
+    runs: BTreeSet<BlobId>,
     unread: bool,
 }
 
@@ -25,12 +26,17 @@ impl Chain for Told {
         }
     }
 
+    fn names(&self, code: &BlobId) -> bool {
+        self.runs.contains(code)
+    }
+
     fn wasm(&self, _code: &BlobId) -> Result<Option<Vec<u8>>> {
         Ok(Some(Vec::new()))
     }
 }
 
 struct Played {
+    images: tempfile::TempDir,
     desk: Desk,
     chain: Told,
     started: Started,
@@ -45,7 +51,8 @@ impl Played {
     async fn new(codes: &[u8]) -> Played {
         let started = Started::default();
         let starting = started.clone();
-        let desk = Desk::new(move |job: Job| {
+        let images = tempfile::tempdir().unwrap();
+        let desk = Desk::new(images.path().to_path_buf(), move |job: Job| {
             let (ends, ended) = oneshot::channel();
             starting.lock().unwrap().push_back((job.code, ends));
             async move { ended.await.unwrap_or(Ended::Cut) }.boxed()
@@ -61,6 +68,7 @@ impl Played {
             validators: vec![b"other".to_vec(), ME.to_vec()],
         };
         let mut played = Played {
+            images,
             desk,
             chain: Told::default(),
             started,
@@ -92,6 +100,23 @@ impl Played {
         self.preparing.anew = false;
         self.preparing.moved = false;
         owed
+    }
+
+    /// Leaves what an engine makes of a code, as each of two engines would.
+    fn compiled(&self, n: u8) {
+        for engine in ["one", "other"] {
+            let folder = self.images.path().join(engine);
+            std::fs::create_dir_all(&folder).unwrap();
+            for kept in ["image", "image.sum", "rewritten"] {
+                let name = blob::name_of(&code(n));
+                std::fs::write(folder.join(format!("{name}.{kept}")), b"x").unwrap();
+            }
+        }
+    }
+
+    fn holds(&self) -> Vec<BlobId> {
+        let held = Runtime::kept_codes(self.images.path()).into_iter();
+        held.map(|name| blob::id_named(&name).unwrap()).collect()
     }
 
     fn starts(&self) -> Option<(BlobId, oneshot::Sender<Ended>)> {
@@ -242,4 +267,50 @@ async fn a_code_asked_for_in_both_lanes_is_prepared_once() {
     slower.cancellation().await;
     played.block().await;
     assert!(played.starts().is_none());
+}
+
+#[tokio::test]
+async fn what_was_compiled_of_a_code_goes_once_no_program_runs_it_and_no_change_brings_it() {
+    let mut played = Played::new(&[1]).await;
+    played.chain.runs.extend([code(2), code(3)]);
+    for n in 1..=4 {
+        played.compiled(n);
+    }
+    played.block().await;
+    assert_eq!(played.holds(), [1, 2, 3, 4].map(code), "nothing moved");
+    played.preparing.moved = true;
+    played.block().await;
+    assert_eq!(played.holds(), [1, 2, 3].map(code));
+    played.chain.signed.remove(&code(1));
+    played.chain.runs = BTreeSet::from([code(1), code(3)]);
+    played.preparing.moved = true;
+    played.block().await;
+    assert_eq!(played.holds(), [1, 3].map(code));
+}
+
+#[tokio::test]
+async fn a_code_whose_modules_went_is_compiled_again_when_a_change_asks_for_it_again() {
+    let mut played = Played::new(&[1]).await;
+    played.preparing.validators.clear();
+    let (_, ends) = played.starts().unwrap();
+    played.compiled(1);
+    assert!(played.ends(ends, Ended::Kept).await.is_empty());
+    played.chain.signed.remove(&code(1));
+    played.preparing.moved = true;
+    played.block().await;
+    assert!(played.holds().is_empty());
+    played.asks(1, Some(1), false);
+    played.block().await;
+    assert_eq!(played.starts().unwrap().0, code(1));
+}
+
+#[tokio::test]
+async fn a_code_the_chain_could_not_be_asked_about_keeps_its_modules() {
+    let mut played = Played::new(&[]).await;
+    played.compiled(1);
+    played.chain.unread = true;
+    played.preparing.moved = true;
+    played.preparing.height += 1;
+    assert!(played.passes().await.is_err());
+    assert_eq!(played.holds(), [code(1)]);
 }

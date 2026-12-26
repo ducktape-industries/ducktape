@@ -232,6 +232,10 @@ impl ResourceLimiter for Held {
     }
 }
 
+fn warn_unswept(root: &Path, error: &io::Error) {
+    tracing::warn!(target: "ducktape::runtime", event = "modules_unswept", root = %root.display(), %error, "compiled modules nothing runs could not be removed; the next start removes them");
+}
+
 impl Runtime {
     pub fn new(limits: Limits) -> Runtime {
         Runtime::with(limits, Rules::Native, Ending::Never)
@@ -434,9 +438,20 @@ impl Runtime {
             .iter()
             .map(|runtime| &*runtime.engine_name)
             .collect();
-        if let Err(error) = kept::sweep(root, &engines, codes) {
-            tracing::warn!(target: "ducktape::runtime", event = "modules_unswept", root = %root.display(), %error, "compiled modules nothing runs could not be removed; the next start removes them");
-        }
+        kept::sweep(root, &engines, codes).unwrap_or_else(|error| warn_unswept(root, &error));
+    }
+
+    /// The names of the codes something is kept of under `root`.
+    pub fn kept_codes(root: &Path) -> BTreeSet<String> {
+        kept::codes(root).unwrap_or_else(|error| {
+            warn_unswept(root, &error);
+            BTreeSet::new()
+        })
+    }
+
+    /// Removes what is kept of `codes` under `root`, on every engine.
+    pub fn remove_kept(root: &Path, codes: &BTreeSet<String>) {
+        kept::remove(root, codes).unwrap_or_else(|error| warn_unswept(root, &error));
     }
 
     fn compiled_wasm<'b>(&self, bytes: &'b [u8]) -> Result<Cow<'b, [u8]>, Fault> {

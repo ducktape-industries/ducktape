@@ -33,7 +33,9 @@ use disk::{Damage, table_damage, unreadable};
 use tokio::sync::watch;
 
 use crate::contract::Entry;
-use crate::{Collision, Hasher, frame, header, id_of, is_kind, name_of, parse, parse_header};
+use crate::{
+    Collision, Hasher, frame, header, id_named, id_of, is_kind, name_of, parse, parse_header,
+};
 use lacks::Lacks;
 pub use lacks::Listing;
 use rows::Writer;
@@ -268,7 +270,7 @@ impl FramedFiles {
         let mut framed = FramedFiles::default();
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
-            let names_a_blob = entry.file_name().to_str().and_then(named).is_some();
+            let names_a_blob = entry.file_name().to_str().and_then(id_named).is_some();
             let file = entry.metadata()?;
             if names_a_blob && file.is_file() {
                 framed.came(file.len());
@@ -731,7 +733,7 @@ impl Blobs {
     }
 
     pub fn holds_named(&self, name: &str) -> Result<bool> {
-        match named(name) {
+        match id_named(name) {
             Some(id) => self.has(&id),
             None => Ok(false),
         }
@@ -1881,23 +1883,6 @@ fn gone(removed: io::Result<()>) -> Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
     }
-}
-
-fn named(name: &str) -> Option<BlobId> {
-    let bytes = unhex(name)?;
-    let id: BlobId = abi::decode(&bytes).ok()?;
-    let exact = name_of(&id) == name;
-    exact.then_some(id)
-}
-
-fn unhex(text: &str) -> Option<Vec<u8>> {
-    if !text.len().is_multiple_of(2) {
-        return None;
-    }
-    (0..text.len())
-        .step_by(2)
-        .map(|at| u8::from_str_radix(text.get(at..at + 2)?, 16).ok())
-        .collect()
 }
 
 #[cfg(unix)]
