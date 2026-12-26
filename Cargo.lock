@@ -3153,7 +3153,6 @@ name = "git-remote-duck"
 version = "0.1.0"
 dependencies = [
  "abi",
- "async-compression",
  "axum",
  "blob",
  "borsh",
@@ -3181,6 +3180,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tokio",
+ "zstd",
 ]
 
 [[package]]
@@ -4542,7 +4542,6 @@ name = "node-client"
 version = "0.1.0"
 dependencies = [
  "abi",
- "async-compression",
  "blob",
  "borsh",
  "bytes",
@@ -4565,6 +4564,7 @@ dependencies = [
  "tokio-tungstenite 0.24.0",
  "tokio-util",
  "tracing",
+ "zstd",
 ]
 
 [[package]]

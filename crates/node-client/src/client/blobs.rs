@@ -5,27 +5,23 @@
 use std::collections::VecDeque;
 
 use abi::{BlobId, Refusal, reason};
-use async_compression::tokio::bufread::BrotliDecoder;
 use futures::{Stream, StreamExt as _, TryStreamExt as _};
 use reqwest::StatusCode;
-use reqwest::header::{ACCEPT_ENCODING, CONTENT_ENCODING};
-use tokio_util::io::{ReaderStream, StreamReader};
+use reqwest::header::CONTENT_ENCODING;
+use zstd::stream::raw::{Decoder, InBuffer, Operation as _, OutBuffer};
 
 use super::read::named_body;
 use super::{Client, unanswered};
 use crate::wire::{OUTCOMES_HEADER, Served, route};
 use crate::{Error, Result};
 
-const BROTLI: &str = "br";
-const HTTP2_DEFAULT_FRAME: usize = 1 << 14;
-
 type Chunks = std::pin::Pin<Box<dyn Stream<Item = Result<bytes::Bytes>> + Send>>;
 
-/// The coding a read asks its answers to travel in.
+/// The form a read asks for its whole blobs in: records as they are, or packed as one zstd stream.
 #[derive(Clone, Copy)]
-enum Coding {
+enum Form {
     Plain,
-    Brotli,
+    Zstd,
 }
 
 /// One record a read is to yield.
@@ -59,15 +55,15 @@ impl Client {
         ids: Vec<BlobId>,
     ) -> Result<impl Stream<Item = Result<Served>> + Send + use<>> {
         let wanted = ids.into_iter().map(Wanted::Whole).collect();
-        self.reading(wanted, Coding::Plain).await
+        self.reading(wanted, Form::Plain).await
     }
 
-    pub async fn blob_stream_in_brotli(
+    pub async fn blob_stream_in_zstd(
         &self,
         ids: Vec<BlobId>,
     ) -> Result<impl Stream<Item = Result<Served>> + Send + use<>> {
         let wanted = ids.into_iter().map(Wanted::Whole).collect();
-        self.reading(wanted, Coding::Brotli).await
+        self.reading(wanted, Form::Zstd).await
     }
 
     pub async fn blob_ranges(
@@ -78,17 +74,17 @@ impl Client {
             .iter()
             .map(|&(id, offset, len)| Wanted::Range { id, offset, len })
             .collect();
-        self.reading(wanted, Coding::Plain).await
+        self.reading(wanted, Form::Plain).await
     }
 
     async fn reading(
         &self,
         left: VecDeque<Wanted>,
-        coding: Coding,
+        form: Form,
     ) -> Result<impl Stream<Item = Result<Served>> + Send + use<>> {
         let mut reading = Reading {
             client: self.clone(),
-            coding,
+            form,
             left,
             got: Vec::new(),
             answer: None,
@@ -100,57 +96,63 @@ impl Client {
         Ok(futures::stream::unfold(Some(reading), next_served))
     }
 
-    async fn chunks(&self, route: &'static str, body: Vec<u8>, coding: Coding) -> Result<Chunks> {
+    async fn chunks(&self, route: &'static str, body: Vec<u8>) -> Result<Chunks> {
         let body = bytes::Bytes::from(body);
         self.answering(move |used| {
             let body = body.clone();
             async move {
                 let asked = self.read(self.http.post(self.url(route)), &used).await?;
-                let asked = coding.asked(asked.header(OUTCOMES_HEADER, "1"));
-                let response = asked.body(body).send().await?;
+                let asked = asked.header(OUTCOMES_HEADER, "1").body(body);
+                let response = asked.send().await?;
                 let status = response.status();
-                let chunks = coding.plain(response)?;
-                if status != StatusCode::OK {
-                    let body: Vec<bytes::Bytes> = chunks.try_collect().await?;
-                    return Err(unanswered(status, &body.concat()));
+                if let Some(coded) = response.headers().get(CONTENT_ENCODING) {
+                    return Err(misanswered(format!(
+                        "the node answered in the coding {coded:?}, which was not asked for"
+                    )));
                 }
-                Ok(chunks)
+                if status != StatusCode::OK {
+                    return Err(unanswered(status, &response.bytes().await?));
+                }
+                let chunks = response.bytes_stream().map_err(Error::from);
+                Ok(Box::pin(chunks) as Chunks)
             }
         })
         .await
     }
 }
 
-impl Coding {
-    fn asked(self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+impl Form {
+    fn route(self) -> &'static str {
         match self {
-            Coding::Plain => request,
-            Coding::Brotli => request.header(ACCEPT_ENCODING, BROTLI),
+            Form::Plain => route::BLOBS,
+            Form::Zstd => route::BLOBS_ZSTD,
         }
     }
 
-    fn plain(self, response: reqwest::Response) -> Result<Chunks> {
-        let coded = response.headers().get(CONTENT_ENCODING).cloned();
-        match (coded, self) {
-            (None, _) => Ok(Box::pin(response.bytes_stream().map_err(Error::from))),
-            (Some(coded), Coding::Brotli) if coded == BROTLI => {
-                let sent = response.bytes_stream().map_err(std::io::Error::other);
-                let mut plain = BrotliDecoder::new(StreamReader::new(sent));
-                plain.multiple_members(true);
-                let plain = ReaderStream::with_capacity(plain, HTTP2_DEFAULT_FRAME);
-                Ok(Box::pin(plain.map_err(undecoded)))
+    fn records(self, sent: Chunks) -> Result<Chunks> {
+        match self {
+            Form::Plain => Ok(sent),
+            Form::Zstd => {
+                let mut decoder = Decoder::new().map_err(Error::Io)?;
+                let records = sent.map(move |packed| unpacked(&mut decoder, &packed?));
+                Ok(Box::pin(records))
             }
-            (Some(coded), _) => Err(misanswered(format!(
-                "the node answered in the coding {coded:?}, which was not asked for"
-            ))),
         }
     }
 }
 
-fn undecoded(error: std::io::Error) -> Error {
-    match error.downcast::<reqwest::Error>() {
-        Ok(sent) => Error::Http(sent),
-        Err(error) => Error::Io(error),
+fn unpacked(decoder: &mut Decoder<'static>, packed: &[u8]) -> Result<bytes::Bytes> {
+    let mut left = InBuffer::around(packed);
+    let mut records = Vec::new();
+    loop {
+        records.reserve(zstd::zstd_safe::DCtx::out_size());
+        let (had, room) = (records.len(), records.capacity());
+        let mut out = OutBuffer::around_pos(&mut records, had);
+        decoder.run(&mut left, &mut out).map_err(Error::Io)?;
+        let drained = left.pos() == packed.len() && records.len() < room;
+        if drained {
+            return Ok(records.into());
+        }
     }
 }
 
@@ -202,7 +204,7 @@ impl Wanted {
 
 struct Reading {
     client: Client,
-    coding: Coding,
+    form: Form,
     left: VecDeque<Wanted>,
     got: Vec<u8>,
     answer: Option<Answer>,
@@ -247,12 +249,15 @@ impl Reading {
         let wanted = first.into_iter().chain(self.left.iter().skip(1).copied());
         let whole: Vec<BlobId> = wanted.clone().map_while(Wanted::whole).collect();
         let ranges: Vec<(BlobId, u64, u64)> = wanted.map_while(Wanted::range).collect();
-        let (route, body, asked) = match ranges.is_empty() {
-            true => (route::BLOBS, abi::encode(&whole), whole.len()),
-            false => (route::BLOBS_RANGES, abi::encode(&ranges), ranges.len()),
-        };
-        let chunks = self.client.chunks(route, body, self.coding).await?;
-        Answer::counted(chunks, asked).await
+        if ranges.is_empty() {
+            let sent = self.client.chunks(self.form.route(), abi::encode(&whole));
+            let records = self.form.records(sent.await?)?;
+            return Answer::counted(records, whole.len()).await;
+        }
+        let sent = self
+            .client
+            .chunks(route::BLOBS_RANGES, abi::encode(&ranges));
+        Answer::counted(sent.await?, ranges.len()).await
     }
 
     fn go_on(&mut self, part: &[u8], landed: usize, cut: Error) -> Result<()> {

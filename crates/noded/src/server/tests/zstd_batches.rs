@@ -83,6 +83,31 @@ async fn blob_records_decode_in_order_across_batches_with_missing_failed_and_rep
     assert_eq!(zstd::decode_all(packed.as_slice()).unwrap(), plain);
 }
 
+#[test]
+fn a_run_reads_many_small_blobs_and_ends_at_a_full_job_a_long_run_or_a_body_not_here() {
+    let ids: Vec<BlobId> = (0..100u8)
+        .map(|n| blob::id_of(abi::HashKind::Sha256, &[n]).unwrap())
+        .collect();
+    let of = |size: usize| move |_: &BlobId| Ok(Some(Read::Bytes(vec![7; size])));
+    let full = zstd::zstd_safe::CCtx::in_size();
+    assert_eq!(run_of(&ids, of(1)).len(), 64);
+    assert_eq!(run_of(&ids[..5], of(1)).len(), 5);
+    assert_eq!(run_of(&ids, of(full)).len(), 1);
+    assert_eq!(run_of(&ids, of(full.div_ceil(3))).len(), 3);
+    assert_eq!(run_of(&ids, |_| Ok(Some(Read::Unnamed))).len(), 64);
+    let elsewhere = ids[2];
+    let run = run_of(&ids, |id| {
+        let here = *id != elsewhere;
+        Ok(here.then(|| Read::Bytes(vec![7])))
+    });
+    assert_eq!(run.len(), 2);
+    assert!(run_of(&ids[2..], |_| Ok(None)).is_empty());
+    let broken = run_of(&ids[..2], |_| {
+        Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into())
+    });
+    assert!(broken.len() == 2 && broken.iter().all(Result::is_err));
+}
+
 #[tokio::test]
 async fn an_empty_stream_and_an_empty_blob_answer_both_finish() {
     let count = Bytes::copy_from_slice(&0u32.to_le_bytes());

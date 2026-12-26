@@ -473,10 +473,11 @@ enum Unit {
     Commit(i64, Oid),
 }
 
+/// What one tree names, each under the name it has there; the tree itself has none.
 #[derive(Default)]
 struct Expansion {
-    listed: Vec<Listed>,
-    trees: Vec<Pending>,
+    listed: Vec<(Vec<u8>, Listed)>,
+    trees: Vec<(Vec<u8>, Pending)>,
     rest: Option<Pending>,
 }
 
@@ -723,11 +724,12 @@ impl<'a, S: Objects + ?Sized> Page<'a, S> {
     fn expand_tree(&mut self, pending: &Pending) -> Result<()> {
         let room = self.most.saturating_sub(self.named()).max(1);
         let expansion = tree_expansion(self.store, pending, room)?;
-        for item in expansion.listed {
+        for (_, item) in expansion.listed {
             self.list(item.id, item.kind);
         }
         self.trees.extend(expansion.rest);
-        self.trees.extend(expansion.trees.into_iter().rev());
+        let trees = expansion.trees.into_iter().map(|(_, tree)| tree);
+        self.trees.extend(trees.rev());
         Ok(())
     }
 
@@ -1095,23 +1097,28 @@ impl ShallowListing {
 // trees `wanted` names, then `expand`s one level, until `is_done`.
 #[derive(Default)]
 pub struct Trees {
-    pending: Vec<Pending>,
+    pending: Vec<(Vec<u8>, Pending)>,
     expanded: BTreeSet<(Oid, Vec<Oid>)>,
     seen: BTreeSet<Oid>,
-    listed: Vec<Listed>,
+    listed: Vec<(Vec<u8>, Listed)>,
 }
 
 impl Trees {
     pub fn commit(&mut self, tree: Oid, parent_trees: Vec<Oid>) {
-        self.pending.push(Pending::of(tree, parent_trees));
+        let pending = Pending::of(tree, parent_trees);
+        self.pending.push((Vec::new(), pending));
     }
 
     pub fn tree(&mut self, tree: Oid) {
-        self.pending.push(Pending::of(tree, Vec::new()));
+        self.commit(tree, Vec::new());
     }
 
     pub fn is_done(&self) -> bool {
         self.pending.is_empty()
+    }
+
+    pub fn lists(&self, id: &Oid) -> bool {
+        self.seen.contains(id)
     }
 
     // The trees the next `expand` reads: each changed pending tree and those it is compared with.
@@ -1119,6 +1126,7 @@ impl Trees {
         let wanted: BTreeSet<Oid> = self
             .pending
             .iter()
+            .map(|(_, pending)| pending)
             .filter(|pending| !pending.against.contains(&pending.tree))
             .flat_map(|pending| {
                 std::iter::once(pending.tree).chain(pending.against.iter().copied())
@@ -1130,7 +1138,7 @@ impl Trees {
     // One level: each pending tree's entries that no tree it is compared with holds are listed,
     // and its changed subtrees are pending next.
     pub fn expand<S: Objects + ?Sized>(&mut self, store: &S) -> Result<()> {
-        for pending in std::mem::take(&mut self.pending) {
+        for (path, pending) in std::mem::take(&mut self.pending) {
             let first = self
                 .expanded
                 .insert((pending.tree, pending.against.clone()));
@@ -1138,19 +1146,27 @@ impl Trees {
                 continue;
             }
             let expansion = tree_expansion(store, &pending, usize::MAX)?;
-            for item in expansion.listed {
+            for (name, item) in expansion.listed {
                 if self.seen.insert(item.id) {
-                    self.listed.push(item);
+                    self.listed.push((beneath(&path, &name), item));
                 }
             }
-            self.pending.extend(expansion.trees);
+            for (name, tree) in expansion.trees {
+                self.pending.push((beneath(&path, &name), tree));
+            }
         }
         Ok(())
     }
 
-    pub fn into_listed(self) -> Vec<Listed> {
-        self.listed
+    pub fn listed_by_path(mut self) -> Vec<Listed> {
+        self.listed.sort_by(|(one, _), (other, _)| one.cmp(other));
+        self.listed.into_iter().map(|(_, item)| item).collect()
     }
+}
+
+fn beneath(path: &[u8], name: &[u8]) -> Vec<u8> {
+    let parts = [path, name].into_iter().filter(|part| !part.is_empty());
+    parts.collect::<Vec<_>>().join(&b'/')
 }
 
 fn tree_expansion<S: Objects + ?Sized>(
@@ -1170,10 +1186,11 @@ fn tree_expansion<S: Objects + ?Sized>(
     }
     let mut expansion = Expansion::default();
     if fresh {
-        expansion.listed.push(Listed {
+        let itself = Listed {
             id: pending.tree,
             kind: Kind::Tree,
-        });
+        };
+        expansion.listed.push((Vec::new(), itself));
     }
     for (at, entry) in tree.entries.into_iter().enumerate().skip(pending.from) {
         let named = expansion.listed.len() + expansion.trees.len();
@@ -1197,10 +1214,11 @@ fn tree_expansion<S: Objects + ?Sized>(
             continue;
         }
         if !entry.mode.is_directory() {
-            expansion.listed.push(Listed {
+            let file = Listed {
                 id: entry.id,
                 kind: Kind::Blob,
-            });
+            };
+            expansion.listed.push((entry.name, file));
             continue;
         }
         let against = against
@@ -1213,7 +1231,8 @@ fn tree_expansion<S: Objects + ?Sized>(
                     .map(|old| old.id)
             })
             .collect();
-        expansion.trees.push(Pending::of(entry.id, against));
+        let tree = Pending::of(entry.id, against);
+        expansion.trees.push((entry.name, tree));
     }
     Ok(expansion)
 }

@@ -61,9 +61,9 @@ pub fn upload_pack(
                     .and_then(|fetched| {
                         let ask =
                             |query: Query| runtime.block_on(node.told(&remote.program, &query));
-                        let planned = stored(&remote.repo, repo.hash.into(), &fetched, ask)?;
+                        let planned = stored(&remote.repo, repo.hash.into(), fetched, ask)?;
                         let loose = planned.blob_ids();
-                        progress.counted(loose.len());
+                        progress.counted(planned.objects(), loose.len());
                         let mut answer = runtime.block_on(node.read(&loose))?;
                         let (send, mut arrived) = mpsc::channel(1);
                         runtime.spawn(async move {
@@ -75,14 +75,7 @@ pub fn upload_pack(
                         });
                         let framed = std::iter::from_fn(|| arrived.blocking_recv())
                             .inspect(|read| progress.read(read));
-                        packed(
-                            repo.hash.into(),
-                            &command,
-                            &fetched,
-                            planned,
-                            framed,
-                            &mut sink,
-                        )
+                        packed(repo.hash.into(), &command, planned, framed, &mut sink)
                     });
                 progress.done();
                 written.map_err(io)?;
@@ -130,7 +123,7 @@ fn refusal(answering: bool, why: &str) -> Vec<u8> {
 struct Progress<W> {
     shown: Option<W>,
     pages: u64,
-    objects: usize,
+    asked: usize,
     read: u64,
     bytes: u64,
 }
@@ -140,7 +133,7 @@ impl<W: Write> Progress<W> {
         Self {
             shown: (!command.no_progress).then_some(terminal),
             pages: 0,
-            objects: 0,
+            asked: 0,
             read: 0,
             bytes: 0,
         }
@@ -160,8 +153,8 @@ impl<W: Write> Progress<W> {
         );
     }
 
-    fn counted(&mut self, objects: usize) {
-        self.objects = objects;
+    fn counted(&mut self, objects: usize, asked: usize) {
+        self.asked = asked;
         Self::show(
             &mut self.shown,
             format_args!(
@@ -181,7 +174,7 @@ impl<W: Write> Progress<W> {
             format_args!(
                 "\rduck: read {}/{} objects ({} KiB)",
                 self.read,
-                self.objects,
+                self.asked,
                 self.bytes >> 10
             ),
         );
@@ -220,7 +213,7 @@ mod tests {
         let mut terminal = Vec::new();
         let mut progress = Progress::of(command, &mut terminal);
         progress.listed();
-        progress.counted(1);
+        progress.counted(3, 1);
         progress.read(&Ok(Some(vec![0; 2048])));
         progress.done();
         String::from_utf8(terminal).unwrap()
@@ -235,7 +228,7 @@ mod tests {
         assert_eq!(shown_for(&quiet), "");
         assert_eq!(
             shown_for(&Fetch::default()),
-            "\rduck: listing objects, page 1\rduck: listed 1 objects in 1 pages, done.\n\rduck: read 1/1 objects (2 KiB), done.\n"
+            "\rduck: listing objects, page 1\rduck: listed 3 objects in 1 pages, done.\n\rduck: read 1/1 objects (2 KiB), done.\n"
         );
     }
 

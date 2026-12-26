@@ -968,6 +968,7 @@ async fn blobs_ranges<E: Context>(
 }
 
 /// What a read of a blob asks for: its framed bytes, or a range of its body.
+#[derive(Clone)]
 enum Part {
     Framed,
     Range {
@@ -978,16 +979,16 @@ enum Part {
 }
 
 impl Part {
-    fn held(self, store: &blob::Blobs, id: &BlobId) -> crate::Result<Option<Vec<u8>>> {
+    fn held(&self, store: &blob::Blobs, id: &BlobId) -> crate::Result<Option<Vec<u8>>> {
         let (offset, len, kept) = match self {
             Part::Framed => return Ok(store.framed_once(id)?),
-            Part::Range { offset, len, kept } => (offset, len, kept),
+            Part::Range { offset, len, kept } => (*offset, *len, kept),
         };
         let Some(header) = store.stat(id)? else {
             return Ok(None);
         };
         within(header.len, offset, len)?;
-        Ok(store.read(id, offset, len, &kept)?)
+        Ok(store.read(id, offset, len, kept)?)
     }
 
     fn of(self, framed: Vec<u8>) -> crate::Result<Option<Vec<u8>>> {
@@ -1022,15 +1023,61 @@ fn pieces<E: Context>(
     records: Records,
 ) -> impl futures::Stream<Item = crate::Result<Vec<Bytes>>> + Send + 'static {
     let count = Bytes::copy_from_slice(&(ids.len() as u32).to_le_bytes());
-    let reads = futures::stream::iter(ids).then(move |id| {
-        let (ctx, view) = (ctx.clone(), view.clone());
+    let ids: Arc<[BlobId]> = ids.into();
+    let reads = futures::stream::try_unfold(0, move |from| {
+        let (ctx, view, ids) = (ctx.clone(), view.clone(), ids.clone());
         async move {
-            Ok(encoded(
-                records.of(outcome(id, served(&ctx, &view, id).await)?),
-            ))
+            let Some(&first) = ids.get(from) else {
+                return Ok(None);
+            };
+            let run = match held_from(&ctx, &view, &ids, from).await {
+                Err(crate::Error::Full) => return Err(crate::Error::Full),
+                Ok(run) if !run.is_empty() => run,
+                _ => vec![served(&ctx, &view, first).await],
+            };
+            let next = from + run.len();
+            let mut piece = Vec::with_capacity(2 * run.len());
+            for (&id, read) in ids[from..next].iter().zip(run) {
+                piece.extend(encoded(records.of(outcome(id, read)?)));
+            }
+            Ok(Some((piece, next)))
         }
     });
     futures::stream::once(async move { Ok(vec![count]) }).chain(reads)
+}
+
+async fn held_from<E: Context>(
+    ctx: &Ctx<E>,
+    view: &Arc<View<E>>,
+    ids: &Arc<[BlobId]>,
+    from: usize,
+) -> crate::Result<Vec<crate::Result<Read>>> {
+    let (at, view, ids) = (ctx.clone(), view.clone(), ids.clone());
+    let reading = move || run_of(&ids[from..], |id| held(&at, &view, id, &Part::Framed));
+    ctx.asker().offload(reading).await
+}
+
+fn run_of(
+    ids: &[BlobId],
+    mut held: impl FnMut(&BlobId) -> crate::Result<Option<Read>>,
+) -> Vec<crate::Result<Read>> {
+    const MOST_IN_ONE_TURN: usize = 64;
+    let compressor_job = zstd::zstd_safe::CCtx::in_size();
+    let mut bytes = 0;
+    let mut run = Vec::new();
+    for id in ids.iter().take(MOST_IN_ONE_TURN) {
+        let Some(read) = held(id).transpose() else {
+            break;
+        };
+        if let Ok(Read::Bytes(framed)) = &read {
+            bytes += framed.len();
+        }
+        run.push(read);
+        if bytes >= compressor_job {
+            break;
+        }
+    }
+    run
 }
 
 struct Compressor {
@@ -1180,34 +1227,47 @@ async fn served<E: Context>(ctx: &Ctx<E>, view: &Arc<View<E>>, id: BlobId) -> cr
     served_part(ctx, view, id, Part::Framed).await
 }
 
+fn held<E: Context>(
+    ctx: &Ctx<E>,
+    view: &View<E>,
+    id: &BlobId,
+    part: &Part,
+) -> crate::Result<Option<Read>> {
+    let source = view.source();
+    let readable = tokio::runtime::Handle::current().block_on(source.readable(id, ctx.now()))?;
+    let store = ctx.blobs().store();
+    let retained = store.retention().kept(id)?;
+    let unserved = !readable && !retained && !ctx.blobs().opened(id);
+    if unserved {
+        return Ok(Some(Read::Unnamed));
+    }
+    if !store.has(id)? {
+        return Ok(None);
+    }
+    let read = part.held(store, id)?;
+    Ok(Some(read.map_or(Read::Unnamed, Read::Bytes)))
+}
+
 async fn served_part<E: Context>(
     ctx: &Ctx<E>,
     view: &Arc<View<E>>,
     id: BlobId,
     part: Part,
 ) -> crate::Result<Read> {
-    let view = view.clone();
-    let now = ctx.now();
-    let readable = ctx.asker().offload(move || {
-        tokio::runtime::Handle::current().block_on(view.source().readable(&id, now))
-    });
-    let readable = readable.await??;
+    let (at, view, of) = (ctx.clone(), view.clone(), part.clone());
+    let here = ctx.asker().offload(move || held(&at, &view, &id, &of));
+    if let Some(read) = here.await?? {
+        return Ok(read);
+    }
+    match ctx.blobs().stored(id).await {
+        Ok(Some(framed)) => return Ok(part.of(framed)?.map_or(Read::Unnamed, Read::Bytes)),
+        Ok(None) => {}
+        Err(refusal) => return Ok(Read::Unstored(refusal)),
+    }
+    if !ctx.blobs().seek(id).await {
+        return Ok(Read::Fetching);
+    }
     let store = ctx.blobs().store().clone();
-    let retained = store.retention().kept(&id)?;
-    let unserved = !readable && !retained && !ctx.blobs().opened(&id);
-    if unserved {
-        return Ok(Read::Unnamed);
-    }
-    if !store.has(&id)? {
-        match ctx.blobs().stored(id).await {
-            Ok(Some(framed)) => return Ok(part.of(framed)?.map_or(Read::Unnamed, Read::Bytes)),
-            Ok(None) => {}
-            Err(refusal) => return Ok(Read::Unstored(refusal)),
-        }
-        if !ctx.blobs().seek(id).await {
-            return Ok(Read::Fetching);
-        }
-    }
     let read = ctx
         .asker()
         .offload(move || part.held(&store, &id))

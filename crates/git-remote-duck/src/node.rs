@@ -198,7 +198,7 @@ impl Node {
     }
 
     pub async fn read(&self, ids: &[BlobId]) -> Result<Streamed, Failure> {
-        let answer = self.client.blob_stream_in_brotli(ids.to_vec()).await;
+        let answer = self.client.blob_stream_in_zstd(ids.to_vec()).await;
         Ok(Streamed {
             answer: answer.map_err(failure)?.boxed(),
             asked: ids.len(),
@@ -402,24 +402,18 @@ pub fn reader_key() -> Arc<dyn Signer> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reqwest::header::{ACCEPT_ENCODING, CONTENT_ENCODING};
+    use reqwest::header::CONTENT_ENCODING;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-    const BROTLI: &str = "br";
-
-    async fn packed(plain: &[u8]) -> Vec<u8> {
-        let mut packed = Vec::new();
-        let mut encoder = async_compression::tokio::bufread::BrotliEncoder::new(plain);
-        encoder.read_to_end(&mut packed).await.unwrap();
-        packed
+    fn packed(plain: &[u8]) -> Vec<u8> {
+        zstd::encode_all(plain, zstd::DEFAULT_COMPRESSION_LEVEL).unwrap()
     }
 
     fn served(coding: Option<&'static str>, answer: Vec<u8>) -> String {
         use axum::response::IntoResponse as _;
         let router = axum::Router::new().route(
-            node_client::wire::route::BLOBS,
-            axum::routing::post(move |headers: axum::http::HeaderMap| async move {
-                assert_eq!(headers[ACCEPT_ENCODING], BROTLI);
+            node_client::wire::route::BLOBS_ZSTD,
+            axum::routing::post(move || async move {
                 match coding {
                     Some(coding) => ([(CONTENT_ENCODING, coding)], answer).into_response(),
                     None => answer.into_response(),
@@ -437,7 +431,7 @@ mod tests {
     }
 
     #[test]
-    fn blobs_read_the_same_from_a_node_that_codes_its_answer_and_one_that_does_not() {
+    fn blobs_are_read_from_the_node_s_zstd_answer() {
         let blobs: Vec<Option<Vec<u8>>> = vec![
             Some(b"blob 2\0ab".to_vec()),
             None,
@@ -447,17 +441,15 @@ mod tests {
         let ids: Vec<BlobId> = (0..blobs.len() as u8)
             .map(|n| blob::id_of(abi::HashKind::Sha256, &[n]).unwrap())
             .collect();
-        let plain = abi::encode(&blobs);
         runtime().block_on(async {
-            let node = node_at(served(None, plain.clone()));
+            let answer = packed(&abi::encode(&blobs));
+            let node = node_at(served(None, answer.clone()));
             assert_eq!(node.read_all(&ids).await.unwrap(), blobs);
-            let node = node_at(served(Some(BROTLI), packed(&plain).await));
-            assert_eq!(node.read_all(&ids).await.unwrap(), blobs);
-            let node = node_at(served(Some("zstd"), plain));
+            let node = node_at(served(Some("br"), answer));
             let Err(Failure::Host(said)) = node.read_all(&ids).await else {
                 panic!("a coding nobody asked for is not read as blobs");
             };
-            assert!(said.contains("zstd"), "{said}");
+            assert!(said.contains("br"), "{said}");
         });
     }
 
@@ -467,17 +459,18 @@ mod tests {
         let mut head = abi::encode(&3u32);
         head.extend(abi::encode(&Served::Held(b"blob 2\0ab".to_vec())));
         head.extend(abi::encode(&Served::Failed(failed.clone())));
+        let (head, nothing) = (packed(&head), packed(&abi::encode(&1u32)));
         let ids: Vec<BlobId> = (0..3u8)
             .map(|n| blob::id_of(abi::HashKind::Sha256, &[n]).unwrap())
             .collect();
         let asked_again = ids[2];
         runtime().block_on(async {
             let base = cut_after(move |nth, asked| match nth {
-                0 => ("", head.clone()),
+                0 => head.clone(),
                 _ => {
                     let left: Vec<BlobId> = abi::decode(asked).unwrap();
                     assert_eq!(left, vec![asked_again]);
-                    ("", abi::encode(&1u32))
+                    nothing.clone()
                 }
             });
             let node = node_at(base.await);
@@ -497,7 +490,7 @@ mod tests {
     }
 
     #[test]
-    fn a_coded_answer_cut_midway_is_gone_on_from_the_plain_bytes_it_gave() {
+    fn a_zstd_answer_cut_midway_is_gone_on_from_the_plain_bytes_it_gave() {
         let mut state = 1u32;
         let body: Vec<u8> = std::iter::repeat_with(|| {
             state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -509,10 +502,10 @@ mod tests {
         let id = blob::id_of(abi::HashKind::Sha256, &framed).unwrap();
         runtime().block_on(async {
             let whole = abi::encode(&vec![Served::Held(framed.clone())]);
-            let mut coded = packed(&whole).await;
-            coded.truncate(coded.len() / 2);
+            let mut cut = packed(&whole);
+            cut.truncate(cut.len() / 2);
             let base = cut_after(move |nth, asked| match nth {
-                0 => ("content-encoding: br\r\n", coded.clone()),
+                0 => cut.clone(),
                 _ => {
                     let left: Vec<(BlobId, u64, u64)> = abi::decode(asked).unwrap();
                     let [(of, offset, len)] = left[..] else {
@@ -523,7 +516,7 @@ mod tests {
                     let mut rest = abi::encode(&1u32);
                     rest.push(1);
                     rest.extend_from_slice(&body[offset as usize..]);
-                    ("", rest)
+                    rest
                 }
             });
             let read = node_at(base.await).read_all(&[id]).await.unwrap();
@@ -531,21 +524,18 @@ mod tests {
         });
     }
 
-    async fn cut_after(
-        mut answer: impl FnMut(usize, &[u8]) -> (&'static str, Vec<u8>) + Send + 'static,
-    ) -> String {
+    async fn cut_after(mut answer: impl FnMut(usize, &[u8]) -> Vec<u8> + Send + 'static) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move {
             for nth in 0.. {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let asked = asked_outcomes(&mut stream).await;
-                let (header, bytes) = answer(nth, &asked);
+                let bytes = answer(nth, &asked);
                 let size = bytes.len();
-                let mut sent = format!(
-                    "HTTP/1.1 200 OK\r\n{header}transfer-encoding: chunked\r\n\r\n{size:x}\r\n"
-                )
-                .into_bytes();
+                let mut sent =
+                    format!("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n{size:x}\r\n")
+                        .into_bytes();
                 sent.extend(bytes);
                 sent.extend(b"\r\n");
                 stream.write_all(&sent).await.unwrap();

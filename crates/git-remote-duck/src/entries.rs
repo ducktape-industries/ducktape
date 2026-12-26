@@ -1,5 +1,6 @@
 // How Forge stores the objects a fetch sends: `Entries` names each one loose (the node serves its
-// blob) or packed (its pack entry's bytes, a delta naming its base).
+// blob) or packed (its pack entry's bytes, a delta naming its base). A loose one the listing read is
+// spooled as it is read, so nothing is asked of the node twice.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -8,6 +9,7 @@ use std::io::{BufReader, BufWriter, Seek, Write};
 use abi::{BlobId, HashKind};
 use gitcore::pack::Stored;
 use gitcore::walk::Listed;
+use gitcore::wire::upload::ShallowInfo;
 use gitcore::{Kind, MemoryObjects, Objects, Oid};
 
 use crate::Failure;
@@ -188,6 +190,46 @@ where
     }
 }
 
+/// Entries of the pack to come, in a file.
+pub struct Spool {
+    file: BufWriter<File>,
+    lens: Vec<usize>,
+    read: BTreeSet<Oid>,
+}
+
+impl Spool {
+    pub fn new() -> Result<Spool, Failure> {
+        Ok(Spool {
+            file: BufWriter::new(tempfile::tempfile().map_err(spooled)?),
+            lens: Vec::new(),
+            read: BTreeSet::new(),
+        })
+    }
+
+    pub fn keep(&mut self, store: &MemoryObjects, id: Oid) -> Result<(), Failure> {
+        let again = !self.read.insert(id);
+        if again {
+            return Ok(());
+        }
+        let object = store.get(&id).ok().flatten();
+        let object = object.ok_or_else(|| Failure::Host(format!("{id} was not read")))?;
+        self.push(&gitcore::pack::entry(object.kind, &object.body))
+    }
+
+    fn push(&mut self, entry: &[u8]) -> Result<(), Failure> {
+        self.file.write_all(entry).map_err(spooled)?;
+        self.lens.push(entry.len());
+        Ok(())
+    }
+
+    fn rewound(self) -> Result<(BufReader<File>, Vec<usize>), Failure> {
+        let file = self.file.into_inner();
+        let mut file = file.map_err(|error| spooled(error.into_error()))?;
+        file.rewind().map_err(spooled)?;
+        Ok((BufReader::new(file), self.lens))
+    }
+}
+
 type Packed = (Kind, Option<Oid>, Vec<u8>);
 
 pub fn held<A, R>(
@@ -195,7 +237,7 @@ pub fn held<A, R>(
     ids: &[Oid],
     storage: &mut Storage<A>,
     read: &mut R,
-) -> Result<(), Failure>
+) -> Result<Vec<Oid>, Failure>
 where
     A: FnMut(Query) -> Result<Reply, Failure>,
     R: FnMut(&[BlobId]) -> Result<Vec<Option<Vec<u8>>>, Failure>,
@@ -258,7 +300,7 @@ where
             }
         }
     }
-    Ok(())
+    Ok(loose)
 }
 
 fn object(
@@ -322,12 +364,17 @@ where
 }
 
 pub struct Planned {
+    pub(crate) boundary: ShallowInfo,
     pub(crate) spool: BufReader<File>,
-    pub(crate) packed: Vec<usize>,
+    pub(crate) spooled: Vec<usize>,
     pub(crate) loose: Vec<(Oid, Option<Kind>)>,
 }
 
 impl Planned {
+    pub fn objects(&self) -> usize {
+        self.spooled.len() + self.loose.len()
+    }
+
     pub fn blob_ids(&self) -> Vec<BlobId> {
         self.loose.iter().map(|(id, _)| blob_id_of(id)).collect()
     }
@@ -337,16 +384,23 @@ fn spooled(error: std::io::Error) -> Failure {
     Failure::Host(format!("spooling the packed entries: {error}"))
 }
 
-pub fn planned<A>(storage: &mut Storage<A>, listed: &[Listed]) -> Result<Planned, Failure>
+pub fn planned<A>(
+    storage: &mut Storage<A>,
+    listed: &[Listed],
+    boundary: ShallowInfo,
+    mut spool: Spool,
+) -> Result<Planned, Failure>
 where
     A: FnMut(Query) -> Result<Reply, Failure>,
 {
     let hash = git_hash(storage.hash());
     let named: BTreeMap<Oid, Kind> = listed.iter().map(|item| (item.id, item.kind)).collect();
     let mut sent: BTreeSet<Oid> = named.keys().copied().collect();
-    let mut asking: Vec<Oid> = listed.iter().map(|item| item.id).collect();
-    let mut spool = BufWriter::new(tempfile::tempfile().map_err(spooled)?);
-    let mut packed = Vec::new();
+    let mut asking: Vec<Oid> = listed
+        .iter()
+        .map(|item| item.id)
+        .filter(|id| !spool.read.contains(id))
+        .collect();
     let mut loose = Vec::new();
     while !asking.is_empty() {
         let mut bases = Vec::new();
@@ -363,8 +417,7 @@ where
                     }
                     let entry = gitcore::pack::standalone(&bytes, hash, base.as_ref())
                         .map_err(|error| Failure::Host(format!("{id}'s pack entry: {error}")))?;
-                    spool.write_all(&entry).map_err(spooled)?;
-                    packed.push(entry.len());
+                    spool.push(&entry)?;
                     bases.extend(base.filter(|base| sent.insert(*base)));
                 }
             }
@@ -372,13 +425,11 @@ where
         })?;
         asking = bases;
     }
-    let mut spool = spool
-        .into_inner()
-        .map_err(|error| spooled(error.into_error()))?;
-    spool.rewind().map_err(spooled)?;
+    let (spool, spooled) = spool.rewound()?;
     Ok(Planned {
-        spool: BufReader::new(spool),
-        packed,
+        boundary,
+        spool,
+        spooled,
         loose,
     })
 }

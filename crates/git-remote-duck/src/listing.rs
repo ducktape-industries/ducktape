@@ -1,6 +1,6 @@
-// A git fetch answered from forge and a node's blobs: forge lists the commits (History, or Shallow
-// for a depth), which it holds without their parents (Boundaries) and how each object is stored
-// (Entries); packed entries go as stored, loose ones as the node's bytes arrive.
+// A git fetch answered from forge, which lists the commits (History, or Shallow for a depth) and how
+// each object is stored (Entries), and from a node's blobs. The pack holds what the listing read
+// first, then packed entries as stored, then the other loose ones as the node's bytes arrive.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -14,12 +14,13 @@ use gitcore::wire::upload::{Fetch, ShallowInfo, respond_shallow};
 use gitcore::{Commit, Error as GitError, Kind, MemoryObjects, Objects, Oid};
 
 use crate::Failure;
-use crate::entries::{Storage, held, planned};
+use crate::entries::{Spool, Storage, held, planned};
 use crate::forge::{self, DeepWalk, Query, Reply, git_hash};
 
 pub struct Fetched {
     pub listed: Vec<Listed>,
     pub boundary: ShallowInfo,
+    pub spool: Spool,
 }
 
 pub fn listed<A, R>(
@@ -46,19 +47,13 @@ where
         listing.receive(closed(hash, ask(query)?)?);
     }
     let mut storage = Storage::new(repo, hash, &mut ask);
-    let (listed, shallow) = with_trees(
+    with_trees(
         &mut storage,
         listing.into_listed(),
+        ShallowInfo::default(),
         &BTreeSet::new(),
         &mut read,
-    )?;
-    Ok(Fetched {
-        listed,
-        boundary: ShallowInfo {
-            shallow,
-            unshallow: Vec::new(),
-        },
-    })
+    )
 }
 
 fn shallow<A, R>(
@@ -85,7 +80,7 @@ where
         };
         listing.receive(deepened(hash, ask(query)?)?);
     }
-    let mut boundary = ShallowInfo {
+    let boundary = ShallowInfo {
         shallow: listing.shallow().to_vec(),
         unshallow: listing.unshallow().to_vec(),
     };
@@ -96,9 +91,13 @@ where
         .copied()
         .collect();
     let mut storage = Storage::new(repo, hash, &mut ask);
-    let (listed, held_shallow) = with_trees(&mut storage, listing.into_listed(), &cut, &mut read)?;
-    boundary.shallow.extend(held_shallow);
-    Ok(Fetched { listed, boundary })
+    with_trees(
+        &mut storage,
+        listing.into_listed(),
+        boundary,
+        &cut,
+        &mut read,
+    )
 }
 
 fn deep_walk(deep: Deep) -> DeepWalk {
@@ -174,10 +173,11 @@ fn deepened(hash: HashKind, reply: Reply) -> Result<Deepened, Failure> {
 
 fn with_trees<A, R>(
     storage: &mut Storage<A>,
-    listed: Vec<Listed>,
+    mut listed: Vec<Listed>,
+    mut boundary: ShallowInfo,
     cut: &BTreeSet<Oid>,
     read: &mut R,
-) -> Result<(Vec<Listed>, Vec<Oid>), Failure>
+) -> Result<Fetched, Failure>
 where
     A: FnMut(Query) -> Result<Reply, Failure>,
     R: FnMut(&[BlobId]) -> Result<Vec<Option<Vec<u8>>>, Failure>,
@@ -189,8 +189,12 @@ where
         .filter(|item| item.kind == Kind::Commit)
         .map(|item| item.id)
         .collect();
-    held(&mut commits, &ids, storage, read)?;
+    let loose = held(&mut commits, &ids, storage, read)?;
     let listed_commits: BTreeSet<Oid> = ids.iter().copied().collect();
+    let mut spool = Spool::new()?;
+    for id in loose.iter().filter(|id| listed_commits.contains(id)) {
+        spool.keep(&commits, *id)?;
+    }
     let mut unlisted_parents = Vec::new();
     for id in ids.iter().filter(|id| !cut.contains(id)) {
         let parents = parsed(&commits, id)?.parents;
@@ -233,14 +237,21 @@ where
     }
     while !trees.is_done() {
         let mut level = MemoryObjects::new(git_hash(hash));
-        held(&mut level, &trees.wanted(), storage, read)?;
+        let loose = held(&mut level, &trees.wanted(), storage, read)?;
         trees
             .expand(&level)
             .map_err(|error| Failure::Host(format!("the trees: {error}")))?;
+        for id in loose.iter().filter(|id| trees.lists(id)) {
+            spool.keep(&level, *id)?;
+        }
     }
-    let mut all = listed;
-    all.extend(trees.into_listed());
-    Ok((all, boundaries.into_iter().collect()))
+    listed.extend(trees.listed_by_path());
+    boundary.shallow.extend(boundaries);
+    Ok(Fetched {
+        listed,
+        boundary,
+        spool,
+    })
 }
 
 fn parsed(store: &MemoryObjects, id: &Oid) -> Result<Commit, Failure> {
@@ -272,13 +283,19 @@ pub use crate::entries::Planned;
 pub fn stored<A>(
     repo: &str,
     hash: HashKind,
-    fetched: &Fetched,
+    fetched: Fetched,
     mut ask: A,
 ) -> Result<Planned, Failure>
 where
     A: FnMut(Query) -> Result<Reply, Failure>,
 {
-    planned(&mut Storage::new(repo, hash, &mut ask), &fetched.listed)
+    let Fetched {
+        listed,
+        boundary,
+        spool,
+    } = fetched;
+    let mut storage = Storage::new(repo, hash, &mut ask);
+    planned(&mut storage, &listed, boundary, spool)
 }
 
 type Arrived = (usize, Result<Option<Vec<u8>>, Failure>);
@@ -287,7 +304,6 @@ type Made = (usize, Result<Vec<u8>, Failure>);
 pub fn packed<I>(
     hash: HashKind,
     command: &Fetch,
-    fetched: &Fetched,
     planned: Planned,
     framed: I,
     sink: &mut dyn FnMut(&[u8]),
@@ -297,8 +313,9 @@ where
 {
     let cores = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
     let Planned {
+        boundary,
         spool,
-        packed,
+        spooled,
         loose,
     } = planned;
     let loose = &loose;
@@ -332,14 +349,14 @@ where
         drop((made, queued));
         let mut entries = Entries {
             spool,
-            spooled: packed.into_iter(),
+            spooled: spooled.into_iter(),
             asked: loose.len(),
             done,
             waiting: BTreeMap::new(),
             next: 0,
             failure: None,
         };
-        let written = respond_shallow(command, &fetched.boundary, &mut entries, sink);
+        let written = respond_shallow(command, &boundary, &mut entries, sink);
         let Entries { failure, .. } = entries;
         if let Some(failure) = failure {
             return Err(failure);
@@ -541,6 +558,15 @@ mod tests {
             .collect()
     }
 
+    fn arriving(
+        planned: &Planned,
+        framed: &BTreeMap<BlobId, Vec<u8>>,
+    ) -> impl Iterator<Item = Result<Option<Vec<u8>>, Failure>> + Send + use<> {
+        let asked = planned.blob_ids();
+        let blobs: Vec<_> = asked.iter().map(|id| Ok(framed.get(id).cloned())).collect();
+        blobs.into_iter()
+    }
+
     fn ids(fetched: &Fetched) -> BTreeSet<Oid> {
         fetched.listed.iter().map(|item| item.id).collect()
     }
@@ -684,20 +710,9 @@ mod tests {
         assert_eq!(fetched.boundary.shallow, vec![merge]);
         let mut response = Vec::new();
         let mut sink = |chunk: &[u8]| response.extend_from_slice(chunk);
-        let planned = stored("p", HashKind::Sha1, &fetched, |r| answered(&seed, r)).unwrap();
-        let arriving = planned
-            .blob_ids()
-            .into_iter()
-            .map(|id| Ok(framed.get(&id).cloned()));
-        packed(
-            HashKind::Sha1,
-            &fetch,
-            &fetched,
-            planned,
-            arriving,
-            &mut sink,
-        )
-        .unwrap();
+        let planned = stored("p", HashKind::Sha1, fetched, |r| answered(&seed, r)).unwrap();
+        let arriving = arriving(&planned, &framed);
+        packed(HashKind::Sha1, &fetch, planned, arriving, &mut sink).unwrap();
         let text = String::from_utf8_lossy(&response);
         let info = text.find("shallow-info").expect("a shallow-info section");
         assert!(text[info..].contains(&format!("shallow {merge}")));
@@ -761,20 +776,9 @@ mod tests {
         assert_eq!(boundary, BTreeSet::from([left, right]));
         let mut response = Vec::new();
         let mut sink = |chunk: &[u8]| response.extend_from_slice(chunk);
-        let planned = stored("p", HashKind::Sha1, &one, |r| answered(&store, r)).unwrap();
-        let arriving = planned
-            .blob_ids()
-            .into_iter()
-            .map(|id| Ok(framed.get(&id).cloned()));
-        packed(
-            HashKind::Sha1,
-            &one_deep,
-            &one,
-            planned,
-            arriving,
-            &mut sink,
-        )
-        .unwrap();
+        let planned = stored("p", HashKind::Sha1, one, |r| answered(&store, r)).unwrap();
+        let arriving = arriving(&planned, &framed);
+        packed(HashKind::Sha1, &one_deep, planned, arriving, &mut sink).unwrap();
         let text = String::from_utf8_lossy(&response);
         let info = text.find("shallow-info").expect("a shallow-info section");
         assert!(text[info..].contains(&format!("shallow {merge}")));
@@ -782,63 +786,67 @@ mod tests {
     }
 
     #[test]
-    fn a_pack_is_written_in_listed_order_as_blobs_arrive_and_a_short_answer_fails_it() {
+    fn a_fetch_asks_the_node_for_each_object_once_and_for_the_versions_of_a_file_together() {
+        let mut store = MemoryObjects::new(Hash::Sha1);
+        let [_, _, _, merge] = history_of(&mut store);
+        let framed = framed_of(&store);
+        let mut read = Vec::new();
+        let reading = |ids: &[BlobId]| {
+            read.extend_from_slice(ids);
+            Ok(ids.iter().map(|id| framed.get(id).cloned()).collect())
+        };
+        let fetch = fetch_of(&[merge], &[], None);
+        let ask = |r| answered(&store, r);
+        let fetched = listed("p", HashKind::Sha1, &fetch, ask, reading).unwrap();
+        let expected = ids(&fetched);
+        let planned = stored("p", HashKind::Sha1, fetched, ask).unwrap();
+        assert_eq!(planned.objects(), expected.len());
+        let [a, b, c, d] = ["a\n", "b\n", "c\n", "d\n"]
+            .map(|text| store.put(Kind::Blob, text.as_bytes()).unwrap());
+        let newest_of_a_first = [d, a, b, c].map(|id| forge::blob_id_of(&id));
+        assert_eq!(planned.blob_ids(), newest_of_a_first);
+        read.extend(planned.blob_ids());
+        let once: BTreeSet<BlobId> = read.iter().copied().collect();
+        assert_eq!(once.len(), read.len());
+        let arriving = arriving(&planned, &framed);
+        let mut response = Vec::new();
+        let mut sink = |chunk: &[u8]| response.extend_from_slice(chunk);
+        packed(HashKind::Sha1, &fetch, planned, arriving, &mut sink).unwrap();
+        let limits = gitcore::pack::Limits::generous();
+        let sent =
+            gitcore::pack::index(&pack_of(&response), Hash::Sha1, &limits, |_| Ok(None)).unwrap();
+        let sent: BTreeSet<Oid> = sent.iter().map(|entry| entry.id).collect();
+        assert_eq!(sent, expected);
+    }
+
+    #[test]
+    fn an_answer_that_stops_short_or_breaks_fails_the_pack() {
         let mut store = MemoryObjects::new(Hash::Sha1);
         let [_, _, _, merge] = history_of(&mut store);
         let framed = framed_of(&store);
         let read = |ids: &[BlobId]| Ok(ids.iter().map(|id| framed.get(id).cloned()).collect());
         let fetch = fetch_of(&[merge], &[], None);
-        let fetched = listed("p", HashKind::Sha1, &fetch, |r| answered(&store, r), read).unwrap();
-        let planned = || stored("p", HashKind::Sha1, &fetched, |r| answered(&store, r)).unwrap();
-        let arriving = || {
-            planned()
-                .blob_ids()
-                .into_iter()
-                .map(|id| Ok(framed.get(&id).cloned()))
+        let planned = || {
+            let ask = |r| answered(&store, r);
+            let fetched = listed("p", HashKind::Sha1, &fetch, ask, read).unwrap();
+            stored("p", HashKind::Sha1, fetched, ask).unwrap()
         };
-        let mut whole = Vec::new();
-        let mut sink = |chunk: &[u8]| whole.extend_from_slice(chunk);
-        packed(
-            HashKind::Sha1,
-            &fetch,
-            &fetched,
-            planned(),
-            arriving(),
-            &mut sink,
-        )
-        .unwrap();
-        let mut listed_order = Vec::new();
-        let mut sink = |chunk: &[u8]| listed_order.extend_from_slice(chunk);
-        let entries = fetched.listed.iter().map(|item| {
-            Ok(gitcore::pack::entry(
-                item.kind,
-                &store.get(&item.id).unwrap().unwrap().body,
-            ))
-        });
-        gitcore::wire::upload::respond_entries(&fetch, entries, &mut sink).unwrap();
-        assert_eq!(whole, listed_order);
-        let short = arriving().take(fetched.listed.len() - 1);
         let mut sink = |_: &[u8]| {};
-        let Err(Failure::Host(why)) = packed(
-            HashKind::Sha1,
-            &fetch,
-            &fetched,
-            planned(),
-            short,
-            &mut sink,
-        ) else {
+        let whole = planned();
+        let short = arriving(&whole, &framed).take(whole.blob_ids().len() - 1);
+        let Err(Failure::Host(why)) = packed(HashKind::Sha1, &fetch, whole, short, &mut sink)
+        else {
             panic!("a short answer wrote a pack");
         };
         assert!(why.contains("blobs asked"), "{why}");
-        let cut = arriving().enumerate().map(|(at, read)| {
-            if at == 2 {
-                Err(Failure::Host("cut".into()))
-            } else {
-                read
-            }
-        });
-        let mut sink = |_: &[u8]| {};
-        let failed = packed(HashKind::Sha1, &fetch, &fetched, planned(), cut, &mut sink);
+        let whole = planned();
+        let cut = arriving(&whole, &framed)
+            .enumerate()
+            .map(|(at, read)| match at {
+                2 => Err(Failure::Host("cut".into())),
+                _ => read,
+            });
+        let failed = packed(HashKind::Sha1, &fetch, whole, cut, &mut sink);
         assert_eq!(failed, Err(Failure::Host("cut".into())));
     }
 
@@ -1027,7 +1035,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ids(&fetched), ids(&loose));
-        let planned = stored("p", HashKind::Sha1, &fetched, ask).unwrap();
+        let mut expected = ids(&fetched);
+        expected.insert(outside);
+        let planned = stored("p", HashKind::Sha1, fetched, ask).unwrap();
         let asked: BTreeSet<BlobId> = planned.blob_ids().into_iter().collect();
         assert!(asked.contains(&forge::blob_id_of(&outside)));
         assert!(
@@ -1035,26 +1045,13 @@ mod tests {
                 .keys()
                 .all(|id| !asked.contains(&forge::blob_id_of(id)))
         );
-        let arriving = planned
-            .blob_ids()
-            .into_iter()
-            .map(|id| Ok(framed.get(&id).cloned()));
+        let arriving = arriving(&planned, &framed);
         let mut response = Vec::new();
         let mut sink = |chunk: &[u8]| response.extend_from_slice(chunk);
-        packed(
-            HashKind::Sha1,
-            &fetch,
-            &fetched,
-            planned,
-            arriving,
-            &mut sink,
-        )
-        .unwrap();
+        packed(HashKind::Sha1, &fetch, planned, arriving, &mut sink).unwrap();
         let limits = gitcore::pack::Limits::generous();
         let sent =
             gitcore::pack::index(&pack_of(&response), Hash::Sha1, &limits, |_| Ok(None)).unwrap();
-        let mut expected = ids(&fetched);
-        expected.insert(outside);
         assert_eq!(
             sent.iter().map(|entry| entry.id).collect::<BTreeSet<_>>(),
             expected

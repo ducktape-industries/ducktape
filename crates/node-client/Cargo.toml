@@ -6,7 +6,6 @@ license.workspace = true
 
 [dependencies]
 abi = { workspace = true }
-async-compression = { version = "0.4", features = ["brotli", "tokio"] }
 blob = { workspace = true }
 borsh = { workspace = true }
 bytes = "1"
@@ -28,6 +27,7 @@ tokio = { workspace = true, features = ["fs", "net", "io-util", "macros", "rt", 
 tokio-tungstenite = { workspace = true }
 tokio-util = { version = "0.7", features = ["io"] }
 tracing = { workspace = true }
+zstd = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

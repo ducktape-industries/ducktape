@@ -3382,7 +3382,7 @@ never the coded ones. These leave as they are whatever the request takes: an ans
 too small to shrink, a part of one (`content-range`), one that already names its
 coding, a session's (`/v1/session`), and one whose route says `cache-control:
 no-transform`, which holds for a proxy on the way too. Those routes are
-`/v1/blobs/zstd`, compressed inside already; `/v1/sync` and `/v1/snapshot`, which a
+`/v1/blobs/zstd`, one zstd stream inside already; `/v1/sync` and `/v1/snapshot`, which a
 joining node reads in bulk; and `/v1/pin`, `/v1/pin/close`, `/v1/sync/hold` and
 `/v1/blobs/hold`, a few bytes and then an answer held open.
 
@@ -4017,14 +4017,25 @@ such a blob (`/v1/blob/get`, `/v1/blobs`) asks every member once, or none
 when the node already asks in the background: if none gives it, `/v1/blob/get` refuses it as not found and `/v1/blobs` answers its
 record as below and goes on to the next id, while the node keeps asking in the
 background, one fetch per blob however many read it. Each record of a `/v1/blobs` answer
-(and of `/v1/blobs/zstd`, the same answer as one zstd stream, served for a git-remote-duck
-from before answers were coded) is `0` for a blob it does not
+(and of `/v1/blobs/zstd`, the same answer as one zstd stream) is `0` for a blob it does not
 serve or `1`, a little-endian u32 length and the framed blob. A request that carries the
 `ducktape-blob-outcomes` header (`node_client::wire::OUTCOMES_HEADER`) reads each record as a
 borsh `node_client::wire::Served` instead: `0` only for a blob nothing names, `1` as before,
 or `2` and a `Refusal` for a blob this node does not hold yet or could not read. core's
 node-client and git-remote-duck send it; a reader without it keeps the two-record form. The
-node never ends an answer early to say a blob failed.
+node never ends an answer early to say a blob failed. It reads the blobs an answer asks for one
+after another, many small ones in one turn of the asker's (`run_of` in `crates/noded/src/server.rs`).
+
+git-remote-duck reads every object through `/v1/blobs/zstd`, because a clone goes no faster than one
+thread of the node packs its answer. The brotli that `server::coding` gives a page took 3.4 times as long over
+2,000 of core's files (8.4 s for 14.8 MB, against 2.5 s for 9.0 MB as one zstd stream), and a proxy
+asks the node for gzip and brotli alone, whatever the reader takes, so the zstd is the answer and not
+its coding. The order it asks in matters as much: Forge keeps each version of a file whole, and a
+stream compresses it against what came shortly before. `Trees::listed_by_path` lists the versions of
+one file together, which makes all of core's files 194 MB, where the order of its commits makes them
+495 MB. A commit or a tree the listing read goes into the pack as it was read, and is not asked for
+again.
+
 `POST /v1/blobs/ranges` takes a borsh list of `(BlobId, offset, length)` in
 blob-body bytes, not framed bytes. It applies the same readable/retained and
 fetching rules as whole-blob reads. The response is a little-endian u32 count,
@@ -4040,7 +4051,7 @@ An answer can end before the records it counted, by no doing of the node's: a
 proxy in front of it ends one whose reader stops taking bytes for a while, as a
 git fetch does while git writes (`ops/README.md` says when Cloudflare's does).
 So every blob read of `node_client::Client` over HTTP (`blob`, `blobs`,
-`blob_stream`, `blob_ranges`, `read_leaves`), which git-remote-duck, a node
+`blob_stream`, `blob_stream_in_zstd`, `blob_ranges`, `read_leaves`), which git-remote-duck, a node
 filling itself, a compute run and the `ducktape` commands all read through, is
 one run of records however many answers carry it. When an answer ends part way
 the read keeps what came, asks `/v1/blobs/ranges` for the rest of the blob it

@@ -327,7 +327,7 @@ fn split_listing(
         }
         trees.expand(&read).unwrap();
     }
-    let trees = trees.into_listed();
+    let trees = trees.listed_by_path();
     listed.iter().chain(&trees).map(|item| item.id).collect()
 }
 
@@ -1052,7 +1052,7 @@ fn shallow_listing(
     while !trees.is_done() {
         trees.expand(store).unwrap();
     }
-    let trees = trees.into_listed();
+    let trees = trees.listed_by_path();
     Cut {
         listed: listed.iter().chain(&trees).map(|item| item.id).collect(),
         shallow,
