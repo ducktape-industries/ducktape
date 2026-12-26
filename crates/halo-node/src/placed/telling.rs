@@ -109,6 +109,7 @@ impl Telling {
             }
             Moved::Placements => matches!(untaken, Untaken::Refused(_)).then_some(0),
             Moved::Version { begins } => Some(*begins).filter(|begins| *begins > self.answered_at),
+            Moved::Untold => None,
         };
         self.due_from = due_from.or(self.due_from);
     }

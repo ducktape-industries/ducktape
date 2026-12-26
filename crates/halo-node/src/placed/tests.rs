@@ -52,6 +52,18 @@ fn a_node_whose_row_goes_was_taken_off_and_does_not_list_itself_again() {
 }
 
 #[test]
+fn an_unclaimed_halo_reads_its_own_row_at_each_head_only_while_no_follow_tells_of_it() {
+    let read_again = |now, followed| own_row(now, followed) == Reconciled::Owed;
+    assert!(read_again(Registration::Asked, false));
+    assert!(!read_again(Registration::Asked, true));
+    for followed in [false, true] {
+        assert!(read_again(Registration::Unasked, followed));
+        assert!(!read_again(Registration::Held, followed));
+        assert!(!read_again(Registration::TakenOff, followed));
+    }
+}
+
+#[test]
 fn a_register_refused_because_the_key_may_not_act_is_not_asked_again() {
     let refused = |reason| key_stopped(&abi::Refusal::new(reason, "account 7 is suspended"));
     assert!(refused(abi::reason::UNAUTHORIZED));

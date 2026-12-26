@@ -26,8 +26,9 @@ use node_client::wire::{Head, Pushed, Status};
 use seating::{laned, roles_the_seating_reads, seated};
 use tokio::sync::{mpsc, watch};
 
+use crate::placed::untold;
 use crate::tunnel::{CARRYING, Tunnel, Way, ways};
-use crate::{Error, LightNode, Reach, Reaching, Result};
+use crate::{Error, LightNode, Reach, Reaching, Registration, Result};
 use book::Book;
 use meeting::Members as _;
 use way_in::{Passing, WayIn, Why};
@@ -187,13 +188,20 @@ impl Mesh {
         mut self,
         client: Client,
         mut heads: Option<watch::Receiver<Option<Head>>>,
+        mut registration: watch::Receiver<Registration>,
     ) -> Result<()> {
         let mut failed_rounds: u64 = 0;
         let mut following = Following::nothing();
         let mut introducing = std::mem::take(&mut self.introducing);
         loop {
             tokio::select! {
-                () = self.round(&client, &mut heads, &mut following, &mut failed_rounds) => {}
+                () = self.round(
+                    &client,
+                    &mut heads,
+                    &mut registration,
+                    &mut following,
+                    &mut failed_rounds,
+                ) => {}
                 Some(introduction) = introducing.next() => {
                     let introduced = self.introduced(introduction);
                     self.dialing.send_if_modified(|dialed| also_dialed(dialed, introduced));
@@ -206,6 +214,7 @@ impl Mesh {
         &mut self,
         client: &Client,
         heads: &mut Option<watch::Receiver<Option<Head>>>,
+        registration: &mut watch::Receiver<Registration>,
         following: &mut Following,
         failed_rounds: &mut u64,
     ) {
@@ -217,7 +226,7 @@ impl Mesh {
         if let Some(heads) = heads.as_mut() {
             heads.borrow_and_update();
         }
-        let next_head = match self.refresh(client, following).await {
+        let retry = match self.refresh(client, following).await {
             Ok(()) => {
                 if *failed_rounds > 0 {
                     self.moving.send_modify(|moves| *moves += 1);
@@ -233,14 +242,15 @@ impl Mesh {
                         event = "halo_round_failed",
                         %error,
                         failed_rounds = *failed_rounds,
-                        "the halo could not refresh its relays; it tries again on the next head it hears, once the chain writes what the round read, or once its way moves or tells new lanes"
+                        "the halo could not refresh its relays; it tries again on the next head it hears, or once this computer is claimed where the network refused it, once the chain writes what the round read, or once its way moves or tells new lanes"
                     );
                 }
-                heads.as_mut()
+                Some(Retry::after(&error, *registration.borrow()))
             }
         };
+        let retried = retried(retry, heads.as_mut(), registration);
         tokio::select! {
-            () = next_round(following, next_head, told.as_mut(), &mut self.linked) => {}
+            () = next_round(following, retried, told.as_mut(), &mut self.linked) => {}
             () = way_moved(&mut self.way_in, way_in.as_ref()) => {}
         }
     }
@@ -722,15 +732,50 @@ async fn writes(client: &Client, program: &str) -> Result<Writes> {
     Ok(writes)
 }
 
+/// What a failed round waits for before it is tried again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Retry {
+    NextHead,
+    /// The network refused this computer, as one that answers its own alone does until it is claimed.
+    Claim,
+}
+
+impl Retry {
+    fn after(error: &Error, registration: Registration) -> Retry {
+        let refused = matches!(error, Error::Client(error) if untold(error));
+        let unclaimed = refused && registration != Registration::Held;
+        match unclaimed {
+            true => Retry::Claim,
+            false => Retry::NextHead,
+        }
+    }
+}
+
+async fn retried(
+    retry: Option<Retry>,
+    heads: Option<&mut watch::Receiver<Option<Head>>>,
+    registration: &mut watch::Receiver<Registration>,
+) {
+    let held = |now: &Registration| *now == Registration::Held;
+    let claimed = match retry {
+        Some(Retry::NextHead) => return changed(heads).await,
+        Some(Retry::Claim) => registration.wait_for(held).await.is_ok(),
+        None => false,
+    };
+    if !claimed {
+        std::future::pending::<()>().await;
+    }
+}
+
 async fn next_round(
     following: &mut Following,
-    next_head: Option<&mut watch::Receiver<Option<Head>>>,
+    retried: impl Future<Output = ()>,
     told: Option<&mut watch::Receiver<Option<HashMap<String, halo::LaneId>>>>,
     ways: &mut watch::Receiver<Vec<Way>>,
 ) {
     tokio::select! {
         () = following.wrote() => {}
-        () = changed(next_head) => {}
+        () = retried => {}
         () = changed(told) => {}
         () = changed(Some(ways)) => {}
     }

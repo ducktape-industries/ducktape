@@ -15,7 +15,7 @@ use node_home::adopted::{self, Due, Role, moves};
 
 use super::TARGET;
 use super::run::{Served, fetched_from, held_roles};
-use super::state::{moved_at, opened};
+use super::state::{Claim, moved_at, opened};
 use crate::{Error, LightNode, Seek, Sought};
 
 /// What the halo does about the core adopted last.
@@ -32,7 +32,7 @@ enum Heard {
     Cut,
 }
 
-pub(crate) async fn followed(served: Arc<Served>, home: PathBuf) -> Error {
+pub(crate) async fn followed(served: Arc<Served>, home: PathBuf, mut claim: Claim) -> Error {
     let home = Workspace::at(home);
     let mut heads = served.newest.subscribe();
     let prefixes = [LATEST, CORES, TURNS].map(|prefix| prefix.as_bytes().to_vec());
@@ -42,7 +42,7 @@ pub(crate) async fn followed(served: Arc<Served>, home: PathBuf) -> Error {
             Err(why) => return Error::Setup(why),
         };
         let follow = || served.client.follow(&valset, &prefixes);
-        let mut stream = match opened(follow, &mut heads, "the adopted core").await {
+        let mut stream = match opened(follow, &mut heads, &mut claim, "the adopted core").await {
             Ok(stream) => stream,
             Err(error) => return error.into(),
         };

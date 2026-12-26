@@ -17,6 +17,7 @@ pub use compute::wrap::confine;
 pub use desktop::{Captured, Desktop};
 pub use door::routes as door_routes;
 pub use lane::Doors;
+pub(crate) use state::untold;
 pub use workdir::{FILE_CHILD, answer_confined};
 mod desktop;
 mod door;
@@ -67,7 +68,7 @@ use crate::mesh::vouched::{joined, keyed};
 use crate::{Error, LightNode, Result, Seek, Sought, TAKEN_OFF};
 use lane::{Arrival, Lanes};
 use run::{Handing, Placed, Served};
-use state::Moved;
+use state::{Claim, Moved};
 use telling::{Telling, Untaken};
 use tenancy::{Tenancy, Work};
 
@@ -89,6 +90,8 @@ pub(crate) struct Host {
     owner: AccountNumber,
     registration: watch::Sender<Registration>,
     own_row: Reconciled,
+    /// Whether a follow tells the halo as its own row moves.
+    own_row_followed: bool,
     home: PathBuf,
     running: Running,
     unrunnable: BTreeMap<String, Unrunnable>,
@@ -209,6 +212,14 @@ fn registration(was: Registration, node: Option<&Listed>, owner: AccountNumber) 
     }
 }
 
+fn own_row(now: Registration, followed: bool) -> Reconciled {
+    match now {
+        Registration::Unasked => Reconciled::Owed,
+        Registration::Asked if !followed => Reconciled::Owed,
+        Registration::Asked | Registration::Held | Registration::TakenOff => Reconciled::Current,
+    }
+}
+
 fn bound_in(roles: Option<&abi::Roles>, role: &str) -> std::result::Result<String, String> {
     let roles = roles.ok_or_else(|| "the node told the halo no roles yet".to_owned())?;
     let program = roles.bound(role).map_err(|refusal| refusal.sentence)?;
@@ -279,6 +290,7 @@ impl Host {
             owner,
             registration,
             own_row: Reconciled::Owed,
+            own_row_followed: false,
             home,
             running: Running::default(),
             unrunnable: BTreeMap::new(),
@@ -303,12 +315,16 @@ impl Host {
         let mut newest = served.newest.subscribe();
         let mut heads = served.newest.subscribe();
         let (moved, mut placements) = mpsc::unbounded_channel();
-        let state = state::followed(served.clone(), self.me.clone(), moved);
+        let claim = Claim {
+            registration: self.registration.subscribe(),
+            moved,
+        };
+        let state = state::followed(served.clone(), self.me.clone(), claim.clone());
         let mut way_moves = self.way_moves.clone();
         let (moves, home) = (self.moves, self.home.clone());
         let core = async {
             match moves {
-                true => core::followed(served.clone(), home).await,
+                true => core::followed(served.clone(), home, claim).await,
                 false => std::future::pending().await,
             }
         };
@@ -346,8 +362,16 @@ impl Host {
     }
 
     async fn moved(&mut self, moved: &Moved) {
-        self.reconciled = Reconciled::Owed;
         self.own_row = Reconciled::Owed;
+        match moved {
+            Moved::Untold => {
+                self.own_row_followed = false;
+                return;
+            }
+            Moved::Placements => self.own_row_followed = true,
+            Moved::Codes(_) | Moved::EveryCode | Moved::Version { .. } => {}
+        }
+        self.reconciled = Reconciled::Owed;
         if self.description == Description::Refused {
             self.description = Description::Owed;
         }
@@ -455,12 +479,11 @@ impl Host {
 
     fn stands(&mut self, now: Registration) {
         let was = self.registration.send_replace(now);
-        if now != Registration::Unasked {
-            self.own_row = Reconciled::Current;
-        }
+        self.own_row = own_row(now, self.own_row_followed);
         if now != Registration::TakenOff {
             return;
         }
+        self.reconciled = Reconciled::Owed;
         self.description = Description::Owed;
         self.telling.unlisted();
         if was != now {
@@ -747,6 +770,10 @@ impl Host {
         &self,
         height: u64,
     ) -> std::result::Result<(BTreeMap<String, Slotted>, Reconciled), String> {
+        let taken_off = *self.registration.borrow() == Registration::TakenOff;
+        if taken_off {
+            return Ok((BTreeMap::new(), Reconciled::Current));
+        }
         let halo = self.bound(abi::role::HALO)?;
         let renames = self.renames(height).await?;
         let mut listed = BTreeMap::new();
@@ -1098,7 +1125,7 @@ fn taking_over(
 
 fn forget_rewritten(unrunnable: &mut BTreeMap<String, Unrunnable>, moved: &Moved) {
     match moved {
-        Moved::Placements | Moved::Version { .. } => {}
+        Moved::Placements | Moved::Version { .. } | Moved::Untold => {}
         Moved::Codes(programs) => unrunnable.retain(|program, _| !programs.contains(program)),
         Moved::EveryCode => unrunnable.clear(),
     }

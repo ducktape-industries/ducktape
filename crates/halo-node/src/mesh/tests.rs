@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::future::pending;
 
 use abi::role::halo::Class;
 use commonware_cryptography::Signer as _;
@@ -260,7 +261,7 @@ async fn a_settled_round_woken_by_a_block_that_writes(program_written: &'static 
     assert!(!following.has_unread());
     let (_moving, mut ways) = watch::channel(Vec::new());
     {
-        let mut next = std::pin::pin!(next_round(&mut following, None, None, &mut ways));
+        let mut next = std::pin::pin!(next_round(&mut following, pending(), None, &mut ways));
         assert!(
             futures::poll!(next.as_mut()).is_pending(),
             "no block wrote what the seating reads, so no round comes"
@@ -386,7 +387,12 @@ async fn a_round_that_read_nothing_waits_for_its_way_to_move_or_its_lanes_to_be_
     let (telling, mut heard) = watch::channel(None);
     let mut written = Following::nothing();
     {
-        let mut next = std::pin::pin!(next_round(&mut written, None, Some(&mut heard), &mut ways));
+        let mut next = std::pin::pin!(next_round(
+            &mut written,
+            pending(),
+            Some(&mut heard),
+            &mut ways
+        ));
         assert!(
             futures::poll!(next.as_mut()).is_pending(),
             "nothing moved, so no round comes"
@@ -395,7 +401,12 @@ async fn a_round_that_read_nothing_waits_for_its_way_to_move_or_its_lanes_to_be_
         next.await;
     }
     {
-        let mut next = std::pin::pin!(next_round(&mut written, None, Some(&mut heard), &mut ways));
+        let mut next = std::pin::pin!(next_round(
+            &mut written,
+            pending(),
+            Some(&mut heard),
+            &mut ways
+        ));
         assert!(
             futures::poll!(next.as_mut()).is_pending(),
             "the lanes told were taken, so only a new move brings a round"
@@ -414,7 +425,7 @@ async fn a_way_nothing_moves_any_more_brings_no_round() {
     let (moving, mut ways) = watch::channel(Vec::<Way>::new());
     drop(moving);
     let mut written = Following::nothing();
-    let mut next = std::pin::pin!(next_round(&mut written, None, None, &mut ways));
+    let mut next = std::pin::pin!(next_round(&mut written, pending(), None, &mut ways));
     assert!(futures::poll!(next.as_mut()).is_pending());
 }
 
@@ -422,8 +433,12 @@ async fn a_way_nothing_moves_any_more_brings_no_round() {
 async fn a_failed_round_that_read_nothing_tries_again_on_the_next_head() {
     let (_moving, mut ways) = watch::channel(Vec::new());
     let (heading, mut heads) = watch::channel(None);
+    let (_claiming, mut registration) = watch::channel(Registration::Asked);
     let mut written = Following::nothing();
-    let mut next = std::pin::pin!(next_round(&mut written, Some(&mut heads), None, &mut ways));
+    let failed = Error::Client(node_client::Error::Closed);
+    let retry = Retry::after(&failed, *registration.borrow());
+    let retried = retried(Some(retry), Some(&mut heads), &mut registration);
+    let mut next = std::pin::pin!(next_round(&mut written, retried, None, &mut ways));
     assert!(
         futures::poll!(next.as_mut()).is_pending(),
         "no head came, so no round comes"
@@ -434,6 +449,29 @@ async fn a_failed_round_that_read_nothing_tries_again_on_the_next_head() {
         time: 0,
     }));
     next.await;
+}
+
+#[tokio::test]
+async fn a_round_the_network_refused_an_unclaimed_computer_is_tried_again_once_it_is_claimed() {
+    let (heading, mut heads) = watch::channel(None);
+    let (claiming, mut registration) = watch::channel(Registration::Asked);
+    let refusal = abi::Refusal::new(abi::reason::UNAUTHORIZED, "none of theirs");
+    let refused = Error::Client(node_client::Error::Refused(refusal));
+    assert_eq!(
+        Retry::after(&refused, Registration::Held),
+        Retry::NextHead,
+        "a claimed computer is refused only by a node behind the claim"
+    );
+    let retry = Retry::after(&refused, *registration.borrow());
+    let mut retried = std::pin::pin!(retried(Some(retry), Some(&mut heads), &mut registration));
+    heading.send_replace(Some(Head {
+        height: 8,
+        id: [0; 32],
+        time: 0,
+    }));
+    assert!(futures::poll!(retried.as_mut()).is_pending());
+    claiming.send_replace(Registration::Held);
+    retried.await;
 }
 
 #[tokio::test]
@@ -647,9 +685,10 @@ async fn goes_past_the_peer_that_answers_first(
     let (mesh, _late) = futures::join!(joined, answers_late);
     let mesh = mesh.unwrap();
     let mut way_in = mesh.way_in();
+    let claiming = watch::Sender::new(Registration::Unasked);
     let is_late = |now: &WayIn| now.through().is_some_and(|way| way.member == key(2));
     tokio::select! {
-        _ = mesh.keep(client, None) => panic!("a mesh is kept for as long as its halo runs"),
+        _ = mesh.keep(client, None, claiming.subscribe()) => panic!("a mesh is kept for as long as its halo runs"),
         through = way_in.wait_for(is_late) => assert!(through.is_ok()),
     }
 }

@@ -200,6 +200,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
         });
     }
     let listing = registration.subscribe();
+    let claiming = registration.subscribe();
     let routes = attached::routes(attached.client()?, &key)
         .merge(listed_route(listing, key.public_key().as_ref()))
         .merge(door_routes(doors.clone()));
@@ -287,7 +288,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
             () = stopped => Ok(()),
             relayed = relayed(relay, relaying) => relayed,
             told = mesh::reach_told(way_in, reach) => told,
-            kept = mesh.keep(client, heads) => kept,
+            kept = mesh.keep(client, heads, claiming) => kept,
             hosted = placed::hosted(host) => hosted,
         }
     })

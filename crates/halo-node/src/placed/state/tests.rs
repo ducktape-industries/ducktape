@@ -5,11 +5,11 @@ use node_client::wire::Pushed;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 use super::{
-    Entries, Failed, Moved, ROLES, asked, codes_moved, failed, held, lacking, opened,
-    placements_moved, posted, roles_told, version_moved,
+    Claim, Entries, Failed, Moved, ROLES, Registration, asked, codes_moved, failed, held, lacking,
+    opened, placements_moved, posted, roles_told, version_moved,
 };
 
 fn roles(halo: &str) -> Roles {
@@ -184,8 +184,14 @@ async fn a_node_that_does_not_know_the_block_a_follow_was_signed_at_is_away_unti
 }
 
 #[tokio::test]
-async fn a_follow_refused_to_a_computer_nobody_claimed_waits_for_its_nodes_next_head() {
+async fn a_follow_refused_to_a_computer_is_asked_again_only_once_its_row_is_read_and_claimed() {
     let (newest, mut heads) = watch::channel(Some(1u64));
+    let (standing, registration) = watch::channel(Registration::Held);
+    let (moved, mut told) = mpsc::unbounded_channel();
+    let mut claim = Claim {
+        registration,
+        moved,
+    };
     let times = AtomicUsize::new(0);
     let follow = || {
         let time = times.fetch_add(1, Ordering::SeqCst);
@@ -196,10 +202,18 @@ async fn a_follow_refused_to_a_computer_nobody_claimed_waits_for_its_nodes_next_
             }
         }
     };
-    let mut opening = Box::pin(opened(follow, &mut heads, "roles"));
+    let mut opening = Box::pin(opened(follow, &mut heads, &mut claim, "roles"));
     assert!(futures::poll!(&mut opening).is_pending());
+    assert_eq!(told.recv().await, Some(Moved::Untold));
     newest.send_replace(Some(2));
+    for unclaimed in [Registration::Asked, Registration::TakenOff] {
+        standing.send_replace(unclaimed);
+        assert!(futures::poll!(&mut opening).is_pending());
+    }
+    assert_eq!(times.load(Ordering::SeqCst), 1);
+    standing.send_replace(Registration::Held);
     assert!(matches!(opening.await, Ok("following")));
+    assert_eq!(times.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]

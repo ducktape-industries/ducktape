@@ -1,6 +1,6 @@
 //! What a halo follows of the chain for itself: its roles, its own row and placements, and the voted
-//! version. A node that does not serve a read yet, as a network that answers its own alone does not
-//! until this computer is claimed, is away until its next head; any other refusal ends the follow.
+//! version. A node that is away is asked again at its next head. A follow the network refuses this
+//! computer is asked again once its own row says it is claimed; any other refusal ends the follow.
 use std::future::Future;
 use std::sync::Arc;
 
@@ -13,8 +13,8 @@ use node_client::wire::{Pushed, capabilities};
 use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
 
-use super::TARGET;
 use super::run::Served;
+use super::{Registration, TARGET};
 use crate::mesh::vouched::{keyed, proven_roles};
 
 #[cfg(test)]
@@ -58,13 +58,34 @@ pub(crate) enum Moved {
     EveryCode,
     /// The height the newest protocol version the network voted begins at.
     Version { begins: u64 },
+    /// The network refused this computer a follow: only its own row, asked for, says how it stands.
+    Untold,
 }
 
-pub(crate) async fn followed(
-    served: Arc<Served>,
-    me: Vec<u8>,
-    moved: mpsc::UnboundedSender<Moved>,
-) -> String {
+/// How the follows tell the host what moved, and hear of it whether this computer is claimed.
+#[derive(Clone)]
+pub(crate) struct Claim {
+    pub(super) registration: watch::Receiver<Registration>,
+    pub(super) moved: mpsc::UnboundedSender<Moved>,
+}
+
+impl Claim {
+    /// Has the host read this computer's own row again, until it finds it claimed.
+    async fn found(&mut self) -> bool {
+        self.registration.borrow_and_update();
+        if self.moved.send(Moved::Untold).is_err() {
+            return false;
+        }
+        while self.registration.changed().await.is_ok() {
+            if *self.registration.borrow_and_update() == Registration::Held {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+pub(crate) async fn followed(served: Arc<Served>, me: Vec<u8>, mut claim: Claim) -> String {
     let mut heads = served.newest.subscribe();
     let client = &served.client;
     let named = match asked(|| client.capabilities(), &mut heads, "capabilities").await {
@@ -80,7 +101,7 @@ pub(crate) async fn followed(
     let mut owed: Option<Roles> = None;
     loop {
         let follow = || client.follow(light::NETWORK, &roles_prefixes);
-        let mut stream = match opened(follow, &mut heads, "roles").await {
+        let mut stream = match opened(follow, &mut heads, &mut claim, "roles").await {
             Ok(stream) => stream,
             Err(why) => return format!("the node refused to follow the roles: {why}"),
         };
@@ -122,7 +143,7 @@ pub(crate) async fn followed(
                 validators: told.get(role::VALIDATORS).cloned(),
             });
             served.roles.send_replace(Some(told));
-            placements = following(&served, &me, &moved, &ended, placements, programs);
+            placements = following(&served, &me, &claim, &ended, placements, programs);
         }
     }
 }
@@ -152,12 +173,27 @@ where
 pub(crate) async fn opened<T, F, H>(
     follow: impl Fn() -> F,
     heads: &mut watch::Receiver<H>,
+    claim: &mut Claim,
     asking: &str,
 ) -> node_client::Result<T>
 where
     F: Future<Output = node_client::Result<T>>,
 {
-    until_served(follow, heads, asking, follow_failed).await
+    let mut refused: u64 = 0;
+    loop {
+        let error = match asked(&follow, heads, asking).await {
+            Ok(followed) => return Ok(followed),
+            Err(error) => error,
+        };
+        if !untold(&error) {
+            return Err(error);
+        }
+        refused += 1;
+        follow_untold(asking, refused, &error);
+        if !claim.found().await {
+            return Err(error);
+        }
+    }
 }
 
 pub(crate) async fn posted<T, F, H>(
@@ -213,6 +249,19 @@ fn node_away(asking: &str, away: u64, error: &node_client::Error) {
     }
 }
 
+fn follow_untold(asking: &str, refused: u64, error: &node_client::Error) {
+    if refused.is_power_of_two() {
+        tracing::info!(
+            target: TARGET,
+            event = "halo_untold",
+            asking,
+            refused,
+            %error,
+            "the network refused this computer what the halo asked; the halo asks how it stands and asks this again once it is claimed"
+        );
+    }
+}
+
 fn node_back(asking: &str, away: u64) {
     let was_away = away > 0;
     if was_away {
@@ -252,14 +301,10 @@ fn read_refused(refusal: &Refusal) -> Failed {
     }
 }
 
-fn follow_failed(error: &node_client::Error) -> Failed {
-    let node_client::Error::Refused(refusal) = error else {
-        return failed(error);
-    };
-    match refusal.reason.as_str() {
-        reason::UNAUTHORIZED => Failed::NodeAway,
-        _ => read_refused(refusal),
-    }
+/// The network refused this read to this computer, as one that answers its own alone does until the
+/// computer is claimed.
+pub(crate) fn untold(error: &node_client::Error) -> bool {
+    matches!(error, node_client::Error::Refused(refusal) if refusal.reason == reason::UNAUTHORIZED)
 }
 
 fn post_failed(error: &node_client::Error) -> Failed {
@@ -345,7 +390,7 @@ fn roles_told(pushed: Pushed, seed: &mut Entries) -> Result<Option<Roles>, Strin
 fn following(
     served: &Arc<Served>,
     me: &[u8],
-    moved: &mpsc::UnboundedSender<Moved>,
+    claim: &Claim,
     ended: &mpsc::UnboundedSender<String>,
     held: Option<Following>,
     programs: Option<Programs>,
@@ -361,16 +406,16 @@ fn following(
         programs.halo.clone(),
         halo_prefixes(me),
         placements_moved,
-        moved.clone(),
+        claim.clone(),
     );
     let coded = self::placed(
         served.clone(),
         host::PROGRAMS.to_owned(),
         vec![Vec::new()],
         codes_moved,
-        moved.clone(),
+        claim.clone(),
     );
-    let voted = voted(served.clone(), programs.validators.clone(), moved.clone());
+    let voted = voted(served.clone(), programs.validators.clone(), claim.clone());
     let ended = ended.clone();
     let task = tokio::spawn(async move {
         let why = tokio::select! {
@@ -397,14 +442,10 @@ fn halo_prefixes(me: &[u8]) -> Vec<Vec<u8>> {
 }
 
 /// Only what the halo tells of itself waits on this, so a node that refuses it does not end the halo.
-async fn voted(
-    served: Arc<Served>,
-    validators: Option<String>,
-    moved: mpsc::UnboundedSender<Moved>,
-) -> String {
+async fn voted(served: Arc<Served>, validators: Option<String>, claim: Claim) -> String {
     if let Some(validators) = validators {
         let latest = vec![LATEST.as_bytes().to_vec()];
-        let why = placed(served, validators, latest, version_moved, moved).await;
+        let why = placed(served, validators, latest, version_moved, claim).await;
         tracing::info!(
             target: TARGET,
             event = "versions_unfollowed",
@@ -420,13 +461,13 @@ async fn placed(
     program: String,
     prefixes: Vec<Vec<u8>>,
     read: fn(&Pushed) -> Option<Moved>,
-    moved: mpsc::UnboundedSender<Moved>,
+    mut claim: Claim,
 ) -> String {
     let mut heads = served.newest.subscribe();
     let client = &served.client;
     loop {
         let follow = || client.follow(&program, &prefixes);
-        let mut stream = match opened(follow, &mut heads, "placements").await {
+        let mut stream = match opened(follow, &mut heads, &mut claim, "placements").await {
             Ok(stream) => stream,
             Err(why) => return format!("the node refused to follow {program}: {why}"),
         };
@@ -434,7 +475,7 @@ async fn placed(
             let Some(told) = read(&pushed) else {
                 continue;
             };
-            if moved.send(told).is_err() {
+            if claim.moved.send(told).is_err() {
                 return "the halo stopped hearing its placements".to_owned();
             }
         }
