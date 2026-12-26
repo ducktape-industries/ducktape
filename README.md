@@ -987,7 +987,10 @@ who it asks to own it, once: `halo_owner` in `node.toml` (or `--owner`), else, o
 the node that founds the network, the founder's key from the open founding record.
 It writes that owner to `<workspace>/halo/owner` before it joins, so a founding
 that ends first does not lose it, then joins once through the node, and after
-that serves with the owner, peers and light trust it kept. With no owner to ask
+that serves with the owner, peers and light trust it kept. The node reads from its own
+state which account holds the founder's key, and not as the halo: that key is nobody's
+until its owner claims it, and a network founded with `queries = "closed"` answers such a
+key only what lets a computer join. With no owner to ask
 it registers nothing until `halo_owner` is set and the node starts again. On each start the node also
 hands its bound halo socket to that companion as a dial address for this run.
 A wildcard bind means loopback on the bound port, in the same address family.

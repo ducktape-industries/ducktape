@@ -6,8 +6,8 @@ use std::future::Future;
 use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::sync::Arc;
 
-use abi::carrier;
-use abi::chain::Layer;
+use abi::AccountNumber;
+use abi::carrier::identity;
 use axum::http::StatusCode;
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
@@ -229,7 +229,10 @@ async fn attempted<E: Context>(daemon: Arc<Daemon<E>>, kept: Arc<Kept>) -> NodeH
         Start::Unkeyed => return NodeHalo::Unkeyed,
         Start::Unowned => return unowned(),
         Start::Refused(why) => return refused(why),
-        Start::Join { home, owner } => joined(home, owner.held(), kept.node.clone(), &member).await,
+        Start::Join { home, owner } => match account_of(&daemon, owner.held()).await {
+            Ok(owner) => joined(home, owner, kept.node.clone(), &member).await,
+            Err(error) => Err(error),
+        },
         Start::Serve { home, halo_node } => held(home, halo_node, &member),
     };
     let served = match readied {
@@ -293,14 +296,13 @@ fn broken_off(error: tokio::task::JoinError) -> Error {
 
 async fn joined(
     home: Workspace,
-    owner: HaloOwner,
+    owner: AccountNumber,
     node: String,
     member: &LocalMember<'_>,
 ) -> Result<Ready> {
     let hold = home.hold(Holder::Run)?;
     let key = home.identity()?;
     let client = Client::new(node).asking_as(key.clone());
-    let owner = account_of(&client, owner).await?;
     let halo_node = member
         .join(&home, &key, &client, owner, &hold)
         .await
@@ -331,25 +333,12 @@ fn ready(
     })
 }
 
-async fn account_of(client: &Client, owner: HaloOwner) -> Result<u64> {
-    match owner {
-        HaloOwner::Account(account) => Ok(account),
-        HaloOwner::Key(key) => account_holding(client, key).await,
-    }
-}
-
-async fn account_holding(client: &Client, key: Vec<u8>) -> Result<u64> {
-    let asked = carrier::Read::Identity(carrier::identity::Read::Account(key));
-    let answer = client
-        .ask(Layer::Confirmed, carrier::PROGRAM, abi::encode(&asked))
-        .await?;
-    let carrier::Answer::Identity(carrier::identity::Answer::Account(account)) =
-        abi::decode(&answer).map_err(Error::Decode)?
-    else {
-        return Err(Error::Setup(
-            "identity answered the owner's account with another answer".to_owned(),
-        ));
+async fn account_of<E: Context>(daemon: &Daemon<E>, owner: HaloOwner) -> Result<AccountNumber> {
+    let key = match owner {
+        HaloOwner::Account(account) => return Ok(account),
+        HaloOwner::Key(key) => key,
     };
+    let account = daemon.account(identity::Read::Account(key)).await?;
     account.ok_or_else(|| Error::Setup("no account holds the halo owner's key".to_owned()))
 }
 

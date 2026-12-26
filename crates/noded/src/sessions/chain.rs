@@ -2,8 +2,7 @@
 //! sends the role, signed by the node's key, with what became of it.
 use abi::carrier::{self, sessions};
 use abi::session::{Commit, Committed, Log, Session};
-use abi::{BlobId, Origin, Outcome};
-use host::Layer;
+use abi::{BlobId, Outcome};
 use node::{Block, Frame, Preconfirm, Signing as _, Source};
 
 use super::TARGET;
@@ -159,7 +158,7 @@ pub(super) async fn ask<E: Context>(
     daemon: &Daemon<E>,
     read: sessions::Read,
 ) -> Result<sessions::Answer> {
-    match carried(daemon, carrier::Read::Sessions(read)).await? {
+    match daemon.carried(carrier::Read::Sessions(read)).await? {
         carrier::Answer::Sessions(answer) => Ok(answer),
         _ => Err(Error::Corrupt(
             "the sessions role answered with another role's answer".into(),
@@ -187,45 +186,14 @@ pub(super) async fn listed<E: Context>(
     }
 }
 
-async fn carried<E: Context>(daemon: &Daemon<E>, read: carrier::Read) -> Result<carrier::Answer> {
-    let view = daemon.view()?;
-    let answer = view
-        .source()
-        .query(
-            Layer::Confirmed,
-            daemon.now(),
-            Origin::System,
-            carrier::PROGRAM,
-            abi::encode(&read),
-        )
-        .await?
-        .map_err(Error::Refused)?;
-    abi::decode(&answer).map_err(Error::Decode)
-}
-
-pub(super) async fn key_account<E: Context>(daemon: &Daemon<E>, key: &[u8]) -> Result<Option<u64>> {
-    account(daemon, carrier::identity::Read::Account(key.to_vec())).await
-}
-
-async fn account<E: Context>(
-    daemon: &Daemon<E>,
-    read: carrier::identity::Read,
-) -> Result<Option<u64>> {
-    match carried(daemon, carrier::Read::Identity(read)).await? {
-        carrier::Answer::Identity(carrier::identity::Answer::Account(account)) => Ok(account),
-        _ => Err(Error::Session(
-            "the identity role answered with something else".into(),
-        )),
-    }
-}
-
 pub(super) async fn room_relay<E: Context>(
     daemon: &Daemon<E>,
     session: &Session,
 ) -> Result<(Local, String)> {
     let program = &session.program;
     let asked = carrier::identity::Read::OfProgram(program.clone());
-    let account = account(daemon, asked)
+    let account = daemon
+        .account(asked)
         .await?
         .ok_or_else(|| Error::Session(format!("{program} holds no account to lead a room as")))?;
     let namespace = format!("{}/{program}/{}", daemon.live.chain_id(), session.room);

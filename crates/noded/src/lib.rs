@@ -68,7 +68,8 @@ use std::sync::Arc;
 use std::task::{self, Poll, Wake, Waker};
 use std::time::Duration;
 
-use abi::{ProgramId, Refusal, reason};
+use abi::chain::Layer;
+use abi::{AccountNumber, Origin, ProgramId, Refusal, carrier, reason};
 use connections::Held;
 use consensus::{Network, Votes};
 use host::Applied;
@@ -385,6 +386,28 @@ impl<E: Context> Daemon<E> {
 
     pub(crate) fn now(&self) -> u64 {
         self.context.date_ms()
+    }
+
+    pub(crate) async fn carried(&self, read: carrier::Read) -> Result<carrier::Answer> {
+        let view = self.view()?;
+        let source = view.source();
+        let asked = abi::encode(&read);
+        let (origin, program) = (Origin::System, carrier::PROGRAM);
+        let answering = source.query(Layer::Confirmed, self.now(), origin, program, asked);
+        let answer = answering.await?.map_err(Error::Refused)?;
+        abi::decode(&answer).map_err(Error::Decode)
+    }
+
+    pub(crate) async fn account(
+        &self,
+        read: carrier::identity::Read,
+    ) -> Result<Option<AccountNumber>> {
+        match self.carried(carrier::Read::Identity(read)).await? {
+            carrier::Answer::Identity(carrier::identity::Answer::Account(account)) => Ok(account),
+            _ => Err(Error::Corrupt(
+                "the identity role answered with something else".into(),
+            )),
+        }
     }
 
     pub(crate) async fn proven<T: Send + 'static>(

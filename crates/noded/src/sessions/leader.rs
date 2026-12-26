@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use abi::carrier::sessions;
+use abi::carrier::{identity, sessions};
 use abi::session::{
     Event, INPUT_TRACKS, Input, Log, Row, STATE_TRACK, Sent, Session, Standing, Tick, Write, again,
     unled,
@@ -18,8 +18,8 @@ use tokio::sync::{oneshot, watch};
 
 use super::TARGET;
 use super::chain::{
-    Handed, Telling, a_block_carries, blob_body, commit_at, commit_overhead, key_account, log_of,
-    room_relay, setting, submit,
+    Handed, Telling, a_block_carries, blob_body, commit_at, commit_overhead, log_of, room_relay,
+    setting, submit,
 };
 use super::checker::{proven, unsigned_in};
 use super::process::Process;
@@ -666,7 +666,8 @@ impl<E: Context> Leader<E> {
         if let Some(&held) = self.holders.get(&pair) {
             return held;
         }
-        let held = key_account(&self.seat.daemon, &sent.key).await.ok() == Some(Some(account));
+        let acts_as = identity::Read::Account(sent.key.clone());
+        let held = self.seat.daemon.account(acts_as).await.ok() == Some(Some(account));
         self.holders.insert(pair, held);
         held
     }
