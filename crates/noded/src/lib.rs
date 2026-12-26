@@ -133,6 +133,10 @@ pub enum Error {
     NoListen,
     #[error("the node has no halo socket: pass --halo or set halo in node.toml")]
     NoHalo,
+    #[error(
+        "this network takes in no computer without an address: run the same command with --halo-address <host:port>, the host and UDP port where its members reach this computer"
+    )]
+    NoHaloAddress,
     #[error("the consensus timeouts are refused: {0}")]
     Cadence(#[from] consensus::CadenceError),
     #[error("{0}")]

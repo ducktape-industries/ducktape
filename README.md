@@ -1427,14 +1427,15 @@ to place on a node or a lane to open, set or close; `ducktape encode --raw` writ
 op's bytes). A passed role vote prints
 what valset says became of its op (`Decision`): applied, refused and why (the command then
 fails), or not answered yet.
-`ducktape vote protocol import [<file>]` records, once, the history a ledger ran
-before its validators decided its protocol schedule: the file, or stdin for `-`,
-is valset's `Import` as JSON (the network, its founding, each activation height
-it ran and the height the first version is asked to count from), read by the
-node's live valset schema like every other motion. With no file the command
+`ducktape vote protocol import [<import>]` records, once, the history a ledger ran
+before its validators decided its protocol schedule: the argument is valset's
+`Import` as JSON (the network, its founding, each activation height
+it ran and the height the first version is asked to count from), or a file that
+holds it, or `-` for stdin, read by the
+node's live valset schema like every other motion. With no argument the command
 composes the history of a network founded before a founding recorded its version,
 which ran the first version from its first block, and prints it, so every other
-validator votes that same file before the height it requests (`--requested`, by
+validator votes that same JSON before the height it requests (`--requested`, by
 default past the next two epoch openings). `ducktape vote protocol upgrade
 --previous-version <v> --previous-from <height> --next-version <v> --next-from
 <height>` adopts the next version over the activation in force. Valset refuses it while fewer than a
@@ -1442,9 +1443,10 @@ quorum of the validators' nodes say they execute that version. Below `Version::R
 and the vote says it for the voter's own node instead (valset's `UpgradeVouched`): the command sends it
 only through the voter's own node, where that node runs the same build as the command, both name the
 commit they were built from, and the build executes the version.
-`ducktape vote motion [<file>]` votes for any motion the live valset declares, given as JSON
-in the file or on stdin and read by that schema, so a motion valset gains needs
-no newer `ducktape`: `{"web": {"archive": {"sha256": "<id>"}}}` puts up a web app.
+`ducktape vote motion [<motion>]` votes for any motion the live valset declares, given as JSON
+in the argument itself, in the file it names or on stdin (`-`, or no argument) and read by that
+schema, so a motion valset gains needs no newer `ducktape`:
+`{"web": {"archive": {"sha256": "<id>"}}}` puts up a web app.
 A node supports a block at height h only from the schedule the decisions that
 can govern h left. Valset's lead puts a decision taken at block a in force no
 earlier than the block after the next epoch opening, so the node waits until its
@@ -2367,7 +2369,8 @@ from the mesh. A member's direct halo address is the `host:port` other members
 dial. An app founding can start without one. A founder can register one in the founding file or with `init
 --halo-address`, a joiner with `run --join <source> --halo-address` (without
 it, the `--halo` socket when its host is one members can dial, else it enrolls with no
-direct address, as `clear-halo` leaves a member), and any member
+direct address, as `clear-halo` leaves a member; a network whose valset is from before
+that refuses it, and the join says to give `--halo-address`), and any member
 changes its own with
 `ducktape halo <host:port>`. A registered address with an unspecified or
 loopback host (`0.0.0.0`, `::`, `127.0.0.1`, `localhost`) is refused. A

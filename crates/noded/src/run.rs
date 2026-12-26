@@ -566,6 +566,7 @@ async fn enrolled<E: Context>(
 ) -> Result<crate::Status> {
     let halo = halo.map(|halo| crate::founding::halo_address(&halo));
     let halo = halo.transpose()?.unwrap_or_default();
+    let refusal_of_no_address = valset::registered_halo(&halo).err();
     let identity = workspace.identity_or_create(&mut *context)?;
     let enroll = abi::encode(&carrier::Act::Valset(valset::Act::Enroll {
         address: address.as_ref().map(Endpoint::to_string),
@@ -577,6 +578,9 @@ async fn enrolled<E: Context>(
     loop {
         let error = match enrolling(context, &identity, source, &enroll).await {
             Ok(status) => return Ok(status),
+            Err(Error::Refused(refusal)) if Some(&refusal) == refusal_of_no_address.as_ref() => {
+                return Err(Error::NoHaloAddress);
+            }
             Err(error) => error,
         };
         let Failure::Transient(reason) = error.failure() else {

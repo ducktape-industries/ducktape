@@ -462,7 +462,8 @@ struct JoinArgs {
         requires = "source",
         help = "with --join, the host:port where members reach this node over halo (QUIC on \
                 UDP); without it, --halo's socket when its host is one members can dial, else \
-                none, and the network's coordinators introduce this node to the others"
+                none, and the network's coordinators introduce this node to the others. A \
+                network on older programs may take in no node without one"
     )]
     halo_address: Option<String>,
     #[arg(
@@ -901,11 +902,10 @@ enum VoteVerb {
         about = "decide the protocol schedule: an existing ledger's history once, then each next version"
     )]
     Protocol(ProtocolVote),
-    #[command(
-        about = "vote for any motion the live valset declares, as JSON, a file or stdin: \
-                 {\"web\": {\"archive\": {\"sha256\": \"<id>\"}}}"
-    )]
+    #[command(about = "vote for any motion the live valset declares, as JSON: \
+                 {\"web\": {\"archive\": {\"sha256\": \"<id>\"}}}")]
     Motion {
+        #[arg(help = GIVEN_JSON)]
         motion: Option<PathBuf>,
         #[arg(long, help = ROLLBACK)]
         rollback: bool,
@@ -921,7 +921,7 @@ enum ProtocolVote {
                  founding recorded no version ran"
     )]
     Import {
-        #[arg(help = "valset's Import as JSON, a file or - for stdin")]
+        #[arg(help = GIVEN_IMPORT)]
         history: Option<PathBuf>,
         #[arg(
             long,
@@ -962,10 +962,7 @@ impl ProtocolVote {
         Ok(match self {
             Self::Import { history, requested } => {
                 let import = match history {
-                    Some(path) => {
-                        let file = (path.as_os_str() != "-").then_some(path);
-                        serde_json::from_slice(&bytes(file)?).sentence()?
-                    }
+                    Some(history) => given_json(Some(history))?,
                     None => {
                         let import = composed(status, requested)?;
                         println!("{import}");
@@ -1058,6 +1055,10 @@ enum ProgramsVote {
         rollback: bool,
     },
 }
+
+const GIVEN_JSON: &str = "the JSON itself, a file that holds it, or - for stdin [default: stdin]";
+
+const GIVEN_IMPORT: &str = "valset's Import: the JSON itself, a file that holds it, or - for stdin";
 
 const ROLLBACK: &str = "an explicit rollback: a programs Set may run code built from an ancestor \
                         of the source live under its name; without it the code must descend \
@@ -2346,9 +2347,7 @@ async fn motion(workspace: &Workspace, client: &Client, verb: VoteVerb) -> Resul
             let op = interface.encode_op(&set.op()?).sentence()?;
             voted(role::PROGRAMS.to_owned(), op)
         }
-        VoteVerb::Motion { motion, .. } => {
-            declared(serde_json::from_slice(&bytes(motion)?).sentence()?)?
-        }
+        VoteVerb::Motion { motion, .. } => declared(given_json(motion)?)?,
     })
 }
 
@@ -2840,6 +2839,16 @@ fn op_bytes(hex: &str) -> Result<Vec<u8>, String> {
     hex::decode(hex.trim()).map_err(|error| format!("an op's bytes are hex: {error}"))
 }
 
+fn given_json(given: Option<PathBuf>) -> Result<serde_json::Value, String> {
+    let words = given.as_deref().and_then(Path::to_str);
+    let json = words.filter(|words| words.trim_start().starts_with(['{', '"']));
+    if let Some(json) = json {
+        return serde_json::from_str(json).sentence();
+    }
+    let file = given.filter(|path| path.as_os_str() != "-");
+    serde_json::from_slice(&bytes(file)?).sentence()
+}
+
 fn bytes(path: Option<PathBuf>) -> Result<Vec<u8>, String> {
     match path {
         Some(path) => std::fs::read(path).sentence(),
@@ -3187,6 +3196,7 @@ mod tests {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), import(500).to_string()).unwrap();
         assert_eq!(voted(&[file.path().to_str().unwrap()]), motion(import(500)));
+        assert_eq!(voted(&[&import(500).to_string()]), motion(import(500)));
         let upgrade = super::ProtocolVote::Upgrade {
             previous_version: 1,
             previous_from: 0,
@@ -3242,6 +3252,13 @@ mod tests {
             }
         ));
         let web = serde_json::json!({ "web": { "archive": { "sha256": "ab".repeat(32) } } });
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), web.to_string()).unwrap();
+        let itself = format!(" {web}");
+        for given in [file.path(), std::path::Path::new(&itself)] {
+            assert_eq!(super::given_json(Some(given.to_owned())), Ok(web.clone()));
+        }
+        assert!(super::given_json(Some("{\"web\"".into())).is_err());
         let motion = super::declared(web.clone()).unwrap();
         assert_eq!((motion.json, motion.role), (web, None));
         let role =
