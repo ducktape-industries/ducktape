@@ -46,7 +46,7 @@ impl Network {
 
 #[test]
 fn a_state_certified_only_by_the_validators_it_names_itself_is_refused_at_any_tip() {
-    for (height, epoch) in [(0, 0), (1, 0), (EPOCH_LENGTH, 1)] {
+    for (height, epoch) in [(0, 0), (1, 0), (EPOCH_LENGTH - 1, 0), (EPOCH_LENGTH, 1)] {
         deterministic::Runner::default().start(|context| async move {
             let strangers = (21..=23).map(key).collect();
             let bounds = statesync::AnswerBounds::default();
@@ -88,6 +88,16 @@ fn a_state_at_the_height_a_trusted_close_settled_is_held_to_the_root_it_settled(
 }
 
 #[test]
+fn a_state_at_an_epochs_last_block_stands_under_the_validators_that_signed_it() {
+    deterministic::Runner::default().start(|context| async move {
+        let mut network = found(&context).await;
+        let tip = network.advance_to(EPOCH_LENGTH - 1).await;
+        let (joined, _dir) = joining(&context, network.exchange()).await.unwrap();
+        assert_eq!(joined.tip().unwrap(), tip);
+    });
+}
+
+#[test]
 fn a_source_that_stays_behind_what_the_joiner_trusts_ends_the_join() {
     deterministic::Runner::default().start(|context| async move {
         let mut network = found(&context).await;
@@ -95,7 +105,13 @@ fn a_source_that_stays_behind_what_the_joiner_trusts_ends_the_join() {
         network.followed_to(1, None);
         let refused = joining(&context, network.exchange()).await.err();
         assert!(
-            matches!(refused, Some(Error::Untrusted { epoch: 0 })),
+            matches!(
+                refused,
+                Some(Error::Behind {
+                    epoch: 0,
+                    trusted: 1
+                })
+            ),
             "{refused:?}"
         );
     });

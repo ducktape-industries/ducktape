@@ -297,6 +297,12 @@ impl Status {
             id: self.tip,
         }
     }
+
+    pub fn epoch_of_the_tip(&self) -> u64 {
+        self.height
+            .checked_div(self.epoch_length)
+            .unwrap_or_default()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]

@@ -3880,7 +3880,7 @@ mod tests {
         Event, Feeding, Housekeeping, Phases, Slowest, bundles_put, commit_parts, execute_parts,
         listing, ms, recorded_bundles, rewrites, slow_of, slowest_of,
     };
-    use crate::view::tests::hosted;
+    use crate::view::tests::{hosted, next_block};
 
     async fn fed_next(
         deliveries: &mut Option<mpsc::UnboundedReceiver<u32>>,
@@ -3894,31 +3894,6 @@ mod tests {
             held: false,
         };
         feeding.next(asked, housekeeping).await
-    }
-
-    async fn next_block(
-        node: &mut node::Node<node::Steady<commonware_runtime::tokio::Context>>,
-        key: &super::PrivateKey,
-        motion: Option<fixture_valset::Motion>,
-    ) {
-        use crate::view::tests::{NETWORK, TIME};
-        use node::Signing as _;
-        let tip = node.tip().unwrap();
-        let frame = motion.map(|motion| {
-            let vote = abi::encode(&fixture_valset::Op::Vote(motion));
-            let frame = node::Frame::sign(key, NETWORK, tip, None, "valset", vote);
-            frame.encode().into()
-        });
-        let block = node::Block::packed(tip, TIME + 1_000 * (tip.height + 1), frame);
-        let node::Sequenced::Applied { applied, .. } = node.apply(&block).await.unwrap() else {
-            panic!("a next block is applied");
-        };
-        for receipt in &applied.submissions {
-            assert!(
-                matches!(receipt.outcome, abi::Outcome::Applied { .. }),
-                "{receipt:?}"
-            );
-        }
     }
 
     fn follow<E: crate::Context>(
@@ -3938,7 +3913,7 @@ mod tests {
     fn a_core_whose_turns_are_counted_is_left_for_once_said_and_not_again_after_going_back() {
         use abi::protocol::{Away, Binary, Core, Platform, TURNS, Turns, core_key};
         use commonware_runtime::{Runner as _, tokio as runtime};
-        use fixture_valset::Motion;
+        use fixture_valset::{Motion, Op};
         use host::protocol::CURRENT;
         use node_home::adopted::{
             self,
@@ -3975,13 +3950,14 @@ mod tests {
                 away,
                 source: None,
             };
-            let counted = |turns: Turns| Motion::Write {
-                rows: vec![
+            let counted = |turns: Turns| {
+                let rows = vec![
                     (core_key(CURRENT), abi::encode(&adopted)),
                     (TURNS.as_bytes().to_vec(), abi::encode(&turns)),
-                ],
+                ];
+                Op::Vote(Motion::Write { rows })
             };
-            next_block(&mut node, &key, Some(counted(turns(Vec::new())))).await;
+            next_block(&mut node, &[(&key, counted(turns(Vec::new())))]).await;
             let first = follow(&node, &workspace).unwrap();
             let unlisted = crate::leaving::Word {
                 decision: 7,
@@ -3996,7 +3972,7 @@ mod tests {
                 key: me,
                 decision: 7,
             };
-            next_block(&mut node, &key, Some(counted(turns(vec![said])))).await;
+            next_block(&mut node, &[(&key, counted(turns(vec![said])))]).await;
             let leaves = follow(&node, &workspace).err().unwrap();
             assert!(matches!(leaves, crate::Error::Outdated { version } if version == CURRENT));
             let kept = moves::read(&path, super::ROLE).unwrap().unwrap();
@@ -4027,7 +4003,7 @@ mod tests {
             Activation, Adoption, Binary, Core, LATEST, Platform, Upgrade, change_key, core_key,
         };
         use commonware_runtime::{Runner as _, tokio as runtime};
-        use fixture_valset::Motion;
+        use fixture_valset::{Motion, Op};
         use host::protocol::CURRENT;
         use node_home::adopted::{self, Role};
 
@@ -4077,20 +4053,21 @@ mod tests {
                 version: next.version,
                 platforms: Vec::new(),
             };
-            let votes = |core: &Core| Motion::Write {
-                rows: vec![
+            let votes = |core: &Core| {
+                let rows = vec![
                     (change_key(next.from), abi::encode(&adoption)),
                     (LATEST.as_bytes().to_vec(), abi::encode(&next.from)),
                     (core_key(core.version), abi::encode(core)),
-                ],
+                ];
+                Op::Vote(Motion::Write { rows })
             };
-            next_block(&mut node, &key, Some(votes(&unnamed))).await;
+            next_block(&mut node, &[(&key, votes(&unnamed))]).await;
             let voted = follow(&node, &workspace).unwrap();
             assert_eq!((voted.lacks, voted.runs_next), (None, true));
             let marked = path.join("core").join(format!("{:020}", next.version));
             assert!(marked.join("node.none").exists());
 
-            next_block(&mut node, &key, Some(votes(&adopted))).await;
+            next_block(&mut node, &[(&key, votes(&adopted))]).await;
             let voted = follow(&node, &workspace).unwrap();
             assert_eq!(
                 voted.lacks,
@@ -4138,7 +4115,7 @@ mod tests {
             );
 
             while node.tip().unwrap().height + 1 < next.from {
-                next_block(&mut node, &key, None).await;
+                next_block(&mut node, &[]).await;
             }
             let cannot = follow(&node, &away).err().unwrap();
             assert!(

@@ -1239,8 +1239,12 @@ vouches for nothing. A node that was in the network before trusts the validators
 it last followed (`known-network`, below) and goes on from them over the closes
 its source proves (`/v1/prove`). A node joining for the first time knows none,
 so it believes the ones named at the address it was given, as a joining halo
-does. This holds for every join over a directory, one after damage included. Whoever
-named the validators, no state is
+does. They are those of the newest close its source proves, or, from a source that proves
+none yet, as in a network's first epoch, those the source's state records
+(`validators/<epoch>`) for the epoch its tip is in. These signed that tip, so a join at an
+epoch's last block needs no later one. Whom the validators program names is another list:
+votes move it at once, and it is seated as the next epoch opens. This holds for every join
+over a directory, one after damage included. Whoever named the validators, no state is
 taken from an epoch before the last the node was in, since under an older state it could
 vote again where it voted already. `anchor`, the finalized block the node starts from,
 says which epoch that is, and a node whose `anchor` does not read stops with the reason
@@ -1264,9 +1268,9 @@ reason `left_behind`), and goes on so while each pass leaves the node fewer bloc
 behind than the one before. It then starts at the last of these heads, not at the
 first, whose every later block it would have to apply on its way to the tip. A source still
 behind the epoch the node trusts is asked for its head again once the state is
-written, and refused if that has not moved. The root of a tip inside an epoch is settled
-only by a later block: a node that adopted a false one meets the true root there,
-drops the state and joins again. While it syncs the state by proof, `join` holds the head it read open (`POST /v1/sync/hold`):
+written, and the join ends saying the source is behind if that has not moved. The root
+of a tip inside an epoch is settled only by a later block: a node that adopted a false
+one meets the true root there, drops the state and joins again. While it syncs the state by proof, `join` holds the head it read open (`POST /v1/sync/hold`):
 the node it joins through keeps serving that head, past its own prunes, until
 the hold closes: once the state is synced, when the hold's connection drops (the
 joiner stops, or a proxy between them closes it), or once the source's disk runs
@@ -1727,9 +1731,9 @@ once a link to it ends or it links anew, and one that was itself behind also onc
 epoch. Only a member whose proofs do not lead on from the halo's trust
 (`halo_trust_unlinked`) is asked no more; where that is every member, the halo needs a
 new trust anchor.
-`halo --join` writes `[light]` into `halo-node.toml` with the validators its
-source names at join, so a joined halo is a light node: it takes each row as its
-member tells it, and checks each against those validators only with
+`halo --join` writes `[light]` into `halo-node.toml` with the epoch of the next block
+and the validators its source's state records for it, so a joined halo is a light node:
+it takes each row as its member tells it, and checks each against those validators only with
 `verify = true` (`[light]`, under `POST /v1/prove` below). A `[light]` in
 `node.toml` stands in its place, and one naming another network than the halo
 joins is refused. A halo skips a key of `halo-node.toml` it does not know, since

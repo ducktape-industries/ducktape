@@ -437,6 +437,18 @@ impl Client {
             .await
     }
 
+    pub async fn scan_as(
+        &self,
+        key: &commonware_cryptography::ed25519::PrivateKey,
+        layer: Layer,
+        target: &str,
+        scan: &Scan,
+    ) -> Result<Vec<Entry>> {
+        let query = |ask| abi::encode(&Query { layer, ask });
+        self.signed(Some(key), route::SCAN, target, abi::encode(scan), query)
+            .await
+    }
+
     pub async fn pin(&self) -> Result<PinnedHead> {
         self.pinned_by(SessionRoute::Pin, Vec::new()).await
     }

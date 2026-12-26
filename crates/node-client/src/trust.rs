@@ -1,13 +1,14 @@
-//! A trust followed to the newest close a node proves: at once when that close links to it, else
-//! over each change of validators the node keeps since. A trust moves only by proofs the validators
-//! it names signed, so any node may carry them, one that is no validator included.
+//! A trust: first the validators a state recorded for an epoch, never the validators program's
+//! list, which votes move at once; then followed to the newest close a node proves, over each change
+//! of validators it keeps since. Those a trust names sign what moves it, so any node may carry it.
 
-use abi::prove::{Changes, Header, Prove, ProveChanges};
-use abi::reason;
+use abi::chain::Layer;
+use abi::prove::{Changes, Header, Prove, ProveChanges, validators_key};
+use abi::{Scan, reason};
 use commonware_cryptography::ed25519::PrivateKey;
 use light::{Followed, Refused, Trust};
 
-use crate::wire::MOST_LISTED;
+use crate::wire::{MOST_LISTED, Status};
 use crate::{Client, Error, Result};
 
 #[derive(Debug, thiserror::Error)]
@@ -26,21 +27,50 @@ pub async fn followed(client: &Client, trust: Trust) -> std::result::Result<Foll
 
 pub async fn named(client: &Client, key: &PrivateKey) -> std::result::Result<Followed, Unfollowed> {
     let status = client.status().await?;
-    let trusting = |epoch, validators| Trust {
+    match client.newest().await {
+        Ok(header) => {
+            let named = Trust {
+                network: status.network,
+                epoch_length: status.epoch_length,
+                epoch: 0,
+                validators: header.validators,
+            };
+            following(named, accepts, client).await
+        }
+        Err(error) if closed_none(&error) => {
+            let epoch = status.epoch_of_the_tip();
+            Ok(unmoved(recorded(client, key, &status, epoch).await?))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub async fn recorded(
+    client: &Client,
+    key: &PrivateKey,
+    status: &Status,
+    epoch: u64,
+) -> Result<Trust> {
+    let row = validators_key(epoch);
+    let past = [row.as_slice(), &[0]].concat();
+    let scan = Scan {
+        limit: Some(1),
+        ..Scan::range(row, Some(past))
+    };
+    let entries = (client.scan_as(key, Layer::Confirmed, light::NETWORK, &scan)).await?;
+    let Some(row) = entries.first() else {
+        return Err(Error::corrupt(format!(
+            "the node's state records no validators for epoch {epoch}"
+        )));
+    };
+    let mut validators: Vec<Vec<u8>> = abi::decode(&row.value).map_err(Error::Decode)?;
+    validators.sort();
+    Ok(Trust {
         network: status.network.clone(),
         epoch_length: status.epoch_length,
         epoch,
         validators,
-    };
-    match client.newest().await {
-        Ok(header) => following(trusting(0, header.validators), accepts, client).await,
-        Err(error) if closed_none(&error) => {
-            let mut validators = crate::carrier::validators(client, key, &status).await?;
-            validators.sort();
-            Ok(unmoved(trusting(status.epoch, validators)))
-        }
-        Err(error) => Err(error.into()),
-    }
+    })
 }
 
 /// Where a trust's next headers come from.

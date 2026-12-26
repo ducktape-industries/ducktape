@@ -59,6 +59,12 @@ pub enum Error {
          state may be anyone's"
     )]
     Untrusted { epoch: u64 },
+    #[error(
+        "the source is behind: its newest block is in epoch {epoch}, and this node trusts its \
+         network's validators from epoch {trusted} on; join again once the source has caught up, \
+         or through another member"
+    )]
+    Behind { epoch: u64, trusted: u64 },
     #[error("the adopted root {actual:?} differs from the finalized root {expected:?}")]
     Root {
         expected: abi::Root,
@@ -490,7 +496,7 @@ async fn adopting<E: Context, X: Exchange>(
             false => standing(&node, &head, &followed?)?,
         };
         let short = match stands {
-            Standing::Passed { epoch } => Some(Short::Passed { epoch }),
+            Standing::Passed { epoch, trusted } => Some(Short::Passed { epoch, trusted }),
             Standing::Trusted => {
                 let code = unheld_code(&node)?;
                 let mut joining = Joining {
@@ -561,6 +567,7 @@ enum Short {
     },
     Passed {
         epoch: u64,
+        trusted: u64,
     },
 }
 
@@ -577,7 +584,7 @@ impl From<Short> for Error {
     fn from(short: Short) -> Error {
         match short {
             Short::Unserved { blob } => Error::Blob(blob),
-            Short::Passed { epoch } => Error::Untrusted { epoch },
+            Short::Passed { epoch, trusted } => Error::Behind { epoch, trusted },
         }
     }
 }

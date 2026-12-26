@@ -61,4 +61,4 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 mod trust;
 
-pub use trust::{Unfollowed, followed, named};
+pub use trust::{Unfollowed, followed, named, recorded};

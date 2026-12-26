@@ -17,6 +17,7 @@ pub(crate) enum Standing {
     /// The trust is past the epoch the state ends in, whose validators only the state names.
     Passed {
         epoch: u64,
+        trusted: u64,
     },
 }
 
@@ -53,7 +54,10 @@ pub(crate) fn standing<E: Context>(
         .ok_or(Error::Unrecorded { epoch })?;
     seated.sort();
     let trusted = match epoch.cmp(&trust.epoch) {
-        Ordering::Less => return Ok(Standing::Passed { epoch }),
+        Ordering::Less => {
+            let trusted = trust.epoch;
+            return Ok(Standing::Passed { epoch, trusted });
+        }
         Ordering::Equal => seated == trust.validators,
         Ordering::Greater => linked(trust, &head.anchor, &seated),
     };

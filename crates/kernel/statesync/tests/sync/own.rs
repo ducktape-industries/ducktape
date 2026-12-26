@@ -169,7 +169,13 @@ fn a_state_older_than_the_node_trusts_is_taken_only_at_a_block_the_node_itself_f
         let [without, another_root, with] = &taken[..] else {
             panic!("three joins were asked");
         };
-        assert!(matches!(without, Err(Error::Untrusted { epoch: 0 })));
+        assert!(matches!(
+            without,
+            Err(Error::Behind {
+                epoch: 0,
+                trusted: 1
+            })
+        ));
         assert!(matches!(another_root, Err(Error::Root { .. })));
         assert_eq!(*with.as_ref().unwrap(), first);
     });

@@ -1,6 +1,6 @@
 //! A halo joining a network through one of its members: the peers and chain id it reaches the
-//! network by and the validators its light node trusts, read from that member's status and
-//! seating and kept in its workspace, with the account that owns it.
+//! network by, from that member's status and seating, and the validators its light node trusts, as
+//! the member's state records them for an epoch, kept in its workspace with the account that owns it.
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::path::Path;
 
@@ -151,17 +151,12 @@ async fn join(
             .finds(dir, key, client, &status.network)
             .await?;
     }
-    let validators: Vec<String> = seating
-        .seats
-        .iter()
-        .filter(|seat| seat.validator)
-        .map(|seat| hex::encode(seat.key.as_ref()))
-        .collect();
+    let trust = node_client::recorded(client, key, &status, status.epoch).await?;
     let light = LightSettings {
-        network: status.network.clone(),
-        epoch_length: status.epoch_length,
-        epoch: status.epoch,
-        validators,
+        network: trust.network,
+        epoch_length: trust.epoch_length,
+        epoch: trust.epoch,
+        validators: trust.validators.iter().map(hex::encode).collect(),
         verify: false,
     };
     let halo_node = HaloNode {

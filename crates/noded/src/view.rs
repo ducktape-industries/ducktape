@@ -411,7 +411,7 @@ pub(crate) mod tests {
     use fixture_probe::Step;
     use fixture_wasm::{ACCESS, AWAITS, BLOBS, HALO, IDENTITY, PROBE, PROGRAMS, VALSET};
     use host::{Founding, Genesis, Limits};
-    use node::{Mempool, Node, Steady};
+    use node::{Mempool, Node, Signing as _, Steady};
     use tokio::sync::watch;
 
     use super::{Facts, View};
@@ -496,6 +496,50 @@ pub(crate) mod tests {
         let found = Node::found(context.child("node"), NAME, dir, genesis(&key)).await;
         let (node, origin, _) = found.unwrap();
         (node, origin, key)
+    }
+
+    pub(crate) fn viewed(
+        node: &Node<Steady<runtime::Context>>,
+        key: &ed25519::PrivateKey,
+    ) -> Arc<View<Steady<runtime::Context>>> {
+        let descriptor = Descriptor {
+            network: NAME.to_owned(),
+            time: TIME,
+            block_time_ms: BLOCK_TIME_MS,
+        };
+        let network = Network {
+            epoch_length: EPOCH_LENGTH,
+        };
+        let identity = key.public_key().as_ref().to_vec();
+        let (readers, _) = watch::channel(());
+        let facts = Facts {
+            descriptor: &descriptor,
+            network: &network,
+            identity: &identity,
+            readers: &readers,
+        };
+        Arc::new(View::of(node, &facts, None).unwrap())
+    }
+
+    pub(crate) async fn next_block(
+        node: &mut Node<Steady<runtime::Context>>,
+        sent: &[(&ed25519::PrivateKey, fixture_valset::Op)],
+    ) {
+        let tip = node.tip().unwrap();
+        let frames = sent.iter().map(|(key, op)| {
+            let frame = node::Frame::sign(*key, NETWORK, tip, None, "valset", abi::encode(op));
+            frame.encode().into()
+        });
+        let block = node::Block::packed(tip, TIME + BLOCK_TIME_MS * (tip.height + 1), frames);
+        let node::Sequenced::Applied { applied, .. } = node.apply(&block).await.unwrap() else {
+            panic!("a next block is applied");
+        };
+        for receipt in &applied.submissions {
+            assert!(
+                matches!(receipt.outcome, abi::Outcome::Applied { .. }),
+                "{receipt:?}"
+            );
+        }
     }
 
     pub(crate) struct Hosted {
@@ -604,30 +648,14 @@ pub(crate) mod tests {
         runtime::Runner::new(config).start(|context| async move {
             let context = Steady::new(context);
             let (mut node, origin, key) = found_at(&context, &path).await;
-            let descriptor = Descriptor {
-                network: NAME.to_owned(),
-                time: TIME,
-                block_time_ms: BLOCK_TIME_MS,
-            };
-            let network = Network {
-                epoch_length: EPOCH_LENGTH,
-            };
-            let identity = key.public_key().as_ref().to_vec();
-            let (readers, _) = watch::channel(());
-            let facts = Facts {
-                descriptor: &descriptor,
-                network: &network,
-                identity: &identity,
-                readers: &readers,
-            };
-            let first = Arc::new(View::of(&node, &facts, None).unwrap());
+            let first = viewed(&node, &key);
             let verified = node.verified();
             let mempool = Mempool::new(context.child("mempool"), verified, first.snapshot());
             let mut mempool = mempool.unwrap();
             let block = mempool.build(origin.tip(), std::iter::empty(), TIME + BLOCK_TIME_MS);
             node.apply(&block).await.unwrap();
             let spent = node.host().spent().clone();
-            let next = Arc::new(View::of(&node, &facts, None).unwrap());
+            let next = viewed(&node, &key);
             test(Founded {
                 context: context.child("test"),
                 first,

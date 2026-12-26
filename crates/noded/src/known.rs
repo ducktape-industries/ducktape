@@ -212,19 +212,30 @@ fn read(workspace: &Workspace) -> Option<Network> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use abi::{Refusal, Scan, reason};
+    use axum::body::Bytes;
     use axum::extract::Request;
     use axum::http::StatusCode;
+    use axum::routing::{get, post};
     use commonware_consensus::simplex::scheme::ed25519::Scheme;
     use commonware_consensus::simplex::types::{Finalization, Finalize, Proposal};
     use commonware_consensus::types::{Epoch, Round, View};
     use commonware_cryptography::{Digestible as _, Signer as _};
     use commonware_parallel::Sequential;
+    use commonware_runtime::{Runner as _, tokio as runtime};
     use commonware_utils::iter::NonEmpty;
     use commonware_utils::ordered::Set;
+    use fixture_valset::{Motion, Op};
     use light::Accepted;
+    use node::Steady;
     use tokio::sync::mpsc;
 
     use super::*;
+    use crate::server::Reply;
+    use crate::view::tests::{NETWORK, found_at, next_block, viewed};
+    use crate::wire::{Ask, Query, route};
 
     fn certified_in(epoch: u64) -> Anchor {
         let key = PrivateKey::from_seed(1);
@@ -239,15 +250,93 @@ mod tests {
         Anchor::Finalized(certificate.unwrap())
     }
 
+    async fn served(router: axum::Router) -> Client {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source = Client::new(format!("http://{}", listener.local_addr().unwrap()));
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        source
+    }
+
+    async fn proving_none(view: Arc<crate::view::View<Steady<runtime::Context>>>) -> Client {
+        let status = view.status();
+        let scanned = move |body: Bytes| async move {
+            let Query { layer, ask } = abi::decode(&body).unwrap();
+            let Ask::Signed(frame) = ask else {
+                panic!("a newcomer signs what it asks");
+            };
+            let asked = node::verify_query(&frame, NETWORK).unwrap();
+            let scan: Scan = abi::decode(&asked.payload).unwrap();
+            let entries = view.source().scan(layer, &asked.target, &scan);
+            Reply::Answered(entries.unwrap())
+        };
+        let unproven = Refusal::new(reason::NOT_YET, "no close is settled yet");
+        let router = axum::Router::new()
+            .route(route::STATUS, get(move || async move { status }))
+            .route(
+                route::PROVE,
+                post(move || async move { Reply::<()>::Refused(unproven) }),
+            )
+            .route(route::SCAN, post(scanned));
+        served(router).await
+    }
+
+    fn public(key: &PrivateKey) -> Vec<u8> {
+        key.public_key().as_ref().to_vec()
+    }
+
+    fn enrolling() -> Op {
+        Op::Enroll {
+            address: None,
+            halo: "v1:2".to_owned(),
+            invite: None,
+        }
+    }
+
+    fn promoting(key: &PrivateKey) -> Op {
+        let key = public(key);
+        Op::Vote(Motion::Promote { key })
+    }
+
+    #[test]
+    fn a_newcomer_believes_the_validators_recorded_for_the_epoch_its_sources_tip_is_in() {
+        let dir = fixture_wasm::home();
+        let path = dir.path().to_owned();
+        let config = runtime::Config::new().with_storage_directory(path.join("runtime"));
+        runtime::Runner::new(config).start(|context| async move {
+            let (mut node, _, founder) = found_at(&Steady::new(context), &path).await;
+            let [second, third] = [2, 3].map(PrivateKey::from_seed);
+            let home = tempfile::tempdir().unwrap();
+            let newcomer = Workspace::at(home.path());
+
+            let promoted = [(&second, enrolling()), (&founder, promoting(&second))];
+            next_block(&mut node, &promoted).await;
+            let source = proving_none(viewed(&node, &founder)).await;
+            let status = source.status().await.unwrap();
+            assert_eq!((status.height, status.epoch), (1, 1), "epoch 0 just closed");
+            let believed = trusted(&newcomer, &source, &second).await.unwrap().trust;
+            assert_eq!(
+                (believed.epoch, believed.validators),
+                (0, vec![public(&founder)]),
+                "the one promoted in epoch 0 signs from epoch 1 on"
+            );
+
+            let promoted = [(&third, enrolling()), (&founder, promoting(&third))];
+            next_block(&mut node, &promoted).await;
+            let source = proving_none(viewed(&node, &founder)).await;
+            let believed = trusted(&newcomer, &source, &third).await.unwrap().trust;
+            let mut seated = vec![public(&founder), public(&second)];
+            seated.sort();
+            assert_eq!((believed.epoch, believed.validators), (1, seated));
+        });
+    }
+
     async fn first_asked(workspace: &Workspace) -> String {
         let (asks, mut asked) = mpsc::unbounded_channel();
         let router = axum::Router::new().fallback(move |request: Request| {
             let _ = asks.send(request.uri().path().to_owned());
             async { StatusCode::INTERNAL_SERVER_ERROR }
         });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let source = Client::new(format!("http://{}", listener.local_addr().unwrap()));
-        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let source = served(router).await;
         let refused = trusted(workspace, &source, &PrivateKey::from_seed(1)).await;
         assert!(refused.is_err());
         asked.recv().await.unwrap()
