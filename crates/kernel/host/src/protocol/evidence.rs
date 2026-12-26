@@ -219,8 +219,8 @@ fn decision(rows: &[Proven]) -> Result<Start> {
 }
 
 fn settlement(header: &Header, opening: u64) -> Result<Settlement> {
-    let block =
-        Block::decode_cfg(Copying(header.block.as_slice()), &()).map_err(|_| Error::ProtocolHistory)?;
+    let block = Block::decode_cfg(Copying(header.block.as_slice()), &())
+        .map_err(|_| Error::ProtocolHistory)?;
     let (index, stamp) = block.records().next().ok_or(Error::ProtocolHistory)?;
     let exact =
         block.height == opening && stamp.height == opening - 1 && index + 1 == block.frames.len();

@@ -190,7 +190,10 @@ fn verify_ed25519(pubkey: &[u8], ns: &[u8], preimage: &[u8], proof: &[u8]) -> bo
         Verifier as _,
         ed25519::{PublicKey, Signature},
     };
-    let (Ok(pk), Ok(sig)) = (PublicKey::decode(Copying(pubkey)), Signature::decode(Copying(proof))) else {
+    let (Ok(pk), Ok(sig)) = (
+        PublicKey::decode(Copying(pubkey)),
+        Signature::decode(Copying(proof)),
+    ) else {
         return false;
     };
     pk.verify(ns, preimage, &sig)

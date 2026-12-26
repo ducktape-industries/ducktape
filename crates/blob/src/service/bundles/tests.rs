@@ -150,7 +150,11 @@ fn a_blob_is_found_in_every_open_bundle_that_names_it_and_in_no_closed_one() {
     assert_eq!((named(&state, 0), named(&state, 1)), (1, 2));
     state.track(1, bundle(&blobs[1..], unheld()), BTreeSet::new());
     assert_eq!((named(&state, 0), named(&state, 1)), (0, 2));
-    state.track(2, bundle(&blobs, Custody::Held { since: 1 }), BTreeSet::new());
+    state.track(
+        2,
+        bundle(&blobs, Custody::Held { since: 1 }),
+        BTreeSet::new(),
+    );
     assert_eq!(owed(&mut state), vec![1]);
     assert_eq!((named(&state, 0), named(&state, 1)), (0, 1));
     state.keep_only(&BTreeSet::new());

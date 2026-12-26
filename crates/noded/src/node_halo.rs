@@ -229,9 +229,7 @@ async fn attempted<E: Context>(daemon: Arc<Daemon<E>>, kept: Arc<Kept>) -> NodeH
         Start::Unkeyed => return NodeHalo::Unkeyed,
         Start::Unowned => return unowned(),
         Start::Refused(why) => return refused(why),
-        Start::Join { home, owner } => {
-            joined(home, owner.held(), kept.node.clone(), &member).await
-        }
+        Start::Join { home, owner } => joined(home, owner.held(), kept.node.clone(), &member).await,
         Start::Serve { home, halo_node } => held(home, halo_node, &member),
     };
     let served = match readied {
@@ -744,7 +742,10 @@ mod tests {
         assert_eq!(listed(state.subscribe()).await.unwrap(), HALO);
         let named = answer(state.borrow().registration());
         let halo = crate::wire::listed_halo(named.2.as_bytes());
-        assert_eq!((named.0, halo), (axum::http::StatusCode::OK, Some(HALO.to_vec())));
+        assert_eq!(
+            (named.0, halo),
+            (axum::http::StatusCode::OK, Some(HALO.to_vec()))
+        );
         registers.send_replace(Registration::TakenOff);
         assert!(futures::poll!(&mut following).is_pending());
         let taken_off = listed(state.subscribe()).await.unwrap_err();

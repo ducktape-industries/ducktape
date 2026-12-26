@@ -274,9 +274,9 @@ pub enum Standing {
 pub fn again(log: &Log, standing: &Standing) -> Vec<(u64, Vec<Input>)> {
     let ticks = log.ticks.iter();
     match standing {
-        Standing::Standing | Standing::Forged { .. } | Standing::Voided { .. } => ticks
-            .map(|tick| (tick.tick, tick.inputs.clone()))
-            .collect(),
+        Standing::Standing | Standing::Forged { .. } | Standing::Voided { .. } => {
+            ticks.map(|tick| (tick.tick, tick.inputs.clone())).collect()
+        }
         Standing::Unsigned { .. } => ticks
             .map(|tick| (tick.tick, came_and_left(&tick.inputs)))
             .filter(|(_, inputs)| !inputs.is_empty())

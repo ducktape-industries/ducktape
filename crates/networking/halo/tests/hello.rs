@@ -184,7 +184,11 @@ async fn a_plane_refuses_a_stream_on_a_lane_it_has_not_tabled_and_a_holding_plan
         seated(&[&open_server, &refused_member]),
         Pacer::unlimited(),
     );
-    let mut refused = net.join(refused_member).connect(&open_server).await.unwrap();
+    let mut refused = net
+        .join(refused_member)
+        .connect(&open_server)
+        .await
+        .unwrap();
     refused.write_all(&hello(ID, Class::Member)).await.unwrap();
     assert_eq!(
         refused.read_u8().await.unwrap(),
@@ -196,7 +200,11 @@ async fn a_plane_refuses_a_stream_on_a_lane_it_has_not_tabled_and_a_holding_plan
         seated(&[&holding_server, &held_member]),
         Pacer::unlimited(),
     );
-    let mut held = net.join(held_member.clone()).connect(&holding_server).await.unwrap();
+    let mut held = net
+        .join(held_member.clone())
+        .connect(&holding_server)
+        .await
+        .unwrap();
     held.write_all(&hello(ID, Class::Member)).await.unwrap();
     holding.lanes(table());
     let lane = holding.streams(LANE, 1).unwrap();

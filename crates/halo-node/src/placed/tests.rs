@@ -11,7 +11,11 @@ fn node(owner: Option<AccountNumber>, asks: Option<AccountNumber>) -> Listed {
 
 #[test]
 fn a_node_its_owner_claimed_is_held() {
-    for was in [Registration::Unasked, Registration::Asked, Registration::Held] {
+    for was in [
+        Registration::Unasked,
+        Registration::Asked,
+        Registration::Held,
+    ] {
         let claimed = registration(was, Some(&node(Some(7), None)), 7);
         assert_eq!(claimed, Registration::Held);
         let asking = registration(was, Some(&node(Some(7), Some(7))), 7);

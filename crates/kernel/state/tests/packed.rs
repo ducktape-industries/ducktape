@@ -13,7 +13,12 @@ type Rows = BTreeMap<Vec<u8>, Vec<u8>>;
 
 fn rows(from: u64) -> Rows {
     (from..from + ROWS)
-        .map(|row| (row.to_be_bytes().to_vec(), format!("{row:032}").into_bytes()))
+        .map(|row| {
+            (
+                row.to_be_bytes().to_vec(),
+                format!("{row:032}").into_bytes(),
+            )
+        })
         .collect()
 }
 
@@ -57,7 +62,10 @@ fn tables(dir: &Path) -> u64 {
 fn a_store_keeps_rows_in_less_than_half_their_bytes() {
     let temp = tempfile::tempdir().unwrap();
     let rows = rows(0);
-    let bytes: usize = rows.iter().map(|(key, value)| key.len() + value.len()).sum();
+    let bytes: usize = rows
+        .iter()
+        .map(|(key, value)| key.len() + value.len())
+        .sum();
     let storage = Storage::open(temp.path()).unwrap();
     storage.commit(0, &writes(&rows)).unwrap();
     storage.flush().unwrap();
@@ -91,7 +99,11 @@ fn a_store_reads_whole_whichever_build_wrote_its_tables() {
     drop(storage);
 
     let read: Rows = plain(temp.path())
-        .iter(Some(&prefix()), Some(&[PROGRAM.as_bytes(), &[1]].concat()), false)
+        .iter(
+            Some(&prefix()),
+            Some(&[PROGRAM.as_bytes(), &[1]].concat()),
+            false,
+        )
         .unwrap()
         .map(|row| row.unwrap())
         .map(|(key, value)| (key[prefix().len()..].to_vec(), value))

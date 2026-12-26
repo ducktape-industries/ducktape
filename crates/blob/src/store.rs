@@ -10,9 +10,9 @@ mod packing_tests;
 mod retention;
 mod rows;
 mod segments;
+pub mod stows;
 #[cfg(test)]
 mod sweep_tests;
-pub mod stows;
 mod tidier;
 mod unsettled;
 
@@ -2455,7 +2455,11 @@ mod tests {
         assert_eq!(listed(&blobs), sorted(&ids[..3]));
         let first = blobs.lacked_among(listing, None, 2).unwrap().unwrap();
         let rest = blobs.lacked_among(listing, first.next, 2).unwrap().unwrap();
-        assert_eq!(first.next, first.ids.last().copied(), "a full page says where the next starts");
+        assert_eq!(
+            first.next,
+            first.ids.last().copied(),
+            "a full page says where the next starts"
+        );
         assert_eq!(rest.next, None);
         assert_eq!(Some([first.ids, rest.ids].concat()), sorted(&ids[..3]));
         let mut came = Stage::default();
@@ -2465,7 +2469,11 @@ mod tests {
         blobs.renamed(&ids[3..], &ids[1..2]).unwrap();
         drop(blobs);
         let blobs = Blobs::open(dir.path()).unwrap();
-        assert_eq!(listed(&blobs), sorted(&ids[2..3]), "one came, one is named no more");
+        assert_eq!(
+            listed(&blobs),
+            sorted(&ids[2..3]),
+            "one came, one is named no more"
+        );
         let listing = blobs.unlist_lacked().unwrap();
         assert_eq!(listed(&blobs), None);
         blobs.list_lacked(listing, &[]).unwrap();

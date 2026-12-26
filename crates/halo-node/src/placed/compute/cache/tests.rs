@@ -425,11 +425,18 @@ fn a_line_others_hold_neither_empties_nor_empties_another_until_its_last_run_end
     put_bytes(&two.cache.join("target/a"), TOOK as usize, 1);
     let ended = cache.released(two, true, || Ok(0)).unwrap();
     assert_eq!(ended.released, Released::Added(0));
-    assert_eq!(ended.emptied, 0, "a is held, and what its clone shares stays");
+    assert_eq!(
+        ended.emptied, 0,
+        "a is held, and what its clone shares stays"
+    );
     assert_eq!((layers_of(&cache, "a"), layers_of(&cache, "idle")), (1, 1));
     put_bytes(&one.cache.join("target/b"), TOOK as usize, 2);
     let ended = cache.released(one, true, || Ok(0)).unwrap();
-    assert_eq!(ended.released, Released::Added(1), "its passed work is kept");
+    assert_eq!(
+        ended.released,
+        Released::Added(1),
+        "its passed work is kept"
+    );
     assert_eq!(ended.emptied, 1, "the last to end leaves the room");
     assert_eq!((layers_of(&cache, "a"), layers_of(&cache, "idle")), (1, 0));
 }

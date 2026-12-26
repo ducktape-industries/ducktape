@@ -315,7 +315,10 @@ impl Asked {
 
         let len = u8::try_from(body.len()).unwrap();
         let head = [0, 0, len, kind, flags, 0, 0, 0, stream];
-        self.server.write_all(&[&head, body].concat()).await.unwrap();
+        self.server
+            .write_all(&[&head, body].concat())
+            .await
+            .unwrap();
     }
 
     async fn heard(&mut self, kind: u8, flags: u8) -> Vec<u8> {

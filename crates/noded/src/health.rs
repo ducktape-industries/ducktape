@@ -13,6 +13,7 @@ use axum::response::{IntoResponse, Response};
 use host::Ran;
 
 use crate::activity::Standing;
+use crate::run::ms;
 use crate::wire::activity::Indexed;
 use crate::wire::health::{
     Activity, BlobStore, Build, ByProgram, HaloLinked, Member, Rate, Refused, Remembered, Spent,
@@ -20,7 +21,6 @@ use crate::wire::health::{
 };
 pub(crate) use crate::wire::health::{Health, Inside, Scheduled, Slow, Slowest, Step};
 use crate::wire::{Head, NODE_CONTRACT};
-use crate::run::ms;
 use crate::{Context, Daemon, Error, Result};
 use node_home::RING;
 
@@ -231,8 +231,7 @@ fn spent(answered: &[Arc<Kept>]) -> Vec<Spent> {
         })
         .collect();
     spent.sort_by_key(|row| {
-        let waited =
-            row.state_ms + row.blobs_ms + row.queries_ms + row.loading_ms + row.parking_ms;
+        let waited = row.state_ms + row.blobs_ms + row.queries_ms + row.loading_ms + row.parking_ms;
         Reverse(row.own_ms + waited)
     });
     spent
@@ -389,7 +388,10 @@ mod tests {
             ..own(1_600)
         };
         let blocks = [
-            BTreeMap::from([("harness".to_owned(), own(20_000)), ("$reads".into(), reads)]),
+            BTreeMap::from([
+                ("harness".to_owned(), own(20_000)),
+                ("$reads".into(), reads),
+            ]),
             BTreeMap::from([("$reads".to_owned(), own(1_600))]),
         ];
         let answered: Vec<Arc<Kept>> = blocks

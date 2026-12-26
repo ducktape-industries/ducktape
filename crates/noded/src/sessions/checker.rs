@@ -395,12 +395,7 @@ impl<E: Context> Checker<E> {
         }
     }
 
-    fn forged(
-        &self,
-        commit: u64,
-        position: u64,
-        state: Vec<(Vec<u8>, Vec<u8>)>,
-    ) -> Result<Found> {
+    fn forged(&self, commit: u64, position: u64, state: Vec<(Vec<u8>, Vec<u8>)>) -> Result<Found> {
         tracing::warn!(target: TARGET, event = "session_forged", program = %self.session.program, room = %self.session.room, commit, position, "a session's node committed a tick to a root its code does not run to; settling it");
         let settle = sessions::Act::Settle {
             session: self.session.clone(),

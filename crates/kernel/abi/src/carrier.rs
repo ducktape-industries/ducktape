@@ -474,10 +474,7 @@ pub mod sessions {
             limit: u32,
         },
         /// Up to `limit` sessions with their rows, from the one after `after`, in a [`Session`]'s order.
-        Sessions {
-            after: Option<Session>,
-            limit: u32,
-        },
+        Sessions { after: Option<Session>, limit: u32 },
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]

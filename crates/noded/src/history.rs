@@ -100,10 +100,7 @@ impl History {
     }
 
     pub(crate) fn keep_with(&self, row: Row, once_written: impl FnOnce()) -> Result<()> {
-        let Row {
-            summary,
-            payloads,
-        } = row;
+        let Row { summary, payloads } = row;
         let height = summary.height();
         let mut batch = WriteBatch::new();
         let mut placed = HashSet::new();

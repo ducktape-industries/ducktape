@@ -296,13 +296,15 @@ A network's move to a new core follows `node-roll/README.md`: what is published,
 ## The tests' runner
 
 - `beside.py AT_ONCE PRELOAD COMMAND...`, called by `.forge/workflows/gates.toml`'s `tests`, runs a
-  `cargo test` command's test programs `AT_ONCE` at a time once the command is over, each with the library
+  `cargo test` command's test programs beside the command, `AT_ONCE` at a time with it, each with the library
   `PRELOAD` loaded. cargo runs them one after another, and most of them leave most of the machine idle. For
   that one command the script makes itself cargo's runner (`CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER`):
-  called by cargo it writes down a test program's folder, environment and arguments and answers that it
-  passed, and runs a documentation test where cargo asks, since rustdoc deletes that program right after. The
+  called by cargo, which has built them all by then, it hands on a test program's folder, environment and
+  arguments and answers that it passed, and runs a documentation test where cargo asks, since rustdoc deletes
+  that program right after. The
   programs are not handed the runner, so a test that calls cargo itself gets cargo's own behaviour. A
-  program's words come out whole as it ends. The run fails if the command or any program failed, and names
+  program's words come out whole once the command is over, and what libtest says of a test that goes on for long comes out
+  as it says it, with the program's name, so a test that never ends is named while the line waits. The run fails if the command or any program failed, and names
   them on its last lines. `beside-test.py` drives it with a stand-in for cargo.
 
 ## Worktrees

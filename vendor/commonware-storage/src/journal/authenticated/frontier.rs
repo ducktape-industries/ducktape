@@ -76,7 +76,7 @@ mod tests {
     use commonware_cryptography::sha256::Digest as D;
     use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 
-    /// Opening a frontier whose record does not decode returns a metadata corruption error.
+    /// Opening a frontier whose record does not decode says so.
     #[test]
     fn rejects_undecodable_record() {
         deterministic::Runner::default().start(|context| async move {
@@ -93,7 +93,7 @@ mod tests {
             drop(metadata.sync().await.unwrap());
             assert!(matches!(
                 Frontier::<mmr::Family, _, D>::open(context.child("open"), "frontier".into()).await,
-                Err(Error::Metadata(metadata::Error::Corruption(_)))
+                Err(Error::Metadata(metadata::Error::Undecodable(_)))
             ));
         });
     }

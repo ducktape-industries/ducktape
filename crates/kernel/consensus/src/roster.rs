@@ -143,10 +143,18 @@ mod tests {
             counted.fetch_add(1, Ordering::SeqCst);
             (epoch == 7).then(|| seats(&[1, 2]))
         });
-        assert_eq!(reads.load(Ordering::SeqCst), 0, "a new roster reads no epoch");
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            0,
+            "a new roster reads no epoch"
+        );
         assert_eq!(standing_of(&roster, 7), Some(Standing::Validator));
         assert_eq!(standing_of(&roster, 7), Some(Standing::Validator));
-        assert_eq!(reads.load(Ordering::SeqCst), 1, "a recorded epoch is read once and kept");
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            1,
+            "a recorded epoch is read once and kept"
+        );
         assert_eq!(standing_of(&roster, 8), None);
         assert_eq!(standing_of(&roster, 8), None);
         assert_eq!(
@@ -156,7 +164,11 @@ mod tests {
         );
         roster.seat(9, seats(&[2, 5]));
         assert_eq!(standing_of(&roster, 9), Some(Standing::Follower));
-        assert_eq!(reads.load(Ordering::SeqCst), 5, "a seated epoch reads no record");
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            5,
+            "a seated epoch reads no record"
+        );
     }
 
     #[test]

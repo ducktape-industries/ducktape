@@ -317,6 +317,9 @@ fn a_fork_inherits_the_new_foundings_measured_depth() {
             ..block(network, height)
         };
         let applied = forked.apply(nine_deep_block).await.unwrap();
-        assert!(matches!(applied.submissions[0].outcome, Outcome::Applied { .. }));
+        assert!(matches!(
+            applied.submissions[0].outcome,
+            Outcome::Applied { .. }
+        ));
     });
 }

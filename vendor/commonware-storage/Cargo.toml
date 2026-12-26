@@ -32,7 +32,6 @@ resolver = "2"
 [package.metadata.cargo-udeps.ignore]
 development = [
     "commonware-bench",
-    "gungraun",
     "rand_distr",
 ]
 
@@ -130,12 +129,6 @@ harness = false
 [[bench]]
 name = "qmdb"
 path = "src/qmdb/benches/bench.rs"
-harness = false
-required-features = ["test-traits"]
-
-[[bench]]
-name = "qmdb_gungraun"
-path = "src/qmdb/benches/bench_gungraun.rs"
 harness = false
 required-features = ["test-traits"]
 
@@ -268,14 +261,6 @@ version = "0.1.44"
 
 [dev-dependencies.tracing-subscriber]
 version = "0.3.23"
-
-[target.'cfg(target_os = "linux")'.dev-dependencies.commonware-bench]
-version = "2026.11.0"
-features = ["gungraun"]
-
-[target.'cfg(target_os = "linux")'.dev-dependencies.gungraun]
-version = "0.19.4"
-features = ["client_requests"]
 
 [lints.cargo]
 unused_dependencies = "allow"

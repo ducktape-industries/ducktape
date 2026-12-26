@@ -244,7 +244,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_node_that_runs_the_next_height_reads_no_other_core() {
-        let runs_now: Option<&fn() -> std::future::Ready<Result<Now, String>>> = None;
+        type Answered = std::future::Ready<Result<Now, String>>;
+        let runs_now = None::<&fn() -> Answered>;
         let lacks = watch::Sender::new(());
         let told = in_place_of(core(3), lacks.subscribe(), runs_now);
         tokio::pin!(told);

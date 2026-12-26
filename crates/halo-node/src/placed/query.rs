@@ -158,10 +158,7 @@ async fn answered(
     served.reading(env.height, asked).await
 }
 
-async fn whole(
-    node: &node_client::Client,
-    asking: &Asking<'_>,
-) -> node_client::Result<Vec<u8>> {
+async fn whole(node: &node_client::Client, asking: &Asking<'_>) -> node_client::Result<Vec<u8>> {
     let query = asking.query.clone();
     node.ask_as(asking.key, Layer::Confirmed, &asking.program, query)
         .await

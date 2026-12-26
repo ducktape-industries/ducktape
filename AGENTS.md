@@ -299,11 +299,11 @@ under `ops/`.
   crates' gates are green locally and the change is understood, merge the
   forge change at once. Do not wait for a review round, do not open a
   follow-up "verify" pass. core's CI, `.forge/workflows/gates.toml` (the grep for one network's
-  addresses, the locked lock, each crate's license, the scripts under `ops/` and the workspace's tests) and `lint.toml` (the macOS clippy of what the macOS release
+  addresses, the locked lock, each crate's license, the scripts under `ops/` and the workspace's tests) and `lint.toml` (rustfmt, the vendored lock's versions, and the macOS clippy of what the macOS release
   builds), runs once in the merge line on the squash a change lands (the merge
   lands only when every job core's required statuses name passes); that squash is the
   commit `main` then holds, so a push to `main` runs only `compile.toml`, which checks that every
-  target compiles, tests included, and publishes nothing: the one release is the stable
+  target compiles and passes clippy, tests included, and publishes nothing: the one release is the stable
   dispatch (`release-ducktape-stable.toml`). `lint.toml` and `compile.toml` also run on each
   change opened or given a new head, so a macOS-only break or a test that does not
   compile shows before the change asks to merge; `compile.toml` is no required status,
@@ -402,18 +402,14 @@ what it does not decide fails by chance, and takes whatever change is staged out
 
 ## Rust Gates
 
-- Per-crate lint gate:
-  `cargo clippy -p <crate> --tests --no-deps` — the
-  `--no-deps` is deliberate. Without it, a crate whose dev-deps pull
-  host/dispatch/saga inherits ~a dozen pre-existing version-drift lints from
-  those crates; a task is accountable only for lints in the crates it touched.
+- Lint gate: `cargo clippy -p <crate> --all-targets -- -D warnings`.
+  `compile.toml#targets` runs it over the workspace on each head and on `main`.
 - A crate with a bin target AND dev-dependencies (the service bins) also
   needs `cargo build -p <crate>` with no `--tests`: under
   `--tests` every target sees the dev-dependency graph, so a source file that
   reaches a dev-only crate is green in clippy and fails the real binary.
-- Don't run `cargo fmt --all`: large bin files carry pre-existing fmt debt,
-  and a tree-wide reformat forces painful rebases on in-flight branches. Only
-  format code you touched; the mechanical whole-tree sweep is a dedicated commit.
+- `cargo fmt --all` before you push: `lint.toml#fmt` holds the whole workspace to
+  it on each head and in the merge line, so it rewrites no file you didn't touch.
 
 ## Rust House Rules (code style)
 

@@ -139,12 +139,7 @@ mod program {
         Ok(())
     }
 
-    fn place(
-        ctx: &mut Execute,
-        env: &Env,
-        node: Vec<u8>,
-        program: String,
-    ) -> Result<(), Refusal> {
+    fn place(ctx: &mut Execute, env: &Env, node: Vec<u8>, program: String) -> Result<(), Refusal> {
         let by = account(env)?;
         if listed_node(ctx, &node)?.owner != Some(by) {
             return Err(Refusal::new(

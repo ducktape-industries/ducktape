@@ -5516,7 +5516,8 @@ mod tests {
             batcher.start(voter_mailbox, vote_receiver, certificate_receiver);
 
             let leader = Participant::new(1);
-            let view = View::new(1);
+            let left_view = View::new(1);
+            let view = left_view.next();
             batcher_mailbox.update(Span::none(), view, leader, View::zero(), None);
             expect_no_timeout(&mut context, &mut voter_receiver).await;
 
@@ -5524,9 +5525,12 @@ mod tests {
                 .expect("self nullify");
             batcher_mailbox.constructed(Vote::<S, Sha256Digest>::Nullify(self_vote));
 
+            // The peers nullify a view already left: three nullifies of the current one would end
+            // it by themselves (`QuorumOutOfReach`).
             let mut vote = async |context: &mut deterministic::Context| {
                 for (i, sender) in &mut participant_senders {
-                    let vote = Nullify::sign::<Sha256Digest>(&schemes[*i], Round::new(epoch, view))
+                    let round = Round::new(epoch, left_view);
+                    let vote = Nullify::sign::<Sha256Digest>(&schemes[*i], round)
                         .expect("peer nullify");
                     sender
                         .send(
@@ -5812,16 +5816,18 @@ mod tests {
 
             // Seed quorum activity without the leader. If the leader nullify below
             // is not recorded as activity, the next update will return Inactivity.
+            // The peers nullify a view already left: three nullifies of the current
+            // one would end it by themselves (`QuorumOutOfReach`).
             let self_vote = Nullify::sign::<Sha256Digest>(
                 &schemes[0],
-                Round::new(epoch, View::new(skip_timeout - 1)),
+                Round::new(epoch, View::new(skip_timeout)),
             )
             .unwrap();
             batcher_mailbox.constructed(Vote::<S, Sha256Digest>::Nullify(self_vote));
             for (i, mut sender) in participant_senders {
                 let vote = Nullify::sign::<Sha256Digest>(
                     &schemes[i],
-                    Round::new(epoch, View::new(skip_timeout)),
+                    Round::new(epoch, View::new(skip_timeout - 1)),
                 )
                 .unwrap();
                 sender
@@ -5835,7 +5841,7 @@ mod tests {
 
             // Send a nullify vote from the leader for a prior view. This records
             // activity without triggering the current-view leader-nullify fast path.
-            let round = Round::new(epoch, View::new(skip_timeout - 1));
+            let round = Round::new(epoch, View::new(skip_timeout - 2));
             let leader_vote = Nullify::sign::<Sha256Digest>(&schemes[1], round).unwrap();
             leader_sender
                 .send(
@@ -5970,16 +5976,14 @@ mod tests {
 
             // Seed quorum activity without the leader. If the leader certificate below
             // is not recorded as activity, the next update will return Inactivity.
-            let self_vote = Nullify::sign::<Sha256Digest>(
-                &schemes[0],
-                Round::new(epoch, active_view.previous().unwrap()),
-            )
-            .unwrap();
+            // The peers nullify a view already left: three nullifies of the current
+            // one would end it by themselves (`QuorumOutOfReach`).
+            let self_vote =
+                Nullify::sign::<Sha256Digest>(&schemes[0], Round::new(epoch, active_view)).unwrap();
+            let left_round = Round::new(epoch, active_view.previous().unwrap());
             batcher_mailbox.constructed(Vote::<S, Sha256Digest>::Nullify(self_vote));
             for (i, mut sender) in participant_senders {
-                let vote =
-                    Nullify::sign::<Sha256Digest>(&schemes[i], Round::new(epoch, active_view))
-                        .unwrap();
+                let vote = Nullify::sign::<Sha256Digest>(&schemes[i], left_round).unwrap();
                 sender
                     .send(
                         Recipients::One(me.clone()),

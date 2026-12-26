@@ -123,7 +123,10 @@ async fn a_lane_whose_placement_holds_all_it_can_is_unavailable_at_once() {
     let request = posted("/v1/lane/connect/mcp/http", "");
     let response = routes::<()>(doors).oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert!(knocked.try_recv().is_ok(), "the one that waits still knocks");
+    assert!(
+        knocked.try_recv().is_ok(),
+        "the one that waits still knocks"
+    );
 }
 
 #[tokio::test]

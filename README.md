@@ -4872,17 +4872,21 @@ Its test programs have their `fsync` and `fdatasync` answered at once by `ops/un
 may confirm fewer than a hundred writes a second, the stores the tests open wait for thousands, and
 every file they write is deleted with the run. cargo and rustc, which write the cache line, wait
 for the disk as ever, and so does a test you run yourself. The programs run eight at once
-(`ops/beside.py`), each one's words whole and as it ended, so a test shares its machine with other
+(`ops/beside.py`), each one's words whole but for a test that goes on for long, which is named while it
+does, so a test shares its machine with other
 programs' tests as well as with its own program's.
 `.forge/workflows/lint.toml` runs there too, and on each change opened or given a new head, so its
-author sees a red before asking to merge. Its `macos` runs
+author sees a red before asking to merge. Its `fmt` holds the workspace to rustfmt and
+`vendor/Cargo.lock` to the versions the root lock ships (`ops/check-vendored-lock.py`), and its `macos` runs
 clippy with `-D warnings` over what the macOS release builds (`node-bin` and `halo-bin`, with
 every workspace crate under them) on the compute slot labelled `mac-check`, the one place their
 macOS-only code compiles: a cross build from Linux has no macOS SDK for their dependencies' C.
-`.forge/workflows/compile.toml` checks that every target of every workspace crate compiles, tests
+`.forge/workflows/compile.toml` checks that every target of every workspace crate compiles and passes clippy, tests
 included, on each change opened or given a new head and on each push to `main`, whose run writes the
 cache line the heads read. The merge line does not require it: `tests` compiles the same targets there.
-A check leaves only pass or fail, so `live`, `locked`, `ops` and `compile.toml`'s job ask for a slot
+`.forge/workflows/vendored.toml` runs the own tests of the commonware crates in `vendor/` on each head of a
+change that touches one.
+A check leaves only pass or fail, so `live`, `locked`, `ops`, `fmt` and the jobs of `compile.toml` and `vendored.toml` ask for a slot
 labelled `check`. A network that hosts this repository rules that label on the terms of the compute slots that take
 its checks (halo `terms`), or they wait in compute's queue; a slot kept `reserved` because its machine may
 build nothing that ships takes them through it. The release's Linux jobs ask for `after-landing`:

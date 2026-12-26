@@ -42,11 +42,17 @@ impl HaloOwner {
     }
 
     fn read(text: &str) -> Result<HaloOwner> {
-        let refused = || Error::Setup(format!("{OWNER}: neither `account <number>` nor `key <hex>`"));
+        let refused = || {
+            Error::Setup(format!(
+                "{OWNER}: neither `account <number>` nor `key <hex>`"
+            ))
+        };
         let (kind, value) = text.trim().split_once(' ').ok_or_else(refused)?;
         match kind {
             "account" => value.parse().map(HaloOwner::Account).map_err(|_| refused()),
-            "key" => hex::decode(value).map(HaloOwner::Key).map_err(|_| refused()),
+            "key" => hex::decode(value)
+                .map(HaloOwner::Key)
+                .map_err(|_| refused()),
             _ => Err(refused()),
         }
     }
@@ -810,9 +816,7 @@ mod tests {
     fn the_node_halo_lives_in_the_halo_folder_with_its_key_among_the_node_keys() {
         let home = tempfile::tempdir().unwrap();
         let keys = tempfile::tempdir().unwrap();
-        let halo = Workspace::at(home.path())
-            .node_keys_in(keys.path())
-            .halo();
+        let halo = Workspace::at(home.path()).node_keys_in(keys.path()).halo();
         assert_eq!(halo.dir(), home.path().join("halo"));
         commonware_runtime::deterministic::Runner::default().start(|mut context| async move {
             halo.create_identity(&mut context).unwrap();
@@ -825,7 +829,10 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let halo = Workspace::at(home.path()).halo();
         assert_eq!(halo.halo_owner().unwrap(), None);
-        for owner in [super::HaloOwner::Account(7), super::HaloOwner::Key(vec![4; 32])] {
+        for owner in [
+            super::HaloOwner::Account(7),
+            super::HaloOwner::Key(vec![4; 32]),
+        ] {
             halo.set_halo_owner(&owner).unwrap();
             assert_eq!(halo.halo_owner().unwrap(), Some(owner));
         }

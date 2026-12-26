@@ -31,7 +31,10 @@ pub fn named(end: Option<&KeptFiles>) -> BTreeSet<BlobId> {
     let Some(end) = end else {
         return BTreeSet::new();
     };
-    let chunks = end.files.iter().flat_map(|file| file.chunks.iter().copied());
+    let chunks = end
+        .files
+        .iter()
+        .flat_map(|file| file.chunks.iter().copied());
     let outputs = end.outputs.iter().map(|output| output.blob);
     chunks.chain(outputs).collect()
 }
@@ -67,7 +70,10 @@ impl Put {
     fn unnamed(&self, named: &BTreeSet<BlobId>) -> Vec<String> {
         let entries = self.entries.iter();
         let kinds: BTreeSet<&str> = entries.map(|entry| entry.kind.as_str()).collect();
-        let kept = self.entries.iter().filter(|entry| named.contains(&entry.id));
+        let kept = self
+            .entries
+            .iter()
+            .filter(|entry| named.contains(&entry.id));
         let kept: BTreeSet<&str> = kept.map(|entry| entry.kind.as_str()).collect();
         let unnamed = kinds.difference(&kept);
         unnamed.map(|kind| (*kind).to_owned()).collect()

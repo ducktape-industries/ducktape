@@ -2968,7 +2968,7 @@ mod tests {
                     result,
                     Err(Error::Merkle(merkle::Error::InvalidPinnedNodes))
                         | Err(Error::Journal(JournalError::Metadata(
-                            crate::metadata::Error::Corruption(_)
+                            crate::metadata::Error::Undecodable(_)
                         )))
                 ));
             }

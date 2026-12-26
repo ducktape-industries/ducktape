@@ -1,0 +1,28 @@
+# The patched commonware crates as a workspace of their own, so their own tests run: a crate the root
+# workspace takes through [patch.crates-io] is no member there, and its dev-dependencies are in no lock of
+# the root's. .forge/workflows/vendored.toml runs them on a change that touches one.
+[workspace]
+resolver = "2"
+members = [
+    "commonware-consensus",
+    "commonware-p2p",
+    "commonware-resolver",
+    "commonware-runtime",
+    "commonware-storage",
+]
+
+[patch.crates-io]
+commonware-consensus = { path = "commonware-consensus" }
+commonware-p2p = { path = "commonware-p2p" }
+commonware-resolver = { path = "commonware-resolver" }
+commonware-runtime = { path = "commonware-runtime" }
+commonware-storage = { path = "commonware-storage" }
+
+# The consensus tests play out whole networks with their signatures, minutes of work in unoptimized code.
+[profile.dev]
+debug = false
+opt-level = 2
+
+# Its thousands of tests take longer to optimize than to run as they are.
+[profile.dev.package.commonware-storage]
+opt-level = 0

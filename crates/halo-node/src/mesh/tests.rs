@@ -386,8 +386,7 @@ async fn a_round_that_read_nothing_waits_for_its_way_to_move_or_its_lanes_to_be_
     let (telling, mut heard) = watch::channel(None);
     let mut written = Following::nothing();
     {
-        let mut next =
-            std::pin::pin!(next_round(&mut written, None, Some(&mut heard), &mut ways));
+        let mut next = std::pin::pin!(next_round(&mut written, None, Some(&mut heard), &mut ways));
         assert!(
             futures::poll!(next.as_mut()).is_pending(),
             "nothing moved, so no round comes"
@@ -396,8 +395,7 @@ async fn a_round_that_read_nothing_waits_for_its_way_to_move_or_its_lanes_to_be_
         next.await;
     }
     {
-        let mut next =
-            std::pin::pin!(next_round(&mut written, None, Some(&mut heard), &mut ways));
+        let mut next = std::pin::pin!(next_round(&mut written, None, Some(&mut heard), &mut ways));
         assert!(
             futures::poll!(next.as_mut()).is_pending(),
             "the lanes told were taken, so only a new move brings a round"

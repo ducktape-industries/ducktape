@@ -215,7 +215,7 @@ async fn a_way_that_fails_is_tried_again_once_its_member_links_anew() {
 
 #[tokio::test]
 async fn a_connection_refused_where_its_link_stays_has_the_members_asked_again_once_and_then_closes()
-{
+ {
     let refused: [fn(PublicKey) -> halo::transport::Error; 2] = [
         |member| halo::transport::Error::Refused {
             member,

@@ -545,7 +545,10 @@ impl Client {
     }
 
     async fn recv(&mut self) -> Control {
-        let len = self.recv.read_u32_le().await.unwrap();
+        let Ok(len) = self.recv.read_u32_le().await else {
+            let why = self.connection.closed().await;
+            panic!("the node said no more: {why}");
+        };
         let mut bytes = vec![0u8; len as usize];
         self.recv.read_exact(&mut bytes).await.unwrap();
         abi::decode(&bytes).unwrap()

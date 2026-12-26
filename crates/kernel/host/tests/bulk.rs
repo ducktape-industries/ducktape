@@ -124,10 +124,7 @@ fn a_later_step_takes_an_earlier_steps_whole_output_where_its_fill_says() {
         let dir = fixture_wasm::home();
         let mut host = found(context, dir.path()).await;
         let first = set(b"first", b"one".to_vec());
-        let alone = host
-            .apply(block(1, "probe", first.clone()))
-            .await
-            .unwrap();
+        let alone = host.apply(block(1, "probe", first.clone())).await.unwrap();
         let output = match &only(&alone).outcome {
             Outcome::Applied { output } => output.clone(),
             refused => panic!("the probe refused its set: {refused:?}"),

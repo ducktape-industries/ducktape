@@ -1321,19 +1321,11 @@ pub mod role {
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
         pub enum Event {
             /// The node loaded this placement.
-            Placed {
-                id: PlacementId,
-            },
+            Placed { id: PlacementId },
             /// The node verified a new head; what landed after `since` is new to this placement.
-            Head {
-                height: u64,
-                since: u64,
-            },
+            Head { height: u64, since: u64 },
             /// Something arrived on one of the lanes named under the program.
-            Lane {
-                lane: String,
-                arrived: Arrived,
-            },
+            Lane { lane: String, arrived: Arrived },
             /// Blocks (`since`, `height`] no run ended well over yet, `why` from the last that did
             /// not; handed at each head until one does.
             Unfinished {
@@ -1355,10 +1347,7 @@ pub mod role {
                 writes: Vec<(Vec<u8>, Option<Vec<u8>>)>,
             },
             /// The follow `id` ended or was refused, with `why`; the halo opens it again itself.
-            Cut {
-                id: u32,
-                why: String,
-            },
+            Cut { id: u32, why: String },
             /// A follow's writes over (`since`, `height`] no run ended well over yet, `why` from the
             /// last that did not; handed at each head until one does, by the `id` the slot's code asks
             /// that follow by now. A load seed was handed every row, so its `since` is 0.
