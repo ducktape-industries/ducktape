@@ -43,15 +43,15 @@ changes = {str(change["seq"]): change for change in fixture["changes"]}
 
 def said(name, value):
     print(json.dumps({name: value}))
-if "changes_to" in asked:
-    after = asked["changes_to"]["page"].get("after")
+if "notices" in asked:
+    after = asked["notices"]["page"].get("after")
     pages = fixture["pages"]
     at = 0 if after is None else int(after) + 1
-    items = [changes[str(seq)] for seq in pages[at]]
+    items = [{"change": changes[str(seq)], "strength": "alert"} for seq in pages[at] if seq > asked["notices"]["after"]]
     following = str(at) if at + 1 < len(pages) else None
-    said("changes", {"height": 9, "items": items, "next": following})
-elif "change" in asked:
-    said("change", changes.get(str(asked["change"]["seq"])))
+    said("notices", {"height": 9, "items": items, "next": following})
+elif "notice" in asked:
+    said("notice", {"change": changes[str(asked["notice"]["seq"])], "strength": "alert"})
 elif "message_by_id" in asked:
     said("message", fixture["messages"].get(asked["message_by_id"]["message_id"]))
 else:
@@ -66,7 +66,7 @@ def read(path):
 
 
 def key(account, seq):
-    return b"to/".hex() + account.to_bytes(8, "big").hex() + seq.to_bytes(8, "big").hex()
+    return b"notice/".hex() + account.to_bytes(8, "big").hex() + seq.to_bytes(8, "big").hex()
 
 
 def line(account, seq, value=""):

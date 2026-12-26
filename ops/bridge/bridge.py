@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# A chat bridge for one account: it hears each message chat attributes to the account, hands it to a fresh handler, and posts what the handler answers.
+# A chat bridge for one account: it hears each message the account has a notice of, hands it to a fresh handler, and posts what the handler answers.
 # Usage: ACCOUNT=N HANDLER='<command>' STATE=<file> [NODE=<url>] [DUCKTAPE=ducktape] bridge.py; the workspace and its password come from DUCKTAPE_HOME and DUCKTAPE_PASSWORD.
 import json
 import os
@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 ATTRIBUTION = "ducktape-industries/attribution"
-TO = b"to/".hex()
+NOTICES = b"notice/".hex()
 REJECTED = re.compile(r"^ducktape: landed \d+ rejected ")
 
 
@@ -44,7 +44,7 @@ def send(seq, op):
 
 def seq_of(line, account):
     _, key, value = line.rstrip("\n").split("\t")
-    prefix = TO + account.to_bytes(8, "big").hex()
+    prefix = NOTICES + account.to_bytes(8, "big").hex()
     ours = key.startswith(prefix) and len(key) == len(prefix) + 16 and value != "-"
     return int(key[len(prefix):], 16) if ours else None
 
@@ -85,12 +85,12 @@ class Bridge:
         self.handled(change["seq"])
 
     def catch_up(self):
-        page = {}
+        after, page = self.last, {}
         while True:
-            answer = query(ATTRIBUTION, {"changes_to": {"recipient": self.account, "page": page}})["changes"]
-            for change in answer["items"]:
-                if change["seq"] > self.last:
-                    self.hand(change)
+            asked = {"recipient": self.account, "after": after, "page": page}
+            answer = query(ATTRIBUTION, {"notices": asked})["notices"]
+            for notice in answer["items"]:
+                self.hand(notice["change"])
             if answer["next"] is None:
                 return
             page = {"after": answer["next"]}
@@ -99,7 +99,7 @@ class Bridge:
         for line in lines:
             seq = seq_of(line, self.account)
             if seq is not None and seq > self.last:
-                self.hand(query(ATTRIBUTION, {"change": {"seq": seq}})["change"])
+                self.hand(query(ATTRIBUTION, {"notice": {"seq": seq}})["notice"]["change"])
 
 
 def main():
