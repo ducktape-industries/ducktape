@@ -1,7 +1,16 @@
+use abi::prove::{Asked, Prove};
 use commonware_cryptography::Signer as _;
-use node::Signing as _;
+use commonware_cryptography::ed25519::PrivateKey;
+use fixture_probe::Step;
+use node::{Frame, Preconfirm, Signing as _, Taken};
+
+use crate::view::Speculative;
+use crate::view::tests::{ACCOUNT, Founded, NETWORK, TIME, founded_on, genesis, person};
 
 use super::*;
+
+const ASKED: Vec<Step> = Vec::new();
+const MET: &[u8] = b"met";
 
 fn listed(unread: &[&str], account: Option<u64>, member: bool) -> Judged {
     let readable = Readable {
@@ -11,8 +20,12 @@ fn listed(unread: &[&str], account: Option<u64>, member: bool) -> Judged {
     Judged::Listed { readable, member }
 }
 
+fn undeclared(_: Of<'_>) -> host::Result<Arc<Anyone>> {
+    Ok(Arc::default())
+}
+
 fn admits(judged: &Judged, read: Read<'_>) -> bool {
-    judged.admitted(&read).is_ok()
+    judged.admitted(&read, undeclared).unwrap().is_ok()
 }
 
 #[test]
@@ -21,7 +34,7 @@ fn with_no_name_listed_every_read_is_admitted() {
     assert!(admits(&open, Read::Program("compute")));
     assert!(admits(&open, Read::Chain));
     assert!(admits(&open, Read::Blob));
-    assert!(open.unread().is_empty());
+    assert!(admits(&open, Read::Lane));
 }
 
 #[test]
@@ -29,9 +42,9 @@ fn a_reader_reads_every_program_but_the_listed_ones_it_is_not_admitted_to() {
     let designer = listed(&["compute", "explorer"], Some(30), false);
     assert!(admits(&designer, Read::Program("chat")));
     assert!(!admits(&designer, Read::Program("compute")));
-    let refusal = designer.admitted(&Read::Program("explorer")).unwrap_err();
-    assert_eq!(refusal.reason, reason::UNAUTHORIZED);
-    assert_eq!(designer.unread(), ["compute", "explorer"]);
+    let explorer = Read::Program("explorer");
+    let judged = designer.admitted(&explorer, undeclared).unwrap();
+    assert_eq!(judged.unwrap_err().reason, reason::UNAUTHORIZED);
 }
 
 #[test]
@@ -86,7 +99,7 @@ fn a_pass_not_in_hex_or_not_signed_under_the_read_namespace_is_refused() {
     };
     let unreadable = passed("zz", b"net").unwrap_err();
     assert_eq!(unreadable.reason, reason::INVALID_INPUT);
-    let key = commonware_cryptography::ed25519::PrivateKey::from_seed(7);
+    let key = PrivateKey::from_seed(7);
     let anchor = abi::chain::Tip {
         height: 1,
         id: [0; 32],
@@ -97,4 +110,288 @@ fn a_pass_not_in_hex_or_not_signed_under_the_read_namespace_is_refused() {
     let query = node::Frame::sign_query(&key, b"net", anchor, "", Vec::new());
     assert!(passed(&hex::encode(query.encode()), b"net").is_err());
     assert!(passed(&hex::encode(read.encode()), b"elsewhere").is_err());
+}
+
+fn answering(policy: Result<QueryPolicy, &str>) -> Readers {
+    Readers {
+        policy: policy.map_err(|reason| Refusal::new(reason, "it does not say")),
+        listed: Vec::new(),
+        members: Vec::new(),
+    }
+}
+
+#[test]
+fn an_unsigned_query_is_answered_only_while_the_network_opens_them() {
+    assert!(answering(Ok(QueryPolicy::Open)).unsigned().is_ok());
+    for policy in [
+        Ok(QueryPolicy::Signed),
+        Ok(QueryPolicy::Closed),
+        Err(reason::UNSUPPORTED),
+    ] {
+        let refused = answering(policy).unsigned().unwrap_err();
+        assert_eq!(refused.reason, reason::UNAUTHORIZED);
+    }
+}
+
+#[test]
+fn a_network_whose_validators_program_cannot_say_who_reads_answers_its_own_alone() {
+    assert!(answering(Ok(QueryPolicy::Signed)).everyone());
+    assert!(answering(Err(reason::UNSUPPORTED)).everyone());
+    assert!(!answering(Ok(QueryPolicy::Closed)).everyone());
+    assert!(!answering(Err(reason::UNEXPECTED_REPLY)).everyone());
+}
+
+fn declaring(module: &[u8]) -> Vec<u8> {
+    let anyone = abi::encode(&Anyone {
+        queries: [ASKED.len() as u8].into(),
+        rows: [MET.to_vec()].into(),
+    });
+    let named = [&[SECTION.len() as u8], SECTION.as_bytes(), &anyone].concat();
+    let custom = 0;
+    [module, &[custom, named.len() as u8], &named].concat()
+}
+
+fn declared_by_the_probe(policy: QueryPolicy) -> impl FnOnce(&PrivateKey) -> host::Genesis {
+    move |key| {
+        let mut genesis = genesis(key);
+        genesis.queries = policy;
+        let mut programs = genesis.programs.iter_mut();
+        let probe = programs.find(|founding| founding.program == "probe");
+        let probe = probe.unwrap();
+        probe.code = declaring(&probe.code);
+        genesis
+    }
+}
+
+struct Asks {
+    declared: Vec<u8>,
+    undeclared: Vec<u8>,
+    met: Prove,
+    unmet: Prove,
+    interface: [BlobId; 1],
+    codes: [BlobId; 2],
+    members: carrier::Read,
+    account: carrier::Read,
+    validators: Scan,
+    bounds: Scan,
+    all_from_the_validators_on: Scan,
+}
+
+impl Asks {
+    fn of(founded: &Founded) -> Asks {
+        let source = founded.next.source();
+        let code = |program: &str| source.code(program).unwrap();
+        let row = |key: &[u8]| Asked {
+            key: key.to_vec(),
+            value: None,
+            before: None,
+        };
+        let rows = |rows: Vec<Asked>| Prove {
+            program: "probe".to_owned(),
+            rows,
+        };
+        Asks {
+            declared: abi::encode(&ASKED),
+            undeclared: abi::encode(&vec![Step::Env]),
+            met: rows(vec![row(MET)]),
+            unmet: rows(vec![row(MET), row(b"kept")]),
+            interface: [code("probe")],
+            codes: [code("probe"), code("valset")],
+            members: carrier::Read::Valset(carrier::valset::Read::Members),
+            account: carrier::Read::Identity(carrier::identity::Read::Account(Vec::new())),
+            validators: Scan::prefix(prove::validators_key(1)),
+            bounds: Scan::prefix("bounds"),
+            all_from_the_validators_on: Scan::range(prove::validators_key(1), None),
+        }
+    }
+
+    fn of_the_network(scan: &Scan) -> Read<'_> {
+        Read::Scan {
+            program: prove::NETWORK,
+            scan,
+        }
+    }
+
+    fn for_anyone(&self) -> [Read<'_>; 6] {
+        [
+            Asks::of_the_network(&self.validators),
+            Read::Query {
+                program: "probe",
+                request: &self.declared,
+            },
+            Read::Carried {
+                program: "valset",
+                read: &self.members,
+            },
+            Read::Rows(&self.met),
+            Read::Blobs(&self.interface),
+            Read::Frame,
+        ]
+    }
+
+    fn for_its_own(&self) -> [Read<'_>; 12] {
+        [
+            Asks::of_the_network(&self.bounds),
+            Asks::of_the_network(&self.all_from_the_validators_on),
+            Read::Scan {
+                program: "probe",
+                scan: &self.validators,
+            },
+            Read::Query {
+                program: "probe",
+                request: &self.undeclared,
+            },
+            Read::Query {
+                program: "valset",
+                request: &self.declared,
+            },
+            Read::Carried {
+                program: "identity",
+                read: &self.account,
+            },
+            Read::Program("probe"),
+            Read::Rows(&self.unmet),
+            Read::Blobs(&self.codes),
+            Read::Blob,
+            Read::Chain,
+            Read::Lane,
+        ]
+    }
+}
+
+type Judging = Newest<node::Steady<commonware_runtime::tokio::Context>>;
+
+fn newest(founded: &Founded) -> Judging {
+    Newest {
+        view: founded.next.clone(),
+        foreseen: None,
+    }
+}
+
+async fn answered(newest: &Judging, key: &[u8], reads: &[Read<'_>]) -> Vec<bool> {
+    let mut answered = Vec::new();
+    for read in reads {
+        let judged = admitted(newest, key, TIME, read).await.unwrap();
+        answered.push(judged.is_ok());
+    }
+    answered
+}
+
+fn public(key: &PrivateKey) -> Vec<u8> {
+    key.public_key().as_ref().to_vec()
+}
+
+#[test]
+fn a_closed_network_answers_its_accounts_and_computers_and_anyone_what_lets_them_in() {
+    founded_on(
+        declared_by_the_probe(QueryPolicy::Closed),
+        |founded| async move {
+            let (asks, newest) = (Asks::of(&founded), newest(&founded));
+            for own in [person(), founded.key.clone()].map(|key| public(&key)) {
+                assert_eq!(answered(&newest, &own, &asks.for_anyone()).await, [true; 6]);
+                assert_eq!(
+                    answered(&newest, &own, &asks.for_its_own()).await,
+                    [true; 12]
+                );
+            }
+            for stranger in [public(&PrivateKey::from_seed(9)), Vec::new()] {
+                let anyone = answered(&newest, &stranger, &asks.for_anyone()).await;
+                assert_eq!(anyone, [true; 6]);
+                let own = answered(&newest, &stranger, &asks.for_its_own()).await;
+                assert_eq!(own, [false; 12]);
+            }
+            let unread = asked_by_nobody(&newest).unwrap();
+            assert!(unread.iter().any(|program| program == "valset"));
+            assert!(unread.iter().all(|program| program != "probe"));
+        },
+    );
+}
+
+#[test]
+fn a_network_that_is_not_closed_answers_any_key() {
+    for policy in [QueryPolicy::Signed, QueryPolicy::Open] {
+        founded_on(declared_by_the_probe(policy), |founded| async move {
+            let asks = Asks::of(&founded);
+            let stranger = public(&PrivateKey::from_seed(9));
+            let own = answered(&newest(&founded), &stranger, &asks.for_its_own()).await;
+            assert_eq!(own, [true; 12]);
+            assert!(founded.next.read_by_everyone());
+        });
+    }
+}
+
+#[test]
+fn an_account_reads_from_the_answer_that_foresaw_it_and_is_kept_once_a_block_holds_it() {
+    founded_on(
+        declared_by_the_probe(QueryPolicy::Closed),
+        |mut founded| async move {
+            let (asks, newest) = (Asks::of(&founded), newest(&founded));
+            let newcomer = public(&PrivateKey::from_seed(9));
+            let before = answered(&newest, &newcomer, &asks.for_its_own()).await;
+            assert_eq!(before, [false; 12]);
+            let base = founded.first.clone();
+            let makes = abi::encode(&(newcomer.clone(), ACCOUNT + 1));
+            let frame = Frame::sign(&person(), NETWORK, base.tip(), None, "identity", makes);
+            let (client, on) = (node::Source::Client, Preconfirm::On);
+            let taken = founded.mempool.submit(frame.encode(), client, on).await;
+            assert!(matches!(taken, Ok(Ok(Taken::New(Some(_))))));
+            let foreseen = Speculative::over(base, founded.mempool.speculative().clone(), 1);
+            let newest = Newest {
+                foreseen: Some(Arc::new(foreseen)),
+                ..newest
+            };
+            let after = answered(&newest, &newcomer, &asks.for_its_own()).await;
+            assert_eq!(after, [true; 12]);
+            assert!(newest.recognised().accounts.load().by_key.is_empty());
+        },
+    );
+}
+
+#[test]
+fn an_account_is_kept_by_key_until_identity_moves_and_a_key_without_one_is_not_kept() {
+    founded_on(
+        declared_by_the_probe(QueryPolicy::Closed),
+        |founded| async move {
+            let view = &newest(&founded);
+            let (own, stranger) = (public(&person()), public(&PrivateKey::from_seed(9)));
+            assert_eq!(account(view, &own, TIME).await.unwrap(), Some(ACCOUNT));
+            assert_eq!(account(view, &stranger, TIME).await.unwrap(), None);
+            let recognised = view.recognised();
+            let state = Identity::of(&view.source()).unwrap().unwrap();
+            assert_eq!(recognised.account(&state, &own), Some(ACCOUNT));
+            assert_eq!(recognised.accounts.load().by_key.len(), 1);
+            let moved = Identity {
+                root: None,
+                ..state.clone()
+            };
+            assert_eq!(recognised.account(&moved, &own), None);
+            recognised.keep(moved.clone(), stranger.clone(), ACCOUNT);
+            assert_eq!(recognised.account(&moved, &stranger), Some(ACCOUNT));
+            assert_eq!(recognised.account(&state, &own), None);
+        },
+    );
+}
+
+#[test]
+fn a_refused_reader_is_judged_again_once_the_policy_the_members_or_its_account_moves() {
+    founded_on(
+        declared_by_the_probe(QueryPolicy::Closed),
+        |founded| async move {
+            let stranger = public(&PrivateKey::from_seed(9));
+            let source = founded.next.source();
+            let stands_on = judged_on(&source, &stranger, TIME).await.unwrap();
+            let wrote = |program: &str, key: &[u8]| {
+                host::Written::from([(program.to_owned(), [key.to_vec()].into())])
+            };
+            for moved in [
+                wrote("valset", fixture_valset::QUERIES),
+                wrote("valset", fixture_valset::RESIDENTS),
+                wrote("identity", &stranger),
+            ] {
+                assert!(stands_on.touched(&moved), "{moved:?}");
+                assert!(stands_on.moved_by_landing(&moved), "{moved:?}");
+            }
+            assert!(!stands_on.touched(&wrote("probe", MET)));
+        },
+    );
 }

@@ -626,14 +626,14 @@ async fn enrolling<E: Context>(
 }
 
 async fn seated(source: &Client, key: &[u8]) -> Result<()> {
-    let mut blocks = source.changes(host::RECENT).await?;
+    let mut heads = source.heads().await?;
     loop {
         let network = source.network().await?;
         let member = network.members.iter().any(|row| row.key == key);
         if member {
             return Ok(());
         }
-        blocks.next().await.ok_or(Error::Closed)??;
+        heads.next().await.ok_or(Error::Closed)??;
     }
 }
 
@@ -887,11 +887,13 @@ async fn start<E: Context>(
     tabled(&halo, lanes.clone(), tip.height);
     let identity_key = this.identity.public_key().as_ref().to_vec();
     let (readers, _) = watch::channel(());
+    let recognised = Arc::default();
     let facts = Facts {
         descriptor: &this.descriptor,
         network: &this.network,
         identity: &identity_key,
         readers: &readers,
+        recognised: &recognised,
     };
     let base = Arc::new(View::of(&this.node, &facts, None)?);
     current.views.store(Some(base.clone()));
@@ -1130,6 +1132,7 @@ async fn start<E: Context>(
         context: context.child("daemon"),
         current,
         readers,
+        recognised,
         writer,
         pool: pooling,
         changes,
@@ -4712,7 +4715,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn seating_answers_its_changes_socket_while_it_asks_the_network() {
+    async fn seating_answers_its_heads_socket_while_it_asks_the_network() {
         use std::sync::Arc;
 
         use axum::extract::ws::{Message, WebSocketUpgrade};
@@ -4723,7 +4726,7 @@ mod tests {
 
         let key = vec![7u8; 32];
         let ponged = Arc::new(Notify::new());
-        let changes = {
+        let heads = {
             let ponged = ponged.clone();
             move |upgrade: WebSocketUpgrade| {
                 let ponged = ponged.clone();
@@ -4756,7 +4759,7 @@ mod tests {
             }
         };
         let router = axum::Router::new()
-            .route(&format!("{}/{{program}}", route::CHANGES), get(changes))
+            .route(route::HEADS, get(heads))
             .route(route::NETWORK, get(network));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();

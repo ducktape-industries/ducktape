@@ -246,9 +246,10 @@ impl Mesh {
     }
 
     async fn refresh(&mut self, client: &Client, following: &mut Following) -> Result<()> {
+        let mut followed = Ok(());
         if following.has_unread() {
             let status = client.status().await?;
-            following.follow(client, &status.roles).await?;
+            followed = following.follow(client, &status.roles).await;
             self.read(client, &status, following).await;
         }
         let seats = self.seats();
@@ -275,7 +276,7 @@ impl Mesh {
         if let Some(way) = through {
             self.book.served(&way.member);
         }
-        Ok(())
+        followed
     }
 
     async fn read(&mut self, client: &Client, status: &Status, following: &mut Following) {

@@ -1087,6 +1087,14 @@ pub mod role {
             pub needs: Vec<String>,
         }
 
+        pub const HEALTH: &str = "health";
+
+        /// The halo's node's `/v1/health`, counted from block `since`, answered as an `http::Response`.
+        #[derive(Clone, Debug, Default, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct HealthAsk {
+            pub since: Option<u64>,
+        }
+
         pub const HTTP: &str = "http";
         /// Refused as `not_found` or `invalid_input` when no connection to the address opened, so
         /// nothing was sent; as `wrong_state` when it broke off after.

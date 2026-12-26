@@ -289,6 +289,7 @@ pub struct Daemon<E: Context> {
     pub context: E,
     current: Arc<view::Current<E>>,
     readers: watch::Sender<()>,
+    recognised: Arc<readers::Recognised>,
     writer: writer::Writer,
     pool: pool::Pooling<E>,
     changes: Changes<E>,
@@ -353,6 +354,10 @@ impl<E: Context> Daemon<E> {
         self.current.view()
     }
 
+    pub(crate) fn newest(&self) -> Result<view::Newest<E>> {
+        self.current.newest()
+    }
+
     pub(crate) fn block_time(&self) -> Duration {
         let founded = || self.descriptor.block_time(None);
         self.view()
@@ -365,6 +370,7 @@ impl<E: Context> Daemon<E> {
             network: &self.network,
             identity: &self.identity,
             readers: &self.readers,
+            recognised: &self.recognised,
         }
     }
 

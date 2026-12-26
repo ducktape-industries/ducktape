@@ -88,23 +88,29 @@ COSTS_REPO = "core"
 COSTS_DISPATCH = "stable"
 
 [[jobs]]
+id = "source"
+inputs = [{path = "programs", forge = {repo = "programs", rev = "main"}}, {path = "app", forge = {repo = "app", rev = "main"}}]
+runs-on = ["after-landing"]
+steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.sh source \"$OUT\""]
+
+[[jobs]]
 id = "mirror"
 runs-on = ["sign:dev.ducktape.app"]
 runners = [63]
-needs = ["programs", "web", "linux-x86_64", "linux-aarch64", "macos-aarch64", "founds"]
+needs = ["programs", "web", "linux-x86_64", "linux-aarch64", "macos-aarch64", "founds", "source"]
 steps = ["ducktape-mirror"]
 
 [jobs.env]
 CHANNEL = "stable"
-SOURCE = "duck://duckpond-725bcad1/forge/core"
+SOURCE = "https://dl.ducktape.industries/source/core"
 
 [[jobs]]
 id = "mirror-development"
 runs-on = ["sign:dev.ducktape.app"]
 runners = [63]
-needs = ["programs", "web", "linux-x86_64", "linux-aarch64", "macos-aarch64", "founds", "mirror"]
+needs = ["programs", "web", "linux-x86_64", "linux-aarch64", "macos-aarch64", "founds", "source", "mirror"]
 steps = ["ducktape-mirror"]
 
 [jobs.env]
 CHANNEL = "development"
-SOURCE = "duck://duckpond-725bcad1/forge/core"
+SOURCE = "https://dl.ducktape.industries/source/core"

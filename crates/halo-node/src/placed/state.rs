@@ -1,6 +1,6 @@
-//! What a halo follows of the chain for itself: the network's roles, held once proven when it
-//! verifies, its own row and placements, and the voted version. A node that does not serve, or does not
-//! know the block a read was signed at, is away until its next head; one that refuses a follow ends it.
+//! What a halo follows of the chain for itself: its roles, its own row and placements, and the voted
+//! version. A node that does not serve a read yet, as a network that answers its own alone does not
+//! until this computer is claimed, is away until its next head; any other refusal ends the follow.
 use std::future::Future;
 use std::sync::Arc;
 
@@ -80,7 +80,7 @@ pub(crate) async fn followed(
     let mut owed: Option<Roles> = None;
     loop {
         let follow = || client.follow(light::NETWORK, &roles_prefixes);
-        let mut stream = match asked(follow, &mut heads, "roles").await {
+        let mut stream = match opened(follow, &mut heads, "roles").await {
             Ok(stream) => stream,
             Err(why) => return format!("the node refused to follow the roles: {why}"),
         };
@@ -147,6 +147,17 @@ where
     F: Future<Output = node_client::Result<T>>,
 {
     until_served(ask, heads, asking, failed).await
+}
+
+pub(crate) async fn opened<T, F, H>(
+    follow: impl Fn() -> F,
+    heads: &mut watch::Receiver<H>,
+    asking: &str,
+) -> node_client::Result<T>
+where
+    F: Future<Output = node_client::Result<T>>,
+{
+    until_served(follow, heads, asking, follow_failed).await
 }
 
 pub(crate) async fn posted<T, F, H>(
@@ -238,6 +249,16 @@ fn read_refused(refusal: &Refusal) -> Failed {
     match refusal.reason.as_str() {
         reason::ANCHOR => Failed::NodeAway,
         _ => Failed::Refused,
+    }
+}
+
+fn follow_failed(error: &node_client::Error) -> Failed {
+    let node_client::Error::Refused(refusal) = error else {
+        return failed(error);
+    };
+    match refusal.reason.as_str() {
+        reason::UNAUTHORIZED => Failed::NodeAway,
+        _ => read_refused(refusal),
     }
 }
 
@@ -405,7 +426,7 @@ async fn placed(
     let client = &served.client;
     loop {
         let follow = || client.follow(&program, &prefixes);
-        let mut stream = match asked(follow, &mut heads, "placements").await {
+        let mut stream = match opened(follow, &mut heads, "placements").await {
             Ok(stream) => stream,
             Err(why) => return format!("the node refused to follow {program}: {why}"),
         };

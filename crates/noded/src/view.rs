@@ -26,7 +26,8 @@ pub struct View<E: Context> {
     pub(crate) paced_since: u64,
     status: Bytes,
     programs: OnceLock<Bytes>,
-    read_lists: OnceLock<Arc<crate::readers::Lists>>,
+    readers: OnceLock<Arc<crate::readers::Readers>>,
+    recognised: Arc<crate::readers::Recognised>,
     sync: Arc<statesync::Published<E>>,
     _reader: watch::Receiver<()>,
 }
@@ -36,6 +37,7 @@ pub(crate) struct Facts<'a> {
     pub(crate) network: &'a Network,
     pub(crate) identity: &'a [u8],
     pub(crate) readers: &'a watch::Sender<()>,
+    pub(crate) recognised: &'a Arc<crate::readers::Recognised>,
 }
 
 impl<E: Context> View<E> {
@@ -72,7 +74,8 @@ impl<E: Context> View<E> {
             paced_since,
             status: Bytes::from(abi::encode(&status)),
             programs: OnceLock::new(),
-            read_lists: OnceLock::new(),
+            readers: OnceLock::new(),
+            recognised: facts.recognised.clone(),
             sync: Arc::new(statesync::Published::of(node, anchor)?),
             _reader: facts.readers.subscribe(),
         })
@@ -120,18 +123,26 @@ impl<E: Context> View<E> {
         Ok(Bytes::from(abi::encode(&programs)))
     }
 
-    pub(crate) async fn read_lists(
+    pub(crate) async fn readers(
         &self,
         time: u64,
-    ) -> host::Result<std::result::Result<Arc<crate::readers::Lists>, Refusal>> {
-        if let Some(lists) = self.read_lists.get() {
-            return Ok(Ok(lists.clone()));
+    ) -> host::Result<std::result::Result<Arc<crate::readers::Readers>, Refusal>> {
+        if let Some(readers) = self.readers.get() {
+            return Ok(Ok(readers.clone()));
         }
-        let lists = match crate::readers::lists(&self.source(), time).await? {
-            Ok(lists) => Arc::new(lists),
+        let readers = match crate::readers::readers(&self.source(), time).await? {
+            Ok(readers) => Arc::new(readers),
             Err(refusal) => return Ok(Err(refusal)),
         };
-        Ok(Ok(self.read_lists.get_or_init(|| lists).clone()))
+        Ok(Ok(self.readers.get_or_init(|| readers).clone()))
+    }
+
+    pub(crate) fn read_by_everyone(&self) -> bool {
+        self.readers.get().is_some_and(|readers| readers.everyone())
+    }
+
+    pub(crate) fn recognised(&self) -> &crate::readers::Recognised {
+        &self.recognised
     }
 }
 
@@ -201,6 +212,30 @@ impl<E: Context> Reading<E> {
             Reading::Confirmed(view) => view.tip().height,
             Reading::Preconfirmed(speculative) => speculative.base(),
         }
+    }
+}
+
+/// The newest this node knows, by which it judges who reads: the state its last block left, and the
+/// one its pool foresees, where an account stands from the answer that says it was made.
+pub(crate) struct Newest<E: Context> {
+    pub(crate) view: Arc<View<E>>,
+    pub(crate) foreseen: Option<Arc<Speculative<E>>>,
+}
+
+impl<E: Context> Clone for Newest<E> {
+    fn clone(&self) -> Newest<E> {
+        Newest {
+            view: self.view.clone(),
+            foreseen: self.foreseen.clone(),
+        }
+    }
+}
+
+impl<E: Context> std::ops::Deref for Newest<E> {
+    type Target = View<E>;
+
+    fn deref(&self) -> &View<E> {
+        &self.view
     }
 }
 
@@ -337,6 +372,17 @@ impl<E: Context> Current<E> {
         self.views.load_full().ok_or(crate::Error::Stopped)
     }
 
+    pub(crate) fn newest(&self) -> Result<Newest<E>> {
+        Ok(self.foreseeing(self.view()?))
+    }
+
+    pub(crate) fn foreseeing(&self, view: Arc<View<E>>) -> Newest<E> {
+        Newest {
+            view,
+            foreseen: self.speculative.load_full(),
+        }
+    }
+
     pub(crate) fn reading(&self, layer: Layer) -> Result<Reading<E>> {
         match layer {
             Layer::Confirmed => Ok(Reading::Confirmed(self.view()?)),
@@ -447,7 +493,7 @@ pub(crate) mod tests {
         ed25519::PrivateKey::from_seed(ACCOUNT)
     }
 
-    fn genesis(key: &ed25519::PrivateKey) -> Genesis {
+    pub(crate) fn genesis(key: &ed25519::PrivateKey) -> Genesis {
         let lanes = halo::Genesis { lanes: Vec::new() };
         let validator = validators::Member {
             key: key.public_key().as_ref().to_vec(),
@@ -492,6 +538,18 @@ pub(crate) mod tests {
         node::Block,
         ed25519::PrivateKey,
     ) {
+        found_on(genesis, context, dir).await
+    }
+
+    async fn found_on(
+        genesis: impl FnOnce(&ed25519::PrivateKey) -> Genesis,
+        context: &Steady<runtime::Context>,
+        dir: &std::path::Path,
+    ) -> (
+        Node<Steady<runtime::Context>>,
+        node::Block,
+        ed25519::PrivateKey,
+    ) {
         let key = ed25519::PrivateKey::from_seed(1);
         let found = Node::found(context.child("node"), NAME, dir, genesis(&key)).await;
         let (node, origin, _) = found.unwrap();
@@ -517,6 +575,7 @@ pub(crate) mod tests {
             network: &network,
             identity: &identity,
             readers: &readers,
+            recognised: &Arc::default(),
         };
         Arc::new(View::of(node, &facts, None).unwrap())
     }
@@ -642,12 +701,20 @@ pub(crate) mod tests {
         F: FnOnce(Founded) -> R,
         R: Future<Output = ()>,
     {
+        founded_on(genesis, test)
+    }
+
+    pub(crate) fn founded_on<F, R>(genesis: impl FnOnce(&ed25519::PrivateKey) -> Genesis, test: F)
+    where
+        F: FnOnce(Founded) -> R,
+        R: Future<Output = ()>,
+    {
         let dir = fixture_wasm::home();
         let path = dir.path().to_owned();
         let config = runtime::Config::new().with_storage_directory(path.join("runtime"));
         runtime::Runner::new(config).start(|context| async move {
             let context = Steady::new(context);
-            let (mut node, origin, key) = found_at(&context, &path).await;
+            let (mut node, origin, key) = found_on(genesis, &context, &path).await;
             let first = viewed(&node, &key);
             let verified = node.verified();
             let mempool = Mempool::new(context.child("mempool"), verified, first.snapshot());

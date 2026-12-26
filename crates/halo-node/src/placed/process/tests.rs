@@ -34,7 +34,11 @@ fn kept_files(line: &str) -> KeptFiles {
 fn talk() -> Talk {
     Talk {
         client: node_client::Client::new("http://127.0.0.1:9"),
-        own_api: crate::attached::OwnApi::new(([127, 0, 0, 1], 9).into(), || None),
+        own_api: crate::attached::OwnApi::new(
+            ([127, 0, 0, 1], 9).into(),
+            &PrivateKey::from_seed(0),
+            || None,
+        ),
         key: PrivateKey::from_seed(0),
         placing: None,
         heads: tokio::sync::watch::channel(None).1,

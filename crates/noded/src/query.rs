@@ -2,8 +2,6 @@
 // and by what their signer may read, then read from a layer of the node or a pinned view in their
 // asker's turn.
 
-use abi::carrier::{self, valset};
-use abi::kernel::validators::QueryPolicy;
 use abi::{Entry, Origin, ProgramId, Refusal, Scan, reason};
 use host::{Layer, Source, Submission};
 use tokio::sync::watch;
@@ -11,7 +9,7 @@ use tokio::sync::watch;
 use crate::Context;
 use crate::readers::Read;
 use crate::turns::Asker;
-use crate::view::{Current, Reading, View};
+use crate::view::{Current, Newest, Reading, View};
 use crate::wire::MOST_LISTED;
 
 #[derive(Clone)]
@@ -28,7 +26,7 @@ struct Asking {
 
 struct Prepared<E: Context> {
     reading: Reading<E>,
-    judging: std::sync::Arc<View<E>>,
+    judging: Newest<E>,
     asking: VerifiedAsk,
     layer: Layer,
     time: u64,
@@ -48,7 +46,7 @@ pub(crate) enum At<'a, E: Context> {
     },
 }
 
-type Viewed<E> = (std::sync::Arc<View<E>>, Reading<E>);
+type Viewed<E> = (Newest<E>, Reading<E>);
 
 async fn prepared<E: Context>(
     at: At<'_, E>,
@@ -79,7 +77,7 @@ async fn viewed<E: Context>(
             let current = chain.current;
             let judging = judging(chain, asking).await?;
             let reading = match layer {
-                Layer::Confirmed => Reading::Confirmed(judging.clone()),
+                Layer::Confirmed => Reading::Confirmed(judging.view.clone()),
                 Layer::Preconfirmed | Layer::Flushed => current.reading(layer)?,
             };
             Ok(Ok((judging, reading)))
@@ -98,14 +96,15 @@ async fn viewed<E: Context>(
 async fn judging<E: Context>(
     chain: Chain<'_, E>,
     asking: &VerifiedAsk,
-) -> crate::Result<std::sync::Arc<View<E>>> {
+) -> crate::Result<Newest<E>> {
+    let current = chain.current;
     match asking {
         VerifiedAsk::Signed(submission) => {
-            (chain.current)
-                .for_anchor(chain.tips, chain.finalized, submission.anchor.height)
-                .await
+            let anchored = submission.anchor.height;
+            let applied = current.for_anchor(chain.tips, chain.finalized, anchored);
+            Ok(current.foreseeing(applied.await?))
         }
-        VerifiedAsk::Unsigned { .. } => chain.current.view(),
+        VerifiedAsk::Unsigned { .. } => current.newest(),
     }
 }
 
@@ -165,29 +164,24 @@ pub(crate) async fn scan<E: Context>(
     scanning.await?.map_err(crate::Error::from)
 }
 
-async fn admitted<E: Context>(
-    source: &Source<'_, E>,
-    judging: &View<E>,
-    layer: Layer,
+async fn asking_of<E: Context>(
+    judging: &Newest<E>,
     ask: VerifiedAsk,
     time: u64,
-    reads: impl FnOnce(&Asking) -> Result<ProgramId, Refusal>,
 ) -> host::Result<Result<Asking, Refusal>> {
-    let asking = match ask {
-        VerifiedAsk::Signed(submission) => signed_query(&judging.source(), submission)?,
-        VerifiedAsk::Unsigned { target, payload } => {
-            unsigned_query(source, layer, time, target, payload).await?
-        }
+    let (target, payload) = match ask {
+        VerifiedAsk::Signed(submission) => return signed_query(&judging.source(), submission),
+        VerifiedAsk::Unsigned { target, payload } => (target, payload),
     };
-    let asking = match asking {
-        Ok(asking) => asking,
+    let readers = match judging.readers(time).await? {
+        Ok(readers) => readers,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    let admitted = match crate::readers::judged(judging, &asking.reader, time).await? {
-        Ok(judged) => reads(&asking).and_then(|program| judged.admitted(&Read::Program(&program))),
-        Err(refusal) => Err(refusal),
-    };
-    Ok(admitted.map(|()| asking))
+    Ok(readers.unsigned().map(|()| Asking {
+        reader: Vec::new(),
+        target,
+        payload,
+    }))
 }
 
 async fn asked<E: Context>(
@@ -202,20 +196,22 @@ async fn asked<E: Context>(
         time,
     } = prepared;
     let (source, layer, time) = (&reading.source(), *layer, *time);
-    let ask = asking.clone();
     let Asking {
         reader,
         target,
         payload,
-    } = match admitted(source, judging, layer, ask, time, |asking| {
-        let reached = source.reached(&asking.target, &asking.payload)?;
-        Ok(reached.program().to_owned())
-    })
-    .await?
-    {
+    } = match asking_of(judging, asking.clone(), time).await? {
         Ok(asking) => asking,
         Err(refusal) => return Ok(Err(refusal)),
     };
+    let reached = match source.reached(&target, &payload) {
+        Ok(reached) => reached,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let read = Read::asked(&reached, &payload);
+    if let Err(refusal) = crate::readers::admitted(judging, &reader, time, &read).await? {
+        return Ok(Err(refusal));
+    }
     let origin = Origin::External(reader);
     let queried = source
         .queried_with(lent, layer, time, origin, &target, payload)
@@ -225,18 +221,16 @@ async fn asked<E: Context>(
 
 async fn scanned<E: Context>(
     source: &Source<'_, E>,
-    judging: &View<E>,
+    judging: &Newest<E>,
     layer: Layer,
     ask: VerifiedAsk,
     time: u64,
 ) -> host::Result<Result<Vec<Entry>, Refusal>> {
     let Asking {
-        target, payload, ..
-    } = match admitted(source, judging, layer, ask, time, |asking| {
-        Ok(asking.target.clone())
-    })
-    .await?
-    {
+        reader,
+        target,
+        payload,
+    } = match asking_of(judging, ask, time).await? {
         Ok(asking) => asking,
         Err(refusal) => return Ok(Err(refusal)),
     };
@@ -244,6 +238,13 @@ async fn scanned<E: Context>(
         Ok(asked) => asked,
         Err(refusal) => return Ok(Err(refusal)),
     };
+    let read = Read::Scan {
+        program: &target,
+        scan: &asked,
+    };
+    if let Err(refusal) = crate::readers::admitted(judging, &reader, time, &read).await? {
+        return Ok(Err(refusal));
+    }
     let scan = listed(asked);
     Ok(Ok(source.scan(layer, &target, &scan)?))
 }
@@ -269,69 +270,6 @@ fn signed_query<E: Context>(
         target: submission.target,
         payload: submission.payload,
     }))
-}
-
-async fn unsigned_query<E: Context>(
-    source: &Source<'_, E>,
-    layer: Layer,
-    time: u64,
-    target: ProgramId,
-    payload: Vec<u8>,
-) -> host::Result<Result<Asking, Refusal>> {
-    let policy = match query_policy(source, layer, time).await? {
-        Ok(policy) => policy,
-        Err(refusal) => return Ok(Err(refusal)),
-    };
-    Ok(unsigned_asking(policy, target, payload))
-}
-
-fn unsigned_asking(
-    policy: QueryPolicy,
-    target: ProgramId,
-    payload: Vec<u8>,
-) -> Result<Asking, Refusal> {
-    match policy {
-        QueryPolicy::Open => Ok(Asking {
-            reader: Vec::new(),
-            target,
-            payload,
-        }),
-        QueryPolicy::Signed => Err(Refusal::new(
-            reason::UNAUTHORIZED,
-            "this network answers only signed queries",
-        )),
-    }
-}
-
-fn unanswered(refusal: Refusal) -> Refusal {
-    Refusal::new(
-        reason::UNAUTHORIZED,
-        format!(
-            "the validators program does not answer QueryPolicy, so this network answers only \
-             signed queries: {}: {}",
-            refusal.reason, refusal.sentence
-        ),
-    )
-}
-
-async fn query_policy<E: Context>(
-    source: &Source<'_, E>,
-    layer: Layer,
-    time: u64,
-) -> host::Result<Result<QueryPolicy, Refusal>> {
-    let asked = abi::encode(&carrier::Read::Valset(valset::Read::QueryPolicy));
-    let answer = source
-        .query(layer, time, Origin::System, carrier::PROGRAM, asked)
-        .await?;
-    Ok(answer
-        .map_err(unanswered)
-        .and_then(|bytes| match abi::decode(&bytes)? {
-            carrier::Answer::Valset(valset::Answer::QueryPolicy(policy)) => Ok(policy),
-            _ => Err(Refusal::new(
-                reason::INVALID_INPUT,
-                "the validators program answered QueryPolicy with another answer",
-            )),
-        }))
 }
 
 #[cfg(test)]

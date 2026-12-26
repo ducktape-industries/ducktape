@@ -101,7 +101,7 @@ mod program {
                 ));
             };
             let key = match read {
-                Read::Account(key) => key,
+                Read::Account(key) | Read::ReadsAs(key) => key,
                 Read::OfProgram(program) => program_key(&program),
                 Read::OfForeign { .. } => {
                     return Err(Refusal::new(

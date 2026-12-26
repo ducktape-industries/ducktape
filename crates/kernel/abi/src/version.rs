@@ -65,6 +65,7 @@ versions! {
     Rooted,
     /// Programs whose changes need each other land as one, all of them or none.
     AsOne,
+    Closed,
 }
 
 impl Version {
@@ -103,6 +104,7 @@ mod tests {
             (20, "RoomBounds"),
             (21, "Rooted"),
             (22, "AsOne"),
+            (23, "Closed"),
         ]
         .map(|(number, name)| (number, name.to_owned()));
         assert_eq!(numbered, given);

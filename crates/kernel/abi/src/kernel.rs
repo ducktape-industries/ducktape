@@ -671,8 +671,14 @@ pub mod validators {
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
     pub enum QueryPolicy {
+        /// Any key's signed query.
         Signed,
+        /// Unsigned ones too.
         Open,
+        /// A member's, or one signed by a key identity reads as an account's; whoever else asks
+        /// hears only what a program lets [`crate::section::anyone`] ask. It takes
+        /// [`crate::version::Version::Closed`].
+        Closed,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]

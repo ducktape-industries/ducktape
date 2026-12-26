@@ -38,7 +38,7 @@ mod webauthn;
 
 pub use eth::{eip191_digest, personal_message, recover_personal_sign};
 pub use signer::Signer;
-pub use webauthn::{webauthn_challenge, webauthn_proof};
+pub use webauthn::{webauthn_challenge, webauthn_proof, webauthn_signer_candidates};
 
 /// the closed scheme set. borsh rides along for stored records (identity's
 /// member meta); serde is the wire form. borsh numbers variants by declaration

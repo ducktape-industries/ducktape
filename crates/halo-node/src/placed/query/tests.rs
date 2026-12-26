@@ -173,9 +173,12 @@ fn an_id_renamed_away_is_asked_under_the_id_it_runs_under_now() {
     assert_eq!(super::now_of(renames, "chat"), None);
 }
 
-type Heard = Arc<Mutex<Vec<Vec<u8>>>>;
+pub(in crate::placed) type Heard = Arc<Mutex<Vec<Vec<u8>>>>;
 
-async fn node(status: StatusCode, answer: Vec<u8>) -> (node_client::Client, Heard) {
+pub(in crate::placed) async fn node(
+    status: StatusCode,
+    answer: Vec<u8>,
+) -> (node_client::Client, Heard) {
     let at = abi::encode(&node_client::wire::Status {
         network: "duckpond".into(),
         time: 0,

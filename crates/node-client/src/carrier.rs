@@ -5,6 +5,8 @@ mod tests;
 
 use abi::carrier::{self, valset};
 use abi::chain::Layer;
+use abi::kernel::validators::QueryPolicy;
+use abi::reason;
 use chain_frame::frame::{Frame, Signing as _};
 use commonware_cryptography::ed25519::PrivateKey;
 
@@ -43,6 +45,17 @@ pub async fn validators(
         _ => Err(Error::corrupt(
             "the validators program answered Validators with another answer",
         )),
+    }
+}
+
+pub async fn closed(client: &Client, key: &PrivateKey, status: &Status) -> Result<bool> {
+    match valset(client, key, status, valset::Read::QueryPolicy).await {
+        Ok(valset::Answer::QueryPolicy(policy)) => Ok(policy == QueryPolicy::Closed),
+        Ok(_) => Err(Error::corrupt(
+            "the validators program answered QueryPolicy with another answer",
+        )),
+        Err(Error::Refused(refusal)) if refusal.reason == reason::UNSUPPORTED => Ok(false),
+        Err(error) => Err(error),
     }
 }
 

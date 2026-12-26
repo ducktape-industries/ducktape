@@ -6,7 +6,6 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use abi::carrier;
 use abi::{Entry, Origin, ProgramId, Refusal, Scan, reason};
 use axum::body::Bytes;
 use axum::extract::ws::{CloseFrame, Message, close_code};
@@ -21,7 +20,7 @@ use host::{Layer, ReadSet, Submission, Written};
 use crate::changes::{Merged, Pull, Told, Watched, Writing};
 use crate::readers::Read;
 use crate::turns::Asker;
-use crate::view::{Reading, View};
+use crate::view::{Newest, Reading};
 use crate::wire::{self, MOST_LISTED, Outcome, Pushed, SUBMIT_BODY_BYTES, Watch, Writes};
 use crate::{Context, Daemon};
 
@@ -111,10 +110,6 @@ impl Follow {
             Writes::Under(prefixes) => prefixes.iter().map(Vec::len).sum(),
         };
         self.program.len() + self.reader.len() + prefixes
-    }
-
-    fn narrows(&self) -> bool {
-        matches!(self.writes, Writes::Under(_))
     }
 
     fn covers(&self, key: &[u8]) -> bool {
@@ -406,7 +401,7 @@ impl<E: Context, L: Line> Following<E, L> {
             .map(|(id, standing)| (*id, standing.asked.clone()))
             .collect();
         let time = self.daemon.now();
-        let Ok(newest) = self.daemon.view() else {
+        let Ok(newest) = self.daemon.newest() else {
             return Flow::Over(Over::Stopped);
         };
         let ran = rerun(step, newest, reading, self.layer(), due, time).await;
@@ -440,27 +435,20 @@ impl<E: Context, L: Line> Following<E, L> {
     }
 
     async fn still_reads(&mut self) -> Result<(), Flow> {
-        if !self.follow.narrows() {
-            return Ok(());
-        }
-        let Ok(newest) = self.daemon.view() else {
+        let Ok(newest) = self.daemon.newest() else {
             return Err(Flow::Over(Over::Stopped));
         };
         let time = self.daemon.now();
         let reader = self.follow.reader.clone();
         let program = self.follow.program.clone();
-        let judging = self.asker.offload(move || {
-            let judging = crate::readers::judged(&newest, &reader, time);
-            match tokio::runtime::Handle::current().block_on(judging) {
-                Ok(Ok(judged)) => Ok(judged.admitted(&Read::Program(&program))),
-                Ok(Err(refusal)) => Ok(Err(refusal)),
-                Err(error) => Err(error),
-            }
+        let asker = &self.asker;
+        let judging = crate::readers::admit(asker, newest, reader, time, program, |program| {
+            Read::Program(program)
         });
         match judging.await {
-            Ok(Ok(Ok(()))) => Ok(()),
-            Ok(Ok(Err(refusal))) => Err(Flow::Over(Over::Refused(refusal))),
-            Ok(Err(_)) => Err(Flow::Over(Over::Stopped)),
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(refusal)) => Err(Flow::Over(Over::Refused(refusal))),
+            Err(crate::Error::Host(_)) => Err(Flow::Over(Over::Stopped)),
             Err(_) => Err(Flow::Over(Over::Ended)),
         }
     }
@@ -538,7 +526,7 @@ impl<E: Context, L: Line> Following<E, L> {
         let Ok(reading) = self.daemon.current.reading(layer) else {
             return Flow::Over(Over::Stopped);
         };
-        let Ok(newest) = self.daemon.view() else {
+        let Ok(newest) = self.daemon.newest() else {
             return Flow::Over(Over::Stopped);
         };
         let height = reading.height();
@@ -609,7 +597,7 @@ impl<E: Context, L: Line> Following<E, L> {
 
 async fn rerun<E: Context>(
     step: u64,
-    newest: Arc<View<E>>,
+    newest: Newest<E>,
     reading: Option<Reading<E>>,
     layer: Layer,
     due: Vec<(u32, Asked)>,
@@ -739,7 +727,7 @@ impl Queries {
 async fn asked_first<E: Context>(
     daemon: &Daemon<E>,
     asker: Asker,
-    newest: Arc<View<E>>,
+    newest: Newest<E>,
     reading: Reading<E>,
     layer: Layer,
     frame: Vec<u8>,
@@ -765,7 +753,7 @@ async fn asked_first<E: Context>(
 /// One that finds no room is left to its client to ask, and still stands: the next write it reads runs
 /// it here again.
 async fn run_in_turn<E: Context>(
-    newest: Arc<View<E>>,
+    newest: Newest<E>,
     reading: Reading<E>,
     layer: Layer,
     time: u64,
@@ -777,26 +765,30 @@ async fn run_in_turn<E: Context>(
 }
 
 fn run<E: Context>(
-    newest: &View<E>,
+    newest: &Newest<E>,
     reading: &Reading<E>,
     layer: Layer,
     time: u64,
     asked: &Asked,
 ) -> Ran {
-    let judging = crate::readers::judged(newest, &asked.signer, time);
-    let admitted = match tokio::runtime::Handle::current().block_on(judging) {
-        Ok(Ok(judged)) => judged.admitted(&Read::Program(&asked.target)),
-        Ok(Err(refusal)) => Err(refusal),
-        Err(error) => return unrun(&error),
-    };
     let source = reading.source();
-    if let Err(refusal) = admitted {
-        let reader = carrier::access::Reader::Key(asked.signer.clone());
-        let judged = carrier::Read::Access(carrier::access::Read::Readable { reader });
-        return match tokio::runtime::Handle::current().block_on(source.carried(time, judged)) {
-            Ok((_, reads)) => Ran::Refused(refusal, reads),
-            Err(error) => unrun(&error),
-        };
+    let reached = match source.reached(&asked.target, &asked.payload) {
+        Ok(reached) => reached,
+        Err(refusal) => return Ran::Refused(refusal, ReadSet::default()),
+    };
+    let read = Read::asked(&reached, &asked.payload);
+    let judging = crate::readers::admitted(newest, &asked.signer, time, &read);
+    match tokio::runtime::Handle::current().block_on(judging) {
+        Ok(Ok(())) => {}
+        Ok(Err(refusal)) => {
+            let judging = newest.source();
+            let judged = crate::readers::judged_on(&judging, &asked.signer, time);
+            return match tokio::runtime::Handle::current().block_on(judged) {
+                Ok(reads) => Ran::Refused(refusal, reads),
+                Err(error) => unrun(&error),
+            };
+        }
+        Err(error) => return unrun(&error),
     }
     let origin = Origin::External(asked.signer.clone());
     let answer = source.watch(layer, time, origin, &asked.target, asked.payload.clone());

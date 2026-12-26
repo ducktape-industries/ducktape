@@ -2,6 +2,12 @@
 // paths opened to it, and each confinement of its commands, keepers and file child built from it.
 use std::collections::BTreeMap;
 
+use abi::carrier::{self, valset};
+use abi::kernel::validators::QueryPolicy;
+use axum::http::StatusCode;
+use commonware_cryptography::Signer as _;
+use commonware_cryptography::ed25519::PrivateKey;
+
 use super::*;
 
 fn folder() -> tempfile::TempDir {
@@ -221,11 +227,20 @@ fn a_full_env_writes_its_folder_and_reaches_the_ports_it_was_given_alone() {
 #[test]
 fn a_full_env_is_handed_its_node_whatever_its_ports_and_connects_to_it_beside_them() {
     let named = ["wss://pond.example:443".to_owned()];
-    let asked = |bound: &str, path, members: &[String], ports: &[u16]| {
-        let own = OwnApi::new(bound.parse().unwrap(), move || Some(path));
+    let key = PrivateKey::from_seed(1);
+    let handed = |bound: &str, path, members: &[String], ports: &[u16], closed| {
+        let own = OwnApi::new(bound.parse().unwrap(), &key, move || Some(path));
+        let network = Network {
+            members: members.to_vec(),
+            link: None,
+            closed,
+        };
         let mut connect = ports.to_vec();
-        let node = node_reached(&own, members, &mut connect);
+        let node = node_reached(&own, &network, &mut connect);
         (node, connect)
+    };
+    let asked = |bound: &str, path, members: &[String], ports: &[u16]| {
+        handed(bound, path, members, ports, false)
     };
     let here = "127.0.0.1:9180";
     let (direct, relayed) = (halo::Path::Direct, halo::Path::Relayed);
@@ -241,6 +256,11 @@ fn a_full_env_is_handed_its_node_whatever_its_ports_and_connects_to_it_beside_th
     assert_eq!(asked(here, relayed, &named, &[443]), (public, vec![443]));
     let elsewhere = "192.168.75.48:9180";
     assert_eq!(asked(elsewhere, direct, &[], &[22]), (None, vec![22]));
+    let lent = OwnApi::new(here.parse().unwrap(), &key, || None).lent();
+    for path in [direct, relayed] {
+        let handed = handed(here, path, &named, &[22], true);
+        assert_eq!(handed, (lent.clone(), vec![22, 9180]));
+    }
 }
 
 #[test]
@@ -285,6 +305,42 @@ fn a_fully_confined_commands_keeper_starts_it_under_confine_with_no_reach_of_its
     assert!(kept.path().join(ENV_FILE).exists());
 }
 
+#[tokio::test]
+async fn a_command_is_lent_its_computers_reads_only_where_the_network_is_closed() {
+    let key = PrivateKey::from_seed(1);
+    let own_api = OwnApi::new("127.0.0.1:9180".parse().unwrap(), &key, || None);
+    let (own, lent) = (own_api.node(None, false), own_api.lent());
+    assert_ne!(own, lent);
+    let says = |policy| {
+        let answer = carrier::Answer::Valset(valset::Answer::QueryPolicy(policy));
+        abi::encode(&abi::encode(&answer))
+    };
+    let says_nothing = abi::encode(&Refusal::new(reason::WRONG_STATE, "it traps"));
+    let answers = [
+        (StatusCode::OK, says(QueryPolicy::Open), &own),
+        (StatusCode::OK, says(QueryPolicy::Signed), &own),
+        (StatusCode::OK, says(QueryPolicy::Closed), &lent),
+        (StatusCode::BAD_REQUEST, says_nothing, &own),
+    ];
+    let ready = Readiness::Refused("no cgroup".into());
+    for (status, answer, handed) in answers {
+        let (client, _) = super::super::query::tests::node(status, answer).await;
+        let talk = Talk {
+            client,
+            own_api: own_api.clone(),
+            key: key.clone(),
+            placing: None,
+            heads: tokio::sync::watch::channel(None).1,
+        };
+        for isolation in [Isolation::Unconfined, Isolation::Folder] {
+            let (dir, logs) = (folder(), folder());
+            let located = located_folder(dir.path(), logs.path(), Vec::new());
+            let made = made(located, isolation, &ready, &talk).await.unwrap();
+            assert_eq!(&made.node, handed);
+        }
+    }
+}
+
 #[test]
 fn a_folder_confined_commands_keeper_confines_it_to_the_folders_reach() {
     let (dir, logs, kept) = (folder(), folder(), folder());
@@ -293,7 +349,7 @@ fn a_folder_confined_commands_keeper_confines_it_to_the_folders_reach() {
     let made = Made {
         located,
         how: How::Folder,
-        node: Some(Node::Public("https://net.example".into())),
+        node: Some(Node::Lent(([127, 0, 0, 1], 9180).into(), "/lent".into())),
     };
     let image = Path::new("/opt/halo/bin/halo");
     let keeper = made
@@ -303,7 +359,10 @@ fn a_folder_confined_commands_keeper_confines_it_to_the_folders_reach() {
         .keeper
         .get_envs()
         .find(|(name, _)| *name == backend::NODE);
-    assert_eq!(node.unwrap().1, Some(OsStr::new("https://net.example")));
+    assert_eq!(
+        node.unwrap().1,
+        Some(OsStr::new("http://127.0.0.1:9180/lent"))
+    );
     assert_eq!(keeper.within.unwrap().write, write);
     assert_eq!(keeper.argv, [OsString::from("true")]);
 }

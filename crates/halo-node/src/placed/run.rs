@@ -5,6 +5,7 @@ mod carry;
 mod catalog;
 mod changes;
 mod flying;
+mod health;
 mod pins;
 #[cfg(test)]
 mod tests;
@@ -26,8 +27,8 @@ use abi::chain::{ANCHOR_WINDOW, Preconfirm, SubmissionId, Tip};
 use abi::kernel::awaits::Ticket;
 use abi::role::halo::{
     Arrived, BLOBS, BLOBS_PUT, BLOBS_READ, BlobsAsk, BlobsPut, BlobsRead, CATALOG, Capability,
-    Event, FOLLOW, FollowAsk, HOLD, HTTP, HTTP_NEXT, HTTP_OPEN, Heads, INPUT, LAND, LANE, LOCK,
-    MAX_PAGE, PLACEMENT, PROCESS, PROCESS_TAKES, PROVE, PROVE_CHANGES, PROVE_FROM, Placement,
+    Event, FOLLOW, FollowAsk, HEALTH, HOLD, HTTP, HTTP_NEXT, HTTP_OPEN, Heads, INPUT, LAND, LANE,
+    LOCK, MAX_PAGE, PLACEMENT, PROCESS, PROCESS_TAKES, PROVE, PROVE_CHANGES, PROVE_FROM, Placement,
     ProcessAsk, QUERY, QUERY_AS, QUERY_AT, Row, Rows, SCREEN, SECRETS, SUBMIT, Seeding, WORKDIR,
     WorkdirAsk,
 };
@@ -547,7 +548,7 @@ enum Needs {
 fn needed(target: &str, payload: &[u8]) -> Result<Needs, Refusal> {
     let needs = match target {
         PLACEMENT | PROCESS_TAKES | PROVE | PROVE_FROM | PROVE_CHANGES | QUERY | QUERY_AT
-        | HOLD | LOCK | BLOBS_READ | FOLLOW | CATALOG => Needs::Every,
+        | HOLD | LOCK | BLOBS_READ | FOLLOW | CATALOG | HEALTH => Needs::Every,
         HTTP | HTTP_OPEN | HTTP_NEXT => Needs::AnyOf(&[Capability::Http]),
         SECRETS | QUERY_AS => Needs::AnyOf(&[Capability::Secrets]),
         PROCESS => process_needs(&abi::decode(payload)?),
@@ -1315,6 +1316,7 @@ async fn answered(
             Ok(abi::encode(&()))
         }
         CATALOG => catalog::asked(served, own.node, payload).await,
+        HEALTH => health::asked(served, own.node, payload).await,
         QUERY => super::query::asked(reader, at, own.let_go, payload).await,
         QUERY_AT => super::query::asked_at(reader, at, own.let_go, payload).await,
         QUERY_AS => {

@@ -14,12 +14,13 @@ mod voted;
 #[cfg(test)]
 mod written;
 
+use std::collections::BTreeMap;
 use std::error::Error as _;
 use std::io::{ErrorKind, Read as _};
 use std::net::SocketAddr;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use abi::carrier::{
     self,
@@ -886,7 +887,9 @@ enum VoteVerb {
         #[arg(long, help = ROLLBACK)]
         rollback: bool,
     },
-    #[command(about = "answer unsigned queries too (open), or signed ones only (signed)")]
+    #[command(
+        about = "answer anyone, whether they sign (signed) or not (open), or this network's own accounts and computers alone (closed)"
+    )]
     Queries { policy: Queries },
     #[command(
         subcommand,
@@ -1198,6 +1201,7 @@ fn key_scheme(name: &str) -> Result<keyscheme::KeyScheme, String> {
 enum Queries {
     Signed,
     Open,
+    Closed,
 }
 
 impl Queries {
@@ -1205,6 +1209,7 @@ impl Queries {
         match self {
             Queries::Signed => "signed",
             Queries::Open => "open",
+            Queries::Closed => "closed",
         }
     }
 }
@@ -1329,7 +1334,14 @@ fn execute(cli: Cli) -> Result<(), String> {
         }
         verb => {
             let client = client(&workspace, cli.node)?;
-            client_runtime()?.block_on(talk(&workspace, &client, verb))
+            let reads = !matches!(verb, Verb::Status | Verb::Submit { .. });
+            client_runtime()?.block_on(async {
+                let client = match reads {
+                    true => reading(&workspace, client).await?,
+                    false => client,
+                };
+                talk(&workspace, &client, verb).await
+            })
         }
     }
 }
@@ -1570,6 +1582,22 @@ fn client(workspace: &Workspace, node: Option<String>) -> Result<Client, String>
         Ok(identity) => client.asking_as(identity),
         Err(_) => client,
     })
+}
+
+async fn reading(workspace: &Workspace, client: Client) -> Result<Client, String> {
+    use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
+    let holds_a_wallet = keystore::wallet::active_user_key(workspace.dir()).is_ok();
+    let reads_by_its_wallet = workspace.identity().is_err() && holds_a_wallet;
+    if !reads_by_its_wallet {
+        return Ok(client);
+    }
+    let nobody = PrivateKey::from_seed(salt());
+    let status = client.status().await.sentence()?;
+    let closed = node_client::carrier::closed(&client, &nobody, &status).await;
+    match closed.sentence()? {
+        true => Ok(client.asking_as(signer(workspace)?)),
+        false => Ok(client),
+    }
 }
 
 async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), String> {
@@ -2154,7 +2182,7 @@ async fn submit_landed(
     if let Some(receipt) = pooled.prediction {
         print_receipt("preconfirmed", receipt);
     }
-    let (height, receipt) = match client.landed(frame, pooled.blocks).await {
+    let (height, receipt) = match client.landed(frame, pooled.heads).await {
         Ok(landed) => landed,
         Err(node_client::Error::Unlanded) => {
             println!("unlanded");
@@ -2748,8 +2776,15 @@ fn signs_with_another(name: &str, active: Option<&str>) -> Option<String> {
 }
 
 fn signer(workspace: &Workspace) -> Result<Arc<dyn Signer>, String> {
+    static OPENED: Mutex<BTreeMap<PathBuf, Arc<dyn Signer>>> = Mutex::new(BTreeMap::new());
     let path = keystore::wallet::active_user_key(workspace.dir())?;
-    keystore::userkey::open_user_key_at(&path, &password()?)
+    let mut opened = OPENED.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(signer) = opened.get(&path) {
+        return Ok(signer.clone());
+    }
+    let signer = keystore::userkey::open_user_key_at(&path, &password()?)?;
+    opened.insert(path, signer.clone());
+    Ok(signer)
 }
 
 fn reader(workspace: &Workspace) -> Result<Arc<dyn Signer>, String> {

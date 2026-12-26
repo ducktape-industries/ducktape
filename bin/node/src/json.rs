@@ -197,7 +197,7 @@ impl Sent<'_> {
     pub async fn preconfirm_land(&self, client: &Client, frame: &Frame) -> Result<Value, String> {
         let pooled = client.pool(frame, Preconfirm::On).await.sentence()?;
         let predicted = self.predicted(pooled.prediction)?;
-        let mut landed = self.landed(frame, client.landed(frame, pooled.blocks).await)?;
+        let mut landed = self.landed(frame, client.landed(frame, pooled.heads).await)?;
         landed["preconfirmed"] = predicted;
         Ok(landed)
     }

@@ -22,7 +22,7 @@ use crate::attached::{Node, OwnApi};
 use super::asks::Asking;
 use super::compute::keep::{self, Within};
 use super::compute::ready::Readiness;
-use super::compute::run as confined_run;
+use super::compute::run::{self as confined_run, Network};
 use super::compute::{Sentence, System, Talk, backend, wrap};
 use super::secrets::SECRETS;
 
@@ -212,11 +212,14 @@ pub(crate) async fn made(
         Isolation::Folder => How::Folder,
         Isolation::Full { connect } => How::Full(full(&located, connect, ready, talk).await?),
     };
-    Ok(Made {
-        located,
-        how,
-        node: talk.own_api.node(None),
-    })
+    let node = match &how {
+        How::Full(_) => None,
+        How::Unconfined | How::Folder => {
+            let closed = confined_run::closed(talk).await;
+            talk.own_api.node(None, closed.unwrap_or(false))
+        }
+    };
+    Ok(Made { located, how, node })
 }
 
 async fn full(
@@ -226,16 +229,17 @@ async fn full(
     talk: &Talk,
 ) -> Result<Full, Refusal> {
     let wrapper = wrapper(ready, backend::on_path("bwrap"), backend::on_path("pasta"))?;
-    let (members, network) = confined_run::members(talk).await.map_err(|why| {
+    let network = confined_run::asked(talk).await.map_err(|why| {
         failed(format!(
             "a fully confined env reaches its node, which did not answer: {why}"
         ))
     })?;
-    let node = node_reached(&talk.own_api, &members, &mut connect);
+    let node = node_reached(&talk.own_api, &network, &mut connect);
     let mut env = kept_env(&located.folder);
     let url = node.as_ref().map(Node::url);
     env.extend(url.map(|url| (backend::NODE.to_owned(), OsString::from(url))));
-    env.extend(network.map(|network| (backend::NETWORK.to_owned(), OsString::from(network))));
+    let link = network.link;
+    env.extend(link.map(|link| (backend::NETWORK.to_owned(), OsString::from(link))));
     Ok(Full {
         rules: full_rules(&located.rules, connect),
         env,
@@ -265,7 +269,8 @@ fn wrapper(
     }
 }
 
-fn node_reached(own: &OwnApi, members: &[String], connect: &mut Vec<u16>) -> Option<Node> {
+fn node_reached(own: &OwnApi, network: &Network, connect: &mut Vec<u16>) -> Option<Node> {
+    let members = &network.members;
     let web = (members.iter())
         .filter_map(|address| address.parse::<Endpoint>().ok())
         .find(|endpoint| matches!(endpoint.scheme, Scheme::Wss | Scheme::Ws))
@@ -273,7 +278,7 @@ fn node_reached(own: &OwnApi, members: &[String], connect: &mut Vec<u16>) -> Opt
     let listed = confined_run::reached(members, connect);
     let unlisted = web.filter(|_| listed.is_none());
     let public = listed.or_else(|| confined_run::reached(members, unlisted.as_slice()));
-    let node = own.node(public)?;
+    let node = own.node(public, network.closed)?;
     connect.extend(node.loopback_port().or(unlisted));
     Some(node)
 }

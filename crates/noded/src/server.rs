@@ -19,7 +19,7 @@ use axum::extract::ws::{CloseFrame, Message, close_code};
 use axum::extract::{FromRequest, MatchedPath, Path, RawQuery, Request};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Version};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{MethodRouter, get, post};
+use axum::routing::{get, post};
 use axum::serve::ListenerExt as _;
 use borsh::BorshSerialize;
 use connections::Connections;
@@ -242,16 +242,110 @@ fn outward(routes: Router, http: HttpLog) -> Router {
 }
 
 fn api<E: Context>(daemon: &Arc<Daemon<E>>) -> Router<Arc<Daemon<E>>> {
-    let blob_reads = Router::new()
+    let routes = answered_to_anyone::<E>()
+        .merge(judged_by_what_they_name())
+        .merge(judged_as_blobs(daemon, blob_reads()))
+        .merge(judged_as_the_chain(daemon, chain_reads()));
+    let routes = match &daemon.founding {
+        Some(open) => routes.merge(open.route()),
+        None => routes,
+    };
+    let routes = match daemon.forked() {
+        true => routes.merge(fork_steps()),
+        false => routes.merge(judged_as_the_chain(daemon, copies())),
+    };
+    routes
+        .layer(axum::middleware::from_fn_with_state(
+            daemon.turns.clone(),
+            crate::turns::weighed,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            daemon.loans.clone(),
+            crate::loans::lent,
+        ))
+        .merge(uploads())
+        .layer(axum::middleware::from_fn(connections::http::whole))
+}
+
+fn judged_as_blobs<E: Context>(
+    daemon: &Arc<Daemon<E>>,
+    reads: Router<Arc<Daemon<E>>>,
+) -> Router<Arc<Daemon<E>>> {
+    reads.route_layer(axum::middleware::from_fn_with_state(
+        daemon.clone(),
+        blob_read::<E>,
+    ))
+}
+
+fn judged_as_the_chain<E: Context>(
+    daemon: &Arc<Daemon<E>>,
+    reads: Router<Arc<Daemon<E>>>,
+) -> Router<Arc<Daemon<E>>> {
+    reads.route_layer(axum::middleware::from_fn_with_state(
+        daemon.clone(),
+        chain_read::<E>,
+    ))
+}
+
+fn answered_to_anyone<E: Context>() -> Router<Arc<Daemon<E>>> {
+    Router::new()
+        .route(route::STATUS, get(status::<E>))
+        .route(route::CAPABILITIES, get(capabilities))
+        .route(route::NETWORK, get(network::<E>))
+        .route(route::HALO_SELF, get(halo_self::<E>))
+        .route(route::HALO_DOOR, get(halo_door::<E>))
+        .route(route::LISTED, get(listed::<E>))
+        .route(route::BLOBS_HOLD, post(blobs_hold::<E>))
+        .route(route::CONSENT, post(consent::<E>))
+        .route(route::ADMIN, post(admin::<E>))
+        .route(route::SUBMIT, post(submit::<E>))
+        .route(route::HEADS, get(heads::<E>))
+        .route(route::P2P, get(p2p::<E>))
+        .route(route::ACCESS, get(access::<E>))
+        .route(live_wire::PORT_ROUTE, get(live_port::<E>))
+        .route(live_wire::ROUTE, get(live_socket::<E>))
+}
+
+fn judged_by_what_they_name<E: Context>() -> Router<Arc<Daemon<E>>> {
+    Router::new()
+        .route(route::LANE_CALL, post(lane_call::<E>))
+        .route(route::PROGRAMS, get(programs::<E>))
+        .route(route::BLOBS, post(blobs::<E>))
         .route(route::BLOBS_RANGES, post(blobs_ranges::<E>))
+        .route(route::TX_FIND, post(tx_find::<E>))
+        .route(route::PROVE, post(prove::<E>))
+        .route(route::PROVE_PINNED, post(prove_pinned::<E>))
+        .route(route::QUERY, post(query::<E>))
+        .route(route::SCAN, post(scan_rows::<E>))
+        .route(route::SCAN_PINNED, post(scan_pinned::<E>))
+        .route(
+            &format!("{}/{{*program}}", route::CHANGES),
+            get(changes::<E>),
+        )
+        .route(
+            &format!("{}/{{*program}}", route::WATCH),
+            get(watching::<E>),
+        )
+}
+
+fn blob_reads<E: Context>() -> Router<Arc<Daemon<E>>> {
+    Router::new()
+        .route(route::BLOB_GET, post(blob_get::<E>))
+        .route(route::CATALOG, post(catalog::<E>))
         .route(route::BLOBS_ZSTD, post(blobs_zstd::<E>))
         .route(route::BLOBS_HELD, post(blobs_held::<E>))
         .route(route::BLOBS_MISSING, post(blobs_missing::<E>))
         .route(route::PACK, post(pack::<E>))
         .route(route::CORE, post(core_offered::<E>))
-        .route(route::CORE_SOURCE, get(core_source::<E>));
-    let blob_reads = judged_blobs(daemon, blob_reads);
-    let chain_reads = Router::new()
+        .route(route::CORE_SOURCE, get(core_source::<E>))
+}
+
+fn chain_reads<E: Context>() -> Router<Arc<Daemon<E>>> {
+    Router::new()
+        .route(route::BLOCK, post(block::<E>))
+        .route(route::TX, post(tx::<E>))
+        .route(route::PROVE_CHANGES, post(prove_changes::<E>))
+        .route(route::KEPT_CHANGES, post(kept_changes::<E>))
         .route(route::BLOCKS, post(blocks::<E>))
         .route(route::BLOCK_FACTS, post(block_facts::<E>))
         .route(route::TXS, post(txs::<E>))
@@ -262,115 +356,27 @@ fn api<E: Context>(daemon: &Arc<Daemon<E>>) -> Router<Arc<Daemon<E>>> {
         .route(route::STORAGE, post(storage::<E>))
         .route(route::METRICS, get(metrics::<E>))
         .route(route::PIN, post(pin::<E>))
-        .route(route::PIN_CLOSE, post(pin_close::<E>));
-    let chain_reads = judged_chain(daemon, chain_reads);
-    let routes = Router::new()
-        .route(route::STATUS, get(status::<E>))
-        .route(route::CAPABILITIES, get(capabilities))
-        .route(route::NETWORK, get(network::<E>))
-        .route(route::HALO_SELF, get(halo_self::<E>))
-        .route(route::HALO_DOOR, get(halo_door::<E>))
-        .route(route::LISTED, get(listed::<E>))
-        .route(route::LANE_CALL, post(lane_call::<E>))
-        .route(route::BLOBS_HOLD, post(blobs_hold::<E>))
-        .route(route::PROGRAMS, get(programs::<E>))
-        .route(route::CONSENT, post(consent::<E>))
-        .route(route::ADMIN, post(admin::<E>))
-        .route(live_wire::PORT_ROUTE, get(live_port::<E>))
-        .route(route::QUERY, post(query::<E>))
-        .route(route::SCAN, post(scan_rows::<E>))
-        .route(route::SCAN_PINNED, post(scan_pinned::<E>))
-        .route(route::SUBMIT, post(submit::<E>))
-        .route(
-            &format!("{}/{{*program}}", route::CHANGES),
-            get(changes::<E>),
-        )
-        .route(
-            &format!("{}/{{*program}}", route::WATCH),
-            get(watching::<E>),
-        )
-        .route(route::HEADS, get(heads::<E>))
-        .route(route::P2P, get(p2p::<E>))
-        .route(live_wire::ROUTE, get(live_socket::<E>))
-        .route(route::ACCESS, get(access::<E>))
-        .merge(blob_reads)
-        .merge(chain_reads);
-    let routes = match &daemon.founding {
-        Some(open) => routes.merge(open.route()),
-        None => routes,
-    };
-    let routes = match daemon.forked() {
-        true => routes
-            .route(route::FORK_AS, post(fork_as::<E>))
-            .route(route::FORK_ADVANCE, post(fork_advance::<E>)),
-        false => routes.merge(
-            Router::new()
-                .route(route::SYNC, post(sync::<E>))
-                .route(route::SYNC_HOLD, post(sync_hold::<E>))
-                .route(route::SNAPSHOT, post(snapshot::<E>))
-                .route_layer(axum::middleware::from_fn_with_state(
-                    daemon.clone(),
-                    chain_read::<E>,
-                )),
-        ),
-    };
-    let uploads = Router::new()
+        .route(route::PIN_CLOSE, post(pin_close::<E>))
+}
+
+fn copies<E: Context>() -> Router<Arc<Daemon<E>>> {
+    Router::new()
+        .route(route::SYNC, post(sync::<E>))
+        .route(route::SYNC_HOLD, post(sync_hold::<E>))
+        .route(route::SNAPSHOT, post(snapshot::<E>))
+}
+
+fn fork_steps<E: Context>() -> Router<Arc<Daemon<E>>> {
+    Router::new()
+        .route(route::FORK_AS, post(fork_as::<E>))
+        .route(route::FORK_ADVANCE, post(fork_advance::<E>))
+}
+
+fn uploads<E: Context>() -> Router<Arc<Daemon<E>>> {
+    Router::new()
         .route(route::CATALOG_PUT, post(catalog_put::<E>))
         .route(route::BLOB_PUT, post(blob_put::<E>))
-        .route(route::BLOB_PUT_PART, post(blob_put_part::<E>));
-    routes
-        .layer(axum::middleware::from_fn_with_state(
-            daemon.turns.clone(),
-            crate::turns::weighed,
-        ))
-        .layer(axum::middleware::from_fn_with_state(
-            daemon.loans.clone(),
-            crate::loans::lent,
-        ))
-        .merge(uploads)
-        .layer(axum::middleware::from_fn(connections::http::whole))
-}
-
-fn shared_blob_reads<S: Clone + Send + Sync + 'static>(
-    one: MethodRouter<S>,
-    batch: MethodRouter<S>,
-    offers: MethodRouter<S>,
-) -> Router<S> {
-    Router::new()
-        .route(route::BLOB_GET, one)
-        .route(route::BLOBS, batch)
-        .route(route::CATALOG, offers)
-}
-
-fn judged_blobs<E: Context>(
-    daemon: &Arc<Daemon<E>>,
-    more: Router<Arc<Daemon<E>>>,
-) -> Router<Arc<Daemon<E>>> {
-    shared_blob_reads(post(blob_get::<E>), post(blobs::<E>), post(catalog::<E>))
-        .merge(more)
-        .route_layer(axum::middleware::from_fn_with_state(
-            daemon.clone(),
-            blob_read::<E>,
-        ))
-}
-
-fn judged_chain<E: Context>(
-    daemon: &Arc<Daemon<E>>,
-    more: Router<Arc<Daemon<E>>>,
-) -> Router<Arc<Daemon<E>>> {
-    Router::new()
-        .route(route::BLOCK, post(block::<E>))
-        .route(route::TX, post(tx::<E>))
-        .route(route::TX_FIND, post(tx_find::<E>))
-        .route(route::PROVE, post(prove::<E>))
-        .route(route::PROVE_PINNED, post(prove_pinned::<E>))
-        .route(route::PROVE_CHANGES, post(prove_changes::<E>))
-        .route(route::KEPT_CHANGES, post(kept_changes::<E>))
-        .merge(more)
-        .route_layer(axum::middleware::from_fn_with_state(
-            daemon.clone(),
-            chain_read::<E>,
-        ))
+        .route(route::BLOB_PUT_PART, post(blob_put_part::<E>))
 }
 
 pub(crate) fn halo_lane_router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
@@ -444,7 +450,7 @@ async fn chain_read<E: Context>(
     request: Request,
     next: axum::middleware::Next,
 ) -> Response {
-    read_judged(ctx, pass, Reading::Chain, request, next).await
+    read_judged(ctx, pass, || Reading::Chain, request, next).await
 }
 
 async fn blob_read<E: Context>(
@@ -453,48 +459,47 @@ async fn blob_read<E: Context>(
     request: Request,
     next: axum::middleware::Next,
 ) -> Response {
-    read_judged(ctx, pass, Reading::Blob, request, next).await
+    read_judged(ctx, pass, || Reading::Blob, request, next).await
 }
 
 async fn read_judged<E: Context>(
     ctx: Ctx<E>,
     Pass { reader, asker }: Pass,
-    read: Reading<'_>,
+    read: fn() -> Reading<'static>,
     mut request: Request,
     next: axum::middleware::Next,
 ) -> Response {
     let ctx = ctx.asked_by(asker);
-    if let Err(refused) = admitted(&ctx, reader, &read).await {
+    if let Err(refused) = admitted(&ctx, reader, (), move |()| read()).await {
         return refused;
     }
     request.extensions_mut().insert(ctx.asker().clone());
     next.run(request).await
 }
 
-async fn judged<E: Context>(
+async fn admitted<E: Context, T: Send + 'static>(
     ctx: &Ctx<E>,
-    view: Arc<View<E>>,
     reader: Vec<u8>,
-) -> Result<crate::readers::Judged, Response> {
-    match crate::readers::judge(ctx.asker(), view, reader, ctx.now()).await {
-        Ok(Ok(judged)) => Ok(judged),
+    asked: T,
+    read: impl for<'a> FnOnce(&'a T) -> Reading<'a> + Send + 'static,
+) -> Result<T, Response> {
+    let newest = match ctx.newest() {
+        Ok(newest) => newest,
+        Err(error) => return Err(failed::<()>(error).into_response()),
+    };
+    match crate::readers::admit(ctx.asker(), newest, reader, ctx.now(), asked, read).await {
+        Ok(Ok(asked)) => Ok(asked),
         Ok(Err(refusal)) => Err(Reply::<()>::Refused(refusal).into_response()),
         Err(error) => Err(failed::<()>(error).into_response()),
     }
 }
 
-async fn admitted<E: Context>(
-    ctx: &Ctx<E>,
-    reader: Vec<u8>,
-    read: &Reading<'_>,
-) -> Result<(), Response> {
-    let view = ctx
-        .view()
-        .map_err(|error| failed::<()>(error).into_response())?;
-    let judged = judged(ctx, view, reader).await?;
-    judged
-        .admitted(read)
-        .map_err(|refusal| Reply::<()>::Refused(refusal).into_response())
+fn whole(program: &ProgramId) -> Reading<'_> {
+    Reading::Program(program)
+}
+
+fn rows(asked: &light::Prove) -> Reading<'_> {
+    Reading::Rows(asked)
 }
 
 pub(crate) fn route_of(request: &Request) -> String {
@@ -912,12 +917,18 @@ impl Records {
 
 async fn blobs<E: Context>(
     ctx: Ctx<E>,
+    Pass { reader, asker }: Pass,
     headers: axum::http::HeaderMap,
     Capped(body): Capped,
 ) -> Response {
+    let ctx = ctx.asked_by(asker);
     let ids: Vec<BlobId> = match abi::decode(&body) {
         Ok(ids) => ids,
         Err(refusal) => return Reply::<()>::Refused(refusal).into_response(),
+    };
+    let ids = match admitted(&ctx, reader, ids, |ids| Reading::Blobs(ids)).await {
+        Ok(ids) => ids,
+        Err(refused) => return refused,
     };
     let view = match ctx.view() {
         Ok(view) => view,
@@ -940,13 +951,19 @@ fn parts(
 
 async fn blobs_ranges<E: Context>(
     ctx: Ctx<E>,
+    Pass { reader, asker }: Pass,
     headers: axum::http::HeaderMap,
     Capped(body): Capped,
 ) -> Response {
+    let ctx = ctx.asked_by(asker);
     let ranges: Vec<(BlobId, u64, u64)> = match abi::decode(&body) {
         Ok(ranges) => ranges,
         Err(refusal) => return Reply::<()>::Refused(refusal).into_response(),
     };
+    let ids: Vec<BlobId> = ranges.iter().map(|(id, _, _)| *id).collect();
+    if let Err(refused) = admitted(&ctx, reader, ids, |ids| Reading::Blobs(ids)).await {
+        return refused;
+    }
     let view = match ctx.view() {
         Ok(view) => view,
         Err(error) => return failed::<()>(error).into_response(),
@@ -1770,15 +1787,17 @@ async fn blobs_missing<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<M
 
 async fn programs<E: Context>(ctx: Ctx<E>, Pass { reader, asker }: Pass) -> Response {
     let ctx = ctx.asked_by(asker);
-    let view = match ctx.view() {
-        Ok(view) => view,
+    let newest = match ctx.newest() {
+        Ok(newest) => newest,
         Err(error) => return failed::<()>(error).into_response(),
     };
-    let judged = match judged(&ctx, view.clone(), reader).await {
-        Ok(judged) => judged,
-        Err(refused) => return refused,
+    let unread = crate::readers::unread(ctx.asker(), newest.clone(), reader, ctx.now());
+    let unread = match unread.await {
+        Ok(Ok(unread)) => unread,
+        Ok(Err(refusal)) => return Reply::<()>::Refused(refusal).into_response(),
+        Err(error) => return failed::<()>(error).into_response(),
     };
-    let reading = move || view.programs_read(judged.unread());
+    let reading = move || newest.programs_read(&unread);
     match ctx.asker().offload(reading).await {
         Ok(Ok(encoded)) => Encoded(encoded).into_response(),
         Ok(Err(error)) => failed::<()>(error).into_response(),
@@ -1800,14 +1819,45 @@ async fn changes<E: Context>(
     upgrade: Upgrade,
 ) -> Response {
     let ctx = ctx.asked_by(asker);
-    if let Err(refused) = admitted(&ctx, reader, &Reading::Program(&program)).await {
-        return refused;
-    }
+    let program = match admitted(&ctx, reader.clone(), program, whole).await {
+        Ok(program) => program,
+        Err(refused) => return refused,
+    };
+    let follower = Follower {
+        ctx: ctx.clone(),
+        reader,
+        program: program.clone(),
+    };
     let keys = keys_asked(query.as_deref());
     let subscription = ctx.subscribe(program, keys);
     upgrade
         .protocols([SOCKET_PROTOCOL])
-        .on_upgrade(move |socket| stream(socket, subscription))
+        .on_upgrade(move |socket| stream(socket, subscription, Some(follower)))
+}
+
+/// Who follows a program's changes, judged again before each is told.
+struct Follower<E: Context> {
+    ctx: Ctx<E>,
+    reader: Vec<u8>,
+    program: ProgramId,
+}
+
+impl<E: Context> Follower<E> {
+    async fn refused(&self) -> Option<Message> {
+        let Ok(newest) = self.ctx.newest() else {
+            return Some(closing());
+        };
+        let (asker, now) = (self.ctx.asker(), self.ctx.now());
+        let (reader, program) = (self.reader.clone(), self.program.clone());
+        match crate::readers::admit(asker, newest, reader, now, program, whole).await {
+            Ok(Ok(_)) => None,
+            Ok(Err(refusal)) => Some(Message::Close(Some(CloseFrame {
+                code: close_code::POLICY,
+                reason: refusal.sentence.into(),
+            }))),
+            Err(_) => Some(Message::Close(None)),
+        }
+    }
 }
 
 /// `/v1/watch/<program>`: the program's changes and the socket's standing queries, at each block;
@@ -1847,7 +1897,7 @@ async fn watched<E: Context>(
     };
     let follow = crate::standing::Follow::of(asked, reader.clone())
         .map_err(|refusal| Reply::<()>::Refused(refusal).into_response())?;
-    admitted(&ctx, reader, &Reading::Program(&follow.program)).await?;
+    admitted(&ctx, reader, follow.program.clone(), whole).await?;
     Ok(ctx.watch(writing, keys, watched, follow))
 }
 
@@ -1883,7 +1933,7 @@ async fn heads<E: Context>(ctx: Ctx<E>, upgrade: Upgrade) -> Response {
     let subscription = ctx.subscribe_heads();
     upgrade
         .protocols([SOCKET_PROTOCOL])
-        .on_upgrade(move |socket| stream(socket, subscription))
+        .on_upgrade(move |socket| stream(socket, subscription, None::<Follower<E>>))
 }
 
 enum Next {
@@ -1894,13 +1944,21 @@ enum Next {
     Ended,
 }
 
-async fn stream(socket: Socket, subscription: Subscription) {
+async fn stream<E>(socket: Socket, subscription: Subscription, follower: Option<Follower<E>>)
+where
+    E: Context,
+{
     let (client, frames) = socket.split();
-    streamed(client, frames, subscription).await
+    streamed(client, frames, subscription, follower).await
 }
 
-async fn streamed<C, F, Failed>(mut client: C, mut frames: F, subscription: Subscription)
-where
+async fn streamed<E, C, F, Failed>(
+    mut client: C,
+    mut frames: F,
+    subscription: Subscription,
+    follower: Option<Follower<E>>,
+) where
+    E: Context,
     C: futures::Sink<Message> + Unpin,
     F: futures::Stream<Item = Result<Message, Failed>> + Unpin,
 {
@@ -1923,6 +1981,14 @@ where
                 Some(Err(_)) | None => Next::Ended,
             },
         };
+        let refused = match (&next, &follower) {
+            (Next::Published(_), Some(follower)) => follower.refused().await,
+            _ => None,
+        };
+        if let Some(refused) = refused {
+            let _ = client.send(refused).await;
+            return;
+        }
         let (height, message) = match next {
             Next::Published(Published::Change(change)) => {
                 (change.height, Message::Binary(abi::encode(&change).into()))
@@ -2029,15 +2095,21 @@ async fn tx<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<Option<Locat
     }
 }
 
-async fn tx_find<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<TxFound> {
+async fn tx_find<E: Context>(
+    ctx: Ctx<E>,
+    Pass { reader, asker }: Pass,
+    Capped(body): Capped,
+) -> Result<Reply<TxFound>, Response> {
+    let ctx = ctx.asked_by(asker);
     let ask: TxFind = match abi::decode(&body) {
         Ok(ask) => ask,
-        Err(refusal) => return Reply::Refused(refusal),
+        Err(refusal) => return Ok(Reply::Refused(refusal)),
     };
-    match ctx.tx_find(ask).await {
+    let ask = admitted(&ctx, reader, ask, |_| Reading::Frame).await?;
+    Ok(match ctx.tx_find(ask).await {
         Ok(found) => Reply::Answered(found),
         Err(error) => failed(error),
-    }
+    })
 }
 
 async fn activity<E: Context>(
@@ -2055,18 +2127,24 @@ async fn activity<E: Context>(
     }
 }
 
-async fn prove<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<light::Proved> {
+async fn prove<E: Context>(
+    ctx: Ctx<E>,
+    Pass { reader, asker }: Pass,
+    Capped(body): Capped,
+) -> Result<Reply<light::Proved>, Response> {
+    let ctx = ctx.asked_by(asker);
     let asked: light::Prove = match abi::decode(&body) {
         Ok(asked) => asked,
-        Err(refusal) => return Reply::Refused(refusal),
+        Err(refusal) => return Ok(Reply::Refused(refusal)),
     };
     if let Some(refusal) = overlong(&asked) {
-        return Reply::Refused(refusal);
+        return Ok(Reply::Refused(refusal));
     }
-    match ctx.prove(asked).await {
+    let asked = admitted(&ctx, reader, asked, rows).await?;
+    Ok(match ctx.prove(asked).await {
         Ok(proved) => proven(proved),
         Err(error) => failed(error),
-    }
+    })
 }
 
 async fn prove_changes<E: Context>(
@@ -2109,19 +2187,25 @@ fn pageless(limit: u32) -> Option<Refusal> {
     (limit == 0).then(|| Refusal::new(reason::INVALID_INPUT, sentence.to_owned()))
 }
 
-async fn prove_pinned<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<light::Proved> {
+async fn prove_pinned<E: Context>(
+    ctx: Ctx<E>,
+    Pass { reader, asker }: Pass,
+    Capped(body): Capped,
+) -> Result<Reply<light::Proved>, Response> {
+    let ctx = ctx.asked_by(asker);
     let asked: crate::wire::PinnedProve = match abi::decode(&body) {
         Ok(asked) => asked,
-        Err(refusal) => return Reply::Refused(refusal),
+        Err(refusal) => return Ok(Reply::Refused(refusal)),
     };
     if let Some(refusal) = overlong(&asked.prove) {
-        return Reply::Refused(refusal);
+        return Ok(Reply::Refused(refusal));
     }
-    match ctx.prove_pinned(asked).await {
+    let asked = admitted(&ctx, reader, asked, |asked| rows(&asked.prove)).await?;
+    Ok(match ctx.prove_pinned(asked).await {
         Ok(Ok(proved)) => proven(proved),
         Ok(Err(refusal)) => Reply::Refused(refusal),
         Err(error) => failed(error),
-    }
+    })
 }
 
 fn overlong(asked: &light::Prove) -> Option<Refusal> {
@@ -2512,15 +2596,21 @@ async fn listed<E: Context>(ctx: Ctx<E>) -> crate::node_halo::Answer {
     crate::node_halo::answered(ctx.node_halo()).await
 }
 
-async fn lane_call<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<Vec<u8>> {
+async fn lane_call<E: Context>(
+    ctx: Ctx<E>,
+    Pass { reader, asker }: Pass,
+    Capped(body): Capped,
+) -> Result<Reply<Vec<u8>>, Response> {
+    let ctx = ctx.asked_by(asker);
     let call: crate::wire::LaneCall = match abi::decode(&body) {
         Ok(call) => call,
-        Err(refusal) => return Reply::Refused(refusal),
+        Err(refusal) => return Ok(Reply::Refused(refusal)),
     };
-    match crate::lane_call::called(&ctx.halo(), call).await {
+    let call = admitted(&ctx, reader, call, |_| Reading::Lane).await?;
+    Ok(match crate::lane_call::called(&ctx.halo(), call).await {
         Ok(answer) => Reply::Answered(answer),
         Err(refusal) => Reply::Refused(refusal),
-    }
+    })
 }
 
 async fn live_socket<E: Context>(ctx: Ctx<E>, upgrade: Upgrade) -> Response {
@@ -2561,32 +2651,6 @@ mod tests {
     use super::*;
 
     const CAP: usize = 16;
-
-    #[tokio::test]
-    async fn the_shared_blob_reads_route_catalog_pages_but_not_catalog_put() {
-        use tower::ServiceExt as _;
-
-        let routes = shared_blob_reads(
-            post(|| async { "one" }),
-            post(|| async { "batch" }),
-            post(|| async { "offers" }),
-        )
-        .fallback(unrouted);
-        let request = |path: &str| Request::post(path).body(Body::empty()).unwrap();
-        for (path, expected) in [
-            (route::BLOB_GET, "one"),
-            (route::BLOBS, "batch"),
-            (route::CATALOG, "offers"),
-        ] {
-            let reply = routes.clone().oneshot(request(path)).await.unwrap();
-            assert_eq!(reply.status(), StatusCode::OK);
-            let body = reply.into_body();
-            let bytes = axum::body::to_bytes(body, expected.len()).await.unwrap();
-            assert_eq!(bytes.as_ref(), expected.as_bytes());
-        }
-        let reply = routes.oneshot(request(route::CATALOG_PUT)).await.unwrap();
-        assert_eq!(reply.status(), StatusCode::NOT_FOUND);
-    }
 
     #[test]
     fn a_put_from_the_catalog_names_each_blob_once() {
@@ -2663,7 +2727,8 @@ mod tests {
         let (began, stalled) = tokio::sync::oneshot::channel();
         let unread = futures::stream::pending::<Result<Message, std::convert::Infallible>>();
         let socket = async {
-            streamed(Stalled(Some(began)), unread, subscription).await;
+            let follower = None::<Follower<E>>;
+            streamed(Stalled(Some(began)), unread, subscription, follower).await;
             feed.hang_up().await;
         };
         let blocks = async {

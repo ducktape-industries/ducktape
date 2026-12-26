@@ -69,6 +69,13 @@ struct Assertion<'a> {
     signature: &'a [u8],
 }
 
+impl Assertion<'_> {
+    fn signed(&self) -> Vec<u8> {
+        let client_data = Sha256::digest(self.client_data_json);
+        [self.authenticator_data, &client_data].concat()
+    }
+}
+
 fn split(proof: &[u8]) -> Option<Assertion<'_>> {
     let mut buf = proof;
     let authenticator_data = take(&mut buf)?;
@@ -84,17 +91,35 @@ fn split(proof: &[u8]) -> Option<Assertion<'_>> {
     })
 }
 
+pub fn webauthn_signer_candidates(proof: &[u8]) -> Vec<Vec<u8>> {
+    use k256::ecdsa::RecoveryId;
+    use p256::ecdsa::{Signature, VerifyingKey};
+
+    let Some(assertion) = split(proof) else {
+        return Vec::new();
+    };
+    let Ok(signature) = Signature::from_slice(assertion.signature) else {
+        return Vec::new();
+    };
+    let digest = Sha256::digest(assertion.signed());
+    (0..=RecoveryId::MAX)
+        .filter_map(RecoveryId::from_byte)
+        .filter_map(|id| VerifyingKey::recover_from_prehash(&digest, &signature, id).ok())
+        .map(|key| key.to_encoded_point(true).as_bytes().to_vec())
+        .collect()
+}
+
 pub(crate) fn verify_assertion(pubkey: &[u8], ns: &[u8], preimage: &[u8], proof: &[u8]) -> bool {
     use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier as _};
 
-    let Some(Assertion {
+    let Some(assertion) = split(proof) else {
+        return false;
+    };
+    let Assertion {
         authenticator_data,
         client_data_json,
         signature,
-    }) = split(proof)
-    else {
-        return false;
-    };
+    } = assertion;
 
     // 1. authenticatorData shape + user presence.
     if authenticator_data.len() < AUTH_DATA_MIN_LEN {
@@ -132,16 +157,13 @@ pub(crate) fn verify_assertion(pubkey: &[u8], ns: &[u8], preimage: &[u8], proof:
     ) else {
         return false;
     };
-    let mut signed = Vec::with_capacity(authenticator_data.len() + 32);
-    signed.extend_from_slice(authenticator_data);
-    signed.extend_from_slice(&Sha256::digest(client_data_json));
-    vk.verify(&signed, &sig).is_ok()
+    vk.verify(&assertion.signed(), &sig).is_ok()
 }
 
 #[cfg(test)]
 mod tests {
     use crate::testkit::{passkey, passkey_proof, passkey_proof_typed, passkey_pubkey};
-    use crate::{KeyScheme, webauthn_proof};
+    use crate::{KeyScheme, webauthn_proof, webauthn_signer_candidates};
 
     const NS: &[u8] = b"ducktape-test-ns-v1";
     const OTHER_NS: &[u8] = b"ducktape-other-ns-v1";
@@ -158,6 +180,18 @@ mod tests {
         // the same envelope is not a k1 or ed25519 proof.
         assert!(!KeyScheme::Secp256k1.verify(&pk, NS, preimage, &proof));
         assert!(!KeyScheme::Ed25519.verify(&pk, NS, preimage, &proof));
+    }
+
+    #[test]
+    fn a_passkeys_own_key_is_among_the_few_that_may_have_signed_its_assertion() {
+        let sk = passkey(0x25);
+        let proof = passkey_proof(&sk, "rp", NS, b"admission", true);
+        let candidates = webauthn_signer_candidates(&proof);
+        assert!(candidates.contains(&passkey_pubkey(&sk)));
+        assert!(candidates.len() <= 4);
+        let verifies = |key: &Vec<u8>| KeyScheme::Secp256r1.verify(key, NS, b"admission", &proof);
+        assert!(candidates.iter().all(verifies));
+        assert!(webauthn_signer_candidates(b"no assertion").is_empty());
     }
 
     #[test]

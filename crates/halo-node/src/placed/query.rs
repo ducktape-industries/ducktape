@@ -2,7 +2,7 @@
 //! answered whole by the node, or, where this halo's light node verifies, run here as the kernel runs
 //! it, under the id it runs under now, its code and every row it reads proven at the head it pins.
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;

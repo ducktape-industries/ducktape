@@ -257,19 +257,20 @@ fn let_be(ending: Ending) -> Result<KeptFiles, LetGo> {
 
 async fn node(talk: &Talk, connect: &[u16], log: &Log) -> Result<Reached, String> {
     let _ = log.line(ASKING);
-    let (members, network) = members(talk).await?;
-    let node = node_of(&talk.own_api, &members, connect);
+    let asked = asked(talk).await?;
+    let node = node_of(&talk.own_api, &asked, connect);
     if node.is_none() {
         let _ = log.line(NO_NODE);
     }
+    let network = asked.link;
     Ok(Reached { node, network })
 }
 
-fn node_of(own: &OwnApi, members: &[String], connect: &[u16]) -> Option<Node> {
-    own.node(reached(members, connect))
+fn node_of(own: &OwnApi, network: &Network, connect: &[u16]) -> Option<Node> {
+    own.node(reached(&network.members, connect), network.closed)
 }
 
-pub(crate) async fn members(talk: &Talk) -> Result<(Vec<String>, Option<String>), String> {
+pub(crate) async fn asked(talk: &Talk) -> Result<Network, String> {
     let status = talk
         .client
         .status()
@@ -278,11 +279,30 @@ pub(crate) async fn members(talk: &Talk) -> Result<(Vec<String>, Option<String>)
     let seats = seating::seated(&talk.client, &talk.key, &status)
         .await
         .map_err(|error| error.to_string())?;
-    let members: Vec<String> = (seats.into_iter())
-        .filter_map(|seat| seat.https)
-        .collect();
+    let members = (seats.into_iter()).filter_map(|seat| seat.https).collect();
+    let closed = node_client::carrier::closed(&talk.client, &talk.key, &status)
+        .await
+        .map_err(|error| error.to_string())?;
     let chain = ducklink::ChainId::of(&status.network, &status.genesis);
-    Ok((members, chain.map(|chain| chain.authority())))
+    Ok(Network {
+        members,
+        link: chain.map(|chain| chain.authority()),
+        closed,
+    })
+}
+
+pub(crate) async fn closed(talk: &Talk) -> node_client::Result<bool> {
+    let status = talk.client.status().await?;
+    node_client::carrier::closed(&talk.client, &talk.key, &status).await
+}
+
+/// What a command's halo asks its node before handing the command one: where the members answer, the
+/// network's link id, and whether it answers its own accounts and computers alone.
+#[derive(Default)]
+pub(crate) struct Network {
+    pub(crate) members: Vec<String>,
+    pub(crate) link: Option<String>,
+    pub(crate) closed: bool,
 }
 
 struct Reached {
@@ -843,19 +863,26 @@ mod tests {
 
     #[test]
     fn a_run_is_handed_its_node_whatever_ports_it_may_connect_to_and_whoever_names_an_address() {
-        let named = ["wss://pond.example:443".to_owned()];
-        let api = |bound: &str, path| OwnApi::new(bound.parse().unwrap(), move || Some(path));
+        let answering = |members: &[&str], closed| Network {
+            members: members.iter().map(|&member| member.to_owned()).collect(),
+            link: None,
+            closed,
+        };
+        let named = answering(&["wss://pond.example:443"], false);
+        let unnamed = answering(&[], false);
+        let key = PrivateKey::from_seed(0);
+        let api = |bound: &str, path| OwnApi::new(bound.parse().unwrap(), &key, move || Some(path));
         let direct = api("127.0.0.1:9180", halo::Path::Direct);
         let relayed = api("127.0.0.1:9180", halo::Path::Relayed);
         let elsewhere = api("192.168.75.48:9180", halo::Path::Direct);
         let own = Some(Node::Own("127.0.0.1:9180".parse().unwrap()));
         let public = Some(Node::Public("https://pond.example:443".to_owned()));
         for connect in [&[][..], &[4873], &[443, 53]] {
-            for members in [&named[..], &[]] {
-                assert_eq!(node_of(&direct, members, connect), own, "{connect:?}");
+            for network in [&named, &unnamed] {
+                assert_eq!(node_of(&direct, network, connect), own, "{connect:?}");
             }
-            assert_eq!(node_of(&relayed, &[], connect), own, "{connect:?}");
-            assert_eq!(node_of(&elsewhere, &[], connect), None, "{connect:?}");
+            assert_eq!(node_of(&relayed, &unnamed, connect), own, "{connect:?}");
+            assert_eq!(node_of(&elsewhere, &unnamed, connect), None, "{connect:?}");
         }
         for unreached in [&[][..], &[4873]] {
             assert_eq!(node_of(&relayed, &named, unreached), own, "{unreached:?}");
@@ -863,13 +890,21 @@ mod tests {
         }
         assert_eq!(node_of(&relayed, &named, &[443]), public);
         assert_eq!(node_of(&elsewhere, &named, &[443]), public);
+        let closed = answering(&["wss://pond.example:443"], true);
+        for api in [&direct, &relayed] {
+            assert_eq!(node_of(api, &closed, &[443]), api.lent());
+        }
     }
 
     fn asked(root: &Path, name: &str) -> Asked {
         Asked {
             talk: Talk {
                 client: node_client::Client::new("http://127.0.0.1:9"),
-                own_api: OwnApi::new(([127, 0, 0, 1], 9).into(), || None),
+                own_api: OwnApi::new(
+                    ([127, 0, 0, 1], 9).into(),
+                    &PrivateKey::from_seed(0),
+                    || None,
+                ),
                 key: PrivateKey::from_seed(0),
                 placing: None,
                 heads: watch::channel(None).1,

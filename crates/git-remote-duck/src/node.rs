@@ -14,7 +14,7 @@ use chain_frame::frame::{Frame, Signing as _};
 use futures::stream::BoxStream;
 use futures::{Stream, StreamExt as _};
 use keyscheme::Signer;
-use node_client::wire::{Change, Served};
+use node_client::wire::{Head, Served};
 use node_client::{Client, Keepalive, Upload};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -74,7 +74,7 @@ impl Node {
             identity: role(abi::role::IDENTITY)?,
             blobs: role(abi::role::BLOBS)?,
             forge: status.roles.get(abi::role::FORGE).cloned(),
-            client,
+            client: client.asking_as(key.clone()),
             key,
             acts: Acts::ByKey,
             anchor: Arc::new(Mutex::new(status.anchor())),
@@ -100,11 +100,10 @@ impl Node {
         self.forge.as_deref()
     }
 
-    pub async fn changes(
+    pub async fn heads(
         &self,
-        program: &str,
-    ) -> node_client::Result<impl Stream<Item = node_client::Result<Change>> + Unpin + use<>> {
-        self.client.changes(program).await
+    ) -> node_client::Result<impl Stream<Item = node_client::Result<Head>> + Unpin + use<>> {
+        self.client.heads().await
     }
 
     pub fn key(&self) -> Vec<u8> {

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# A ducktape release's builds: `ops/release-ducktape.sh web <out>` packs the web app from the app checkout Forge pinned for this run, `founding <out>` builds the programs a founding unpacks, offering the networks the file ANCHORS names, `programs <out>` builds nothing and packs what those two made, with the file COORDINATORS as the pack's `coordinators.toml`, recording the commit that holds ANCHORS and COORDINATORS and the app commit of the web app, and `<target> <out>` builds the node and halo for one target (ops/build-core.sh, which leaves source.json beside them) and ducktape-found, the founding CLI, from the same app checkout, their paths neutral (ops/neutral-paths.sh) and checked in each binary. `founds <out>` founds a network with the node, the programs and the ducktape-found this release built, and fails when the founding does not finish. `cost <out>` measures what that same release spends while nobody uses it (ops/cost.py) and adds it to the releases measured before.
+# A ducktape release's builds: `ops/release-ducktape.sh web <out>` packs the web app from the app checkout Forge pinned for this run, `founding <out>` builds the programs a founding unpacks, offering the networks the file ANCHORS names, `programs <out>` builds nothing and packs what those two made, with the file COORDINATORS as the pack's `coordinators.toml`, recording the commit that holds ANCHORS and COORDINATORS and the app commit of the web app, and `<target> <out>` builds the node and halo for one target (ops/build-core.sh, which leaves source.json beside them) and ducktape-found, the founding CLI, from the same app checkout, their paths neutral (ops/neutral-paths.sh) and checked in each binary. `founds <out>` founds a network with the node, the programs and the ducktape-found this release built, and fails when the founding does not finish. `cost <out>` measures what that same release spends while nobody uses it (ops/cost.py) and adds it to the releases measured before. `source <out>` makes a copy of core's, programs' and app's `main` as this release has them, in the files git reads from any static server.
 # The release workflows run each in a check of its own; ops/README.md § A ducktape release says where the outputs are published.
 set -euo pipefail
-what=${1:?web, founding, programs, founds, cost, or the target triple to build for}
+what=${1:?web, founding, programs, founds, cost, source, or the target triple to build for}
 out=${2:?the folder the check keeps}
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 mkdir -p "$out"
@@ -45,6 +45,23 @@ packed = json.load(open(written))
 record = {"commit": core, "time": core_time, **packed, "anchors": anchors, "anchors_time": anchors_time, "page": page, "page_time": page_time}
 open(written, "w").write(json.dumps(record) + "\n")
 PY
+  exit 0
+fi
+
+if [[ "$what" == source ]]; then
+  for name in core programs app; do
+    checkout=$repo
+    if [[ "$name" != core ]]; then checkout="${WORK:?the workflow inputs}/$name"; fi
+    copy="$scratch/$name"
+    git init -q --bare "$copy"
+    git -C "$copy" symbolic-ref HEAD refs/heads/main
+    git -C "$copy" fetch -q --no-tags "$(git -C "$checkout" remote get-url origin)" "$(git -C "$checkout" rev-parse HEAD):refs/heads/main"
+    git -C "$copy" repack -adfq --window=50
+    git -C "$copy" update-server-info
+    mkdir -p "$out/$name/info" "$out/$name/objects/info" "$out/$name/objects/pack"
+    for served in HEAD info/refs objects/info/packs; do cp "$copy/$served" "$out/$name/$served"; done
+    cp "$copy"/objects/pack/pack-*.{pack,idx} "$out/$name/objects/pack/"
+  done
   exit 0
 fi
 

@@ -2,14 +2,22 @@
 //! under the header of the newest close the node holds, and at `/v1/prove/changes` the header of
 //! each validator-set change it kept. light checks them; a relay carries them.
 use crate::chain::{DIGEST, WIDEST_VARINT, varint_len};
-use crate::{BorshDeserialize, BorshSchema, BorshSerialize, ProgramId, ProgramRoot};
+use crate::{BorshDeserialize, BorshSchema, BorshSerialize, ProgramId, ProgramRoot, Scan};
 
 pub const NETWORK: &str = "$network";
 
 pub const SETTLED: &[u8] = b"\xffducktape:settled";
 
+const VALIDATORS: &str = "validators/";
+
 pub fn validators_key(epoch: u64) -> Vec<u8> {
-    format!("validators/{epoch}").into_bytes()
+    format!("{VALIDATORS}{epoch}").into_bytes()
+}
+
+pub fn scans_validators_alone(scan: &Scan) -> bool {
+    let rows = Scan::prefix(VALIDATORS);
+    let ends_within = scan.hi.is_some() && scan.hi <= rows.hi;
+    scan.lo >= rows.lo && ends_within
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]

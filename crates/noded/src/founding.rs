@@ -73,6 +73,7 @@ pub enum Queries {
     #[default]
     Signed,
     Open,
+    Closed,
 }
 
 impl Queries {
@@ -80,6 +81,7 @@ impl Queries {
         match self {
             Queries::Signed => QueryPolicy::Signed,
             Queries::Open => QueryPolicy::Open,
+            Queries::Closed => QueryPolicy::Closed,
         }
     }
 }
@@ -715,15 +717,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_founding_answers_only_signed_queries_unless_it_opens_them() {
+    fn a_founding_answers_any_signed_query_unless_it_opens_or_closes_them() {
         let plain = genesis_of(&FILE.replace("HOOKS", "").replace("ROLES", ""));
         assert_eq!(plain.queries, QueryPolicy::Signed);
-        let open = genesis_of(
-            &FILE
-                .replace("HOOKS", "queries = \"open\"\n")
-                .replace("ROLES", ""),
-        );
-        assert_eq!(open.queries, QueryPolicy::Open);
+        for (said, policy) in [("open", QueryPolicy::Open), ("closed", QueryPolicy::Closed)] {
+            let hooks = format!("queries = \"{said}\"\n");
+            let founded = genesis_of(&FILE.replace("HOOKS", &hooks).replace("ROLES", ""));
+            assert_eq!(founded.queries, policy);
+        }
     }
 
     #[test]

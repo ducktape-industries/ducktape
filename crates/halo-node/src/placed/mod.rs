@@ -93,6 +93,7 @@ pub(crate) struct Host {
     running: Running,
     unrunnable: BTreeMap<String, Unrunnable>,
     reconciled: Reconciled,
+    unread: u64,
     accepts: Vec<Capability>,
     lacked: lacks::Lacked,
     description: Description,
@@ -276,6 +277,7 @@ impl Host {
             running: Running::default(),
             unrunnable: BTreeMap::new(),
             reconciled: Reconciled::Owed,
+            unread: 0,
             accepts,
             lacked,
             description: Description::Owed,
@@ -356,16 +358,23 @@ impl Host {
 
     async fn reconciliation(&mut self, head: &Head) {
         match self.reconcile(head).await {
-            Ok(reconciled) => self.reconciled = reconciled,
+            Ok(reconciled) => {
+                self.reconciled = reconciled;
+                self.unread = 0;
+            }
             Err(why) => {
                 self.reconciled = Reconciled::Owed;
-                tracing::info!(
-                    target: TARGET,
-                    event = "placements_unread",
-                    height = head.height,
-                    %why,
-                    "the halo could not read what is placed on it; it keeps running what it had and reads again on the next head"
-                );
+                self.unread += 1;
+                if self.unread.is_power_of_two() {
+                    tracing::info!(
+                        target: TARGET,
+                        event = "placements_unread",
+                        height = head.height,
+                        attempts = self.unread,
+                        %why,
+                        "the halo could not read what is placed on it; it keeps running what it had and reads again on the next head"
+                    );
+                }
             }
         }
     }

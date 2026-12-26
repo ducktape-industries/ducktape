@@ -264,6 +264,30 @@ fn a_socket_answered_busy_or_without_a_refusal_stays_a_socket_error() {
     }
 }
 
+#[tokio::test]
+async fn a_health_is_the_nodes_own_answer_and_a_refused_reader_is_told_apart_from_it() {
+    let no_such_block = br#"{"error":"block 9 is not kept"}"#.to_vec();
+    let refused = Refusal::new(reason::UNAUTHORIZED, "only people here read");
+    let (base, asked) = scripted(vec![
+        (200, b"{}".to_vec()),
+        (400, no_such_block.clone()),
+        (400, abi::encode(&refused)),
+    ])
+    .await;
+    let client = Client::new(base);
+    assert_eq!(
+        client.health(None).await.unwrap(),
+        (StatusCode::OK, b"{}".to_vec())
+    );
+    assert_eq!(
+        client.health(Some(9)).await.unwrap(),
+        (StatusCode::BAD_REQUEST, no_such_block)
+    );
+    let outside = client.health(None).await;
+    assert!(matches!(outside, Err(Error::Refused(why)) if why == refused));
+    assert_eq!(asked.load(Ordering::SeqCst), 3);
+}
+
 #[test]
 fn a_health_answer_names_its_build_and_anything_else_names_none() {
     let answer = |commit: Option<&str>| {
@@ -386,29 +410,69 @@ fn keepalives_to(peer: std::net::SocketAddr) -> Vec<(bool, Duration, Duration)> 
         .collect()
 }
 
-fn landed_receipt(program: &str) -> Receipt {
-    Receipt {
+fn found_at(height: u64, program: &str) -> TxFound {
+    let receipt = Receipt {
         program: program.into(),
         outcome: abi::Outcome::Applied { output: vec![1] },
         events: Vec::new(),
         nested: Vec::new(),
+    };
+    TxFound {
+        located: Some(Located {
+            height,
+            position: 0,
+            time: 0,
+            tx: wire::Tx {
+                hash: [0; 32],
+                signer: Vec::new(),
+                anchor: abi::chain::Tip {
+                    height: 0,
+                    id: [0; 32],
+                },
+                target: String::new(),
+                size: 0,
+                payload: None,
+                receipt: Some(receipt),
+            },
+        }),
+        covers: None,
+    }
+}
+
+fn found_nowhere(through: Option<u64>) -> TxFound {
+    TxFound {
+        located: None,
+        covers: through.map(|through| wire::Covers { from: 1, through }),
     }
 }
 
 #[test]
 fn a_landing_answers_the_block_that_carries_the_frame_and_ages_out_past_its_window() {
     let last = 10;
-    assert!(matches!(landing(4, last, None), Landing::Waiting));
-    let Landing::Carried(carried) = landing(5, last, Some(landed_receipt("counter"))) else {
+    let waits = |head, through| {
+        matches!(
+            landing(head, last, found_nowhere(through)),
+            Landing::Waiting
+        )
+    };
+    assert!(waits(4, Some(4)));
+    let Landing::Carried(height, carried) = landing(7, last, found_at(5, "counter")) else {
         panic!("the carrying block answers");
     };
-    assert_eq!(carried.program, "counter");
-    let at_the_edge = landing(last, last, Some(landed_receipt("counter")));
+    assert_eq!((height, carried.program.as_str()), (5, "counter"));
+    let at_the_edge = landing(last, last, found_at(last, "counter"));
     assert!(
-        matches!(at_the_edge, Landing::Carried(_)),
+        matches!(at_the_edge, Landing::Carried(..)),
         "its window's last block"
     );
-    assert!(matches!(landing(last, last, None), Landing::AgedOut));
+    assert!(
+        waits(last, Some(last - 1)),
+        "the head is told before its block was looked through"
+    );
+    for through in [Some(last), None] {
+        let past = landing(last, last, found_nowhere(through));
+        assert!(matches!(past, Landing::AgedOut));
+    }
 }
 
 #[tokio::test]

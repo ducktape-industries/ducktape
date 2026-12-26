@@ -69,14 +69,22 @@ changing what is built.
 | `macos-aarch64` | a Mac: a compute run confined by Seatbelt, wanting `mac-release`, which the app's development builds never want, so none of them holds a release up | `ducktape-macos-aarch64`, `halo-macos-aarch64` and `ducktape-found-macos-aarch64`, each with its `.sha256` |
 | `founds` | a compute slot labelled `udp`, whose sandbox gives a run UDP and Unix sockets of its own, and `after-landing` | nothing: it passes when `linux-x86_64`'s `ducktape` and `ducktape-found` found a network from the pack of `programs` to its end, answering the model account with `later` (`ducktape-found` ends 0) |
 | `cost` | a compute slot labelled `udp` and `after-landing`, so no landing waits behind it | `out/costs.json` beside its log in files: what each stable release so far spends while nobody uses it, this one last (§ What a release costs). `mirror` does not need it, so it never holds a release back |
-| `mirror` | the signer (63), app `ops/signer/ducktape-mirror.sh` | uploads to R2 under `ducktape/`: both packs, each binary and its `.sha256`, `release.signed.json`, then `release.json` |
+| `source` | a compute machine, with the host's git | `core/`, `programs/` and `app/`: each repository's `main` at the commit this release is of, with its history, as the files git reads from any static server (`HEAD`, `info/refs`, `objects/info/packs` and one pack) |
+| `mirror` | the signer (63), app `ops/signer/ducktape-mirror.sh` | uploads to R2 what `source` made under `source/`, then under `ducktape/`: both packs, each binary and its `.sha256`, `release.signed.json`, then `release.json` |
 
 The four Linux checks that build, and `programs`, want `after-landing`, the label of machines the merge line does not use ([`../README.md`](../README.md) § Develop), so no landing waits behind a release. A compute slot takes another account's run only once the placement ACL or the validators' vote placed it (a slot a node's owner places takes the owner's runs alone), so what validators and every downloader run is built on a machine the network admitted.
 
 A compute run reads neither its machine user's home nor the machine's `/etc/gitconfig`, so a host's `git duck login` and any node its git config names are invisible to it. No job names a node either: app's and programs' `duck://` dependencies come from the one the machine's halo hands the run in `DUCKTAPE_NODE` ([`../README.md`](../README.md), where a step's environment is described), which git-remote-duck reads for cargo, so any compute machine builds a release with no git config of its own. A `duck.<network>.node` set in a job's env would be asked first, past the halo's direct link.
 
+Whoever has no account on the network whose forge holds these repositories may be refused there (README § Who may
+read what a node answers), so each release brings its own source: `https://dl.ducktape.industries/source/<repo>`
+is read by plain git, with no key and no node. Nothing serves it, so git takes the whole pack (`--depth`
+needs a server that speaks git), and the pack holds the pinned commits other repositories name:
+`git config --global url."https://dl.ducktape.industries/source/".insteadOf "duck://<network>/forge/"`, with the
+network their `Cargo.toml` names, builds programs and app from there, and no address in them changes.
+
 `mirror` records what the binaries were built from, core (`commit`, `time`), where they come from (`source`:
-the repository its env `SOURCE` names, and the one `source.json` every platform left) and app
+the repository its env `SOURCE` names, `source`'s copy of core, so that anyone's `ducktape core check` clones it, and the one `source.json` every platform left) and app
 (`app`, `app_time`), and what the pack was made from: programs (`programs`,
 `programs_time`), the networks it recommends and its coordinators (`anchors`, `anchors_time`) and the app its
 web app was built from (`page`, `page_time`). A release never mixes a stale input with a newer one.

@@ -67,7 +67,7 @@ time = 1700000000000          # the genesis block's time, unix milliseconds
 epoch_length = 64             # blocks per validator epoch
 block_time_ms = 1000          # until the validators vote another: `ducktape op valset '{"vote": {"setting": {"block_time": {"millis": 500}}}}'`, from the next epoch on
 member_cap = 16               # optional, default 16: the most members (validators and residents) it admits, 1 to 1024, until the validators vote another: `{"member_cap": {"members": 64}}`
-queries = "signed"            # optional, default "signed": "open" answers unsigned queries too; the validators program holds it from here on (`ducktape vote queries`)
+queries = "signed"            # optional, default "signed", which answers any key that signs: "open" answers unsigned queries too, "closed" this network's own accounts and computers alone; the validators program holds it from here on (`ducktape vote queries`)
 hooks = ["ducktape-industries/activity"]  # optional: founding programs the kernel tells of every frame; the programs role holds the list from here on
 # founder = "<key>"           # optional: who founds it, handed to identity and to the programs role: a hex ed25519 key, or the scheme `ducktape wallet new` names, `:` and the key in hex (`ml_dsa65:…`); setup writes it
 
@@ -1419,8 +1419,9 @@ good for one enrollment for 72 hours (`--hours`). The node that signed it takes
 it back with `ducktape withdraw-invite <hex>`, giving the invite as it was
 printed; valset refuses that once someone enrolled with it. Validators vote with
 `ducktape vote promote|demote|remove <key>`, `ducktape vote open|close` (the
-door), `ducktape vote queries signed|open` (whether the network answers unsigned
-queries), `ducktape vote role <role> <op>`, which runs `op` on the program bound
+door), `ducktape vote queries signed|open|closed` (whom the network answers: any key
+that signs, unsigned queries too, or its own accounts and computers alone),
+`ducktape vote role <role> <op>`, which runs `op` on the program bound
 to the role once it passes (`programs` takes a program change, `halo` a program
 to place on a node or a lane to open, set or close; `ducktape encode --raw` writes the
 op's bytes). A passed role vote prints
@@ -1529,6 +1530,9 @@ nothing there. Whoever holds an id and those facts checks one against the other 
 `Version::AsOne` lands programs that need each other's new code in one block, all of them or none, where
 the programs role says which do. Below it each lands on its own, and the first of them to land calls the
 old code of the others.
+`Version::Closed` lets the validators close the network's reads (`validators::QueryPolicy::Closed`,
+"Who may read what a node answers" below): a node from before it reads that policy as none it knows
+and would go on answering anyone, so no network says it before every node knows it.
 `ducktape vote programs schedule-over --program <name> --code <id> --expected
 <id>|none --at <height> --params <hex>` builds the programs op from its flags: a
 Set of the program to the code and params at that height, refused unless the
@@ -1958,8 +1962,10 @@ and how far its commands are confined. `Isolation::Unconfined` runs them as the
 halo's own user; `Folder` has the sandbox keep them to writing the scope's folder
 and each path it opens writable, reading the computer's system folders and the
 paths it opens read-only, on the computer's own network (Seatbelt included).
-Commands under either are told their node in `DUCKTAPE_NODE`, the halo's own
-address for it on this computer; `Full` confines them as a compute run does, in that same folder: on Linux in
+Commands under either are told their node in `DUCKTAPE_NODE`: the halo's own door
+on this computer, and that door's lent path (below) where the node says, as the command
+starts, that the network answers its own accounts and computers alone.
+`Full` confines them as a compute run does, in that same folder: on Linux in
 bubblewrap with namespaces, `/proc` and a cgroup of their own, a
 network of their own through pasta reaching their node (`DUCKTAPE_NODE`) and the
 TCP ports it names alone, and Landlock and seccomp inside; on macOS under
@@ -1984,7 +1990,9 @@ node's release offers (`catalog`, a borsh `halo::CatalogAsk` with a positive lim
 paged at `halo::MAX_PAGE`, answered by the linked member over the halo lane
 from `/v1/catalog` under the same blob read policy as its own API, as `halo::CatalogPage`:
 only ids, titles, summaries, dependencies and the next cursor, not a chain proof
-or an install operation), and ask any program a query (`query`), asked as the
+or an install operation), read what its node says of the chain (`health`, a borsh
+`halo::HealthAsk`, answered as the node's own HTTP answer to `/v1/health`, which a
+network that answers its own accounts and computers alone gives nobody else), and ask any program a query (`query`), asked as the
 halo's key, the signer of the frames it signs, or the
 same at a head no lower than a height it names (`query.at`, a borsh
 `halo::QueryAt`: a pin below it is let go and the halo pins again at each head
@@ -3081,6 +3089,16 @@ members names an address on the chain needs none for it:
 - While that link is relayed and no member names such an address, it is the door
   all the same, over the relayed link.
 
+On a network that answers its own accounts and computers alone, a command that holds no key
+of an account would be answered nothing, so the run is handed the door at its lent path,
+direct or relayed: under it the door asks for a query, a scan, the program list and blobs
+as this computer, with the halo's pass and signature in place of the caller's
+(`node_client::Client::asked_for`), which is no more than any account of the network reads.
+Everything else under the path goes as the caller asked it. The path is a digest of
+what the halo's key signs, so it stands after a restart, and nobody but the commands
+the halo starts is told it: another program on the computer, or a page in its browser,
+finds the plain door, which asks nothing as this computer.
+
 A run is handed its node whatever `connect` lists, since its steps fetch its forge
 inputs from there. `connect` says what else it reaches: a run handed the door may
 connect to its port beside those `connect` lists, and one whose offer lists none
@@ -3481,16 +3499,45 @@ as a node answers one it does not let stand.
 read again later. `Ask::Unsigned { target, payload }` is
 answered only while the program in the validators role answers
 `validators::Query::QueryPolicy` with `Open` (the founding file's `queries`,
-then `ducktape vote queries`), and refused otherwise. An unsigned query runs as
+then `ducktape vote queries`), and refused otherwise: a node that cannot learn the
+policy answers signed queries alone. An unsigned query runs as
 `Origin::External` of the empty key (`abi::Origin::unsigned()`): no signature
 verifies under it and no account holds it, so a read that needs a signer's key
 or an account refuses it as it refuses a stranger. No code may read the empty
 key as a real one.
 
-Who may read what a node answers is the access role's read lists
-(`access::Query::Readable`). A network with none answers every read as
-above. Once the validators' vote sets one, every read names its reader with a
-read pass: a frame signed under the namespace `ducktape:read`
+Who may read what a node answers is judged in one place (`noded`'s `readers.rs`),
+by the newest the node knows, so a pinned or older state is read under today's rules,
+and an account reads from the answer that says it was made (`--preconfirm`), a block
+before the state holds it.
+Two things decide. The first is whether the network answers anyone: a policy of
+`Signed` or `Open` does, and `Closed` answers its own alone, which is a key that
+reads as an account (`carrier::identity::Read::ReadsAs`, an account's own key or a
+reader key it added) and a member computer's. A validators program too old to have
+the setting closes nothing, and one that fails to answer it closes the network.
+The second is the access role's read lists (`access::Query::Readable`), which keep
+single programs from some of those the network answers; a network with none lets
+every one of them read as above.
+
+Anyone else is told only how to come in, on a closed network too: what a node says of
+itself and of its tip (`/v1/status`, `/v1/capabilities`, `/v1/network`, `/v1/access`,
+`/v1/listed`, `/v1/heads`), what the kernel itself needs of a computer that joins
+(`carrier::Read::for_anyone`: the members, the lanes, the coordinators, how its own
+key stands), the validators the state records for each epoch, where that computer's
+trust begins (`prove::scans_validators_alone`), what became of an op it holds the hash of (`/v1/tx/find`), and what a
+program declares for anyone in its code's `ducktape.anyone` section
+(`abi::section::anyone`): its queries by tag, and the rows `/v1/prove` proves by their
+whole key, which is how another network meets this one. The code of a program that
+declares something is itself served (`/v1/blobs`, `/v1/blobs/ranges`) and is the only
+code `/v1/programs` names to them, since its interface is how a client asks. An invite
+lets its bearer join and read nothing before. `/v1/submit` and the blob puts take what
+they always took, since what is sent is judged by the programs. A lane this node would
+dial for its caller under its own key (`/v1/lane/call`) it dials for its own alone, and
+halo gives blobs to seated members alone (`ducktape/blobs`, capped `Critical`). The
+lists of `server::api` hold every route by who it answers, and a test fails on one that
+is in none.
+
+A read names its reader with a read pass: a frame signed under the namespace `ducktape:read`
 (`node::Frame::sign_read(key, network, anchor)`, anchored like a signed
 query and refused once its anchor leaves `host::ANCHOR_WINDOW`), in hex, as
 the header `ducktape-read`, a socket's handshake included. A page, which can set
@@ -3502,15 +3549,18 @@ one there, and the node still takes the parameter `read` that apps from before
 `read_protocol` send on a socket, until none of them is left. A node
 that judges reads says `reads` in `/v1/status` capabilities. The node judges
 a query, a change stream (`/v1/changes`) or a watch (`/v1/watch`) of a
-program by whether its reader may read that program (a socket once, as it
-opens; each standing query at every run), and the program list by the same
-lists. Blocks, frames, activity and the sync routes are open to a reader every
+program by whether its reader may read that program, a socket as it opens and
+again before each block it is told, each standing query at every run (one it refused
+runs again once a block writes what that judging stands on), and the
+program list by the same rules. Under read lists, blocks, frames, activity and the
+sync routes are open to a reader every
 list admits and to a member, and so are the node's own records (logs, health,
 metrics, traffic, storage, proofs); blobs and the catalog, to a key that acts
 as an account and to a member. A read with no pass reads as the empty key. `/v1/status` stays open,
-so a client learns the network and tip to anchor its pass at. The CLI and
-`ducktape run` (join, rejoin) sign their pass with the workspace's
-node key.
+so a client learns the network and tip to anchor its pass at. `ducktape run` (join, rejoin) and the CLI sign their pass with the workspace's
+node key. In a workspace without one, the CLI signs it with the active wallet's key where
+the network answers its own alone, so it asks for that password only there;
+git-remote-duck signs it with this machine's git key.
 
 A stop at any moment, a power cut included, leaves a workspace that runs or one
 that can be founded or joined again. Every file `node_home::Workspace` keeps
@@ -4236,8 +4286,8 @@ votes, `ducktape halo` and `ducktape clear-halo` never preconfirm. `ducktape log
 node's own identity key. Each verb's
 `--help` carries the rest.
 
-`/v1/health` answers JSON, unsigned, for an agent or a person asking whether
-the chain is slow and why. It names the tip (height, time and age), the block
+`/v1/health` answers JSON for an agent or a person asking whether
+the chain is slow and why, with no pass where the network answers anyone. It names the tip (height, time and age), the block
 rate from `since` up to now (`?since=<height>`, else one epoch back, and no
 earlier than the block time in force began, which `rate.since` says) against a
 floor of 0.7 of the rate that block time aims at, which is the floor watch alerts
@@ -4327,9 +4377,8 @@ Pings are as on `/v1/changes`, the epoch cut is judged as a session's, by the on
 message being written, and a frame that is not a `Watch` ends the socket.
 
 `&prefix=<hex>` (any number of them) narrows a watch's `writes` to the keys
-under those prefixes, and the socket's reader is judged by the read lists again
-at every block, closing the socket with the refusal once it may no longer read
-the program. A confirmed watch opens on the newest confirmed view the node
+under those prefixes. The reader of any watch is judged again at every block, which
+closes the socket with the refusal once it may no longer read the program. A confirmed watch opens on the newest confirmed view the node
 holds: the socket takes it at once, before any later block, so a watch opened
 on an idle node is pinged at that height and does not wait for the chain to
 move. `&seed`, given with a prefix, sends first the entries under every prefix

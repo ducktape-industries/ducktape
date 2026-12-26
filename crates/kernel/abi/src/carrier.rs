@@ -59,6 +59,18 @@ impl Read {
             Read::Sessions(_) => role::SESSIONS,
         }
     }
+
+    pub fn for_anyone(&self) -> bool {
+        matches!(
+            self,
+            Read::Valset(
+                valset::Read::Members
+                    | valset::Read::Validators
+                    | valset::Read::QueryPolicy
+                    | valset::Read::HaloCleared
+            ) | Read::Halo(halo::Read::Lanes | halo::Read::Coordinators | halo::Read::Node { .. })
+        )
+    }
 }
 
 /// What a node's or a halo's own process runs, as it tells its role program each time that changes.
@@ -363,6 +375,8 @@ pub mod identity {
             account: AccountNumber,
         },
         Invite(Vec<u8>),
+        /// The account this key reads as: the one it acts as, or the one it is a reader key of.
+        ReadsAs(Vec<u8>),
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]

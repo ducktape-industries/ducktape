@@ -1,9 +1,13 @@
-"""A release's `founding` step hands on what programs' checkout built, `programs` packs that with the web app and builds nothing, and `founds` passes only when its own node, programs and ducktape-found finish a founding."""
+"""A release's `founding` step hands on what programs' checkout built, `programs` packs that with the web app and builds nothing, `founds` passes only when its own node, programs and ducktape-found finish a founding, and `source` makes copies of the three repositories that plain git clones and takes a pinned commit from over static files."""
+import functools
+import http.server
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import tempfile
+import threading
 
 SCRIPT = pathlib.Path(__file__).with_name("release-ducktape.sh").resolve()
 NODE = """#!/bin/sh
@@ -87,7 +91,53 @@ def founds(shown, ends):
         return ran
 
 
+class Served(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, *said):
+        pass
+
+
+def source():
+    with tempfile.TemporaryDirectory() as temp:
+        root = pathlib.Path(temp)
+        env = {**os.environ, "WORK": temp, "TMPDIR": temp, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+        tips = {}
+
+        def git(folder, *asked):
+            who = ["-c", "user.name=a", "-c", "user.email=a@b"]
+            ran = subprocess.run(["git", "-C", folder, *who, *asked], env=env, check=True, capture_output=True, text=True)
+            return ran.stdout.strip()
+
+        for name in ("core", "programs", "app"):
+            forge = root / "forge" / name
+            forge.mkdir(parents=True)
+            git(forge, "init", "-q", "-b", "main")
+            for landed in ("first", "second"):
+                (forge / "landed").write_text(f"{name} {landed}")
+                git(forge, "add", ".")
+                git(forge, "commit", "-qm", landed)
+            git(root, "clone", "-q", "--depth", "1", f"file://{forge}", name)
+            tips[name] = git(forge, "rev-parse", "HEAD~1"), git(forge, "rev-parse", "HEAD")
+        (root / "core" / "ops").mkdir()
+        script = root / "core" / "ops" / SCRIPT.name
+        shutil.copy(SCRIPT, script)
+        subprocess.run([script, "source", str(root / "out")], env=env, check=True)
+        serves = functools.partial(Served, directory=root / "out")
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), serves) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            at = f"http://127.0.0.1:{server.server_port}/"
+            for name, (first, second) in tips.items():
+                git(root, "clone", "-q", at + name, f"cloned-{name}")
+                assert git(root / f"cloned-{name}", "log", "--format=%H").split() == [second, first]
+                git(root, "init", "-q", f"pinned-{name}")
+                pinned = root / f"pinned-{name}"
+                git(pinned, "config", f"url.{at}.insteadOf", "duck://net/forge/")
+                git(pinned, "fetch", "-q", f"duck://net/forge/{name}", f"+{first}:refs/commit/{first}")
+                assert git(pinned, "show", f"{first}:landed") == f"{name} first"
+            server.shutdown()
+
+
 packed, record = packs()
+source()
 assert packed == "the programs, the coordinators, the web app", packed
 assert (record["programs"], record["page"], record["page_time"]) == ("ab", "cd", 7), record
 finished = founds(ASKED, ends=0)

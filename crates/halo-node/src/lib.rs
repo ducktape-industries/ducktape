@@ -200,7 +200,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
         });
     }
     let listing = registration.subscribe();
-    let routes = attached::routes(attached.client()?)
+    let routes = attached::routes(attached.client()?, &key)
         .merge(listed_route(listing, key.public_key().as_ref()))
         .merge(door_routes(doors.clone()));
     let tunnels = [member, attached];
@@ -251,7 +251,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
         placed::Host::new(
             placed::NodeApi {
                 client: client.clone(),
-                own: attached::OwnApi::new(bound, mesh.path_in()),
+                own: attached::OwnApi::new(bound, &key, mesh.path_in()),
             },
             light,
             key,

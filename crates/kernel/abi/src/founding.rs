@@ -10,7 +10,7 @@ pub const FILE: &str = "founding.wasm";
 /// file or to the `kernel::programs::Genesis` its programs program is founded with raises it by one.
 /// No app is asked for it: the setup channel an app speaks has shapes and a level of its own
 /// (`node_wire::setup`), and the node turns one into the other.
-pub const LEVEL: u32 = 9;
+pub const LEVEL: u32 = 10;
 /// The first level whose Step says what it makes and each part it has started; a node reads an
 /// earlier pack's steps in their earlier shape.
 pub const PARTS_LEVEL: u32 = 5;
@@ -29,6 +29,7 @@ pub const SCHEME_LEVEL: u32 = 8;
 /// The first level whose founding is opened with the languages its founder reads (`OpenedFor`), so its
 /// steps, questions and reasons come in one of them. A node opens an earlier pack with `Opened`.
 pub const LANGUAGES_LEVEL: u32 = 9;
+pub const CLOSED_LEVEL: u32 = 10;
 /// `founding_level() -> u32`: the LEVEL the wasm was built against.
 pub const LEVEL_EXPORT: &str = "founding_level";
 /// `founding_alloc(len: u32) -> u32`: a buffer of len bytes in MEMORY, owned by the wasm, which the

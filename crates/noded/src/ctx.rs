@@ -14,7 +14,7 @@ use node::{Preconfirm, Source, Taken};
 use crate::changes::{Subscription, Watched};
 use crate::query::VerifiedAsk;
 use crate::turns::Asker;
-use crate::view::View;
+use crate::view::{Newest, View};
 use crate::wire::{
     BlockAsk, Blocks, FactsAsk, FactsPage, Finalized, Located, Network, Page, TxAsk, TxFind,
     TxFound, TxPage, TxRange, activity,
@@ -104,6 +104,10 @@ impl<E: Context> Ctx<E> {
 
     pub(crate) fn view(&self) -> Result<Arc<View<E>>> {
         self.daemon.view()
+    }
+
+    pub(crate) fn newest(&self) -> Result<Newest<E>> {
+        self.daemon.newest()
     }
 
     pub(crate) fn fresh(

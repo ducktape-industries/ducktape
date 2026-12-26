@@ -1,13 +1,13 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use abi::chain::Preconfirm;
+use abi::chain::{Frame, Layer, Preconfirm};
 use abi::reason;
+use axum::extract::OriginalUri;
 use axum::extract::ws::WebSocketUpgrade;
 use axum::http::Request;
 use axum::serve::ListenerExt as _;
-use node_client::Error;
 use node_client::wire::{
-    SessionAsk, SessionAsked, SessionRoute, SessionTold, Submit, Submitted, Told,
+    Ask, Query, SessionAsk, SessionAsked, SessionRoute, SessionTold, Submit, Submitted, Told,
 };
 use tower::ServiceExt as _;
 
@@ -15,10 +15,15 @@ use super::*;
 
 const PUBLIC: &str = "https://pond.example:443";
 
+fn key() -> PrivateKey {
+    PrivateKey::from_seed(1)
+}
+
 #[test]
 fn a_command_is_handed_this_api_over_a_direct_link_and_wherever_no_member_names_an_address() {
     let handed = |bound: &str, path: Option<Path>, public: Option<&str>| {
-        OwnApi::new(bound.parse().unwrap(), move || path).node(public.map(str::to_owned))
+        OwnApi::new(bound.parse().unwrap(), &key(), move || path)
+            .node(public.map(str::to_owned), false)
     };
     let own = Some(Node::Own(SocketAddr::from((Ipv4Addr::LOCALHOST, 9180))));
     let public = Some(Node::Public(PUBLIC.to_owned()));
@@ -46,13 +51,13 @@ fn a_command_is_handed_this_api_over_a_direct_link_and_wherever_no_member_names_
 fn the_link_in_is_asked_each_time_so_a_command_follows_how_it_stands_now() {
     let direct = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let now = direct.clone();
-    let own = OwnApi::new("127.0.0.1:9180".parse().unwrap(), move || {
+    let own = OwnApi::new("127.0.0.1:9180".parse().unwrap(), &key(), move || {
         Some(match now.load(Ordering::Relaxed) {
             true => Path::Direct,
             false => Path::Relayed,
         })
     });
-    let handed = || own.node(Some(PUBLIC.to_owned()));
+    let handed = || own.node(Some(PUBLIC.to_owned()), false);
     assert_eq!(handed(), Some(Node::Public(PUBLIC.to_owned())));
     direct.store(true, Ordering::Relaxed);
     assert!(matches!(handed(), Some(Node::Own(_))));
@@ -68,7 +73,7 @@ async fn served(routes: Router) -> String {
 async fn answered(path: &str) -> StatusCode {
     let source = Client::new("http://source.invalid".to_owned());
     let asked = Request::builder().uri(path).body(Body::empty()).unwrap();
-    let Ok(answer) = routes(source).oneshot(asked).await;
+    let Ok(answer) = routes(source, &key()).oneshot(asked).await;
     answer.status()
 }
 
@@ -88,7 +93,7 @@ async fn a_relayed_socket_reaches_the_source_with_the_pass_its_reader_carried() 
         async move { up.on_upgrade(|_| async {}) }
     };
     let source = served(Router::new().route("/v1/watch/chat", get(watched))).await;
-    let near = served(routes(Client::new(source))).await;
+    let near = served(routes(Client::new(source), &key())).await;
     let near = format!("{}/v1/watch/chat?keys", near.replacen("http", "ws", 1));
     let client = Client::new(String::new());
     let headed = client.websocket(near.clone(), Some("ab"), None).await;
@@ -139,7 +144,109 @@ async fn pools_an_ask_of_any_length(upgrade: WebSocketUpgrade) -> Response {
 async fn door() -> (String, Arc<AtomicUsize>) {
     let node = Router::new().route(route::SESSION, get(pools_an_ask_of_any_length));
     let (node, _) = listening(node).await;
-    listening(routes(Client::new(format!("http://{node}")))).await
+    listening(routes(Client::new(format!("http://{node}")), &key())).await
+}
+
+type Heard = Arc<std::sync::Mutex<Vec<(String, Option<Vec<u8>>, Vec<u8>)>>>;
+
+fn status() -> node_client::wire::Status {
+    node_client::wire::Status {
+        network: "pond".into(),
+        time: 0,
+        block_time_ms: 1000,
+        epoch_length: 64,
+        height: 9,
+        tip: [9; 32],
+        root: abi::Root([0; 32]),
+        epoch: 0,
+        identity: Vec::new(),
+        contract: 0,
+        genesis: [0; 32],
+        roles: abi::Roles::default(),
+    }
+}
+
+async fn hearing() -> (String, Heard) {
+    let heard = Heard::default();
+    let kept = heard.clone();
+    let answered = move |uri: Uri, headers: HeaderMap, body: axum::body::Bytes| {
+        let pass = headers.get(READ_HEADER).map(|pass| {
+            let frame = Frame::decode(&hex::decode(pass).unwrap()).unwrap();
+            frame.body.signer
+        });
+        kept.lock()
+            .unwrap()
+            .push((uri.path().to_owned(), pass, body.to_vec()));
+        async { abi::encode(&b"read".to_vec()) }
+    };
+    let node = Router::new()
+        .route(route::STATUS, get(|| async { abi::encode(&status()) }))
+        .route("/v1/{*rest}", any(answered));
+    let door = routes(Client::new(served(node).await), &key());
+    (served(door).await, heard)
+}
+
+fn public(key: &PrivateKey) -> Vec<u8> {
+    key.public_key().as_ref().to_vec()
+}
+
+#[tokio::test]
+async fn a_command_reads_programs_and_blobs_as_this_computer_and_the_rest_as_itself() {
+    let (door, heard) = hearing().await;
+    let run = PrivateKey::from_seed(7);
+    let lent = Client::new(format!("{door}{}", lent(&key()))).asking_as(run.clone());
+    let answer = lent.ask(Layer::Confirmed, "forge", b"refs".to_vec()).await;
+    assert_eq!(answer.unwrap(), b"read");
+    for route in [route::BLOBS, route::BLOCK] {
+        let asked = lent.http().post(format!("{}{route}", lent.base()));
+        let asked = asked.header(READ_HEADER, hex::encode(frame_of(&run)));
+        asked.body("asked").send().await.unwrap();
+    }
+    let heard = std::mem::take(&mut *heard.lock().unwrap());
+    let [(query, by, body), blobs, block] = heard.as_slice() else {
+        panic!("three asks, not {}", heard.len());
+    };
+    assert_eq!((query.as_str(), by), (route::QUERY, &Some(public(&key()))));
+    let Query { ask, .. } = abi::decode(body).unwrap();
+    let Ask::Signed(frame) = ask else {
+        panic!("this computer signs what it asks");
+    };
+    let signed = Frame::decode(&frame).unwrap().body;
+    assert_eq!(signed.signer, public(&key()));
+    assert_eq!(
+        (signed.target.as_str(), signed.payload.as_slice()),
+        ("forge", &b"refs"[..])
+    );
+    let as_heard = |route: &str, by: &PrivateKey| {
+        let body = b"asked".to_vec();
+        (route.to_owned(), Some(public(by)), body)
+    };
+    assert_eq!(blobs, &as_heard(route::BLOBS, &key()));
+    assert_eq!(block, &as_heard(route::BLOCK, &run));
+}
+
+#[tokio::test]
+async fn nothing_that_was_not_told_the_path_asks_as_this_computer() {
+    let (door, heard) = hearing().await;
+    let run = PrivateKey::from_seed(7);
+    let plain = Client::new(door.clone()).asking_as(run.clone());
+    plain
+        .ask(Layer::Confirmed, "forge", Vec::new())
+        .await
+        .unwrap();
+    let elsewhere = lent(&PrivateKey::from_seed(2));
+    let asked = plain
+        .http()
+        .get(format!("{door}{elsewhere}{}", route::PROGRAMS));
+    assert_eq!(asked.send().await.unwrap().status(), StatusCode::NOT_FOUND);
+    let heard = heard.lock().unwrap();
+    let by: Vec<_> = heard.iter().map(|(_, by, _)| by.clone()).collect();
+    assert_eq!(by, [Some(public(&run))]);
+}
+
+fn frame_of(key: &PrivateKey) -> Vec<u8> {
+    use chain_frame::frame::Signing as _;
+    Frame::sign_read(key, b"pond", status().anchor()).encode()
 }
 
 fn submitting(frame: usize) -> Vec<u8> {

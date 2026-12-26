@@ -276,7 +276,10 @@ always answered.
 
 ## 8. Read a network from outside
 
-Its status, its code and its blobs take no key:
+Whom a network answers is its own to say: `queries` in its founding file, and
+`ducktape vote queries` afterwards. `closed` answers only its own accounts and
+computers, `signed` anyone whose query a key signs, and `open` unsigned queries too.
+On the last two its status, its code and its blobs take no key:
 
 ```sh
 ducktape --node https://mynet.example.org status
@@ -288,9 +291,9 @@ repositories are cloned by, `duck://mynet-<salt>/@ducktape-industries/forge/<rep
 The salt comes from the network's first block: it is what tells `mynet` from
 another network founded under the same name, so a link without it is refused.
 
-Asking a program takes a wallet key, any key, since a query is signed too;
-`ducktape wallet new` makes one, and no account is needed. The validators can
-open queries to everyone with `ducktape vote queries open`.
+Asking a program takes a wallet key, since a query is signed too; `ducktape wallet new`
+makes one. Under `signed` any key does, and under `closed` one that an account there
+holds. A closed network still answers whoever comes to join it with what that takes.
 
 ## 9. Push to its repositories
 

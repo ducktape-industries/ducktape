@@ -1,0 +1,131 @@
+// Source lint: every route the node's own router serves is in one of the lists that say who it
+// answers, but a founding's channel, which only its setup code opens. What answers anyone is named
+// here too, so it is widened on purpose; a handler judged by what its request names asks the judge.
+
+const ANYONE: [(&str, &[&str]); 4] = [
+    (
+        "answered_to_anyone",
+        &[
+            "route::STATUS",
+            "route::CAPABILITIES",
+            "route::NETWORK",
+            "route::HALO_SELF",
+            "route::HALO_DOOR",
+            "route::LISTED",
+            "route::BLOBS_HOLD",
+            "route::CONSENT",
+            "route::ADMIN",
+            "route::SUBMIT",
+            "route::HEADS",
+            "route::P2P",
+            "route::ACCESS",
+            "live_wire::PORT_ROUTE",
+            "live_wire::ROUTE",
+        ],
+    ),
+    ("fork_steps", &["route::FORK_AS", "route::FORK_ADVANCE"]),
+    (
+        "uploads",
+        &[
+            "route::CATALOG_PUT",
+            "route::BLOB_PUT",
+            "route::BLOB_PUT_PART",
+        ],
+    ),
+    ("router", &["halo::RELAY_ROUTE", "halo::SEEN_ROUTE"]),
+];
+
+const JUDGED: [(&str, &str); 3] = [
+    ("blob_reads", "judged_as_blobs(daemon, blob_reads())"),
+    ("chain_reads", "judged_as_the_chain(daemon, chain_reads())"),
+    ("copies", "judged_as_the_chain(daemon, copies())"),
+];
+
+const NAMED: &str = "judged_by_what_they_name";
+
+const JUDGES: [&str; 6] = [
+    "admitted(&ctx, ",
+    "crate::readers::",
+    "watched(ctx, ",
+    "ctx.query(",
+    "ctx.scan(",
+    "ctx.scan_pinned(",
+];
+
+fn server() -> String {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/server.rs");
+    let source = std::fs::read_to_string(path).unwrap();
+    let (served, _tests) = source.split_once("\n#[cfg(test)]\n").unwrap();
+    served.to_owned()
+}
+
+fn functions(source: &str) -> Vec<(&str, &str)> {
+    let starts = source
+        .match_indices("fn ")
+        .map(|(at, _)| at)
+        .filter(|at| source[..*at].ends_with(['\n', ' ']));
+    starts
+        .filter_map(|at| {
+            let text = &source[at + "fn ".len()..];
+            let name = text.split(['<', '(']).next()?;
+            let line = source[..at].rfind('\n').map_or(0, |at| at + 1);
+            let indent = source[line..].len() - source[line..].trim_start().len();
+            let end = format!("\n{}}}", &source[line..line + indent]);
+            let body = text.find(&end).map_or(text, |end| &text[..end]);
+            Some((name, body))
+        })
+        .collect()
+}
+
+fn routed(body: &str) -> Vec<(&str, &str)> {
+    body.split(".route(")
+        .skip(1)
+        .filter(|routed| !routed.starts_with(')'))
+        .map(|routed| {
+            let path = routed
+                .split([',', '\n', ' ', ')'])
+                .find(|word| word.contains("route::") || word.contains("ROUTE"))
+                .unwrap_or_else(|| panic!("no path in {routed}"));
+            let handler = routed
+                .split_once("get(")
+                .or_else(|| routed.split_once("post("))
+                .map(|(_, handler)| handler.split(['<', ')', ':']).next().unwrap())
+                .unwrap_or_else(|| panic!("no handler in {routed}"));
+            (path, handler)
+        })
+        .collect()
+}
+
+#[test]
+fn every_route_is_listed_by_who_it_answers() {
+    let source = server();
+    let functions = functions(&source);
+    let api = functions.iter().find(|(name, _)| *name == "api").unwrap().1;
+    for (name, body) in &functions {
+        let routes: Vec<&str> = routed(body).into_iter().map(|(path, _)| path).collect();
+        let judged = JUDGED.iter().find(|(list, _)| list == name);
+        let anyone = ANYONE.iter().find(|(list, _)| list == name);
+        match (routes.is_empty(), judged, anyone) {
+            (true, _, _) => {}
+            (false, Some((_, layered)), _) => {
+                assert!(api.contains(layered), "{name} is not judged")
+            }
+            (false, None, Some((_, named))) => assert_eq!(routes, *named, "{name} answers anyone"),
+            (false, None, None) => assert_eq!(*name, NAMED, "{name} routes {routes:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_handler_judged_by_what_its_request_names_asks_the_judge() {
+    let source = server();
+    let functions = functions(&source);
+    let body_of = |named: &str| functions.iter().find(|(name, _)| *name == named).unwrap().1;
+    let handlers = routed(body_of(NAMED));
+    assert!(!handlers.is_empty());
+    for (path, handler) in handlers {
+        let body = body_of(handler);
+        let asks = JUDGES.iter().any(|judge| body.contains(judge));
+        assert!(asks, "{path} is answered by {handler}, which asks no judge");
+    }
+}

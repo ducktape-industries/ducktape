@@ -66,6 +66,11 @@ impl ReadSet {
         self.wholes.extend(other.wholes);
     }
 
+    pub fn as_of_the_last_block_too(mut self) -> ReadSet {
+        self.committed.union(self.keys.clone());
+        self
+    }
+
     pub fn programs(&self) -> impl Iterator<Item = &str> {
         self.keys
             .programs()

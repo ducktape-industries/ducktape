@@ -7,7 +7,7 @@ use device_code::{Asker, Code, NewKey};
 use futures::stream::LocalBoxStream;
 use futures::{Stream, StreamExt as _};
 use keyscheme::KeyScheme;
-use node_client::wire::Change;
+use node_client::wire::Head;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -47,7 +47,7 @@ pub struct Request<'a> {
     asker: Asker,
     request: u64,
     code: Code,
-    changes: LocalBoxStream<'static, node_client::Result<Change>>,
+    heads: LocalBoxStream<'static, node_client::Result<Head>>,
 }
 
 /// What to do next about a request, by what stands at its place.
@@ -73,8 +73,8 @@ fn next(standing: Option<&Asking>, request: u64, read: u32) -> Next {
 
 impl<'a> Request<'a> {
     pub async fn make(node: &'a Node) -> Result<Request<'a>, String> {
-        let changes = node.changes(node.identity()).await;
-        let changes = changes.map_err(|error| crate::with_causes(&error))?;
+        let heads = node.heads().await;
+        let heads = heads.map_err(|error| crate::with_causes(&error))?;
         let scheme = node.signer().scheme();
         let asker = Asker::new(NewKey {
             network: node.network().as_bytes().to_vec(),
@@ -96,7 +96,7 @@ impl<'a> Request<'a> {
             asker,
             request: asked.request,
             code,
-            changes: changes.boxed_local(),
+            heads: heads.boxed_local(),
         })
     }
 
@@ -121,7 +121,7 @@ impl<'a> Request<'a> {
                     read += 1;
                 }
                 Next::Wait => {
-                    heard(self.changes.next().await)?;
+                    heard(self.heads.next().await)?;
                 }
                 Next::Full => {
                     return Err(
@@ -317,14 +317,14 @@ fn add_key(label: &str, scheme: KeyScheme, consent: &Consent) -> Value {
 }
 
 pub async fn await_account(node: &Node, account: u64) -> Result<(), String> {
-    let changes = node.changes(node.identity()).await;
-    let changes = changes.map_err(|error| crate::with_causes(&error))?;
-    joined(|| account_of(node, node.key()), changes, account).await
+    let heads = node.heads().await;
+    let heads = heads.map_err(|error| crate::with_causes(&error))?;
+    joined(|| account_of(node, node.key()), heads, account).await
 }
 
 async fn joined<Held>(
     holder: impl Fn() -> Held,
-    mut changes: impl Stream<Item = node_client::Result<Change>> + Unpin,
+    mut heads: impl Stream<Item = node_client::Result<Head>> + Unpin,
     account: u64,
 ) -> Result<(), String>
 where
@@ -334,7 +334,7 @@ where
         match holder().await? {
             Some(held) if held == account => return Ok(()),
             Some(other) => return Err(format!("the key went onto account {other}, not {account}")),
-            None => heard(changes.next().await)?,
+            None => heard(heads.next().await)?,
         };
     }
 }
@@ -352,24 +352,24 @@ mod tests {
 
     const AGENT: u64 = 40;
 
-    fn change(height: u64) -> node_client::Result<Change> {
-        Ok(Change {
+    fn head(height: u64) -> node_client::Result<Head> {
+        Ok(Head {
             height,
-            root: abi::Root::ZERO,
-            writes: Vec::new(),
+            id: [0; 32],
+            time: height,
         })
     }
 
     #[tokio::test]
-    async fn a_login_ends_on_the_change_that_puts_the_key_on() {
-        let changes = stream::iter([change(7), change(8), change(9)]).chain(stream::pending());
+    async fn a_login_ends_on_the_block_that_puts_the_key_on() {
+        let heads = stream::iter([head(7), head(8), head(9)]).chain(stream::pending());
         let asks = std::cell::Cell::new(0);
         let holder = async || {
             asks.set(asks.get() + 1);
             Ok((asks.get() > 3).then_some(AGENT))
         };
-        joined(holder, changes, AGENT).await.unwrap();
-        assert_eq!(asks.get(), 4, "asked once at first, and once a change");
+        joined(holder, heads, AGENT).await.unwrap();
+        assert_eq!(asks.get(), 4, "asked once at first, and once a head");
     }
 
     #[tokio::test]

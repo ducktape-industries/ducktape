@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::watch;
 
 use super::{
-    Entries, Failed, Moved, ROLES, asked, codes_moved, failed, held, lacking, placements_moved,
-    posted, roles_told, version_moved,
+    Entries, Failed, Moved, ROLES, asked, codes_moved, failed, held, lacking, opened,
+    placements_moved, posted, roles_told, version_moved,
 };
 
 fn roles(halo: &str) -> Roles {
@@ -181,6 +181,25 @@ async fn a_node_that_does_not_know_the_block_a_follow_was_signed_at_is_away_unti
     assert_eq!(times.load(Ordering::SeqCst), 1);
     newest.send_replace(Some(2));
     assert!(matches!(asking.await, Ok("following")));
+}
+
+#[tokio::test]
+async fn a_follow_refused_to_a_computer_nobody_claimed_waits_for_its_nodes_next_head() {
+    let (newest, mut heads) = watch::channel(Some(1u64));
+    let times = AtomicUsize::new(0);
+    let follow = || {
+        let time = times.fetch_add(1, Ordering::SeqCst);
+        async move {
+            match time {
+                0 => Err(refused(reason::UNAUTHORIZED)),
+                _ => Ok("following"),
+            }
+        }
+    };
+    let mut opening = Box::pin(opened(follow, &mut heads, "roles"));
+    assert!(futures::poll!(&mut opening).is_pending());
+    newest.send_replace(Some(2));
+    assert!(matches!(opening.await, Ok("following")));
 }
 
 #[tokio::test]

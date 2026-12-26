@@ -3,12 +3,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use abi::Receipt;
-use abi::chain::{ANCHOR_WINDOW, Layer, Preconfirm, RECENT, SubmissionId, Tip};
+use abi::chain::{ANCHOR_WINDOW, Layer, Preconfirm, Tip};
 use abi::open::Open;
 use abi::{BlobId, Entry, ProgramId, Refusal, Scan, reason};
 use borsh::{BorshDeserialize, BorshSerialize};
 use chain_frame::frame::{Frame, Signing as _};
 use futures::{Stream, StreamExt as _, TryStreamExt as _};
+use keyscheme::Signer;
 use reqwest::StatusCode;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_tungstenite::tungstenite::Message;
@@ -18,17 +19,16 @@ use tokio_tungstenite::tungstenite::handshake::client::Request;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::wire::{
-    self, Ask, BlockAsk, BlockRef, Blocks, Change, CoreAsk, CoreOffer, CoreSource, FactsAsk,
-    FactsPage, Finalized, Follow, HaloDoor, HaloSelf, Head, Located, MissingAsk, MissingPage,
-    Network, Page, PartPut, PinClose, Pinned, PinnedScan, Play, Pushed, Query, READ_HEADER,
-    SessionRoute, Status, Submit, Submitted, TxAsk, TxFind, TxFound, TxPage, TxRange, TxRef,
-    activity, route,
+    self, Ask, BlockAsk, Blocks, Change, CoreAsk, CoreOffer, CoreSource, FactsAsk, FactsPage,
+    Finalized, Follow, HaloDoor, HaloSelf, Head, Located, MissingAsk, MissingPage, Network, Page,
+    PartPut, PinClose, Pinned, PinnedScan, Play, Pushed, Query, READ_HEADER, SessionRoute, Status,
+    Submit, Submitted, TxAsk, TxFind, TxFound, TxPage, TxRange, TxRef, activity, route,
 };
 use crate::{Error, Result};
 
 pub struct Pooled<S> {
     pub prediction: Option<Receipt>,
-    pub blocks: S,
+    pub heads: S,
 }
 
 #[derive(Clone)]
@@ -36,7 +36,7 @@ pub struct Client {
     http: reqwest::Client,
     base: String,
     unix: Option<Arc<std::path::PathBuf>>,
-    asker: Option<commonware_cryptography::ed25519::PrivateKey>,
+    asker: Option<Arc<dyn Signer>>,
     pass: Arc<Mutex<Option<String>>>,
     anchor: Arc<Mutex<Option<Anchor>>>,
     keepalive: Option<Keepalive>,
@@ -136,9 +136,9 @@ impl Client {
         Some((session, SessionRoute::carrying(route)?))
     }
 
-    pub fn asking_as(self, key: commonware_cryptography::ed25519::PrivateKey) -> Client {
+    pub fn asking_as(self, key: impl Signer + 'static) -> Client {
         Client {
-            asker: Some(key),
+            asker: Some(Arc::new(key)),
             ..self
         }
     }
@@ -222,7 +222,7 @@ impl Client {
     }
 
     async fn pass(&self, used: &Used) -> Result<Option<String>> {
-        let Some(key) = &self.asker else {
+        let Some(key) = self.asker.as_deref() else {
             return Ok(None);
         };
         if let Some(pass) = self.held_pass().clone() {
@@ -275,16 +275,26 @@ impl Client {
     }
 
     pub async fn build(&self) -> Result<Option<String>> {
-        let body = self
-            .answering(move |used| async move {
-                let asked = self
-                    .read(self.http.get(self.url(route::HEALTH)), &used)
-                    .await?;
-                let response = asked.send().await?;
-                Ok(response.error_for_status()?.bytes().await?)
-            })
-            .await?;
-        Ok(built(&body))
+        match self.health(None).await? {
+            (StatusCode::OK, body) => Ok(built(&body)),
+            (status, body) => Err(unanswered(status, &body)),
+        }
+    }
+
+    pub async fn health(&self, since: Option<u64>) -> Result<(StatusCode, Vec<u8>)> {
+        let since = since.map(|since| format!("?since={since}"));
+        let asked = &format!("{}{}", route::HEALTH, since.unwrap_or_default());
+        self.answering(move |used| async move {
+            let request = self.read(self.http.get(self.url(asked)), &used).await?;
+            let response = request.send().await?;
+            let status = response.status();
+            let body = response.bytes().await?;
+            match (status, abi::decode::<Refusal>(&body)) {
+                (StatusCode::BAD_REQUEST, Ok(refusal)) => Err(Error::Refused(refusal)),
+                _ => Ok((status, body.to_vec())),
+            }
+        })
+        .await
     }
 
     /// The current epoch's members and, for each validator, the newest
@@ -329,32 +339,32 @@ impl Client {
 
     pub async fn land(&self, frame: &Frame) -> Result<(u64, Receipt)> {
         let pooled = self.pool(frame, Preconfirm::Off).await?;
-        self.landed(frame, pooled.blocks).await
+        self.landed(frame, pooled.heads).await
     }
 
     pub async fn pool(
         &self,
         frame: &Frame,
         preconfirm: Preconfirm,
-    ) -> Result<Pooled<impl Stream<Item = Result<Change>> + Unpin>> {
-        let blocks = self.changes(RECENT).await?;
+    ) -> Result<Pooled<impl Stream<Item = Result<Head>> + Unpin>> {
+        let heads = self.heads().await?;
         let prediction = match self.submit(frame.encode(), preconfirm).await {
             Ok(Submitted::Preconfirmed(receipt)) => Some(receipt),
             sent => known(sent).map(|()| None)?,
         };
-        Ok(Pooled { prediction, blocks })
+        Ok(Pooled { prediction, heads })
     }
 
     pub async fn land_blobs(&self, frame: &Frame, uploads: Vec<Upload>) -> Result<(u64, Receipt)> {
-        let blocks = self.changes(RECENT).await?;
+        let heads = self.heads().await?;
         known(self.put_blobs(frame, uploads).await)?;
-        self.landed(frame, blocks).await
+        self.landed(frame, heads).await
     }
 
     pub async fn land_framed(&self, frame: &Frame, framed: Vec<Vec<u8>>) -> Result<(u64, Receipt)> {
-        let blocks = self.changes(RECENT).await?;
+        let heads = self.heads().await?;
         known(self.put_framed(frame, framed).await)?;
-        self.landed(frame, blocks).await
+        self.landed(frame, heads).await
     }
 
     pub async fn play(
@@ -366,13 +376,13 @@ impl Client {
     }
 
     pub async fn land_played(&self, body: &chain_frame::frame::Body) -> Result<(u64, Receipt)> {
-        let blocks = self.changes(RECENT).await?;
+        let heads = self.heads().await?;
         known(self.play(body.clone(), Preconfirm::Off).await)?;
         let frame = Frame {
             body: body.clone(),
             proof: Vec::new(),
         };
-        self.landed(&frame, blocks).await
+        self.landed(&frame, heads).await
     }
 
     pub async fn advance(&self, height: u64) -> Result<u64> {
@@ -382,33 +392,21 @@ impl Client {
     pub async fn landed(
         &self,
         frame: &Frame,
-        mut blocks: impl Stream<Item = Result<Change>> + Unpin,
+        mut heads: impl Stream<Item = Result<Head>> + Unpin,
     ) -> Result<(u64, Receipt)> {
         let submission = frame.body.submission();
-        let id = submission.id();
+        let hash = submission.id();
         let last = submission.anchor.height + ANCHOR_WINDOW;
-        while let Some(change) = blocks.next().await {
-            let height = change?.height;
-            let carried = self.carried(height, &id).await?;
-            match landing(height, last, carried) {
-                Landing::Carried(receipt) => return Ok((height, receipt)),
+        while let Some(head) = heads.next().await {
+            let height = head?.height;
+            let found = self.tx_find(TxFind { hash, most: 0 }).await?;
+            match landing(height, last, found) {
+                Landing::Carried(height, receipt) => return Ok((height, receipt)),
                 Landing::AgedOut => return Err(Error::Unlanded),
                 Landing::Waiting => {}
             }
         }
         Err(Error::Closed)
-    }
-
-    async fn carried(&self, height: u64, id: &SubmissionId) -> Result<Option<Receipt>> {
-        let ask = BlockAsk {
-            by: BlockRef::Height(height),
-            most: 0,
-        };
-        let Some(block) = self.block(ask).await? else {
-            return Ok(None);
-        };
-        let tx = block.txs.into_iter().find(|tx| &tx.hash == id);
-        Ok(tx.and_then(|tx| tx.receipt))
     }
 
     pub async fn query(&self, layer: Layer, frame: Vec<u8>) -> Result<Vec<u8>> {
@@ -418,7 +416,7 @@ impl Client {
 
     pub async fn ask(&self, layer: Layer, target: &str, payload: Vec<u8>) -> Result<Vec<u8>> {
         let query = |ask| abi::encode(&Query { layer, ask });
-        let asker = self.asker.as_ref();
+        let asker = self.asker.as_deref();
         self.signed(asker, route::QUERY, target, payload, query)
             .await
     }
@@ -437,7 +435,7 @@ impl Client {
 
     pub async fn scan(&self, layer: Layer, target: &str, scan: &Scan) -> Result<Vec<Entry>> {
         let query = |ask| abi::encode(&Query { layer, ask });
-        let asker = self.asker.as_ref();
+        let asker = self.asker.as_deref();
         self.signed(asker, route::SCAN, target, abi::encode(scan), query)
             .await
     }
@@ -485,14 +483,14 @@ impl Client {
             };
             abi::encode(&PinnedScan { pin, query })
         };
-        let asker = self.asker.as_ref();
+        let asker = self.asker.as_deref();
         self.signed(asker, route::SCAN_PINNED, target, abi::encode(scan), pinned)
             .await
     }
 
     async fn signed<T: BorshDeserialize>(
         &self,
-        asker: Option<&commonware_cryptography::ed25519::PrivateKey>,
+        asker: Option<&dyn Signer>,
         route: &str,
         target: &str,
         payload: Vec<u8>,
@@ -517,7 +515,7 @@ impl Client {
 
     async fn asking(
         &self,
-        asker: Option<&commonware_cryptography::ed25519::PrivateKey>,
+        asker: Option<&dyn Signer>,
         target: &str,
         payload: Vec<u8>,
         used: &Used,
@@ -562,12 +560,12 @@ impl Client {
     /// Lands a put of blobs the node keeps itself, an app of its catalog or a file of the core its release
     /// channel offers, so none of their bytes are sent.
     pub async fn land_kept(&self, frame: &Frame) -> Result<(u64, Receipt)> {
-        let blocks = self.changes(RECENT).await?;
+        let heads = self.heads().await?;
         let frame_bytes = frame.encode();
         let opening = (frame_bytes.len() as u32).to_le_bytes();
         let asked = [&opening[..], &frame_bytes].concat();
         known(self.post_raw::<Submitted>(route::CATALOG_PUT, asked).await)?;
-        self.landed(frame, blocks).await
+        self.landed(frame, heads).await
     }
 
     pub async fn put_framed(&self, frame: &Frame, framed: Vec<Vec<u8>>) -> Result<Submitted> {
@@ -1452,7 +1450,9 @@ fn built(body: &[u8]) -> Option<String> {
 }
 
 mod blobs;
+mod handed;
 mod read;
+pub use handed::Handed;
 pub use read::Leaf;
 
 mod follows;
@@ -1460,16 +1460,19 @@ mod session;
 use session::Session;
 
 enum Landing {
-    Carried(Receipt),
+    Carried(u64, Receipt),
     AgedOut,
     Waiting,
 }
 
-fn landing(height: u64, last: u64, carried: Option<Receipt>) -> Landing {
-    if let Some(receipt) = carried {
-        return Landing::Carried(receipt);
+fn landing(head: u64, last: u64, found: TxFound) -> Landing {
+    let TxFound { located, covers } = found;
+    let carried = located.and_then(|located| Some((located.height, located.tx.receipt?)));
+    if let Some((height, receipt)) = carried {
+        return Landing::Carried(height, receipt);
     }
-    let aged_out = height >= last;
+    let through = covers.map_or(head, |covers| covers.through);
+    let aged_out = through >= last;
     if aged_out {
         return Landing::AgedOut;
     }
