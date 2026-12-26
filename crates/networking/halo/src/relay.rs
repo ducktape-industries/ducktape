@@ -16,6 +16,8 @@ use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, UdpPoller};
 use tokio::sync::{mpsc, watch};
 
+use crate::quic::Home;
+
 pub type Outbound = Pin<Box<dyn Sink<Bytes, Error = io::Error> + Send>>;
 pub type Inbound = Pin<Box<dyn Stream<Item = Result<Bytes, Ended>> + Send>>;
 
@@ -75,11 +77,11 @@ impl fmt::Debug for Session {
 }
 
 impl Session {
-    pub(crate) fn over(pipe: Pipe) -> Arc<Session> {
+    pub(crate) fn over(pipe: Pipe, home: &Home) -> Arc<Session> {
         let (out, outgoing) = mpsc::channel(1);
         let (incoming, inbound) = mpsc::channel(1);
         let (end, ended) = watch::channel(None);
-        tokio::spawn(pump(pipe, outgoing, incoming, end));
+        home.runs(pump(pipe, outgoing, incoming, end));
         Arc::new(Session {
             out,
             inbound: Mutex::new(inbound),
@@ -254,9 +256,13 @@ mod tests {
         )
     }
 
+    fn piped(pipe: Pipe) -> Arc<Session> {
+        Session::over(pipe, &Home::here().unwrap())
+    }
+
     fn over(arrivals: Vec<Result<Bytes, Ended>>) -> Arc<Session> {
         let recv = futures::stream::iter(arrivals).chain(futures::stream::pending());
-        Session::over(Pipe {
+        piped(Pipe {
             send: quiet(),
             recv: Box::pin(recv),
         })
@@ -312,7 +318,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_stream_that_ends_with_no_close_says_so() {
-        let session = Session::over(Pipe {
+        let session = piped(Pipe {
             send: quiet(),
             recv: Box::pin(futures::stream::empty()),
         });
@@ -324,7 +330,7 @@ mod tests {
         let refused = quiet().with(|_: Bytes| {
             futures::future::ready(Err::<Bytes, io::Error>(io::Error::other("refused")))
         });
-        let session = Session::over(Pipe {
+        let session = piped(Pipe {
             send: Box::pin(refused),
             recv: Box::pin(futures::stream::pending()),
         });

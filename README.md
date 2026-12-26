@@ -2339,7 +2339,9 @@ finishes, in order: `sessions_gone`, `serving_stopped`, `changes_hung_up`, `pool
 `links_closed` and `activity_closed`, whichever is first, and `history_closed`,
 then `node_stopped`. The links are closed before the process ends, as a halo
 closes its own on a stop, so the peers hear of it at once and none waits out
-QUIC's idle limit. The process ends there: what the node holds only in memory is the operating
+QUIC's idle limit. The stop waits only until each close is sent, never for a peer, and each link
+runs on its halo's runtime, whichever runtime dialed it, so the request runtime's end leaves none
+that can't be closed. The process ends there: what the node holds only in memory is the operating
 system's to free, so a stop never waits on it. A node whose state is
 corrupt also waits for its readers (`readers_closed`) and lets go of its state
 before it throws both halves of it away for a rejoin.

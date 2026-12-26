@@ -4,8 +4,9 @@
 
 use std::fmt;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use commonware_codec::{Copying, DecodeExt as _, Encode as _};
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
@@ -17,6 +18,7 @@ use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
+use tokio::runtime::Handle;
 
 use crate::members::Members;
 
@@ -381,12 +383,52 @@ fn give_room_for_one_links_window(socket: &std::net::UdpSocket) {
         .ok();
 }
 
+/// The runtime a halo was made on, where all of its links run, whichever runtime asked for the dial:
+/// quinn's connections and the halo's own tasks alike. A task on the runtime that dialed ends with that
+/// runtime, and its link is then neither served nor closed.
+#[derive(Clone, Debug)]
+pub(crate) struct Home(Handle);
+
+impl Home {
+    pub(crate) fn here() -> Result<Home, Error> {
+        let here = Handle::try_current().map_err(std::io::Error::other)?;
+        Ok(Home(here))
+    }
+
+    pub(crate) fn runs(&self, work: impl Future<Output = ()> + Send + 'static) {
+        self.0.spawn(work);
+    }
+}
+
+impl quinn::Runtime for Home {
+    fn new_timer(&self, at: Instant) -> Pin<Box<dyn quinn::AsyncTimer>> {
+        let _on = self.0.enter();
+        quinn::TokioRuntime.new_timer(at)
+    }
+
+    fn spawn(&self, work: Pin<Box<dyn Future<Output = ()> + Send>>) {
+        self.runs(work);
+    }
+
+    fn wrap_udp_socket(
+        &self,
+        socket: std::net::UdpSocket,
+    ) -> std::io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
+        let _on = self.0.enter();
+        quinn::TokioRuntime.wrap_udp_socket(socket)
+    }
+
+    fn now(&self) -> Instant {
+        quinn::TokioRuntime.now()
+    }
+}
+
 fn listening(
     udp: Udp,
     server: quinn::ServerConfig,
+    home: &Home,
 ) -> Result<(quinn::Endpoint, Arc<dyn Routes>), Error> {
-    let runtime = quinn::default_runtime()
-        .ok_or_else(|| std::io::Error::other("halo runs QUIC on no async runtime"))?;
+    let runtime: Arc<dyn quinn::Runtime> = Arc::new(home.clone());
     let (socket, routes) = match udp {
         Udp::Bound(socket) => {
             give_room_for_one_links_window(&socket);
@@ -418,6 +460,7 @@ pub struct Quic {
     certified: Arc<Certified>,
     members: Arc<Members>,
     alpn: &'static [u8],
+    home: Home,
 }
 
 impl Quic {
@@ -428,7 +471,8 @@ impl Quic {
     ) -> Result<Quic, Error> {
         let certified = Arc::new(certified(identity)?);
         let server = server(&certified, &members, Takes::Any, NAME.as_bytes())?;
-        Quic::on(udp.into(), certified, members, NAME.as_bytes(), server)
+        let alpn = NAME.as_bytes();
+        Quic::on(udp.into(), certified, members, alpn, server, Home::here()?)
     }
 
     pub fn coordinating(
@@ -439,7 +483,14 @@ impl Quic {
         let certified = Arc::new(certified(identity)?);
         let mut server = server(&certified, &members, Takes::Any, COORDINATING)?;
         server.migration(false);
-        Quic::on(udp.into(), certified, members, COORDINATING, server)
+        Quic::on(
+            udp.into(),
+            certified,
+            members,
+            COORDINATING,
+            server,
+            Home::here()?,
+        )
     }
 
     fn on(
@@ -448,8 +499,9 @@ impl Quic {
         members: Arc<Members>,
         alpn: &'static [u8],
         server: quinn::ServerConfig,
+        home: Home,
     ) -> Result<Quic, Error> {
-        let (endpoint, routes) = listening(udp, server)?;
+        let (endpoint, routes) = listening(udp, server, &home)?;
         Ok(Quic {
             endpoint,
             door: None,
@@ -457,12 +509,13 @@ impl Quic {
             certified,
             members,
             alpn,
+            home,
         })
     }
 
     pub(crate) fn with_door(mut self, udp: Udp) -> Result<Quic, Error> {
         let server = server(&self.certified, &self.members, Takes::Known, self.alpn)?;
-        let (door, _) = listening(udp, server)?;
+        let (door, _) = listening(udp, server, &self.home)?;
         self.door = Some(door);
         Ok(self)
     }
@@ -474,6 +527,7 @@ impl Quic {
             self.members.clone(),
             self.alpn,
             server(&self.certified, &self.members, Takes::Any, self.alpn)?,
+            self.home.clone(),
         )
     }
 
@@ -483,6 +537,10 @@ impl Quic {
 
     pub(crate) fn door(&self) -> Option<&quinn::Endpoint> {
         self.door.as_ref()
+    }
+
+    pub(crate) fn home(&self) -> &Home {
+        &self.home
     }
 
     pub(crate) fn endpoints(&self) -> Vec<quinn::Endpoint> {

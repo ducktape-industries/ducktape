@@ -33,7 +33,7 @@ use tokio::time::Instant;
 use crate::control::{self, Said};
 use crate::door::Door;
 use crate::members::Members;
-use crate::quic::{self, Quic, Udp, canonical, far, global};
+use crate::quic::{self, Home, Quic, Udp, canonical, far, global};
 use crate::reach::Reach;
 use crate::relay::{self, Pipe, Session};
 use crate::transport::{Ends, Error, Transport};
@@ -595,17 +595,17 @@ impl Peer {
             .expect("the askers lock is never poisoned")
     }
 
-    fn answer_askers(&self, said: &Said) {
+    fn answer_askers(&self, home: &Home, said: &Said) {
         let askers = std::mem::take(&mut *self.askers());
         for answers in askers.into_values().flat_map(HashMap::into_values) {
-            answer(answers, said.clone());
+            answer(home, answers, said.clone());
         }
     }
 
-    fn answer_asker(&self, asker: &PublicKey, said: &Said) {
+    fn answer_asker(&self, home: &Home, asker: &PublicKey, said: &Said) {
         let askers = self.askers();
         for answers in askers.get(asker).into_iter().flat_map(HashMap::values) {
-            answer(answers.clone(), said.clone());
+            answer(home, answers.clone(), said.clone());
         }
     }
 
@@ -772,8 +772,10 @@ pub enum Unmet {
     Undialed { inside: bool },
 }
 
-fn answer(answers: mpsc::Sender<Said>, said: Said) {
-    tokio::spawn(async move { answers.send(said).await });
+fn answer(home: &Home, answers: mpsc::Sender<Said>, said: Said) {
+    home.runs(async move {
+        let _ = answers.send(said).await;
+    });
 }
 
 fn changes<T: Send + Sync + 'static>(
@@ -878,7 +880,8 @@ impl Links {
             links.publish(|seeing| seeing.door = door.map(|door| door.port()));
         }
         let moved = moved(links.quic.moves(), opened);
-        tokio::spawn(moving(Arc::downgrade(&links), moved));
+        let moving = moving(Arc::downgrade(&links), moved);
+        links.quic.home().runs(moving);
         Ok(links)
     }
 
@@ -954,9 +957,10 @@ impl Links {
             connections,
         });
         for (endpoint, way) in links.listening() {
-            tokio::spawn(accepting(Arc::downgrade(&links), endpoint, way));
+            let accepting = accepting(Arc::downgrade(&links), endpoint, way);
+            links.quic.home().runs(accepting);
         }
-        tokio::spawn(learning(Arc::downgrade(&links)));
+        links.quic.home().runs(learning(Arc::downgrade(&links)));
         links
     }
 
@@ -1040,7 +1044,7 @@ impl Links {
         let web = peer.starts_with("wss://") || peer.starts_with("ws://");
         if web {
             let pipe = self.reach.relay(peer).await.map_err(quic::Error::Io)?;
-            let session = Session::over(pipe);
+            let session = Session::over(pipe, self.quic.home());
             let quic = self.quic.beside(session.clone())?;
             let introduced = quic.introduce(relay::THERE).await;
             return Ok(introduced.map_err(|error| over_relay(&session, error))?);
@@ -1105,7 +1109,7 @@ impl Links {
         let peer = self.peer(key);
         let unkept = !peer.kept.swap(true, Ordering::AcqRel);
         if unkept {
-            tokio::spawn(keeping(
+            self.quic.home().runs(keeping(
                 Arc::downgrade(self),
                 key.clone(),
                 peer.changed.subscribe(),
@@ -1204,12 +1208,17 @@ impl Links {
         let mut listening = self.listening().into_iter();
         listening.any(|(endpoint, way)| match endpoint.accept().now_or_never() {
             Some(Some(incoming)) => {
-                tokio::spawn(arriving(Arc::downgrade(self), incoming, way));
+                self.arrives(incoming, way);
                 false
             }
             Some(None) => true,
             None => false,
         })
+    }
+
+    fn arrives(self: &Arc<Self>, incoming: quinn::Incoming, way: By) {
+        let arriving = arriving(Arc::downgrade(self), incoming, way);
+        self.quic.home().runs(arriving);
     }
 
     fn listening(&self) -> Vec<(quinn::Endpoint, By)> {
@@ -1299,11 +1308,24 @@ impl Links {
         &self.connections
     }
 
+    /// Closes every link of this node's own sockets and ends once each close is sent. It waits for no
+    /// peer: a link quinn still drains is quinn's, and one over a pipe ends with its pipe.
     pub(crate) async fn hang_up(&self) {
         self.quic.close(HALO_STOPPED);
-        for endpoint in self.quic.endpoints() {
-            endpoint.wait_idle().await;
+        let sent = self.own_connections().into_iter().map(|link| async move {
+            link.closed().await;
+        });
+        futures::future::join_all(sent).await;
+    }
+
+    fn own_connections(&self) -> Vec<quinn::Connection> {
+        let mut own = Vec::new();
+        for (_, peer) in self.all() {
+            let held = peer.held();
+            let unpiped = held.iter().filter(|link| link.piped.is_none());
+            own.extend(unpiped.map(|link| link.connection.clone()));
         }
+        own
     }
 
     pub fn link_changes(&self, key: &PublicKey) -> watch::Receiver<()> {
@@ -1320,7 +1342,7 @@ impl Links {
         held: Held,
         from: Option<IpAddr>,
     ) -> Result<PublicKey, quic::Error> {
-        let session = Session::over(pipe);
+        let session = Session::over(pipe, self.quic.home());
         let quic = self.quic.beside(session.clone())?;
         let piped = Piped {
             _endpoint: quic.endpoint().clone(),
@@ -1409,7 +1431,8 @@ impl Links {
 
     fn leaves_behind(self: &Arc<Self>, key: &PublicKey, peer: &Peer) {
         for link in peer.left(|link| self.went(link)) {
-            tokio::spawn(followed(Arc::downgrade(self), key.clone(), link));
+            let followed = followed(Arc::downgrade(self), key.clone(), link);
+            self.quic.home().runs(followed);
         }
     }
 
@@ -1586,7 +1609,7 @@ impl Links {
     async fn relay(self: &Arc<Self>, key: &PublicKey, https: &str) -> Result<(), quic::Error> {
         let held = self.dialing(key, 1);
         let pipe = quic::coming_up(&held, self.reach.relay(https)).await?;
-        let session = Session::over(pipe);
+        let session = Session::over(pipe, self.quic.home());
         let quic = self.quic.beside(session.clone())?;
         let dialed = quic::coming_up(&held, spoken_to(&quic, key, relay::THERE)).await;
         let (connection, word) = dialed.map_err(|error| over_relay(&session, error))?;
@@ -1635,9 +1658,21 @@ impl Links {
     ) {
         let carried = self.known(key).and_then(|peer| peer.over(link));
         if let Some((_, _, answers)) = carried {
-            let links = Arc::downgrade(self);
-            tokio::spawn(hearing(links, key.clone(), link, word, answers, held));
+            self.hears_words(key, link, word, answers, held);
         }
+    }
+
+    fn hears_words(
+        self: &Arc<Self>,
+        key: &PublicKey,
+        link: usize,
+        word: quinn::RecvStream,
+        answers: mpsc::Sender<Said>,
+        held: Held,
+    ) {
+        let links = Arc::downgrade(self);
+        let hearing = hearing(links, key.clone(), link, word, answers, held);
+        self.quic.home().runs(hearing);
     }
 
     fn introduce(&self, key: &PublicKey, peer: &Peer) {
@@ -1794,7 +1829,7 @@ impl Links {
             let declined = Said::Declined {
                 from: from.as_ref().to_vec(),
             };
-            asked.answer_asker(&to, &declined);
+            asked.answer_asker(self.quic.home(), &to, &declined);
         }
     }
 
@@ -1830,7 +1865,7 @@ impl Links {
         };
         let links = Arc::downgrade(self);
         let from = from.clone();
-        tokio::spawn(async move {
+        self.quic.home().runs(async move {
             let verdict = admission.admits(who.clone(), proof).await;
             let Some(links) = links.upgrade() else {
                 return;
@@ -1867,7 +1902,7 @@ impl Links {
         let over = self.known(from).and_then(|carrier| carrier.over(link));
         if let Some((_, _, answers)) = over {
             let to = who.as_ref().to_vec();
-            answer(answers, Said::Decline { to });
+            answer(self.quic.home(), answers, Said::Decline { to });
         }
     }
 
@@ -2057,8 +2092,9 @@ impl Links {
             true => self.tend(key),
             false => held.belongs(Owner::Node(key.as_ref().to_vec())),
         }
-        tokio::spawn(answering(connection.clone(), answered));
-        tokio::spawn(carried(
+        let home = self.quic.home();
+        home.runs(answering(connection.clone(), answered));
+        home.runs(carried(
             Arc::downgrade(self),
             key.clone(),
             connection.clone(),
@@ -2067,7 +2103,7 @@ impl Links {
             held,
         ));
         let links = Arc::downgrade(self);
-        tokio::spawn(telling(links, key.clone(), connection, path, spoken));
+        home.runs(telling(links, key.clone(), connection, path, spoken));
         let unlearned = path == Path::Relayed && self.unlearned();
         if unlearned {
             self.relearn.notify_one();
@@ -2115,9 +2151,12 @@ impl Links {
         }
         drop(carriers);
         if let Some(asked) = peers.get(key).filter(|_| unlinked) {
-            asked.answer_askers(&Said::Unlinked {
-                to: key.as_ref().to_vec(),
-            });
+            asked.answer_askers(
+                self.quic.home(),
+                &Said::Unlinked {
+                    to: key.as_ref().to_vec(),
+                },
+            );
         }
         let gone = unlinked && !self.members.dialable(key);
         let forgotten = gone.then(|| peers.remove(key)).flatten();
@@ -2400,7 +2439,10 @@ async fn learning(links: Weak<Links>) {
 
 async fn accepting(links: Weak<Links>, endpoint: quinn::Endpoint, way: By) {
     while let Some(incoming) = endpoint.accept().await {
-        tokio::spawn(arriving(links.clone(), incoming, way));
+        let Some(links) = links.upgrade() else {
+            return;
+        };
+        links.arrives(incoming, way);
     }
     if let Some(links) = links.upgrade() {
         links.lost.send_replace(true);
@@ -2505,14 +2547,11 @@ async fn carried(
     };
     let said = async {
         while let Ok(recv) = connection.accept_uni().await {
-            tokio::spawn(hearing(
-                links.clone(),
-                peer.clone(),
-                connection.stable_id(),
-                recv,
-                answers.clone(),
-                held.clone(),
-            ));
+            let Some(links) = links.upgrade() else {
+                return;
+            };
+            let link = connection.stable_id();
+            links.hears_words(&peer, link, recv, answers.clone(), held.clone());
         }
     };
     let piped = async {
@@ -3572,6 +3611,78 @@ mod tests {
             };
             assert_eq!(close.reason, HALO_STOPPED);
             assert!(there.quic.dial(&near, at(&here)).await.is_err());
+        });
+    }
+
+    /// Two halos and the first's end of their link, which the second dialed on a runtime that is gone.
+    async fn linked_by_a_runtime_gone(
+        context: &runtime::Context,
+    ) -> (Arc<Links>, Arc<Links>, quinn::Connection) {
+        let near = PrivateKey::from_seed(1).public_key();
+        let far = PrivateKey::from_seed(2).public_key();
+        let here = started(&context.child("here"), 1, vec![seat(far.clone(), 1)]);
+        let seats = vec![seat(near.clone(), at(&here).port())];
+        let there = started(&context.child("there"), 2, seats);
+        let elsewhere = tokio::runtime::Runtime::new().unwrap();
+        let dialing = there.clone();
+        let dialed = elsewhere.spawn(async move { dialing.connection(&near).await.is_ok() });
+        assert!(dialed.await.unwrap());
+        here.linked(&far).await;
+        let link = here.known(&far).and_then(|peer| peer.live()).unwrap();
+        tokio::task::spawn_blocking(move || drop(elsewhere))
+            .await
+            .unwrap();
+        (here, there, link)
+    }
+
+    #[test]
+    fn a_link_dialed_on_a_runtime_that_is_gone_is_still_served() {
+        use tokio::io::AsyncWriteExt as _;
+
+        runtime::Runner::default().start(|context| async move {
+            let (here, there, _link) = linked_by_a_runtime_gone(&context).await;
+            let peer = there.known(&here.me).unwrap();
+            let answers = peer.held()[0].answers.clone();
+            assert!(!answers.is_closed(), "its words are still answered");
+
+            let mut opened = here.connect(&there.me).await.unwrap();
+            opened.write_all(b"served").await.unwrap();
+            let (from, _taken) = there.accept().await.unwrap();
+            assert_eq!(from, here.me);
+        });
+    }
+
+    #[test]
+    fn a_link_dialed_on_a_runtime_that_is_gone_is_closed_as_its_halo_hangs_up() {
+        runtime::Runner::default().start(|context| async move {
+            let (_here, there, link) = linked_by_a_runtime_gone(&context).await;
+            let hanging_up = tokio::spawn(async move { there.hang_up().await });
+            let quinn::ConnectionError::ApplicationClosed(close) = link.closed().await else {
+                panic!("the peer hears the close, not a silence");
+            };
+            assert_eq!(close.reason, HALO_STOPPED);
+            hanging_up.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn a_halo_that_hangs_up_waits_for_no_peer() {
+        let context = runtime::Runner::default().start(|context| async move { context });
+        let alone = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        alone.block_on(async {
+            let near = PrivateKey::from_seed(1).public_key();
+            let far = PrivateKey::from_seed(2).public_key();
+            let here = started(&context.child("here"), 1, vec![seat(far.clone(), 1)]);
+            let there = started(&context.child("there"), 2, vec![seat(near.clone(), 1)]);
+            dialed(&here, &far, &there).await;
+            there.linked(&near).await;
+            tokio::time::pause();
+            let began = tokio::time::Instant::now();
+            there.hang_up().await;
+            assert_eq!(began.elapsed(), std::time::Duration::ZERO);
         });
     }
 
@@ -5439,10 +5550,11 @@ mod tests {
 
         let drained = futures::sink::drain::<bytes::Bytes>();
         let send = drained.sink_map_err(|never| -> io::Error { match never {} });
-        Session::over(Pipe {
+        let pipe = Pipe {
             send: Box::pin(send),
             recv,
-        })
+        };
+        Session::over(pipe, &Home::here().unwrap())
     }
 
     #[tokio::test]
