@@ -102,12 +102,11 @@ each node and halo as (`/v1/core`), into the
 which is all a node reads a pack from, and the download page
 (`https://dl.ducktape.industries/app/index.html`) lists it beside the app's channels.
 
-Two folders of earlier channels stay up for the nodes built for them. `ducktape/nightly/`, the channel that
-became the stable release (spec page 1796825384), holds its last release. `ducktape/development/` held a node
-built at each landing in `main` until task 2184. A node reads the folder its build names, so the `mirror-development`
-check puts the stable release there as well: a network whose node was built for that folder is offered the
-stable core, and once it votes for it, its node reads `ducktape/` like every other. One release there is
-enough, so the check goes with the first that passed.
+Two folders of earlier channels stay up for the nodes built for them, since a node reads the folder its build
+names. `ducktape/nightly/`, the channel that became the stable release (spec page 1796825384), holds its last
+release. `ducktape/development/` held a node built at each landing in `main` until task 2184, and holds one
+stable release since: a network whose node was built for that folder is offered that core, and once it votes
+for it, its node reads `ducktape/` like every other.
 
 ## A network's node on Kubernetes
 

@@ -1,6 +1,5 @@
 # The node's stable release: a Dispatch of "stable" at core's main packs programs' main with the web app of app's main in it and builds the node, which founds from the pack its channel names, all under DUCKTAPE_PUBLISHED's ducktape/.
 # A cut release is stable: nothing promotes it and nothing builds it again; mirror is the signer's ducktape-mirror with CHANNEL stable (ops/README.md § A ducktape release).
-# mirror-development puts the same release under ducktape/development/, the folder nodes built at a landing read, so that their networks can vote for a core that reads ducktape/. One release there is enough: the job goes once it has passed.
 name = "release-ducktape-stable"
 
 [on]
@@ -102,15 +101,4 @@ steps = ["ducktape-mirror"]
 
 [jobs.env]
 CHANNEL = "stable"
-SOURCE = "https://dl.ducktape.industries/source/core"
-
-[[jobs]]
-id = "mirror-development"
-runs-on = ["sign:dev.ducktape.app"]
-runners = [63]
-needs = ["programs", "web", "linux-x86_64", "linux-aarch64", "macos-aarch64", "founds", "source", "mirror"]
-steps = ["ducktape-mirror"]
-
-[jobs.env]
-CHANNEL = "development"
 SOURCE = "https://dl.ducktape.industries/source/core"
