@@ -15,6 +15,7 @@ use host::{Layer, Snapshot, Source, Tip};
 use node::Node;
 use tokio::sync::watch;
 
+use crate::changes::Told;
 use crate::wire::{NODE_CONTRACT, Status};
 use crate::{Context, Descriptor, DescriptorChain as _, Result};
 
@@ -211,6 +212,13 @@ impl<E: Context> Reading<E> {
         match self {
             Reading::Confirmed(view) => view.tip().height,
             Reading::Preconfirmed(speculative) => speculative.base(),
+        }
+    }
+
+    pub(crate) fn told(&self) -> Told {
+        match self {
+            Reading::Confirmed(view) => Told::Block { root: view.root() },
+            Reading::Preconfirmed(_) => Told::Flushed,
         }
     }
 }

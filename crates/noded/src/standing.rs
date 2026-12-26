@@ -153,7 +153,14 @@ struct Standing {
     asked: Asked,
     reads: ReadSet,
     at: u64,
-    sent: Option<sha256::Digest>,
+    sent: Option<Sent>,
+}
+
+/// What a client was told of a query last: nothing of one it was left to ask itself.
+#[derive(PartialEq, Eq)]
+enum Sent {
+    Answered(sha256::Digest),
+    Refused(Refusal),
 }
 
 /// The queries that stand, and what its connection keeps here for them and for the follow itself.
@@ -413,19 +420,7 @@ impl<E: Context, L: Line> Following<E, L> {
         if quiet {
             return pulled_on(self.send(Said::Quiet(height)).await);
         }
-        let block = match told {
-            Told::Block { root } => Pushed::Block {
-                height,
-                root,
-                writes,
-                answers,
-            },
-            Told::Flushed => Pushed::Flushed {
-                height,
-                writes,
-                answers,
-            },
-        };
+        let block = said_at(told, height, writes, answers);
         let sent = self.send(Said::Pushed(block)).await;
         let pings_too = closes && matches!(sent, Flow::Watching);
         if !pings_too {
@@ -531,6 +526,7 @@ impl<E: Context, L: Line> Following<E, L> {
         };
         let height = reading.height();
         let step = reading.step();
+        let told = reading.told();
         let first = match self.queries.room(frame.len()) {
             Ok(()) => {
                 let asker = self.asker.asks(frame.len());
@@ -541,31 +537,9 @@ impl<E: Context, L: Line> Following<E, L> {
         let Ok(first) = first else {
             return Flow::Over(Over::Ended);
         };
-        let outcome = match first {
-            Ok((asked, ran)) => self.stand(id, step, asked, ran),
-            Err(refusal) => Outcome::Refused(refusal),
-        };
-        let answer = Pushed::Answer {
-            id,
-            height,
-            outcome,
-        };
+        let first = first.map(|(asked, ran)| self.queries.begin(id, step, asked, ran));
+        let answer = first_said(told, height, id, first);
         self.send(Said::Pushed(answer)).await
-    }
-
-    fn stand(&mut self, id: u32, step: u64, asked: Asked, ran: Ran) -> Outcome {
-        if let Ran::Refused(refusal, _) = ran {
-            return Outcome::Refused(refusal);
-        }
-        let mut standing = Standing {
-            asked,
-            reads: ReadSet::default(),
-            at: step,
-            sent: None,
-        };
-        let outcome = standing.landed(step, ran).unwrap_or(Outcome::Moved);
-        self.queries.stand(id, standing);
-        outcome
     }
 
     fn dropped(&mut self, id: u32) -> Flow {
@@ -626,6 +600,44 @@ async fn rerun<E: Context>(
     ran
 }
 
+fn said_at(
+    told: Told,
+    height: u64,
+    writes: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    answers: Vec<(u32, Outcome)>,
+) -> Pushed {
+    match told {
+        Told::Block { root } => Pushed::Block {
+            height,
+            root,
+            writes,
+            answers,
+        },
+        Told::Flushed => Pushed::Flushed {
+            height,
+            writes,
+            answers,
+        },
+    }
+}
+
+/// An `Answer` that is refused tells its client that nothing stands, so what the program refused of a
+/// query that stands is said as a block says it.
+fn first_said(told: Told, height: u64, id: u32, first: Result<Outcome, Refusal>) -> Pushed {
+    let outcome = match first {
+        Ok(refused @ Outcome::Refused(_)) => {
+            return said_at(told, height, Vec::new(), vec![(id, refused)]);
+        }
+        Ok(outcome) => outcome,
+        Err(refusal) => Outcome::Refused(refusal),
+    };
+    Pushed::Answer {
+        id,
+        height,
+        outcome,
+    }
+}
+
 impl Standing {
     fn moved_by(&self, height: u64, written: &Written, landed_as_told: &Written) -> bool {
         let older = self.at < height;
@@ -643,16 +655,20 @@ impl Standing {
 
     fn answered(&mut self, bytes: Vec<u8>, reads: ReadSet) -> Option<Outcome> {
         self.reads = reads;
-        let digest = Sha256::hash(&[bytes.as_slice()]);
-        let unchanged = self.sent.as_ref() == Some(&digest);
-        self.sent = Some(digest);
-        (!unchanged).then_some(Outcome::Answered(bytes))
+        let said = Sent::Answered(Sha256::hash(&[bytes.as_slice()]));
+        self.sends(said).then_some(Outcome::Answered(bytes))
     }
 
     fn refused(&mut self, refusal: Refusal, reads: ReadSet) -> Option<Outcome> {
         self.reads = reads;
-        self.sent = None;
-        Some(Outcome::Refused(refusal))
+        let said = Sent::Refused(refusal.clone());
+        self.sends(said).then_some(Outcome::Refused(refusal))
+    }
+
+    fn sends(&mut self, said: Sent) -> bool {
+        let moved = self.sent.as_ref() != Some(&said);
+        self.sent = Some(said);
+        moved
     }
 
     fn moved(&mut self, reads: Option<ReadSet>) -> Option<Outcome> {
@@ -705,6 +721,18 @@ impl Queries {
             return Err(Refusal::new(reason::CAPACITY, why));
         }
         Ok(())
+    }
+
+    fn begin(&mut self, id: u32, step: u64, asked: Asked, ran: Ran) -> Outcome {
+        let mut standing = Standing {
+            asked,
+            reads: ReadSet::default(),
+            at: step,
+            sent: None,
+        };
+        let outcome = standing.landed(step, ran).unwrap_or(Outcome::Moved);
+        self.stand(id, standing);
+        outcome
     }
 
     fn stand(&mut self, id: u32, standing: Standing) {
@@ -774,7 +802,7 @@ fn run<E: Context>(
     let source = reading.source();
     let reached = match source.reached(&asked.target, &asked.payload) {
         Ok(reached) => reached,
-        Err(refusal) => return Ran::Refused(refusal, ReadSet::default()),
+        Err(refusal) => return Ran::Refused(refusal, of_the_roles()),
     };
     let read = Read::asked(&reached, &asked.payload);
     let judging = crate::readers::admitted(newest, &asked.signer, time, &read);
@@ -816,6 +844,13 @@ fn unrun(error: &host::Error) -> Ran {
         "a standing query could not run, so its client asks it itself"
     );
     Ran::Moved(None)
+}
+
+/// What says that a query reaches no program: only a role is ever filled by none.
+fn of_the_roles() -> ReadSet {
+    let mut reads = ReadSet::default();
+    reads.point(host::NETWORK, host::ROLES);
+    reads
 }
 
 fn widened(reads: Option<ReadSet>, target: &str) -> ReadSet {
@@ -888,8 +923,9 @@ mod tests {
 
     use super::{
         Asked, Follow, Line as _, MOST_LISTED, Next, Owes, Queries, Ran, SUBMIT_BODY_BYTES, Said,
-        Seed, Shared, Standing, after_page, heard, owes, past, ran_refused,
+        Seed, Shared, Standing, after_page, first_said, heard, owes, past, ran_refused,
     };
+    use crate::changes::Told;
     use crate::turns::tests::stranger;
     use crate::wire::{self, Outcome, Pushed, Watch, Writes};
 
@@ -1030,6 +1066,67 @@ mod tests {
         assert_eq!(standing.landed(3, answered(b"x")), None);
         let other = standing.landed(4, answered(b"y"));
         assert_eq!(other, Some(Outcome::Answered(b"y".to_vec())));
+    }
+
+    #[test]
+    fn a_query_refused_as_it_is_asked_stands_on_what_the_refusal_read() {
+        let refused = |sentence: &str| {
+            let mut reads = ReadSet::default();
+            reads.point("probe", b"key");
+            Ran::Refused(Refusal::new("not_found", sentence), reads)
+        };
+        let mut queries = Queries::default();
+        let first = queries.begin(7, 2, standing().asked, refused("no such key"));
+        assert!(matches!(first, Outcome::Refused(_)));
+        let standing = queries.standing.get_mut(&7).expect("it stands");
+        let none = Written::new();
+        assert!(!standing.moved_by(3, &wrote("probe", b"other"), &none));
+        assert!(standing.moved_by(3, &wrote("probe", b"key"), &none));
+        assert_eq!(standing.landed(3, refused("no such key")), None);
+        let other = standing.landed(4, refused("gone"));
+        assert!(matches!(other, Some(Outcome::Refused(_))));
+        let found = standing.landed(5, answered(b"x"));
+        assert_eq!(found, Some(Outcome::Answered(b"x".to_vec())));
+        let lost = standing.landed(6, refused("gone"));
+        assert!(matches!(lost, Some(Outcome::Refused(_))));
+    }
+
+    #[test]
+    fn a_refusal_that_stands_is_said_as_a_block_says_it_and_one_that_does_not_as_an_answer() {
+        let refusal = Refusal::new("not_found", "no such key");
+        let refused = Outcome::Refused(refusal.clone());
+        let root = abi::Root([1; 32]);
+        let writes = Vec::new();
+        let answers = vec![(7, refused.clone())];
+        assert_eq!(
+            first_said(Told::Block { root }, 3, 7, Ok(refused.clone())),
+            Pushed::Block {
+                height: 3,
+                root,
+                writes: writes.clone(),
+                answers: answers.clone(),
+            }
+        );
+        assert_eq!(
+            first_said(Told::Flushed, 3, 7, Ok(refused.clone())),
+            Pushed::Flushed {
+                height: 3,
+                writes,
+                answers,
+            }
+        );
+        let answer = |outcome| Pushed::Answer {
+            id: 7,
+            height: 3,
+            outcome,
+        };
+        let said = Outcome::Answered(b"x".to_vec());
+        for told in [Told::Block { root }, Told::Flushed] {
+            let unproven = first_said(told, 3, 7, Err(refusal.clone()));
+            assert_eq!(unproven, answer(refused.clone()));
+            let answered = first_said(told, 3, 7, Ok(said.clone()));
+            assert_eq!(answered, answer(said.clone()));
+        }
     }
 
     #[test]

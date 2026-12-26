@@ -4345,8 +4345,12 @@ sends borsh `Watch` frames: `Ask { id, frame }`, with a query frame signed as
 `/v1/query` takes it (under `ducktape:query`: an op's signature is refused, so
 no standing ask is also a transaction), and `Drop { id }`. The node checks the frame and its
 anchor once, runs the query on the confirmed layer as the frame's signer and
-answers `Pushed::Answer { id, height, outcome }`; an ask that is refused does
-not stand. A follow stands at most `MOST_LISTED` queries, whose payloads together
+answers `Pushed::Answer { id, height, outcome }`. What the program refuses, or the
+judging of who may read it, stands as an answer does, on what the refusal was read
+from, and is told as a block tells it: in the `answers` of a `Pushed::Block`, or a
+`Pushed::Flushed`, that holds no writes. A refusal in a `Pushed::Answer` is of an ask
+that does not stand: its frame is not proven, its anchor is not fresh, or the follow
+has no room. A follow stands at most `MOST_LISTED` queries, whose payloads together
 are at most what one submission carries, and refuses the next `capacity`. A
 standing query always runs on a budget, so one that never ends cannot hold the
 node: `load.query_fuel`, else the network's fuel for one frame, else, on a network
@@ -4360,7 +4364,7 @@ query it asked read, and the code of each program it ran. For each block that
 writes the program or moves an answer, the node sends one
 `Pushed::Block { height, root, writes, answers }`: `answers` holds each
 standing query whose read set the block wrote, run again at that block's
-view, whose answer differs from the last one sent. A socket holds at most one
+view, whose answer or refusal differs from the last one sent. A socket holds at most one
 unsent block: until the client can take it, newer blocks merge into it (their
 writes joined, the newer value winning) and no query runs again.
 `Outcome::Moved` says the node could not run the query (out of fuel, code it
