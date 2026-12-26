@@ -212,6 +212,8 @@ enum Miss {
     Refused(&'static str),
     /// The member gave no answer: its stream did not open, or broke before the blob was whole.
     Unasked(&'static str),
+    /// The member serves no blobs: nothing there binds their lane.
+    Unbound,
     /// This node could not read or write its own files.
     Unstored(&'static str),
 }
@@ -221,6 +223,7 @@ impl Miss {
         match self {
             Miss::Refused(reason) => reason,
             Miss::Unasked(reason) => reason,
+            Miss::Unbound => "unbound",
             Miss::Unstored(reason) => reason,
         }
     }
@@ -1450,7 +1453,7 @@ impl Inner {
         let receipting = self.halo.members().validator(me) && class != Class::Critical;
         let sender_first = receipting && self.unheld(id);
         let mut unreached = BTreeMap::new();
-        let mut linked = false;
+        let mut may_yet_answer = false;
         let seated = self.halo.members().others(me);
         for peer in asked_in_turn(seated, sender.as_ref(), sender_first) {
             let offer_seen = self.state().wanted.offer_seen(&peer);
@@ -1461,13 +1464,18 @@ impl Inner {
             match miss {
                 Miss::Refused(_) => {}
                 Miss::Unasked(_) => {
-                    linked |= self.halo.path(&peer).is_some();
+                    may_yet_answer |= self.halo.path(&peer).is_some();
+                    unreached.insert(peer, offer_seen);
+                }
+                Miss::Unbound => {
+                    let is_still_starting = self.halo.members().validator(&peer);
+                    may_yet_answer |= is_still_starting;
                     unreached.insert(peer, offer_seen);
                 }
                 Miss::Unstored(_) => return Err(Missed::Unstored),
             }
         }
-        Err(match (unreached.is_empty(), linked) {
+        Err(match (unreached.is_empty(), may_yet_answer) {
             (true, _) => Missed::Unheld,
             (false, false) => Missed::Unreached(unreached),
             (false, true) => Missed::Unanswered(unreached),
@@ -1589,9 +1597,8 @@ impl Inner {
         class: Class,
         ask: &Ask,
     ) -> Result<(Answer, Paced<halo::Carried>), TransferFailure> {
-        let Ok(mut stream) = self.lane.open(peer, class, &abi::encode(ask)).await else {
-            return Err(TransferFailure::Unanswered("unopened"));
-        };
+        let opened = self.lane.open(peer, class, &abi::encode(ask)).await;
+        let mut stream = opened.map_err(|error| unopened(&error))?;
         let answer = read_answer(&mut stream)
             .await
             .map_err(TransferFailure::Unanswered)?;
@@ -1700,7 +1707,7 @@ impl Inner {
             .map_err(|_| Miss::Unstored("unread"))?
             .unwrap_or(0);
         match (miss, held.cmp(&offset)) {
-            (Miss::Unstored(_), _) => Err(miss),
+            (Miss::Unstored(_) | Miss::Unbound, _) => Err(miss),
             (Miss::Refused(_) | Miss::Unasked(_), std::cmp::Ordering::Greater) => Ok(Step::Grew),
             (Miss::Refused(reason), std::cmp::Ordering::Less) => Ok(Step::Cleared(reason)),
             (Miss::Unasked(_), std::cmp::Ordering::Less) => Err(miss),
@@ -2166,6 +2173,16 @@ async fn serving(inner: Arc<Inner>, serving: NonZeroUsize) {
             }
             drop(permit);
         });
+    }
+}
+
+fn unopened(error: &halo::Error) -> TransferFailure {
+    match error {
+        halo::Error::Refused {
+            reason: halo::Refusal::Unbound,
+            ..
+        } => TransferFailure::Unbound,
+        _ => TransferFailure::Unanswered("unopened"),
     }
 }
 

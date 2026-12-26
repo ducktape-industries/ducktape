@@ -17,10 +17,11 @@ pub(super) enum Missed {
     Unlaned,
     /// Every member answered that it lacks the blob.
     Unheld,
-    /// These members could not be asked, each with the count of its offer changes the round saw.
+    /// These members could not be asked or serve no blobs, each with the count of its offer
+    /// changes the round saw.
     Unreached(BTreeMap<PublicKey, u64>),
-    /// As [Missed::Unreached], though this node holds a link to one of them: its link may stay as
-    /// it is, so no event of its own is sure to follow.
+    /// As [Missed::Unreached], though one of them may yet answer on the link this node holds to it,
+    /// so no event of its own is sure to follow.
     Unanswered(BTreeMap<PublicKey, u64>),
     /// This node could not read or write its own blob files.
     Unstored,

@@ -3659,7 +3659,10 @@ members, a member's link or lanes, this node's own store, an upload of the blob,
 the source. Where the source, or a member that still holds its link, failed to answer,
 nothing of theirs need ever change, so the fetch also asks again as the node sees its
 network go on: at each block it finalizes or is asked to vote on, and, while it
-waits for its core, at each its source passes. A member that could
+waits for its core, at each its source passes. A member that says nothing there binds the
+blobs lane, as a halo that runs no node does, has answered: it is asked again once its link
+or lanes change. A validator holds every blob, so one that says so is still starting and
+counts as one that failed to answer. A member that could
 not be asked, or whose answer was cut before its
 first byte, is not one that lacks the blob. When a
 pass has asked the members (whether or not each answered), and the source
@@ -4764,7 +4767,8 @@ join the same pull, cache hits, or the retrying high-level fetch operation.
 Serving counts accepted requests through their worker's answer completion.
 Both report started, in-flight, completed, unserved, failed, superseded and
 cancelled attempts. Protocol `Lacks` replies (including an offset past the end)
-are unserved; transport, storage and validation failures are failed. A higher
+and the refusal of a member that binds no blobs lane are unserved; transport,
+storage and validation failures are failed. A higher
 priority pull superseding another attempt is not a success or a failure. Dropping
 a joining caller does not cancel the worker it joined; only an unfinished
 attempt actually dropped is cancelled. Reads are current, non-atomic cumulative

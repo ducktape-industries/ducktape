@@ -149,6 +149,8 @@ pub(super) enum TransferFailure {
     Failed(&'static str),
     #[error("{0}")]
     Unanswered(&'static str),
+    #[error("unbound")]
+    Unbound,
     #[error("{0}")]
     Unstored(&'static str),
 }
@@ -166,13 +168,14 @@ impl TransferFailure {
             Self::OffsetPastEnd => "offset_past_end",
             Self::Failed(reason) => reason,
             Self::Unanswered(reason) => reason,
+            Self::Unbound => "unbound",
             Self::Unstored(reason) => reason,
         }
     }
 
     pub(super) fn outcome(self) -> Outcome {
         match self {
-            Self::Unserved | Self::OffsetPastEnd => Outcome::Unserved,
+            Self::Unserved | Self::OffsetPastEnd | Self::Unbound => Outcome::Unserved,
             Self::Failed(_) | Self::Unanswered(_) | Self::Unstored(_) => Outcome::Failed,
         }
     }
@@ -181,6 +184,7 @@ impl TransferFailure {
         match self {
             Self::Unserved | Self::OffsetPastEnd | Self::Failed(_) => Miss::Refused(self.reason()),
             Self::Unanswered(reason) => Miss::Unasked(reason),
+            Self::Unbound => Miss::Unbound,
             Self::Unstored(reason) => Miss::Unstored(reason),
         }
     }

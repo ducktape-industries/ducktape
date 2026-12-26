@@ -1,4 +1,5 @@
 use super::*;
+use crate::service::Missed;
 
 #[test]
 fn a_member_that_resets_leaves_the_source_to_say_a_blob_is_unheld() {
@@ -100,6 +101,48 @@ fn an_explicit_lacks_after_a_reset_does_not_erase_the_failed_answer() {
         assert_eq!(
             unreached.into_keys().collect::<Vec<_>>(),
             vec![reset_seat.key]
+        );
+    });
+}
+
+#[test]
+fn a_member_that_serves_no_blobs_is_asked_again_as_the_network_goes_on_only_where_it_votes() {
+    runtime::Runner::default().start(|context| async move {
+        let (serves_none, seat) = member(&context.child("serves_none"), 1);
+        let (asker, asker_seat) = member(&context.child("asker"), 2);
+        let fetched = tempfile::tempdir().unwrap();
+        let service = Service::start(
+            asker.clone(),
+            Blobs::open(fetched.path()).unwrap(),
+            Vec::new(),
+            Config::default(),
+        )
+        .unwrap();
+        let id = id_of(abi::HashKind::Sha256, &frame("part", b"nowhere").unwrap()).unwrap();
+        let mut rounds = Vec::new();
+        for validator in [false, true] {
+            let seat = Seat {
+                validator,
+                ..seat.clone()
+            };
+            for halo in [&serves_none, &asker] {
+                halo.seat(vec![seat.clone(), asker_seat.clone()]);
+            }
+            rounds.push(service.inner.round(&id, None, Class::Critical).await);
+        }
+        let [
+            Err(Missed::Unreached(rests)),
+            Err(Missed::Unanswered(starts)),
+        ] = &rounds[..]
+        else {
+            panic!(
+                "a halo rests until its link changes, a validator is still starting: {rounds:?}"
+            );
+        };
+        assert!(
+            [rests, starts]
+                .iter()
+                .all(|asked| asked.contains_key(&seat.key))
         );
     });
 }

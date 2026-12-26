@@ -3563,14 +3563,15 @@ mod tests {
             let near = PrivateKey::from_seed(1).public_key();
             let far = PrivateKey::from_seed(2).public_key();
             let here = started(&context.child("here"), 1, vec![seat(far.clone(), 1)]);
-            let there = started(&context.child("there"), 2, vec![seat(near, 1)]);
+            let there = started(&context.child("there"), 2, vec![seat(near.clone(), 1)]);
             let link = dialed(&here, &far, &there).await;
+            there.linked(&near).await;
             there.hang_up().await;
             let quinn::ConnectionError::ApplicationClosed(close) = link.closed().await else {
                 panic!("the peer hears the close, not a silence");
             };
             assert_eq!(close.reason, HALO_STOPPED);
-            assert!(there.quic.dial(&far, at(&here)).await.is_err());
+            assert!(there.quic.dial(&near, at(&here)).await.is_err());
         });
     }
 
