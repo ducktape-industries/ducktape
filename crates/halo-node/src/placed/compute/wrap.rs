@@ -48,7 +48,7 @@ const UNSHARED: [&str; 10] = [
     "/dev",
 ];
 
-const PASTA: [&str; 11] = [
+const PASTA: [&str; 13] = [
     "--config-net",
     "--quiet",
     "--foreground",
@@ -59,6 +59,8 @@ const PASTA: [&str; 11] = [
     "-u",
     "none",
     "-U",
+    "none",
+    "--dns",
     "none",
 ];
 

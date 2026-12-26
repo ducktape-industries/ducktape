@@ -96,16 +96,14 @@ pub fn unkept(outcome: Outcome) -> Outcome {
     }
 }
 
-pub fn custody(bundle: u64, held: bool, height: u64, put_at: u64) -> Option<Result<(), String>> {
-    if held {
-        return Some(Ok(()));
+pub fn custody(bundle: u64, held: Option<bool>) -> Option<Result<(), String>> {
+    match held {
+        Some(true) => Some(Ok(())),
+        Some(false) => None,
+        None => Some(Err(format!(
+            "bundle {bundle} of the run's chunks no longer stands on the chain"
+        ))),
     }
-    let last = put_at + abi::chain::ANCHOR_WINDOW;
-    (height >= last).then(|| {
-        Err(format!(
-            "bundle {bundle} of the run's chunks was not held by block {last}"
-        ))
-    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -195,19 +193,11 @@ mod tests {
     }
 
     #[test]
-    fn chunks_are_committed_once_their_bundle_is_held_and_fail_when_the_window_passes_unheld() {
-        let put_at = 10;
-        let last = put_at + abi::chain::ANCHOR_WINDOW;
-        assert_eq!(custody(7, true, put_at, put_at), Some(Ok(())));
-        assert_eq!(custody(7, true, last + 5, put_at), Some(Ok(())));
-        assert_eq!(custody(7, false, put_at, put_at), None);
-        assert_eq!(custody(7, false, last - 1, put_at), None);
-        assert_eq!(
-            custody(7, false, last, put_at),
-            Some(Err(format!(
-                "bundle 7 of the run's chunks was not held by block {last}"
-            )))
-        );
+    fn chunks_are_committed_once_their_bundle_is_held_and_fail_only_when_it_no_longer_stands() {
+        assert_eq!(custody(7, Some(true)), Some(Ok(())));
+        assert_eq!(custody(7, Some(false)), None);
+        let gone = "bundle 7 of the run's chunks no longer stands on the chain";
+        assert_eq!(custody(7, None), Some(Err(gone.into())));
     }
 
     #[test]

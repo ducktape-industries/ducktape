@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
+use abi::carrier;
 use abi::{Entry, Origin, ProgramId, Refusal, Scan, reason};
 use axum::body::Bytes;
 use axum::extract::ws::{CloseFrame, Message, close_code};
@@ -788,10 +789,15 @@ fn run<E: Context>(
         Ok(Err(refusal)) => Err(refusal),
         Err(error) => return unrun(&error),
     };
-    if let Err(refusal) = admitted {
-        return Ran::Refused(refusal, ReadSet::default());
-    }
     let source = reading.source();
+    if let Err(refusal) = admitted {
+        let reader = carrier::access::Reader::Key(asked.signer.clone());
+        let judged = carrier::Read::Access(carrier::access::Read::Readable { reader });
+        return match tokio::runtime::Handle::current().block_on(source.carried(time, judged)) {
+            Ok((_, reads)) => Ran::Refused(refusal, reads),
+            Err(error) => unrun(&error),
+        };
+    }
     let origin = Origin::External(asked.signer.clone());
     let answer = source.watch(layer, time, origin, &asked.target, asked.payload.clone());
     match tokio::runtime::Handle::current().block_on(answer) {

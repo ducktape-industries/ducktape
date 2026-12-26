@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use super::*;
 
 fn mailbox() -> (tempfile::TempDir, PathBuf) {
@@ -22,8 +24,24 @@ fn a_commands_asks_folder_is_in_its_kept_folder_and_opened_to_it_for_writing_the
     assert_eq!(asking.at(), folder.join(FOLDER));
     let within = asking.opened(Within::default());
     assert_eq!(within.write, vec![folder.join(FOLDER)]);
-    let shown = std::fs::symlink_metadata(folder.join(FOLDER).join(NAME)).unwrap();
-    assert!(shown.file_type().is_symlink());
+    for name in ["ducktape", "git-remote-duck"] {
+        let shown = std::fs::read_link(folder.join(FOLDER).join(name)).unwrap();
+        assert_eq!(shown, asking.image);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_command_keeps_the_ducktape_it_was_lent_when_a_later_start_clears_its_halos_images() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("kept").join("7");
+    std::fs::create_dir_all(&folder).unwrap();
+    let asking = Asking::made(dir.path(), &folder).unwrap();
+    std::fs::remove_dir_all(dir.path().join("images")).unwrap();
+    let lent = std::fs::metadata(asking.at().join(NAME)).unwrap();
+    assert!(lent.is_file());
+    let within = asking.opened(Within::default());
+    assert!(within.read.contains(&folder.join(keep::IMAGE)));
 }
 
 #[tokio::test]
@@ -39,9 +57,7 @@ async fn an_ask_written_whole_is_heard_and_its_answer_reaches_the_command_that_w
         };
         asked_at(&asking, &asked)
     });
-    let Waited::Asked { ask, body } = asks.next().await.unwrap() else {
-        panic!("no ask was heard");
-    };
+    let (ask, body) = heard(&asks).await;
     let body: Value = serde_json::from_slice(&body).unwrap();
     let query = json!({ "query": { "program": "files", "query": "head" } });
     assert_eq!(body, query);
@@ -51,6 +67,48 @@ async fn an_ask_written_whole_is_heard_and_its_answer_reaches_the_command_that_w
     assert_eq!(command.await.unwrap(), Ok(r#"{"height":7}"#.to_owned()));
     assert!(!at.join(named(&ask, ASK)).exists());
     assert!(!at.join(named(&ask, ANSWER)).exists());
+}
+
+#[tokio::test]
+async fn what_earlier_commands_left_is_asked_of_the_halo_and_no_program_hears_it() {
+    let (dir, at) = mailbox();
+    let _running = heard_while_running(dir.path()).unwrap();
+    let asks = Asks::opened(&at).unwrap();
+    let asking = at.clone();
+    let command = tokio::task::spawn_blocking(move || {
+        let words = ["left".to_owned()];
+        let left = asked_at(&asking, &Asked::read(&words).unwrap());
+        let words = ["query", "files", "\"head\""].map(str::to_owned);
+        (left, asked_at(&asking, &Asked::read(&words).unwrap()))
+    });
+    let Heard::OfHalo { ask, asked } = asks.next(&[]).await.unwrap() else {
+        panic!("a program heard what the halo answers");
+    };
+    let answer = asked.answer(None, dir.path(), &BTreeSet::new());
+    answered_here(&at, &ask, answer).await.unwrap();
+    let (ask, body) = heard(&asks).await;
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert!(body.get("query").is_some());
+    answered(&at, &ask, br#"{"answered":7}"#).await.unwrap();
+    let (left, head) = command.await.unwrap();
+    assert!(left.unwrap_err().contains("not confined"));
+    assert_eq!(head, Ok("7".to_owned()));
+}
+
+#[test]
+fn a_process_is_ended_by_its_id_at_once_only_where_that_is_asked() {
+    let read = |words: &[&str]| {
+        let words: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
+        Asked::read(&words).map(|asked| asked.body())
+    };
+    let end = |now| json!({ "end": { "pid": 7, "now": now } });
+    assert_eq!(read(&["end", "7"]), Ok(end(false)));
+    assert_eq!(read(&["end", "7", "--now"]), Ok(end(true)));
+    assert!(
+        read(&["end", "node"])
+            .unwrap_err()
+            .contains("no process id")
+    );
 }
 
 #[tokio::test]
@@ -66,9 +124,7 @@ async fn a_refused_answer_reaches_the_command_as_its_refusal() {
         };
         asked_at(&asking, &asked)
     });
-    let Waited::Asked { ask, .. } = asks.next().await.unwrap() else {
-        panic!("no ask was heard");
-    };
+    let (ask, _) = heard(&asks).await;
     answered(&at, &ask, br#"{"refused":"no"}"#).await.unwrap();
     assert_eq!(command.await.unwrap(), Err("no".to_owned()));
 }
@@ -83,8 +139,13 @@ fn head_asked(at: &Path) -> tokio::task::JoinHandle<Result<String, String>> {
 }
 
 async fn heard(asks: &Asks) -> (String, Vec<u8>) {
-    let Waited::Asked { ask, body } = asks.next().await.unwrap() else {
-        panic!("no ask was heard");
+    heard_beside(asks, &[]).await
+}
+
+async fn heard_beside(asks: &Asks, held: &[String]) -> (String, Vec<u8>) {
+    let heard = asks.next(held).await.unwrap();
+    let Heard::OfProgram(Waited::Asked { ask, body }) = heard else {
+        panic!("no ask of a program was heard");
     };
     (ask, body)
 }
@@ -106,6 +167,26 @@ async fn asks_are_heard_in_the_order_they_were_made_by_a_halo_started_since_too(
         order.push(serde_json::from_slice::<u8>(&body).unwrap());
     }
     assert_eq!(order, (0..ASKS).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn a_caller_that_holds_asks_already_hears_the_first_it_does_not_hold() {
+    let (_dir, at) = mailbox();
+    let mut made = Vec::new();
+    for place in 0..3u8 {
+        let token = after_every_ask(&at).unwrap();
+        written(&at, &token, &json!(place)).unwrap();
+        made.push(token);
+    }
+    let asks = Asks::opened(&at).unwrap();
+    let mut held = Vec::new();
+    for token in &made {
+        let (ask, _) = heard_beside(&asks, &held).await;
+        assert_eq!(&ask, token);
+        held.push(ask);
+    }
+    answered(&at, &made[1], b"{}").await.unwrap();
+    assert_eq!(heard(&asks).await.0, made[0]);
 }
 
 #[tokio::test]
@@ -145,7 +226,7 @@ fn an_ask_in_a_folder_no_keeper_holds_is_refused_before_it_is_made() {
     };
     let refused = asked_at(&at, &asked).unwrap_err();
     assert!(refused.contains("cannot be waited on"), "{refused}");
-    assert_eq!(pending(&at).unwrap(), None);
+    assert_eq!(pending(&at, &[]).unwrap(), None);
 }
 
 #[tokio::test]
@@ -155,12 +236,7 @@ async fn an_ask_that_is_a_link_is_never_read_and_one_beside_it_is() {
     std::os::unix::fs::symlink(&secret, at.join(named("aa", ASK))).unwrap();
     std::fs::write(at.join(named("bb", ASK)), "{}").unwrap();
     let asks = Asks::opened(&at).unwrap();
-    let heard = asks.next().await.unwrap();
-    let beside = Waited::Asked {
-        ask: "bb".to_owned(),
-        body: b"{}".to_vec(),
-    };
-    assert_eq!(heard, beside);
+    assert_eq!(heard(&asks).await, ("bb".to_owned(), b"{}".to_vec()));
     assert!(std::fs::symlink_metadata(at.join(named("aa", ASK))).is_err());
 }
 

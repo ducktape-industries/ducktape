@@ -51,6 +51,11 @@ pub struct Keepalive {
 }
 
 impl Keepalive {
+    pub const CHROMIUM: Keepalive = Keepalive {
+        idle: Duration::from_secs(45),
+        interval: Duration::from_secs(45),
+    };
+
     fn tcp(self) -> socket2::TcpKeepalive {
         socket2::TcpKeepalive::new()
             .with_time(self.idle)

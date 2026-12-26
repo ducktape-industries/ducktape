@@ -87,6 +87,30 @@ fn the_relay_that_served_last_is_dialed_first() {
 }
 
 #[test]
+fn the_relay_that_served_last_serving_again_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut book = Book::open(dir.path());
+    book.add([seat(1, Some("one:1")), seat(2, Some("two:2"))]);
+    book.served(&key(2));
+    std::fs::remove_file(dir.path().join(FILE)).unwrap();
+    book.served(&key(2));
+    assert!(!dir.path().join(FILE).exists());
+    book.served(&key(1));
+    let kept = Book::open(dir.path());
+    assert_eq!(kept.by_last_served(), vec![key(1), key(2)]);
+}
+
+#[test]
+fn the_first_time_the_books_only_relay_serves_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut book = Book::open(dir.path());
+    book.add([seat(1, Some("one:1"))]);
+    std::fs::remove_file(dir.path().join(FILE)).unwrap();
+    book.served(&key(1));
+    assert!(dir.path().join(FILE).exists());
+}
+
+#[test]
 fn an_undecodable_book_starts_empty_and_is_rewritten() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join(FILE), b"not json").unwrap();

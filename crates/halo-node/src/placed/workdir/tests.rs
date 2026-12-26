@@ -17,7 +17,7 @@ fn inside(dir: &Path) -> Reach {
 
 fn read_at(dir: &Path, reach: &Reach, path: &str) -> Result<Contents, Refusal> {
     let ask = WorkdirAsk::Read { path: path.into() };
-    answered(dir, reach, 1, ask).map(|answer| abi::decode(&answer).unwrap())
+    answered(dir, reach, ask).map(|answer| abi::decode(&answer).unwrap())
 }
 
 #[test]
@@ -27,9 +27,21 @@ fn a_path_inside_the_folder_is_written_and_read() {
         path: "a/b.txt".into(),
         bytes: b"hi".to_vec(),
     };
-    answered(dir.path(), &inside(dir.path()), 1, write).unwrap();
+    answered(dir.path(), &inside(dir.path()), write).unwrap();
     let read = read_at(dir.path(), &inside(dir.path()), "./a/b.txt").unwrap();
     assert_eq!(read.bytes, b"hi".to_vec());
+}
+
+#[test]
+fn two_writes_of_one_file_at_once_never_share_the_name_they_are_written_under() {
+    let dir = folder();
+    let path = dir.path().join("a.txt");
+    let (one, other) = (
+        beside_for_one_write(&path).unwrap(),
+        beside_for_one_write(&path).unwrap(),
+    );
+    assert_ne!(one, other);
+    assert_eq!(one.parent(), path.parent());
 }
 
 #[test]
@@ -59,7 +71,7 @@ fn a_link_leading_out_of_the_folder_is_refused_without_shell() {
         path: "out/y".into(),
         bytes: Vec::new(),
     };
-    let refused = answered(dir.path(), &inside(dir.path()), 1, write).unwrap_err();
+    let refused = answered(dir.path(), &inside(dir.path()), write).unwrap_err();
     assert_eq!(refused.reason, reason::UNAUTHORIZED);
     assert!(!away.path().join("y").exists());
 }
@@ -76,7 +88,7 @@ fn a_name_the_operator_set_outside_is_taken_there_and_refused_while_it_leads_now
             path: path.into(),
             bytes: b"kept".to_vec(),
         };
-        answered(dir.path(), &reach, 1, ask)
+        answered(dir.path(), &reach, ask)
     };
     keep("files/a/b").unwrap();
     keep("own/b").unwrap();
@@ -103,12 +115,12 @@ fn a_deleted_file_is_gone_and_deleting_it_again_says_there_was_none() {
     fs::write(dir.path().join("a"), b"a").unwrap();
     let delete = || {
         let ask = WorkdirAsk::Delete { path: "a".into() };
-        abi::decode::<bool>(&answered(dir.path(), &inside(dir.path()), 1, ask).unwrap()).unwrap()
+        abi::decode::<bool>(&answered(dir.path(), &inside(dir.path()), ask).unwrap()).unwrap()
     };
     assert!(delete());
     assert!(!delete());
     let folder = WorkdirAsk::Delete { path: ".".into() };
-    assert!(answered(dir.path(), &inside(dir.path()), 1, folder).is_err());
+    assert!(answered(dir.path(), &inside(dir.path()), folder).is_err());
 }
 
 #[test]
@@ -133,7 +145,7 @@ fn a_walk_of_the_folder_leaves_its_secrets_out() {
         after: None,
         limit: 10,
     };
-    let answer = answered(dir.path(), &inside(dir.path()), 1, walk).unwrap();
+    let answer = answered(dir.path(), &inside(dir.path()), walk).unwrap();
     let walked: Walked = abi::decode(&answer).unwrap();
     let paths: Vec<String> = walked.files.into_iter().map(|found| found.path).collect();
     assert_eq!(paths, vec![dir.path().join("kept").display().to_string()]);
@@ -143,7 +155,7 @@ fn a_walk_of_the_folder_leaves_its_secrets_out() {
 fn the_confined_child_answers_a_plain_ask_in_its_folder_and_refuses_a_scoped_one() {
     let dir = folder();
     let answer_of = |ask: WorkdirAsk| -> Result<Vec<u8>, Refusal> {
-        abi::decode(&child_answer(dir.path(), &abi::encode(&(1u64, ask)))).unwrap()
+        abi::decode(&child_answer(dir.path(), &abi::encode(&ask))).unwrap()
     };
     let write = WorkdirAsk::Write {
         path: "a.txt".into(),

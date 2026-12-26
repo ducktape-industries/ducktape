@@ -126,8 +126,8 @@ impl Drop for Members {
 
 impl Members {
     pub fn through(halo: &Halo, dir: &Path) -> std::io::Result<Members> {
-        let socket = dir.join(SOCKET);
-        let tunnel = Tunnel::bind(&socket, Class::Member)?;
+        let tunnel = Tunnel::bind(&dir.join(SOCKET), Class::Member)?;
+        let socket = tunnel.path().to_owned();
         let (order, dialing) = watch::channel(Vec::new());
         let order = Arc::new(order);
         let (linking, linked) = watch::channel(Vec::new());
@@ -181,8 +181,9 @@ impl Members {
 
     pub fn ask(&self, way: &Way) -> std::io::Result<Ask> {
         let nth = self.asks.fetch_add(1, Ordering::Relaxed);
-        let socket = self.dir.join(format!("ask-{nth}.sock"));
-        let tunnel = Tunnel::bind(&socket, Class::Member)?;
+        let at = self.dir.join(format!("ask-{nth}.sock"));
+        let tunnel = Tunnel::bind(&at, Class::Member)?;
+        let socket = tunnel.path().to_owned();
         let (telling, unopened) = watch::channel(None);
         let guide = ToOne {
             member: way.member.clone(),

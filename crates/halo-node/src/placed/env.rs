@@ -45,6 +45,7 @@ pub(crate) struct Located {
 pub(crate) struct Made {
     located: Located,
     how: How,
+    node: Option<Node>,
 }
 
 enum How {
@@ -211,7 +212,11 @@ pub(crate) async fn made(
         Isolation::Folder => How::Folder,
         Isolation::Full { connect } => How::Full(full(&located, connect, ready, talk).await?),
     };
-    Ok(Made { located, how })
+    Ok(Made {
+        located,
+        how,
+        node: talk.own_api.node(None),
+    })
 }
 
 async fn full(
@@ -511,12 +516,19 @@ impl Made {
             return Err(invalid("a command names its program first".into()));
         };
         let (folder, program) = (&self.located.folder, Path::new(program));
-        let command = match &self.how {
+        let mut command = match &self.how {
             How::Unconfined => unconfined(folder, program, args),
             How::Folder => confined(&self.located.rules, folder, program, args)?,
             How::Full(_) => return Ok(None),
         };
+        self.told_its_node(&mut command);
         Ok(Some(command))
+    }
+
+    fn told_its_node(&self, command: &mut Command) {
+        if let Some(node) = &self.node {
+            command.env(backend::NODE, node.url());
+        }
     }
 
     pub(crate) fn keeper(
@@ -532,6 +544,7 @@ impl Made {
             How::Unconfined => {
                 let mut keeper = std::process::Command::new(image);
                 keeper.current_dir(folder);
+                self.told_its_node(&mut keeper);
                 if let Some(asking) = asking {
                     asking.told(&mut keeper);
                 }
@@ -544,6 +557,7 @@ impl Made {
             How::Folder => {
                 let image_command = std::process::Command::new(image);
                 let mut keeper = commanded::<&str>(Ok(image_command), folder, &[])?;
+                self.told_its_node(&mut keeper);
                 let within = Within {
                     read: self.located.rules.read.clone(),
                     write: self.located.rules.write.clone(),

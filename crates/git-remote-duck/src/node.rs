@@ -3,9 +3,8 @@
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
 
 use crate::Failure;
 use abi::chain::{Layer, Preconfirm, Tip};
@@ -19,18 +18,22 @@ use node_client::wire::{Change, Served};
 use node_client::{Client, Keepalive, Upload};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde_json::json;
 
 const CLIENT: &str = concat!("git-remote-duck/", env!("CARGO_PKG_VERSION"));
 
-const KEEPALIVE: Keepalive = Keepalive {
-    idle: Duration::from_secs(45),
-    interval: Duration::from_secs(45),
-};
+/// Who a push acts as: the account of the node's key, or the one a workspace command works for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Acts {
+    ByKey,
+    ThroughWorkspace,
+}
 
 #[derive(Clone)]
 pub struct Node {
     client: Client,
     key: Arc<dyn Signer>,
+    acts: Acts,
     network: String,
 
     identity: String,
@@ -45,6 +48,14 @@ impl Node {
     pub async fn of(chain: &ducklink::ChainId, key: Arc<dyn Signer>) -> Result<Node, String> {
         let (client, status) = crate::chain::node_of(chain).await?;
         Node::at(client, status, key)
+    }
+
+    pub async fn through_workspace(chain: &ducklink::ChainId) -> Result<Node, String> {
+        let node = Node::of(chain, reader_key()).await?;
+        Ok(Node {
+            acts: Acts::ThroughWorkspace,
+            ..node
+        })
     }
 
     fn at(
@@ -65,6 +76,7 @@ impl Node {
             forge: status.roles.get(abi::role::FORGE).cloned(),
             client,
             key,
+            acts: Acts::ByKey,
             anchor: Arc::new(Mutex::new(status.anchor())),
             network: status.network,
             schemas: ducktape_home::root().map_err(|error| error.to_string())?,
@@ -97,6 +109,10 @@ impl Node {
 
     pub fn key(&self) -> Vec<u8> {
         self.key.public_key()
+    }
+
+    pub fn signs(&self) -> bool {
+        self.acts == Acts::ByKey
     }
 
     pub fn signer(&self) -> &dyn Signer {
@@ -207,23 +223,35 @@ impl Node {
         let id = entry.id;
         let mut file = tempfile::NamedTempFile::new().map_err(host_failure)?;
         file.write_all(body).map_err(host_failure)?;
+        let bundle = match self.acts {
+            Acts::ByKey => self.put_by_key(kind, entry, file.path()).await?,
+            Acts::ThroughWorkspace => crate::workspace::put(kind, file.path())?,
+        };
+        self.client
+            .held(&self.blobs, bundle, &self.key)
+            .await
+            .map_err(failure)?;
+        Ok(Kept { id, bundle })
+    }
+
+    async fn put_by_key(
+        &self,
+        kind: &str,
+        entry: blob::contract::Entry,
+        path: &Path,
+    ) -> Result<u64, Failure> {
         let put = blob::contract::Op::Put { blobs: vec![entry] };
         let frame = self.frame(&self.blobs, abi::encode(&put)).await?;
         let upload = Upload {
             kind: kind.to_owned(),
-            path: file.path().to_path_buf(),
+            path: path.to_path_buf(),
         };
         let (_, receipt) = self
             .client
             .land_blobs(&frame, vec![upload])
             .await
             .map_err(failure)?;
-        let bundle: u64 = abi::decode(&applied(receipt.outcome)?).map_err(Failure::Refused)?;
-        self.client
-            .held(&self.blobs, bundle, &self.key)
-            .await
-            .map_err(failure)?;
-        Ok(Kept { id, bundle })
+        abi::decode(&applied(receipt.outcome)?).map_err(Failure::Refused)
     }
 
     pub async fn release(&self, kind: &str, bundle: u64) -> Result<(), Failure> {
@@ -232,6 +260,10 @@ impl Node {
             to: bundle + 1,
             kind: kind.to_owned(),
         };
+        if !self.signs() {
+            let release = json!({ "release": { "from": bundle, "to": bundle + 1, "kind": kind } });
+            return crate::workspace::called(&self.blobs, &release).map(|_| ());
+        }
         let frame = self.frame(&self.blobs, abi::encode(&release)).await?;
         let sent = self.client.submit(frame.encode(), Preconfirm::Off).await;
         sent.map(|_| ()).map_err(failure)
@@ -260,6 +292,11 @@ impl Node {
     }
 
     async fn landed(&self, program: &str, payload: Vec<u8>) -> Result<(u64, Vec<u8>), Failure> {
+        if !self.signs() {
+            let why =
+                "a workspace command pushes only where forge takes a push in runs (`Receive`)";
+            return Err(Failure::Host(why.to_owned()));
+        }
         let frame = self.frame(program, payload).await?;
         let (height, receipt) = self.client.land(&frame).await.map_err(failure)?;
         Ok((height, applied(receipt.outcome)?))
@@ -269,13 +306,20 @@ impl Node {
     where
         R: DeserializeOwned,
     {
+        let read = |returned| {
+            serde_json::from_value(returned)
+                .map_err(|error| Failure::Host(format!("what program {program} returned: {error}")))
+        };
+        if !self.signs() {
+            let returned = read(crate::workspace::called(program, &spoken(op)?)?)?;
+            let height = self.client.status().await.map_err(failure)?.height;
+            return Ok((height, returned));
+        }
         let payload = self.encoded(program, op).await?;
         let (height, output) = self.landed(program, payload.clone()).await?;
         let interface = self.interface(program).await?;
         let mut answer = interface.returned(program, &payload, &output);
-        let returned = serde_json::from_value(answer["returned"].take())
-            .map_err(|error| Failure::Host(format!("what program {program} returned: {error}")))?;
-        Ok((height, returned))
+        Ok((height, read(answer["returned"].take())?))
     }
 
     pub async fn takes(&self, program: &str, op: &impl Serialize) -> Result<bool, Failure> {
@@ -313,7 +357,8 @@ impl Streamed {
 
 pub fn client(base: impl Into<String>) -> Result<Client, String> {
     let http = reqwest::Client::builder().user_agent(CLIENT);
-    Client::using(http, base, KEEPALIVE).map_err(|error| format!("an HTTP client: {error}"))
+    Client::using(http, base, Keepalive::CHROMIUM)
+        .map_err(|error| format!("an HTTP client: {error}"))
 }
 
 fn spoken(value: &impl Serialize) -> Result<serde_json::Value, Failure> {
@@ -539,6 +584,7 @@ mod tests {
         Node {
             client: Client::new(base),
             key: reader_key(),
+            acts: Acts::ByKey,
             network: "network".into(),
             identity: "identity".into(),
             blobs: "blobs".into(),

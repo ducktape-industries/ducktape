@@ -320,7 +320,9 @@ fn a_seed_is_taken_a_page_and_a_batch_at_a_time_however_much_it_holds() {
     let largest_row = sizes.max().unwrap();
     let bound = 1 << 10;
     let (db, _) = spanned(&root.path().join("seeded")).unwrap();
-    let seeded = seeded(&db, seed(1, whole.clone()), bound).unwrap();
+    let seeded = seeded(&db, seed(1, whole.clone()), bound, || false)
+        .unwrap()
+        .unwrap();
     assert_eq!(seeded.span, Indexed { from: 1, height: 1 });
     assert_eq!(seeded.rows, u64::from(frames) + 1);
     assert!(
@@ -353,7 +355,7 @@ fn a_seeding_cut_between_batches_is_taken_again_and_leaves_no_row_behind() {
             (whole.rows)(scan)
         }),
     };
-    assert!(seeded(&db, cut, 1).is_err());
+    assert!(seeded(&db, cut, 1, || false).is_err());
     assert!(db.iter(None, None, false).unwrap().next().is_some());
     db.flush().unwrap();
     drop(db);
@@ -362,6 +364,19 @@ fn a_seeding_cut_between_batches_is_taken_again_and_leaves_no_row_behind() {
     let index = opened(&dir, move || Ok(seed(4, taken))).unwrap();
     assert_eq!(indexed_to(&index, 4), Indexed { from: 1, height: 4 });
     assert_eq!(rows_of(&index), whole);
+}
+
+#[test]
+fn a_seeding_stops_at_its_next_page_once_its_node_closes_and_leaves_no_span() {
+    let root = tempfile::tempdir().unwrap();
+    let whole = rows_of(&fed(&root.path().join("whole"), chain()));
+    let (db, _) = spanned(&root.path().join("seeded")).unwrap();
+    let pages = std::cell::Cell::new(0);
+    let closes_after_a_page = || pages.replace(pages.get() + 1) > 0;
+    let cut = seeded(&db, seed(4, whole), 1, closes_after_a_page).unwrap();
+    assert!(cut.is_none());
+    assert!(db.iter(None, None, false).unwrap().next().is_some());
+    assert_eq!(span_at(&db, &db.snapshot()).unwrap(), None);
 }
 
 #[test]

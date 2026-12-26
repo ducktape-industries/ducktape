@@ -144,7 +144,7 @@ async fn a_command_kept_here_is_found_again_by_a_halo_started_since_and_stopped_
     assert!(numbered > 7, "a new command is numbered past the kept ones");
     let told = Told::default();
     for scope in [Some(dir.path()), Some(Path::new("/w/22"))] {
-        let refused = processes.next("workspace", found.id, Some(0), scope, &told);
+        let refused = processes.next("workspace", awaited(found.id, Some(0)), scope, &told);
         assert_eq!(refused.await.unwrap_err().reason, reason::NOT_FOUND);
         let stopped = processes.stop("workspace", found.id, scope, &told);
         assert!(stopped.await.is_none());
@@ -156,7 +156,7 @@ async fn a_command_kept_here_is_found_again_by_a_halo_started_since_and_stopped_
     processes.let_go_told(told);
     assert!(!dir.path().join(KEPT).join("7").exists());
     let told = Told::default();
-    let gone = processes.next("workspace", found.id, Some(0), None, &told);
+    let gone = processes.next("workspace", awaited(found.id, Some(0)), None, &told);
     assert_eq!(gone.await.unwrap_err().reason, reason::NOT_FOUND);
 }
 
@@ -171,7 +171,7 @@ async fn an_unnamed_command_that_ends_answers_its_output_and_errors_apart_and_le
         .await
         .unwrap();
     let told = Told::default();
-    let waited = processes.next("workspace", 3, None, None, &told);
+    let waited = processes.next("workspace", awaited(3, None), None, &told);
     let waited = waited.await.unwrap();
     keeper.join().unwrap();
     let ended = Ended {
@@ -201,7 +201,7 @@ async fn an_end_answered_to_an_ask_its_program_was_not_handed_is_answered_again(
     let mut answers = Vec::new();
     for id in [3, 4] {
         let unhanded = Told::default();
-        let waited = processes.next("workspace", id, None, None, &unhanded);
+        let waited = processes.next("workspace", awaited(id, None), None, &unhanded);
         answers.push(waited.await.unwrap());
     }
     assert!(processes.commands().free("workspace", "9-1").is_err());
@@ -210,7 +210,7 @@ async fn an_end_answered_to_an_ask_its_program_was_not_handed_is_answered_again(
     let run = Told::default();
     for (id, answer) in [3, 4].into_iter().zip(answers) {
         let told = Told::default();
-        let waited = processes.next("workspace", id, None, None, &told);
+        let waited = processes.next("workspace", awaited(id, None), None, &told);
         assert_eq!(waited.await.unwrap(), answer);
         processes.handed(told, &run);
     }
@@ -435,7 +435,7 @@ async fn a_named_commands_end_is_told_to_each_that_asks_and_outlives_a_start_onc
         assert_eq!(held.await.unwrap().map(|held| held.id), Some(3));
         let told = Told::default();
         for _ in 0..2 {
-            let waited = processes.next("workspace", 3, None, None, &told);
+            let waited = processes.next("workspace", awaited(3, None), None, &told);
             assert_eq!(waited.await.unwrap(), ended);
         }
         assert!(
@@ -683,7 +683,7 @@ async fn a_command_found_again_hears_the_ask_left_in_its_asks_folder() {
         .await
         .unwrap();
     let heard = processes
-        .next("workspace", 8, None, None, &Told::default())
+        .next("workspace", awaited(8, None), None, &Told::default())
         .await
         .unwrap();
     let asked = Waited::Asked {
@@ -695,6 +695,51 @@ async fn a_command_found_again_hears_the_ask_left_in_its_asks_folder() {
     let stopped = processes.stop("workspace", 8, None, &told);
     assert!(stopped.await.unwrap().stopped);
     keeper.join().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_command_hears_what_those_the_halo_no_longer_runs_left_and_nothing_of_one_it_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("21");
+    let folder = command_folder(dir.path(), 8, None);
+    let at = folder.join("asks");
+    asks::folder_made(&at).unwrap();
+    let record = Record {
+        id: 8,
+        name: None,
+        scope: Some(home.clone()),
+        log: None,
+        asks: Some(at.clone()),
+    };
+    recorded_as(&folder, &record).unwrap();
+    let _handed = keep::handed(&folder).unwrap();
+    let _running = asks::heard_while_running(&folder).unwrap();
+    let processes = Processes::new(ready(), None);
+    let found = processes.commands_found("workspace", 1, dir.path()).await;
+    found.unwrap();
+    let mut started = [7, 8].map(|id: u64| {
+        let asks = dir.path().join(KEPT).join(id.to_string()).join("asks");
+        let mut sleeper = std::process::Command::new("sleep");
+        sleeper.arg("600").env("HOME", &home).env_remove("TMPDIR");
+        sleeper.env("DUCKTAPE_WORKSPACE", asks).spawn().unwrap()
+    });
+    let words = ["left".to_owned()];
+    let asking = tokio::task::spawn_blocking(move || asks::told(&at, &words));
+    let told = Told::default();
+    let left = tokio::select! {
+        left = asking => left.unwrap().unwrap(),
+        waited = processes.next("workspace", awaited(8, None), Some(&home), &told) => {
+            panic!("its program heard {waited:?}")
+        }
+    };
+    let left: serde_json::Value = serde_json::from_str(&left).unwrap();
+    let its = serde_json::json!({ "pid": started[0].id(), "command": "sleep 600" });
+    assert_eq!(left, serde_json::json!({ "left": [its] }));
+    for sleeper in &mut started {
+        sleeper.kill().unwrap();
+        sleeper.wait().unwrap();
+    }
 }
 
 #[test]
@@ -807,6 +852,12 @@ fn process_takes_names_each_ask_this_halo_answers_and_not_the_retired_confined_o
             env: an_env(),
             id: 1,
         },
+        ProcessAsk::NextBeside {
+            env: an_env(),
+            id: 1,
+            every_ms: None,
+            held: vec!["a".into()],
+        },
     ];
     let tags: Vec<u8> = asks.iter().map(|ask| abi::encode(ask)[0]).collect();
     assert_eq!(tags, TAKES);
@@ -858,10 +909,7 @@ fn an_old_shell_ask_is_read_as_the_env_it_meant_and_a_new_one_as_it_says() {
         id: 7,
         every_ms: None,
     };
-    let waited = Verb::Next {
-        id: 7,
-        every_ms: None,
-    };
+    let waited = Verb::Next(awaited(7, None));
     assert_eq!(asked_as(next), in_env(an_env(), waited));
     assert_eq!(
         asked_as(ProcessAsk::Stop { id: 7 }),

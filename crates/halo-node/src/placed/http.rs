@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use abi::role::halo::http;
 use abi::{Refusal, reason};
+use node_client::Keepalive;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::redirect;
 use url::Url;
@@ -211,7 +212,6 @@ fn method(method: &http::Method) -> Result<reqwest::Method, Refusal> {
     Ok(known)
 }
 
-const KEEPALIVE: Duration = Duration::from_secs(45);
 const HTTP2_PING_AFTER_SILENCE: Duration = Duration::from_secs(30);
 const HTTP2_PING_ANSWERED_WITHIN: Duration = Duration::from_secs(15);
 
@@ -220,8 +220,8 @@ fn builder(beyond: Beyond) -> reqwest::ClientBuilder {
         .redirect(redirect::Policy::none())
         .no_proxy()
         .dns_resolver(Arc::new(beyond))
-        .tcp_keepalive(KEEPALIVE)
-        .tcp_keepalive_interval(KEEPALIVE)
+        .tcp_keepalive(Keepalive::CHROMIUM.idle)
+        .tcp_keepalive_interval(Keepalive::CHROMIUM.interval)
         .tcp_keepalive_retries(None::<u32>)
         .http2_keep_alive_interval(HTTP2_PING_AFTER_SILENCE)
         .http2_keep_alive_timeout(HTTP2_PING_ANSWERED_WITHIN);

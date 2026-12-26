@@ -588,6 +588,11 @@ async fn finished(
             "this run builds from nothing; lines emptied to make the disk room for it: {emptied}"
         ));
     }
+    for named in backend::toolchains_told_no_cache(&machine, &steps.steps) {
+        let _ = log.line(&format!(
+            "the toolchain {named} holds no `env` file, so its tools keep nothing in this run's cache"
+        ));
+    }
     let tree = tree_of(leased.as_deref().unwrap_or_default(), &dir);
     let (bwrap, pasta) = (backend::on_path("bwrap"), backend::on_path("pasta"));
     let resolv = pasta.as_ref().map(|_| {

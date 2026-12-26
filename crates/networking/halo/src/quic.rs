@@ -375,6 +375,12 @@ fn server(
     Ok(server)
 }
 
+fn give_room_for_one_links_window(socket: &std::net::UdpSocket) {
+    socket2::SockRef::from(socket)
+        .set_recv_buffer_size(SEND_WINDOW as usize)
+        .ok();
+}
+
 fn listening(
     udp: Udp,
     server: quinn::ServerConfig,
@@ -382,10 +388,11 @@ fn listening(
     let runtime = quinn::default_runtime()
         .ok_or_else(|| std::io::Error::other("halo runs QUIC on no async runtime"))?;
     let (socket, routes) = match udp {
-        Udp::Bound(socket) => (
-            runtime.wrap_udp_socket(socket)?,
-            Arc::new(System) as Arc<dyn Routes>,
-        ),
+        Udp::Bound(socket) => {
+            give_room_for_one_links_window(&socket);
+            let socket = runtime.wrap_udp_socket(socket)?;
+            (socket, Arc::new(System) as Arc<dyn Routes>)
+        }
         Udp::Abstract(socket, routes) => (socket, routes),
     };
     let endpoint = quinn::Endpoint::new_with_abstract_socket(

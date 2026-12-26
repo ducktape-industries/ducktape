@@ -128,6 +128,10 @@ impl Peering {
         }
     }
 
+    pub async fn hang_up(&self) {
+        self.links.hang_up().await;
+    }
+
     pub fn connected(&self) -> Vec<Linked> {
         self.links.connected()
     }
@@ -210,15 +214,12 @@ impl Halo {
         })
     }
 
+    pub async fn hang_up(&self) {
+        self.links.hang_up().await;
+    }
+
     pub async fn stopped(self) {
-        let endpoints = self.links.endpoints();
-        drop(self);
-        for endpoint in &endpoints {
-            endpoint.close(0u32.into(), b"halo stopped");
-        }
-        for endpoint in &endpoints {
-            endpoint.wait_idle().await;
-        }
+        self.hang_up().await;
     }
 
     pub fn seat(&self, seats: impl IntoIterator<Item = Seat>) {

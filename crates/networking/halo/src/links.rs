@@ -40,6 +40,7 @@ use crate::transport::{Ends, Error, Transport};
 use crate::{Admission, LaneId, UNNUMBERED, Verdict};
 
 const REPLACED: &[u8] = b"direct";
+const HALO_STOPPED: &[u8] = b"halo stopped";
 const INBOUND: NonZeroUsize = NonZeroUsize::new(256).expect("nonzero");
 const DATAGRAMS: NonZeroUsize = NonZeroUsize::new(1024).expect("nonzero");
 
@@ -1298,8 +1299,11 @@ impl Links {
         &self.connections
     }
 
-    pub(crate) fn endpoints(&self) -> Vec<quinn::Endpoint> {
-        self.quic.endpoints()
+    pub(crate) async fn hang_up(&self) {
+        self.quic.close(HALO_STOPPED);
+        for endpoint in self.quic.endpoints() {
+            endpoint.wait_idle().await;
+        }
     }
 
     pub fn link_changes(&self, key: &PublicKey) -> watch::Receiver<()> {
@@ -2233,7 +2237,7 @@ impl Links {
 
 impl Drop for Links {
     fn drop(&mut self) {
-        self.quic.close(b"halo stopped");
+        self.quic.close(HALO_STOPPED);
         self.relearn.notify_one();
     }
 }
@@ -3550,6 +3554,23 @@ mod tests {
             here.unlink(&far);
             told_lost.ended().await;
             drop(kept);
+        });
+    }
+
+    #[test]
+    fn a_halo_that_hangs_up_tells_each_peer_it_stopped_and_links_to_none_after() {
+        runtime::Runner::default().start(|context| async move {
+            let near = PrivateKey::from_seed(1).public_key();
+            let far = PrivateKey::from_seed(2).public_key();
+            let here = started(&context.child("here"), 1, vec![seat(far.clone(), 1)]);
+            let there = started(&context.child("there"), 2, vec![seat(near, 1)]);
+            let link = dialed(&here, &far, &there).await;
+            there.hang_up().await;
+            let quinn::ConnectionError::ApplicationClosed(close) = link.closed().await else {
+                panic!("the peer hears the close, not a silence");
+            };
+            assert_eq!(close.reason, HALO_STOPPED);
+            assert!(there.quic.dial(&far, at(&here)).await.is_err());
         });
     }
 

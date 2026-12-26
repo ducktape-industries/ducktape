@@ -240,6 +240,30 @@ fn commits_handles_clock_skew_between_have_and_want() {
     assert_eq!(commits(&store, &[new], &[mid], 100).unwrap(), vec![new]);
 }
 
+#[test]
+fn commits_of_one_second_are_told_apart_by_their_parents_not_their_names() {
+    for named in 0..32 {
+        let mut store = MemoryObjects::new(Hash::Sha1);
+        let t = file_tree(&mut store, &[("f", "x\n")]);
+        let mut made = |parents: &[Oid], what: &str| {
+            commit(&mut store, t, parents, 100, &format!("{what} {named}"))
+        };
+        let base = made(&[], "base");
+        let first = made(&[base], "first");
+        let second = made(&[first], "second");
+        let topic = made(&[base], "topic");
+        let topped = made(&[topic], "topped");
+        assert_eq!(
+            commits(&store, &[topped], &[second], 100).unwrap(),
+            vec![topped, topic]
+        );
+        assert_eq!(
+            commits(&store, &[second], &[], 100).unwrap(),
+            vec![second, first, base]
+        );
+    }
+}
+
 fn listed_in(store: &MemoryObjects, wants: &[Oid], haves: &[Oid]) -> BTreeSet<Oid> {
     paged(store, wants, haves, usize::MAX).0
 }

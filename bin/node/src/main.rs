@@ -2477,7 +2477,10 @@ fn set_up_first(
     };
     let kept = http.try_clone().sentence()?;
     let ink = Ink::of_stdout();
-    let address = format!("http://{}", http.local_addr().sentence()?);
+    let address = format!(
+        "http://{}",
+        reached_from_another_computer(http.local_addr().sentence()?)
+    );
     let settings = workspace.settings().sentence()?;
     let log = flags.log.clone().or(settings.log);
     let log = log.unwrap_or_else(|| noded::DEFAULT_LOG.to_string());
@@ -2556,13 +2559,30 @@ impl Ink {
     }
 }
 
+fn reached_from_another_computer(bound: SocketAddr) -> SocketAddr {
+    if !bound.ip().is_unspecified() {
+        return bound;
+    }
+    let ip = [("0.0.0.0:0", "192.0.2.1:9"), ("[::]:0", "[2001:db8::1]:9")]
+        .into_iter()
+        .find_map(|(from, toward)| {
+            let socket = std::net::UdpSocket::bind(from).ok()?;
+            socket.connect(toward).ok()?;
+            Some(socket.local_addr().ok()?.ip())
+        });
+    SocketAddr::new(
+        ip.unwrap_or(std::net::Ipv4Addr::LOCALHOST.into()),
+        bound.port(),
+    )
+}
+
 fn waiting_to_be_set_up(ink: &Ink, address: &str, code: &str) -> String {
     let opened = format!(
         "  {}     {}\n\n  {}\n  {}\n",
         ink.dim("Open"),
         ink.bold(&format!("{address}/#setup={code}")),
         "Open the link in a browser, or in the Ducktape app choose",
-        "Connect → Set up a new node and enter the address and the code.",
+        "Set up a new node → Another computer and enter the address and the code.",
     );
     format!(
         "\n  {}\n\n  {}  {}\n  {}     {}\n{opened}  {}\n\n",
@@ -2900,6 +2920,17 @@ mod tests {
         Settings, Verb, VoteVerb, WalletVerb, client, halo_bound, op_bytes, set_up_here,
         withdrawal,
     };
+
+    #[test]
+    fn a_node_on_every_interface_shows_an_address_another_computer_can_type() {
+        for bound in ["0.0.0.0:9100", "[::]:9100"] {
+            let shown = super::reached_from_another_computer(bound.parse().unwrap());
+            assert_eq!(shown.port(), 9100);
+            assert!(!shown.ip().is_unspecified());
+        }
+        let named = "10.0.0.7:9100".parse().unwrap();
+        assert_eq!(super::reached_from_another_computer(named), named);
+    }
 
     #[test]
     fn every_command_names_a_node_that_is_not_running_and_what_starts_it() {

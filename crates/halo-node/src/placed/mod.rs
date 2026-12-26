@@ -671,8 +671,8 @@ impl Host {
             };
             if let Some(replaced) = self.running.left(&program) {
                 replaced.retire(&handing).await;
-                placed.reconcile_lanes();
             }
+            placed.reconcile_lanes();
             if let Some(arrivals) = arrivals {
                 run::serve_lanes(&self.served, &placed, arrivals);
             }
@@ -972,7 +972,7 @@ impl Host {
         let granted_lanes = placement.grants.contains(&Capability::Lane);
         let (lanes, arrivals) = match granted_lanes {
             true => {
-                let (lanes, arrivals) = Lanes::bind(
+                let (lanes, arrivals) = Lanes::unbound(
                     self.served.plane.clone(),
                     lane::peer_through(&self.served.peering),
                     &placement.program,

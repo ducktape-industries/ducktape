@@ -28,7 +28,10 @@ pub fn run(url: &str) -> Result<(), String> {
         match line.trim_end() {
             "capabilities" => say(&mut output, b"connect\n\n")?,
             "connect git-receive-pack" => {
-                let node = runtime.block_on(Node::of(&remote.chain, git_key(&remote.chain)?))?;
+                let node = match crate::workspace::runs_here() {
+                    true => runtime.block_on(Node::through_workspace(&remote.chain))?,
+                    false => runtime.block_on(Node::of(&remote.chain, git_key(&remote.chain)?))?,
+                };
                 say(&mut output, b"\n")?;
                 return crate::push::receive_pack(
                     &runtime,

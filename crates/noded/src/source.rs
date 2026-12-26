@@ -18,11 +18,6 @@ use tokio::sync::watch;
 use crate::exchange::held_past;
 use crate::{Client, Error, Result, Workspace};
 
-const KEEPALIVE: Keepalive = Keepalive {
-    idle: std::time::Duration::from_secs(45),
-    interval: std::time::Duration::from_secs(45),
-};
-
 #[derive(Clone)]
 pub(crate) struct Source {
     members: Arc<Members>,
@@ -39,7 +34,7 @@ impl Source {
             Some(Kept::Member(_)) | None => None,
         };
         let joined_at = joined_at
-            .map(|base| Client::using(reqwest::Client::builder(), base, KEEPALIVE))
+            .map(|base| Client::using(reqwest::Client::builder(), base, Keepalive::CHROMIUM))
             .transpose()?
             .map(|client| client.asking_as(key.clone()));
         let members = Members::through(halo, workspace.dir())?;

@@ -329,18 +329,17 @@ fn served(
             web,
             reach,
             crate::Doors::default(),
+            stopped,
         );
-        tokio::select! {
-            ran = running => match ran {
-                Err(crate::Error::Outdated) => {
-                    match adopted::become_in_place(&home, Role::Halo, &kept, hold, node_home::was_asked) {
-                        Stayed::Asked => Ok(()),
-                        Stayed::Failed(why) => Err(Ended::Failed(why)),
-                    }
+        match running.await {
+            Err(crate::Error::Outdated) => {
+                match adopted::become_in_place(&home, Role::Halo, &kept, hold, node_home::was_asked)
+                {
+                    Stayed::Asked => Ok(()),
+                    Stayed::Failed(why) => Err(Ended::Failed(why)),
                 }
-                ran => ran.map_err(Ended::from),
-            },
-            () = stopped => Ok(()),
+            }
+            ran => ran.map_err(Ended::from),
         }
     })
 }

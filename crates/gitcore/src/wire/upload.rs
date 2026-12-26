@@ -163,18 +163,22 @@ fn parse_fetch(args: &[&[u8]], hash: Hash) -> Result<Fetch> {
                     command.deepen = Some(depth_of(depth)?);
                     continue;
                 }
-                let unsupported = other.starts_with(b"deepen")
-                    || other.starts_with(b"filter ")
-                    || other.starts_with(b"want-ref ")
-                    || other.starts_with(b"packfile-uris");
-                if unsupported {
-                    return Err(Error::Unsupported);
-                }
-                return Err(Error::BadRequest);
+                return Err(refused_option(other));
             }
         }
     }
     Ok(command)
+}
+
+fn refused_option(arg: &[u8]) -> Error {
+    let named: Vec<u8> = (arg.iter().copied())
+        .take_while(|byte| *byte != b' ')
+        .collect();
+    match named.as_slice() {
+        b"deepen-since" | b"deepen-not" | b"deepen-relative" | b"filter" | b"want-ref"
+        | b"packfile-uris" => Error::FetchUnserved(String::from_utf8_lossy(&named).into_owned()),
+        _ => Error::BadRequest,
+    }
 }
 
 // `deepen <n>`: git takes no depth below 1.

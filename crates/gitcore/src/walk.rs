@@ -208,9 +208,20 @@ struct Frontier<'a, S: ?Sized> {
     marks: BTreeMap<Oid, Mark>,
     queue: BinaryHeap<(i64, Reverse<Oid>)>,
     pending_interesting: usize,
+    oldest_listed: Option<i64>,
 }
 
 impl<S: Objects + ?Sized> Frontier<'_, S> {
+    fn queued_may_change_the_list(&self) -> bool {
+        if self.pending_interesting > 0 {
+            return true;
+        }
+        let (Some((time, _)), Some(oldest)) = (self.queue.peek(), self.oldest_listed) else {
+            return false;
+        };
+        *time >= oldest
+    }
+
     fn enqueue(&mut self, id: Oid, uninteresting: bool) -> Result<()> {
         let side = &mut self.enqueued[usize::from(uninteresting)];
         if *side >= self.cap {
@@ -270,6 +281,7 @@ pub fn commits<S: Objects + ?Sized>(
         marks: BTreeMap::new(),
         queue: BinaryHeap::new(),
         pending_interesting: 0,
+        oldest_listed: None,
     };
     for stop in stop_at {
         frontier.mark_uninteresting(*stop)?;
@@ -280,8 +292,8 @@ pub fn commits<S: Objects + ?Sized>(
             frontier.enqueue(*tip, false)?;
         }
     }
-    while frontier.pending_interesting > 0 {
-        let Some((_, Reverse(id))) = frontier.queue.pop() else {
+    while frontier.queued_may_change_the_list() {
+        let Some((time, Reverse(id))) = frontier.queue.pop() else {
             break;
         };
         let (uninteresting, parents) = {
@@ -296,6 +308,10 @@ pub fn commits<S: Objects + ?Sized>(
             continue;
         }
         frontier.pending_interesting -= 1;
+        let oldest = frontier
+            .oldest_listed
+            .map_or(time, |oldest| oldest.min(time));
+        frontier.oldest_listed = Some(oldest);
         for parent in parents {
             let known = frontier.marks.contains_key(&parent);
             if !known {
@@ -303,14 +319,40 @@ pub fn commits<S: Objects + ?Sized>(
             }
         }
     }
-    let mut found: Vec<(Reverse<i64>, Oid)> = frontier
-        .marks
-        .iter()
-        .filter(|(_, mark)| mark.popped && !mark.uninteresting)
-        .map(|(id, mark)| (Reverse(mark.time), *id))
+    let mut found = frontier.marks;
+    found.retain(|_, mark| mark.popped && !mark.uninteresting);
+    Ok(newest_first_and_each_before_its_parents(&found))
+}
+
+fn newest_first_and_each_before_its_parents(found: &BTreeMap<Oid, Mark>) -> Vec<Oid> {
+    let mut children: BTreeMap<Oid, usize> = BTreeMap::new();
+    for parent in found.values().flat_map(|mark| &mark.parents) {
+        *children.entry(*parent).or_default() += 1;
+    }
+    let mut ready: BinaryHeap<(i64, Reverse<Oid>)> = (found.iter())
+        .filter(|(id, _)| !children.contains_key(*id))
+        .map(|(id, mark)| (mark.time, Reverse(*id)))
         .collect();
-    found.sort();
-    Ok(found.into_iter().map(|(_, id)| id).collect())
+    let mut listed = Vec::with_capacity(found.len());
+    while let Some((_, Reverse(id))) = ready.pop() {
+        listed.push(id);
+        let Some(mark) = found.get(&id) else {
+            continue;
+        };
+        for parent in &mark.parents {
+            let Some(left) = children.get_mut(parent) else {
+                continue;
+            };
+            *left -= 1;
+            if *left > 0 {
+                continue;
+            }
+            if let Some(mark) = found.get(parent) {
+                ready.push((mark.time, Reverse(*parent)));
+            }
+        }
+    }
+    listed
 }
 
 pub fn newest<S: Objects + ?Sized>(

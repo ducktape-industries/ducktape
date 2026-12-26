@@ -236,7 +236,7 @@ impl<T: Transport> Drop for Lanes<T> {
 }
 
 impl<T: Transport> Lanes<T> {
-    pub(crate) fn bind(
+    pub(crate) fn unbound(
         plane: Plane<T>,
         peer: Peer,
         program: &str,
@@ -262,7 +262,6 @@ impl<T: Transport> Lanes<T> {
             shared,
             doors,
         };
-        lanes.reconcile();
         (lanes, arrived)
     }
 

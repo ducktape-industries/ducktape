@@ -379,6 +379,7 @@ async fn served<E: Context>(daemon: Arc<Daemon<E>>, ready: Ready) -> Served {
         node_home::Web::unnamed(),
         Arc::new(|_| {}),
         daemon.doors.clone(),
+        std::future::pending(),
     );
     followed(serving, registration, &halo, &daemon.node_halo).await
 }

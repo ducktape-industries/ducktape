@@ -32,12 +32,13 @@ impl Tunnel {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
-        let listener = std::os::unix::net::UnixListener::bind(path)?;
+        let at = address_of(path)?;
+        let listener = std::os::unix::net::UnixListener::bind(&at)?;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
         listener.set_nonblocking(true)?;
         Ok(Tunnel {
             listener,
-            path: path.to_owned(),
+            path: at,
             class,
         })
     }
@@ -82,6 +83,44 @@ impl Tunnel {
         }));
         Ok(Accepting(accepting.abort_handle()))
     }
+}
+
+fn address_of(path: &Path) -> std::io::Result<PathBuf> {
+    let Err(too_long) = std::os::unix::net::SocketAddr::from_pathname(path) else {
+        return Ok(path.to_owned());
+    };
+    let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(too_long);
+    };
+    by_its_number(folder).map(|folder| folder.join(name))
+}
+
+#[cfg(target_os = "linux")]
+fn by_its_number(folder: &Path) -> std::io::Result<PathBuf> {
+    use std::collections::BTreeMap;
+    use std::fs::File;
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::MetadataExt as _;
+    use std::sync::Mutex;
+    static KEPT_OPEN: Mutex<BTreeMap<(u64, u64), File>> = Mutex::new(BTreeMap::new());
+    let opening = File::open(folder)?;
+    let meta = opening.metadata()?;
+    let mut opened = KEPT_OPEN
+        .lock()
+        .expect("the folders lock is never poisoned");
+    let held = opened.entry((meta.dev(), meta.ino())).or_insert(opening);
+    Ok(PathBuf::from(format!("/proc/self/fd/{}", held.as_raw_fd())))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn by_its_number(folder: &Path) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::metadata(folder)?;
+    Ok(PathBuf::from(format!(
+        "/.vol/{}/{}",
+        meta.dev(),
+        meta.ino()
+    )))
 }
 
 /// A tunnel to a single member, which takes connections for as long as this is held.

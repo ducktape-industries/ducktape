@@ -86,13 +86,14 @@ fn bound(net: &Net) -> Binding {
 fn bound_as(net: &Net, program: &str, earlier: &[String]) -> Binding {
     let peered: Peered = Arc::default();
     let peer: Peer = peered.clone();
-    let (lanes, arrivals) = Lanes::bind(
+    let (lanes, arrivals) = Lanes::unbound(
         net.planes[0].clone(),
         peer,
         program,
         earlier,
         Doors::default(),
     );
+    lanes.reconcile();
     (lanes, arrivals, peered)
 }
 
@@ -543,7 +544,26 @@ async fn a_run_whose_peer_only_finished_writing_lives_to_answer_it() {
 
 fn bound_at(net: &Net, doors: &Doors) -> (Lanes<SimLink>, mpsc::UnboundedReceiver<Arrival>) {
     let peer: Peer = Arc::new(Told::default());
-    Lanes::bind(net.planes[0].clone(), peer, "huddle", &[], doors.clone())
+    let (lanes, arrivals) =
+        Lanes::unbound(net.planes[0].clone(), peer, "huddle", &[], doors.clone());
+    lanes.reconcile();
+    (lanes, arrivals)
+}
+
+#[tokio::test]
+async fn the_code_after_another_binds_its_lanes_once_the_one_before_let_go_of_them() {
+    let net = net(1);
+    let (before, _arrivals, _) = bound(&net);
+    let bound_now = |lanes: &Lanes<SimLink>| lanes.shared.bound().len();
+    let held = bound_now(&before);
+    assert!(held > 0);
+    let peer: Peer = Arc::new(Told::default());
+    let doors = Doors::default();
+    let (after, _arrivals) = Lanes::unbound(net.planes[0].clone(), peer, "huddle", &[], doors);
+    assert_eq!(bound_now(&after), 0);
+    before.release().await;
+    after.reconcile();
+    assert_eq!(bound_now(&after), held);
 }
 
 #[tokio::test]

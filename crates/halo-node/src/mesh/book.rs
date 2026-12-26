@@ -243,9 +243,14 @@ impl Book {
     }
 
     pub(crate) fn served(&mut self, key: &PublicKey) {
+        let is_the_first = self.by_last_served().first() == Some(key);
         let Some(peer) = self.peer_mut(key) else {
             return;
         };
+        let already_the_last = is_the_first && peer.served_ms > 0;
+        if already_the_last {
+            return;
+        }
         peer.served_ms = now_ms();
         self.save();
     }

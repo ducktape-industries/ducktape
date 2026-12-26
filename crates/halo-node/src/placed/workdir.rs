@@ -10,6 +10,7 @@ use std::io::{ErrorKind, Read as _, Write as _};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 use abi::role::halo::{Capability, Contents, Found, Scope, Walked, WorkdirAsk};
@@ -148,19 +149,26 @@ fn read(path: &Path) -> Result<Vec<u8>, Refusal> {
     fs::read(path).map_err(|error| io_refused(path, error))
 }
 
-fn landed(path: &Path, bytes: &[u8], id: u64) -> Result<(), Refusal> {
+fn beside_for_one_write(path: &Path) -> Result<PathBuf, Refusal> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let names_none = || invalid(format!("{} names no file", path.display()));
+    let name = path.file_name().ok_or_else(names_none)?;
+    Ok(path.with_file_name(format!(
+        ".{}.written-{}-{}",
+        name.to_string_lossy(),
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )))
+}
+
+fn landed(path: &Path, bytes: &[u8]) -> Result<(), Refusal> {
     if path.is_dir() {
         return Err(a_directory(path));
     }
-    let names_none = || invalid(format!("{} names no file", path.display()));
-    let parent = path.parent().ok_or_else(names_none)?;
-    fs::create_dir_all(parent).map_err(|error| io_refused(parent, error))?;
-    let name = path.file_name().ok_or_else(names_none)?;
-    let beside = parent.join(format!(
-        ".{}.written-{}-{id}",
-        name.to_string_lossy(),
-        std::process::id()
-    ));
+    let beside = beside_for_one_write(path)?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| io_refused(parent, error))?;
+    }
     let kept = fs::metadata(path)
         .ok()
         .map(|meta| meta.permissions().mode());
@@ -181,8 +189,8 @@ fn synced(path: &Path) -> Result<(), Refusal> {
 }
 
 /// Syncs a file and each folder down to it, so none of them is lost with the power.
-fn kept(At { root, path }: At, bytes: &[u8], id: u64) -> Result<Vec<u8>, Refusal> {
-    let answer = written(path.clone(), bytes, id)?;
+fn kept(At { root, path }: At, bytes: &[u8]) -> Result<Vec<u8>, Refusal> {
+    let answer = written(path.clone(), bytes)?;
     synced(&path)?;
     for folder in path.ancestors().skip(1) {
         synced(folder)?;
@@ -263,8 +271,8 @@ fn contents(path: PathBuf) -> Result<Vec<u8>, Refusal> {
     Ok(abi::encode(&Contents { path, bytes }))
 }
 
-fn written(path: PathBuf, bytes: &[u8], id: u64) -> Result<Vec<u8>, Refusal> {
-    landed(&path, bytes, id)?;
+fn written(path: PathBuf, bytes: &[u8]) -> Result<Vec<u8>, Refusal> {
+    landed(&path, bytes)?;
     Ok(abi::encode(&path.display().to_string()))
 }
 
@@ -272,11 +280,11 @@ fn listed(walk: Walk<'_>) -> Result<Vec<u8>, Refusal> {
     Ok(abi::encode(&walked(walk)?))
 }
 
-fn answered(dir: &Path, reach: &Reach, id: u64, ask: WorkdirAsk) -> Result<Vec<u8>, Refusal> {
+fn answered(dir: &Path, reach: &Reach, ask: WorkdirAsk) -> Result<Vec<u8>, Refusal> {
     match ask {
         WorkdirAsk::Read { path } => contents(reached(dir, reach, &path)?.path),
-        WorkdirAsk::Write { path, bytes } => written(reached(dir, reach, &path)?.path, &bytes, id),
-        WorkdirAsk::Keep { path, bytes } => kept(reached(dir, reach, &path)?, &bytes, id),
+        WorkdirAsk::Write { path, bytes } => written(reached(dir, reach, &path)?.path, &bytes),
+        WorkdirAsk::Keep { path, bytes } => kept(reached(dir, reach, &path)?, &bytes),
         WorkdirAsk::Delete { path } => deleted(&reached(dir, reach, &path)?.path),
         WorkdirAsk::Walk {
             path,
@@ -334,8 +342,8 @@ fn unscoped(ask: WorkdirAsk) -> (Option<Scope>, WorkdirAsk) {
 }
 
 fn child_answer(folder: &Path, asked: &[u8]) -> Vec<u8> {
-    let answer = abi::decode::<(u64, WorkdirAsk)>(asked)
-        .and_then(|(id, ask)| answered(folder, &Reach::Anywhere, id, ask));
+    let answer =
+        abi::decode::<WorkdirAsk>(asked).and_then(|ask| answered(folder, &Reach::Anywhere, ask));
     abi::encode(&answer)
 }
 
@@ -360,7 +368,6 @@ async fn confined_asked(
     dir: PathBuf,
     logs: PathBuf,
     scope: Scope,
-    id: u64,
     ask: WorkdirAsk,
 ) -> Result<Vec<u8>, Refusal> {
     let made =
@@ -374,7 +381,7 @@ async fn confined_asked(
         .spawn()
         .map_err(|error| failed(format!("the file child did not start: {error}")))?;
     if let Some(mut sent) = child.stdin.take() {
-        sent.write_all(&abi::encode(&(id, ask)))
+        sent.write_all(&abi::encode(&ask))
             .await
             .map_err(|error| failed(format!("the file ask was not sent: {error}")))?;
     }
@@ -391,13 +398,12 @@ pub async fn asked(
     dir: PathBuf,
     logs: PathBuf,
     reach: Reach,
-    id: u64,
     ask: WorkdirAsk,
 ) -> Result<Vec<u8>, Refusal> {
     match unscoped(ask) {
-        (Some(scope), ask) => confined_asked(dir, logs, scope, id, ask).await,
+        (Some(scope), ask) => confined_asked(dir, logs, scope, ask).await,
         (None, ask) => {
-            let done = tokio::task::spawn_blocking(move || answered(&dir, &reach, id, ask)).await;
+            let done = tokio::task::spawn_blocking(move || answered(&dir, &reach, ask)).await;
             done.map_err(|error| failed(error.to_string()))?
         }
     }

@@ -1,6 +1,7 @@
 //! A kept command's asks, both ends: `ducktape` in the command writes an ask into its asks folder,
 //! wakes the halo through the folder's FIFO and waits on a FIFO of its own until the command ends;
 //! the halo answers the whole asks there, first asked first, and takes a file one copied in as a blob.
+mod left;
 #[cfg(test)]
 mod tests;
 
@@ -17,15 +18,17 @@ use abi::role::halo::{AskedPut, Waited};
 use abi::{Refusal, reason};
 use node_client::Upload;
 use rustix::fs::FlockOperation;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::unix::pipe;
 
 use super::compute::Talk;
 use super::compute::keep::{self, Within};
+pub(crate) use left::OfHalo;
 
 pub const NAME: &str = "ducktape";
+const LENT: [&str; 2] = [NAME, "git-remote-duck"];
 const ENV: &str = "DUCKTAPE_WORKSPACE";
 const WAKE: &str = "asks";
 const ASK: &str = "ask";
@@ -36,9 +39,9 @@ const FOLDER: &str = "asks";
 const RUNNING: &str = "running";
 const BLOBS: &str = "blobs";
 const PLACE_DIGITS: usize = 16;
-const USAGE: &str = "ducktape call <program> <op as JSON> | ducktape query <program> <query as JSON> | ducktape blob put <kind> <path>";
+const USAGE: &str = "ducktape call <program> <op as JSON> | ducktape query <program> <query as JSON> | ducktape blob put <kind> <path> | ducktape left | ducktape end <pid> [--now]";
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Said {
     Answered(Value),
@@ -56,6 +59,12 @@ pub(crate) struct Asking {
     image: PathBuf,
 }
 
+/// One ask, by who answers it.
+pub(crate) enum Heard {
+    OfProgram(Waited),
+    OfHalo { ask: String, asked: OfHalo },
+}
+
 pub(crate) enum Hearing {
     Not,
     Heard(Asks),
@@ -71,6 +80,7 @@ enum Asked {
     Call { program: String, op: Value },
     Query { program: String, query: Value },
     Put { kind: String, path: PathBuf },
+    OfHalo(OfHalo),
 }
 
 struct Waiting(File);
@@ -129,9 +139,9 @@ pub(crate) fn heard_while_running(folder: &Path) -> io::Result<Option<File>> {
 impl Asking {
     pub(crate) fn made(root: &Path, folder: &Path) -> Result<Asking, String> {
         let at = folder.join(FOLDER);
-        let image = keep::image_shown(root)?;
-        let made =
-            folder_made(&at).and_then(|()| std::os::unix::fs::symlink(&image, at.join(NAME)));
+        let image = keep::image_kept(root, folder)?;
+        let linked = |name| std::os::unix::fs::symlink(&image, at.join(name));
+        let made = folder_made(&at).and_then(|()| LENT.into_iter().try_for_each(linked));
         made.map_err(|error| format!("the command's asks folder was not made: {error}"))?;
         Ok(Asking { at, image })
     }
@@ -173,10 +183,10 @@ pub(crate) fn hearing(at: Option<&Path>) -> Hearing {
 }
 
 impl Hearing {
-    pub(crate) async fn asked(&self) -> Result<Waited, String> {
+    pub(crate) async fn asked(&self, held: &[String]) -> Result<Heard, String> {
         match self {
             Hearing::Not => std::future::pending().await,
-            Hearing::Heard(asks) => asks.next().await.map_err(|error| error.to_string()),
+            Hearing::Heard(asks) => asks.next(held).await.map_err(|error| error.to_string()),
             Hearing::Unheard(why) => Err(why.clone()),
         }
     }
@@ -206,16 +216,20 @@ impl Asks {
         })
     }
 
-    async fn next(&self) -> io::Result<Waited> {
+    async fn next(&self, held: &[String]) -> io::Result<Heard> {
         let woken = self.woken.lock().await;
         loop {
             drained(&woken)?;
-            let at = self.at.clone();
-            let found = tokio::task::spawn_blocking(move || pending(&at)).await;
-            if let Some((ask, body)) = found.map_err(io::Error::other)?? {
-                return Ok(Waited::Asked { ask, body });
-            }
-            woken.readable().await?;
+            let (at, held) = (self.at.clone(), held.to_vec());
+            let found = tokio::task::spawn_blocking(move || pending(&at, &held)).await;
+            let Some((ask, body)) = found.map_err(io::Error::other)?? else {
+                woken.readable().await?;
+                continue;
+            };
+            return Ok(match serde_json::from_slice(&body) {
+                Ok(asked) => Heard::OfHalo { ask, asked },
+                Err(_) => Heard::OfProgram(Waited::Asked { ask, body }),
+            });
         }
     }
 }
@@ -232,7 +246,7 @@ fn drained(woken: &pipe::Receiver) -> io::Result<()> {
     }
 }
 
-fn pending(at: &Path) -> io::Result<Option<(String, Vec<u8>)>> {
+fn pending(at: &Path, held: &[String]) -> io::Result<Option<(String, Vec<u8>)>> {
     let end = format!(".{ASK}");
     let mut tokens = Vec::new();
     for entry in std::fs::read_dir(at)? {
@@ -240,7 +254,11 @@ fn pending(at: &Path) -> io::Result<Option<(String, Vec<u8>)>> {
         let token = name
             .to_str()
             .and_then(|name| name.strip_suffix(end.as_str()));
-        if let Some(token) = token.filter(|token| plain(token)) {
+        let Some(token) = token.filter(|token| plain(token)) else {
+            continue;
+        };
+        let is_held = held.iter().any(|held| held == token);
+        if !is_held {
             tokens.push(token.to_owned());
         }
     }
@@ -267,6 +285,18 @@ fn read_plain(path: &Path) -> io::Result<Vec<u8>> {
     let mut body = Vec::new();
     file.read_to_end(&mut body)?;
     Ok(body)
+}
+
+pub(crate) async fn answered_here(
+    at: &Path,
+    ask: &str,
+    answer: Result<Value, String>,
+) -> Result<(), Refusal> {
+    let said = match answer {
+        Ok(value) => Said::Answered(value),
+        Err(why) => Said::Refused(why),
+    };
+    answered(at, ask, json!(said).to_string().as_bytes()).await
 }
 
 pub(crate) async fn answered(at: &Path, ask: &str, answer: &[u8]) -> Result<(), Refusal> {
@@ -367,15 +397,14 @@ fn taken(
 }
 
 pub(crate) fn ducktape() -> Option<ExitCode> {
-    std::env::var_os(ENV)?;
+    let at = std::env::var_os(ENV)?;
     let called = std::env::args_os().next()?;
     let name = Path::new(&called).file_name()?.to_str()?;
     if name != NAME {
         return None;
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let said = Asked::read(&args).and_then(|asked| asked_here(&asked));
-    match said {
+    match told(Path::new(&at), &args) {
         Ok(answer) => {
             println!("{answer}");
             Some(ExitCode::SUCCESS)
@@ -387,10 +416,8 @@ pub(crate) fn ducktape() -> Option<ExitCode> {
     }
 }
 
-fn asked_here(asked: &Asked) -> Result<String, String> {
-    let at =
-        std::env::var_os(ENV).ok_or("this command runs in no workspace call that takes asks")?;
-    asked_at(Path::new(&at), asked)
+pub(super) fn told(at: &Path, words: &[String]) -> Result<String, String> {
+    asked_at(at, &Asked::read(words)?)
 }
 
 fn asked_at(at: &Path, asked: &Asked) -> Result<String, String> {
@@ -439,6 +466,15 @@ impl Asked {
                 kind: (*kind).to_owned(),
                 path: PathBuf::from(path),
             }),
+            ["left"] => Ok(Asked::OfHalo(OfHalo::Left)),
+            ["end", pid] => Ok(Asked::OfHalo(OfHalo::End {
+                pid: pid_of(pid)?,
+                now: false,
+            })),
+            ["end", pid, "--now"] => Ok(Asked::OfHalo(OfHalo::End {
+                pid: pid_of(pid)?,
+                now: true,
+            })),
             _ => Err(USAGE.to_owned()),
         }
     }
@@ -450,15 +486,21 @@ impl Asked {
                 json!({ "query": { "program": program, "query": query } })
             }
             Asked::Put { kind, .. } => json!({ "blob_put": { "kind": kind } }),
+            Asked::OfHalo(asked) => json!(asked),
         }
     }
 
     fn staged(&self, at: &Path, token: &str) -> io::Result<()> {
         match self {
             Asked::Put { path, .. } => std::fs::copy(path, at.join(named(token, PUT))).map(drop),
-            Asked::Call { .. } | Asked::Query { .. } => Ok(()),
+            Asked::Call { .. } | Asked::Query { .. } | Asked::OfHalo(_) => Ok(()),
         }
     }
+}
+
+fn pid_of(text: &str) -> Result<u32, String> {
+    text.parse()
+        .map_err(|_| format!("{text:?} is no process id"))
 }
 
 fn json_of(text: &str) -> Result<Value, String> {

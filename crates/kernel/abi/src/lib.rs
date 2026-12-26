@@ -1673,6 +1673,14 @@ pub mod role {
                 env: Env,
                 id: u64,
             } = 27,
+            /// `NextIn` for a caller that answers some of the command's asks already: its end, or an
+            /// ask that is not among `held`.
+            NextBeside {
+                env: Env,
+                id: u64,
+                every_ms: Option<u64>,
+                held: Vec<String>,
+            } = 28,
         }
 
         /// A confined run in the placement's folder: its files placed in its tree, its steps run

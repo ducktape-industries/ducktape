@@ -185,25 +185,18 @@ fn parse_commands() {
             "{refused}"
         );
     }
-    for unsupported in [
-        "deepen-since 1700000000",
-        "deepen-not refs/heads/main",
-        "deepen-relative",
+    for (asked, option) in [
+        ("deepen-since 1700000000", "deepen-since"),
+        ("deepen-not refs/heads/main", "deepen-not"),
+        ("deepen-relative", "deepen-relative"),
+        ("filter blob:none", "filter"),
+        ("want-ref refs/heads/main", "want-ref"),
     ] {
-        assert_eq!(
-            parse_command(&request("fetch", &[unsupported]), Hash::Sha1),
-            Err(Error::Unsupported),
-            "{unsupported}"
-        );
+        let refused = parse_command(&request("fetch", &[asked]), Hash::Sha1).unwrap_err();
+        assert_eq!(refused, Error::FetchUnserved(option.into()));
+        let said = refused.to_string();
+        assert!(said.contains(option) && said.contains("--depth"), "{said}");
     }
-    assert_eq!(
-        parse_command(&request("fetch", &["filter blob:none"]), Hash::Sha1),
-        Err(Error::Unsupported)
-    );
-    assert_eq!(
-        parse_command(&request("fetch", &["want-ref refs/heads/main"]), Hash::Sha1),
-        Err(Error::Unsupported)
-    );
     assert_eq!(
         parse_command(&request("fetch", &["bogus"]), Hash::Sha1),
         Err(Error::BadRequest)

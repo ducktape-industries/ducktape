@@ -336,6 +336,27 @@ fn a_steps_env_names_its_tree_where_it_asks_and_a_toolchain_keeps_its_marks() {
 }
 
 #[test]
+fn a_toolchain_whose_folder_holds_no_env_is_named_as_one_whose_tools_know_no_cache() {
+    let root = tempfile::tempdir().unwrap();
+    let mut machine = shell_machine(root.path());
+    for named in ["installed", "hand-made"] {
+        let folder = root.path().join(named);
+        std::fs::create_dir_all(&folder).unwrap();
+        machine.toolchains.insert(named.into(), folder);
+    }
+    std::fs::write(root.path().join("installed").join(ENV_FILE), "").unwrap();
+    let with = |named: Option<&str>| Step {
+        toolchain: named.map(str::to_owned),
+        ..step(&["true"])
+    };
+    let steps = [with(Some("installed")), with(Some("hand-made")), with(None)];
+    assert_eq!(
+        toolchains_told_no_cache(&machine, &steps),
+        BTreeSet::from(["hand-made"])
+    );
+}
+
+#[test]
 fn a_lent_helper_comes_before_the_toolchain_and_every_host_folder_on_a_steps_path() {
     let path = searched(
         Some(Path::new("/t/rust")),

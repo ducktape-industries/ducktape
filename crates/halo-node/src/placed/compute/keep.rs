@@ -453,6 +453,17 @@ pub fn imaged(_: &Path, _: &Path) -> Result<(), String> {
 }
 
 #[cfg(target_os = "linux")]
+pub fn image_kept(root: &Path, folder: &Path) -> Result<PathBuf, String> {
+    imaged(root, folder)?;
+    Ok(folder.join(IMAGE))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn image_kept(root: &Path, _: &Path) -> Result<PathBuf, String> {
+    image_shown(root)
+}
+
+#[cfg(target_os = "linux")]
 pub fn image_shown(root: &Path) -> Result<PathBuf, String> {
     started_image(root).map_err(|error| format!("the halo's own program is not shown: {error}"))
 }

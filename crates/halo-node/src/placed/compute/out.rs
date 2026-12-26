@@ -253,7 +253,7 @@ pub async fn put(
     let mut blocks = talk.client.changes(RECENT).await.map_err(Unsaid::of)?;
     handed.note(&frame, entries);
     let put = talk.client.land_blobs(&frame, uploads).await;
-    let (put_at, receipt) = put.map_err(Unsaid::of)?;
+    let (_, receipt) = put.map_err(Unsaid::of)?;
     let bundle: u64 = match receipt.outcome {
         Outcome::Applied { output } => {
             abi::decode(&output).map_err(|refusal| Unsaid::Refused(refusal.sentence))?
@@ -265,21 +265,20 @@ pub async fn put(
             )));
         }
     };
-    let mut height = put_at;
     loop {
         let held = held(talk, bundle).await?;
-        if let Some(kept) = decide::custody(bundle, held, height, put_at) {
+        if let Some(kept) = decide::custody(bundle, held) {
             return kept.map(|()| bundle).map_err(Unsaid::Refused);
         }
-        height = match blocks.next().await {
-            Some(Ok(change)) => change.height,
+        match blocks.next().await {
+            Some(Ok(_)) => {}
             Some(Err(error)) => return Err(Unsaid::of(error)),
             None => {
                 return Err(Unsaid::Unreached(format!(
                     "the node closed its block stream before bundle {bundle} was held"
                 )));
             }
-        };
+        }
     }
 }
 
@@ -311,7 +310,7 @@ pub async fn sent(talk: &Talk, op: &blob::contract::Op) -> Result<(), Unsaid> {
     }
 }
 
-async fn held(talk: &Talk, bundle: u64) -> Result<bool, Unsaid> {
+async fn held(talk: &Talk, bundle: u64) -> Result<Option<bool>, Unsaid> {
     let status = talk.client.status().await.map_err(Unsaid::of)?;
     let program = status
         .roles
@@ -326,7 +325,7 @@ async fn held(talk: &Talk, bundle: u64) -> Result<bool, Unsaid> {
     let reply = abi::decode::<blob::contract::Reply>(&answer);
     let why = "blobs answered Bundle with another reply";
     match reply.map_err(|refusal| Unsaid::Refused(refusal.sentence))? {
-        blob::contract::Reply::Bundle(found) => Ok(found.is_some_and(|found| found.held())),
+        blob::contract::Reply::Bundle(found) => Ok(found.map(|found| found.held())),
         _ => Err(Unsaid::Refused(why.into())),
     }
 }

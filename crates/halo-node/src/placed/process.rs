@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{oneshot, watch};
 
 use super::aside::aside;
-use super::asks::{self, Asking, Carrying, Hearing};
+use super::asks::{self, Asking, Carrying, Hearing, OfHalo};
 use super::compute::Talk;
 use super::compute::backend::{blocking, log_end};
 use super::compute::cache::{Cache, Lease, removed};
@@ -37,8 +37,8 @@ const SEEN: &str = "seen";
 const KEPT: &str = "kept";
 const RECORD: &str = "command";
 const COMPUTE: &str = "compute";
-pub(super) const TAKES: [u8; 22] = [
-    0, 1, 2, 3, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
+pub(super) const TAKES: [u8; 23] = [
+    0, 1, 2, 3, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
 ];
 const NUMBERED: &str = "numbered";
 const NUMBERED_WRITING: &str = "numbered.new";
@@ -277,6 +277,14 @@ impl Held<Confining> {
 }
 
 impl Held<Commanded> {
+    fn running(&self, service: &str) -> BTreeSet<u64> {
+        let running = self.runs.iter().filter(|(key, run)| {
+            let is_its = key.0 == service;
+            is_its && run.ended.borrow().is_none()
+        });
+        running.map(|((_, id), _)| *id).collect()
+    }
+
     fn left(&mut self, kept: &BTreeSet<PlacementId>) -> Vec<Arc<Commanded>> {
         let gone: Vec<Key> = (self.runs.iter())
             .filter(|(_, run)| !kept.contains(&run.placement))
@@ -345,13 +353,26 @@ enum Verb {
         ask: String,
         kind: String,
     },
-    Next {
-        id: u64,
-        every_ms: Option<u64>,
-    },
+    Next(Awaited),
     Stop {
         id: u64,
     },
+}
+
+/// What a caller waits on of a command: its end, or an ask that is not among those `held`.
+#[derive(Debug, PartialEq, Eq)]
+struct Awaited {
+    id: u64,
+    every_ms: Option<u64>,
+    held: Vec<String>,
+}
+
+fn awaited(id: u64, every_ms: Option<u64>) -> Awaited {
+    Awaited {
+        id,
+        every_ms,
+        held: Vec::new(),
+    }
 }
 
 fn placements_own() -> Env {
@@ -409,7 +430,7 @@ fn asked_as(ask: ProcessAsk) -> AskedAs {
             scope,
             id,
             every_ms,
-        } => in_env(folder_env(scope), Verb::Next { id, every_ms }),
+        } => in_env(folder_env(scope), Verb::Next(awaited(id, every_ms))),
         ProcessAsk::StopWithin { scope, id } => in_env(folder_env(scope), Verb::Stop { id }),
         ProcessAsk::Held { name } => AskedAs::Held { name },
         ProcessAsk::StartKept {
@@ -453,7 +474,13 @@ fn asked_as(ask: ProcessAsk) -> AskedAs {
         ProcessAsk::PutAskedIn { env, id, ask, kind } => {
             in_env(env, Verb::PutAsked { id, ask, kind })
         }
-        ProcessAsk::NextIn { env, id, every_ms } => in_env(env, Verb::Next { id, every_ms }),
+        ProcessAsk::NextIn { env, id, every_ms } => in_env(env, Verb::Next(awaited(id, every_ms))),
+        ProcessAsk::NextBeside {
+            env,
+            id,
+            every_ms,
+            held,
+        } => in_env(env, Verb::Next(Awaited { id, every_ms, held })),
         ProcessAsk::StopIn { env, id } => in_env(env, Verb::Stop { id }),
     }
 }
@@ -772,8 +799,8 @@ impl Processes {
                 let put = asks::put(talk, run.hearing.at(id)?, &ask, kind, dir).await?;
                 Ok(abi::encode(&put))
             }
-            Verb::Next { id, every_ms } => {
-                let waited = self.next(service, id, every_ms, located.kept_as(), told);
+            Verb::Next(awaited) => {
+                let waited = self.next(service, awaited, located.kept_as(), told);
                 Ok(abi::encode(&waited.await?))
             }
             Verb::Stop { id } => {
@@ -804,7 +831,8 @@ impl Processes {
         let started = self.kept_launched(service, dir, starting, Carrying::Nothing);
         let id = started.await?.id;
         let told = Told::default();
-        let ended = self.next(service, id, None, made.kept_as(), &told).await;
+        let ended = self.next(service, awaited(id, None), made.kept_as(), &told);
+        let ended = ended.await;
         self.let_go_told(told);
         match ended? {
             Waited::Ended(ended) => Ok(ended),
@@ -1017,7 +1045,7 @@ impl Processes {
         let confining = self.confining().get(&key).cloned();
         match confining {
             Some(run) => self.confined_next(key, &run, every_ms, told).await,
-            None => self.next(service, id, every_ms, None, told).await,
+            None => self.next(service, awaited(id, every_ms), None, told).await,
         }
     }
 
@@ -1054,21 +1082,64 @@ impl Processes {
         }
     }
 
+    async fn next_asked_of_its_program(
+        &self,
+        service: &str,
+        run: &Commanded,
+        mut held: Vec<String>,
+    ) -> Result<Waited, Refusal> {
+        loop {
+            match run.hearing.asked(&held).await.map_err(failed)? {
+                asks::Heard::OfProgram(asked) => return Ok(asked),
+                asks::Heard::OfHalo { ask, asked } => {
+                    self.answered_from_the_commands_held(service, run, &ask, asked)
+                        .await?;
+                    held.push(ask);
+                }
+            }
+        }
+    }
+
+    async fn answered_from_the_commands_held(
+        &self,
+        service: &str,
+        run: &Commanded,
+        ask: &str,
+        asked: OfHalo,
+    ) -> Result<(), Refusal> {
+        let (folder, asker) = (run.record.scope.clone(), run.folder.clone());
+        let answer = {
+            let _each_started_is_held = self.0.starting.lock().await;
+            let running = self.commands().running(service);
+            blocking(move || asked.answer(folder.as_deref(), &asker, &running)).await
+        };
+        let told = asks::answered_here(run.hearing.at(run.record.id)?, ask, answer).await;
+        if let Err(refusal) = told {
+            tracing::warn!(
+                target: super::TARGET,
+                event = "ask_unanswered",
+                why = %refusal.sentence,
+                "a command asked what was left running and did not hear the answer"
+            );
+        }
+        Ok(())
+    }
+
     async fn next(
         &self,
         service: &str,
-        id: u64,
-        every_ms: Option<u64>,
+        awaited: Awaited,
         scope: Option<&Path>,
         told: &Told,
     ) -> Result<Waited, Refusal> {
+        let Awaited { id, every_ms, held } = awaited;
         let run = self.kept_command(service, id, scope)?;
         let mut ended = run.ended.clone();
         let waited = ended.wait_for(Option::is_some);
         let heard = tokio::select! {
             biased;
             heard = waited => heard,
-            asked = run.hearing.asked() => return asked.map_err(failed),
+            asked = self.next_asked_of_its_program(service, &run, held) => return asked,
             () = beat(every_ms) => return Ok(Waited::Beat),
         };
         let said = heard

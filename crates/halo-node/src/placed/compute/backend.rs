@@ -33,6 +33,8 @@ const NETWORK_MARK: &str = "${DUCKTAPE_NETWORK}";
 
 const TREE_MARK: &str = "${TREE}";
 
+const ENV_FILE: &str = "env";
+
 pub fn checked(steps: &Steps, machine: &Machine) -> Result<(), String> {
     if steps.steps.is_empty() {
         return Err("the run names no step".into());
@@ -147,6 +149,16 @@ fn searched(folder: Option<&Path>, lent: Option<&Path>, xcode: Option<&Path>) ->
     searched_at_all.then(|| std::env::join_paths(bins).unwrap_or_default())
 }
 
+pub fn toolchains_told_no_cache<'a>(machine: &Machine, steps: &'a [Step]) -> BTreeSet<&'a str> {
+    (steps.iter())
+        .filter_map(|step| step.toolchain.as_deref())
+        .filter(|named| {
+            let folder = machine.toolchains.get(*named);
+            folder.is_some_and(|folder| !folder.join(ENV_FILE).exists())
+        })
+        .collect()
+}
+
 fn toolchained(
     folder: Option<&Path>,
     at: &Path,
@@ -161,7 +173,7 @@ fn toolchained(
         return Ok(env);
     };
     env.push(("TOOLCHAIN".to_owned(), folder.as_os_str().to_owned()));
-    let named = folder.join("env");
+    let named = folder.join(ENV_FILE);
     let text = match std::fs::read_to_string(&named) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),

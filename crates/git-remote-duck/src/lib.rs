@@ -17,6 +17,7 @@ pub mod node;
 pub mod push;
 pub mod remote;
 pub mod split;
+mod workspace;
 
 use std::process::ExitCode;
 

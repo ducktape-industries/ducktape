@@ -317,8 +317,15 @@ impl<E: Context> Running<E> {
             stopping("marshal_stopped");
         }
         drop(mesh);
-        daemon.activity.close().await;
-        stopping("activity_closed");
+        let hanging_up = async {
+            daemon.halo.hang_up().await;
+            stopping("links_closed");
+        };
+        let ending_activity = async {
+            daemon.activity.close().await;
+            stopping("activity_closed");
+        };
+        tokio::join!(hanging_up, ending_activity);
         let flushed = daemon.history.close();
         stopping("history_closed");
         if let Some(giving_back) = giving_back {
@@ -3180,6 +3187,15 @@ async fn holding<E: Context>(writing: &mut Writing<E>, block: &Block) -> Result<
         };
         let pause = daemon.block_time();
         let recovery = writing.node.recovery().clone();
+        tracing::warn!(
+            target: "ducktape::node",
+            event = "state_readopting",
+            height = past,
+            block = block.height,
+            blob = ?id,
+            reason = "blob_unheld",
+            "the block reads a blob that no member gave and the source no longer serves; the node lets go of its state and takes the one at the source's head, answering nothing until it has it"
+        );
         writing.fills.send_replace(false);
         let (parts, adoption) = writing.node.release().await?;
         writing.unmarked = Some(past);

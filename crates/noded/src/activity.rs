@@ -93,6 +93,7 @@ pub(crate) struct Index {
     feed: mpsc::Sender<Event>,
     lag: Lag,
     lagging: AtomicBool,
+    closing: Arc<AtomicBool>,
     held_through_at_open: Option<u64>,
 }
 
@@ -105,6 +106,7 @@ pub(crate) struct Reads {
 struct Writer {
     db: Arc<Table>,
     standing: watch::Sender<Standing>,
+    closing: Arc<AtomicBool>,
 }
 
 struct Listing<'a> {
@@ -127,9 +129,11 @@ impl Index {
         let db = Arc::new(db);
         let (feed, events) = mpsc::channel();
         let (told, standing) = watch::channel(Standing::Opening);
+        let closing = Arc::new(AtomicBool::new(false));
         let writer = Writer {
             db: db.clone(),
             standing: told,
+            closing: closing.clone(),
         };
         std::thread::Builder::new()
             .name("activity".into())
@@ -139,6 +143,7 @@ impl Index {
             feed,
             lag,
             lagging: AtomicBool::new(false),
+            closing,
             held_through_at_open: held.map(|span| span.height),
         })
     }
@@ -172,6 +177,7 @@ impl Index {
     }
 
     pub(crate) async fn close(&self) {
+        self.closing.store(true, Ordering::Relaxed);
         let _ = self.feed.send(Event::Close);
         let mut standing = self.reads.standing.clone();
         while standing.changed().await.is_ok() {}
@@ -190,7 +196,8 @@ impl Writer {
     fn run<S: FnOnce() -> Result<Seed>>(self, seed: S, events: mpsc::Receiver<Event>) {
         crate::server::lowest_priority();
         let span = match self.opened(seed) {
-            Ok(span) => span,
+            Ok(Some(span)) => span,
+            Ok(None) => return,
             Err(error) => {
                 tracing::error!(
                     target: "ducktape::activity",
@@ -216,16 +223,21 @@ impl Writer {
         }
     }
 
-    fn opened<S: FnOnce() -> Result<Seed>>(&self, seed: S) -> Result<Indexed> {
+    fn opened<S: FnOnce() -> Result<Seed>>(&self, seed: S) -> Result<Option<Indexed>> {
         let snapshot = self.db.snapshot();
         if let Some(span) = span_at(&self.db, &snapshot)? {
-            return Ok(span);
+            return Ok(Some(span));
         }
+        let closing = || self.closing.load(Ordering::Relaxed);
+        let seeded = seeded(&self.db, seed()?, options().memtable_size, closing)?;
+        let Some(seeded) = seeded else {
+            return Ok(None);
+        };
         let Seeded {
             span,
             rows,
             largest_batch,
-        } = seeded(&self.db, seed()?, options().memtable_size)?;
+        } = seeded;
         tracing::info!(
             target: "ducktape::activity",
             event = "activity_seeded",
@@ -235,7 +247,7 @@ impl Writer {
             largest_batch,
             "the activity index opened"
         );
-        Ok(span)
+        Ok(Some(span))
     }
 
     fn took(&self, block: Block) -> Flow {
@@ -491,7 +503,12 @@ struct Seeded {
 
 /// A seeding takes the seed a page at a time into batches of about `bound` bytes. The span comes last and
 /// is what says the index holds its seed, so one cut before it is cleared and taken again.
-fn seeded(db: &Table, seed: Seed, bound: usize) -> Result<Seeded> {
+fn seeded(
+    db: &Table,
+    seed: Seed,
+    bound: usize,
+    closing: impl Fn() -> bool,
+) -> Result<Option<Seeded>> {
     let mut batches = Batches::of(db, bound);
     for row in db.iter(None, None, false)? {
         batches.delete(row?.0)?;
@@ -501,6 +518,9 @@ fn seeded(db: &Table, seed: Seed, bound: usize) -> Result<Seeded> {
     for table in TABLES {
         let mut scan = Scan::prefix(table).limit(u64::from(MOST_LISTED));
         loop {
+            if closing() {
+                return Ok(None);
+            }
             let page = (seed.rows)(&scan)?;
             let Some(last) = page.last() else {
                 break;
@@ -519,11 +539,11 @@ fn seeded(db: &Table, seed: Seed, bound: usize) -> Result<Seeded> {
     };
     batches.put(HEIGHT.to_vec(), abi::encode(&span.height))?;
     batches.put(FROM.to_vec(), abi::encode(&span.from))?;
-    Ok(Seeded {
+    Ok(Some(Seeded {
         span,
         rows,
         largest_batch: batches.end()?,
-    })
+    }))
 }
 
 struct Batches<'a> {

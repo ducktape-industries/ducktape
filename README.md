@@ -1544,7 +1544,11 @@ kept elsewhere and had the app take over (the home itself, say, or one
 `<network>-<founded>/` for each; `remotes/` and `secrets/`, the app's keys; and
 `git/`, the keys `git duck login` made. git-remote-duck asks each node of a
 link's network whose workspace stands there, so a network founded in the app is
-cloned from on that computer with no `git duck login`.
+cloned from on that computer with no `git duck login`. A `git push` signs with the
+key made there, except in a command a workspace runs (`DUCKTAPE_WORKSPACE` below):
+the command works for an agent and the keys are the computer's owner's, so the push
+goes through the command's own `ducktape` as that agent, whatever keys the computer
+holds. It needs a forge that takes a push in runs (its op `Receive`).
 
 ### What a run may spend
 
@@ -1915,8 +1919,9 @@ folder, its scope's own under the placement's or, unconfined, the placement's ow
 and how far its commands are confined. `Isolation::Unconfined` runs them as the
 halo's own user; `Folder` has the sandbox keep them to writing the scope's folder
 and each path it opens writable, reading the computer's system folders and the
-paths it opens read-only, on the computer's own network (Seatbelt included);
-`Full` confines them as a compute run does, in that same folder: on Linux in
+paths it opens read-only, on the computer's own network (Seatbelt included).
+Commands under either are told their node in `DUCKTAPE_NODE`, the halo's own
+address for it on this computer; `Full` confines them as a compute run does, in that same folder: on Linux in
 bubblewrap with namespaces, `/proc` and a cgroup of their own, a
 network of their own through pasta reaching their node (`DUCKTAPE_NODE`) and the
 TCP ports it names alone, and Landlock and seccomp inside; on macOS under
@@ -2123,7 +2128,9 @@ sockets, `/v1/session` among them, take a message of at most
 `wire::SESSION_MESSAGE_BYTES`, as a node's own session does. The halo
 reaches its relay through a tunnel it listens for on a Unix socket in its
 workspace (`halo-member.sock`, mode 0600, so no host firewall stands between
-them and no other local user rides it). A connection waits there while the halo
+them and no other local user rides it), however deep the workspace lies: where
+the socket's path is longer than an address holds, the process binds and dials
+it by its folder's number instead (`tunnel::address_of`). A connection waits there while the halo
 has no member to go through (§ Halos). One that the member refuses or fails, or
 that finds no linked member telling its heads, has the halo ask its members
 again, once; if it is refused again the tunnel closes it, so the call asking
@@ -2258,8 +2265,10 @@ closed, so marshal's archives, the activity index and the history store
 close right after it. A stop logs `node_stopping` with each step as it
 finishes, in order: `sessions_gone`, `serving_stopped`, `changes_hung_up`, `pool_closed`,
 `consensus_stopped`, `state_closed`, `writer_closed`, `marshal_stopped`,
-`activity_closed` and `history_closed`, then `node_stopped`, and the
-process ends there: what the node holds only in memory is the operating
+`links_closed` and `activity_closed`, whichever is first, and `history_closed`,
+then `node_stopped`. The links are closed before the process ends, as a halo
+closes its own on a stop, so the peers hear of it at once and none waits out
+QUIC's idle limit. The process ends there: what the node holds only in memory is the operating
 system's to free, so a stop never waits on it. A node whose state is
 corrupt also waits for its readers (`readers_closed`) and lets go of its state
 before it throws both halves of it away for a rejoin.
@@ -2320,7 +2329,9 @@ its node key: members then seat it with no halo address and reach it only
 relayed or punched through, and it dials no halo of its own, until
 `ducktape halo` registers an address again. `run
 --halo` names the UDP socket the node binds, where `0.0.0.0:<port>` is
-right. Each node dials every member once it is seated and keeps that
+right. The node asks its system for a receive buffer there of what one link sends before it hears
+back (10 MB), so what comes in while a busy computer runs something else waits for it; Linux gives
+as much of that as `net.core.rmem_max` allows. Each node dials every member once it is seated and keeps that
 connection open, and a connection carries streams both ways, so a member
 whose halo address takes no inbound UDP still takes part by dialing out. A
 changed address is dialed from the next block on. Both ends of a pair dial at
@@ -2965,7 +2976,7 @@ holding NUL, is refused. A confined run starts only on Linux.
 
 Where `pasta` is on the host's `PATH`, bubblewrap starts under `pasta
 --config-net --quiet --foreground --no-map-gw --no-udp -t none -u none -U none
--T none`, so each run has a network namespace of its own: its own loopback, a
+--dns none -T none`, so each run has a network namespace of its own: its own loopback, a
 copy of the host's address with a TCP route out through pasta, nothing
 forwarded in or out, no gateway address mapped to the host's loopback, and no
 UDP carried off it. Each of `-t`, `-T`, `-u` and `-U` is named, since
@@ -3144,7 +3155,8 @@ removing the layer would not free, and where they copy, a run that holds the lin
 may not have copied it yet. The run's log says how many
 lines emptied before it began, and ends with what the cache kept of it and how
 many emptied then. A toolchain's `env` points a tool's cache into it, as
-`CARGO_HOME=${CACHE}/cargo`, and the rust toolchain's `target-used` keeps a run's
+`CARGO_HOME=${CACHE}/cargo` (a run whose toolchain folder holds no `env` says
+so in its log, since its tools then keep nothing), and the rust toolchain's `target-used` keeps a run's
 cargo target dir to exactly the units its build used (`ops/README.md`, Build
 hosts' tools).
 
@@ -3223,17 +3235,29 @@ before then is refused.
 A shell command started to take asks (`AskingIn`) is kept the same way and
 is given an asks folder, `asks` in its kept folder (a confined command may write
 in it, never replace it or anything above it), named to it in `DUCKTAPE_WORKSPACE`, with
-`ducktape` (the halo's own program, which a confined command reads and runs but
-never writes) first on its `PATH`. That `ducktape` is not the command line of
-this repository but three verbs, `call <program> <op>`, `query <program> <query>`
-and `blob put <kind> <path>`, each of which writes an ask (a put first copies its file in, read as the command itself reads it),
-wake the halo through the folder's `asks` FIFO and wait on a FIFO of their own,
+`ducktape` and `git-remote-duck` first on its `PATH`. Both are the halo's own
+program, which a confined command reads and runs but never writes: on Linux a link
+kept in the command's own folder, so a command that outlives its halo's update goes
+on with the one it was lent. That `ducktape` is not the command line of
+this repository but five verbs. `call <program> <op>`, `query <program> <query>`
+and `blob put <kind> <path>` (which first copies its file in, read as the command itself reads it)
+are answered by the placed program. `left` and `end <pid>` the halo answers itself:
+`left` lists what the env's earlier commands left running, which a command confined to
+its folder may not signal, and `end` asks one of those to stop, or
+with `--now` stops it at once. A process was left when it carries the env's folder as
+its home and the asks folder of a command of that placement that has ended, by the
+halo's own record of what it runs; nothing else is listed or signalled, and only Linux
+tells a halo that much of a process. An unconfined command is
+sent to `ps` and `kill`, which reach them. Each verb writes an ask,
+wakes the halo through the folder's `asks` FIFO and waits on a FIFO of its own,
 so no unix socket is needed where a confined shell may open none. An ask is named
 by its place, one after the highest in the folder, so `NextIn` answers the first
 asked first, and goes on in that order after a restart. It answers one whole ask
 at a time, as `Asked { ask, body }`, reading no link, until the program
 answers it with `AnswerIn`: a command's asks take effect in the order it made
-them, and one that waits holds those behind it. The command's keeper holds
+them, and one that waits holds those behind it. `NextBeside` is `NextIn` for a program
+that answers several at once: it names the asks it holds already and is handed the first
+that is not among them. The command's keeper holds
 `running` in the folder for as long as the command runs, and an asker waits on it
 beside its answer: whatever still waits when the command ends, its own children
 left behind included, ends with it and says so. `PutAskedIn` (Shell and Submit) links the copied file in
@@ -3614,7 +3638,8 @@ state at that head through the join's own sync (each program's op log
 resumes from what the node holds, so only what changed is fetched, and in the
 files it already has open, since a reader of an earlier view may still hold
 them and no file opens twice), logs
-`state_readopted` with the height, the block and the blob, and goes on at that
+`state_readopted` with the height, the block and the blob (`state_readopting` with the
+same as it lets go of the state it had, from when it answers nothing until then), and goes on at that
 head: its marshal hands on that block next and none of those before it, as it does
 after a restart. So that a follower behind
 its source applies such blocks instead, a node holds at its source
@@ -3928,7 +3953,8 @@ filled by nothing, since only running the frame says who acted in it: it says th
 history from the next block on (`activity_gap`), as one does on a node that re-adopted a state
 past the blocks it had indexed. A joined node seeds its own from the activity program's rows in the state
 it joined at, a page of them at a time, and says it is seeded only once it holds them
-all (`activity_seeded`), so a seeding cut short is taken again from the start.
+all (`activity_seeded`), so a seeding cut short, as a node that stops cuts it at its next
+page, is taken again from the start.
 
 No node depends on the one it joined at, and the founder is no exception. Beside
 its state, in `known-network`, each node keeps what it last read of its network

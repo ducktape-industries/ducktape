@@ -87,6 +87,7 @@ fn an_unconfined_env_naming_no_folder_runs_in_the_placements_own_and_is_kept_as_
     let made = Made {
         located,
         how: How::Unconfined,
+        node: None,
     };
     let command = made.command(&argv(&["true"])).unwrap().unwrap();
     let at = real(dir.path());
@@ -263,6 +264,7 @@ fn a_fully_confined_commands_keeper_starts_it_under_confine_with_no_reach_of_its
     let made = Made {
         located,
         how: How::Full(full),
+        node: None,
     };
     let image = Path::new("/opt/halo/bin/halo");
     let asked = argv(&["sh", "-c", "true"]);
@@ -291,11 +293,17 @@ fn a_folder_confined_commands_keeper_confines_it_to_the_folders_reach() {
     let made = Made {
         located,
         how: How::Folder,
+        node: Some(Node::Public("https://net.example".into())),
     };
     let image = Path::new("/opt/halo/bin/halo");
     let keeper = made
         .keeper(image, kept.path(), None, &argv(&["true"]))
         .unwrap();
+    let node = keeper
+        .keeper
+        .get_envs()
+        .find(|(name, _)| *name == backend::NODE);
+    assert_eq!(node.unwrap().1, Some(OsStr::new("https://net.example")));
     assert_eq!(keeper.within.unwrap().write, write);
     assert_eq!(keeper.argv, [OsString::from("true")]);
 }

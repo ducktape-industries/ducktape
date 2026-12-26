@@ -6,11 +6,11 @@ Everything here comes from the stable release channel, `https://dl.ducktape.indu
 
 ## From the app
 
-A person with the desktop app needs none of the steps below. Put `ducktape` on the computer that will host the network and run `ducktape --workspace DIR run` on a workspace that founded and joined nothing. It prints a setup code, the address it answers at, and a link that opens setup in a browser. In the app, Connect's "Set up a new node" takes that address and code. The steps below are the same founding with no app, answered by `ducktape-found` (app's `crates/found`), which runs the founding library the app runs.
+A person with the desktop app needs none of the steps below. Put `ducktape` on the computer that will host the network and run `ducktape --workspace DIR run` on a workspace that founded and joined nothing. It prints a setup code, the address it answers at, and a link that opens setup in a browser. In the app, "Set up a new node" and then "Another computer" takes that address and code. The steps below are the same founding with no app, answered by `ducktape-found` (app's `crates/found`), which runs the founding library the app runs.
 
 ## 1. Download the release
 
-Choose a new absolute folder for this installation as `ROOT`. Keep its path to 70 characters: the node opens Unix sockets beneath it, and founding stops where a socket's path is longer than the system takes. The script below reads the channel's `release.json`, downloads this platform's `ducktape` and `ducktape-found`, and refuses either one whose sha256 differs from what `release.json` names. It needs curl and Python 3, and downloads with curl alone, because the download server refuses Python's own client. Linux x86_64, Linux arm64 and macOS on Apple silicon have builds.
+Choose a new absolute folder for this installation as `ROOT`. The script below reads the channel's `release.json`, downloads this platform's `ducktape` and `ducktape-found`, and refuses either one whose sha256 differs from what `release.json` names. It needs curl and Python 3, and downloads with curl alone, because the download server refuses Python's own client. Linux x86_64, Linux arm64 and macOS on Apple silicon have builds.
 
 ```sh
 set -eu

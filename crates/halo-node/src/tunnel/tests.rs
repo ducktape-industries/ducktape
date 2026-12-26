@@ -82,6 +82,24 @@ fn a_tunnel_socket_replaces_a_stale_one_and_only_its_owner_may_use_it() {
 }
 
 #[tokio::test]
+async fn a_socket_deeper_than_an_address_holds_is_bound_where_it_was_asked_and_dialed() {
+    let root = tempfile::tempdir().unwrap();
+    let deep = root.path().join("d".repeat(120));
+    std::fs::create_dir(&deep).unwrap();
+    for name in ["one.sock", "other.sock"] {
+        let path = deep.join(name);
+        std::fs::write(&path, b"left by an earlier run").unwrap();
+        let tunnel = Tunnel::bind(&path, Class::Member).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let dialed = UnixStream::connect(tunnel.path());
+        assert!(dialed.await.is_ok());
+        let beside = tunnel.path().with_file_name("beside.sock");
+        assert!(std::os::unix::net::SocketAddr::from_pathname(beside).is_ok());
+    }
+}
+
+#[tokio::test]
 async fn a_client_over_a_unix_socket_reaches_its_node_by_http_and_by_websocket() {
     let path = socket_path("client");
     let _ = std::fs::remove_file(&path);

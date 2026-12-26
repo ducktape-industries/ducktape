@@ -596,6 +596,7 @@ fn process_needs(ask: &ProcessAsk) -> Needs {
         | ProcessAsk::AskingIn { .. }
         | ProcessAsk::AnswerIn { .. }
         | ProcessAsk::NextIn { .. }
+        | ProcessAsk::NextBeside { .. }
         | ProcessAsk::StopIn { .. } => Needs::AnyOf(&[Capability::Shell]),
         ProcessAsk::PutAsked { .. } | ProcessAsk::PutAskedIn { .. } => {
             Needs::AllOf(&[Capability::Shell, Capability::Submit])
@@ -623,7 +624,8 @@ fn waits_on_a_process(ask: &ProcessAsk) -> bool {
         | ProcessAsk::Next { .. }
         | ProcessAsk::NextFiles { .. }
         | ProcessAsk::NextWithin { .. }
-        | ProcessAsk::NextIn { .. } => true,
+        | ProcessAsk::NextIn { .. }
+        | ProcessAsk::NextBeside { .. } => true,
         ProcessAsk::Steps(_)
         | ProcessAsk::Start { .. }
         | ProcessAsk::StartWithin { .. }
@@ -1362,6 +1364,7 @@ async fn process_asked(
         | ProcessAsk::AnswerIn { .. }
         | ProcessAsk::PutAskedIn { .. }
         | ProcessAsk::NextIn { .. }
+        | ProcessAsk::NextBeside { .. }
         | ProcessAsk::StopIn { .. } => {
             drop(placing);
             None
@@ -1513,7 +1516,7 @@ async fn workdir_asked(
     .map_err(|error| Refusal::new(reason::WRONG_STATE, error.to_string()))?;
     let reach = Reach::of(&placed.tenancy.grants(), outside);
     let (dir, logs) = (placed.folder.clone(), logs_of(served, placed));
-    workdir::asked(dir, logs, reach, placed.placement.id, ask).await
+    workdir::asked(dir, logs, reach, ask).await
 }
 
 async fn blobs_put(

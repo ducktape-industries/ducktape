@@ -158,6 +158,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
     web: node_home::Web,
     reach: Reaching,
     doors: Doors,
+    stopped: impl Future<Output = ()>,
 ) -> Result<()> {
     let key = workspace.identity()?;
     let [member, attached] = mesh::tunnels(workspace.dir())?;
@@ -219,7 +220,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
     };
     let app = app.into_make_service_with_connect_info::<Caller>();
     let serving = axum::serve(Listening(port), app).into_future();
-    tokio::pin!(serving);
+    tokio::pin!(serving, stopped);
     let joining = mesh::Mesh::join(
         context,
         key.clone(),
@@ -235,9 +236,17 @@ pub async fn serve<E: commonware_runtime::Metrics>(
     );
     let mesh = tokio::select! {
         served = &mut serving => return served.map_err(Error::from),
+        () = &mut stopped => return Ok(()),
         joined = joining => joined?,
     };
-    let ready = placed::checked(opens).await;
+    let peering = mesh.halo.peering();
+    let ready = tokio::select! {
+        ready = placed::checked(opens) => ready,
+        () = &mut stopped => {
+            peering.hang_up().await;
+            return Ok(());
+        }
+    };
     let host = light.map(|light| {
         placed::Host::new(
             placed::NodeApi {
@@ -261,7 +270,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
         )
     });
     let heads = host.as_ref().map(placed::Host::heads);
-    Box::pin(async move {
+    let ended = Box::pin(async move {
         let lost = mesh.halo.endpoint_lost();
         let way_in = mesh.way_in();
         let relaying = mesh.halo.relaying();
@@ -275,13 +284,16 @@ pub async fn serve<E: commonware_runtime::Metrics>(
                 Err(Error::EndpointLost)
             }
             served = serving => served.map_err(Error::from),
+            () = stopped => Ok(()),
             relayed = relayed(relay, relaying) => relayed,
             told = mesh::reach_told(way_in, reach) => told,
             kept = mesh.keep(client, heads) => kept,
             hosted = placed::hosted(host) => hosted,
         }
     })
-    .await
+    .await;
+    peering.hang_up().await;
+    ended
 }
 
 async fn relayed(relay: Option<std::net::TcpListener>, relaying: halo::Relaying) -> Result<()> {

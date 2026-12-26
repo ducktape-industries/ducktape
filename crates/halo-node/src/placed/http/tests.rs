@@ -254,7 +254,12 @@ async fn a_request_waiting_for_its_answer_is_probed_by_keepalive_and_keeps_no_us
     }
     assert_eq!(
         probing_of_the_socket_at(peer),
-        (true, KEEPALIVE, KEEPALIVE, 0)
+        (
+            true,
+            Keepalive::CHROMIUM.idle,
+            Keepalive::CHROMIUM.interval,
+            0
+        )
     );
     let answer = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
     server.write_all(answer).await.unwrap();
