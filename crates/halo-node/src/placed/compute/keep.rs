@@ -27,6 +27,8 @@ pub const VERB: &str = "keep";
 pub const IMAGE: &str = "image";
 #[cfg(target_os = "linux")]
 const IMAGES: &str = "images";
+#[cfg(target_os = "linux")]
+const OWN: &str = "halo";
 const LOCK: &str = "keeper.lock";
 const STOP: &str = "stop";
 const END: &str = "end";
@@ -442,7 +444,7 @@ pub fn kept(
 pub fn imaged(root: &Path, tree: &Path) -> Result<(), String> {
     let shown = tree.join(IMAGE);
     let linked = removed_if_there(&shown)
-        .and_then(|()| started_image(root))
+        .and_then(|()| running_image(root))
         .and_then(|image| std::fs::hard_link(image, &shown));
     linked.map_err(|error| format!("the halo's own program is not shown to the run: {error}"))
 }
@@ -465,7 +467,7 @@ pub fn image_kept(root: &Path, _: &Path) -> Result<PathBuf, String> {
 
 #[cfg(target_os = "linux")]
 pub fn image_shown(root: &Path) -> Result<PathBuf, String> {
-    started_image(root).map_err(|error| format!("the halo's own program is not shown: {error}"))
+    running_image(root).map_err(|error| format!("the halo's own program is not shown: {error}"))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -473,15 +475,18 @@ pub fn image_shown(_: &Path) -> Result<PathBuf, String> {
     own_image().map_err(|error| format!("the halo's own program is not found: {error}"))
 }
 
+/// The copy of the program this halo runs, made once by each program: a halo that becomes a voted
+/// core stays the same process under the same id, and only what it holds in memory begins anew.
 #[cfg(target_os = "linux")]
-fn started_image(root: &Path) -> io::Result<PathBuf> {
-    static MAKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+fn running_image(root: &Path) -> io::Result<PathBuf> {
+    static MADE: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
     let images = root.join(IMAGES);
-    let image = images.join(this_start()?);
-    let _making = MAKING
+    let image = images.join(OWN);
+    let mut made = MADE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if image.exists() {
+    if made.contains(&image) && image.exists() {
         return Ok(image);
     }
     std::fs::create_dir_all(&images)?;
@@ -491,6 +496,7 @@ fn started_image(root: &Path) -> io::Result<PathBuf> {
     let making = image.with_extension("new");
     written_apart(Path::new(SELF_IMAGE), &making)?;
     std::fs::rename(&making, &image)?;
+    made.insert(image.clone());
     Ok(image)
 }
 
@@ -551,15 +557,6 @@ fn copied(from: &std::ffi::CStr, to: &std::ffi::CStr) -> rustix::io::Result<()> 
             left = &left[rustix::io::write(&into, left)?..];
         }
     }
-}
-
-#[cfg(target_os = "linux")]
-fn this_start() -> io::Result<String> {
-    let stat = std::fs::read_to_string("/proc/self/stat")?;
-    let started = (stat.rsplit_once(')'))
-        .and_then(|(_, fields)| fields.split_whitespace().nth(19))
-        .ok_or_else(|| io::Error::other("this halo's start is not read from /proc/self/stat"))?;
-    Ok(format!("{}-{started}", std::process::id()))
 }
 
 fn ran(
@@ -1180,7 +1177,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn runs_are_shown_their_halos_running_program_through_one_copy_made_for_its_start() {
+    fn runs_are_shown_their_halos_running_program_through_one_copy() {
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
         let root = tempfile::tempdir().unwrap();
         let images = root.path().join(IMAGES);
@@ -1206,12 +1203,51 @@ mod tests {
         let kept: Vec<PathBuf> = (std::fs::read_dir(&images).unwrap())
             .map(|entry| entry.unwrap().path())
             .collect();
-        assert_eq!(kept, [images.join(this_start().unwrap())]);
+        assert_eq!(kept, [images.join(OWN)]);
         assert!(std::fs::read(trees[0].join(IMAGE)).unwrap() == std::fs::read(SELF_IMAGE).unwrap());
         assert_eq!(
             std::fs::read_to_string(trees[2].join(IMAGE)).unwrap(),
             "an earlier start's"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    const BECOMES_AT: &str = "KEEP_TEST_BECOMES_AT";
+
+    #[cfg(target_os = "linux")]
+    fn becoming(program: &Path, root: &Path) -> Command {
+        let name = "placed::compute::keep::tests::a_halo_that_became_another_program_shows_its_runs_that_one";
+        let mut command = Command::new(program);
+        command.args(["--exact", name]).env(BECOMES_AT, root);
+        command
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_halo_that_became_another_program_shows_its_runs_that_one() {
+        use std::io::Write as _;
+        let Some(root) = std::env::var_os(BECOMES_AT).map(PathBuf::from) else {
+            let root = tempfile::tempdir().unwrap();
+            let first = std::env::current_exe().unwrap();
+            let ran = becoming(&first, root.path()).output().unwrap();
+            assert!(ran.status.success(), "{ran:?}");
+            assert!(root.path().join("became").exists(), "{ran:?}");
+            return;
+        };
+        let (tree, next) = (root.join("runs/1"), root.join("next"));
+        std::fs::create_dir_all(&tree).unwrap();
+        imaged(&root, &tree).unwrap();
+        let size = |path: &Path| std::fs::metadata(path).unwrap().len();
+        assert_eq!(size(&tree.join(IMAGE)), size(Path::new(SELF_IMAGE)));
+        if next.exists() {
+            std::fs::write(root.join("became"), "").unwrap();
+            return;
+        }
+        std::fs::copy(SELF_IMAGE, &next).unwrap();
+        let mut longer = File::options().append(true).open(&next).unwrap();
+        longer.write_all(b"the next core").unwrap();
+        drop(longer);
+        panic!("{}", becoming(&next, &root).exec());
     }
 
     #[cfg(target_os = "linux")]

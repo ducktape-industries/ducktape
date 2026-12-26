@@ -3006,8 +3006,9 @@ stops the halo.
 Each run starts inside bubblewrap (`bwrap` found on the host's `PATH`), started
 from `/` with no environment at all: in user,
 pid, ipc and uts namespaces of its own and a mount namespace that binds only
-the offer's `read` paths, the halo's running program (copied once for each
-start of the halo into the placement's `images` by a child of its own that
+the offer's `read` paths, the halo's running program (each program the halo runs as
+copies itself into the placement's `images` once, so a halo that became a voted core
+shows that core though its process is the same; the copying is done by a child that
 first drops every descriptor it inherited, so no descriptor crosses between it
 and any other child the halo forks meanwhile and neither file is busy when it
 is run, and hard-linked into the run's folder, seen at `/halo/halo`) and the run's tree, dying with its keeper. The run sees its tree at
