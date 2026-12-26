@@ -255,6 +255,30 @@ async fn a_channel_naming_a_pack_by_no_sha256_or_naming_none_is_refused() {
 }
 
 #[tokio::test]
+async fn why_the_channel_or_its_pack_is_unread_names_the_address_once() {
+    let served = Served::default();
+    let url = channel(&served).await;
+    let workspace = tempfile::tempdir().unwrap();
+    let online = Online::new(url.clone(), &release_key(), workspace.path());
+    let no_release = online.newest().await.err().unwrap().sentence;
+
+    let unheld = named(&pack("code of chat"));
+    release(&served, &unheld, Vec::new());
+    served
+        .files
+        .lock()
+        .unwrap()
+        .retain(|(file, _)| *file != unheld);
+    let no_pack = online.newest().await.err().unwrap().sentence;
+    assert!(no_pack.contains(&unheld), "{no_pack}");
+
+    for why in [no_release, no_pack] {
+        assert!(why.contains("refused"), "{why}");
+        assert_eq!(why.matches(&url).count(), 1, "{why}");
+    }
+}
+
+#[tokio::test]
 async fn an_unread_channel_answers_the_pack_already_held_in_memory_or_on_disk() {
     let served = Served::default();
     let only = pack("code of chat");

@@ -320,16 +320,17 @@ impl Inner {
         let unread = |what: &str, error: &dyn std::fmt::Display| {
             refused(format!("the release channel's {url}: {what}: {error}"))
         };
+        let unsent = |what: &str, error: reqwest::Error| unread(what, &error.without_url());
         let answer = reqwest::get(&url)
             .await
-            .map_err(|error| unread("not reached", &error))?;
+            .map_err(|error| unsent("not reached", error))?;
         let answer = answer
             .error_for_status()
-            .map_err(|error| unread("refused", &error))?;
+            .map_err(|error| unsent("refused", error))?;
         let body = answer
             .bytes()
             .await
-            .map_err(|error| unread("cut short", &error))?;
+            .map_err(|error| unsent("cut short", error))?;
         let text = signed::opened(&body, &self.release_key)
             .map_err(|error| unread("does not read", &error))?;
         serde_json::from_str(&text).map_err(|error| unread("does not read", &error))
