@@ -21,7 +21,7 @@ use behind::Witness;
 pub use behind::{Behind, Reached, cut_back};
 pub use commitment::{
     Commitment, Family, Files, Index, Location, Log, OpProof, Reopened, RowAt, Rows, Serving,
-    Steps, Tuning, digest, partition_prefix,
+    Steps, Touched, Tuning, digest, partition_prefix,
 };
 pub use damage::damage;
 use keys::Keys;
@@ -445,6 +445,19 @@ where
 
     pub fn commitments(&self) -> impl Iterator<Item = (&ProgramId, &Commitment<E>)> {
         self.commitments.iter()
+    }
+
+    pub fn touched(&self) -> BTreeMap<String, Touched> {
+        self.commitments
+            .values()
+            .map(|commitment| (commitment.partition_prefix(), commitment.touches().taken()))
+            .collect()
+    }
+
+    pub fn forget_touched(&self) {
+        for commitment in self.commitments.values() {
+            commitment.touches().forget();
+        }
     }
 
     pub fn into_parts(self) -> (Storage, BTreeMap<ProgramId, Commitment<E>>) {

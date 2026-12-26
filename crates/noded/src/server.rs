@@ -2546,11 +2546,11 @@ async fn snapshot<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Response {
         Ok(ask) => ask,
         Err(refusal) => return Reply::<()>::Refused(refusal).into_response(),
     };
-    let Some(kept) = ctx.snapshot() else {
+    let Some(held) = ctx.snapshot().await else {
         let none = Refusal::new(reason::NOT_FOUND, "this node keeps no snapshot");
         return Reply::<()>::Refused(none).into_response();
     };
-    match crate::snapshot::served(kept, ask, ctx.asker().clone()).await {
+    match crate::snapshot::served(held, ask, ctx.asker().clone()).await {
         Ok(answer) => coding::as_it_is((StatusCode::OK, Body::from_stream(answer))),
         Err(error) => failed::<()>(error).into_response(),
     }

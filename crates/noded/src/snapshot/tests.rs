@@ -1,106 +1,169 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Barrier, mpsc};
 
 use ::tokio::sync::watch;
 use bytes::Bytes;
+use clock::Steady;
 use commonware_runtime::{Runner as _, Supervisor as _, tokio};
 use futures::{Stream, StreamExt as _};
 use host::Tip;
-use state::{Commitment, Storage, Store, Writes, commitment_name};
+use state::{Commitment, Storage, Store, Touched, Writes, commitment_name};
 use statesync::{Anchor, Head, Manifest};
 
+use super::keeper::Event;
 use super::place::{discarded, moved};
 use super::{
-    ANCHOR, DIR, Kept, MANIFEST, RUNTIME, Reflink, Refused, Removals, Snapshots, Tick, fetched,
-    resumed, served, swept,
+    ANCHOR, DIR, Keeper, Lender, MANIFEST, RUNTIME, Reflink, Refused, Snapshots, fetched, resumed,
+    served,
 };
 use crate::turns::tests::stranger;
 use crate::wire::snapshot::{Ask, Part, Resume};
 
 const STORE: &str = "s";
-const PROGRAMS: [&str; 3] = ["a", "b", "c"];
+const EPOCH: u64 = 8;
+const QUIET: &str = "a";
+const BUSY: [&str; 2] = ["b", "c"];
 
-fn programs() -> Vec<String> {
-    PROGRAMS
-        .iter()
-        .map(|program| (*program).to_owned())
+type Runtime = Steady<tokio::Context>;
+
+fn prefix(program: &str) -> String {
+    state::partition_prefix(&commitment_name(STORE, program))
+}
+
+fn keys(height: u64) -> BTreeMap<Vec<u8>, Option<Vec<u8>>> {
+    (0..16u64)
+        .map(|key| {
+            let deleted = (key + height).is_multiple_of(5);
+            let value = format!("{height}/{key}").into_bytes();
+            (key.to_string().into_bytes(), (!deleted).then_some(value))
+        })
         .collect()
 }
 
-fn prefixes() -> Vec<String> {
-    PROGRAMS
-        .iter()
-        .map(|program| state::partition_prefix(&commitment_name(STORE, program)))
-        .collect()
+/// A node's store with the snapshots taken of it, in `dir`.
+struct Rig {
+    dir: PathBuf,
+    store: Store<Runtime>,
+    snapshots: Snapshots,
+    height: u64,
 }
 
-fn block(height: u64) -> Writes {
-    let keys = || {
-        (0..16u64)
-            .map(|key| {
-                let deleted = (key + height).is_multiple_of(5);
-                let value = format!("{height}/{key}").into_bytes();
-                (key.to_string().into_bytes(), (!deleted).then_some(value))
-            })
-            .collect::<BTreeMap<_, _>>()
-    };
-    Writes {
-        programs: programs()
-            .into_iter()
-            .map(|program| (program, keys()))
-            .collect(),
-        local: Default::default(),
+impl Rig {
+    async fn open(context: tokio::Context, dir: &Path, reflink: Reflink) -> Rig {
+        Rig::following(context, dir, reflink, watch::channel(0).1).await
+    }
+
+    async fn following(
+        context: tokio::Context,
+        dir: &Path,
+        reflink: Reflink,
+        finalized: watch::Receiver<u64>,
+    ) -> Rig {
+        let storage = Storage::open(&dir.join("state")).unwrap();
+        let context = Steady::new(context).child("store");
+        let programs = std::iter::once(QUIET).chain(BUSY).map(str::to_owned);
+        let mut store = Store::open(context, STORE, storage, programs)
+            .await
+            .unwrap();
+        let quiet = BTreeMap::from([(b"only".to_vec(), Some(vec![7; 1 << 16]))]);
+        let first = Writes {
+            programs: BTreeMap::from([(QUIET.to_owned(), quiet)]),
+            local: Default::default(),
+        };
+        store.commit(0, first).await.unwrap();
+        let (snapshots, runtime) = (dir.join(DIR), dir.join("runtime"));
+        let keeper = Keeper::start(snapshots.clone(), runtime.clone(), reflink).unwrap();
+        let snapshots = Snapshots::new(snapshots, runtime, reflink, keeper, finalized, EPOCH);
+        Rig {
+            dir: dir.to_owned(),
+            store,
+            snapshots,
+            height: 0,
+        }
+    }
+
+    async fn commit_to(&mut self, height: u64) {
+        while self.height < height {
+            self.height += 1;
+            let height = self.height;
+            let busy = self.store.programs().filter(|program| *program != QUIET);
+            let writes = Writes {
+                programs: busy
+                    .map(|program| (program.clone(), keys(height)))
+                    .collect(),
+                local: Default::default(),
+            };
+            self.store.commit(height, writes).await.unwrap();
+        }
+    }
+
+    fn head(&self) -> Head {
+        let commitments = self.store.commitments();
+        Head {
+            tip: empty_head(self.height).tip,
+            anchor: anchor(),
+            targets: commitments
+                .map(|(program, commitment)| (program.clone(), commitment.target().unwrap()))
+                .collect(),
+        }
+    }
+
+    fn keep(&mut self) {
+        let head = self.head();
+        self.snapshots.keep(&self.store, self.height, || Ok(head));
+    }
+
+    fn settled(&self) {
+        let (done, settled) = mpsc::channel();
+        self.snapshots.keeper.send(Event::Settled(done));
+        settled.recv().unwrap();
+    }
+
+    async fn closed(&mut self, height: u64) {
+        self.commit_to(height).await;
+        self.keep();
+        self.settled();
+    }
+
+    fn lender(&self) -> Lender {
+        self.snapshots.keeper.lender()
+    }
+
+    fn kept(&self) -> Vec<String> {
+        listed(&self.dir.join(DIR))
+    }
+
+    fn files(&self, height: u64) -> PathBuf {
+        self.dir.join(DIR).join(height.to_string()).join(RUNTIME)
+    }
+
+    fn quiet_files(&self, under: &Path) -> Vec<PathBuf> {
+        let its_own = prefix(QUIET);
+        let files = tree(under).into_keys();
+        files
+            .filter(|file| file.starts_with(&its_own))
+            .map(PathBuf::from)
+            .collect()
     }
 }
 
-fn runner(dir: &Path) -> tokio::Runner {
-    tokio::Runner::new(tokio::Config::new().with_storage_directory(dir))
+fn runner(runtime: &Path) -> tokio::Runner {
+    tokio::Runner::new(tokio::Config::new().with_storage_directory(runtime))
 }
 
-const EPOCH: u64 = 8;
-
-fn settled(_: &Path) -> io::Result<(i64, i64)> {
-    Ok((i64::MAX, 0))
+fn on_a_node<F: Future<Output = ()>>(run: impl FnOnce(tokio::Context, PathBuf) -> F) {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().to_owned();
+    runner(&dir.join("runtime")).start(|context| run(context, dir));
 }
 
-fn same_tick(_: &Path) -> io::Result<(i64, i64)> {
-    Ok((i64::MIN, 0))
-}
-
-fn following(
-    dir: &Path,
-    runtime: &Path,
-    reflink: Reflink,
-    finalized: watch::Receiver<u64>,
-) -> Snapshots {
-    ticking(dir, runtime, reflink, settled, finalized)
-}
-
-fn ticking(
-    dir: &Path,
-    runtime: &Path,
-    reflink: Reflink,
-    tick: Tick,
-    finalized: watch::Receiver<u64>,
-) -> Snapshots {
-    let removals = Removals::start(dir.to_owned()).unwrap();
-    Snapshots::new(
-        dir.to_owned(),
-        runtime.to_owned(),
-        reflink,
-        tick,
-        removals,
-        finalized,
-        EPOCH,
-    )
-}
-
-fn snapshots(dir: &Path, runtime: &Path, reflink: Reflink) -> Snapshots {
-    following(dir, runtime, reflink, watch::channel(0).1)
+fn adopting(snapshots: &Path) -> Keeper {
+    Keeper::start(snapshots.to_owned(), snapshots.join("none"), copied).unwrap()
 }
 
 fn copied(copy: &File, source: &File) -> Result<(), Refused> {
@@ -118,83 +181,124 @@ fn listed(dir: &Path) -> Vec<String> {
     names
 }
 
-fn manifest_of(store: &Store<tokio::Context>, height: u64) -> Manifest {
-    Manifest {
+fn empty_manifest(height: u64) -> Manifest {
+    empty_head(height).manifest()
+}
+
+fn anchor() -> Anchor {
+    Anchor::Genesis(node::Block::genesis(b"snapshot", 0))
+}
+
+fn empty_head(height: u64) -> Head {
+    Head {
         tip: Tip {
             height,
-            id: [7; 32],
+            id: [height as u8; 32],
         },
-        targets: store
-            .commitments()
-            .map(|(program, commitment)| (program.clone(), commitment.target().unwrap()))
-            .collect(),
+        anchor: anchor(),
+        targets: BTreeMap::new(),
     }
 }
 
-#[test]
-fn a_snapshot_opens_at_the_targets_its_manifest_names_and_only_the_newest_is_kept() {
-    let temp = tempfile::tempdir().unwrap();
-    let dir = temp.path().to_owned();
-    let snapshots_dir = dir.join(DIR);
-    let runtime = dir.join("runtime");
-    let kept = runner(&runtime).start({
-        let (dir, snapshots_dir, runtime) = (dir.clone(), snapshots_dir.clone(), runtime.clone());
-        |context| async move {
-            let storage = Storage::open(&dir.join("state")).unwrap();
-            let mut store = Store::open(context.child("store"), "s", storage, programs())
-                .await
-                .unwrap();
-            let mut snapshots = snapshots(&snapshots_dir, &runtime, copied);
-            let mut kept = Vec::new();
-            for height in 0..16 {
-                store.commit(height, block(height)).await.unwrap();
-                let closes = height % 8 == 7;
-                if closes {
-                    let manifest = manifest_of(&store, height);
-                    let head = Head {
-                        tip: manifest.tip,
-                        anchor: anchor(),
-                        targets: manifest.targets.clone(),
-                    };
-                    snapshots.keep(height, STORE, &head);
-                    kept.push(manifest);
-                }
-            }
-            kept
-        }
-    });
-    assert_eq!(listed(&snapshots_dir), ["15"]);
-    let newest = snapshots_dir.join("15");
-    let written: Manifest = abi::decode(&std::fs::read(newest.join(MANIFEST)).unwrap()).unwrap();
-    assert_eq!(written, kept[1]);
-    assert_ne!(kept[0].targets, kept[1].targets);
-    let opened = runner(&newest.join(RUNTIME)).start(|context| async move {
+fn opened(runtime: &Path, manifest: &Manifest) -> Manifest {
+    let programs: Vec<String> = manifest.targets.keys().cloned().collect();
+    let targets = runner(runtime).start(|context| async move {
         let mut opened = BTreeMap::new();
-        for program in programs() {
+        for program in programs {
             let context = context
                 .child("snapshot")
                 .with_attribute("program", &program);
-            let commitment = Commitment::open(context, &commitment_name("s", &program))
-                .await
-                .unwrap();
+            let name = commitment_name(STORE, &program);
+            let commitment = Commitment::open(context, &name).await.unwrap();
             opened.insert(program, commitment.target().unwrap());
         }
         opened
     });
-    assert_eq!(opened, written.targets);
+    Manifest {
+        tip: manifest.tip,
+        targets,
+    }
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    for (file, bytes) in tree(from) {
+        file_at(to.join(file), &bytes);
+    }
 }
 
 #[test]
-fn a_sweep_leaves_what_is_served_or_read_and_any_newer_snapshot_being_written() {
+fn every_snapshot_opens_at_the_targets_its_manifest_names_and_only_the_newest_is_kept() {
     let temp = tempfile::tempdir().unwrap();
-    for name in ["3", ".5", "7", "9", ".9", ".12", "stray"] {
-        std::fs::create_dir_all(temp.path().join(name).join(RUNTIME)).unwrap();
+    let dir = temp.path().to_owned();
+    let copies = dir.join("copies");
+    let kept = runner(&dir.join("runtime")).start(|context| {
+        let (dir, copies) = (dir.clone(), copies.clone());
+        async move {
+            let mut rig = Rig::open(context, &dir, copied).await;
+            rig.closed(7).await;
+            assert!(rig.lender().lent().await.is_none(), "a copy is no snapshot");
+            let mut kept = Vec::new();
+            for height in [15, 23, 31, 39, 47] {
+                match height {
+                    23 => rig.store.add_program("d").await.unwrap(),
+                    31 => rig.store.remove_program("b").await.unwrap(),
+                    39 => {
+                        rig.store.remove_program("d").await.unwrap();
+                        rig.store.add_program("d").await.unwrap();
+                    }
+                    _ => {}
+                }
+                rig.closed(height).await;
+                assert_eq!(rig.kept(), [height.to_string()]);
+                let written = rig.dir.join(DIR).join(height.to_string()).join(MANIFEST);
+                let written: Manifest = abi::decode(&std::fs::read(written).unwrap()).unwrap();
+                assert_eq!(written, rig.head().manifest());
+                copy_tree(&rig.files(height), &copies.join(height.to_string()));
+                kept.push(written);
+            }
+            kept
+        }
+    });
+    for manifest in kept {
+        let copy = copies.join(manifest.tip.height.to_string());
+        let partitions = listed(&copy);
+        let named = |partition: &String| {
+            let mut programs = manifest.targets.keys();
+            programs.any(|program| partition.starts_with(&prefix(program)))
+        };
+        assert!(partitions.iter().all(named), "{partitions:?}");
+        assert_eq!(opened(&copy, &manifest), manifest);
     }
-    swept(temp.path(), &BTreeSet::from([3, 9]), false);
-    assert_eq!(listed(temp.path()), [".12", "3", "9"]);
-    swept(temp.path(), &BTreeSet::from([9]), true);
-    assert_eq!(listed(temp.path()), ["9"]);
-    swept(&temp.path().join("absent"), &BTreeSet::new(), true);
+}
+
+#[test]
+fn a_snapshot_neither_looks_at_nor_links_a_file_its_epoch_left_alone() {
+    on_a_node(|context, dir| async move {
+        let mut rig = Rig::open(context, &dir, copied).await;
+        rig.closed(7).await;
+        rig.closed(15).await;
+        let before = rig.files(15);
+        let quiet = rig.quiet_files(&before);
+        assert!(!quiet.is_empty());
+        let held: Vec<(Vec<u8>, u64)> = quiet
+            .iter()
+            .map(|file| {
+                let file = before.join(file);
+                let inode = std::fs::metadata(&file).unwrap().ino();
+                (std::fs::read(file).unwrap(), inode)
+            })
+            .collect();
+        for file in &quiet {
+            std::fs::write(rig.dir.join("runtime").join(file), b"unlike what it held").unwrap();
+        }
+        rig.closed(23).await;
+        for (file, (bytes, inode)) in quiet.iter().zip(held) {
+            let file = rig.files(23).join(file);
+            let metadata = std::fs::metadata(&file).unwrap();
+            assert_eq!(std::fs::read(&file).unwrap(), bytes, "{}", file.display());
+            assert_eq!((metadata.ino(), metadata.nlink()), (inode, 1));
+        }
+    });
 }
 
 #[cfg(target_os = "linux")]
@@ -223,57 +327,25 @@ fn counted(copy: &File, source: &File) -> Result<(), Refused> {
 
 #[test]
 fn a_follower_replaying_finalized_epochs_clones_nothing_until_it_reaches_the_newest_one() {
-    let temp = tempfile::tempdir().unwrap();
-    let runtime = temp.path().join("runtime");
-    partition_with_a_file(&runtime);
-    let snapshots_dir = temp.path().join(DIR);
-    let (finalized, known) = watch::channel(8 * EPOCH + 3);
-    let mut kept = following(&snapshots_dir, &runtime, counted, known);
-    let boundaries = (1..=8).map(|epoch| epoch * EPOCH - 1);
-    let mut cloned = Vec::new();
-    for boundary in boundaries {
-        kept.keep(boundary, STORE, &empty_head(boundary));
-        cloned.push(CLONED.load(Ordering::SeqCst));
-    }
-    assert_eq!(cloned, [0, 0, 0, 0, 0, 0, 0, 1]);
-    finalized.send_replace(9 * EPOCH);
-    kept.keep(9 * EPOCH - 1, STORE, &empty_head(9 * EPOCH - 1));
-    assert_eq!(CLONED.load(Ordering::SeqCst), 1);
-    drop(kept);
-    assert_eq!(listed(&snapshots_dir), [(9 * EPOCH - 1).to_string()]);
-}
-
-fn partition() -> String {
-    format!("{}log", prefixes()[0])
-}
-
-fn partition_with_a_file(runtime: &Path) {
-    let partition = runtime.join(partition());
-    std::fs::create_dir_all(runtime.join("elsewhere")).unwrap();
-    std::fs::create_dir_all(&partition).unwrap();
-    std::fs::write(partition.join("0000"), b"ops").unwrap();
-}
-
-fn empty_manifest(height: u64) -> Manifest {
-    Manifest {
-        tip: Tip {
-            height,
-            id: [height as u8; 32],
-        },
-        targets: BTreeMap::new(),
-    }
-}
-
-fn anchor() -> Anchor {
-    Anchor::Genesis(node::Block::genesis(b"snapshot", 0))
-}
-
-fn empty_head(height: u64) -> Head {
-    Head {
-        tip: empty_manifest(height).tip,
-        anchor: anchor(),
-        targets: BTreeMap::new(),
-    }
+    on_a_node(|context, dir| async move {
+        let (finalized, known) = watch::channel(8 * EPOCH + 3);
+        let mut rig = Rig::following(context, &dir, counted, known).await;
+        for epoch in 1..8 {
+            rig.closed(epoch * EPOCH - 1).await;
+            assert_eq!(CLONED.load(Ordering::SeqCst), 0, "epoch {epoch}");
+        }
+        rig.closed(8 * EPOCH - 1).await;
+        let copied = CLONED.load(Ordering::SeqCst);
+        assert!(copied > 0);
+        finalized.send_replace(10 * EPOCH);
+        rig.closed(9 * EPOCH - 1).await;
+        assert_eq!(CLONED.load(Ordering::SeqCst), copied);
+        rig.closed(10 * EPOCH - 1).await;
+        rig.closed(11 * EPOCH - 1).await;
+        assert_eq!(rig.kept(), [(11 * EPOCH - 1).to_string()]);
+        let held = rig.lender().lent().await.unwrap();
+        assert_eq!(held.kept.head, rig.head());
+    });
 }
 
 static UNSUPPORTED: AtomicUsize = AtomicUsize::new(0);
@@ -285,40 +357,134 @@ fn unsupported(_: &File, _: &File) -> Result<(), Refused> {
     )))
 }
 
-fn failing(_: &File, _: &File) -> Result<(), Refused> {
-    Err(Refused::Failed(io::Error::from(io::ErrorKind::StorageFull)))
+fn notes_nothing(store: &Store<Runtime>) -> bool {
+    store
+        .touched()
+        .values()
+        .all(|touched| *touched == Touched::Any)
 }
 
 #[test]
 fn a_node_whose_filesystem_does_not_reflink_keeps_no_snapshot_and_asks_once() {
-    let temp = tempfile::tempdir().unwrap();
-    let runtime = temp.path().join("runtime");
-    partition_with_a_file(&runtime);
-    let snapshots_dir = temp.path().join(DIR);
-    let mut kept = snapshots(&snapshots_dir, &runtime, unsupported);
-    kept.keep(7, STORE, &empty_head(7));
-    kept.keep(15, STORE, &empty_head(15));
-    assert!(kept.removals.served().load_full().is_none());
-    drop(kept);
-    assert_eq!(UNSUPPORTED.load(Ordering::SeqCst), 1);
-    assert!(listed(&snapshots_dir).is_empty());
+    on_a_node(|context, dir| async move {
+        let mut rig = Rig::open(context, &dir, unsupported).await;
+        for height in [7, 15, 23] {
+            rig.closed(height).await;
+            assert!(rig.lender().lent().await.is_none());
+        }
+        assert_eq!(UNSUPPORTED.load(Ordering::SeqCst), 1);
+        assert!(rig.kept().is_empty());
+        assert!(notes_nothing(&rig.store));
+    });
+}
+
+static FAILS: AtomicBool = AtomicBool::new(false);
+
+fn failing(copy: &File, source: &File) -> Result<(), Refused> {
+    match FAILS.load(Ordering::SeqCst) {
+        true => Err(Refused::Failed(io::Error::from(io::ErrorKind::StorageFull))),
+        false => copied(copy, source),
+    }
 }
 
 #[test]
-fn a_snapshot_that_fails_leaves_the_one_before_it_whole() {
+fn a_snapshot_that_fails_leaves_the_one_before_it_whole_and_the_next_starts_from_a_new_copy() {
     let temp = tempfile::tempdir().unwrap();
-    let runtime = temp.path().join("runtime");
-    partition_with_a_file(&runtime);
-    let snapshots_dir = temp.path().join(DIR);
-    snapshots(&snapshots_dir, &runtime, copied).keep(7, STORE, &empty_head(7));
-    snapshots(&snapshots_dir, &runtime, failing).keep(15, STORE, &empty_head(15));
-    let before = snapshots_dir.join("7");
-    let written: Manifest = abi::decode(&std::fs::read(before.join(MANIFEST)).unwrap()).unwrap();
-    assert_eq!(written, empty_manifest(7));
-    let file = before.join(RUNTIME).join(partition()).join("0000");
-    assert_eq!(std::fs::read(file).unwrap(), b"ops");
-    assert!(!before.join(RUNTIME).join("elsewhere").exists());
-    assert!(listed(&snapshots_dir).contains(&"7".to_owned()));
+    let dir = temp.path().to_owned();
+    let manifest = runner(&dir.join("runtime")).start(|context| {
+        let dir = dir.clone();
+        async move {
+            let mut rig = Rig::open(context, &dir, failing).await;
+            rig.closed(7).await;
+            rig.closed(15).await;
+            let whole = tree(&rig.files(15));
+            FAILS.store(true, Ordering::SeqCst);
+            for height in [23, 31] {
+                rig.closed(height).await;
+                assert_eq!(rig.lender().lent().await.unwrap().kept.height, 15);
+                assert_eq!(tree(&rig.files(15)), whole);
+            }
+            FAILS.store(false, Ordering::SeqCst);
+            rig.closed(39).await;
+            assert_eq!(rig.lender().lent().await.unwrap().kept.height, 15);
+            rig.closed(47).await;
+            assert_eq!(rig.kept(), ["47"]);
+            rig.head().manifest()
+        }
+    });
+    assert_eq!(
+        opened(&dir.join(DIR).join("47").join(RUNTIME), &manifest),
+        manifest
+    );
+}
+
+static REACHED: Barrier = Barrier::new(2);
+static GOES_ON: Barrier = Barrier::new(2);
+static PARKED: AtomicBool = AtomicBool::new(false);
+
+fn parked_once(copy: &File, source: &File) -> Result<(), Refused> {
+    let first = !PARKED.swap(true, Ordering::SeqCst);
+    if first {
+        REACHED.wait();
+        GOES_ON.wait();
+    }
+    copied(copy, source)
+}
+
+#[test]
+fn blocks_go_on_under_the_first_copy_and_the_snapshot_holds_what_they_wrote() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().to_owned();
+    let manifest = runner(&dir.join("runtime")).start(|context| {
+        let dir = dir.clone();
+        async move {
+            let mut rig = Rig::open(context, &dir, parked_once).await;
+            rig.commit_to(7).await;
+            rig.keep();
+            REACHED.wait();
+            rig.commit_to(15).await;
+            rig.keep();
+            rig.store.remove_program("b").await.unwrap();
+            rig.commit_to(17).await;
+            GOES_ON.wait();
+            rig.settled();
+            rig.closed(23).await;
+            assert_eq!(rig.kept(), ["23"]);
+            rig.head().manifest()
+        }
+    });
+    let held = dir.join(DIR).join("23").join(RUNTIME);
+    assert_eq!(opened(&held, &manifest), manifest);
+    let of_the_removed = prefix("b");
+    let mut partitions = listed(&held).into_iter();
+    assert!(!partitions.any(|partition| partition.starts_with(&of_the_removed)));
+}
+
+#[test]
+fn a_node_seated_as_a_validator_notes_nothing_and_copies_anew_once_it_follows_again() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().to_owned();
+    let manifest = runner(&dir.join("runtime")).start(|context| {
+        let dir = dir.clone();
+        async move {
+            let mut rig = Rig::open(context, &dir, copied).await;
+            rig.closed(7).await;
+            rig.closed(15).await;
+            rig.commit_to(23).await;
+            rig.snapshots.rest(&rig.store);
+            assert!(notes_nothing(&rig.store));
+            rig.snapshots.rest(&rig.store);
+            rig.closed(31).await;
+            assert_eq!(rig.kept(), [".laid", "15"]);
+            rig.closed(39).await;
+            assert_eq!(rig.kept(), ["39"]);
+            rig.head().manifest()
+        }
+    });
+    assert_eq!(
+        opened(&dir.join(DIR).join("39").join(RUNTIME), &manifest),
+        manifest
+    );
 }
 
 const FILES: [(&str, &[u8]); 4] = [
@@ -376,8 +542,9 @@ fn framed(bytes: &[u8]) -> Vec<u8> {
     framed
 }
 
-async fn answered(kept: Arc<Kept>, ask: Ask) -> Vec<u8> {
-    let mut answer = Box::pin(served(kept, ask, stranger()).await.unwrap());
+async fn answered(lender: &Lender, ask: Ask) -> Vec<u8> {
+    let held = lender.lent().await.unwrap();
+    let mut answer = Box::pin(served(held, ask, stranger()).await.unwrap());
     let mut bytes = Vec::new();
     while let Some(piece) = answer.next().await {
         bytes.extend_from_slice(&piece.unwrap());
@@ -398,9 +565,9 @@ async fn a_download_cut_at_any_byte_resumes_to_the_snapshot_byte_for_byte() {
     let temp = tempfile::tempdir().unwrap();
     let snapshots_dir = temp.path().join(DIR);
     written_snapshot(&snapshots_dir, 7);
-    let removals = Removals::start(snapshots_dir.clone()).unwrap();
-    let kept = removals.served().load_full().unwrap();
-    let whole = answered(kept.clone(), Ask::default()).await;
+    let keeper = adopting(&snapshots_dir);
+    let lender = keeper.lender();
+    let whole = answered(&lender, Ask::default()).await;
     for cut in 0..whole.len() {
         let into = temp.path().join(format!("into-{cut}"));
         let short = fetched(pieces(&whole[..cut], 1), &into).await;
@@ -410,7 +577,7 @@ async fn a_download_cut_at_any_byte_resumes_to_the_snapshot_byte_for_byte() {
             whole.len()
         );
         let resume = resumed(&into).await.unwrap();
-        let rest = answered(kept.clone(), Ask { resume }).await;
+        let rest = answered(&lender, Ask { resume }).await;
         assert!(rest.len() <= whole.len(), "a resume at {cut} asks for more");
         let manifest = fetched(pieces(&rest, rest.len()), &into)
             .await
@@ -432,9 +599,9 @@ async fn a_download_that_holds_every_file_is_sent_no_byte_of_them_again() {
     let temp = tempfile::tempdir().unwrap();
     let snapshots_dir = temp.path().join(DIR);
     written_snapshot(&snapshots_dir, 7);
-    let removals = Removals::start(snapshots_dir.clone()).unwrap();
-    let kept = removals.served().load_full().unwrap();
-    let whole = answered(kept.clone(), Ask::default()).await;
+    let keeper = adopting(&snapshots_dir);
+    let lender = keeper.lender();
+    let whole = answered(&lender, Ask::default()).await;
     let into = temp.path().join("into");
     let short = fetched(pieces(&whole[..whole.len() - 4], 5), &into).await;
     assert!(short.is_err());
@@ -447,7 +614,7 @@ async fn a_download_that_holds_every_file_is_sent_no_byte_of_them_again() {
         offset: len,
     };
     assert_eq!(resume, Some(expected));
-    let rest = answered(kept, Ask { resume }).await;
+    let rest = answered(&lender, Ask { resume }).await;
     let header = Part {
         path: last.to_owned(),
         len,
@@ -462,111 +629,81 @@ async fn a_download_that_holds_every_file_is_sent_no_byte_of_them_again() {
     assert_eq!(rest, only_the_ends);
 }
 
-#[::tokio::test(crate = "::tokio")]
-async fn a_snapshot_a_download_reads_stays_until_its_answer_ends_and_goes_then() {
-    let temp = tempfile::tempdir().unwrap();
-    let runtime = temp.path().join("runtime");
-    partition_with_a_file(&runtime);
-    let snapshots_dir = temp.path().join(DIR);
-    written_snapshot(&snapshots_dir, 7);
-    let mut snapshots = snapshots(&snapshots_dir, &runtime, copied);
-    let kept = snapshots.removals.served().load_full().unwrap();
-    let mut answer = Box::pin(served(kept, Ask::default(), stranger()).await.unwrap());
-    let head = answer.next().await.unwrap().unwrap();
-    snapshots.keep(15, STORE, &empty_head(15));
-    snapshots.settled();
-    assert_eq!(listed(&snapshots_dir), ["15", "7"]);
-    let serving = snapshots.removals.served().load_full().unwrap();
-    assert_eq!(serving.height, 15);
-    drop(serving);
-    let into = temp.path().join("into");
-    let read = futures::stream::once(async { Ok(head) })
-        .chain(answer.map(|piece| piece.map_err(crate::Error::from)));
-    let manifest = fetched(read, &into).await.unwrap().manifest();
-    assert_eq!(manifest, empty_manifest(7));
-    assert_eq!(tree(&into.join(RUNTIME)), files());
-    snapshots.removals.settled();
-    assert_eq!(listed(&snapshots_dir), ["15"]);
+#[test]
+fn a_stalled_download_reads_its_snapshot_whole_however_many_newer_ones_land_and_it_goes_then() {
+    on_a_node(|context, dir| async move {
+        let mut rig = Rig::open(context, &dir, copied).await;
+        rig.closed(7).await;
+        rig.closed(15).await;
+        let whole = tree(&rig.files(15));
+        let manifest = rig.head().manifest();
+        let held = rig.lender().lent().await.unwrap();
+        let mut stalled = Box::pin(served(held, Ask::default(), stranger()).await.unwrap());
+        let mut read = Vec::new();
+        for _ in 0..3 {
+            read.push(stalled.next().await.unwrap().unwrap());
+        }
+        assert!(read[2].len() < 1 << 16, "it stalls inside its first file");
+        for height in [23, 31, 39] {
+            rig.closed(height).await;
+            assert_eq!(rig.kept(), ["15".to_owned(), height.to_string()]);
+        }
+        let into = dir.join("into");
+        let rest = stalled.map(|piece| piece.map_err(crate::Error::from));
+        let answer = futures::stream::iter(read.into_iter().map(Ok)).chain(rest);
+        assert_eq!(fetched(answer, &into).await.unwrap().manifest(), manifest);
+        assert_eq!(tree(&into.join(RUNTIME)), whole);
+        rig.settled();
+        assert_eq!(rig.kept(), ["39"], "its snapshot goes once its answer ends");
+        rig.closed(47).await;
+        let newest = rig.files(47);
+        for file in rig.quiet_files(&newest) {
+            let links = std::fs::metadata(newest.join(file)).unwrap().nlink();
+            assert_eq!(
+                links, 1,
+                "a snapshot nobody reads is taken over, not linked"
+            );
+        }
+    });
 }
 
-#[::tokio::test(crate = "::tokio")]
-async fn a_download_resumed_after_a_newer_snapshot_took_over_holds_the_newer_one_alone() {
-    let temp = tempfile::tempdir().unwrap();
-    let runtime = temp.path().join("runtime");
-    partition_with_a_file(&runtime);
-    let snapshots_dir = temp.path().join(DIR);
-    written_snapshot(&snapshots_dir, 7);
-    let mut snapshots = snapshots(&snapshots_dir, &runtime, copied);
-    let kept = snapshots.removals.served().load_full().unwrap();
-    let whole = answered(kept, Ask::default()).await;
-    let into = temp.path().join("into");
-    let short = fetched(pieces(&whole[..whole.len() / 2], 7), &into).await;
-    assert!(short.is_err());
-    snapshots.keep(15, STORE, &empty_head(15));
-    snapshots.settled();
-    let resume = resumed(&into).await.unwrap();
-    assert_eq!(resume.as_ref().map(|resume| resume.height), Some(7));
-    let newer = snapshots.removals.served().load_full().unwrap();
-    let rest = answered(newer, Ask { resume }).await;
-    let manifest = fetched(pieces(&rest, rest.len()), &into)
-        .await
-        .unwrap()
-        .manifest();
-    assert_eq!(manifest, empty_manifest(15));
-    let held = BTreeMap::from([(format!("{}/0000", partition()), b"ops".to_vec())]);
-    assert_eq!(tree(&into.join(RUNTIME)), held);
+#[test]
+fn two_downloads_of_one_snapshot_keep_it_until_both_end() {
+    on_a_node(|context, dir| async move {
+        let mut rig = Rig::open(context, &dir, copied).await;
+        rig.closed(7).await;
+        rig.closed(15).await;
+        let first = rig.lender().lent().await.unwrap();
+        let second = rig.lender().lent().await.unwrap();
+        rig.closed(23).await;
+        drop(first);
+        rig.settled();
+        assert_eq!(rig.kept(), ["15", "23"]);
+        drop(second);
+        rig.settled();
+        assert_eq!(rig.kept(), ["23"]);
+    });
 }
 
-#[::tokio::test(crate = "::tokio")]
-async fn a_stalled_download_keeps_its_snapshot_however_many_newer_ones_land_and_reads_it_whole() {
-    let temp = tempfile::tempdir().unwrap();
-    let runtime = temp.path().join("runtime");
-    partition_with_a_file(&runtime);
-    let snapshots_dir = temp.path().join(DIR);
-    written_snapshot(&snapshots_dir, 7);
-    let big = snapshots_dir.join("7").join(RUNTIME).join("a-big");
-    std::fs::write(&big, b"").unwrap();
-    let unit = {
-        use std::os::unix::fs::MetadataExt as _;
-        std::fs::metadata(&big).unwrap().blksize() as usize
-    };
-    std::fs::write(&big, vec![7u8; 2 * unit + 1]).unwrap();
-    let mut snapshots = snapshots(&snapshots_dir, &runtime, copied);
-    let kept = snapshots.removals.served().load_full().unwrap();
-    let mut stalled = Box::pin(served(kept, Ask::default(), stranger()).await.unwrap());
-    let mut read = Vec::new();
-    for _ in 0..3 {
-        read.push(stalled.next().await.unwrap().unwrap());
-    }
-    assert!(
-        read[2].len() < 2 * unit + 1,
-        "the download stalls inside a-big: {} of {} bytes",
-        read[2].len(),
-        2 * unit + 1
-    );
-    for height in [15, 23, 31] {
-        snapshots.keep(height, STORE, &empty_head(height));
-        snapshots.settled();
-    }
-    assert_eq!(
-        listed(&snapshots_dir),
-        ["31", "7"],
-        "the stalled download holds its snapshot beside the newest"
-    );
-    let into = temp.path().join("into");
-    let rest = stalled.map(|piece| piece.map_err(crate::Error::from));
-    let answer = futures::stream::iter(read.into_iter().map(Ok)).chain(rest);
-    let manifest = fetched(answer, &into).await.unwrap().manifest();
-    assert_eq!(manifest, empty_manifest(7));
-    let mut whole = files();
-    whole.insert("a-big".to_owned(), vec![7u8; 2 * unit + 1]);
-    assert_eq!(tree(&into.join(RUNTIME)), whole);
-    snapshots.removals.settled();
-    assert_eq!(
-        listed(&snapshots_dir),
-        ["31"],
-        "its snapshot goes once its answer ends"
-    );
+#[test]
+fn a_download_resumed_after_a_newer_snapshot_took_over_holds_the_newer_one_alone() {
+    on_a_node(|context, dir| async move {
+        let mut rig = Rig::open(context, &dir, copied).await;
+        rig.closed(7).await;
+        rig.closed(15).await;
+        let lender = rig.lender();
+        let whole = answered(&lender, Ask::default()).await;
+        let into = dir.join("into");
+        let short = fetched(pieces(&whole[..whole.len() / 2], 7), &into).await;
+        assert!(short.is_err());
+        rig.closed(23).await;
+        let resume = resumed(&into).await.unwrap();
+        assert_eq!(resume.as_ref().map(|resume| resume.height), Some(15));
+        let rest = answered(&lender, Ask { resume }).await;
+        let read = fetched(pieces(&rest, rest.len()), &into).await.unwrap();
+        assert_eq!(read, rig.head());
+        assert_eq!(tree(&into.join(RUNTIME)), tree(&rig.files(23)));
+    });
 }
 
 #[::tokio::test(crate = "::tokio")]
@@ -613,8 +750,8 @@ async fn a_download_refuses_a_file_named_outside_its_directory() {
     }
 }
 
-#[test]
-fn a_restarted_node_serves_its_newest_snapshot_whose_manifest_reads_as_its_own_and_removes_the_rest()
+#[::tokio::test(crate = "::tokio")]
+async fn a_restarted_node_serves_its_newest_snapshot_whose_manifest_reads_as_its_own_and_removes_the_rest()
  {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path().join(DIR);
@@ -627,12 +764,13 @@ fn a_restarted_node_serves_its_newest_snapshot_whose_manifest_reads_as_its_own_a
         abi::encode(&empty_manifest(13)),
     )
     .unwrap();
-    std::fs::create_dir_all(dir.join(".15")).unwrap();
-    std::fs::create_dir_all(dir.join("stray")).unwrap();
-    let removals = Removals::start(dir.clone()).unwrap();
-    let kept = removals.served().load_full().unwrap();
-    assert_eq!(kept.height, 9);
-    assert_eq!(kept.head.manifest(), empty_manifest(9));
+    for left in [".15", ".laid", "stray"] {
+        std::fs::create_dir_all(dir.join(left).join(RUNTIME)).unwrap();
+    }
+    let keeper = adopting(&dir);
+    let held = keeper.lender().lent().await.unwrap();
+    assert_eq!(held.kept.height, 9);
+    assert_eq!(held.kept.head, empty_head(9));
     assert_eq!(listed(&dir), ["9"]);
 }
 
@@ -646,21 +784,20 @@ fn a_placed_snapshot_replaces_the_stores_commitments_in_the_runtime_and_a_discar
     let temp = tempfile::tempdir().unwrap();
     let staging = temp.path().join("joining");
     let runtime = temp.path().join("runtime");
-    let prefixes = prefixes();
     let downloaded = staging.join(RUNTIME);
     file_at(
-        downloaded.join(format!("{}log", prefixes[0])).join("0000"),
+        downloaded.join(format!("{}log", prefix("a"))).join("0000"),
         b"the snapshot's",
     );
     file_at(downloaded.join("unnamed-log").join("0000"), b"no program's");
     file_at(staging.join(MANIFEST), b"manifest");
     file_at(
-        runtime.join(format!("{}log", prefixes[0])).join("0001"),
+        runtime.join(format!("{}log", prefix("a"))).join("0001"),
         b"an earlier join's",
     );
     file_at(
         runtime
-            .join(format!("{}merkle-meta", prefixes[1]))
+            .join(format!("{}merkle-meta", prefix("b")))
             .join("0"),
         b"an earlier join's",
     );
@@ -670,7 +807,7 @@ fn a_placed_snapshot_replaces_the_stores_commitments_in_the_runtime_and_a_discar
     assert!(!staging.exists(), "the download stays after its move");
     let placed = BTreeMap::from([
         (
-            format!("{}log/0000", prefixes[0]),
+            format!("{}log/0000", prefix("a")),
             b"the snapshot's".to_vec(),
         ),
         ("elsewhere/0".to_owned(), b"the node's".to_vec()),
@@ -682,67 +819,4 @@ fn a_placed_snapshot_replaces_the_stores_commitments_in_the_runtime_and_a_discar
     assert!(!staging.exists(), "the download stays after a discard");
     let left = BTreeMap::from([("elsewhere/0".to_owned(), b"the node's".to_vec())]);
     assert_eq!(tree(&runtime), left);
-}
-
-static CHANGED: AtomicUsize = AtomicUsize::new(0);
-
-fn changed(copy: &File, source: &File) -> Result<(), Refused> {
-    CHANGED.fetch_add(1, Ordering::SeqCst);
-    copied(copy, source)
-}
-
-#[test]
-fn a_snapshot_clones_only_what_changed_since_the_one_before_it_and_links_the_rest() {
-    use std::io::Write as _;
-    let temp = tempfile::tempdir().unwrap();
-    let runtime = temp.path().join("runtime");
-    partition_with_a_file(&runtime);
-    let tail = runtime.join(partition()).join("0001");
-    std::fs::write(&tail, b"tail").unwrap();
-    let snapshots_dir = temp.path().join(DIR);
-    let mut kept = snapshots(&snapshots_dir, &runtime, changed);
-    kept.keep(7, STORE, &empty_head(7));
-    assert_eq!(CHANGED.load(Ordering::SeqCst), 2);
-    let mut appended = std::fs::OpenOptions::new()
-        .append(true)
-        .open(&tail)
-        .unwrap();
-    appended.write_all(b"+").unwrap();
-    kept.keep(15, STORE, &empty_head(15));
-    assert_eq!(CHANGED.load(Ordering::SeqCst), 3);
-    kept.settled();
-    let held = snapshots_dir.join("15").join(RUNTIME).join(partition());
-    assert_eq!(std::fs::read(held.join("0000")).unwrap(), b"ops");
-    assert_eq!(std::fs::read(held.join("0001")).unwrap(), b"tail+");
-    drop(kept);
-    assert_eq!(listed(&snapshots_dir), ["15"]);
-}
-
-static REWRITTEN: AtomicUsize = AtomicUsize::new(0);
-
-fn rewritten(copy: &File, source: &File) -> Result<(), Refused> {
-    REWRITTEN.fetch_add(1, Ordering::SeqCst);
-    copied(copy, source)
-}
-
-#[test]
-fn a_file_last_changed_in_the_tick_of_a_cut_is_cloned_again_at_the_next_one() {
-    let temp = tempfile::tempdir().unwrap();
-    let runtime = temp.path().join("runtime");
-    partition_with_a_file(&runtime);
-    let snapshots_dir = temp.path().join(DIR);
-    let mut kept = ticking(
-        &snapshots_dir,
-        &runtime,
-        rewritten,
-        same_tick,
-        watch::channel(0).1,
-    );
-    kept.keep(7, STORE, &empty_head(7));
-    std::fs::write(runtime.join(partition()).join("0000"), b"opz").unwrap();
-    kept.keep(15, STORE, &empty_head(15));
-    assert_eq!(REWRITTEN.load(Ordering::SeqCst), 2);
-    kept.settled();
-    let held = snapshots_dir.join("15").join(RUNTIME).join(partition());
-    assert_eq!(std::fs::read(held.join("0000")).unwrap(), b"opz");
 }

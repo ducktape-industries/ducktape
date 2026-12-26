@@ -2,7 +2,7 @@
 // blocks, a handler takes the request context, never the daemon, which keeps no view while it waits,
 // and the writer opens a close before it executes the block that stamps it.
 
-const REQUEST_PATH: [&str; 28] = [
+const REQUEST_PATH: [&str; 29] = [
     "server.rs",
     "query.rs",
     "ctx.rs",
@@ -25,6 +25,7 @@ const REQUEST_PATH: [&str; 28] = [
     "live/tracks.rs",
     "activity.rs",
     "snapshot.rs",
+    "snapshot/keeper.rs",
     "snapshot/stream.rs",
     "standing.rs",
     "census.rs",
@@ -154,13 +155,14 @@ fn what_a_request_has_the_node_do_runs_in_its_askers_turns() {
     );
 }
 
-const DISPATCHES: [(&str, &str); 10] = [
+const DISPATCHES: [(&str, &str); 11] = [
     ("live/table.rs", "match event {"),
     ("pool.rs", "let flow = match event {"),
     ("changes.rs", "let flow = match event {"),
     ("run.rs", "let flow = match event {"),
     ("run.rs", "match command {"),
     ("activity.rs", "let flow = match event {"),
+    ("snapshot/keeper.rs", "match event {"),
     ("server.rs", "match heard {"),
     ("standing.rs", "let flow = match next {"),
     ("census.rs", "match heard {"),

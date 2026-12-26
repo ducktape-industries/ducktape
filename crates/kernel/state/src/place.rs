@@ -9,6 +9,10 @@ use commonware_runtime::Storage;
 
 use crate::commitment::partition_prefix;
 
+pub(crate) fn file(partition: &str, name: &[u8]) -> PathBuf {
+    Path::new(partition).join(abi::hex(name))
+}
+
 pub fn commitments(runtime: &Path, name: &str) -> io::Result<Vec<String>> {
     let entries = match std::fs::read_dir(runtime) {
         Ok(entries) => entries,

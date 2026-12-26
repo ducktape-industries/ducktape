@@ -35,13 +35,16 @@ mod active;
 mod engine;
 mod joined;
 mod rows;
+mod touched;
 
 pub(crate) use engine::Engine;
 pub use engine::Files;
 use engine::Reader;
-pub(crate) use joined::Joined;
+pub(crate) use joined::Partitions;
 use rows::Header;
 pub use rows::{Index, Rows};
+pub use touched::Touched;
+pub(crate) use touched::Touches;
 
 pub type Family = merkle::mmr::Family;
 pub type Location = merkle::Location<Family>;
@@ -505,6 +508,7 @@ where
     E: Context + Spawner,
 {
     name: String,
+    touches: Touches,
     engine: Option<Engine<E>>,
     serving: Arc<Serving<E>>,
     closes: Mutex<VecDeque<u64>>,
@@ -573,6 +577,7 @@ where
         let (engine, serving) = served(engine).await?;
         Ok(Commitment {
             name,
+            touches: engine.touches().clone(),
             engine: Some(engine),
             serving,
             closes: Mutex::new(VecDeque::new()),
@@ -707,6 +712,14 @@ where
 
     pub fn serving(&self) -> Arc<Serving<E>> {
         self.serving.clone()
+    }
+
+    pub(crate) fn partition_prefix(&self) -> String {
+        partition_prefix(&self.name)
+    }
+
+    pub(crate) fn touches(&self) -> &Touches {
+        &self.touches
     }
 
     pub fn log(&self) -> Log<E> {

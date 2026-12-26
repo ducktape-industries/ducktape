@@ -667,26 +667,39 @@ key: it lets go of those rows once, a block's frames at a time, as it opens.
 A node that is no validator of the epoch a block opens, and whose data
 directory takes a reflink, keeps a snapshot of its state in
 `snapshots/<height>/`; a validator makes none, since the clone holds its
-writer up. At the last block of each epoch, after that block's commit and
-the next epoch's seating, and before the next block's commit, the writer
-clones each of every program's commitment files (the runtime partitions
-`state::commitments` lists) whose device, inode, length or times moved
-since the snapshot before it into the snapshot's `runtime/`; a thread of its
-own then hard-links the unchanged files from that snapshot and
-writes its `manifest`, a borsh `statesync::Manifest`: the tip and each
-program's sync target, the root and op range its copy opens at. Beside it,
-`anchor` holds the borsh `statesync::Anchor` that finalized that tip, captured
-by the writer. The snapshot
-appears whole by a rename, and the node serves it from then on; a thread of
-its own, off the block CPUs, removes each older one once no download reads it,
-so a node keeps its newest snapshot and each older one an open download still
-reads (a stop waits for that thread).
+writer up. A snapshot's `runtime/` holds every program's commitment files (the
+runtime partitions `state::commitments` lists) as they stood at an epoch's last
+block, and no file is looked at to learn whether it changed: every one is made,
+written and removed through the state crate's `Partitions`, which notes it, and
+`Store::touched` names those noted since it was last asked. So an epoch's
+snapshot costs what the epoch touched, however much the network holds.
+At the last block of each epoch, after that block's commit and the next epoch's
+seating, and before the next block's commit, the writer clones each file
+touched since the snapshot before it. The keeper, a thread of its own off the
+block CPUs, lays those clones over that snapshot, takes out the files the epoch
+removed and the partitions of programs that are gone, and writes its
+`manifest`, a borsh `statesync::Manifest`: the tip and each program's sync
+target, the root and op range its copy opens at. Beside it, `anchor` holds the
+borsh `statesync::Anchor` that finalized that tip, captured by the writer.
+The snapshot appears whole by a rename, and the node serves it from then on,
+in place of the one it was laid over. A download reads a snapshot that does not
+change: while one reads the newest, the next is laid over a hard-linked copy of
+it, and the keeper removes the older once the last download returns it. So a
+node keeps its newest snapshot and each older one an open download still reads.
+The first snapshot after a start, after the node was a validator, after a join
+and after one that failed has none to be laid over: at the last block of that
+epoch the writer only starts the noting, and the keeper clones every file
+beside the blocks, one at a time and each request to it first. What a block
+touches meanwhile is in the clones of the next epoch's last block, which makes
+the first new snapshot. The newest one a run left behind is served until then.
 A node that already knows a later epoch's last block is finalized (it is
 catching up) skips the snapshot, since the next one replaces it; marshal's
 finalized tip reaches the writer through `Chain::finalized`.
 A node whose filesystem refuses the clone logs `snapshot_unsupported` once,
-clears `snapshots/` and makes none until it restarts; a snapshot that fails
-logs `snapshot_failed` and leaves the one before it.
+clears `snapshots/` and makes none until it restarts. One that fails logs
+`snapshot_failed`, and the next epoch starts from a copy of every file again;
+the snapshot before it is served meanwhile, unless it was already being laid
+over.
 
 `POST /v1/snapshot` answers the newest snapshot in one stream. It takes a
 borsh `noded::wire::snapshot::Ask` and answers its head as a length-framed

@@ -304,7 +304,7 @@ pub struct Daemon<E: Context> {
     turns: Arc<turns::Turns>,
     holds: statesync::Holds<E>,
     holds_ended: Arc<std::sync::atomic::AtomicU64>,
-    snapshot: snapshot::Served,
+    snapshots: snapshot::Lender,
     history: history::History,
     recent: blocks::Recent,
     slowed: health::Slowed,

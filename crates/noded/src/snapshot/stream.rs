@@ -5,7 +5,6 @@
 use std::cmp::Ordering;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 
 use abi::{Refusal, reason};
 use bytes::{Bytes, BytesMut};
@@ -16,7 +15,7 @@ use statesync::{Head, Manifest};
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _, AsyncWriteExt as _};
 use tokio_util::io::ReaderStream;
 
-use super::{Kept, MANIFEST, RUNTIME};
+use super::{Held, MANIFEST, RUNTIME};
 use crate::turns::Asker;
 use crate::wire::snapshot::{Ask, Part, Resume};
 use crate::{Error, Result};
@@ -30,10 +29,11 @@ struct Listed {
 }
 
 pub(crate) async fn served(
-    kept: Arc<Kept>,
+    held: Held,
     ask: Ask,
     asker: Asker,
 ) -> Result<impl Stream<Item = io::Result<Bytes>> + Send + 'static> {
+    let kept = &held.kept;
     let head = Bytes::from(framed(&abi::encode(&kept.head)));
     let runtime = kept.dir.join(RUNTIME);
     let listed = asker.offload(move || walked(&runtime)).await??;
@@ -44,14 +44,14 @@ pub(crate) async fn served(
         .boxed();
     let answer = Answer {
         pieces,
-        _held: kept,
+        _held: held,
     };
     Ok(futures::stream::unfold(answer, next_piece))
 }
 
 struct Answer {
     pieces: BoxStream<'static, io::Result<Bytes>>,
-    _held: Arc<Kept>,
+    _held: Held,
 }
 
 async fn next_piece(mut answer: Answer) -> Option<(io::Result<Bytes>, Answer)> {

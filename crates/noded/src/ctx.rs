@@ -516,8 +516,8 @@ impl<E: Context> Ctx<E> {
         self.daemon.holds_ended.clone()
     }
 
-    pub(crate) fn snapshot(&self) -> Option<Arc<crate::snapshot::Kept>> {
-        self.daemon.snapshot.load_full()
+    pub(crate) async fn snapshot(&self) -> Option<crate::snapshot::Held> {
+        self.daemon.snapshots.lent().await
     }
 
     pub(crate) fn live_port(&self) -> Option<u16> {

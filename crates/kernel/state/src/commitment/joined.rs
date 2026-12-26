@@ -1,8 +1,9 @@
-//! A commitment's storage, reading ranges that lie end to end as one. A paged journal asks for each
-//! checksummed page as a range of its own, and a row spans as many pages as it is long: read page
-//! by page, a large row costs a read of the disk for every one of them.
+//! A commitment's partitions, which note every file they touch and read ranges that lie end to end
+//! as one. A paged journal asks for each checksummed page as a range of its own, and a row spans as
+//! many pages as it is long: read page by page, a large row costs a read of the disk for each.
 use std::future::Future;
 use std::ops::RangeInclusive;
+use std::path::PathBuf;
 use std::pin::pin;
 use std::time::{Duration, SystemTime};
 
@@ -13,7 +14,30 @@ use commonware_runtime::{
 };
 use futures::{Stream, StreamExt as _, stream};
 
-pub struct Joined<T>(pub T);
+use super::touched::Touches;
+use crate::place;
+
+/// What the runtime holds of one commitment.
+pub struct Partitions<E> {
+    context: E,
+    touches: Touches,
+}
+
+impl<E> Partitions<E> {
+    pub(crate) fn new(context: E, touches: &Touches) -> Partitions<E> {
+        Partitions {
+            context,
+            touches: touches.clone(),
+        }
+    }
+}
+
+/// One of a commitment's files.
+pub struct Joined<B> {
+    blob: B,
+    file: PathBuf,
+    touches: Touches,
+}
 
 struct Run {
     offset: u64,
@@ -63,7 +87,7 @@ impl<B: Blob> Blob for Joined<B> {
         bufs: impl Into<IoBufsMut> + Send,
         options: ReadOptions,
     ) -> impl Future<Output = Result<IoBufsMut, Error>> + Send {
-        self.0.read_at_buf(offset, len, bufs, options)
+        self.blob.read_at_buf(offset, len, bufs, options)
     }
 
     fn read_at(
@@ -72,7 +96,7 @@ impl<B: Blob> Blob for Joined<B> {
         len: usize,
         options: ReadOptions,
     ) -> impl Future<Output = Result<IoBufsMut, Error>> + Send {
-        self.0.read_at(offset, len, options)
+        self.blob.read_at(offset, len, options)
     }
 
     fn read_many(
@@ -83,7 +107,7 @@ impl<B: Blob> Blob for Joined<B> {
         let runs = runs(ranges);
         let read = async move {
             let joined: Vec<(u64, usize)> = runs.iter().map(|run| (run.offset, run.len)).collect();
-            let mut reads = pin!(self.0.read_many(&joined, options));
+            let mut reads = pin!(self.blob.read_many(&joined, options));
             let mut split = Vec::new();
             while let Some(read) = reads.next().await {
                 match read {
@@ -101,7 +125,7 @@ impl<B: Blob> Blob for Joined<B> {
         ranges: &[(u64, usize)],
         options: ReadOptions,
     ) -> impl Future<Output = Handle<Vec<IoBufsMut>>> + Send {
-        self.0.start_read_many(ranges, options)
+        self.blob.start_read_many(ranges, options)
     }
 
     fn write_at(
@@ -110,23 +134,25 @@ impl<B: Blob> Blob for Joined<B> {
         bufs: impl Into<IoBufs> + Send,
         options: WriteOptions,
     ) -> impl Future<Output = Result<(), Error>> + Send {
-        self.0.write_at(offset, bufs, options)
+        self.touches.touch(&self.file);
+        self.blob.write_at(offset, bufs, options)
     }
 
     fn resize(&self, len: u64) -> impl Future<Output = Result<(), Error>> + Send {
-        self.0.resize(len)
+        self.touches.touch(&self.file);
+        self.blob.resize(len)
     }
 
     fn sync(&self) -> impl Future<Output = Result<(), Error>> + Send {
-        self.0.sync()
+        self.blob.sync()
     }
 
     fn start_sync(&self) -> impl Future<Output = Handle<()>> + Send {
-        self.0.start_sync()
+        self.blob.start_sync()
     }
 }
 
-impl<E: Storage> Storage for Joined<E> {
+impl<E: Storage> Storage for Partitions<E> {
     type Blob = Joined<E::Blob>;
 
     async fn open_versioned(
@@ -135,8 +161,19 @@ impl<E: Storage> Storage for Joined<E> {
         name: &[u8],
         versions: RangeInclusive<BlobVersion>,
     ) -> Result<(Self::Blob, u64, BlobVersion), Error> {
-        let (blob, size, version) = self.0.open_versioned(partition, name, versions).await?;
-        Ok((Joined(blob), size, version))
+        let opened = self.context.open_versioned(partition, name, versions);
+        let (blob, size, version) = opened.await?;
+        let file = place::file(partition, name);
+        let may_be_new = size == 0;
+        if may_be_new {
+            self.touches.touch(&file);
+        }
+        let joined = Joined {
+            blob,
+            file,
+            touches: self.touches.clone(),
+        };
+        Ok((joined, size, version))
     }
 
     fn remove(
@@ -144,7 +181,11 @@ impl<E: Storage> Storage for Joined<E> {
         partition: &str,
         name: Option<&[u8]>,
     ) -> impl Future<Output = Result<(), Error>> + Send {
-        self.0.remove(partition, name)
+        match name {
+            Some(name) => self.touches.touch(&place::file(partition, name)),
+            None => self.touches.forget(),
+        }
+        self.context.remove(partition, name)
     }
 
     fn remove_many(
@@ -152,67 +193,73 @@ impl<E: Storage> Storage for Joined<E> {
         partition: &str,
         names: &[Vec<u8>],
     ) -> impl Future<Output = Result<(), Error>> + Send {
-        self.0.remove_many(partition, names)
+        for name in names {
+            self.touches.touch(&place::file(partition, name));
+        }
+        self.context.remove_many(partition, names)
     }
 
     fn scan(&self, partition: &str) -> impl Future<Output = Result<Vec<Vec<u8>>, Error>> + Send {
-        self.0.scan(partition)
+        self.context.scan(partition)
     }
 }
 
-impl<E: Supervisor> Supervisor for Joined<E> {
+impl<E: Supervisor> Supervisor for Partitions<E> {
     fn name(&self) -> Name {
-        self.0.name()
+        self.context.name()
     }
 
     fn child(&self, label: &'static str) -> Self {
-        Joined(self.0.child(label))
+        Partitions::new(self.context.child(label), &self.touches)
     }
 
     fn with_attribute(self, key: &'static str, value: impl std::fmt::Display) -> Self {
-        Joined(self.0.with_attribute(key, value))
+        Partitions {
+            context: self.context.with_attribute(key, value),
+            touches: self.touches,
+        }
     }
 }
 
-impl<E: Metrics> Metrics for Joined<E> {
+impl<E: Metrics> Metrics for Partitions<E> {
     fn register<N: Into<String>, H: Into<String>, M: Metric>(
         &self,
         name: N,
         help: H,
         metric: M,
     ) -> Registered<M> {
-        self.0.register(name, help, metric)
+        self.context.register(name, help, metric)
     }
 
     fn encode(&self) -> String {
-        self.0.encode()
+        self.context.encode()
     }
 }
 
-impl<E: Clock> governor::clock::Clock for Joined<E> {
+impl<E: Clock> governor::clock::Clock for Partitions<E> {
     type Instant = SystemTime;
 
     fn now(&self) -> SystemTime {
-        self.0.current()
+        self.context.current()
     }
 }
 
-impl<E: Clock> governor::clock::ReasonablyRealtime for Joined<E> {}
+impl<E: Clock> governor::clock::ReasonablyRealtime for Partitions<E> {}
 
-impl<E: Clock> Clock for Joined<E> {
+impl<E: Clock> Clock for Partitions<E> {
     fn current(&self) -> SystemTime {
-        self.0.current()
+        self.context.current()
     }
 
     fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send + 'static + use<E> {
-        self.0.sleep(duration)
+        self.context.sleep(duration)
     }
 
     fn sleep_until(
         &self,
         deadline: SystemTime,
     ) -> impl Future<Output = ()> + Send + 'static + use<E> {
-        self.0.sleep_until(deadline)
+        self.context.sleep_until(deadline)
     }
 }
 

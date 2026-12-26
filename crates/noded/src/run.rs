@@ -947,9 +947,10 @@ async fn start<E: Context>(
         from: tip.height,
         epoch: network.epoch_length,
     };
-    let snapshot_removals = crate::cores::beside_blocks(rpc_cpus.clone(), {
+    let snapshot_keeper = crate::cores::beside_blocks(rpc_cpus.clone(), {
         let dir = workspace.dir().join(crate::snapshot::DIR);
-        move || crate::snapshot::Removals::start(dir)
+        let runtime = workspace.runtime_dir();
+        move || crate::snapshot::Keeper::start(dir, runtime, crate::snapshot::reflink)
     })??;
     let activity = crate::cores::beside_blocks(rpc_cpus.clone(), move || {
         crate::activity::Index::open(&indexed, lag, move || Ok(seed_of(seeding)))
@@ -1144,7 +1145,7 @@ async fn start<E: Context>(
         holds: statesync::Holds::default(),
         holds_ended: Default::default(),
         http: Default::default(),
-        snapshot: snapshot_removals.served(),
+        snapshots: snapshot_keeper.lender(),
         history,
         recent: crate::blocks::Recent::new(),
         slowed: crate::health::Slowed::new(),
@@ -1209,8 +1210,7 @@ async fn start<E: Context>(
                     workspace.dir().join(crate::snapshot::DIR),
                     workspace.runtime_dir(),
                     crate::snapshot::reflink,
-                    crate::snapshot::tick,
-                    snapshot_removals,
+                    snapshot_keeper,
                     known,
                     daemon.network.epoch_length,
                 ),
@@ -3358,6 +3358,7 @@ async fn readopted<E: Context>(
         return Ok(());
     };
     consensus.membership.anchored(anchor.clone());
+    consensus.snapshots.rest(node.host().store());
     let epoch = daemon.network.epoch_after(tip.height);
     let crossed = epoch != daemon.network.epoch_after(past);
     if crossed {
@@ -3742,10 +3743,11 @@ async fn applied<E: Context>(
         .await?;
     phases.seating = lap.lap();
     let follows = !validators.contains(&daemon.identity);
-    if follows {
-        snapshots.take(node, block.height, anchor);
-        phases.snapshotting = lap.lap();
+    match follows {
+        true => snapshots.take(node, block.height, anchor),
+        false => snapshots.rest(node.host().store()),
     }
+    phases.snapshotting = lap.lap();
     Ok(Flow::Writing)
 }
 

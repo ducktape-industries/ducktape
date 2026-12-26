@@ -5,6 +5,14 @@ use futures::TryStreamExt as _;
 
 use super::*;
 
+fn joined<B>(blob: B) -> Joined<B> {
+    Joined {
+        blob,
+        file: PathBuf::new(),
+        touches: Touches::default(),
+    }
+}
+
 struct Asked<B> {
     blob: B,
     ranges: Arc<Mutex<Vec<(u64, usize)>>>,
@@ -70,7 +78,7 @@ fn ranges_end_to_end_are_one_read_and_each_gets_its_own_bytes() {
             .await
             .unwrap();
         let ranges = Arc::new(Mutex::new(Vec::new()));
-        let joined = Joined(Asked {
+        let joined = joined(Asked {
             blob,
             ranges: ranges.clone(),
         });
@@ -102,7 +110,7 @@ fn a_range_past_the_end_fails_the_whole_read() {
         blob.write_at(0, vec![1; 8], WriteOptions::default())
             .await
             .unwrap();
-        let joined = Joined(blob);
+        let joined = joined(blob);
         let read: Result<Vec<(usize, IoBufsMut)>, Error> = joined
             .read_many(&[(0, 8), (8, 8)], ReadOptions::default())
             .try_collect()

@@ -1,27 +1,25 @@
-// Epoch snapshots keep commitment files, a manifest and the tip's anchor.
-// The writer clones what changed since the last snapshot; a thread links the rest and publishes it whole.
-// A download holds the snapshot it reads until its answer ends, however many newer ones land; `loans`
-// ends one that keeps more than the disk has room for.
+// A snapshot holds every commitment file as it stood at an epoch's last block, a manifest and the tip's
+// anchor. The writer clones the files its store says were touched since the one before, and `keeper`
+// makes the snapshot of them. `loans` ends a download that keeps more than the disk has room for.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
-use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, mpsc};
-use std::thread::JoinHandle;
 
-use arc_swap::ArcSwapOption;
 use node::Node;
-use statesync::{Anchor, Head, Manifest};
-use tokio::sync::watch;
+use state::{Store, Touched};
+use statesync::{Anchor, Head};
+use tokio::sync::mpsc::error::TryRecvError;
+use tokio::sync::{mpsc, watch};
 
 use crate::Context;
 
+mod keeper;
 mod place;
 mod stream;
 
+use keeper::{Cut, Event, Told, cloned, files_of, forgotten, removed};
+pub(crate) use keeper::{Held, Keeper, Lender};
 pub(crate) use place::Placing;
 pub(crate) use stream::{fetched, resumed, served};
 
@@ -53,126 +51,38 @@ impl From<io::Error> for Refused {
     }
 }
 
+impl From<Refused> for io::Error {
+    fn from(refused: Refused) -> io::Error {
+        match refused {
+            Refused::Unsupported(error) | Refused::Failed(error) => error,
+        }
+    }
+}
+
 pub(crate) type Reflink = fn(&File, &File) -> Result<(), Refused>;
 
-pub(crate) type Tick = fn(&Path) -> io::Result<(i64, i64)>;
-
-pub(crate) type Served = Arc<ArcSwapOption<Kept>>;
-
-pub(crate) struct Kept {
-    height: u64,
-    dir: PathBuf,
-    head: Head,
-    released: mpsc::Sender<Removal>,
+/// The keeper's files that the next cut goes over, as far as the writer has heard.
+enum Basis {
+    None,
+    Copying(mpsc::UnboundedReceiver<Told>),
+    Standing(mpsc::UnboundedReceiver<Told>),
+    Unsupported,
 }
 
-impl Kept {
-    fn open(snapshots: &Path, height: u64, removals: &mpsc::Sender<Removal>) -> io::Result<Kept> {
-        let dir = snapshots.join(height.to_string());
-        let written = std::fs::read(dir.join(MANIFEST))?;
-        let manifest: Manifest = abi::decode(&written)
-            .map_err(|refusal| io::Error::new(io::ErrorKind::InvalidData, refusal.sentence))?;
-        let its_own = manifest.tip.height == height;
-        if !its_own {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("its manifest names height {}", manifest.tip.height),
-            ));
-        }
-        let anchor: Anchor = abi::decode(&std::fs::read(dir.join(ANCHOR))?)
-            .map_err(|refusal| io::Error::new(io::ErrorKind::InvalidData, refusal.sentence))?;
-        removals
-            .send(Removal::Kept(height))
-            .map_err(|error| io::Error::other(error.to_string()))?;
-        Ok(Kept {
-            height,
-            dir,
-            head: Head {
-                tip: manifest.tip,
-                anchor,
-                targets: manifest.targets,
+impl Basis {
+    fn heard(self) -> Basis {
+        match self {
+            Basis::Copying(mut told) => match told.try_recv() {
+                Ok(Told::Whole) => Basis::Standing(told),
+                Err(TryRecvError::Empty) => Basis::Copying(told),
+                Ok(Told::Unsupported) => Basis::Unsupported,
+                Ok(Told::Lost) | Err(TryRecvError::Disconnected) => Basis::None,
             },
-            released: removals.clone(),
-        })
-    }
-}
-
-impl Drop for Kept {
-    fn drop(&mut self) {
-        let _ = self.released.send(Removal::Released(self.height));
-    }
-}
-
-enum Removal {
-    Kept(u64),
-    Released(u64),
-    Unable,
-    Stop,
-    #[cfg(test)]
-    Settled(mpsc::Sender<()>),
-}
-
-pub(crate) struct Removals {
-    dir: PathBuf,
-    sender: mpsc::Sender<Removal>,
-    served: Served,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl Removals {
-    pub(crate) fn start(dir: PathBuf) -> io::Result<Removals> {
-        let (sender, heard) = mpsc::channel();
-        let adopted = adopted(&dir, &sender);
-        let live: BTreeSet<u64> = adopted.iter().map(|kept| kept.height).collect();
-        swept(&dir, &live, true);
-        let thread = std::thread::Builder::new()
-            .name("snapshots".into())
-            .spawn({
-                let dir = dir.clone();
-                move || removing(&dir, heard)
-            })?;
-        Ok(Removals {
-            dir,
-            sender,
-            served: Arc::new(ArcSwapOption::new(adopted.map(Arc::new))),
-            thread: Some(thread),
-        })
-    }
-
-    pub(crate) fn served(&self) -> Served {
-        self.served.clone()
-    }
-
-    fn publish(&self, height: u64) -> io::Result<()> {
-        let kept = Kept::open(&self.dir, height, &self.sender)?;
-        self.served.store(Some(Arc::new(kept)));
-        Ok(())
-    }
-
-    fn unable(&self) {
-        self.served.store(None);
-        self.send(Removal::Unable);
-    }
-
-    fn send(&self, removal: Removal) {
-        if let Err(error) = self.sender.send(removal) {
-            unremoved(&self.dir, &io::Error::other(error.to_string()));
-        }
-    }
-
-    #[cfg(test)]
-    fn settled(&self) {
-        let (done, settled) = mpsc::channel();
-        self.send(Removal::Settled(done));
-        let _ = settled.recv();
-    }
-}
-
-impl Drop for Removals {
-    fn drop(&mut self) {
-        let _ = self.sender.send(Removal::Stop);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            Basis::Standing(mut told) => match told.try_recv() {
+                Err(TryRecvError::Empty) => Basis::Standing(told),
+                Ok(_) | Err(TryRecvError::Disconnected) => Basis::None,
+            },
+            Basis::None | Basis::Unsupported => self,
         }
     }
 }
@@ -181,54 +91,10 @@ pub(crate) struct Snapshots {
     dir: PathBuf,
     runtime: PathBuf,
     reflink: Reflink,
-    tick: Tick,
-    finishing: Option<JoinHandle<Option<Base>>>,
-    base: Option<Base>,
-    removals: Arc<Removals>,
+    keeper: Keeper,
+    basis: Basis,
     finalized: watch::Receiver<u64>,
     epoch_length: u64,
-    able: bool,
-}
-
-struct Base {
-    height: u64,
-    stamps: BTreeMap<PathBuf, Stamp>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Stamp {
-    device: u64,
-    inode: u64,
-    len: u64,
-    modified: (i64, i64),
-    changed: (i64, i64),
-}
-
-impl Stamp {
-    fn of(metadata: &std::fs::Metadata) -> Stamp {
-        Stamp {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            len: metadata.len(),
-            modified: (metadata.mtime(), metadata.mtime_nsec()),
-            changed: (metadata.ctime(), metadata.ctime_nsec()),
-        }
-    }
-}
-
-struct Cut {
-    height: u64,
-    tick: (i64, i64),
-    fresh: PathBuf,
-    stamps: BTreeMap<PathBuf, Stamp>,
-    unchanged: Vec<PathBuf>,
-    partitions: usize,
-}
-
-impl Drop for Snapshots {
-    fn drop(&mut self) {
-        self.joined();
-    }
 }
 
 impl Snapshots {
@@ -236,8 +102,7 @@ impl Snapshots {
         dir: PathBuf,
         runtime: PathBuf,
         reflink: Reflink,
-        tick: Tick,
-        removals: Removals,
+        keeper: Keeper,
         finalized: watch::Receiver<u64>,
         epoch_length: u64,
     ) -> Snapshots {
@@ -245,255 +110,125 @@ impl Snapshots {
             dir,
             runtime,
             reflink,
-            tick,
-            finishing: None,
-            base: None,
-            removals: Arc::new(removals),
+            keeper,
+            basis: Basis::None,
             finalized,
             epoch_length,
-            able: true,
         }
     }
 
     pub(crate) fn take<E: Context>(&mut self, node: &Node<E>, height: u64, anchor: Option<Anchor>) {
+        self.keep(node.host().store(), height, || {
+            let anchor = anchor.ok_or("the node holds no anchor for its tip")?;
+            let manifest = statesync::manifest(node).map_err(|refusal| refusal.sentence)?;
+            Ok(Head {
+                tip: manifest.tip,
+                anchor,
+                targets: manifest.targets,
+            })
+        });
+    }
+
+    fn keep<E: Context>(
+        &mut self,
+        store: &Store<E>,
+        height: u64,
+        head: impl FnOnce() -> Result<Head, String>,
+    ) {
         if !self.due(height) {
             return;
         }
-        let Some(anchor) = anchor else {
-            return failed(height, "the node holds no anchor for its tip");
-        };
-        let manifest = match statesync::manifest(node) {
-            Ok(manifest) => manifest,
-            Err(refusal) => return failed(height, &refusal.sentence),
-        };
-        let head = Head {
-            tip: manifest.tip,
-            anchor,
-            targets: manifest.targets,
-        };
-        self.keep(height, node.host().store().name(), &head);
+        self.basis = std::mem::replace(&mut self.basis, Basis::None).heard();
+        match self.basis {
+            Basis::None => self.copy(store, height),
+            Basis::Copying(_) => {}
+            Basis::Standing(_) => match head() {
+                Ok(head) => self.cut(store, height, head),
+                Err(sentence) => failed(height, &sentence),
+            },
+            Basis::Unsupported => store.forget_touched(),
+        }
+    }
+
+    pub(crate) fn rest<E: Context>(&mut self, store: &Store<E>) {
+        store.forget_touched();
+        if !matches!(self.basis, Basis::Unsupported) {
+            self.basis = Basis::None;
+        }
     }
 
     fn due(&self, height: u64) -> bool {
         let next = height.saturating_add(self.epoch_length);
-        self.able && *self.finalized.borrow() < next
+        *self.finalized.borrow() < next
     }
 
-    pub(crate) fn keep(&mut self, height: u64, store: &str, head: &Head) {
-        if !self.due(height) {
-            return;
-        }
-        self.joined();
-        let held = self.removals.served().load_full();
-        let based = self.base.as_ref().map(|base| base.height);
-        if held.as_ref().map(|kept| kept.height) != based {
-            self.base = None;
-        }
-        match self.cut(height, store) {
-            Ok(cut) => self.finish(cut, head.clone(), held),
-            Err(Refused::Unsupported(error)) => self.unsupported(&error),
-            Err(Refused::Failed(error)) => failed(height, &error.to_string()),
-        }
+    fn copy<E: Context>(&mut self, store: &Store<E>, height: u64) {
+        store.touched();
+        let (told, hears) = mpsc::unbounded_channel();
+        self.keeper.send(Event::Copy {
+            height,
+            store: store.name().to_owned(),
+            told,
+        });
+        self.basis = Basis::Copying(hears);
     }
 
-    fn joined(&mut self) {
-        let Some(finishing) = self.finishing.take() else {
-            return;
-        };
-        self.base = finishing.join().ok().flatten();
-    }
-
-    #[cfg(test)]
-    fn settled(&mut self) {
-        self.joined();
-        self.removals.settled();
-    }
-
-    fn finish(&mut self, cut: Cut, head: Head, held: Option<Arc<Kept>>) {
-        let height = cut.height;
-        let dir = self.dir.clone();
-        let removals = self.removals.clone();
-        let spawned = std::thread::Builder::new()
-            .name("snapshot".into())
-            .spawn(move || {
-                let base = held.as_ref().map(|kept| kept.dir.join(RUNTIME));
-                completed(&dir, base.as_deref(), cut, &head, &removals)
-            });
-        match spawned {
-            Ok(finishing) => self.finishing = Some(finishing),
-            Err(error) => failed(height, &error.to_string()),
+    fn cut<E: Context>(&mut self, store: &Store<E>, height: u64, head: Head) {
+        match self.cloned(store, height, head) {
+            Ok(cut) => self.keeper.send(Event::Cut(Box::new(cut))),
+            Err(error) => {
+                self.basis = Basis::None;
+                forgotten(&self.fresh(height));
+                failed(height, &error.to_string());
+            }
         }
     }
 
-    fn unsupported(&mut self, error: &io::Error) {
-        self.able = false;
-        self.removals.unable();
-        tracing::info!(
-            target: "ducktape::node",
-            event = "snapshot_unsupported",
-            %error,
-            "this node's filesystem does not reflink, so the node makes no snapshots"
-        );
+    fn fresh(&self, height: u64) -> PathBuf {
+        self.dir.join(format!(".{height}"))
     }
 
-    fn cut(&self, height: u64, store: &str) -> Result<Cut, Refused> {
-        let fresh = self.dir.join(format!(".{height}"));
+    fn cloned<E: Context>(&self, store: &Store<E>, height: u64, head: Head) -> io::Result<Cut> {
+        let fresh = self.fresh(height);
         removed(&fresh)?;
-        std::fs::create_dir_all(fresh.join(RUNTIME))?;
-        let tick = (self.tick)(&fresh.join(RUNTIME))?;
+        std::fs::create_dir_all(&fresh)?;
         let mut cut = Cut {
             height,
-            tick,
+            head,
             fresh,
-            stamps: BTreeMap::new(),
-            unchanged: Vec::new(),
-            partitions: 0,
+            cloned: Vec::new(),
+            gone: Vec::new(),
+            goes_on: Vec::new(),
         };
-        for partition in state::commitments(&self.runtime, store)? {
-            self.taken(Path::new(&partition), &mut cut)?;
-            cut.partitions += 1;
+        for (prefix, touched) in store.touched() {
+            let files: Vec<PathBuf> = match touched {
+                Touched::Any => self.every_file(store.name(), &prefix)?,
+                Touched::Only(files) => {
+                    cut.goes_on.push(prefix);
+                    files.into_iter().collect()
+                }
+            };
+            for file in files {
+                let to = cut.fresh.join(cut.cloned.len().to_string());
+                match cloned(&self.runtime.join(&file), &to, self.reflink)? {
+                    true => cut.cloned.push(file),
+                    false => cut.gone.push(file),
+                }
+            }
         }
         Ok(cut)
     }
 
-    fn taken(&self, path: &Path, cut: &mut Cut) -> Result<(), Refused> {
-        let from = self.runtime.join(path);
-        let to = cut.fresh.join(RUNTIME).join(path);
-        let metadata = std::fs::symlink_metadata(&from)?;
-        if metadata.is_dir() {
-            std::fs::create_dir_all(&to)?;
-            for entry in std::fs::read_dir(&from)? {
-                self.taken(&path.join(entry?.file_name()), cut)?;
-            }
-            return Ok(());
-        }
-        let stamp = Stamp::of(&metadata);
-        let unchanged = self
-            .base
-            .as_ref()
-            .is_some_and(|base| base.stamps.get(path) == Some(&stamp));
-        match unchanged {
-            true => cut.unchanged.push(path.to_owned()),
-            false => {
-                let source = File::open(&from)?;
-                let copy = File::create_new(&to)?;
-                (self.reflink)(&copy, &source)?;
-            }
-        }
-        let settled = stamp.changed < cut.tick;
-        if settled {
-            cut.stamps.insert(path.to_owned(), stamp);
-        }
-        Ok(())
+    fn every_file(&self, store: &str, prefix: &str) -> io::Result<Vec<PathBuf>> {
+        let partitions = state::commitments(&self.runtime, store)?;
+        let its_own = partitions
+            .iter()
+            .filter(|partition| partition.starts_with(prefix));
+        let files: io::Result<Vec<Vec<PathBuf>>> = its_own
+            .map(|partition| files_of(&self.runtime, partition))
+            .collect();
+        Ok(files?.concat())
     }
-}
-
-fn adopted(dir: &Path, removals: &mpsc::Sender<Removal>) -> Option<Kept> {
-    let entries = std::fs::read_dir(dir).ok()?;
-    let mut heights: Vec<u64> = entries
-        .filter_map(|entry| whole(&entry.ok()?.file_name()))
-        .collect();
-    heights.sort_unstable_by(|a, b| b.cmp(a));
-    heights
-        .into_iter()
-        .find_map(|height| match Kept::open(dir, height, removals) {
-            Ok(kept) => Some(kept),
-            Err(error) => {
-                unserved(height, &error);
-                None
-            }
-        })
-}
-
-fn whole(name: &OsStr) -> Option<u64> {
-    name.to_str()?.parse().ok()
-}
-
-fn removing(dir: &Path, heard: mpsc::Receiver<Removal>) {
-    let mut live = BTreeSet::new();
-    let mut all = false;
-    for removal in heard {
-        match removal {
-            Removal::Kept(height) => {
-                live.insert(height);
-            }
-            Removal::Released(height) => {
-                live.remove(&height);
-            }
-            Removal::Unable => all = true,
-            Removal::Stop => return,
-            #[cfg(test)]
-            Removal::Settled(done) => {
-                let _ = done.send(());
-                continue;
-            }
-        }
-        swept(dir, &live, all);
-    }
-}
-
-fn swept(dir: &Path, live: &BTreeSet<u64>, all: bool) {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return,
-        Err(error) => return unremoved(dir, &error),
-    };
-    let newest = live.last().copied();
-    for entry in entries {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(error) => return unremoved(dir, &error),
-        };
-        if !unused(&entry.file_name(), live, newest, all) {
-            continue;
-        }
-        if let Err(error) = removed(&entry.path()) {
-            unremoved(&entry.path(), &error);
-        }
-    }
-}
-
-fn unused(name: &OsStr, live: &BTreeSet<u64>, newest: Option<u64>, all: bool) -> bool {
-    let Some(name) = name.to_str() else {
-        return true;
-    };
-    let (fresh, digits) = match name.strip_prefix('.') {
-        Some(digits) => (true, digits),
-        None => (false, name),
-    };
-    let Ok(height) = digits.parse::<u64>() else {
-        return true;
-    };
-    let serving = !fresh && live.contains(&height);
-    if serving {
-        return false;
-    }
-    if all {
-        return true;
-    }
-    newest.is_some_and(|newest| height < newest || (fresh && height == newest))
-}
-
-fn unremoved(path: &Path, error: &io::Error) {
-    tracing::warn!(
-        target: "ducktape::node",
-        event = "snapshot_unremoved",
-        path = %path.display(),
-        %error,
-        reason = "snapshot_unremoved",
-        "the node could not remove a snapshot nothing serves; the next removal tries again"
-    );
-}
-
-fn unserved(height: u64, error: &io::Error) {
-    tracing::warn!(
-        target: "ducktape::node",
-        event = "snapshot_unserved",
-        height,
-        %error,
-        reason = "snapshot_unread",
-        "the node does not serve a snapshot whose manifest does not read as its own, and removes it"
-    );
 }
 
 fn failed(height: u64, error: &str) {
@@ -503,71 +238,8 @@ fn failed(height: u64, error: &str) {
         height,
         error,
         reason = "snapshot_unwritten",
-        "the node could not snapshot its commitments; it keeps the snapshot before"
+        "the node could not snapshot its commitments at an epoch's last block"
     );
-}
-
-fn completed(
-    dir: &Path,
-    base: Option<&Path>,
-    cut: Cut,
-    head: &Head,
-    removals: &Removals,
-) -> Option<Base> {
-    let Cut {
-        height,
-        fresh,
-        stamps,
-        unchanged,
-        partitions,
-        ..
-    } = cut;
-    let published = linked(base, &fresh, &unchanged)
-        .and_then(|()| sealed(dir, height, &fresh, head))
-        .and_then(|()| removals.publish(height));
-    if let Err(error) = published {
-        failed(height, &error.to_string());
-        return None;
-    }
-    tracing::info!(
-        target: "ducktape::node",
-        event = "snapshot_taken",
-        height,
-        partitions,
-        linked = unchanged.len(),
-        "the node keeps and serves a snapshot of its commitments at an epoch's last block"
-    );
-    Some(Base { height, stamps })
-}
-
-fn linked(base: Option<&Path>, fresh: &Path, unchanged: &[PathBuf]) -> io::Result<()> {
-    let Some(base) = base else {
-        return Ok(());
-    };
-    for path in unchanged {
-        std::fs::hard_link(base.join(path), fresh.join(RUNTIME).join(path))?;
-    }
-    Ok(())
-}
-
-fn sealed(dir: &Path, height: u64, fresh: &Path, head: &Head) -> io::Result<()> {
-    std::fs::write(fresh.join(MANIFEST), abi::encode(&head.manifest()))?;
-    std::fs::write(fresh.join(ANCHOR), abi::encode(&head.anchor))?;
-    let whole = dir.join(height.to_string());
-    removed(&whole)?;
-    std::fs::rename(fresh, &whole)
-}
-
-pub(crate) fn tick(made: &Path) -> io::Result<(i64, i64)> {
-    let metadata = std::fs::symlink_metadata(made)?;
-    Ok((metadata.ctime(), metadata.ctime_nsec()))
-}
-
-fn removed(path: &Path) -> io::Result<()> {
-    match std::fs::remove_dir_all(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        removed => removed,
-    }
 }
 
 #[cfg(target_os = "linux")]

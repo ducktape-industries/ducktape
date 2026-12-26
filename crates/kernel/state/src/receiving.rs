@@ -9,7 +9,7 @@ use commonware_storage::{
     },
 };
 
-use crate::commitment::{Engine, Files, Joined, config};
+use crate::commitment::{Engine, Files, Partitions, Touches, config};
 use crate::{Commitment, Error, Op, Result, SyncTarget};
 
 pub struct Receiving<E: Context + Spawner> {
@@ -31,9 +31,14 @@ impl<E: Context + Spawner> Receiving<E> {
         let left = match files {
             Some(files) => Some(files),
             None => {
-                let log = Joined(context.child("log"));
+                let touches = Touches::default();
+                let log = Partitions::new(context.child("log"), &touches);
                 match variable::Journal::init_at_most(log, config.clone(), end).await {
-                    Ok(log) => Some(Files { log, nodes: None }),
+                    Ok(log) => Some(Files {
+                        touches,
+                        log,
+                        nodes: None,
+                    }),
                     Err(journal::Error::ItemPruned(_)) => None,
                     Err(error) => return Err(error.into()),
                 }
@@ -49,9 +54,14 @@ impl<E: Context + Spawner> Receiving<E> {
                 if let Some(left) = left {
                     left.destroy().await?;
                 }
-                let fresh = Joined(context.child("fresh"));
+                let touches = Touches::default();
+                let fresh = Partitions::new(context.child("fresh"), &touches);
                 let log = variable::Journal::init_at_size(fresh, config, start).await?;
-                Files { log, nodes: None }
+                Files {
+                    touches,
+                    log,
+                    nodes: None,
+                }
             }
         };
         Ok(Self {
@@ -78,13 +88,7 @@ impl<E: Context + Spawner> Receiving<E> {
             return Ok(None);
         }
         let nodes = config(&self.name).nodes;
-        Engine::kept(
-            self.context.child("kept"),
-            nodes,
-            &self.files.log,
-            &self.target,
-        )
-        .await
+        Engine::kept(self.context.child("kept"), nodes, &self.files, &self.target).await
     }
 
     pub async fn append(mut self, ops: &[Op]) -> Result<Self> {
@@ -146,5 +150,5 @@ async fn resumed<E: Context>(files: Files<E>, start: u64) -> Result<Files<E>> {
         return Ok(files);
     }
     let (log, _) = files.log.prune(start).await?;
-    Ok(Files { log, nodes: None })
+    Ok(Files { log, ..files })
 }

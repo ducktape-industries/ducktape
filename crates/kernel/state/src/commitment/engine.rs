@@ -17,15 +17,16 @@ use futures::StreamExt as _;
 use state_proof::tree::Tree;
 
 use super::active::Active;
-use super::joined::Joined;
+use super::joined::Partitions;
 use super::rows::{Header, Index, Rows};
+use super::touched::Touches;
 use super::{Reopened, Tuning};
 use crate::keys::Keys;
 use crate::storage::Change;
 use crate::{Cut, Error, Family, Location, Op, Result, SyncTarget};
 
-pub type Log<E> = variable::Journal<Joined<E>, Op>;
-pub type Nodes<E> = full::Merkle<Family, Joined<E>, Digest, Sequential>;
+pub type Log<E> = variable::Journal<Partitions<E>, Op>;
+pub type Nodes<E> = full::Merkle<Family, Partitions<E>, Digest, Sequential>;
 
 pub struct Config {
     pub log: variable::Config<()>,
@@ -33,6 +34,7 @@ pub struct Config {
 }
 
 pub struct Engine<E: Context> {
+    touches: Touches,
     log: Log<E>,
     nodes: Nodes<E>,
     active: Option<Active>,
@@ -42,6 +44,7 @@ pub struct Engine<E: Context> {
 }
 
 pub struct Files<E: Context> {
+    pub(crate) touches: Touches,
     pub(crate) log: Log<E>,
     pub(crate) nodes: Option<Nodes<E>>,
 }
@@ -79,13 +82,14 @@ impl<E: Context> Engine<E> {
     /// Opens the log and its tree as they were left, with no index: they serve, and take no block
     /// before [Self::index].
     pub async fn open(context: E, config: Config) -> Result<Self> {
-        let log = committed_log(&context, config.log).await?;
+        let touches = Touches::default();
+        let log = committed_log(&context, &touches, config.log).await?;
         let leaves = Location::new(log.size());
-        let files = Joined(context.child("merkle"));
+        let files = Partitions::new(context.child("merkle"), &touches);
         let nodes = Nodes::init_at_most(files, &Tree::new(), config.nodes, leaves).await?;
         let nodes = grown(nodes, &log).await?;
         let commit = last_commit(&log).await?;
-        Self::over(log, nodes, commit)
+        Self::over(touches, log, nodes, commit)
     }
 
     pub async fn received(
@@ -96,7 +100,11 @@ impl<E: Context> Engine<E> {
         pinned: Vec<Digest>,
         refused: &mut Option<Files<E>>,
     ) -> Result<Self> {
-        let Files { log, nodes } = files;
+        let Files {
+            touches,
+            log,
+            nodes,
+        } = files;
         let nodes = match nodes {
             Some(nodes) => nodes,
             None => {
@@ -105,7 +113,8 @@ impl<E: Context> Engine<E> {
                     range: target.range.clone(),
                     pinned_nodes: Some(pinned),
                 };
-                Nodes::init_sync(Joined(context.child("merkle")), sync).await?
+                let files = Partitions::new(context.child("merkle"), &touches);
+                Nodes::init_sync(files, sync).await?
             }
         };
         let nodes = grown(nodes, &log).await?;
@@ -113,6 +122,7 @@ impl<E: Context> Engine<E> {
             Ok(commit) => commit,
             Err(error) => {
                 *refused = Some(Files {
+                    touches,
                     log,
                     nodes: Some(nodes),
                 });
@@ -120,16 +130,18 @@ impl<E: Context> Engine<E> {
             }
         };
         let nodes = nodes.prune(Location::new(log.bounds().start)).await?;
-        Self::over(log, nodes, commit)
+        Self::over(touches, log, nodes, commit)
     }
 
     pub async fn kept(
         context: E,
         config: full::Config<Sequential>,
-        log: &Log<E>,
+        files: &Files<E>,
         target: &SyncTarget,
     ) -> Result<Option<Vec<Digest>>> {
-        let nodes = match Nodes::init(Joined(context), &Tree::new(), config).await {
+        let Files { touches, log, .. } = files;
+        let partitions = Partitions::new(context, touches);
+        let nodes = match Nodes::init(partitions, &Tree::new(), config).await {
             Ok(nodes) => nodes,
             Err(merkle::Error::MissingNode(_)) => return Ok(None),
             Err(error) => return Err(error.into()),
@@ -143,9 +155,10 @@ impl<E: Context> Engine<E> {
         Ok(Some(nodes.pinned_nodes_at(start).await?))
     }
 
-    fn over(log: Log<E>, nodes: Nodes<E>, commit: Commit) -> Result<Self> {
+    fn over(touches: Touches, log: Log<E>, nodes: Nodes<E>, commit: Commit) -> Result<Self> {
         let root = root(&nodes, commit.floor)?;
         Ok(Engine {
+            touches,
             synced: log.size(),
             log,
             nodes,
@@ -385,8 +398,13 @@ impl<E: Context> Engine<E> {
         Ok((self, Reader { ops, tree }))
     }
 
+    pub(crate) fn touches(&self) -> &Touches {
+        &self.touches
+    }
+
     pub fn into_files(self) -> Files<E> {
         Files {
+            touches: self.touches,
             log: self.log,
             nodes: Some(self.nodes),
         }
@@ -394,12 +412,17 @@ impl<E: Context> Engine<E> {
 }
 
 pub struct Reader<E: Context> {
-    pub ops: variable::Reader<'static, Joined<E>, Op>,
-    pub tree: full::Reader<Family, Joined<E>, Digest>,
+    pub ops: variable::Reader<'static, Partitions<E>, Op>,
+    pub tree: full::Reader<Family, Partitions<E>, Digest>,
 }
 
-async fn committed_log<E: Context>(context: &E, config: variable::Config<()>) -> Result<Log<E>> {
-    let log = Log::init(Joined(context.child("log")), config.clone()).await?;
+async fn committed_log<E: Context>(
+    context: &E,
+    touches: &Touches,
+    config: variable::Config<()>,
+) -> Result<Log<E>> {
+    let files = Partitions::new(context.child("log"), touches);
+    let log = Log::init(files, config.clone()).await?;
     let bounds = log.bounds();
     if bounds.end == 0 {
         let (log, _) = log.append(&Op::Commit(None, Location::new(0))).await?;
@@ -416,7 +439,8 @@ async fn committed_log<E: Context>(context: &E, config: variable::Config<()>) ->
         return Ok(log);
     }
     drop(log);
-    Ok(Log::init_at_most(Joined(context.child("cut")), config, end).await?)
+    let files = Partitions::new(context.child("cut"), touches);
+    Ok(Log::init_at_most(files, config, end).await?)
 }
 
 pub async fn cut_back<E: Context>(
@@ -424,7 +448,9 @@ pub async fn cut_back<E: Context>(
     config: variable::Config<()>,
     at: u64,
 ) -> Result<()> {
-    let log = Log::init(Joined(context.child("log")), config.clone()).await?;
+    let touches = Touches::default();
+    let files = Partitions::new(context.child("log"), &touches);
+    let log = Log::init(files, config.clone()).await?;
     let bounds = log.bounds();
     let mut end = bounds.end;
     let floor = loop {
@@ -447,7 +473,8 @@ pub async fn cut_back<E: Context>(
         .into());
     }
     drop(log);
-    let cut = Log::init_at_most(Joined(context.child("cut")), config, end).await?;
+    let files = Partitions::new(context.child("cut"), &touches);
+    let cut = Log::init_at_most(files, config, end).await?;
     cut.sync().await?;
     Ok(())
 }
