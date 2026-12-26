@@ -39,8 +39,9 @@ impl<S: Scheme, D: Digest> Message<S, D> {
         }
     }
 
-    // Return whether the retained update makes a constructed vote stale.
-    fn prunes(current: View, finalized: View, vote: &Vote<S, D>) -> bool {
+    /// Returns whether a vote no longer counts once the batcher is at `current` and
+    /// `finalized`.
+    pub(crate) fn prunes(current: View, finalized: View, vote: &Vote<S, D>) -> bool {
         let view = vote.view();
         match vote {
             // Notarize and nullify votes are only useful for the current view

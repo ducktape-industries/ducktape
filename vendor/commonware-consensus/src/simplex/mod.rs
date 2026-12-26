@@ -605,6 +605,12 @@
 //! payload relay (see [`Plan::Propose`]) and a staged handoff candidate (see [`Plan::Prepare`]) do
 //! not wait for a sync either.
 //!
+//! After a restart the voter publishes each of its journaled votes that still counts once more, to
+//! its own batcher and to its peers: the batcher holds votes in memory alone, and the voter signs a
+//! notarize or finalize vote only once a view. A validator that is the whole quorum so goes on with
+//! the view it stopped in. Validators that stopped together may have no links yet when these votes
+//! go out, and then that view ends by its timeout.
+//!
 //! The `Journal` holds the views of a whole [`Config::view_retention`] in each section, and one
 //! section is synced before the next append goes to another. Every message about a view is in that
 //! view's section, so pruning a section leaves no message whose evidence it took.

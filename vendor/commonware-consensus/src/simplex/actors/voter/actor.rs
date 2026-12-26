@@ -417,8 +417,7 @@ impl<
         sender: &mut WrappedSender<T, Vote<S, D>>,
         vote: Vote<S, D>,
     ) {
-        // Every nullify retry refreshes volatile batcher state. The first retry after
-        // replay may be the batcher's first copy of the vote.
+        // Every nullify retry refreshes volatile batcher state.
         batcher.constructed(vote.clone());
 
         // Update outbound metrics
@@ -1147,6 +1146,9 @@ impl<
             Some(finalization)
         });
 
+        // Our own votes, published again once the batcher knows our view.
+        let mut votes = Vec::new();
+
         // Rebuild from journal, nested under the startup span.
         let replayed;
         (self, replayed) = async {
@@ -1175,7 +1177,8 @@ impl<
                 self.state.replay(&artifact);
                 match artifact {
                     Artifact::Notarize(notarize) => {
-                        self.reporter.report(Activity::Notarize(notarize));
+                        self.reporter.report(Activity::Notarize(notarize.clone()));
+                        votes.push(Vote::Notarize(notarize));
                     }
                     Artifact::Notarization(notarization) => {
                         (self, _) = self.handle_notarization(notarization.clone()).await;
@@ -1195,7 +1198,8 @@ impl<
                         }
                     }
                     Artifact::Nullify(nullify) => {
-                        self.reporter.report(Activity::Nullify(nullify));
+                        self.reporter.report(Activity::Nullify(nullify.clone()));
+                        votes.push(Vote::Nullify(nullify));
                     }
                     Artifact::Nullification(nullification) => {
                         (self, _) = self.handle_nullification(nullification.clone()).await;
@@ -1203,7 +1207,8 @@ impl<
                         self.reporter.report(Activity::Nullification(nullification));
                     }
                     Artifact::Finalize(finalize) => {
-                        self.reporter.report(Activity::Finalize(finalize));
+                        self.reporter.report(Activity::Finalize(finalize.clone()));
+                        votes.push(Vote::Finalize(finalize));
                     }
                     Artifact::Finalization(finalization) => {
                         (self, _) = self.handle_finalization(finalization.clone()).await;
@@ -1211,14 +1216,6 @@ impl<
                         self.reporter.report(Activity::Finalization(finalization));
                     }
                 }
-
-                // We deliberately avoid re-seeding the batcher with our
-                // own votes (or the votes of other peers) on replay. We assume that
-                // whatever view we were in during shutdown is no longer the latest
-                // and we'll quickly jump ahead to a new view.
-                //
-                // If this is not the case (cluster-wide shutdown), we will recover
-                // when timing out.
             }
             (self, replay.finish().expect("unable to replay journal"))
         }
@@ -1262,6 +1259,17 @@ impl<
             self.state.last_finalized(),
             None,
         );
+
+        // Publish our votes that still count again. The batcher holds votes in memory
+        // alone and we sign a notarize or finalize only once a view, so a view we voted
+        // in and hold no certificate of would otherwise last until it times out, even
+        // where our vote is the whole quorum. A vote the journal replays is durable.
+        let finalized = self.state.last_finalized();
+        for vote in votes {
+            if !batcher::Message::prunes(observed_view, finalized, &vote) {
+                self.publish_vote(&mut batcher, &mut vote_sender, vote);
+            }
+        }
 
         // Process messages
         let mut pending_propose: PendingProposal<D, S::PublicKey> = None;

@@ -2,7 +2,8 @@
 //! marshal hands it every block after its own once more, and the node votes in no epoch before it is
 //! past what it had finalized and what it had voted on. A node that took over a later state is handed
 //! that state's block next, and none between. A node whose power was cut keeps every block it took,
-//! and makes the next one on them.
+//! and makes the next one on them. A validator alone in its network goes on with its blocks at once,
+//! whatever moment it was stopped at.
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,7 +11,7 @@ use chain_frame::block::{Block, Settled};
 use chain_frame::finalized::{Anchor, Certificate, OwnBlocks as _, Vouched};
 use commonware_cryptography::{Signer as _, ed25519};
 use commonware_p2p::simulated;
-use commonware_runtime::{Quota, Runner as _, Supervisor as _, deterministic};
+use commonware_runtime::{Clock as _, Quota, Runner as _, Supervisor as _, deterministic};
 use commonware_utils::acknowledgement::{Acknowledgement as _, Exact};
 use commonware_utils::ordered::Set;
 use commonware_utils::{NZU32, NZUsize};
@@ -27,10 +28,12 @@ const EPOCH_LENGTH: u64 = 4;
 
 type Ctx = deterministic::Context;
 
-/// Tells a test of each block handed on and of each height the network finalized.
+/// Tells a test of each height proposed, of each block handed on and of each height the network
+/// finalized.
 #[derive(Clone)]
 struct Taking {
-    blocks: mpsc::UnboundedSender<(Arc<Block>, Exact)>,
+    proposed: mpsc::UnboundedSender<u64>,
+    blocks: mpsc::UnboundedSender<Handed>,
     heights: mpsc::UnboundedSender<u64>,
 }
 
@@ -45,7 +48,9 @@ impl Chain for Taking {
         _: impl Ancestry<Block>,
         time: u64,
     ) -> Option<Block> {
-        Some(Block::next(parent.tip(), time, Vec::new()))
+        let block = Block::next(parent.tip(), time, Vec::new());
+        let _ = self.proposed.unbounded_send(block.height);
+        Some(block)
     }
 
     fn deliver(&mut self, block: Arc<Block>, ack: Exact) {
@@ -93,10 +98,13 @@ type Seats = Membership<
     Taking,
 >;
 
+type Handed = (Arc<Block>, Exact);
+
 struct Running {
     marshal: Marshal,
     membership: Seats,
-    taken: mpsc::UnboundedReceiver<(Arc<Block>, Exact)>,
+    proposals: mpsc::UnboundedReceiver<u64>,
+    taken: mpsc::UnboundedReceiver<Handed>,
     finalized: mpsc::UnboundedReceiver<u64>,
 }
 
@@ -118,9 +126,14 @@ async fn running(context: &Ctx, stores: Stores, anchor: Anchor, reached: u64) ->
         let recorded = epoch <= reached;
         recorded.then(|| Set::try_from(vec![key().public_key()]).unwrap())
     });
+    let (proposed, proposals) = mpsc::unbounded();
     let (blocks, taken) = mpsc::unbounded();
     let (heights, finalized) = mpsc::unbounded();
-    let taking = Taking { blocks, heights };
+    let taking = Taking {
+        proposed,
+        blocks,
+        heights,
+    };
     let marshal = Marshal::start(
         context.child("marshal"),
         stores,
@@ -154,6 +167,7 @@ async fn running(context: &Ctx, stores: Stores, anchor: Anchor, reached: u64) ->
     Running {
         marshal,
         membership,
+        proposals,
         taken,
         finalized,
     }
@@ -319,6 +333,7 @@ fn a_marshal_told_of_a_later_state_the_node_took_over_hands_on_that_states_block
             mut membership,
             mut taken,
             finalized,
+            ..
         } = running(&context, stores, Anchor::Genesis(genesis()), 0).await;
         assert_eq!(
             seated(&mut membership, &genesis()).await,
@@ -384,5 +399,110 @@ fn a_nodes_own_blocks_vouch_for_a_state_whose_block_they_hold_and_whose_root_the
             assert_eq!(own.vouched(tip, root).await, vouched);
         }
         own.close().await;
+    });
+}
+
+/// The next block after `tip`, taken as the node's state takes it.
+async fn next(running: &mut Running, tip: &Block) -> Block {
+    loop {
+        let (block, ack) = running.taken.next().await.unwrap();
+        let height = block.height;
+        let held = height <= tip.height;
+        let seats = network().closes_an_epoch(height) || running.membership.caught_up(height);
+        if seats && !held {
+            seated(&mut running.membership, &block).await;
+        }
+        ack.acknowledge();
+        if !held {
+            return Block::clone(&block);
+        }
+    }
+}
+
+/// A validator alone in its network, `moment` after it proposed the block above `height`: the
+/// newest block its state took, and the one it proposed if that was handed on by then.
+async fn alone(context: &Ctx, height: u64, moment: Duration) -> (Running, Block, Option<Handed>) {
+    let stores = Stores::alone(NAME, 0);
+    let mut running = running(context, stores, Anchor::Genesis(genesis()), 0).await;
+    let mut tip = genesis();
+    seated(&mut running.membership, &tip).await;
+    while tip.height < height {
+        tip = next(&mut running, &tip).await;
+    }
+    while running.proposals.next().await != Some(height + 1) {}
+    context.sleep(moment).await;
+    let handed = running.taken.try_recv().ok();
+    (running, tip, handed)
+}
+
+async fn stopped(running: Running) {
+    running.membership.stop().await;
+    running.marshal.stop().await;
+}
+
+/// How long the validator takes from its start at `tip` to its second block above it.
+async fn goes_on(context: &Ctx, tip: &Block) -> Duration {
+    let started = context.current();
+    let stores = Stores::alone(NAME, tip.height);
+    let reached = network().epoch_after(tip.height);
+    let mut running = running(context, stores, Anchor::Genesis(genesis()), reached).await;
+    seated(&mut running.membership, tip).await;
+    let first = next(&mut running, tip).await;
+    next(&mut running, &first).await;
+    let waited = context.current().duration_since(started).unwrap();
+    stopped(running).await;
+    waited
+}
+
+/// Stops a validator alone in its network at each step, a millisecond each, from its proposal until
+/// the block is handed on, for a block inside an epoch and for the one that closes it. `again`
+/// answers how long the validator then takes to go on, and whether the block was handed on before
+/// it stopped.
+fn goes_on_from_every_step(again: impl Fn(u64, Duration) -> (Duration, bool)) {
+    let two_blocks = Duration::from_secs(3);
+    for height in [EPOCH_LENGTH + 1, 2 * EPOCH_LENGTH - 2] {
+        let mut late = Vec::new();
+        let mut steps = 0;
+        loop {
+            let (waited, handed) = again(height, Duration::from_millis(steps));
+            if waited > two_blocks {
+                late.push((steps, waited));
+            }
+            if handed {
+                break;
+            }
+            steps += 1;
+        }
+        assert!(
+            late.is_empty(),
+            "above block {height}, handed on after {steps} steps: {late:?}"
+        );
+    }
+}
+
+#[test]
+fn a_validator_alone_goes_on_at_once_whatever_step_it_stopped_at() {
+    goes_on_from_every_step(|height, step| {
+        deterministic::Runner::default().start(|context| async move {
+            let first = context.child("first");
+            let (running, tip, handed) = alone(&first, height, step).await;
+            stopped(running).await;
+            let waited = goes_on(&context.child("second"), &tip).await;
+            (waited, handed.is_some())
+        })
+    });
+}
+
+#[test]
+fn a_validator_alone_goes_on_at_once_whatever_step_its_power_was_cut_at() {
+    goes_on_from_every_step(|height, step| {
+        let runner = deterministic::Runner::default();
+        let ((tip, handed), left) = runner.start_and_recover(|context| async move {
+            let (_running, tip, handed) = alone(&context, height, step).await;
+            (tip, handed.is_some())
+        });
+        let runner = deterministic::Runner::from(left);
+        let waited = runner.start(|context| async move { goes_on(&context, &tip).await });
+        (waited, handed)
     });
 }

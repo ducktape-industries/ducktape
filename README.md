@@ -2279,7 +2279,9 @@ and until then a leader that is down costs a view its leader timeout. A skip
 vote against a leader the others hear splits the votes. Once so many voted to
 skip that the rest are fewer than a quorum, those who voted for the block skip
 too, and the view ends. A split that only the vote of a validator that is down
-could settle lasts until the certification timeout. The node keeps whom it has heard from one
+could settle lasts until the certification timeout. A node that starts again
+publishes its votes for the view it stopped in once more, so a network with one
+validator goes on as soon as its node is back. The node keeps whom it has heard from one
 epoch to the next (`Listening`, in `vendor/commonware-consensus`), so a new
 epoch does not start the listening over.
 

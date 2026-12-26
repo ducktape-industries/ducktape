@@ -5709,8 +5709,8 @@ mod tests {
 
     /// A leader that relays a held handoff candidate and restarts before voting builds a fresh
     /// candidate, since no journaled vote names the relayed one. Only the rebuilt candidate is
-    /// voted once the parent certifies, and once that vote is journaled another restart does
-    /// not build again.
+    /// voted once the parent certifies, and once that vote is journaled another restart
+    /// publishes it again and does not build again.
     #[test_traced]
     fn test_pipelined_handoff_restart_before_vote_votes_only_rebuilt_candidate() {
         let executor = deterministic::Runner::timed(Duration::from_secs(20));
@@ -5764,8 +5764,8 @@ mod tests {
                 &[relayed_candidate],
             );
 
-            // The vote is journaled before it is published, so a further restart replays it
-            // and does not build for view 3 again.
+            // The vote is journaled before it is published, so a further restart publishes it
+            // again and does not build for view 3 again.
             let again_requests: ProposeRequests = Arc::new(Mutex::new(Vec::new()));
             let (_again, mut again_batcher, again_relay) = fixture
                 .restart(
@@ -5781,21 +5781,30 @@ mod tests {
             let mut again_relayed = fixture.observer_of(&again_relay);
 
             // The second replacement nullifies view 3 when its timeout fires, which happens only
-            // after it replayed the journal and passed the point where it would build. Neither
-            // candidate may be relayed or voted before or after that point.
-            let stale = [rebuilt, relayed_candidate];
+            // after it replayed the journal and passed the point where it would build. Before that
+            // point it votes for the rebuilt candidate once, as journaled. It votes for the other
+            // at no point, and relays neither.
+            let mut voted = 0;
             loop {
                 let message = again_batcher
                     .recv()
                     .await
                     .expect("batcher must remain open");
-                if matches!(&message, batcher::Message::Constructed(Vote::Nullify(nullify))
-                    if nullify.view() == View::new(3))
-                {
-                    break;
+                match &message {
+                    batcher::Message::Constructed(Vote::Nullify(nullify))
+                        if nullify.view() == View::new(3) =>
+                    {
+                        break;
+                    }
+                    batcher::Message::Constructed(Vote::Notarize(notarize))
+                        if notarize.proposal.payload == rebuilt =>
+                    {
+                        voted += 1;
+                    }
+                    _ => assert_no_stale_vote(&message, &[relayed_candidate]),
                 }
-                assert_no_stale_vote(&message, &stale);
             }
+            assert_eq!(voted, 1, "a journaled vote is published once a start");
             assert!(
                 again_requests
                     .lock()
@@ -5803,7 +5812,11 @@ mod tests {
                     .all(|request| request.view() != View::new(3)),
                 "a journaled vote must latch the view against another build"
             );
-            assert_handoff_silent(&mut again_relayed, &mut again_batcher, &stale);
+            assert_handoff_silent(
+                &mut again_relayed,
+                &mut again_batcher,
+                &[rebuilt, relayed_candidate],
+            );
         });
     }
 
@@ -14862,6 +14875,108 @@ mod tests {
                 }
                 drop(mailbox);
                 handle.await.unwrap();
+            }
+        });
+    }
+
+    /// The batcher holds votes in memory alone, so a restarted voter tells it our view
+    /// and then hands it each journaled vote of ours that still counts there.
+    #[test_traced("WARN")]
+    fn test_voter_restart_publishes_our_votes_that_still_count_again() {
+        let runner = deterministic::Runner::timed(Duration::from_secs(20));
+        runner.start(|mut context| async move {
+            let n = 5;
+            let quorum = quorum(n);
+            let epoch = Epoch::new(333);
+            let namespace = b"voter_restart_our_votes".to_vec();
+            let Fixture {
+                participants,
+                schemes,
+                ..
+            } = ed25519::fixture(&mut context, &namespace, n);
+            let partition = "voter_restart_our_votes".to_string();
+            let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
+            let proposal = |view: u64| {
+                let view = View::new(view);
+                Proposal::new(
+                    Round::new(epoch, view),
+                    view.previous().unwrap(),
+                    Sha256::hash(&[&view.get().to_be_bytes()]),
+                )
+            };
+
+            // We voted to notarize three views in turn. The first is finalized, the
+            // second certified and voted final by us, and the third has no certificate.
+            let ours = |view| Notarize::sign(&schemes[0], proposal(view)).unwrap();
+            let (_, finalization) = build_finalization(&schemes, &proposal(5), quorum);
+            let (_, notarization) = build_notarization(&schemes, &proposal(6), quorum);
+            let finalize = Finalize::sign(&schemes[0], proposal(6)).unwrap();
+            let journaled = [
+                (
+                    5,
+                    vec![
+                        Artifact::Notarize(ours(5)),
+                        Artifact::Finalization(finalization),
+                    ],
+                ),
+                (
+                    6,
+                    vec![
+                        Artifact::Notarize(ours(6)),
+                        Artifact::Notarization(notarization),
+                        Artifact::Certification(Round::new(epoch, View::new(6)), true),
+                        Artifact::Finalize(finalize.clone()),
+                    ],
+                ),
+                (7, vec![Artifact::Notarize(ours(7))]),
+            ];
+            for (view, artifacts) in journaled {
+                seed_voter_journal_artifacts(
+                    context.child("seed").with_attribute("view", view),
+                    partition.clone(),
+                    page_cache.clone(),
+                    &schemes[0],
+                    View::new(view),
+                    artifacts,
+                )
+                .await;
+            }
+
+            let oracle =
+                start_test_network_with_peers(context.child("network"), participants.clone(), true)
+                    .await;
+            let (_mailbox, mut batcher_receiver, _resolver_receiver, _relay, _reporter, _handle) =
+                start_voter_with_floor(
+                    &mut context,
+                    &oracle,
+                    &participants,
+                    &schemes,
+                    RoundRobin::<Sha256>::default(),
+                    VoterFloorStart {
+                        partition,
+                        epoch,
+                        floor: Floor::Genesis(mocks::application::genesis::<Sha256>(epoch)),
+                        skip_budget: u64::MAX,
+                        page_cache,
+                        certifier: mocks::application::Certifier::Always,
+                    },
+                )
+                .await;
+
+            let batcher::Message::Update {
+                current, finalized, ..
+            } = batcher_receiver.recv().await.unwrap()
+            else {
+                panic!("the batcher is told our view before it is given a vote");
+            };
+            assert_eq!(current, View::new(7));
+            assert_eq!(finalized, View::new(5));
+            for expected in [Vote::Finalize(finalize), Vote::Notarize(ours(7))] {
+                let batcher::Message::Constructed(vote) = batcher_receiver.recv().await.unwrap()
+                else {
+                    panic!("expected {expected:?}");
+                };
+                assert_eq!(vote.encode(), expected.encode(), "expected {expected:?}");
             }
         });
     }
