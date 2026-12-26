@@ -21,7 +21,7 @@ pub use store::stows;
 pub use store::{
     Blobs, Decoded, Error, FRAME_BYTES, LackedPage, Layered, Lingering, Listed, Listing, Named,
     Names, Packed, Packer, Promoted, Reader, Result, Retaining, Retention, SEGMENT_BYTES, Stage,
-    Tidied, Tidier, Unsettled, Usage, file_entry, names, size_of, window,
+    Tidied, Tidier, Told, Unsettled, Usage, file_entry, names, size_of, window,
 };
 
 pub fn is_kind(kind: &str) -> bool {

@@ -407,3 +407,64 @@ fn an_unreadable_id_is_not_adopted_and_queries_cannot_create_custody() {
         );
     });
 }
+
+#[test]
+fn a_block_that_asks_what_a_held_blob_is_waits_for_no_body() {
+    deterministic::Runner::default().start(|context| async move {
+        let pages = Pages::new();
+        let [had_dir, lacked_dir] = [(); 2].map(|()| fixture_wasm::home());
+        let mut had = pages
+            .had_by(context.child("had"), "had", had_dir.path())
+            .await;
+        let mut lacked = pages
+            .named_by(context.child("lacked"), "lacked", lacked_dir.path())
+            .await;
+        let [first, second, _] = pages.ids;
+        let stat = |id: BlobId| op(HostOp::BlobStat(id));
+        let run = |height: u64, steps: Vec<Step>| Submission {
+            salt: Some(height),
+            ..submit("probe", script(steps))
+        };
+        let take = Submission {
+            salt: Some(4),
+            ..submit(
+                "blobs",
+                abi::encode(&blobs::Op::Taken { blobs: vec![first] }),
+            )
+        };
+        let in_the_block_that_holds_it = vec![hold(first, b"file/a"), stat(first)];
+        let once_only_its_holder_names_it = vec![stat(first), hold(first, b"file/b")];
+        let refused_once_held = vec![hold(second, b"file/c"), Step::Fail("rollback".into())];
+        let frames = [
+            vec![run(3, in_the_block_that_holds_it)],
+            vec![take, run(4, once_only_its_holder_names_it)],
+            vec![run(5, vec![stat(first)]), run(6, refused_once_held)],
+        ];
+
+        let nobody = Carrier::to(&lacked, BTreeMap::new());
+        for (height, frames) in (3..).zip(frames) {
+            let whole = had.apply(block(height, frames.clone())).await.unwrap();
+            let told = lacked.apply_bringing(block(height, frames), nobody.clone());
+            let told = told.await.unwrap();
+            assert_eq!(told.submissions, whole.submissions);
+            assert_eq!(told.root, whole.root);
+        }
+        assert!(nobody.asked().is_empty());
+        let header = abi::BlobHeader {
+            kind: "page".into(),
+            len: b"first page".len() as u64,
+        };
+        assert_eq!(lacked.blobs().told(&first).unwrap(), Some(header));
+        assert_eq!(lacked.blobs().told(&second).unwrap(), None);
+
+        let reads = vec![run(7, vec![op(HostOp::BlobGet(first))])];
+        let carrier = Carrier::to(&lacked, pages.framed.clone());
+        let whole = had.apply(block(6, reads.clone())).await.unwrap();
+        let brought = lacked
+            .apply_bringing(block(6, reads), carrier.clone())
+            .await
+            .unwrap();
+        assert_eq!(brought.submissions, whole.submissions);
+        assert_eq!(carrier.asked(), [first], "its body is what this one reads");
+    });
+}

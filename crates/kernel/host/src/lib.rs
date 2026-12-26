@@ -33,7 +33,7 @@ use abi::{
 };
 use blob::contract::storage::STOWING;
 use blob::stows::Stows;
-use blob::{Blobs, Layered, Listing, Stage, Tidier};
+use blob::{Blobs, Layered, Listing, Stage, Tidier, Told};
 use commonware_runtime::Spawner;
 use commonware_runtime::telemetry::metrics::{MetricsExt as _, histogram::Buckets};
 use commonware_storage::Context;
@@ -3835,7 +3835,7 @@ where
             .map_err(refusal_of))
     }
 
-    fn note_lacked(&self, writes: &Writes) -> Result<()> {
+    fn note_lacked(&self, writes: &Writes, told: &Told) -> Result<()> {
         let mut named = Vec::new();
         let mut unnamed = Vec::new();
         for (key, slot) in writes.programs.get(BLOBS).into_iter().flatten() {
@@ -3849,7 +3849,7 @@ where
                 false => unnamed.push(id),
             }
         }
-        Ok(self.blobs.renamed(&named, &unnamed)?)
+        Ok(self.blobs.renamed(&named, &unnamed, told)?)
     }
 
     async fn commit(
@@ -3887,12 +3887,13 @@ where
         };
         let named = self.blobs_in(&committed, true);
         self.blobs.retention().naming(named);
+        let told = stage.told().clone();
         let prepared = Instant::now();
         let promoted = match stage.is_empty() {
             true => blob::Promoted::default(),
             false => self.blobs.promote(stage)?,
         };
-        self.note_lacked(&writes)?;
+        self.note_lacked(&writes, &told)?;
         let wrote = self.store.commit(tip.height, committed).await?;
         let stored = Instant::now();
         self.roles = roles_of(&self.store.view(Vec::new()))?;

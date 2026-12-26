@@ -22,7 +22,7 @@ use crate::parse;
 
 mod log;
 
-pub(super) use log::{Flush, Left, Log, ROW_LACKED, ROW_LACKS_LISTED};
+pub(super) use log::{Flush, Left, Log, ROW_LACKED, ROW_LACKS_LISTED, ROW_TOLD};
 
 const APPLIED: [u8; 8] = *b"dtblobs1";
 const COPIED: [u8; 8] = *b"dtblobc1";

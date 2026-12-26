@@ -30,6 +30,7 @@ const ROW_OPEN: u8 = b'x';
 const ROW_LEFT_TO_REMOVE: u8 = b'z';
 pub(in crate::store) const ROW_LACKED: u8 = b'a';
 pub(in crate::store) const ROW_LACKS_LISTED: &[u8] = b"c";
+pub(in crate::store) const ROW_TOLD: u8 = b'd';
 const ROW_DOOMED: u8 = b'y';
 const ROW_FREED: u8 = b'f';
 const ROW_AWAITED: u8 = b'p';

@@ -190,9 +190,13 @@ pub struct Usage {
     pub framed_bytes: u64,
 }
 
+/// The headers the network told of blobs, whether or not their bodies are here yet.
+pub type Told = imbl::OrdMap<BlobId, BlobHeader>;
+
 #[derive(Clone, Default)]
 pub struct Stage {
     framed: imbl::OrdMap<BlobId, Arc<[u8]>>,
+    told: Told,
 }
 
 impl Stage {
@@ -218,6 +222,15 @@ impl Stage {
     /// Adds a body read from a storage for one query; its reader checked it against its id.
     pub fn lend(&mut self, id: BlobId, framed: Vec<u8>) {
         self.framed.insert(id, framed.into());
+    }
+
+    /// Notes a header the network vouches for, for whoever asks while the body is to come.
+    pub fn tell(&mut self, id: BlobId, header: BlobHeader) {
+        self.told.insert(id, header);
+    }
+
+    pub fn told(&self) -> &Told {
+        &self.told
     }
 
     pub fn retain(&mut self, keep: impl Fn(&BlobId) -> bool) {
@@ -692,9 +705,15 @@ impl Blobs {
         self.shared.lacks.turn().unlist()
     }
 
-    pub fn renamed(&self, named: &[BlobId], unnamed: &[BlobId]) -> Result<()> {
+    /// The header the network told of a blob this store lacks.
+    pub fn told(&self, id: &BlobId) -> Result<Option<BlobHeader>> {
+        self.shared.lacks.told(id)
+    }
+
+    pub fn renamed(&self, named: &[BlobId], unnamed: &[BlobId], told: &Told) -> Result<()> {
         let turn = self.shared.lacks.turn();
         let (_, lacked) = self.kept_among(named)?;
+        turn.tell(&lacked, told)?;
         let mut forgotten = Vec::new();
         for id in unnamed {
             if turn.holds(id)? {
@@ -2100,6 +2119,17 @@ impl Layered<'_> {
         Ok(Some(staged(id, framed)?.0))
     }
 
+    /// What a blob is: what its body says or, while that is to come, what the network told of it.
+    pub fn header(&self, id: &BlobId) -> Result<Option<BlobHeader>> {
+        if let Some(read) = self.stat(id)? {
+            return Ok(Some(read));
+        }
+        match self.stage.told.get(id) {
+            Some(told) => Ok(Some(told.clone())),
+            None => self.blobs.told(id),
+        }
+    }
+
     pub fn read(
         &self,
         id: &BlobId,
@@ -2439,7 +2469,7 @@ mod tests {
         };
         let mut unkept = Stage::default();
         let ids: Vec<BlobId> = (0..4).map(|i| put(&mut unkept, i)).collect();
-        blobs.renamed(&ids[..1], &[]).unwrap();
+        blobs.renamed(&ids[..1], &[], &Told::new()).unwrap();
         let listed = |blobs: &Blobs| {
             let page = blobs.lacked_among(blobs.listing(), None, u64::MAX).unwrap();
             page.map(|page| page.ids)
@@ -2466,7 +2496,8 @@ mod tests {
         put(&mut came, 0);
         put(&mut came, 3);
         blobs.promote(came).unwrap();
-        blobs.renamed(&ids[3..], &ids[1..2]).unwrap();
+        let nothing = Told::new();
+        blobs.renamed(&ids[3..], &ids[1..2], &nothing).unwrap();
         drop(blobs);
         let blobs = Blobs::open(dir.path()).unwrap();
         assert_eq!(
@@ -2478,6 +2509,46 @@ mod tests {
         assert_eq!(listed(&blobs), None);
         blobs.list_lacked(listing, &[]).unwrap();
         assert_eq!(listed(&blobs), Some(Vec::new()));
+    }
+
+    #[test]
+    fn a_store_says_what_the_network_told_of_a_blob_until_its_body_is_here_or_nothing_names_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = Blobs::open(dir.path()).unwrap();
+        let header = |i: u64| BlobHeader {
+            kind: "part".into(),
+            len: text(i).len() as u64,
+        };
+        let mut unkept = Stage::default();
+        let ids: Vec<BlobId> = (0..4)
+            .map(|i| unkept.put(HashKind::Sha256, "part", &text(i)).unwrap())
+            .collect();
+        let told: Told = (0..3).map(|i| (ids[i as usize], header(i))).collect();
+        let says = |blobs: &Blobs| -> Vec<Option<BlobHeader>> {
+            ids.iter().map(|id| blobs.told(id).unwrap()).collect()
+        };
+        let first_three = vec![Some(header(0)), Some(header(1)), Some(header(2)), None];
+
+        blobs.renamed(&ids, &[], &told).unwrap();
+        blobs.renamed(&ids, &[], &Told::new()).unwrap();
+        blobs.list_lacked(blobs.listing(), &ids).unwrap();
+        drop(blobs);
+        let blobs = Blobs::open(dir.path()).unwrap();
+        assert_eq!(says(&blobs), first_three);
+        assert_eq!(blobs.stat(&ids[0]).unwrap(), None, "no body is here");
+
+        let mut came = Stage::default();
+        came.put(HashKind::Sha256, "part", &text(0)).unwrap();
+        blobs.promote(came).unwrap();
+        blobs.renamed(&[], &ids[1..2], &Told::new()).unwrap();
+        let page = blobs.lacked_among(blobs.listing(), None, u64::MAX);
+        let mut lacked = ids[2..].to_vec();
+        lacked.sort();
+        assert_eq!(page.unwrap().unwrap().ids, lacked);
+        assert_eq!(says(&blobs), [None, None, Some(header(2)), None]);
+
+        blobs.unlist_lacked().unwrap();
+        assert_eq!(says(&blobs), [None, None, None, None]);
     }
 
     #[test]

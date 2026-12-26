@@ -4191,7 +4191,14 @@ part way is gone on from the byte held, and a restart fetches only the
 remainder. The blob store keeps the ids it lacks, save one no block reads, which a storage may have in
 its place ("Stowed blobs"): a block adds each blob it first
 names that is not here and drops each it stops naming, and the state store's
-write of that block says the height the list stands at. A blob the disk damaged joins
+write of that block says the height the list stands at. Beside such a blob it keeps the kind
+and the length the network told of the body: a hold of a blob no program holds yet takes both
+from its upload's custody, which a quorum of the validators checked against the body before
+they receipted it. So a block that asks only what a blob is (`BlobStat`: the blobs program's
+`Taken`, a put of bytes the network has) is answered from there while the body is to come,
+as on a node that has it, and only one that reads the body waits. Of a blob its state named
+before the node took that state over nothing was told, so such a question waits for the body
+too. A blob the disk damaged joins
 the list before the store lets go of it. A blob is left off the list as
 here only once its bytes are synced, so a power cut loses none unlisted. So a start reads the whole
 roster only when the list does not stand at the store's height: after a join, a

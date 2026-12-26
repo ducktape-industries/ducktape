@@ -4938,7 +4938,9 @@ fn a_list_of_lacked_blobs_an_older_release_wrote_past_is_read_from_the_roster_ag
             assert!(matches!(outcome, Outcome::Applied { .. }), "{outcome:?}");
         }
         assert_eq!(host.missing_blobs().unwrap(), [named]);
-        host.blobs().renamed(&[], &[named]).unwrap();
+        host.blobs()
+            .renamed(&[], &[named], &blob::Told::new())
+            .unwrap();
 
         let host = restart(context.child("listed"), dir.path(), host).await;
         let believed = host.missing_blobs().unwrap();

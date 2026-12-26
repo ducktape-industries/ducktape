@@ -1,14 +1,15 @@
-//! The named blobs the store does not hold, as rows of its index. No segment says what these rows do,
-//! so they are stored as they are said, past the rows that wait for a segment's sync, and a blob is
+//! The named blobs the store does not hold, as rows of its index, and the header the network told of
+//! such a blob, for whoever asks while its body is to come. No segment says what these rows do, so
+//! they are stored as they are said, past the rows that wait for a segment's sync, and a blob is
 //! left off them only once its own segment is synced: a stop before that would lose it unlisted.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use abi::BlobId;
+use abi::{BlobHeader, BlobId};
 
 use super::rows::Shared;
-use super::segments::{ROW_LACKED, ROW_LACKS_LISTED};
-use super::{Error, Result};
+use super::segments::{ROW_LACKED, ROW_LACKS_LISTED, ROW_TOLD};
+use super::{Error, Result, Told};
 
 /// Which state the list is of. A state's readers are given one as the state is opened, and list what it
 /// lacks with it. It ends as the list is begun again for another state: a reader that still holds the
@@ -55,6 +56,14 @@ impl Lacks {
         self.rows.has(ROW_LACKS_LISTED)
     }
 
+    pub(super) fn told(&self, id: &BlobId) -> Result<Option<BlobHeader>> {
+        let Some(row) = self.rows.get(&told_row(id))? else {
+            return Ok(None);
+        };
+        let (kind, len) = borsh::from_slice(&row)?;
+        Ok(Some(BlobHeader { kind, len }))
+    }
+
     pub(super) fn among(&self, after: Option<&BlobId>, most: usize) -> Result<Vec<BlobId>> {
         let from = match after {
             Some(after) => [row(after), vec![0]].concat(),
@@ -85,7 +94,9 @@ impl Turn<'_> {
     pub(super) fn unlist(&mut self) -> Result<Listing> {
         self.listing.0 += 1;
         self.rows.store([(ROW_LACKS_LISTED.to_vec(), None)])?;
-        self.rows.clear_stored(&[ROW_LACKED], &[ROW_LACKED + 1])?;
+        for rows in [ROW_LACKED, ROW_TOLD] {
+            self.rows.clear_stored(&[rows], &[rows + 1])?;
+        }
         Ok(self.listing())
     }
 
@@ -95,14 +106,40 @@ impl Turn<'_> {
             return Ok(());
         }
         let on = on.iter().map(|id| (row(id), Some(Vec::new())));
-        let off = off.iter().map(|id| (row(id), None));
+        let off = off
+            .iter()
+            .flat_map(|id| [(row(id), None), (told_row(id), None)]);
         self.rows.store(on.chain(off))
+    }
+
+    /// Keeps what the network told of those of these blobs it told anything of.
+    pub(super) fn tell(&self, lacked: &[BlobId], told: &Told) -> Result<()> {
+        let told = lacked.iter().filter_map(|id| told.get_key_value(id));
+        let rows: Vec<_> = told
+            .map(|(id, header)| (told_row(id), Some(told_value(header))))
+            .collect();
+        match rows.is_empty() {
+            true => Ok(()),
+            false => self.rows.store(rows),
+        }
     }
 }
 
 fn row(id: &BlobId) -> Vec<u8> {
+    under(ROW_LACKED, id)
+}
+
+fn told_row(id: &BlobId) -> Vec<u8> {
+    under(ROW_TOLD, id)
+}
+
+fn under(rows: u8, id: &BlobId) -> Vec<u8> {
     let id = borsh::to_vec(id).expect("a blob id encodes");
-    [vec![ROW_LACKED], id].concat()
+    [vec![rows], id].concat()
+}
+
+fn told_value(header: &BlobHeader) -> Vec<u8> {
+    borsh::to_vec(&(&header.kind, header.len)).expect("a kind and a length encode")
 }
 
 fn id_of(row: &[u8]) -> Result<BlobId> {

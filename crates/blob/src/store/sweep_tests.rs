@@ -9,7 +9,9 @@ use abi::{BlobId, HashKind};
 
 use super::retention::Names;
 use super::rows::Writer;
-use super::{Blobs, Named, SEGMENTS, SWEEP_PAGE, Sizes, Stage, on_disk, on_landing, segments};
+use super::{
+    Blobs, Named, SEGMENTS, SWEEP_PAGE, Sizes, Stage, Told, on_disk, on_landing, segments,
+};
 use crate::{frame, id_of};
 
 pub(super) fn names(ids: &[BlobId]) -> Names {
@@ -655,7 +657,7 @@ fn a_blob_a_block_names_and_the_store_lacks_stays_listed_after_a_stop_in_the_swe
     at_the_write.recv().unwrap();
     let framed = frame("part", &bytes(1000)).unwrap();
     let lacked = id_of(HashKind::Sha256, &framed).unwrap();
-    blobs.renamed(&[lacked], &[]).unwrap();
+    blobs.renamed(&[lacked], &[], &Told::new()).unwrap();
     let mut synced = HashMap::new();
     for segment in fs::read_dir(dir.path().join(SEGMENTS)).unwrap() {
         let segment = segment.unwrap().metadata().unwrap();
@@ -678,7 +680,7 @@ fn a_blob_left_off_the_list_as_held_is_held_after_a_stop_whoever_was_still_to_sy
     let nothing: Step = |_, _| {};
     let listed_empty: Step = |blobs, _| blobs.list_lacked(blobs.listing(), &[]).unwrap();
     let listed_as_lacked: Step = |blobs, id| blobs.list_lacked(blobs.listing(), &[id]).unwrap();
-    let a_block_names_it: Step = |blobs, id| blobs.renamed(&[id], &[]).unwrap();
+    let a_block_names_it: Step = |blobs, id| blobs.renamed(&[id], &[], &Told::new()).unwrap();
     let a_page_takes_it_off: Step = |blobs, _| {
         let page = blobs.lacked_among(blobs.listing(), None, u64::MAX);
         assert!(page.unwrap().unwrap().ids.is_empty());

@@ -904,10 +904,6 @@ where
         })
     }
 
-    async fn readable(&self, id: &BlobId, fuel: &mut Option<u64>) -> Result<bool> {
-        Ok(self.roster(id)?.is_some() || self.in_custody(id, fuel).await?.is_some())
-    }
-
     fn roster(&self, id: &BlobId) -> Result<Option<Vec<u8>>> {
         let key = namespace::blob(id);
         self.world.note(|reads| reads.point(namespace::BLOBS, &key));
@@ -1058,7 +1054,7 @@ where
         match kept {
             Some(header) => Ok(Some(header)),
             None => {
-                let header = self.given(id, |layered| layered.stat(id)).await?;
+                let header = self.given(id, |layered| layered.header(id)).await?;
                 Ok(Some(header))
             }
         }
@@ -1745,11 +1741,17 @@ where
             stack: &[],
             kept: &self.kept,
         };
-        if !reader.readable(&id, fuel).await? {
-            return Ok(HostReply::Refused(Refusal::new(
-                reason::NOT_FOUND,
-                "no readable blob",
-            )));
+        let is_held = reader.roster(&id)?.is_some();
+        if !is_held {
+            let Some(custody) = reader.in_custody(&id, fuel).await? else {
+                return Ok(HostReply::Refused(Refusal::new(
+                    reason::NOT_FOUND,
+                    "no readable blob",
+                )));
+            };
+            if let Some(header) = reader.receipted(custody) {
+                self.stage.tell(id, header);
+            }
         }
         let unread = self.held_unread(&id, fuel).await?;
         self.hold_on(id, line, unread)?;
