@@ -63,6 +63,8 @@ versions! {
     /// The id of a network founded with this names its first validators, so no other set is founded
     /// under it. One that runs already keeps its id, and gains nothing by voting this.
     Rooted,
+    /// Programs whose changes need each other land as one, all of them or none.
+    AsOne,
 }
 
 impl Version {
@@ -100,6 +102,7 @@ mod tests {
             (19, "Stowed"),
             (20, "RoomBounds"),
             (21, "Rooted"),
+            (22, "AsOne"),
         ]
         .map(|(number, name)| (number, name.to_owned()));
         assert_eq!(numbered, given);

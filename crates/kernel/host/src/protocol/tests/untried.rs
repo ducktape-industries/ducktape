@@ -1,7 +1,7 @@
 //! Below the version that changed it, a block does what it did when it was first applied: a
 //! validators build that answers nothing lands and stops the epoch's close, a program that refuses
-//! to follow a rename holds it, a rename ends the frames the program had parked, and new code is not
-//! told of its upgrade.
+//! to follow a rename holds it, a rename ends the frames the program had parked, new code is not told
+//! of its upgrade, and programs that need each other land one by one.
 use abi::kernel::programs::Entry;
 use abi::version::Version;
 use abi::{HashKind, HostOp, Scan, role};
@@ -201,6 +201,41 @@ fn new_code_is_told_of_its_upgrade_only_from_the_version_that_tells_it() {
             let view = host.view(Layer::Confirmed);
             let from = view.get("probe", UPGRADED_FROM).unwrap();
             assert_eq!(from.is_some(), told, "{label}");
+        }
+    });
+}
+
+#[test]
+fn programs_said_to_need_each_other_land_as_one_only_from_the_version_that_asks() {
+    deterministic::Runner::default().start(|context| async move {
+        for (label, version, as_one) in [
+            ("alone", Version::Rooted, false),
+            ("as_one", Version::AsOne, true),
+        ] {
+            let dir = fixture_wasm::home();
+            let founding = founded_at(context.child(label), dir.path(), genesis(), version);
+            let mut host = founding.await;
+            let before = host.programs().unwrap()["awaiter"];
+            let probe = host.programs().unwrap()["probe"];
+            let held_by_nobody = blob::id_of(HashKind::Sha256, b"held by nobody").unwrap();
+            let set = |program: &str, code| {
+                Change::Set(Entry {
+                    program: program.into(),
+                    code,
+                    params: Vec::new(),
+                })
+            };
+            let both = vec!["awaiter".to_owned(), "oracle".to_owned()];
+            let changes = [
+                set("awaiter", probe),
+                set("oracle", held_by_nobody),
+                Change::LandAsOne(vec![both]),
+            ];
+            let sent = changes.map(|change| ("programs", abi::encode(&change)));
+            apply(&mut host, 1, sent.into()).await.unwrap();
+            apply(&mut host, 2, Vec::new()).await.unwrap();
+            let runs = if as_one { before } else { probe };
+            assert_eq!(host.programs().unwrap()["awaiter"], runs, "{label}");
         }
     });
 }

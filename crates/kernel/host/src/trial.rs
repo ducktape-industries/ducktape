@@ -19,7 +19,8 @@ use commonware_storage::Context;
 use sha2::{Digest as _, Sha256};
 use state::{Overlay, valid_program_id};
 
-use crate::unit::{self, Places, World, refusal_of};
+use crate::limits::Allowance;
+use crate::unit::{self, Places, Slot, World, refusal_of};
 use crate::{
     Error, Host, NETWORK, PROGRAMS, Result, namespace, program_id, programs_of, refused_with,
     rejected, roster_of,
@@ -38,6 +39,8 @@ type Answered<T> = Result<std::result::Result<T, Refusal>>;
 pub(crate) struct Roster {
     pub(crate) entries: Vec<programs::Entry>,
     pub(crate) roles: Roles,
+    /// The programs of `entries` that land as one, a set of them each.
+    pub(crate) as_one: Vec<Vec<ProgramId>>,
 }
 
 pub(crate) type Rename = (ProgramId, ProgramId);
@@ -161,9 +164,81 @@ where
         let named = self
             .asked(roles, table, height, time, overlay, stage)
             .await?;
-        Ok(named
-            .and_then(|bytes| roles_among(&entries, &bytes))
-            .map(|roles| Roster { entries, roles }))
+        let filled = match named.and_then(|bytes| roles_among(&entries, &bytes)) {
+            Ok(filled) => filled,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let as_one = self
+            .as_one(roles, &entries, height, time, overlay, stage)
+            .await?;
+        Ok(as_one.map(|as_one| Roster {
+            entries,
+            roles: filled,
+            as_one,
+        }))
+    }
+
+    /// Which of `entries` land as one. None do where the programs role knows no such question.
+    /// Where it knows it and cannot answer, the roster is not read, since one by one they would
+    /// break each other.
+    async fn as_one(
+        &self,
+        roles: &Roles,
+        entries: &[programs::Entry],
+        height: u64,
+        time: u64,
+        overlay: &Overlay,
+        stage: &Stage,
+    ) -> Answered<Vec<Vec<ProgramId>>> {
+        let brings_code =
+            |entry: &programs::Entry| self.loaded.code(&entry.program) != Some(entry.code);
+        let knows_sets = self.protocol.schedule.runs(height, Version::AsOne);
+        if !knows_sets || !entries.iter().any(brings_code) {
+            return Ok(Ok(Vec::new()));
+        }
+        let sets = self.sets(roles, height, time, overlay, stage).await?;
+        Ok(sets.and_then(|sets| sets_among(entries, sets)))
+    }
+
+    async fn sets(
+        &self,
+        roles: &Roles,
+        height: u64,
+        time: u64,
+        overlay: &Overlay,
+        stage: &Stage,
+    ) -> Answered<Vec<Vec<ProgramId>>> {
+        let told = self
+            .sets_at(roles, height, height, time, overlay, stage)
+            .await?;
+        let Err(refusal) = told else {
+            return Ok(told);
+        };
+        let known = self.sets_at(roles, 0, height, time, overlay, stage).await?;
+        Ok(match known {
+            Ok(_) => Err(refusal),
+            Err(_) => Ok(Vec::new()),
+        })
+    }
+
+    async fn sets_at(
+        &self,
+        roles: &Roles,
+        lands: u64,
+        height: u64,
+        time: u64,
+        overlay: &Overlay,
+        stage: &Stage,
+    ) -> Answered<Vec<Vec<ProgramId>>> {
+        let asking = kernel::Read::Programs(programs::Read::AsOne(lands));
+        let told = self
+            .asked(roles, asking, height, time, overlay, stage)
+            .await?;
+        let told = told.and_then(|bytes| answer(role::PROGRAMS, &bytes));
+        Ok(told.and_then(|reply| match reply {
+            programs::Reply::AsOne(sets) => Ok(sets),
+            _ => Err(another_reply(role::PROGRAMS, "AsOne")),
+        }))
     }
 
     /// Who signed that they prepared each of `codes`, of those a waiting change brings.
@@ -471,7 +546,12 @@ where
                 let known = self
                     .signed(roles, Vec::new(), height, time, overlay, stage)
                     .await?;
-                Ok(known.map(|_| ()))
+                let knows_sets = self.protocol.schedule.runs(height, Version::AsOne);
+                if known.is_err() || !knows_sets {
+                    return Ok(known.map(|_| ()));
+                }
+                let sets = self.sets(roles, height, time, overlay, stage).await?;
+                Ok(sets.map(|_| ()))
             }
             role::VALIDATORS => {
                 let seats = self.seats(roles, height, time, overlay, stage).await?;
@@ -499,7 +579,7 @@ where
         }
     }
 
-    async fn stands(
+    pub(crate) async fn stands(
         &self,
         entry: &programs::Entry,
         named: &Roles,
@@ -545,8 +625,18 @@ where
         };
         let mark = overlay.checkpoint();
         let replaced = self.loaded.admit(entry.program.clone(), entry.code, module);
-        let told = Box::pin(self.tell_upgraded(&entry.program, from, height, time, overlay, stage))
-            .await?;
+        let mut fuel = self.allowance();
+        let told = Box::pin(self.tell_upgraded(
+            &entry.program,
+            from,
+            &mut fuel,
+            height,
+            time,
+            overlay,
+            stage,
+        ))
+        .await?;
+        drop(fuel);
         let stands = match told.iter().find_map(refused_with) {
             Some(refusal) => Err(refusal),
             None => {
@@ -559,19 +649,33 @@ where
             self.loaded.put_back(&entry.program, replaced);
             return Ok(refused(entry, refusal));
         }
-        if let Some(replaced) = replaced.filter(|_| self.prepares(height)) {
-            let row = namespace::before(&entry.program);
-            overlay.set(NETWORK, row, abi::encode(&replaced.code()));
-            self.loaded.keep_before(&entry.program, replaced);
+        if let Some(replaced) = replaced {
+            self.keep_replaced(&entry.program, replaced, height, overlay);
         }
         let landed = landed(entry, overlay);
         Ok((vec![told.unwrap_or(landed)], None))
     }
 
-    async fn tell_upgraded(
-        &self,
+    pub(crate) fn keep_replaced(
+        &mut self,
+        program: &str,
+        replaced: Slot,
+        height: u64,
+        overlay: &mut Overlay,
+    ) {
+        if self.prepares(height) {
+            let row = namespace::before(program);
+            overlay.set(NETWORK, row, abi::encode(&replaced.code()));
+            self.loaded.keep_before(program, replaced);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn tell_upgraded<'h>(
+        &'h self,
         program: &str,
         from: BlobId,
+        fuel: &mut Allowance<'h>,
         height: u64,
         time: u64,
         overlay: &mut Overlay,
@@ -592,7 +696,7 @@ where
         };
         let call = ProgramCall::Upgraded { from };
         self.source()
-            .run(program, call, env, overlay, stage)
+            .run_on(fuel, None, program, call, env, overlay, stage)
             .await
             .map(Some)
     }
@@ -643,8 +747,12 @@ where
                 continue;
             };
             let mark = overlay.checkpoint();
-            let told =
-                Box::pin(self.tell_upgraded(&program, code, height, time, overlay, stage)).await?;
+            let mut fuel = self.allowance();
+            let told = Box::pin(
+                self.tell_upgraded(&program, code, &mut fuel, height, time, overlay, stage),
+            )
+            .await?;
+            drop(fuel);
             if let Some(refusal) = told.iter().find_map(refused_with) {
                 overlay.restore(mark);
                 tracing::warn!(
@@ -774,11 +882,15 @@ fn refused(entry: &programs::Entry, refusal: Refusal) -> Landing {
 }
 
 pub(crate) fn unreadable(entry: &programs::Entry) -> Landing {
+    refused(entry, not_held(&entry.code))
+}
+
+pub(crate) fn not_held(code: &BlobId) -> Refusal {
     let sentence = format!(
         "code {} is no blob this network holds",
-        abi::hex(entry.code.digest())
+        abi::hex(code.digest())
     );
-    refused(entry, Refusal::new(reason::NOT_FOUND, sentence))
+    Refusal::new(reason::NOT_FOUND, sentence)
 }
 
 fn is_quorum(seated: &BTreeSet<Vec<u8>>, signed: &Option<Vec<Vec<u8>>>) -> bool {
@@ -799,13 +911,21 @@ fn log_unread(height: u64, code: &BlobId, refusal: &Refusal) {
 }
 
 pub(crate) fn landed(entry: &programs::Entry, overlay: &mut Overlay) -> Receipt {
+    runs(entry, overlay);
+    applied(&entry.program)
+}
+
+pub(crate) fn runs(entry: &programs::Entry, overlay: &mut Overlay) {
     overlay.set(
         PROGRAMS,
         entry.program.clone().into_bytes(),
         abi::encode(&entry.code),
     );
+}
+
+pub(crate) fn applied(program: &str) -> Receipt {
     Receipt {
-        program: entry.program.clone(),
+        program: program.to_owned(),
         outcome: Outcome::Applied { output: Vec::new() },
         events: Vec::new(),
         nested: Vec::new(),
@@ -820,7 +940,7 @@ pub(crate) fn decided_by(roster: [u8; 32], named: &Roles, filled: &Roles, held: 
     Sha256::digest(abi::encode(&(roster, named, filled, held))).into()
 }
 
-fn moved(program: &ProgramId, moves: &[(ProgramId, ProgramId)]) -> ProgramId {
+pub(crate) fn moved(program: &ProgramId, moves: &[(ProgramId, ProgramId)]) -> ProgramId {
     let moved = moves.iter().find(|(from, _)| from == program);
     moved.map_or(program, |(_, to)| to).clone()
 }
@@ -903,6 +1023,25 @@ pub(crate) fn codes_named(
         codes.entry(runs_as).or_insert(entry.code);
     }
     codes
+}
+
+fn sets_among(
+    entries: &[programs::Entry],
+    sets: Vec<Vec<ProgramId>>,
+) -> std::result::Result<Vec<Vec<ProgramId>>, Refusal> {
+    let mut named = BTreeSet::new();
+    for program in sets.iter().flatten() {
+        let listed = entries.iter().any(|entry| entry.program == *program);
+        let once = named.insert(program);
+        let why = match (listed, once) {
+            (true, true) => continue,
+            (false, _) => "the roster does not run",
+            (true, false) => "it names twice",
+        };
+        let sentence = format!("the programs that land as one name {program}, which {why}");
+        return Err(Refusal::new(reason::INVALID_INPUT, sentence));
+    }
+    Ok(sets)
 }
 
 fn roles_among(entries: &[programs::Entry], bytes: &[u8]) -> std::result::Result<Roles, Refusal> {

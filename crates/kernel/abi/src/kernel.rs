@@ -89,7 +89,8 @@ pub mod programs {
         /// renamed one its old name. A role in `roles` stays with the program that filled it. A
         /// program in `waits`, a renamed one by its old name, has a change the kernel takes up in a
         /// later block, which tells how it ended: a role given to it waits too, and so does the
-        /// removal of the program that fills that role, in `waits` itself.
+        /// removal of the program that fills that role, in `waits` itself. The programs of a set
+        /// `AsOne` named are all in `refused`, all in `waits`, or in neither.
         Landed {
             refused: Vec<(ProgramId, Refusal)>,
             roles: Vec<(String, Refusal)>,
@@ -115,6 +116,10 @@ pub mod programs {
         /// The changes that wait to bring code and were asked for after this one: a page of them,
         /// empty once there is no more.
         Waiting(Option<Place>) = 20,
+        /// The programs whose changes at this block land as one, all of a set or none of it, since
+        /// each needs the new code of the others. Of block 0 the answer is none whatever a chain
+        /// holds, so a programs build refuses that only for not knowing the question.
+        AsOne(u64) = 21,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -129,6 +134,9 @@ pub mod programs {
         /// Of each code, in the order asked, or `None` for one that no waiting change brings.
         Prepared(Vec<Option<Vec<Vec<u8>>>>) = 16,
         Waiting(Vec<Waiting>) = 17,
+        /// Each program in one set at most, and each one that `At` names for the same block. An
+        /// answer that breaks this leaves the roster unread, as a refusal does (`Ask::Refused`).
+        AsOne(Vec<Vec<ProgramId>>) = 18,
     }
 
     /// Where a change stands among those that wait: the block it was asked for in, the one it is

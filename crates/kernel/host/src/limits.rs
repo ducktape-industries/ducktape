@@ -83,6 +83,11 @@ impl<'a> Allowance<'a> {
             meter,
         }
     }
+
+    pub(crate) fn burned(&self) -> u64 {
+        let burned = self.given.zip(self.left);
+        burned.map_or(0, |(given, left)| given.saturating_sub(left))
+    }
 }
 
 impl Deref for Allowance<'_> {
@@ -101,8 +106,8 @@ impl DerefMut for Allowance<'_> {
 
 impl Drop for Allowance<'_> {
     fn drop(&mut self) {
-        if let (Some(meter), Some(given), Some(left)) = (self.meter, self.given, self.left) {
-            meter.spend(given.saturating_sub(left));
+        if let Some(meter) = self.meter {
+            meter.spend(self.burned());
         }
     }
 }

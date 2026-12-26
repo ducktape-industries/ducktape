@@ -1,4 +1,5 @@
 mod answering;
+mod as_one;
 mod clock;
 mod crypto;
 mod limits;
@@ -49,7 +50,7 @@ use crate::limits::{Allowance, Meter};
 use crate::parked::Waiter;
 use crate::parking::{Run, Segment, Start, Status};
 use crate::reads::Recorder;
-use crate::unit::{Compiled, Emitted, Frame, Loaded, Rulings, World, refusal_of};
+use crate::unit::{Compiled, Emitted, Frame, Loaded, Rulings, Slot, World, refusal_of};
 
 pub use answering::{ReadsMoved, Responders};
 pub use blob::Promoted;
@@ -928,15 +929,32 @@ where
             receipts.push(founded(entry, receipt)?);
         }
         for entry in role_entries {
+            let mut fuel = host.allowance();
             let receipt = host
-                .register(&entry.program, 0, genesis.time, &mut overlay, &mut stage)
+                .register(
+                    &entry.program,
+                    &mut fuel,
+                    0,
+                    genesis.time,
+                    &mut overlay,
+                    &mut stage,
+                )
                 .await?;
             receipts.push(founded(entry, receipt)?);
         }
         for entry in rest {
+            let mut fuel = host.allowance();
             let registered = host
-                .register(&entry.program, 0, genesis.time, &mut overlay, &mut stage)
+                .register(
+                    &entry.program,
+                    &mut fuel,
+                    0,
+                    genesis.time,
+                    &mut overlay,
+                    &mut stage,
+                )
                 .await?;
+            drop(fuel);
             receipts.push(founded(entry, registered)?);
             let admitted = host
                 .admit(entry, 0, genesis.time, &mut overlay, &mut stage)
@@ -2981,6 +2999,7 @@ where
         let trial::Roster {
             mut entries,
             roles: named,
+            as_one: sets,
         } = match read {
             Ok(roster) => roster,
             Err(refusal) => {
@@ -2993,7 +3012,11 @@ where
                 return Ok((Vec::new(), false));
             }
         };
-        let roster: [u8; 32] = Sha256::digest(abi::encode(&entries)).into();
+        let roster = match sets.is_empty() {
+            true => abi::encode(&entries),
+            false => abi::encode(&(&entries, &sets)),
+        };
+        let roster: [u8; 32] = Sha256::digest(roster).into();
         let keeps_refusals = self.protocol.schedule.runs(height, Version::Bulk);
         let metered = self.loaded.metered_at(height);
         let moves_data = self.protocol.schedule.runs(height, Version::Upgraded);
@@ -3100,7 +3123,48 @@ where
             }
         }
         let unprepared = Box::pin(self.unprepared(&entries, height, time, overlay, stage)).await?;
-        for entry in entries {
+        for turn in as_one::turns(entries, &sets) {
+            let entry = match <[programs::Entry; 1]>::try_from(turn) {
+                Ok([entry]) => entry,
+                Err(set) => {
+                    let programs = set.iter().map(|entry| entry.program.clone());
+                    wanted.extend(programs.filter(|program| !held.contains(program)));
+                    let runs_as = |program: &ProgramId| trial::moved(program, &waiting);
+                    let unnamed = set.iter().find_map(|entry| {
+                        let program = runs_as(&entry.program);
+                        let told = not_landed.iter().find(|(refused, _)| *refused == program);
+                        told.map(|(_, refusal)| (entry.program.clone(), refusal.clone()))
+                    });
+                    let unmoved = set.iter().map(|entry| runs_as(&entry.program));
+                    let unmoved = unmoved.filter(|program| waits.contains(program)).collect();
+                    let asked = as_one::Asked {
+                        set: &set,
+                        roster,
+                        named: &named,
+                        running: &running,
+                        refused: &refused,
+                        unprepared: &unprepared,
+                        held: &held,
+                        unnamed,
+                        unmoved,
+                    };
+                    let fate =
+                        Box::pin(self.take_as_one(asked, height, time, overlay, stage)).await?;
+                    let is_refused = |program: &ProgramId| {
+                        let mut refused = fate.refused.iter();
+                        refused.any(|(refused, _)| refused == program)
+                    };
+                    waits.retain(|program| !is_refused(program));
+                    no_room.retain(|program| !is_refused(&runs_as(program)));
+                    receipts.extend(fate.receipts);
+                    changed.extend(fate.changed);
+                    not_landed.extend(fate.refused);
+                    waits.extend(fate.waits);
+                    unsigned.extend(fate.unsigned);
+                    no_room.extend(fate.no_room);
+                    continue;
+                }
+            };
             let admissible = valid_program_id(&entry.program)
                 && !wanted.contains(&entry.program)
                 && !held.contains(&entry.program);
@@ -3472,13 +3536,43 @@ where
             Ok(compiled) => compiled,
             Err(refusal) => return Ok(rejected(&entry.program, refusal)),
         };
+        self.seat(entry, compiled, height);
+        let mut fuel = self.allowance();
+        let receipt = self
+            .init(entry, &mut fuel, height, time, overlay, stage)
+            .await?;
+        drop(fuel);
+        match &receipt.outcome {
+            Outcome::Applied { .. } => self.keep_admitted(entry, overlay).await?,
+            Outcome::Rejected(_) => self.loaded.unload(&entry.program),
+        }
+        Ok(receipt)
+    }
+
+    /// Gives `entry`'s program its new code, and the slot of the code it replaces. One that never
+    /// ran gets the place its rows stand at.
+    fn seat(&mut self, entry: &programs::Entry, compiled: Compiled, height: u64) -> Option<Slot> {
         let place = self.loaded.places().place_for(&entry.program, height);
-        let placed = place != entry.program;
-        self.loaded
+        let runs = self.loaded.code(&entry.program).is_some();
+        let placed = !runs && place != entry.program;
+        let replaced = self
+            .loaded
             .admit(entry.program.clone(), entry.code, compiled);
         if placed {
-            self.loaded.set_place(entry.program.clone(), place.clone());
+            self.loaded.set_place(entry.program.clone(), place);
         }
+        replaced
+    }
+
+    async fn init<'h>(
+        &'h self,
+        entry: &programs::Entry,
+        fuel: &mut Allowance<'h>,
+        height: u64,
+        time: u64,
+        overlay: &mut Overlay,
+        stage: &mut Stage,
+    ) -> Result<Receipt> {
         let env = Env {
             network: self.network.clone(),
             height,
@@ -3489,35 +3583,27 @@ where
             roles: self.roles.clone(),
             cause: Cause::Direct,
         };
-        let receipt = self
-            .source()
-            .run(
-                &entry.program,
-                ProgramCall::Init(entry.params.clone()),
-                env,
-                overlay,
-                stage,
-            )
-            .await?;
-        match &receipt.outcome {
-            Outcome::Applied { .. } => {
-                overlay.set(
-                    PROGRAMS,
-                    entry.program.clone().into_bytes(),
-                    abi::encode(&entry.code),
-                );
-                if placed {
-                    overlay.set(
-                        NETWORK,
-                        namespace::place(&entry.program),
-                        place.clone().into_bytes(),
-                    );
-                }
-                self.store.add_program(&place).await?;
-            }
-            Outcome::Rejected(_) => self.loaded.unload(&entry.program),
+        let call = ProgramCall::Init(entry.params.clone());
+        self.source()
+            .run_on(fuel, None, &entry.program, call, env, overlay, stage)
+            .await
+    }
+
+    /// `entry`'s program ran for the first time, and stays.
+    async fn keep_admitted(
+        &mut self,
+        entry: &programs::Entry,
+        overlay: &mut Overlay,
+    ) -> Result<()> {
+        let program = &entry.program;
+        trial::runs(entry, overlay);
+        let place = self.loaded.place(program).to_owned();
+        if self.loaded.placed(program) {
+            let row = namespace::place(program);
+            overlay.set(NETWORK, row, place.clone().into_bytes());
         }
-        Ok(receipt)
+        self.store.add_program(&place).await?;
+        Ok(())
     }
 
     async fn admission(
@@ -3529,9 +3615,11 @@ where
         stage: &mut Stage,
     ) -> Result<(Vec<Receipt>, Option<Refusal>)> {
         let checkpoint = overlay.checkpoint();
+        let mut fuel = self.allowance();
         let registered = self
-            .register(&entry.program, height, time, overlay, stage)
+            .register(&entry.program, &mut fuel, height, time, overlay, stage)
             .await?;
+        drop(fuel);
         if let Some(refusal) = refused_with(&registered) {
             return Ok((vec![registered], Some(refusal)));
         }
@@ -3545,9 +3633,10 @@ where
 
     /// Gives an admitted program its account: the identity role's
     /// `RegisterProgram`, run as the system. A refusal is the receipt's.
-    async fn register(
-        &self,
+    async fn register<'h>(
+        &'h self,
         program: &str,
+        fuel: &mut Allowance<'h>,
         height: u64,
         time: u64,
         overlay: &mut Overlay,
@@ -3556,7 +3645,7 @@ where
         let op = abi::kernel::identity::Ask::RegisterProgram {
             program: program.to_owned(),
         };
-        self.tell_identity(op, &mut self.allowance(), height, time, overlay, stage)
+        self.tell_identity(op, fuel, height, time, overlay, stage)
             .await
     }
 

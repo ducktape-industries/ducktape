@@ -202,8 +202,8 @@ admission is: the program's `namespace::UNADMITTED` row keeps the code and the
 refusal, the code that ran goes on running, and no call it waits on is
 cancelled. A new program whose code the network does not hold is refused in the
 same way. The row's digest covers all that decides besides the state: the
-roster, the roles it gives, the roles as they are filled, and whether the
-network holds the code. The entry is tried again when one of them differs, so
+roster, which of its programs land as one, the roles it gives, the roles as they
+are filled, and whether the network holds the code. The entry is tried again when one of them differs, so
 code held after its landing height lands as soon as it is held, and the row
 goes once the roster names code that runs.
 
@@ -227,7 +227,8 @@ lists: each name it refused and each role it refused to the program the roster
 gives it to, both with the reason, and in `waits` each program whose change it has
 yet to take up, a rename by the old name. What waits is neither landed nor
 refused: the programs role goes on naming it, the kernel takes it up in a later
-block, and that block tells how it ended. A role given to a program that waits
+block, and that block tells how it ended. The programs of a set that lands as one
+(below) are all refused, all waiting or all landed. A role given to a program that waits
 waits with it and is not listed; a program the roster removed that still fills
 such a role runs on and is in `waits` itself. A name is refused too when it is no
 program id or the roster lists it twice, and so is a rename that is due and cannot
@@ -293,8 +294,38 @@ refusal undoes everything the call wrote, in every program, and the upgrade is
 refused as above. Data that does not fit one frame is moved a page at a time:
 the call moves the first page and the program schedules the next as its own run.
 Programs changed at one height are called in the order they land, so one that lands
-later still runs its old code when an earlier one calls it. Every run the replaced code left waiting is cancelled; a run of the
-new code waits on.
+later still runs its old code when an earlier one calls it, unless the two land as
+one. Every run the replaced code left waiting is cancelled; a run of the new code
+waits on.
+
+Where protocol version `abi::version::Version::AsOne` or later governs the height,
+programs that each need the new code of the others land as one, all of them or
+none. The programs role says which do: `AsOne(height)` answers with sets of names,
+which the kernel asks for with a roster that brings new code, and the kernel knows
+nothing of why they need each other. A set takes its turn where the first of its
+programs stands. It begins once the network holds every new code, a quorum prepared
+each of them and the block has room. Short of a signature or of room all of them
+wait. As it begins, each of them has its new code, and the roles the roster gives
+it, before the first of them runs. Then the programs that never ran are registered
+and run `init`, the others are called with `Upgraded`, each kind in the order in
+which programs land, and at last each one is asked what the roles it fills need, as
+an upgrade alone is. A refusal anywhere takes all of them back to where they stood:
+the codes, the roles, all they wrote in any program and the calls they left waiting.
+Each is then refused, one for its own reason and the others for that one's, and the
+block holds one receipt for each, the refusal. Once they land, the calls their old
+codes had parked before the set began are cancelled. A program of a set that is
+renamed in the same block is renamed first: while the rename has no room the set
+waits, and where it is refused so is the set, with those whose own rename still
+waited. The name refused is told as a rename alone is, and the kernel keeps no refusal
+under it, so the set is tried again once that name is free.
+
+A name stands in one set at most, and the roster of that height lists it; its code
+may be the one that runs, when only its params change, and then it shares what
+becomes of the others. An answer that breaks this, or a refusal, leaves the roster
+unread (`Refused`), since one by one these programs would break each other. Of block
+0 the answer is no set, whatever the chain holds, so a build that refuses even that
+does not know the question, and its programs land one by one. A new build of the
+role that knows it is asked it before it lands.
 
 As that version begins, before the roster of that block is read, the kernel calls
 every program that runs and exports it, `from` being the code it runs: its code may
@@ -1495,6 +1526,9 @@ the validators it was founded with (`abi::protocol::Beginning`), so its id, the 
 stands for them too and nobody else can found a network under it. A network founded below it keeps the
 id it has, which its name, time, version and epoch length alone make, and voting `Rooted` changes
 nothing there. Whoever holds an id and those facts checks one against the other with `light::genesis`.
+`Version::AsOne` lands programs that need each other's new code in one block, all of them or none, where
+the programs role says which do. Below it each lands on its own, and the first of them to land calls the
+old code of the others.
 `ducktape vote programs schedule-over --program <name> --code <id> --expected
 <id>|none --at <height> --params <hex>` builds the programs op from its flags: a
 Set of the program to the code and params at that height, refused unless the
@@ -1594,8 +1628,10 @@ A parked frame resumes on a budget of its own, and each thing the kernel asks th
 takes another: a frame that spends all it has is refused, and its caller is told so. What they burn
 comes off the block.
 
-What a height's roster changes lands one program at a time, each tried or first run, on
-the step's budget. A program the block has no room for goes on with its old code or under its old
+What a height's roster changes lands one program at a time, or one set of those that land as one,
+each tried or first run, on the step's budget. The runs of a set have a frame's fuel each at most and a
+block's (`block_fuel`) between them, counted from where the set began, whatever ran before it. One that
+needs more is refused, and says so, since only a vote for another limit lets it land. A program the block has no room for goes on with its old code or under its old
 name, a new one does not run yet, and a role moves only to a program that runs, so a later block goes
 on from there. The programs that fill a role go first, then the longest waiting
 (`$network/waiting/` keeps since when), so nobody holds back another's change by adding his own. When

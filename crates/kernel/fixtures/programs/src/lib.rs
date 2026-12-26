@@ -24,6 +24,11 @@ pub enum Change {
     /// Of how many codes at once it tells who prepared them, or none for a build that knows no
     /// such question.
     Tells(Option<u64>),
+    /// The programs whose changes land as one from now on, a set of them each. A build never sent
+    /// this knows no such question.
+    LandAsOne(Vec<Vec<ProgramId>>),
+    /// It knows the question of what lands as one, and cannot answer it for any block.
+    LoseSets,
     HoldRenames,
 }
 
@@ -31,6 +36,7 @@ pub const ROLES: &[u8] = b"roles";
 pub const FOUNDING: &[u8] = b"founding";
 pub const LANDS: &[u8] = b"lands";
 pub const TELLS: &[u8] = b"tells";
+pub const AS_ONE: &[u8] = b"as one";
 pub const HOLDS_RENAMES: &[u8] = b"holds";
 
 pub fn key(program: &str) -> Vec<u8> {
@@ -78,8 +84,8 @@ mod program {
     use program::{Execute, Program, Query, Reads};
 
     use crate::{
-        Change, FOUNDING, HOLDS_RENAMES, LANDS, ROLES, TELLS, hook_key, key, leave_key, rename_key,
-        signed_key, told_key, waiting_key,
+        AS_ONE, Change, FOUNDING, HOLDS_RENAMES, LANDS, ROLES, TELLS, hook_key, key, leave_key,
+        rename_key, signed_key, told_key, waiting_key,
     };
 
     fn refill(
@@ -134,6 +140,18 @@ mod program {
             brought.contains(code).then_some(signed)
         });
         Ok(programs::Reply::Prepared(told.collect()))
+    }
+
+    fn as_one(ctx: &mut Query, height: u64) -> Result<programs::Reply, Refusal> {
+        let sets: Option<Option<Vec<Vec<ProgramId>>>> = ctx.record(AS_ONE)?;
+        let Some(sets) = sets else {
+            return Err(program::kernel_unasked(&programs::Read::AsOne(height)));
+        };
+        if height == 0 {
+            return Ok(programs::Reply::AsOne(Vec::new()));
+        }
+        let lost = || Refusal::new(reason::NOT_YET, "the sets are lost");
+        sets.map(programs::Reply::AsOne).ok_or_else(lost)
     }
 
     fn waiting(
@@ -254,6 +272,8 @@ mod program {
                     told,
                 } => ctx.set(leave_key(&program), abi::encode(&(height, told))),
                 Change::Tells(most) => ctx.put(TELLS, &most),
+                Change::LandAsOne(sets) => ctx.put(AS_ONE, &Some(sets)),
+                Change::LoseSets => ctx.put(AS_ONE, &None::<Vec<Vec<ProgramId>>>),
                 Change::HoldRenames => ctx.set(HOLDS_RENAMES, Vec::new()),
             }
             Ok(())
@@ -331,6 +351,7 @@ mod program {
                 ),
                 programs::Read::Prepared(codes) => prepared(ctx, codes)?,
                 programs::Read::Waiting(after) => waiting(ctx, after)?,
+                programs::Read::AsOne(height) => as_one(ctx, height)?,
                 other => return Err(program::kernel_unasked(&other)),
             };
             ctx.respond(abi::encode(&reply));
