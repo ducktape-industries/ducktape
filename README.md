@@ -1812,7 +1812,10 @@ become the node's owner. A halo reads its own row when it starts and each time
 that row moves: it sends Register while the row neither lists it under its owner nor
 asks that owner, tells the grants its computer accepts with `Describe`, and once the
 row goes, or its Register is refused because its key may not act, it was taken off the
-list: it asks no more until it is started again, and says so at `/v1/listed`. It
+list: it asks no more until it is started again, and says so at `/v1/listed`. None of
+this waits for the network's roles, which a network that answers its own alone tells a
+halo only once it is claimed: until then the halo runs nothing and reads what is placed
+on it again at each head. It
 tells a slot whose code it cannot run with `Unrunnable { id, code, why }`. The
 halo program holds that word only while the code stays live, so the halo forgets it each
 time that program's code is written, tries the code that is live then, and tells again

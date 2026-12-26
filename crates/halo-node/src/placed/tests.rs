@@ -59,6 +59,15 @@ fn a_register_refused_because_the_key_may_not_act_is_not_asked_again() {
     assert!(!refused(abi::reason::WRONG_STATE));
 }
 
+#[test]
+fn a_halo_told_no_roles_yet_reads_no_placement_and_goes_on_without_waiting_for_them() {
+    let halo = abi::role::HALO;
+    assert!(bound_in(None, halo).is_err());
+    let told = abi::Roles::declared([(halo, "halo")]).unwrap();
+    assert_eq!(bound_in(Some(&told), halo), Ok("halo".to_owned()));
+    assert!(bound_in(Some(&told), abi::role::PROGRAMS).is_err());
+}
+
 fn placed(id: PlacementId, program: &str, code: &[u8]) -> Placement {
     let framed = blob::frame("program", code).unwrap();
     Placement {

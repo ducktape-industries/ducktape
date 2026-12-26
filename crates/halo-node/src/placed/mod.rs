@@ -209,6 +209,12 @@ fn registration(was: Registration, node: Option<&Listed>, owner: AccountNumber) 
     }
 }
 
+fn bound_in(roles: Option<&abi::Roles>, role: &str) -> std::result::Result<String, String> {
+    let roles = roles.ok_or_else(|| "the node told the halo no roles yet".to_owned())?;
+    let program = roles.bound(role).map_err(|refusal| refusal.sentence)?;
+    Ok(program.clone())
+}
+
 fn key_stopped(refusal: &abi::Refusal) -> bool {
     refusal.reason == abi::reason::UNAUTHORIZED
 }
@@ -741,7 +747,7 @@ impl Host {
         &self,
         height: u64,
     ) -> std::result::Result<(BTreeMap<String, Slotted>, Reconciled), String> {
-        let halo = self.halo().await?;
+        let halo = self.bound(abi::role::HALO)?;
         let renames = self.renames(height).await?;
         let mut listed = BTreeMap::new();
         let mut reconciled = Reconciled::Current;
@@ -907,19 +913,15 @@ impl Host {
         Ok(codes)
     }
 
-    async fn halo(&self) -> std::result::Result<String, String> {
-        let roles = run::held_roles(&self.served).await?;
-        let halo = roles.get(abi::role::HALO).cloned();
-        halo.ok_or_else(|| "the network's roles bind no halo program".to_owned())
+    fn bound(&self, role: &str) -> std::result::Result<String, String> {
+        bound_in(self.served.roles.borrow().as_ref(), role)
     }
 
     async fn renames(
         &self,
         height: u64,
     ) -> std::result::Result<BTreeMap<ProgramId, ProgramId>, String> {
-        let roles = run::held_roles(&self.served).await?;
-        let programs = roles.get(abi::role::PROGRAMS).cloned();
-        let programs = programs.ok_or_else(|| "the roles bind no programs program".to_owned())?;
+        let programs = self.bound(abi::role::PROGRAMS)?;
         let asked = abi::encode(&abi::kernel::programs::Read::Renames(height));
         let answer = (self.served.client)
             .ask(Layer::Confirmed, &programs, asked)
