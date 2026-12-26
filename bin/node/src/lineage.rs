@@ -1,6 +1,6 @@
 //! A programs vote's Set held, before the node signs it, to the source live under its name: the
-//! candidate's stamp descends from live Sources (an ancestor only in a rollback vote); unstamped
-//! live code takes any stamp, and what no program in the forge role holds is left to the vote.
+//! candidate's commit descends from live Sources (an ancestor only in a rollback vote), whatever
+//! repository each names; a live commit this network's forge doesn't hold leaves it to the vote.
 use abi::section::source::{SECTION, Source};
 use abi::{ProgramId, Roles, role};
 use host::Layer;
@@ -63,22 +63,20 @@ pub async fn checked(
         .blob(code)
         .await
         .sentence()?
-        .ok_or_else(|| refused("the node holds no candidate code"))?;
+        .ok_or_else(|| {
+            refused("the node holds no candidate code; put it with `ducktape blob put <file> --kind program --wait`, then vote")
+        })?;
     let (_, module) = blob::parse(&framed)
         .ok_or_else(|| refused("the candidate code does not read as a blob"))?;
     let stamp = spoken::section(module, SECTION)
         .sentence()?
-        .ok_or_else(|| refused("candidate has no source commit"))?;
+        .ok_or_else(|| {
+            refused("candidate has no source commit; pack it from a committed checkout, which stamps one")
+        })?;
     let stamped: Source = abi::decode(stamp).map_err(|refusal| refused(&refusal.sentence))?;
     let Some(live_source) = live_source else {
         return Ok(());
     };
-    if stamped.repo != live_source.repo {
-        return Err(refused(&format!(
-            "candidate repository {} differs from live Sources {}",
-            stamped.repo, live_source.repo
-        )));
-    }
     let ask = async |forge: &ProgramId, query: Value| {
         let interface = spoken::of_role(workspace, client, &status, role::FORGE)
             .await
@@ -125,6 +123,15 @@ enum Unanswered {
     Unread(String),
 }
 
+impl Unanswered {
+    fn reason(&self) -> Option<&str> {
+        match self {
+            Unanswered::Asked(node_client::Error::Refused(refusal)) => Some(&refusal.reason),
+            _ => None,
+        }
+    }
+}
+
 impl std::fmt::Display for Unanswered {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -132,6 +139,29 @@ impl std::fmt::Display for Unanswered {
             Unanswered::Unread(why) => out.write_str(why),
         }
     }
+}
+
+fn compare(repo: &str, from: &str, into: &str) -> Value {
+    json!({"compare": {"repo": repo, "from": {"oid": from}, "into": {"oid": into}}})
+}
+
+async fn repository_holding<'a>(
+    commit: &str,
+    set: &Set<'a>,
+    ask: impl AsyncFn(Value) -> Result<Value, Unanswered>,
+) -> Result<Option<&'a str>, Unanswered> {
+    let mut named = vec![set.live.repo.as_str(), set.stamped.repo.as_str()];
+    named.dedup();
+    for repo in named {
+        match ask(compare(repo, commit, commit)).await {
+            Ok(_) => return Ok(Some(repo)),
+            Err(failed) => match failed.reason() {
+                Some(abi::reason::NOT_FOUND | abi::reason::INVALID_INPUT) => {}
+                _ => return Err(failed),
+            },
+        }
+    }
+    Ok(None)
 }
 
 async fn lineage(
@@ -146,30 +176,31 @@ async fn lineage(
         )));
     };
     let refused = |why: String| format!("Set {} refused: {why}", set.program);
-    match ask(forge, json!({"repo": {"repo": set.live.repo}})).await {
-        Ok(_) => {}
-        Err(Unanswered::Asked(node_client::Error::Refused(refusal)))
-            if refusal.reason == abi::reason::NOT_FOUND =>
-        {
-            return Ok(Lineage::LeftToTheVote(format!(
-                "this network's forge holds no repository {}",
-                set.live.repo
+    let (live, stamped) = (&set.live.commit, &set.stamped.commit);
+    let holding = repository_holding(live, set, async |query| ask(forge, query).await)
+        .await
+        .map_err(|failed| {
+            refused(format!(
+                "forge does not say whether it holds the live commit {live}: {failed}"
+            ))
+        })?;
+    let Some(repo) = holding else {
+        return Ok(Lineage::LeftToTheVote(format!(
+            "this network's forge does not hold {live} of {}, which the live code was built from",
+            set.live.repo
+        )));
+    };
+    let compared = match ask(forge, compare(repo, live, stamped)).await {
+        Ok(compared) => compared,
+        Err(failed) if failed.reason() == Some(abi::reason::NOT_FOUND) => {
+            return Err(refused(format!(
+                "this network's forge holds the live commit {live} but not the candidate's {stamped}, so it cannot tell whether one descends from the other; push {stamped} to a repository here, then vote again"
             )));
         }
         Err(failed) => {
-            return Err(refused(format!(
-                "forge does not say whether it holds the source: {failed}"
-            )));
+            return Err(refused(format!("forge does not compare the two: {failed}")));
         }
-    }
-    let compare = json!({"compare": {
-        "repo": set.live.repo,
-        "from": {"oid": set.live.commit},
-        "into": {"oid": set.stamped.commit},
-    }});
-    let compared = ask(forge, compare)
-        .await
-        .map_err(|failed| refused(format!("forge does not compare the two: {failed}")))?;
+    };
     let comparison = &compared["compare"]["comparison"];
     let text = |field: &str| comparison[field].as_str().map(str::to_owned);
     let (Some(from), Some(into)) = (text("from"), text("into")) else {
@@ -249,10 +280,13 @@ fn verdict(
     match (rollback, ancestor) {
         (true, true) => Ok(()),
         (true, false) => Err(format!(
-            "Set {program} refused: rollback candidate {into} is no ancestor of live Sources {from}"
+            "Set {program} refused: rollback candidate {into} is no ancestor of live Sources {from}; a rollback goes to a commit {from} was built on"
         )),
-        (false, _) => Err(format!(
-            "Set {program} refused: candidate {into} does not descend from live Sources {from}; a rollback to an ancestor is voted with --rollback"
+        (false, true) => Err(format!(
+            "Set {program} refused: candidate {into} does not descend from live Sources {from}, which was built on it; to go back to it, vote with --rollback"
+        )),
+        (false, false) => Err(format!(
+            "Set {program} refused: candidate {into} does not descend from live Sources {from}; merge {from} into its branch, build that and vote it"
         )),
     }
 }
@@ -324,13 +358,14 @@ mod tests {
 
     fn held_to(
         roles: &Roles,
+        candidate_repo: &str,
         forge: impl Fn(&Value) -> Result<Value, Unanswered>,
     ) -> (Result<Lineage, String>, Vec<ProgramId>) {
-        let source = |commit: &str| Source {
-            repo: "programs".into(),
+        let source = |repo: &str, commit: &str| Source {
+            repo: repo.into(),
             commit: commit.into(),
         };
-        let (live, stamped) = (source("a1"), source("b2"));
+        let (live, stamped) = (source("programs", "a1"), source(candidate_repo, "b2"));
         let set = Set {
             program: "chat",
             live: &live,
@@ -349,12 +384,28 @@ mod tests {
         (found, asked.into_inner())
     }
 
-    fn compares(query: &Value, base: &str) -> Value {
-        match query.get("compare") {
-            Some(compare) => json!({"compare": {"comparison": {
-                "from": compare["from"]["oid"], "into": compare["into"]["oid"], "base": base,
-            }}}),
-            None => json!({"repo": {}}),
+    fn holding(
+        repos: &[&str],
+        commits: &[&str],
+        base: &str,
+    ) -> impl Fn(&Value) -> Result<Value, Unanswered> {
+        move |query| {
+            let compare = &query["compare"];
+            let (from, into) = (&compare["from"]["oid"], &compare["into"]["oid"]);
+            if !repos.iter().any(|held| compare["repo"] == *held) {
+                return Err(refuses(reason::NOT_FOUND, "no such repository"));
+            }
+            for asked in [from, into] {
+                if !commits.iter().any(|held| asked == held) {
+                    let sentence = format!("object {asked} is not held");
+                    return Err(refuses(reason::NOT_FOUND, &sentence));
+                }
+            }
+            let base = match from == into {
+                true => from.clone(),
+                false => json!(base),
+            };
+            Ok(json!({"compare": {"comparison": {"from": from, "into": into, "base": base}}}))
         }
     }
 
@@ -366,10 +417,12 @@ mod tests {
     fn the_program_in_the_forge_role_tells_the_lineage_whatever_its_name() {
         for name in ["forge", "ducktape-industries/forge", "someone/git"] {
             let roles = Roles::from_iter([(role::FORGE, name)]);
-            let (held, asked) = held_to(&roles, |query| Ok(compares(query, "a1")));
+            let continues = holding(&["programs"], &["a1", "b2"], "a1");
+            let (held, asked) = held_to(&roles, "programs", continues);
             assert_eq!(held, Ok(Lineage::Held));
             assert_eq!(asked, [name, name]);
-            let (divergent, _) = held_to(&roles, |query| Ok(compares(query, "c3")));
+            let diverges = holding(&["programs"], &["a1", "b2"], "c3");
+            let (divergent, _) = held_to(&roles, "programs", diverges);
             assert!(divergent.unwrap_err().contains("does not descend"));
         }
     }
@@ -378,7 +431,9 @@ mod tests {
     fn a_network_that_binds_no_forge_leaves_the_lineage_to_the_vote_and_asks_no_program() {
         let named = Roles::from_iter([("chat", "ducktape-industries/forge")]);
         for roles in [Roles::default(), named] {
-            let (left, asked) = held_to(&roles, |_| panic!("no program fills the forge role"));
+            let (left, asked) = held_to(&roles, "programs", |_| {
+                panic!("no program fills the forge role")
+            });
             let Ok(Lineage::LeftToTheVote(why)) = left else {
                 panic!("{left:?}");
             };
@@ -388,19 +443,60 @@ mod tests {
     }
 
     #[test]
-    fn source_in_a_repository_this_forge_does_not_hold_is_left_to_the_vote() {
+    fn code_from_a_repository_of_another_name_is_judged_by_its_commits_alone() {
         let roles = Roles::from_iter([(role::FORGE, "forge")]);
-        let unheld = |_: &Value| Err(refuses(reason::NOT_FOUND, "no repository named programs"));
-        let (left, asked) = held_to(&roles, unheld);
-        assert!(matches!(left, Ok(Lineage::LeftToTheVote(why)) if why.contains("programs")));
-        assert_eq!(asked, ["forge"]);
-        let (behind, _) = held_to(&roles, |_| Err(refuses(reason::STALE, "behind")));
-        assert!(behind.unwrap_err().contains("behind"));
-        let (unknown, _) = held_to(&roles, |query| match query.get("compare") {
-            Some(_) => Err(refuses(reason::NOT_FOUND, "no commit b2")),
-            None => Ok(compares(query, "a1")),
+        for repos in [vec!["programs"], vec!["studio"], vec!["programs", "studio"]] {
+            let continues = holding(&repos, &["a1", "b2"], "a1");
+            let (held, _) = held_to(&roles, "studio", continues);
+            assert_eq!(held, Ok(Lineage::Held), "{repos:?}");
+            let diverges = holding(&repos, &["a1", "b2"], "c3");
+            let (divergent, _) = held_to(&roles, "studio", diverges);
+            let refused = divergent.unwrap_err();
+            assert!(refused.contains("merge a1 into its branch"), "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_live_commit_this_forge_does_not_hold_is_left_to_the_vote_whatever_is_named_like_it() {
+        let roles = Roles::from_iter([(role::FORGE, "forge")]);
+        for repos in [
+            vec![],
+            vec!["programs"],
+            vec!["studio"],
+            vec!["programs", "studio"],
+        ] {
+            for candidate in ["programs", "studio"] {
+                let (left, _) = held_to(&roles, candidate, holding(&repos, &["b2"], "b2"));
+                let Ok(Lineage::LeftToTheVote(why)) = left else {
+                    panic!("{candidate} on {repos:?}: {left:?}");
+                };
+                assert!(why.contains("a1 of programs"), "{why}");
+            }
+        }
+        let (left, _) = held_to(&roles, "studio", |_| {
+            Err(refuses(reason::INVALID_INPUT, "an id of another hash"))
         });
-        assert!(unknown.unwrap_err().contains("no commit b2"));
+        assert!(matches!(left, Ok(Lineage::LeftToTheVote(_))), "{left:?}");
+    }
+
+    #[test]
+    fn a_candidate_this_forge_does_not_hold_is_refused_beside_a_live_commit_it_holds() {
+        let roles = Roles::from_iter([(role::FORGE, "forge")]);
+        for candidate in ["programs", "studio"] {
+            let (unpushed, _) = held_to(&roles, candidate, holding(&["programs"], &["a1"], "a1"));
+            let refused = unpushed.unwrap_err();
+            assert!(
+                refused.contains("push b2 to a repository here"),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_forge_that_does_not_answer_leaves_nothing_to_the_vote() {
+        let roles = Roles::from_iter([(role::FORGE, "forge")]);
+        let (behind, _) = held_to(&roles, "studio", |_| Err(refuses(reason::STALE, "behind")));
+        assert!(behind.unwrap_err().contains("behind"));
     }
 
     #[test]
@@ -409,7 +505,7 @@ mod tests {
         assert!(verdict("chat", live, newer, Some(live), false).is_ok());
         assert!(verdict("chat", live, live, Some(live), false).is_ok());
         let regression = verdict("chat", live, older, Some(older), false).unwrap_err();
-        assert!(regression.contains("does not descend"), "{regression}");
+        assert!(regression.contains("vote with --rollback"), "{regression}");
         assert!(verdict("chat", live, older, Some(older), true).is_ok());
         for rollback in [false, true] {
             assert!(verdict("chat", live, other, Some("b1"), rollback).is_err());

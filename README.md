@@ -1538,10 +1538,12 @@ nothing). Before it signs a programs vote that Sets
 or Publishes a program, `ducktape vote` reads live Sources and refuses code whose stamped commit
 does not descend from the one live under that name, as the Compare of the program in the `forge` role tells;
 `--rollback` (on `vote role`, `vote motion` and `vote programs schedule-over`) also passes code
-built from an ancestor of it, and never divergent or unprovable code. A network
-that binds no program to the `forge` role, or whose forge holds no repository of the
-stamped name (one founded with another network's builds), can't read that lineage, so
-`ducktape vote` says so and the vote alone decides. A role
+built from an ancestor of it, and never divergent code. The commits alone say so, whatever repository
+each code names: a copy of a repository, under a name of its own, continues it. A network
+that binds no program to the `forge` role, or whose forge doesn't hold the live commit (one founded
+with another network's builds), can't read that lineage, so
+`ducktape vote` says so and the vote alone decides. Where the forge holds the live commit and not the
+candidate's, the candidate's is pushed there first. A role
 moves only with the program change that publishes the program declaring it,
 which only the validators' vote schedules. A motion passes when more than two thirds of
 the current validators vote for it. `ducktape leave` takes the node out; the last validator cannot
