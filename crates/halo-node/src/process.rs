@@ -11,7 +11,7 @@ use commonware_runtime::tokio::{Config, Runner};
 use futures::channel::oneshot;
 use futures::future::BoxFuture;
 use node_home::adopted::{self, Role, Stayed, moves};
-use node_home::{End, HaloNode, Hold, Holder, Logs, Settings, Workspace};
+use node_home::{End, HaloNode, Hold, Holder, Logs, On as _, Settings, Workspace};
 
 use crate::reach::{Source, Vouch};
 
@@ -240,6 +240,10 @@ fn said(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
+fn named<T>(flag: &str, at: SocketAddr, bound: std::io::Result<T>) -> Result<T, String> {
+    bound.on(format!("{flag} {at}")).map_err(said)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     workspace: &Workspace,
@@ -293,10 +297,11 @@ fn served(
     let (at, halo) = node_home::settle_sockets(workspace, flags).map_err(said)?;
     let http = match http {
         Some(http) => http,
-        None => TcpListener::bind(at).map_err(said)?,
+        None => named("--http", at, TcpListener::bind(at))?,
     };
-    let udp = UdpSocket::bind(halo).map_err(said)?;
-    let relay = relay.map(TcpListener::bind).transpose().map_err(said)?;
+    let udp = named("--halo", halo, UdpSocket::bind(halo))?;
+    let relay = relay.map(|at| named("--relay", at, TcpListener::bind(at)));
+    let relay = relay.transpose()?;
     let address = format!("http://{}", http.local_addr().map_err(said)?);
     let settings = workspace.settings().map_err(said)?;
     let log = flags.log.clone().or(settings.log.clone());
@@ -362,7 +367,7 @@ pub fn coordinate(workspace: &Workspace, flags: &Settings, hold: &Hold) -> Resul
 
 fn coordinated(workspace: &Workspace, flags: &Settings, hold: &Hold) -> Result<(), Ended> {
     let (_, halo) = node_home::settle_sockets(workspace, flags).map_err(said)?;
-    let udp = UdpSocket::bind(halo).map_err(said)?;
+    let udp = named("--halo", halo, UdpSocket::bind(halo))?;
     let log = flags
         .log
         .clone()

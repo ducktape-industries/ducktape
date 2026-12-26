@@ -13,7 +13,7 @@ use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 use halo_node::{LocalMember, Registration, Service};
 use node_client::Client;
-use node_home::{HaloNode, HaloOwner, Hold, Holder, Settings, Workspace};
+use node_home::{HaloNode, HaloOwner, Hold, Holder, On as _, Settings, Workspace};
 use tokio::runtime::Runtime;
 use tokio::sync::watch;
 
@@ -326,8 +326,8 @@ fn ready(
         home,
         service,
         hold,
-        http: TcpListener::bind(http)?,
-        udp: UdpSocket::bind(udp)?,
+        http: TcpListener::bind(http).on(format!("the halo's http {http}"))?,
+        udp: UdpSocket::bind(udp).on(format!("the halo's udp {udp}"))?,
     })
 }
 

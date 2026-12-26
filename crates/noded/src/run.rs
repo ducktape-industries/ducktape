@@ -94,28 +94,24 @@ impl Listen {
     }
 
     pub fn bind_over(&self, http: Option<std::net::TcpListener>) -> Result<Listeners> {
-        let halo = std::net::UdpSocket::bind(self.halo)
-            .map_err(|error| Error::Address(format!("--halo {}: {error}", self.halo)))?;
-        let live = self
-            .live
-            .map(|at| {
-                std::net::UdpSocket::bind(at)
-                    .map_err(|error| Error::Address(format!("--live {at}: {error}")))
-            })
-            .transpose()?;
-        let tcp = std::net::TcpListener::bind;
+        let tcp = |flag, at| named(flag, at, std::net::TcpListener::bind(at));
+        let udp = |flag, at| named(flag, at, std::net::UdpSocket::bind(at));
         let http = match http {
             Some(http) => http,
-            None => tcp(self.http)?,
+            None => tcp("--http", self.http)?,
         };
         Ok(Listeners {
-            p2p: tcp(self.p2p)?,
+            p2p: tcp("--listen", self.p2p)?,
             http,
-            tls: self.tls.map(tcp).transpose()?,
-            halo,
-            live,
+            tls: self.tls.map(|at| tcp("--tls", at)).transpose()?,
+            halo: udp("--halo", self.halo)?,
+            live: self.live.map(|at| udp("--live", at)).transpose()?,
         })
     }
+}
+
+fn named<T>(flag: &str, at: SocketAddr, bound: std::io::Result<T>) -> Result<T> {
+    bound.map_err(|error| Error::Address(format!("{flag} {at}: {error}")))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3873,13 +3869,28 @@ mod tests {
     }
 
     #[test]
-    fn a_node_whose_live_socket_is_taken_names_it_and_does_not_start() {
-        let taken = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let at = taken.local_addr().unwrap();
-        let Err(crate::Error::Address(said)) = listen(Some(at)).bind() else {
-            panic!("a taken live socket refuses the start");
-        };
-        assert!(said.starts_with(&format!("--live {at}: ")), "{said}");
+    fn a_node_whose_socket_is_taken_names_it_and_does_not_start() {
+        use super::Listen;
+
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (by_tcp, by_udp) = (tcp.local_addr().unwrap(), udp.local_addr().unwrap());
+        let free = listen(None);
+        let (p2p, http, tls) = (by_tcp, by_tcp, Some(by_tcp));
+        let (halo, live) = (by_udp, Some(by_udp));
+        let taken = [
+            ("--listen", by_tcp, Listen { p2p, ..free }),
+            ("--http", by_tcp, Listen { http, ..free }),
+            ("--tls", by_tcp, Listen { tls, ..free }),
+            ("--halo", by_udp, Listen { halo, ..free }),
+            ("--live", by_udp, Listen { live, ..free }),
+        ];
+        for (flag, at, listen) in taken {
+            let Err(crate::Error::Address(said)) = listen.bind() else {
+                panic!("a taken {flag} socket refuses the start");
+            };
+            assert!(said.starts_with(&format!("{flag} {at}: ")), "{said}");
+        }
     }
 
     #[test]

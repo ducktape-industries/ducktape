@@ -2501,7 +2501,9 @@ fn set_up_first(
     let (http, halo) = noded::settle_sockets(workspace, flags).sentence()?;
     let http = match activated {
         Some(http) => http,
-        None => std::net::TcpListener::bind(http).sentence()?,
+        None => {
+            std::net::TcpListener::bind(http).map_err(|error| format!("--http {http}: {error}"))?
+        }
     };
     let kept = http.try_clone().sentence()?;
     let ink = Ink::of_stdout();
