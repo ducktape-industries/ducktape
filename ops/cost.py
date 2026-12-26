@@ -141,11 +141,10 @@ def own_address():
         return asked.getsockname()[0]
 
 
-def published(channel, into):
-    root = PUBLISHED if channel == "stable" else f"{PUBLISHED}/{channel}"
+def published(into):
     system = "macos" if sys.platform == "darwin" else "linux"
     machine = {"arm64": "aarch64"}.get(platform.machine(), platform.machine())
-    get = lambda name, to: said("curl", "-fsSL", "-A", "ducktape-cost", "-o", to, f"{root}/{name}")
+    get = lambda name, to: said("curl", "-fsSL", "-A", "ducktape-cost", "-o", to, f"{PUBLISHED}/{name}")
     for binary in ("ducktape", "halo", "ducktape-found"):
         get(f"{binary}-{system}-{machine}", into / binary)
         (into / binary).chmod(0o755)
@@ -343,7 +342,7 @@ def machine(scratch):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("release", help="stable, development, or a folder holding ducktape, halo, ducktape-found and programs/")
+    parser.add_argument("release", help="stable, or a folder holding ducktape, halo, ducktape-found and programs/")
     parser.add_argument("--keep", type=Path, help="write the measurement here as JSON")
     parser.add_argument("--against", type=Path, help="an earlier measurement kept so, shown beside this one")
     parser.add_argument("--releases", type=Path, help="the releases measured before, a JSON list this one joins")
@@ -354,10 +353,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix="cost-") as scratch:
         scratch = Path(scratch)
         release = Path(asked.release)
-        if asked.release in ("stable", "development"):
+        if asked.release == "stable":
             release = scratch / "release"
             release.mkdir()
-            published(asked.release, release)
+            published(release)
         rows, relay, programs = measured(release.resolve(), scratch.resolve(), asked.seconds, asked.settle, asked.links)
         version = said(release.resolve() / "ducktape", "--version").strip()
         on = machine(scratch)

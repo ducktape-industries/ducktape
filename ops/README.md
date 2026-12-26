@@ -66,9 +66,9 @@ changing what is built.
 | `web` | a compute machine, with the host's `brotli` | `web-<sha256>.tar.zst` (app `ops/web/build.sh` and app `ops/web/pack.sh` at the pinned app commit), `web.sha256`, `app.time` (its commit time), `app.commit` (the app commit it packed) |
 | `linux-x86_64` | a compute machine, linked by the toolchain's zig against glibc 2.28 (`<toolchain>/bin/x86_64-linux-gnu.2.28-cc`, `toolchain/install`), so it runs on any glibc from 2.28 on | `ducktape-linux-x86_64` and `halo-linux-x86_64` (the halo binary, `halo-bin`), each with its `.sha256`, either of which runs as git-remote-duck when called by that name; `source.json`; `ducktape-found-linux-x86_64` (the founding CLI, app `crates/found`) with its `.sha256` |
 | `linux-aarch64` | a compute machine, built the same way against glibc 2.28 (`<toolchain>/bin/aarch64-linux-gnu.2.28-cc`) | `ducktape-linux-aarch64`, `halo-linux-aarch64` and `ducktape-found-linux-aarch64`, each with its `.sha256` |
-| `macos-aarch64` | a Mac: a compute run confined by Seatbelt, wanting `mac-release` for stable and `mac-development` for development, so no stable waits behind a development build | `ducktape-macos-aarch64`, `halo-macos-aarch64` and `ducktape-found-macos-aarch64`, each with its `.sha256` |
+| `macos-aarch64` | a Mac: a compute run confined by Seatbelt, wanting `mac-release`, which the app's development builds never want, so none of them holds a release up | `ducktape-macos-aarch64`, `halo-macos-aarch64` and `ducktape-found-macos-aarch64`, each with its `.sha256` |
 | `founds` | a compute slot labelled `udp`, whose sandbox gives a run UDP and Unix sockets of its own, and `after-landing` | nothing: it passes when `linux-x86_64`'s `ducktape` and `ducktape-found` found a network from the pack of `programs` to its end, answering the model account with `later` (`ducktape-found` ends 0) |
-| `cost` (stable only) | a compute slot labelled `udp` and `after-landing`, so no landing waits behind it | `out/costs.json` beside its log in files: what each stable release so far spends while nobody uses it, this one last (§ What a release costs). `mirror` does not need it, so it never holds a release back |
+| `cost` | a compute slot labelled `udp` and `after-landing`, so no landing waits behind it | `out/costs.json` beside its log in files: what each stable release so far spends while nobody uses it, this one last (§ What a release costs). `mirror` does not need it, so it never holds a release back |
 | `mirror` | the signer (63), app `ops/signer/ducktape-mirror.sh` | uploads to R2 under `ducktape/`: both packs, each binary and its `.sha256`, `release.signed.json`, then `release.json` |
 
 The four Linux checks that build, and `programs`, want `after-landing`, the label of machines the merge line does not use ([`../README.md`](../README.md) § Develop), so no landing waits behind a release. A compute slot takes another account's run only once the placement ACL or the validators' vote placed it (a slot a node's owner places takes the owner's runs alone), so what validators and every downloader run is built on a machine the network admitted.
@@ -79,31 +79,27 @@ A compute run reads neither its machine user's home nor the machine's `/etc/gitc
 the repository its env `SOURCE` names, and the one `source.json` every platform left) and app
 (`app`, `app_time`), and what the pack was made from: programs (`programs`,
 `programs_time`), the networks it recommends and its coordinators (`anchors`, `anchors_time`) and the app its
-web app was built from (`page`, `page_time`). Stable never mixes a stale input with a newer one.
+web app was built from (`page`, `page_time`). A release never mixes a stale input with a newer one.
 An advance of either core or app replaces the platform binaries. An advance of programs,
 the repository that names those networks and coordinators or the page replaces the pack and uploads the web archive it
 holds beside it. Every web archive stays published by its sha256, so a network can vote
 for an earlier one. `ducktape.industries/start` links
 each binary at `DUCKTAPE_PUBLISHED` by those names.
 
-The stable release's `mirror` runs with `CHANNEL` `stable` and uploads under
-`ducktape/`. Each mirror writes the binaries' urls, sha256s and sizes, and the blob a network keeps
+`mirror` runs with `CHANNEL` `stable`, the one channel a node is published on, and uploads under
+`ducktape/`: a landing in `main` publishes nothing, and an app of either channel founds with this one
+node. It writes the binaries' urls, sha256s and sizes, and the blob a network keeps
 each node and halo as (`/v1/core`), into the
 `release.json` it publishes, puts that text under the release key in `release.signed.json`,
 which is all a node reads a pack from, and the download page
-(`https://dl.ducktape.industries/app/index.html`) lists the stable and
-development releases beside the app's channels. Nothing publishes under
-`ducktape/nightly/` any more: the nightly became the stable release (spec page
-1796825384), and its last release stays there for the nodes built for it.
+(`https://dl.ducktape.industries/app/index.html`) lists it beside the app's channels.
 
-The development channel, `ducktape/development/`, is
-`release-ducktape-development.toml`'s: at a push to core's `main` it packs
-programs' `main` and builds the node for each platform, as the stable release
-does, one run at a time, each to its end and then the newest push that waited, with `DUCKTAPE_PUBLISHED` naming that channel, and mirrors with `CHANNEL`
-`development`. A change that lands in programs alone reaches the channel with
-core's next push. The mirror puts each part up only over an older one: the pack by
-`release.json`'s `programs_time`, `anchors_time` and `page_time` together, the binaries by `time` and `app_time` together. Its `release.json`
-keeps the newer of each, so a node build never puts back an older pack.
+Two folders of earlier channels stay up for the nodes built for them. `ducktape/nightly/`, the channel that
+became the stable release (spec page 1796825384), holds its last release. `ducktape/development/` held a node
+built at each landing in `main` until task 2184. A node reads the folder its build names, so the `mirror-development`
+check puts the stable release there as well: a network whose node was built for that folder is offered the
+stable core, and once it votes for it, its node reads `ducktape/` like every other. One release there is
+enough, so the check goes with the first that passed.
 
 ## A network's node on Kubernetes
 
@@ -264,8 +260,8 @@ A network's move to a new core follows `node-roll/README.md`: what is published,
 
 - `cost.py RELEASE` measures what a release spends while nobody uses it, on the machine it runs on: it founds a
   throwaway network with the release's own binaries, places on a joined halo the programs the founding placed on its
-  own node, and prints one table that names the build, the machine and the programs. `RELEASE` is `stable` or
-  `development`, taken from that channel, or a folder holding `ducktape`, `halo`, `ducktape-found` and, for programs
+  own node, and prints one table that names the build, the machine and the programs. `RELEASE` is `stable`,
+  the published release, or a folder holding `ducktape`, `halo`, `ducktape-found` and, for programs
   other than the pack that release's channel names, `programs/`.
   The rows are the node, a halo with nothing placed, that halo as its programs are placed and once it started again,
   and the coordinator, whose bytes a link are counted by a UDP pass-through in front of it. `--keep FILE` writes the

@@ -4743,10 +4743,10 @@ cache line the heads read. The merge line does not require it: `tests` compiles 
 A check leaves only pass or fail, so `live`, `locked`, `ops` and `compile.toml`'s job ask for a slot
 labelled `check`. A network that hosts this repository rules that label on the terms of the compute slots that take
 its checks (halo `terms`), or they wait in compute's queue; a slot kept `reserved` because its machine may
-build nothing that ships takes them through it. The Linux jobs of both releases ask for `after-landing`:
+build nothing that ships takes them through it. The release's Linux jobs ask for `after-landing`:
 every change in line waits for the `merge` machines, so a network rules that label on the slots of other
-machines, which may build what ships (one of them labelled `udp` too, which `founds` needs), and neither
-what a landing starts nor a release cut from `main` holds up the next landing.
+machines, which may build what ships (one of them labelled `udp` too, which `founds` needs), and no release cut
+from `main` holds up the next landing.
 The host's depth test runs the full nesting cap on Tokio's fallback stack in debug
 and on half of that stack in release.
 

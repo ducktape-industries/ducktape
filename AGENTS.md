@@ -302,9 +302,9 @@ under `ops/`.
   addresses, the locked lock, each crate's license, the scripts under `ops/` and the workspace's tests) and `lint.toml` (the macOS clippy of what the macOS release
   builds), runs once in the merge line on the squash a change lands (the merge
   lands only when every job core's required statuses name passes); that squash is the
-  commit `main` then holds, so a push to `main` runs only the development
-  release (`release-ducktape-development.toml`) and `compile.toml`, which checks that every
-  target compiles, tests included. `lint.toml` and `compile.toml` also run on each
+  commit `main` then holds, so a push to `main` runs only `compile.toml`, which checks that every
+  target compiles, tests included, and publishes nothing: the one release is the stable
+  dispatch (`release-ducktape-stable.toml`). `lint.toml` and `compile.toml` also run on each
   change opened or given a new head, so a macOS-only break or a test that does not
   compile shows before the change asks to merge; `compile.toml` is no required status,
   since `gates.toml#tests` compiles the same targets in the merge line. A break found after the
