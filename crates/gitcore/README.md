@@ -13,20 +13,36 @@ says, only the kept lines it matches too hold edits apart. What both sides chang
 stands in one gap and is taken once, and where it can't be told from another edit it is a
 conflict; it is never written twice. Each side's diff to the base is held to `max_cost` and the
 one between the sides to twice that, which two sides within `max_cost` of the base never pass.
+Two texts further apart than that, as a lock file many changes rewrote, are split at the lines each
+holds once and both hold in one order, and the parts between are searched for as many steps together
+as one search of `max_cost` takes. A part that only one text has lines in, as a block one side added,
+is found without a search and takes none of them. Only what is still too far apart then is
+`Clash::Searched`. Such a diff between the two sides may not be the shortest, so then only the lines
+it matches too count as kept.
+
+A merge starts from the best common ancestor. Two histories that merged each other's, or that hold
+two merged branches, have several (`walk::merge_bases`, in the order of their ids), and no one of
+them knows what the other brought. `walk::squash_bases` answers the same for a branch to land, or the
+newest commit of it whose whole tree already landed under another id. `merge::Base` merges them into
+one tree first, as git's recursive merge does, a level deep: lines they clash in stay between markers
+there, and an entry they clash over stays as it stood before them, so a clash the two sides settled
+differently is a conflict and never one side's silent win.
 
 Text merge conflicts retain every diff3 group's source ranges in `Marked.hunks`
 and `Conflict.hunks`: base, target and change, as git unified-diff start/count.
 Empty sides sit at the preceding line (0,0 before the first line). `AddAdd`
 means both sides inserted at an empty base span; other text groups are
-`BothChanged`. Nontext `Clash` values carry no hunks. Coordinates never refer to
-marker lines.
+`BothChanged`. Nontext `Clash` values carry no hunks. Target and change are lines of the
+two sides' own files, never of the marked text. Base is a line of the file the merge starts
+from: the common ancestor's or, where several were merged into one, that merged file's, which
+is stored nowhere and holds markers where they clashed.
 
 A history walk, a merge base, a push's fast-forward check and the peeled tags of `ls-refs` ask
 the store for `Objects::link` alone: a commit's tree, parents and time, or the object a tag names.
 By default a link is read out of the object; a host that keeps links of its own answers these
 questions without reading one object.
 
-A question that walks a history more than once (`walk::apart`, `walk::squash_base`) reads
+A question that walks a history more than once (`walk::apart`, `walk::squash_bases`) reads
 through `walk::ReadOnce`, so it asks for each commit once. A caller asking several questions of
 the same histories hands them all one `ReadOnce`.
 

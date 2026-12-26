@@ -1,11 +1,11 @@
 // The 3-way merge a squash takes: trees merged where the sides differ, a file both sides changed merged line by line (diff3), every clash named by its path.
 
-use crate::diff::{Op, myers, split_lines};
+use crate::diff::{Edits, Op, changed, fewest_edits, myers, split_lines};
 use crate::error::{Error, Result};
 use crate::object::{Kind, Mode, Object, Tree, TreeEntry};
 use crate::oid::{Hash, Oid};
-use crate::store::{Objects, load_kind};
-use crate::walk::tree_of;
+use crate::store::{Link, Objects, load_kind};
+use crate::walk::{commit_of, merge_bases, tree_of};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
@@ -72,6 +72,75 @@ pub struct Merge {
     pub conflicts: Vec<Conflict>,
 }
 
+/// How far a merge may look: commits walked for a base, edits searched in one file.
+#[derive(Clone, Copy, Debug)]
+pub struct Reach {
+    pub walk: usize,
+    pub lines: usize,
+}
+
+/// The tree a merge starts from, over the store it reads: one common ancestor's, or several merged.
+pub struct Base<'a, S: ?Sized> {
+    store: &'a S,
+    pub tree: Oid,
+    made: BTreeMap<Oid, Object>,
+}
+
+impl<S: Objects + ?Sized> Objects for Base<'_, S> {
+    fn get(&self, id: &Oid) -> Result<Option<Object>> {
+        match self.made.get(id) {
+            Some(made) => Ok(Some(made.clone())),
+            None => self.store.get(id),
+        }
+    }
+
+    fn has(&self, id: &Oid) -> Result<bool> {
+        Ok(self.made.contains_key(id) || self.store.has(id)?)
+    }
+
+    fn link(&self, id: &Oid) -> Result<Option<Link>> {
+        match self.made.get(id) {
+            Some(made) => Link::of(made, id.hash()).map(Some),
+            None => self.store.link(id),
+        }
+    }
+}
+
+impl<'a, S: Objects + ?Sized> Base<'a, S> {
+    pub fn of(store: &'a S, bases: &[Oid], reach: Reach) -> Result<Option<Base<'a, S>>> {
+        let Some((first, others)) = bases.split_first() else {
+            return Ok(None);
+        };
+        let mut base = Base {
+            store,
+            tree: commit_of(store, first)?.tree,
+            made: BTreeMap::new(),
+        };
+        for (merged, other) in others.iter().enumerate() {
+            let older = merge_bases(store, &bases[..=merged], other, reach.walk)?;
+            let older = match older.first() {
+                Some(older) => Some(commit_of(store, older)?.tree),
+                None => None,
+            };
+            let theirs = commit_of(store, other)?.tree;
+            let merge = merged_trees(
+                &base,
+                older.as_ref(),
+                (&base.tree, &theirs),
+                reach.lines,
+                Unsettled::AsInTheBase,
+            )?;
+            base.tree = merge.tree;
+            base.made.extend(merge.objects);
+        }
+        Ok(Some(base))
+    }
+
+    pub fn merge(&self, ours: &Oid, theirs: &Oid, reach: Reach) -> Result<Merge> {
+        trees(self, Some(&self.tree), ours, theirs, reach.lines)
+    }
+}
+
 // Merges `theirs` onto `ours` from `base` (none: the empty tree). Only trees that differ on
 // both sides are read; every conflict over the whole walk is gathered.
 pub fn trees<S: Objects + ?Sized>(
@@ -81,10 +150,30 @@ pub fn trees<S: Objects + ?Sized>(
     theirs: &Oid,
     max_cost: usize,
 ) -> Result<Merge> {
+    merged_trees(store, base, (ours, theirs), max_cost, Unsettled::AsInOurs)
+}
+
+/// What stands in the merged tree where the two sides clash and no marker in a file says so.
+#[derive(Clone, Copy)]
+enum Unsettled {
+    /// for a merge someone settles
+    AsInOurs,
+    /// for a merge's own base, so that each side of the clash still reads as a change to it
+    AsInTheBase,
+}
+
+fn merged_trees<S: Objects + ?Sized>(
+    store: &S,
+    base: Option<&Oid>,
+    (ours, theirs): (&Oid, &Oid),
+    max_cost: usize,
+    unsettled: Unsettled,
+) -> Result<Merge> {
     let mut merging = Merging {
         store,
         hash: ours.hash(),
         max_cost,
+        unsettled,
         objects: BTreeMap::new(),
         conflicts: Vec::new(),
     };
@@ -106,6 +195,7 @@ struct Merging<'a, S: ?Sized> {
     store: &'a S,
     hash: Hash,
     max_cost: usize,
+    unsettled: Unsettled,
     objects: BTreeMap<Oid, Object>,
     conflicts: Vec<Conflict>,
 }
@@ -124,6 +214,13 @@ impl<S: Objects + ?Sized> Merging<'_, S> {
             clash,
             hunks: Vec::new(),
         });
+    }
+
+    fn stands_unsettled(&self, base: Option<Entry>, ours: Option<Entry>) -> Option<Entry> {
+        match self.unsettled {
+            Unsettled::AsInOurs => ours,
+            Unsettled::AsInTheBase => base,
+        }
     }
 
     fn entries(&self, tree: Option<Oid>) -> Result<BTreeMap<Vec<u8>, Entry>> {
@@ -196,7 +293,7 @@ impl<S: Objects + ?Sized> Merging<'_, S> {
         }
         let (Some(our), Some(their)) = (ours, theirs) else {
             self.clash(path, Clash::Deleted);
-            return Ok(ours);
+            return Ok(self.stands_unsettled(base, ours));
         };
         if our.0.is_directory() && their.0.is_directory() {
             let base = base
@@ -209,7 +306,7 @@ impl<S: Objects + ?Sized> Merging<'_, S> {
             our.0.is_file() && their.0.is_file() && base.is_none_or(|(mode, _)| mode.is_file());
         if !files {
             self.clash(path, Clash::Kind);
-            return Ok(ours);
+            return Ok(self.stands_unsettled(base, ours));
         }
         self.file(path, base, our, their)
     }
@@ -224,14 +321,14 @@ impl<S: Objects + ?Sized> Merging<'_, S> {
         let Some(mode) = settle_one_sided_change(base.map(|(mode, _)| mode), ours.0, theirs.0)
         else {
             self.clash(path, Clash::Mode);
-            return Ok(Some(ours));
+            return Ok(self.stands_unsettled(base, Some(ours)));
         };
-        let base = base.map(|(_, id)| id);
-        let id = match settle_one_sided_change(base, ours.1, theirs.1) {
+        let base_id = base.map(|(_, id)| id);
+        let id = match settle_one_sided_change(base_id, ours.1, theirs.1) {
             Some(id) => id,
-            None => match self.lines(path, base, ours.1, theirs.1)? {
+            None => match self.lines(path, base_id, ours.1, theirs.1)? {
                 Some(id) => id,
-                None => return Ok(Some(ours)),
+                None => return Ok(self.stands_unsettled(base, Some(ours))),
             },
         };
         Ok(Some((mode, id)))
@@ -317,10 +414,6 @@ fn kept_at(ops: &[Op]) -> Vec<Option<usize>> {
     places
 }
 
-fn changed(ops: &[Op]) -> usize {
-    ops.iter().filter(|op| **op != Op::Equal).count()
-}
-
 fn gaps_between(kept: &[Kept], base: usize, ours: usize, theirs: usize) -> Vec<Gap> {
     let mut gaps = Vec::new();
     let mut from = [0; 3];
@@ -336,16 +429,36 @@ fn gaps_between(kept: &[Kept], base: usize, ours: usize, theirs: usize) -> Vec<G
     gaps
 }
 
+fn on_a_shortest_edit_between_the_sides(
+    kept: &[Kept],
+    across: &Edits,
+    base: usize,
+    (ours, theirs): (&[&[u8]], &[&[u8]]),
+) -> bool {
+    if !across.are_the_fewest {
+        return false;
+    }
+    let mut edits_left = changed(&across.ops);
+    for gap in gaps_between(kept, base, ours.len(), theirs.len()) {
+        let left = fewest_edits(&ours[gap.ours], &theirs[gap.theirs], edits_left)
+            .and_then(|found| edits_left.checked_sub(changed(&found.ops)));
+        let Some(left) = left else {
+            return false;
+        };
+        edits_left = left;
+    }
+    true
+}
+
 fn lines_both_sides_kept(
     base: &[&[u8]],
     ours: &[&[u8]],
     theirs: &[&[u8]],
     max_cost: usize,
 ) -> Result<Vec<Kept>> {
-    let to_ours = myers(base, ours, max_cost)?;
-    let to_theirs = myers(base, theirs, max_cost)?;
-    let both_costs = max_cost.saturating_mul(2);
-    let across = myers(ours, theirs, both_costs)?;
+    let to_ours = myers(base, ours, max_cost)?.ops;
+    let to_theirs = myers(base, theirs, max_cost)?.ops;
+    let across = myers(ours, theirs, max_cost.saturating_mul(2))?;
     let mut kept: Vec<Kept> = kept_at(&to_ours)
         .into_iter()
         .zip(kept_at(&to_theirs))
@@ -358,12 +471,10 @@ fn lines_both_sides_kept(
             })
         })
         .collect();
-    let mut apart_through_kept = 0;
-    for gap in gaps_between(&kept, base.len(), ours.len(), theirs.len()) {
-        apart_through_kept += changed(&myers(&ours[gap.ours], &theirs[gap.theirs], both_costs)?);
-    }
-    if apart_through_kept > changed(&across) {
-        let in_theirs = kept_at(&across);
+    let may_pass_what_both_sides_changed_alike =
+        !on_a_shortest_edit_between_the_sides(&kept, &across, base.len(), (ours, theirs));
+    if may_pass_what_both_sides_changed_alike {
+        let in_theirs = kept_at(&across.ops);
         kept.retain(|line| in_theirs[line.ours] == Some(line.theirs));
     }
     Ok(kept)
@@ -500,6 +611,43 @@ mod tests {
     fn a_missing_final_newline_is_kept() {
         let kept = merged("a\nb\nc", "A\nb\nc", "a\nb\nC");
         assert_eq!(kept.as_deref(), Some("A\nb\nC"));
+    }
+
+    #[test]
+    fn one_line_merges_into_a_file_the_other_side_rewrote() {
+        let locked = |version: fn(usize) -> usize| -> String {
+            let package = |n| format!("[[package]]\nname = \"{n}\"\nversion = {}\n\n", version(n));
+            (0..1500).map(package).collect()
+        };
+        let base = locked(|_| 1);
+        let ours = locked(|n| if n % 5 == 0 { 1 } else { 2 });
+        let theirs = locked(|n| if n == 700 { 3 } else { 1 });
+        let both = locked(|n| match (n, n % 5) {
+            (700, _) => 3,
+            (_, 0) => 1,
+            _ => 2,
+        });
+        let merged = diff3(base.as_bytes(), ours.as_bytes(), theirs.as_bytes(), 1024);
+        assert!(merged == Ok(Some(both.into_bytes())));
+    }
+
+    #[test]
+    fn long_blocks_one_side_added_leave_the_search_its_steps() {
+        let line = |n: usize| format!("line {n}\n");
+        let text = |with_blocks: bool, twelfth: &str, sixteenth: &str| -> String {
+            let at = |n: usize| match n {
+                12 => format!("{twelfth}\n"),
+                16 => format!("{sixteenth}\n"),
+                0..5 if with_blocks => (0..500).map(|added| line(100 + n * 500 + added)).collect(),
+                _ => String::new(),
+            };
+            (0..20).map(|n| line(n) + &at(n)).collect()
+        };
+        let base = text(false, "a", "b");
+        let ours = text(true, "ours", "b");
+        let theirs = text(false, "a", "theirs");
+        let merged = diff3(base.as_bytes(), ours.as_bytes(), theirs.as_bytes(), 1024);
+        assert!(merged == Ok(Some(text(true, "ours", "theirs").into_bytes())));
     }
 
     #[test]

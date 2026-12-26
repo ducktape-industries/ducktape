@@ -8,7 +8,8 @@ mod common;
 use common::{blob, commit, file_tree, git_binary, signature, temp_dir, tree};
 use gitcore::walk::{
     Apart, Listing, ShallowListing, Trees, Verdict, Walk, apart, closure, commits,
-    history as walked_history, is_ancestor, merge_base, shallow_history, squash_base, tree_at_path,
+    history as walked_history, is_ancestor, merge_base, merge_bases, shallow_history, squash_bases,
+    tree_at_path,
 };
 use gitcore::{Commit, Error, Hash, Kind, MemoryObjects, Mode, Object, Objects, Oid, Tag, Tree};
 use std::cell::Cell;
@@ -920,7 +921,7 @@ fn a_merge_base_walks_nowhere_from_a_common_ancestor_that_turned_stale_after_it_
 }
 
 #[test]
-fn merge_bases_of_generated_histories_are_the_least_of_what_git_names() {
+fn merge_bases_of_generated_histories_are_what_git_names() {
     let git_path = git_binary();
     let root = temp_dir("gitcore-merge-base");
     let mut rng = Rng(0xD1B5_4A32_D192_ED03);
@@ -935,8 +936,10 @@ fn merge_bases_of_generated_histories_are_the_least_of_what_git_names() {
             let asked = ["merge-base", "--all", &one_hex, &other_hex];
             let named = ids(&git(&git_path, &dir, &asked, b""));
             assert!(!named.is_empty(), "history {seed}, pair {pair}");
-            let ours = merge_base(&store, &one, &other, usize::MAX).unwrap();
-            assert_eq!(ours, named.first().copied(), "history {seed}, pair {pair}");
+            let all = merge_bases(&store, &[one], &other, usize::MAX).unwrap();
+            assert!(all.iter().eq(&named), "history {seed}, pair {pair}");
+            let least = merge_base(&store, &one, &other, usize::MAX).unwrap();
+            assert_eq!(least, named.first().copied(), "history {seed}, pair {pair}");
         }
     }
     std::fs::remove_dir_all(&root).ok();
@@ -1244,22 +1247,17 @@ fn a_squash_base_is_the_newest_source_commit_whose_tree_landed() {
     let squashed = commit(&mut store, t1, &[root], 400, "lower (change 1)");
     let main = commit(&mut store, t3, &[squashed], 500, "main moves on");
     assert_eq!(merge_base(&store, &upper, &main, 100).unwrap(), Some(root));
-    assert_eq!(
-        squash_base(&store, &upper, &main, 100).unwrap(),
-        Some(lower)
-    );
-    assert_eq!(
-        squash_base(&store, &lower, &main, 100).unwrap(),
-        Some(lower)
-    );
+    assert_eq!(squash_bases(&store, &upper, &main, 100).unwrap(), [lower]);
+    assert_eq!(squash_bases(&store, &lower, &main, 100).unwrap(), [lower]);
     let amended = commit(&mut store, t4, &[root], 250, "lower, amended");
     let restacked = commit(&mut store, t2, &[amended], 350, "upper");
     assert_eq!(
-        squash_base(&store, &restacked, &main, 100).unwrap(),
-        Some(root)
+        squash_bases(&store, &restacked, &main, 100).unwrap(),
+        [root]
     );
     let other = commit(&mut store, t0, &[], 50, "other");
-    assert_eq!(squash_base(&store, &other, &main, 100).unwrap(), None);
+    let of_unrelated_histories = squash_bases(&store, &other, &main, 100).unwrap();
+    assert!(of_unrelated_histories.is_empty());
 }
 
 struct Forked {
@@ -1295,7 +1293,7 @@ fn a_squash_base_reads_each_commit_once() {
         store: &forked.store,
         reads: Cell::new(0),
     };
-    squash_base(&counted, &forked.source, &forked.target, usize::MAX).unwrap();
+    squash_bases(&counted, &forked.source, &forked.target, usize::MAX).unwrap();
     let reads = counted.reads.get();
     assert!(
         reads <= forked.commits,
@@ -1325,8 +1323,8 @@ fn a_squash_base_reads_nothing_older_than_the_fork_of_a_source_that_merged_its_t
         reads: Cell::new(0),
     };
     assert_eq!(
-        squash_base(&counted, &source, &target, usize::MAX).unwrap(),
-        Some(main)
+        squash_bases(&counted, &source, &target, usize::MAX).unwrap(),
+        [main]
     );
     let reads = counted.reads.get();
     assert!(
@@ -1371,7 +1369,7 @@ fn a_squash_base_is_never_a_commit_the_target_already_holds() {
     let f = commit(&mut store, tf, &[x], 250, "f");
     let merged = commit(&mut store, tm, &[f, b], 350, "merge b");
     assert_eq!(merge_base(&store, &merged, &revert, 100).unwrap(), Some(b));
-    assert_eq!(squash_base(&store, &merged, &revert, 100).unwrap(), Some(b));
+    assert_eq!(squash_bases(&store, &merged, &revert, 100).unwrap(), [b]);
 }
 
 #[test]
@@ -1389,8 +1387,5 @@ fn a_squash_base_matches_only_a_target_commit_the_source_lacks() {
     let back = commit(&mut store, t0, &[side], 310, "back to root's tree");
     let head = commit(&mut store, t4, &[back], 320, "head");
     assert_eq!(merge_base(&store, &head, &target, 100).unwrap(), Some(side));
-    assert_eq!(
-        squash_base(&store, &head, &target, 100).unwrap(),
-        Some(side)
-    );
+    assert_eq!(squash_bases(&store, &head, &target, 100).unwrap(), [side]);
 }

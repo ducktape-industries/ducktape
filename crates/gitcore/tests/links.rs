@@ -8,7 +8,7 @@ use common::{commit, file_tree, signature};
 use gitcore::server::{Policy, apply_commands};
 use gitcore::walk::{
     Deep, Walk, apart, commits, history, is_ancestor, merge_base, newest, shallow_history,
-    squash_base,
+    squash_bases,
 };
 use gitcore::wire::receive::RefCommand;
 use gitcore::wire::upload::{LsRefs, ls_refs_response};
@@ -116,8 +116,8 @@ fn two_commits_are_compared_from_links_alone() {
         apart(&store, &main, &topic, 9)
     );
     assert_eq!(
-        squash_base(&links, &topic, &main, 9),
-        squash_base(&store, &topic, &main, 9)
+        squash_bases(&links, &topic, &main, 9),
+        squash_bases(&store, &topic, &main, 9)
     );
 }
 

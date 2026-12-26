@@ -1262,9 +1262,18 @@ pub fn merge_base<S: Objects + ?Sized>(
     b: &Oid,
     cap: usize,
 ) -> Result<Option<Oid>> {
-    let trivial = a == b;
+    Ok(merge_bases(store, &[*a], b, cap)?.first().copied())
+}
+
+pub fn merge_bases<S: Objects + ?Sized>(
+    store: &S,
+    held_together: &[Oid],
+    b: &Oid,
+    cap: usize,
+) -> Result<Vec<Oid>> {
+    let trivial = held_together.contains(b);
     if trivial {
-        return Ok(Some(*a));
+        return Ok(vec![*b]);
     }
     let mut paint = Paint {
         store,
@@ -1274,7 +1283,9 @@ pub fn merge_base<S: Objects + ?Sized>(
         queue: BinaryHeap::new(),
         fresh_queued: 0,
     };
-    paint.mark(*a, PARENT1)?;
+    for tip in held_together {
+        paint.mark(*tip, PARENT1)?;
+    }
     paint.mark(*b, PARENT2)?;
     let mut results = Vec::new();
     while paint.fresh_queued > 0 {
@@ -1325,7 +1336,8 @@ pub fn merge_base<S: Objects + ?Sized>(
             best.push(*candidate);
         }
     }
-    Ok(best.into_iter().min())
+    best.sort();
+    Ok(best)
 }
 
 // How two commits stand apart: the commits each reaches that the other does not, and their base.
@@ -1345,16 +1357,17 @@ pub fn apart<S: Objects + ?Sized>(store: &S, from: &Oid, into: &Oid, cap: usize)
     })
 }
 
-pub fn squash_base<S: Objects + ?Sized>(
+pub fn squash_bases<S: Objects + ?Sized>(
     store: &S,
     from: &Oid,
     into: &Oid,
     cap: usize,
-) -> Result<Option<Oid>> {
+) -> Result<Vec<Oid>> {
     let store = &ReadOnce::of(store);
-    let Some(base) = merge_base(store, from, into, cap)? else {
-        return Ok(None);
-    };
+    let bases = merge_bases(store, &[*from], into, cap)?;
+    if bases.is_empty() {
+        return Ok(bases);
+    }
     let landed: BTreeSet<Oid> = first_parents_apart(store, into, from, cap)?
         .into_iter()
         .map(|(_, tree)| tree)
@@ -1362,7 +1375,7 @@ pub fn squash_base<S: Objects + ?Sized>(
     let squashed = first_parents_apart(store, from, into, cap)?
         .into_iter()
         .find(|(_, tree)| landed.contains(tree));
-    Ok(Some(squashed.map_or(base, |(id, _)| id)))
+    Ok(squashed.map_or(bases, |(id, _)| vec![id]))
 }
 
 // The first-parent line of `tip` down to the first commit `other` reaches too, with each commit's

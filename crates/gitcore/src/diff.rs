@@ -234,11 +234,41 @@ pub fn split_lines(text: &[u8]) -> Vec<&[u8]> {
 pub fn lines(old: &[u8], new: &[u8], max_cost: usize) -> Result<Vec<Hunk>> {
     let a = split_lines(old);
     let b = split_lines(new);
-    let ops = myers(&a, &b, max_cost)?;
-    Ok(coalesce(&ops))
+    Ok(coalesce(&myers(&a, &b, max_cost)?.ops))
 }
 
-pub(crate) fn myers<T: PartialEq>(a: &[T], b: &[T], max_cost: usize) -> Result<Vec<Op>> {
+/// The edits that make one text the other, line by line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Edits {
+    pub ops: Vec<Op>,
+    pub are_the_fewest: bool,
+}
+
+pub(crate) fn changed(ops: &[Op]) -> usize {
+    ops.iter().filter(|op| **op != Op::Equal).count()
+}
+
+pub(crate) fn myers<T: Ord>(a: &[T], b: &[T], max_cost: usize) -> Result<Edits> {
+    if let Some(found) = fewest_edits(a, b, max_cost) {
+        return Ok(Edits {
+            ops: found.ops,
+            are_the_fewest: true,
+        });
+    }
+    let ops = edits_between_lines_held_once(a, b, max_cost).ok_or(Error::CapReached)?;
+    Ok(Edits {
+        ops,
+        are_the_fewest: false,
+    })
+}
+
+/// A shortest edit; `searched` counts what a search found of it, none where one text alone has lines.
+pub(crate) struct Found {
+    pub ops: Vec<Op>,
+    searched: usize,
+}
+
+pub(crate) fn fewest_edits<T: PartialEq>(a: &[T], b: &[T], most: usize) -> Option<Found> {
     let head = a.iter().zip(b).take_while(|(x, y)| x == y).count();
     let (a, b) = (&a[head..], &b[head..]);
     let tail = a
@@ -249,17 +279,84 @@ pub(crate) fn myers<T: PartialEq>(a: &[T], b: &[T], max_cost: usize) -> Result<V
         .count();
     let (a, b) = (&a[..a.len() - tail], &b[..b.len() - tail]);
     let mut ops = vec![Op::Equal; head];
+    let mut searched = 0;
     if a.is_empty() || b.is_empty() {
         ops.extend(std::iter::repeat_n(Op::Delete, a.len()));
         ops.extend(std::iter::repeat_n(Op::Insert, b.len()));
     } else {
-        ops.extend(search(a, b, max_cost)?);
+        let between = search(a, b, most)?;
+        searched = changed(&between);
+        ops.extend(between);
     }
     ops.extend(std::iter::repeat_n(Op::Equal, tail));
-    Ok(ops)
+    Some(Found { ops, searched })
 }
 
-fn search<T: PartialEq>(a: &[T], b: &[T], max_cost: usize) -> Result<Vec<Op>> {
+fn edits_between_lines_held_once<T: Ord>(a: &[T], b: &[T], max_cost: usize) -> Option<Vec<Op>> {
+    let mut steps_left_for_all_parts = max_cost.saturating_mul(max_cost);
+    let mut ops = Vec::with_capacity(a.len().max(b.len()));
+    let mut from = (0, 0);
+    let ends = (a.len(), b.len());
+    for (old, new) in longest_run_in_one_order(&held_once(a, b))
+        .into_iter()
+        .chain([ends])
+    {
+        let most = steps_left_for_all_parts.isqrt();
+        let part = fewest_edits(&a[from.0..old], &b[from.1..new], most)?;
+        steps_left_for_all_parts -= part.searched * part.searched;
+        ops.extend(part.ops);
+        let at_a_shared_line = old < a.len();
+        ops.extend(at_a_shared_line.then_some(Op::Equal));
+        from = (old + 1, new + 1);
+    }
+    Some(ops)
+}
+
+fn held_once<T: Ord>(a: &[T], b: &[T]) -> Vec<(usize, usize)> {
+    let (in_a, in_b) = (places_of_lines_held_once(a), places_of_lines_held_once(b));
+    let mut shared: Vec<(usize, usize)> = in_a
+        .into_iter()
+        .filter_map(|(line, old)| Some((old?, in_b.get(line).copied().flatten()?)))
+        .collect();
+    shared.sort_unstable();
+    shared
+}
+
+fn places_of_lines_held_once<T: Ord>(lines: &[T]) -> BTreeMap<&T, Option<usize>> {
+    let mut places = BTreeMap::new();
+    for (at, line) in lines.iter().enumerate() {
+        places
+            .entry(line)
+            .and_modify(|place| *place = None)
+            .or_insert(Some(at));
+    }
+    places
+}
+
+fn longest_run_in_one_order(shared: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut last_of_each_length: Vec<usize> = Vec::new();
+    let mut before: Vec<Option<usize>> = Vec::with_capacity(shared.len());
+    for (at, (_, new)) in shared.iter().enumerate() {
+        let length = last_of_each_length.partition_point(|last| shared[*last].1 < *new);
+        before.push(
+            length
+                .checked_sub(1)
+                .map(|shorter| last_of_each_length[shorter]),
+        );
+        match last_of_each_length.get_mut(length) {
+            Some(last) => *last = at,
+            None => last_of_each_length.push(at),
+        }
+    }
+    let mut kept: Vec<(usize, usize)> =
+        std::iter::successors(last_of_each_length.last().copied(), |at| before[*at])
+            .map(|at| shared[at])
+            .collect();
+    kept.reverse();
+    kept
+}
+
+fn search<T: PartialEq>(a: &[T], b: &[T], most: usize) -> Option<Vec<Op>> {
     let n = a.len() as isize;
     let m = b.len() as isize;
     let max = n + m;
@@ -267,9 +364,9 @@ fn search<T: PartialEq>(a: &[T], b: &[T], max_cost: usize) -> Result<Vec<Op>> {
     let mut v = vec![0isize; 2 * offset + 1];
     let mut trace: Vec<Vec<isize>> = Vec::new();
     for d in 0..=max {
-        let over_cost = d as usize > max_cost;
+        let over_cost = d as usize > most;
         if over_cost {
-            return Err(Error::CapReached);
+            return None;
         }
         let low = (offset as isize - d) as usize;
         let high = (offset as isize + d) as usize;
@@ -287,12 +384,12 @@ fn search<T: PartialEq>(a: &[T], b: &[T], max_cost: usize) -> Result<Vec<Op>> {
             v[index] = x;
             let reached_end = x >= n && y >= m;
             if reached_end {
-                return Ok(backtrack(&trace, n, m));
+                return Some(backtrack(&trace, n, m));
             }
             k += 2;
         }
     }
-    Err(Error::CapReached)
+    None
 }
 
 fn backtrack(trace: &[Vec<isize>], n: isize, m: isize) -> Vec<Op> {
@@ -388,7 +485,7 @@ fn line_ops(ops: &[Op]) -> Vec<LineOp> {
 pub fn unified(old: &[u8], new: &[u8], context: usize, max_cost: usize) -> Result<Vec<u8>> {
     let a = split_lines(old);
     let b = split_lines(new);
-    let ops = line_ops(&myers(&a, &b, max_cost)?);
+    let ops = line_ops(&myers(&a, &b, max_cost)?.ops);
     let changes: Vec<usize> = ops
         .iter()
         .enumerate()
@@ -456,35 +553,28 @@ mod tests {
 
     #[test]
     fn myers_edit_scripts() {
-        assert_eq!(myers(b"abc", b"abc", 10).unwrap(), [Op::Equal; 3]);
-        assert_eq!(
-            myers(b"abcabba", b"cbabac", 10)
-                .unwrap()
-                .iter()
-                .filter(|op| **op != Op::Equal)
-                .count(),
-            5
-        );
-        assert_eq!(myers(b"", b"ab", 10).unwrap(), [Op::Insert, Op::Insert]);
-        assert_eq!(myers(b"ab", b"", 10).unwrap(), [Op::Delete, Op::Delete]);
-        assert_eq!(myers::<u8>(b"", b"", 10).unwrap(), Vec::<Op>::new());
+        assert_eq!(myers(b"abc", b"abc", 10).unwrap().ops, [Op::Equal; 3]);
+        assert_eq!(changed(&myers(b"abcabba", b"cbabac", 10).unwrap().ops), 5);
+        assert_eq!(myers(b"", b"ab", 10).unwrap().ops, [Op::Insert, Op::Insert]);
+        assert_eq!(myers(b"ab", b"", 10).unwrap().ops, [Op::Delete, Op::Delete]);
+        assert_eq!(myers::<u8>(b"", b"", 10).unwrap().ops, Vec::<Op>::new());
         assert_eq!(myers(b"abcd", b"xbcy", 1), Err(Error::CapReached));
     }
 
     #[test]
     fn one_sided_edits_are_not_searched() {
         let long: Vec<u8> = (0..5000u32).map(|i| i as u8).collect();
-        assert_eq!(myers(b"", &long, 0).unwrap(), vec![Op::Insert; 5000]);
-        assert_eq!(myers(&long, b"", 0).unwrap(), vec![Op::Delete; 5000]);
+        assert_eq!(myers(b"", &long, 0).unwrap().ops, vec![Op::Insert; 5000]);
+        assert_eq!(myers(&long, b"", 0).unwrap().ops, vec![Op::Delete; 5000]);
         let mut grown = b"ab".to_vec();
         grown.extend_from_slice(&long);
         grown.extend_from_slice(b"cd");
         let mut expected = vec![Op::Equal; 2];
         expected.extend(vec![Op::Insert; 5000]);
         expected.extend(vec![Op::Equal; 2]);
-        assert_eq!(myers(b"abcd", &grown, 0).unwrap(), expected);
+        assert_eq!(myers(b"abcd", &grown, 0).unwrap().ops, expected);
         assert_eq!(
-            myers(b"abXcdYef", b"abPcdQef", 10).unwrap(),
+            myers(b"abXcdYef", b"abPcdQef", 10).unwrap().ops,
             [
                 Op::Equal,
                 Op::Equal,
@@ -498,7 +588,29 @@ mod tests {
                 Op::Equal
             ]
         );
-        assert_eq!(myers(b"abXcdYef", b"abPcdQef", 3), Err(Error::CapReached));
+        assert_eq!(myers(b"abXcdYef", b"abPcdQef", 1), Err(Error::CapReached));
+    }
+
+    #[test]
+    fn texts_far_apart_are_searched_between_the_lines_they_share() {
+        let part = |n: usize, line: &str| format!("name {n}\n{line}\n\n");
+        let old: String = (0..400).map(|n| part(n, "version 1")).collect();
+        let new: String = (0..400).map(|n| part(n, "version 2")).collect();
+        let (a, b) = (split_lines(old.as_bytes()), split_lines(new.as_bytes()));
+        assert_eq!(search(&a, &b, 60), None);
+        let Edits { ops, .. } = myers(&a, &b, 60).unwrap();
+        let of_one_part = [Op::Equal, Op::Delete, Op::Insert, Op::Equal];
+        assert_eq!(ops, of_one_part.repeat(400));
+        assert_eq!(myers(&a, &b, 30), Err(Error::CapReached));
+    }
+
+    #[test]
+    fn a_line_that_moved_is_no_place_to_split_at() {
+        assert_eq!(
+            longest_run_in_one_order(&held_once(b"abcde", b"bcdea")),
+            [(1, 0), (2, 1), (3, 2), (4, 3)]
+        );
+        assert!(held_once(b"aab", b"abb").is_empty());
     }
 
     #[test]
@@ -510,15 +622,14 @@ mod tests {
             seed ^= seed << 17;
             seed % bound
         };
-        let edits = |ops: &[Op]| ops.iter().filter(|op| **op != Op::Equal).count();
         for _ in 0..2000 {
             let mut text = || -> Vec<u8> { (0..next(12)).map(|_| b'a' + next(3) as u8).collect() };
             let (a, b) = (text(), text());
             let cost = next(14) as usize;
             let plain = search(&a, &b, cost);
             let trimmed = myers(&a, &b, cost);
-            let Ok(ops) = trimmed else {
-                assert!(plain.is_err(), "{a:?} {b:?} {cost}");
+            let Ok(Edits { ops, .. }) = trimmed else {
+                assert!(plain.is_none(), "{a:?} {b:?} {cost}");
                 continue;
             };
             let (mut i, mut j) = (0, 0);
@@ -534,8 +645,8 @@ mod tests {
             }
             assert_eq!((i, j), (a.len(), b.len()));
             match plain {
-                Ok(plain) => assert_eq!(edits(&ops), edits(&plain), "{a:?} {b:?}"),
-                Err(_) => assert!(edits(&ops) > cost, "{a:?} {b:?} {cost}"),
+                Some(plain) => assert_eq!(changed(&ops), changed(&plain), "{a:?} {b:?}"),
+                None => assert!(changed(&ops) > cost, "{a:?} {b:?} {cost}"),
             }
         }
     }
@@ -544,7 +655,7 @@ mod tests {
     fn edit_script_replays_old_into_new() {
         let old = b"the quick brown fox jumps";
         let new = b"a quick red fox leaps high";
-        let ops = myers(old, new, 100).unwrap();
+        let ops = myers(old, new, 100).unwrap().ops;
         let mut rebuilt = Vec::new();
         let mut i = 0;
         let mut j = 0;

@@ -56,13 +56,11 @@ fn edits_apart_merge_though_the_sides_line_up_another_way() {
 }
 
 #[test]
-fn sides_within_the_cost_of_the_base_are_compared_and_sides_past_twice_it_are_refused() {
-    let base = b"a\nb\nc\n";
-    let edited = b"A\nb\nc\n";
-    let landed = diff3(base, b"a\nb\nc\n1\n2\n", edited, 2);
-    assert_eq!(landed, Ok(Some(b"A\nb\nc\n1\n2\n".to_vec())));
-    let refused = diff3(base, b"a\nb\nc\n1\n2\n3\n", edited, 2);
-    assert_eq!(refused, Err(Error::CapReached));
+fn sides_far_apart_are_compared_between_lines_they_share_and_refused_where_they_share_none() {
+    let grown = diff3(b"a\nb\nc\n", b"a\nb\nc\n1\n2\n3\n", b"A\nb\nc\n", 2);
+    assert_eq!(grown, Ok(Some(b"A\nb\nc\n1\n2\n3\n".to_vec())));
+    let alike = diff3(b"a\nb\nb\n", b"a\nb\nb\n1\n2\n3\n", b"A\nb\nb\n", 2);
+    assert_eq!(alike, Err(Error::CapReached));
 }
 
 #[test]
