@@ -499,12 +499,12 @@ fn a_cut_after_every_named_byte_still_stages_and_submits_the_put_on_resume() {
 }
 
 #[test]
-fn a_blob_names_every_other_blob_of_its_open_bundle_the_node_lacks() {
+fn a_blob_names_what_the_node_lacks_of_its_open_bundle_in_the_order_it_was_put() {
     runtime::Runner::default().start(|context| async move {
         let (asker, _) = member(&context.child("asker"), 2);
         let dir = tempfile::tempdir().unwrap();
         let store = Blobs::open(dir.path()).unwrap();
-        let framed: Vec<Vec<u8>> = (0..3u8).map(|n| frame("chunk", &[n]).unwrap()).collect();
+        let framed: Vec<Vec<u8>> = (0..9u8).map(|n| frame("chunk", &[n]).unwrap()).collect();
         let entries: Vec<Entry> = framed
             .iter()
             .map(|framed| Entry::of(framed).unwrap())
@@ -518,8 +518,9 @@ fn a_blob_names_every_other_blob_of_its_open_bundle_the_node_lacks() {
         let service = Service::start(asker, store, vec![(7, bundle)], Config::default()).unwrap();
         let page = vec![(entries[2].id, framed[2].clone())];
         assert_eq!(service.land(page, Named::Next, || {}).await.unwrap(), 1);
-        let mut absent = vec![entries[0].id, entries[1].id];
-        absent.sort();
+        let mut absent: Vec<_> = entries.iter().map(|entry| entry.id).collect();
+        absent.remove(2);
+        assert!(!absent.is_sorted(), "the ids' own order is another");
         assert_eq!(service.bundled(&entries[1].id).unwrap(), absent);
         let alone = id_of(abi::HashKind::Sha256, &frame("chunk", b"alone").unwrap()).unwrap();
         assert!(service.bundled(&alone).unwrap().is_empty());

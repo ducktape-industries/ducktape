@@ -4204,13 +4204,16 @@ blob it is asked for, including one of a bundle put but not yet held, holds that
 answer until the blob lands, for as long as some blob the stream lists lands within
 a block time of the last, after which the rest of that stream answers at once, so
 a follower's stream carries the bytes as they reach its source. A block that reads a blob
-the node still lacks asks the source in one
-stream for it, every other blob of the open bundle that names it, and every blob
+the node still lacks asks the source for it in a stream of its own, and in another for every
+other blob of the open bundle that names it, in the order they were put, and every blob
 the node still wants from the bundles it applied and does not hold
-(`cause=block_missed`); a blob such a stream already carries is not asked again. The block
-waits at that read until every blob of that bundle still in a stream has been answered,
-so a block that reads a whole bundle waits once for the bytes still in flight, not
-a round trip per blob; the source's own hold ends each stream. Only a blob that answer
+(`cause=block_missed`); the source's own hold ends each stream. A blob such a stream already
+carries is not asked again, save the one the block stands at where that stream has others to
+bring first: the block asks for that one itself too. The block waits for that one blob and goes
+on with the first to land, while the rest of the bundle keeps coming. So bytes the block does
+not read never hold it up, however long they take to reach the source or this node, and one that
+reads a whole bundle in the order it was put goes at the pace of the stream, not
+a round trip per blob. Only a blob that answer
 leaves unheld (the source did not serve it, the stream failed or the blob did not
 install) is then fetched over halo and from the source, as a node with no source
 fetches every blob. A blob asked for so also says which are read next, since a program

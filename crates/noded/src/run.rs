@@ -3257,10 +3257,10 @@ async fn unblocked<E: Context>(
     past: u64,
 ) -> Result<Unblocked> {
     let reachable = source.filter(|source| source.reachable());
-    let read = reachable.map(|source| (source, crate::fill::batch(daemon, source, id, streams)));
-    if let Some((source, Ok(read))) = read {
+    let asked = reachable.map(|source| (source, crate::fill::batch(daemon, source, id, streams)));
+    if let Some((source, Ok(()))) = asked {
         tokio::select! {
-            () = streams.settled(&read) => {}
+            () = streams.settled(&id) => {}
             () = source.unreachable() => {}
         }
     }

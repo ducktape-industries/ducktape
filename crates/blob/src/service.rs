@@ -524,11 +524,13 @@ impl Service {
     }
 
     pub fn bundled(&self, id: &BlobId) -> Result<Vec<BlobId>, Error> {
-        let named: BTreeSet<BlobId> = self
+        let mut seen = BTreeSet::new();
+        let named: Vec<BlobId> = self
             .inner
             .state()
             .naming(id)
             .flat_map(|(open, _)| open.bundle.blobs.iter().map(|entry| entry.id))
+            .filter(|named| seen.insert(*named))
             .collect();
         let mut lacking = Vec::new();
         for id in named {
