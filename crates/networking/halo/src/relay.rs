@@ -7,10 +7,11 @@ use std::future::Future;
 use std::io::{self, IoSliceMut};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
+use futures::future::Either;
 use futures::{Sink, SinkExt as _, Stream, StreamExt as _};
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, UdpPoller};
@@ -64,9 +65,13 @@ pub(crate) const HERE: SocketAddr =
 pub(crate) const THERE: SocketAddr =
     SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 2), 1));
 
+type Arriving = Option<mpsc::Receiver<Bytes>>;
+
+/// A pipe as the socket of one quinn endpoint. The endpoint alone takes what the pipe brings, yet each
+/// connection and stream of it holds the socket too, so the pipe ends as it is released, whoever holds it.
 pub(crate) struct Session {
     out: mpsc::Sender<Bytes>,
-    inbound: Mutex<mpsc::Receiver<Bytes>>,
+    inbound: Mutex<Arriving>,
     ended: watch::Receiver<Option<Ended>>,
 }
 
@@ -84,7 +89,7 @@ impl Session {
         home.runs(pump(pipe, outgoing, incoming, end));
         Arc::new(Session {
             out,
-            inbound: Mutex::new(inbound),
+            inbound: Mutex::new(Some(inbound)),
             ended,
         })
     }
@@ -102,12 +107,32 @@ impl Session {
     pub(crate) fn end(&self) -> Option<Ended> {
         self.ended.borrow().clone()
     }
+
+    pub(crate) fn release(&self) {
+        *self.inbound() = None;
+    }
+
+    fn inbound(&self) -> MutexGuard<'_, Arriving> {
+        self.inbound.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 fn broken(ended: &watch::Receiver<Option<Ended>>, kind: io::ErrorKind) -> io::Error {
     match ended.borrow().clone() {
         Some(ended) => io::Error::new(kind, ended),
         None => kind.into(),
+    }
+}
+
+async fn unless_released<T>(
+    next: impl Future<Output = Option<T>>,
+    incoming: &mpsc::Sender<Bytes>,
+) -> Result<Option<T>, Ended> {
+    let released = incoming.closed();
+    futures::pin_mut!(next, released);
+    match futures::future::select(next, released).await {
+        Either::Left((next, _)) => Ok(next),
+        Either::Right(((), _)) => Err(Ended::Released),
     }
 }
 
@@ -119,7 +144,7 @@ async fn pump(
 ) {
     let Pipe { mut send, mut recv } = pipe;
     let sending = async {
-        while let Some(packet) = outgoing.recv().await {
+        while let Ok(Some(packet)) = unless_released(outgoing.recv(), &incoming).await {
             if let Err(error) = send.feed(packet).await {
                 return Ended::Unsent(error.to_string());
             }
@@ -137,10 +162,10 @@ async fn pump(
     };
     let receiving = async {
         loop {
-            let packet = match recv.next().await {
-                Some(Ok(packet)) => packet,
-                Some(Err(ended)) => return ended,
-                None => return Ended::Finished,
+            let packet = match unless_released(recv.next(), &incoming).await {
+                Ok(Some(Ok(packet))) => packet,
+                Ok(Some(Err(ended))) | Err(ended) => return ended,
+                Ok(None) => return Ended::Finished,
             };
             if incoming.send(packet).await.is_err() {
                 return Ended::Released;
@@ -215,8 +240,11 @@ impl AsyncUdpSocket for Session {
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        let mut inbound = self.inbound.lock().unwrap_or_else(PoisonError::into_inner);
-        let Poll::Ready(packet) = inbound.poll_recv(cx) else {
+        let mut inbound = self.inbound();
+        let Some(arriving) = inbound.as_mut() else {
+            return Poll::Pending;
+        };
+        let Poll::Ready(packet) = arriving.poll_recv(cx) else {
             return Poll::Pending;
         };
         let Some(packet) = packet else {
@@ -275,6 +303,16 @@ mod tests {
         std::future::poll_fn(|cx| session.poll_recv(cx, &mut bufs, &mut meta)).await
     }
 
+    fn sent(session: &Session, contents: &[u8]) -> io::Result<()> {
+        session.try_send(&Transmit {
+            destination: THERE,
+            ecn: None,
+            contents,
+            segment_size: None,
+            src_ip: None,
+        })
+    }
+
     #[tokio::test]
     async fn a_close_from_the_far_end_is_the_sessions_end_with_its_code_and_reason() {
         let closed = Ended::Closed {
@@ -301,14 +339,7 @@ mod tests {
             .get_ref()
             .and_then(|inner| inner.downcast_ref::<Ended>());
         assert_eq!(inner, Some(&closed));
-        let sent = session.try_send(&Transmit {
-            destination: THERE,
-            ecn: None,
-            contents: b"late",
-            segment_size: None,
-            src_ip: None,
-        });
-        let error = sent.unwrap_err();
+        let error = sent(&session, b"late").unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
         let inner = error
             .get_ref()
@@ -325,6 +356,29 @@ mod tests {
         assert_eq!(session.ended().await, Ended::Finished);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_released_session_ends_its_pipe_while_it_is_held_and_packets_wait_to_be_taken() {
+        let waiting = || Ok(Bytes::from_static(b"late"));
+        let session = over(vec![waiting(), waiting(), waiting()]);
+        session.release();
+        let ended = tokio::time::timeout(crate::quic::IDLE, session.ended()).await;
+        assert_eq!(ended, Ok(Ended::Released));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_released_session_ends_its_pipe_while_a_send_waits_for_a_far_end_that_takes_nothing()
+    {
+        let stuck = quiet().with(|_: Bytes| futures::future::pending::<Result<Bytes, io::Error>>());
+        let session = piped(Pipe {
+            send: Box::pin(stuck),
+            recv: Box::pin(futures::stream::pending()),
+        });
+        sent(&session, b"out").unwrap();
+        session.release();
+        let ended = tokio::time::timeout(crate::quic::IDLE, session.ended()).await;
+        assert_eq!(ended, Ok(Ended::Released));
+    }
+
     #[tokio::test]
     async fn a_send_that_fails_ends_the_session_with_its_error() {
         let refused = quiet().with(|_: Bytes| {
@@ -334,15 +388,7 @@ mod tests {
             send: Box::pin(refused),
             recv: Box::pin(futures::stream::pending()),
         });
-        session
-            .try_send(&Transmit {
-                destination: THERE,
-                ecn: None,
-                contents: b"out",
-                segment_size: None,
-                src_ip: None,
-            })
-            .unwrap();
+        sent(&session, b"out").unwrap();
         assert_eq!(session.ended().await, Ended::Unsent("refused".into()));
     }
 }

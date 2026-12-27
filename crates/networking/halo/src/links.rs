@@ -205,10 +205,21 @@ fn preferred(me: &PublicKey, peer: &PublicKey, side: Side) -> bool {
     }
 }
 
+/// The pipe one link is relayed over, with the endpoint of its own whose socket it is.
 struct Piped {
-    _endpoint: quinn::Endpoint,
+    endpoint: quinn::Endpoint,
     session: Arc<Session>,
     from: Option<IpAddr>,
+}
+
+impl Piped {
+    async fn released_once_its_link_is_drained(self) {
+        let drained = self.endpoint.wait_idle();
+        let ended = self.session.ended();
+        futures::pin_mut!(drained, ended);
+        futures::future::select(drained, ended).await;
+        self.session.release();
+    }
 }
 
 /// What a link goes by: a socket of this node's, with the address this computer had as the link came
@@ -237,7 +248,7 @@ struct Link {
     preferred: bool,
     path: Path,
     since_ms: u64,
-    piped: Option<Piped>,
+    relayed_from: Option<IpAddr>,
     by_door: bool,
     near: Option<IpAddr>,
     left: Option<Left>,
@@ -562,7 +573,7 @@ impl Peer {
         self.held()
             .iter()
             .filter(|link| link.open())
-            .find_map(|link| link.piped.as_ref()?.from)
+            .find_map(|link| link.relayed_from)
     }
 
     fn ask(&self, to: &PublicKey, introduction: &Introduction) {
@@ -1322,8 +1333,8 @@ impl Links {
         let mut own = Vec::new();
         for (_, peer) in self.all() {
             let held = peer.held();
-            let unpiped = held.iter().filter(|link| link.piped.is_none());
-            own.extend(unpiped.map(|link| link.connection.clone()));
+            let unrelayed = held.iter().filter(|link| link.path == Path::Direct);
+            own.extend(unrelayed.map(|link| link.connection.clone()));
         }
         own
     }
@@ -1345,7 +1356,7 @@ impl Links {
         let session = Session::over(pipe, self.quic.home());
         let quic = self.quic.beside(session.clone())?;
         let piped = Piped {
-            _endpoint: quic.endpoint().clone(),
+            endpoint: quic.endpoint().clone(),
             session: session.clone(),
             from,
         };
@@ -1614,7 +1625,7 @@ impl Links {
         let dialed = quic::coming_up(&held, spoken_to(&quic, key, relay::THERE)).await;
         let (connection, word) = dialed.map_err(|error| over_relay(&session, error))?;
         let piped = Piped {
-            _endpoint: quic.endpoint().clone(),
+            endpoint: quic.endpoint().clone(),
             session,
             from: None,
         };
@@ -2054,13 +2065,14 @@ impl Links {
             Way::Piped(piped) => (Path::Relayed, false, None, Some(piped)),
         };
         let session = piped.as_ref().map(|piped| piped.session.clone());
+        let relayed_from = piped.as_ref().and_then(|piped| piped.from);
         let (answers, answered) = mpsc::channel(1);
         let link = Link {
             connection: connection.clone(),
             preferred: preferred(&self.me, key, side),
             path,
             since_ms: unix_ms(),
-            piped,
+            relayed_from,
             by_door,
             near,
             left: None,
@@ -2094,14 +2106,20 @@ impl Links {
         }
         let home = self.quic.home();
         home.runs(answering(connection.clone(), answered));
-        home.runs(carried(
+        let carrying = carried(
             Arc::downgrade(self),
             key.clone(),
             connection.clone(),
             session,
             answers,
             held,
-        ));
+        );
+        home.runs(async move {
+            carrying.await;
+            if let Some(piped) = piped {
+                piped.released_once_its_link_is_drained().await;
+            }
+        });
         let links = Arc::downgrade(self);
         home.runs(telling(links, key.clone(), connection, path, spoken));
         let unlearned = path == Path::Relayed && self.unlearned();
@@ -5094,7 +5112,7 @@ mod tests {
             assert!(here.members.link(&far));
             let link = here.quic.dial(&far, at(&there)).await.unwrap();
             let pipe = Way::Piped(Piped {
-                _endpoint: here.quic.endpoint().clone(),
+                endpoint: here.quic.endpoint().clone(),
                 session: piped(Box::pin(futures::stream::pending())),
                 from: None,
             });
@@ -5126,6 +5144,82 @@ mod tests {
                     panic!("the dial kept off the relay until its own silence ended")
                 }
             }
+        });
+    }
+
+    /// Relays to `there` over one pipe that keeps what it brings waiting unless it `passes`, and that
+    /// holds `open` for as long as it lasts.
+    struct Waiting {
+        there: Arc<Links>,
+        passes: watch::Receiver<bool>,
+        open: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    }
+
+    impl Reach for Waiting {
+        fn relay(&self, _: &str) -> crate::reach::Reached<Pipe> {
+            let (near, far) = Pipe::pair();
+            let there = self.there.clone();
+            let held = there.connections.open(1);
+            tokio::spawn(async move { there.relayed(far, held, None).await });
+            let passes = self.passes.clone();
+            let open = self.open.lock().unwrap().take();
+            let recv = near.recv.then(move |packet| {
+                let _ = &open;
+                let mut passes = passes.clone();
+                async move {
+                    let _ = passes.wait_for(|passes| *passes).await;
+                    packet
+                }
+            });
+            let pipe = Pipe {
+                send: near.send,
+                recv: Box::pin(recv),
+            };
+            Box::pin(futures::future::ready(Ok(pipe)))
+        }
+
+        fn seen(&self, _: &str, _: SocketAddr) -> crate::reach::Reached<IpAddr> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    #[test]
+    fn a_pipe_ends_with_its_link_while_a_stream_of_it_is_held_and_packets_still_come() {
+        use std::time::Duration;
+        use tokio::io::AsyncWriteExt as _;
+
+        let context = runtime::Runner::default().start(|context| async move { context });
+        let alone = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        alone.block_on(async {
+            tokio::time::pause();
+            let near = PrivateKey::from_seed(1).public_key();
+            let far = PrivateKey::from_seed(2).public_key();
+            let there = started(&context.child("there"), 2, vec![seat(near, 1)]);
+            let (passing, passes) = watch::channel(true);
+            let (open, closed) = tokio::sync::oneshot::channel();
+            let reach = Arc::new(Waiting {
+                there: there.clone(),
+                passes,
+                open: Mutex::new(Some(open)),
+            });
+            let here = reaching(&context.child("here"), 1, vec![seat(far.clone(), 1)], reach);
+            here.relay(&far, "wss://there").await.unwrap();
+            let mut held = here.connect(&far).await.unwrap();
+            held.write_all(b"held").await.unwrap();
+            let (_, mut taken) = there.accept().await.unwrap();
+            passing.send_replace(false);
+            taken.write_all(&vec![0; 1 << 16]).await.unwrap();
+            drop(taken);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            here.unlink(&far);
+            tokio::time::sleep(quic::IDLE).await;
+            passing.send_replace(true);
+            let ended = tokio::time::timeout(quic::IDLE, closed).await;
+            assert!(ended.is_ok(), "the pipe stays for whoever holds the stream");
+            assert!(held.read_u8().await.is_err());
         });
     }
 
