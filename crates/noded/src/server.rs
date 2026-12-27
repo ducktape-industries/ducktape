@@ -94,6 +94,7 @@ impl Rpc {
             daemon.network.epoch_length,
             queries,
             daemon.tips.subscribe(),
+            daemon.asked.clone(),
         ));
         for _ in 0..threads {
             let door = listener.try_clone()?;

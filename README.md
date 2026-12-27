@@ -4360,6 +4360,13 @@ every slow block the node still remembers by slowest program (`by_program`:
 how many slow blocks each program's frame was the slowest in, the longest of
 those frames as `max_ms` and their sum as `sum_ms`, most time first): the node keeps,
 in memory since its start, as many slow blocks as its log ring holds lines.
+An ordinary block is told there too, in sums since the node started (`build.started_at`), so a program
+that grows slower is seen long before a block does: `applied` counts the blocks and the microseconds the
+writer took for them, whole, executing and committing, and by program its runs and their own time and
+waits (a query it answered another program is a run, and so is each part of one that parked); `queried`
+counts by program the `/v1/query` asks answered, how many ran out, their fuel and the most one burned.
+Two answers taken one from the other tell what the time between them cost, and a node that started anew
+begins at zero.
 It also names the build's commit (`DUCKTAPE_COMMIT` at compile time, which
 the node image sets from its `COMMIT` and `ops/release-ducktape.sh` from the
 core commit it builds; `ducktape --version` and `halo --version` name it too),

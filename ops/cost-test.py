@@ -1,4 +1,4 @@
-"""A release's cost is shown beside the newest release measured on the same machine and joins the list of all of them, and that list is read from the newest release whose `cost` check passed, page by page."""
+"""A release's cost is shown beside the newest release measured on the same machine and joins the list of all of them, and that list is read from the newest release whose `cost` check kept it, whether or not that check passed, page by page."""
 import importlib.util
 import json
 import pathlib
@@ -22,7 +22,7 @@ runs = {{1: "aa", 2: "bb", 3: "cc"}}
 checks = {{
     "aa": [(1, "cost", "passed", "/old/log")],
     "bb": [(2, "founds", "passed", "/no/log"), (9, "cost", "passed", "/other/log"), (2, "cost", "passed", "/kept/log")],
-    "cc": [(3, "cost", "failed", "/failed/log")],
+    "cc": [(3, "cost", "cancelled", None), (3, "cost", "failed", "/failed/log")],
 }}
 if asks == "runs":
     some = [1, 2] if first else [3]
@@ -30,8 +30,10 @@ if asks == "runs":
 elif asks == "checks":
     ours = [dict(zip(("run", "job", "state", "log"), check)) for check in checks[asked["commit"]]]
     print(json.dumps(page(ours[:1] if first else ours[1:], "01" if first else None)))
+elif asks == "stat":
+    print(json.dumps({{"stat": {{"entry": asked["path"] == {holds!r} or None}}}}))
 else:
-    held = {{"/kept/out/costs.json": b'["measured before"]\\n'}}[asked["path"]]
+    held = {{{holds!r}: b'["measured before"]\\n'}}[asked["path"]]
     part = held[asked["offset"]:][:7]
     print(json.dumps({{"contents": {{"bytes": part.hex(), "eof": asked["offset"] + 7 >= len(held)}}}}))
 """
@@ -48,17 +50,18 @@ def measured(version, machine, disk):
     return {"version": version, "machine": machine, "programs": ["compute"], "rows": rows, "relay": relay}
 
 
-def earlier():
+def earlier(holds):
     with tempfile.TemporaryDirectory() as temp:
         node = pathlib.Path(temp) / "ducktape"
-        node.write_text(ANSWERS.format(python=sys.executable))
+        node.write_text(ANSWERS.format(python=sys.executable, holds=holds))
         node.chmod(0o755)
         asked = ["--ci", "ci", "--files", "files", "--repo", "core", "--dispatch", "stable"]
         ran = [sys.executable, OPS / "earlier-costs.py", node, "http://127.0.0.1:1", *asked]
         return json.loads(subprocess.run(ran, check=True, stdout=subprocess.PIPE).stdout)
 
 
-assert earlier() == ["measured before"]
+for holds in ("/kept/out/costs.json", "/failed/out/costs.json"):
+    assert earlier(holds) == ["measured before"], holds
 
 before = [measured("1", "ours", 1400), measured("2", "another", 90)]
 kept, beside = cost.joined(before, measured("3", "ours", 250))

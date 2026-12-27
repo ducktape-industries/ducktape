@@ -62,9 +62,11 @@ impl Wait {
     }
 }
 
-/// One program's time: its own, and its waits while it was the program running.
+/// One program's runs and their time: its own, and its waits while it was the program running. A
+/// query it answers another program is a run, and so is each part of one that parked.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Ran {
+    pub runs: u64,
     pub own: Duration,
     pub state: Duration,
     pub blobs: Duration,
@@ -75,6 +77,7 @@ pub struct Ran {
 
 impl Ran {
     pub fn add(&mut self, other: &Ran) {
+        self.runs += other.runs;
         self.own += other.own;
         self.state += other.state;
         self.blobs += other.blobs;
@@ -165,13 +168,8 @@ impl Clock {
         let mut ticking = self.ticking();
         ticking.charge(at);
         if let Owner::Program(program) = &owner {
-            let known = ticking.inside.programs.contains_key(program);
-            if !known {
-                ticking
-                    .inside
-                    .programs
-                    .insert(program.clone(), Ran::default());
-            }
+            let programs = &mut ticking.inside.programs;
+            programs.entry(program.clone()).or_default().runs += 1;
         }
         ticking.owners.push(owner);
     }
@@ -224,12 +222,14 @@ mod tests {
         clock.leave_at(at(100));
         let inside = clock.take();
         let harness = Ran {
+            runs: 1,
             own: Duration::from_millis(40),
             state: Duration::from_millis(30),
             queries: Duration::from_millis(10),
             ..Ran::default()
         };
         let access = Ran {
+            runs: 1,
             own: Duration::from_millis(13),
             state: Duration::from_millis(7),
             ..Ran::default()
@@ -251,6 +251,7 @@ mod tests {
         assert_eq!(
             inside.total(),
             Ran {
+                runs: 2,
                 own: Duration::from_millis(53),
                 state: Duration::from_millis(37),
                 queries: Duration::from_millis(10),

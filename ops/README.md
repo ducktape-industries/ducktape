@@ -68,7 +68,7 @@ changing what is built.
 | `linux-aarch64` | a compute machine, built the same way against glibc 2.28 (`<toolchain>/bin/aarch64-linux-gnu.2.28-cc`) | `ducktape-linux-aarch64`, `halo-linux-aarch64` and `ducktape-found-linux-aarch64`, each with its `.sha256` |
 | `macos-aarch64` | a Mac: a compute run confined by Seatbelt, wanting `mac-release`, which the app's development builds never want, so none of them holds a release up | `ducktape-macos-aarch64`, `halo-macos-aarch64` and `ducktape-found-macos-aarch64`, each with its `.sha256` |
 | `founds` | a compute slot labelled `udp`, whose sandbox gives a run UDP and Unix sockets of its own, and `after-landing` | nothing: it passes when `linux-x86_64`'s `ducktape` and `ducktape-found` found a network from the pack of `programs` to its end, answering the model account with `later` (`ducktape-found` ends 0) |
-| `cost` | a compute slot labelled `udp` and `after-landing`, so no landing waits behind it | `out/costs.json` beside its log in files: what each stable release so far spends while nobody uses it, this one last (§ What a release costs). `mirror` does not need it, so it never holds a release back |
+| `cost` | a compute slot labelled `udp` and `after-landing`, so no landing waits behind it | `out/costs.json` beside its log in files: what each stable release so far spends while nobody uses it and what the network the run reached spent on its programs then, this one last (§ What a release costs, § What a network's programs cost). `mirror` does not need it, so it never holds a release back |
 | `source` | a compute machine, with the host's git | `core/`, `programs/` and `app/`: each repository's `main` at the commit this release is of, with its history, as the files git reads from any static server (`HEAD`, `info/refs`, `objects/info/packs` and one pack) |
 | `mirror` | the signer (63), app `ops/signer/ducktape-mirror.sh` | uploads to R2 what `source` made under `source/`, then under `ducktape/`: both packs, each binary and its `.sha256`, `release.signed.json`, then `release.json` |
 
@@ -284,8 +284,26 @@ A network's move to a new core follows `node-roll/README.md`: what is published,
   memory and the gigabytes it writes to its disk a day, a halo's CPU and memory, the bytes of a coordinator's link) and
   then this release beside the last one measured on the same processor, cores and filesystem, since the three move the
   numbers. `earlier-costs.py` finds the list: it asks the node the run reaches for the newest `cost` check of the
-  repository's `stable` dispatches that passed and reads what that check kept. The workflow's `COSTS_*` name the
-  programs, the repository and the dispatch it asks about.
+  repository's `stable` dispatches that kept one, whether or not that check passed, and reads it. The workflow's
+  `COSTS_*` name the programs, the repository and the dispatch it asks about.
+
+## What a network's programs cost
+
+- `used.py NODE FILE` tells whether a program grows slower where people use it, which no throwaway network shows: the
+  `cost` check runs it last, on the node it reaches, and it adds to the newest release of `costs.json` what that node
+  told at `/v1/health` ([`../README.md`](../README.md)) since the release before: every block's time, each program's
+  runs with their time, and the queries asked of each with their fuel. The check's log shows a program a line, most time
+  first, and what one run and one query of it cost that day (UTC) beside the last day before it. Time moves with the
+  machine's load and fuel does not.
+- The list holds a day once, in the day's last release: what the day's releases each found is added up in `spent`,
+  `costs` in it is what one run and one query cost, the numbers a chart is drawn from, and `least` the cheapest each
+  was. The record is made only as a release is, so what a day with none spent is in the next release's day, and what a
+  node spent between a release and the node's next start is in none.
+- It fails the check, so whoever dispatched the release hears of it, where one run or one query of a program costs
+  twice what it did at its cheapest. That cost is then what the next ones are held to, so a growth is said once and the
+  slow kind is said too, however many releases it took. Where most programs take twice their time at once, it says that
+  the node slowed and names none. A program with fewer than 200 runs or queries in a day is not judged by them.
+- `mirror` does not need the check, so nothing it says holds a release back.
 
 ## The tests' disk
 

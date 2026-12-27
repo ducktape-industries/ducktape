@@ -309,6 +309,8 @@ pub struct Daemon<E: Context> {
     history: history::History,
     recent: blocks::Recent,
     slowed: health::Slowed,
+    every: health::Every,
+    asked: Arc<census::Asked>,
     started: health::Started,
     dir: std::path::PathBuf,
     web: node_home::Web,

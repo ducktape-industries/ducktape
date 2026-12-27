@@ -18,6 +18,12 @@ pub struct Health {
     #[serde(default)]
     pub programs: Vec<Spent>,
     pub remembered: Remembered,
+    /// Every block the node applied since it started (`build.started_at`), slow or not.
+    #[serde(default)]
+    pub applied: Applied,
+    /// The queries it answered off the chain since then, by program, most fuel first.
+    #[serde(default)]
+    pub queried: Vec<Queried>,
     pub members: Vec<Member>,
     #[serde(default)]
     pub halo: Vec<HaloLinked>,
@@ -135,6 +141,42 @@ pub struct Spent {
     pub queries_ms: u64,
     pub loading_ms: u64,
     pub parking_ms: u64,
+}
+
+/// What blocks spent in microseconds, whole and by program, most time first. A reader who wants a
+/// stretch of them takes one answer from another.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Applied {
+    pub blocks: u64,
+    pub total_us: u64,
+    pub executing_us: u64,
+    pub committing_us: u64,
+    pub programs: Vec<Ran>,
+}
+
+/// One program's runs in those blocks: their own time, and their waits.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ran {
+    #[serde(serialize_with = "shown")]
+    pub program: String,
+    pub runs: u64,
+    pub own_us: u64,
+    pub state_us: u64,
+    pub blobs_us: u64,
+    pub queries_us: u64,
+    pub loading_us: u64,
+    pub parking_us: u64,
+}
+
+/// One program's queries: how many, how many ran out of fuel, and the fuel they burned.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Queried {
+    #[serde(serialize_with = "shown")]
+    pub program: String,
+    pub queries: u64,
+    pub ran_out: u64,
+    pub fuel: u64,
+    pub most_fuel: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

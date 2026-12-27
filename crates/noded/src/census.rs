@@ -1,5 +1,9 @@
 //! What the queries this node's clients ask burn: one `query_fuel` line as each epoch ends, the
-//! measure `load.query_fuel` is set from.
+//! measure `load.query_fuel` is set from, and by program since the node started, for `/v1/health`.
+
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use abi::ProgramId;
 use tokio::sync::{mpsc, watch};
@@ -8,6 +12,56 @@ pub(crate) struct Queried {
     pub(crate) program: ProgramId,
     pub(crate) fuel: u64,
     pub(crate) ran_out: bool,
+}
+
+/// Every program's queries since the node started. One that burned nothing ran no program, whatever name it
+/// asked for, so names nobody runs under take no room here.
+pub(crate) struct Asked(watch::Sender<BTreeMap<ProgramId, Sum>>);
+
+#[derive(Default)]
+struct Sum {
+    queries: u64,
+    ran_out: u64,
+    fuel: u64,
+    most_fuel: u64,
+}
+
+impl Default for Asked {
+    fn default() -> Asked {
+        Asked(watch::Sender::new(BTreeMap::new()))
+    }
+}
+
+impl Asked {
+    fn observe(&self, queried: &Queried) {
+        if queried.fuel == 0 {
+            return;
+        }
+        self.0.send_modify(|programs| {
+            let sum = programs.entry(queried.program.clone()).or_default();
+            sum.queries += 1;
+            sum.ran_out += u64::from(queried.ran_out);
+            sum.fuel = sum.fuel.saturating_add(queried.fuel);
+            sum.most_fuel = sum.most_fuel.max(queried.fuel);
+        });
+    }
+
+    pub(crate) fn told(&self) -> Vec<crate::wire::health::Queried> {
+        let mut told: Vec<crate::wire::health::Queried> = self
+            .0
+            .borrow()
+            .iter()
+            .map(|(program, sum)| crate::wire::health::Queried {
+                program: program.clone(),
+                queries: sum.queries,
+                ran_out: sum.ran_out,
+                fuel: sum.fuel,
+                most_fuel: sum.most_fuel,
+            })
+            .collect();
+        told.sort_by_key(|row| Reverse(row.fuel));
+        told
+    }
 }
 
 const WIDTHS: usize = u64::BITS as usize + 1;
@@ -91,6 +145,7 @@ pub(crate) async fn census(
     epoch_length: u64,
     mut queries: mpsc::UnboundedReceiver<Queried>,
     mut tips: watch::Receiver<u64>,
+    asked: Arc<Asked>,
 ) {
     let mut tally = Tally::new(*tips.borrow_and_update() / epoch_length);
     loop {
@@ -103,11 +158,16 @@ pub(crate) async fn census(
             Some(queried) = queries.recv() => Heard::Queried(queried),
         };
         match heard {
-            Heard::Tip => tally = tipped(tally, epoch_length, &mut queries, &mut tips),
-            Heard::Queried(queried) => tally.observe(queried),
+            Heard::Tip => tally = tipped(tally, epoch_length, &mut queries, &mut tips, &asked),
+            Heard::Queried(queried) => ran(queried, &mut tally, &asked),
             Heard::Ended => return,
         }
     }
+}
+
+fn ran(queried: Queried, tally: &mut Tally, asked: &Asked) {
+    asked.observe(&queried);
+    tally.observe(queried);
 }
 
 fn tipped(
@@ -115,6 +175,7 @@ fn tipped(
     epoch_length: u64,
     queries: &mut mpsc::UnboundedReceiver<Queried>,
     tips: &mut watch::Receiver<u64>,
+    asked: &Asked,
 ) -> Tally {
     let height = *tips.borrow_and_update();
     let epoch = height / epoch_length;
@@ -122,7 +183,7 @@ fn tipped(
         return tally;
     }
     while let Ok(queried) = queries.try_recv() {
-        tally.observe(queried);
+        ran(queried, &mut tally, asked);
     }
     tally.log(height);
     Tally::new(epoch)
@@ -167,12 +228,44 @@ mod tests {
         let mut tally = Tally::new(0);
         tally.observe(queried("chat", 5, false));
         tips.send(3).unwrap();
-        let tally = tipped(tally, 4, &mut queries, &mut heard);
+        let asked = Asked::default();
+        let tally = tipped(tally, 4, &mut queries, &mut heard, &asked);
         assert_eq!((tally.epoch, tally.count), (0, 1));
         sender.send(queried("chat", 7, false)).unwrap();
         tips.send(4).unwrap();
-        let tally = tipped(tally, 4, &mut queries, &mut heard);
+        let tally = tipped(tally, 4, &mut queries, &mut heard, &asked);
         assert_eq!((tally.epoch, tally.count), (1, 0));
         assert!(queries.try_recv().is_err());
+        assert_eq!(
+            asked.told()[0].queries,
+            1,
+            "a query an epoch's end took in is counted too"
+        );
+    }
+
+    #[test]
+    fn every_query_since_the_start_adds_to_its_programs_row_and_most_fuel_comes_first() {
+        let asked = Asked::default();
+        for (program, fuel, ran_out) in [
+            ("$reads", 9, false),
+            ("files", 5, false),
+            ("files", 30, true),
+            ("nobody", 0, false),
+        ] {
+            asked.observe(&queried(program, fuel, ran_out));
+        }
+        let row = |program: &str, queries: u64, ran_out: u64, fuel: u64, most_fuel: u64| {
+            crate::wire::health::Queried {
+                program: program.to_owned(),
+                queries,
+                ran_out,
+                fuel,
+                most_fuel,
+            }
+        };
+        assert_eq!(
+            asked.told(),
+            [row("files", 2, 1, 35, 30), row("$reads", 1, 0, 9, 9)]
+        );
     }
 }

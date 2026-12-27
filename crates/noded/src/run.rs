@@ -1149,6 +1149,8 @@ async fn start<E: Context>(
         history,
         recent: crate::blocks::Recent::new(),
         slowed: crate::health::Slowed::new(),
+        every: crate::health::Every::new(),
+        asked: Default::default(),
         started: crate::health::Started {
             at_ms: context.date_ms(),
             height: tip.height,
@@ -2540,6 +2542,12 @@ async fn delivered<E: Context>(
             phases.total = whole.lap();
             let block_time_ms = daemon.block_time().as_millis() as u64;
             reported(&phases, &writing.tally, block.height, block_time_ms);
+            daemon.every.add(crate::health::Block {
+                total: phases.total,
+                executing: phases.executing,
+                committing: phases.committing,
+                programs: &phases.execute.inside.programs,
+            });
             let slow = slow_of(
                 &phases,
                 block.height,

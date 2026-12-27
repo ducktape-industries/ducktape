@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""The releases `release-ducktape.sh cost` measured before this one, as the newest check of that job which passed kept
-them, printed as the JSON list `cost.py --releases` joins: [] where none did. ops/README.md § What a release costs."""
+"""The releases `release-ducktape.sh cost` measured before this one, as the newest check of that job which kept them did,
+printed as the JSON list `cost.py --releases` joins: [] where none did. ops/README.md § What a release costs."""
 import argparse
 import json
 import os
@@ -45,8 +45,9 @@ class Kept:
         for run in reversed(list(self.listed("runs", event={"dispatch": {"event_type": self.asked.dispatch}}))):
             for check in self.listed("checks", commit=run["commit"]):
                 ours = check["run"] == run["id"] and check["job"] == self.asked.job
-                if ours and check["state"] == "passed":
-                    return self.read(Path(check["log"]).parent / "out" / self.asked.kept)
+                kept = ours and check["log"] and Path(check["log"]).parent / "out" / self.asked.kept
+                if kept and self.query(self.asked.files, "stat", {"at": None, "path": str(kept)})["entry"]:
+                    return self.read(kept)
         return "[]\n"
 
 

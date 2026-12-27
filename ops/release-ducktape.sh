@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# A ducktape release's builds: `ops/release-ducktape.sh web <out>` packs the web app from the app checkout Forge pinned for this run, `founding <out>` builds the programs a founding unpacks, offering the networks the file ANCHORS names, `programs <out>` builds nothing and packs what those two made, with the file COORDINATORS as the pack's `coordinators.toml`, recording the commit that holds ANCHORS and COORDINATORS and the app commit of the web app, and `<target> <out>` builds the node and halo for one target (ops/build-core.sh, which leaves source.json beside them) and ducktape-found, the founding CLI, from the same app checkout, their paths neutral (ops/neutral-paths.sh) and checked in each binary. `founds <out>` founds a network with the node, the programs and the ducktape-found this release built, and fails when the founding does not finish. `cost <out>` measures what that same release spends while nobody uses it (ops/cost.py) and adds it to the releases measured before. `source <out>` makes a copy of core's, programs' and app's `main` as this release has them, in the files git reads from any static server.
+# A ducktape release's builds: `ops/release-ducktape.sh web <out>` packs the web app from the app checkout Forge pinned for this run, `founding <out>` builds the programs a founding unpacks, offering the networks the file ANCHORS names, `programs <out>` builds nothing and packs what those two made, with the file COORDINATORS as the pack's `coordinators.toml`, recording the commit that holds ANCHORS and COORDINATORS and the app commit of the web app, and `<target> <out>` builds the node and halo for one target (ops/build-core.sh, which leaves source.json beside them) and ducktape-found, the founding CLI, from the same app checkout, their paths neutral (ops/neutral-paths.sh) and checked in each binary. `founds <out>` founds a network with the node, the programs and the ducktape-found this release built, and fails when the founding does not finish. `cost <out>` measures what that same release spends while nobody uses it (ops/cost.py) and adds it, with what the network this run reaches spent on its programs (ops/used.py), to the releases measured before, and fails where a program came to cost twice what it did. `source <out>` makes a copy of core's, programs' and app's `main` as this release has them, in the files git reads from any static server.
 # The release workflows run each in a check of its own; ops/README.md § A ducktape release says where the outputs are published.
 set -euo pipefail
 what=${1:?web, founding, programs, founds, cost, source, or the target triple to build for}
@@ -83,8 +83,10 @@ if [[ "$what" == cost ]]; then
     --ci "${COSTS_CI:?the program whose checks measured the releases before}" \
     --files "${COSTS_FILES:?the program that holds what those checks kept}" \
     --repo "${COSTS_REPO:?the repository they are checks of}" \
-    --dispatch "${COSTS_DISPATCH:?the event type a release is dispatched as}" > "$out/costs.json"
+    --dispatch "${COSTS_DISPATCH:?the event type a release is dispatched as}" > "$scratch/costs.json"
+  cp "$scratch/costs.json" "$out/costs.json"
   taskset -c 0-3 "$repo/ops/cost.py" "$release" --releases "$out/costs.json"
+  "$repo/ops/used.py" "$DUCKTAPE_NODE" "$out/costs.json"
   exit 0
 fi
 

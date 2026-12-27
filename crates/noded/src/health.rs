@@ -1,23 +1,26 @@
 // `/v1/health`: whether the chain is slow and why, in one JSON answer: the tip, the block rate up to
-// now, the slow blocks and each program's time in them, the build, members, roles, what the blob store
-// keeps and from which block, the requests under way and whether the activity index opened.
+// now, the slow blocks and each program's time in them, what every block and query since the node
+// started spent by program, the build, members, roles, what the blob store keeps and from which block,
+// the requests under way and whether the activity index opened.
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use arc_swap::ArcSwapOption;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use host::Ran;
+use tokio::sync::watch;
 
 use crate::activity::Standing;
 use crate::run::ms;
 use crate::wire::activity::Indexed;
 use crate::wire::health::{
-    Activity, BlobStore, Build, ByProgram, HaloLinked, Member, Rate, Refused, Remembered, Spent,
-    Tipped,
+    Activity, Applied, BlobStore, Build, ByProgram, HaloLinked, Member, Rate, Refused, Remembered,
+    Spent, Tipped,
 };
 pub(crate) use crate::wire::health::{Health, Inside, Scheduled, Slow, Slowest, Step};
 use crate::wire::{Head, NODE_CONTRACT};
@@ -59,6 +62,79 @@ impl Slowed {
         kept.sort_unstable_by_key(|kept| kept.slow.height);
         kept
     }
+}
+
+/// What every block applied since the node started spent, whole and by program: the writer adds each
+/// one as it is done with it.
+pub(crate) struct Every(watch::Sender<Sums>);
+
+#[derive(Default)]
+struct Sums {
+    blocks: u64,
+    total: Duration,
+    executing: Duration,
+    committing: Duration,
+    programs: BTreeMap<String, Ran>,
+}
+
+/// What one block spent.
+pub(crate) struct Block<'a> {
+    pub(crate) total: Duration,
+    pub(crate) executing: Duration,
+    pub(crate) committing: Duration,
+    pub(crate) programs: &'a BTreeMap<String, Ran>,
+}
+
+impl Every {
+    pub(crate) fn new() -> Every {
+        Every(watch::Sender::new(Sums::default()))
+    }
+
+    pub(crate) fn add(&self, block: Block) {
+        self.0.send_modify(|sums| {
+            sums.blocks += 1;
+            sums.total += block.total;
+            sums.executing += block.executing;
+            sums.committing += block.committing;
+            for (program, ran) in block.programs {
+                sums.programs.entry(program.clone()).or_default().add(ran);
+            }
+        });
+    }
+
+    fn told(&self) -> Applied {
+        let sums = self.0.borrow();
+        let mut programs: Vec<crate::wire::health::Ran> = sums
+            .programs
+            .iter()
+            .map(|(program, ran)| crate::wire::health::Ran {
+                program: program.clone(),
+                runs: ran.runs,
+                own_us: us(ran.own),
+                state_us: us(ran.state),
+                blobs_us: us(ran.blobs),
+                queries_us: us(ran.queries),
+                loading_us: us(ran.loading),
+                parking_us: us(ran.parking),
+            })
+            .collect();
+        programs.sort_by_key(|row| {
+            let waited =
+                row.state_us + row.blobs_us + row.queries_us + row.loading_us + row.parking_us;
+            Reverse(row.own_us + waited)
+        });
+        Applied {
+            blocks: sums.blocks,
+            total_us: us(sums.total),
+            executing_us: us(sums.executing),
+            committing_us: us(sums.committing),
+            programs,
+        }
+    }
+}
+
+fn us(spent: Duration) -> u64 {
+    spent.as_micros() as u64
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -173,6 +249,8 @@ impl<E: Context> Daemon<E> {
             slow,
             programs,
             remembered: tally(&remembered),
+            applied: self.every.told(),
+            queried: self.asked.told(),
             members,
             halo: self.halo.connected().into_iter().map(halo_linked).collect(),
             roles,
@@ -426,6 +504,56 @@ mod tests {
                     "parking_ms": 0,
                 },
             ])
+        );
+    }
+
+    #[test]
+    fn every_block_adds_to_what_its_programs_spent_and_the_answer_names_most_time_first() {
+        let us = Duration::from_micros;
+        let files = Ran {
+            runs: 2,
+            own: us(400),
+            blobs: us(150),
+            ..Ran::default()
+        };
+        let reads = Ran {
+            runs: 1,
+            own: us(700),
+            ..Ran::default()
+        };
+        let every = Every::new();
+        for programs in [
+            BTreeMap::from([("files".to_owned(), files.clone())]),
+            BTreeMap::from([("files".to_owned(), files), ("$reads".to_owned(), reads)]),
+        ] {
+            every.add(Block {
+                total: us(2_000),
+                executing: us(900),
+                committing: us(800),
+                programs: &programs,
+            });
+        }
+        let row = |program: &str, runs: u64, own: u64, blobs: u64| {
+            serde_json::json!({
+                "program": program,
+                "runs": runs,
+                "own_us": own,
+                "state_us": 0,
+                "blobs_us": blobs,
+                "queries_us": 0,
+                "loading_us": 0,
+                "parking_us": 0,
+            })
+        };
+        assert_eq!(
+            serde_json::to_value(every.told()).unwrap(),
+            serde_json::json!({
+                "blocks": 2,
+                "total_us": 4_000,
+                "executing_us": 1_800,
+                "committing_us": 1_600,
+                "programs": [row("files", 4, 800, 300), row("kernel/reads", 1, 700, 0)],
+            })
         );
     }
 
