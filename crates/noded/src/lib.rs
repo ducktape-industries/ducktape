@@ -517,11 +517,16 @@ impl<E: Context> Daemon<E> {
         Ok((statesync::anchored(served, &**view.sync()).await, held))
     }
 
-    pub async fn sync(&self, request: statesync::Request) -> Result<statesync::Response> {
+    pub async fn sync(
+        &self,
+        request: statesync::Request,
+        form: statesync::Form,
+    ) -> Result<statesync::Response> {
         let view = self.view()?;
         let bounds = statesync::AnswerBounds::default();
         let served = statesync::serve(view.sync(), &self.holds, request, bounds).await;
-        Ok(statesync::anchored(served, &**view.sync()).await)
+        let answer = statesync::anchored(served, &**view.sync()).await;
+        Ok(answer.in_form(form)?)
     }
 
     pub(crate) fn subscribe(

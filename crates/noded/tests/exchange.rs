@@ -77,6 +77,33 @@ fn a_request_an_older_source_does_not_know_is_answered_by_its_refusal() {
 }
 
 #[test]
+fn a_sync_asks_for_a_packed_answer_and_reads_a_plain_one_from_a_source_built_before_the_word() {
+    runtime().block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (plain, packed) = (
+            Response::Sync(b"operations".to_vec()),
+            Response::SyncZstd(b"a frame of them".to_vec()),
+        );
+        let (older, newer) = (abi::encode(&plain), abi::encode(&packed));
+        let answers = Arc::new(std::sync::Mutex::new([older, newer].into_iter()));
+        let sync = axum::routing::post(move |uri: axum::http::Uri| async move {
+            assert_eq!(uri.query(), Some("zstd"));
+            answers.lock().unwrap().next().unwrap()
+        });
+        let router = axum::Router::new().route("/v1/sync", sync);
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let source = synced(base);
+        let request = Request::Sync {
+            program: "ping".into(),
+            request: Vec::new(),
+        };
+        assert_eq!(source.exchange(request.clone()).await.unwrap(), plain);
+        assert_eq!(source.exchange(request).await.unwrap(), packed);
+    });
+}
+
+#[test]
 fn a_refused_connection_is_asked_again() {
     runtime().block_on(async {
         let (_unheard, base) = refusing();

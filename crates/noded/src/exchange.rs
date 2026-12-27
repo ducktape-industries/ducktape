@@ -70,7 +70,7 @@ impl HoldSource for Synced {
 }
 
 pub(crate) async fn answered(client: &Client, request: &statesync::Request) -> Result<Response> {
-    match client.post(route::SYNC, request).await {
+    match client.post(route::SYNC_ZSTD, request).await {
         Err(node_client::Error::Refused(refusal)) => Ok(Response::Refused(refusal)),
         answer => answer.map_err(unurled),
     }

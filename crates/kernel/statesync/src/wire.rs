@@ -8,6 +8,15 @@ use commonware_codec::{DecodeExt as _, Encode as _};
 use host::Tip;
 use state::SyncTarget;
 
+const MOST_ANY_BUILD_UNPACKS: usize = 32 << 20;
+
+/// What an asker reads a program's sync answer in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Form {
+    Plain,
+    Zstd,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub enum Request {
     Head,
@@ -37,6 +46,29 @@ pub enum Response {
         bytes: Vec<u8>,
         next: Option<u64>,
     },
+    /// The bytes `Sync` holds as one zstd frame, for an asker that said it reads one.
+    SyncZstd(Vec<u8>),
+}
+
+impl Response {
+    pub fn in_form(self, form: Form) -> io::Result<Response> {
+        match (self, form) {
+            (Response::Sync(plain), Form::Zstd) => packed(plain),
+            (answer, _) => Ok(answer),
+        }
+    }
+}
+
+fn packed(plain: Vec<u8>) -> io::Result<Response> {
+    if plain.len() > MOST_ANY_BUILD_UNPACKS {
+        return Ok(Response::Sync(plain));
+    }
+    let frame = zstd::bulk::compress(&plain, zstd::DEFAULT_COMPRESSION_LEVEL)?;
+    Ok(Response::SyncZstd(frame))
+}
+
+pub(crate) fn unpacked(frame: &[u8]) -> io::Result<Vec<u8>> {
+    zstd::bulk::decompress(frame, MOST_ANY_BUILD_UNPACKS)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -128,4 +160,38 @@ fn read_targets<R: io::Read>(reader: &mut R) -> io::Result<BTreeMap<ProgramId, S
 
 fn invalid(error: impl ToString) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WHAT_EVERY_BUILD_HOLDS_TO: usize = 32 << 20;
+
+    #[test]
+    fn an_answer_is_packed_only_for_an_asker_that_reads_it_and_up_to_what_any_joiner_unpacks() {
+        let most = vec![7; WHAT_EVERY_BUILD_HOLDS_TO];
+        let plain = Response::Sync(most.clone());
+        assert_eq!(plain.clone().in_form(Form::Plain).unwrap(), plain);
+        let Response::SyncZstd(frame) = plain.in_form(Form::Zstd).unwrap() else {
+            panic!("the longest answer any build unpacks is packed");
+        };
+        assert!(frame.len() < most.len());
+        assert!(unpacked(&frame).unwrap() == most);
+
+        let longer = Response::Sync(vec![7; WHAT_EVERY_BUILD_HOLDS_TO + 1]);
+        assert!(longer.clone().in_form(Form::Zstd).unwrap() == longer);
+        assert_eq!(
+            Response::Released.in_form(Form::Zstd).unwrap(),
+            Response::Released
+        );
+    }
+
+    #[test]
+    fn a_frame_that_unpacks_to_more_than_any_source_packs_is_refused() {
+        let longer = vec![7; WHAT_EVERY_BUILD_HOLDS_TO + 1];
+        let frame = zstd::bulk::compress(&longer, zstd::DEFAULT_COMPRESSION_LEVEL).unwrap();
+        assert!(unpacked(&frame).is_err());
+        assert!(unpacked(b"no frame").is_err());
+    }
 }

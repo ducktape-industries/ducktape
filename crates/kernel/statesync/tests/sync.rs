@@ -38,8 +38,8 @@ use light::{Followed, Trust};
 use node::{Block, Frame, Load, Node, Sequenced, Signing as _};
 use state::{Storage, Store};
 use statesync::{
-    Anchor, Anchors, Error, Exchange, Failure, Fault, Request, Response, anchored, join, join_with,
-    serve,
+    Anchor, Anchors, Error, Exchange, Failure, Fault, Form, Request, Response, anchored, join,
+    join_with, serve,
 };
 
 const WEIGHTS: node::pool::Weights = node::pool::Weights {
@@ -264,8 +264,9 @@ impl Anchors for Source {
     }
 }
 
+/// A source and the form it is asked to answer in.
 #[derive(Clone)]
-struct Loopback(Arc<Source>);
+struct Loopback(Arc<Source>, Form);
 
 impl Exchange for Loopback {
     type Error = Infallible;
@@ -277,6 +278,7 @@ impl Exchange for Loopback {
         drop(node);
         let served = serve(&published, &self.0.holds, request, self.0.answers).await;
         let response = anchored(served, &*self.0).await;
+        let response = response.in_form(self.1).unwrap();
         Ok(abi::decode(&abi::encode(&response)).unwrap())
     }
 
@@ -610,7 +612,11 @@ impl Network {
     }
 
     fn exchange(&self) -> Loopback {
-        Loopback(self.source.clone())
+        self.exchange_in(Form::Zstd)
+    }
+
+    fn exchange_in(&self, form: Form) -> Loopback {
+        Loopback(self.source.clone(), form)
     }
 
     fn withholding(&self, withheld: fn(Asked<'_>) -> bool, refuses: bool) -> Withholding {
@@ -1473,6 +1479,7 @@ impl Exchange for Pruning {
                 self.stale.fetch_add(1, Ordering::SeqCst);
             }
             Response::Sync(_)
+            | Response::SyncZstd(_)
             | Response::Refused(_)
             | Response::Released
             | Response::Rules { .. } => {}
@@ -2729,6 +2736,98 @@ fn a_sync_answer_ends_with_the_operation_that_reaches_its_byte_bound_and_holds_o
     });
 }
 
+/// Keeps the sync answers its source gives and hands each on as `handed_on` leaves it.
+#[derive(Clone)]
+struct Noting {
+    source: Loopback,
+    answers: Arc<Mutex<Vec<Response>>>,
+    handed_on: fn(Response) -> Response,
+}
+
+impl Noting {
+    fn of(source: Loopback, handed_on: fn(Response) -> Response) -> Noting {
+        Noting {
+            source,
+            answers: Arc::default(),
+            handed_on,
+        }
+    }
+
+    async fn joined(&self, context: &Ctx, name: &'static str) -> statesync::Result<abi::Root> {
+        let dir = fixture_wasm::home();
+        let (network, exchange) = (NETWORK.to_vec(), self.clone());
+        let context = context.child(name);
+        let joined = join(context, name, dir.path(), network, PAUSE, exchange).await?;
+        Ok(joined.node.host().root().unwrap())
+    }
+}
+
+impl Exchange for Noting {
+    type Error = Infallible;
+
+    async fn exchange(&self, request: Request) -> Result<Response, Infallible> {
+        let response = self.source.exchange(request).await?;
+        if let Response::Sync(_) | Response::SyncZstd(_) = &response {
+            self.answers.lock().unwrap().push(response.clone());
+            return Ok((self.handed_on)(response));
+        }
+        Ok(response)
+    }
+
+    async fn trusted(&self) -> Result<Followed, Infallible> {
+        self.source.trusted().await
+    }
+
+    async fn hold(&self, past: Option<u64>) -> Result<statesync::Held, Infallible> {
+        self.source.hold(past).await
+    }
+
+    fn stream_blobs(
+        &self,
+        ids: Vec<BlobId>,
+    ) -> impl Stream<Item = Result<Option<Vec<u8>>, Infallible>> + Send {
+        self.source.stream_blobs(ids)
+    }
+}
+
+#[test]
+fn a_join_adopts_one_state_from_a_source_that_packs_its_answers_and_from_one_built_before_that() {
+    deterministic::Runner::default().start(|context| async move {
+        let mut network = found(&context).await;
+        network.advance(churn(0)).await;
+        let root = network.root().await;
+        let packing = Noting::of(network.exchange(), std::convert::identity);
+        let older = Noting::of(network.exchange_in(Form::Plain), std::convert::identity);
+        assert_eq!(packing.joined(&context, "packed").await.unwrap(), root);
+        assert_eq!(older.joined(&context, "plain").await.unwrap(), root);
+
+        let bytes = |answers: &[Response], packed: bool| {
+            let of = |answer: &Response| match answer {
+                Response::SyncZstd(frame) if packed => frame.len(),
+                Response::Sync(plain) if !packed => plain.len(),
+                other => panic!("answered {other:?}"),
+            };
+            answers.iter().map(of).sum::<usize>()
+        };
+        let packed = bytes(&packing.answers.lock().unwrap(), true);
+        let plain = bytes(&older.answers.lock().unwrap(), false);
+        assert!(packed < plain, "{packed} bytes packed and {plain} plain");
+    });
+}
+
+#[test]
+fn a_packed_answer_that_does_not_unpack_ends_the_join() {
+    deterministic::Runner::default().start(|context| async move {
+        let network = found(&context).await;
+        let cut_short = Noting::of(network.exchange(), |answer| match answer {
+            Response::SyncZstd(frame) => Response::SyncZstd(frame[..frame.len() / 2].to_vec()),
+            other => panic!("answered {other:?}"),
+        });
+        let ended = cut_short.joined(&context, "joiner").await.unwrap_err();
+        assert!(matches!(ended, Error::Unpacked(_)), "{ended:?}");
+    });
+}
+
 async fn rules_page(network: &Network, at: u64, bound: usize) -> (Vec<u8>, Option<u64>) {
     let node = network.source.node.lock().await;
     let published = statesync::Published::of(&node, None).unwrap();
@@ -3042,7 +3141,7 @@ fn a_node_its_source_holds_nothing_for_takes_over_only_what_changed_since_until_
         let mut network = found(&context).await;
         network.advance(churn(0)).await;
         let unheld = Unheld {
-            source: network.exchange(),
+            source: network.exchange_in(Form::Plain),
             answered: Arc::default(),
         };
         let dir = fixture_wasm::home();

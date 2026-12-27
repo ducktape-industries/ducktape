@@ -1354,7 +1354,15 @@ busy network with room on its disks cannot prune past a slow join. The hold's an
 `ducktape-hold` header, and once the joiner has synced a program it sends
 `Release` for it on `/v1/sync`: the source then lets go of that program,
 and of the journal sections it pruned under it, so a join pins only the
-programs it still has to sync. The joiner reads the hold's answer as it comes, one
+programs it still has to sync. An answer to the sync of a program crosses as one zstd
+frame of its bytes (`Response::SyncZstd` in `statesync::wire`), about half of them or
+less, since most of an ask's time is the line. The joiner asks for that in the route
+(`/v1/sync?zstd`) and not in `accept-encoding`, which a proxy on the way writes for
+itself, so only an asker that reads the frame is sent one: a source built before the word
+ignores it and answers plainly, which the joiner reads as well, and a joiner built before
+it is answered plainly. A frame unpacks to at most 32 MiB: a source sends a longer answer
+plain, and a joiner refuses a frame that holds more. The joiner checks what it unpacked
+against the head's root as it checks a plain answer. It reads the hold's answer as it comes, one
 line per block the source applies; when that answer ends or breaks, the join
 drops the request it is waiting on and reads the head again under a new hold.
 A hold the source let go of while its connection stays open shows as the next
@@ -3530,8 +3538,9 @@ too small to shrink, a part of one (`content-range`), one that already names its
 coding, a session's (`/v1/session`), and one whose route says `cache-control:
 no-transform`, which holds for a proxy on the way too. Those routes are
 `/v1/blobs/zstd`, one zstd stream inside already; `/v1/sync` and `/v1/snapshot`, which a
-joining node reads in bulk; and `/v1/pin`, `/v1/pin/close`, `/v1/sync/hold` and
-`/v1/blobs/hold`, a few bytes and then an answer held open.
+joining node reads in bulk, the first as zstd frames where it asks so (above); and
+`/v1/pin`, `/v1/pin/close`, `/v1/sync/hold` and `/v1/blobs/hold`, a few bytes and then an
+answer held open.
 
 A query is a call to a program's `query`, which changes nothing. A signed
 query is a frame signed under the namespace `ducktape:query`

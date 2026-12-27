@@ -3,7 +3,7 @@ use commonware_codec::{Decode as _, Encode as _};
 use futures::future::{Either, select};
 use state::{Source, SyncRequest, SyncResponse};
 
-use crate::wire::{Request, Response};
+use crate::wire::{Request, Response, unpacked};
 use crate::{Error, Exchange, Failure, Fault as _, Stopped};
 
 /// The source of one program's operations as one member's head names them. The head and the hold on
@@ -34,6 +34,7 @@ impl<X: Exchange> Source for Remote<X> {
         })?;
         let bytes = match answer {
             Response::Sync(bytes) => bytes,
+            Response::SyncZstd(frame) => unpacked(&frame).map_err(Error::Unpacked)?,
             Response::Refused(refusal) => return Err(Error::Refused(refusal)),
             other => return Err(Error::Answer(Box::new(other))),
         };

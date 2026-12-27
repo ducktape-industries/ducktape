@@ -2469,12 +2469,23 @@ fn node_signed<E: Context, T>(
     Ok(submission.payload)
 }
 
-async fn sync<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Response {
+fn sync_form_asked(query: Option<&str>) -> statesync::Form {
+    match asked(query, "zstd") {
+        true => statesync::Form::Zstd,
+        false => statesync::Form::Plain,
+    }
+}
+
+async fn sync<E: Context>(
+    ctx: Ctx<E>,
+    RawQuery(query): RawQuery,
+    Capped(body): Capped,
+) -> Response {
     let request: SyncRequest = match abi::decode(&body) {
         Ok(request) => request,
         Err(refusal) => return Reply::<()>::Refused(refusal).into_response(),
     };
-    match ctx.sync(request).await {
+    match ctx.sync(request, sync_form_asked(query.as_deref())).await {
         Ok(response) => coding::as_it_is(Reply::Answered(response)),
         Err(error) => failed::<()>(error).into_response(),
     }
@@ -2730,6 +2741,17 @@ mod tests {
     use super::*;
 
     const CAP: usize = 16;
+
+    #[test]
+    fn a_sync_is_answered_packed_only_to_an_ask_whose_route_says_so() {
+        let (older, word) = route::SYNC_ZSTD.split_once('?').unwrap();
+        assert_eq!(older, route::SYNC);
+        assert_eq!(sync_form_asked(None), statesync::Form::Plain);
+        assert_eq!(sync_form_asked(Some("later")), statesync::Form::Plain);
+        for asked in [word, &format!("{word}&later")] {
+            assert_eq!(sync_form_asked(Some(asked)), statesync::Form::Zstd);
+        }
+    }
 
     #[test]
     fn a_put_from_the_catalog_names_each_blob_once() {

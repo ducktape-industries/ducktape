@@ -289,8 +289,12 @@ impl<E: Context> Ctx<E> {
         self.daemon.advance(height).await
     }
 
-    pub(crate) async fn sync(&self, request: statesync::Request) -> Result<statesync::Response> {
-        let served = async move |daemon: Arc<Daemon<E>>| daemon.sync(request).await;
+    pub(crate) async fn sync(
+        &self,
+        request: statesync::Request,
+        form: statesync::Form,
+    ) -> Result<statesync::Response> {
+        let served = async move |daemon: Arc<Daemon<E>>| daemon.sync(request, form).await;
         self.reading_through(served).await?
     }
 

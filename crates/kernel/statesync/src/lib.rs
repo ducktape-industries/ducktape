@@ -30,7 +30,7 @@ pub use remote::Remote;
 pub use serve::{
     Anchors, AnswerBounds, Hold, Holds, Published, Served, anchored, held, manifest, serve,
 };
-pub use wire::{Head, Manifest, Request, Response};
+pub use wire::{Form, Head, Manifest, Request, Response};
 
 pub const ATTEMPTS_PER_LINE: u64 = 10;
 
@@ -52,6 +52,8 @@ pub enum Error {
     Answer(Box<Response>),
     #[error("the peer's answer does not decode: {0}")]
     Codec(#[from] commonware_codec::Error),
+    #[error("the peer's packed answer does not unpack: {0}")]
+    Unpacked(std::io::Error),
     #[error("the peer's head names a tip its anchor and state do not")]
     Head,
     #[error(
