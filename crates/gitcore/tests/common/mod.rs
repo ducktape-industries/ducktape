@@ -2,6 +2,11 @@
 
 #![allow(dead_code, unused_macros, unused_imports)]
 
+use std::collections::BTreeMap;
+use std::io::Write as _;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
 use gitcore::{
     Commit, Hash, Kind, MemoryObjects, Mode, Object, Objects, Oid, Signature, Tree, TreeEntry,
 };
@@ -116,4 +121,99 @@ pub fn temp_dir(prefix: &str) -> std::path::PathBuf {
     std::fs::remove_dir_all(&dir).ok();
     std::fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+pub struct Rng(pub u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    pub fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+}
+
+pub struct History {
+    pub import: Vec<u8>,
+    pub commits: usize,
+    pub heads: Vec<usize>,
+}
+
+pub fn git(git: &Path, dir: &Path, args: &[&str], input: &[u8]) -> Vec<u8> {
+    let mut child = Command::new(git)
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let output = std::thread::scope(|scope| {
+        scope.spawn(move || stdin.write_all(input).unwrap());
+        child.wait_with_output().unwrap()
+    });
+    assert!(output.status.success(), "git {args:?}");
+    output.stdout
+}
+
+pub fn loaded(objects: &[u8]) -> MemoryObjects {
+    let mut store = MemoryObjects::new(Hash::Sha1);
+    let mut rest = objects;
+    while !rest.is_empty() {
+        let line_end = rest.iter().position(|byte| *byte == b'\n').unwrap();
+        let header = std::str::from_utf8(&rest[..line_end]).unwrap();
+        let mut fields = header.split(' ');
+        let (id, kind, size) = (
+            fields.next().unwrap(),
+            fields.next().unwrap(),
+            fields.next().unwrap().parse::<usize>().unwrap(),
+        );
+        let body = &rest[line_end + 1..line_end + 1 + size];
+        let kind = Kind::parse(kind.as_bytes()).unwrap();
+        assert_eq!(store.put(kind, body).unwrap().to_hex(), id);
+        rest = &rest[line_end + 1 + size + 1..];
+    }
+    store
+}
+
+pub fn imported(
+    git_path: &Path,
+    dir: &Path,
+    made: &History,
+) -> (MemoryObjects, BTreeMap<usize, Oid>) {
+    std::fs::create_dir_all(dir).unwrap();
+    git(git_path, dir, &["init", "-q", "--bare"], b"");
+    let marks = dir.join("marks");
+    let export = format!("--export-marks={}", marks.display());
+    git(
+        git_path,
+        dir,
+        &["fast-import", "--quiet", &export],
+        &made.import,
+    );
+    let marked: BTreeMap<usize, Oid> = std::fs::read_to_string(&marks)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let (mark, id) = line.split_once(' ').unwrap();
+            let mark = mark.trim_start_matches(':').parse::<usize>().unwrap();
+            (mark - 1, Oid::from_hex(Hash::Sha1, id).unwrap())
+        })
+        .collect();
+    assert_eq!(marked.len(), made.commits);
+    let all = git(
+        git_path,
+        dir,
+        &["cat-file", "--batch-all-objects", "--batch"],
+        b"",
+    );
+    (loaded(&all), marked)
 }

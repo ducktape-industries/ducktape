@@ -5,7 +5,7 @@ use crate::error::{Error, Result};
 use crate::object::{Kind, Mode, Object, Tree, TreeEntry};
 use crate::oid::{Hash, Oid};
 use crate::store::{Link, Objects, load_kind};
-use crate::walk::{commit_of, merge_bases, tree_of};
+use crate::walk::{ReadOnce, commit_of, merge_bases, tree_of};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
@@ -108,36 +108,98 @@ impl<S: Objects + ?Sized> Objects for Base<'_, S> {
 
 impl<'a, S: Objects + ?Sized> Base<'a, S> {
     pub fn of(store: &'a S, bases: &[Oid], reach: Reach) -> Result<Option<Base<'a, S>>> {
-        let Some((first, others)) = bases.split_first() else {
+        let Some(first) = bases.first() else {
             return Ok(None);
         };
-        let mut base = Base {
-            store,
-            tree: commit_of(store, first)?.tree,
-            made: BTreeMap::new(),
+        let mut folding = Folding {
+            history: ReadOnce::of(store),
+            reach,
+            base: Base {
+                store,
+                tree: commit_of(store, first)?.tree,
+                made: BTreeMap::new(),
+            },
+            folded: BTreeMap::from([(Vec::new(), None)]),
         };
-        for (merged, other) in others.iter().enumerate() {
-            let older = merge_bases(store, &bases[..=merged], other, reach.walk)?;
-            let older = match older.first() {
-                Some(older) => Some(commit_of(store, older)?.tree),
-                None => None,
-            };
-            let theirs = commit_of(store, other)?.tree;
-            let merge = merged_trees(
-                &base,
-                older.as_ref(),
-                (&base.tree, &theirs),
-                reach.lines,
-                Unsettled::AsInTheBase,
-            )?;
-            base.tree = merge.tree;
-            base.made.extend(merge.objects);
+        let mut left = vec![folding.fold_of(bases)?];
+        while let Some(fold) = left.pop() {
+            match folding.not_folded_yet(&fold) {
+                Some(older) => {
+                    let older = folding.fold_of(&older)?;
+                    left.extend([fold, older]);
+                }
+                None => folding.fold(fold)?,
+            }
         }
-        Ok(Some(base))
+        Ok(Some(folding.base))
     }
 
     pub fn merge(&self, ours: &Oid, theirs: &Oid, reach: Reach) -> Result<Merge> {
         trees(self, Some(&self.tree), ours, theirs, reach.lines)
+    }
+}
+
+/// Common ancestors to merge by age, each younger one with the older ones it shares with those before it.
+struct Fold {
+    of: Vec<Oid>,
+    oldest: Oid,
+    others: Vec<(Oid, Vec<Oid>)>,
+}
+
+/// Common ancestors merged into one tree, and first, by the same rule, the older ones each merge starts from.
+struct Folding<'a, S: ?Sized> {
+    history: ReadOnce<&'a S>,
+    reach: Reach,
+    base: Base<'a, S>,
+    folded: BTreeMap<Vec<Oid>, Option<Oid>>,
+}
+
+impl<S: Objects + ?Sized> Folding<'_, S> {
+    fn fold_of(&self, ancestors: &[Oid]) -> Result<Fold> {
+        let mut by_age = BTreeSet::new();
+        for id in ancestors {
+            by_age.insert((commit_of(&self.history, id)?.time, *id));
+        }
+        let by_age: Vec<Oid> = by_age.into_iter().map(|(_, id)| id).collect();
+        let mut others = Vec::new();
+        for (before, id) in by_age.iter().enumerate().skip(1) {
+            let shared = merge_bases(&self.history, &by_age[..before], id, self.reach.walk)?;
+            others.push((*id, shared));
+        }
+        let walked_too_far = self.history.links_read() > self.reach.walk;
+        if walked_too_far {
+            return Err(Error::CapReached);
+        }
+        Ok(Fold {
+            of: ancestors.to_vec(),
+            oldest: by_age[0],
+            others,
+        })
+    }
+
+    fn not_folded_yet(&self, fold: &Fold) -> Option<Vec<Oid>> {
+        let mut older = fold.others.iter().map(|(_, shared)| shared);
+        older
+            .find(|shared| !self.folded.contains_key(*shared))
+            .cloned()
+    }
+
+    fn fold(&mut self, fold: Fold) -> Result<()> {
+        self.base.tree = commit_of(&self.history, &fold.oldest)?.tree;
+        for (brought_by, shared) in fold.others {
+            let theirs = commit_of(&self.history, &brought_by)?.tree;
+            let merge = merged_trees(
+                &self.base,
+                self.folded[&shared].as_ref(),
+                (&self.base.tree, &theirs),
+                self.reach.lines,
+                Unsettled::AsInTheBase { brought_by },
+            )?;
+            self.base.tree = merge.tree;
+            self.base.made.extend(merge.objects);
+        }
+        self.folded.insert(fold.of, Some(self.base.tree));
+        Ok(())
     }
 }
 
@@ -153,13 +215,13 @@ pub fn trees<S: Objects + ?Sized>(
     merged_trees(store, base, (ours, theirs), max_cost, Unsettled::AsInOurs)
 }
 
-/// What stands in the merged tree where the two sides clash and no marker in a file says so.
+/// What stands in the merged tree where the two sides clash.
 #[derive(Clone, Copy)]
 enum Unsettled {
-    /// for a merge someone settles
+    /// ours, and of lines both sides whole between markers, for someone to settle
     AsInOurs,
-    /// for a merge's own base, so that each side of the clash still reads as a change to it
-    AsInTheBase,
+    /// what stood before, and of lines only what differs between markers of this merge's own
+    AsInTheBase { brought_by: Oid },
 }
 
 fn merged_trees<S: Objects + ?Sized>(
@@ -219,7 +281,7 @@ impl<S: Objects + ?Sized> Merging<'_, S> {
     fn stands_unsettled(&self, base: Option<Entry>, ours: Option<Entry>) -> Option<Entry> {
         match self.unsettled {
             Unsettled::AsInOurs => ours,
-            Unsettled::AsInTheBase => base,
+            Unsettled::AsInTheBase { .. } => base,
         }
     }
 
@@ -318,10 +380,14 @@ impl<S: Objects + ?Sized> Merging<'_, S> {
         ours: Entry,
         theirs: Entry,
     ) -> Result<Option<Entry>> {
-        let Some(mode) = settle_one_sided_change(base.map(|(mode, _)| mode), ours.0, theirs.0)
-        else {
-            self.clash(path, Clash::Mode);
-            return Ok(self.stands_unsettled(base, Some(ours)));
+        let settled = settle_one_sided_change(base.map(|(mode, _)| mode), ours.0, theirs.0);
+        let mode = match (settled, self.unsettled) {
+            (Some(mode), _) => mode,
+            (None, Unsettled::AsInTheBase { .. }) => ours.0,
+            (None, Unsettled::AsInOurs) => {
+                self.clash(path, Clash::Mode);
+                return Ok(Some(ours));
+            }
         };
         let base_id = base.map(|(_, id)| id);
         let id = match settle_one_sided_change(base_id, ours.1, theirs.1) {
@@ -353,7 +419,7 @@ impl<S: Objects + ?Sized> Merging<'_, S> {
             self.clash(path, Clash::Binary);
             return Ok(None);
         }
-        match diff3_marked(&base, &ours, &theirs, self.max_cost) {
+        match merged_lines(&base, &ours, &theirs, self.max_cost, self.unsettled) {
             Ok(merged) => {
                 if !merged.hunks.is_empty() {
                     self.conflicts.push(Conflict {
@@ -492,6 +558,16 @@ pub struct Marked {
 }
 
 pub fn diff3_marked(base: &[u8], ours: &[u8], theirs: &[u8], max_cost: usize) -> Result<Marked> {
+    merged_lines(base, ours, theirs, max_cost, Unsettled::AsInOurs)
+}
+
+fn merged_lines(
+    base: &[u8],
+    ours: &[u8],
+    theirs: &[u8],
+    max_cost: usize,
+    unsettled: Unsettled,
+) -> Result<Marked> {
     let base = split_lines(base);
     let our_lines = split_lines(ours);
     let their_lines = split_lines(theirs);
@@ -510,7 +586,7 @@ pub fn diff3_marked(base: &[u8], ours: &[u8], theirs: &[u8], max_cost: usize) ->
                 } else {
                     HunkKind::BothChanged
                 };
-                merged.extend(between_markers(ours.concat(), theirs.concat()));
+                merged.extend(marked(ours, theirs, max_cost, unsettled)?);
                 hunks.push(Hunk {
                     kind,
                     base: gap.base.clone().into(),
@@ -531,12 +607,58 @@ pub fn diff3_marked(base: &[u8], ours: &[u8], theirs: &[u8], max_cost: usize) ->
     })
 }
 
-fn between_markers(ours: Vec<u8>, theirs: Vec<u8>) -> Vec<u8> {
-    let mut text = b"<<<<<<< ours\n".to_vec();
-    push_closed_lines(&mut text, ours);
+fn marked(
+    ours: &[&[u8]],
+    theirs: &[&[u8]],
+    max_cost: usize,
+    unsettled: Unsettled,
+) -> Result<Vec<u8>> {
+    match unsettled {
+        Unsettled::AsInOurs => Ok(between_markers(("ours", ours), ("theirs", theirs))),
+        Unsettled::AsInTheBase { brought_by } => {
+            marked_where_they_differ(ours, theirs, max_cost, &brought_by.to_hex())
+        }
+    }
+}
+
+fn marked_where_they_differ(
+    ours: &[&[u8]],
+    theirs: &[&[u8]],
+    max_cost: usize,
+    brought_by: &str,
+) -> Result<Vec<u8>> {
+    let across = myers(ours, theirs, max_cost.saturating_mul(2))?.ops;
+    let kept: Vec<Kept> = kept_at(&across)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(ours, theirs)| {
+            Some(Kept {
+                base: ours,
+                ours,
+                theirs: theirs?,
+            })
+        })
+        .collect();
+    let before = format!("before {brought_by}");
+    let mut text = Vec::new();
+    for gap in gaps_between(&kept, ours.len(), ours.len(), theirs.len()) {
+        let kept_line = ours.get(gap.ours.end).copied();
+        let (one, other) = (&ours[gap.ours], &theirs[gap.theirs]);
+        match one == other {
+            true => text.extend(one.concat()),
+            false => text.extend(between_markers((&before, one), (brought_by, other))),
+        }
+        text.extend_from_slice(kept_line.unwrap_or_default());
+    }
+    Ok(text)
+}
+
+fn between_markers((one, ours): (&str, &[&[u8]]), (other, theirs): (&str, &[&[u8]])) -> Vec<u8> {
+    let mut text = format!("<<<<<<< {one}\n").into_bytes();
+    push_closed_lines(&mut text, ours.concat());
     text.extend_from_slice(b"=======\n");
-    push_closed_lines(&mut text, theirs);
-    text.extend_from_slice(b">>>>>>> theirs\n");
+    push_closed_lines(&mut text, theirs.concat());
+    text.extend_from_slice(format!(">>>>>>> {other}\n").as_bytes());
     text
 }
 

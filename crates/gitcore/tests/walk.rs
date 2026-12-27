@@ -5,7 +5,10 @@
 #[path = "common/mod.rs"]
 mod common;
 
-use common::{blob, commit, file_tree, git_binary, signature, temp_dir, tree};
+use common::{
+    History, Rng, blob, commit, file_tree, git, git_binary, imported, loaded, signature, temp_dir,
+    tree,
+};
 use gitcore::walk::{
     Apart, Listing, ShallowListing, Trees, Verdict, Walk, apart, closure, commits,
     history as walked_history, is_ancestor, merge_base, merge_bases, shallow_history, squash_bases,
@@ -16,7 +19,6 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::path::Path;
-use std::process::{Command, Stdio};
 
 struct Dag {
     store: MemoryObjects,
@@ -574,29 +576,8 @@ fn a_merge_whose_parents_share_a_subtree_has_every_object_listed() {
     }
 }
 
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-
-    fn below(&mut self, n: usize) -> usize {
-        (self.next() % n as u64) as usize
-    }
-}
-
 const PATHS: [&str; 6] = ["top", "dir/a", "dir/b", "dir/sub/c", "x/y/z", "x/w"];
 const BRANCHES: usize = 3;
-
-struct History {
-    import: Vec<u8>,
-    commits: usize,
-    heads: Vec<usize>,
-}
 
 fn history(rng: &mut Rng) -> History {
     let commits = 6 + rng.below(30);
@@ -666,43 +647,6 @@ fn history(rng: &mut Rng) -> History {
     }
 }
 
-fn git(git: &Path, dir: &Path, args: &[&str], input: &[u8]) -> Vec<u8> {
-    let mut child = Command::new(git)
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.take().unwrap().write_all(input).unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert!(output.status.success(), "git {args:?}");
-    output.stdout
-}
-
-fn loaded(objects: &[u8]) -> MemoryObjects {
-    let mut store = MemoryObjects::new(Hash::Sha1);
-    let mut rest = objects;
-    while !rest.is_empty() {
-        let line_end = rest.iter().position(|byte| *byte == b'\n').unwrap();
-        let header = std::str::from_utf8(&rest[..line_end]).unwrap();
-        let mut fields = header.split(' ');
-        let (id, kind, size) = (
-            fields.next().unwrap(),
-            fields.next().unwrap(),
-            fields.next().unwrap().parse::<usize>().unwrap(),
-        );
-        let body = &rest[line_end + 1..line_end + 1 + size];
-        let kind = Kind::parse(kind.as_bytes()).unwrap();
-        assert_eq!(store.put(kind, body).unwrap().to_hex(), id);
-        rest = &rest[line_end + 1 + size + 1..];
-    }
-    store
-}
-
 fn ids(listing: &[u8]) -> BTreeSet<Oid> {
     String::from_utf8_lossy(listing)
         .lines()
@@ -764,36 +708,6 @@ fn paged_closures_of_generated_histories_list_what_git_lists() {
 
 fn args(asked: &[String]) -> Vec<&str> {
     asked.iter().map(String::as_str).collect()
-}
-
-fn imported(git_path: &Path, dir: &Path, made: &History) -> (MemoryObjects, BTreeMap<usize, Oid>) {
-    std::fs::create_dir_all(dir).unwrap();
-    git(git_path, dir, &["init", "-q", "--bare"], b"");
-    let marks = dir.join("marks");
-    let export = format!("--export-marks={}", marks.display());
-    git(
-        git_path,
-        dir,
-        &["fast-import", "--quiet", &export],
-        &made.import,
-    );
-    let marked: BTreeMap<usize, Oid> = std::fs::read_to_string(&marks)
-        .unwrap()
-        .lines()
-        .map(|line| {
-            let (mark, id) = line.split_once(' ').unwrap();
-            let mark = mark.trim_start_matches(':').parse::<usize>().unwrap();
-            (mark - 1, Oid::from_hex(Hash::Sha1, id).unwrap())
-        })
-        .collect();
-    assert_eq!(marked.len(), made.commits);
-    let all = git(
-        git_path,
-        dir,
-        &["cat-file", "--batch-all-objects", "--batch"],
-        b"",
-    );
-    (loaded(&all), marked)
 }
 
 struct CountedReads<'a> {

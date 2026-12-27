@@ -33,6 +33,10 @@ impl<S: Objects> ReadOnce<S> {
             held: RefCell::default(),
         }
     }
+
+    pub(crate) fn links_read(&self) -> usize {
+        self.links.borrow().len()
+    }
 }
 
 impl<S: Objects> Objects for ReadOnce<S> {

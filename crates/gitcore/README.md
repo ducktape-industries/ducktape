@@ -22,11 +22,18 @@ it matches too count as kept.
 
 A merge starts from the best common ancestor. Two histories that merged each other's, or that hold
 two merged branches, have several (`walk::merge_bases`, in the order of their ids), and no one of
-them knows what the other brought. `walk::squash_bases` answers the same for a branch to land, or the
-newest commit of it whose whole tree already landed under another id. `merge::Base` merges them into
-one tree first, as git's recursive merge does, a level deep: lines they clash in stay between markers
-there, and an entry they clash over stays as it stood before them, so a clash the two sides settled
-differently is a conflict and never one side's silent win.
+them knows what the other brought. `walk::squash_bases` answers the same for a branch to land, or
+the newest commit of it whose whole tree already landed under another id. `merge::Base` merges them
+into one tree first, as git's recursive merge does, the oldest first. Each of those merges starts
+from the older ancestors its two sides share, made into one tree by the same rule, and so on down to
+where two share one or none: one of several older ones, taken alone, would show an edit both sides
+hold as made by each. Where the ancestors clash, the tree keeps the clash. Of lines, only those that
+differ stand between markers, and each marker names the commit that brought them, so that it is
+never taken for the clash of an older merge. An entry stays as it stood before them, and a file both
+added with different modes has the older one's mode. So a clash the two sides settled differently is
+a conflict and never one side's silent win. All the commits read for that tree count toward
+`Reach::walk` together. `crates/gitcore/tests/bases.rs` holds merges of generated histories to what
+`git merge-tree` makes of them.
 
 Text merge conflicts retain every diff3 group's source ranges in `Marked.hunks`
 and `Conflict.hunks`: base, target and change, as git unified-diff start/count.
