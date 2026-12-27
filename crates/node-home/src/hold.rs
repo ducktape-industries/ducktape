@@ -228,8 +228,12 @@ impl Workspace {
         self.kept(lock, Holder::Run, keeper)
     }
 
+    /// Whether a process keeps the hold now. A look makes nothing: a workspace that is gone is free, and stays gone.
     pub fn keeping(&self) -> Result<Keeping> {
-        let looked = Lock::taken(self.lock_file(HOLD)?, FlockOperation::NonBlockingLockShared);
+        let Some(file) = self.hold_there()? else {
+            return Ok(Keeping::Free(self.record()?));
+        };
+        let looked = Lock::taken(file, FlockOperation::NonBlockingLockShared);
         let record = self.record()?;
         match looked {
             Ok(_) => Ok(Keeping::Free(record)),
@@ -238,18 +242,37 @@ impl Workspace {
         }
     }
 
+    /// Waits until no process keeps the hold, and answers the record its last keeper left. It makes nothing either.
     pub fn let_go(&self) -> Result<Option<Record>> {
         let path = self.dir().join(HOLD);
-        let _looked = Lock::taken(self.lock_file(HOLD)?, FlockOperation::LockShared)
+        let looked = self
+            .hold_there()?
+            .map(|file| Lock::taken(file, FlockOperation::LockShared));
+        let _looked = looked
+            .transpose()
             .map_err(|errno| Error::io(path.display(), errno.into()))?;
         self.record()
     }
 
-    /// Waits until nobody else starts, stops or installs this workspace's node, and keeps them waiting.
+    /// Waits until nobody else starts, stops or installs this workspace's node, and keeps them waiting. It is for whoever
+    /// has a node run here, so it makes the workspace where there is none.
     pub fn turn(&self) -> Result<Turn> {
-        let taken = Lock::taken(self.lock_file(TURN)?, FlockOperation::LockExclusive);
+        self.turn_of(self.lock_file(TURN)?)
+    }
+
+    /// As [`Workspace::turn`], for whoever ends the node: none where the workspace is gone, which stays gone.
+    pub fn turn_to_end(&self) -> Result<Option<Turn>> {
         let path = self.dir().join(TURN);
-        let lock = taken.map_err(|errno| Error::io(path.display(), errno.into()))?;
+        there(opened(&path, true))
+            .on(path.display())?
+            .map(|file| self.turn_of(file))
+            .transpose()
+    }
+
+    fn turn_of(&self, file: File) -> Result<Turn> {
+        let path = self.dir().join(TURN);
+        let lock = Lock::taken(file, FlockOperation::LockExclusive)
+            .map_err(|errno| Error::io(path.display(), errno.into()))?;
         Ok(Turn { lock, path })
     }
 
@@ -314,12 +337,27 @@ impl Workspace {
     fn lock_file(&self, name: &str) -> Result<File> {
         std::fs::create_dir_all(self.dir()).on(self.dir().display())?;
         let path = self.dir().join(name);
-        std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&path)
-            .on(path.display())
+        opened(&path, true).on(path.display())
+    }
+
+    fn hold_there(&self) -> Result<Option<File>> {
+        let path = self.dir().join(HOLD);
+        there(opened(&path, false)).on(path.display())
+    }
+}
+
+fn opened(path: &Path, make: bool) -> std::io::Result<File> {
+    std::fs::OpenOptions::new()
+        .create(make)
+        .truncate(false)
+        .write(true)
+        .open(path)
+}
+
+fn there(opened: std::io::Result<File>) -> std::io::Result<Option<File>> {
+    match opened {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        opened => opened.map(Some),
     }
 }
 
@@ -502,6 +540,22 @@ mod tests {
             home.hold(Holder::Run).unwrap();
             drop(carried);
         }
+    }
+
+    #[test]
+    fn a_look_makes_neither_a_workspace_nor_a_hold() {
+        let (dir, home) = home();
+        let looks_free = || {
+            assert_eq!(home.keeping().unwrap(), Keeping::Free(None));
+            assert_eq!(home.let_go().unwrap(), None);
+        };
+        looks_free();
+        assert!(home.turn_to_end().unwrap().is_none());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        std::fs::create_dir(home.dir()).unwrap();
+        looks_free();
+        assert_eq!(std::fs::read_dir(home.dir()).unwrap().count(), 0);
+        assert!(home.turn_to_end().unwrap().is_some());
     }
 
     #[test]

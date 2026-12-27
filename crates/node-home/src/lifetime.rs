@@ -99,12 +99,17 @@ fn started(
     }
 }
 
-/// Stops the workspace's node, where one runs, to stay stopped until somebody starts it.
+/// Stops the workspace's node, where one runs, to stay stopped until somebody starts it. A workspace that is gone stays
+/// gone, and a service that still ran a node there is stopped.
 pub fn stop(workspace: &Workspace) -> Result<Ended, String> {
-    let turn = workspace.turn().map_err(said)?;
     let dir = service::workspace_dir(workspace.dir())?;
+    let id = service::service_id(&dir);
+    let Some(turn) = workspace.turn_to_end().map_err(said)? else {
+        service::stop(&id)?;
+        return watch(workspace);
+    };
     let ran = kept_by(workspace, &turn)?.is_some();
-    service::stop(&service::service_id(&dir))?;
+    service::stop(&id)?;
     if let Some(record) = kept_by(workspace, &turn)? {
         ends(workspace, &record)?;
     }
@@ -180,16 +185,17 @@ pub fn install(workspace: &Workspace, program: &Path) -> Result<Running, service
     })
 }
 
-/// Stops the workspace's node and takes it from the service manager.
+/// Stops the workspace's node and takes it from the service manager, also where the workspace itself is gone.
 pub fn uninstall(workspace: &Workspace) -> Result<(), String> {
-    let _turn = workspace.turn().map_err(said)?;
+    let _turn = workspace.turn_to_end().map_err(said)?;
     let dir = service::workspace_dir(workspace.dir())?;
     service::uninstall(&service::service_id(&dir))
 }
 
 /// Gives the workspace the channel's release for its node's next start ([`release::Release::place`]), which is
 /// [`start_anew`] where it was placed now. None where its node serves: that one takes another program only as its
-/// network votes for it. One that whoever keeps it starts again and again without it ever serving is given it.
+/// network votes for it. One that whoever keeps it starts again and again without it ever serving is given it. A
+/// workspace that is gone is refused, and not made again.
 pub async fn renew(
     workspace: &Workspace,
     channel: &Channel,
@@ -547,6 +553,19 @@ mod tests {
         let ended = stop(&workspace).unwrap();
         assert!(matches!(ended.node, NodeEnded::Failed(_)), "{ended:?}");
         assert!(workspace.stays_stopped());
+    }
+
+    #[tokio::test]
+    async fn a_workspace_that_is_gone_is_ended_and_looked_at_and_stays_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::at(dir.path().join("gone"));
+        let ended = stop(&workspace).unwrap();
+        assert!(matches!(ended.node, NodeEnded::Failed(_)), "{ended:?}");
+        watch(&workspace).unwrap();
+        uninstall(&workspace).unwrap();
+        let unasked = Channel::new("http://127.0.0.1:1", "");
+        assert!(renew(&workspace, &unasked, |_, _| {}).await.is_err());
+        assert!(!workspace.dir().exists());
     }
 
     #[tokio::test]

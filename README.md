@@ -843,7 +843,9 @@ waits until it lets the hold go, and leaves `stopped-in-app` in the workspace, b
 whoever starts nodes on this computer unasked, as the app does, leaves it down. The
 next process that takes the hold removes it. Starts, stops and installs of one
 workspace go one at a time, by a lock on its `turn`: a start during another waits and
-answers the node that one started. `ducktape nodes` prints each node on this computer as
+answers the node that one started. Only what has a node run, a start, an install or another
+holder, makes a workspace: a look at one, a stop, an uninstall and `--renew` find a folder that is
+gone and leave it gone. `ducktape nodes` prints each node on this computer as
 a line of JSON, down or not, read from its own workspace: the ducktape home's own, those
 the app keeps there and those the service manager keeps anywhere. One that does not read
 says why under `unread` and hides no other. `ducktape get FOLDER` puts the release's
