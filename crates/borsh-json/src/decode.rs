@@ -1,6 +1,7 @@
 //! Borsh bytes to JSON by a schema, in the one form `encode` reads back to the same bytes.
 use abi::open;
-use borsh::schema::{BorshSchemaContainer, Declaration, Fields};
+use abi::section::schema::Types;
+use borsh::schema::{Declaration, Fields};
 use serde_json::{Map, Number, Value, json};
 
 use super::{
@@ -9,7 +10,7 @@ use super::{
 };
 
 pub fn decode(
-    schema: &BorshSchemaContainer,
+    schema: &dyn Types,
     declaration: &str,
     name: &str,
     bytes: &[u8],
@@ -20,7 +21,7 @@ pub fn decode(
 /// As `decode`, with bytes of any length that are readable text written as that text, for an example
 /// somebody edits: hex hides that a git ref is a name. A fixed length is a hash or a key, hex still.
 pub(crate) fn decode_editable(
-    schema: &BorshSchemaContainer,
+    schema: &dyn Types,
     declaration: &str,
     name: &str,
     bytes: &[u8],
@@ -35,7 +36,7 @@ enum Spelling {
 }
 
 fn read(
-    schema: &BorshSchemaContainer,
+    schema: &dyn Types,
     declaration: &str,
     name: &str,
     bytes: &[u8],
@@ -54,7 +55,7 @@ fn read(
 }
 
 struct Reader<'s, 'b> {
-    schema: &'s BorshSchemaContainer,
+    schema: &'s dyn Types,
     rest: &'b [u8],
     spelling: Spelling,
 }
@@ -224,7 +225,15 @@ impl<'s, 'b> Reader<'s, 'b> {
         let count = self.length(length, at)?;
         let mut items = Vec::new();
         for index in 0..count {
+            let before = self.rest.len();
             items.push(self.value(elements, &at.index(index))?);
+            // borsh allows no list of what takes no bytes: its count alone would say how long it is
+            let took_none = self.rest.len() == before;
+            if took_none & matches!(length, Length::Prefixed { .. }) {
+                return Err(Fault::Unsupported {
+                    declaration: elements.to_owned(),
+                });
+            }
         }
         Ok(Value::Array(items))
     }

@@ -1,7 +1,8 @@
 //! JSON to borsh bytes by a schema: the bytes the type's own `BorshSerialize` writes; and
 //! whether a value with holes in it, each standing for a value of any type, would encode.
 use abi::open;
-use borsh::schema::{BorshSchemaContainer, Declaration, Fields};
+use abi::section::schema::Types;
+use borsh::schema::{Declaration, Fields};
 use serde_json::{Map, Value, json};
 
 use super::{
@@ -11,7 +12,7 @@ use super::{
 use crate::discover::packed;
 
 pub fn encode(
-    schema: &BorshSchemaContainer,
+    schema: &dyn Types,
     declaration: &str,
     name: &str,
     value: &Value,
@@ -20,7 +21,7 @@ pub fn encode(
 }
 
 pub(crate) fn encode_packed(
-    schema: &BorshSchemaContainer,
+    schema: &dyn Types,
     declaration: &str,
     name: &str,
     value: &Value,
@@ -31,7 +32,7 @@ pub(crate) fn encode_packed(
 // The faults `encode` names for `value`, where each value `hole` says is one stands for a value of
 // any type and is not looked into.
 pub fn fits(
-    schema: &BorshSchemaContainer,
+    schema: &dyn Types,
     declaration: &str,
     name: &str,
     value: &Value,
@@ -41,7 +42,7 @@ pub fn fits(
 }
 
 fn written(
-    schema: &BorshSchemaContainer,
+    schema: &dyn Types,
     declaration: &str,
     name: &str,
     value: &Value,
@@ -64,7 +65,7 @@ enum LeftOut {
 }
 
 struct Writer<'s> {
-    schema: &'s BorshSchemaContainer,
+    schema: &'s dyn Types,
     hole: Option<fn(&Value) -> bool>,
     packed: bool,
     out: Vec<u8>,

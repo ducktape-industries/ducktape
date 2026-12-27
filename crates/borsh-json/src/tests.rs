@@ -3,6 +3,7 @@
 mod forms;
 mod growing;
 mod interface;
+mod schema;
 mod spelling;
 mod tools;
 

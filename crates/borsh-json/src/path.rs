@@ -1,11 +1,12 @@
 //! The type a dotted path reaches in the JSON `decode` writes: a variant or a field by its
 //! snake_case name, an element by its index, an option and a one-field struct looked through.
-use borsh::schema::{BorshSchemaContainer, Declaration, Fields};
+use abi::section::schema::Types;
+use borsh::schema::{Declaration, Fields};
 
 use super::{At, Fault, Kind, kind, named, nullable, payload, spelled, spelled_all};
 
 pub fn declared_at(
-    schema: &BorshSchemaContainer,
+    schema: &dyn Types,
     declaration: &str,
     name: &str,
     path: &str,
@@ -18,7 +19,7 @@ pub fn declared_at(
 }
 
 fn reach(
-    schema: &BorshSchemaContainer,
+    schema: &dyn Types,
     declaration: &str,
     steps: &[&str],
     at: &At,
@@ -65,7 +66,7 @@ fn reach(
 }
 
 fn within(
-    schema: &BorshSchemaContainer,
+    schema: &dyn Types,
     fields: &Fields,
     declaration: &str,
     steps: &[&str],
@@ -95,7 +96,7 @@ fn within(
 }
 
 fn element(
-    schema: &BorshSchemaContainer,
+    schema: &dyn Types,
     elements: &[Declaration],
     declaration: &str,
     step: &str,

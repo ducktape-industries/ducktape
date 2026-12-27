@@ -3,7 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use abi::open;
-use borsh::schema::{BorshSchemaContainer, Fields};
+use abi::section::schema::Types;
+use borsh::schema::Fields;
 use serde_json::{Map, Value, json};
 
 use super::{
@@ -13,7 +14,7 @@ use super::{
 
 // Under `returns` (when given), each op that names what it returns, and that type's shape.
 pub fn shape(
-    schema: &BorshSchemaContainer,
+    schema: &dyn Types,
     roots: &[(&str, &str)],
     returns: Option<&[(&str, &str)]>,
 ) -> Result<Value, Fault> {
@@ -36,7 +37,7 @@ pub fn shape(
 // Variant `name` of enum `declaration` as a value of it is written (`{"Variant": body}`, or
 // `"Variant"` for one that holds nothing) under `returns`, with each type it reaches under `types`.
 pub fn variant_shape<'s>(
-    schema: &'s BorshSchemaContainer,
+    schema: &'s dyn Types,
     declaration: &'s str,
     name: &str,
 ) -> Result<Value, Fault> {
@@ -71,14 +72,14 @@ fn one(name: &str, body: Value) -> Value {
 }
 
 struct Shaper<'s> {
-    schema: &'s BorshSchemaContainer,
+    schema: &'s dyn Types,
     named: BTreeMap<String, Value>,
     pending: Vec<&'s str>,
     inlining: BTreeSet<&'s str>,
 }
 
 impl<'s> Shaper<'s> {
-    fn new(schema: &'s BorshSchemaContainer) -> Shaper<'s> {
+    fn new(schema: &'s dyn Types) -> Shaper<'s> {
         Shaper {
             schema,
             named: BTreeMap::new(),

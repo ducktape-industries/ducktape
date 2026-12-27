@@ -154,6 +154,23 @@ fn variants(definitions: &BTreeMap<Declaration, Definition>, op: &str) -> Vec<St
     }
 }
 
+/// Whatever answers a schema's types by name: a container that holds them all, or a section's bytes
+/// read a type at a time.
+pub trait Types {
+    fn declaration(&self) -> &str;
+    fn get_definition(&self, declaration: &str) -> Option<&Definition>;
+}
+
+impl Types for BorshSchemaContainer {
+    fn declaration(&self) -> &str {
+        self.declaration()
+    }
+
+    fn get_definition(&self, declaration: &str) -> Option<&Definition> {
+        self.get_definition(declaration)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Roots<'s> {
     pub op: &'s str,
@@ -163,7 +180,7 @@ pub struct Roots<'s> {
     pub tables: Option<&'s str>,
 }
 
-pub fn roots(schema: &BorshSchemaContainer) -> Option<Roots<'_>> {
+pub fn roots(schema: &dyn Types) -> Option<Roots<'_>> {
     let Some(Definition::Struct {
         fields: Fields::NamedFields(fields),
     }) = schema.get_definition(schema.declaration())
@@ -185,10 +202,7 @@ pub fn roots(schema: &BorshSchemaContainer) -> Option<Roots<'_>> {
     })
 }
 
-pub fn returned<'s>(
-    schema: &'s BorshSchemaContainer,
-    returns: &str,
-) -> Option<Vec<(&'s str, &'s str)>> {
+pub fn returned<'s>(schema: &'s dyn Types, returns: &str) -> Option<Vec<(&'s str, &'s str)>> {
     match schema.get_definition(returns)? {
         Definition::Struct {
             fields: Fields::NamedFields(fields),

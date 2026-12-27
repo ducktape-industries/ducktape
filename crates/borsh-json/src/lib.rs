@@ -7,6 +7,7 @@ mod encode;
 mod example;
 mod interface;
 mod path;
+mod schema;
 mod shape;
 mod spoken;
 #[cfg(test)]
@@ -17,7 +18,8 @@ use std::fmt;
 use std::ops::RangeInclusive;
 
 use abi::open;
-use borsh::schema::{BorshSchemaContainer, Declaration, Definition, Fields};
+use abi::section::schema::Types;
+use borsh::schema::{Declaration, Definition, Fields};
 
 use crate::discover::Side;
 
@@ -27,6 +29,7 @@ pub use encode::{encode, fits};
 pub use example::{example, examples, variant_example};
 pub use interface::{Interface, Unreadable, unread};
 pub use path::declared_at;
+pub use schema::Schema;
 pub use shape::{shape, variant_shape};
 pub use spoken::{spoken, unquoted};
 
@@ -294,11 +297,14 @@ enum Kind<'a> {
     Later(&'a str),
 }
 
+// The least width no length and no tag has: borsh writes neither in more than a u64's bytes.
+const WIDER: u8 = 9;
+
 const VALUE: &str = "$value";
 const LATER: &str = "$later";
 const UNREAD: &str = "$unread";
 
-fn nullable(schema: &BorshSchemaContainer, declaration: &str) -> Result<bool, Fault> {
+fn nullable(schema: &dyn Types, declaration: &str) -> Result<bool, Fault> {
     let mut held = declaration;
     loop {
         match kind(schema, held)? {
@@ -309,7 +315,7 @@ fn nullable(schema: &BorshSchemaContainer, declaration: &str) -> Result<bool, Fa
     }
 }
 
-fn kind<'a>(schema: &'a BorshSchemaContainer, declaration: &'a str) -> Result<Kind<'a>, Fault> {
+fn kind<'a>(schema: &'a dyn Types, declaration: &'a str) -> Result<Kind<'a>, Fault> {
     if let Some(held) = open::held(declaration) {
         return Ok(Kind::Open(held));
     }
@@ -329,6 +335,11 @@ fn kind<'a>(schema: &'a BorshSchemaContainer, declaration: &'a str) -> Result<Ki
             elements,
         } => sequence(schema, declaration, *length_width, length_range, elements),
         Definition::Tuple { elements } => Ok(Kind::Tuple(elements)),
+        Definition::Enum {
+            tag_width: WIDER.., ..
+        } => Err(Fault::Unsupported {
+            declaration: declaration.to_owned(),
+        }),
         Definition::Enum {
             tag_width,
             variants,
@@ -372,7 +383,7 @@ fn primitive(declaration: &str, size: u8) -> Result<Kind<'static>, Fault> {
 }
 
 fn sequence<'a>(
-    schema: &'a BorshSchemaContainer,
+    schema: &'a dyn Types,
     declaration: &'a str,
     width: u8,
     range: &'a RangeInclusive<u64>,
@@ -381,7 +392,7 @@ fn sequence<'a>(
     let fixed = width == 0 && range.start() == range.end();
     let length = match (width, fixed) {
         (0, true) => Length::Fixed(*range.start()),
-        (0, false) => {
+        (0, false) | (WIDER.., _) => {
             return Err(Fault::Unsupported {
                 declaration: declaration.to_owned(),
             });
@@ -418,7 +429,7 @@ fn enumeration(tag_width: u8, variants: &Variants) -> Kind<'_> {
     }
 }
 
-fn payload<'a>(schema: &'a BorshSchemaContainer, variant: &'a str) -> Option<&'a Fields> {
+fn payload<'a>(schema: &'a dyn Types, variant: &'a str) -> Option<&'a Fields> {
     match schema.get_definition(variant) {
         Some(Definition::Struct { fields }) => Some(fields),
         _ => None,
@@ -430,7 +441,7 @@ fn unit_variant(fields: Option<&Fields>) -> bool {
 }
 
 // The variant of enum `declaration` whose tag `bytes` start with.
-pub fn variant(schema: &BorshSchemaContainer, declaration: &str, bytes: &[u8]) -> Option<String> {
+pub fn variant(schema: &dyn Types, declaration: &str, bytes: &[u8]) -> Option<String> {
     let Ok(Kind::Enum {
         tag_width,
         variants,
@@ -449,7 +460,7 @@ pub fn variant(schema: &BorshSchemaContainer, declaration: &str, bytes: &[u8]) -
 }
 
 // The variants of enum `declaration`, in the schema's order; none for a type that is no enum.
-pub fn variants(schema: &BorshSchemaContainer, declaration: &str) -> Vec<String> {
+pub fn variants(schema: &dyn Types, declaration: &str) -> Vec<String> {
     match kind(schema, declaration) {
         Ok(Kind::Enum { variants, .. }) => {
             variants.iter().map(|(_, name, _)| name.clone()).collect()
@@ -492,11 +503,7 @@ fn spelled_all(variants: &Variants) -> Vec<String> {
     variants.iter().map(|(_, name, _)| spelled(name)).collect()
 }
 
-pub fn variant_named(
-    schema: &BorshSchemaContainer,
-    declaration: &str,
-    given: &str,
-) -> Option<String> {
+pub fn variant_named(schema: &dyn Types, declaration: &str, given: &str) -> Option<String> {
     match kind(schema, declaration) {
         Ok(Kind::Enum { variants, .. }) => named(variants, given).map(|(_, name, _)| name.clone()),
         _ => None,

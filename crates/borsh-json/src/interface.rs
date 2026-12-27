@@ -3,16 +3,18 @@
 use std::fmt;
 
 use abi::section::schema::{HTTP_RESPONSE, returned, roots};
-use borsh::schema::{BorshSchemaContainer, Declaration};
+use borsh::schema::Declaration;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::discover::Side;
-use crate::{Fault, declared_at, decode, encode, fits, shape, spelled, variant, variant_named};
+use crate::{
+    Fault, Schema, declared_at, decode, encode, fits, shape, spelled, variant, variant_named,
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Interface {
-    pub schema: BorshSchemaContainer,
+    pub schema: Schema,
     pub op: Declaration,
     pub query: Declaration,
     pub reply: Declaration,
@@ -23,7 +25,6 @@ pub struct Interface {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unreadable {
     NotBorsh,
-    Invalid,
     NoRoots,
     NoReturns,
 }
@@ -32,7 +33,6 @@ impl fmt::Display for Unreadable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Unreadable::NotBorsh => "is no borsh schema",
-            Unreadable::Invalid => "is no valid schema",
             Unreadable::NoRoots => "names no op, query and reply",
             Unreadable::NoReturns => "names what its ops return in no struct of them: declare a returns struct with one field per returning op",
         })
@@ -41,9 +41,7 @@ impl fmt::Display for Unreadable {
 
 impl Interface {
     pub fn read(section: &[u8]) -> Result<Interface, Unreadable> {
-        let schema: BorshSchemaContainer =
-            abi::decode(section).map_err(|_| Unreadable::NotBorsh)?;
-        schema.validate().map_err(|_| Unreadable::Invalid)?;
+        let schema = Schema::read(section).ok_or(Unreadable::NotBorsh)?;
         let named = roots(&schema).ok_or(Unreadable::NoRoots)?;
         let returns = match named.returns {
             Some(returns) => {

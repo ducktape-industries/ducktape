@@ -29,6 +29,10 @@ pub fn sections_of(
     schema: &borsh::schema::BorshSchemaContainer,
     tools: &Tools,
 ) -> Result<(Vec<u8>, Vec<u8>), String> {
+    // judged here, where it is written: who reads it reads one type at a time
+    schema
+        .validate()
+        .map_err(|why| format!("the schema is not valid: {why:?}"))?;
     let schema =
         borsh::to_vec(schema).map_err(|error| format!("the schema does not encode: {error}"))?;
     let interface = Interface::read(&schema).map_err(|why| format!("the schema {why}"))?;

@@ -3,7 +3,8 @@
 //! the words and inputs of the tools that answer them, so every harness says the same.
 use std::collections::BTreeMap;
 
-use borsh::schema::{BorshSchemaContainer, Declaration};
+use abi::section::schema::Types;
+use borsh::schema::Declaration;
 use serde_json::{Map, Value, json};
 
 use crate::decode::decode_editable;
@@ -383,12 +384,7 @@ pub fn unfold(
     Ok(Value::Object(answer))
 }
 
-fn respelled(
-    schema: &BorshSchemaContainer,
-    declaration: &str,
-    root: &str,
-    example: Value,
-) -> Value {
+fn respelled(schema: &dyn Types, declaration: &str, root: &str, example: Value) -> Value {
     let read = encode_packed(schema, declaration, root, &example)
         .and_then(|bytes| decode_editable(schema, declaration, root, &bytes));
     read.unwrap_or(example)

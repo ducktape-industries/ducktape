@@ -2,14 +2,15 @@
 //! each enum's first variant that holds no value of itself, one element where a list may hold one,
 //! zero, empty text and null.
 use abi::open;
-use borsh::schema::{BorshSchemaContainer, Declaration, Fields};
+use abi::section::schema::Types;
+use borsh::schema::{Declaration, Fields};
 use serde_json::{Map, Value, json};
 
 use super::{
     Fault, Kind, Length, MAX_DEPTH, Variants, kind, named, payload, spelled, unit_variant,
 };
 
-pub fn example<'s>(schema: &'s BorshSchemaContainer, declaration: &'s str) -> Result<Value, Fault> {
+pub fn example<'s>(schema: &'s dyn Types, declaration: &'s str) -> Result<Value, Fault> {
     let mut maker = Maker {
         schema,
         open: Vec::new(),
@@ -22,7 +23,7 @@ pub fn example<'s>(schema: &'s BorshSchemaContainer, declaration: &'s str) -> Re
 // Each variant of enum `declaration`, in the schema's order, with a working value of it; none for a
 // type that is no enum.
 pub fn examples<'s>(
-    schema: &'s BorshSchemaContainer,
+    schema: &'s dyn Types,
     declaration: &'s str,
 ) -> Result<Vec<(String, Value)>, Fault> {
     let Kind::Enum { variants, .. } = kind(schema, declaration)? else {
@@ -44,7 +45,7 @@ pub fn examples<'s>(
 // Variant `name` of enum `declaration` with a working value of it; none for a type that is no
 // enum or has no such variant.
 pub fn variant_example<'s>(
-    schema: &'s BorshSchemaContainer,
+    schema: &'s dyn Types,
     declaration: &'s str,
     name: &str,
 ) -> Result<Option<Value>, Fault> {
@@ -87,7 +88,7 @@ impl From<Fault> for Stop {
 }
 
 struct Maker<'s> {
-    schema: &'s BorshSchemaContainer,
+    schema: &'s dyn Types,
     open: Vec<&'s str>,
 }
 

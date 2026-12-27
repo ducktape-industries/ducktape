@@ -23,7 +23,7 @@ fn counter() -> Interface {
 #[test]
 fn a_section_reads_as_its_roots_and_what_each_op_returns() {
     let read = counter();
-    assert_eq!(read.schema, declared());
+    assert_eq!(read.schema.declaration(), declared().declaration());
     let roots = (read.op.as_str(), read.query.as_str(), read.reply.as_str());
     assert_eq!(roots, ("Op", "u8", "Option<u64>"));
     let returns = vec![

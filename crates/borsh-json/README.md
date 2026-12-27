@@ -11,7 +11,14 @@ reader's context holds no dump of them.
 
 A program is a stranger's, and so are its types and its bytes: `decode`, `encode`, `shape`,
 `example` and `declared_at` all stop at `MAX_DEPTH` values held in one another with
-`Fault::Deep`, so no reply or schema can use up its reader's stack.
+`Fault::Deep`, so no reply or schema can use up its reader's stack. Nor its memory: a list of
+what takes no bytes, whose count alone would say how long it is, is refused.
+
+A program names a thousand types and a value is made of a few, so an `Interface` holds its section's
+bytes and reads a type where a value first reaches it (`Schema`, one of abi's `Types`, as a whole
+`BorshSchemaContainer` is). What is wrong in a type is told by who reaches it: one the schema does not
+define or that does not read is `Fault::Undefined`, one borsh has no form for `Fault::Unsupported`. A
+whole schema is judged once, where it is written (`tools::sections_of`).
 
 What says nothing need not be written: `encode` takes an object without a field that is an option, a
 `Later` field, or a struct of nothing but such fields (a page request with no cursor and no limit),
