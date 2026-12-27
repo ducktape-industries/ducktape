@@ -2602,6 +2602,7 @@ fn a_node_asks_for_a_track_once_and_the_cache_crosses_to_it_but_not_to_a_next_su
         let bob = seated(&ledger, 12, 43);
         let carol = seated(&ledger, 13, 44);
         let dave = seated(&ledger, 14, 45);
+        let erin = seated(&ledger, 15, 46);
         ledger.grant("room", None, Grant::all());
         let first = node(context.child("first"), 1, ledger.clone());
         let second = node(context.child("second"), 2, ledger);
@@ -2635,6 +2636,15 @@ fn a_node_asks_for_a_track_once_and_the_cache_crosses_to_it_but_not_to_a_next_su
         // object 0.
         bob.subscribe(2, doc.clone(), Start::Next).await;
         alice.recv().await;
+
+        let (mut erin, _) = Client::open(&second, &erin).await;
+        erin.subscribe(1, doc.clone(), Start::Latest).await;
+        let (header, objects, complete) = erin.received_group().await;
+        assert_eq!(
+            (header.group, objects, complete),
+            (1, vec![b"cached".to_vec()], true),
+            "the replay comes after the answer, on its own stream: once erin has it, the cache does"
+        );
 
         // carol asks for the latest on the second node: its own cache, filled by the replay,
         // answers with the group the first node cached, and nothing crosses the lane for it.
