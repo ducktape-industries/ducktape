@@ -16,7 +16,7 @@ use crate::error::Result;
 use crate::iter::InternalIterator;
 use crate::manifest::RunMeta;
 use crate::memtable::Memtable;
-use crate::table::{Found, Table, TableIter, TableStats};
+use crate::table::{Blocks, Found, Stretch, Table, TableIter, TableStats};
 use crate::types::{cmp_ikey, SeqNo, ValueKind, MAX_SEQNO};
 use crate::vlog::VlogFileHandle;
 
@@ -126,7 +126,12 @@ impl Run {
     }
 
     pub fn iter(&self) -> RunIter {
-        RunIter::over(self.tables.clone())
+        RunIter {
+            tables: self.tables.clone(),
+            is_a_rewrite: false,
+            idx: 0,
+            ti: None,
+        }
     }
 
     pub fn meta(&self) -> RunMeta {
@@ -140,14 +145,16 @@ impl Run {
 /// Concatenating iterator over a run's fragments.
 pub(crate) struct RunIter {
     tables: Vec<Arc<TableHandle>>,
+    is_a_rewrite: bool,
     idx: usize,
     ti: Option<TableIter>,
 }
 
 impl RunIter {
-    pub fn over(tables: Vec<Arc<TableHandle>>) -> RunIter {
+    pub fn to_rewrite(tables: Vec<Arc<TableHandle>>) -> RunIter {
         RunIter {
             tables,
+            is_a_rewrite: true,
             idx: 0,
             ti: None,
         }
@@ -155,7 +162,11 @@ impl RunIter {
 
     fn load(&mut self, idx: usize) -> &mut TableIter {
         self.idx = idx;
-        self.ti = Some(self.tables[idx].table.iter());
+        let blocks = match self.is_a_rewrite {
+            true => Blocks::Rewritten(Stretch::default()),
+            false => Blocks::Cached,
+        };
+        self.ti = Some(self.tables[idx].table.iter(blocks));
         self.ti.as_mut().unwrap()
     }
 }

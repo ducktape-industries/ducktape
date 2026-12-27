@@ -12,7 +12,9 @@ pub(crate) mod builder;
 pub(crate) mod reader;
 
 pub(crate) use builder::TableBuilder;
-pub(crate) use reader::{Found, Table, TableIter};
+pub(crate) use reader::{Blocks, Found, Stretch, Table, TableIter};
+
+use std::borrow::Cow;
 
 use crate::coding::{crc32, Reader};
 use crate::error::{corrupt, Result};
@@ -38,6 +40,12 @@ pub(crate) struct BlockRef {
     pub off: u64,
     /// Stored length including the 5-byte trailer.
     pub len: u32,
+}
+
+impl BlockRef {
+    pub fn end(self) -> u64 {
+        self.off + u64::from(self.len)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -103,6 +111,15 @@ pub(crate) fn read_block_verified(file: &dyn DbFile, r: BlockRef) -> Result<Vec<
 }
 
 pub(crate) fn verified(mut buf: Vec<u8>) -> Result<Vec<u8>> {
+    let raw_len = match verified_payload(&buf)? {
+        Cow::Owned(unpacked) => return Ok(unpacked),
+        Cow::Borrowed(raw) => raw.len(),
+    };
+    buf.truncate(raw_len);
+    Ok(buf)
+}
+
+pub(crate) fn verified_payload(buf: &[u8]) -> Result<Cow<'_, [u8]>> {
     if buf.len() < BLOCK_TRAILER_LEN {
         return Err(corrupt("block shorter than trailer"));
     }
@@ -112,11 +129,9 @@ pub(crate) fn verified(mut buf: Vec<u8>) -> Result<Vec<u8>> {
         return Err(corrupt("block crc mismatch"));
     }
     match buf[payload_end - 1] {
-        CODEC_NONE => {
-            buf.truncate(payload_end - 1);
-            Ok(buf)
-        }
+        CODEC_NONE => Ok(Cow::Borrowed(&buf[..payload_end - 1])),
         CODEC_LZ4 => lz4_flex::block::decompress_size_prepended(&buf[..payload_end - 1])
+            .map(Cow::Owned)
             .map_err(|e| corrupt(format!("lz4 block decode: {e}"))),
         codec => Err(corrupt(format!("unsupported compression {codec}"))),
     }

@@ -3,9 +3,10 @@
 //! it needs is its step's, whatever the store holds, and a stop loses only the step it cuts off.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tracing::{debug, error, info};
 
@@ -69,29 +70,14 @@ impl Step {
             .iter()
             .filter(|run| job.sources.contains(&run.id))
             .collect();
-        let mut key_range: Option<(&[u8], &[u8])> = None;
-        for run in &sources {
-            let (Some(first), Some(last)) = (run.tables.first(), run.tables.last()) else {
-                continue;
-            };
-            let (min, max) = (
-                first.table.stats()?.min_ukey(),
-                last.table.stats()?.max_ukey(),
-            );
-            key_range = Some(match key_range {
-                Some((lo, hi)) => (lo.min(min), hi.max(max)),
-                None => (min, max),
-            });
-        }
-        let Some((lo, hi)) = key_range else {
+        let Some(span) = span_of(&sources)? else {
             return Ok(None);
         };
 
         let target_runs = &version.levels[job.target];
         let into = target_runs.iter().position(|run| run.id == job.into);
         let into_tables = into.map_or(&[][..], |at| &target_runs[at].tables);
-        let overlap_from = first_not_before(into_tables, |stats| stats.max_ukey() < lo)?;
-        let overlap_to = first_not_before(into_tables, |stats| stats.min_ukey() <= hi)?;
+        let overlap = overlapping(into_tables, span)?;
         let behind_into = into.map_or(job.behind_the_sources(target_runs), |at| at + 1);
         let older = target_runs[behind_into..]
             .iter()
@@ -111,8 +97,8 @@ impl Step {
         taken.push(Taken {
             level: job.target,
             run: job.into,
-            at: overlap_from,
-            tables: into_tables[overlap_from..overlap_to].to_vec(),
+            at: overlap.start,
+            tables: into_tables[overlap].to_vec(),
         });
         let step_bytes = step_bytes(&db.opts, &taken);
         let cut = keep_one_step(&mut taken, step_bytes)?;
@@ -131,6 +117,30 @@ impl Step {
         }
         Ok(false)
     }
+}
+
+fn span_of<'a>(runs: &[&'a Run]) -> Result<Option<(&'a [u8], &'a [u8])>> {
+    let mut span: Option<(&[u8], &[u8])> = None;
+    for &run in runs {
+        let (Some(first), Some(last)) = (run.tables.first(), run.tables.last()) else {
+            continue;
+        };
+        let (min, max) = (
+            first.table.stats()?.min_ukey(),
+            last.table.stats()?.max_ukey(),
+        );
+        span = Some(match span {
+            Some((lo, hi)) => (lo.min(min), hi.max(max)),
+            None => (min, max),
+        });
+    }
+    Ok(span)
+}
+
+fn overlapping(tables: &[Arc<TableHandle>], (first, last): (&[u8], &[u8])) -> Result<Range<usize>> {
+    let from = first_not_before(tables, |stats| stats.max_ukey() < first)?;
+    let to = first_not_before(tables, |stats| stats.min_ukey() <= last)?;
+    Ok(from..to)
 }
 
 fn step_bytes(opts: &Options, taken: &[Taken]) -> u64 {
@@ -242,6 +252,7 @@ struct RunningJob {
     installed: Installed,
     started: Instant,
     slices: u32,
+    worked: Duration,
 }
 
 /// What the installed steps of a job took in and wrote.
@@ -271,27 +282,24 @@ struct RunningStep {
 }
 
 /// The single compaction executor. Each level with runs to merge has one job, and the jobs take
-/// turns, a slice each.
+/// turns, a slice each. With `force` (`compact_all`) any two runs of a level merge, top down.
 struct Scheduler {
     running: Vec<RunningJob>,
     level_of_the_last_turn: Option<usize>,
-    /// `compact_all` semantics: merge on any >= 2 runs, top down, never deepen by budget.
     force: bool,
+}
+
+/// What the runs of a level call for.
+enum Due {
+    /// A rewrite of some of them.
+    Merge(Job),
+    /// A move of these, files untouched, into a new level below the bottom.
+    Deepen(Vec<Run>),
 }
 
 /// Levels can grow (deepening) but never past this: 16 tiers at any sane
 /// `tier_width` is more data than a single node stores.
 const MAX_DYNAMIC_LEVELS: usize = 16;
-
-/// Per-level byte budget for deepening decisions: the volume of one
-/// L0->L1 merge is the unit; each level down multiplies by `tier_width`.
-fn level_target_bytes(db: &DbInner, level: usize) -> u64 {
-    let unit = (db.opts.memtable_size as u64)
-        .saturating_mul(db.opts.l0_compaction_trigger as u64)
-        .max(1);
-    let width = db.opts.tier_width.max(2) as u64;
-    (0..level).fold(unit, |acc, _| acc.saturating_mul(width))
-}
 
 /// One pass of the maintenance loop; returns whether any work happened.
 pub(crate) fn maintenance_pass(db: &Arc<DbInner>) -> Result<bool> {
@@ -343,19 +351,15 @@ impl Scheduler {
     fn step(&mut self, db: &Arc<DbInner>) -> Result<bool> {
         let version = db.state.read().version.clone();
         let bottom = version.levels.len() - 1;
-        let the_bottom_is_a_target = self
-            .running
-            .iter()
-            .any(|running| running.job.target == bottom);
-        let deepens_now = self.is_to_deepen(db, &version) && !the_bottom_is_a_target;
-        if deepens_now {
-            install_deepen(db, bottom, &version.levels[bottom])?;
-            db.progress_signal.notify();
-            return Ok(true);
-        }
         for level in 0..=bottom {
-            if let Some(job) = self.due(db, &version, level) {
-                self.running.push(RunningJob::new(db, job)?);
+            match self.due(db, &version, level)? {
+                Some(Due::Merge(job)) => self.running.push(RunningJob::new(db, job)?),
+                Some(Due::Deepen(runs)) => {
+                    install_deepen(db, level, &runs)?;
+                    db.progress_signal.notify();
+                    return Ok(true);
+                }
+                None => {}
             }
             let deeper_levels_wait = self.force && self.running_at(level).is_some();
             if deeper_levels_wait {
@@ -392,56 +396,84 @@ impl Scheduler {
             .any(|running| running.job.into == run.id)
     }
 
-    /// Whether the bottom's runs move into a level below it before any of them merge: a one-level
-    /// tree with runs to merge grows a real L1, and normal maintenance deepens a bottom past its
-    /// byte budget.
-    fn is_to_deepen(&self, db: &DbInner, version: &Version) -> bool {
-        let bottom = version.levels.len() - 1;
-        let runs = &version.levels[bottom];
-        let bytes: u64 = runs.iter().map(Run::size).sum();
-        let is_one_level_with_work = bottom == 0 && runs.len() >= 2;
-        let is_over_budget = !self.force && bytes > level_target_bytes(db, bottom);
-        let may_grow = version.levels.len() < MAX_DYNAMIC_LEVELS && !runs.is_empty();
-        may_grow && (is_one_level_with_work || is_over_budget)
-    }
-
-    /// The job a level with none is due: all the runs of a full tier, or the bottom's run next to
-    /// its base. A run a job still fills belongs to neither.
-    fn due(&self, db: &DbInner, version: &Version, level: usize) -> Option<Job> {
+    fn due(&self, db: &DbInner, version: &Version, level: usize) -> Result<Option<Due>> {
         if self.running_at(level).is_some() {
-            return None;
+            return Ok(None);
         }
-        let whole: Vec<u64> = version.levels[level]
+        let not_being_filled: Vec<&Run> = version.levels[level]
             .iter()
             .filter(|run| !self.is_being_filled(run))
-            .map(|run| run.id)
             .collect();
         let is_the_bottom = level + 1 == version.levels.len();
         if is_the_bottom {
-            if self.is_to_deepen(db, version) {
-                return None;
-            }
-            let [.., next_to_the_base, base] = whole[..] else {
-                return None;
-            };
-            return Some(Job {
-                level,
-                target: level,
-                sources: vec![next_to_the_base],
-                into: base,
-            });
+            return self.due_at_the_bottom(db, level, &not_being_filled);
         }
         let merges_at = match (self.force, level) {
             (true, _) => 2,
             (false, 0) => db.opts.l0_compaction_trigger,
             (false, _) => db.opts.tier_width,
         };
-        (whole.len() >= merges_at).then(|| Job {
-            level,
-            target: level + 1,
-            sources: whole,
-            into: db.alloc_file_id(),
+        let is_a_full_tier = not_being_filled.len() >= merges_at;
+        Ok(is_a_full_tier.then(|| {
+            Due::Merge(Job {
+                level,
+                target: level + 1,
+                sources: not_being_filled.iter().map(|run| run.id).collect(),
+                into: db.alloc_file_id(),
+            })
+        }))
+    }
+
+    fn due_at_the_bottom(&self, db: &DbInner, level: usize, runs: &[&Run]) -> Result<Option<Due>> {
+        let Some((&base, above @ [_, ..])) = runs.split_last() else {
+            return Ok(None);
+        };
+        let is_the_only_level = level == 0;
+        if is_the_only_level {
+            return Ok(Some(Due::Deepen(runs.iter().copied().cloned().collect())));
+        }
+        let width = db.opts.tier_width.max(2);
+        let base_takes_them_in = self.force || bring_enough(above, base, width as u64)?;
+        let is_a_full_tier = above.len() >= width;
+        let may_deepen = level + 1 < MAX_DYNAMIC_LEVELS;
+        Ok(match (base_takes_them_in, is_a_full_tier, may_deepen) {
+            (true, ..) | (false, true, false) => Some(Due::Merge(Job {
+                level,
+                target: level,
+                sources: above.iter().map(|run| run.id).collect(),
+                into: base.id,
+            })),
+            (false, true, true) => Some(Due::Deepen(vec![base.clone()])),
+            (false, false, _) => None,
         })
+    }
+}
+
+fn bring_enough(above: &[&Run], base: &Run, width: u64) -> Result<bool> {
+    let Some(span) = span_of(above)? else {
+        return Ok(true);
+    };
+    let rewritten = Held::by(&base.tables[overlapping(&base.tables, span)?])?;
+    let brought = Held::by(above.iter().flat_map(|run| &run.tables))?;
+    Ok(rewritten.bytes <= brought.bytes.saturating_mul(width)
+        || rewritten.rows <= brought.rows.saturating_mul(width))
+}
+
+/// What some tables hold.
+#[derive(Default)]
+struct Held {
+    bytes: u64,
+    rows: u64,
+}
+
+impl Held {
+    fn by<'a>(tables: impl IntoIterator<Item = &'a Arc<TableHandle>>) -> Result<Held> {
+        let mut held = Held::default();
+        for table in tables {
+            held.bytes += table.size;
+            held.rows += table.table.stats()?.entries;
+        }
+        Ok(held)
     }
 }
 
@@ -453,22 +485,16 @@ impl RunningJob {
             installed: Installed::default(),
             started: Instant::now(),
             slices: 0,
+            worked: Duration::ZERO,
         })
     }
 
     fn run_slice(&mut self, db: &Arc<DbInner>) -> Result<bool> {
-        let Some(mut step) = self.step.take() else {
-            return Ok(true);
-        };
+        let slice_began = Instant::now();
+        let is_done = self.merge_slice_and_is_done(db)?;
         self.slices += 1;
-        if !step.merge_slice_and_is_read_out(db)? {
-            self.step = Some(step);
-            return Ok(false);
-        }
-        step.install(db, &self.job, &mut self.installed)?;
-        db.progress_signal.notify();
-        self.step = RunningStep::next(db, &self.job)?;
-        if self.step.is_some() {
+        self.worked += slice_began.elapsed();
+        if !is_done {
             return Ok(false);
         }
         info!(
@@ -485,10 +511,25 @@ impl RunningJob {
             carried_bytes = self.installed.carried_bytes,
             discard_bytes = self.installed.discard_bytes,
             slices = self.slices,
+            worked_ms = self.worked.as_millis() as u64,
             elapsed_ms = self.started.elapsed().as_millis() as u64,
             "compacted"
         );
         Ok(true)
+    }
+
+    fn merge_slice_and_is_done(&mut self, db: &Arc<DbInner>) -> Result<bool> {
+        let Some(mut step) = self.step.take() else {
+            return Ok(true);
+        };
+        if !step.merge_slice_and_is_read_out(db)? {
+            self.step = Some(step);
+            return Ok(false);
+        }
+        step.install(db, &self.job, &mut self.installed)?;
+        db.progress_signal.notify();
+        self.step = RunningStep::next(db, &self.job)?;
+        Ok(self.step.is_none())
     }
 }
 
@@ -500,7 +541,9 @@ impl RunningStep {
         let taken = &step.taken_from_sources_then_into;
         let children: Vec<Box<dyn InternalIterator>> = taken
             .iter()
-            .map(|run| Box::new(RunIter::over(run.tables.clone())) as Box<dyn InternalIterator>)
+            .map(|run| {
+                Box::new(RunIter::to_rewrite(run.tables.clone())) as Box<dyn InternalIterator>
+            })
             .collect();
         let past_the_cut = taken.iter().map(|_| Written::default()).collect();
         let mut merge = MergeIterator::new(children, false);
@@ -543,7 +586,9 @@ impl RunningStep {
             }
             if new_user_key {
                 self.end_the_key(db)?;
-                self.cur_ukey = ikey_ukey(self.merge.ikey()).to_vec();
+                self.cur_ukey.clear();
+                self.cur_ukey
+                    .extend_from_slice(ikey_ukey(self.merge.ikey()));
                 self.have_key = true;
             }
             let seq = ikey_seqno(self.merge.ikey());
@@ -629,7 +674,10 @@ fn bytes_of(tables: &[Arc<TableHandle>]) -> u64 {
 #[cfg(test)]
 fn due_at(db: &Arc<DbInner>, level: usize) -> Option<Job> {
     let version = db.state.read().version.clone();
-    Scheduler::new(false).due(db, &version, level)
+    match Scheduler::new(false).due(db, &version, level).unwrap()? {
+        Due::Merge(job) => Some(job),
+        Due::Deepen(_) => None,
+    }
 }
 
 #[cfg(test)]
@@ -639,7 +687,6 @@ fn run_job(db: &Arc<DbInner>, job: Job) -> Result<()> {
     Ok(())
 }
 
-/// Move the bottom's runs, files untouched, into a level created below it.
 fn install_deepen(db: &Arc<DbInner>, level: usize, inputs: &[Run]) -> Result<()> {
     let started = Instant::now();
     let input_ids: Vec<u64> = inputs.iter().map(|r| r.id).collect();
@@ -1759,40 +1806,6 @@ mod shape_tests {
         assert_eq!(db.get(b"k").unwrap(), None, "resurrected after reopen");
     }
 
-    /// A bottom level past its byte budget grows a NEW level instead of
-    /// being rewritten in place forever; the deeper manifest reopens fine
-    /// even though it exceeds Options::max_levels.
-    #[test]
-    fn bottom_overflow_deepens_the_tree() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = crate::Db::open(dir.path(), tiny_opts()).unwrap();
-        // unit = 32KiB * 2 = 64KiB; level-1 budget = 128KiB. Write ~2MiB.
-        let val = vec![7u8; 1000];
-        for i in 0..2000u32 {
-            db.put(format!("deep/{i:06}"), val.clone()).unwrap();
-        }
-        db.flush().unwrap();
-        // let maintenance chew until quiet
-        for _ in 0..200 {
-            if !maintenance_pass(&db.inner).unwrap() {
-                break;
-            }
-        }
-        let depth = db.inner.state.read().version.levels.len();
-        assert!(depth > 2, "bottom overflow must deepen: depth={depth}");
-
-        for i in (0..2000u32).step_by(97) {
-            assert!(db.get(format!("deep/{i:06}").as_bytes()).unwrap().is_some());
-        }
-        drop(db);
-        // reopen: manifest is deeper than Options::max_levels
-        let db = crate::Db::open(dir.path(), tiny_opts()).unwrap();
-        assert!(db.inner.state.read().version.levels.len() > 2);
-        for i in (0..2000u32).step_by(97) {
-            assert!(db.get(format!("deep/{i:06}").as_bytes()).unwrap().is_some());
-        }
-    }
-
     /// A newer bottom run disjoint from most of the base must splice: base
     /// tables outside the overlap survive by identity (no rewrite).
     #[test]
@@ -1857,9 +1870,6 @@ mod shape_tests {
         );
     }
 
-    /// VERIFICATION REPRO: a BottomSplice (front + base only, older = [])
-    /// must not drop a front-run tombstone whose key a MIDDLE bottom run
-    /// still shadows. Steps jobs by hand under compaction_mu.
     #[test]
     fn bottom_splice_must_not_resurrect_deleted_keys() {
         let dir = tempfile::tempdir().unwrap();
@@ -1875,9 +1885,8 @@ mod shape_tests {
             s.version.levels[last].len()
         };
 
-        // Step A: base run B at the bottom (holds put k@v0 among a..z).
-        for i in 0..26u8 {
-            db.put(vec![b'a' + i], vec![0u8; 16]).unwrap();
+        for key in ["a", "k", "z"] {
+            db.put(key, vec![0u8; 16]).unwrap();
         }
         db.flush().unwrap();
         db.put("zz", vec![0u8; 16]).unwrap();
@@ -1886,7 +1895,6 @@ mod shape_tests {
         run_job(&inner, job).unwrap();
         assert_eq!(bottom_len(&inner), 1, "bottom = [B]");
 
-        // Step B: middle run M with put k = "resurrected".
         db.put("k", b"resurrected".to_vec()).unwrap();
         db.flush().unwrap();
         db.put("zz", vec![1u8; 16]).unwrap();
@@ -1895,7 +1903,6 @@ mod shape_tests {
         run_job(&inner, job).unwrap();
         assert_eq!(bottom_len(&inner), 2, "bottom = [M, B]");
 
-        // Step C: front run F with delete k, so the bottom reaches 3 runs.
         db.delete("k").unwrap();
         db.flush().unwrap();
         db.put("zz", vec![2u8; 16]).unwrap();
@@ -1905,7 +1912,6 @@ mod shape_tests {
         assert_eq!(bottom_len(&inner), 3, "bottom = [F(del k), M(put k), B]");
         assert_eq!(db.get(b"k").unwrap(), None, "delete visible pre-splice");
 
-        // Step D: the incremental splice merges F + B's overlap only.
         let job = due_at(&inner, 1).expect("bottom splice");
         assert_eq!(job.kind(), "bottom-splice");
         let step = Step::next(&inner, &job).unwrap().unwrap();
@@ -1944,12 +1950,15 @@ mod step_tests {
 
     const FILE: u64 = 16 << 10;
     const ROOM_FOR_ONE_STEP: u64 = 5 * FILE;
+    const A_TRIGGER_THREAD_READS_THE_STORE_TOO: bool = false;
 
     type Contents = BTreeMap<Vec<u8>, Vec<u8>>;
+    type Replace = fn(&crate::Db, u32);
 
     fn opts() -> Options {
         Options {
             sync: SyncMode::Never,
+            wasm_enabled: A_TRIGGER_THREAD_READS_THE_STORE_TOO,
             memtable_size: 64 << 20,
             block_size: 1 << 10,
             l0_compaction_trigger: 2,
@@ -1991,7 +2000,7 @@ mod step_tests {
     }
 
     fn most_a_job_grew_the_store(db: &crate::Db, dir: &Path) -> u64 {
-        let mut scheduler = Scheduler::new(false);
+        let mut scheduler = Scheduler::new(true);
         let mut when_the_job_began = table_bytes(dir);
         let mut most = 0;
         while scheduler.step(&db.inner).unwrap() {
@@ -2086,7 +2095,7 @@ mod step_tests {
         db.flush().unwrap();
         let written = contents(&db);
 
-        let mut scheduler = Scheduler::new(false);
+        let mut scheduler = Scheduler::new(true);
         let mut seen = installs(&db);
         let mut stops_that_kept_a_table = 0;
         while scheduler.step(&db.inner).unwrap() {
@@ -2108,6 +2117,152 @@ mod step_tests {
             stops_that_kept_a_table > 3,
             "{stops_that_kept_a_table} stops kept part of the bottom merge"
         );
+    }
+
+    fn with_a_base_of(keys: u32, dir: &Path) -> crate::Db {
+        let db = crate::Db::open(dir, opts()).unwrap();
+        flush_every(&db, keys, 0, 2, 1);
+        flush_every(&db, keys, 1, 2, 1);
+        db.compact_all().unwrap();
+        db
+    }
+
+    fn runs_of_each_level(db: &crate::Db) -> Vec<usize> {
+        let version = db.inner.state.read().version.clone();
+        version.levels.iter().map(Vec::len).collect()
+    }
+
+    fn sizes_of_the_tables(db: &crate::Db) -> BTreeMap<u64, u64> {
+        let version = db.inner.state.read().version.clone();
+        let tables = version.levels.iter().flatten().flat_map(|run| &run.tables);
+        tables.map(|table| (table.id, table.size)).collect()
+    }
+
+    #[test]
+    fn what_merging_writes_follows_what_comes_in_and_not_what_the_store_holds() {
+        for keys in [4_000, 32_000] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = with_a_base_of(keys, dir.path());
+            let _hold = db.inner.compaction_mu.lock();
+            let mut seen = sizes_of_the_tables(&db);
+            let mut new_tables = || -> u64 {
+                let now = sizes_of_the_tables(&db);
+                let new = now.iter().filter(|(id, _)| !seen.contains_key(*id));
+                let bytes = new.map(|(_, size)| size).sum();
+                seen.extend(now);
+                bytes
+            };
+            let (mut came_in, mut written) = (0, 0);
+            for flush in 0..32 {
+                flush_every(&db, keys, flush, keys as usize / 80, 2);
+                came_in += new_tables();
+                let mut scheduler = Scheduler::new(false);
+                while scheduler.step(&db.inner).unwrap() {
+                    written += new_tables();
+                }
+            }
+            let once_a_level = runs_of_each_level(&db).len() as u64;
+            let of_the_base = db.inner.opts.tier_width as u64;
+            let written_back_past_the_cuts = came_in * (once_a_level + of_the_base) / 2;
+            let most = came_in * (once_a_level + of_the_base) + written_back_past_the_cuts;
+            assert!(
+                written <= most,
+                "over {keys} keys, {came_in} bytes came in and merging wrote {written}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_full_tier_too_light_for_its_base_merges_first_and_the_base_keeps_its_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = with_a_base_of(4_000, dir.path());
+        let hold = db.inner.compaction_mu.lock();
+        let base = bottom_tables(&db);
+        assert_eq!(runs_of_each_level(&db), [0, 1]);
+
+        let flush_two = |values: [u8; 2]| {
+            for value in values {
+                flush_every(&db, 4_000, value.into(), 1_000, value);
+            }
+            let mut scheduler = Scheduler::new(false);
+            while scheduler.step(&db.inner).unwrap() {}
+        };
+        flush_two([2, 3]);
+        assert_eq!(runs_of_each_level(&db), [0, 2], "one run waits above");
+        flush_two([4, 5]);
+        assert_eq!(runs_of_each_level(&db), [0, 0, 2], "the two are one run");
+        assert!(bottom_tables(&db).ends_with(&base));
+
+        let written = contents(&db);
+        assert_eq!(written.len(), 4_000);
+        for value in 2..=5u8 {
+            assert_eq!(written[&key(value.into())], vec![value; 100]);
+        }
+        drop(hold);
+        drop(db);
+        let db = crate::Db::open(dir.path(), opts()).unwrap();
+        assert_eq!(runs_of_each_level(&db), [0, 0, 2]);
+        assert_eq!(contents(&db), written);
+        db.compact_all().unwrap();
+        assert_eq!(runs_of_each_level(&db), [0, 0, 1]);
+        assert_eq!(contents(&db), written);
+    }
+
+    fn held_by_the_store(db: &crate::Db) -> Held {
+        let version = db.inner.state.read().version.clone();
+        let runs = version.levels.iter().flatten();
+        Held::by(runs.flat_map(|run| &run.tables)).unwrap()
+    }
+
+    #[test]
+    fn rows_deleted_or_made_small_leave_the_base_however_light_what_replaces_them() {
+        let delete = |db: &crate::Db, i: u32| db.delete(key(i)).unwrap();
+        let make_small = |db: &crate::Db, i: u32| db.put(key(i), vec![1]).unwrap();
+        let ways: [(Replace, u64); 2] = [(delete, 0), (make_small, 4_000)];
+        for (replace, rows_left) in ways {
+            let dir = tempfile::tempdir().unwrap();
+            let db = with_a_base_of(4_000, dir.path());
+            let _hold = db.inner.compaction_mu.lock();
+            let base = held_by_the_store(&db);
+            for half in 0..2 {
+                (half..4_000).step_by(2).for_each(|i| replace(&db, i));
+                db.flush().unwrap();
+            }
+            let came_in = held_by_the_store(&db).bytes - base.bytes;
+            let is_light = came_in * db.inner.opts.tier_width as u64 <= base.bytes / 2;
+            assert!(is_light, "{came_in} bytes over {}", base.bytes);
+
+            let mut scheduler = Scheduler::new(false);
+            while scheduler.step(&db.inner).unwrap() {}
+            assert_eq!(held_by_the_store(&db).rows, rows_left);
+            assert_eq!(contents(&db).len() as u64, rows_left);
+        }
+    }
+
+    #[test]
+    fn what_a_stop_left_of_a_bottom_merge_is_still_due() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = with_a_base_of(4_000, dir.path());
+        let _hold = db.inner.compaction_mu.lock();
+        flush_every(&db, 4_000, 0, 3, 2);
+        flush_every(&db, 4_000, 1, 3, 3);
+        run_job(&db.inner, due_at(&db.inner, 0).unwrap()).unwrap();
+
+        let mut merge = RunningJob::new(&db.inner, due_at(&db.inner, 1).unwrap()).unwrap();
+        let mut stops = 0;
+        while !merge.run_slice(&db.inner).unwrap() {
+            let version = db.inner.state.read().version.clone();
+            let [above, base] = version.levels[1].as_slice() else {
+                panic!("the run above goes away with the merge's last step");
+            };
+            let more_than_one_step_is_left = above.tables.len() > 2 * db.inner.opts.tier_width;
+            if more_than_one_step_is_left {
+                let due = due_at(&db.inner, 1).expect("the rest of the merge");
+                assert_eq!((due.sources, due.into), (vec![above.id], base.id));
+                stops += 1;
+            }
+        }
+        assert!(stops > 0);
     }
 
     fn work_of_the_next_rewrite(db: &crate::Db, flushes_after_a_slice: usize) -> (u32, u64, u64) {
@@ -2151,6 +2306,23 @@ mod step_tests {
             }
             scheduler.step(&db.inner).unwrap();
         }
+    }
+
+    #[test]
+    fn a_merge_leaves_the_block_cache_to_the_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::Db::open(dir.path(), opts()).unwrap();
+        {
+            let _hold = db.inner.compaction_mu.lock();
+            for value in 1..=3 {
+                flush_every(&db, 2_000, 0, 1, value);
+            }
+        }
+        let lookups_before_the_merge = db.inner.cache.hit_rate();
+        db.compact_all().unwrap();
+        assert_eq!(db.inner.cache.hit_rate(), lookups_before_the_merge);
+        assert_eq!(db.get(&key(7)).unwrap(), Some(vec![3; 100]));
+        assert_ne!(db.inner.cache.hit_rate(), lookups_before_the_merge);
     }
 
     #[test]
@@ -2338,7 +2510,7 @@ mod step_tests {
         let tables = version.levels.iter().flatten().flat_map(|run| &run.tables);
         let mut entries = 0;
         for table in tables {
-            let mut of_the_table = RunIter::over(vec![table.clone()]);
+            let mut of_the_table = RunIter::to_rewrite(vec![table.clone()]);
             of_the_table.seek_to_first().unwrap();
             while of_the_table.valid() {
                 entries += 1;
@@ -2451,7 +2623,7 @@ mod step_tests {
                     seen = installs(&db);
                 }
             }
-            let every_level_merged_at_once = most_jobs_at_once == options.max_levels;
+            let every_level_merged_at_once = most_jobs_at_once >= options.max_levels;
             assert!(installs_a_round == every_install || every_level_merged_at_once);
             held.clear();
             drop(scheduler);

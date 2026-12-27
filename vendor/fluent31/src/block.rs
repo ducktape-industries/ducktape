@@ -4,6 +4,7 @@
 //! Payload layout:
 //! `([iklen varint][rlen varint][ikey][repr])*  [u32 entry_off]* [u32 count]`
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use crate::coding::{put_u32, put_uvarint, Reader};
@@ -85,6 +86,11 @@ impl Block {
 
     /// (internal_key, repr) of entry `i`.
     pub fn entry(&self, i: usize) -> Result<(&[u8], &[u8])> {
+        let entry = self.place_of(i)?;
+        Ok((&self.data[entry.ikey], &self.data[entry.repr]))
+    }
+
+    fn place_of(&self, i: usize) -> Result<Entry> {
         debug_assert!(i < self.count);
         let off = self.entry_off(i);
         if off >= self.entries_end {
@@ -98,9 +104,13 @@ impl Block {
             // not a panic in the trailer arithmetic
             return Err(corrupt("internal key shorter than trailer"));
         }
-        let ikey = r.bytes(iklen)?;
-        let repr = r.bytes(rlen)?;
-        Ok((ikey, repr))
+        r.bytes(iklen)?;
+        r.bytes(rlen)?;
+        let end = self.entries_end - r.remaining();
+        Ok(Entry {
+            ikey: end - rlen - iklen..end - rlen,
+            repr: end - rlen..end,
+        })
     }
 
     /// Index of the first entry with `ikey >= target` (== count when none).
@@ -119,38 +129,49 @@ impl Block {
     }
 }
 
+/// Where an entry's key and value lie in its block's payload.
+#[derive(Default)]
+struct Entry {
+    ikey: Range<usize>,
+    repr: Range<usize>,
+}
+
 /// Iterator over one block; position is an index into the offset array.
 pub(crate) struct BlockIter {
     block: Arc<Block>,
     /// `count` means invalid.
     pos: usize,
+    here: Entry,
 }
 
 impl BlockIter {
     pub fn new(block: Arc<Block>) -> Self {
         let pos = block.count(); // start invalid
-        BlockIter { block, pos }
+        let here = Entry::default();
+        BlockIter { block, pos, here }
+    }
+
+    fn stand_at(&mut self, pos: usize) -> Result<()> {
+        self.here = match pos < self.block.count() {
+            true => self.block.place_of(pos)?,
+            false => Entry::default(),
+        };
+        self.pos = pos;
+        Ok(())
     }
 }
 
 impl InternalIterator for BlockIter {
     fn seek_to_first(&mut self) -> Result<()> {
-        self.pos = 0;
-        Ok(())
+        self.stand_at(0)
     }
 
     fn seek_to_last(&mut self) -> Result<()> {
-        self.pos = if self.block.count() == 0 {
-            0
-        } else {
-            self.block.count() - 1
-        };
-        Ok(())
+        self.stand_at(self.block.count().saturating_sub(1))
     }
 
     fn seek(&mut self, ikey: &[u8]) -> Result<()> {
-        self.pos = self.block.lower_bound(ikey)?;
-        Ok(())
+        self.stand_at(self.block.lower_bound(ikey)?)
     }
 
     fn seek_for_prev(&mut self, ikey: &[u8]) -> Result<()> {
@@ -161,12 +182,10 @@ impl InternalIterator for BlockIter {
         if lb < self.block.count() {
             let (k, _) = self.block.entry(lb)?;
             if cmp_ikey(k, ikey) == std::cmp::Ordering::Equal {
-                self.pos = lb;
-                return Ok(());
+                return self.stand_at(lb);
             }
         }
-        self.pos = if lb == 0 { self.block.count() } else { lb - 1 };
-        Ok(())
+        self.stand_at(if lb == 0 { self.block.count() } else { lb - 1 })
     }
 
     fn valid(&self) -> bool {
@@ -175,26 +194,25 @@ impl InternalIterator for BlockIter {
 
     fn next(&mut self) -> Result<()> {
         debug_assert!(self.valid());
-        self.pos += 1;
-        Ok(())
+        self.stand_at(self.pos + 1)
     }
 
     fn prev(&mut self) -> Result<()> {
         debug_assert!(self.valid());
-        self.pos = if self.pos == 0 {
-            self.block.count()
-        } else {
-            self.pos - 1
-        };
-        Ok(())
+        self.stand_at(match self.pos {
+            0 => self.block.count(),
+            pos => pos - 1,
+        })
     }
 
     fn ikey(&self) -> &[u8] {
-        self.block.entry(self.pos).expect("validated entry").0
+        debug_assert!(self.valid());
+        &self.block.data[self.here.ikey.clone()]
     }
 
     fn value(&self) -> &[u8] {
-        self.block.entry(self.pos).expect("validated entry").1
+        debug_assert!(self.valid());
+        &self.block.data[self.here.repr.clone()]
     }
 }
 
@@ -246,6 +264,21 @@ mod tests {
         assert_eq!(crate::types::ikey_ukey(it.ikey()), b"a");
         it.prev().unwrap();
         assert!(!it.valid());
+    }
+
+    #[test]
+    fn an_entry_that_does_not_read_is_an_error_of_the_step_onto_it() {
+        let mut b = BlockBuilder::default();
+        b.add(&make_ikey(b"a", 1, ValueKind::Put), b"v");
+        b.add(&make_ikey(b"b", 1, ValueKind::Put), b"v");
+        let mut payload = b.finish();
+        let length_of_the_second_key = 2 + b"a".len() + crate::types::TRAILER_LEN + b"v".len();
+        payload[length_of_the_second_key] = 100;
+        let mut it = BlockIter::new(Arc::new(Block::new(Arc::new(payload)).unwrap()));
+        it.seek_to_first().unwrap();
+        assert_eq!(crate::types::ikey_ukey(it.ikey()), b"a");
+        assert!(it.next().is_err());
+        assert!(it.seek_to_last().is_err());
     }
 
     #[test]

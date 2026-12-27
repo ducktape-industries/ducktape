@@ -1,11 +1,13 @@
 //! SSTable reader: an open reads nothing; the key range, then the index and
 //! bloom, are read, verified and pinned the first time a read needs them; data
-//! blocks go through the shared block cache.
+//! blocks go through the shared block cache, except those a rewrite reads.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
-use super::{read_block_verified, verified, BlockRef, Footer, TableStats, FOOTER_LEN};
+use super::{
+    read_block_verified, verified, verified_payload, BlockRef, Footer, TableStats, FOOTER_LEN,
+};
 use crate::block::{Block, BlockIter};
 use crate::bloom;
 use crate::cache::BlockCache;
@@ -294,17 +296,59 @@ impl Table {
             .collect()
     }
 
-    pub fn iter(self: &Arc<Self>) -> TableIter {
+    pub fn iter(self: &Arc<Self>, blocks: Blocks) -> TableIter {
         TableIter {
             t: self.clone(),
+            blocks,
             idx: 0,
             bi: None,
         }
+    }
+
+    fn stretch_from(&self, idx: usize) -> Result<Stretch> {
+        let index = &self.pinned()?.index;
+        let first = index.block(idx);
+        let end = (idx + 1..index.len())
+            .map(|at| index.block(at).end())
+            .take_while(|end| *end <= first.off + STRETCH_BYTES)
+            .last()
+            .unwrap_or(first.end());
+        let mut stored = vec![0u8; (end - first.off) as usize];
+        self.file.read_exact_at(first.off, &mut stored)?;
+        Ok(Stretch {
+            off: first.off,
+            stored,
+        })
+    }
+}
+
+/// Where an iterator takes a table's blocks from.
+pub(crate) enum Blocks {
+    /// The shared cache, which keeps each block it had to read.
+    Cached,
+    /// The file, past the cache: a rewrite reads each block once.
+    Rewritten(Stretch),
+}
+
+/// Blocks that lie next to each other in a table's file, read together.
+#[derive(Default)]
+pub(crate) struct Stretch {
+    off: u64,
+    stored: Vec<u8>,
+}
+
+const STRETCH_BYTES: u64 = 256 << 10;
+
+impl Stretch {
+    fn stored_block(&self, r: BlockRef) -> Option<&[u8]> {
+        let from = r.off.checked_sub(self.off)? as usize;
+        self.stored.get(from..from + r.len as usize)
     }
 }
 
 pub(crate) struct TableIter {
     t: Arc<Table>,
+    blocks: Blocks,
     idx: usize,
     bi: Option<BlockIter>,
 }
@@ -312,8 +356,24 @@ pub(crate) struct TableIter {
 impl TableIter {
     fn load(&mut self, idx: usize) -> Result<()> {
         self.idx = idx;
-        self.bi = Some(BlockIter::new(self.t.load_block(idx)?));
+        self.bi = Some(BlockIter::new(self.block(idx)?));
         Ok(())
+    }
+
+    fn block(&mut self, idx: usize) -> Result<Arc<Block>> {
+        let stretch = match &mut self.blocks {
+            Blocks::Cached => return self.t.load_block(idx),
+            Blocks::Rewritten(stretch) => stretch,
+        };
+        let wanted = self.t.pinned()?.index.block(idx);
+        if stretch.stored_block(wanted).is_none() {
+            *stretch = self.t.stretch_from(idx)?;
+        }
+        let stored = stretch
+            .stored_block(wanted)
+            .ok_or_else(|| corrupt("block beyond the stretch read for it"))?;
+        let payload = verified_payload(stored)?.into_owned();
+        Ok(Arc::new(Block::new(Arc::new(payload))?))
     }
 
     fn invalidate(&mut self) {
@@ -528,6 +588,57 @@ mod tests {
         assert!(t.get(b"key00010", 5).unwrap().is_none());
     }
 
+    fn entries(mut it: TableIter) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut out = Vec::new();
+        it.seek_to_first().unwrap();
+        while it.valid() {
+            out.push((it.ikey().to_vec(), it.value().to_vec()));
+            it.next().unwrap();
+        }
+        out
+    }
+
+    #[test]
+    fn a_rewrite_reads_every_entry_of_several_stretches_and_asks_the_cache_for_none() {
+        let keys: Vec<Vec<u8>> = (0..9_000u64)
+            .map(|n| format!("key{n:06}").into_bytes())
+            .collect();
+        let values: Vec<Vec<u8>> = (0..9_000u64)
+            .map(|n| {
+                n.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                    .to_le_bytes()
+                    .repeat(12)
+            })
+            .collect();
+        let refs: Vec<(&[u8], u64, ValueKind, &[u8])> = keys
+            .iter()
+            .zip(&values)
+            .map(|(k, v)| (k.as_slice(), 1, ValueKind::Put, v.as_slice()))
+            .collect();
+        for compression in [Compression::None, Compression::Lz4] {
+            let (_dir, t, size) = build_table_sized(&refs, 1 << 10, compression);
+            assert!(size > 2 * STRETCH_BYTES || compression == Compression::Lz4);
+            let read = entries(t.iter(Blocks::Rewritten(Stretch::default())));
+            assert_eq!(t.cache.hit_rate(), (0, 0));
+            assert_eq!(read.len(), refs.len());
+            assert_eq!(read, entries(t.iter(Blocks::Cached)));
+        }
+    }
+
+    #[test]
+    fn a_block_larger_than_a_stretch_is_read_whole() {
+        let value = vec![7u8; 2 * STRETCH_BYTES as usize];
+        let refs: Vec<(&[u8], u64, ValueKind, &[u8])> = vec![
+            (b"a", 1, ValueKind::Put, &value),
+            (b"b", 1, ValueKind::Put, b"small"),
+            (b"c", 1, ValueKind::Put, &value),
+        ];
+        let (_dir, t) = build_table(&refs, 256);
+        let read = entries(t.iter(Blocks::Rewritten(Stretch::default())));
+        assert_eq!(read, entries(t.iter(Blocks::Cached)));
+        assert_eq!(read.len(), 3);
+    }
+
     #[test]
     fn table_iter_forward_reverse_and_seeks() {
         let data = many();
@@ -537,7 +648,7 @@ mod tests {
             .collect();
         let (_dir, t) = build_table(&refs, 256);
 
-        let mut it = t.iter();
+        let mut it = t.iter(Blocks::Cached);
         it.seek_to_first().unwrap();
         let mut n = 0;
         let mut prev: Option<Vec<u8>> = None;
@@ -634,7 +745,7 @@ mod tests {
         }
         assert!(lz4.get(b"key99999x", MAX_SEQNO).unwrap().is_none());
 
-        let mut it = lz4.iter();
+        let mut it = lz4.iter(Blocks::Cached);
         it.seek_to_first().unwrap();
         let mut n = 0;
         while it.valid() {

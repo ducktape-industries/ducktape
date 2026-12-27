@@ -38,6 +38,7 @@ pub(crate) trait InternalIterator: Send {
 pub(crate) struct MergeIterator {
     children: Vec<Box<dyn InternalIterator>>,
     cur: Option<usize>,
+    first_of_the_others: Option<usize>,
     reverse: bool,
 }
 
@@ -46,6 +47,7 @@ impl MergeIterator {
         MergeIterator {
             children,
             cur: None,
+            first_of_the_others: None,
             reverse,
         }
     }
@@ -55,29 +57,37 @@ impl MergeIterator {
     }
 
     fn pick(&mut self) {
-        let mut best: Option<usize> = None;
-        for (i, c) in self.children.iter().enumerate() {
-            if !c.valid() {
-                continue;
-            }
-            best = match best {
-                None => Some(i),
-                Some(b) => {
-                    let ord = crate::types::cmp_ikey(c.ikey(), self.children[b].ikey());
-                    let better = if self.reverse {
-                        ord == std::cmp::Ordering::Greater
-                    } else {
-                        ord == std::cmp::Ordering::Less
-                    };
-                    if better {
-                        Some(i)
-                    } else {
-                        Some(b)
-                    }
-                }
-            };
+        self.cur = self.first_but(None);
+        self.first_of_the_others = self.first_but(self.cur);
+    }
+
+    fn pick_after_moving(&mut self, moved: usize) {
+        let is_still_first = self.children[moved].valid()
+            && self
+                .first_of_the_others
+                .is_none_or(|other| self.goes_before(moved, other));
+        if !is_still_first {
+            self.cur = self.first_of_the_others;
+            self.first_of_the_others = self.first_but(self.cur);
         }
-        self.cur = best;
+    }
+
+    fn first_but(&self, left_out: Option<usize>) -> Option<usize> {
+        (0..self.children.len())
+            .filter(|at| Some(*at) != left_out && self.children[*at].valid())
+            .reduce(|first, at| match self.goes_before(at, first) {
+                true => at,
+                false => first,
+            })
+    }
+
+    fn goes_before(&self, one: usize, other: usize) -> bool {
+        let by_key = crate::types::cmp_ikey(self.children[one].ikey(), self.children[other].ikey());
+        let by_key = match self.reverse {
+            true => by_key.reverse(),
+            false => by_key,
+        };
+        by_key.then(one.cmp(&other)).is_lt()
     }
 }
 
@@ -126,7 +136,7 @@ impl InternalIterator for MergeIterator {
         debug_assert!(!self.reverse);
         let i = self.cur.expect("valid");
         self.children[i].next()?;
-        self.pick();
+        self.pick_after_moving(i);
         Ok(())
     }
 
@@ -134,7 +144,7 @@ impl InternalIterator for MergeIterator {
         debug_assert!(self.reverse);
         let i = self.cur.expect("valid");
         self.children[i].prev()?;
-        self.pick();
+        self.pick_after_moving(i);
         Ok(())
     }
 
@@ -576,6 +586,66 @@ mod tests {
             rev.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>(),
             vec![b"c".to_vec(), b"b".to_vec()]
         );
+    }
+
+    #[test]
+    fn a_merge_goes_through_its_children_in_order_whichever_ends_first() {
+        for children in 1..6u64 {
+            let mut state = children;
+            let mut dice = move || {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                state >> 33
+            };
+            let mut all: Vec<Vec<u8>> = Vec::new();
+            let mut each = vec![Vec::new(); children as usize];
+            for seq in 1..400 {
+                let key = format!("{:03}", dice() % 200);
+                let stretches_of_one_child = seq / 40;
+                let child = match dice() % 3 {
+                    0 => dice() % children,
+                    _ => stretches_of_one_child % children,
+                };
+                all.push(make_ikey(key.as_bytes(), seq, ValueKind::Put));
+                each[child as usize].push((key, seq));
+            }
+            let tables: Vec<Arc<Memtable>> = each
+                .iter()
+                .map(|entries| {
+                    let entries: Vec<_> = entries
+                        .iter()
+                        .map(|(key, seq)| (key.as_bytes(), *seq, ValueKind::Put, &b"v"[..]))
+                        .collect();
+                    mt(&entries)
+                })
+                .collect();
+            let merge = |reverse| {
+                let children = tables
+                    .iter()
+                    .map(|table| Box::new(table.iter()) as Box<dyn InternalIterator>)
+                    .collect();
+                MergeIterator::new(children, reverse)
+            };
+            all.sort_by(|a, b| crate::types::cmp_ikey(a, b));
+
+            let (mut forward, mut read) = (merge(false), Vec::new());
+            forward.seek_to_first().unwrap();
+            while forward.valid() {
+                read.push(forward.ikey().to_vec());
+                forward.next().unwrap();
+            }
+            assert_eq!(read, all);
+
+            let (mut backward, mut read) = (merge(true), Vec::new());
+            backward.seek_to_last().unwrap();
+            while backward.valid() {
+                read.push(backward.ikey().to_vec());
+                backward.prev().unwrap();
+            }
+            read.reverse();
+            assert_eq!(read, all);
+        }
     }
 
     #[test]

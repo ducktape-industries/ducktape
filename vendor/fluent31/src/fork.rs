@@ -29,7 +29,7 @@ use crate::iter::{InternalIterator, MergeIterator};
 use crate::manifest::{self, ManifestData, RunMeta};
 use crate::table::TableBuilder;
 use crate::types::{ikey_kind, ikey_seqno, ikey_ukey, SeqNo, ValueKind};
-use crate::version::ReadView;
+use crate::version::{ReadView, RunIter};
 
 #[derive(Debug, Clone)]
 pub struct ForkInfo {
@@ -325,7 +325,7 @@ fn write_snapshot_run(
     let children: Vec<Box<dyn InternalIterator>> = view
         .version
         .runs_newest_first()
-        .map(|r| Box::new(r.iter()) as Box<dyn InternalIterator>)
+        .map(|r| Box::new(RunIter::to_rewrite(r.tables.clone())) as Box<dyn InternalIterator>)
         .collect();
     let mut merge = MergeIterator::new(children, false);
     merge.seek_to_first()?;

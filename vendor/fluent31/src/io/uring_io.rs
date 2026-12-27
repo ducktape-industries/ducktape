@@ -7,11 +7,11 @@
 //!
 //! - single positioned reads, appends and fsyncs use plain syscalls (pread /
 //!   pwrite / fdatasync are as fast as uring for single ops and never contend);
-//! - `read_many` — compaction readahead, scan block prefetch, batched vlog
-//!   value resolution, the blocks of a many-key lookup — grabs a ring from a small pool and submits the whole
-//!   batch in one `io_uring_enter`, reaping all completions before releasing
-//!   the ring. Each ring serves exactly one batch at a time, so no dispatcher
-//!   is needed and batches from different threads proceed in parallel.
+//! - `read_many` — batched vlog value resolution, the blocks of a many-key
+//!   lookup — grabs a ring from a small pool and submits the whole batch in
+//!   one `io_uring_enter`, reaping all completions before releasing the ring.
+//!   Each ring serves exactly one batch at a time, so no dispatcher is needed
+//!   and batches from different threads proceed in parallel.
 
 use std::fs::File;
 use std::os::fd::AsRawFd;

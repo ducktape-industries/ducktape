@@ -27,7 +27,6 @@ pub(crate) struct TableBuilder {
     wrote_compressed: bool,
 
     key_hashes: Vec<u64>,
-    last_hashed_ukey: Vec<u8>,
 
     stats: TableStats,
     vlog_reach: VlogReach,
@@ -51,7 +50,6 @@ impl TableBuilder {
             offset: 0,
             wrote_compressed: false,
             key_hashes: Vec::new(),
-            last_hashed_ukey: Vec::new(),
             stats: TableStats {
                 min_seq: u64::MAX,
                 ..Default::default()
@@ -83,11 +81,17 @@ impl TableBuilder {
                 || crate::types::cmp_ikey(&self.stats.last_ikey, ikey) == std::cmp::Ordering::Less,
             "keys must be added in strictly increasing internal-key order"
         );
+        let ukey = ikey_ukey(ikey);
+        let is_a_new_key = !self.started || self.last_ukey() != ukey;
+        if is_a_new_key {
+            self.key_hashes.push(bloom::hash64(ukey));
+        }
         if !self.started {
             self.stats.first_ikey = ikey.to_vec();
             self.started = true;
         }
-        self.stats.last_ikey = ikey.to_vec();
+        self.stats.last_ikey.clear();
+        self.stats.last_ikey.extend_from_slice(ikey);
         self.stats.entries += 1;
         match ikey_kind(ikey)? {
             ValueKind::Delete => self.stats.tombstones += 1,
@@ -100,12 +104,6 @@ impl TableBuilder {
         let seq = ikey_seqno(ikey);
         self.stats.min_seq = self.stats.min_seq.min(seq);
         self.stats.max_seq = self.stats.max_seq.max(seq);
-
-        let ukey = ikey_ukey(ikey);
-        if self.key_hashes.is_empty() || self.last_hashed_ukey != ukey {
-            self.key_hashes.push(bloom::hash64(ukey));
-            self.last_hashed_ukey = ukey.to_vec();
-        }
 
         self.block.add(ikey, repr);
         if self.block.size_estimate() >= self.block_size {

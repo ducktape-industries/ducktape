@@ -86,7 +86,6 @@ pub struct Options {
     pub l0_compaction_trigger: usize,
     /// Runs per level (tier width) that trigger a merge to the next level.
     pub tier_width: usize,
-    /// Total number of levels; the last is kept as a single leveled run.
     pub max_levels: usize,
     /// L0 run count at which writers stall until compaction catches up.
     pub l0_stall_trigger: usize,
