@@ -2367,7 +2367,9 @@ The top level says where the node is reached, what it logs and which CPUs
 its block threads run on. With `block_cpus` set (a Linux CPU list such as
 `0-5` or `0-3,8`), `ducktape run` pins its first thread to those CPUs before
 the block runtime starts, so every thread that orders, applies and stores
-blocks inherits them. The RPC runtime, the blob store's tidy thread and the
+blocks inherits them. Applying the blocks has one of those threads to itself,
+so a vote or a link's answer is never left on a thread that is busy with a
+block. The RPC runtime, the blob store's tidy thread and the
 node's open take every other CPU the process may use: the open reads the
 state's commitments, the blob store and the programs' code side by side, and
 every thread it starts, the state store's own among them, stays there. Fence the same CPUs off from everything else on the host (a cpuset,
@@ -3855,7 +3857,10 @@ The program in the blobs role records the put as a numbered bundle. Every
 member gathers every bundle over halo. A validator gathering a bundle not yet
 held asks the member that relayed the put first, the one node that holds it
 then; everything else, a resident's gathering and a block's read, asks the
-validators first, then that member, then the residents. A validator that holds
+validators first, then that member, then the residents. The node that took the
+uploads copies the blobs a block's bundles name into its store on one thread,
+however many they are, and syncs them a segment (16 MiB) at a time, so a large
+bundle takes no more threads from the blocks than a small one. A validator that holds
 every blob of a bundle, each checked against its id and declared kind, signs
 a receipt with its node key as the last of them lands, without waiting for the
 next block, and says it again at each block until one has it. Once two thirds of

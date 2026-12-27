@@ -53,7 +53,7 @@ use crate::source;
 use crate::transport;
 use crate::turns::{Keys, Turns};
 use crate::view::{Current, Facts, View, Views};
-use crate::writer::{Command, Inbox, Writer};
+use crate::writer::{self, Command, Inbox, Writer};
 use crate::{Client, Context, Daemon, Endpoint, Error, Logs, Result};
 use crate::{Descriptor, DescriptorChain as _, Founding, Workspace};
 use bringing::{Bringing, Hearing, Raced};
@@ -1311,7 +1311,7 @@ async fn start<E: Context>(
     let fills = watch::Sender::new(true);
     let may_fill = fills.subscribe();
     let streams = Arc::<crate::fill::Streams>::default();
-    let pump = context.child("pump").spawn({
+    let pump = writer::own_thread(&context).spawn({
         let writing = Writing {
             daemon: daemon.clone(),
             node,

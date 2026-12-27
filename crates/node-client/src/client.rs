@@ -1046,6 +1046,7 @@ impl Client {
             (None, _) => return Err(Ws::Url(UrlError::UnsupportedUrlScheme)),
         };
         let stream = tokio::net::TcpStream::connect((host, port)).await?;
+        stream.set_nodelay(true)?;
         if let Some(keepalive) = self.keepalive {
             socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive.tcp())?;
         }

@@ -26,6 +26,7 @@ use bytes::Bytes;
 use futures::{Sink, Stream};
 use http_body::{Body as _, Frame, SizeHint};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
 
 use crate::{Connections, Held, Kept, Moving};
 
@@ -163,19 +164,24 @@ pub trait Door: Send + 'static {
     fn accept(&mut self) -> impl Future<Output = (Self::Io, Caller)> + Send;
 }
 
-/// A socket of this computer's own: each connection to it is a stranger's until it proves more.
+/// A socket of this computer's own: each connection to it is a stranger's until it proves more, and
+/// sends what is written to it at once. An answer often goes out as its head and then its body; held
+/// back until the asker says it has the head, the body would come 40 ms late.
 pub struct Port<L> {
     pub listener: L,
     pub connections: Arc<Connections>,
 }
 
-impl<L: Listener<Addr = SocketAddr>> Door for Port<L> {
-    type Io = L::Io;
+impl<L: Listener<Io = TcpStream, Addr = SocketAddr>> Door for Port<L> {
+    type Io = TcpStream;
 
     /// Lets those the one before made room for close first, so no burst opens files past the room.
-    async fn accept(&mut self) -> (L::Io, Caller) {
+    async fn accept(&mut self) -> (TcpStream, Caller) {
         tokio::task::yield_now().await;
         let (stream, peer) = self.listener.accept().await;
+        if let Err(error) = stream.set_nodelay(true) {
+            tracing::debug!(target: "ducktape::http", %error, "a connection keeps nagle");
+        }
         (stream, Caller::of(self.connections.open(1), Some(peer)))
     }
 }

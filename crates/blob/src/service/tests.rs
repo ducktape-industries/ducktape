@@ -1393,6 +1393,50 @@ fn a_staged_upload_its_bundle_names_lands_and_is_owed_while_every_gatherer_is_he
     });
 }
 
+/// Every gatherer is held by a blob no member gives, so what is counted is the block's adopter alone.
+#[test]
+fn the_uploads_a_block_names_are_adopted_by_one_thread_and_synced_once() {
+    runtime::Runner::default().start(|context| async move {
+        let (holder, holder_seat) = member(&context.child("holder"), 1);
+        let (asker, asker_seat) = member(&context.child("asker"), 2);
+        for halo in [&holder, &asker] {
+            halo.seat(vec![holder_seat.clone(), asker_seat.clone()]);
+        }
+        let lane = holder
+            .plane()
+            .streams(LANE, Config::default().backlog.get())
+            .unwrap();
+        let fetched = tempfile::tempdir().unwrap();
+        let one_gatherer = Config {
+            gatherers: std::num::NonZeroUsize::MIN,
+            ..Config::default()
+        };
+        let store = Blobs::open(fetched.path()).unwrap();
+        let service = Service::start(asker, store, Vec::new(), one_gatherer).unwrap();
+        let (_, held_back, _) = put_of(&["no member gives this"]);
+        service.applied(1, &bundle_written(1, held_back)).unwrap();
+        let unanswered = lane.accept().await.unwrap();
+        let bodies: Vec<String> = (0..64).map(|n| format!("file chunk {n}")).collect();
+        let bodies: Vec<&str> = bodies.iter().map(String::as_str).collect();
+        let (_, staged, body) = put_of(&bodies);
+        service
+            .stage(&staged, &mut body.as_slice(), u64::MAX)
+            .await
+            .unwrap();
+        let mut landed = service.landed();
+        let before = service.store().syncs();
+        let mut bundles = bundle_written(2, staged[..40].to_vec());
+        bundles.extend(bundle_written(3, staged[24..].to_vec()));
+        service.applied(2, &bundles).unwrap();
+        landed.wait_for(|landed| *landed == 64).await.unwrap();
+        assert_eq!(service.store().syncs() - before, 1);
+        for entry in &staged {
+            assert!(service.store().has(&entry.id).unwrap());
+        }
+        drop(unanswered);
+    });
+}
+
 /// A block committed a state that names none of the released blobs, and the sweep ended.
 fn swept_of(service: &Service, tidier: &Tidier, height: u64) {
     let retention = service.store().retention();

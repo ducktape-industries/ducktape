@@ -329,6 +329,8 @@ struct Shared {
     room: Mutex<Option<u64>>,
     #[cfg(test)]
     asking: Mutex<Option<mpsc::SyncSender<()>>>,
+    #[cfg(test)]
+    syncs: AtomicU64,
 }
 
 #[cfg(any(test, feature = "testkit"))]
@@ -459,6 +461,8 @@ impl Blobs {
             room: Mutex::default(),
             #[cfg(test)]
             asking: Mutex::default(),
+            #[cfg(test)]
+            syncs: AtomicU64::new(0),
         });
         open.retain(|_, last| last.closed.get().is_none());
         let opened = Opened {
@@ -574,6 +578,12 @@ impl Blobs {
     #[cfg(any(test, feature = "testkit"))]
     pub fn gate_unmarks(&self) -> CopyGate {
         armed(&self.shared.unmark_gate)
+    }
+
+    /// How often this store has synced what it wrote.
+    #[cfg(test)]
+    pub(crate) fn syncs(&self) -> u64 {
+        self.shared.syncs.load(Ordering::Relaxed)
     }
 
     /// The store takes the disk to have this room left from here on.
@@ -1080,6 +1090,8 @@ impl Blobs {
     }
 
     fn flush_dirty(&self, flush: Flush) -> Result<()> {
+        #[cfg(test)]
+        self.shared.syncs.fetch_add(1, Ordering::Relaxed);
         let synced = synced_files(&flush.files, flush.made(), &self.dir().join(SEGMENTS));
         if let Err(error) = synced {
             flush.put_back();
@@ -1750,25 +1762,33 @@ impl Blobs {
     }
 
     pub(crate) fn copy_in(&self, id: &BlobId, from: &Path) -> Result<()> {
+        self.copy_in_unsynced(id, from)?;
+        self.sync_copied()
+    }
+
+    /// Copies a blob in and answers its bytes, which are on no disk before `sync_copied`.
+    pub(crate) fn copy_in_unsynced(&self, id: &BlobId, from: &Path) -> Result<u64> {
+        let len = fs::metadata(from)?.len();
         if self.sound(id)? {
             self.log().undoom(id)?;
-            self.sync(Writer::Block)?;
-        } else {
-            let len = fs::metadata(from)?.len();
-            let over = len > self.shared.sizes.segment;
-            match over {
-                true => {
-                    let partial = self.framed_partial(*id, fs::File::open(from)?, len)?;
-                    self.publish_framed(&mut self.log(), *id, &partial)?;
-                }
-                false => {
-                    let record = segments::record(*id, &fs::read(from)?, self.shared.sizes.frame)?;
-                    self.log().log(&record)?;
-                    self.sync(Writer::Block)?;
-                }
+            return Ok(len);
+        }
+        let over = len > self.shared.sizes.segment;
+        match over {
+            true => {
+                let partial = self.framed_partial(*id, fs::File::open(from)?, len)?;
+                self.publish_framed(&mut self.log(), *id, &partial)?;
+            }
+            false => {
+                let record = segments::record(*id, &fs::read(from)?, self.shared.sizes.frame)?;
+                self.log().log(&record)?;
             }
         }
-        Ok(())
+        Ok(len)
+    }
+
+    pub(crate) fn sync_copied(&self) -> Result<()> {
+        self.sync(Writer::Block)
     }
 }
 

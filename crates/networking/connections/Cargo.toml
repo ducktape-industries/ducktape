@@ -5,7 +5,7 @@ version.workspace = true
 license.workspace = true
 
 [features]
-http = ["dep:axum", "dep:futures", "dep:http-body"]
+http = ["dep:axum", "dep:futures", "dep:http-body", "tokio/net"]
 
 [dependencies]
 axum = { version = "0.8", features = ["ws"], optional = true }

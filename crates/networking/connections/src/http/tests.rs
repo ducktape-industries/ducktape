@@ -6,7 +6,7 @@ use axum::routing::{get, post};
 use futures::{SinkExt as _, StreamExt as _};
 use http_body_util::BodyExt as _;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 use super::*;
@@ -214,4 +214,17 @@ async fn a_connection_let_go_ends_its_request_and_its_socket() {
     let _ = stopped.read_to_end(&mut rest).await;
     assert!(rest.is_empty());
     served.holding(|_, files| files == 0).await;
+}
+
+#[tokio::test]
+async fn a_connection_sends_a_body_without_waiting_for_word_of_its_head() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    let mut port = Port {
+        listener,
+        connections: Arc::default(),
+    };
+    let _asker = TcpStream::connect(at).await.unwrap();
+    let (stream, _) = port.accept().await;
+    assert!(stream.nodelay().unwrap());
 }

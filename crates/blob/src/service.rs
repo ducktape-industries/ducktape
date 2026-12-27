@@ -18,7 +18,7 @@ use tokio::task::{AbortHandle, JoinSet};
 
 use crate::contract::storage::{COPIES, Page, STANDINGS, STORAGES, STOWING};
 use crate::contract::{Bundle, Entry, Op, bundle_of};
-use crate::{Blobs, Error, Named, names, size_of};
+use crate::{Blobs, Error, Named, SEGMENT_BYTES, names, size_of};
 
 mod bundles;
 mod fetching;
@@ -358,9 +358,7 @@ impl Service {
                 at: watch::Sender::new(0),
             },
         });
-        for (n, bundle) in bundles {
-            inner.record(n, bundle);
-        }
+        inner.record_all(bundles);
         let listed = inner.store.unsettled().listed();
         inner.state().looked = listed.looked;
         inner.state().touched.extend(listed.numbers);
@@ -403,6 +401,7 @@ impl Service {
         height: u64,
         writes: &BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     ) -> crate::Result<Vec<Due>> {
+        let mut bundles = Vec::new();
         for (key, value) in writes {
             let Some(n) = bundle_of(key) else {
                 continue;
@@ -414,8 +413,9 @@ impl Service {
             let Ok(bundle) = abi::decode::<Bundle>(bytes) else {
                 continue;
             };
-            self.inner.record(n, bundle);
+            bundles.push((n, bundle));
         }
+        self.inner.record_all(bundles);
         let wrote = |row: &[u8]| writes.keys().any(|key| key.starts_with(row));
         let rule_changed = wrote(STORAGES) || wrote(COPIES);
         let page_stowed = wrote(STOWING);
@@ -440,9 +440,7 @@ impl Service {
     pub fn readopted(&self, height: u64, bundles: Vec<(u64, Bundle)>) -> crate::Result<Vec<Due>> {
         let recorded: BTreeSet<u64> = bundles.iter().map(|(n, _)| *n).collect();
         self.inner.state().keep_only(&recorded);
-        for (n, bundle) in bundles {
-            self.inner.record(n, bundle);
-        }
+        self.inner.record_all(bundles);
         self.settled(height)
     }
 
@@ -451,9 +449,7 @@ impl Service {
     }
 
     pub fn look(&self, n: u64, bundle: Option<Bundle>) {
-        if let Some(bundle) = bundle {
-            self.inner.record(n, bundle);
-        }
+        self.inner.record_all(bundle.map(|bundle| (n, bundle)));
         self.inner.state().looked = Some(n);
     }
 
@@ -993,6 +989,16 @@ fn adopt_unlocked(
     copy: impl FnOnce(&Path) -> bool,
 ) -> bool {
     let _turn = adopting.begin(*id);
+    copy_staged(store, staged_uploads, id, copy)
+}
+
+/// Whether a blob is held once whoever has its turn copied in what is staged for it, if anything is.
+fn copy_staged(
+    store: &Blobs,
+    staged_uploads: &Mutex<Uploads>,
+    id: &BlobId,
+    copy: impl FnOnce(&Path) -> bool,
+) -> bool {
     if matches!(store.has(id), Ok(true)) {
         return true;
     }
@@ -1161,7 +1167,7 @@ impl Inner {
             .entry(id)
             .or_default()
             .insert(upload, staged);
-        self.adopt_for_its_want(id);
+        self.adopt_for_their_wants(BTreeSet::from([id]));
         let fetch_due = self.state().wanted.staged(&id);
         if fetch_due {
             self.work.notify_waiters();
@@ -1207,7 +1213,22 @@ impl Inner {
         self.unstaged.at.send_replace(height);
     }
 
-    fn record(self: &Arc<Self>, n: u64, bundle: Bundle) {
+    /// Records the bundles a block names and adopts what is staged of them all, on one thread.
+    fn record_all(self: &Arc<Self>, bundles: impl IntoIterator<Item = (u64, Bundle)>) {
+        let mut bundles = bundles.into_iter().peekable();
+        if bundles.peek().is_none() {
+            return;
+        }
+        let mut staged = BTreeSet::new();
+        for (n, bundle) in bundles {
+            staged.extend(self.record(n, bundle));
+        }
+        self.adopt_for_their_wants(staged);
+        self.work.notify_waiters();
+    }
+
+    /// Answers the blobs it lacks that are staged here.
+    fn record(&self, n: u64, bundle: Bundle) -> Vec<BlobId> {
         // A bundle recorded again (a receipt added, its custody held) names the same blobs:
         // what it lacks is known, so the store is not asked again.
         let known = self.state().lacking(n, &bundle);
@@ -1238,10 +1259,7 @@ impl Inner {
         state.wanted.named(&named);
         drop(state);
         self.look_again(&absent);
-        for id in self.staged_among(&absent_ids) {
-            self.adopt_for_its_want(id);
-        }
-        self.work.notify_waiters();
+        self.staged_among(&absent_ids)
     }
 
     /// A landing tells only the bundles that await its blob by then, so one between a bundle's look
@@ -1275,27 +1293,63 @@ impl Inner {
             .collect()
     }
 
-    fn adopt_for_its_want(self: &Arc<Self>, id: BlobId) {
-        let wanting = self.take_want(&id);
-        let unwanted = wanting == Wanting::Unwanted;
-        if unwanted {
+    /// Adopts what is staged for ids off the block thread, on one thread however many they are: what a
+    /// block names never decides how many threads run beside it, on the CPUs its own threads have.
+    fn adopt_for_their_wants(self: &Arc<Self>, ids: BTreeSet<BlobId>) {
+        let wanting: BTreeMap<BlobId, Wanting> = {
+            let mut state = self.state();
+            let taken = ids.into_iter().map(|id| (id, state.wanted.adopt(&id)));
+            taken
+                .filter(|(_, wanting)| *wanting != Wanting::Unwanted)
+                .collect()
+        };
+        if wanting.is_empty() {
             return;
         }
         let inner = self.clone();
-        tokio::task::spawn_blocking(move || inner.adopt_wanted(&id, wanting));
+        tokio::task::spawn_blocking(move || inner.adopt_wanted(&wanting));
     }
 
-    fn take_want(&self, id: &BlobId) -> Wanting {
-        self.state().wanted.adopt(id)
-    }
-
-    fn adopt_wanted(&self, id: &BlobId, wanting: Wanting) {
-        let held = self.adopt_staged(id) && matches!(self.store.has(id), Ok(true));
-        match held {
-            true => self.landed_staged(id),
-            false => self.unadopted(id, wanting),
+    fn adopt_wanted(&self, wanting: &BTreeMap<BlobId, Wanting>) {
+        let mut left = wanting.iter().peekable();
+        while left.peek().is_some() {
+            for (id, wanting, adopted) in self.adopt_page(&mut left) {
+                let held = adopted && matches!(self.store.has(id), Ok(true));
+                match held {
+                    true => self.landed_staged(id),
+                    false => self.unadopted(id, wanting),
+                }
+            }
+            self.work.notify_waiters();
         }
-        self.work.notify_waiters();
+    }
+
+    /// Adopts from ids a segment of bytes, or what is left, and syncs those together: a sync also writes
+    /// whatever else is unsynced, so one for each blob would write a bundle over and over, and one for all of
+    /// a large bundle would leave the block beside it that much to sync. Each keeps its turn until the sync,
+    /// and all come in the order of their ids, so no two adopters wait for each other.
+    fn adopt_page<'a>(
+        &self,
+        ids: &mut impl Iterator<Item = (&'a BlobId, &'a Wanting)>,
+    ) -> Vec<(&'a BlobId, Wanting, bool)> {
+        let mut turns = Vec::new();
+        let mut page = Vec::new();
+        let mut unsynced = 0;
+        while unsynced < SEGMENT_BYTES
+            && let Some((id, wanting)) = ids.next()
+        {
+            turns.push(self.adopting.begin(*id));
+            let copied = copy_staged(&self.store, &self.staged_uploads, id, |staged| {
+                let copied = self.store.copy_in_unsynced(id, staged);
+                unsynced += copied.as_ref().copied().unwrap_or(0);
+                copied.is_ok()
+            });
+            page.push((id, *wanting, copied));
+        }
+        let synced = unsynced == 0 || self.store.sync_copied().is_ok();
+        page.into_iter()
+            .map(|(id, wanting, copied)| (id, wanting, copied && synced))
+            .collect()
     }
 
     fn unadopted(&self, id: &BlobId, wanting: Wanting) {
