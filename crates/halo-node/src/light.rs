@@ -1,6 +1,6 @@
 //! A light node's trust: one epoch's validator set, moved by each epoch close its node proves and
-//! kept in the workspace, and the rows it reads through its node: taken as told unless `[light]
-//! verify` is set, and then each checked under that trust, so it believes no node it asks.
+//! kept in the workspace, and the rows it reads through its node: taken as told unless `[light] verify`
+//! has it check each write it is shown. That one is the row's last, or a row absent, is the node's word.
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;

@@ -4845,10 +4845,12 @@ A light node is a workspace whose `halo-node.toml` or `node.toml` holds `[light]
 (the network's `network` name, its `epoch_length`, an `epoch` and that epoch's
 `validators` as hex keys) and `verify`, false unless set. It reads the network
 through the one node it was given (`--node`, or a halo's member), and by default
-it takes each row as that node tells it. With `verify = true` it believes that
-node about nothing: it checks every row against the close roots the validators
-finalized, and refuses one that does not check. That read waits for the next
-epoch close, so it is slower. Either way it keeps its trust in the workspace's
+it takes each row as that node tells it. With `verify = true` it checks every
+write that node shows it against the roots the validators finalized, and refuses
+one that does not check. That shows the network wrote it, and no more: that the
+write is the row's last, and that a row the node calls absent is, stay that
+node's word. Such a read waits for a block that settles a height at or past the
+one it reads at, so it is slower. Either way it keeps its trust in the workspace's
 `light.trust` and moves it on at each epoch close the node proves: a block that
 more than a third of the set it trusts finalized. Where the newest close does not
 link to that set, it goes on by the walk above.

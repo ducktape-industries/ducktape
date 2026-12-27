@@ -1,8 +1,9 @@
 //! A light client of a ducktape network: it trusts one epoch's validators, takes a later block that
 //! settles an earlier height, with its finalization and validator set, and checks the rows a node
-//! proves under the roots that block settles, so a reader need not believe the node it asks. Hashes
-//! and signatures are checked by whoever runs it: a program asks its host, a process computes. It
-//! also makes a network's id from what the network says it was founded with.
+//! proves under the roots that block settles, so no node makes up a write; which write is a row's
+//! last, and that a row is absent, it takes on the node's word. Hashes and signatures are checked by
+//! whoever runs it: a program asks its host, a process computes. It also makes a network's id from
+//! what the network says it was founded with.
 use abi::ProgramRoot;
 use abi::protocol::Beginning;
 pub use abi::prove::{CertificateKind, Header, NETWORK, StateProof};
