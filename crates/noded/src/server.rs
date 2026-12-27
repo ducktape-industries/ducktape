@@ -1498,6 +1498,9 @@ async fn put<E: Context>(
         Err(unput) => return unput.reply(),
     };
     let _staging = caller.held().keeps_files(1);
+    let _gathering = caller
+        .held()
+        .keeps(blob::service::most_gathered(&put.entries));
     let staged = match ctx
         .blobs()
         .stage(&put.entries, &mut body, put.last_landing)
@@ -1666,6 +1669,9 @@ async fn put_part<E: Context>(
         }
     };
     let _staging = caller.held().keeps_files(1);
+    let _gathering = caller
+        .held()
+        .keeps(blob::service::most_gathered(&put.entries));
     let parted = ctx
         .blobs()
         .stage_part(put.id, &put.entries, from, &mut body, put.last_landing)

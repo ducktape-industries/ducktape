@@ -316,6 +316,21 @@ fn a_part_ends_at_the_last_entry_it_holds_whole_or_at_the_slice_when_an_entry_ou
 }
 
 #[tokio::test]
+async fn a_put_reads_its_file_a_piece_at_a_time() {
+    use futures::TryStreamExt as _;
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("sent");
+    let piece = blob::PIECE_BYTES as usize;
+    let bytes: Vec<u8> = (0..2 * piece + 9).map(|n| (n % 251) as u8).collect();
+    std::fs::write(&path, &bytes).unwrap();
+    let span = file_span(path, 5, bytes.len() as u64).await.unwrap();
+    let read: Vec<bytes::Bytes> = span.try_collect().await.unwrap();
+    let sizes: Vec<usize> = read.iter().map(bytes::Bytes::len).collect();
+    assert_eq!(sizes, [piece, piece, 4]);
+    assert_eq!(read.concat(), bytes[5..]);
+}
+
+#[tokio::test]
 async fn a_socket_carries_its_read_pass_in_its_handshake_header_and_never_in_its_url() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let peer = listener.local_addr().unwrap();

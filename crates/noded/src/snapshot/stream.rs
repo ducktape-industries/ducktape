@@ -131,21 +131,12 @@ struct Reading {
 
 async fn opened(path: PathBuf, from: u64, len: u64) -> io::Result<Reading> {
     let mut file = tokio::fs::File::open(&path).await?;
-    let unit = io_unit(&file.metadata().await?)?;
     file.seek(io::SeekFrom::Start(from)).await?;
     let left = len - from;
     Ok(Reading {
-        read: ReaderStream::with_capacity(file.take(left), unit),
+        read: ReaderStream::with_capacity(file.take(left), blob::PIECE_BYTES as usize),
         left,
     })
-}
-
-fn io_unit(metadata: &std::fs::Metadata) -> io::Result<usize> {
-    use std::os::unix::fs::MetadataExt as _;
-    usize::try_from(metadata.blksize())
-        .ok()
-        .filter(|unit| *unit > 0)
-        .ok_or_else(|| io::Error::other("the filesystem names no I/O size for a snapshot file"))
 }
 
 async fn read(reading: Option<Reading>) -> Option<(io::Result<Bytes>, Option<Reading>)> {
@@ -294,11 +285,18 @@ impl Fetch {
             if let Some(head) = self.taken().await? {
                 return Ok(head);
             }
-            match answer.next().await {
-                Some(Ok(bytes)) => self.held.extend_from_slice(&bytes),
-                Some(Err(error)) => return Err(error),
-                None => return Err(protocol("the snapshot's answer ended before its end")),
+            let broken_off = match answer.next().await {
+                Some(Ok(bytes)) => {
+                    self.held.extend_from_slice(&bytes);
+                    continue;
+                }
+                Some(Err(error)) => error,
+                None => protocol("the snapshot's answer ended before its end"),
+            };
+            if let Some(writing) = &mut self.writing {
+                writing.write(&self.held.split()).await?;
             }
+            return Err(broken_off);
         }
     }
 
@@ -310,7 +308,9 @@ impl Fetch {
                     self.writing = None;
                     continue;
                 }
-                if self.held.is_empty() {
+                let piece = writing.left.min(blob::PIECE_BYTES);
+                let gathered = self.held.len() as u64 >= piece;
+                if !gathered {
                     return Ok(None);
                 }
                 let take = usize::try_from(writing.left)

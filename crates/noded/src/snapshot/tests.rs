@@ -28,6 +28,7 @@ use crate::wire::snapshot::{Ask, Part, Resume};
 const STORE: &str = "s";
 const EPOCH: u64 = 8;
 const QUIET: &str = "a";
+const QUIET_BYTES: usize = blob::PIECE_BYTES as usize + 1;
 const BUSY: [&str; 2] = ["b", "c"];
 
 type Runtime = Steady<tokio::Context>;
@@ -71,7 +72,7 @@ impl Rig {
         let mut store = Store::open(context, STORE, storage, programs)
             .await
             .unwrap();
-        let quiet = BTreeMap::from([(b"only".to_vec(), Some(vec![7; 1 << 16]))]);
+        let quiet = BTreeMap::from([(b"only".to_vec(), Some(vec![7; QUIET_BYTES]))]);
         let first = Writes {
             programs: BTreeMap::from([(QUIET.to_owned(), quiet)]),
             local: Default::default(),
@@ -611,6 +612,35 @@ async fn a_download_cut_at_any_byte_resumes_to_the_snapshot_byte_for_byte() {
 }
 
 #[::tokio::test(crate = "::tokio")]
+async fn a_large_file_is_read_a_piece_at_a_time_and_a_download_cut_in_one_holds_what_came() {
+    let temp = tempfile::tempdir().unwrap();
+    let snapshots_dir = temp.path().join(DIR);
+    written_snapshot(&snapshots_dir, 7);
+    let large = "commitment-c-log_data/0000";
+    let bytes = vec![7; 2 * blob::PIECE_BYTES as usize + 9];
+    let written = snapshots_dir.join("7").join(RUNTIME).join(large);
+    std::fs::create_dir_all(written.parent().unwrap()).unwrap();
+    std::fs::write(written, &bytes).unwrap();
+    let keeper = adopting(&snapshots_dir);
+    let held = keeper.lender().lent().await.unwrap();
+    let answer = served(held, Ask::default(), Parts::Logs, stranger()).await;
+    let sent: Vec<Bytes> = answer.unwrap().map(|piece| piece.unwrap()).collect().await;
+    let longest = sent.iter().map(Bytes::len).max();
+    assert_eq!(longest, Some(blob::PIECE_BYTES as usize));
+    let whole = sent.concat();
+    let into = temp.path().join("into");
+    let (end, missing) = (4, 5);
+    let cut = &whole[..whole.len() - end - missing];
+    assert!(fetched(pieces(cut, 4 << 10), &into).await.is_err());
+    let expected = Resume {
+        height: 7,
+        path: large.to_owned(),
+        offset: (bytes.len() - missing) as u64,
+    };
+    assert_eq!(resumed(&into).await.unwrap(), Some(expected));
+}
+
+#[::tokio::test(crate = "::tokio")]
 async fn a_download_that_holds_every_file_is_sent_no_byte_of_them_again() {
     let temp = tempfile::tempdir().unwrap();
     let snapshots_dir = temp.path().join(DIR);
@@ -663,7 +693,10 @@ fn a_stalled_download_reads_its_snapshot_whole_however_many_newer_ones_land_and_
         for _ in 0..3 {
             read.push(stalled.next().await.unwrap().unwrap());
         }
-        assert!(read[2].len() < 1 << 16, "it stalls inside its first file");
+        assert!(
+            read[2].len() < QUIET_BYTES,
+            "it stalls inside its first file"
+        );
         for height in [23, 31, 39] {
             rig.closed(height).await;
             assert_eq!(rig.kept(), ["15".to_owned(), height.to_string()]);

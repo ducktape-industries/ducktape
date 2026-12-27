@@ -24,6 +24,8 @@ pub use store::{
     Tidied, Tidier, Told, Unsettled, Usage, file_entry, names, size_of, window,
 };
 
+pub const PIECE_BYTES: u64 = 1 << 20;
+
 pub fn is_kind(kind: &str) -> bool {
     !kind.is_empty() && !kind.contains([' ', '\0'])
 }

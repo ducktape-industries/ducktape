@@ -1262,7 +1262,11 @@ async fn file_span(
     use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
     let mut file = tokio::fs::File::open(&path).await?;
     file.seek(std::io::SeekFrom::Start(lo)).await?;
-    Ok(tokio_util::io::ReaderStream::new(file.take(hi - lo)))
+    let read = file.take(hi - lo);
+    Ok(tokio_util::io::ReaderStream::with_capacity(
+        read,
+        blob::PIECE_BYTES as usize,
+    ))
 }
 
 fn spans(pieces: &[Piece], start: u64, end: u64) -> Vec<Part> {

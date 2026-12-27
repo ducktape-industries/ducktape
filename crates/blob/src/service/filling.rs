@@ -1,8 +1,9 @@
-// One entry of an upload as its bytes arrive: written once into its staging file and hashed on
-// the way with one Hasher, its framing read from its first bytes, then named or refused.
+// One entry of an upload as its bytes arrive, a piece at a time: written once into its staging file
+// and through one Hasher on a thread beside the runtime, then named by its framing and hash or refused.
+
+use std::io::Write as _;
 
 use abi::{BlobHeader, BlobId, Refusal, reason};
-use tokio::io::AsyncWriteExt as _;
 
 use super::{Temp, unstored};
 use crate::contract::Entry;
@@ -15,7 +16,7 @@ pub(super) struct Filling {
     temp: Temp,
     /// Open only while bytes come: a put sent in parts waits for the next over no connection, so
     /// nothing bounds how many do.
-    file: Option<tokio::fs::File>,
+    file: Option<std::fs::File>,
     hasher: Hasher,
     framing: Framing,
     written: u64,
@@ -37,21 +38,13 @@ enum Framing {
 }
 
 impl Filling {
-    pub(super) async fn open(
-        store: &Blobs,
-        entry: &Entry,
-        upload: u64,
-    ) -> Result<Filling, Refusal> {
+    pub(super) fn new(store: &Blobs, entry: &Entry, upload: u64) -> Result<Filling, Refusal> {
         let path = store.staging(&entry.id, upload).map_err(unstored)?;
-        let (temp, file) = tokio::task::spawn_blocking(move || Temp::create(path))
-            .await
-            .map_err(unstored)?
-            .map_err(unstored)?;
         Ok(Filling {
             entry: entry.clone(),
             upload,
-            temp,
-            file: Some(file),
+            temp: Temp { path },
+            file: None,
             hasher: Hasher::new(entry.id.kind()),
             framing: Framing::Reading(Vec::new()),
             written: 0,
@@ -66,13 +59,24 @@ impl Filling {
         self.entry.len - self.written
     }
 
-    pub(super) async fn fill(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+    pub(super) async fn fill(mut self, piece: &mut Vec<u8>) -> Result<Filling, Refusal> {
+        let mut bytes = std::mem::take(piece);
+        let filled = tokio::task::spawn_blocking(move || {
+            self.write(&bytes)?;
+            bytes.clear();
+            Ok::<_, std::io::Error>((self, bytes))
+        });
+        let (filling, room) = filled.await.map_err(unstored)?.map_err(unstored)?;
+        *piece = room;
+        Ok(filling)
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         let mut file = match self.file.take() {
             Some(file) => file,
-            None => self.temp.appended().await?,
+            None => self.temp.opened(self.written)?,
         };
-        file.write_all(bytes).await?;
-        file.flush().await?;
+        file.write_all(bytes)?;
         self.file = Some(file);
         self.hasher.update(bytes);
         self.framing.read(bytes);

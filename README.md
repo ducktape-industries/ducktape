@@ -3857,6 +3857,12 @@ Large bytes travel as blobs, never in a frame. `ducktape blob put FILE…
 node together with a `Put` frame, signed by the active wallet key's account,
 that names each blob by id, length and kind. The node keeps the bytes only
 when the frame is a valid put naming exactly those blobs, then submits it.
+Whatever sizes the line brings, the node gathers an upload to a piece of a MiB
+(`blob::PIECE_BYTES`) before one turn of a blocking thread writes and hashes it, and
+the client reads its file by the same piece. On a busy machine such a turn waits
+milliseconds for a processor, so one for every few KiB would hold an upload far
+below what its line and disk carry. What a member gives over halo goes to the disk
+by the same piece, and so does a snapshot, read and written.
 Over HTTP/1 the node keeps an upload's connection only when it read the upload
 to its end. Any answer given before that (a refusal, a part it already holds,
 a part a newer one superseded) says `Connection: close`: the bytes left unread
@@ -4078,10 +4084,10 @@ it waits, the first to come first.
 node, stop halfway through what they send, or never take what they asked for, and the node
 holds it all meanwhile. So the crate `connections` counts it, for the connection it is held
 for, whichever door that came through: HTTP and its websockets, halo's links with the streams
-on them, by either of its sockets, the live door, the mesh's own port and its TLS door. It counts what a connection sent
-that nobody took yet, a body as it comes in, an answer until it is taken, the buffers of a
-websocket, the changes a watch has not read, and `REQUEST_HEAD_BYTES` for one that says nothing
-at all. It counts its files too: its socket, and the one each upload on it is staged in. A put
+on them, by either of its sockets, the live door, the mesh's own port and its TLS door. It
+counts what a connection sent that nobody took yet, a body as it comes in, the piece an upload
+gathers, an answer until it is taken, the buffers of a websocket, the changes a watch has not
+read, and `REQUEST_HEAD_BYTES` for one that says nothing at all. It counts its files too: its socket, and the one each upload on it is staged in. A put
 sent in parts keeps no file open between them.
 
 - Connections and everything else on the computer get as much memory each: what connections

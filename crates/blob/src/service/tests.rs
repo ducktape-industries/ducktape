@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::future::Future as _;
 use std::path::PathBuf;
 use std::pin::pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context as Task, Waker};
 
 use commonware_cryptography::Signer as _;
@@ -21,7 +22,7 @@ use super::{
     generation_path, read_answer, seed, write_answer,
 };
 use crate::contract::{Bundle, Custody, Entry, LANE, bundle_key};
-use crate::{Blobs, Named, Tidier, frame, id_of};
+use crate::{Blobs, Named, PIECE_BYTES, Tidier, frame, id_of};
 
 mod fetching;
 mod recovery;
@@ -1029,6 +1030,50 @@ impl tokio::io::AsyncRead for StallsAtTheEnd {
     }
 }
 
+/// Gives its bytes a few KiB at a time, as a line does.
+struct Trickles<'a>(&'a [u8]);
+
+impl tokio::io::AsyncRead for Trickles<'_> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut Task<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let few = self.0.len().min(4 << 10).min(buf.remaining());
+        let (now, later) = self.0.split_at(few);
+        buf.put_slice(now);
+        self.0 = later;
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+struct Wakes {
+    count: AtomicUsize,
+    waiting: Mutex<Waker>,
+}
+
+impl std::task::Wake for Wakes {
+    fn wake(self: Arc<Self>) {
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.waiting.lock().unwrap().wake_by_ref();
+    }
+}
+
+async fn counting_waits<T>(work: impl Future<Output = T>) -> (T, usize) {
+    let wakes = Arc::new(Wakes {
+        count: AtomicUsize::new(0),
+        waiting: Mutex::new(Waker::noop().clone()),
+    });
+    let waker = Waker::from(wakes.clone());
+    let mut work = pin!(work);
+    let answered = std::future::poll_fn(|task| {
+        *wakes.waiting.lock().unwrap() = task.waker().clone();
+        work.as_mut().poll(&mut Task::from_waker(&waker))
+    });
+    let answered = answered.await;
+    (answered, wakes.count.load(Ordering::Relaxed))
+}
+
 fn put_of(bodies: &[&str]) -> (Vec<Vec<u8>>, Vec<Entry>, Vec<u8>) {
     let framed: Vec<Vec<u8>> = bodies
         .iter()
@@ -1095,6 +1140,52 @@ fn a_part_cut_inside_an_entry_holds_every_byte_it_received_and_the_next_part_goe
             staged_as_framed(&service, &framed),
             "each entry is staged as the bytes that arrived"
         );
+    });
+}
+
+#[test]
+fn an_upload_waits_for_its_disk_once_a_piece_however_few_bytes_its_line_brings_at_a_time() {
+    runtime::Runner::default().start(|context| async move {
+        let (service, _dir) = quiet(&context);
+        let framed = frame("output", &vec![7; 2 * PIECE_BYTES as usize]).unwrap();
+        let entries = [Entry::of(&framed).unwrap()];
+        let pieces = framed.len().div_ceil(PIECE_BYTES as usize);
+        let mut line = Trickles(&framed);
+        let staging = service.stage(&entries, &mut line, u64::MAX);
+        let (staged, waits) = counting_waits(staging).await;
+        assert!(staged.is_ok());
+        assert!(waits <= pieces, "{waits} waits for {pieces} pieces");
+        let mut line = Trickles(&framed);
+        let staging = service.stage_part([1; 32], &entries, 0, &mut line, u64::MAX);
+        let (staged, waits) = counting_waits(staging).await;
+        assert!(matches!(staged, Ok(Parted::Whole { .. })));
+        assert!(waits <= pieces, "{waits} waits for {pieces} pieces");
+    });
+}
+
+#[test]
+fn a_part_another_request_takes_over_holds_every_byte_it_received() {
+    runtime::Runner::default().start(|context| async move {
+        let (service, _dir) = quiet(&context);
+        let (framed, entries, body) = put_of(&["taken over in its middle"]);
+        let half = body.len() / 2;
+        let put = [10; 32];
+        let (stalled, at_the_stall) = tokio::sync::oneshot::channel();
+        let mut stalling = StallsAtTheEnd {
+            bytes: std::io::Cursor::new(body[..half].to_vec()),
+            stalled: Some(stalled),
+        };
+        let taken_over = service.stage_part(put, &entries, 0, &mut stalling, u64::MAX);
+        let takes_over = async {
+            at_the_stall.await.unwrap();
+            let mut rest = &body[half..];
+            let rest = service.stage_part(put, &entries, half as u64, &mut rest, u64::MAX);
+            rest.await
+        };
+        let (held, whole) = tokio::join!(taken_over, takes_over);
+        assert!(matches!(held, Ok(Parted::Held(at)) if at == half as u64));
+        assert!(matches!(whole, Ok(Parted::Whole { .. })));
+        assert!(staged_as_framed(&service, &framed));
     });
 }
 

@@ -18,7 +18,7 @@ use tokio::task::{AbortHandle, JoinSet};
 
 use crate::contract::storage::{COPIES, Page, STANDINGS, STORAGES, STOWING};
 use crate::contract::{Bundle, Entry, Op, bundle_of};
-use crate::{Blobs, Error, Named, SEGMENT_BYTES, names, size_of};
+use crate::{Blobs, Error, Named, PIECE_BYTES, SEGMENT_BYTES, names, size_of};
 
 mod bundles;
 mod fetching;
@@ -41,7 +41,11 @@ use wants::{Missed, Wake, Wants};
 const BACKLOG: NonZeroUsize = NonZeroUsize::new(64).expect("nonzero");
 const SERVING: NonZeroUsize = NonZeroUsize::new(64).expect("nonzero");
 const GATHERERS: NonZeroUsize = NonZeroUsize::new(4).expect("nonzero");
-const CHUNK: usize = 64 << 10;
+
+pub fn most_gathered(entries: &[Entry]) -> u64 {
+    let pieces = entries.iter().map(|entry| entry.len.min(PIECE_BYTES));
+    pieces.max().unwrap_or(0)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
@@ -733,10 +737,10 @@ enum Received {
 }
 
 enum PartFill {
-    /// The filling entry has every byte it names.
-    Full,
-    /// The body ended or was cut, or another request took the put over.
-    Paused,
+    /// The entry has every byte it names.
+    Full(Filling),
+    /// The body ended or was cut, or another request took the put over; what arrived is written.
+    Paused(Filling),
     /// The put's last landing block passed.
     Unlandable,
     /// The bytes could not be written; the filling entry is dropped.
@@ -815,15 +819,14 @@ struct Temp {
 }
 
 impl Temp {
-    fn create(path: PathBuf) -> std::io::Result<(Temp, tokio::fs::File)> {
-        let temp = Temp { path };
-        let file = std::fs::File::create(&temp.path)?;
-        Ok((temp, tokio::fs::File::from_std(file)))
-    }
-
-    async fn appended(&self) -> std::io::Result<tokio::fs::File> {
-        let mut opening = tokio::fs::OpenOptions::new();
-        opening.append(true).open(&self.path).await
+    fn opened(&self, written: u64) -> std::io::Result<std::fs::File> {
+        match written {
+            0 => std::fs::File::create(&self.path),
+            _ => {
+                let mut opening = std::fs::OpenOptions::new();
+                opening.append(true).open(&self.path)
+            }
+        }
     }
 }
 
@@ -1931,8 +1934,9 @@ impl Inner {
         last_landing: u64,
         uploads: &mut Vec<(BlobId, u64)>,
     ) -> Result<(), Refusal> {
+        let mut piece = Vec::new();
         for entry in entries {
-            let upload = self.stage(entry, body, last_landing).await?;
+            let upload = self.stage(entry, body, &mut piece, last_landing).await?;
             uploads.push((entry.id, upload));
         }
         let mut past = [0u8; 1];
@@ -1950,22 +1954,15 @@ impl Inner {
         self: &Arc<Self>,
         entry: &Entry,
         body: &mut (impl AsyncRead + Unpin),
+        piece: &mut Vec<u8>,
         last_landing: u64,
     ) -> Result<u64, Refusal> {
         let upload = self.uploads.fetch_add(1, Ordering::Relaxed);
-        let mut filling = Filling::open(&self.store, entry, upload).await?;
-        let mut chunk = vec![0u8; CHUNK];
+        let mut filling = Filling::new(&self.store, entry, upload)?;
         while filling.left() > 0 {
-            let want = filling.left().min(CHUNK as u64) as usize;
-            let read = body.read(&mut chunk[..want]).await;
-            let Ok(read) = read else {
-                return Err(misnamed(entry));
-            };
-            let ended = read == 0;
-            if ended {
-                return Err(misnamed(entry));
-            }
-            filling.fill(&chunk[..read]).await.map_err(unstored)?;
+            let gathering = gathered(body, piece, filling.left());
+            gathering.await.map_err(|_| misnamed(entry))?;
+            filling = filling.fill(piece).await?;
         }
         self.staged_entry(filling, last_landing)
     }
@@ -1982,36 +1979,36 @@ impl Inner {
         if every_entry_staged {
             return Received::Whole;
         }
-        let mut chunk = vec![0u8; CHUNK];
+        let mut piece = Vec::new();
         while let Some(entry) = entries.get(state.next_entry) {
-            let mut filling = match state.filling.take() {
+            let filling = match state.filling.take() {
                 Some(filling) => filling,
                 None => {
                     let upload = self.uploads.fetch_add(1, Ordering::Relaxed);
-                    match Filling::open(&self.store, entry, upload).await {
+                    match Filling::new(&self.store, entry, upload) {
                         Ok(filling) => filling,
                         Err(refusal) => return Received::Refused(refusal),
                     }
                 }
             };
             let filled = fill_part(
-                &mut filling,
+                filling,
                 body,
-                &mut chunk,
+                &mut piece,
                 &self.applied,
                 last_landing,
                 superseded,
             )
             .await;
-            match filled {
-                PartFill::Full => {}
-                PartFill::Paused => {
+            let filling = match filled {
+                PartFill::Full(filling) => filling,
+                PartFill::Paused(filling) => {
                     state.filling = Some(filling.paused());
                     return Received::Paused;
                 }
                 PartFill::Unlandable => return Received::Refused(unlandable_put()),
                 PartFill::Unwritten(refusal) => return Received::Refused(refusal),
-            }
+            };
             let upload = match self.staged_entry(filling, last_landing) {
                 Ok(upload) => upload,
                 Err(refusal) => return Received::Unnamed(refusal),
@@ -2042,10 +2039,28 @@ impl Inner {
     }
 }
 
+async fn gathered(
+    line: &mut (impl AsyncRead + Unpin),
+    piece: &mut Vec<u8>,
+    left: u64,
+) -> Result<(), &'static str> {
+    let whole = left.min(PIECE_BYTES) as usize;
+    piece.reserve_exact(whole.saturating_sub(piece.len()));
+    while piece.len() < whole {
+        let room = (whole - piece.len()) as u64;
+        let read = (&mut *line).take(room).read_buf(piece).await;
+        let ended = read.map_err(|_| "broken")? == 0;
+        if ended {
+            return Err("cut");
+        }
+    }
+    Ok(())
+}
+
 async fn fill_part(
-    filling: &mut Filling,
+    mut filling: Filling,
     body: &mut (impl AsyncRead + Unpin),
-    chunk: &mut [u8],
+    piece: &mut Vec<u8>,
     applied: &watch::Sender<u64>,
     last_landing: u64,
     superseded: &mut watch::Receiver<()>,
@@ -2053,25 +2068,23 @@ async fn fill_part(
     let landing = reached(applied, last_landing);
     tokio::pin!(landing);
     while filling.left() > 0 {
-        let want = filling.left().min(chunk.len() as u64) as usize;
-        let read = tokio::select! {
+        let more_comes = tokio::select! {
             biased;
             () = &mut landing => return PartFill::Unlandable,
-            () = closed(superseded) => return PartFill::Paused,
-            read = body.read(&mut chunk[..want]) => read,
+            () = closed(superseded) => false,
+            gathered = gathered(body, piece, filling.left()) => gathered.is_ok(),
         };
-        let Ok(read) = read else {
-            return PartFill::Paused;
-        };
-        let ended = read == 0;
-        if ended {
-            return PartFill::Paused;
+        if !piece.is_empty() {
+            filling = match filling.fill(piece).await {
+                Ok(filling) => filling,
+                Err(unwritten) => return PartFill::Unwritten(unwritten),
+            };
         }
-        if let Err(error) = filling.fill(&chunk[..read]).await {
-            return PartFill::Unwritten(unstored(error));
+        if !more_comes {
+            return PartFill::Paused(filling);
         }
     }
-    PartFill::Full
+    PartFill::Full(filling)
 }
 
 fn unlandable_put() -> Refusal {
@@ -2084,21 +2097,19 @@ async fn streamed(
     mut left: u64,
     superseded: &mut watch::Receiver<()>,
 ) -> Result<bool, TransferFailure> {
-    let mut chunk = vec![0u8; CHUNK];
+    let mut piece = Vec::new();
     while left > 0 {
-        let want = left.min(CHUNK as u64) as usize;
-        let reading = stream.read(&mut chunk[..want]);
-        let Some(read) = unless_superseded(superseded, reading).await else {
-            return Ok(false);
-        };
-        let read = read.map_err(|_| TransferFailure::Unanswered("broken"))?;
-        if read == 0 {
-            return Err(TransferFailure::Unanswered("cut"));
-        }
-        file.write_all(&chunk[..read])
+        let gathering = gathered(stream, &mut piece, left);
+        let gathered = unless_superseded(superseded, gathering).await;
+        file.write_all(&piece)
             .await
             .map_err(|_| TransferFailure::Unstored("unwritten"))?;
-        left -= read as u64;
+        left -= piece.len() as u64;
+        piece.clear();
+        let Some(gathered) = gathered else {
+            return Ok(false);
+        };
+        gathered.map_err(TransferFailure::Unanswered)?;
     }
     Ok(true)
 }
