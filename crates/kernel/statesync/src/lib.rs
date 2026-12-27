@@ -7,6 +7,7 @@ mod wire;
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use abi::{BlobId, ProgramId, Refusal, reason};
@@ -15,8 +16,11 @@ use clock::Context;
 use commonware_consensus::simplex::scheme::ed25519::Scheme;
 use commonware_cryptography::{Hasher as _, Sha256};
 use commonware_parallel::Sequential;
+use commonware_runtime::Handle;
 use disk::Damage;
+use futures::stream::FuturesUnordered;
 use futures::{FutureExt as _, Stream, StreamExt as _};
+use host::ComingCode;
 use host::protocol::Recovery;
 use light::Followed;
 use node::{Node, Rules, Synced};
@@ -503,11 +507,18 @@ async fn adopting<E: Context, X: Exchange>(
             Standing::Trusted => {
                 let code = unheld_code(&node)?;
                 let mut joining = Joining {
-                    node: &mut node,
+                    context: &asking.context,
+                    coming: Arc::new(node.host().coming_code()?),
+                    compiling: FuturesUnordered::new(),
                     fetched: &mut fetched,
                 };
                 let unserved = installed(asking, code, &mut joining).await?;
-                unserved.first().map(|blob| Short::Unserved { blob: *blob })
+                joining.compiled_but(0).await?;
+                let short = unserved.first().map(|blob| Short::Unserved { blob: *blob });
+                if short.is_none() {
+                    node.sync_code()?;
+                }
+                short
             }
         };
         let (reason, left) = match short {
@@ -857,7 +868,7 @@ async fn synced_to<E: Context, X: Exchange>(
     });
     let stopped = stopped.shared();
     let mut stop = Some(stop);
-    let mut syncing: futures::stream::FuturesUnordered<_> = targets
+    let mut syncing: FuturesUnordered<_> = targets
         .iter()
         .map(|(program, target)| {
             let source = Remote {
@@ -989,15 +1000,34 @@ async fn held_head<E: Context, X: Exchange>(
     }
 }
 
-struct Joining<'a, E: Context> {
-    node: &'a mut Node<E>,
+/// Compiles each code beside the ones that still come, as many at once as there are cores.
+struct Joining<'a, E> {
+    context: &'a E,
+    coming: Arc<ComingCode>,
+    compiling: FuturesUnordered<Handle<host::Result<()>>>,
     fetched: &'a mut BTreeSet<BlobId>,
+}
+
+impl<E: Context> Joining<'_, E> {
+    async fn compiled_but(&mut self, most: usize) -> Result<()> {
+        while self.compiling.len() > most {
+            if let Some(compiled) = self.compiling.next().await {
+                compiled.map_err(host::Error::Unloaded)??;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl<E: Context> Install for Joining<'_, E> {
     async fn install(&mut self, id: BlobId, framed: Vec<u8>) -> Result<()> {
-        self.node.install(id, &framed)?;
+        self.coming.write(&id, &framed)?;
         self.fetched.insert(id);
+        self.compiled_but(self.coming.at_once() - 1).await?;
+        let coming = self.coming.clone();
+        let beside = self.context.child("compile").shared(true);
+        let compiling = beside.spawn(move |_| async move { coming.compile(&id) });
+        self.compiling.push(compiling);
         Ok(())
     }
 }

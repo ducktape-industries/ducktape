@@ -264,6 +264,26 @@ fn a_socket_answered_busy_or_without_a_refusal_stays_a_socket_error() {
     }
 }
 
+#[test]
+fn a_stream_the_node_ended_or_dropped_is_asked_again_and_one_it_does_not_serve_is_not() {
+    use tokio_tungstenite::tungstenite::Error as Ws;
+    let untrusted = rustls::Error::General("unknown issuer".to_owned());
+    let untrusted = std::io::Error::new(std::io::ErrorKind::InvalidData, untrusted);
+    let gone = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+    let session = crate::wire::follows::Ended::Lost("the node closed the session".to_owned());
+    for (error, transient) in [
+        (follows::ended(session), Some("source_dropped")),
+        (Error::Closed, Some("source_dropped")),
+        (Ws::ConnectionClosed.into(), Some("source_dropped")),
+        (Ws::Io(gone).into(), Some("source_dropped")),
+        (handshake(503, None).into(), Some("source_failed")),
+        (handshake(404, None).into(), None),
+        (Ws::Io(untrusted).into(), None),
+    ] {
+        assert_eq!(error.transient(), transient, "{error}");
+    }
+}
+
 #[tokio::test]
 async fn a_health_is_the_nodes_own_answer_and_a_refused_reader_is_told_apart_from_it() {
     let no_such_block = br#"{"error":"block 9 is not kept"}"#.to_vec();

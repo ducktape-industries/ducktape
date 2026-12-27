@@ -3751,12 +3751,13 @@ fn a_joiner_adopts_synced_commitments_and_installs_the_blobs_it_lacks() {
         ));
 
         let page = blob::id_of(HashKind::Sha256, &blob::frame("page", b"body").unwrap()).unwrap();
+        let coming = joiner.coming_code().unwrap();
         assert!(matches!(
-            joiner.install(page, b"page 4\0nope"),
+            coming.write(&page, b"page 4\0nope"),
             Err(Error::Blobs(blob::Error::Misnamed(_)))
         ));
         for (id, bytes) in &framed {
-            joiner.install(*id, bytes).unwrap();
+            coming.write(id, bytes).unwrap();
         }
         assert!(joiner.missing_blobs().unwrap().is_empty());
         let applied = joiner
@@ -5106,7 +5107,7 @@ fn the_lacked_blobs_beside_one_are_those_on_its_holders_lines_around_it_the_near
         assert_eq!(beside(&host, 3, 1), [id(4), id(2)]);
         let all = [5, 6, 2, 7, 1].map(id);
         assert_eq!(beside(&host, 4, 100), all, "line 8 is another program's");
-        host.install(id(6), &framed(6)).unwrap();
+        host.blobs().write(&id(6), &framed(6)).unwrap();
         assert_eq!(beside(&host, 4, 2), [id(5), id(2)]);
         assert_eq!(beside(&host, 9, 100), [], "no line has it");
     });

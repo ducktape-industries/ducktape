@@ -37,19 +37,21 @@ use halo_node::{Kept, Reached};
 use host::{Applied, Layer, Source};
 use node::{Block, Frame, Node, Sequenced, Signing as _};
 use node_home::adopted::{self, Due, moves};
-use statesync::{Failure, Fault as _};
 use tokio::sync::watch;
 
 use crate::census::Asking;
 use crate::changes::Changes;
+use crate::exchange::Synced;
 use crate::history::History;
 use crate::known::{self, Known};
 use crate::leaving::{self, Turn};
 use crate::live;
 use crate::mesh::{Mesh, Outbound, Relaying, Tracker};
+use crate::newcomer;
 use crate::newest_core::{self, Named, Now};
 use crate::pool::{self, Pooling};
 use crate::relay::{self, Relay};
+use crate::snapshot::Placing;
 use crate::source;
 use crate::transport;
 use crate::turns::{Keys, Turns};
@@ -361,6 +363,7 @@ pub enum Joining {
         network: String,
         within: Duration,
     },
+    /// The network took the node in, which receives the state, most of it before its seat comes.
     Receiving,
     Joined {
         network: String,
@@ -390,10 +393,13 @@ pub fn enroll<'a, E: Context>(
     invite: Option<Invite>,
 ) -> Boxed<'a, Result<()>> {
     Box::pin(async move {
-        workspace.identity_or_create(&mut context)?;
+        let identity = workspace.identity_or_create(&mut context)?;
         let member = sourced(&context, workspace, &source).await?.client;
         let pause = block_time(&member.status().await?);
-        enrolled(&mut context, workspace, &member, pause, None, halo, invite).await?;
+        enrolled(&context, &identity, &member, pause, None, halo, invite).await?;
+        let key = identity.public_key();
+        let ask = || newcomer::seated(&member, key.as_ref());
+        newcomer::until_answered(&context, pause, ask).await?;
         Ok(())
     })
 }
@@ -531,43 +537,23 @@ async fn adopt<E: Context>(
         network: asked.network,
         within: Duration::from_millis(asked.block_time_ms.saturating_mul(asked.epoch_length)),
     });
-    let status = enrolled(
-        &mut context,
-        workspace,
-        &member,
-        pause,
-        address,
-        halo,
-        invite,
-    )
-    .await?;
+    let status = enrolled(&context, &identity, &member, pause, address, halo, invite).await?;
     told(Joining::Receiving);
     let descriptor = Descriptor {
         network: status.network,
         time: status.time,
         block_time_ms: status.block_time_ms,
     };
-    let placing =
-        crate::snapshot::Placing::new(member.clone(), workspace.dir(), workspace.runtime_dir());
-    let exchange = crate::exchange::Synced::at(member, identity.clone(), workspace, status.time);
     let kept = source.kept().map_err(crate::node_halo::halo_failed)?;
     let listed = source.listed();
-    let network = descriptor.id();
-    let height = crate::retain::joining(exchange, &identity, &network, |exchange| {
-        adopted(
-            context,
-            workspace,
-            &descriptor,
-            &kept,
-            &listed,
-            exchange,
-            placing,
-        )
-    })
-    .await?;
+    let place = || Placing::new(member.clone(), workspace.dir(), workspace.runtime_dir());
+    let source = Synced::at(member.clone(), identity.clone(), workspace, status.time);
+    let joined =
+        newcomer::joined(context, workspace, &descriptor, &identity, source, place).await?;
+    newcomer::marked(workspace, &descriptor, &kept, &listed, &joined)?;
     told(Joining::Joined {
         network: descriptor.network,
-        height,
+        height: joined.node.tip()?.height,
     });
     Ok(())
 }
@@ -576,36 +562,9 @@ fn block_time(status: &crate::Status) -> Duration {
     Duration::from_millis(status.block_time_ms)
 }
 
-pub(crate) async fn adopted<E: Context>(
-    context: E,
-    workspace: &Workspace,
-    descriptor: &Descriptor,
-    kept: &Kept,
-    listed: &abi::role::halo::Coordinators,
-    exchange: impl statesync::Exchange,
-    placing: impl statesync::Place,
-) -> Result<u64> {
-    crate::home::clear_unfounded(workspace, &[node_home::RUNTIME, host::BLOBS_DIR])?;
-    let joined = statesync::join_with(
-        context.child("join"),
-        &descriptor.network,
-        workspace.dir(),
-        descriptor.id(),
-        Duration::from_millis(descriptor.block_time_ms),
-        exchange,
-        placing,
-    )
-    .await?;
-    workspace.forget_founding()?;
-    workspace.write_listed_coordinators(listed)?;
-    workspace.write_source(&kept.to_string())?;
-    workspace.mark_founded(descriptor, Some(&joined.anchor))?;
-    Ok(joined.node.tip()?.height)
-}
-
 async fn enrolled<E: Context>(
-    context: &mut E,
-    workspace: &Workspace,
+    context: &E,
+    identity: &PrivateKey,
     source: &Client,
     pause: Duration,
     address: Option<Endpoint>,
@@ -615,47 +574,29 @@ async fn enrolled<E: Context>(
     let halo = halo.map(|halo| crate::founding::halo_address(&halo));
     let halo = halo.transpose()?.unwrap_or_default();
     let refusal_of_no_address = valset::registered_halo(&halo).err();
-    let identity = workspace.identity_or_create(&mut *context)?;
     let enroll = abi::encode(&carrier::Act::Valset(valset::Act::Enroll {
         address: address.as_ref().map(Endpoint::to_string),
         halo,
         invite,
     }));
-    let mut attempts: u64 = 0;
-    loop {
-        let error = match enrolling(context, &identity, source, &enroll).await {
-            Ok(status) => return Ok(status),
-            Err(Error::Refused(refusal)) if Some(&refusal) == refusal_of_no_address.as_ref() => {
-                return Err(Error::NoHaloAddress);
-            }
-            Err(error) => error,
-        };
-        let Failure::Transient(reason) = error.failure() else {
-            return Err(error);
-        };
-        attempts += 1;
-        let worth_a_line = attempts == 1 || attempts.is_multiple_of(statesync::ATTEMPTS_PER_LINE);
-        if worth_a_line {
-            tracing::warn!(
-                target: "ducktape::node",
-                event = "enroll_unanswered",
-                reason,
-                attempts,
-                "the source did not answer the enrollment; it asks again"
-            );
+    let ask = || enrolling(context.child("enroll"), identity, source, &enroll);
+    let enrolled = newcomer::until_answered(context, pause, ask).await;
+    enrolled.map_err(|error| match error {
+        Error::Refused(refusal) if Some(&refusal) == refusal_of_no_address.as_ref() => {
+            Error::NoHaloAddress
         }
-        context.sleep(pause).await;
-    }
+        error => error,
+    })
 }
 
 async fn enrolling<E: Context>(
-    context: &mut E,
+    mut context: E,
     identity: &PrivateKey,
     source: &Client,
     enroll: &[u8],
 ) -> Result<crate::Status> {
     let status = source.status().await?;
-    let salt = rand_core::Rng::next_u64(&mut *context);
+    let salt = rand_core::Rng::next_u64(&mut context);
     let frame = Frame::sign(
         identity,
         status.network.as_bytes(),
@@ -668,20 +609,7 @@ async fn enrolling<E: Context>(
     if let Outcome::Rejected(refusal) = receipt.outcome {
         return Err(Error::Refused(refusal));
     }
-    seated(source, identity.public_key().as_ref()).await?;
     Ok(status)
-}
-
-async fn seated(source: &Client, key: &[u8]) -> Result<()> {
-    let mut heads = source.heads().await?;
-    loop {
-        let network = source.network().await?;
-        let member = network.members.iter().any(|row| row.key == key);
-        if member {
-            return Ok(());
-        }
-        heads.next().await.ok_or(Error::Closed)??;
-    }
 }
 
 /// The state store a workspace keeps, both halves of it.
@@ -4987,60 +4915,6 @@ mod tests {
             })
         );
         assert_eq!(slowest_of(None, &receipts, &carried), None);
-    }
-
-    #[tokio::test]
-    async fn seating_answers_its_heads_socket_while_it_asks_the_network() {
-        use std::sync::Arc;
-
-        use axum::extract::ws::{Message, WebSocketUpgrade};
-        use axum::routing::get;
-        use tokio::sync::Notify;
-
-        use crate::wire::{Network, PeerStatus, route};
-
-        let key = vec![7u8; 32];
-        let ponged = Arc::new(Notify::new());
-        let heads = {
-            let ponged = ponged.clone();
-            move |upgrade: WebSocketUpgrade| {
-                let ponged = ponged.clone();
-                async move {
-                    upgrade.on_upgrade(move |mut socket| async move {
-                        let ping = Message::Ping(1u64.to_le_bytes().to_vec().into());
-                        if socket.send(ping).await.is_err() {
-                            return;
-                        }
-                        while let Some(Ok(message)) = socket.recv().await {
-                            if let Message::Pong(_) = message {
-                                ponged.notify_one();
-                            }
-                        }
-                    })
-                }
-            }
-        };
-        let network = {
-            let ponged = ponged.clone();
-            let key = key.clone();
-            move || {
-                let ponged = ponged.clone();
-                let key = key.clone();
-                async move {
-                    ponged.notified().await;
-                    let members = vec![PeerStatus { key, signed: None }];
-                    abi::encode(&Network { height: 1, members })
-                }
-            }
-        };
-        let router = axum::Router::new()
-            .route(route::HEADS, get(heads))
-            .route(route::NETWORK, get(network));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let source = crate::Client::new(format!("http://{address}"));
-        super::seated(&source, &key).await.unwrap();
     }
 
     #[test]

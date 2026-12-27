@@ -1668,7 +1668,8 @@ impl statesync::Install for Installing<'_> {
         if let Some(source) = &self.catching_up {
             caught_up(self.node, source).await;
         }
-        self.node.install(id, &framed)?;
+        let written = self.node.host().blobs().write(&id, &framed);
+        written.map_err(host::Error::from)?;
         self.installed.push(id);
         Ok(())
     }
@@ -2097,6 +2098,88 @@ fn a_definite_failure_ends_the_join_at_once() {
             .err()
             .expect("a definite failure ends the join");
         assert!(matches!(error, Error::Exchange(_)), "{error}");
+    });
+}
+
+/// Serves from the source, and notes how much its joiner had compiled as it took each code.
+#[derive(Clone)]
+struct Compiled {
+    source: Loopback,
+    images: std::path::PathBuf,
+    files: Arc<Mutex<Vec<usize>>>,
+}
+
+fn files_in(images: &Path) -> usize {
+    let Ok(engines) = std::fs::read_dir(images) else {
+        return 0;
+    };
+    engines
+        .map(|engine| std::fs::read_dir(engine.unwrap().path()).unwrap().count())
+        .sum()
+}
+
+impl Exchange for Compiled {
+    type Error = Infallible;
+
+    async fn exchange(&self, request: Request) -> Result<Response, Infallible> {
+        self.source.exchange(request).await
+    }
+
+    async fn trusted(&self) -> Result<Followed, Infallible> {
+        self.source.trusted().await
+    }
+
+    async fn hold(&self, past: Option<u64>) -> Result<statesync::Held, Infallible> {
+        self.source.hold(past).await
+    }
+
+    fn stream_blobs(
+        &self,
+        ids: Vec<BlobId>,
+    ) -> impl Stream<Item = Result<Option<Vec<u8>>, Infallible>> + Send {
+        let (images, files) = (self.images.clone(), self.files.clone());
+        let every = self.source.stream_blobs(ids).collect::<Vec<_>>();
+        futures::stream::once(every)
+            .flat_map(futures::stream::iter)
+            .inspect(move |_| files.lock().unwrap().push(files_in(&images)))
+    }
+}
+
+#[test]
+fn a_join_takes_the_next_code_while_it_compiles_the_last_and_ends_with_every_one_compiled() {
+    deterministic::Runner::default().start(|context| async move {
+        let network = found(&context).await;
+        let programs = network.source.node.lock().await.host().programs().unwrap();
+        let codes: std::collections::BTreeSet<BlobId> = programs.into_values().collect();
+        let nothing_compiled_yet = tempfile::tempdir().unwrap();
+        let dir = nothing_compiled_yet.path();
+        let source = Compiled {
+            source: network.exchange(),
+            images: dir.join("images"),
+            files: Arc::default(),
+        };
+        let (id, exchange) = (NETWORK.to_vec(), source.clone());
+        let joining = join(context.child("joiner"), "joiner", dir, id, PAUSE, exchange);
+        let joined = joining.await.unwrap();
+        let files = source.files.lock().unwrap().clone();
+        assert_eq!(files.len(), codes.len());
+        assert_eq!(
+            files[..2],
+            [0, 0],
+            "the second came before the first was compiled"
+        );
+        let compiled = files_in(&source.images);
+        let root = joined.node.host().root().unwrap();
+        assert_eq!(root, network.root().await);
+        assert_eq!(joined.node.host().unmade().unwrap(), None);
+        drop(joined);
+        let opened = Node::open(context.child("opened"), "joiner", dir, TIME).await;
+        assert_eq!(opened.unwrap().host().unmade().unwrap(), None);
+        assert_eq!(
+            files_in(&source.images),
+            compiled,
+            "a start compiles nothing"
+        );
     });
 }
 

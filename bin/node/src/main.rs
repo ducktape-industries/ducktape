@@ -2693,7 +2693,8 @@ fn joining_here(ink: &Ink, stage: &Joining, workspace: &Path) -> String {
             );
         }
         Joining::Receiving => {
-            return "  This computer has its seat. Receiving the network's state.\n".to_owned();
+            return "  Receiving the network's state and making its programs ready to run.\n"
+                .to_owned();
         }
         Joining::Joined { network, height } => (network, height),
     };

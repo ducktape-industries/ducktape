@@ -14,7 +14,7 @@ use reqwest::StatusCode;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
-use tokio_tungstenite::tungstenite::error::UrlError;
+use tokio_tungstenite::tungstenite::error::{ProtocolError, UrlError};
 use tokio_tungstenite::tungstenite::handshake::client::Request;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
@@ -1388,13 +1388,11 @@ impl Error {
         match self {
             Error::Http(error) => http_transient(error),
             Error::Failed { status, .. } => status_transient(*status),
-            Error::Short => Some("source_dropped"),
+            Error::Ws(error) => ws_transient(error),
+            Error::Short | Error::Closed | Error::Unfollowed(_) => Some("source_dropped"),
             Error::Io(_)
-            | Error::Ws(_)
             | Error::Decode(_)
             | Error::Refused(_)
-            | Error::Closed
-            | Error::Unfollowed(_)
             | Error::Unlanded
             | Error::Unheld { .. }
             | Error::Cut
@@ -1413,9 +1411,26 @@ pub fn known<T>(sent: Result<T>) -> Result<()> {
     }
 }
 
+fn ws_transient(error: &tokio_tungstenite::tungstenite::Error) -> Option<&'static str> {
+    use tokio_tungstenite::tungstenite::Error as Ws;
+    match error {
+        Ws::Http(response) => status_transient(response.status().as_u16()),
+        Ws::Io(error) => (!untrusted(error)).then_some("source_dropped"),
+        Ws::ConnectionClosed
+        | Ws::AlreadyClosed
+        | Ws::Protocol(
+            ProtocolError::HandshakeIncomplete | ProtocolError::ResetWithoutClosingHandshake,
+        ) => Some("source_dropped"),
+        _ => None,
+    }
+}
+
+fn untrusted(error: &(dyn std::error::Error + 'static)) -> bool {
+    causes(error).any(|cause| cause.is::<rustls::Error>())
+}
+
 fn http_transient(error: &reqwest::Error) -> Option<&'static str> {
-    let untrusted = causes(error).any(|cause| cause.is::<rustls::Error>());
-    if untrusted {
+    if untrusted(error) {
         return None;
     }
     if error.is_connect() {

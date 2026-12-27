@@ -1263,17 +1263,24 @@ changes them. While the member is away, what a join asks of it fails as at an
 address nobody answers. A node that runs asks any member it is linked to, so it
 never waits for that one. Joining as a node
 also takes the door open or a validator's `ducktape invite`, given as
-`--invite`. Once the epoch that seats the
-node begins, the join adopts the network's state and fetches every program's
-code, and the same process runs the node like a founder. A joined workspace
+`--invite`. The network seats the node as its next epoch begins. The join does not wait
+for that to begin its work (`noded::newcomer`): once the enrollment lands it adopts the
+network's state as it stands, fetches every program's code and compiles it
+(`join_ahead_of_its_seat`). Then it waits for the seat, reads the source's head
+again, no older than the block that seated the node, and takes only what changed in
+between. So the wait for the seat holds as much of the work as fits in it, and the state
+the node starts from is one that seats it, read under the source's hold of the blobs it
+releases, which is a member's alone (below). A node the network seats already takes the
+state once, and so does one that a network which answers only its own gives nothing
+before its seat. After that the same process runs the node like a founder. A joined workspace
 skips the join, so one command starts the node the first time and every time
 after. On stdout the join tells whoever ran it, a line each, that the network gives
-the seat as its next epoch begins and within how long, that the seat came and the
+the seat as its next epoch begins and within how long, that the
 state is being received, and the block it joined at with the `service install` that keeps
 the node running (`Joining`). A source on another contract is refused before anything is sent, naming
 its build (`/v1/health`) beside this binary's (`join_source`). A source that
 does not answer (no connection, a dropped answer, 429 or 5xx) is asked again a
-block time later, the enrollment as the sync (`enroll_unanswered`,
+block time later, the enrollment and the seat as the sync (`enroll_unanswered`,
 `join_unanswered`); enrolling a member again only rewrites its addresses, so a
 join cut off anywhere starts over cleanly. The join syncs every program's
 commitment at once, then follows each one's log into the store a step at a time
@@ -3981,7 +3988,8 @@ the hold at its tip once half that window has passed and logs
 `blobs_retained` when its first hold opens, or `blobs_retained_from_later`. A hold
 it lost it asks for again as the network finalizes a block or a member's link moves, so a
 node that stands still over a blob, re-adopts a state or is too far behind to hear of
-new blocks gets its hold back too. A join holds too (`noded::retain::joining`), and so
+new blocks gets its hold back too. A join holds too (`noded::retain::joining`), once it has
+its seat and before it reads the head it starts from, and so
 does a node that takes its state anew before it runs: the blocks after that state read
 blobs the source releases while the node still takes it. It has no height to name yet,
 so it names 0, every blob the source still has, reads the source's head only once the
@@ -4415,7 +4423,8 @@ claim counts whatever its custody, so a blob that a bundle
 still receipting names stays: a blob goes once no program line and no bundle names it. Every node does this, so a read of a released blob that no held bundle
 names answers no blob, the same as a read of an id nobody put.
 A row written before rows named their holders
-names none, and nothing releases it. A joiner streams only the programs' code
+names none, and nothing releases it. A joiner streams only the programs' code,
+compiling each beside the ones that still come,
 and notes any its source no longer serves. If any is noted and the source's
 head has moved, it syncs to the new head, holding it as it holds the first,
 writes only the keys that changed since it last adopted (a program whose log
@@ -4920,6 +4929,8 @@ and any other build reads them all. A start finds the module by that note
 and maps it: it neither reads nor rewrites the code, and only a code the node has
 not run before compiles. A start loads the codes the programs run and those they ran just before
 together, each on each engine beside the others, as many at once as the computer has cores.
+A join compiles the codes as they come, as many at once as well, and maps what that left once it has
+them all.
 A kept module that does not read, or whose bytes are not its digest's, is compiled
 again and replaced, and a folder that takes no file (`module_unkept`) leaves the
 module running from memory. Where a process allocates from the system's

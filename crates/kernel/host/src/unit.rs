@@ -416,15 +416,27 @@ impl Loaded {
         height: u64,
         blobs: &Layered<'_>,
     ) -> Result<()> {
-        let compiling = &self.compiling_at(height);
+        let compiling = self.compiling_at(height);
         let codes: Vec<&BlobId> = codes.iter().collect();
-        let compiled = one_a_core(&codes, |code| {
-            let compiled = Compiled::default();
-            compiling
-                .iter()
-                .try_for_each(|rules| self.compile(*rules, &compiled, code, blobs).map(|_| ()))
-        });
+        let compiled = one_a_core(&codes, |code| self.leave_images(code, &compiling, blobs));
         compiled.into_iter().collect()
+    }
+
+    /// Compiles a code that runs, for the host that runs it to map the images this leaves.
+    pub fn compile_running(&self, code: &BlobId, height: u64, blobs: &Layered<'_>) -> Result<()> {
+        self.leave_images(code, &self.running_at(height), blobs)
+    }
+
+    fn leave_images(
+        &self,
+        code: &BlobId,
+        engines: &BTreeSet<Rules>,
+        blobs: &Layered<'_>,
+    ) -> Result<()> {
+        let compiled = Compiled::default();
+        engines
+            .iter()
+            .try_for_each(|rules| self.compile(*rules, &compiled, code, blobs).map(|_| ()))
     }
 
     pub fn module_at(
@@ -665,8 +677,11 @@ impl Loaded {
     }
 }
 
+pub(crate) fn cores() -> usize {
+    std::thread::available_parallelism().map_or(1, NonZeroUsize::get)
+}
+
 fn one_a_core<T: Sync, R: Send>(work: &[T], each: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let cores = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
     let next = AtomicUsize::new(0);
     let takes = || {
         std::iter::from_fn(|| {
@@ -676,7 +691,7 @@ fn one_a_core<T: Sync, R: Send>(work: &[T], each: impl Fn(&T) -> R + Sync) -> Ve
         .collect::<Vec<_>>()
     };
     let mut done: Vec<(usize, R)> = std::thread::scope(|scope| {
-        let threads: Vec<_> = (0..cores.min(work.len()))
+        let threads: Vec<_> = (0..cores().min(work.len()))
             .map(|_| scope.spawn(takes))
             .collect();
         threads

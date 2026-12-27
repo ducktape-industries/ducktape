@@ -540,6 +540,34 @@ impl Parts {
     }
 }
 
+/// The code a host lacks, written and compiled as it comes beside whatever brings it: the host maps
+/// the images this leaves once it takes the code in.
+pub struct ComingCode {
+    loaded: Loaded,
+    height: u64,
+    blobs: Blobs,
+}
+
+impl ComingCode {
+    pub fn write(&self, code: &BlobId, framed: &[u8]) -> Result<()> {
+        Ok(self.blobs.write(code, framed)?)
+    }
+
+    pub fn compile(&self, code: &BlobId) -> Result<()> {
+        let stage = Stage::default();
+        let layered = Layered {
+            stage: &stage,
+            blobs: &self.blobs,
+        };
+        self.loaded.compile_running(code, self.height, &layered)
+    }
+
+    /// How many codes to compile at once: one for each core.
+    pub fn at_once(&self) -> usize {
+        unit::cores()
+    }
+}
+
 pub struct Adopted<E>
 where
     E: Context + Spawner,
@@ -1304,7 +1332,16 @@ where
         Ok(listing)
     }
 
-    fn sync_code(&mut self) -> Result<()> {
+    pub fn coming_code(&self) -> Result<ComingCode> {
+        Ok(ComingCode {
+            loaded: self.loaded.clone(),
+            height: self.next_height()?,
+            blobs: self.blobs.clone(),
+        })
+    }
+
+    /// Takes in the code that came since the host last did.
+    pub fn sync_code(&mut self) -> Result<()> {
         let next = self.next_height()?;
         let view = self.store.view(Vec::new());
         sync_code(&mut self.loaded, &view, next, &self.blobs)
@@ -1483,11 +1520,6 @@ where
     pub async fn close(&mut self) -> Result<()> {
         let dropped = dropped_in(self.store.storage())?;
         Ok(self.store.close(&dropped).await?)
-    }
-
-    pub fn install(&mut self, id: BlobId, framed: &[u8]) -> Result<()> {
-        self.blobs.write(&id, framed)?;
-        self.sync_code()
     }
 
     pub fn blobs(&self) -> &Blobs {

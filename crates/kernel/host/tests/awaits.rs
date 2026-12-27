@@ -1116,9 +1116,11 @@ fn a_joiner_that_syncs_while_a_frame_waits_resumes_it_as_the_network_does() {
         let codes: BTreeSet<BlobId> = joiner.programs().unwrap().into_values().collect();
         let (codes, lacked): (BTreeMap<_, _>, BTreeMap<_, _>) =
             framed.into_iter().partition(|(id, _)| codes.contains(id));
+        let coming = joiner.coming_code().unwrap();
         for (id, bytes) in &codes {
-            joiner.install(*id, bytes).unwrap();
+            coming.write(id, bytes).unwrap();
         }
+        joiner.sync_code().unwrap();
         assert_eq!(frames(&joiner), 1);
         let image: Vec<BlobId> = lacked.keys().copied().collect();
         assert_eq!(image.len(), 1, "what the frame waits as");

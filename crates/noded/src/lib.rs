@@ -31,6 +31,7 @@ pub mod live;
 mod loans;
 mod mesh;
 mod network;
+mod newcomer;
 mod newest_core;
 mod node_halo;
 mod onboarding;

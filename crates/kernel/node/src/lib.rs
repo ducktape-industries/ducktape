@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use abi::Receipt;
-use abi::{BlobId, Origin, ProgramId, Refusal, kernel::validators};
+use abi::{Origin, ProgramId, Refusal, kernel::validators};
 use commonware_cryptography::Digestible as _;
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_runtime::Spawner;
@@ -288,8 +288,8 @@ where
         Ok(self.host.close().await?)
     }
 
-    pub fn install(&mut self, id: BlobId, framed: &[u8]) -> Result<()> {
-        Ok(self.host.install(id, framed)?)
+    pub fn sync_code(&mut self) -> Result<()> {
+        Ok(self.host.sync_code()?)
     }
 
     pub async fn learn_renames(&mut self) -> Result<()> {

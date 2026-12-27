@@ -668,17 +668,17 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
                 std::fs::remove_file(home.path().join("network")).unwrap();
-                crate::run::adopted(
+                let joined = crate::newcomer::adopted(
                     context.child("join"),
                     &workspace,
                     &descriptor,
-                    &halo_node::Kept::Address("https://source.example".to_owned()),
-                    &Default::default(),
                     source.clone(),
                     statesync::Unplaced,
-                )
-                .await
-                .unwrap();
+                );
+                let joined = joined.await.unwrap();
+                let kept = halo_node::Kept::Address("https://source.example".to_owned());
+                let listed = Default::default();
+                crate::newcomer::marked(&workspace, &descriptor, &kept, &listed, &joined).unwrap();
                 assert_eq!(workspace.descriptor().unwrap(), descriptor);
                 assert_eq!(
                     host::protocol::Recovery::read(home.path()).unwrap(),

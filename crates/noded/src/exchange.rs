@@ -29,6 +29,14 @@ impl Synced {
             founded,
         }
     }
+
+    pub(crate) fn client(&self) -> &Client {
+        &self.client
+    }
+
+    pub(crate) fn key(&self) -> &PrivateKey {
+        &self.key
+    }
 }
 
 impl Exchange for Synced {
