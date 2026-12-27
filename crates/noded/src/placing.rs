@@ -10,7 +10,6 @@ use abi::stowed::Stowed;
 use abi::{BlobId, Refusal, Scan, role};
 use blob::contract::storage::{COPIES, PAGE, STORAGES, STOWING, Storage, Storages, standing_key};
 use blob::service::{Kinded, Places, Walked};
-use futures::StreamExt as _;
 use host::{Layer, Source};
 
 use crate::view::View;
@@ -103,15 +102,9 @@ fn storages<E: Context>(source: &Source<'_, E>) -> host::Result<Storages> {
     })
 }
 
-/// How many of one query's bodies are on their way at once: as many as keep a storage's disks busy,
-/// and no more, since the asks of whoever else reads wait behind them there.
-const FETCHED_AT_ONCE: usize = 16;
-
-/// Has `run` do a query until it reads no body this node has not, lending the next run every one the
-/// last lacked. They are waited for between two runs, so no asker's turn lasts while they are on
-/// their way. The first a run lacked is one the query reads: it refuses the query with why where
-/// nothing gives it, and ends it where it was lent already. The others it may have read only for want
-/// of the first, so one of those not given is left for the next run to ask for again.
+/// Has `run` do a query until it reads no body this node has not, each lent to the next run by what
+/// gave it. A body is waited for between two runs, so no asker's turn lasts while it is on its way.
+/// One nothing gives refuses the query with why, and one it was lent already ends it.
 pub(crate) async fn with_bodies<T, A, R>(
     blobs: &impl Gives,
     run: impl Fn(A) -> R,
@@ -122,25 +115,19 @@ where
 {
     let mut lent = blob::Stage::default();
     loop {
-        let (first, also) = match run(ask(lent.clone())).await? {
+        let lacked = match run(ask(lent.clone())).await? {
             Ok(answer) => return Ok(Ok(answer)),
-            Err(host::Error::Unlent { first, also }) => (first, also),
+            Err(host::Error::BlobUnavailable(id)) => id,
             Err(error) => return Err(error.into()),
         };
-        let was_lent = lent.get(&first).is_some();
+        let was_lent = lent.get(&lacked).is_some();
         if was_lent {
-            return Err(host::Error::BlobUnavailable(first).into());
+            return Err(host::Error::BlobUnavailable(lacked).into());
         }
-        let fetching = std::iter::once(first).chain(also);
-        let fetching = fetching.map(|id| async move { (id, blobs.stored(id).await) });
-        let mut fetched = futures::stream::iter(fetching).buffered(FETCHED_AT_ONCE);
-        while let Some((id, given)) = fetched.next().await {
-            match given {
-                Ok(Some(framed)) => lent.lend(id, framed),
-                _ if id != first => {}
-                Ok(None) => return Err(host::Error::BlobUnavailable(first).into()),
-                Err(refusal) => return Ok(Err(refusal)),
-            }
+        match blobs.stored(lacked).await {
+            Ok(Some(framed)) => lent.lend(lacked, framed),
+            Ok(None) => return Err(host::Error::BlobUnavailable(lacked).into()),
+            Err(refusal) => return Ok(Err(refusal)),
         }
     }
 }

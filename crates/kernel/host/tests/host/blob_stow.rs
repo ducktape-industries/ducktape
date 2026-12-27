@@ -376,51 +376,6 @@ fn a_node_lets_go_of_a_body_a_storage_has_and_a_query_reads_the_one_it_is_lent()
 }
 
 #[test]
-fn a_query_that_may_be_lent_bodies_names_every_one_it_lacks_in_one_run() {
-    deterministic::Runner::default().start(|context| async move {
-        let dir = fixture_wasm::home();
-        let mut host = found(context, "net", dir.path(), scripted()).await;
-        act(&mut host, 1, "blobs", vec![first_storage()]).await;
-        let bodies: [&[u8]; 3] = [b"a", b"bb", b"ccc"];
-        let ids = bodies.map(|body| blob_id("chunk", body));
-        let mut puts = vec![unread("chunk")];
-        puts.extend(bodies.map(|body| put_blob("chunk", body)));
-        act(&mut host, 2, "probe", puts).await;
-        act(&mut host, 3, "probe", Vec::new()).await;
-        assert!(swept(&host).has(&ids[0]).unwrap());
-        let_go(&host, &ids.map(|id| Kept { id, since: 2 }));
-        act(&mut host, 4, "probe", Vec::new()).await;
-        assert!(!swept(&host).has(&ids[0]).unwrap());
-
-        let mut lent = blob::Stage::default();
-        let script = script(ids.into_iter().flat_map(read_blob).collect());
-        let origin = || Origin::External(SIGNER.to_vec());
-        let source = host.source();
-        let asked = |lent: blob::Stage| {
-            let (source, script) = (&source, script.clone());
-            async move {
-                (source.queried_with(&lent, Layer::Confirmed, TIME, origin(), "probe", script))
-                    .await
-            }
-        };
-        let Err(Error::Unlent { first, also }) = asked(lent.clone()).await else {
-            panic!("it answered over bodies it was not lent")
-        };
-        assert_eq!((first, also), (ids[0], BTreeSet::from([ids[1], ids[2]])));
-        lent.lend(ids[0], blob::frame("chunk", bodies[0]).unwrap());
-        lent.lend(ids[2], blob::frame("chunk", bodies[2]).unwrap());
-        let Err(Error::Unlent { first, also }) = asked(lent.clone()).await else {
-            panic!("it answered over a body it was not lent")
-        };
-        assert_eq!((first, also), (ids[1], BTreeSet::new()));
-        lent.lend(ids[1], blob::frame("chunk", bodies[1]).unwrap());
-        let read = asked(lent).await.unwrap();
-        let replies = bodies.map(|body| blob_reply("chunk", body)).concat();
-        assert_eq!(answers(&read.answer.unwrap()), replies);
-    });
-}
-
-#[test]
 fn how_a_node_is_with_its_bodies_is_answered_to_a_query_and_refused_to_a_block() {
     deterministic::Runner::default().start(|context| async move {
         let dir = fixture_wasm::home();

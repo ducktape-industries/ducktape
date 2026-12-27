@@ -26,7 +26,6 @@ use state::{Committed, Overlay, Reads, View};
 use crate::answers::{self, Answers, Question};
 use crate::clock::{self, Clock, Entered, Given, Owner, Wait, Work};
 use crate::held::MostHeld;
-use crate::lent::{Lent, zeros};
 use crate::limits::{Allowance, Limits};
 use crate::namespace::Body;
 use crate::query::{self, Rows};
@@ -763,8 +762,8 @@ where
 {
     pub store: Committed<'a, E>,
     pub blobs: &'a Blobs,
-    /// Where storages may give the bodies this node let go of, for this one query.
-    pub lent: Option<Lent<'a>>,
+    /// Bodies a storage gave for this one query.
+    pub lent: Option<&'a Stage>,
     /// Told where the run this serves reads a body every holder of which says no block does.
     pub seen: Option<&'a AtomicBool>,
     pub loaded: &'a Loaded,
@@ -1070,36 +1069,28 @@ where
     }
 
     /// What this node keeps of a blob, what was lent to this query, or else what is brought. Nothing
-    /// is waited for where no block reads the body, since every member may have let go of it: a
-    /// query that may be lent one goes on over `unlent`, what `read` finds in as many zeros.
+    /// is waited for where no block reads the body, since every member may have let go of it.
     async fn given<T>(
         &self,
         id: &BlobId,
         read: impl Fn(&Layered<'r>) -> blob::Result<Option<T>>,
-        unlent: impl FnOnce(abi::BlobHeader) -> T,
     ) -> Result<T> {
         if let Some(held) = read(&self.blobs())? {
             return Ok(held);
         }
-        let (blobs, may_be_lent) = (self.world.blobs, self.world.lent);
-        let bodies = may_be_lent.map(|lent| Layered {
-            stage: lent.bodies,
-            blobs,
-        });
-        let lent = bodies.as_ref().map(&read).transpose()?.flatten();
+        let blobs = self.world.blobs;
+        let lent = self.world.lent.map(|stage| Layered { stage, blobs });
+        let lent = lent.as_ref().map(&read).transpose()?.flatten();
         if let Some(lent) = lent {
             return Ok(lent);
         }
-        let told = stowed::told(self.roster(id)?.as_deref())?;
-        let Some(Stowed { kind, len, .. }) = told.filter(Stowed::unread) else {
-            brought(self.world.brings, *id).await?;
-            return read(&self.blobs())?.ok_or(Error::BlobUnavailable(*id));
-        };
-        let Some(lent) = may_be_lent else {
+        let roster = self.roster(id)?;
+        let unread = stowed::refused(roster.as_deref())?.is_some();
+        if unread {
             return Err(Error::BlobUnavailable(*id));
-        };
-        lent.lacked.note(*id);
-        Ok(unlent(abi::BlobHeader { kind, len }))
+        }
+        brought(self.world.brings, *id).await?;
+        read(&self.blobs())?.ok_or(Error::BlobUnavailable(*id))
     }
 
     async fn stat(&self, id: &BlobId, fuel: &mut Option<u64>) -> Result<Option<abi::BlobHeader>> {
@@ -1126,8 +1117,7 @@ where
         match kept {
             Some(header) => Ok(Some(header)),
             None => {
-                let read = |layered: &Layered<'r>| layered.header(id);
-                let header = self.given(id, read, |header| header).await?;
+                let header = self.given(id, |layered| layered.header(id)).await?;
                 Ok(Some(header))
             }
         }
@@ -1180,8 +1170,7 @@ where
             true => session::bounded(),
             false => self.world.loaded.runtime(self.env.height).clone(),
         };
-        let read = |layered: &Layered<'r>| layered.get(code);
-        let kept = self.given(code, read, zeros).await?;
+        let kept = self.given(code, |layered| layered.get(code)).await?;
         Ok(match runtime.load(&kept.body) {
             Ok(code) => Ok((runtime, code)),
             Err(fault) => Err(Refusal::new(reason::INVALID_INPUT, fault.to_string())),
@@ -1331,8 +1320,7 @@ where
         if !self.pays_for_blob(id, (header.len, 0, header.len), fuel) {
             return Ok(Err(unpaid()));
         }
-        let read = |layered: &Layered<'r>| layered.get(id);
-        let blob = self.given(id, read, zeros).await?;
+        let blob = self.given(id, |layered| layered.get(id)).await?;
         Ok(Ok(Some(blob)))
     }
 
@@ -1353,11 +1341,7 @@ where
         }
         let decoded = &self.kept.decoded;
         let read = |layered: &Layered<'r>| layered.read(id, offset, len, decoded);
-        let unlent = |header: abi::BlobHeader| {
-            let (start, end) = blob::window(header.len, offset, len);
-            vec![0; (end - start) as usize]
-        };
-        let bytes = self.given(id, read, unlent).await?;
+        let bytes = self.given(id, read).await?;
         Ok(Ok(Some(bytes)))
     }
 

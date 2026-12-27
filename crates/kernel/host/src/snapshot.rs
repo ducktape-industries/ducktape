@@ -19,7 +19,6 @@ use state::{Committed, Overlay, Pinned, Reads, Totals, View};
 
 use crate::answers::Answers;
 use crate::clock::{Came, Clock, Entered, Owner, Work};
-use crate::lent::{Lacked, Lent};
 use crate::limits::{Limits, Meter};
 use crate::reads::{ReadSet, Recorder};
 use crate::stowed;
@@ -653,14 +652,11 @@ where
         program: &str,
         request: Vec<u8>,
     ) -> Result<Queried> {
-        let asked = (origin, program, request);
-        let budget = self.loaded.query_budget();
-        self.queried_into(None, layer, time, asked, budget, self.recorder)
+        self.queried_with(&Stage::default(), layer, time, origin, program, request)
             .await
     }
 
-    /// A query that reads bodies this node keeps none of from the ones `lent` to it, or `Unlent` with
-    /// every one it lacked.
+    /// A query that reads bodies this node keeps none of from the ones `lent` to it.
     pub async fn queried_with(
         &self,
         lent: &Stage,
@@ -672,7 +668,7 @@ where
     ) -> Result<Queried> {
         let asked = (origin, program, request);
         let budget = self.loaded.query_budget();
-        self.queried_into(Some(lent), layer, time, asked, budget, self.recorder)
+        self.queried_into(lent, layer, time, asked, budget, self.recorder)
             .await
     }
 
@@ -690,7 +686,7 @@ where
     ) -> Result<Queried> {
         let asked = (origin, program, request);
         let budget = self.loaded.frame_fuel();
-        self.queried_into(Some(lent), layer, time, asked, budget, self.recorder)
+        self.queried_into(lent, layer, time, asked, budget, self.recorder)
             .await
     }
 
@@ -706,14 +702,21 @@ where
         let asked = (origin, program, request);
         let budget = self.loaded.query_budget();
         let queried = self
-            .queried_into(None, layer, time, asked, budget, Some(&recorder))
+            .queried_into(
+                &Stage::default(),
+                layer,
+                time,
+                asked,
+                budget,
+                Some(&recorder),
+            )
             .await?;
         Ok((queried, recorder.into_reads()))
     }
 
     async fn queried_into(
         &self,
-        lent: Option<&Stage>,
+        lent: &Stage,
         layer: Layer,
         time: u64,
         (origin, program, request): (Origin, &str, Vec<u8>),
@@ -729,14 +732,10 @@ where
         let stage = self.staged(layer).unwrap_or(&unstaged);
         let budget = budget.unwrap_or(u64::MAX);
         let mut fuel = Some(budget);
-        let lacked = Lacked::default();
         let world = World {
             recorder,
             runs: Runs::Query,
-            lent: lent.map(|bodies| Lent {
-                bodies,
-                lacked: &lacked,
-            }),
+            lent: Some(lent),
             ..self.world(height, time)
         };
         let version = self.schedule.version(height.saturating_add(1));
@@ -747,7 +746,7 @@ where
                 let layers = self.layers(layer);
                 let answering =
                     unit::carried(world, layers, stage, origin, program, read, &mut fuel);
-                (work, answering.await)
+                (work, answering.await?)
             }
             Ok(Reached::Program(program)) => {
                 let work = Work::query(&program, &request);
@@ -762,7 +761,7 @@ where
                     request,
                     &mut fuel,
                 );
-                (work, answering.await)
+                (work, answering.await?)
             }
             Err(refusal) => {
                 return Ok(Queried {
@@ -772,10 +771,6 @@ where
                 });
             }
         };
-        if let Some(unlent) = lacked.told() {
-            return Err(unlent);
-        }
-        let answer = answer?;
         let cost = Cost::of(work, began, budget, fuel, &answer);
         let queried = Queried {
             answer,
