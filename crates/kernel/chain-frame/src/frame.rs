@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use abi::chain::{BORSH_LENGTH, Submission, Tip};
+use abi::chain::{BORSH_LENGTH, Submission, SubmissionId, Tip};
 use abi::{Refusal, reason};
 use bytes::Bytes;
 use keyscheme::{KeyScheme, Signer};
@@ -363,6 +363,7 @@ struct Verdict {
     frame: Bytes,
     network: Vec<u8>,
     scheme: abi::Scheme,
+    id: SubmissionId,
     submission: Submission,
 }
 
@@ -387,6 +388,12 @@ impl Checked {
         &self.0.network
     }
 
+    /// What its submission is known by, hashed once, as the frame was checked: the hash reads all of a
+    /// frame, so whoever holds one asks here.
+    pub fn id(&self) -> SubmissionId {
+        self.0.id
+    }
+
     pub fn submission(&self) -> &Submission {
         &self.0.submission
     }
@@ -400,6 +407,7 @@ pub(crate) fn check(frame: Bytes, network: &[u8]) -> Result<Checked, Refusal> {
         frame,
         network: network.to_vec(),
         scheme,
+        id: submission.id(),
         submission,
     };
     Ok(Checked(Arc::new(verdict)))
@@ -426,6 +434,7 @@ pub(crate) fn unproven(body: Body, network: &[u8]) -> Result<Checked, Refusal> {
         frame,
         network: network.to_vec(),
         scheme,
+        id: submission.id(),
         submission,
     };
     Ok(Checked(Arc::new(verdict)))

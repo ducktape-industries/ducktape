@@ -25,8 +25,8 @@ use crate::stowed;
 use crate::unit::{self, Brings, Loaded, Runs, World};
 use crate::{
     Accounts, BLOBS, BLOCK_BYTES, Error, Flush, Layer, NETWORK, Preconfirmed, Predicted, RECENT,
-    Result, Submission, Tip, block_time_ms_of, bound, corrupt, fresh, namespace, programs_of,
-    runnable, sync_code,
+    Result, Submission, SubmissionId, Tip, block_time_ms_of, bound, corrupt, fresh, namespace,
+    programs_of, runnable, sync_code,
 };
 
 /// The blobs of a page of rosters, each with what was asked of it, and the last blob looked at, or
@@ -255,11 +255,16 @@ where
         self.view(layer).scan(place, scan).map_err(Error::from)
     }
 
-    pub fn fresh(&self, submission: &Submission) -> Result<std::result::Result<(), Refusal>> {
+    /// Whether the next block may carry the submission known by `id`, anchored at `anchor`.
+    pub fn fresh(
+        &self,
+        anchor: Tip,
+        id: &SubmissionId,
+    ) -> Result<std::result::Result<(), Refusal>> {
         fresh(
             &self.view(Layer::Confirmed),
-            submission,
-            &submission.id(),
+            anchor,
+            id,
             self.next_height()?,
         )
     }

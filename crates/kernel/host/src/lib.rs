@@ -1499,7 +1499,7 @@ where
     }
 
     pub fn fresh(&self, submission: &Submission) -> Result<std::result::Result<(), Refusal>> {
-        self.source().fresh(submission)
+        self.source().fresh(submission.anchor, &submission.id())
     }
 
     pub fn programs(&self) -> Result<BTreeMap<ProgramId, BlobId>> {
@@ -1952,7 +1952,7 @@ where
     ) -> Result<Submitted> {
         let id = submission.id();
         let view = self.committed.view(vec![&*overlay]);
-        if let Err(refusal) = fresh(&view, &submission, &id, height)? {
+        if let Err(refusal) = fresh(&view, submission.anchor, &id, height)? {
             return Ok(Submitted::Stale(rejected(&submission.target, refusal)));
         }
         if height < self.layout_from {
@@ -4436,11 +4436,10 @@ fn program_id(key: Vec<u8>) -> Result<ProgramId> {
 
 fn fresh(
     view: &View<'_>,
-    submission: &Submission,
+    anchor: Tip,
     id: &SubmissionId,
     height: u64,
 ) -> Result<std::result::Result<(), Refusal>> {
-    let anchor = submission.anchor;
     let recorded = view.get(RECENT, &namespace::height(anchor.height))?;
     let names_a_recent_block = anchor.anchors(height) && recorded == Some(abi::encode(&anchor.id));
     if !names_a_recent_block {

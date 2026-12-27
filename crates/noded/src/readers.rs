@@ -624,7 +624,10 @@ async fn passed<E: Context>(
         Ok(proven) => proven,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    let fresh = daemon.view()?.source().fresh(&submission)?;
+    let fresh = daemon
+        .view()?
+        .source()
+        .fresh(submission.anchor, &submission.id())?;
     if let Err(refusal) = fresh {
         return Ok(Err(refusal));
     }

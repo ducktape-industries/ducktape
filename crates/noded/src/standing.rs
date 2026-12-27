@@ -788,7 +788,7 @@ async fn asked_first<E: Context>(
         Ok(proven) => proven,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    let fresh = reading.source().fresh(&submission);
+    let fresh = reading.source().fresh(submission.anchor, &submission.id());
     let asked = Asked::of(submission, asker);
     let ran = match fresh {
         Ok(Ok(())) => {

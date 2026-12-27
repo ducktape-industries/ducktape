@@ -114,7 +114,10 @@ impl<E: Context> Ctx<E> {
         &self,
         submission: &host::Submission,
     ) -> Result<std::result::Result<(), Refusal>> {
-        Ok(self.view()?.source().fresh(submission)?)
+        Ok(self
+            .view()?
+            .source()
+            .fresh(submission.anchor, &submission.id())?)
     }
 
     pub(crate) async fn proven(

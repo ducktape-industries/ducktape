@@ -104,7 +104,7 @@ where
             Ok(checked) => checked,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let id = checked.submission().id();
+        let id = checked.id();
         let taken = match self.take(checked, from, source, preconfirm)? {
             Ok(taken) => taken,
             Err(refusal) => return Ok(Err(refusal)),
@@ -132,7 +132,7 @@ where
         source: Source,
         preconfirm: Preconfirm,
     ) -> Result<std::result::Result<Taken, Refusal>> {
-        if let Some(held) = self.pool.get(&checked.submission().id()) {
+        if let Some(held) = self.pool.get(&checked.id()) {
             let is_from_a_member = matches!(source, Source::Peer(_));
             if is_from_a_member && held.frame() != checked.frame() {
                 return Err(Error::Full);
@@ -167,7 +167,7 @@ where
         let tip = applied.source().tip()?;
         let mut gone = Vec::new();
         for held in self.pool.line() {
-            if let Err(refusal) = applied.source().fresh(held.submission())? {
+            if let Err(refusal) = applied.source().fresh(held.submission().anchor, &held.id)? {
                 gone.push((held.id, refusal));
             }
         }
@@ -273,7 +273,7 @@ where
     if let Err(refusal) = checked.begun(applied.next_version()?) {
         return Ok(Err(refusal));
     }
-    Ok(applied.fresh(checked.submission())?)
+    Ok(applied.fresh(checked.submission().anchor, &checked.id())?)
 }
 
 #[derive(Default)]

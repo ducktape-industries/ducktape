@@ -265,7 +265,7 @@ fn signed_query<E: Context>(
     source: &Source<'_, E>,
     submission: Submission,
 ) -> host::Result<Result<Asking, Refusal>> {
-    if let Err(refusal) = source.fresh(&submission)? {
+    if let Err(refusal) = source.fresh(submission.anchor, &submission.id())? {
         return Ok(Err(refusal));
     }
     Ok(Ok(Asking {

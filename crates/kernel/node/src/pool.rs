@@ -223,7 +223,7 @@ impl<P: Clone + Ord> Pool<P> {
         source: Source,
         preconfirm: Preconfirm,
     ) -> Option<&Held<P>> {
-        let id = checked.submission().id();
+        let id = checked.id();
         let Entry::Vacant(vacant) = self.held.entry(id) else {
             return None;
         };

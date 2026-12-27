@@ -516,7 +516,7 @@ async fn predict_one<E: Context>(based: &mut Based<E>) {
 }
 
 fn submitted<E: Context>(pool: &mut Pool<E>, submit: Submit) -> Flow {
-    let id = submit.checked.submission().id();
+    let id = submit.checked.id();
     let names_it = match &submit.source {
         Source::Peer(member) if submit.is_to_be_named => Some(member.clone()),
         _ => None,
@@ -544,7 +544,7 @@ fn take<E: Context>(based: &mut Based<E>, submit: Submit) {
         reply,
         ..
     } = submit;
-    let id = checked.submission().id();
+    let id = checked.id();
     let taken = hold(based, checked, from, source, preconfirm);
     let waits = preconfirm == Preconfirm::On && based.mempool.unpredicted(&id);
     match taken {

@@ -3,7 +3,7 @@ use abi::chain::{FRAME_ENVELOPE, Tip};
 use bytes::Bytes;
 use commonware_cryptography::{Hasher as _, Sha256, Signer as _, ed25519};
 
-use super::{Frame, Signing as _, check, verify};
+use super::{Frame, Signing as _, check, unproven, verify};
 
 const NETWORK: &[u8] = b"net";
 const ANCHOR: Tip = Tip {
@@ -42,7 +42,7 @@ fn a_frame_whose_signed_bytes_changed_is_refused() {
 
 #[test]
 fn a_block_leaves_out_a_scheme_that_began_after_its_version() {
-    use super::{reason, unproven, verify_at};
+    use super::{reason, verify_at};
 
     let mut frame = signed(vec![5; 300]);
     frame.body.scheme = abi::Scheme::SlhDsaSha2_192s;
@@ -69,6 +69,14 @@ fn a_submission_id_is_the_hash_of_its_encoding() {
     let submission = signed(vec![5; 300]).body.into_submission();
     let encoded = abi::encode(&submission);
     assert_eq!(submission.id(), Sha256::hash(&[&encoded]).0);
+}
+
+#[test]
+fn a_checked_frame_is_known_by_the_id_of_its_submission() {
+    let frame = signed(vec![5; 300]);
+    let id = frame.body.id();
+    assert_eq!(check(frame.encode().into(), NETWORK).unwrap().id(), id);
+    assert_eq!(unproven(frame.body, NETWORK).unwrap().id(), id);
 }
 
 #[test]

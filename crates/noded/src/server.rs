@@ -1792,16 +1792,17 @@ async fn verified_put<E: Context>(
         .cloned()
         .map_err(Unput::Refused)?;
     let entries = put_entries(&role, &submission).map_err(Unput::Refused)?;
+    let id = submission.id();
     let fresh = view
         .source()
-        .fresh(&submission)
+        .fresh(submission.anchor, &id)
         .map_err(|error| Unput::Failed(error.into()))?;
     fresh.map_err(Unput::Refused)?;
     asker.recognised();
     Ok(VerifiedPut {
         asker,
         frame,
-        id: submission.id(),
+        id,
         entries,
         last_landing: submission.anchor.height + host::ANCHOR_WINDOW,
     })

@@ -62,7 +62,9 @@ impl<E: Context> Daemon<E> {
             .for_anchor(tips, &self.finalized, submission.anchor.height)
             .await
             .map_err(unchecked)?;
-        view.source().fresh(submission).map_err(unchecked)??;
+        view.source()
+            .fresh(submission.anchor, &submission.id())
+            .map_err(unchecked)??;
         Ok(view.snapshot())
     }
 
