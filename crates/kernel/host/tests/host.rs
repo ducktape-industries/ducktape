@@ -3346,6 +3346,54 @@ fn a_client_s_query_burns_the_node_s_query_fuel_and_a_program_s_read_or_a_frame_
 }
 
 #[test]
+fn the_most_a_run_held_is_told_by_its_own_program_whatever_the_run_was_for() {
+    const PAGE: u64 = 64 << 10;
+    deterministic::Runner::default().start(|context| async move {
+        let dir = fixture_wasm::home();
+        let mut genesis = standard();
+        for program in ["asked", "read", "framed", "nested"] {
+            let probe = founding(program, PROBE, script(Vec::new()));
+            genesis.programs.push(probe);
+        }
+        let mut host = found(context, "net", dir.path(), genesis).await;
+        let founded = host.source().most_held();
+        let grows = |pages: u32| script(vec![Step::Grow(pages)]);
+        for pages in [16, 1] {
+            let asker = Origin::External(SIGNER.to_vec());
+            let source = host.source();
+            let query = source.queried(Layer::Confirmed, TIME, asker, "asked", grows(pages));
+            assert!(query.await.unwrap().answer.is_ok());
+        }
+        let read = host
+            .source()
+            .read_for_program(
+                &blob::Stage::default(),
+                Layer::Confirmed,
+                TIME,
+                Origin::Program("asked".into()),
+                "read",
+                grows(32),
+            )
+            .await
+            .unwrap();
+        assert!(read.answer.is_ok());
+        let asks_another = op(HostOp::Query {
+            program: "nested".into(),
+            request: grows(64),
+        });
+        let frame = submit("framed", script(vec![Step::Grow(48), asks_another]));
+        host.apply(block(1, vec![frame])).await.unwrap();
+        let most = host.source().most_held();
+        for (program, pages) in [("asked", 16), ("read", 32), ("framed", 48), ("nested", 64)] {
+            let grown = (most[program] - founded[program]) / PAGE;
+            assert!((pages..pages + 2).contains(&grown), "{program}: {grown}");
+        }
+        let taken = host.snapshot().unwrap();
+        assert_eq!(taken.source().most_held(), most);
+    });
+}
+
+#[test]
 fn a_query_pays_for_each_row_it_scans_and_each_piece_of_a_blob_it_reads() {
     const ROWS: u64 = 100;
     const TAIL: u64 = 4;

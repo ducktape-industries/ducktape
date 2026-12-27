@@ -26,6 +26,9 @@ pub struct Health {
     /// The queries it answered off the chain since then, by program, most fuel first.
     #[serde(default)]
     pub queried: Vec<Queried>,
+    /// The most memory one run of each program held since then, most first.
+    #[serde(default)]
+    pub memory: Vec<Held>,
     pub members: Vec<Member>,
     #[serde(default)]
     pub halo: Vec<HaloLinked>,
@@ -297,6 +300,16 @@ pub struct Table {
     pub written: u64,
     pub deleted: u64,
     pub bytes: u64,
+}
+
+/// The most bytes one run of a program held, its tables with its memory: in a block, in a query a
+/// client or the node asked, or in one a program asked through `$reads`. A network's memory limit
+/// holds each of these runs alone.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Held {
+    #[serde(serialize_with = "shown")]
+    pub program: String,
+    pub most_bytes: u64,
 }
 
 /// One program's queries: how many, how many ran out of fuel, and the fuel they burned.

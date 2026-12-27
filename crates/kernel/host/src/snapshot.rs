@@ -256,6 +256,11 @@ where
         self.loaded.code(program)
     }
 
+    /// The most memory one run of each program held since this node started, whatever it ran for.
+    pub fn most_held(&self) -> BTreeMap<ProgramId, u64> {
+        self.loaded.most_held()
+    }
+
     pub fn code_module(&self, code: &BlobId) -> Result<Option<Vec<u8>>> {
         let Some(framed) = self.blobs.framed(code)? else {
             return Ok(None);

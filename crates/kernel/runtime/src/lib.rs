@@ -74,6 +74,9 @@ pub trait Host {
     async fn call(&mut self, op: HostOp, fuel: &mut Option<u64>) -> HostReply;
     fn making_or_dropping_the_instance(&self) {}
     fn made_or_dropped_the_instance(&self) {}
+    /// What a run holds as it stops or parks: the most it held, since neither its memory nor its
+    /// tables ever shrink.
+    fn held(&self, _bytes: u64) {}
 }
 
 pub use depth::DEPTH_UNITS;
@@ -126,6 +129,13 @@ pub struct Suspended {
     inbox: mpsc::UnboundedReceiver<Request>,
     instance: wasmtime::Instance,
     memory: Memory,
+}
+
+impl Suspended {
+    fn held(&self) -> u64 {
+        let tables = self.store.data().limiter.tables;
+        (self.memory.data_size(&self.store) + tables) as u64
+    }
 }
 
 impl core::fmt::Debug for Suspended {
@@ -595,6 +605,7 @@ impl Runtime {
         fuel: &mut Option<u64>,
     ) -> Result<Ran, Fault> {
         let driven = drive(&mut suspended, invocation, host, fuel).await;
+        host.held(suspended.held());
         let parked = suspended.store.data().parked;
         let ran = match (parked, driven) {
             (true, Ok(Ok(()))) => return Ok(Ran::Parked(suspended)),
@@ -709,15 +720,15 @@ impl Runtime {
         let memory = instance
             .get_memory(&mut store, "memory")
             .ok_or_else(|| Fault::Load("program exports no memory".into()))?;
-        let held = memory.data_size(&store) + store.data().limiter.tables;
-        self.charge(fuel, price::moved(held as u64));
-        Ok(Suspended {
+        let suspended = Suspended {
             code: code.clone(),
             store,
             inbox,
             instance,
             memory,
-        })
+        };
+        self.charge(fuel, price::moved(suspended.held()));
+        Ok(suspended)
     }
 }
 

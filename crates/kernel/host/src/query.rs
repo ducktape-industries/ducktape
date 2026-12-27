@@ -38,6 +38,8 @@ pub trait Reads: Send + Sync {
 
     fn made_or_dropped_the_instance(&self) {}
 
+    fn held(&self, _bytes: u64) {}
+
     fn get(
         &self,
         rows: Rows,
@@ -173,6 +175,10 @@ impl<R: Reads> runtime::Host for Answering<'_, R> {
 
     fn made_or_dropped_the_instance(&self) {
         self.reads.made_or_dropped_the_instance();
+    }
+
+    fn held(&self, bytes: u64) {
+        self.reads.held(bytes);
     }
 
     async fn call(&mut self, op: HostOp, fuel: &mut Option<u64>) -> HostReply {

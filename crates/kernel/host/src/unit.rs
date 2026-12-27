@@ -25,6 +25,7 @@ use state::{Committed, Overlay, Reads, View};
 
 use crate::answers::{self, Answers, Question};
 use crate::clock::{self, Clock, Entered, Given, Owner, Wait, Work};
+use crate::held::MostHeld;
 use crate::lent::{Lent, zeros};
 use crate::limits::{Allowance, Limits};
 use crate::namespace::Body;
@@ -47,6 +48,7 @@ pub struct Loaded {
     calls_follow_from: u64,
     before: BTreeMap<ProgramId, Slot>,
     images: PathBuf,
+    most_held: Arc<MostHeld>,
 }
 
 /// The rules a run executes under: `Bounded` where the network has limits, and for every query;
@@ -216,7 +218,12 @@ impl Loaded {
             calls_follow_from: rulings.calls_follow_from,
             before: BTreeMap::new(),
             images,
+            most_held: Arc::default(),
         }
+    }
+
+    pub fn most_held(&self) -> BTreeMap<ProgramId, u64> {
+        self.most_held.told()
     }
 
     pub fn images(&self) -> &Path {
@@ -1273,6 +1280,10 @@ where
         self.world.made_or_dropped_the_instance();
     }
 
+    fn held(&self, bytes: u64) {
+        self.world.loaded.most_held.held(&self.env.me, bytes);
+    }
+
     async fn get(&self, rows: Rows, key: &[u8]) -> Read<Option<Vec<u8>>> {
         let me = self.world.loaded.place(&self.env.me);
         let value = self.rows(rows).get(me, key)?;
@@ -2164,6 +2175,10 @@ where
 
     fn made_or_dropped_the_instance(&self) {
         self.world.made_or_dropped_the_instance();
+    }
+
+    fn held(&self, bytes: u64) {
+        self.world.loaded.most_held.held(&self.env.me, bytes);
     }
 
     async fn call(&mut self, op: HostOp, fuel: &mut Option<u64>) -> HostReply {

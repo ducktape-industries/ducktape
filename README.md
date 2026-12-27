@@ -4532,7 +4532,11 @@ writer took for them, whole, executing and committing, every part of them by wha
 waits (a query it answered another program is a run, and so is each part of one that parked); `queried`
 counts by program the `/v1/query` asks answered, how many ran out, their fuel and the most one burned.
 Two answers taken one from the other tell what the time between them cost, and a node that started anew
-begins at zero.
+begins at zero. `memory` names by program the most memory one of its runs held since the start, tables
+with it, most first (`most_bytes`): whatever the run was for, a block, a query of a client's or of the
+node's own, or one a program asked through `$reads`, since the network's memory limit holds each of
+them. A network that votes such a limit chooses it above the most it reads there, for a run that needs
+more than the limit is refused. It is no sum, so two answers do not tell what the time between them held.
 
 `/v1/health?counted=<lists>` tells the same blocks by kind of work too, in `applied.counted`. `<lists>` is
 any of `frames`, `runs`, `questions` and `tables` with commas between, and the answer holds those alone, so a

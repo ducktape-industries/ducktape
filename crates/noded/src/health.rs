@@ -16,8 +16,8 @@ use crate::activity::Standing;
 use crate::run::ms;
 use crate::wire::activity::Indexed;
 use crate::wire::health::{
-    Activity, BlobStore, Build, ByProgram, Framed, HaloLinked, Member, Rate, Refused, Remembered,
-    Spent, Tipped,
+    Activity, BlobStore, Build, ByProgram, Framed, HaloLinked, Held, Member, Rate, Refused,
+    Remembered, Spent, Tipped,
 };
 pub(crate) use crate::wire::health::{Health, Inside, Scheduled, Slow, Slowest, Step};
 use crate::wire::{Head, NODE_CONTRACT};
@@ -196,6 +196,7 @@ impl<E: Context> Daemon<E> {
             remembered: tally(&remembered),
             applied: self.every.told(asked.counted.as_ref()),
             queried: self.asked.told(),
+            memory: held(view.source().most_held()),
             members,
             halo: self.halo.connected().into_iter().map(halo_linked).collect(),
             roles,
@@ -234,6 +235,18 @@ fn rate(oldest: Head, tip: u64, now_ms: u64, block_time_ms: u64) -> Rate {
         floor,
         below_floor,
     }
+}
+
+fn held(most: BTreeMap<String, u64>) -> Vec<Held> {
+    let mut held: Vec<Held> = most
+        .into_iter()
+        .map(|(program, most_bytes)| Held {
+            program,
+            most_bytes,
+        })
+        .collect();
+    held.sort_by_key(|row| Reverse(row.most_bytes));
+    held
 }
 
 fn spent(answered: &[Arc<Kept>]) -> Vec<Spent> {
