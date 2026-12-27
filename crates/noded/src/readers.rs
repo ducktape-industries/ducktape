@@ -1,6 +1,9 @@
 // Who reads what this node answers, judged here for every read by the network's query policy, the read
 // lists of the access role and the account the reader's key reads as. A network that answers its own
 // alone tells anyone else what its programs let anyone ask, and those programs' code, which says how.
+// Under read lists anyone is still told what became of an op, the code of every program that declares
+// something, since a list guards what its program answers and never its code, and the rows a program
+// declares, unless its list keeps the reader from it.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -132,18 +135,23 @@ impl Judged {
         let (admitted, refused) = match self {
             Judged::Open => return Ok(Ok(())),
             Judged::Listed { readable, member } => {
+                let keeps_out =
+                    |program: &str| readable.unread.iter().any(|unread| unread == program);
                 let admitted = match read {
                     Read::Query { program, .. }
                     | Read::Carried { program, .. }
                     | Read::Scan { program, .. }
-                    | Read::Program(program) => {
-                        !readable.unread.iter().any(|unread| unread == program)
+                    | Read::Program(program) => !keeps_out(program),
+                    Read::Chain => *member || readable.unread.is_empty(),
+                    Read::Rows(asked) => {
+                        *member
+                            || readable.unread.is_empty()
+                            || (!keeps_out(&asked.program) && for_anyone(read, declared)?)
                     }
-                    Read::Chain | Read::Frame | Read::Rows(_) => {
-                        *member || readable.unread.is_empty()
+                    Read::Blob | Read::Blobs(_) => {
+                        *member || readable.account.is_some() || for_anyone(read, declared)?
                     }
-                    Read::Blob | Read::Blobs(_) => *member || readable.account.is_some(),
-                    Read::Lane => true,
+                    Read::Frame | Read::Lane => true,
                 };
                 (admitted, unlisted(read))
             }
@@ -204,7 +212,7 @@ fn unlisted(read: &Read<'_>) -> Refusal {
             format!("{program} is read only by the readers its read list admits")
         }
         Read::Rows(_) | Read::Frame | Read::Lane | Read::Chain => "blocks, transactions, proofs and the node's records are read only by a member or by a reader every read list admits".to_owned(),
-        Read::Blob | Read::Blobs(_) => "blobs are read only by a member or by a reader whose key acts as an account".to_owned(),
+        Read::Blob | Read::Blobs(_) => "blobs are read only by a member or by a reader whose key acts as an account, save the code of a program that answers anyone".to_owned(),
     };
     Refusal::new(reason::UNAUTHORIZED, sentence)
 }

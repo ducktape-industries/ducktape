@@ -3785,7 +3785,11 @@ program list by the same rules. Under read lists, blocks, frames, activity and t
 sync routes are open to a reader every
 list admits and to a member, and so are the node's own records (logs, health,
 metrics, traffic, storage, proofs); blobs and the catalog, to a key that acts
-as an account and to a member. A read with no pass reads as the empty key. `/v1/status` stays open,
+as an account and to a member. Nobody is kept from the way in, so a new key gets onto an
+account under lists as on any other network: anyone learns what became of an op whose hash they
+hold, reads the code of any program that declares something for anyone, a listed one's too (a list
+guards what a program answers, never its code), and reads the rows a program declares unless its
+list keeps them from it. A read with no pass reads as the empty key. `/v1/status` stays open,
 so a client learns the network and tip to anchor its pass at. `ducktape run` (join, rejoin) and the CLI sign their pass with the workspace's
 node key. In a workspace without one, the CLI signs it with the active wallet's key where
 the network answers its own alone, so it asks for that password only there;

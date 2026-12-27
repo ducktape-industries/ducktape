@@ -62,6 +62,53 @@ fn blobs_are_read_by_a_member_or_by_a_reader_that_holds_an_account() {
     assert!(admits(&listed(&["compute"], None, true), Read::Blob));
 }
 
+const DECLARES: BlobId = BlobId::Sha256([1; 32]);
+const DECLARES_NOTHING: BlobId = BlobId::Sha256([2; 32]);
+
+fn met_is_for_anyone(of: Of<'_>) -> host::Result<Arc<Anyone>> {
+    let nothing = matches!(of, Of::Code(code) if *code == DECLARES_NOTHING);
+    let rows = (!nothing).then(|| MET.to_vec()).into_iter().collect();
+    Ok(Arc::new(Anyone {
+        rows,
+        ..Anyone::default()
+    }))
+}
+
+fn rows_of(program: &str, keys: &[&[u8]]) -> Prove {
+    let row = |key: &&[u8]| Asked {
+        key: key.to_vec(),
+        value: None,
+        before: None,
+    };
+    Prove {
+        program: program.to_owned(),
+        rows: keys.iter().map(row).collect(),
+    }
+}
+
+#[test]
+fn a_reader_the_lists_keep_from_one_program_is_still_told_how_to_come_in() {
+    for account in [None, Some(30)] {
+        let kept_from_compute = listed(&["compute"], account, false);
+        let told = |read: Read<'_>| {
+            let judged = kept_from_compute.admitted(&read, met_is_for_anyone);
+            judged.unwrap().is_ok()
+        };
+        assert!(told(Read::Frame));
+        assert!(told(Read::Blobs(&[DECLARES])));
+        assert!(told(Read::Rows(&rows_of("identity", &[MET]))));
+        assert!(!told(Read::Rows(&rows_of("identity", &[MET, b"kept"]))));
+        assert!(!told(Read::Rows(&rows_of("compute", &[MET]))));
+        assert!(!told(Read::Chain));
+        let holds_an_account = account.is_some();
+        assert_eq!(
+            told(Read::Blobs(&[DECLARES, DECLARES_NOTHING])),
+            holds_an_account
+        );
+        assert_eq!(told(Read::Blob), holds_an_account);
+    }
+}
+
 #[test]
 fn a_pass_is_read_of_its_header_a_sockets_protocols_and_an_earlier_apps_url() {
     let request = |uri: &str, header: Option<(&str, &str)>| {
