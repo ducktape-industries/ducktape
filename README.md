@@ -3123,7 +3123,7 @@ keeps it from one another `halo enter` has made and not entered yet. Where the h
 `keepers`, a command's keeper stays in the halo's own cgroup.
 
 On Linux `run_cpus` in the halo's `halo-node.toml` keeps what the halo runs on CPUs of
-its own. It is a CPU list, such as `run_cpus = "7-27,35-55"`.
+its own. It is a CPU list, such as `run_cpus = "6-27,34-55"`.
 Every run and every command a program starts takes those CPUs: a keeper as it goes through `halo enter`, and a
 command that ends with the halo as it starts. A file call is the halo's own work. A
 `halo` process keeps its threads on every other CPU it may use, or on all of them
@@ -3134,11 +3134,15 @@ root nor the cpuset controller, which systemd does not hand a `--user` unit by i
 (without it, `AllowedCPUs=` there does nothing). So it holds with no cgroup and no
 bubblewrap too: a halo that runs no confined work still starts its commands on
 `run_cpus`, and one started on fewer CPUs (`CPUAffinity=`, `taskset`) still starts its
-runs on theirs. Beside a node with `block_cpus`, neither the halo nor its runs belong on a
-core the blocks are made on, and the CPUs `run_cpus` leave include those: start the halo on
-a core of its own. On a computer of 28 cores, whose CPUs 28-55 are the second threads of
-0-27, and a node with `block_cpus = "0-5"`, the list above leaves the halo core 6, which
-`CPUAffinity=6,34` in its unit gives it.
+runs on theirs. Beside a node with `block_cpus`, the list leaves out those CPUs and the
+second threads of their cores: the one above is for a computer of 28 cores, whose CPUs
+28-55 are the second threads of 0-27, and a node with `block_cpus = "0-5"`. The halo's own
+threads are then on the cores the blocks are made on. `CPUAffinity=` in its unit moves
+them. Take the CPUs it names out of `run_cpus` too, or the halo shares them with its own
+runs. Even then they are no cores of its own: the node's other threads and the rest of the
+host still run there, and the halo may wait for them. The second number of
+`/proc/<pid>/task/<tid>/schedstat` is how long a thread has waited for a CPU, in
+nanoseconds.
 Without `run_cpus`, a run takes the CPUs its halo has. The halo reads the setting as it starts: a run already
 going keeps the CPUs it started on, and a CPU this computer does not let the halo use
 stops the halo.
