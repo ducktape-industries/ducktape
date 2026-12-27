@@ -1452,6 +1452,7 @@ fn built(body: &[u8]) -> Option<String> {
 mod blobs;
 mod handed;
 mod read;
+pub use blobs::Section;
 pub use handed::Handed;
 pub use read::Leaf;
 

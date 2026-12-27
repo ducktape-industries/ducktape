@@ -9,14 +9,15 @@ use keyscheme::Signer;
 use node::{Frame, Preconfirm};
 use noded::wire::{Status, Submitted};
 use noded::{Client, Workspace};
-use program_client::{Caller, absent, keep, kept, schemas};
-pub use program_client::{guide, reply, section, unknown};
+use program_client::{Caller, Section, carried, keep, kept, schema_of, schemas};
+pub use program_client::{guide, reply, unknown};
 use serde_json::{Map, Value, json};
 
 use crate::Sentence as _;
 
 const TOOLS: &str = "tools";
 const UNTOLD: &[u8] = b"{}";
+const TOLD_BY: [&str; 2] = [borsh_json::SECTION, abi::section::tools::SECTION];
 
 fn caller(key: &dyn Signer) -> Caller<'_> {
     Caller {
@@ -122,57 +123,42 @@ pub async fn codes(
             (read.interface.is_ok() && read.told.is_ok()).then_some(read)
         })
         .collect();
-    let wanted: Vec<BlobId> = programs
+    let wanted: Vec<(BlobId, &str)> = programs
         .iter()
         .zip(&kept)
         .filter(|(_, kept)| kept.is_none())
-        .map(|((_, code), _)| *code)
+        .flat_map(|((_, code), _)| TOLD_BY.map(|section| (*code, section)))
         .collect();
     let fetched = match wanted.is_empty() {
         true => Vec::new(),
-        false => client.blobs(&wanted).await.sentence()?,
+        false => program_client::sections(client, &wanted).await.sentence()?,
     };
     let mut fetched = fetched.into_iter();
+    let mut next = || fetched.next().unwrap_or(Section::NoBlob);
     let mut read = Vec::with_capacity(programs.len());
     for ((program, code), kept) in programs.into_iter().zip(kept) {
         let told = match kept {
             Some(code) => Ok(code),
-            None => match fetched
-                .next()
-                .map_or(Ok(None), node_client::wire::Served::held)
-            {
-                Ok(framed) => sections_in(&program, &code, framed)
-                    .inspect(|sections| {
-                        let _ = keep(&schemas, &code, &sections.schema);
-                        let _ = keep(&tools, &code, &sections.tools);
-                    })
-                    .map(|sections| sections.read(&program)),
-                Err(refusal) => Err(format!("{program}'s code: {refusal}")),
-            },
+            None => sections_of(&program, &code, TOLD_BY.map(|_| next()))
+                .inspect(|sections| {
+                    let _ = keep(&schemas, &code, &sections.schema);
+                    let _ = keep(&tools, &code, &sections.tools);
+                })
+                .map(|sections| sections.read(&program)),
         };
         read.push((program, told));
     }
     Ok(read)
 }
 
-fn sections_in(program: &str, code: &BlobId, framed: Option<Vec<u8>>) -> Result<Sections, String> {
-    let framed = framed.ok_or_else(|| absent(program, code))?;
-    let (_, module) = blob::parse(&framed).ok_or_else(|| absent(program, code))?;
-    let schema = section(module, borsh_json::SECTION)
-        .sentence()?
-        .ok_or_else(|| {
-            format!(
-                "program {program}'s code carries no {} section, so it has no schema",
-                borsh_json::SECTION
-            )
-        })?;
-    let tools = section(module, abi::section::tools::SECTION)
-        .sentence()?
-        .unwrap_or(UNTOLD);
-    Ok(Sections {
-        schema: schema.to_vec(),
-        tools: tools.to_vec(),
-    })
+fn sections_of(
+    program: &str,
+    code: &BlobId,
+    [schema, tools]: [Section; 2],
+) -> Result<Sections, String> {
+    let schema = schema_of(program, code, schema)?;
+    let tools = carried(program, code, tools)?.unwrap_or_else(|| UNTOLD.to_vec());
+    Ok(Sections { schema, tools })
 }
 
 pub fn parse(text: &str, what: &str) -> Result<Value, String> {

@@ -31,6 +31,28 @@ enum Wanted {
     Range { id: BlobId, offset: u64, len: u64 },
 }
 
+/// A custom section of the module one blob is, as the node answers it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Section {
+    /// The node serves no blob by that id.
+    NoBlob,
+    /// The module carries no section by that name.
+    NoSection,
+    Held(Vec<u8>),
+    Failed(Refusal),
+}
+
+impl Section {
+    fn of(served: Served) -> Result<Section> {
+        let carried: Option<Vec<u8>> = match served {
+            Served::Absent => return Ok(Section::NoBlob),
+            Served::Failed(refusal) => return Ok(Section::Failed(refusal)),
+            Served::Held(carried) => abi::decode(&carried).map_err(Error::Decode)?,
+        };
+        Ok(carried.map_or(Section::NoSection, Section::Held))
+    }
+}
+
 impl Client {
     pub async fn blob(&self, id: BlobId) -> Result<Option<Vec<u8>>> {
         let mut answers = std::pin::pin!(self.blob_stream(vec![id]).await?);
@@ -75,6 +97,17 @@ impl Client {
             .map(|&(id, offset, len)| Wanted::Range { id, offset, len })
             .collect();
         self.reading(wanted, Form::Plain).await
+    }
+
+    pub async fn blob_sections(&self, sections: &[(BlobId, &str)]) -> Result<Vec<Section>> {
+        let served: Vec<Served> = self.post(route::BLOBS_SECTIONS, &sections).await?;
+        let (answered, asked) = (served.len(), sections.len());
+        if answered != asked {
+            return Err(misanswered(format!(
+                "the node answers {answered} sections of the {asked} asked"
+            )));
+        }
+        served.into_iter().map(Section::of).collect()
     }
 
     async fn reading(

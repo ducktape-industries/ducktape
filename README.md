@@ -1597,7 +1597,7 @@ operator writes it, `node.toml`. Under `schemas/` the
 CLI keeps the schema section of each program code it has spoken to in JSON,
 and under `tools/` its tools section (`{}` for a code that carries none),
 each named by the code's id, so `ducktape query`, `ducktape op` and
-`ducktape mcp` fetch a code from the node once, not on every call; an id names its bytes, so a kept
+`ducktape mcp` ask the node for a code's sections once, not on every call; an id names its bytes, so a kept
 schema never goes stale, and one that no longer reads is fetched and kept
 again.
 
@@ -3584,7 +3584,7 @@ trust begins (`prove::scans_validators_alone`), what became of an op it holds th
 program declares for anyone in its code's `ducktape.anyone` section
 (`abi::section::anyone`): its queries by tag, and the rows `/v1/prove` proves by their
 whole key, which is how another network meets this one. The code of a program that
-declares something is itself served (`/v1/blobs`, `/v1/blobs/ranges`) and is the only
+declares something is itself served (`/v1/blobs`, `/v1/blobs/ranges`, `/v1/blobs/sections`) and is the only
 code `/v1/programs` names to them, since its interface is how a client asks. An invite
 lets its bearer join and read nothing before. `/v1/submit` and the blob puts take what
 they always took, since what is sent is judged by the programs. A lane this node would
@@ -4189,6 +4189,16 @@ zero bytes at the end of a body is a valid range. Disk reads run off the RPC
 executor, and a request decodes a blob, or a frame of a framed one, once for the
 ranges that follow each other inside it, holding only that piece.
 
+`POST /v1/blobs/sections` takes a borsh list of `(BlobId, String)`, a module and the name of a custom
+section, under the rules whole-blob reads go by, and answers a borsh list of `node_client::wire::Served`:
+a held blob's is a borsh `Option<Vec<u8>>`, the section's payload or none where the module carries no
+section by that name, and a blob that is no module is a `Refusal` (`invalid_input`). The node finds a
+section by the headers before it (`crates/noded/src/section.rs`) and reads neither the code nor the view
+beside it. `program_client::sections` asks here for what a program's code says of itself (its schema, tools, guide or
+source), a few kilobytes of a code of megabytes, and reads the whole code of a node from before the route,
+which answers it 404. A section, like a range, cannot be checked against the code's id: the node
+asked is trusted for it as it is for `/v1/programs`, which names that code, and for the answers read by it.
+
 An answer can end before the records it counted, by no doing of the node's: a
 proxy in front of it ends one whose reader stops taking bytes for a while, as a
 git fetch does while git writes (`ops/README.md` says when Cloudflare's does).
@@ -4205,6 +4215,7 @@ a word is ended by its TCP keepalive, and that is a cut like any other. A range
 cannot be checked against a whole blob's hash, so a blob joined from several
 answers is checked against its id before it is yielded, and a caller that asks
 for ranges itself does so only where it trusts the node for the returned bytes.
+An answer of sections is short, and one that is cut fails the call.
 A session's answer (`/v1/session`) is not gone on from: a halo's run whose answer
 broke asks again at its node's next head.
  A blob's roster row
@@ -4658,7 +4669,7 @@ runs again. Once after each start the node logs `blob_refit_ended` (`ducktape::b
 holds has been looked at. A
 blob's id, kind and bytes never change: a delta is written only once it rebuilds
 its record's frame exactly, and a read rebuilds the frame through its own chain;
-a reader (a program's query or op, or one `/v1/blobs/ranges` request) holds the
+a reader (a program's query or op, or one `/v1/blobs/ranges` or `/v1/blobs/sections` request) holds the
 record or frame it decoded last until a range falls outside it, so its ranges in
 one piece decode it once; peers and state sync get the original bytes. A
 removal of a blob some delta still names as its base waits, marked doomed by a
@@ -4832,7 +4843,7 @@ once.
 | Programs | the `programs` repository | The contracts a program compiles against (`crates/kernel/abi` here, which it takes by git at the core rev it pins, and the full program SDK, programs `crates/sdk/program`), the system programs (programs `crates/system/`: the boot set, `programs`, `valset`, `identity`, `blobs`, `awaits` and `halo`, whose suite founds this host over their bytes, and `scheduler`, `access`, `ownership` and `crosspond`) and the app programs |
 | Disk | `crates/disk/` | `disk`: how much room the disk has, and what a failed read says of the disk, for every store a node keeps: a database's errors, and the rows it lays again once damaged (feature `table`), and the errors of the logs under the commitments and the marshal (feature `logs`) |
 | Blobs | `crates/blob/` | `blob`: the framing a blob's id hashes and the blobs program's contract (wasm32, no features); the content-addressed store (feature `store`), of which a process has one for each directory: an open answers the one still open there, a hold keeps it open, and one still closing on another thread is waited for; and the service a node gathers, serves and receipts blobs with over halo (feature `node`) |
-| Readers | `crates/borsh-json/`, `crates/program-client/`, `crates/ducklink/`, `crates/gitcore/` | What anything outside a program reads one by: `borsh-json`, a program's ops, queries and replies as JSON by the schema its code carries; `program-client`, which reads a live program's code from a node and speaks to it that way, so core links no program's crate; `ducklink`, the one grammar of `duck://`; `gitcore`, git's objects, packs, walks and merges |
+| Readers | `crates/borsh-json/`, `crates/program-client/`, `crates/ducklink/`, `crates/gitcore/` | What anything outside a program reads one by: `borsh-json`, a program's ops, queries and replies as JSON by the schema its code carries; `program-client`, which reads what a live program's code says of itself from a node and speaks to it that way, so core links no program's crate; `ducklink`, the one grammar of `duck://`; `gitcore`, git's objects, packs, walks and merges |
 | Network | `crates/networking/` | `halo`, the network between members off consensus: QUIC on UDP at each member's registered halo address, admission of current members by node key, lanes bound by name over the halo role's table, the egress pacer and its priority classes; `live-wire`, the messages a desktop client and a node speak to publish and subscribe to live tracks, which a client links on its own; `connections`, what every connection to the computer has it hold, and which is let go once that is more than it has left (its HTTP side is the feature `http`); `seating`, whom halo seats, read from the chain through a client; `routes`, the address this computer's packets leave from and each time that changes; `router-port`, the port a node asks its router for, renews and gives back; `stated-delivery`, a message on the mesh whose sender is told its fate ([docs/mesh-frames.md](docs/mesh-frames.md)) |
 | Wire | `crates/node-wire/` | Every route and message of `/v1` once, over `abi`, borsh and serde alone, so the node, its clients (`crates/node-client/`) and the app, in a browser too, link one copy; its tests hold the bytes |
 | Daemon | `crates/noded/`, `bin/node/` | The `/v1` HTTP and WebSocket surface, the lookup mesh, the workspace on disk, the client, and the `ducktape` binary |

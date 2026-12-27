@@ -44,6 +44,7 @@ mod rejoin;
 mod relay;
 mod retain;
 mod run;
+mod section;
 mod server;
 mod sessions;
 mod settling;

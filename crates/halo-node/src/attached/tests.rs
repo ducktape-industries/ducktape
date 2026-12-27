@@ -197,14 +197,14 @@ async fn a_command_reads_programs_and_blobs_as_this_computer_and_the_rest_as_its
     let lent = Client::new(format!("{door}{}", lent(&key()))).asking_as(run.clone());
     let answer = lent.ask(Layer::Confirmed, "forge", b"refs".to_vec()).await;
     assert_eq!(answer.unwrap(), b"read");
-    for route in [route::BLOBS, route::BLOCK] {
+    for route in [route::BLOBS, route::BLOBS_SECTIONS, route::BLOCK] {
         let asked = lent.http().post(format!("{}{route}", lent.base()));
         let asked = asked.header(READ_HEADER, hex::encode(frame_of(&run)));
         asked.body("asked").send().await.unwrap();
     }
     let heard = std::mem::take(&mut *heard.lock().unwrap());
-    let [(query, by, body), blobs, block] = heard.as_slice() else {
-        panic!("three asks, not {}", heard.len());
+    let [(query, by, body), blobs, sections, block] = heard.as_slice() else {
+        panic!("four asks, not {}", heard.len());
     };
     assert_eq!((query.as_str(), by), (route::QUERY, &Some(public(&key()))));
     let Query { ask, .. } = abi::decode(body).unwrap();
@@ -222,6 +222,7 @@ async fn a_command_reads_programs_and_blobs_as_this_computer_and_the_rest_as_its
         (route.to_owned(), Some(public(by)), body)
     };
     assert_eq!(blobs, &as_heard(route::BLOBS, &key()));
+    assert_eq!(sections, &as_heard(route::BLOBS_SECTIONS, &key()));
     assert_eq!(block, &as_heard(route::BLOCK, &run));
 }
 

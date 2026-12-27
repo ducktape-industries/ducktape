@@ -27,13 +27,14 @@ use tokio_tungstenite::tungstenite;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 const LENT: &[u8] = b"ducktape:halo-lent-reads";
-const ASKED_AS_THIS_COMPUTER: [&str; 7] = [
+const ASKED_AS_THIS_COMPUTER: [&str; 8] = [
     route::QUERY,
     route::SCAN,
     route::PROGRAMS,
     route::BLOB_GET,
     route::BLOBS,
     route::BLOBS_RANGES,
+    route::BLOBS_SECTIONS,
     route::BLOBS_ZSTD,
 ];
 

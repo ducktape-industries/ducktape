@@ -5,6 +5,7 @@ use abi::section::source::{SECTION, Source};
 use abi::{ProgramId, Roles, role};
 use host::Layer;
 use noded::{Client, Workspace};
+use program_client::Section;
 use serde_json::{Value, json};
 
 use crate::{Sentence as _, json as spoken};
@@ -59,21 +60,28 @@ pub async fn checked(
     let live_source = live_source(&candidate.program, &live["source"])?;
     let code = crate::blob_of(&candidate.code)
         .ok_or_else(|| refused(&format!("its code {} is no blob id", candidate.code)))?;
-    let framed = client
-        .blob(code)
+    let stamp = match program_client::section(client, &code, SECTION)
         .await
         .sentence()?
-        .ok_or_else(|| {
-            refused("the node holds no candidate code; put it with `ducktape blob put <file> --kind program --wait`, then vote")
-        })?;
-    let (_, module) = blob::parse(&framed)
-        .ok_or_else(|| refused("the candidate code does not read as a blob"))?;
-    let stamp = spoken::section(module, SECTION)
-        .sentence()?
-        .ok_or_else(|| {
-            refused("candidate has no source commit; pack it from a committed checkout, which stamps one")
-        })?;
-    let stamped: Source = abi::decode(stamp).map_err(|refusal| refused(&refusal.sentence))?;
+    {
+        Section::Held(stamp) => stamp,
+        Section::NoBlob => {
+            return Err(refused(
+                "the node holds no candidate code; put it with `ducktape blob put <file> --kind program --wait`, then vote",
+            ));
+        }
+        Section::NoSection => {
+            return Err(refused(
+                "candidate has no source commit; pack it from a committed checkout, which stamps one",
+            ));
+        }
+        Section::Failed(refusal) => {
+            return Err(refused(&format!(
+                "the candidate code does not read: {refusal}"
+            )));
+        }
+    };
+    let stamped: Source = abi::decode(&stamp).map_err(|refusal| refused(&refusal.sentence))?;
     let Some(live_source) = live_source else {
         return Ok(());
     };

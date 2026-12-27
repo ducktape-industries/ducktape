@@ -313,6 +313,7 @@ fn judged_by_what_they_name<E: Context>() -> Router<Arc<Daemon<E>>> {
         .route(route::PROGRAMS, get(programs::<E>))
         .route(route::BLOBS, post(blobs::<E>))
         .route(route::BLOBS_RANGES, post(blobs_ranges::<E>))
+        .route(route::BLOBS_SECTIONS, post(blobs_sections::<E>))
         .route(route::TX_FIND, post(tx_find::<E>))
         .route(route::PROVE, post(prove::<E>))
         .route(route::PROVE_PINNED, post(prove_pinned::<E>))
@@ -985,7 +986,44 @@ async fn blobs_ranges<E: Context>(
     (StatusCode::OK, Body::from_stream(answer)).into_response()
 }
 
-/// What a read of a blob asks for: its framed bytes, or a range of its body.
+async fn blobs_sections<E: Context>(
+    ctx: Ctx<E>,
+    Pass { reader, asker }: Pass,
+    Capped(body): Capped,
+) -> Response {
+    let ctx = ctx.asked_by(asker);
+    let sections: Vec<(BlobId, String)> = match abi::decode(&body) {
+        Ok(sections) => sections,
+        Err(refusal) => return Reply::<()>::Refused(refusal).into_response(),
+    };
+    let ids: Vec<BlobId> = sections.iter().map(|(id, _)| *id).collect();
+    if let Err(refused) = admitted(&ctx, reader, ids, |ids| Reading::Blobs(ids)).await {
+        return refused;
+    }
+    let view = match ctx.view() {
+        Ok(view) => view,
+        Err(error) => return failed::<()>(error).into_response(),
+    };
+    let count = Bytes::copy_from_slice(&(sections.len() as u32).to_le_bytes());
+    let kept = Arc::new(blob::Decoded::default());
+    let reads = futures::stream::iter(sections).then(move |(id, name)| {
+        let (ctx, view) = (ctx.clone(), view.clone());
+        let part = Part::Section {
+            name: name.into(),
+            kept: kept.clone(),
+        };
+        async move {
+            let read = served_part(&ctx, &view, id, part).await;
+            Ok(encoded(outcome(id, read)?))
+        }
+    });
+    let count = futures::stream::once(async move { Ok(vec![count]) });
+    let answer = parts(count.chain(reads));
+    (StatusCode::OK, Body::from_stream(answer)).into_response()
+}
+
+/// What a read of a blob asks for: its framed bytes, a range of its body, or a custom section's
+/// `Carried`, in borsh, of the module it is.
 #[derive(Clone)]
 enum Part {
     Framed,
@@ -994,32 +1032,59 @@ enum Part {
         len: u64,
         kept: Arc<blob::Decoded>,
     },
+    Section {
+        name: Arc<str>,
+        kept: Arc<blob::Decoded>,
+    },
 }
 
 impl Part {
     fn held(&self, store: &blob::Blobs, id: &BlobId) -> crate::Result<Option<Vec<u8>>> {
-        let (offset, len, kept) = match self {
-            Part::Framed => return Ok(store.framed_once(id)?),
-            Part::Range { offset, len, kept } => (*offset, *len, kept),
-        };
-        let Some(header) = store.stat(id)? else {
-            return Ok(None);
-        };
-        within(header.len, offset, len)?;
-        Ok(store.read(id, offset, len, kept)?)
+        match self {
+            Part::Framed => Ok(store.framed_once(id)?),
+            Part::Range { offset, len, kept } => {
+                let Some(header) = store.stat(id)? else {
+                    return Ok(None);
+                };
+                within(header.len, *offset, *len)?;
+                Ok(store.read(id, *offset, *len, kept)?)
+            }
+            Part::Section { name, kept } => {
+                carried_section(name, |offset, want| Ok(store.read(id, offset, want, kept)?))
+            }
+        }
     }
 
     fn of(self, framed: Vec<u8>) -> crate::Result<Option<Vec<u8>>> {
-        let (offset, len) = match self {
-            Part::Framed => return Ok(Some(framed)),
-            Part::Range { offset, len, .. } => (offset, len),
-        };
-        let Some((_, body)) = blob::parse(&framed) else {
-            return Ok(None);
-        };
-        let range = within(body.len() as u64, offset, len)?;
-        Ok(body.get(range).map(<[u8]>::to_vec))
+        let body = || blob::parse(&framed).map(|(_, body)| body);
+        match self {
+            Part::Framed => Ok(Some(framed)),
+            Part::Range { offset, len, .. } => {
+                let Some(body) = body() else {
+                    return Ok(None);
+                };
+                let range = within(body.len() as u64, offset, len)?;
+                Ok(body.get(range).map(<[u8]>::to_vec))
+            }
+            Part::Section { name, .. } => {
+                let Some(body) = body() else {
+                    return Ok(None);
+                };
+                carried_section(&name, |offset, want| {
+                    let (start, end) = blob::window(body.len() as u64, offset, want);
+                    Ok(Some(body[start as usize..end as usize].to_vec()))
+                })
+            }
+        }
     }
+}
+
+fn carried_section(
+    name: &str,
+    read_up_to: impl Fn(u64, u64) -> crate::Result<Option<Vec<u8>>>,
+) -> crate::Result<Option<Vec<u8>>> {
+    let carried = crate::section::carried(name, read_up_to)?;
+    Ok(carried.map(|section| abi::encode(&section)))
 }
 
 fn within(body: u64, offset: u64, len: u64) -> std::io::Result<std::ops::Range<usize>> {
@@ -2643,6 +2708,7 @@ fn seen_from(headers: &HeaderMap, peer: IpAddr) -> IpAddr {
 #[cfg(test)]
 mod tests {
     mod half_sent;
+    mod sections;
     mod zstd_batches;
 
     use std::collections::BTreeMap;

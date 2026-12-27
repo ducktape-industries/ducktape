@@ -1,16 +1,17 @@
 //! A running node's program spoken to through the interface its live code carries: the code found by
 //! the program's id or the name it was renamed to, its `ducktape.schema` section fetched once and
 //! kept by code id, and a query signed, sent and its reply read as JSON.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use abi::chain::Layer;
-use abi::{BlobId, role};
+use abi::{BlobId, Refusal, reason, role};
 use borsh_json::Interface;
 use chain_frame::frame::{Frame, Signing as _};
 use keyscheme::Signer;
 use node_client::Client;
-use node_client::wire::Status;
+pub use node_client::Section;
+use node_client::wire::{Served, Status};
 use serde_json::{Value, json};
 
 const SCHEMAS: &str = "schemas";
@@ -155,28 +156,79 @@ pub async fn guide(
     program: &str,
     code: &BlobId,
 ) -> Result<Option<Vec<u8>>, Error> {
-    let framed = held(client, program, code).await?;
-    let (_, module) = blob::parse(&framed).ok_or_else(|| absent(program, code))?;
-    Ok(section(module, abi::section::tools::GUIDE_SECTION)
-        .map_err(|error| error.to_string())?
-        .map(<[u8]>::to_vec))
-}
-
-async fn held(client: &Client, program: &str, code: &BlobId) -> Result<Vec<u8>, Error> {
-    let framed = client.blob(*code).await?;
-    Ok(framed.ok_or_else(|| absent(program, code))?)
+    let guide = section(client, code, abi::section::tools::GUIDE_SECTION).await?;
+    Ok(carried(program, code, guide)?)
 }
 
 async fn fetched(client: &Client, program: &str, code: &BlobId) -> Result<Vec<u8>, Error> {
-    let framed = held(client, program, code).await?;
-    let (_, module) = blob::parse(&framed).ok_or_else(|| absent(program, code))?;
-    match section(module, borsh_json::SECTION).map_err(|error| error.to_string())? {
-        Some(section) => Ok(section.to_vec()),
-        None => Err(Error::Said(format!(
+    let schema = section(client, code, borsh_json::SECTION).await?;
+    Ok(schema_of(program, code, schema)?)
+}
+
+pub fn schema_of(program: &str, code: &BlobId, schema: Section) -> Result<Vec<u8>, String> {
+    carried(program, code, schema)?.ok_or_else(|| {
+        format!(
             "program {program}'s code carries no {} section, so it has no schema",
             borsh_json::SECTION
-        ))),
+        )
+    })
+}
+
+pub fn carried(program: &str, code: &BlobId, section: Section) -> Result<Option<Vec<u8>>, String> {
+    match section {
+        Section::Held(section) => Ok(Some(section)),
+        Section::NoSection => Ok(None),
+        Section::NoBlob => Err(absent(program, code)),
+        Section::Failed(refusal) => Err(format!("{program}'s code: {refusal}")),
     }
+}
+
+pub async fn section(client: &Client, code: &BlobId, name: &str) -> Result<Section, Error> {
+    let mut read = sections(client, &[(*code, name)]).await?;
+    Ok(read.pop().unwrap_or(Section::NoBlob))
+}
+
+pub async fn sections(client: &Client, asked: &[(BlobId, &str)]) -> Result<Vec<Section>, Error> {
+    let a_node_from_before_the_route = |error: &node_client::Error| match error {
+        node_client::Error::Failed { status, .. } => *status == 404,
+        _ => false,
+    };
+    match client.blob_sections(asked).await {
+        Err(error) if a_node_from_before_the_route(&error) => cut_from_whole(client, asked).await,
+        answered => Ok(answered?),
+    }
+}
+
+async fn cut_from_whole(client: &Client, asked: &[(BlobId, &str)]) -> Result<Vec<Section>, Error> {
+    let codes: BTreeSet<BlobId> = asked.iter().map(|(code, _)| *code).collect();
+    let codes: Vec<BlobId> = codes.into_iter().collect();
+    let served = client.blobs(&codes).await?;
+    let whole: BTreeMap<BlobId, Served> = codes.into_iter().zip(served).collect();
+    let cut = asked.iter().map(|(code, name)| match whole.get(code) {
+        None | Some(Served::Absent) => Section::NoBlob,
+        Some(Served::Failed(refusal)) => Section::Failed(refusal.clone()),
+        Some(Served::Held(framed)) => section_in(framed, name),
+    });
+    Ok(cut.collect())
+}
+
+fn section_in(framed: &[u8], name: &str) -> Section {
+    let Some((_, module)) = blob::parse(framed) else {
+        return Section::NoBlob;
+    };
+    for payload in wasmparser::Parser::new(0).parse_all(module) {
+        match payload {
+            Ok(wasmparser::Payload::CustomSection(custom)) if custom.name() == name => {
+                return Section::Held(custom.data().to_vec());
+            }
+            Ok(_) => {}
+            Err(error) => {
+                let unread = Refusal::new(reason::INVALID_INPUT, error.to_string());
+                return Section::Failed(unread);
+            }
+        }
+    }
+    Section::NoSection
 }
 
 pub fn schemas(dir: &Path) -> PathBuf {
@@ -199,25 +251,11 @@ pub fn keep(folder: &Path, code: &BlobId, section: &[u8]) -> std::io::Result<()>
     std::fs::rename(fresh, folder.join(name))
 }
 
-pub fn absent(program: &str, code: &BlobId) -> String {
+fn absent(program: &str, code: &BlobId) -> String {
     format!(
         "the node holds no code {} for program {program}",
         code_text(code)
     )
-}
-
-pub fn section<'a>(
-    module: &'a [u8],
-    name: &str,
-) -> Result<Option<&'a [u8]>, wasmparser::BinaryReaderError> {
-    for payload in wasmparser::Parser::new(0).parse_all(module) {
-        if let wasmparser::Payload::CustomSection(custom) = payload?
-            && custom.name() == name
-        {
-            return Ok(Some(custom.data()));
-        }
-    }
-    Ok(None)
 }
 
 pub async fn ask(
