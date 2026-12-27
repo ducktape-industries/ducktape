@@ -7,6 +7,8 @@ use arc_swap::ArcSwapOption;
 
 use tracing::field::{Field, Visit};
 use tracing::{Level, Subscriber};
+use tracing_subscriber::fmt::format::Writer;
+use tracing_subscriber::fmt::time::{FormatTime as _, SystemTime};
 use tracing_subscriber::fmt::writer::MakeWriterExt as _;
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt as _};
 use tracing_subscriber::registry::LookupSpan;
@@ -71,6 +73,11 @@ impl Logs {
         Ok(logs)
     }
 
+    /// The log this process keeps, once it keeps one.
+    pub fn kept() -> Option<Logs> {
+        LOGS.get()?.clone().ok()
+    }
+
     pub fn lines(&self) -> Vec<String> {
         let end = self.ring.next.load(Ordering::Acquire);
         let start = end.saturating_sub(RING as u64);
@@ -111,7 +118,9 @@ where
 {
     fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
         let metadata = event.metadata();
-        let mut line = format!("{} {}", metadata.level(), metadata.target());
+        let mut line = String::new();
+        let _ = SystemTime.format_time(&mut Writer::new(&mut line));
+        let _ = write!(line, " {} {}", metadata.level(), metadata.target());
         event.record(&mut Fields(&mut line));
         let at = self.ring.next.fetch_add(1, Ordering::AcqRel);
         let slot = &self.ring.slots[(at % RING as u64) as usize];
@@ -134,7 +143,28 @@ impl Visit for Fields<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Level, told_of};
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    use super::{Arc, ArcSwapOption, AtomicU64, Level, Lines, Ring, told_of};
+
+    #[test]
+    fn a_kept_line_says_when_it_was_written() {
+        let ring = Arc::new(Lines {
+            slots: [ArcSwapOption::empty()].into(),
+            next: AtomicU64::new(0),
+        });
+        let keeping = tracing_subscriber::registry().with(Ring { ring: ring.clone() });
+        tracing::subscriber::with_default(keeping, || {
+            tracing::warn!(target: "ducktape::halo", event = "link_lost", "a link was lost");
+        });
+        let line = ring.slots[0].load_full().unwrap().text.clone();
+        let (at, said) = line.split_once(' ').unwrap();
+        assert!(at.starts_with("20") && at.ends_with('Z'), "{line}");
+        assert_eq!(
+            said,
+            "WARN ducktape::halo a link was lost event=\"link_lost\""
+        );
+    }
 
     #[test]
     fn a_terminal_shows_warnings_alone_until_a_filter_is_named() {

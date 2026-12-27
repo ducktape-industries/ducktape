@@ -40,7 +40,7 @@ fn no_verb_lent_to_a_command_is_a_word_a_halo_starts_its_own_program_with() {
         .collect();
     assert_eq!(
         lent,
-        BTreeSet::from(["blob", "call", "end", "left", "query", "seal"])
+        BTreeSet::from(["blob", "call", "end", "left", "logs", "query", "seal"])
     );
     assert!(lent.is_disjoint(&BTreeSet::from(crate::CHILD_VERBS)));
 }
@@ -79,7 +79,7 @@ async fn an_ask_written_whole_is_heard_and_its_answer_reaches_the_command_that_w
     answered(&at, &ask, br#"{"answered":{"height":7}}"#)
         .await
         .unwrap();
-    assert_eq!(command.await.unwrap(), Ok(r#"{"height":7}"#.to_owned()));
+    assert_eq!(command.await.unwrap(), Ok(json!({ "height": 7 })));
     assert!(!at.join(named(&ask, ASK)).exists());
     assert!(!at.join(named(&ask, ANSWER)).exists());
 }
@@ -99,7 +99,8 @@ async fn what_earlier_commands_left_is_asked_of_the_halo_and_no_program_hears_it
     let Heard::OfHalo { ask, asked } = asks.next(&[]).await.unwrap() else {
         panic!("a program heard what the halo answers");
     };
-    let answer = asked.answer(None, dir.path(), &BTreeSet::new());
+    assert_eq!(asked, OfHalo::Left);
+    let answer = earlier(None, None, dir.path(), &BTreeSet::new());
     answered_here(&at, &ask, answer).await.unwrap();
     let (ask, body) = heard(&asks).await;
     let body: Value = serde_json::from_slice(&body).unwrap();
@@ -107,7 +108,7 @@ async fn what_earlier_commands_left_is_asked_of_the_halo_and_no_program_hears_it
     answered(&at, &ask, br#"{"answered":7}"#).await.unwrap();
     let (left, head) = command.await.unwrap();
     assert!(left.unwrap_err().contains("not confined"));
-    assert_eq!(head, Ok("7".to_owned()));
+    assert_eq!(head, Ok(json!(7)));
 }
 
 #[test]
@@ -124,6 +125,31 @@ fn a_process_is_ended_by_its_id_at_once_only_where_that_is_asked() {
             .unwrap_err()
             .contains("no process id")
     );
+}
+
+#[tokio::test]
+async fn the_halos_own_log_is_asked_of_the_halo_and_printed_line_by_line() {
+    let (dir, at) = mailbox();
+    let _running = heard_while_running(dir.path()).unwrap();
+    let asks = Asks::opened(&at).unwrap();
+    let asking = at.clone();
+    let command = tokio::task::spawn_blocking(move || {
+        let words = |count: &[&str]| -> Vec<String> {
+            let logs = std::iter::once(&"logs").chain(count);
+            logs.map(|word| (*word).to_owned()).collect()
+        };
+        (told(&asking, &words(&["2"])), told(&asking, &words(&[])))
+    });
+    for newest in [2, LOG_LINES] {
+        let Heard::OfHalo { ask, asked } = asks.next(&[]).await.unwrap() else {
+            panic!("a program heard what the halo answers");
+        };
+        assert_eq!(asked, OfHalo::Logs { newest });
+        let lines = Ok(json!("INFO first\nWARN \"second\""));
+        answered_here(&at, &ask, lines).await.unwrap();
+    }
+    let lines = Ok("INFO first\nWARN \"second\"".to_owned());
+    assert_eq!(command.await.unwrap(), (lines.clone(), lines));
 }
 
 #[tokio::test]
@@ -144,7 +170,7 @@ async fn a_refused_answer_reaches_the_command_as_its_refusal() {
     assert_eq!(command.await.unwrap(), Err("no".to_owned()));
 }
 
-fn head_asked(at: &Path) -> tokio::task::JoinHandle<Result<String, String>> {
+fn head_asked(at: &Path) -> tokio::task::JoinHandle<Result<Value, String>> {
     let at = at.to_owned();
     let asked = Asked::Query {
         program: "files".to_owned(),
@@ -215,7 +241,7 @@ async fn an_asker_waits_on_while_its_command_runs_whatever_becomes_of_the_halo()
     let restarted = Asks::opened(&at).unwrap();
     assert_eq!(heard(&restarted).await.0, ask);
     answered(&at, &ask, br#"{"answered":7}"#).await.unwrap();
-    assert_eq!(asker.await.unwrap(), Ok("7".to_owned()));
+    assert_eq!(asker.await.unwrap(), Ok(json!(7)));
 }
 
 #[tokio::test]

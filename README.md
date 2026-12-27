@@ -3505,12 +3505,18 @@ in it, never replace it or anything above it), named to it in `DUCKTAPE_WORKSPAC
 program, which a confined command reads and runs but never writes: on Linux a link
 kept in the command's own folder, so a command that outlives its halo's update goes
 on with the one it was lent. That `ducktape` is not the command line of
-this repository but six verbs, none of them a word the halo starts its own program with;
+this repository but seven verbs, none of them a word the halo starts its own program with;
 its name and that env tell it from the command line. `call <program> <op>`, `query <program> <query>`
 and `blob put <kind> <path>` (which first copies its file in, read as the command itself reads it)
 are answered by the placed program. `seal <program> <node> [<for>]` nobody answers: it seals
 its stdin to that node right there, as the command line's does, so a value a command made
-stands in no ask. `left` and `end <pid>` the halo answers itself:
+stands in no ask. `logs`, `left` and `end <pid>` the halo answers itself:
+`logs [<how many lines>]` prints the newest lines of its own log, 200 unless told, each with
+the time it was written; it is the node's log where the halo runs inside one. No read over HTTP
+says as much, since every one at `DUCKTAPE_NODE` that is not of the chain is answered by the
+node the halo goes through, often another computer. A halo inside the app keeps no log of its
+own: the app's holds the lines of every network it has a halo on, so `logs` is refused there,
+saying so.
 `left` lists what the env's earlier commands left running, which a command confined to
 its folder may not signal, and `end` asks one of those to stop, or
 with `--now` stops it at once. A process was left when it carries the env's folder as

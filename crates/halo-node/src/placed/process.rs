@@ -1092,26 +1092,24 @@ impl Processes {
             match run.hearing.asked(&held).await.map_err(failed)? {
                 asks::Heard::OfProgram(asked) => return Ok(asked),
                 asks::Heard::OfHalo { ask, asked } => {
-                    self.answered_from_the_commands_held(service, run, &ask, asked)
-                        .await?;
+                    self.answered_by_the_halo(service, run, &ask, asked).await?;
                     held.push(ask);
                 }
             }
         }
     }
 
-    async fn answered_from_the_commands_held(
+    async fn answered_by_the_halo(
         &self,
         service: &str,
         run: &Commanded,
         ask: &str,
         asked: OfHalo,
     ) -> Result<(), Refusal> {
-        let (folder, asker) = (run.record.scope.clone(), run.folder.clone());
-        let answer = {
-            let _each_started_is_held = self.0.starting.lock().await;
-            let running = self.commands().running(service);
-            blocking(move || asked.answer(folder.as_deref(), &asker, &running)).await
+        let answer = match asked {
+            OfHalo::Left => self.of_the_commands_held(service, run, None).await,
+            OfHalo::End(end) => self.of_the_commands_held(service, run, Some(end)).await,
+            OfHalo::Logs { newest } => blocking(move || asks::logged(newest)).await,
         };
         let told = asks::answered_here(run.hearing.at(run.record.id)?, ask, answer).await;
         if let Err(refusal) = told {
@@ -1119,10 +1117,23 @@ impl Processes {
                 target: super::TARGET,
                 event = "ask_unanswered",
                 why = %refusal.sentence,
-                "a command asked what was left running and did not hear the answer"
+                "a command asked the halo that runs it and did not hear the answer"
             );
         }
         Ok(())
+    }
+
+    /// A command that is still being started counts as one the halo holds, so its start is waited for.
+    async fn of_the_commands_held(
+        &self,
+        service: &str,
+        run: &Commanded,
+        end: Option<asks::End>,
+    ) -> Result<serde_json::Value, String> {
+        let (folder, asker) = (run.record.scope.clone(), run.folder.clone());
+        let _each_started_is_held = self.0.starting.lock().await;
+        let running = self.commands().running(service);
+        blocking(move || asks::earlier(end.as_ref(), folder.as_deref(), &asker, &running)).await
     }
 
     async fn next(

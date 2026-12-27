@@ -1,12 +1,16 @@
-//! What an env's earlier commands left running, which a confined command may not signal itself: the
-//! processes whose environment names the env's folder as home and the asks of a command that has
-//! ended. A process writes its own environment, so what that names is matched and never opened.
+//! What the halo answers a command itself. What an env's earlier commands left running, which a
+//! confined command may not signal: the processes whose environment names the env's folder as home and
+//! the asks of a command that has ended. A process writes its own environment, so what that names is
+//! matched and never opened. And the halo's own log: over HTTP a halo passes every read on to a node,
+//! which answers with the log of the computer that node is on.
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use node_home::Logs;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
+const NO_LOG: &str = "the halo that runs this command keeps no log of its own: the app it runs in keeps one, with the lines of every network that app has a halo on";
 const UNCONFINED: &str =
     "this command is not confined to a folder, so ps and kill reach what an earlier one left";
 
@@ -15,23 +19,36 @@ const UNCONFINED: &str =
 #[serde(rename_all = "snake_case")]
 pub(crate) enum OfHalo {
     Left,
-    /// Asks a process that was left to end, or with `now` ends it.
-    End {
-        pid: u32,
-        now: bool,
+    End(End),
+    /// This many of its newest lines, oldest first, as one text.
+    Logs {
+        newest: usize,
     },
 }
 
-impl OfHalo {
-    pub(crate) fn answer(
-        &self,
-        folder: Option<&Path>,
-        asker_kept_in: &Path,
-        still_run: &BTreeSet<u64>,
-    ) -> Result<Value, String> {
-        let folder = folder.ok_or(UNCONFINED)?;
-        here::answer(self, folder, asker_kept_in, still_run)
-    }
+/// Asks a process that was left to end, or with `now` ends it.
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct End {
+    pub(crate) pid: u32,
+    pub(crate) now: bool,
+}
+
+/// What earlier commands left running, or with `end` that one of those was signalled.
+pub(crate) fn earlier(
+    end: Option<&End>,
+    folder: Option<&Path>,
+    asker_kept_in: &Path,
+    still_run: &BTreeSet<u64>,
+) -> Result<Value, String> {
+    let folder = folder.ok_or(UNCONFINED)?;
+    here::answer(end, folder, asker_kept_in, still_run)
+}
+
+pub(crate) fn logged(newest: usize) -> Result<Value, String> {
+    let logs = Logs::kept().ok_or(NO_LOG)?;
+    let lines = logs.lines();
+    let older = lines.len().saturating_sub(newest);
+    Ok(json!(lines[older..].join("\n")))
 }
 
 #[cfg(target_os = "linux")]
@@ -46,7 +63,7 @@ mod here {
     use serde_json::{Value, json};
 
     use super::super::ENV;
-    use super::OfHalo;
+    use super::End;
 
     const HOMES: [&str; 2] = ["HOME", "TMPDIR"];
 
@@ -64,7 +81,7 @@ mod here {
     }
 
     pub(super) fn answer(
-        asked: &OfHalo,
+        end: Option<&End>,
         folder: &Path,
         asker_kept_in: &Path,
         still_run: &BTreeSet<u64>,
@@ -74,9 +91,9 @@ mod here {
             asker_kept_in,
             still_run,
         };
-        match asked {
-            OfHalo::Left => finder.all().map(|left| json!({ "left": left })),
-            OfHalo::End { pid, now } => {
+        match end {
+            None => finder.all().map(|left| json!({ "left": left })),
+            Some(End { pid, now }) => {
                 (finder.signal(*pid, *now)).map(|()| json!({ "signalled": pid }))
             }
         }
@@ -153,10 +170,10 @@ mod here {
 
     use serde_json::Value;
 
-    use super::OfHalo;
+    use super::End;
 
     pub(super) fn answer(
-        _: &OfHalo,
+        _: Option<&End>,
         _: &Path,
         _: &Path,
         _: &BTreeSet<u64>,

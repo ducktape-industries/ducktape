@@ -27,7 +27,7 @@ use crate::verb::NoVerb;
 
 use super::compute::Talk;
 use super::compute::keep::{self, Within};
-pub(crate) use left::OfHalo;
+pub(crate) use left::{End, OfHalo, earlier, logged};
 
 pub const NAME: &str = "ducktape";
 const LENT: [&str; 2] = [NAME, "git-remote-duck"];
@@ -42,7 +42,8 @@ const SEAL: &str = "seal";
 const RUNNING: &str = "running";
 const BLOBS: &str = "blobs";
 const PLACE_DIGITS: usize = 16;
-const USAGE: &str = "ducktape call <program> <op as JSON> | ducktape query <program> <query as JSON> | ducktape blob put <kind> <path> | ducktape seal <program> <node> [<for>] < <the value> | ducktape left | ducktape end <pid> [--now]";
+const USAGE: &str = "ducktape call <program> <op as JSON> | ducktape query <program> <query as JSON> | ducktape blob put <kind> <path> | ducktape seal <program> <node> [<for>] < <the value> | ducktape left | ducktape end <pid> [--now] | ducktape logs [<how many lines>]";
+const LOG_LINES: usize = 200;
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -434,10 +435,11 @@ fn sealed(words: &[String], value: impl io::Read) -> Result<String, String> {
 }
 
 pub(super) fn told(at: &Path, words: &[String]) -> Result<String, String> {
-    asked_at(at, &Asked::read(words)?)
+    let asked = Asked::read(words)?;
+    asked_at(at, &asked).map(|answer| asked.printed(answer))
 }
 
-fn asked_at(at: &Path, asked: &Asked) -> Result<String, String> {
+fn asked_at(at: &Path, asked: &Asked) -> Result<Value, String> {
     let running = File::open(at.join(RUNNING))
         .map_err(|error| format!("the command's end cannot be waited on: {error}"))?;
     let token = after_every_ask(at).map_err(|error| format!("the ask has no place: {error}"))?;
@@ -484,15 +486,27 @@ impl Asked {
                 path: PathBuf::from(path),
             }),
             ["left"] => Ok(Asked::OfHalo(OfHalo::Left)),
-            ["end", pid] => Ok(Asked::OfHalo(OfHalo::End {
+            ["end", pid] => Ok(Asked::OfHalo(OfHalo::End(End {
                 pid: pid_of(pid)?,
                 now: false,
-            })),
-            ["end", pid, "--now"] => Ok(Asked::OfHalo(OfHalo::End {
+            }))),
+            ["end", pid, "--now"] => Ok(Asked::OfHalo(OfHalo::End(End {
                 pid: pid_of(pid)?,
                 now: true,
+            }))),
+            ["logs"] => Ok(Asked::OfHalo(OfHalo::Logs { newest: LOG_LINES })),
+            ["logs", newest] => Ok(Asked::OfHalo(OfHalo::Logs {
+                newest: lines_of(newest)?,
             })),
             _ => Err(USAGE.to_owned()),
+        }
+    }
+
+    /// A log is lines to read and search; every other answer is JSON.
+    fn printed(&self, answer: Value) -> String {
+        match (self, answer) {
+            (Asked::OfHalo(OfHalo::Logs { .. }), Value::String(lines)) => lines,
+            (_, answer) => answer.to_string(),
         }
     }
 
@@ -518,6 +532,11 @@ impl Asked {
 fn pid_of(text: &str) -> Result<u32, String> {
     text.parse()
         .map_err(|_| format!("{text:?} is no process id"))
+}
+
+fn lines_of(text: &str) -> Result<usize, String> {
+    text.parse()
+        .map_err(|_| format!("{text:?} is no number of lines"))
 }
 
 fn json_of(text: &str) -> Result<Value, String> {
@@ -571,11 +590,11 @@ impl Waiting {
     }
 }
 
-fn said(answer: &[u8]) -> Result<String, String> {
+fn said(answer: &[u8]) -> Result<Value, String> {
     let said: Said = serde_json::from_slice(answer)
         .map_err(|error| format!("the answer does not read: {error}"))?;
     match said {
-        Said::Answered(value) => Ok(value.to_string()),
+        Said::Answered(value) => Ok(value),
         Said::Refused(why) => Err(why),
     }
 }

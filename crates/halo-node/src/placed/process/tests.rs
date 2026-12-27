@@ -703,27 +703,51 @@ async fn a_command_found_again_hears_the_ask_left_in_its_asks_folder() {
     keeper.join().unwrap();
 }
 
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn a_command_hears_what_those_the_halo_no_longer_runs_left_and_nothing_of_one_it_runs() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("21");
-    let folder = command_folder(dir.path(), 8, None);
+/// The command 8, found by a halo that did not start it and running for as long as the last one stands.
+async fn found_asking(dir: &Path, scope: Option<PathBuf>) -> (Processes, PathBuf, impl Sized) {
+    let folder = command_folder(dir, 8, None);
     let at = folder.join("asks");
     asks::folder_made(&at).unwrap();
     let record = Record {
         id: 8,
         name: None,
-        scope: Some(home.clone()),
+        scope,
         log: None,
         asks: Some(at.clone()),
     };
     recorded_as(&folder, &record).unwrap();
-    let _handed = keep::handed(&folder).unwrap();
-    let _running = asks::heard_while_running(&folder).unwrap();
+    let handed = keep::handed(&folder).unwrap();
+    let running = asks::heard_while_running(&folder).unwrap();
     let processes = Processes::new(ready(), None);
-    let found = processes.commands_found("workspace", 1, dir.path()).await;
+    let found = processes.commands_found("workspace", 1, dir).await;
     found.unwrap();
+    (processes, at, (handed, running))
+}
+
+#[tokio::test]
+async fn the_halos_own_log_is_asked_for_and_answered_while_the_start_of_a_command_is_stuck() {
+    let dir = tempfile::tempdir().unwrap();
+    let (processes, at, _running) = found_asking(dir.path(), None).await;
+    let _stuck = processes.0.starting.lock().await;
+    let words = ["logs".to_owned()];
+    let asking = tokio::task::spawn_blocking(move || asks::told(&at, &words));
+    let told = Told::default();
+    let answer = tokio::select! {
+        answer = asking => answer.unwrap(),
+        waited = processes.next("workspace", awaited(8, None), None, &told) => {
+            panic!("its program heard {waited:?}")
+        }
+    };
+    let why = answer.unwrap_err();
+    assert!(why.contains("keeps no log"), "{why}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_command_hears_what_those_the_halo_no_longer_runs_left_and_nothing_of_one_it_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("21");
+    let (processes, at, _running) = found_asking(dir.path(), Some(home.clone())).await;
     let mut started = [7, 8].map(|id: u64| {
         let asks = dir.path().join(KEPT).join(id.to_string()).join("asks");
         let mut sleeper = std::process::Command::new("sleep");
