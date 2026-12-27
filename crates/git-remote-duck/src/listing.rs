@@ -52,6 +52,7 @@ where
         listing.into_listed(),
         ShallowInfo::default(),
         &BTreeSet::new(),
+        &command.haves,
         &mut read,
     )
 }
@@ -96,6 +97,7 @@ where
         listing.into_listed(),
         boundary,
         &cut,
+        &command.haves,
         &mut read,
     )
 }
@@ -176,6 +178,7 @@ fn with_trees<A, R>(
     mut listed: Vec<Listed>,
     mut boundary: ShallowInfo,
     cut: &BTreeSet<Oid>,
+    haves: &[Oid],
     read: &mut R,
 ) -> Result<Fetched, Failure>
 where
@@ -216,11 +219,16 @@ where
         .filter(|id| !matches!(commits.has(id), Ok(true)))
         .collect();
     held(&mut commits, &outside, storage, read)?;
+    let compared_with = match ids.iter().any(cut_here) {
+        true => tree_the_reader_holds(&mut commits, haves, storage, read)?,
+        false => None,
+    };
     let mut trees = Trees::default();
     for item in &listed {
         match item.kind {
             Kind::Commit if cut_here(&item.id) => {
-                trees.commit(parsed(&commits, &item.id)?.tree, Vec::new());
+                let tree = parsed(&commits, &item.id)?.tree;
+                trees.commit(tree, compared_with.into_iter().collect());
             }
             Kind::Commit => {
                 let commit = parsed(&commits, &item.id)?;
@@ -252,6 +260,26 @@ where
         boundary,
         spool,
     })
+}
+
+fn tree_the_reader_holds<A, R>(
+    commits: &mut MemoryObjects,
+    haves: &[Oid],
+    storage: &mut Storage<A>,
+    read: &mut R,
+) -> Result<Option<Oid>, Failure>
+where
+    A: FnMut(Query) -> Result<Reply, Failure>,
+    R: FnMut(&[BlobId]) -> Result<Vec<Option<Vec<u8>>>, Failure>,
+{
+    for have in haves {
+        match held(commits, &[*have], storage, read) {
+            Ok(_) => return Ok(Some(parsed(commits, have)?.tree)),
+            Err(Failure::Refused(refusal)) if refusal.reason == abi::reason::NOT_FOUND => {}
+            Err(failure) => return Err(failure),
+        }
+    }
+    Ok(None)
 }
 
 fn parsed(store: &MemoryObjects, id: &Oid) -> Result<Commit, Failure> {
@@ -783,6 +811,32 @@ mod tests {
         let info = text.find("shallow-info").expect("a shallow-info section");
         assert!(text[info..].contains(&format!("shallow {merge}")));
         assert!(info < text.find("packfile").expect("a packfile section"));
+    }
+
+    #[test]
+    fn a_depth_lists_only_what_a_commit_the_reader_holds_has_not() {
+        let mut store = MemoryObjects::new(Hash::Sha1);
+        let [_, left, _, merge] = history_of(&mut store);
+        let framed = framed_of(&store);
+        let read = |ids: &[BlobId]| Ok(ids.iter().map(|id| framed.get(id).cloned()).collect());
+        let pushed_nowhere = Oid::from_hex(Hash::Sha1, "ab".repeat(20)).unwrap();
+        let not_held = abi::Refusal::new(abi::reason::NOT_FOUND, "forge holds no such object");
+        let asks_it = |query: &Query| match query {
+            Query::Entries { oids, .. } => oids.contains(&pushed_nowhere.to_hex()),
+            _ => false,
+        };
+        let ask = |query: Query| match asks_it(&query) {
+            true => Err(Failure::Refused(not_held.clone())),
+            false => answered(&store, query),
+        };
+        let fetch = fetch_of(&[merge], &[pushed_nowhere, left], Some(1));
+        let fetched = listed("p", HashKind::Sha1, &fetch, ask, read).unwrap();
+        let moved: BTreeSet<Oid> = reachable(&store, merge)
+            .difference(&reachable(&store, left))
+            .copied()
+            .collect();
+        assert_eq!(ids(&fetched), moved);
+        assert_eq!(fetched.boundary.shallow, vec![merge]);
     }
 
     #[test]

@@ -4334,6 +4334,12 @@ one file together, which makes all of core's files 194 MB, where the order of it
 495 MB. A commit or a tree the listing read goes into the pack as it was read, and is not asked for
 again.
 
+A fetch with a depth (`git fetch --depth 1`) ends at commits cut from their parents, so there is no parent's
+tree to compare theirs with. It is compared with the tree of the newest commit that git says it holds and
+forge holds too, and what differs is sent. Only a reader that holds nothing of the repository is sent such a
+commit's whole tree: 47 MB for the app's and 30 MB for programs' in December 2026, two to three seconds of a
+processor each.
+
 `POST /v1/blobs/ranges` takes a borsh list of `(BlobId, offset, length)` in
 blob-body bytes, not framed bytes. It applies the same readable/retained and
 fetching rules as whole-blob reads. The response is a little-endian u32 count,
