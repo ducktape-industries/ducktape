@@ -139,20 +139,25 @@ fn a_message_is_sent_once_the_peer_credits_the_link_and_its_token_is_told() {
 }
 
 #[test]
-fn a_reader_returns_the_credit_it_took_and_refuses_what_it_did_not() {
+fn a_message_gives_its_room_back_once_its_reader_is_done_with_it() {
     let mut bench = bench(1);
     bench.declared.declare([bench.peer.clone()]);
     bench.turned();
     let received = bench.hearing.hear(message(7)).unwrap().unwrap();
     assert_eq!(received.message, IoBuf::from(b"ask"));
     let delivery = received.ticket.taken();
+    assert!(bench.idle());
+    drop(delivery);
     assert_eq!(bench.turned(), [Written::Frame(credit(1))]);
-    delivery.refuse();
+
+    let received = bench.hearing.hear(message(8)).unwrap().unwrap();
+    received.ticket.taken().refuse();
     let refused = Frame::Refused {
         channel: CHANNEL,
-        token: 7,
+        token: 8,
     };
-    assert_eq!(bench.turned(), [Written::Frame(refused)]);
+    let answered = [Written::Frame(refused), Written::Frame(credit(1))];
+    assert_eq!(bench.turned(), answered);
 }
 
 #[test]

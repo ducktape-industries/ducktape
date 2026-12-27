@@ -57,6 +57,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 # the programs archive setup downloads: its checksum, and the tar it unpacks
 sha2 = { workspace = true }
+# `all` for what of a link's bytes waits unsent, which only some systems let a socket limit
+socket2 = { version = "0.6", features = ["all"] }
 tar = "0.4"
 state = { workspace = true }
 statesync = { workspace = true }

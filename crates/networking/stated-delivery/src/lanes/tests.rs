@@ -60,6 +60,8 @@ fn a_link_that_ends_late_leaves_the_one_that_took_its_place() {
 
     drop(before);
     assert!(stated.states(&peer));
+    assert_eq!(stated.asks(&peer) as u64, stated.burst().1.div_ceil(2));
     drop(after);
     assert!(!stated.states(&peer));
+    assert_eq!(stated.asks(&peer), 0);
 }

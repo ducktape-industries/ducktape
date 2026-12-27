@@ -3,7 +3,9 @@
 // made room takes the next, in the turns their senders take in the pool where it has not room for
 // all. One a validator's pool had no room for is handed again once a block has made some. Frames
 // members relay here are kept as they are read, for a block that lists them, and go to this node's
-// own pool once they are checked, each for whoever signed it.
+// own pool once they are checked, each for whoever signed it. Each member's wait in a line of their
+// own, and it is given room for the next once one is done, so a crowd of them keeps only its own
+// member waiting.
 
 use std::collections::{BTreeMap, HashMap};
 use std::pin::pin;
@@ -21,8 +23,10 @@ use futures::{FutureExt as _, StreamExt as _};
 use host::{Submission, SubmissionId};
 use node::pool::{Held, Pool};
 use node::{Checked, Preconfirm, Source, Taken};
+use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
+use crate::mesh::RELAYED;
 use crate::turns::Party;
 use crate::{Context, Daemon, Error};
 
@@ -208,29 +212,15 @@ struct Relayed {
     delivery: Delivery,
 }
 
-/// Each frame is kept from the moment it is read, so a block that carries it finds it while its
-/// signature still waits to be checked. As many wait as the channel itself holds.
-pub async fn serve<E: Context>(daemon: Arc<Daemon<E>>, receiver: Receiver<PublicKey>) {
-    let (reading, read) = mpsc::channel(receiver.capacity().get());
-    let admitting = daemon.clone();
-    let admit = move |frame| {
-        let daemon = admitting.clone();
-        async move { daemon.admit(frame).await }
-    };
-    let mut checked = pin!(checked(read, daemon.turns.at_once(), admit));
-    let taking = async {
-        while let Some((relayed, admitted)) = checked.next().await {
-            take(&daemon, relayed, admitted).await;
-        }
-    };
-    futures::join!(hear(&daemon, receiver, reading), taking);
-}
-
-async fn hear<E: Context>(
-    daemon: &Daemon<E>,
+/// Reads what members relay where votes are read, and has it checked on `asks`, the threads that
+/// yield to a vote. A frame is kept from the moment it is read, so a block that carries it finds it
+/// while its signature still waits to be checked.
+pub async fn serve<E: Context>(
+    daemon: Arc<Daemon<E>>,
     mut receiver: Receiver<PublicKey>,
-    reading: mpsc::Sender<Relayed>,
+    asks: Handle,
 ) {
+    let mut lines = Lines::new(RELAYED.burst_size().get() as usize);
     while let Ok(heard) = receiver.recv_stated().await {
         let (peer, message, delivery) = match heard {
             Heard::Fate(fate) => {
@@ -244,9 +234,50 @@ async fn hear<E: Context>(
             frame: daemon.arrived.keep(Bytes::from(message)),
             delivery,
         };
-        if reading.send(relayed).await.is_err() {
-            return;
+        lines.join(relayed, |read| {
+            asks.spawn(line(daemon.clone(), read));
+        });
+    }
+}
+
+/// The frames that wait to be checked, those of each member this node heard in a line of its own.
+struct Lines {
+    room: usize,
+    of: HashMap<PublicKey, mpsc::Sender<Relayed>>,
+}
+
+impl Lines {
+    fn new(room: usize) -> Lines {
+        Lines {
+            room,
+            of: HashMap::new(),
         }
+    }
+
+    /// Puts `relayed` last in its member's line, which `opened` works from the first one on. A
+    /// member has room for as many as the line, but one that links again has it anew while frames
+    /// of its last link still wait: those past the line are refused, and it hands them again.
+    fn join(&mut self, relayed: Relayed, opened: impl FnOnce(mpsc::Receiver<Relayed>)) {
+        let line = (self.of.entry(relayed.peer.clone())).or_insert_with(|| {
+            let (line, read) = mpsc::channel(self.room);
+            opened(read);
+            line
+        });
+        if let Err(unread) = line.try_send(relayed) {
+            unread.into_inner().delivery.refuse();
+        }
+    }
+}
+
+async fn line<E: Context>(daemon: Arc<Daemon<E>>, read: mpsc::Receiver<Relayed>) {
+    let admitting = daemon.clone();
+    let admit = move |frame| {
+        let daemon = admitting.clone();
+        async move { daemon.admit(frame).await }
+    };
+    let mut checked = pin!(checked(read, daemon.turns.at_once(), admit));
+    while let Some((relayed, admitted)) = checked.next().await {
+        take(&daemon, relayed, admitted).await;
     }
 }
 

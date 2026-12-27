@@ -11,6 +11,8 @@ mod link;
 
 use std::fmt::{self, Debug};
 
+use link::Room;
+
 pub use asked::{Asked, Lost};
 pub use channel::Stated;
 pub use declared::{Activation, Declared};
@@ -50,19 +52,37 @@ impl<P> Fate<P> {
     }
 }
 
-pub struct Delivery(Option<Box<dyn FnOnce() + Send>>);
+/// A message's way back to its sender. The room it takes here is its sender's again once its reader
+/// lets go of this, so a reader that keeps it until its work is done has each member wait for its own.
+pub struct Delivery {
+    refuse: Option<Box<dyn FnOnce() + Send>>,
+    _room: Option<Room>,
+}
 
 impl Delivery {
     pub const fn none() -> Self {
-        Delivery(None)
+        Delivery {
+            refuse: None,
+            _room: None,
+        }
     }
 
     pub fn new(refuse: impl FnOnce() + Send + 'static) -> Self {
-        Delivery(Some(Box::new(refuse)))
+        Delivery {
+            refuse: Some(Box::new(refuse)),
+            _room: None,
+        }
     }
 
-    pub fn refuse(self) {
-        if let Some(refuse) = self.0 {
+    pub(crate) fn holding(room: Room, refuse: impl FnOnce() + Send + 'static) -> Self {
+        Delivery {
+            _room: Some(room),
+            ..Delivery::new(refuse)
+        }
+    }
+
+    pub fn refuse(mut self) {
+        if let Some(refuse) = self.refuse.take() {
             refuse();
         }
     }
@@ -70,6 +90,8 @@ impl Delivery {
 
 impl Debug for Delivery {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("Delivery").field(&self.0.is_some()).finish()
+        f.debug_tuple("Delivery")
+            .field(&self.refuse.is_some())
+            .finish()
     }
 }

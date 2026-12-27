@@ -36,6 +36,16 @@ impl<P: PublicKey> Stated<P> {
         self.opened.lock().contains_key(peer)
     }
 
+    /// How many requests to `peer` may wait for their answers at once: half a burst, for the other half
+    /// is the answers this side owes the peer. So neither waits for credit, whatever this side wants.
+    /// None where the link does not state the channel.
+    pub fn asks(&self, peer: &P) -> usize {
+        match self.states(peer) {
+            true => self.burst.div_ceil(2) as usize,
+            false => 0,
+        }
+    }
+
     pub fn token(&self, peer: &P) -> Result<Token, Refusal> {
         match self.states(peer) {
             true => Ok(self.tokens.fetch_add(1, Ordering::Relaxed)),

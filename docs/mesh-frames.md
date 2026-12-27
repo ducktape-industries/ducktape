@@ -51,18 +51,42 @@ token:
 - **Credit.** A link states a channel from the first credit the member gives for it until the
   link ends, and until then `send_stated` answers `NotStated` and the plain send stands. Each side
   gives one burst of the channel's quota when the link opens, and one more message for each its
-  reader takes. So a message is dropped by neither end once it is read off the link. A member that
-  writes past the credit it was given, or leaves more than a burst waiting for credit it does not
-  give, has its link ended.
+  reader is done with, which is when it drops the message's `Delivery`: a relayed frame once it is
+  checked and the pool has it, an ask once it is answered, any other once it is read. So a message
+  is dropped by neither end once it is read off the link, and credit alone paces what a member
+  states. A member that writes past the credit it was given, or leaves more than a burst waiting for
+  credit it does not give, has its link ended.
 - **A fetch.** The resolver asks the members whose link states its channel first. That request has
   no deadline. It is asked again at once when it was refused or its link ended, and after the
   usual pause when the member has no reader for it. A request over a link that does not state the
   channel keeps the published crate's deadline.
+- **How many fetches.** A node that was away wants more than a link takes, and a link that more than
+  a burst waits on for credit ends. So a node leaves at most half a burst of requests unanswered with
+  one member (`Stated::asks`) and asks the others for the rest. The other half is what it answers
+  that member in. How fast it is served follows from how fast it is answered, and the channel's quota
+  has no part in it.
 - **A channel only newer builds have.** Credit for a channel a node did not register is read and
   passed over, and it gives none for it. So `Sender::states` alone tells a build that has the
   channel from one that does not, and a new stated channel needs no new declared name.
 - **Channels that are not stated.** They are sent and received as the published crate does it. So
   is everything on its discovery network and its simulated one.
+
+## What waits for what
+
+A vote shares its link with all else its member says, so what a link holds ahead of it, and what
+its reader does before it reads on, is time the vote takes. `noded` `mesh.rs` sets the limits, each
+beside its reason.
+
+- What a member states past its room waits with that member, on that channel. This node goes on
+  reading the link meanwhile. A plain message past its channel's quota has no such place to wait, so
+  this node reads no more of that link until the quota has room for it. Votes, certificates and
+  whole blocks are plain. So is all a member says whose build states nothing.
+- A link's writer takes what waits a batch at a time, votes and certificates first. A batch takes no
+  more messages once it holds 64 KiB, so a vote waits here for that much or for one longer message.
+- Each socket between two members is written only while less than 128 KiB of it is unsent (`noded`
+  `transport.rs`), where a system left to itself takes megabytes. That holds for the sockets of this
+  node on Linux. A proxy in front of it keeps its own measure, and so does halo's link, which carries
+  the mesh between two members that name no address.
 
 ## A block as the list of its frames
 

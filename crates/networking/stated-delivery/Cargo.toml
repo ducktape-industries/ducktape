@@ -17,6 +17,7 @@ futures = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+bytes = "1"
 commonware-actor = { workspace = true }
 commonware-p2p = { workspace = true }
 commonware-resolver = { workspace = true, features = ["mocks"] }

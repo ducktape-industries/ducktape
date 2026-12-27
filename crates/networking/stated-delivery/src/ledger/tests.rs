@@ -116,7 +116,7 @@ fn activation_grants_each_burst_once_and_returns_coalesce() {
         channel: 11,
         token: 7,
     };
-    let steps = told(&mut ledger, [Event::Taken(9), Event::Taken(9), untaken]);
+    let steps = told(&mut ledger, [Event::Done(9), Event::Done(9), untaken]);
     let answer = Frame::Refused {
         channel: 11,
         token: 7,

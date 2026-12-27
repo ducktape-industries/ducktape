@@ -3793,8 +3793,11 @@ took is sent again because blocks passed. For each validator the node's pool kee
 which of its clients' frames that validator's link has taken
 (`noded` `relay.rs`): a link that starts takes every frame still held, as does
 a validator newly seated, and a link whose reader made room takes the next. A
-validator reads the relayed frames as they come, checks as many beside each other
-as a line of its turns runs, and takes them in the order they came. It
+validator reads the relayed frames as they come, puts those of each member in a
+line of its own, checks as many of a line beside each other as a line of its
+turns runs, and takes them in the order they came. The checks yield to a vote as
+its other asks do, and a member has room for its next frame once one of its own
+is done with, so a crowd of them keeps only its own member waiting. The validator
 counts a relayed frame as its signer's and refuses one it has no room
 for, which the node hands it again after the next block, since blocks alone make
 room. A validator that has not yet applied the block a relayed frame is anchored

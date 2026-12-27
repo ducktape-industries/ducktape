@@ -21,6 +21,7 @@ use stated_delivery::Link;
 
 const CHANNEL: u64 = 0;
 const NEWER: u64 = 1;
+const VOTES: u64 = 2;
 const SETTLED: Duration = Duration::from_secs(10);
 
 struct Member {
@@ -28,6 +29,7 @@ struct Member {
     sender: Sender<PublicKey, Context>,
     receiver: Receiver<PublicKey>,
     newer: Option<(Sender<PublicKey, Context>, Receiver<PublicKey>)>,
+    votes: (Sender<PublicKey, Context>, Receiver<PublicKey>),
     declared: Declared<PublicKey>,
     running: Handle<()>,
     oracle: Oracle<PublicKey>,
@@ -65,12 +67,14 @@ fn member_reading(context: Context, seed: u16, listen: SocketAddr, newer: bool) 
     let _ = oracle.track(0, Map::try_from(members).unwrap());
     let (sender, receiver) = network.register_stated(CHANNEL, Quota::per_second(NZU32!(1)));
     let newer = newer.then(|| network.register_stated(NEWER, Quota::per_second(NZU32!(1))));
+    let votes = network.register(VOTES, Quota::per_second(NZU32!(1)));
     let declared = network.declared();
     Member {
         key: key(seed).public_key(),
         sender,
         receiver,
         newer,
+        votes,
         declared,
         running: network.start(),
         oracle,
@@ -173,7 +177,6 @@ fn a_full_reader_keeps_a_stated_message_and_its_sender_hears_all_that_becomes_of
         }
         let (kept, delivery) = reads.message().await;
         assert_eq!(kept, stated);
-        assert_eq!(asks.fate().await, credit);
         delivery.refuse();
         let refused = Fate::Refused {
             peer: peer.clone(),
@@ -181,6 +184,7 @@ fn a_full_reader_keeps_a_stated_message_and_its_sender_hears_all_that_becomes_of
             why: Refusal::NoSubchannel,
         };
         assert_eq!(asks.fate().await, refused);
+        assert_eq!(asks.fate().await, credit);
 
         reads.running.abort();
         let ended = Fate::Ended {
@@ -190,6 +194,34 @@ fn a_full_reader_keeps_a_stated_message_and_its_sender_hears_all_that_becomes_of
         assert_eq!(asks.fate().await, ended);
         let sent = asks.sender.send_stated(peer, stated, false);
         assert_eq!(sent, Err(Refusal::NotStated));
+    });
+}
+
+#[test]
+fn a_vote_waits_for_none_of_the_stated_messages_before_it_however_many_they_are() {
+    Runner::default().start(|context| async move {
+        let mut asks = member(context.child("asks"), 1, address(1));
+        let mut reads = member(context.child("reads"), 2, address(2));
+        let peer = reads.key.clone();
+        asks.credited(&context, &reads.declared).await;
+
+        let start = context.current();
+        for _ in 0..8 {
+            let stated = IoBuf::from(b"stated");
+            let sent = asks.sender.send_stated(peer.clone(), stated, false);
+            sent.unwrap();
+            reads.message().await;
+            while !matches!(asks.fate().await, Fate::Credited { .. }) {}
+        }
+        let (votes, _) = &mut asks.votes;
+        let vote = votes.check(Recipients::One(peer)).unwrap();
+        let _ = vote.send(IoBuf::from(b"vote"), true);
+        reads.votes.1.recv().await.unwrap();
+        let waited = context.current().duration_since(start).unwrap();
+        assert!(
+            waited < Duration::from_secs(1),
+            "{waited:?}, where the channel's quota is one message a second"
+        );
     });
 }
 

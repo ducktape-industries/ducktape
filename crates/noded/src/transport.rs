@@ -36,6 +36,14 @@ const OPEN: Duration = Duration::from_secs(5);
 /// What a websocket's bytes lie in on their way to the mesh and back: a piece read, and one each way.
 const PASSING: u64 = 3 * CHUNK as u64;
 const ACCEPT_BACKOFF: Duration = Duration::from_secs(1);
+/// The bytes a socket of the mesh's takes that its line has not carried yet. Left to itself a system
+/// takes megabytes, and a vote written behind them waits until the line has carried them all. This
+/// much takes 10 ms at 100 Mbit/s, and a computer busy with much else still filled 3 Gbit/s with it.
+#[cfg(target_os = "linux")]
+const UNSENT: u32 = 128 << 10;
+/// What the bridge's end of a link inside this computer holds unread. Nothing is unsent there, since
+/// one end's bytes are at the other at once, so they wait here instead.
+const UNREAD: usize = 64 << 10;
 
 pub fn loopback(listen: SocketAddr) -> SocketAddr {
     let ip = match listen.ip() {
@@ -96,6 +104,15 @@ impl ServerCertVerifier for Carrier {
 pub fn served(listener: std::net::TcpListener) -> io::Result<TcpListener> {
     listener.set_nonblocking(true)?;
     TcpListener::from_std(listener)
+}
+
+/// Has `stream` carry each write at once, with little of it waiting ahead of the next. Elsewhere than
+/// on Linux the system keeps its own measure.
+pub fn prompt(stream: &TcpStream) -> io::Result<()> {
+    stream.set_nodelay(true)?;
+    #[cfg(target_os = "linux")]
+    socket2::SockRef::from(stream).set_tcp_notsent_lowat(UNSENT)?;
+    Ok(())
 }
 
 pub fn dialer() -> Result<Arc<ClientConfig>> {
@@ -204,9 +221,9 @@ impl Bridges {
             return Ok(bridge.local);
         }
         let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-        listener.set_nonblocking(true)?;
+        socket2::SockRef::from(&listener).set_recv_buffer_size(UNREAD)?;
         let local = listener.local_addr()?;
-        let listener = TcpListener::from_std(listener)?;
+        let listener = served(listener)?;
         let accepting =
             tokio::spawn(outbound(listener, meeting.clone(), self.dialer.clone())).abort_handle();
         self.open
@@ -258,7 +275,7 @@ enum Remote {
 }
 
 async fn carry(mut mesh: TcpStream, meeting: &Meeting, dialer: Dialer) -> io::Result<()> {
-    mesh.set_nodelay(true)?;
+    prompt(&mesh)?;
     let (remote, early) = opened(&mut mesh, meeting, dialer).await?;
     match remote {
         Remote::Tcp(mut stream) => {
@@ -342,7 +359,7 @@ async fn open(meeting: &Meeting, dialer: Dialer) -> io::Result<Remote> {
 
 async fn dial(endpoint: &Endpoint) -> io::Result<TcpStream> {
     let stream = TcpStream::connect((endpoint.host.as_str(), endpoint.port)).await?;
-    stream.set_nodelay(true)?;
+    prompt(&stream)?;
     Ok(stream)
 }
 
@@ -365,14 +382,11 @@ async fn websocket(
         endpoint.authority(),
         route::P2P
     );
-    let (socket, _) = tokio_tungstenite::connect_async_tls_with_config(
-        url,
-        None,
-        true,
-        Some(Connector::Rustls(client)),
-    )
-    .await
-    .map_err(io::Error::other)?;
+    let stream = dial(endpoint).await?;
+    let connector = Some(Connector::Rustls(client));
+    let (socket, _) = tokio_tungstenite::client_async_tls_with_config(url, stream, None, connector)
+        .await
+        .map_err(io::Error::other)?;
     Ok(socket)
 }
 
@@ -412,7 +426,7 @@ pub async fn inbound_tls(
 }
 
 async fn taken(remote: TcpStream, held: Held, acceptor: TlsAcceptor) -> io::Result<Wire> {
-    remote.set_nodelay(true)?;
+    prompt(&remote)?;
     let accepting = acceptor.accept(Moving::new(remote, held));
     let stream = tokio::time::timeout(OPEN, accepting)
         .await

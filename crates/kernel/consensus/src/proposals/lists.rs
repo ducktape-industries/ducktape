@@ -51,7 +51,7 @@ pub(super) struct Lists {
     of: BTreeMap<PublicKey, VecDeque<u64>>,
     /// Where each frame that is not here goes: in which list, at which place.
     wanted: HashMap<Name, Vec<(u64, usize)>>,
-    asked: Asked<u64>,
+    asked: Asked<PublicKey, u64>,
 }
 
 impl Lists {
@@ -177,7 +177,9 @@ impl Lists {
     }
 
     pub(super) fn sent(&mut self, list: u64, token: Token) {
-        self.asked.sent(list, token);
+        if let Some(coming) = self.coming.get(&list) {
+            self.asked.sent(list, coming.from.clone(), token);
+        }
     }
 
     pub(super) fn unsent(&mut self, list: u64) {

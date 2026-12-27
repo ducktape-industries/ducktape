@@ -4696,6 +4696,7 @@ dependencies = [
  "serde_json",
  "session",
  "sha2 0.10.9",
+ "socket2",
  "state",
  "statesync",
  "stored",
@@ -6866,6 +6867,7 @@ dependencies = [
 name = "stated-delivery"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "commonware-actor",
  "commonware-codec",
  "commonware-cryptography",

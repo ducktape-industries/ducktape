@@ -19,6 +19,10 @@ use std::{collections::BTreeMap, future::Future, hash::Hash, vec::Drain};
 use thiserror::Error;
 use tracing::debug;
 
+/// What a batch holds before it takes no more. Batching spares the socket a write for each small
+/// message, and one queued meanwhile, however urgent, waits for the whole batch.
+const BATCH_BYTES: usize = 64 * 1024;
+
 /// Errors that end a connection in shared peer code.
 #[derive(Error, Debug)]
 pub(crate) enum Error {
@@ -153,7 +157,7 @@ impl<P: PublicKey, T: Control> Outbox<P, T> {
     /// Only consumes messages that are already ready, so batching adds no
     /// buffering latency.
     pub(crate) fn fill(&mut self) -> Result<(), Error> {
-        while self.batch.len() < self.size
+        while self.takes_more()
             && let Some(msg) = self.try_recv()
         {
             self.push(msg)?;
@@ -161,9 +165,11 @@ impl<P: PublicKey, T: Control> Outbox<P, T> {
         Ok(())
     }
 
-    /// How many payloads the batch still takes.
-    pub(crate) const fn room(&self) -> usize {
-        self.size.saturating_sub(self.batch.len())
+    /// Whether the batch takes another payload: it holds fewer than its size, and less than
+    /// [`BATCH_BYTES`].
+    pub(crate) fn takes_more(&self) -> bool {
+        let bytes: usize = self.batch.iter().map(IoBufs::len).sum();
+        self.batch.len() < self.size && bytes < BATCH_BYTES
     }
 
     /// Removes and returns the batched payloads.
@@ -233,7 +239,10 @@ impl<E: Clock + Supervisor, P: PublicKey> Inbox<E, P> {
             self.invalid.inc();
             return Err(Error::InvalidChannel);
         };
-        throttle.receive(true).await;
+        // A message with a ticket spent credit this side gave, and its peer gets no more of that
+        // before the reader is done with one: the wait is that channel's alone. Any other is paced
+        // here, where all the peer says waits with it.
+        throttle.receive(ticket.is_none()).await;
 
         // Send message to application without blocking.
         //

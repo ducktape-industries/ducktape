@@ -177,7 +177,8 @@ pub struct Config<P: PublicKey> {
 /// The first attempt samples in proportion to throughput scores. After `r` unresolved requests,
 /// sampling uses those weights with probability `4 / (r + 4)` and is uniform otherwise. When a
 /// send fails or the selected peer is rate-limited, the fetcher tries another eligible peer until
-/// the request is sent or every eligible peer has been tried. Later retries can pick the same peer
+/// the request is sent or every eligible peer has been tried. It does so too when as many stated
+/// requests wait at the selected peer as may at once. Later retries can pick the same peer
 /// again. Local send failures and rate limits do not change scores or advance the retry count.
 ///
 /// # Targets
@@ -215,7 +216,7 @@ where
     /// Request data for active requests (ID -> request details)
     requests: AHashMap<ID, ActiveRequest<P, Key>>,
     /// The active requests sent stated, which wait for an answer or a fate and have no deadline.
-    asked: Asked<ID>,
+    asked: Asked<P, ID>,
 
     // Config
     /// Maximum wait for a response.
@@ -378,7 +379,7 @@ where
     /// If no send succeeds, waits for the earliest peer rate-limit expiry, or
     /// `retry_delay` after failed sends. An earlier pending deadline wakes the
     /// queue sooner. With no eligible peers or future deadlines, waits for an
-    /// external change.
+    /// external change, which an answer is to a peer that had no room for more.
     pub fn fetch<NetS: Sender<PublicKey = P>>(
         &mut self,
         sender: &mut WrappedSender<NetS, wire::Message<Key>>,
@@ -390,7 +391,7 @@ where
         let now = self.context.current();
         let mut next_deadline = SystemTime::limit();
         let mut earliest_rate_limit: Option<SystemTime> = None;
-        let mut found_eligible_peers = false;
+        let mut send_failed = false;
 
         // Detach the queue to leave skipped entries untouched and remove only the sent key.
         let pending = mem::replace(&mut self.pending, PrioritySet::new());
@@ -412,18 +413,22 @@ where
 
             // Mark that an eligible peer was found
             self.requests_created.inc(Status::Success);
-            found_eligible_peers = true;
 
             // If sending fails, try another eligible peer until one accepts the request. Peers
             // whose link states what happens to a request go first, in selection order.
             let mut selection = candidates.select(&mut self.participants.weights);
             let mut unstated = VecDeque::new();
+            let mut all_full = true;
             loop {
                 let (peer, stated) = match selection.next(&mut self.context, retries) {
                     Some(index) => {
                         let peer = self.participants.peers[index].0.clone();
-                        if !sender.states(&peer) {
+                        let room = sender.asks(&peer);
+                        if room == 0 {
                             unstated.push_back(peer);
+                            continue;
+                        }
+                        if self.asked.unanswered(&peer) >= room {
                             continue;
                         }
                         (peer, true)
@@ -434,14 +439,21 @@ where
                     },
                 };
 
-                // Check rate limit (consumes a token if not rate-limited)
-                let checked = match sender.check(Recipients::One(peer.clone())) {
-                    Ok(checked) => checked,
-                    Err(not_until) => {
-                        // Peer is rate-limited, track earliest retry time
-                        earliest_rate_limit =
-                            Some(earliest_rate_limit.map_or(not_until, |t| t.min(not_until)));
-                        continue;
+                all_full = false;
+
+                // Check rate limit (consumes a token if not rate-limited). A stated request is
+                // paced by how many wait at the peer.
+                let checked = if stated {
+                    None
+                } else {
+                    match sender.check(Recipients::One(peer.clone())) {
+                        Ok(checked) => Some(checked),
+                        Err(not_until) => {
+                            // Peer is rate-limited, track earliest retry time
+                            earliest_rate_limit =
+                                Some(earliest_rate_limit.map_or(not_until, |t| t.min(not_until)));
+                            continue;
+                        }
                     }
                 };
 
@@ -452,17 +464,19 @@ where
                     id,
                     payload: wire::Payload::Request(key.clone()),
                 };
-                let outcome = if stated {
-                    drop(checked);
-                    match sender.send_stated(peer.clone(), &message, self.priority_requests) {
-                        Ok(token) => {
-                            self.asked.sent(id, token);
-                            Unreliable::new(Feedback::Ok)
+                let plain =
+                    checked.map(|checked| checked.send_ref(&message, self.priority_requests));
+                let outcome = match plain {
+                    Some(outcome) => outcome,
+                    None => {
+                        match sender.send_stated(peer.clone(), &message, self.priority_requests) {
+                            Ok(token) => {
+                                self.asked.sent(id, peer.clone(), token);
+                                Unreliable::new(Feedback::Ok)
+                            }
+                            Err(_) => Unreliable::Rejected,
                         }
-                        Err(_) => Unreliable::Rejected,
                     }
-                } else {
-                    checked.send(message, self.priority_requests)
                 };
                 match outcome {
                     Unreliable::Outcome(Feedback::Ok | Feedback::Backoff) => {
@@ -475,11 +489,19 @@ where
                     feedback @ (Unreliable::Rejected | Unreliable::Outcome(Feedback::Closed)) => {
                         // Send was not handled, try next peer
                         self.requests_sent.inc(Status::Dropped);
+                        send_failed = true;
                         debug!(?peer, ?feedback, "send failed");
                     }
                 }
             }
             if sent.is_some() {
+                break;
+            }
+
+            // A key without targets may be asked of every peer, so once each of them is full no
+            // other key can go either. The next answer wakes the queue, and so does the next loss,
+            // whose key comes back to it.
+            if all_full && !self.targets.contains_key(key) {
                 break;
             }
         }
@@ -501,7 +523,7 @@ where
         // Keep future keys reachable even when every due key is unavailable.
         if let Some(rate_limit_time) = earliest_rate_limit {
             next_deadline = next_deadline.min(rate_limit_time);
-        } else if found_eligible_peers {
+        } else if send_failed {
             next_deadline = next_deadline.min(self.context.current() + self.retry_delay);
         }
         self.waiter = Some(next_deadline);
@@ -623,7 +645,10 @@ where
             _ => return None,
         };
         self.active.remove(&id);
-        self.asked.forget(id);
+        if self.asked.holds(id) {
+            self.asked.forget(id);
+            self.waiter = None;
+        }
         let elapsed = self
             .context
             .current()

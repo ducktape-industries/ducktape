@@ -13,7 +13,7 @@ use commonware_codec::Error as CodecError;
 use commonware_cryptography::PublicKey;
 use commonware_macros::select_loop;
 use commonware_p2p::{
-    Blocker, Fate, Provider, Receiver, Recipients, Refusal, Sender,
+    Blocker, Delivery as Room, Fate, Provider, Receiver, Recipients, Refusal, Sender,
     utils::codec::{WrappedHeard, WrappedSender, wrap},
 };
 use commonware_runtime::{
@@ -32,6 +32,8 @@ struct Serve<P: PublicKey> {
     peer: P,
     id: u64,
     result: Result<Bytes, oneshot::error::RecvError>,
+    /// The request's room here, which is the peer's again once it is answered.
+    room: Room,
 }
 
 /// Manages incoming and outgoing P2P requests, coordinating fetch and serve operations.
@@ -259,6 +261,7 @@ where
                     peer,
                     id,
                     result,
+                    room,
                 } = serve;
 
                 // Metrics and logs
@@ -275,10 +278,13 @@ where
 
                 // Send response to peer
                 self.handle_serve(&mut sender, peer, id, result, self.priority_responses);
+                drop(room);
             },
             // Handle network messages and the fates of stated requests
             heard = receiver.recv_stated() => match heard {
-                Ok(WrappedHeard::Message((peer, msg))) => self.handle_network_message(peer, msg),
+                Ok(WrappedHeard::Message((peer, msg), room)) => {
+                    self.handle_network_message(peer, msg, room);
+                }
                 Ok(WrappedHeard::Fate(fate)) => self.handle_fate(&fate),
                 Err(err) => {
                     // Break if the receiver is closed
@@ -301,10 +307,17 @@ where
     }
 
     /// Handle a message from a peer.
-    fn handle_network_message(&mut self, peer: P, msg: Result<wire::Message<Key>, CodecError>) {
+    fn handle_network_message(
+        &mut self,
+        peer: P,
+        msg: Result<wire::Message<Key>, CodecError>,
+        room: Room,
+    ) {
         match msg {
             Ok(msg) => match msg.payload {
-                wire::Payload::Request(key) => self.handle_network_request(peer, msg.id, key),
+                wire::Payload::Request(key) => {
+                    self.handle_network_request(peer, msg.id, key, room);
+                }
                 wire::Payload::Response(response) => {
                     self.handle_network_response(peer, msg.id, response)
                 }
@@ -412,7 +425,7 @@ where
     }
 
     /// Handle a network request from a peer.
-    fn handle_network_request(&mut self, peer: P, id: u64, key: Key) {
+    fn handle_network_request(&mut self, peer: P, id: u64, key: Key, room: Room) {
         // Serve the request
         trace!(?peer, ?id, "peer request");
         let mut producer = self.producer.clone();
@@ -425,6 +438,7 @@ where
                 peer,
                 id,
                 result,
+                room,
             }
         });
     }

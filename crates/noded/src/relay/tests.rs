@@ -19,7 +19,7 @@ use node::pool::Weights;
 use node::{Checked, Frame, Preconfirm, Signing as _, Source, Verified};
 use tokio::sync::mpsc;
 
-use super::{Relay, Relayed, checked};
+use super::{Lines, Relay, Relayed, checked};
 use crate::turns::Party;
 
 type Pool = node::pool::Pool<Party>;
@@ -272,6 +272,32 @@ fn where_a_validator_has_not_room_for_all_a_crowd_is_handed_beside_the_others() 
     relay.hear(credited(&validator, 1, 2));
     relay.send(&pool, 0);
     assert_eq!(sender.take(), to(&validator, &[&second, &third]));
+}
+
+#[test]
+fn a_crowd_from_one_member_keeps_no_other_waiting() {
+    let refused = Arc::new(Mutex::new(Vec::new()));
+    let relayed = |member, byte| {
+        let refused = refused.clone();
+        Relayed {
+            peer: key(member),
+            frame: Bytes::from(vec![byte]),
+            delivery: Delivery::new(move || refused.lock().unwrap().push(byte)),
+        }
+    };
+    let mut lines = Lines::new(2);
+    let mut opened = Vec::new();
+    for (member, byte) in [(1, 1), (1, 2), (1, 3), (2, 4)] {
+        lines.join(relayed(member, byte), |read| opened.push(read));
+    }
+    let mut waiting = opened.iter_mut().map(|read| {
+        let frames = std::iter::from_fn(|| read.try_recv().ok());
+        frames.map(|relayed| relayed.frame[0]).collect()
+    });
+    let crowd: Vec<u8> = waiting.next().unwrap();
+    let other: Vec<u8> = waiting.next().unwrap();
+    assert_eq!((crowd, other), (vec![1, 2], vec![4]));
+    assert_eq!(*refused.lock().unwrap(), [3]);
 }
 
 #[test]

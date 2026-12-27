@@ -153,8 +153,10 @@ stability_scope!(BETA {
         /// Sends a message to one peer whose [`Fate`] [`Receiver::recv_stated`] tells under the
         /// returned token, or answers why it was refused at once.
         ///
-        /// The peer's credit bounds it, not the channel's rate limit, which the caller checks with
-        /// [`Self::check`] where it starts traffic.
+        /// The peer's credit paces it, and the channel's rate limit has no part in it. A link that
+        /// more than a burst waits on for credit ends, so a caller that has no end of messages sends
+        /// by the credit [`Fate::Credited`] tells, or leaves no more requests unanswered than
+        /// [`Self::asks`].
         fn send_stated(
             &mut self,
             _peer: Self::PublicKey,
@@ -167,6 +169,12 @@ stability_scope!(BETA {
         /// Whether [`Self::send_stated`] reaches `peer` on this channel now.
         fn states(&self, _peer: &Self::PublicKey) -> bool {
             false
+        }
+
+        /// How many requests stated to `peer` may wait for their answers at once, none where
+        /// [`Self::send_stated`] does not reach it.
+        fn asks(&self, _peer: &Self::PublicKey) -> usize {
+            0
         }
     }
 

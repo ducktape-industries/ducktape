@@ -162,7 +162,9 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, C: PublicKey> Actor<E, C> {
                         let mut written = written.into_iter().peekable();
                         while written.peek().is_some() {
                             outbox.fill()?;
-                            for message in written.by_ref().take(outbox.room()) {
+                            while outbox.takes_more()
+                                && let Some(message) = written.next()
+                            {
                                 match message {
                                     Written::Message(data) => {
                                         outbox.push(Prioritized::Data(data))?;
@@ -618,6 +620,27 @@ mod tests {
                 matches!(result, Err(Error::Connection(connection::Error::Killed(_)))),
                 "unexpected result: {result:?}"
             );
+        });
+    }
+
+    #[test]
+    fn a_batch_takes_no_more_messages_once_it_holds_its_bytes() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let cfg = default_peer_config(context.child("config"));
+            let (_mailbox, control) = Mailbox::new(cfg.mailbox_size);
+            let (relay, receivers) = Relay::new(context.child("relay"), cfg.mailbox_size);
+            let peer = PrivateKey::from_seed(1).public_key();
+            let channels = [0].into_iter();
+            let mut outbox = Outbox::new(peer, control, receivers, channels, &cfg.sent_messages, 8);
+            for bytes in [40 << 10, 40 << 10, 1, 1] {
+                let data = EncodedData::new(0, IoBufs::from(vec![0; bytes]));
+                assert!(relay.send(data, false).accepted());
+            }
+            outbox.fill().unwrap();
+            assert_eq!(outbox.drain().count(), 2);
+            outbox.fill().unwrap();
+            assert_eq!(outbox.drain().count(), 2);
         });
     }
 

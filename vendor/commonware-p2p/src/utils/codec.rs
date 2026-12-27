@@ -1,6 +1,8 @@
 //! Codec wrapper for [Sender] and [Receiver].
 
-use crate::{Blocker, CheckedSender, Fate, Heard, Receiver, Recipients, Refusal, Sender, Token};
+use crate::{
+    Blocker, CheckedSender, Delivery, Fate, Heard, Receiver, Recipients, Refusal, Sender, Token,
+};
 use commonware_actor::{Feedback, Unreliable, mailbox};
 use commonware_codec::{Codec, Decode, Encode, Error};
 use commonware_cryptography::PublicKey;
@@ -37,7 +39,7 @@ pub type WrappedMessage<P, V> = (P, Result<V, Error>);
 /// stated sends.
 #[derive(Debug)]
 pub enum WrappedHeard<P: PublicKey, V> {
-    Message(WrappedMessage<P, V>),
+    Message(WrappedMessage<P, V>, Delivery),
     Fate(Fate<P>),
 }
 
@@ -89,9 +91,9 @@ impl<S: Sender, V: Encode> WrappedSender<S, V> {
         self.sender.send_stated(peer, encoded, priority)
     }
 
-    /// Whether a stated message reaches `peer` now (see [`crate::LimitedSender::states`]).
-    pub fn states(&self, peer: &S::PublicKey) -> bool {
-        self.sender.states(peer)
+    /// How many requests stated to `peer` may wait at once (see [`crate::LimitedSender::asks`]).
+    pub fn asks(&self, peer: &S::PublicKey) -> usize {
+        self.sender.asks(peer)
     }
 
     /// Check if a message can be sent to a set of recipients, returning a [CheckedWrappedSender]
@@ -159,8 +161,8 @@ impl<R: Receiver, V: Decode> WrappedReceiver<R, V> {
     pub async fn recv_stated(&mut self) -> Result<WrappedHeard<R::PublicKey, V>, R::Error> {
         Ok(match self.receiver.recv_stated().await? {
             Heard::Fate(fate) => WrappedHeard::Fate(fate),
-            Heard::Message((pk, bytes), _) => {
-                WrappedHeard::Message((pk, V::decode_cfg(bytes, &self.config)))
+            Heard::Message((pk, bytes), delivery) => {
+                WrappedHeard::Message((pk, V::decode_cfg(bytes, &self.config)), delivery)
             }
         })
     }

@@ -135,9 +135,10 @@ async fn accepting(
             return;
         }
     };
+    // any connection here may turn out to carry a member's link
     let listener = listener.tap_io(|stream| {
-        if let Err(error) = stream.set_nodelay(true) {
-            tracing::debug!(target: "ducktape::http", %error, "a connection keeps nagle");
+        if let Err(error) = crate::transport::prompt(stream) {
+            tracing::debug!(target: "ducktape::http", %error, "a connection keeps its delay");
         }
     });
     let port = Port {

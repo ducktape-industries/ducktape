@@ -11,7 +11,7 @@ use crate::{Channel, Fate, Frame, Handed, Link, Refusal, Token};
 pub(crate) enum Event {
     PeerCredit { channel: Channel, amount: u64 },
     PeerRefused { channel: Channel, token: Token },
-    Taken(Channel),
+    Done(Channel),
     Untaken { channel: Channel, token: Token },
     Activated,
 }
@@ -113,7 +113,7 @@ impl<P: Clone, M> Ledger<P, M> {
         match event {
             Event::PeerCredit { channel, amount } => self.credited(channel, amount, steps),
             Event::PeerRefused { channel, token } => self.refused(channel, token, steps),
-            Event::Taken(channel) => {
+            Event::Done(channel) => {
                 if let Some(line) = self.lines.get_mut(&channel) {
                     line.owed += 1;
                 }

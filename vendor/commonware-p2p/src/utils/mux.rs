@@ -67,7 +67,7 @@ pub fn parse(mut buf: IoBuf) -> Result<(Channel, IoBuf), CodecError> {
 enum Control<P: PublicKey> {
     Register {
         subchannel: Channel,
-        sender: oneshot::Sender<mpsc::Receiver<Message<P>>>,
+        sender: oneshot::Sender<mpsc::Receiver<Stated<P>>>,
         fates: mpsc::UnboundedSender<Fate<P>>,
     },
     Deregister {
@@ -75,8 +75,11 @@ enum Control<P: PublicKey> {
     },
 }
 
-/// Routing table mapping each [Channel] to the [mpsc::Sender] for [`Message<P>`].
-type Routes<P> = HashMap<Channel, mpsc::Sender<Message<P>>>;
+/// A message in a subchannel's queue, holding its sender's room until its reader is done with it.
+type Stated<P> = (Message<P>, Delivery);
+
+/// Routing table mapping each [Channel] to the [mpsc::Sender] for [`Stated<P>`].
+type Routes<P> = HashMap<Channel, mpsc::Sender<Stated<P>>>;
 
 /// A backup channel response with the [Channel] that wasn't registered and the [Message] received.
 type BackupResponse<P> = (Channel, Message<P>);
@@ -204,16 +207,20 @@ impl<E: Spawner, S: Sender, R: Receiver<PublicKey = S::PublicKey>> Muxer<E, S, R
 
                 // Send the message to the subchannel using non-blocking try_send
                 // to avoid head-of-line blocking when one subchannel is slow.
-                if let Err(e) = sender.try_send((pk, bytes)) {
-                    // Check if the channel is disconnected (receiver dropped)
-                    if matches!(e, TrySendError::Closed(_)) {
-                        // Remove the route for the subchannel.
-                        self.routes.remove(&subchannel);
-                        debug!(?subchannel, "subchannel receiver dropped, removing route");
-                    } else {
+                if let Err(e) = sender.try_send(((pk, bytes), delivery)) {
+                    let (_, delivery) = match e {
+                        // The receiver was dropped, so remove the route for the subchannel.
+                        TrySendError::Closed(unread) => {
+                            self.routes.remove(&subchannel);
+                            debug!(?subchannel, "subchannel receiver dropped, removing route");
+                            unread
+                        }
                         // Channel is full, drop the message
-                        debug!(?subchannel, "subchannel full, dropping message");
-                    }
+                        TrySendError::Full(unread) => {
+                            debug!(?subchannel, "subchannel full, dropping message");
+                            unread
+                        }
+                    };
                     delivery.refuse();
                 }
             },
@@ -301,11 +308,15 @@ impl<S: Sender> LimitedSender for SubSender<S> {
     fn states(&self, peer: &Self::PublicKey) -> bool {
         self.inner.inner.states(peer)
     }
+
+    fn asks(&self, peer: &Self::PublicKey) -> usize {
+        self.inner.inner.asks(peer)
+    }
 }
 
 /// Receiver that yields messages for a specific subchannel.
 pub struct SubReceiver<P: PublicKey> {
-    receiver: mpsc::Receiver<Message<P>>,
+    receiver: mpsc::Receiver<Stated<P>>,
     fates: mpsc::UnboundedReceiver<Fate<P>>,
     control_tx: Option<mpsc::UnboundedSender<Control<P>>>,
     subchannel: Channel,
@@ -317,14 +328,15 @@ impl<P: PublicKey> Receiver for SubReceiver<P> {
     type PublicKey = P;
 
     async fn recv(&mut self) -> Result<Message<Self::PublicKey>, Self::Error> {
-        self.receiver.recv().await.ok_or(Error::RecvFailed)
+        let (message, _) = self.receiver.recv().await.ok_or(Error::RecvFailed)?;
+        Ok(message)
     }
 
     async fn recv_stated(&mut self) -> Result<Heard<Self::PublicKey>, Self::Error> {
         commonware_macros::select! {
             fate = self.fates.recv() => fate.map(Heard::Fate).ok_or(Error::RecvFailed),
             message = self.receiver.recv() => message
-                .map(|message| Heard::Message(message, Delivery::none()))
+                .map(|(message, delivery)| Heard::Message(message, delivery))
                 .ok_or(Error::RecvFailed),
         }
     }

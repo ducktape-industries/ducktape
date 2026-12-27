@@ -304,3 +304,22 @@ fn what_another_door_carries_here_reaches_the_mesh_as_one_connection() {
         assert!(member.next().await.unwrap().unwrap().is_close());
     });
 }
+
+#[test]
+fn a_dial_over_the_nodes_own_socket_carries_bytes_both_ways() {
+    commonware_runtime::tokio::Runner::default().start(|context| async move {
+        let (port, _carrying) = Port::new(bound(), Arc::default());
+        let linked = Linked::handing(context, IDLE, port);
+        let member = transport::served(bound()).unwrap();
+        let at = member.local_addr().unwrap();
+        let (mut sink, mut stream) = linked.dial(at).await.unwrap();
+        let (mut dialed, _) = member.accept().await.unwrap();
+        sink.send(vec![7; 5]).await.unwrap();
+        let mut heard = [0; 5];
+        dialed.read_exact(&mut heard).await.unwrap();
+        assert_eq!(heard, [7; 5]);
+        dialed.write_all(&heard).await.unwrap();
+        let answer = stream.recv(5).await.unwrap().coalesce();
+        assert_eq!(answer.as_ref(), heard);
+    });
+}

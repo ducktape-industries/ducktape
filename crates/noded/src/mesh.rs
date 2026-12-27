@@ -19,14 +19,65 @@ use crate::link::{Linked, Port};
 use crate::transport::{self, Bridges, Meeting, OverHalo};
 use crate::{Context, Result};
 
-pub const QUOTA_PER_SECOND: u32 = 1024;
-const MAILBOX: usize = 1_000;
+/// How many plain messages wait for one link: as many as a channel takes at once. Past them one is
+/// lost, as it is to a member with no link.
+const MAILBOX: usize = 1_024;
 
 const ROOM: usize = 16;
 
 pub const PING_FREQUENCY: Duration = Duration::from_secs(5);
 
 pub const LINK_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// What a member may say on one channel at once. On a stated channel that is the room it has here,
+/// and it has a message's room again once this node is done with that message: one that says more
+/// waits for its own messages there, and nobody's votes do. On a plain channel it is also what this
+/// node reads of the member in a second, and past it all the member says waits, its votes too. So
+/// each channel takes what an honest member says of a block a second while its link stands still for
+/// as long as one may (`LINK_TIMEOUT`), and no more of what is dear to hold or to answer.
+const fn at_once(messages: u32) -> Quota {
+    Quota::per_second(NZU32!(messages))
+}
+
+/// An operation each. Over a round trip of 0.3 s, across the world, this many carry 3,400 a second.
+pub(crate) const RELAYED: Quota = at_once(1_024);
+
+/// A member says three things of a block here at most, and one of them asks for as much as a block.
+const LISTED: Quota = at_once(64);
+
+/// The marshal asks for 64 blocks at a time, and half of what is at once here is for asking.
+const BACKFILLED: Quota = at_once(128);
+
+/// Certificates a member missed, asked for a view at a time: a few kilobytes each. Half of this many
+/// are asked of each member at once where it was away for long.
+const RESOLVED: Quota = at_once(1_024);
+
+/// Three votes a view, or as many certificates, and those of every view the members passed over
+/// while a link stood still. They are small, and the first false one ends its member's link.
+const VOTED: Quota = at_once(1_024);
+
+/// A whole block a view, for a member that reads no lists.
+const BROADCASTED: Quota = at_once(64);
+
+/// Members that come through a tunnel, a proxy or halo all come from this computer's own address,
+/// and so does every stranger that takes the same way. So an address has room for a whole network
+/// to come back at once beside a crowd of strangers. A stranger costs this node little: a key it
+/// does not know is turned away before any signature is checked.
+const HANDSHAKES: u32 = 1_024;
+
+/// As many as begin before the first of them runs out of time, so that those who say nothing are
+/// never what keeps a member out.
+const HANDSHAKES_AT_ONCE: u32 = HANDSHAKES * HANDSHAKE_TIMEOUT.as_secs() as u32;
+
+/// Six round trips across the world, which a bridge that opens a websocket over tls first takes.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How soon a member is dialed again. One that restarts is missed for as long.
+const REDIAL: Duration = Duration::from_secs(1);
+
+/// How long a member that said something false is kept away. A computer that flipped one bit is back
+/// for the next blocks, and one that lies is heard once a minute.
+const BLOCKED: Duration = Duration::from_secs(60);
 
 pub type Outbound<E> = Sender<PublicKey, Linked<E>>;
 
@@ -67,34 +118,49 @@ impl<E: Context> Mesh<E> {
         let peers = NZUsize!(members.max(ROOM) + 1);
         let me = identity.public_key();
         let listen = port.local_addr()?;
-        let mut config = Config::local(
-            handshake::upgrade(identity, context.child("dates")),
-            namespace,
+        let config = Config {
+            handshake: handshake::upgrade(identity, context.child("dates")),
+            namespace: namespace.to_vec(),
             listen,
-            peers,
-            node::MESSAGE_BYTES,
-            NZUsize!(MAILBOX),
-        );
-        config.bypass_ip_check = true;
-        config.allow_dns = false;
-        config.ping_frequency = PING_FREQUENCY;
-        // only the current epoch's set: nothing reads an older one, and the
-        // previous epoch's engine is gone at the switch
-        config.tracked_peer_sets = NZUsize!(1);
+            // every member is dialed at a bridge inside this computer, by its number, and comes from
+            // wherever its own way here ends
+            allow_private_ips: true,
+            allow_dns: false,
+            bypass_ip_check: true,
+            max_message_size: node::MESSAGE_BYTES,
+            max_peers_per_set: peers,
+            mailbox_size: NZUsize!(MAILBOX),
+            // a write to the socket for each message costs more than the message, and a batch ends
+            // at 64 KiB however few it holds
+            send_batch_size: NZUsize!(8),
+            handshake_timeout: HANDSHAKE_TIMEOUT,
+            // connecting to the bridge, which is inside this computer, and then the handshake
+            dial_timeout: HANDSHAKE_TIMEOUT * 2,
+            peer_connection_cooldown: REDIAL,
+            max_concurrent_handshakes: NZU32!(HANDSHAKES_AT_ONCE),
+            allowed_handshake_rate_per_ip: at_once(HANDSHAKES),
+            allowed_handshake_rate_per_subnet: at_once(HANDSHAKES),
+            ping_frequency: PING_FREQUENCY,
+            // one dial each, so that all the members are dialed in the time one waits for its next
+            dial_frequency: REDIAL.div_f64(peers.get() as f64),
+            // only the current epoch's set: nothing reads an older one, and the
+            // previous epoch's engine is gone at the switch
+            tracked_peer_sets: NZUsize!(1),
+            block_duration: BLOCKED,
+        };
         let linked = Linked::handing(context, LINK_TIMEOUT, port);
         let (mut network, oracle) = Network::new(linked, config);
-        let quota = Quota::per_second(NZU32!(QUOTA_PER_SECOND));
         let marshal = MarshalLanes {
-            broadcast: network.register(BROADCAST, quota),
-            lists: network.register_stated(LISTS, quota),
-            backfill: network.register_stated(BACKFILL, quota),
+            broadcast: network.register(BROADCAST, BROADCASTED),
+            lists: network.register_stated(LISTS, LISTED),
+            backfill: network.register_stated(BACKFILL, BACKFILLED),
         };
         let engine = EngineChannels {
-            vote: network.register(VOTE, quota),
-            certificate: network.register(CERTIFICATE, quota),
-            resolver: network.register_stated(RESOLVER, quota),
+            vote: network.register(VOTE, VOTED),
+            certificate: network.register(CERTIFICATE, VOTED),
+            resolver: network.register_stated(RESOLVER, RESOLVED),
         };
-        let relay = network.register_stated(RELAY, quota);
+        let relay = network.register_stated(RELAY, RELAYED);
         let declared = network.declared();
         let running = network.start();
         let tracker = Tracker {

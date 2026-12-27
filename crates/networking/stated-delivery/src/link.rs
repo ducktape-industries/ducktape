@@ -238,11 +238,11 @@ impl Hearing {
                 if !self.allowance.take(channel) {
                     return Err(Broken::OverCredit);
                 }
-                let ticket = Ticket {
+                let room = Room {
                     channel,
-                    token,
                     events: self.events.clone(),
                 };
+                let ticket = Ticket { token, room };
                 return Ok(Some(Received {
                     channel,
                     message,
@@ -258,18 +258,29 @@ impl Hearing {
     }
 }
 
-pub struct Ticket {
+/// The room one message takes here. The peer is credited for it once nothing holds it.
+pub(crate) struct Room {
     channel: Channel,
-    token: Token,
     events: mpsc::UnboundedSender<Event>,
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        let _ = self.events.send(Event::Done(self.channel));
+    }
+}
+
+pub struct Ticket {
+    token: Token,
+    room: Room,
 }
 
 impl Ticket {
     pub fn taken(self) -> Delivery {
-        let _ = self.events.send(Event::Taken(self.channel));
-        Delivery::new(move || {
-            let (channel, token) = (self.channel, self.token);
-            let _ = self.events.send(Event::Untaken { channel, token });
+        let Ticket { token, room } = self;
+        let (channel, events) = (room.channel, room.events.clone());
+        Delivery::holding(room, move || {
+            let _ = events.send(Event::Untaken { channel, token });
         })
     }
 }

@@ -22,10 +22,10 @@ fn ended(link: Link) -> Fate<char> {
     Fate::Ended { peer: PEER, link }
 }
 
-fn asked(ids: &[(u8, Token)]) -> Asked<u8> {
+fn asked(ids: &[(u8, Token)]) -> Asked<char, u8> {
     let mut asked = Asked::default();
     for (id, token) in ids {
-        asked.sent(*id, *token);
+        asked.sent(*id, PEER, *token);
     }
     asked
 }
@@ -57,4 +57,18 @@ fn an_ended_link_loses_only_what_was_queued_on_it() {
     asked.told(&queued(1, 4));
     assert!(asked.told(&ended(3)).is_empty());
     assert_eq!(asked.told(&ended(4)), [(2, Lost::Cut)]);
+}
+
+#[test]
+fn a_request_counts_at_its_peer_until_it_is_answered_or_lost() {
+    let mut asked = asked(&[(1, 0), (2, 1), (3, 2)]);
+    asked.sent(4, 'q', 3);
+    asked.told(&queued(0, 3));
+    assert_eq!((asked.unanswered(&PEER), asked.unanswered(&'q')), (3, 1));
+    asked.forget(2);
+    asked.forget(2);
+    assert_eq!(asked.unanswered(&PEER), 2);
+    asked.told(&ended(3));
+    asked.told(&refused(2, Refusal::NoLink));
+    assert_eq!((asked.unanswered(&PEER), asked.unanswered(&'q')), (0, 1));
 }

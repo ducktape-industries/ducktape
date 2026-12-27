@@ -1333,10 +1333,6 @@ async fn start<E: Context>(
         };
         move |_| write(writing, deliveries)
     });
-    let relayed = context.child("relay").spawn({
-        let daemon = daemon.clone();
-        move |_| relay::serve(daemon, relay_receiver)
-    });
     let http = listeners.http.local_addr()?;
     workspace.write_http(http)?;
     let tls = match listeners.tls {
@@ -1365,6 +1361,11 @@ async fn start<E: Context>(
             may_fill,
         ));
     }
+    let relayed = rpc.handle().map(|asks| {
+        let daemon = daemon.clone();
+        let serving = move |_| relay::serve(daemon, relay_receiver, asks);
+        context.child("relay").spawn(serving)
+    });
     if let Some(handle) = rpc.handle() {
         crate::halo::spawn(daemon.clone(), handle);
     }
@@ -1403,7 +1404,8 @@ async fn start<E: Context>(
         let voted = daemon.voted_page.subscribe();
         move |_| crate::page::following(daemon.web.clone(), voted, daemon)
     });
-    let mut tasks = vec![relayed, leading, dialing, node_halo, page];
+    let mut tasks = vec![leading, dialing, node_halo, page];
+    tasks.extend(relayed);
     tasks.extend(preparing);
     if let Some((open, record)) = founding_open {
         let base = halo_node::reachable_base(http);

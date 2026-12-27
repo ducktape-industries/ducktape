@@ -1,4 +1,4 @@
-// The p2p mesh's connections: the runtime's own, and those that arrive at the port the node was handed, read and written in pieces so a link dies after a stretch with no bytes moving, never while a long message is still moving.
+// The p2p mesh's connections: the runtime's own, or the node's, which arrive at the port it was handed or are dialed from here. Each is read and written in pieces so a link dies after a stretch with no bytes moving, never while a long message is still moving.
 // `Mesh::start` hands `Linked` to commonware p2p in place of the runtime context, so commonware's one bind takes that port.
 // One that arrives counts among the node's connections until the mesh speaks to it as to a member, and is the node's own work from then on.
 
@@ -22,6 +22,7 @@ use futures::future::{Either, select};
 use governor::clock::{Clock as GovernorClock, ReasonablyRealtime};
 use rand_core::{TryCryptoRng, TryRng};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, BufReader, ReadHalf, WriteHalf};
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
 use crate::handshake;
@@ -32,17 +33,16 @@ const PIECE_BYTES: usize = 64 << 10;
 pub struct Linked<E> {
     context: E,
     idle: Duration,
-    handed: Handed,
+    sockets: Sockets,
 }
 
-/// The port a node hands its mesh, until commonware binds it; every child of a `Linked` shares it.
-#[derive(Clone, Default)]
-struct Handed(Arc<ArcSwapOption<Port>>);
-
-impl Handed {
-    fn take(&self) -> Option<Port> {
-        self.0.swap(None).and_then(Arc::into_inner)
-    }
+/// Whose sockets a mesh meets its members over: its runtime's, or the node's, which hold little
+/// ahead of a vote. A node hands its port, there until commonware binds it; every child of a
+/// `Linked` shares it.
+#[derive(Clone)]
+enum Sockets {
+    Runtime,
+    Node(Arc<ArcSwapOption<Port>>),
 }
 
 /// Where connections of the mesh arrive: its own listener, bound, and whatever else carries them here.
@@ -206,16 +206,16 @@ impl<E> Linked<E> {
         Linked {
             context,
             idle,
-            handed: Handed::default(),
+            sockets: Sockets::Runtime,
         }
     }
 
-    /// A `Linked` whose bind takes `port`, which the caller bound, rather than binding one.
+    /// A `Linked` over the node's own sockets, whose bind takes `port`, which the caller bound.
     pub fn handing(context: E, idle: Duration, port: Port) -> Linked<E> {
         Linked {
             context,
             idle,
-            handed: Handed(Arc::new(ArcSwapOption::from_pointee(port))),
+            sockets: Sockets::Node(Arc::new(ArcSwapOption::from_pointee(port))),
         }
     }
 
@@ -223,7 +223,7 @@ impl<E> Linked<E> {
         Linked {
             context: f(self.context),
             idle: self.idle,
-            handed: self.handed,
+            sockets: self.sockets,
         }
     }
 
@@ -231,7 +231,7 @@ impl<E> Linked<E> {
         Linked {
             context,
             idle: self.idle,
-            handed: self.handed.clone(),
+            sockets: self.sockets.clone(),
         }
     }
 }
@@ -269,9 +269,12 @@ impl<E: Network + Clock + Supervisor> Network for Linked<E> {
     type Listener = Listener<E::Listener, E>;
 
     async fn bind(&self, socket: SocketAddr) -> Result<Self::Listener, Error> {
-        let inner = match self.handed.take() {
-            Some(port) => Door::Handed(port.arriving(socket)?),
-            None => Door::Runtime(self.context.bind(socket).await?),
+        let inner = match &self.sockets {
+            Sockets::Runtime => Door::Runtime(self.context.bind(socket).await?),
+            Sockets::Node(handed) => {
+                let port = handed.swap(None).and_then(Arc::into_inner);
+                Door::Handed(port.ok_or(Error::BindFailed)?.arriving(socket)?)
+            }
         };
         Ok(Listener {
             inner,
@@ -281,20 +284,35 @@ impl<E: Network + Clock + Supervisor> Network for Linked<E> {
     }
 
     async fn dial(&self, socket: SocketAddr) -> Result<(SinkOf<Self>, StreamOf<Self>), Error> {
-        let (sink, stream) = self.context.dial(socket).await?;
-        let dialed = (Half::Runtime(sink), Half::Runtime(stream));
+        let dialed = match &self.sockets {
+            Sockets::Runtime => {
+                let (sink, stream) = self.context.dial(socket).await?;
+                (Half::Runtime(sink), Half::Runtime(stream))
+            }
+            Sockets::Node(_) => {
+                let stream = TcpStream::connect(socket).await;
+                let stream = stream.map_err(|_| Error::ConnectionFailed)?;
+                let ours = Arrived {
+                    address: socket,
+                    stream: Box::pin(settled(stream)),
+                    held: None,
+                };
+                let (sink, stream) = ours.halves();
+                (Half::Handed(sink), Half::Handed(stream))
+            }
+        };
         Ok(wrapped(dialed, &self.context, self.idle))
     }
 }
 
-/// A connection accepted on the handed port, set as the node's runtime sets the ones it accepts
-/// itself: no delay, no linger.
-fn settled(stream: tokio::net::TcpStream) -> tokio::net::TcpStream {
-    if let Err(error) = stream.set_nodelay(true) {
-        tracing::debug!(target: "ducktape::mesh", %error, "an accepted link keeps its delay");
+/// A connection of the node's own for the mesh: prompt, and closed with no linger, as the runtime
+/// closes its own.
+fn settled(stream: TcpStream) -> TcpStream {
+    if let Err(error) = crate::transport::prompt(&stream) {
+        tracing::debug!(target: "ducktape::mesh", %error, "a link keeps its delay");
     }
     if let Err(error) = stream.set_zero_linger() {
-        tracing::debug!(target: "ducktape::mesh", %error, "an accepted link keeps its linger");
+        tracing::debug!(target: "ducktape::mesh", %error, "a link keeps its linger");
     }
     stream
 }
@@ -425,12 +443,12 @@ impl<E: Spawner> Spawner for Linked<E> {
         Fut: Future<Output = T> + Send + 'static,
         T: Send + 'static,
     {
-        let (idle, handed) = (self.idle, self.handed.clone());
+        let (idle, sockets) = (self.idle, self.sockets);
         self.context.spawn(move |context| {
             f(Linked {
                 context,
                 idle,
-                handed,
+                sockets,
             })
         })
     }

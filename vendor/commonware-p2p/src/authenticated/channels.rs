@@ -160,6 +160,12 @@ where
             .as_ref()
             .is_some_and(|(stated, _)| stated.states(peer))
     }
+
+    fn asks(&self, peer: &Self::PublicKey) -> usize {
+        self.stated
+            .as_ref()
+            .map_or(0, |(stated, _)| stated.asks(peer))
+    }
 }
 
 /// Lossy receiver for one registered channel.
