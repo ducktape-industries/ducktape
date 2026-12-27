@@ -3,6 +3,7 @@ mod answers;
 mod as_one;
 pub mod clock;
 mod crypto;
+mod lent;
 mod limits;
 mod namespace;
 mod parked;
@@ -163,6 +164,13 @@ pub enum Error {
     Blobs(#[from] blob::Error),
     #[error("blob {0:?} is recorded on chain but not on this node")]
     BlobUnavailable(BlobId),
+    /// The query read bodies no block reads that this node let go of: `first`, then `also`, some of
+    /// which it may read only because it had zeros for the ones before.
+    #[error("blob {first:?} and {} more are let go of by this node and were not lent to the query", .also.len())]
+    Unlent {
+        first: BlobId,
+        also: BTreeSet<BlobId>,
+    },
     #[error("the ledger has no verifiable protocol history")]
     ProtocolHistory,
     #[error("the protocol trust record could not be read or installed: {0}")]

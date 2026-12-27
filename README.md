@@ -5032,7 +5032,17 @@ same bytes let go of by all and held again are another custody. That is the only
 writes of it: which storage has which body, and which node let go of it, are never on chain. A blob
 every holder's entry says it of is refused to blocks (`wrong_state`) on every node alike, whether
 that node still has the body, `BlobStat` answers from the roster, and a query or a `$reads` reads it
-as before. A program that holds one without putting its bytes gets such an entry whatever it said,
+as before.
+
+Where the node let go of the body, a storage gives it to that one query (`noded/src/placing.rs`), and
+nothing keeps it here. The query runs, and each body it lacks reads as zeros of its length, so that one
+run names them all (`host/src/lent.rs`, `Error::Unlent`). What that run says is dropped, the bodies are
+fetched beside each other, `FETCHED_AT_ONCE` at a time, and the query runs again over them. So a search of
+many files waits about as long as its storage takes to read them, not once for each. Over zeros a query may
+ask for more than it needs: only the first body it lacked can refuse it, and what it asks for is no more
+than one run may read.
+
+A program that holds one without putting its bytes gets such an entry whatever it said,
 since the body may be gone from every member; one that puts the bytes has them in that block, and
 blocks read them again. When the last program lets go of one that an upload still names, the entry
 left is the blobs program's own (`Held::Uploaded`), until that upload's custody ends.
