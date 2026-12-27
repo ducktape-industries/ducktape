@@ -6,19 +6,24 @@ diffs, three-way tree and text merges, and the server side of the wire
 holds repositories links it into its wasm, and `git-remote-duck` into the helper git runs.
 
 A file both sides changed is merged between the base lines both kept. Where equal lines stand
-around an edit, a diff can place it at more than one line, so an addition both sides made may
-stand at one line in one side's diff to the base and at another in the other's. So the two sides
-are diffed with each other as well: when they differ by more through the kept lines than that diff
-says, only the kept lines it matches too hold edits apart. What both sides changed alike then
-stands in one gap and is taken once, and where it can't be told from another edit it is a
-conflict; it is never written twice. Each side's diff to the base is held to `max_cost` and the
-one between the sides to twice that, which two sides within `max_cost` of the base never pass.
-Two texts further apart than that, as a lock file many changes rewrote, are split at the lines each
-holds once and both hold in one order, and the parts between are searched for as many steps together
-as one search of `max_cost` takes. A part that only one text has lines in, as a block one side added,
-is found without a search and takes none of them. Only what is still too far apart then is
-`Clash::Searched`. Such a diff between the two sides may not be the shortest, so then only the lines
-it matches too count as kept.
+around an edit, a diff can place it at more than one line. Each side's diff to the base has its runs
+of added and of removed lines as far down as they go, so that one edit both made mostly stands at one
+line for both. It need not, as other edits beside it can keep it from getting there, and then it would
+be written twice. So the two sides are diffed with each other as well. Where that diff goes past kept
+lines and is shorter for it, the lines it goes past no longer hold edits apart if it shows that the
+sides made one change there: one has every line of the other's change, or both added a line the base
+doesn't hold, at places those kept lines tell apart. What both changed alike then stands in one gap and
+is taken once, and where it can't be told from another edit it is a conflict. Lines that only read the
+same, such as the closing braces of two functions, show nothing and hold nothing up. An addition whose
+own lines one side all wrote anew shows nothing either, so it may land beside the other's.
+
+Each side's diff to the base is held to `max_cost` and the one between the sides to twice that, which
+two sides within `max_cost` of the base never pass. Two texts further apart than that, as a lock file
+many changes rewrote, are split at the lines each holds once and both hold in one order, and the parts
+between are searched for as many steps together as one search of `max_cost` takes. A part that only one
+text has lines in, as a block one side added, is found without a search and takes none of them. Only
+what is still too far apart then is `Clash::Searched`. Such a diff between the two sides may not be the
+shortest, so then what it shows is taken without asking whether it is shorter.
 
 A merge starts from the best common ancestor. Two histories that merged each other's, or that hold
 two merged branches, have several (`walk::merge_bases`, in the order of their ids), and no one of

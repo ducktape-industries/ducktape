@@ -292,6 +292,36 @@ pub(crate) fn fewest_edits<T: PartialEq>(a: &[T], b: &[T], most: usize) -> Optio
     Some(Found { ops, searched })
 }
 
+pub(crate) fn slid_down<T: PartialEq>(mut ops: Vec<Op>, old: &[T], new: &[T]) -> Vec<Op> {
+    let (mut in_old, mut in_new) = (0, 0);
+    let (mut run_end, mut stays_until) = (0, 0);
+    for at in 0..ops.len() {
+        let kind = ops[at];
+        let may_slide = kind != Op::Equal && at >= stays_until;
+        if may_slide {
+            run_end = run_end.max(at);
+            while ops.get(run_end) == Some(&kind) {
+                run_end += 1;
+            }
+            let (lines, first) = match kind {
+                Op::Insert => (new, in_new),
+                _ => (old, in_old),
+            };
+            let slides =
+                ops.get(run_end) == Some(&Op::Equal) && lines[first] == lines[first + run_end - at];
+            if slides {
+                ops.swap(at, run_end);
+            } else {
+                let changes = ops[at..].iter().take_while(|op| **op != Op::Equal);
+                stays_until = at + changes.count();
+            }
+        }
+        in_old += usize::from(ops[at] != Op::Insert);
+        in_new += usize::from(ops[at] != Op::Delete);
+    }
+    ops
+}
+
 fn edits_between_lines_held_once<T: Ord>(a: &[T], b: &[T], max_cost: usize) -> Option<Vec<Op>> {
     let mut steps_left_for_all_parts = max_cost.saturating_mul(max_cost);
     let mut ops = Vec::with_capacity(a.len().max(b.len()));
@@ -605,6 +635,20 @@ mod tests {
     }
 
     #[test]
+    fn a_run_slides_past_lines_equal_to_its_own_and_takes_the_next_run_along() {
+        use Op::{Delete, Equal, Insert};
+        let slid = |old: &[u8], new: &[u8], ops: &[Op]| slid_down(ops.to_vec(), old, new);
+        let added = slid(b"xx", b"xxx", &[Insert, Equal, Equal]);
+        assert_eq!(added, [Equal, Equal, Insert]);
+        let taken_out = slid(b"abab", b"ab", &[Delete, Delete, Equal, Equal]);
+        assert_eq!(taken_out, [Equal, Equal, Delete, Delete]);
+        let two_runs = slid(b"aac", b"aaaac", &[Insert, Equal, Insert, Equal, Equal]);
+        assert_eq!(two_runs, [Equal, Equal, Insert, Insert, Equal]);
+        let written_over = [Delete, Insert, Equal];
+        assert_eq!(slid(b"ab", b"bb", &written_over), written_over);
+    }
+
+    #[test]
     fn a_line_that_moved_is_no_place_to_split_at() {
         assert_eq!(
             longest_run_in_one_order(&held_once(b"abcde", b"bcdea")),
@@ -614,7 +658,7 @@ mod tests {
     }
 
     #[test]
-    fn trimming_keeps_the_plain_search_answer() {
+    fn trimming_and_sliding_keep_the_plain_search_answer() {
         let mut seed = 0x2545_f491_4f6c_dd1du64;
         let mut next = move |bound: u64| {
             seed ^= seed << 13;
@@ -632,6 +676,7 @@ mod tests {
                 assert!(plain.is_none(), "{a:?} {b:?} {cost}");
                 continue;
             };
+            let ops = slid_down(ops, &a, &b);
             let (mut i, mut j) = (0, 0);
             for op in &ops {
                 match op {

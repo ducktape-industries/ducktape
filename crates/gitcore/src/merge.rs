@@ -1,6 +1,6 @@
 // The 3-way merge a squash takes: trees merged where the sides differ, a file both sides changed merged line by line (diff3), every clash named by its path.
 
-use crate::diff::{Edits, Op, changed, fewest_edits, myers, split_lines};
+use crate::diff::{Op, changed, fewest_edits, myers, slid_down, split_lines};
 use crate::error::{Error, Result};
 use crate::object::{Kind, Mode, Object, Tree, TreeEntry};
 use crate::oid::{Hash, Oid};
@@ -454,6 +454,7 @@ fn settle_one_sided_change<T: PartialEq + Copy>(base: Option<T>, ours: T, theirs
 }
 
 // A line of the base that both sides kept, by its place in each file.
+#[derive(Clone, Copy)]
 struct Kept {
     base: usize,
     ours: usize,
@@ -464,6 +465,14 @@ struct Gap {
     base: Range<usize>,
     ours: Range<usize>,
     theirs: Range<usize>,
+}
+
+fn whole_files(base: usize, ours: usize, theirs: usize) -> Gap {
+    Gap {
+        base: 0..base,
+        ours: 0..ours,
+        theirs: 0..theirs,
+    }
 }
 
 fn kept_at(ops: &[Op]) -> Vec<Option<usize>> {
@@ -480,10 +489,19 @@ fn kept_at(ops: &[Op]) -> Vec<Option<usize>> {
     places
 }
 
-fn gaps_between(kept: &[Kept], base: usize, ours: usize, theirs: usize) -> Vec<Gap> {
+fn added(ops: &[Op]) -> Vec<bool> {
+    let of_the_new_text = ops.iter().filter(|op| **op != Op::Delete);
+    of_the_new_text.map(|op| *op == Op::Insert).collect()
+}
+
+fn gaps_between(kept: &[Kept], within: &Gap) -> Vec<Gap> {
     let mut gaps = Vec::new();
-    let mut from = [0; 3];
-    let end = Kept { base, ours, theirs };
+    let mut from = [within.base.start, within.ours.start, within.theirs.start];
+    let end = Kept {
+        base: within.base.end,
+        ours: within.ours.end,
+        theirs: within.theirs.end,
+    };
     for line in kept.iter().chain([&end]) {
         gaps.push(Gap {
             base: from[0]..line.base,
@@ -495,25 +513,87 @@ fn gaps_between(kept: &[Kept], base: usize, ours: usize, theirs: usize) -> Vec<G
     gaps
 }
 
-fn on_a_shortest_edit_between_the_sides(
-    kept: &[Kept],
-    across: &Edits,
-    base: usize,
-    (ours, theirs): (&[&[u8]], &[&[u8]]),
-) -> bool {
-    if !across.are_the_fewest {
-        return false;
+/// The two sides of a merge lined up with each other, beside what each added to the base.
+struct Across<'a> {
+    base: &'a [&'a [u8]],
+    ours: &'a [&'a [u8]],
+    theirs: &'a [&'a [u8]],
+    added_by_ours: Vec<bool>,
+    added_by_theirs: Vec<bool>,
+    in_theirs: Vec<Option<usize>>,
+    in_theirs_alone: Vec<bool>,
+    is_the_shortest: bool,
+    max_cost: usize,
+}
+
+impl Across<'_> {
+    fn lines_up(&self, line: &Kept) -> bool {
+        self.in_theirs[line.ours] == Some(line.theirs)
     }
-    let mut edits_left = changed(&across.ops);
-    for gap in gaps_between(kept, base, ours.len(), theirs.len()) {
-        let left = fewest_edits(&ours[gap.ours], &theirs[gap.theirs], edits_left)
-            .and_then(|found| edits_left.checked_sub(changed(&found.ops)));
-        let Some(left) = left else {
+
+    fn both_added_a_new_line(&self, ours: usize, gap: &Gap) -> bool {
+        let Some(theirs) = self.in_theirs[ours] else {
             return false;
         };
-        edits_left = left;
+        let both_added_it = self.added_by_ours[ours] && self.added_by_theirs[theirs];
+        let elsewhere = !gap.theirs.contains(&theirs);
+        both_added_it && elsewhere && !self.base.contains(&self.ours[ours])
     }
-    true
+
+    fn shows_a_change_both_made(&self, gap: &Gap) -> bool {
+        let before = &self.base[gap.base.clone()];
+        let ours_changed = self.ours[gap.ours.clone()] != *before;
+        let theirs_changed = self.theirs[gap.theirs.clone()] != *before;
+        let mut held_by_theirs = self.in_theirs[gap.ours.clone()].iter();
+        let theirs_has_all_of_ours = held_by_theirs.all(Option::is_some);
+        let ours_has_all_of_theirs = !self.in_theirs_alone[gap.theirs.clone()].contains(&true);
+        (ours_changed && theirs_has_all_of_ours)
+            || (theirs_changed && ours_has_all_of_theirs)
+            || (gap.ours.clone()).any(|ours| self.both_added_a_new_line(ours, gap))
+    }
+
+    fn is_shorter_than_through(&self, gaps: &[Gap], stretch: &Gap) -> bool {
+        if !self.is_the_shortest {
+            return true;
+        }
+        let in_ours_alone = self.in_theirs[stretch.ours.clone()].iter();
+        let in_theirs_alone = self.in_theirs_alone[stretch.theirs.clone()].iter();
+        let mut edits_left = in_ours_alone.filter(|theirs| theirs.is_none()).count()
+            + in_theirs_alone.filter(|alone| **alone).count();
+        for gap in gaps {
+            let (ours, theirs) = (gap.ours.clone(), gap.theirs.clone());
+            let most = edits_left.min(self.max_cost);
+            let left = fewest_edits(&self.ours[ours], &self.theirs[theirs], most)
+                .and_then(|found| edits_left.checked_sub(changed(&found.ops)));
+            let Some(left) = left else {
+                return true;
+            };
+            edits_left = left;
+        }
+        false
+    }
+
+    fn kept_lines_that_pass_a_change_both_made(&self, kept: &[Kept]) -> BTreeSet<usize> {
+        let files = whole_files(self.base.len(), self.ours.len(), self.theirs.len());
+        let (lined_up, others): (Vec<Kept>, Vec<Kept>) =
+            kept.iter().partition(|line| self.lines_up(line));
+        let mut others = others.into_iter().peekable();
+        let mut passing = BTreeSet::new();
+        for stretch in gaps_between(&lined_up, &files) {
+            let next_here = || others.next_if(|line| line.base < stretch.base.end);
+            let here: Vec<Kept> = std::iter::from_fn(next_here).collect();
+            if here.is_empty() {
+                continue;
+            }
+            let gaps = gaps_between(&here, &stretch);
+            let passes = gaps.iter().any(|gap| self.shows_a_change_both_made(gap))
+                && self.is_shorter_than_through(&gaps, &stretch);
+            if passes {
+                passing.extend(here.iter().map(|line| line.base));
+            }
+        }
+        passing
+    }
 }
 
 fn lines_both_sides_kept(
@@ -522,9 +602,21 @@ fn lines_both_sides_kept(
     theirs: &[&[u8]],
     max_cost: usize,
 ) -> Result<Vec<Kept>> {
-    let to_ours = myers(base, ours, max_cost)?.ops;
-    let to_theirs = myers(base, theirs, max_cost)?.ops;
-    let across = myers(ours, theirs, max_cost.saturating_mul(2))?;
+    let to_ours = slid_down(myers(base, ours, max_cost)?.ops, base, ours);
+    let to_theirs = slid_down(myers(base, theirs, max_cost)?.ops, base, theirs);
+    let max_cost = max_cost.saturating_mul(2);
+    let edits = myers(ours, theirs, max_cost)?;
+    let across = Across {
+        base,
+        ours,
+        theirs,
+        added_by_ours: added(&to_ours),
+        added_by_theirs: added(&to_theirs),
+        in_theirs: kept_at(&edits.ops),
+        in_theirs_alone: added(&edits.ops),
+        is_the_shortest: edits.are_the_fewest,
+        max_cost,
+    };
     let mut kept: Vec<Kept> = kept_at(&to_ours)
         .into_iter()
         .zip(kept_at(&to_theirs))
@@ -537,12 +629,8 @@ fn lines_both_sides_kept(
             })
         })
         .collect();
-    let may_pass_what_both_sides_changed_alike =
-        !on_a_shortest_edit_between_the_sides(&kept, &across, base.len(), (ours, theirs));
-    if may_pass_what_both_sides_changed_alike {
-        let in_theirs = kept_at(&across.ops);
-        kept.retain(|line| in_theirs[line.ours] == Some(line.theirs));
-    }
+    let give_way = across.kept_lines_that_pass_a_change_both_made(&kept);
+    kept.retain(|line| !give_way.contains(&line.base));
     Ok(kept)
 }
 
@@ -574,7 +662,8 @@ fn merged_lines(
     let kept = lines_both_sides_kept(&base, &our_lines, &their_lines, max_cost)?;
     let mut merged = Vec::new();
     let mut hunks = Vec::new();
-    for gap in gaps_between(&kept, base.len(), our_lines.len(), their_lines.len()) {
+    let whole = whole_files(base.len(), our_lines.len(), their_lines.len());
+    for gap in gaps_between(&kept, &whole) {
         let before = &base[gap.base.clone()];
         let ours = &our_lines[gap.ours.clone()];
         let theirs = &their_lines[gap.theirs.clone()];
@@ -641,7 +730,7 @@ fn marked_where_they_differ(
         .collect();
     let before = format!("before {brought_by}");
     let mut text = Vec::new();
-    for gap in gaps_between(&kept, ours.len(), ours.len(), theirs.len()) {
+    for gap in gaps_between(&kept, &whole_files(ours.len(), ours.len(), theirs.len())) {
         let kept_line = ours.get(gap.ours.end).copied();
         let (one, other) = (&ours[gap.ours], &theirs[gap.theirs]);
         match one == other {

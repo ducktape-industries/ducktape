@@ -1,4 +1,5 @@
-//! What both sides changed alike is merged once, wherever each side's diff places it.
+//! What both sides changed alike is merged once, wherever each side's diff places it, and lines that only
+//! read the same hold nothing up.
 use super::*;
 
 fn both_ways(base: &str, one: &str, other: &str) -> Option<String> {
@@ -47,12 +48,50 @@ fn an_addition_both_sides_made_conflicts_where_it_meets_an_edit_of_one() {
 }
 
 #[test]
+fn an_addition_both_sides_made_conflicts_where_one_wrote_a_line_of_it_anew() {
+    let base = functions(&[("a", "one")]);
+    let added = functions(&[("a", "one"), ("b", "two")]);
+    let edited = functions(&[("a", "one\n    more"), ("b", "TWO")]);
+    assert_eq!(both_ways(&base, &added, &edited), None);
+}
+
+#[test]
+fn functions_added_a_line_apart_land_though_they_end_alike() {
+    let around = |above: &[(&str, &str)], below: &[(&str, &str)]| {
+        format!("{}mod tests;\n{}", functions(above), functions(below))
+    };
+    let (a, b) = (("a", "one"), ("b", "two"));
+    let (above, below) = (("above", "three"), ("below", "four"));
+    let base = around(&[a], &[b]);
+    let landed = both_ways(
+        &base,
+        &around(&[a, above], &[b]),
+        &around(&[a], &[below, b]),
+    );
+    assert_eq!(landed, Some(around(&[a, above], &[below, b])));
+}
+
+#[test]
+fn an_addition_stands_below_the_line_it_could_also_stand_above() {
+    let landed = both_ways("1\n2\n3\n\n4\n", "1\n2\nIII\n\n4\n", "I\n2\n3\n\n\n4\n");
+    assert_eq!(landed.as_deref(), Some("I\n2\nIII\n\n\n4\n"));
+    let (a, b, c) = (("a", "one"), ("b", "two"), ("c", "three"));
+    let base = functions(&[a, b]);
+    let noted = format!("fn a() {{\n    one\n}}\n// of a\n\n{}", functions(&[b]));
+    let added = format!("use d;\n{}", functions(&[a, c, b]));
+    let both = "use d;\nfn a() {\n    one\n}\n// of a\n\n".to_owned() + &functions(&[c, b]);
+    assert_eq!(both_ways(&base, &noted, &added), Some(both));
+}
+
+#[test]
 fn edits_apart_merge_though_the_sides_line_up_another_way() {
     let base = functions(&[("a", "one"), ("b", "one")]);
     let deleted = functions(&[("b", "one")]);
     let edited = functions(&[("a", "one"), ("b", "two")]);
     let landed = both_ways(&base, &deleted, &edited);
     assert_eq!(landed, Some(functions(&[("b", "two")])));
+    let landed = both_ways("1\n", "0\n1\n", "1\n1\n");
+    assert_eq!(landed.as_deref(), Some("0\n1\n1\n"));
 }
 
 #[test]
