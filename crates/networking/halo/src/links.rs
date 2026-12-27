@@ -3615,12 +3615,97 @@ mod tests {
             let link = dialed(&here, &far, &there).await;
             there.linked(&near).await;
             there.hang_up().await;
-            let quinn::ConnectionError::ApplicationClosed(close) = link.closed().await else {
-                panic!("the peer hears the close, not a silence");
-            };
-            assert_eq!(close.reason, HALO_STOPPED);
+            tells_it_stopped(link.closed().await);
             assert!(there.quic.dial(&near, at(&here)).await.is_err());
         });
+    }
+
+    fn tells_it_stopped(heard: quinn::ConnectionError) {
+        let quinn::ConnectionError::ApplicationClosed(close) = heard else {
+            panic!("the peer heard {heard:?} and not that the halo stopped");
+        };
+        assert_eq!(close.reason, HALO_STOPPED);
+    }
+
+    /// Two linked halos, each on a computer of its own, and the first's end of their link. The first computer
+    /// runs only while a test has it do something, so what the other sends it meanwhile waits unheard.
+    fn linked_from_a_computer_that_stands_still() -> (
+        tokio::runtime::Runtime,
+        tokio::runtime::Runtime,
+        Arc<Links>,
+        Arc<Links>,
+        quinn::Connection,
+    ) {
+        let context = runtime::Runner::default().start(|context| async move { context });
+        let still = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let other = tokio::runtime::Runtime::new().unwrap();
+        let internet = Internet::default();
+        let start = |name, seed: u8| {
+            let public = std::net::Ipv4Addr::new(203, 0, 113, seed);
+            let host = Router::new(Kind::Open, public, &internet);
+            Links::start(
+                &context.child(name),
+                PrivateKey::from_seed(seed.into()),
+                Arc::new(Members::default()),
+                host.behind(9100).unwrap().into(),
+                None,
+                Queues::default(),
+                crate::reach::Https::shared(),
+                None,
+                Arc::default(),
+            )
+            .unwrap()
+        };
+        let here = still.block_on(async { start("here", 1) });
+        let there = other.block_on(async { start("there", 2) });
+        for (halo, far) in [(&here, &there), (&there, &here)] {
+            halo.members.seat([Seat {
+                halo: None,
+                ..seat(far.me.clone(), 0)
+            }]);
+        }
+        let link = still.block_on(async {
+            let at = "203.0.113.2:9100".parse().unwrap();
+            let link = here.quic.dial(&there.me, at).await.unwrap();
+            let held = here.connections.open(0);
+            let way = Way::Main(None);
+            here.carry(&there.me, link.clone(), Side::Dialed, way, held, None);
+            there.linked(&here.me).await;
+            link
+        });
+        (still, other, here, there, link)
+    }
+
+    #[test]
+    fn a_peer_a_halo_still_sends_to_hears_that_it_stopped() {
+        use tokio::io::AsyncWriteExt as _;
+        let (still, other, here, there, link) = linked_from_a_computer_that_stands_still();
+        other.block_on(async {
+            let mut sending = there.connect(&here.me).await.unwrap();
+            let link = there.known(&here.me).and_then(|peer| peer.live()).unwrap();
+            let before = link.stats().udp_tx.bytes;
+            sending.write_all(&vec![0; 1 << 20]).await.unwrap();
+            let window = link.stats().path.cwnd;
+            while link.stats().udp_tx.bytes < before + window / 2 {
+                tokio::task::yield_now().await;
+            }
+            there.hang_up().await;
+        });
+        tells_it_stopped(still.block_on(link.closed()));
+    }
+
+    #[test]
+    fn a_peer_that_listens_only_once_the_link_is_forgotten_hears_that_the_halo_stopped() {
+        let (still, other, here, there, link) = linked_from_a_computer_that_stands_still();
+        other.block_on(async {
+            there.hang_up().await;
+            there.quic.endpoint().wait_idle().await;
+        });
+        still.block_on(here.quic.endpoint().wait_idle());
+        tells_it_stopped(link.close_reason().unwrap());
     }
 
     /// Two halos and the first's end of their link, which the second dialed on a runtime that is gone.
@@ -3666,10 +3751,7 @@ mod tests {
         runtime::Runner::default().start(|context| async move {
             let (_here, there, link) = linked_by_a_runtime_gone(&context).await;
             let hanging_up = tokio::spawn(async move { there.hang_up().await });
-            let quinn::ConnectionError::ApplicationClosed(close) = link.closed().await else {
-                panic!("the peer hears the close, not a silence");
-            };
-            assert_eq!(close.reason, HALO_STOPPED);
+            tells_it_stopped(link.closed().await);
             hanging_up.await.unwrap();
         });
     }
@@ -4092,6 +4174,14 @@ mod tests {
         });
     }
 
+    /// Ends once `node` has a link to `key` other than `first`, which it holds until then: quinn's `stable_id`
+    /// is where a link lies in memory, and the next link may lie there once the first is freed.
+    async fn linked_anew(node: &Links, key: &PublicKey, first: quinn::Connection) {
+        let another = |link: quinn::Connection| link.stable_id() != first.stable_id();
+        node.reached(key, |peer| peer.live().is_some_and(another))
+            .await;
+    }
+
     #[test]
     fn a_peers_link_that_drops_is_dialed_again() {
         runtime::Runner::default().start(|context| async move {
@@ -4103,13 +4193,10 @@ mod tests {
             let holder = here.members.holder();
             here.peered(here.members.peer(holder, [seat(far.clone(), there_at)]));
             here.linked(&far).await;
-            let first = here.known(&far).unwrap().live().unwrap().stable_id();
+            let first = here.known(&far).unwrap().live().unwrap();
             there.linked(&near).await;
             there.unlink(&near);
-            here.reached(&far, |peer| {
-                peer.live().is_some_and(|link| link.stable_id() != first)
-            })
-            .await;
+            linked_anew(&here, &far, first).await;
             let mut changed = here.known(&far).unwrap().changed.subscribe();
             here.unpeered(here.members.let_go(holder));
             while here.known(&far).is_some() {
@@ -5584,12 +5671,8 @@ mod tests {
             stranger.seated(stranger.members.seat([seat(me.clone(), port)]));
             node.linked(&stranger_key).await;
             let first = node.known(&stranger_key).unwrap().live().unwrap();
-            let first = first.stable_id();
             node.unlink(&stranger_key);
-            node.reached(&stranger_key, |peer| {
-                peer.live().is_some_and(|link| link.stable_id() != first)
-            })
-            .await;
+            linked_anew(&node, &stranger_key, first).await;
             assert!(node.members.dialable(&stranger_key));
         });
     }

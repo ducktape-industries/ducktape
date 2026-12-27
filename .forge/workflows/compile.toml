@@ -1,7 +1,7 @@
 # What a change's head is asked on Linux, in one job, so a head asks for one place there: that the workspace is as
 # rustfmt writes it and the lock the vendored crates' tests build with holds the versions we ship (`make
 # format-check`), whether every target of every workspace crate compiles and passes clippy, tests included, and the own tests of
-# the commonware crates core patches where the change touches one. It runs on each change
+# the commonware crates and of quinn-proto as core patches them, where the change touches one. It runs on each change
 # opened or given a new head, so what fails shows there and never first in the merge line,
 # where it costs every change behind it a slot, and goes past a step it refuses, so one run names every red. No
 # merge line requires it: gates.toml#ops asks the format there, and gates.toml#tests compiles the same

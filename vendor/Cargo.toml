@@ -9,6 +9,7 @@ members = [
     "commonware-resolver",
     "commonware-runtime",
     "commonware-storage",
+    "quinn-proto",
 ]
 
 [patch.crates-io]

@@ -263,6 +263,7 @@ commonware-runtime = { path = "vendor/commonware-runtime" }
 commonware-storage = { path = "vendor/commonware-storage" }
 commonware-p2p = { path = "vendor/commonware-p2p" }
 commonware-resolver = { path = "vendor/commonware-resolver" }
+quinn-proto = { path = "vendor/quinn-proto" }
 
 # No check, test or local run reads debug info, and writing it was a third of the workspace's test build and
 # nine tenths of its size. Whoever opens a debugger, or wants lines in a backtrace, asks for it on that

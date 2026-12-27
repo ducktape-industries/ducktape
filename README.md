@@ -5260,7 +5260,7 @@ macOS-only code compiles: a cross build from Linux has no macOS SDK for their de
 `.forge/workflows/compile.toml` asks for the format too and checks that every target of every workspace crate
 compiles and passes clippy, tests
 included, on each change opened or given a new head and on each push to `main`, whose run writes the
-cache line the heads read, and runs the own tests of the commonware crates in `vendor/` in both where the
+cache line the heads read, and runs the own tests of the crates patched in `vendor/` in both where the
 change touches one. The merge line does not require it: `ops` and `tests` ask for the same there.
 A check leaves only pass or fail, so `ops` and the job of `compile.toml` ask for a slot
 labelled `check`. A network that hosts this repository rules that label on the terms of the compute slots that take
