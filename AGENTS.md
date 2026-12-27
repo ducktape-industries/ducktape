@@ -229,8 +229,8 @@ under `ops/`.
 
 - Whoever holds this repository and crates.io builds, tests and founds with
   it. It links no program's crate and names no network's host, account or
-  machine: gates' `locked` job refuses a crate fetched from a ducktape network,
-  and its `live` job a duckpond address or a privileged command. The release
+  machine: gates' `ops` job refuses a crate fetched from a ducktape network,
+  a duckpond address and a privileged command. The release
   workflows under `.forge/workflows/` are the publisher's own files and name
   its addresses, runner and signer.
 - What a role promises the kernel is a type in `crates/kernel/abi`, which the
@@ -298,16 +298,19 @@ under `ops/`.
 - **Local gates decide when to merge.** When the touched
   crates' gates are green locally and the change is understood, merge the
   forge change at once. Do not wait for a review round, do not open a
-  follow-up "verify" pass. core's CI, `.forge/workflows/gates.toml` (the grep for one network's
-  addresses, the locked lock, each crate's license, the scripts under `ops/` and the workspace's tests) and `lint.toml` (rustfmt, the vendored lock's versions, and the macOS clippy of what the macOS release
+  follow-up "verify" pass. core's CI, `.forge/workflows/gates.toml` (`ops`: the grep for one network's
+  addresses, the locked lock, each crate's license, rustfmt, the vendored lock's versions and the scripts
+  under `ops/`; `tests`: the workspace's tests) and `lint.toml` (the macOS clippy of what the macOS release
   builds), runs once in the merge line on the squash a change lands (the merge
   lands only when every job core's required statuses name passes); that squash is the
   commit `main` then holds, so a push to `main` runs only `compile.toml`, which checks that every
   target compiles and passes clippy, tests included, and publishes nothing: the one release is the stable
-  dispatch (`release-ducktape-stable.toml`). `lint.toml` and `compile.toml` also run on each
+  dispatch (`release-ducktape-stable.toml`). `lint.toml` and `compile.toml`, which asks for rustfmt too and
+  runs the vendored crates' own tests where a change touches one, also run on each
   change opened or given a new head, so a macOS-only break or a test that does not
   compile shows before the change asks to merge; `compile.toml` is no required status,
-  since `gates.toml#tests` compiles the same targets in the merge line. A break found after the
+  since `gates.toml` asks for the same in the merge line. A check that takes seconds is a step of a job, never a
+  job of its own: each job waits for a place. A break found after the
   merge is a new issue, not a reason to have waited.
 - **Gate what you touched, not the tree.** Run the per-crate clippy gate and
   the tests of the crates the diff changes. A whole-workspace run is for a
@@ -408,8 +411,8 @@ what it does not decide fails by chance, and takes whatever change is staged out
   needs `cargo build -p <crate>` with no `--tests`: under
   `--tests` every target sees the dev-dependency graph, so a source file that
   reaches a dev-only crate is green in clippy and fails the real binary.
-- `cargo fmt --all` before you push: `lint.toml#fmt` holds the whole workspace to
-  it on each head and in the merge line, so it rewrites no file you didn't touch.
+- `cargo fmt --all` before you push: `make format-check` holds the whole workspace to
+  it on each head (`compile.toml`) and in the merge line (`gates.toml#ops`), so it rewrites no file you didn't touch.
 
 ## Rust House Rules (code style)
 

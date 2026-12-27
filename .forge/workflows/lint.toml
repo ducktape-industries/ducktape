@@ -1,21 +1,13 @@
-# fmt runs rustfmt over the workspace, and holds the lock the vendored crates' tests build with to the
-# versions we ship (ops/check-vendored-lock.py). macos is the clippy of what the macOS release builds
+# macos is the clippy of what the macOS release builds
 # (node-bin and halo-bin, with every workspace crate under them), on the Mac check slot, the one place its
-# macOS-only code compiles: a Linux cross build has no macOS SDK for its dependencies' C. They fail a change
-# more often than any other gate and in about a minute, so forge runs them on each change opened or given a
-# new head, where its author sees it before asking to merge, and again in the merge line on the change's
-# squash, each a required status. A newer head ends the older head's run. compile.toml has the clippy of every
-# target on Linux.
+# macOS-only code compiles: a Linux cross build has no macOS SDK for its dependencies' C. forge runs it on each
+# change opened or given a new head, where its author sees a red before asking to merge, and again in the merge
+# line on the change's squash, a required status. A newer head ends the older head's run. compile.toml has the
+# clippy of every target on Linux, and rustfmt.
 name = "lint"
 
 [on]
 change = ["opened", "updated"]
-
-[[jobs]]
-id = "fmt"
-runs-on = ["check"]
-image = "rust-1.96.1"
-steps = ["cargo fmt --all -- --check", "python3 ops/check-vendored-lock.py"]
 
 [[jobs]]
 id = "macos"

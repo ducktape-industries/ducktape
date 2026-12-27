@@ -1,9 +1,18 @@
-# Whether every target of every workspace crate compiles and passes clippy, tests included, said on each change
-# opened or given a new head, so a test that does not compile shows there and never first in the merge line,
-# where it costs every change behind it a slot. No merge line requires it: gates.toml#tests compiles the same
-# targets there, and a second build of them would only hold the line longer. The run on each push to main
-# writes the cache line the heads read. It builds through the rust toolchain's target-used and ends with
+# What a change's head is asked on Linux, in one job, so a head asks for one place there: that the workspace is as
+# rustfmt writes it and the lock the vendored crates' tests build with holds the versions we ship (`make
+# format-check`), whether every target of every workspace crate compiles and passes clippy, tests included, and the own tests of
+# the commonware crates core patches where the change touches one. It runs on each change
+# opened or given a new head, so what fails shows there and never first in the merge line,
+# where it costs every change behind it a slot, and goes past a step it refuses, so one run names every red. No
+# merge line requires it: gates.toml#ops asks the format there, and gates.toml#tests compiles the same
+# targets, and a second build of them would only hold the line longer. The run on each push to main,
+# read against the main before it, writes the cache line the heads read. It builds through the rust toolchain's target-used and ends with
 # its sweep, so that line keeps only the units it used.
+# The patched crates are in vendor/, a workspace of its own whose crates no test of this one's reaches. A step leaves
+# their tests out by name and never picks them so: a renamed one runs. Left out are those
+# commonware marks slow, which take hours; the io_uring storage, which core does not build and the sandbox
+# refuses; what is played out again with BLS signatures, where core signs with ed25519, two thirds of the whole
+# time; and the three that open sockets of their own, which hang in the sandbox.
 name = "compile"
 
 [on]
@@ -14,4 +23,17 @@ push = ["main"]
 id = "targets"
 runs-on = ["check"]
 image = "rust-1.96.1"
-steps = ["target-used cargo clippy --locked --workspace --all-targets --keep-going -- -D warnings", "target-used sweep"]
+steps = ["""
+red=0
+git config --global --add safe.directory '*'
+make format-check || red=1
+target-used cargo clippy --locked --workspace --all-targets --keep-going -- -D warnings || red=1
+if git diff --quiet origin/main...HEAD -- vendor crates/networking/stated-delivery .forge/workflows/compile.toml; then
+    echo 'no patched crate is touched'
+else
+    mocks=commonware-consensus/mocks,commonware-p2p/mocks,commonware-resolver/mocks
+    target-used cargo test --manifest-path vendor/Cargo.toml --locked --workspace --features $mocks --lib --no-fail-fast -- --skip _slow_ --skip iouring --skip bls12381 --skip tokio_connectivity --skip test_telemetry || red=1
+fi
+target-used sweep
+exit $red
+"""]

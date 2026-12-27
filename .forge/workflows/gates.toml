@@ -1,9 +1,11 @@
 # Gates, each run once by forge's merge line on the squash commit a change lands, each a required
-# status; that squash is the commit main then holds, so a push runs none of them. live fails a
-# file that names one network's address or machine or a privileged command, ops runs the scripts'
-# own tests, locked refuses a crate fetched
-# from a ducktape network, resolves Cargo.lock under --locked and fails a crate that states no
-# license (ops/check-licenses.py), and tests runs every
+# status; that squash is the commit main then holds, so a push runs none of them. ops is every check that takes
+# seconds, in one job: a job asks for a place, and one of seconds would wait for its own as long as a build
+# does. It fails a file that names one network's address or machine or a privileged command, refuses a crate fetched
+# from a ducktape network, resolves Cargo.lock under --locked, fails a crate that states no
+# license (ops/check-licenses.py), holds the workspace to rustfmt and the vendored crates' lock to the
+# versions we ship (`make format-check`) and runs the scripts' own tests (`make ops-test`); it goes past what it
+# refuses, so one run names every red. tests runs every
 # unit and boundary test of the workspace on a slot whose sandbox gives a run UDP and Unix sockets
 # of its own (udp) and whose machine is fast (merge), since the whole line waits for it. tests builds through the rust toolchain's target-used and ends with its sweep, so its
 # cache line keeps only the units that build used (ops/README.md), and its test programs wait for no
@@ -16,28 +18,22 @@ name = "gates"
 [on]
 
 [[jobs]]
-id = "live"
-runs-on = ["check"]
-image = "rust-1.96.1"
-steps = ["""
-hits=$(git grep -nIE 'duckpond[.]ducktape[.]industries|duckpond-725bcad1|fabrics-1|/mnt/data/|(^|[^a-z])sudo ' -- ':!.forge/workflows' ':!vendor' || true)
-if [ -n "$hits" ]; then printf '%s\\n' "$hits"; echo 'core names no one network, no machine of ours and no privileged command: AGENTS.md § This Repository Stands Alone'; exit 1; fi
-"""]
-
-[[jobs]]
-id = "locked"
-runs-on = ["check"]
-image = "rust-1.96.1"
-steps = ["""
-sources=$(git grep -nE 'git = "duck://|git\\+duck://|^\\[patch[.]"duck://' -- '*Cargo.toml' '*Cargo.lock' || true)
-if [ -n "$sources" ]; then printf '%s\\n' "$sources"; echo 'core builds with no network of ours reachable: a crate it needs lives in it or on crates.io'; exit 1; fi
-""", "cargo metadata --format-version 1 --locked > /dev/null", "python3 ops/check-licenses.py"]
-
-[[jobs]]
 id = "ops"
 runs-on = ["check"]
 image = "rust-1.96.1"
-steps = ["git config --global --add safe.directory '*'", "make ops-test"]
+steps = ["""
+red=0
+git config --global --add safe.directory '*'
+hits=$(git grep -nIE 'duckpond[.]ducktape[.]industries|duckpond-725bcad1|fabrics-1|/mnt/data/|(^|[^a-z])sudo ' -- ':!.forge/workflows' ':!vendor' || true)
+if [ -n "$hits" ]; then printf '%s\\n' "$hits"; echo 'core names no one network, no machine of ours and no privileged command: AGENTS.md § This Repository Stands Alone'; red=1; fi
+sources=$(git grep -nE 'git = "duck://|git\\+duck://|^\\[patch[.]"duck://' -- '*Cargo.toml' '*Cargo.lock' || true)
+if [ -n "$sources" ]; then printf '%s\\n' "$sources"; echo 'core builds with no network of ours reachable: a crate it needs lives in it or on crates.io'; red=1; fi
+cargo metadata --format-version 1 --locked > /dev/null || red=1
+python3 ops/check-licenses.py || red=1
+make format-check || red=1
+make ops-test || red=1
+exit $red
+"""]
 
 [[jobs]]
 id = "tests"

@@ -11,7 +11,7 @@ LOCKED ?= --locked
 BIN_DEST ?= $(HOME)/.cargo/bin
 UNAME_S := $(shell uname -s)
 
-.PHONY: all node install-node test ops-test clean audit
+.PHONY: all node install-node test format-check ops-test clean audit
 
 ## what a build needs and cargo cannot install: rustup (the pinned toolchain and
 ## its wasm32 target install themselves through it) and a C compiler. The desktop
@@ -62,6 +62,11 @@ test:
 # product path reaching for a dev-only crate compiles under every test lane
 # and breaks only the BINARY.
 	$(CARGO) build $(LOCKED) -p node-bin
+
+## the workspace is as rustfmt writes it, and the vendored crates' lock holds the versions the root lock ships.
+format-check:
+	$(CARGO) fmt --all -- --check
+	python3 ops/check-vendored-lock.py
 
 ## the scripts under ops/: each one parses, and each test beside one passes, offline.
 # PYTHONDONTWRITEBYTECODE because `__pycache__` beside a tracked script is
