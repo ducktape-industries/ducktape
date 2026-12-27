@@ -2340,6 +2340,8 @@ enum Event<D = Delivery, C = Command> {
     /// A validator's vote was heard while this node waits for the others to do without it.
     Voted,
     Unfed,
+    /// A blob an open bundle awaits landed with no block waiting, which would look at it itself.
+    BlobsLanded,
     Asked(Option<C>),
     Housekeeping,
 }
@@ -2362,6 +2364,7 @@ enum Held {
 
 async fn write<E: Context>(mut writing: Writing<E>, deliveries: mpsc::UnboundedReceiver<Delivery>) {
     let mut deliveries = Some(deliveries);
+    let arrivals = writing.daemon.blobs.arrivals();
     loop {
         let mut feeding = Feeding {
             deliveries: &mut deliveries,
@@ -2371,6 +2374,7 @@ async fn write<E: Context>(mut writing: Writing<E>, deliveries: mpsc::UnboundedR
                 .as_mut()
                 .map(|lacked| &mut lacked.landed),
             votes: writing.following.votes.as_mut(),
+            arrivals: writing.consensus.is_some().then_some(&*arrivals),
             held: !writing.following.runs_next,
         };
         let event = feeding
@@ -2381,6 +2385,7 @@ async fn write<E: Context>(mut writing: Writing<E>, deliveries: mpsc::UnboundedR
             Event::CoreLanded(since) => core_landed(&mut writing, &mut deliveries, since),
             Event::Voted => follows_again(&mut writing, &mut deliveries, None),
             Event::Unfed => unfed(&mut deliveries),
+            Event::BlobsLanded => receipted(&mut writing),
             Event::Asked(command) => commanded(&mut writing, command).await,
             Event::Housekeeping => housekept(&mut writing),
         };
@@ -2396,6 +2401,8 @@ struct Feeding<'a, D> {
     deliveries: &'a mut Option<mpsc::UnboundedReceiver<D>>,
     core: Option<&'a mut futures::channel::oneshot::Receiver<Option<Now>>>,
     votes: Option<&'a mut watch::Receiver<()>>,
+    /// The blobs that land here, on a node that says its receipts.
+    arrivals: Option<&'a tokio::sync::Notify>,
     /// The next height runs a protocol this binary does not, so it waits for the core that does.
     held: bool,
 }
@@ -2423,6 +2430,7 @@ impl<D> Feeding<'_, D> {
             since = core => Event::CoreLanded(since),
             () = heard(self.votes.as_deref_mut()) => Event::Voted,
             delivery = fed.next() => delivery.map_or(Event::Unfed, Event::Delivered),
+            () = blobs_landed(self.arrivals) => Event::BlobsLanded,
             command = commands.next() => Event::Asked(command),
             () = tokio::task::yield_now(), if spare => Event::Housekeeping,
         }
@@ -2438,6 +2446,13 @@ async fn landed(
     match landing.await {
         Ok(since) => since,
         Err(_) => std::future::pending().await,
+    }
+}
+
+async fn blobs_landed(arrivals: Option<&tokio::sync::Notify>) {
+    match arrivals {
+        Some(arrivals) => arrivals.notified().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -3432,6 +3447,20 @@ async fn votes_again<E: Context>(
     Ok(())
 }
 
+/// Says the receipts of the bundles made whole since the block before, over that block.
+fn receipted<E: Context>(writing: &mut Writing<E>) -> Flow {
+    let Writing { daemon, node, .. } = &*writing;
+    let due = daemon.blobs.owed();
+    let said = node
+        .tip()
+        .map_err(Error::from)
+        .and_then(|tip| receipts_for(daemon, node, tip.height, due, false));
+    if let Err(error) = said {
+        writing.ends_by("receipts_unsaid", None, error);
+    }
+    Flow::Writing
+}
+
 fn receipts_for<E: Context>(
     daemon: &Daemon<E>,
     node: &Node<E>,
@@ -3935,6 +3964,7 @@ mod tests {
             deliveries,
             core: None,
             votes: None,
+            arrivals: None,
             held: false,
         };
         feeding.next(asked, housekeeping).await
@@ -4211,6 +4241,7 @@ mod tests {
             deliveries: &mut deliveries,
             core: Some(&mut landed),
             votes: None,
+            arrivals: None,
             held: true,
         };
         let event = feeding.next(&mut asked, Housekeeping::Done).await;
@@ -4437,6 +4468,27 @@ mod tests {
         }
         let event = fed_next(&mut deliveries, &mut asked, Housekeeping::Done).await;
         assert!(matches!(event, Event::Asked(Some(0))));
+    }
+
+    #[tokio::test]
+    async fn a_blob_that_landed_is_heard_with_no_block_and_after_one_that_waits() {
+        let (blocks, fed) = mpsc::unbounded();
+        let (_commands, mut asked) = mpsc::unbounded::<u32>();
+        let mut deliveries = Some(fed);
+        let arrivals = tokio::sync::Notify::new();
+        let mut feeding = Feeding {
+            deliveries: &mut deliveries,
+            core: None,
+            votes: None,
+            arrivals: Some(&arrivals),
+            held: false,
+        };
+        arrivals.notify_one();
+        blocks.unbounded_send(7).unwrap();
+        let event = feeding.next(&mut asked, Housekeeping::Done).await;
+        assert!(matches!(event, Event::Delivered(7)));
+        let event = feeding.next(&mut asked, Housekeeping::Done).await;
+        assert!(matches!(event, Event::BlobsLanded));
     }
 
     #[tokio::test]

@@ -3771,9 +3771,10 @@ held asks the member that relayed the put first, the one node that holds it
 then; everything else, a resident's gathering and a block's read, asks the
 validators first, then that member, then the residents. A validator that holds
 every blob of a bundle, each checked against its id and declared kind, signs
-a receipt with its node key. Once two thirds of the current validators have
-receipted a bundle, the blobs program marks it held, and stops listing who
-receipted. Each node keeps, as rows of its blob store (`blobs/bundles`), the
+a receipt with its node key as the last of them lands, without waiting for the
+next block, and says it again at each block until one has it. Once two thirds of
+the current validators have receipted a bundle, the blobs program marks it held,
+and stops listing who receipted. Each node keeps, as rows of its blob store (`blobs/bundles`), the
 bundles it has not settled (it lacks one of their blobs, or owes or awaits
 their receipt) and how far it has looked through the bundles the blobs program
 numbered, so a start reads those bundles alone. In the turn each block owes, and

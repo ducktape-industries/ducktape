@@ -1548,12 +1548,15 @@ fn an_upload_that_arrives_while_a_gatherer_pulls_its_want_lands_and_is_owed() {
             .unwrap();
         landed.wait_for(|landed| *landed == 1).await.unwrap();
         assert!(service.store().has(&late[0].id).unwrap());
-        let owed = service.applied(2, &BTreeMap::new()).unwrap();
+        service.arrivals().notified().await;
         let receipt = Due {
             says: Says::Receipt(1),
             posted: None,
         };
-        assert_eq!(owed, vec![receipt]);
+        assert_eq!(service.owed(), vec![receipt.clone()], "with no block since");
+        assert_eq!(service.owed(), Vec::new(), "said as it lands, once");
+        let owed = service.applied(2, &BTreeMap::new()).unwrap();
+        assert_eq!(owed, vec![receipt], "until a block has it");
         drop(unanswered);
     });
 }

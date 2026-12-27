@@ -1,6 +1,6 @@
 // Which open bundles name each blob and which of them each blob this node lacks holds open, so a
-// block looks in the store only for the blobs that landed since the block before, and whether an
-// open bundle names a blob is one lookup.
+// look at the store is only for the blobs that landed since the look before, and whether an open
+// bundle names a blob is one lookup.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -106,12 +106,13 @@ impl State {
         let_go(&mut self.awaiting, id, n);
     }
 
-    /// Notes that blob id landed, for the next block to look at where an open bundle awaits it.
+    /// Notes that blob id landed, and tells whoever looks at it where an open bundle awaits it.
     pub(super) fn arrived(&mut self, id: BlobId) {
         self.wanted.remove(&id);
         let awaited = self.awaiting.contains_key(&id);
         if awaited {
             self.arrived.insert(id);
+            self.arrivals.notify_one();
         }
     }
 
@@ -152,24 +153,28 @@ impl State {
         self.awaiting.entry(id).or_default().insert(n);
     }
 
-    /// Closes each bundle this node holds whole that the network holds, and, on a validator,
+    /// Of `bundles`, closes each this node holds whole that the network holds, and, on a validator,
     /// answers each other whole one `me` owes a receipt, or owes it again: with the receipt
     /// posted for it, or, none posted yet, its blobs to look at once more before it is owed.
     pub(super) fn settle(
         &mut self,
+        bundles: BTreeSet<u64>,
         me: &[u8],
         validators: &[Vec<u8>],
     ) -> Vec<(u64, Due, Vec<Entry>)> {
         let validator = validators.iter().any(|key| key == me);
         let mut settled = Vec::new();
         let mut owed = Vec::new();
-        for (n, open) in &self.open {
+        for n in bundles {
+            let Some(open) = self.open.get(&n) else {
+                continue;
+            };
             let whole = open.missing.is_empty();
             if !whole {
                 continue;
             }
             if open.bundle.held() {
-                settled.push(*n);
+                settled.push(n);
                 continue;
             }
             let owes = validator && owes_a_receipt(&open.bundle, me, validators);
@@ -181,10 +186,10 @@ impl State {
                 None => open.bundle.blobs.clone(),
             };
             let due = Due {
-                says: Says::Receipt(*n),
+                says: Says::Receipt(n),
                 posted: open.posted.clone(),
             };
-            owed.push((*n, due, blobs));
+            owed.push((n, due, blobs));
         }
         for n in settled {
             self.close(n);

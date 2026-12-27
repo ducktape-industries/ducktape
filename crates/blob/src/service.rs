@@ -132,8 +132,9 @@ struct State {
     /// The open bundles each blob this node lacks holds open.
     awaiting: HashMap<BlobId, BTreeSet<u64>>,
     naming: HashMap<BlobId, BTreeSet<u64>>,
-    /// Awaited blobs that landed since the block before, for due to look at.
+    /// Awaited blobs that landed since the last look, each told to `arrivals`.
     arrived: BTreeSet<BlobId>,
+    arrivals: Arc<Notify>,
     wanted: Wants,
     senders: HashMap<BlobId, SentBy>,
     touched: BTreeSet<u64>,
@@ -490,6 +491,23 @@ impl Service {
         if due {
             self.inner.work.notify_waiters();
         }
+    }
+
+    /// Told each time a blob an open bundle awaits lands, for whoever then asks `owed`.
+    pub fn arrivals(&self) -> Arc<Notify> {
+        self.inner.state().arrivals.clone()
+    }
+
+    /// The receipts this node owes for the bundles made whole since the last look. A bundle is held only as
+    /// its receipts are on the chain, so whoever put it waits as long as they do.
+    pub fn owed(&self) -> Vec<Due> {
+        let whole = self.inner.look_at_landed();
+        if whole.is_empty() {
+            return Vec::new();
+        }
+        let (me, validators) = self.inner.seats();
+        let owed = self.inner.state().settle(whole, &me, &validators);
+        self.inner.receipts(owed)
     }
 
     pub fn posted(&self, says: &Says, frame: Vec<u8>) {
@@ -1298,31 +1316,48 @@ impl Inner {
         senders.retain(|id, sender| wanted.contains(id) || height < sender.carried_until);
     }
 
-    fn due(&self) -> Vec<Due> {
-        let me = self.halo.me().clone();
-        let validators: Vec<Vec<u8>> = (self.halo.members().validators().iter())
-            .map(|key| key.as_ref().to_vec())
-            .collect();
-        // The store is asked only for the blobs that landed since the block before, each for
-        // the open bundles that lack it: a bundle lacking a blob no one gives costs a block
-        // nothing.
+    /// This node's key and the validators'.
+    fn seats(&self) -> (Vec<u8>, Vec<Vec<u8>>) {
+        let me = self.halo.me().as_ref().to_vec();
+        let validators = self.halo.members().validators();
+        (
+            me,
+            validators.iter().map(|key| key.as_ref().to_vec()).collect(),
+        )
+    }
+
+    /// Looks in the store for the blobs that landed since the last look, each for the open bundles that lack
+    /// it: a bundle lacking a blob no one gives costs a look nothing. Answers the bundles that got one.
+    fn look_at_landed(&self) -> BTreeSet<u64> {
         let landed = self.state().landed();
         let held: Vec<(u64, BlobId)> = landed
             .into_iter()
             .filter(|(_, entry)| self.local(entry) == Local::Matches)
             .map(|(n, entry)| (n, entry.id))
             .collect();
-        let owed = {
-            let mut state = self.state();
-            for (n, id) in &held {
-                state.holds(*n, id);
-            }
-            state.settle(me.as_ref(), &validators)
-        };
-        let mine: &[u8] = me.as_ref();
-        let validates = validators.iter().any(|key| key == mine);
+        let mut state = self.state();
+        for (n, id) in &held {
+            state.holds(*n, id);
+        }
+        held.into_iter().map(|(n, _)| n).collect()
+    }
+
+    /// Everything this node owes as a block is applied, said before or not: its page and its receipts.
+    fn due(&self) -> Vec<Due> {
+        self.look_at_landed();
+        let (me, validators) = self.seats();
+        let validates = validators.contains(&me);
         let page = validates.then(|| self.stowing.due(&validators)).flatten();
-        let mut due = Vec::from_iter(page);
+        let mut state = self.state();
+        let open: BTreeSet<u64> = state.open.keys().copied().collect();
+        let owed = state.settle(open, &me, &validators);
+        drop(state);
+        page.into_iter().chain(self.receipts(owed)).collect()
+    }
+
+    /// The receipts owed whose blobs the store still has. A bundle that lost one lacks it again.
+    fn receipts(&self, owed: Vec<(u64, Due, Vec<Entry>)>) -> Vec<Due> {
+        let mut due = Vec::new();
         let mut gone = Vec::new();
         for (n, owes, blobs) in owed {
             let lacking: Vec<(Entry, Local)> = blobs
