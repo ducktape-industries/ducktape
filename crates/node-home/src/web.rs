@@ -264,7 +264,11 @@ impl Web {
         let Some(pairing) = &self.pairing else {
             return routes;
         };
-        by_host(pairing.host.clone(), self.loader(pairing.clone()), routes)
+        let artifact_host = ArtifactHost {
+            host: pairing.host.as_str().into(),
+            loader: self.loader(pairing.clone()),
+        };
+        routes.layer(middleware::from_fn_with_state(artifact_host, by_host))
     }
 
     fn loader(&self, pairing: Arc<Pairing>) -> Router {
@@ -543,17 +547,24 @@ fn uncached(mut answer: Response) -> Response {
     answer
 }
 
-fn by_host(host: String, loader: Router, page: Router) -> Router {
-    let routed = tower::service_fn(move |request: Request| {
-        let for_the_loader =
-            asked_host(&request).is_some_and(|asked| asked.eq_ignore_ascii_case(&host));
-        let to = match for_the_loader {
-            true => loader.clone(),
-            false => page.clone(),
-        };
-        to.oneshot(request)
-    });
-    Router::new().fallback_service(routed)
+/// Its requests are told apart in a layer: a router around the node's routes would hide which of them matched.
+#[derive(Clone)]
+struct ArtifactHost {
+    host: Arc<str>,
+    loader: Router,
+}
+
+async fn by_host(
+    State(ArtifactHost { host, loader }): State<ArtifactHost>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let for_the_loader =
+        asked_host(&request).is_some_and(|asked| asked.eq_ignore_ascii_case(&host));
+    match for_the_loader {
+        true => answered(loader.oneshot(request).await),
+        false => next.run(request).await,
+    }
 }
 
 fn asked_host(request: &Request) -> Option<&str> {

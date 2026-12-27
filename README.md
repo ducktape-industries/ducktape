@@ -4648,7 +4648,9 @@ never reads as a program that did nothing, whose lists are empty. A node from be
   query's `us` holds it, and the queries a route ran are in both lists. A websocket counts as one answer and is told
   as it goes: `/v1/session` has the work of the session itself and all the bytes it sent, while each ask made over it
   stands under its own route too, with its own time. `stranger` holds whatever nobody signed, what an ask let go
-  before its answer took, and a session's own work until a signed follow stands on it. The row with no route is what the threads that answer did for no ask, such as framing
+  before its answer took, and a session's own work until a signed follow stands on it. The route `unrouted` holds
+  the asks of a path no route of the node takes, the artifact host's own (`/sw.js`, `/pages`) among them.
+  The row with no route is what the threads that answer did for no ask, such as framing
   the connections, the tasks a live session runs and adding up these counts, so with it the rows hold all the time
   of those threads. What the pool does with a frame is on a thread of its own and in no row.
 

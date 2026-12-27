@@ -1,4 +1,6 @@
 use axum::body::Body;
+use axum::extract::MatchedPath;
+use axum::routing::post;
 
 use super::*;
 
@@ -159,7 +161,9 @@ async fn a_page_not_placed_says_why_on_every_path() {
 #[tokio::test]
 async fn the_artifact_host_is_answered_by_its_loader_alone() {
     let built = built_page();
-    let api = Router::new().route("/v1/status", get(|| async { "status" }));
+    let api = Router::new()
+        .route("/v1/status", get(|| async { "status" }))
+        .route("/v1/submit", post(|| async { "submitted" }));
     let served = serving(built.path(), Some(pairing())).served(api);
     let loader = [
         ("/", "the loader"),
@@ -183,7 +187,13 @@ async fn the_artifact_host_is_answered_by_its_loader_alone() {
         pages.text(),
         r#"["https://example.org","https://pond.example.org"]"#
     );
-    for path in ["/v1/status", "/app", "/app/app.js", "/manifest.json"] {
+    for path in [
+        "/v1/status",
+        "/v1/submit",
+        "/app",
+        "/app/app.js",
+        "/manifest.json",
+    ] {
         let answer = asked(&served, "artifact.example.org", path).await;
         assert_eq!(answer.status, StatusCode::NOT_FOUND, "{path}");
         assert_eq!(
@@ -199,6 +209,26 @@ async fn the_artifact_host_is_answered_by_its_loader_alone() {
     );
     let page = asked(&served, "pond.example.org", "/app/").await;
     assert_eq!(page.text(), "the page");
+}
+
+#[tokio::test]
+async fn what_is_laid_around_a_paired_nodes_routes_reads_which_of_them_a_request_matched() {
+    async fn matched(request: Request, _: Next) -> String {
+        let route = request.extensions().get::<MatchedPath>();
+        route.map_or("none", MatchedPath::as_str).to_owned()
+    }
+    let api = Router::new().route("/v1/blocks/{height}", get(|| async { "a block" }));
+    let paired = Web::of(Placement::Unnamed, Some(pairing())).served(api);
+    let around = paired.layer(middleware::from_fn(matched));
+    let asks = [
+        ("/v1/blocks/7", "/v1/blocks/{height}"),
+        ("/app/app.js", "/app/{*path}"),
+        ("/else", "none"),
+    ];
+    for (path, route) in asks {
+        let answer = asked(&around, "pond.example.org", path).await;
+        assert_eq!(answer.text(), route, "{path}");
+    }
 }
 
 #[tokio::test]
