@@ -20,6 +20,10 @@ name for ends the link, so this list is a contract between every build that runs
   (`noded` `speaks.rs`). `stated-frames` declares 208 to 210; a new frame is declared by a new
   name. `stated` declared the same three as 2, 3 and 4: a node that declares only that is
   written none of them.
+- A node reads the records as it starts and as an epoch opens. A new network's first epoch opens
+  before any record is written, so its members write each other no frame of ours until the second:
+  every block goes whole, and no frame is named. What is measured there says nothing of lists or
+  names.
 - A record can outlive the code that wrote it: a node put back on a build from before keeps the
   record until its own declaration lands, and that build ends a link on the first frame of ours.
   So a member whose link ends with none of these heard from it is written none until the records
@@ -115,6 +119,9 @@ passed over, and so is an id the reader does not wait for.
   who read them. What any other member hands over counts as held at once.
 - When a link ends, what its member had not named yet counts as held from then on, since nobody else
   would name it.
+- A name says that a quorum has this one frame, and nothing of the others it is named with. Two frames
+  of a block may be with two different quorums, and a validator asks the block's maker for those it
+  lacks, as below.
 
 ## A block as the list of its frames
 

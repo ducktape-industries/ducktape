@@ -1592,7 +1592,8 @@ them over that one validator's line before it could vote. A block therefore hold
 a quorum already has, up to its 16 MiB, and of the rest 64 KiB at most
 (`chain_frame::block::LACKED_BYTES`). The crowd waits while the relay below hands it
 out, and the blocks go on. Where little comes nothing is held back, because all that
-came since the last block fits in those 64 KiB.
+came since the last block fits in those 64 KiB. Each frame is with a quorum of its own,
+so a voter may still lack some of a block's frames, and asks its maker for them.
 
 The 64 KiB come from the slowest line a validator may have. A view ends without its
 block when the votes are not in after one block time and the certification timeout,
@@ -4019,7 +4020,9 @@ does not fit in a block's 64 KiB waits about that long.
 
 Where no name can come, a frame counts as held without one: from a member whose build
 sends no names, until it is updated; from one whose link ended before it named the
-frame; and at a validator whom no other's link tells anything, as at one that is alone.
+frame; and at a validator whom no other's link tells anything, as at one that is alone,
+and at every one in a new network's first epoch, where blocks also go whole
+(`docs/mesh-frames.md`).
 Where that is wrong, or a node names what no quorum has, a block comes late, as it does
 when its leader sends none.
 
