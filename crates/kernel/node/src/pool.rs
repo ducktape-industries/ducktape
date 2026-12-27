@@ -1,7 +1,8 @@
 // The frames a node has taken that no applied block has carried and whose anchor is still recent,
 // each under the party it is from. They wait in one line, where the parties take turns by what their
 // frames weigh and each party's frames keep the order they came in: it says what the next block
-// carries and which frame is predicted next. What is held is bounded by the room the parties share.
+// carries and which frame is predicted next. What clients give is bounded by the room the parties
+// share, and what a member hands over by a room of its own, twice as large.
 // Each held frame is in the node's `Verified` for as long as it is held, and only a frame the pool
 // adds goes in. `Mempool` holds it.
 
@@ -11,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use abi::Receipt;
 use abi::chain::Preconfirm;
 use bytes::Bytes;
+use commonware_cryptography::ed25519::PublicKey;
 use host::{Submission, SubmissionId};
 
 use crate::Source;
@@ -37,6 +39,12 @@ impl Weights {
     /// One block's worth runs while the next one's waits. Holding more would land nothing sooner.
     fn room(&self) -> usize {
         self.largest.saturating_mul(2)
+    }
+
+    /// The room a member has here for what it hands over: twice what its own pool has, since it takes
+    /// new frames as soon as it has applied a block, and this node may still have to apply that one.
+    fn room_of_a_member(&self) -> usize {
+        self.room().saturating_mul(2)
     }
 }
 
@@ -84,6 +92,20 @@ impl<P> Held<P> {
         self.checked.submission()
     }
 
+    /// Its number among the frames clients gave here, once the relay may hand it on. None for one a
+    /// member relayed.
+    pub fn given(&self) -> Option<u64> {
+        self.given
+    }
+
+    /// The member that handed it over, and nobody for one a client gave here.
+    fn giver(&self) -> Option<&PublicKey> {
+        match &self.source {
+            Source::Client => None,
+            Source::Peer(member) => Some(member),
+        }
+    }
+
     pub fn place(&self) -> Option<Place> {
         let turn = self.turn?;
         let arrival = self.arrival;
@@ -104,7 +126,11 @@ impl<P> Held<P> {
 pub struct Pool<P> {
     verified: Verified,
     weights: Weights,
+    /// What all that is held weighs, by party. Where it is full a client's frame is refused.
     room: Room<P>,
+    /// What each member handed over, by party as in that member's own pool. All it took from its
+    /// clients has a place here then, and no validator chooses which of its frames it holds.
+    handed: HashMap<PublicKey, Room<P>>,
     arrivals: u64,
     held: HashMap<SubmissionId, Held<P>>,
     line: BTreeMap<Place, SubmissionId>,
@@ -125,6 +151,7 @@ impl<P: Clone + Ord> Pool<P> {
             verified,
             weights,
             room: Room::new(weights.room()),
+            handed: HashMap::new(),
             arrivals: 0,
             held: HashMap::new(),
             line: BTreeMap::new(),
@@ -149,8 +176,15 @@ impl<P: Clone + Ord> Pool<P> {
         self.held.get(id)
     }
 
-    pub fn has_place(&self, from: &P, checked: &Checked) -> bool {
-        self.room.has_place(from, self.weigh(checked.frame()))
+    /// Whether a frame of `from` has a place: a client's in the room all share, and one a member hands
+    /// over in that member's.
+    pub fn has_place(&self, from: &P, source: &Source, checked: &Checked) -> bool {
+        let weight = self.weigh(checked.frame());
+        let room = match source {
+            Source::Client => Some(&self.room),
+            Source::Peer(member) => self.handed.get(member),
+        };
+        room.is_none_or(|room| room.has_place(from, weight))
     }
 
     /// Whether all that is held weighs one block's worth at most.
@@ -167,8 +201,8 @@ impl<P: Clone + Ord> Pool<P> {
 
     /// Holds a relayed frame that joins the line once [`Pool::line_up`] says this node has applied the
     /// block it is anchored at.
-    pub fn admit_unanchored(&mut self, checked: Checked, from: P) {
-        if let Some(held) = self.hold(checked, from, Source::Peer, Preconfirm::Off) {
+    pub fn admit_unanchored(&mut self, checked: Checked, from: P, source: Source) {
+        if let Some(held) = self.hold(checked, from, source, Preconfirm::Off) {
             let anchored = held.submission().anchor.height;
             let (arrival, id) = (held.arrival, held.id);
             self.unanchored.insert((anchored, arrival), id);
@@ -196,6 +230,12 @@ impl<P: Clone + Ord> Pool<P> {
         self.verified.insert(&checked);
         let weight = self.weights.of(checked.frame().len());
         self.room.enter(from.clone(), weight);
+        if let Source::Peer(member) = &source {
+            let size = self.weights.room_of_a_member();
+            let room = self.handed.entry(member.clone());
+            let room = room.or_insert_with(|| Room::new(size));
+            room.enter(from.clone(), weight);
+        }
         let arrival = self.arrivals;
         self.arrivals += 1;
         Some(vacant.insert(Held {
@@ -337,14 +377,18 @@ impl<P: Clone + Ord> Pool<P> {
     }
 
     /// What the block at `height` carries of the frames held that `before`, the blocks not applied yet,
-    /// do not: each party's in the order they came, as many as `filling` takes. While blocks still wait
-    /// to run, a party gets no more into the next than one block's worth has room for beside theirs.
+    /// do not: each party's in the order they came, as many as `filling` takes. One that cannot go
+    /// holds back what its party gave after it at the same node, and nothing of what the party gave
+    /// elsewhere, which came in no order with it. While blocks still wait to run, a party gets no more
+    /// into the next than one block's worth has room for beside theirs. `others_hold` says which
+    /// frames a quorum holds, for `filling` takes little of the rest.
     pub fn next_block(
         &self,
         height: u64,
         mut filling: Filling,
         before: &Before<'_>,
         order: Order,
+        others_hold: impl Fn(&Held<P>) -> bool,
     ) -> Vec<&Held<P>> {
         let mut waiting: Room<Option<&P>> = Room::new(self.weights.largest);
         for (id, weight) in before.waiting() {
@@ -352,18 +396,20 @@ impl<P: Clone + Ord> Pool<P> {
         }
         let some_wait = waiting.held() > 0;
         let mut carried = Vec::new();
-        let mut passed_over: BTreeSet<&P> = BTreeSet::new();
+        let mut held_back: BTreeSet<(&P, Option<&PublicKey>)> = BTreeSet::new();
         for held in self.line() {
             let recent = held.submission().anchor.anchors(height);
             let may_land = recent && !before.carries(&held.id);
-            if !may_land || passed_over.contains(&held.from) {
+            let given_with = (&held.from, held.giver());
+            if !may_land || held_back.contains(&given_with) {
                 continue;
             }
             let from = Some(&held.from);
             let weighs = self.weigh(held.frame());
             let may_wait = !some_wait || waiting.has_place(&from, weighs);
-            if held.unpredicted() || !may_wait || !filling.takes(&held.shared()) {
-                passed_over.insert(&held.from);
+            let may_go = !held.unpredicted() && may_wait;
+            if !may_go || !filling.takes(&held.shared(), others_hold(held)) {
+                held_back.insert(given_with);
                 continue;
             }
             waiting.enter(from, weighs);
@@ -381,7 +427,7 @@ impl<P: Clone + Ord> Pool<P> {
             let Some(held) = self.held.remove(id) else {
                 continue;
             };
-            self.room.leave(&held.from, self.weigh(held.frame()));
+            self.leave_room(&held);
             match held.place() {
                 Some(place) => self.leave_line(&held.from, place),
                 None => {
@@ -396,6 +442,21 @@ impl<P: Clone + Ord> Pool<P> {
         }
     }
 
+    fn leave_room(&mut self, held: &Held<P>) {
+        let weight = self.weigh(held.frame());
+        self.room.leave(&held.from, weight);
+        let Some(member) = held.giver() else {
+            return;
+        };
+        let Some(room) = self.handed.get_mut(member) else {
+            return;
+        };
+        room.leave(&held.from, weight);
+        if room.held() == 0 {
+            self.handed.remove(member);
+        }
+    }
+
     fn leave_line(&mut self, from: &P, place: Place) {
         self.line.remove(&place);
         let Some(places) = self.of.get_mut(from) else {
@@ -405,6 +466,12 @@ impl<P: Clone + Ord> Pool<P> {
         if places.is_empty() {
             self.of.remove(from);
         }
+    }
+
+    /// The frame clients gave under this number, for as long as it is held.
+    pub fn given(&self, number: u64) -> Option<&Held<P>> {
+        let id = self.given.get(&number)?;
+        Some(&self.held[id])
     }
 
     /// The frames clients gave that the relay may hand on, each with a number one it is told of later

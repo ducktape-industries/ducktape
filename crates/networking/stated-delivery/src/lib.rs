@@ -56,29 +56,34 @@ impl<P> Fate<P> {
 /// lets go of this, so a reader that keeps it until its work is done has each member wait for its own.
 pub struct Delivery {
     refuse: Option<Box<dyn FnOnce() + Send>>,
-    _room: Option<Room>,
+    room: Option<Room>,
 }
 
 impl Delivery {
     pub const fn none() -> Self {
         Delivery {
             refuse: None,
-            _room: None,
+            room: None,
         }
     }
 
     pub fn new(refuse: impl FnOnce() + Send + 'static) -> Self {
         Delivery {
             refuse: Some(Box::new(refuse)),
-            _room: None,
+            room: None,
         }
     }
 
     pub(crate) fn holding(room: Room, refuse: impl FnOnce() + Send + 'static) -> Self {
         Delivery {
-            _room: Some(room),
+            room: Some(room),
             ..Delivery::new(refuse)
         }
+    }
+
+    /// Whether the message came stated, so that its sender hears what becomes of it.
+    pub fn is_stated(&self) -> bool {
+        self.room.is_some()
     }
 
     pub fn refuse(mut self) {

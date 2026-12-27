@@ -11,7 +11,7 @@ use commonware_p2p::{Address, AddressableManager as _, AddressableTrackedPeers, 
 use commonware_runtime::{Handle, Quota};
 use commonware_utils::ordered::Map;
 use commonware_utils::{NZU32, NZUsize, hostname};
-use consensus::channel::{BACKFILL, BROADCAST, CERTIFICATE, LISTS, RELAY, RESOLVER, VOTE};
+use consensus::channel::{BACKFILL, BROADCAST, CERTIFICATE, LISTS, NAMES, RELAY, RESOLVER, VOTE};
 use consensus::{EngineChannels, MarshalLanes};
 
 use crate::handshake;
@@ -41,6 +41,10 @@ const fn at_once(messages: u32) -> Quota {
 
 /// An operation each. Over a round trip of 0.3 s, across the world, this many carry 3,400 a second.
 pub(crate) const RELAYED: Quota = at_once(1_024);
+
+/// Which of a member's frames a quorum holds. It puts all it has to name in one message, and what
+/// comes while this many are on their way goes in the next.
+const NAMED: Quota = at_once(64);
 
 /// A member says three things of a block here at most, and one of them asks for as much as a block.
 const LISTED: Quota = at_once(64);
@@ -81,14 +85,20 @@ const BLOCKED: Duration = Duration::from_secs(60);
 
 pub type Outbound<E> = Sender<PublicKey, Linked<E>>;
 
-pub type Lane<E> = (Outbound<E>, Receiver<PublicKey>);
+/// The two channels of the frame relay: the frames, and the names of those a quorum holds.
+pub struct Relaying<T> {
+    pub frames: T,
+    pub names: T,
+}
+
+pub type RelayLanes<E> = (Relaying<Outbound<E>>, Relaying<Receiver<PublicKey>>);
 
 pub type Started<E> = (
     Mesh<E>,
     Tracker,
     MarshalLanes<Outbound<E>, Receiver<PublicKey>>,
     EngineChannels<Outbound<E>, Receiver<PublicKey>>,
-    Lane<E>,
+    RelayLanes<E>,
 );
 
 pub struct Mesh<E: Context> {
@@ -160,7 +170,13 @@ impl<E: Context> Mesh<E> {
             certificate: network.register(CERTIFICATE, VOTED),
             resolver: network.register_stated(RESOLVER, RESOLVED),
         };
-        let relay = network.register_stated(RELAY, RELAYED);
+        let (frames, frames_heard) = network.register_stated(RELAY, RELAYED);
+        let (names, names_heard) = network.register_stated(NAMES, NAMED);
+        let senders = Relaying { frames, names };
+        let receivers = Relaying {
+            frames: frames_heard,
+            names: names_heard,
+        };
         let declared = network.declared();
         let running = network.start();
         let tracker = Tracker {
@@ -175,7 +191,7 @@ impl<E: Context> Mesh<E> {
             running,
             _runtime: std::marker::PhantomData,
         };
-        Ok((mesh, tracker, marshal, engine, relay))
+        Ok((mesh, tracker, marshal, engine, (senders, receivers)))
     }
 
     pub fn oracle(&self) -> Oracle<PublicKey> {

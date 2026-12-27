@@ -153,7 +153,8 @@ async fn sealed(context: &Ctx, node: &mut Node<Ctx>, frames: Vec<Vec<u8>>) -> (B
         assert!(applies, "{receipt:?}");
     }
     let tip = node.tip().unwrap();
-    let block = pool.build(tip, std::iter::empty(), TIME + (tip.height + 1) * 1000);
+    let time = TIME + (tip.height + 1) * 1000;
+    let block = pool.build(tip, std::iter::empty(), time, |_| true);
     drop(pool);
     node.apply(&block).await.unwrap();
     (block, node.host().root().unwrap())

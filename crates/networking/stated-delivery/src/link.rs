@@ -4,7 +4,7 @@
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -28,6 +28,42 @@ pub struct Handed<M> {
     pub channel: Channel,
     pub token: Token,
     pub message: M,
+    /// Whether it goes ahead of what was handed without.
+    pub priority: bool,
+}
+
+/// What a link was handed and has not written yet.
+struct Queue<M> {
+    handed: mpsc::UnboundedReceiver<Handed<M>>,
+    ahead: VecDeque<Handed<M>>,
+    rest: VecDeque<Handed<M>>,
+}
+
+impl<M> Queue<M> {
+    fn new(handed: mpsc::UnboundedReceiver<Handed<M>>) -> Self {
+        Queue {
+            handed,
+            ahead: VecDeque::new(),
+            rest: VecDeque::new(),
+        }
+    }
+
+    async fn next(&mut self) -> Option<Handed<M>> {
+        match self.waiting() {
+            Some(handed) => Some(handed),
+            None => self.handed.recv().await,
+        }
+    }
+
+    fn waiting(&mut self) -> Option<Handed<M>> {
+        while let Ok(handed) = self.handed.try_recv() {
+            match handed.priority {
+                true => self.ahead.push_back(handed),
+                false => self.rest.push_back(handed),
+            }
+        }
+        self.ahead.pop_front().or_else(|| self.rest.pop_front())
+    }
 }
 
 #[derive(Clone)]
@@ -86,7 +122,7 @@ impl<P: PublicKey> Ending<P> {
 }
 
 pub struct Lane<P: PublicKey, M> {
-    handed: mpsc::UnboundedReceiver<Handed<M>>,
+    queue: Queue<M>,
     events: mpsc::UnboundedReceiver<Event>,
     activation: Option<Activation>,
     stated: BTreeMap<Channel, Stated<P>>,
@@ -117,7 +153,7 @@ impl<P: PublicKey, M> Lane<P, M> {
             seen: seen.clone(),
         };
         let lane = Lane {
-            handed,
+            queue: Queue::new(handed),
             events,
             activation: Some(declared.activation(&peer)),
             stated,
@@ -139,6 +175,8 @@ impl<P: PublicKey, M> Lane<P, M> {
         }
     }
 
+    /// What to write next: a message this side was handed, and what the peer is owed after all that was
+    /// heard by now, so that neither keeps the other waiting.
     pub async fn turned(&mut self) -> Option<Result<Vec<Written<M>>, Broken>> {
         let mut steps = Vec::new();
         commonware_macros::select! {
@@ -148,19 +186,18 @@ impl<P: PublicKey, M> Lane<P, M> {
                     self.seen.wrote();
                     self.ledger.on(Event::Activated, &mut steps);
                 }
-                self.ledger.settle(&mut steps);
             },
-            handed = self.handed.recv() => {
+            handed = self.queue.next() => {
                 self.ledger.send(handed?, &mut steps);
             },
             event = heard(&mut self.events) => {
                 self.ledger.on(event, &mut steps);
-                while let Ok(event) = self.events.try_recv() {
-                    self.ledger.on(event, &mut steps);
-                }
-                self.ledger.settle(&mut steps);
             },
         }
+        while let Ok(event) = self.events.try_recv() {
+            self.ledger.on(event, &mut steps);
+        }
+        self.ledger.settle(&mut steps);
         Some(self.perform(steps))
     }
 
@@ -193,8 +230,8 @@ impl<P: PublicKey, M> Lane<P, M> {
 
 impl<P: PublicKey, M> Drop for Lane<P, M> {
     fn drop(&mut self) {
-        self.handed.close();
-        while let Ok(Handed { channel, token, .. }) = self.handed.try_recv() {
+        self.queue.handed.close();
+        while let Some(Handed { channel, token, .. }) = self.queue.waiting() {
             if let Some(stated) = self.stated.get(&channel) {
                 stated.tell(Fate::Refused {
                     peer: self.peer.clone(),

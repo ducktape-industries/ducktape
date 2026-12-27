@@ -199,7 +199,7 @@ async fn seal(
         );
     }
     let tip = node.tip().unwrap();
-    let block = pool.build(tip, std::iter::empty(), TIME + tip.height + 1);
+    let block = pool.build(tip, std::iter::empty(), TIME + tip.height + 1, |_| true);
     drop(pool);
     let Sequenced::Applied { .. } = node.apply(&block).await.unwrap() else {
         panic!("block {} was already applied", block.height);

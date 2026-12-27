@@ -107,8 +107,12 @@ impl LimitedSender for Lane {
         &mut self,
         peer: PublicKey,
         message: impl Into<IoBufs> + Send,
-        _: bool,
+        priority: bool,
     ) -> Result<Token, Refusal> {
+        assert!(
+            priority,
+            "clients' operations wait for what is said of a block"
+        );
         if !self.states(&peer) {
             return Err(Refusal::NotStated);
         }

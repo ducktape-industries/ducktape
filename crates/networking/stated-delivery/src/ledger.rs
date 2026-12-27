@@ -74,6 +74,7 @@ impl<P: Clone, M> Ledger<P, M> {
             channel,
             token,
             message,
+            ..
         } = handed;
         let line = self
             .lines

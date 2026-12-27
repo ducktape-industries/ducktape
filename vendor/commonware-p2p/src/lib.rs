@@ -157,6 +157,8 @@ stability_scope!(BETA {
         /// more than a burst waits on for credit ends, so a caller that has no end of messages sends
         /// by the credit [`Fate::Credited`] tells, or leaves no more requests unanswered than
         /// [`Self::asks`].
+        ///
+        /// With `priority` it goes ahead of every stated message that waits for the link without.
         fn send_stated(
             &mut self,
             _peer: Self::PublicKey,

@@ -16,6 +16,7 @@ fn sent(ledger: &mut Asked, tokens: impl IntoIterator<Item = Token>) -> Steps {
             channel: 9,
             token,
             message: "ask",
+            priority: false,
         };
         ledger.send(handed, &mut steps);
     }

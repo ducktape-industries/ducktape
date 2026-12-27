@@ -81,7 +81,7 @@ impl TestNode {
         unapplied: impl IntoIterator<Item = &'a Block>,
         time: u64,
     ) -> Block {
-        self.mempool.build(parent, unapplied, time)
+        self.mempool.build(parent, unapplied, time, |_| true)
     }
 
     fn tip(&self) -> node::Result<Tip> {
@@ -654,10 +654,11 @@ fn a_relayed_frame_anchored_at_a_block_not_applied_here_yet_is_held_once_it_is()
             id: [7; 32],
         };
         let elsewhere = Frame::sign(&key(8), NETWORK, astray, None, "probe", Vec::new());
+        let member = Source::Peer(key(1).public_key());
         for frame in [&relayed, &elsewhere] {
-            let taken = node.submit(frame.encode(), Source::Peer, Preconfirm::Off);
+            let taken = node.submit(frame.encode(), member.clone(), Preconfirm::Off);
             assert_eq!(taken.await.unwrap(), Ok(Taken::Unanchored));
-            let again = node.submit(frame.encode(), Source::Peer, Preconfirm::Off);
+            let again = node.submit(frame.encode(), member.clone(), Preconfirm::Off);
             assert_eq!(again.await.unwrap(), Ok(Taken::Held(None)));
         }
         assert_eq!(node.pending(), 2);
@@ -719,6 +720,12 @@ fn a_second_proof_of_one_body_is_the_same_frame() {
             receipt
         );
         assert_eq!(node.pending(), 1);
+        let member = Source::Peer(key(1).public_key());
+        let handed = node.submit(one.clone(), member.clone(), Preconfirm::Off);
+        held(handed.await.unwrap().unwrap());
+        let handed = node.submit(two.clone(), member, Preconfirm::Off).await;
+        let not_here = "a member that hands it over reads that these bytes are not here";
+        assert!(matches!(handed, Err(Error::Full)), "{not_here}");
 
         let block = Block::next(node.tip().unwrap(), TIME + 1, vec![two, one.clone()]);
         let Sequenced::Applied { applied, .. } = node.apply(&block).await.unwrap() else {

@@ -735,7 +735,7 @@ pub(crate) mod tests {
             let pooled = context.child("mempool");
             let mempool = Mempool::new(pooled, verified, WEIGHTS, first.snapshot());
             let mut mempool = mempool.unwrap();
-            let block = mempool.build(origin.tip(), std::iter::empty(), TIME + BLOCK_TIME_MS);
+            let block = mempool.build(origin.tip(), [], TIME + BLOCK_TIME_MS, |_| true);
             node.apply(&block).await.unwrap();
             let spent = node.host().spent().clone();
             let next = viewed(&node, &key);

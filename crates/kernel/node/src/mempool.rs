@@ -12,7 +12,7 @@ use host::{ANCHOR_WINDOW, Flushed, Snapshot, Submission, SubmissionId, Tip};
 use crate::block::{Block, Digest, Filling};
 use crate::flushes::Flushes;
 use crate::frame::{Checked, Frame};
-use crate::pool::{Before, Order, Pool, Weights};
+use crate::pool::{Before, Held, Order, Pool, Weights};
 use crate::verified::Verified;
 use crate::{Dates, Error, Preconfirm, Result, Source, Taken, admissible};
 
@@ -122,8 +122,9 @@ where
         }))
     }
 
-    /// Holds a frame of `from`, unless the room is full and that party has its share of it. One to be
-    /// preconfirmed waits for [`Mempool::predict_next`] to reach it.
+    /// Holds a frame of `from`, unless the pool has no room for it. One to be preconfirmed waits for
+    /// [`Mempool::predict_next`] to reach it. An operation is held once, so a member that hands over
+    /// the bytes of another proof of it hears that they are not here.
     pub fn take(
         &mut self,
         checked: Checked,
@@ -132,29 +133,33 @@ where
         preconfirm: Preconfirm,
     ) -> Result<std::result::Result<Taken, Refusal>> {
         if let Some(held) = self.pool.get(&checked.submission().id()) {
+            let is_from_a_member = matches!(source, Source::Peer(_));
+            if is_from_a_member && held.frame() != checked.frame() {
+                return Err(Error::Full);
+            }
             return Ok(Ok(Taken::Held(held.prediction.clone())));
         }
-        let unanchored = self.awaits_its_anchor(&checked, source);
+        let unanchored = self.awaits_its_anchor(&checked, &source);
         if !unanchored && let Err(refusal) = may_land(&self.speculative, &checked)? {
             return Ok(Err(refusal));
         }
-        if !self.pool.has_place(&from, &checked) {
+        if !self.pool.has_place(&from, &source, &checked) {
             return Err(Error::Full);
         }
         if unanchored {
-            self.pool.admit_unanchored(checked, from);
+            self.pool.admit_unanchored(checked, from, source);
             return Ok(Ok(Taken::Unanchored));
         }
         self.pool.admit(checked, from, source, preconfirm);
         Ok(Ok(Taken::New(None)))
     }
 
-    fn awaits_its_anchor(&self, checked: &Checked, source: Source) -> bool {
+    fn awaits_its_anchor(&self, checked: &Checked, source: &Source) -> bool {
         let anchored = checked.submission().anchor.height;
         let applied = self.applied.height;
         let unapplied = anchored > applied;
         let within_the_window = anchored <= applied.saturating_add(ANCHOR_WINDOW);
-        source == Source::Peer && unapplied && within_the_window
+        matches!(source, Source::Peer(_)) && unapplied && within_the_window
     }
 
     /// Goes on over the block just applied, and answers the frames it let go of, each with why.
@@ -216,11 +221,14 @@ where
         Some((id, predicted))
     }
 
+    /// The next block after `parent`. `others_hold` says which frames a quorum holds, as far as this
+    /// node was told.
     pub fn build<'a>(
         &mut self,
         parent: Tip,
         unapplied: impl IntoIterator<Item = &'a Block>,
         time: u64,
+        others_hold: impl Fn(&Held<P>) -> bool,
     ) -> Block {
         let weights = self.weights;
         let carried = |block: &Block| carried_by(block, weights);
@@ -232,7 +240,8 @@ where
         };
         let filling = Filling::of(&Block::next(parent, time, Vec::new()));
         let height = parent.height + 1;
-        let frames = (self.pool).next_block(height, filling, &before, self.order());
+        let order = self.order();
+        let frames = (self.pool).next_block(height, filling, &before, order, others_hold);
         Block::packed(parent, time, frames.into_iter().map(|held| held.shared()))
     }
 

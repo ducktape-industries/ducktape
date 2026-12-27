@@ -56,6 +56,11 @@ token:
   is dropped by neither end once it is read off the link, and credit alone paces what a member
   states. A member that writes past the credit it was given, or leaves more than a burst waiting for
   credit it does not give, has its link ended.
+- **What a credit says was read.** A channel's messages are read in the order they went on the link,
+  which is the order their queued fates are told in. So each credit past the first burst tells the
+  sender that the member has read as many more of them, the oldest first. One that was refused was
+  read and not kept, whichever of the two is heard first. By both `noded` `relay.rs` knows which of
+  the other validators hold a frame it handed them.
 - **A fetch.** The resolver asks the members whose link states its channel first. That request has
   no deadline. It is asked again at once when it was refused or its link ended, and after the
   usual pause when the member has no reader for it. A request over a link that does not state the
@@ -83,10 +88,33 @@ beside its reason.
   whole blocks are plain. So is all a member says whose build states nothing.
 - A link's writer takes what waits a batch at a time, votes and certificates first. A batch takes no
   more messages once it holds 64 KiB, so a vote waits here for that much or for one longer message.
+- Of the stated messages that wait for a link, those sent with priority go first: what is said of a
+  block, the names of what a quorum holds, and a request for a certificate. The rest are clients'
+  frames and the blocks a member fetches, so no block waits behind a crowd of frames. After each
+  message the link's writer takes what it heard and gives back the room it owes, however many still
+  wait.
 - Each socket between two members is written only while less than 128 KiB of it is unsent (`noded`
   `transport.rs`), where a system left to itself takes megabytes. That holds for the sockets of this
   node on Linux. A proxy in front of it keeps its own measure, and so does halo's link, which carries
   the mesh between two members that name no address.
+
+## The names of what a quorum holds
+
+A leader fills its block with frames a quorum already has, so it has to know which those are. The
+member that handed a frame over is the one that knows, by the credits and refusals above. It says so
+on channel 7 (`consensus::channel::NAMES`), which is stated. A message there is the submission ids of
+such frames, 32 bytes each, one after another, and nothing else. Bytes left over past whole ids are
+passed over, and so is an id the reader does not wait for.
+
+- A member names a frame to a validator only once that validator has read it on channel 5 (`RELAY`), so
+  the frame is in its pool by then. It names each frame once on a link and puts all it has to name in
+  one message. While the link has no room for a message the names wait, and the next one carries them
+  all.
+- A validator expects names from a member whose link states channel 7, which only a build that has the
+  channel gives credit for, and only of frames that came stated, since of others the member never hears
+  who read them. What any other member hands over counts as held at once.
+- When a link ends, what its member had not named yet counts as held from then on, since nobody else
+  would name it.
 
 ## A block as the list of its frames
 

@@ -1,13 +1,15 @@
 // The frame relay: the pool hands the epoch's validators every frame a client gave this node, each
 // validator from where its link stands: a link that starts takes them all, and one whose reader
 // made room takes the next, in the turns their senders take in the pool where it has not room for
-// all. One a validator's pool had no room for is handed again once a block has made some. Frames
-// members relay here are kept as they are read, for a block that lists them, and go to this node's
-// own pool once they are checked, each for whoever signed it. Each member's wait in a line of their
-// own, and it is given room for the next once one is done, so a crowd of them keeps only its own
-// member waiting.
+// all. One a validator's pool had no room for is handed again once a block has made some. The room a
+// validator makes also tells what it has read, and once a quorum has read a frame this node names it
+// to each of them, on a channel for names alone: what a block lists of the frames a quorum holds,
+// nobody waits for. Frames members relay here are kept as they are read, for a block that lists
+// them, and go to this node's own pool once they are checked, each for whoever signed it. Each
+// member's wait in a line of their own, and it is given room for the next once one is done, so a
+// crowd of them keeps only its own member waiting.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::pin::pin;
 use std::sync::Arc;
 
@@ -18,27 +20,47 @@ use commonware_p2p::authenticated::lookup::Receiver;
 use commonware_p2p::{
     Delivery, Fate, Heard, LimitedSender, Link, Receiver as _, Recipients, Sender as _, Token,
 };
+use commonware_utils::{Faults as _, N3f1};
 use futures::stream::{self, Stream};
 use futures::{FutureExt as _, StreamExt as _};
 use host::{Submission, SubmissionId};
-use node::pool::{Held, Pool};
-use node::{Checked, Preconfirm, Source, Taken};
+use node::pool::{Held, Place, Pool};
+use node::{Checked, Taken};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
-use crate::mesh::RELAYED;
+use crate::mesh::{RELAYED, Relaying};
 use crate::turns::Party;
 use crate::{Context, Daemon, Error};
 
-/// What one validator is handed over the link it has.
+/// What one validator is handed over the link it has, each frame by the number the pool gave it.
 struct Line {
     link: Link,
     room: u64,
     /// The number of the next frame a client gives that is not lined up here.
     next: u64,
-    waiting: BTreeMap<u64, SubmissionId>,
-    handed: HashMap<Token, (u64, SubmissionId)>,
-    refused: BTreeMap<u64, SubmissionId>,
+    waiting: BTreeMap<Place, u64>,
+    handed: HashMap<Token, Handed>,
+    /// What went on the link and its reader has not read, in the order it reads them.
+    unread: VecDeque<Token>,
+    /// What its pool had no room for.
+    refused: Vec<u64>,
+    names: Names,
+}
+
+struct Handed {
+    given: u64,
+    read: bool,
+}
+
+/// What a validator is told of the frames it has read here.
+#[derive(Default)]
+struct Names {
+    room: u64,
+    /// The frames that too few of the others have read.
+    early: HashSet<u64>,
+    /// Those a quorum has, to be named with the next message there is room for.
+    due: Vec<u64>,
 }
 
 impl Line {
@@ -49,7 +71,15 @@ impl Line {
             next: 0,
             waiting: BTreeMap::new(),
             handed: HashMap::new(),
-            refused: BTreeMap::new(),
+            unread: VecDeque::new(),
+            refused: Vec::new(),
+            names: Names::default(),
+        }
+    }
+
+    fn wait(&mut self, held: &Held<Party>) {
+        if let Some((place, given)) = held.place().zip(held.given()) {
+            self.waiting.insert(place, given);
         }
     }
 
@@ -57,42 +87,70 @@ impl Line {
     /// than that, the first in the pool's turns.
     fn next<'a>(&mut self, pool: &'a Pool<Party>) -> Vec<(u64, &'a Held<Party>)> {
         let room = usize::try_from(self.room).unwrap_or(usize::MAX);
-        if room == 0 {
-            return Vec::new();
+        let mut next = Vec::new();
+        while next.len() < room {
+            let Some((_, given)) = self.waiting.pop_first() else {
+                break;
+            };
+            next.extend(pool.given(given).map(|held| (given, held)));
         }
-        let mut going: Vec<_> = (self.waiting.iter())
-            .filter_map(|(given, id)| Some((*given, pool.get(id)?)))
-            .collect();
-        if going.len() > room {
-            going.sort_by_key(|(_, held)| held.place());
-            going.truncate(room);
+        if self.waiting.is_empty() {
+            next.sort_unstable_by_key(|(given, _)| *given);
         }
-        for (given, _) in &going {
-            self.waiting.remove(given);
+        next
+    }
+
+    /// The frames its reader has read now that it gives room for `amount` more, which it does once for
+    /// each it read.
+    fn read_with(&mut self, amount: u64) -> Vec<u64> {
+        let read = usize::try_from(amount).unwrap_or(usize::MAX);
+        let read = read.min(self.unread.len());
+        let mut given = Vec::new();
+        for token in self.unread.drain(..read) {
+            if let Some(handed) = self.handed.get_mut(&token) {
+                handed.read = true;
+                given.push(handed.given);
+            }
         }
-        going
+        given
+    }
+
+    fn all_read(&self) -> impl Iterator<Item = u64> + '_ {
+        let read = self.handed.values().filter(|handed| handed.read);
+        read.map(|handed| handed.given)
     }
 }
 
 pub struct Relay<S> {
     me: PublicKey,
-    sender: S,
+    frames: S,
+    names: S,
+    /// The validators beside this node, and how many of them a quorum needs.
     validators: Vec<PublicKey>,
+    others_of_a_quorum: usize,
     lines: HashMap<PublicKey, Line>,
+    /// How many of `validators` have read each frame clients gave here.
+    readers: HashMap<u64, usize>,
     next_unstated: u64,
     /// The block the pool stood at when frames were last handed out.
     applied: u64,
+    /// The frames a member handed over here and has not named, by that member.
+    unnamed: HashMap<SubmissionId, PublicKey>,
 }
 
 impl<S: LimitedSender<PublicKey = PublicKey>> Relay<S> {
-    pub fn new(me: PublicKey, sender: S, validators: &[PublicKey]) -> Relay<S> {
+    pub fn new(me: PublicKey, frames: S, names: S, validators: &[PublicKey]) -> Relay<S> {
         let mut relay = Relay {
             me,
-            sender,
+            frames,
+            names,
             validators: Vec::new(),
+            others_of_a_quorum: 0,
             lines: HashMap::new(),
+            readers: HashMap::new(),
             next_unstated: 0,
             applied: 0,
+            unnamed: HashMap::new(),
         };
         relay.seat(validators);
         relay
@@ -103,47 +161,191 @@ impl<S: LimitedSender<PublicKey = PublicKey>> Relay<S> {
     }
 
     pub fn seat(&mut self, validators: &[PublicKey]) {
-        self.validators = validators
-            .iter()
-            .filter(|key| **key != self.me)
-            .cloned()
-            .collect();
+        let others = validators.iter().filter(|key| **key != self.me);
+        self.validators = others.cloned().collect();
+        let quorum = N3f1::quorum(validators.len().max(1)) as usize;
+        let this_node = usize::from(validators.contains(&self.me));
+        self.others_of_a_quorum = quorum - this_node;
         self.next_unstated = 0;
+        self.readers.clear();
+        let seated = self.validators.iter();
+        for given in seated
+            .filter_map(|key| self.lines.get(key))
+            .flat_map(Line::all_read)
+        {
+            *self.readers.entry(given).or_default() += 1;
+        }
+        self.name_what_is_held();
+    }
+
+    /// How many others have to have a frame for a quorum to have it, as far as their links tell: a
+    /// validator whose link tells nothing keeps no frame waiting.
+    fn enough(&self) -> usize {
+        let tells = |key: &&PublicKey| self.lines.contains_key(*key);
+        let telling = self.validators.iter().filter(tells).count();
+        self.others_of_a_quorum.min(telling)
+    }
+
+    /// Which frames a quorum holds. Of one a client gave here the validators' links tell, and of one a
+    /// member handed over, that member. One that names nothing, as a build from before it could, is
+    /// taken to have handed its frames to all, and so is one whose link ended before it named them:
+    /// nobody else would.
+    pub fn others_hold(&self) -> impl Fn(&Held<Party>) -> bool + '_ {
+        let enough = self.enough();
+        let has_enough = move |given: u64| {
+            let readers = self.readers.get(&given);
+            readers.is_some_and(|readers| *readers >= enough)
+        };
+        move |held| {
+            let is_held = match held.given() {
+                Some(given) => has_enough(given),
+                None => !self.unnamed.contains_key(&held.id),
+            };
+            enough == 0 || is_held
+        }
+    }
+
+    /// The pool took a frame `giver` handed over, which it did not hold.
+    pub fn took(&mut self, id: SubmissionId, giver: PublicKey) {
+        if self.names.states(&giver) {
+            self.unnamed.insert(id, giver);
+        }
+    }
+
+    /// A member says that a quorum holds these frames.
+    pub fn named(&mut self, names: &[u8]) {
+        let (names, _) = names.as_chunks::<{ size_of::<SubmissionId>() }>();
+        for id in names {
+            self.unnamed.remove(id);
+        }
     }
 
     pub fn hear(&mut self, fate: Fate<PublicKey>) {
         match fate {
-            Fate::Credited { peer, link, amount } => self.credited(peer, link, amount),
+            Fate::Credited { peer, link, amount } => self.credited(&peer, link, amount),
             Fate::Ended { peer, link } => self.ended(&peer, link),
             Fate::Refused { peer, token, .. } => self.refused(&peer, token),
-            Fate::Queued { .. } => {}
+            Fate::Queued { peer, token, link } => self.queued(&peer, token, link),
         }
     }
 
-    fn credited(&mut self, peer: PublicKey, link: Link, amount: u64) {
-        let line = self.lines.entry(peer).or_insert_with(|| Line::over(link));
-        if link < line.link {
+    /// What became of the names. Those a link did not bring are nobody's loss: a member whose link
+    /// ended waits for none.
+    pub fn hear_of_names(&mut self, fate: Fate<PublicKey>) {
+        match fate {
+            Fate::Credited { peer, link, amount } => {
+                if let Some(line) = self.line_over(&peer, link) {
+                    line.names.room = line.names.room.saturating_add(amount);
+                }
+            }
+            Fate::Ended { peer, link } => self.ended(&peer, link),
+            Fate::Refused { .. } | Fate::Queued { .. } => {}
+        }
+    }
+
+    /// The line over `link`, which its first room starts. None over a link older than the one known.
+    fn line_over(&mut self, peer: &PublicKey, link: Link) -> Option<&mut Line> {
+        let newest = self.lines.get(peer).map(|line| line.link);
+        if newest.is_some_and(|newest| link < newest) {
+            return None;
+        }
+        if newest != Some(link) {
+            self.forget(peer);
+        }
+        let line = self.lines.entry(peer.clone());
+        Some(line.or_insert_with(|| Line::over(link)))
+    }
+
+    /// A frame handed before this node heard of a link's start may have gone on it too, so what was
+    /// read is told by what went on the link and not by what was handed since.
+    fn credited(&mut self, peer: &PublicKey, link: Link, amount: u64) {
+        let Some(line) = self.line_over(peer, link) else {
+            return;
+        };
+        line.room = line.room.saturating_add(amount);
+        let read = line.read_with(amount);
+        line.names.early.extend(&read);
+        if !self.validators.contains(peer) {
             return;
         }
-        if link > line.link {
-            *line = Line::over(link);
+        let enough = self.enough();
+        for given in read {
+            let readers = self.readers.entry(given).or_default();
+            *readers += 1;
+            if *readers >= enough {
+                self.name(given);
+            }
         }
-        line.room = line.room.saturating_add(amount);
+    }
+
+    /// Has each that read this frame told that a quorum holds it, once.
+    fn name(&mut self, given: u64) {
+        for line in self.lines.values_mut() {
+            if line.names.early.remove(&given) {
+                line.names.due.push(given);
+            }
+        }
+    }
+
+    /// Fewer readers may be enough once a link tells nothing any more or other validators sit.
+    fn name_what_is_held(&mut self) {
+        let enough = self.enough();
+        let held = self
+            .readers
+            .iter()
+            .filter(|(_, readers)| **readers >= enough);
+        let held: Vec<u64> = held.map(|(given, _)| *given).collect();
+        for given in held {
+            self.name(given);
+        }
+    }
+
+    fn queued(&mut self, peer: &PublicKey, token: Token, link: Link) {
+        let line = self.lines.get_mut(peer);
+        if let Some(line) = line.filter(|line| line.link == link) {
+            line.unread.push_back(token);
+        }
     }
 
     fn ended(&mut self, peer: &PublicKey, link: Link) {
         let current = self.lines.get(peer).is_some_and(|line| line.link == link);
         if current {
-            self.lines.remove(peer);
+            self.forget(peer);
         }
+    }
+
+    fn forget(&mut self, peer: &PublicKey) {
+        let Some(line) = self.lines.remove(peer) else {
+            return;
+        };
+        self.unnamed.retain(|_, giver| giver != peer);
+        self.lost(peer, line.all_read());
+        self.name_what_is_held();
     }
 
     fn refused(&mut self, peer: &PublicKey, token: Token) {
         let Some(line) = self.lines.get_mut(peer) else {
             return;
         };
-        if let Some((given, id)) = line.handed.remove(&token) {
-            line.refused.insert(given, id);
+        let Some(handed) = line.handed.remove(&token) else {
+            return;
+        };
+        line.refused.push(handed.given);
+        line.names.early.remove(&handed.given);
+        if handed.read {
+            self.lost(peer, [handed.given]);
+        }
+    }
+
+    /// `peer` has these frames no more, though it read them.
+    fn lost(&mut self, peer: &PublicKey, frames: impl IntoIterator<Item = u64>) {
+        if !self.validators.contains(peer) {
+            return;
+        }
+        for given in frames {
+            if let Some(readers) = self.readers.get_mut(&given) {
+                *readers -= 1;
+            }
         }
     }
 
@@ -155,35 +357,69 @@ impl<S: LimitedSender<PublicKey = PublicKey>> Relay<S> {
         }
         self.send_unstated(pool);
         for validator in self.validators.clone() {
-            self.send_stated(validator, pool);
+            self.send_stated(&validator, pool);
         }
+        self.send_names(pool);
+    }
+
+    /// Hands the member whose link made room what waits for it, and names what it read last.
+    pub fn send_to(&mut self, peer: &PublicKey, pool: &Pool<Party>) {
+        if self.validators.contains(peer) {
+            self.send_stated(peer, pool);
+        }
+        self.send_names(pool);
     }
 
     /// Only a block makes room in a validator's pool, and what it carried is offered to nobody.
     fn offer_again(&mut self, pool: &Pool<Party>) {
+        let is_held = |given: u64| pool.given(given).is_some();
         for line in self.lines.values_mut() {
-            line.waiting.append(&mut line.refused);
-            line.waiting.retain(|_, id| pool.get(id).is_some());
-            line.handed.retain(|_, (_, id)| pool.get(id).is_some());
+            line.waiting.retain(|_, given| is_held(*given));
+            line.handed.retain(|_, handed| is_held(handed.given));
+            line.names.early.retain(|given| is_held(*given));
+            line.names.due.retain(|given| is_held(*given));
+            for given in std::mem::take(&mut line.refused) {
+                if let Some(held) = pool.given(given) {
+                    line.wait(held);
+                }
+            }
         }
+        self.readers.retain(|given, _| is_held(*given));
+        self.unnamed.retain(|id, _| pool.get(id).is_some());
     }
 
-    fn send_stated(&mut self, validator: PublicKey, pool: &Pool<Party>) {
-        let Some(line) = self.lines.get_mut(&validator) else {
+    fn send_stated(&mut self, validator: &PublicKey, pool: &Pool<Party>) {
+        let Some(line) = self.lines.get_mut(validator) else {
             return;
         };
         for (given, held) in pool.given_by_clients(line.next) {
-            line.waiting.insert(given, held.id);
+            line.wait(held);
             line.next = given + 1;
         }
         for (given, held) in line.next(pool) {
-            let handed = (self.sender).send_stated(validator.clone(), held.shared(), false);
+            let handed = (self.frames).send_stated(validator.clone(), held.shared(), false);
             let Ok(token) = handed else {
-                self.lines.remove(&validator);
+                self.forget(validator);
                 return;
             };
-            line.handed.insert(token, (given, held.id));
+            let handed = Handed { given, read: false };
+            line.handed.insert(token, handed);
             line.room -= 1;
+        }
+    }
+
+    /// Names all there is to name in one message, ahead of the frames that wait for the link.
+    fn send_names(&mut self, pool: &Pool<Party>) {
+        for (validator, Line { names, .. }) in &mut self.lines {
+            if names.room == 0 || names.due.is_empty() {
+                continue;
+            }
+            let held = names.due.drain(..).filter_map(|given| pool.given(given));
+            let message: Bytes = held.flat_map(|held| held.id).collect();
+            let named = self.names.send_stated(validator.clone(), message, true);
+            if named.is_ok() {
+                names.room -= 1;
+            }
         }
     }
 
@@ -199,7 +435,7 @@ impl<S: LimitedSender<PublicKey = PublicKey>> Relay<S> {
             if unstated.is_empty() {
                 continue;
             }
-            self.sender
+            self.frames
                 .send(Recipients::Some(unstated.clone()), held.shared(), false);
         }
     }
@@ -214,29 +450,42 @@ struct Relayed {
 
 /// Reads what members relay where votes are read, and has it checked on `asks`, the threads that
 /// yield to a vote. A frame is kept from the moment it is read, so a block that carries it finds it
-/// while its signature still waits to be checked.
+/// while its signature still waits to be checked. The pool lets go of a message of names once it has
+/// looked for each, so a member's wait with that member however many it sends.
 pub async fn serve<E: Context>(
     daemon: Arc<Daemon<E>>,
-    mut receiver: Receiver<PublicKey>,
+    receivers: Relaying<Receiver<PublicKey>>,
     asks: Handle,
 ) {
+    let Relaying {
+        mut frames,
+        mut names,
+    } = receivers;
     let mut lines = Lines::new(RELAYED.burst_size().get() as usize);
-    while let Ok(heard) = receiver.recv_stated().await {
-        let (peer, message, delivery) = match heard {
-            Heard::Fate(fate) => {
-                daemon.pool.relayed(fate);
-                continue;
-            }
-            Heard::Message((peer, message), delivery) => (peer, message, delivery),
-        };
-        let relayed = Relayed {
-            peer,
-            frame: daemon.arrived.keep(Bytes::from(message)),
-            delivery,
-        };
-        lines.join(relayed, |read| {
-            asks.spawn(line(daemon.clone(), read));
-        });
+    loop {
+        tokio::select! {
+            heard = frames.recv_stated() => match heard {
+                Ok(Heard::Fate(fate)) => daemon.pool.relayed(fate),
+                Ok(Heard::Message((peer, message), delivery)) => {
+                    let relayed = Relayed {
+                        peer,
+                        frame: daemon.arrived.keep(Bytes::from(message)),
+                        delivery,
+                    };
+                    lines.join(relayed, |read| {
+                        asks.spawn(line(daemon.clone(), read));
+                    });
+                }
+                Err(_) => return,
+            },
+            heard = names.recv_stated() => match heard {
+                Ok(Heard::Fate(fate)) => daemon.pool.heard_of_names(fate),
+                Ok(Heard::Message((_, message), delivery)) => {
+                    daemon.pool.named(Bytes::from(message), delivery);
+                }
+                Err(_) => return,
+            },
+        }
     }
 }
 
@@ -302,6 +551,7 @@ async fn take<E: Context>(
     admitted: crate::Result<std::result::Result<Checked, Refusal>>,
 ) {
     let Relayed { peer, delivery, .. } = relayed;
+    let hears_who_read_it = delivery.is_stated();
     let role = match daemon.view() {
         Ok(view) => view.source().roles().get(abi::role::BLOBS).cloned(),
         Err(error) => {
@@ -310,7 +560,7 @@ async fn take<E: Context>(
         }
     };
     let taken = match admitted {
-        Ok(Ok(checked)) => take_for_its_signer(daemon, checked.clone())
+        Ok(Ok(checked)) => take_for_its_signer(daemon, checked.clone(), &peer, hears_who_read_it)
             .await
             .map(|taken| taken.map(|taken| (taken, checked))),
         Ok(Err(refusal)) => Ok(Err(refusal)),
@@ -349,11 +599,13 @@ async fn take<E: Context>(
 async fn take_for_its_signer<E: Context>(
     daemon: &Daemon<E>,
     checked: Checked,
+    peer: &PublicKey,
+    hears_who_read_it: bool,
 ) -> crate::Result<std::result::Result<Taken, Refusal>> {
     let signer = checked.submission().signer.clone();
     let from = daemon.turns.party_of(signer).await?;
-    daemon
-        .take(checked, from, Source::Peer, Preconfirm::Off)
+    (daemon.pool)
+        .handed_over(checked, from, peer.clone(), hears_who_read_it)
         .await
 }
 

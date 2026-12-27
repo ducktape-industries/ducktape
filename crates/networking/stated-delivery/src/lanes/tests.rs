@@ -12,6 +12,7 @@ fn handed(token: u64) -> Handed<()> {
         channel: CHANNEL,
         token,
         message: (),
+        priority: false,
     }
 }
 

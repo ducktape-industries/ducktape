@@ -716,6 +716,7 @@ mod tests {
                     channel: 0,
                     token,
                     message,
+                    priority: false,
                 };
                 assert!(relay.send_stated(handed).is_none(), "stated send failed");
                 let queued = fates.recv_stated().await.expect("receiver closed");

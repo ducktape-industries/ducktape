@@ -13,6 +13,11 @@ pub use abi::BLOCK_BYTES;
 const ENVELOPE_BYTES: usize = 1 << 17;
 pub const MESSAGE_BYTES: u32 = (BLOCK_BYTES + ENVELOPE_BYTES) as u32;
 
+/// How much of what a block carries may be with its maker alone. Its line hands that to each of the
+/// other validators before the block has its votes: at 2 Mbit/s to 99 of them in 26 s, of the 31 s a
+/// view waits.
+pub const LACKED_BYTES: usize = 64 << 10;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settled {
     pub height: u64,
@@ -62,6 +67,7 @@ pub struct Block {
 pub struct Filling {
     size: usize,
     frames: usize,
+    lacked: usize,
 }
 
 impl Filling {
@@ -69,17 +75,23 @@ impl Filling {
         Filling {
             size: block.encode_size(),
             frames: block.frames.len(),
+            lacked: 0,
         }
     }
 
-    /// Counts `frame` in, unless a block with it could not be sealed.
-    pub fn takes(&mut self, frame: &Bytes) -> bool {
-        let grown = self.with(frame.len());
+    /// Counts `frame` in, unless a block with it could not be sealed, or holds more than
+    /// [`LACKED_BYTES`] of frames that are not `held` by a quorum.
+    pub fn takes(&mut self, frame: &Bytes, held: bool) -> bool {
+        let mut grown = self.with(frame.len());
+        if !held {
+            grown.lacked += frame.len();
+        }
         let sealable = grown.size + Settled::room(grown.frames) <= BLOCK_BYTES;
-        if sealable {
+        let takes = sealable && grown.lacked <= LACKED_BYTES;
+        if takes {
             *self = grown;
         }
-        sealable
+        takes
     }
 
     /// Whether a chain carries the block that `head` is with frames of these lengths.
@@ -95,6 +107,7 @@ impl Filling {
         Filling {
             size: self.size + counted + length.encode_size() + length,
             frames,
+            lacked: self.lacked,
         }
     }
 }
@@ -128,7 +141,9 @@ impl Block {
     pub fn packed(parent: Tip, time: u64, frames: impl IntoIterator<Item = Bytes>) -> Block {
         let mut block = Block::next(parent, time, Vec::new());
         let mut filling = Filling::of(&block);
-        let fit = frames.into_iter().take_while(|frame| filling.takes(frame));
+        let fit = frames
+            .into_iter()
+            .take_while(|frame| filling.takes(frame, true));
         block.frames.extend(fit);
         block
     }

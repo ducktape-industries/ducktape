@@ -315,7 +315,7 @@ impl<S: Sender<PublicKey = PublicKey>> Proposals<S> {
             return Vec::new();
         }
         readers.retain(|reader| {
-            let sent = self.listed.send_stated(reader.clone(), list.clone(), false);
+            let sent = self.listed.send_stated(reader.clone(), list.clone(), true);
             sent.is_ok()
         });
         readers
@@ -353,7 +353,7 @@ impl<S: Sender<PublicKey = PublicKey>> Proposals<S> {
             match step {
                 Step::Ask { list, of, ask } => {
                     let ask = Message::Ask(ask).encode();
-                    match self.listed.send_stated(of, ask, false) {
+                    match self.listed.send_stated(of, ask, true) {
                         Ok(token) => self.lists.sent(list, token),
                         Err(_) => self.lists.unsent(list),
                     }
@@ -414,7 +414,7 @@ impl<S: Sender<PublicKey = PublicKey>> Proposals<S> {
             id: ask.id,
             frames: frames.unwrap_or_default(),
         });
-        let _ = self.listed.send_stated(from, answer.encode(), false);
+        let _ = self.listed.send_stated(from, answer.encode(), true);
     }
 }
 

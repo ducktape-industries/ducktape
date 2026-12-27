@@ -258,7 +258,7 @@ mod tests {
 
     fn admitted(pool: &mut Pool, frame: &[u8]) {
         let checked = crate::admissible(frame.to_vec(), NETWORK).unwrap();
-        pool.admit(checked, (), crate::Source::Peer, crate::Preconfirm::Off);
+        pool.admit(checked, (), crate::Source::Client, crate::Preconfirm::Off);
     }
 
     fn counted(

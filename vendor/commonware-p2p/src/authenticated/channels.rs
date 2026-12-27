@@ -136,7 +136,7 @@ where
         &mut self,
         peer: Self::PublicKey,
         message: impl Into<IoBufs> + Send,
-        _priority: bool,
+        priority: bool,
     ) -> Result<Token, Refusal> {
         let Some((stated, sender)) = &self.stated else {
             return Err(Refusal::NotStated);
@@ -151,7 +151,7 @@ where
         );
         sender
             .messenger
-            .stated(peer, sender.channel, token, message)?;
+            .stated(peer, sender.channel, token, message, priority)?;
         Ok(token)
     }
 

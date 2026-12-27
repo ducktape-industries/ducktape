@@ -46,7 +46,7 @@ use crate::history::History;
 use crate::known::{self, Known};
 use crate::leaving::{self, Turn};
 use crate::live;
-use crate::mesh::{Mesh, Outbound, Tracker};
+use crate::mesh::{Mesh, Outbound, Relaying, Tracker};
 use crate::newest_core::{self, Named, Now};
 use crate::pool::{self, Pooling};
 use crate::relay::{self, Relay};
@@ -1033,7 +1033,7 @@ async fn start<E: Context>(
     )?;
 
     let (port, carrying) = crate::link::Port::new(listeners.p2p, halo.connections().clone());
-    let (mesh, mut tracker, marshal_lanes, engine_channels, (relay_sender, relay_receiver)) =
+    let (mesh, mut tracker, marshal_lanes, engine_channels, (relay_senders, relay_receivers)) =
         Mesh::start(
             context.child("mesh"),
             identity.clone(),
@@ -1053,7 +1053,8 @@ async fn start<E: Context>(
 
     let (changes, fanout) = Changes::new(network.clone());
     let (tips, _) = watch::channel(tip.height);
-    let relay = Relay::new(identity.public_key(), relay_sender, voters.as_ref());
+    let Relaying { frames, names } = relay_senders;
+    let relay = Relay::new(identity.public_key(), frames, names, voters.as_ref());
     let arrived = Arrived::default();
     let pooling = pool::start(
         context.child("pool"),
@@ -1369,7 +1370,7 @@ async fn start<E: Context>(
     }
     let relayed = rpc.handle().map(|asks| {
         let daemon = daemon.clone();
-        let serving = move |_| relay::serve(daemon, relay_receiver, asks);
+        let serving = move |_| relay::serve(daemon, relay_receivers, asks);
         context.child("relay").spawn(serving)
     });
     if let Some(handle) = rpc.handle() {

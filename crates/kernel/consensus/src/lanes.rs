@@ -202,6 +202,7 @@ pub mod channel {
     pub const RESOLVER: u64 = 4;
     pub const RELAY: u64 = 5;
     pub const LISTS: u64 = 6;
+    pub const NAMES: u64 = 7;
 }
 
 #[cfg(feature = "sim")]

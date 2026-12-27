@@ -6,8 +6,8 @@ use abi::Scheme;
 use commonware_cryptography::{Signer as _, ed25519};
 use host::{Submission, SubmissionId, Tip};
 use keyscheme::testkit::{eth_key, eth_proof, eth_pubkey};
-use node::block::Filling;
-use node::pool::{Before, Order, Weights};
+use node::block::{Filling, LACKED_BYTES};
+use node::pool::{Before, Held, Order, Weights};
 use node::{
     Block, Body, Checked, FRAME_NAMESPACE, Frame, Preconfirm, Signing as _, Source, Verified,
 };
@@ -58,9 +58,14 @@ fn applied() -> Receipt {
     }
 }
 
+/// The member with this number, as the one a frame came from.
+fn member(number: u64) -> Source {
+    Source::Peer(ed25519::PrivateKey::from_seed(number).public_key())
+}
+
 fn admit(pool: &mut Pool, signer: u64, anchor: u64, payload: &[u8]) -> Submission {
     let checked = checked(signer, anchor, payload);
-    pool.admit(checked.clone(), signer, Source::Peer, Preconfirm::Off);
+    pool.admit(checked.clone(), signer, member(0), Preconfirm::Off);
     checked.submission().clone()
 }
 
@@ -82,14 +87,15 @@ fn filling() -> Filling {
 
 fn ordered(pool: &Pool) -> Vec<Submission> {
     let height = 6;
-    pool.next_block(height, filling(), &Before::default(), Order::Arrival)
+    let before = Before::default();
+    pool.next_block(height, filling(), &before, Order::Arrival, |_| true)
         .into_iter()
         .map(|held| held.submission().clone())
         .collect()
 }
 
 fn next(pool: &Pool, before: &Before<'_>, order: Order) -> Vec<SubmissionId> {
-    let carried = pool.next_block(1, filling(), before, order);
+    let carried = pool.next_block(1, filling(), before, order, |_| true);
     carried.into_iter().map(|held| held.id).collect()
 }
 
@@ -222,17 +228,71 @@ fn a_block_leaves_out_what_the_blocks_before_it_carry_and_a_crowd_waits_for_its_
 #[test]
 fn the_pool_holds_two_blocks_worth_and_past_it_only_what_keeps_to_an_even_share() {
     let (mut pool, _) = carrying(4);
-    let frame = |signer: u64, n: u8| checked(signer, 0, &[n]);
-    assert!(pool.has_place(&ALICE, &frame(ALICE, 0)));
+    let has_place = |pool: &mut Pool, signer: u64, payload: &[u8]| {
+        pool.has_place(&signer, &Source::Client, &checked(signer, 0, payload))
+    };
+    assert!(has_place(&mut pool, ALICE, &[0]));
     let alice = crowd(&mut pool, ALICE, 0, 8);
-    assert!(!pool.has_place(&ALICE, &frame(ALICE, 8)));
+    assert!(!has_place(&mut pool, ALICE, &[8]));
     crowd(&mut pool, BOB, 0, 4);
-    assert!(!pool.has_place(&BOB, &frame(BOB, 4)));
-    assert!(pool.has_place(&CAROL, &checked(CAROL, 0, &vec![0; EACH])));
+    assert!(!has_place(&mut pool, BOB, &[4]));
+    assert!(has_place(&mut pool, CAROL, &vec![0; EACH]));
 
     pool.remove(&alice[..5]);
-    assert!(pool.has_place(&ALICE, &frame(ALICE, 8)));
-    assert!(pool.has_place(&BOB, &frame(BOB, 4)));
+    assert!(has_place(&mut pool, ALICE, &[8]));
+    assert!(has_place(&mut pool, BOB, &[4]));
+}
+
+/// How many of a crowd's frames the pool takes from `source`, the first of them this one.
+fn fills(pool: &mut Pool, source: &Source, first: u8) -> usize {
+    let takes = |n: &u8| {
+        let checked = checked(ALICE, 0, &[*n]);
+        let has_place = pool.has_place(&ALICE, source, &checked);
+        if has_place {
+            pool.admit(checked, ALICE, source.clone(), Preconfirm::Off);
+        }
+        has_place
+    };
+    (first..first + 40).take_while(takes).count()
+}
+
+#[test]
+fn what_a_member_hands_over_has_twice_the_room_it_has_there_whatever_else_is_held_here() {
+    let (mut pool, verified) = carrying(4);
+    let (first, second) = (member(1), member(2));
+    assert_eq!(fills(&mut pool, &Source::Client, 0), 8, "9 MiB of them");
+    assert_eq!(fills(&mut pool, &first, 50), 17, "18 MiB");
+    assert_eq!(fills(&mut pool, &second, 100), 17);
+    let newcomer = checked(BOB, 0, &[0]);
+    for source in [&Source::Client, &first] {
+        assert!(pool.has_place(&BOB, source, &newcomer), "beside the crowd");
+    }
+
+    let held: Vec<SubmissionId> = pool.line().map(|held| held.id).collect();
+    pool.remove(&held[..8]);
+    assert_eq!(fills(&mut pool, &Source::Client, 0), 0, "all here counts");
+    pool.remove(&held);
+    assert_eq!((pool.len(), verified.len()), (0, 0));
+    assert_eq!(fills(&mut pool, &first, 50), 17);
+}
+
+#[test]
+fn a_block_holds_all_that_a_quorum_does_and_little_of_the_rest() {
+    let (mut pool, _) = empty();
+    let half = LACKED_BYTES / 2 - 1_000;
+    let alone = large(&mut pool, ALICE, 0, 3, half);
+    let known = large(&mut pool, BOB, 0, 2, 3 * MIB);
+    let too_large = large(&mut pool, CAROL, 0, 1, LACKED_BYTES);
+    let block = |pool: &Pool, held: &[SubmissionId]| -> Vec<SubmissionId> {
+        let others_hold = |frame: &Held<u64>| held.contains(&frame.id);
+        let before = Before::default();
+        let carried = pool.next_block(1, filling(), &before, Order::Arrival, others_hold);
+        carried.into_iter().map(|held| held.id).collect()
+    };
+    assert_eq!(block(&pool, &known), [&alone[..2], &known[..]].concat());
+    let told = [&known[..], &too_large[..], &alone[..1]].concat();
+    let all = [&alone[..], &known[..], &too_large[..]].concat();
+    assert_eq!(block(&pool, &told), all);
 }
 
 #[test]
@@ -240,11 +300,11 @@ fn a_frame_whose_anchor_is_not_applied_takes_its_partys_room_once_and_lands_afte
     let (mut pool, verified) = carrying(1);
     let ahead = checked(ALICE, 5, b"a5");
     let id = ahead.submission().id();
-    pool.admit_unanchored(ahead.clone(), ALICE);
-    pool.admit_unanchored(ahead.clone(), ALICE);
+    pool.admit_unanchored(ahead.clone(), ALICE, member(0));
+    pool.admit_unanchored(ahead.clone(), ALICE, member(0));
     assert_eq!((pool.len(), verified.len()), (1, 1));
     let beside = crowd(&mut pool, ALICE, 0, 1);
-    assert!(!pool.has_place(&ALICE, &checked(ALICE, 0, b"a1")));
+    assert!(!pool.has_place(&ALICE, &Source::Client, &checked(ALICE, 0, b"a1")));
     pool.remove(&beside);
     assert!(ordered(&pool).is_empty());
 
@@ -260,24 +320,30 @@ fn a_frame_to_be_preconfirmed_goes_nowhere_unpredicted_and_its_partys_next_waits
     let asked = checked(ALICE, 0, b"a0");
     let id = asked.submission().id();
     pool.admit(asked, ALICE, Source::Client, Preconfirm::On);
-    let after = crowd(&mut pool, ALICE, 1, 1);
+    let after = checked(ALICE, 0, b"a1");
+    pool.admit(after.clone(), ALICE, Source::Client, Preconfirm::Off);
+    let elsewhere = crowd(&mut pool, ALICE, 1, 1);
     let bob = crowd(&mut pool, BOB, 0, 1);
-    assert_eq!(next(&pool, &Before::default(), Order::Arrival), bob);
-    assert_eq!(pool.given_by_clients(0).count(), 0);
+    assert_eq!(
+        next(&pool, &Before::default(), Order::Arrival),
+        [elsewhere[0], bob[0]],
+        "what she gave another node came in no order with it"
+    );
+    assert_eq!(pool.given_by_clients(0).count(), 1);
     let first = |pool: &Pool| pool.next_to_predict(Order::Arrival).map(|held| held.id);
     assert_eq!(first(&pool), Some(id));
 
     pool.predict(&id, applied());
     assert_eq!(first(&pool), None);
-    let all = [id, after[0], bob[0]];
+    let all = [id, after.submission().id(), elsewhere[0], bob[0]];
     assert_eq!(next(&pool, &Before::default(), Order::Arrival), all);
-    assert_eq!(pool.given_by_clients(0).count(), 1);
+    assert_eq!(pool.given_by_clients(0).count(), 2);
 
     pool.predict_again();
     assert_eq!(first(&pool), Some(id), "over the next block");
     assert_eq!(next(&pool, &Before::default(), Order::Arrival), all);
     pool.predict(&id, applied());
-    assert_eq!(pool.given_by_clients(0).count(), 1, "it is given once");
+    assert_eq!(pool.given_by_clients(0).count(), 2, "it is given once");
 }
 
 #[test]
@@ -319,8 +385,8 @@ fn one_body_is_held_once_whatever_bytes_carry_it_and_only_its_first_bytes_count_
     let id = first.submission().id();
     assert_eq!(second.submission().id(), id);
 
-    pool.admit(first.clone(), ALICE, Source::Peer, Preconfirm::Off);
-    pool.admit(second, ALICE, Source::Peer, Preconfirm::Off);
+    pool.admit(first.clone(), ALICE, member(0), Preconfirm::Off);
+    pool.admit(second, ALICE, member(0), Preconfirm::Off);
     assert_eq!(pool.len(), 1);
     assert_eq!(
         verified.len(),

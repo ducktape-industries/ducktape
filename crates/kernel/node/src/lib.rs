@@ -12,6 +12,7 @@ use std::sync::Arc;
 use abi::Receipt;
 use abi::{BlobId, Origin, ProgramId, Refusal, kernel::validators};
 use commonware_cryptography::Digestible as _;
+use commonware_cryptography::ed25519::PublicKey;
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
 use host::protocol::Recovery;
@@ -75,10 +76,11 @@ pub struct Carried {
     pub id: SubmissionId,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Source {
     Client,
-    Peer,
+    /// The member that handed it over.
+    Peer(PublicKey),
 }
 
 pub use abi::chain::Preconfirm;

@@ -51,11 +51,16 @@ impl Bench {
     }
 
     fn send(&self) -> Token {
+        self.hand("ask", false)
+    }
+
+    fn hand(&self, message: &'static str, priority: bool) -> Token {
         let token = self.stated.token(&self.peer).unwrap();
         let handed = Handed {
             channel: CHANNEL,
             token,
-            message: "ask",
+            message,
+            priority,
         };
         assert!(self.router.send(handed).is_ok());
         token
@@ -139,6 +144,48 @@ fn a_message_is_sent_once_the_peer_credits_the_link_and_its_token_is_told() {
 }
 
 #[test]
+fn a_message_with_priority_goes_ahead_of_those_that_wait() {
+    let mut bench = bench(4);
+    bench.hearing.hear(credit(4)).unwrap();
+    bench.turned();
+    bench.hand("first operation", false);
+    bench.hand("second operation", false);
+    assert_eq!(bench.turned(), [Written::Message("first operation")]);
+    bench.hand("list", true);
+    bench.hand("answer", true);
+    for message in ["list", "answer", "second operation"] {
+        assert_eq!(bench.turned(), [Written::Message(message)]);
+    }
+    assert!(bench.idle());
+}
+
+#[test]
+fn a_peer_is_heard_and_credited_while_messages_wait_for_it() {
+    let mut bench = bench(3);
+    bench.declared.declare([bench.peer.clone()]);
+    bench.turned();
+    bench.hearing.hear(credit(3)).unwrap();
+    bench.turned();
+    while bench.fates.try_recv().is_ok() {}
+    for _ in 0..3 {
+        bench.send();
+    }
+    let received = bench.hearing.hear(message(7)).unwrap().unwrap();
+    drop(received.ticket.taken());
+    bench.hearing.hear(credit(1)).unwrap();
+    let written = [Written::Message("ask"), Written::Frame(credit(1))];
+    assert_eq!(bench.turned(), written);
+    let credited = Fate::Credited {
+        peer: bench.peer.clone(),
+        link: LINK,
+        amount: 1,
+    };
+    assert!(matches!(bench.fates.try_recv(), Ok(Fate::Queued { .. })));
+    assert_eq!(bench.fates.try_recv().unwrap(), credited);
+    assert_eq!(bench.turned(), [Written::Message("ask")]);
+}
+
+#[test]
 fn a_message_gives_its_room_back_once_its_reader_is_done_with_it() {
     let mut bench = bench(1);
     bench.declared.declare([bench.peer.clone()]);
@@ -146,6 +193,7 @@ fn a_message_gives_its_room_back_once_its_reader_is_done_with_it() {
     let received = bench.hearing.hear(message(7)).unwrap().unwrap();
     assert_eq!(received.message, IoBuf::from(b"ask"));
     let delivery = received.ticket.taken();
+    assert!(delivery.is_stated());
     assert!(bench.idle());
     drop(delivery);
     assert_eq!(bench.turned(), [Written::Frame(credit(1))]);

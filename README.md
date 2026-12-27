@@ -1493,16 +1493,19 @@ members, fetches the finalized block as it does any it lacks.
 `block_frames_asked`, at `debug`, says how many of a block's frames a node
 lacked.
 
-A block holds up to its 16 MiB however slow its maker's line is, and a maker does
-not look at what the others have. Where they have a block's frames, it costs the
-maker's line a list for each of them: 35 bytes a frame, some 290 KB for 16 MiB of
-2 KB frames. Frames that just came to the maker alone are asked of it by every other
-validator, so its line carries them once to each. A view ends without a block whose
-votes are not in after one block time and the certification timeout, 31 s unless set
-otherwise. By calculation and not by measurement, a full block of which the others
-have nothing takes longer than that from 25 validators on at 100 Mbit/s and from 6 on
-at 20 Mbit/s. That costs its view. The maker's relay goes on handing the others the
-same frames meanwhile, so more of them are there when the next block lists them.
+Suppose a crowd of requests comes to one validator at once. No other has those frames
+yet, so if its next block listed them all, each of the others would first have to get
+them over that one validator's line before it could vote. A block therefore holds what
+a quorum already has, up to its 16 MiB, and of the rest 64 KiB at most
+(`chain_frame::block::LACKED_BYTES`). The crowd waits while the relay below hands it
+out, and the blocks go on. Where little comes nothing is held back, because all that
+came since the last block fits in those 64 KiB.
+
+The 64 KiB come from the slowest line a validator may have. A view ends without its
+block when the votes are not in after one block time and the certification timeout,
+31 s unless set otherwise, and in that time a line of 2 Mbit/s carries 64 KiB to each
+of 99 others (26 s). Frames the others already have cost that line only a list for each
+of them: 35 bytes a frame, some 290 KB for 16 MiB of 2 KB frames.
 
 Membership changes only by the validators' vote. The door starts closed, so
 a stranger needs an invite a validator signed: `ducktape invite` prints one,
@@ -3816,15 +3819,31 @@ validator reads the relayed frames as they come, puts those of each member in a
 line of its own, checks as many of a line beside each other as a line of its
 turns runs, and takes them in the order they came. The checks yield to a vote as
 its other asks do, and a member has room for its next frame once one of its own
-is done with, so a crowd of them keeps only its own member waiting. The validator
-counts a relayed frame as its signer's and refuses one it has no room
-for, which the node hands it again after the next block, since blocks alone make
-room. A validator that has not yet applied the block a relayed frame is anchored
-to keeps the frame until it has. A validator whose link states nothing (its node
-has not declared it reads stated frames) is handed each frame once when it is
-taken and once more at each epoch. A block holds
-at most 16 MiB of frames (`node::BLOCK_BYTES`); a frame no block can carry is
-refused.
+is done with, so a crowd of them keeps only its own member waiting. The validator has
+room for twice what a member may hold of its own clients' frames (below), and refuses one
+only when it has fallen behind that member by more than this. The node hands it that one
+again after the next block, since blocks alone make room. A pool holds an operation once,
+in the bytes it first came in, and refuses a member that hands it over with another
+proof. A client could otherwise give each validator its own proof, and a leader would
+take a quorum to have bytes that only it has. A validator that has not yet applied the
+block a relayed frame is anchored to keeps the frame until it has. A
+validator whose link states nothing (its node has not declared it reads stated frames)
+is handed each frame once when it is taken and once more at each epoch. A block holds at
+most 16 MiB of frames (`node::BLOCK_BYTES`); a frame no block can carry is refused.
+
+A validator that builds a block also has to know which of the frames others handed it a
+quorum has by now, and only the node that hands a frame over can see that: its links
+tell it who has read the frame and kept it. So once a quorum has a frame, the node
+itself counted where it is a validator, it names the frame to every validator that has
+it, on a channel for names alone (`docs/mesh-frames.md`). The quorum has read the frame
+and said so after one round trip, and the name takes half of another, so a frame that
+does not fit in a block's 64 KiB waits about that long.
+
+Where no name can come, a frame counts as held without one: from a member whose build
+sends no names, until it is updated; from one whose link ended before it named the
+frame; and at a validator whom no other's link tells anything, as at one that is alone.
+Where that is wrong, or a node names what no quorum has, a block comes late, as it does
+when its leader sends none.
 
 **A crowd of frames from one party makes that party wait and nobody else.** What waits
 for a block shares the node by the parties its questions do (`noded::turns`, below), in
@@ -3835,17 +3854,31 @@ the pool, in the block a leader builds and on the way to a validator
   what one of 16 MiB does, which is one block's worth. That weighs what a party holds and
   how far its turns are apart. A block itself carries what its 16 MiB take, however many
   frames of however many parties that is.
-- A pool holds two blocks' worth: what runs, and what waits to. Holding more would land
-  nothing sooner. While some of that is free any party may use it. Once none is, one that
-  holds its even share is refused its next frame with `429` and the reason, and one that
-  holds less is still taken, its first frame whatever its size. Nothing taken is let go of
-  to make room, so a frame answered as pooled stays pooled. A frame relayed ahead of
-  the block it is anchored at takes its signer's room like any other.
+- A pool takes clients' frames until it holds two blocks' worth: what runs, and what waits
+  to. Holding more would land nothing sooner. While some of that is free any party may use
+  it. Once none is, one that holds its even share is refused its next frame with `429` and
+  the reason, and one that holds less is still taken, its first frame whatever its size.
+  Nothing taken is let go of to make room, so a frame answered as pooled stays pooled. A
+  frame relayed ahead of the block it is anchored at takes room like any other.
+- What a member hands over has a room of its own at each validator, which the parties share
+  as they do that member's pool. Suppose one account fills the pool of every node. What each
+  of them took still has a place at every validator, so a quorum gets all of it and blocks
+  stay full. A validator with less room would have to choose, each would choose by its own
+  timing, and no quorum might hold the same frame. The room is twice a pool's, because a
+  member takes new frames as soon as it has applied a block, and the validator may still
+  have to apply that one.
+- What members handed over counts in the room for clients' frames too, so that account is
+  refused with `429` at every node once the others' frames have come. Until then a validator
+  may hold a whole pool's worth for each member: 512 MB for 16 members, 3.2 GB for 100. The
+  validators' vote says how many members there may be (`member_cap`).
 - As long as all that waits is one block's worth, it goes in the order it came, so nobody
   waits for anybody and a frame that needs another party's before it finds it. Past that the
   parties take turns by what their frames weigh: one with little waiting goes beside the
-  first of a crowd's, not behind its last. A party's own frames always keep the order they
-  came in. They take turns, too, after a block that had no fuel left to begin all it carried.
+  first of a crowd's, not behind its last. The frames a party gave at one node always
+  keep the order they came in there, so one that cannot go yet holds back those behind it.
+  Those it gave at different nodes never had an order between them, and hold back none of each
+  other's. The parties take turns, too, after a block that had no fuel left to begin all it
+  carried.
 - Blocks are agreed on ahead of what the node has run. A party whose frames fill the ones that
   wait to be run gets into the next only within its even share of one more block's worth, so
   what a crowd has under way never stands between a newcomer and a block.

@@ -10,8 +10,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use abi::Refusal;
+use bytes::Bytes;
 use commonware_cryptography::ed25519::PublicKey;
-use commonware_p2p::Fate;
+use commonware_p2p::{Delivery, Fate};
 use consensus::Arrived;
 use host::{SubmissionId, Tip};
 use node::pool::{Order, Weights};
@@ -41,6 +42,9 @@ pub(crate) struct Submit {
     from: Party,
     source: Source,
     preconfirm: Preconfirm,
+    /// Whether the member that handed it over hears who read it, and so names it once a quorum
+    /// holds it.
+    is_to_be_named: bool,
     reply: oneshot::Sender<Answer>,
 }
 
@@ -94,6 +98,8 @@ pub(crate) enum Event<E: Context> {
     Submit(Submit),
     Seated(Vec<PublicKey>),
     Relayed(Fate<PublicKey>),
+    HeardOfNames(Fate<PublicKey>),
+    Named(Bytes, Delivery),
     Close(oneshot::Sender<()>),
     Unasked,
 }
@@ -138,8 +144,33 @@ impl<E: Context> Pooling<E> {
             from,
             source,
             preconfirm,
+            is_to_be_named: false,
             reply,
         };
+        self.ask(submit, answer).await
+    }
+
+    /// Submits a frame `member` handed over.
+    pub(crate) async fn handed_over(
+        &self,
+        checked: Checked,
+        from: Party,
+        member: PublicKey,
+        hears_who_read_it: bool,
+    ) -> Answer {
+        let (reply, answer) = oneshot::channel();
+        let submit = Submit {
+            checked,
+            from,
+            source: Source::Peer(member),
+            preconfirm: Preconfirm::Off,
+            is_to_be_named: hears_who_read_it,
+            reply,
+        };
+        self.ask(submit, answer).await
+    }
+
+    async fn ask(&self, submit: Submit, answer: oneshot::Receiver<Answer>) -> Answer {
         self.inbox
             .send(Event::Submit(submit))
             .map_err(|_| Error::Stopped)?;
@@ -152,6 +183,14 @@ impl<E: Context> Pooling<E> {
 
     pub(crate) fn relayed(&self, fate: Fate<PublicKey>) {
         let _ = self.inbox.send(Event::Relayed(fate));
+    }
+
+    pub(crate) fn heard_of_names(&self, fate: Fate<PublicKey>) {
+        let _ = self.inbox.send(Event::HeardOfNames(fate));
+    }
+
+    pub(crate) fn named(&self, names: Bytes, delivery: Delivery) {
+        let _ = self.inbox.send(Event::Named(names, delivery));
     }
 
     pub(crate) fn receipt(&self, receipt: Receipt) {
@@ -314,14 +353,16 @@ async fn pooled<E: Context>(mut pool: Pool<E>, mut wakes: Wakes<E>) {
             _ => first,
         };
         let flow = match event {
-            Event::Build(build) => built(&mut pool.based, build),
+            Event::Build(build) => built(&mut pool, build),
             Event::Receipt(receipt) => receipted(&mut pool, receipt),
             Event::Viewed(view) => viewed(&mut pool, view),
             Event::Withdrawn => withdrawn(),
             Event::Predict => predicted(&mut pool).await,
             Event::Submit(submit) => submitted(&mut pool, submit),
             Event::Seated(validators) => seated(&mut pool, &validators),
-            Event::Relayed(fate) => relayed(&mut pool, fate),
+            Event::Relayed(fate) => relayed(&mut pool, fate, Relay::hear),
+            Event::HeardOfNames(fate) => relayed(&mut pool, fate, Relay::hear_of_names),
+            Event::Named(names, delivery) => named(&mut pool, &names, delivery),
             Event::Close(closer) => Flow::Closing(closer),
             Event::Unasked => Flow::Closed,
         };
@@ -355,16 +396,17 @@ async fn next<E: Context>(
     }
 }
 
-fn built<E: Context>(based: &mut Based<E>, build: Build) -> Flow {
+fn built<E: Context>(pool: &mut Pool<E>, build: Build) -> Flow {
     let Build {
         parent,
         unapplied,
         time,
         reply,
     } = build;
-    let block = based
-        .mempool
-        .build(parent, unapplied.iter().map(AsRef::as_ref), time);
+    let unapplied = unapplied.iter().map(AsRef::as_ref);
+    let others_hold = pool.relay.others_hold();
+    let mempool = &mut pool.based.mempool;
+    let block = mempool.build(parent, unapplied, time, others_hold);
     let _ = reply.send(block);
     Flow::Pooling
 }
@@ -474,7 +516,20 @@ async fn predict_one<E: Context>(based: &mut Based<E>) {
 }
 
 fn submitted<E: Context>(pool: &mut Pool<E>, submit: Submit) -> Flow {
+    let id = submit.checked.submission().id();
+    let names_it = match &submit.source {
+        Source::Peer(member) if submit.is_to_be_named => Some(member.clone()),
+        _ => None,
+    };
+    let holds = |pool: &Pool<E>| pool.based.mempool.pool().get(&id).is_some();
+    let held_before = holds(pool);
     take(&mut pool.based, submit);
+    if let Some(member) = names_it
+        && !held_before
+        && holds(pool)
+    {
+        pool.relay.took(id, member);
+    }
     relay(pool);
     Flow::Pooling
 }
@@ -487,6 +542,7 @@ fn take<E: Context>(based: &mut Based<E>, submit: Submit) {
         source,
         preconfirm,
         reply,
+        ..
     } = submit;
     let id = checked.submission().id();
     let taken = hold(based, checked, from, source, preconfirm);
@@ -572,9 +628,22 @@ fn seated<E: Context>(pool: &mut Pool<E>, validators: &[PublicKey]) -> Flow {
     Flow::Pooling
 }
 
-fn relayed<E: Context>(pool: &mut Pool<E>, fate: Fate<PublicKey>) -> Flow {
-    pool.relay.hear(fate);
-    relay(pool);
+/// What becomes of the messages to one member changes what that one may be handed, and nobody else.
+fn relayed<E: Context>(
+    pool: &mut Pool<E>,
+    fate: Fate<PublicKey>,
+    hear: impl FnOnce(&mut Relay<Outbound<E>>, Fate<PublicKey>),
+) -> Flow {
+    let member = fate.peer().clone();
+    hear(&mut pool.relay, fate);
+    pool.relay.send_to(&member, pool.based.mempool.pool());
+    Flow::Pooling
+}
+
+/// The member that sent the names has room for more once they are looked for, as `delivery` goes.
+fn named<E: Context>(pool: &mut Pool<E>, names: &[u8], delivery: Delivery) -> Flow {
+    pool.relay.named(names);
+    drop(delivery);
     Flow::Pooling
 }
 
@@ -688,6 +757,7 @@ mod tests {
             from,
             source: Source::Client,
             preconfirm,
+            is_to_be_named: false,
             reply,
         };
         take(based, submit);

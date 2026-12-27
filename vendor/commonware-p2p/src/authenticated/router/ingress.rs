@@ -230,6 +230,7 @@ impl<P: PublicKey> Messenger<P> {
         channel: Channel,
         token: Token,
         message: IoBufs,
+        priority: bool,
     ) -> Result<(), Refusal> {
         let mailbox = self.shared.mailbox.get().ok_or(Refusal::NoLink)?;
         let mailbox = mailbox.as_ref().ok_or(Refusal::Closed)?;
@@ -241,6 +242,7 @@ impl<P: PublicKey> Messenger<P> {
             channel,
             token,
             message,
+            priority,
         };
         let sent = mailbox.0.enqueue(Message::Stated { peer, handed });
         sent.accepted().then_some(()).ok_or(Refusal::Closed)
