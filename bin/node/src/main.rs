@@ -1455,6 +1455,10 @@ enum Stopped {
     Failed(String),
     Lost(String),
     Outdated(std::net::TcpListener),
+    AskedAgain {
+        at: u64,
+        http: std::net::TcpListener,
+    },
 }
 
 impl From<String> for Stopped {
@@ -1469,6 +1473,7 @@ impl Stopped {
             noded::Error::HaloEnded(why) => Stopped::Lost(why),
             error @ noded::Error::Broke { again: true, .. } => Stopped::Lost(error.to_string()),
             noded::Error::Outdated { .. } => Stopped::Outdated(http),
+            noded::Error::AskedAgain { at } => Stopped::AskedAgain { at, http },
             error => Stopped::Failed(said(&error)),
         }
     }
@@ -1480,24 +1485,27 @@ fn end_of(
     ran: Result<(), Stopped>,
 ) -> (End, Result<(), String>) {
     keeps_how_it_ended(workspace, &ran);
-    match ran {
-        Ok(()) => (End::Asked, Ok(())),
-        Err(Stopped::Lost(said)) => (End::Lost { said: said.clone() }, Err(said)),
-        Err(Stopped::Failed(said)) => (End::Failed { said: said.clone() }, Err(said)),
+    let stayed = match ran {
+        Ok(()) => return (End::Asked, Ok(())),
+        Err(Stopped::Lost(said)) => return (End::Lost { said: said.clone() }, Err(said)),
+        Err(Stopped::Failed(said)) => return (End::Failed { said: said.clone() }, Err(said)),
         Err(Stopped::Outdated(http)) => {
-            match adopted::become_in_place(workspace, Role::Node, &http, hold, node_home::was_asked)
-            {
-                Stayed::Asked => (End::Asked, Ok(())),
-                Stayed::Failed(said) => (End::Failed { said: said.clone() }, Err(said)),
-            }
+            adopted::become_in_place(workspace, Role::Node, &http, hold, node_home::was_asked)
         }
+        Err(Stopped::AskedAgain { at, http }) => {
+            adopted::start_again_in_place(at, &http, hold, node_home::was_asked)
+        }
+    };
+    match stayed {
+        Stayed::Asked => (End::Asked, Ok(())),
+        Stayed::Failed(said) => (End::Failed { said: said.clone() }, Err(said)),
     }
 }
 
 fn keeps_how_it_ended(workspace: &Workspace, ran: &Result<(), Stopped>) {
     let dir = workspace.dir();
     let kept = match ran {
-        Ok(()) => moves::stops(dir, Role::Node),
+        Ok(()) | Err(Stopped::AskedAgain { .. }) => moves::stops(dir, Role::Node),
         Err(Stopped::Lost(said) | Stopped::Failed(said)) => moves::fails(dir, Role::Node, said),
         Err(Stopped::Outdated(_)) => Ok(()),
     };
@@ -1570,7 +1578,7 @@ fn run(
     if let Some(block) = &config.block_cpus {
         config.load.rpc_cpus = Some(noded::pin_block_threads(block).sentence()?);
     }
-    config.load.prepares = Some(own_binary().sentence()?);
+    config.load.prepares = Some(adopted::own_program().sentence()?);
     let runtime = runtime_config(workspace).with_read_write_timeout(noded::LINK_TIMEOUT);
     Runner::new(runtime).start(|context| async move {
         let logs = Logs::install(config.log.as_deref())?;
@@ -1640,14 +1648,6 @@ fn founded(workspace: &Workspace) -> Result<(), String> {
     });
     println!("{founded}");
     Ok(())
-}
-
-/// The binary this process runs, even once another one took its place on disk.
-fn own_binary() -> std::io::Result<PathBuf> {
-    match cfg!(target_os = "linux") {
-        true => Ok("/proc/self/exe".into()),
-        false => std::env::current_exe(),
-    }
 }
 
 fn stopped_starting() {

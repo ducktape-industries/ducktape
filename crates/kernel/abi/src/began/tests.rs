@@ -298,6 +298,7 @@ fn what_a_process_runs_is_told_and_read_from_the_version_its_act_began_at() {
             protocol: 5,
             leaves: crate::open::Later(None),
             went_back: crate::open::Later(None),
+            starts_again: crate::open::Later(false),
         })
     };
     let told = [

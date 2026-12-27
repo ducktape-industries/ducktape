@@ -123,6 +123,46 @@ fn by_its_number(folder: &Path) -> std::io::Result<PathBuf> {
     )))
 }
 
+/// A client whose every request goes over halo to one member or fails, for as long as this is held.
+pub(crate) struct ToMember {
+    pub(crate) client: Client,
+    socket: PathBuf,
+    _accepting: Accepting,
+}
+
+impl ToMember {
+    pub(crate) fn over(
+        plane: Plane<Arc<Links>>,
+        member: PublicKey,
+        socket: &Path,
+    ) -> crate::Result<ToMember> {
+        let tunnel = Tunnel::bind(socket, Class::Member)?;
+        let client = tunnel.client()?;
+        let accepting = tunnel.serve(plane, Once(member))?;
+        Ok(ToMember {
+            client,
+            socket: socket.to_owned(),
+            _accepting: Accepting(accepting),
+        })
+    }
+}
+
+impl Drop for ToMember {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.socket);
+    }
+}
+
+/// Tries each connection at one member, once.
+#[derive(Clone)]
+struct Once(PublicKey);
+
+impl Guide for Once {
+    async fn next(&mut self, before: Option<Unopened>) -> Option<PublicKey> {
+        before.is_none().then(|| self.0.clone())
+    }
+}
+
 /// A tunnel to a single member, which takes connections for as long as this is held.
 pub(crate) struct Accepting(AbortHandle);
 

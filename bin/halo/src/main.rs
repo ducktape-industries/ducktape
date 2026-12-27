@@ -138,7 +138,7 @@ const ENDPOINT_LOST: u8 = 75;
 fn exit_of(done: &Result<(), Ended>) -> u8 {
     match done {
         Ok(()) => 0,
-        Err(Ended::EndpointLost) => ENDPOINT_LOST,
+        Err(Ended::EndpointLost | Ended::AskedAgain { .. }) => ENDPOINT_LOST,
         Err(Ended::Failed(_)) => 1,
     }
 }

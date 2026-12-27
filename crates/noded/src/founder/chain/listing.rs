@@ -1,7 +1,7 @@
 use axum::http::StatusCode;
 
 use super::*;
-use crate::node_halo::{NodeHalo, RUNS_NONE, answered};
+use crate::node_halo::{Ending, NodeHalo, RUNS_NONE, answered};
 
 #[tokio::test]
 async fn only_a_confirmed_listing_releases_the_procedure_and_the_http_reader() {
@@ -41,7 +41,7 @@ async fn failure_or_loss_of_the_node_halo_stops_founding_without_minting_a_recip
         Some(NodeHalo::Unowned),
         Some(NodeHalo::TakenOff),
         Some(NodeHalo::Stopped("bind failed".into())),
-        Some(NodeHalo::Ended("lost".into())),
+        Some(NodeHalo::Ended(Ending::Failed("lost".into()))),
         None,
     ] {
         let runs_none = matches!(

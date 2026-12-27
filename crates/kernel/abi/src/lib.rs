@@ -1360,6 +1360,9 @@ pub mod role {
         pub const OPTIONAL: &str = "x/";
         pub const GRANTS: &str = "r/";
         pub const OWNER_GRANTS: &str = "w/";
+        /// The state prefix of the height each listed node was last asked to start again at, followed by the
+        /// halo it lists.
+        pub const STARTS_AGAIN: &str = "again/";
 
         /// What one run of a placed program is handed.
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]

@@ -878,6 +878,31 @@ socket, its hold and the CPUs it started with, so the service manager, the app,
 a container's first process or a shell see one process that never ended. A stop
 asked while it moves ends it, as one asked before or after does.
 
+A computer starts again when the network asks it to. The halo role's program decides who
+may ask, and keeps the height a computer was last asked at under `again/` and its halo's
+key (`abi::role::halo::STARTS_AGAIN`), a row that computer's halo follows
+(`crates/halo-node/src/placed/again.rs`). It follows it at every member it holds a link
+to, not at the one it goes through alone: that one is most often the computer's own
+node, and a node that no longer hears its network is what a new start is for. The member
+it goes through is believed at once, as in all the halo reads; what another tells counts
+once a closed epoch proves it, so no member can start other computers again by its word,
+and a computer whose own node is stuck starts again up to an epoch after it was asked.
+What stood there before a run is met by that run; a later height ends it. A node closes
+its state and ends with the halo it runs, as at a stop, and the same process starts anew
+as above: the file it was started with, not the core it became since, which then becomes
+the core the workspace names, as any start does. Where that file is gone from the disk,
+the program that ran starts instead. The new run is handed the height it was asked at,
+so one ask never starts a computer again twice, however far behind the member is that it
+goes through; a run a person started has met what that member tells first. So nothing
+has to keep a node for it to come back, and a stop asked meanwhile ends it. A node whose
+state would not close starts again all the same, as after a crash; one that hangs as it
+closes ends by no ask, as by no stop. A halo that verifies the chain takes the row only
+as a closed epoch proves it, up to an epoch later. One that runs inside another program
+ends (`process::Ended::AskedAgain`) for that program to run it again and hand it the
+height (`process::RunBy::Host`). A halo says in what it runs that it hears this
+(`Runs::starts_again`), so the program can refuse to ask one of a build that does not. A
+node without a halo of its own (`own_halo = false`) hears none of it.
+
 A core runs from a file of its own, `core/running/<blob>/ducktape` (or `halo`), a
 hard link to the one it was taken as. `core/<version>/` may hold the next core long
 before this node's turn comes, and what a running node starts out of its own
@@ -925,7 +950,10 @@ or more, vote the core again: another one tries. With four to six, vote the sile
 one out. With three or fewer the network has stopped, and the silent validator's own
 computer has to be started again.
 
-`DUCKTAPE_CORE=<pid>:<blob>` tells a process which adopted blob it is.
+`DUCKTAPE_CORE=<pid>:<blob>` tells a process which adopted blob it is,
+`DUCKTAPE_STARTED_WITH=<pid>:<file>` the file it was started with before it became that,
+and `DUCKTAPE_ASKED_AT=<pid>:<height>` the ask that ended the run before it. Each names
+the process it is for, so nothing that process starts takes it for its own.
 Every `ducktape run` and every `halo` becomes, as it starts, the core that did its
 work in its workspace last, or the one it left for. In a workspace with no such
 record it becomes the program in the newest `core/<version>/` held. Where the vote named

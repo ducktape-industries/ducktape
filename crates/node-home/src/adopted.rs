@@ -1,12 +1,15 @@
 //! The core a network's vote names for a protocol version on this platform (`abi::protocol::CORES`), kept in
 //! a workspace's `core/<version>/`, or that it names none. A `ducktape run` or `halo` there becomes the one it
 //! moved to last as it starts ([`moves`]), and a newer one in place, from a file no core taken later replaces.
+use std::ffi::{OsStr, OsString};
 use std::io::{ErrorKind, Write as _};
 use std::net::TcpListener;
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 use abi::BlobId;
 use abi::carrier::{Runs, WentBack};
@@ -26,6 +29,8 @@ const PART: &str = ".part";
 const RUNS: u32 = 0o755;
 const READS: u32 = 0o644;
 const RUNNING: &str = "DUCKTAPE_CORE";
+const STARTED_WITH: &str = "DUCKTAPE_STARTED_WITH";
+const ASKED_AT: &str = "DUCKTAPE_ASKED_AT";
 
 /// Which of a core's two programs a process is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -298,10 +303,33 @@ fn versions(workspace: &Path) -> Result<Vec<u64>> {
 }
 
 pub fn running() -> Option<BlobId> {
-    named_for(std::process::id(), &std::env::var(RUNNING).ok()?)
+    blob_read(&left_to_this_process(RUNNING)?)
 }
 
-pub fn runs(protocol: u64, leaves: Option<u64>, went_back: Option<Try>) -> Open<Runs> {
+/// The height the run before this one, in this process, was asked to start again at, which ended it.
+pub fn asked_at() -> Option<u64> {
+    left_to_this_process(ASKED_AT)?.to_str()?.parse().ok()
+}
+
+/// The file this process was started with, whatever core it became since and whatever took that file's place.
+fn started_with() -> std::io::Result<PathBuf> {
+    static FILE: OnceLock<PathBuf> = OnceLock::new();
+    if let Some(file) = FILE.get() {
+        return Ok(file.clone());
+    }
+    let file = match left_to_this_process(STARTED_WITH) {
+        Some(file) => PathBuf::from(file),
+        None => std::env::current_exe()?,
+    };
+    Ok(FILE.get_or_init(|| file).clone())
+}
+
+pub fn runs(
+    protocol: u64,
+    leaves: Option<u64>,
+    went_back: Option<Try>,
+    starts_again: bool,
+) -> Open<Runs> {
     let went_back = went_back.and_then(|tried| match tried.step {
         Step::Failed { why } => Some(WentBack {
             core: tried.core,
@@ -316,6 +344,7 @@ pub fn runs(protocol: u64, leaves: Option<u64>, went_back: Option<Try>) -> Open<
         protocol,
         leaves: Later(leaves),
         went_back: Later(went_back),
+        starts_again: Later(starts_again),
     };
     let past = abi::encode(&runs).len().saturating_sub(Runs::BYTES);
     if let Some(back) = &mut runs.went_back.0 {
@@ -333,18 +362,34 @@ pub fn commit(named: &str) -> Option<BlobId> {
     sha1.or(sha256).ok()
 }
 
-fn naming(process: u32, blob: &BlobId) -> String {
-    format!("{process}:{}", hex::encode(abi::encode(blob)))
+fn blob_named_as(blob: &BlobId) -> String {
+    hex::encode(abi::encode(blob))
 }
 
-fn named_for(process: u32, named: &str) -> Option<BlobId> {
-    let (pid, blob) = named.split_once(':')?;
-    let for_this_process = pid.parse() == Ok(process);
-    let blob = hex::decode(blob).ok().filter(|_| for_this_process)?;
-    abi::decode(&blob).ok()
+fn blob_read(named: &OsStr) -> Option<BlobId> {
+    abi::decode(&hex::decode(named.as_bytes()).ok()?).ok()
 }
 
-/// Why a process did not become the adopted program.
+fn left_to_this_process(variable: &str) -> Option<OsString> {
+    left_to(std::process::id(), &std::env::var_os(variable)?)
+}
+
+/// What one program leaves the next that takes its place in `process`: what that one starts inherits it, and is not
+/// told by it.
+fn leaving(process: u32, what: impl AsRef<OsStr>) -> OsString {
+    let mut left = OsString::from(format!("{process}:"));
+    left.push(what);
+    left
+}
+
+fn left_to(process: u32, left: &OsStr) -> Option<OsString> {
+    let left = left.as_bytes();
+    let colon = left.iter().position(|byte| *byte == b':')?;
+    let for_this_process = std::str::from_utf8(&left[..colon]).ok()?.parse() == Ok(process);
+    for_this_process.then(|| OsStr::from_bytes(&left[colon + 1..]).to_owned())
+}
+
+/// Why a process did not become the program it was to run in its own place.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Stayed {
     /// It was asked to stop first.
@@ -362,6 +407,8 @@ pub fn become_at_start(
     role: Role,
     executes: u64,
 ) -> std::result::Result<(), String> {
+    // named now, since another file may take its name on disk while this process runs
+    let _ = started_with();
     let Some((program, mut command)) = starts_as(workspace, role, executes)? else {
         return Ok(());
     };
@@ -428,22 +475,78 @@ pub fn become_in_place(
         Ok(chosen) => chosen,
         Err(why) => return Stayed::Failed(why),
     };
-    let handed = hold
-        .handed()
-        .map_err(said)
-        .and_then(|hold| service::hand_on(&mut command, http, hold))
-        .and_then(|()| cpus::unpin_first().map_err(said));
-    if let Err(why) = handed {
-        return Stayed::Failed(why);
-    }
-    if stop_was_asked() {
-        return Stayed::Asked;
+    if let Err(stayed) = handed_on(&mut command, http, hold, stop_was_asked) {
+        return stayed;
     }
     if let Err(why) = moves::started(workspace.dir(), role, &left) {
         return Stayed::Failed(why.to_string());
     }
     let error = command.exec();
     Stayed::Failed(unstarted(&program, &error))
+}
+
+/// Starts this process anew in its place, asked at the height `at`, as whoever started it would: the file it was
+/// started with, with the same arguments, which then becomes the core its workspace names, if it names one.
+pub fn start_again_in_place(
+    at: u64,
+    http: &TcpListener,
+    hold: &Hold,
+    stop_was_asked: impl FnOnce() -> bool,
+) -> Stayed {
+    let mut command = match started_with().and_then(|file| anew(&file, at)) {
+        Ok(command) => command,
+        Err(error) => return Stayed::Failed(format!("the file this was started with: {error}")),
+    };
+    if let Err(stayed) = handed_on(&mut command, http, hold, stop_was_asked) {
+        return stayed;
+    }
+    let error = command.exec();
+    Stayed::Failed(format!(
+        "{} does not start again: {error}",
+        command.get_program().display()
+    ))
+}
+
+/// Where the file is gone from the disk, the program this process runs still starts, and the computer comes back.
+fn anew(file: &Path, at: u64) -> std::io::Result<Command> {
+    let program = match file.exists() {
+        true => file.to_owned(),
+        false => own_program()?,
+    };
+    let mut command = Command::new(program);
+    command
+        .arg0(file)
+        .args(std::env::args_os().skip(1))
+        .env(ASKED_AT, leaving(std::process::id(), at.to_string()))
+        .env_remove(STARTED_WITH)
+        .env_remove(RUNNING);
+    Ok(command)
+}
+
+/// The program this process runs, even once another one took its place on disk.
+pub fn own_program() -> std::io::Result<PathBuf> {
+    match cfg!(target_os = "linux") {
+        true => Ok("/proc/self/exe".into()),
+        false => std::env::current_exe(),
+    }
+}
+
+fn handed_on(
+    command: &mut Command,
+    http: &TcpListener,
+    hold: &Hold,
+    stop_was_asked: impl FnOnce() -> bool,
+) -> std::result::Result<(), Stayed> {
+    let handed = hold
+        .handed()
+        .map_err(said)
+        .and_then(|hold| service::hand_on(command, http, hold))
+        .and_then(|()| cpus::unpin_first().map_err(said));
+    handed.map_err(Stayed::Failed)?;
+    match stop_was_asked() {
+        true => Err(Stayed::Asked),
+        false => Ok(()),
+    }
 }
 
 fn chosen(workspace: &Path, role: Role) -> std::result::Result<(Newest, moves::Moves), String> {
@@ -457,9 +560,12 @@ fn chosen(workspace: &Path, role: Role) -> std::result::Result<(Newest, moves::M
 
 fn command(workspace: &Path, role: Role, newest: &Newest) -> std::result::Result<Command, String> {
     let mut command = Command::new(own_file(workspace, role, newest).map_err(said)?);
+    let file = started_with().map_err(said)?;
+    let process = std::process::id();
     command
         .args(std::env::args_os().skip(1))
-        .env(RUNNING, naming(std::process::id(), &newest.blob));
+        .env(STARTED_WITH, leaving(process, file))
+        .env(RUNNING, leaving(process, blob_named_as(&newest.blob)));
     Ok(command)
 }
 
@@ -627,6 +733,15 @@ mod tests {
     #[test]
     fn a_stop_asked_before_a_process_becomes_the_core_ends_it_instead() {
         assert_eq!(becomes(|| true), Stayed::Asked);
+    }
+
+    #[test]
+    fn a_stop_asked_before_a_process_starts_again_ends_it_instead() {
+        let dir = tempfile::tempdir().unwrap();
+        let hold = Workspace::at(dir.path()).hold(crate::Holder::Run).unwrap();
+        let http = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stayed = start_again_in_place(7, &http, &hold, || true);
+        assert_eq!(stayed, Stayed::Asked);
     }
 
     #[test]
@@ -811,9 +926,10 @@ mod tests {
                 },
             })
         };
-        let told = runs(9, None, failed(&"가".repeat(Runs::BYTES)));
+        let told = runs(9, None, failed(&"가".repeat(Runs::BYTES)), true);
         assert_eq!(Runs::told(&told), Ok(()));
-        let told = runs(9, Some(4), failed("no disk")).read().unwrap();
+        let told = runs(9, Some(4), failed("no disk"), true);
+        let told = told.read().unwrap();
         assert_eq!(told.leaves, Later(Some(4)));
         assert_eq!(told.went_back.0.unwrap().why, "no disk");
     }
@@ -844,9 +960,45 @@ mod tests {
 
     #[test]
     fn a_process_is_the_core_it_became_and_what_it_starts_is_not() {
-        let named = naming(7, &blob(7));
-        assert_eq!(named_for(7, &named), Some(blob(7)));
-        assert_eq!(named_for(8, &named), None);
-        assert_eq!(named_for(7, "nonsense"), None);
+        let left = leaving(7, blob_named_as(&blob(7)));
+        assert_eq!(left_to(7, &left).unwrap(), *blob_named_as(&blob(7)));
+        assert_eq!(blob_read(&left_to(7, &left).unwrap()), Some(blob(7)));
+        assert_eq!(left_to(8, &left), None);
+        assert_eq!(left_to(7, OsStr::new("nonsense")), None);
+        assert_eq!(blob_read(OsStr::new("nonsense")), None);
+    }
+
+    fn left_by<'a>(command: &'a Command, variable: &str) -> Option<Option<&'a OsStr>> {
+        let mut envs = command.get_envs();
+        envs.find_map(|(name, value)| (name == variable).then_some(value))
+    }
+
+    #[test]
+    fn a_core_asked_to_start_again_runs_the_file_it_was_started_with_and_no_core_it_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::at(dir.path());
+        take(dir.path(), Role::Node, 3, &blob(1), b"bad").unwrap();
+        let bad = newest(dir.path(), Role::Node).unwrap().unwrap();
+        let core = command(dir.path(), Role::Node, &bad).unwrap();
+        let process = std::process::id();
+        let left = left_by(&core, STARTED_WITH).flatten().unwrap();
+        let file = PathBuf::from(left_to(process, left).unwrap());
+        assert_eq!(file, std::env::current_exe().unwrap());
+        std::fs::write(workspace.settings_file(), "follow_core = false\n").unwrap();
+        moves::runs_the_file_it_is_started_with(dir.path(), Role::Node).unwrap();
+        let again = anew(&file, 91).unwrap();
+        assert_eq!(Path::new(again.get_program()), file);
+        assert_eq!(left_by(&again, RUNNING), Some(None), "it is no core yet");
+        assert_eq!(left_by(&again, STARTED_WITH), Some(None));
+        let asked = left_by(&again, ASKED_AT).flatten().unwrap();
+        assert_eq!(left_to(process, asked).unwrap(), "91");
+        assert_eq!(starts(&workspace), None, "nor becomes one");
+    }
+
+    #[test]
+    fn a_process_whose_file_is_gone_starts_again_as_the_program_it_runs() {
+        let gone = tempfile::tempdir().unwrap().path().join("ducktape");
+        let again = anew(&gone, 91).unwrap();
+        assert_eq!(Path::new(again.get_program()), own_program().unwrap());
     }
 }

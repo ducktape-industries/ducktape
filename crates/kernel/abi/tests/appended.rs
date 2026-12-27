@@ -293,12 +293,13 @@ fn what_a_process_runs_is_carried_whole_when_a_later_build_grew_it() {
     use abi::carrier::{Runs, WentBack, halo, valset};
     use abi::open::{Later, Open};
 
-    let runs = |leaves, went_back| Runs {
+    let runs = |leaves, went_back, starts_again| Runs {
         commit: Some(BlobId::Sha1([2; 20])),
         core: None,
         protocol: 5,
         leaves: Later(leaves),
         went_back: Later(went_back),
+        starts_again: Later(starts_again),
     };
     let back = WentBack {
         core: BlobId::Sha1([3; 20]),
@@ -316,12 +317,14 @@ fn what_a_process_runs_is_carried_whole_when_a_later_build_grew_it() {
         &framed(b"no"),
     ]
     .concat();
-    let grown = [&returned[..], &[1]].concat();
+    let hears = [&returned[..], &[1]].concat();
+    let grown = [&hears[..], &[1]].concat();
     let told = [
-        (earlier, runs(None, None)),
-        (leaving, runs(Some(4), None)),
-        (returned, runs(None, Some(back.clone()))),
-        (grown, runs(None, Some(back))),
+        (earlier, runs(None, None, false)),
+        (leaving, runs(Some(4), None, false)),
+        (returned, runs(None, Some(back.clone()), false)),
+        (hears, runs(None, Some(back.clone()), true)),
+        (grown, runs(None, Some(back), true)),
     ];
     for (bytes, read) in told {
         let told = Open::carried(bytes.clone());

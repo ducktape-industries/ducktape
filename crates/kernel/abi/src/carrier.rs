@@ -85,6 +85,9 @@ pub struct Runs {
     pub protocol: u64,
     pub leaves: Later<Option<u64>>,
     pub went_back: Later<Option<WentBack>>,
+    /// Whether this halo's computer starts again when the halo role's program asks it to
+    /// ([`role::halo::STARTS_AGAIN`]). A node leaves that to its halo.
+    pub starts_again: Later<bool>,
 }
 
 /// A core a node or a halo became and did not stay.
@@ -569,6 +572,7 @@ mod tests {
             protocol: 9,
             leaves: Later(None),
             went_back: Later(None),
+            starts_again: Later(true),
         };
         let told = |length: usize| {
             let mut bytes = crate::encode(&runs);

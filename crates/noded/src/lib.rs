@@ -217,6 +217,8 @@ pub enum Error {
     Setup(String),
     #[error("the node's halo ended: {0}")]
     HaloEnded(String),
+    #[error("its owner asked on the network that this node starts again")]
+    AskedAgain { at: u64 },
     #[error("the node could not go on: {error}")]
     Broke { again: bool, error: Box<Error> },
     #[error("the network adopted a core for protocol {version}, which this workspace now holds")]

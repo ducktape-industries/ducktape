@@ -49,6 +49,7 @@ use crate::live;
 use crate::mesh::{Mesh, Outbound, Relaying, Tracker};
 use crate::newcomer;
 use crate::newest_core::{self, Named, Now};
+use crate::node_halo::Ending;
 use crate::pool::{self, Pooling};
 use crate::relay::{self, Relay};
 use crate::snapshot::Placing;
@@ -295,7 +296,7 @@ pub struct Running<E: Context> {
 enum Stop {
     Asked,
     Signalled,
-    HaloEnded(String),
+    HaloEnded(Ending),
 }
 
 impl Stop {
@@ -303,7 +304,34 @@ impl Stop {
         match self {
             Stop::Asked => "shutdown",
             Stop::Signalled => "signal",
-            Stop::HaloEnded(_) => "node_halo",
+            Stop::HaloEnded(Ending::Failed(_)) => "node_halo",
+            Stop::HaloEnded(Ending::AskedAgain { .. }) => "asked_again",
+        }
+    }
+
+    /// How a node stopped for this ends, by the height its state closed at. One asked to start again does so though its
+    /// state would not close, as after a crash: nobody may be there to start it.
+    fn ends(self, closed: Result<u64>) -> Result<()> {
+        match (&closed, &self) {
+            (Ok(height), _) => tracing::info!(
+                target: "ducktape::node",
+                event = "node_stopped",
+                reason = self.reason(),
+                height,
+                "the node stopped taking blocks and closed its state"
+            ),
+            (Err(error), Stop::HaloEnded(Ending::AskedAgain { .. })) => tracing::error!(
+                target: "ducktape::node",
+                event = "state_unclosed",
+                %error,
+                "the node could not close its state; it starts again as its owner asked, as after a crash"
+            ),
+            (Err(_), _) => {}
+        }
+        match self {
+            Stop::HaloEnded(Ending::AskedAgain { at }) => Err(Error::AskedAgain { at }),
+            Stop::HaloEnded(Ending::Failed(why)) => closed.and(Err(Error::HaloEnded(why))),
+            Stop::Asked | Stop::Signalled => closed.map(|_| ()),
         }
     }
 }
@@ -322,8 +350,8 @@ impl<E: Context> Running<E> {
         let stop = tokio::select! {
             _ = down.wait_for(|down| *down) => Stop::Asked,
             () = signalled => Stop::Signalled,
-            why = crate::node_halo::ended_serving(self.daemon.node_halo.subscribe()) => {
-                Stop::HaloEnded(why)
+            ending = crate::node_halo::ended_serving(self.daemon.node_halo.subscribe()) => {
+                Stop::HaloEnded(ending)
             }
         };
         self.close(stop).await
@@ -372,19 +400,7 @@ impl<E: Context> Running<E> {
         if let Some(giving_back) = giving_back {
             giving_back.abort();
         }
-        let height = closed?;
-        flushed?;
-        tracing::info!(
-            target: "ducktape::node",
-            event = "node_stopped",
-            reason = stop.reason(),
-            height,
-            "the node stopped taking blocks and closed its state"
-        );
-        match stop {
-            Stop::HaloEnded(why) => Err(Error::HaloEnded(why)),
-            Stop::Asked | Stop::Signalled => Ok(()),
-        }
+        stop.ends(closed.and_then(|height| flushed.map(|()| height)))
     }
 }
 
@@ -4456,6 +4472,26 @@ mod tests {
             let ended = super::outcome(Some(broke), Ok(7), 7).unwrap_err();
             assert!(matches!(ended, crate::Error::Broke { again: true, .. }));
         }
+    }
+
+    #[test]
+    fn a_node_asked_to_start_again_does_though_its_state_would_not_close() {
+        use super::{Ending, Stop};
+
+        let unclosed = || Err(crate::Error::Corrupt("the disk is full".into()));
+        let asked = || Stop::HaloEnded(Ending::AskedAgain { at: 91 });
+        for closed in [Ok(7), unclosed()] {
+            let ended = asked().ends(closed).unwrap_err();
+            assert!(matches!(ended, crate::Error::AskedAgain { at: 91 }));
+        }
+        assert!(Stop::Asked.ends(Ok(7)).is_ok());
+        let ended = Stop::Asked.ends(unclosed()).unwrap_err();
+        assert!(matches!(ended, crate::Error::Corrupt(_)));
+        let lost = || Stop::HaloEnded(Ending::Failed("lost".into()));
+        let ended = lost().ends(Ok(7)).unwrap_err();
+        assert!(matches!(ended, crate::Error::HaloEnded(_)));
+        let ended = lost().ends(unclosed()).unwrap_err();
+        assert!(matches!(ended, crate::Error::Corrupt(_)));
     }
 
     #[test]

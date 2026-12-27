@@ -22,12 +22,17 @@ const KEPT: &str = "light.trust";
 pub struct LightNode {
     trust: Mutex<Trust>,
     kept: PathBuf,
-    node: Client,
-    tip: AtomicU64,
+    own: Teller,
     stamps: AtomicBool,
     behind: AtomicU64,
     remembered: Mutex<BTreeMap<(String, Vec<u8>), Remembered>>,
     verify: bool,
+}
+
+/// A node the chain is read through, and the newest head it told, which only reads through that node wait past.
+pub(crate) struct Teller {
+    node: Client,
+    tip: AtomicU64,
 }
 
 #[derive(BorshSerialize, BorshDeserialize)]
@@ -221,17 +226,12 @@ impl LightNode {
         Ok(LightNode {
             trust: Mutex::new(kept_trust(configured, read)),
             kept,
-            node: node.clone(),
-            tip: AtomicU64::new(0),
+            own: Teller::of(node.clone()),
             stamps: AtomicBool::new(false),
             behind: AtomicU64::new(0),
             remembered: Mutex::default(),
             verify: settings.verify,
         })
-    }
-
-    pub fn tip(&self) -> u64 {
-        self.tip.load(Ordering::Relaxed)
     }
 
     pub fn verifies(&self) -> bool {

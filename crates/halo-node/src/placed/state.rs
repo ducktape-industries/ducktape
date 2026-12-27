@@ -206,6 +206,19 @@ where
     until_served(post, heads, "submit", post_failed).await
 }
 
+/// As `asked`, of a member the halo need not hear: one that refuses may serve it at a later head, once it knows this
+/// computer.
+pub(super) async fn served_by<T, F, H>(
+    ask: impl Fn() -> F,
+    heads: &mut watch::Receiver<H>,
+    asking: &str,
+) -> node_client::Result<T>
+where
+    F: Future<Output = node_client::Result<T>>,
+{
+    until_served(ask, heads, asking, |_| Failed::NodeAway).await
+}
+
 async fn until_served<T, F, H>(
     ask: impl Fn() -> F,
     heads: &mut watch::Receiver<H>,

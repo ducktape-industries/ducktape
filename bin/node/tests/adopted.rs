@@ -35,7 +35,12 @@ fn printed(workspace: &Path, verb: &str) -> serde_json::Value {
 fn a_run_becomes_the_newest_core_its_workspace_adopted_as_the_same_process() {
     let dir = tempfile::tempdir().unwrap();
     adopts(dir.path(), 3, 3, "echo older");
-    adopts(dir.path(), 10, 10, r#"echo "$$ $DUCKTAPE_CORE $*""#);
+    adopts(
+        dir.path(),
+        10,
+        10,
+        r#"echo "$$ $DUCKTAPE_CORE $DUCKTAPE_STARTED_WITH $*""#,
+    );
     std::fs::create_dir_all(dir.path().join("core").join(format!("{:020}", 11))).unwrap();
     let mut run = ducktape(dir.path(), "run");
     let mut run = run.stdout(Stdio::piped()).spawn().unwrap();
@@ -49,9 +54,11 @@ fn a_run_becomes_the_newest_core_its_workspace_adopted_as_the_same_process() {
     assert!(run.wait().unwrap().success());
     let blob = hex::encode(abi::encode(&BlobId::Sha256([10; 32])));
     let workspace = dir.path().display();
+    let started = std::fs::canonicalize(DUCKTAPE).unwrap();
+    let started = started.display();
     assert_eq!(
         said,
-        format!("{pid} {pid}:{blob} --workspace {workspace} run\n")
+        format!("{pid} {pid}:{blob} {pid}:{started} --workspace {workspace} run\n")
     );
 }
 

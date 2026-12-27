@@ -61,6 +61,11 @@ pub enum Error {
     EndpointLost,
     #[error("the network adopted a core, which this workspace now holds")]
     Outdated,
+    #[error("its owner asked this computer to start again")]
+    AskedAgain {
+        /// The height it was asked at, which the next run has met.
+        at: u64,
+    },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -115,6 +120,8 @@ pub struct Service {
     /// Whether this process is a halo program of its own, which moves to the core its network
     /// adopts, not a part of a program that moves itself.
     moves: bool,
+    /// The height the run before this one was asked to start again at, which ended it.
+    asked_at: Option<u64>,
 }
 
 impl TryFrom<HaloNode> for Service {
@@ -128,6 +135,7 @@ impl TryFrom<HaloNode> for Service {
             joined,
             local: None,
             moves: false,
+            asked_at: node_home::adopted::asked_at(),
         })
     }
 }
@@ -170,6 +178,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
         run_cpus,
         local,
         moves,
+        asked_at,
     } = service;
     let light = halo_node
         .trusts(workspace.settings()?.light)?
@@ -273,6 +282,11 @@ pub async fn serve<E: commonware_runtime::Metrics>(
             way_moves,
             doors,
             moves,
+            placed::again::Again {
+                members: mesh.ways(),
+                way_in: mesh.way_in(),
+                met: asked_at,
+            },
         )
     });
     let heads = host.as_ref().map(placed::Host::heads);

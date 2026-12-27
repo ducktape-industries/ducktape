@@ -54,7 +54,23 @@ pub(crate) enum NodeHalo {
     Listed { halo: Vec<u8> },
     TakenOff,
     Stopped(String),
-    Ended(String),
+    Ended(Ending),
+}
+
+/// How the halo of a node ended that ends the node with it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Ending {
+    Failed(String),
+    AskedAgain { at: u64 },
+}
+
+impl std::fmt::Display for Ending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Ending::Failed(why) => write!(f, "{why}"),
+            Ending::AskedAgain { at } => write!(f, "{}", Error::AskedAgain { at: *at }),
+        }
+    }
 }
 
 impl NodeHalo {
@@ -176,7 +192,7 @@ struct Ready {
 enum Served {
     NotStarted(Error),
     Again,
-    Ended(String),
+    Ended(Ending),
 }
 
 pub(crate) async fn running<E: Context>(daemon: Arc<Daemon<E>>, kept: Kept) {
@@ -244,7 +260,7 @@ async fn attempted<E: Context>(daemon: Arc<Daemon<E>>, kept: Arc<Kept>) -> NodeH
         Ok(Served::Again) => NodeHalo::Unlisted,
         Ok(Served::Ended(why)) => ended(why),
         Err(broken) if matches!(*daemon.node_halo.borrow(), NodeHalo::Listed { .. }) => {
-            ended(format!("{ENDED}{broken}"))
+            ended(Ending::Failed(format!("{ENDED}{broken}")))
         }
         Err(broken) => not_started(&broken),
     }
@@ -412,25 +428,28 @@ async fn asked_again(state: &watch::Sender<NodeHalo>, at: Registration) {
 }
 
 fn over(at: Registration, ended: halo_node::Result<()>) -> Served {
+    if let Err(halo_node::Error::AskedAgain { at }) = ended {
+        return Served::Ended(Ending::AskedAgain { at });
+    }
     match at {
-        Registration::Asked | Registration::Held => Served::Ended(said(ended)),
+        Registration::Asked | Registration::Held => Served::Ended(failed(ended)),
         Registration::Unasked | Registration::TakenOff => while_unlisted(ended),
     }
 }
 
 fn while_unlisted(ended: halo_node::Result<()>) -> Served {
     match ended {
-        Err(halo_node::Error::EndpointLost) => Served::Ended(said(ended)),
+        Err(halo_node::Error::EndpointLost) => Served::Ended(failed(ended)),
         Err(error) => Served::NotStarted(halo_failed(error)),
         Ok(()) => Served::NotStarted(Error::Setup(SERVED_OUT.to_owned())),
     }
 }
 
-fn said(ended: halo_node::Result<()>) -> String {
-    match ended {
+fn failed(ended: halo_node::Result<()>) -> Ending {
+    Ending::Failed(match ended {
         Ok(()) => SERVED_OUT.to_owned(),
         Err(error) => format!("{ENDED}{error}"),
-    }
+    })
 }
 
 fn stands(state: &watch::Sender<NodeHalo>, now: NodeHalo) {
@@ -479,23 +498,31 @@ fn not_started(error: &Error) -> NodeHalo {
     NodeHalo::Stopped(why)
 }
 
-fn ended(why: String) -> NodeHalo {
-    tracing::error!(
-        target: TARGET,
-        event = "node_halo_ended",
-        error = %why,
-        "the node's halo stopped serving; the node stops with it"
-    );
-    NodeHalo::Ended(why)
+fn ended(ending: Ending) -> NodeHalo {
+    match &ending {
+        Ending::Failed(why) => tracing::error!(
+            target: TARGET,
+            event = "node_halo_ended",
+            error = %why,
+            "the node's halo stopped serving; the node stops with it"
+        ),
+        Ending::AskedAgain { at } => tracing::info!(
+            target: TARGET,
+            event = "node_starts_again",
+            at,
+            "the node stops and starts again, as its owner asked on the network"
+        ),
+    }
+    NodeHalo::Ended(ending)
 }
 
-pub(crate) async fn ended_serving(mut node_halo: watch::Receiver<NodeHalo>) -> String {
+pub(crate) async fn ended_serving(mut node_halo: watch::Receiver<NodeHalo>) -> Ending {
     let ended = node_halo
         .wait_for(|halo| matches!(halo, NodeHalo::Ended(_)))
         .await
         .map(|halo| halo.clone());
     match ended {
-        Ok(NodeHalo::Ended(why)) => why,
+        Ok(NodeHalo::Ended(ending)) => ending,
         _ => std::future::pending().await,
     }
 }
@@ -534,15 +561,16 @@ impl NodeHalo {
     fn registration(&self) -> std::result::Result<Vec<u8>, NotListed> {
         let why = match self {
             Self::Listed { halo } => return Ok(halo.clone()),
-            Self::Off => OFF,
-            Self::Unkeyed => UNKEYED,
-            Self::Unowned => UNOWNED,
-            Self::Unlisted => NOT_YET,
-            Self::TakenOff => halo_node::TAKEN_OFF,
-            Self::Stopped(why) | Self::Ended(why) => why,
+            Self::Off => OFF.to_owned(),
+            Self::Unkeyed => UNKEYED.to_owned(),
+            Self::Unowned => UNOWNED.to_owned(),
+            Self::Unlisted => NOT_YET.to_owned(),
+            Self::TakenOff => halo_node::TAKEN_OFF.to_owned(),
+            Self::Stopped(why) => why.clone(),
+            Self::Ended(ending) => ending.to_string(),
         };
         Err(NotListed {
-            why: why.to_owned(),
+            why,
             runs_none: matches!(self, Self::Off | Self::Unkeyed | Self::Unowned),
         })
     }
@@ -569,8 +597,8 @@ mod tests {
     use node_home::{HaloNode, HaloOwner, Workspace};
 
     use super::{
-        Holder, LocalMember, NodeHalo, OwnHalo, Owner, Registration, Served, Start, answer, apart,
-        ended_serving, followed, listed, over, ready, settled, start, start_again,
+        Ending, Holder, LocalMember, NodeHalo, OwnHalo, Owner, Registration, Served, Start, answer,
+        apart, ended_serving, followed, listed, over, ready, settled, start, start_again,
         started_until_over, written,
     };
 
@@ -752,6 +780,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_halo_asked_to_start_again_ends_the_node_for_it_however_it_stands() {
+        for at in [Registration::Unasked, Registration::Held] {
+            let ended = over(at, Err(halo_node::Error::AskedAgain { at: 91 }));
+            assert!(matches!(
+                ended,
+                Served::Ended(Ending::AskedAgain { at: 91 })
+            ));
+        }
+        let state = tokio::sync::watch::Sender::new(NodeHalo::Unlisted);
+        let asked = Ending::AskedAgain { at: 91 };
+        let ends = || async { NodeHalo::Ended(Ending::AskedAgain { at: 91 }) };
+        started_until_over(&state, ends).await;
+        assert_eq!(ended_serving(state.subscribe()).await, asked);
+    }
+
+    #[tokio::test]
     async fn the_node_follows_its_halos_listing_and_one_taken_off_starts_again_when_asked() {
         let state = tokio::sync::watch::Sender::new(NodeHalo::Unlisted);
         let registers = tokio::sync::watch::Sender::new(Registration::Unasked);
@@ -839,20 +883,21 @@ mod tests {
 
     #[test]
     fn a_halo_that_ends_after_serving_ends_the_node_with_its_reason_and_listed_says_it() {
-        let lost = "the node's halo stopped serving: the halo's QUIC endpoint stopped taking links";
+        let why = "the node's halo stopped serving: the halo's QUIC endpoint stopped taking links";
+        let lost = Ending::Failed(why.to_owned());
         let (sender, receiver) = tokio::sync::watch::channel(listed_now());
-        sender.send_replace(NodeHalo::Ended(lost.to_owned()));
+        sender.send_replace(NodeHalo::Ended(lost.clone()));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
         assert_eq!(runtime.block_on(ended_serving(receiver)), lost);
-        let answered = answer(NodeHalo::Ended(lost.to_owned()).registration());
+        let answered = answer(NodeHalo::Ended(lost).registration());
         assert_eq!(
             answered,
             (
                 axum::http::StatusCode::SERVICE_UNAVAILABLE,
                 None,
-                lost.to_owned()
+                why.to_owned()
             )
         );
     }

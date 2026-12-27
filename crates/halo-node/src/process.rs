@@ -67,6 +67,9 @@ impl Bootstrap {
 pub enum Ended {
     /// Its QUIC endpoint stopped taking links, so whatever runs it starts it afresh.
     EndpointLost,
+    /// Its owner asked on the network, at this height, that it starts again: the program that runs it in its own
+    /// process does, and names the height to that run (`RunBy::Host::asked_at`).
+    AskedAgain { at: u64 },
     /// It could not start, or stopped on an error, said in a sentence.
     Failed(String),
 }
@@ -75,6 +78,7 @@ impl std::fmt::Display for Ended {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Ended::EndpointLost => write!(f, "{}", crate::Error::EndpointLost),
+            Ended::AskedAgain { at } => write!(f, "{}", crate::Error::AskedAgain { at: *at }),
             Ended::Failed(said) => write!(f, "{said}"),
         }
     }
@@ -90,6 +94,7 @@ impl From<crate::Error> for Ended {
     fn from(error: crate::Error) -> Ended {
         match error {
             crate::Error::EndpointLost => Ended::EndpointLost,
+            crate::Error::AskedAgain { at } => Ended::AskedAgain { at },
             other => Ended::Failed(other.to_string()),
         }
     }
@@ -113,6 +118,8 @@ pub enum RunBy {
         serving: Box<dyn FnOnce(String, String) + Send>,
         /// Hears, once it serves, each time the halo reaches its network or is away from it.
         reach: crate::Reaching,
+        /// The height the run before this one ended at as `Ended::AskedAgain`, if it ended so.
+        asked_at: Option<u64>,
     },
 }
 
@@ -146,6 +153,13 @@ impl RunBy {
                 crate::cpus::leave_to(runs).map_err(|error| Ended::Failed(said(error)))
             }
             (RunBy::Process, None) | (RunBy::Host { .. }, _) => Ok(()),
+        }
+    }
+
+    fn asked_at(&self) -> Option<u64> {
+        match self {
+            RunBy::Process => adopted::asked_at(),
+            RunBy::Host { asked_at, .. } => *asked_at,
         }
     }
 
@@ -316,7 +330,9 @@ fn served(
     let runtime = Config::new().with_storage_directory(workspace.runtime_dir());
     Runner::new(runtime).start(|context| async move {
         let key = workspace.identity().map_err(said)?;
-        service.moves = matches!(runner, RunBy::Process);
+        let is_a_process = matches!(runner, RunBy::Process);
+        service.moves = is_a_process;
+        service.asked_at = runner.asked_at();
         let kept = http.try_clone().map_err(said)?;
         let home = workspace.clone();
         let reach = runner.reach();
@@ -343,15 +359,21 @@ fn served(
             crate::Doors::default(),
             stopped,
         );
-        match running.await {
+        let stayed = match running.await {
             Err(crate::Error::Outdated) => {
-                match adopted::become_in_place(&home, Role::Halo, &kept, hold, node_home::was_asked)
-                {
-                    Stayed::Asked => Ok(()),
-                    Stayed::Failed(why) => Err(Ended::Failed(why)),
-                }
+                adopted::become_in_place(&home, Role::Halo, &kept, hold, node_home::was_asked)
             }
-            ran => ran.map_err(Ended::from),
+            Err(crate::Error::AskedAgain { at }) if is_a_process => {
+                if let Err(error) = moves::stops(home.dir(), Role::Halo) {
+                    tracing::error!(target: "ducktape::halo", event = "core_unmarked", %error, "the workspace does not keep how this core ended");
+                }
+                adopted::start_again_in_place(at, &kept, hold, node_home::was_asked)
+            }
+            ran => return ran.map_err(Ended::from),
+        };
+        match stayed {
+            Stayed::Asked => Ok(()),
+            Stayed::Failed(why) => Err(Ended::Failed(why)),
         }
     })
 }
@@ -359,8 +381,8 @@ fn served(
 pub fn end_of(ran: &Result<(), Ended>) -> End {
     match ran {
         Ok(()) => End::Asked,
-        Err(Ended::EndpointLost) => End::Lost {
-            said: Ended::EndpointLost.to_string(),
+        Err(ended @ (Ended::EndpointLost | Ended::AskedAgain { .. })) => End::Lost {
+            said: ended.to_string(),
         },
         Err(Ended::Failed(said)) => End::Failed { said: said.clone() },
     }
@@ -419,7 +441,9 @@ mod tests {
             vouch: unasked(),
             serving,
             reach: std::sync::Arc::new(|_| {}),
+            asked_at: Some(91),
         };
+        assert_eq!(runner.asked_at(), Some(91));
         let key = "0c6f".to_owned();
         let http = "http://127.0.0.1:1".to_owned();
         let mut stopped = runner.started("info", key.clone(), http.clone()).unwrap();
@@ -447,6 +471,7 @@ mod tests {
             vouch: unasked(),
             serving: Box::new(|_, _| panic!("a stopped join serves nothing")),
             reach: std::sync::Arc::new(|_| panic!("a stopped join reaches nothing")),
+            asked_at: None,
         };
         stop.send(()).unwrap();
         let joining = runner.joining(&workspace, &bootstrap, &hold);
@@ -461,6 +486,13 @@ mod tests {
             said: Ended::EndpointLost.to_string(),
         };
         assert_eq!(end_of(&Err(Ended::EndpointLost)), lost);
+        let asked = Ended::from(crate::Error::AskedAgain { at: 91 });
+        assert_eq!(asked, Ended::AskedAgain { at: 91 });
+        let again = end_of(&Err(asked));
+        assert!(
+            matches!(again, End::Lost { .. }),
+            "its host starts it again"
+        );
         let failed = end_of(&Err(Ended::Failed("no owner".to_owned())));
         assert_eq!(
             failed,

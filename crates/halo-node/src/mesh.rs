@@ -373,6 +373,11 @@ impl Mesh {
         Ok(Some([trusted, self.vouched.clone()].concat()))
     }
 
+    /// Each member the halo dials and holds a link to, and since when.
+    pub(crate) fn ways(&self) -> watch::Receiver<Vec<Way>> {
+        self.linked.clone()
+    }
+
     pub(crate) fn way_in(&self) -> watch::Receiver<WayIn> {
         self.way_in.clone()
     }

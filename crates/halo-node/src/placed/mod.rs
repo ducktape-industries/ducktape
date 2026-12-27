@@ -1,5 +1,6 @@
 //! What this halo runs: each slot the network placed on it with its program's approved code, read
 //! when either moves and again on each head until every row is proven and loaded, one run per event.
+pub(crate) mod again;
 mod aside;
 mod asks;
 pub(crate) mod blobs;
@@ -107,6 +108,7 @@ pub(crate) struct Host {
     telling: Telling,
     way_moves: watch::Receiver<u64>,
     moves: bool,
+    again: again::Again,
 }
 
 enum Woke {
@@ -264,6 +266,7 @@ impl Host {
         way_moves: watch::Receiver<u64>,
         doors: Doors,
         moves: bool,
+        again: again::Again,
     ) -> Host {
         let me = key.public_key().as_ref().to_vec();
         let (accepts, lacked) = grants_served(accepts, &ready, &desktop);
@@ -307,6 +310,7 @@ impl Host {
             telling: Telling::new(),
             way_moves,
             moves,
+            again,
         }
     }
 
@@ -329,10 +333,12 @@ impl Host {
         let (moves, home) = (self.moves, self.home.clone());
         let core = async {
             match moves {
-                true => core::followed(served.clone(), home, claim).await,
+                true => core::followed(served.clone(), home, claim.clone()).await,
                 false => std::future::pending().await,
             }
         };
+        let again = self.again.clone();
+        let again = again.asked(served.clone(), self.me.clone(), claim.registration.clone());
         tokio::select! {
             ended = follow(
                 || served.client.heads(),
@@ -347,6 +353,7 @@ impl Host {
             }
             why = state => Err(Error::Setup(why)),
             ended = core => Err(ended),
+            ended = again => Err(ended),
             ended = tracked(
                 self.track(&mut newest, &mut placements),
                 &mut heads,
@@ -535,7 +542,7 @@ impl Host {
             tracing::warn!(target: TARGET, event = "moves_unread", %error, "the workspace does not say which core it went back from");
             None
         });
-        let runs = adopted::runs(crate::EXECUTES, None, went_back);
+        let runs = adopted::runs(crate::EXECUTES, None, went_back, true);
         let answer = self.told(&runs).await;
         if telling::is_heard(&answer) {
             self.keeps_that_it_works();

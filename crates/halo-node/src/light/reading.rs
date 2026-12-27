@@ -5,7 +5,8 @@ use super::*;
 
 impl LightNode {
     pub async fn follow(&self, way_moves: tokio::sync::watch::Receiver<u64>) -> Result<(), String> {
-        self.following(|height| self.past(height), way_moves).await
+        self.following(|height| self.own.past(height), way_moves)
+            .await
     }
 
     pub(super) async fn following<F>(
@@ -47,7 +48,7 @@ impl LightNode {
                 program: light::NETWORK.into(),
                 rows: Vec::new(),
             };
-            if let Err(why) = self.proved(&asked).await {
+            if let Err(why) = self.proved(&self.own, &asked).await {
                 tracing::warn!(
                     target: TARGET,
                     event = "light_close_unfollowed",
@@ -126,7 +127,7 @@ impl LightNode {
             let told = proved(asked);
             async move { at_pin(told.await?, at) }
         };
-        let past = |height| self.past(height);
+        let past = |height| self.own.newer(height);
         self.bound_seeking(program, rows, at, at_the_pin, past)
             .await
     }
@@ -137,17 +138,28 @@ impl LightNode {
         rows: &[Seek],
         after: u64,
     ) -> Result<Vec<Sought>, String> {
-        let proved = |asked: Prove| async move { self.proved(&asked).await };
-        let past = |height| self.past(height);
-        self.bound_seeking(program, rows, after, proved, past).await
+        self.verified_by(&self.own, program, rows, after).await
     }
 
     async fn unverified(&self, program: &str, rows: &[Seek]) -> Result<Vec<Sought>, String> {
         let scan = |scan: Scan| async move {
-            (self.node.scan(Layer::Confirmed, program, &scan).await)
+            (self.own.node.scan(Layer::Confirmed, program, &scan).await)
                 .map_err(|error| error.to_string())
         };
         told(rows, scan).await
+    }
+
+    /// As `verified`, through another node than the halo's own.
+    pub(crate) async fn verified_by(
+        &self,
+        teller: &Teller,
+        program: &str,
+        rows: &[Seek],
+        after: u64,
+    ) -> Result<Vec<Sought>, String> {
+        let proved = |asked: Prove| async move { self.proved(teller, &asked).await };
+        let past = |height| teller.newer(height);
+        self.bound_seeking(program, rows, after, proved, past).await
     }
 
     pub(super) async fn bound_seeking<P, F, Q, G>(
@@ -303,7 +315,7 @@ impl LightNode {
             if waits {
                 before.fill(None);
                 paged = None;
-                past(accepted.block.max(self.tip())).await?;
+                past(accepted.block).await?;
             }
         }
     }
@@ -401,17 +413,19 @@ impl LightNode {
         }
     }
 
-    async fn proved(&self, asked: &Prove) -> Result<Proof, String> {
+    async fn proved(&self, teller: &Teller, asked: &Prove) -> Result<Proof, String> {
+        let node = &teller.node;
         let trust = self.trusted()?;
-        let told = (self.node.prove(asked).await)
-            .map_err(|error| format!("{}: {error}", self.node.base()))?;
+        let told =
+            (node.prove(asked).await).map_err(|error| format!("{}: {error}", node.base()))?;
         let proof = match self.accepted(&trust, asked, &told)? {
             Err(Refused::Unlinked { .. }) => {
-                let trust = (self.followed(&self.node).await)
-                    .map_err(|why| format!("{}: {why}", self.node.base()))?;
-                self.trusted_proof(&trust, asked, told)?
+                let trust =
+                    (self.followed(node).await).map_err(|why| format!("{}: {why}", node.base()))?;
+                let judged = self.accepted(&trust, asked, &told)?;
+                self.judged(teller, &trust, judged, told)?
             }
-            judged => self.judged(&trust, judged, told)?,
+            judged => self.judged(teller, &trust, judged, told)?,
         };
         if let Proof::Early(early) = &proof {
             self.proved_early(early);
@@ -445,11 +459,12 @@ impl LightNode {
 
     fn trusted_proof(&self, trust: &Trust, asked: &Prove, told: Proved) -> Result<Proof, String> {
         let judged = self.accepted(trust, asked, &told)?;
-        self.judged(trust, judged, told)
+        self.judged(&self.own, trust, judged, told)
     }
 
     fn judged(
         &self,
+        teller: &Teller,
         trust: &Trust,
         judged: Result<Accepted, Refused>,
         told: Proved,
@@ -457,10 +472,10 @@ impl LightNode {
         match judged {
             Ok(accepted) => Ok(Proof::At(Box::new((accepted, told)))),
             Err(Refused::Earlier { header, .. }) => {
-                Ok(Proof::Early(behind(trust, header, self.tip())))
+                Ok(Proof::Early(behind(trust, header, teller.tip())))
             }
             Err(refusal) => {
-                let node = self.node.base();
+                let node = teller.node.base();
                 tracing::warn!(
                     target: TARGET,
                     event = "light_proof_refused",
@@ -497,19 +512,6 @@ impl LightNode {
         Ok(Ok(accepted))
     }
 
-    async fn past(&self, height: u64) -> Result<u64, String> {
-        loop {
-            match heard_past(&self.node, height, &self.tip).await {
-                Ok(Some(head)) => return Ok(head),
-                Ok(None) => continue,
-                Err(error) => {
-                    let node = self.node.base();
-                    return Err(format!("{node} told no heads: {error}"));
-                }
-            }
-        }
-    }
-
     pub(super) fn moved(&self, moved: Trust) -> Result<(), String> {
         let mut trust = self
             .trust
@@ -530,6 +532,38 @@ impl LightNode {
             })?;
         *trust = moved;
         Ok(())
+    }
+}
+
+impl Teller {
+    pub(crate) fn of(node: Client) -> Teller {
+        Teller {
+            node,
+            tip: AtomicU64::new(0),
+        }
+    }
+
+    fn tip(&self) -> u64 {
+        self.tip.load(Ordering::Relaxed)
+    }
+
+    /// The first head past `height` that the node tells.
+    pub(crate) async fn past(&self, height: u64) -> Result<u64, String> {
+        loop {
+            match heard_past(&self.node, height, &self.tip).await {
+                Ok(Some(head)) => return Ok(head),
+                Ok(None) => continue,
+                Err(error) => {
+                    let node = self.node.base();
+                    return Err(format!("{node} told no heads: {error}"));
+                }
+            }
+        }
+    }
+
+    /// The first head past `height` and past every head the node told.
+    async fn newer(&self, height: u64) -> Result<u64, String> {
+        self.past(height.max(self.tip())).await
     }
 }
 

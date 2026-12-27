@@ -205,7 +205,7 @@ async fn says_what_it_runs<E: Context>(
         None
     });
     let decision = leaves.map(|word| word.decision);
-    let runs = adopted::runs(host::protocol::CURRENT, decision, went_back);
+    let runs = adopted::runs(host::protocol::CURRENT, decision, went_back, false);
     let key = daemon.identity.to_vec();
     let refusal = match read(daemon, Read::Runs { key }).await {
         Ok(Ok(Answer::Runs(told))) => {
@@ -384,8 +384,8 @@ mod tests {
                 stands,
             })
         };
-        let goes_on = adopted::runs(9, None, None);
-        let leaves = adopted::runs(9, Some(2), None);
+        let goes_on = adopted::runs(9, None, None, false);
+        let leaves = adopted::runs(9, Some(2), None, false);
         assert!(is_untold(None, &goes_on, None));
         assert!(!is_untold(Some(&goes_on), &goes_on, None));
         assert!(is_untold(Some(&goes_on), &leaves, word(false)));
