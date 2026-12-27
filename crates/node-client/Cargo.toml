@@ -13,6 +13,7 @@ chain-frame = { workspace = true }
 commonware-cryptography = { workspace = true }
 futures = { workspace = true }
 hex = "0.4"
+http = "1"
 keyscheme = { workspace = true }
 light = { workspace = true }
 live-wire = { workspace = true }

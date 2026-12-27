@@ -7,7 +7,7 @@ use bytes::Bytes;
 use reqwest::header::HeaderMap;
 use reqwest::{Method, StatusCode};
 
-use super::{Client, unanswered};
+use super::Client;
 use crate::wire::{Ask, Query, route};
 use crate::{Error, Result};
 
@@ -66,15 +66,25 @@ impl Client {
                 .headers(handed.headers.clone())
                 .body(body);
             let response = self.read(request, &used).await?.send().await?;
-            let refused = response.status() == StatusCode::BAD_REQUEST;
-            match refused {
-                true => Err(unanswered(
-                    StatusCode::BAD_REQUEST,
-                    &response.bytes().await?,
-                )),
-                false => Ok(response),
+            match response.status() {
+                StatusCode::BAD_REQUEST => judged(response).await,
+                _ => Ok(response),
             }
         })
         .await
     }
+}
+
+/// The node's refusal of the key that asked, where a 400 holds one, since a pass gone stale is told so
+/// and signed again. Any other 400 is the route's own answer, handed on as it came.
+async fn judged(response: reqwest::Response) -> Result<reqwest::Response> {
+    let (status, headers) = (response.status(), response.headers().clone());
+    let body = response.bytes().await?;
+    if let Ok(refusal) = abi::decode::<Refusal>(&body) {
+        return Err(Error::Refused(refusal));
+    }
+    let mut answer = http::Response::new(body);
+    *answer.status_mut() = status;
+    *answer.headers_mut() = headers;
+    Ok(answer.into())
 }

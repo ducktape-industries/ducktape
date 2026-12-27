@@ -4378,6 +4378,7 @@ dependencies = [
  "commonware-cryptography",
  "futures",
  "hex",
+ "http",
  "keyscheme",
  "light",
  "live-wire",

@@ -5,6 +5,7 @@ use abi::reason;
 use axum::extract::OriginalUri;
 use axum::extract::ws::WebSocketUpgrade;
 use axum::http::Request;
+use axum::http::header::CONTENT_TYPE;
 use axum::serve::ListenerExt as _;
 use node_client::wire::{
     Ask, Query, SessionAsk, SessionAsked, SessionRoute, SessionTold, Submit, Submitted, Told,
@@ -145,7 +146,7 @@ fn public(key: &PrivateKey) -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn a_command_reads_programs_and_blobs_as_this_computer_and_the_rest_as_itself() {
+async fn a_command_reads_programs_blobs_and_health_as_this_computer_and_the_rest_as_itself() {
     let (door, heard) = hearing().await;
     let run = PrivateKey::from_seed(7);
     let lent = Client::new(format!("{door}{}", lent(&key()))).asking_as(run.clone());
@@ -156,9 +157,11 @@ async fn a_command_reads_programs_and_blobs_as_this_computer_and_the_rest_as_its
         let asked = asked.header(READ_HEADER, hex::encode(frame_of(&run)));
         asked.body("asked").send().await.unwrap();
     }
+    let unsigned = lent.http().get(format!("{}{}", lent.base(), route::HEALTH));
+    assert_eq!(unsigned.send().await.unwrap().status(), StatusCode::OK);
     let heard = std::mem::take(&mut *heard.lock().unwrap());
-    let [(query, by, body), blobs, sections, block] = heard.as_slice() else {
-        panic!("four asks, not {}", heard.len());
+    let [(query, by, body), blobs, sections, block, health] = heard.as_slice() else {
+        panic!("five asks, not {}", heard.len());
     };
     assert_eq!((query.as_str(), by), (route::QUERY, &Some(public(&key()))));
     let Query { ask, .. } = abi::decode(body).unwrap();
@@ -178,6 +181,27 @@ async fn a_command_reads_programs_and_blobs_as_this_computer_and_the_rest_as_its
     assert_eq!(blobs, &as_heard(route::BLOBS, &key()));
     assert_eq!(sections, &as_heard(route::BLOBS_SECTIONS, &key()));
     assert_eq!(block, &as_heard(route::BLOCK, &run));
+    let by_this_computer = Some(public(&key()));
+    assert_eq!(
+        health,
+        &(route::HEALTH.to_owned(), by_this_computer, Vec::new())
+    );
+}
+
+#[tokio::test]
+async fn a_question_health_can_not_answer_is_told_why_as_the_node_said_it() {
+    const SAID: &str = r#"{"error":"since 900 is past the tip 9"}"#;
+    let json = || [(CONTENT_TYPE, "application/json")];
+    let no = move || async move { (StatusCode::BAD_REQUEST, json(), SAID) };
+    let node = Router::new()
+        .route(route::STATUS, get(|| async { abi::encode(&status()) }))
+        .route(route::HEALTH, get(no));
+    let door = served(routes(Client::new(served(node).await), &key())).await;
+    let at = format!("{door}{}{}?since=900", lent(&key()), route::HEALTH);
+    let answer = reqwest::get(at).await.unwrap();
+    assert_eq!(answer.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(answer.headers()[CONTENT_TYPE], "application/json");
+    assert_eq!(answer.text().await.unwrap(), SAID);
 }
 
 #[tokio::test]

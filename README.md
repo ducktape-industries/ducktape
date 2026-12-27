@@ -3349,9 +3349,13 @@ members names an address on the chain needs none for it:
 
 On a network that answers its own accounts and computers alone, a command that holds no key
 of an account would be answered nothing, so the run is handed the door at its lent path,
-direct or relayed: under it the door asks for a query, a scan, the program list and blobs
-as this computer, with the halo's pass and signature in place of the caller's
-(`node_client::Client::asked_for`), which is no more than any account of the network reads.
+direct or relayed: under it the door asks for a query, a scan, the program list, blobs and
+`/v1/health` as this computer, with the halo's pass and signature in place of the caller's
+(`node_client::Client::asked_for`). Health is among them because an agent that looks after a
+computer starts there, and holds no key of its own in its shell. What is asked so is no more
+than any account of the network reads, but for a member's computer under read lists: a member
+reads the node's own records whatever the lists say, so its commands read health there, which
+holds names and times and nothing a program keeps.
 Everything else under the path goes as the caller asked it. The path is a digest of
 what the halo's key signs, so it stands after a restart, and nobody but the commands
 the halo starts is told it: another program on the computer, or a page in its browser,

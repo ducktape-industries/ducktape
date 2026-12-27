@@ -1,6 +1,7 @@
 //! The node API a halo node answers the programs on its own computer, such as git: each call goes as asked
 //! over halo to its relay, at the client class, so it yields to the egress the halo node serves. Under the
-//! path only the commands the halo runs are told, what a program or a blob holds is asked as this computer.
+//! path only the commands the halo runs are told, what a program or a blob holds and the node's health are
+//! asked as this computer.
 #[cfg(test)]
 mod tests;
 pub(crate) mod way;
@@ -28,7 +29,7 @@ use tokio_tungstenite::tungstenite;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 const LENT: &[u8] = b"ducktape:halo-lent-reads";
-const ASKED_AS_THIS_COMPUTER: [&str; 10] = [
+const ASKED_AS_THIS_COMPUTER: [&str; 11] = [
     route::QUERY,
     route::SCAN,
     route::PROGRAMS,
@@ -39,6 +40,7 @@ const ASKED_AS_THIS_COMPUTER: [&str; 10] = [
     route::BLOBS_SECTIONS,
     route::BLOBS_SIZES,
     route::BLOBS_ZSTD,
+    route::HEALTH,
 ];
 
 struct Attached {
