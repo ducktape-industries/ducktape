@@ -12,7 +12,7 @@ use crate::attached::way::{Network, Way};
 
 use super::ask::KeptAsk;
 use super::backend::{self, Wrapping};
-use super::cache::{Cache, Ended, Lease, Leasing, Released, Unadded, removed};
+use super::cache::{Cache, Lease, Leasing, Released, Unadded, removed};
 use super::decide::{self, End, Ending, Outcome, Unsaid};
 use super::end::KeptEnd;
 use super::handed::{self, Handed};
@@ -139,7 +139,29 @@ async fn over(
 ) {
     let named = handed::named(finished.as_ref().ok());
     recorded_and_told(asked, heard, stop, finished).await;
+    settled(asked.cache.clone()).await;
     handed.released(&asked.talk, &named).await;
+}
+
+async fn settled(cache: Option<Arc<Cache>>) {
+    let Some(cache) = cache else {
+        return;
+    };
+    match backend::blocking(move || cache.settle()).await {
+        Ok(0) => {}
+        Ok(lines) => tracing::info!(
+            target: super::TARGET,
+            event = "cache_lines_emptied",
+            lines,
+            "lines emptied to leave the disk room to build an ended run's line again"
+        ),
+        Err(error) => tracing::warn!(
+            target: super::TARGET,
+            event = "cache_unsettled",
+            %error,
+            "the disk may lack the room to build an ended run's line again"
+        ),
+    }
 }
 
 async fn kept_on(
@@ -359,12 +381,12 @@ fn released_unpassed(cache: &Cache, leases: Vec<Lease>) {
     }
 }
 
-fn cached(line: &str, released: Result<Ended, String>) -> String {
-    let ended = match released {
-        Ok(ended) => ended,
+fn cached(line: &str, released: Result<Released, String>) -> String {
+    let released = match released {
+        Ok(released) => released,
         Err(error) => return format!("the cache did not take line {line}: {error}"),
     };
-    let said = match ended.released {
+    match released {
         Released::Added(layer) => {
             format!("the cache keeps this run's line {line} as its layer {layer:016x}")
         }
@@ -383,12 +405,6 @@ fn cached(line: &str, released: Result<Ended, String>) -> String {
             format!(
                 "the cache keeps nothing of line {line}: the run left in it what a clone cannot carry (a socket, FIFO or device, or a file or folder its owner cannot read)"
             )
-        }
-    };
-    match ended.emptied {
-        0 => said,
-        lines => {
-            format!("{said}; lines emptied to leave the disk room to build this one again: {lines}")
         }
     }
 }

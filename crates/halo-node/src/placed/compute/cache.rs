@@ -7,7 +7,7 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 use serde::{Deserialize, Serialize};
@@ -24,6 +24,7 @@ const UPPER: &str = "upper";
 const SEAT: &str = "seat";
 const SEAT_CACHE: &str = "cache";
 const PROBE: &str = "probe";
+const FILES_AT_ONCE: usize = 8;
 
 type Cloner = fn(&Path, &Path) -> io::Result<()>;
 
@@ -37,6 +38,15 @@ pub struct Cache {
     runs_leased: AtomicU64,
     builds_from_nothing: Mutex<BuildsFromNothing>,
     making_room: Mutex<()>,
+    leaving: Mutex<Leaving>,
+    removing: Mutex<()>,
+}
+
+/// What ended runs left for `settle`: folders no line and no run holds any more, and the lines whose run ended.
+#[derive(Default)]
+struct Leaving {
+    folders: Vec<PathBuf>,
+    lines: BTreeSet<LineKey>,
 }
 
 type BuildsFromNothing = BTreeMap<PathBuf, LineKey>;
@@ -150,15 +160,16 @@ pub enum Unadded {
     Uncloneable,
 }
 
-pub struct Ended {
-    pub released: Released,
-    /// How many lines emptied so the disk keeps room for the run's line to build again.
-    pub emptied: usize,
-}
-
 enum Take {
     Add(u64),
     Skip(Unadded),
+}
+
+/// The disk at one moment: the room asked of it, the room free, and how much of that other runs have still to write.
+struct Weight {
+    need: u64,
+    free: u64,
+    left_to_build: u64,
 }
 
 struct Room {
@@ -440,6 +451,8 @@ impl Cache {
             runs_leased: AtomicU64::new(leased_before),
             builds_from_nothing: Mutex::new(builds_from_nothing),
             making_room: Mutex::default(),
+            leaving: Mutex::default(),
+            removing: Mutex::default(),
         })
     }
 
@@ -561,16 +574,7 @@ impl Cache {
         })
     }
 
-    pub fn release(&self, lease: Lease, passed: bool) -> Result<Ended, String> {
-        self.released(lease, passed, || free_on_disk(&self.root))
-    }
-
-    fn released(
-        &self,
-        lease: Lease,
-        passed: bool,
-        free: impl FnOnce() -> Result<u64, String>,
-    ) -> Result<Ended, String> {
+    pub fn release(&self, lease: Lease, passed: bool) -> Result<Released, String> {
         let line = self.line(&lease.line)?;
         let cache = &lease.cache;
         self.builds_from_nothing()?.remove(cache);
@@ -609,20 +613,54 @@ impl Cache {
             (Lent::Own | Lent::Beside, _) => Ok(()),
         };
         held.unleased();
-        let to_build_again = match held.leases {
-            0 => (held.manifest.own_record())
-                .map(|record| record.saturating_add(self.copied_first(&held))),
-            _ => None,
-        };
         drop(held);
         to_remove.push(lease.run);
-        all_removed(&to_remove)?;
+        let mut leaving = self.leaving()?;
+        leaving.folders.extend(to_remove);
+        leaving.lines.insert(lease.line);
+        drop(leaving);
         returned?;
-        let emptied = match to_build_again {
-            Some(need) => self.room_made(|| Ok(need), free)?,
-            None => 0,
-        };
-        released.map(|released| Ended { released, emptied })
+        released
+    }
+
+    pub fn settle(&self) -> Result<usize, String> {
+        self.settled(|| free_on_disk(&self.root))
+    }
+
+    fn settled(&self, free: impl Fn() -> Result<u64, String>) -> Result<usize, String> {
+        self.left_removed()?;
+        let ended = std::mem::take(&mut self.leaving()?.lines);
+        self.room_made(|| self.most_to_build_again(&ended), free)
+    }
+
+    fn most_to_build_again(&self, ended: &BTreeSet<LineKey>) -> Result<u64, String> {
+        let mut most = 0;
+        for key in ended {
+            let line = self.line(key)?;
+            let held = line.lock().map_err(poisoned)?;
+            let record = (held.manifest.own_record()).filter(|_| held.leases == 0);
+            let need = record.map(|record| record.saturating_add(self.copied_first(&held)));
+            most = u64::max(most, need.unwrap_or_default());
+        }
+        Ok(most)
+    }
+
+    fn leaving(&self) -> Result<MutexGuard<'_, Leaving>, String> {
+        self.leaving.lock().map_err(poisoned)
+    }
+
+    fn left_removed(&self) -> Result<(), String> {
+        let _one_at_a_time = self.removing.lock().map_err(poisoned)?;
+        let left = std::mem::take(&mut self.leaving()?.folders);
+        for error in left.iter().filter_map(|folder| removed(folder).err()) {
+            tracing::warn!(
+                target: super::TARGET,
+                event = "cache_folder_unremoved",
+                %error,
+                "what an ended run left stays on the disk until this halo starts again"
+            );
+        }
+        Ok(())
     }
 
     fn weighed(&self) -> Result<Vec<Weighed>, String> {
@@ -667,44 +705,57 @@ impl Cache {
     fn room_for_a_copy(
         &self,
         line: &Mutex<Line>,
-        free: impl FnOnce() -> Result<u64, String>,
+        free: impl Fn() -> Result<u64, String>,
     ) -> Result<Room, String> {
-        let layer = line.lock().map_err(poisoned)?.layered_bytes();
-        let building = self.left_to_build()?;
-        let need = match layer {
-            0 => 0,
-            layer => layer.saturating_add(building),
-        };
-        let room = self.lines_emptied_for(need, free()?)?;
-        Ok(Room {
-            free: room.free.saturating_sub(building),
-            ..room
+        self.lines_emptied_for(|| {
+            let layer = line.lock().map_err(poisoned)?.layered_bytes();
+            let left_to_build = self.left_to_build()?;
+            let need = match layer {
+                0 => 0,
+                layer => layer.saturating_add(left_to_build),
+            };
+            Ok(Weight {
+                need,
+                free: free()?,
+                left_to_build,
+            })
         })
     }
 
     fn room_made(
         &self,
-        need: impl FnOnce() -> Result<u64, String>,
-        free: impl FnOnce() -> Result<u64, String>,
+        need: impl Fn() -> Result<u64, String>,
+        free: impl Fn() -> Result<u64, String>,
     ) -> Result<usize, String> {
         let _one_at_a_time = self.making_room.lock().map_err(poisoned)?;
-        let room = self.lines_emptied_for(need()?, free()?)?;
+        let room = self.lines_emptied_for(|| {
+            Ok(Weight {
+                need: need()?,
+                free: free()?,
+                left_to_build: 0,
+            })
+        })?;
         Ok(room.emptied)
     }
 
-    fn lines_emptied_for(&self, need: u64, free: u64) -> Result<Room, String> {
+    fn lines_emptied_for(
+        &self,
+        weigh: impl Fn() -> Result<Weight, String>,
+    ) -> Result<Room, String> {
+        let mut weight = weigh()?;
+        let is_short = weight.free < weight.need;
+        if is_short {
+            self.left_removed()?;
+            weight = weigh()?;
+        }
         let mut to_remove = Vec::new();
-        let room = self.lines_emptied(need, free, &mut to_remove);
+        let room = self.lines_emptied(weight, &mut to_remove);
         all_removed(&to_remove)?;
         room
     }
 
-    fn lines_emptied(
-        &self,
-        need: u64,
-        mut free: u64,
-        to_remove: &mut Vec<PathBuf>,
-    ) -> Result<Room, String> {
+    fn lines_emptied(&self, weight: Weight, to_remove: &mut Vec<PathBuf>) -> Result<Room, String> {
+        let Weight { need, mut free, .. } = weight;
         let mut lines = self.weighed()?;
         let largest = largest_build(&lines);
         lines.sort_by_key(|line| (Reverse(line.builds(largest)), line.manifest.last_leased));
@@ -726,7 +777,7 @@ impl Cache {
             lines_emptied += 1;
         }
         Ok(Room {
-            free,
+            free: free.saturating_sub(weight.left_to_build),
             emptied: lines_emptied,
         })
     }
@@ -850,7 +901,7 @@ fn clonefile(from: &Path, into: &Path) -> io::Result<()> {
     }
 }
 
-type FileClone = dyn Fn(&fs::File, &fs::File) -> io::Result<()>;
+type FileClone = dyn Fn(&fs::File, &fs::File) -> io::Result<()> + Sync;
 
 #[cfg(not(target_os = "macos"))]
 fn clonefile(from: &Path, into: &Path) -> io::Result<()> {
@@ -865,26 +916,56 @@ fn copied(from: &Path, into: &Path) -> io::Result<()> {
     })
 }
 
+#[derive(Default)]
+struct Walk {
+    folders: Vec<(PathBuf, fs::Metadata)>,
+    files: Vec<(PathBuf, PathBuf)>,
+}
+
 fn walked(from: &Path, into: &Path, file: &FileClone) -> io::Result<()> {
+    let mut walk = Walk::default();
+    folders_made(from, into, &mut walk)?;
+    let next = AtomicUsize::new(0);
+    let carry = || -> io::Result<()> {
+        while let Some((source, target)) = walk.files.get(next.fetch_add(1, Ordering::Relaxed)) {
+            carried(source, target, file)?;
+        }
+        Ok(())
+    };
+    std::thread::scope(|threads| {
+        let going: Vec<_> = (0..FILES_AT_ONCE).map(|_| threads.spawn(carry)).collect();
+        let ended = going.into_iter().map(|thread| {
+            (thread.join()).unwrap_or_else(|_| Err(io::Error::other("a clone of a file panicked")))
+        });
+        ended.collect::<io::Result<()>>()
+    })?;
+    for (folder, meta) in walk.folders.iter().rev() {
+        let dir = fs::File::open(folder)?;
+        dir.set_times(times_of(meta)?)?;
+        dir.set_permissions(meta.permissions())?;
+    }
+    Ok(())
+}
+
+fn folders_made(from: &Path, into: &Path, walk: &mut Walk) -> io::Result<()> {
     let meta = fs::symlink_metadata(from)?;
     fs::create_dir(into)?;
+    walk.folders.push((into.to_path_buf(), meta));
     for entry in fs::read_dir(from)? {
         let entry = entry?;
         let (source, target) = (entry.path(), into.join(entry.file_name()));
         let kind = entry.file_type()?;
         match (kind.is_dir(), kind.is_symlink(), kind.is_file()) {
-            (true, _, _) => walked(&source, &target, file)?,
+            (true, _, _) => folders_made(&source, &target, walk)?,
             (_, true, _) => std::os::unix::fs::symlink(fs::read_link(&source)?, &target)?,
-            (_, _, true) => carried(&source, &target, file)?,
+            (_, _, true) => walk.files.push((source, target)),
             _ => {
                 let what = format!("{} is no file, folder or link", source.display());
                 return Err(io::Error::other(what));
             }
         }
     }
-    let dir = fs::File::open(into)?;
-    dir.set_times(times_of(&meta)?)?;
-    dir.set_permissions(meta.permissions())
+    Ok(())
 }
 
 fn carried(from: &Path, into: &Path, file: &FileClone) -> io::Result<()> {

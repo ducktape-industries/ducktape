@@ -3322,7 +3322,8 @@ from a copy-on-write clone of that layer (`FICLONE` on Linux, on a filesystem
 with reflinks such as btrfs or XFS; APFS `clonefile` on macOS), or from a plain
 copy of it where the filesystem makes no such clone, such as ext4, which costs
 each run the time and room of the whole layer; opening the cache tries a clone
-and settles which. Either is a plain folder, in which a build renames, links and records absolute
+and settles which. Its files go eight at once, since on a busy btrfs disk a clone
+is a wait and hardly any work. Either is a plain folder, in which a build renames, links and records absolute
 paths as anywhere. Every writer sees the same path, and so does the rest of the
 run's tree, so a path a build records into the cache that names its `work`, its
 `out` or its `tmp` names the same place in the line's next run. On Linux each
@@ -3350,7 +3351,10 @@ leave absolute paths valid for the next writer. When a run passes and writes its
 line's layer and the one before goes; the folder of a failed run, or of one
 whose `writes` is false, is dropped, and so is one holding what a clone cannot
 carry (a socket, FIFO or device, or a file or folder its owner cannot read),
-which the run's log says. Each line's
+which the run's log says. The run's end is told before any of these folders is removed,
+since that takes minutes on a busy disk and nobody waits for it: they go right after,
+and a halo that starts again clears what was left. Only a run short of room waits for
+them to go, before any line empties for it. Each line's
 manifest records the bytes its last build from nothing left, counted in the
 run's own folder and never by the disk's free space, which every other run moves
 too. A run that builds from nothing (no layer on its line) starts only once the
@@ -3384,8 +3388,8 @@ restart, so the line just written goes last and then builds cold. No line a run
 holds empties: where runs clone, its run shares the layer's bytes, which
 removing the layer would not free, and where they copy, a run that holds the line
 may not have copied it yet. The run's log says how many
-lines emptied before it began, and ends with what the cache kept of it and how
-many emptied then. A toolchain's `env` points a tool's cache into it, as
+lines emptied before it began, and ends with what the cache kept of it; how
+many emptied after its end the halo's log says. A toolchain's `env` points a tool's cache into it, as
 `CARGO_HOME=${CACHE}/cargo` (a run whose toolchain folder holds no `env` says
 so in its log, since its tools then keep nothing), and the rust toolchain's `target-used` keeps a run's
 cargo target dir to exactly the units its build used (`ops/README.md`, Build
