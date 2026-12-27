@@ -1,7 +1,6 @@
 //! What compiling left, kept on disk: under a root, one folder per engine named by its fingerprint,
-//! and in it, named by the code and the sha256 of the wasm compiled for it, the image with its own
-//! digest beside it, or that the compiler refused the code. A note beside them says which wasm the
-//! code was rewritten to. An image that is not its digest's is compiled again, never run.
+//! and in it each code's image or refusal, with a note of the wasm it was compiled from and of the
+//! native stack its runs need. What is not its own digest's is made again, never read.
 use std::collections::BTreeSet;
 use std::fs;
 use std::hash::{Hash, Hasher};
@@ -12,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use sha2::{Digest, Sha256};
 use wasmtime::{Engine, Module};
 
-use crate::compile;
+use crate::{Measured, Source};
 
 pub(crate) const UNREAD: &str = "unread";
 const PART: &str = ".part";
@@ -39,6 +38,13 @@ impl Kept {
             Kept::Refused => Some(None),
         }
     }
+}
+
+/// What a note says is kept of a code, and the native stack its runs need.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Known {
+    pub(crate) kept: Kept,
+    pub(crate) stack: usize,
 }
 
 pub(crate) fn engine_name(engine: &Engine) -> String {
@@ -76,32 +82,50 @@ impl Place<'_> {
         format!("{}.{}{REWRITTEN}", self.code, self.rewriting)
     }
 
-    pub(crate) fn known(&self) -> Option<Kept> {
+    pub(crate) fn known(&self) -> Option<Known> {
         let note = self.folder().join(self.note_name());
-        let rewritten = fs::read_to_string(note).ok()?;
-        match rewritten == UNREAD {
-            true => Some(Kept::Refused),
-            false => self.held(&rewritten),
+        let note = fs::read_to_string(note).ok()?;
+        let (said, sum) = note.rsplit_once(' ')?;
+        let intact = digest(said.as_bytes()) == sum;
+        if !intact {
+            return None;
         }
+        let (rewritten, stack) = said.split_once(' ')?;
+        let kept = match rewritten == UNREAD {
+            true => Kept::Refused,
+            false => self.held(rewritten)?,
+        };
+        let stack = stack.parse().ok()?;
+        Some(Known { kept, stack })
     }
 
-    pub(crate) fn known_module(&self, engine: &Engine) -> Option<Option<Module>> {
-        self.known()?.module(engine)
+    pub(crate) fn known_module(&self, engine: &Engine) -> Option<Option<Measured>> {
+        let Known { kept, stack } = self.known()?;
+        let module = kept.module(engine)?;
+        Some(module.map(|module| Measured { module, stack }))
     }
 
-    pub(crate) fn module(&self, engine: &Engine, wasm: &[u8]) -> Option<Module> {
-        let rewritten = digest(wasm);
+    pub(crate) fn made(
+        &self,
+        engine: &Engine,
+        source: &Source<'_>,
+        compile: impl FnOnce(&Engine, &[u8]) -> wasmtime::Result<Vec<u8>>,
+    ) -> (Option<Measured>, io::Result<()>) {
+        let rewritten = digest(&source.wasm);
         let read = || self.held(&rewritten)?.module(engine);
-        if let Some(kept) = read() {
-            self.warn_unkept(self.note(&rewritten));
-            return kept;
-        }
-        let made = compile::image(engine, wasm);
-        self.warn_unkept(self.keep(&rewritten, &made));
-        let module =
-            read().unwrap_or_else(|| unsafe { Module::deserialize(engine, made.ok()?) }.ok());
-        compile::give_back();
-        module
+        let (module, kept) = match read() {
+            Some(module) => (module, Ok(())),
+            None => {
+                let made = compile(engine, &source.wasm);
+                let kept = self.keep(&rewritten, &made);
+                let unkept = || unsafe { Module::deserialize(engine, made.ok()?) }.ok();
+                (read().unwrap_or_else(unkept), kept)
+            }
+        };
+        let made = module.map(|module| source.measured(module));
+        let stack = made.as_ref().map_or(0, |made| made.stack);
+        let noted = kept.and_then(|()| self.note(&rewritten, stack));
+        (made, noted)
     }
 
     pub(crate) fn held(&self, digest: &str) -> Option<Kept> {
@@ -117,7 +141,7 @@ impl Place<'_> {
         intact.then_some(Kept::Image(path))
     }
 
-    pub(crate) fn keep(&self, digest: &str, made: &wasmtime::Result<Vec<u8>>) -> io::Result<()> {
+    fn keep(&self, digest: &str, made: &wasmtime::Result<Vec<u8>>) -> io::Result<()> {
         let folder = self.folder();
         fs::create_dir_all(&folder)?;
         let name = self.image_name(digest);
@@ -132,15 +156,17 @@ impl Place<'_> {
                 replace(&folder, &format!("{name}{REFUSED}"), refusal.as_bytes())?;
             }
         }
-        self.note(digest)
+        Ok(())
     }
 
-    pub(crate) fn note(&self, digest: &str) -> io::Result<()> {
+    pub(crate) fn note(&self, rewritten: &str, stack: usize) -> io::Result<()> {
         let folder = self.folder();
         fs::create_dir_all(&folder)?;
         let note = self.note_name();
-        replace(&folder, &note, digest.as_bytes())?;
-        let name = self.image_name(digest);
+        let said = format!("{rewritten} {stack}");
+        let sum = digest(said.as_bytes());
+        replace(&folder, &note, format!("{said} {sum}").as_bytes())?;
+        let name = self.image_name(rewritten);
         let kept = [
             note,
             format!("{name}{SUM}"),
@@ -271,6 +297,7 @@ mod tests {
     use wasmtime::Config;
 
     use super::*;
+    use crate::compile;
 
     const ONE_EMPTY_FUNCTION: [u8; 24] = [
         0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60, 0x00, 0x00, 0x03,
@@ -308,8 +335,28 @@ mod tests {
         }
     }
 
+    fn source(wasm: &[u8]) -> Source<'_> {
+        Source {
+            wasm: wasm.into(),
+            charges: None,
+        }
+    }
+
+    fn made(place: &Place<'_>, engine: &Engine, wasm: &[u8]) -> Option<Module> {
+        let (made, _) = place.made(engine, &source(wasm), compile::image);
+        made.map(|made| made.module)
+    }
+
     fn load(engine: &Engine, root: &Path, code: &str) -> Option<Module> {
-        place(root, &engine_name(engine), code).module(engine, &ONE_EMPTY_FUNCTION)
+        made(
+            &place(root, &engine_name(engine), code),
+            engine,
+            &ONE_EMPTY_FUNCTION,
+        )
+    }
+
+    fn known(place: &Place<'_>) -> Option<Kept> {
+        place.known().map(|known| known.kept)
     }
 
     #[test]
@@ -350,12 +397,12 @@ mod tests {
         assert_eq!(before.known(), None);
         load(&engine, root.path(), "aa").unwrap();
         let path = root.path().join(&name).join(kept_name("aa"));
-        assert_eq!(before.known(), Some(Kept::Image(path.clone())));
+        assert_eq!(known(&before), Some(Kept::Image(path.clone())));
         assert_eq!(after.known(), None);
         let written = fs::metadata(&path).unwrap().modified().unwrap();
-        after.module(&engine, &ONE_EMPTY_FUNCTION).unwrap();
+        made(&after, &engine, &ONE_EMPTY_FUNCTION).unwrap();
         assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), written);
-        assert_eq!(after.known(), Some(Kept::Image(path)));
+        assert_eq!(known(&after), Some(Kept::Image(path)));
         assert_eq!(before.known(), None);
     }
 
@@ -379,11 +426,26 @@ mod tests {
     }
 
     #[test]
+    fn a_note_keeps_the_stack_a_codes_runs_need_and_one_with_another_digit_is_not_read() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = Engine::default();
+        let name = engine_name(&engine);
+        let place = place(root.path(), &name, "aa");
+        load(&engine, root.path(), "aa").unwrap();
+        place.note(&digest(&ONE_EMPTY_FUNCTION), 1234).unwrap();
+        assert_eq!(place.known().unwrap().stack, 1234);
+        let note = place.folder().join(place.note_name());
+        let said = fs::read_to_string(&note).unwrap();
+        fs::write(&note, said.replace(" 1234 ", " 1235 ")).unwrap();
+        assert_eq!(place.known(), None);
+    }
+
+    #[test]
     fn a_code_no_rewriting_reads_is_known_as_refused() {
         let root = tempfile::tempdir().unwrap();
         let place = place(root.path(), "engine", "aa");
-        place.note(UNREAD).unwrap();
-        assert_eq!(place.known(), Some(Kept::Refused));
+        place.note(UNREAD, 0).unwrap();
+        assert_eq!(known(&place), Some(Kept::Refused));
         assert_eq!(names(&place.folder()), [place.note_name()]);
     }
 
@@ -458,7 +520,7 @@ mod tests {
         let name = engine_name(&engine);
         let wasm = b"not a module";
         let place = place(root.path(), &name, "aa");
-        assert!(place.module(&engine, wasm).is_none());
+        assert!(made(&place, &engine, wasm).is_none());
         let refusal = format!("aa.{}{REFUSED}", digest(wasm));
         let folder = root.path().join(&name);
         assert_eq!(names(&folder), vec![refusal.clone(), place.note_name()]);
@@ -466,9 +528,9 @@ mod tests {
             .unwrap()
             .modified()
             .unwrap();
-        assert!(place.module(&engine, wasm).is_none());
+        assert!(made(&place, &engine, wasm).is_none());
         assert_eq!(place.held(&digest(wasm)), Some(Kept::Refused));
-        assert_eq!(place.known(), Some(Kept::Refused));
+        assert_eq!(known(&place), Some(Kept::Refused));
         let again = fs::metadata(folder.join(&refusal)).unwrap();
         assert_eq!(again.modified().unwrap(), written);
         sweep(

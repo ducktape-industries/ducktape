@@ -267,10 +267,12 @@ the new validators' signatures do. The programs role is told again at each block
 that changes those rows. A role given to a program that waits stays with the one
 that fills it, which runs on for that long even where the roster names it no
 more. A code nobody can finish is one nobody signs: it never lands and stops
-nothing. Code some program runs in the block it would land in needs no signature,
-nor does the code its program ran just before. That is settled in that block and no
-earlier, since what runs may have changed by then, so the nodes prepare and sign
-every code a change waits to bring, one that runs already with the rest.
+nothing. Nor does a node sign a code whose runs need a deeper native stack than
+the 256 MiB each counted run has (`frames.rs`, below). Code some program runs in
+the block it would land in needs no signature, nor does the code its program ran
+just before. That is settled in that block and no earlier, since what runs may
+have changed by then, so the nodes prepare and sign every code a change waits to
+bring, one that runs already with the rest.
 
 A programs program that refuses the question asked of no code at all does not
 know it, and that alone takes code in with no signature, so a network can still
@@ -4689,11 +4691,13 @@ in a folder named by the fingerprint of the wasmtime engine that compiled it
 (`Engine::precompile_compatibility_hash`), as a file named by the code's blob id
 and the sha256 of the wasm it compiled, with its own sha256 beside it in a
 `.sum` file. An engine that counts a run's depth compiles the code rewritten, so
-a `.rewritten` file beside them says which wasm that was, by its sha256. It is
-named by the source of the rewriting (`crates/kernel/runtime/src/depth.rs`) and
-the exact releases of the crates that do it, and by nothing else, so a build that
-rewrites a code differently reads none of an earlier one's and any other build
-reads them all. A start finds the module by that note
+a `.rewritten` file beside them says which wasm that was, by its sha256, and how
+much native stack its runs need, with its own sha256. It is named by the source
+of the rewriting (`crates/kernel/runtime/src/depth.rs`) and of the measuring
+(`frames.rs` beside it) and the exact releases of the crates that rewrite, and by
+nothing else. A build that rewrites or measures a code differently reads none of
+an earlier one's and writes its own, compiling only wasm no module is kept of,
+and any other build reads them all. A start finds the module by that note
 and maps it: it neither reads nor rewrites the code, and only a code the node has
 not run before compiles. A start loads the codes the programs run and those they ran just before
 together, each on each engine beside the others, as many at once as the computer has cores.
@@ -4732,6 +4736,22 @@ names. While the node runs, the preparing worker removes the modules of such a c
 each time the programs program moves, so a node that stays up keeps what its
 programs run, what they ran just before and what waits, however many changes
 landed.
+
+How deep a run may go is the count's to say, never the computer's: nodes whose
+compilers lay out a function's frame differently must all end a run at the same
+call. So the native stack has to hold whatever the count admits, and how much that
+is depends on the compiler, so it is measured and not assumed. `frames.rs`
+(`crates/kernel/runtime/src/`) reads each compiled function's frame from the check
+the function opens with, on the two processors a node runs on. A run needs the
+frames that its 65,536 units can pay for, at the worst rate its module has, and
+the largest frame once more, since a frame stands before it is charged. A counted
+run has 256 MiB. A module that needs more runs on an engine of the same settings
+with as much as it needs, so its runs end where they do on every other node; that
+costs addresses, and memory only once a run descends so far. The validators don't
+sign such a code, so no account's code takes more of a node's memory than any
+other. A function whose opening does not read, and a stack the system does not
+give (`stacks.rs`), end the node: a run's verdict never says what one computer
+lacked.
 
 Every engine compiles with `native_unwind_info(false)`. A process keeps the
 native unwind info of all its compiled functions in one table under one lock,

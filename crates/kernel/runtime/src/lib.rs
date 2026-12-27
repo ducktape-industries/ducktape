@@ -1,5 +1,6 @@
 mod compile;
 mod depth;
+mod frames;
 pub mod heap;
 mod image;
 mod kept;
@@ -18,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use abi::{HostOp, HostReply, Invocation, ProgramReply};
 use borsh::{BorshDeserialize, BorshSerialize};
-use depth::Bulk;
+use depth::{Bulk, Charges, Counted};
 use futures::future::{Either, select};
 use tokio::sync::{OnceCell, mpsc, oneshot};
 use wasmtime::{
@@ -177,6 +178,37 @@ impl Rules {
     }
 }
 
+/// The wasm an engine compiles for a code, and what each of its functions charges if it counts.
+struct Source<'b> {
+    wasm: Cow<'b, [u8]>,
+    charges: Option<Charges>,
+}
+
+impl Source<'_> {
+    fn measured(&self, module: Module) -> Measured {
+        let stack = match &self.charges {
+            Some(charges) => frames::stack_needed(&module, charges),
+            None => 0,
+        };
+        Measured { module, stack }
+    }
+}
+
+/// A module, and the native stack its runs need for their count to end them first; none where
+/// nothing counts.
+struct Measured {
+    module: Module,
+    stack: usize,
+}
+
+/// What is kept of a code for an engine: its runs fit the stack each counted run has, or they need
+/// a deeper one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Prepared {
+    Fits,
+    TooDeep,
+}
+
 const COUNTED_NATIVE_STACK: usize = 256 << 20;
 const HOST_HEADROOM: usize = (2 << 20) - (512 << 10);
 
@@ -319,8 +351,7 @@ impl Runtime {
             .wasm_custom_page_sizes(false)
             .wasm_stack_switching(false)
             .wasm_branch_hinting(false)
-            .wasm_component_model(false)
-            .with_host_stack(Arc::new(stacks::Stacks::default()));
+            .wasm_component_model(false);
         match ending {
             Ending::Never => {
                 config.wasm_backtrace_max_frames(None);
@@ -329,13 +360,16 @@ impl Runtime {
                 config.epoch_interruption(true);
             }
         }
+        let stacks = stacks::Stacks::default();
         match rules {
-            Rules::Native => {}
+            Rules::Native => {
+                config.with_host_stack(Arc::new(stacks));
+            }
             Rules::Counted | Rules::Bounded => {
                 config
                     .cranelift_opt_level(OptLevel::None)
-                    .max_wasm_stack(COUNTED_NATIVE_STACK)
-                    .async_stack_size(COUNTED_NATIVE_STACK + HOST_HEADROOM);
+                    .with_host_stack(Arc::new(stacks::Assured(stacks)));
+                reserve(&mut config, COUNTED_NATIVE_STACK);
             }
         }
         let engine = Engine::new(&config).expect("a fixed wasmtime configuration");
@@ -362,9 +396,9 @@ impl Runtime {
     }
 
     pub fn load_as(&self, bytes: &[u8], side: Side) -> Result<Code, Fault> {
-        let wasm = self.compiled_wasm(bytes)?;
-        let module = compile::module(&self.engine, &wasm).map_err(load(NOT_A_MODULE))?;
-        Ok(self.code(module, side))
+        let source = self.source(bytes)?;
+        let module = compile::module(&self.engine, &source.wasm).map_err(load(NOT_A_MODULE))?;
+        Ok(self.code(self.on_its_stack(source.measured(module)), side))
     }
 
     pub fn load_kept(
@@ -378,11 +412,14 @@ impl Runtime {
             return kept;
         }
         let place = self.place(root, code);
-        let Ok(wasm) = self.compiled_wasm(bytes) else {
-            place.warn_unkept(place.note(kept::UNREAD));
+        let Ok(source) = self.source(bytes) else {
+            place.warn_unkept(place.note(kept::UNREAD, 0));
             return self.loaded(None, side, code);
         };
-        self.loaded(place.module(&self.engine, &wasm), side, code)
+        let (made, kept) = place.made(&self.engine, &source, compile::image);
+        place.warn_unkept(kept);
+        compile::give_back();
+        self.loaded(made, side, code)
     }
 
     pub fn kept(&self, side: Side, root: &Path, code: &str) -> Option<Result<Code, Fault>> {
@@ -390,10 +427,27 @@ impl Runtime {
         Some(self.loaded(module, side, code))
     }
 
-    fn loaded(&self, module: Option<Module>, side: Side, code: &str) -> Result<Code, Fault> {
-        let module = module.ok_or_else(|| Fault::Load(NOT_A_MODULE.into()))?;
+    fn loaded(&self, made: Option<Measured>, side: Side, code: &str) -> Result<Code, Fault> {
+        let made = made.ok_or_else(|| Fault::Load(NOT_A_MODULE.into()))?;
+        let module = self.on_its_stack(made);
         perf::note(&module, &self.perf_name(code));
         Ok(self.code(module, side))
+    }
+
+    fn on_its_stack(&self, Measured { module, stack }: Measured) -> Module {
+        if self.gives(stack) {
+            return module;
+        }
+        let mut config = self.engine.config().clone();
+        reserve(&mut config, stack);
+        let engine = Engine::new(&config).expect("a fixed wasmtime configuration");
+        let image = module.serialize().expect("a loaded module serializes");
+        unsafe { Module::deserialize(&engine, image) }
+            .expect("an engine of the same settings loads the module")
+    }
+
+    fn gives(&self, stack: usize) -> bool {
+        stack <= self.engine.get_max_wasm_stack()
     }
 
     fn place<'a>(&'a self, root: &'a Path, code: &'a str) -> kept::Place<'a> {
@@ -410,19 +464,19 @@ impl Runtime {
         if place.known().is_some() {
             return Ok(());
         }
-        let Ok(wasm) = self.compiled_wasm(bytes) else {
-            return place.note(kept::UNREAD);
+        let Ok(source) = self.source(bytes) else {
+            return place.note(kept::UNREAD, 0);
         };
-        let rewritten = kept::digest(&wasm);
-        if place.held(&rewritten).is_some() {
-            return place.note(&rewritten);
-        }
-        let made = compile::image_on_one_thread(&self.engine, &wasm);
-        place.keep(&rewritten, &made)
+        let (_, kept) = place.made(&self.engine, &source, compile::image_on_one_thread);
+        kept
     }
 
-    fn holds_image(&self, root: &Path, code: &str) -> bool {
-        self.place(root, code).known().is_some()
+    fn prepared(&self, root: &Path, code: &str) -> Option<Prepared> {
+        let known = self.place(root, code).known()?;
+        Some(match self.gives(known.stack) {
+            true => Prepared::Fits,
+            false => Prepared::TooDeep,
+        })
     }
 
     fn perf_name(&self, code: &str) -> String {
@@ -454,17 +508,23 @@ impl Runtime {
         kept::remove(root, codes).unwrap_or_else(|error| warn_unswept(root, &error));
     }
 
-    fn compiled_wasm<'b>(&self, bytes: &'b [u8]) -> Result<Cow<'b, [u8]>, Fault> {
+    fn source<'b>(&self, bytes: &'b [u8]) -> Result<Source<'b>, Fault> {
         let Some(bulk) = self.rules.bulk() else {
-            return Ok(Cow::Borrowed(bytes));
+            return Ok(Source {
+                wasm: Cow::Borrowed(bytes),
+                charges: None,
+            });
         };
-        depth::counted(bytes, bulk)
-            .map(Cow::Owned)
-            .map_err(|_| Fault::Load(NOT_A_MODULE.into()))
+        let Counted { wasm, charges } =
+            depth::counted(bytes, bulk).map_err(|_| Fault::Load(NOT_A_MODULE.into()))?;
+        Ok(Source {
+            wasm: Cow::Owned(wasm),
+            charges: Some(charges),
+        })
     }
 
     fn code(&self, module: Module, side: Side) -> Code {
-        let linked = linker(&self.engine, self.rules)
+        let linked = linker(module.engine(), self.rules)
             .ok()
             .and_then(|linker| linker.instantiate_pre(&module).ok());
         Code {
@@ -578,8 +638,9 @@ impl Runtime {
             Rules::Native | Rules::Counted => None,
             Rules::Bounded => self.limits.memory_bytes,
         };
+        let engine = code.module.engine();
         let mut store = Store::new(
-            &self.engine,
+            engine,
             Data {
                 requests,
                 pending: Vec::new(),
@@ -607,7 +668,7 @@ impl Runtime {
                 .instantiate_async(&mut store)
                 .await
                 .map_err(instantiation),
-            None => linker(&self.engine, self.rules)?
+            None => linker(engine, self.rules)?
                 .instantiate_async(&mut store, &code.module)
                 .await
                 .map_err(instantiation),
@@ -629,6 +690,12 @@ impl Runtime {
             memory,
         })
     }
+}
+
+fn reserve(config: &mut Config, stack: usize) {
+    config
+        .max_wasm_stack(stack)
+        .async_stack_size(stack + HOST_HEADROOM);
 }
 
 async fn drive(

@@ -200,20 +200,22 @@ async fn a_signature_the_chain_could_not_be_asked_about_is_made_at_a_later_block
 }
 
 #[tokio::test]
-async fn a_hopeless_code_is_prepared_again_only_once_all_is_told_anew() {
-    let mut played = Played::new(&[1, 2]).await;
-    let (_, ends) = played.starts().unwrap();
-    assert!(played.ends(ends, Ended::Hopeless).await.is_empty());
-    let (next, ends) = played.starts().unwrap();
-    assert_eq!(next, code(2));
-    assert_eq!(played.ends(ends, Ended::Kept).await, mine(2));
-    played.block().await;
-    assert!(played.starts().is_none());
-    played.preparing.memory_bytes += 1;
-    played.preparing.anew = true;
-    played.asks(1, Some(1), false);
-    played.block().await;
-    assert_eq!(played.starts().unwrap().0, code(1));
+async fn a_hopeless_code_is_not_signed_and_prepared_again_only_once_all_is_told_anew() {
+    for past in [Past::Memory, Past::Stack] {
+        let mut played = Played::new(&[1, 2]).await;
+        let (_, ends) = played.starts().unwrap();
+        assert!(played.ends(ends, Ended::Hopeless(past)).await.is_empty());
+        let (next, ends) = played.starts().unwrap();
+        assert_eq!(next, code(2));
+        assert_eq!(played.ends(ends, Ended::Kept).await, mine(2));
+        played.block().await;
+        assert!(played.starts().is_none());
+        played.preparing.memory_bytes += 1;
+        played.preparing.anew = true;
+        played.asks(1, Some(1), false);
+        played.block().await;
+        assert_eq!(played.starts().unwrap().0, code(1));
+    }
 }
 
 #[tokio::test]

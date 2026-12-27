@@ -27,7 +27,7 @@ use runtime::{Recipe, Runtime};
 
 use crate::{Context, Daemon, Result};
 
-use process::Ended;
+use process::{Ended, Past};
 use turns::{Turn, Turns};
 
 const TARGET: &str = "ducktape::preparing";
@@ -237,19 +237,30 @@ impl Desk {
     fn settle(&mut self, of: Of, ended: Ended, height: u64) -> bool {
         let lane = self.lane(of);
         lane.running = None;
-        if ended == Ended::Cut {
-            lane.turns.cut(height);
-            return false;
-        }
+        let past = match ended {
+            Ended::Cut => {
+                lane.turns.cut(height);
+                return false;
+            }
+            Ended::Kept => None,
+            Ended::Hopeless(past) => Some(past),
+        };
         let Some(code) = lane.turns.running() else {
             return false;
         };
         self.forget(&code, height);
-        if ended == Ended::Kept {
-            self.kept.insert(code, None);
-            return true;
+        let named = abi::hex(code.digest());
+        match past {
+            None => {
+                self.kept.insert(code, None);
+            }
+            Some(Past::Memory) => {
+                tracing::warn!(target: TARGET, event = "preparation_hopeless", reason = "past_the_bound", code = named, memory_bytes = self.memory_bytes, "a code cannot be prepared within the memory the network's validators allow; it waits until they allow more")
+            }
+            Some(Past::Stack) => {
+                tracing::warn!(target: TARGET, event = "preparation_hopeless", reason = "past_the_stack", code = named, "a code's functions keep more on the stack than a run is given, so the node does not sign that it prepared it")
+            }
         }
-        tracing::warn!(target: TARGET, event = "preparation_hopeless", reason = "past_the_bound", code = abi::hex(code.digest()), memory_bytes = self.memory_bytes, "a code cannot be prepared within the memory the network's validators allow; it waits until they allow more");
         true
     }
 

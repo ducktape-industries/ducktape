@@ -25,6 +25,11 @@ const UNCHARGED_BYTES: i64 = 256;
 const PAGE_BYTES: i64 = 64 << 10;
 const ELEMENT_BYTES: i64 = 8;
 const THIS_FILE: &str = include_str!("depth.rs");
+const MEASURING: &str = concat!(
+    include_str!("frames.rs"),
+    include_str!("frames/x86_64.rs"),
+    include_str!("frames/aarch64.rs"),
+);
 const MANIFEST: &str = include_str!("../Cargo.toml");
 const REWRITERS: [&str; 2] = ["wasm-encoder", "wasmparser"];
 
@@ -46,6 +51,24 @@ impl Bulk {
 struct Moved {
     wide: bool,
     unit: i64,
+}
+
+/// A code that counts its depth, and what each function it defines charges for it.
+pub(crate) struct Counted {
+    pub(crate) wasm: Vec<u8>,
+    pub(crate) charges: Charges,
+}
+
+pub(crate) struct Charges {
+    imported_functions: u32,
+    defined: Vec<u32>,
+}
+
+impl Charges {
+    pub(crate) fn of(&self, function: u32) -> Option<u32> {
+        let defined = function.checked_sub(self.imported_functions)?;
+        self.defined.get(defined as usize).copied()
+    }
 }
 
 pub(crate) struct Unreadable;
@@ -262,7 +285,7 @@ fn named(manifest: &str, bulk: Option<Bulk>) -> String {
         None => "whole".to_owned(),
         Some(bulk) => {
             let releases = releases(manifest).join("\n");
-            kept::digest(format!("{THIS_FILE}{releases}{bulk:?}").as_bytes())
+            kept::digest(format!("{THIS_FILE}{MEASURING}{releases}{bulk:?}").as_bytes())
         }
     }
 }
@@ -275,11 +298,16 @@ fn releases(manifest: &str) -> Vec<&str> {
     manifest.lines().filter(names_a_rewriter).collect()
 }
 
-pub(crate) fn counted(bytes: &[u8], bulk: Bulk) -> Result<Vec<u8>, Unreadable> {
+pub(crate) fn counted(bytes: &[u8], bulk: Bulk) -> Result<Counted, Unreadable> {
     let survey = Survey::of(bytes)?;
+    let charges = Charges {
+        imported_functions: survey.imported_functions + bulk.imports(),
+        defined: survey.costs.clone(),
+    };
     let defines_no_function = survey.costs.is_empty();
     if defines_no_function {
-        return Ok(bytes.to_vec());
+        let wasm = bytes.to_vec();
+        return Ok(Counted { wasm, charges });
     }
     let exhausted_type = survey.signatures.len() as u32;
     let mut result_types: Vec<(Vec<wasmparser::ValType>, u32)> = Vec::new();
@@ -314,7 +342,8 @@ pub(crate) fn counted(bytes: &[u8], bulk: Bulk) -> Result<Vec<u8>, Unreadable> {
     for payload in Parser::new(0).parse_all(bytes) {
         counter.payload(bytes, payload?)?;
     }
-    Ok(counter.module.finish())
+    let wasm = counter.module.finish();
+    Ok(Counted { wasm, charges })
 }
 
 impl Counter {
