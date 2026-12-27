@@ -31,7 +31,7 @@ fn followed(storage: &Storage, keys: &mut Keys, key: &str, at_the_end: bool) {
 fn uncounted(dir: &Path) -> Storage {
     let storage = Storage::open(dir).unwrap();
     let first = [("a", Some("1")), ("b", Some("22")), ("c", Some("333"))];
-    storage.commit(1, &rows(PLACE, &first)).unwrap();
+    storage.commit(1, rows(PLACE, &first)).unwrap();
     assert_eq!(storage.counted(PLACE).unwrap(), None);
     storage
 }
@@ -42,16 +42,16 @@ fn a_count_takes_in_what_blocks_move_while_it_reads() {
     let storage = uncounted(dir.path());
     let from = storage.begin(PLACE);
     let second = [("a", None), ("b", Some("longer")), ("d", Some("new"))];
-    storage.commit(2, &rows(PLACE, &second)).unwrap();
+    storage.commit(2, rows(PLACE, &second)).unwrap();
     let other = [("a", Some("of another namespace"))];
-    storage.commit(3, &rows("other", &other)).unwrap();
+    storage.commit(3, rows("other", &other)).unwrap();
     let last = [("d", None), ("e", Some("")), ("never", None)];
-    storage.commit(4, &rows(PLACE, &last)).unwrap();
+    storage.commit(4, rows(PLACE, &last)).unwrap();
     assert_eq!(storage.counted(PLACE).unwrap(), None);
     let totals = storage.finish(PLACE, &from).unwrap();
     assert_eq!(totals, storage.read_whole(PLACE).unwrap());
     assert_eq!(storage.counted(PLACE).unwrap(), Some(totals));
-    storage.commit(5, &rows(PLACE, &second)).unwrap();
+    storage.commit(5, rows(PLACE, &second)).unwrap();
     let moved = storage.read_whole(PLACE).unwrap();
     assert_ne!(moved, totals);
     assert_eq!(storage.counted(PLACE).unwrap(), Some(moved));
@@ -137,7 +137,7 @@ fn a_view_from_before_a_count_reads_its_row() {
     let view = storage.pinned();
     storage.totals(PLACE).unwrap();
     let other = [("f", Some("a block later"))];
-    storage.commit(2, &rows(PLACE, &other)).unwrap();
+    storage.commit(2, rows(PLACE, &other)).unwrap();
     assert_eq!(view.counted(PLACE).unwrap(), None);
     let standing = storage.counted(PLACE).unwrap();
     assert_eq!(Some(view.totals(PLACE).unwrap()), standing);

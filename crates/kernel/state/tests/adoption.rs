@@ -192,7 +192,7 @@ fn a_removal_of_more_than_a_step_leaves_nothing_of_the_program() {
     let mut block = writes("big", (0..3 << 10).map(long).collect());
     let kept = writes("kept", numbered(0..1, Some(b"kept")));
     block.programs.extend(kept.programs);
-    storage.commit(9, &block).unwrap();
+    storage.commit(9, block).unwrap();
     storage.clear("big").unwrap();
     assert!(rows(&storage, "big").is_empty());
     assert_eq!(storage.totals("big").unwrap(), Totals::default());

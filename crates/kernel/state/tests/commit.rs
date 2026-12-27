@@ -1,15 +1,17 @@
 //! A block's commit applies every written program's commitment at once. A crash with several in
 //! flight reopens each from the keys the pending row lists, read back from storage, at the clean
-//! roots; a pending row of any other shape or height refuses the open and changes nothing.
+//! roots; a pending row of any other shape or height refuses the open and changes nothing. Rows
+//! that come and go inside a block leave every root where a core that wrote their deletions has it.
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use abi::ProgramRoot;
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 use commonware_utils::probability;
-use state::{Pending, Slot, Storage, Store, SyncTarget, Writes};
+use state::{Commitment, Pending, Rows, Slot, Storage, Store, SyncTarget, Writes};
 
-const PROGRAMS: [&str; 4] = ["app", "chat", "files", "harness"];
+const PASSING: &str = "passing";
+const PROGRAMS: [&str; 5] = ["app", "chat", "files", "harness", PASSING];
 const QUIET: &str = "quiet";
 const BLOCKS: u64 = 24;
 const SEEDS: u64 = 8;
@@ -36,7 +38,11 @@ fn large(fill: u64) -> Vec<u8> {
 
 fn block(height: u64) -> Writes {
     let keys = |program: &str| {
-        let mut keys = (0..8u64)
+        let fleeting = (format!("{program}/fleeting/{height}").into_bytes(), None);
+        if program == PASSING {
+            return BTreeMap::from([fleeting]);
+        }
+        (0..8u64)
             .map(|key| {
                 let name = format!("{program}/{key}").into_bytes();
                 let value = match key {
@@ -46,9 +52,8 @@ fn block(height: u64) -> Writes {
                 };
                 (name, value)
             })
-            .collect::<BTreeMap<_, _>>();
-        keys.insert(format!("{program}/fleeting/{height}").into_bytes(), None);
-        keys
+            .chain([fleeting])
+            .collect::<BTreeMap<_, _>>()
     };
     let quiet = (height < BLOCKS).then_some(QUIET);
     Writes {
@@ -161,6 +166,40 @@ fn crash_mid_commit(seed: u64) -> bool {
         assert_eq!(store.roots().unwrap(), next, "seed {seed}");
     });
     mixed
+}
+
+/// An earlier core gives a commitment every key a block names, the ones the store never held too.
+#[test]
+fn rows_that_come_and_go_inside_a_block_leave_the_roots_an_earlier_core_has() {
+    let (dir, earlier) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    deterministic::Runner::default().start(|context| async move {
+        let storage = Storage::open(dir.path()).unwrap();
+        let mut store = Store::open(context.child("store"), "s", storage, programs())
+            .await
+            .unwrap();
+        let earlier = Storage::open(earlier.path()).unwrap();
+        let mut commitments = BTreeMap::new();
+        for program in programs() {
+            let context = context
+                .child("earlier")
+                .with_attribute("program", program.as_str());
+            let rows = Rows::of(&earlier, &program);
+            let opened = Commitment::reopen(context, &program, rows).await;
+            commitments.insert(program, opened.unwrap().0);
+        }
+        for height in 0..BLOCKS {
+            for (program, keys) in &block(height).programs {
+                let commitment = commitments.get_mut(program).unwrap();
+                commitment.apply(height, keys).await.unwrap();
+            }
+            store.commit(height, block(height)).await.unwrap();
+            for (program, commitment) in &commitments {
+                let root = store.root(program).unwrap();
+                let earlier = commitment.root().unwrap();
+                assert_eq!(root, Some(earlier), "{program} at block {height}");
+            }
+        }
+    });
 }
 
 fn running() -> Vec<String> {

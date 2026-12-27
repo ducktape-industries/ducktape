@@ -4549,7 +4549,7 @@ mod tests {
             programs: BTreeMap::from([(SPENT.to_owned(), spent)]),
             local: BTreeMap::new(),
         };
-        storage.commit(7, &writes).unwrap();
+        storage.commit(7, writes).unwrap();
 
         let block = 100 * size_of::<[u8; 32]>();
         let rebuilt = rebuild_index(&storage, 7, block).unwrap();

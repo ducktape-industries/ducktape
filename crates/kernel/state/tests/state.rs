@@ -209,7 +209,7 @@ fn a_crash_after_storage_and_before_commitment_is_reconciled_at_open() {
             .await
             .unwrap();
         torn.storage()
-            .commit(1, &writes(APP, &[(b"a", None), (b"b", Some(b"2"))]))
+            .commit(1, writes(APP, &[(b"a", None), (b"b", Some(b"2"))]))
             .unwrap();
         assert_eq!(torn.commitment(APP).unwrap().height().unwrap(), Some(0));
         drop(torn);

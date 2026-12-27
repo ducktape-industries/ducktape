@@ -5008,7 +5008,11 @@ it from a snapshot, beside the blocks, one namespace at a time; what blocks move
 meanwhile is added as it ends, so that answer is what the newest block leaves, and
 the row stands from then on. An ask given up goes on counting. A join and a state taken over move
 the totals with the keys they write; a count one of them cuts answers what it read and leaves no
-row, and a namespace that had none has none after it. Framed files count only
+row, and a namespace that had none has none after it. For the totals a block's commit reads once
+what each key it changes held, and by the same reading it leaves out each deletion of a row the
+store does not hold, so a row that came and went inside the block is written nowhere. Its roots are
+the same either way, since no op log takes in such a deletion. The block's own writes still name the
+row, for the node and whoever follows `/v1/changes`. Framed files count only
 when they hold a blob the store holds, never a write in flight. The reply holds
 one observation with its time and tip height. The node keeps no storage history:
 growth needs two observations, and a reader that has none earlier has no growth

@@ -542,15 +542,15 @@ where
                 "a write reached the unknown program {program}"
             )));
         }
-        let keys = writes.programs.values().map(BTreeMap::len).sum();
         let began = Instant::now();
-        self.storage.commit(height, &writes)?;
+        let written = self.storage.commit(height, writes)?;
         let stored = Instant::now();
+        let keys = written.programs.values().map(BTreeMap::len).sum();
         let applies = self
             .commitments
             .iter_mut()
             .filter_map(|(program, commitment)| {
-                let keys = writes.programs.get(program)?;
+                let keys = written.programs.get(program)?;
                 Some(async move {
                     let steps = commitment.apply(height, keys).await?;
                     Ok::<_, Error>((program, steps))

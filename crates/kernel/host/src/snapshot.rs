@@ -943,7 +943,7 @@ mod tests {
             programs: BTreeMap::from([(BLOBS.to_owned(), rows.collect())]),
             local: BTreeMap::new(),
         };
-        storage.commit(7, &writes).unwrap();
+        storage.commit(7, writes).unwrap();
         blobs.write(&named(3), &framed(3)).unwrap();
         let mut wanted: Vec<BlobId> = (0..1000).filter(|n| *n != 3).map(named).collect();
         wanted.sort();

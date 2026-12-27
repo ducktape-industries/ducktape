@@ -67,7 +67,7 @@ fn a_store_keeps_rows_in_less_than_half_their_bytes() {
         .map(|(key, value)| key.len() + value.len())
         .sum();
     let storage = Storage::open(temp.path()).unwrap();
-    storage.commit(0, &writes(&rows)).unwrap();
+    storage.commit(0, writes(&rows)).unwrap();
     storage.flush().unwrap();
     let held = tables(temp.path());
     assert!(held > 0 && held < bytes as u64 / 2, "{held} for {bytes}");
@@ -87,7 +87,7 @@ fn a_store_reads_whole_whichever_build_wrote_its_tables() {
     drop(db);
 
     let storage = Storage::open(temp.path()).unwrap();
-    storage.commit(1, &writes(&newer)).unwrap();
+    storage.commit(1, writes(&newer)).unwrap();
     storage.flush().unwrap();
     let all: Rows = older.into_iter().chain(newer).collect();
     let read: Rows = storage

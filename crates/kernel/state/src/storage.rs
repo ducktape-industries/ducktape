@@ -156,17 +156,22 @@ impl Reads {
             .transpose()
     }
 
-    fn moved(&self, program: &str, keys: &BTreeMap<Vec<u8>, Slot>) -> Result<Moved> {
+    /// What `keys` move of a namespace's rows, which takes out of them each deletion of a row the
+    /// store does not hold.
+    fn moved(&self, program: &str, keys: &mut BTreeMap<Vec<u8>, Slot>) -> Result<Moved> {
         let mut moved = Moved::default();
         let names: Vec<Vec<u8>> = keys.keys().map(|key| namespaced(program, key)).collect();
-        for ((key, slot), before) in keys.iter().zip(self.raw_many(&names)?) {
-            if let Some(before) = before {
-                moved.went.came(key, &before);
+        let mut held = self.raw_many(&names)?.into_iter();
+        keys.retain(|key, slot| {
+            let before = held.next().flatten();
+            if let Some(before) = &before {
+                moved.went.came(key, before);
             }
             if let Some(value) = slot {
                 moved.came.came(key, value);
             }
-        }
+            before.is_some() || slot.is_some()
+        });
         Ok(moved)
     }
 
@@ -244,31 +249,30 @@ impl Storage {
         Ok(self.db().sync_wal()?)
     }
 
-    pub fn commit(&self, height: u64, writes: &Writes) -> Result<()> {
+    /// Writes a block's rows and answers what it wrote: `writes` without the rows that came and went
+    /// inside the block. A program left with no row stays named, since every block that names a
+    /// program moves its root.
+    pub fn commit(&self, height: u64, mut writes: Writes) -> Result<Writes> {
         let mut now = self.reads.counting.now();
         let mut meanwhile = Moved::default();
         let mut batch = WriteBatch::new();
-        stage(&mut batch, writes);
-        for (program, keys) in &writes.programs {
-            let standing = self.counted(program)?;
-            let being_counted = now.counts(program);
-            if standing.is_none() && !being_counted {
-                continue;
-            }
+        for (program, keys) in &mut writes.programs {
             let moved = self.moved(program, keys)?;
-            if let Some(totals) = standing {
-                batch.put(totals_key(program), stored::encode(&totals.after(moved)));
+            if let Some(standing) = self.counted(program)? {
+                let totals = standing.after(moved);
+                batch.put(totals_key(program), stored::encode(&totals));
             }
-            if being_counted {
+            if now.counts(program) {
                 meanwhile = moved;
             }
         }
+        stage(&mut batch, &writes);
         batch.put(TOTALS_AT, abi::encode(&height));
         batch.put(HEIGHT, abi::encode(&height));
-        batch.put(PENDING, stored::encode(&Pending::of(height, writes)));
+        batch.put(PENDING, stored::encode(&Pending::of(height, &writes)));
         self.write_durably(batch)?;
         now.follow(meanwhile);
-        Ok(())
+        Ok(writes)
     }
 
     pub fn flush(&self) -> Result<()> {
